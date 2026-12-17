@@ -9,6 +9,7 @@
 //!
 //! Persists strictly under Aurora's local per-app config without mutating Steam's global config.
 
+use client::device_emulation::{self, DeviceEmulationPolicy, DeviceEmulationPreset};
 use client::runtime_config::{
     BinaryKind, CompatToolOrigin, DiscoveredTool, EffectiveRuntime, GameRuntimeSnapshot,
     GuestSteamclientState, ProtonWaylandState, tool_name_matches,
@@ -52,6 +53,10 @@ pub(super) struct Panel {
     snapshot: Option<GameRuntimeSnapshot>,
     #[cfg(target_os = "linux")]
     tools_open: bool,
+    #[cfg(target_os = "linux")]
+    emulation_preset: DeviceEmulationPreset,
+    #[cfg(target_os = "linux")]
+    emulation_open: bool,
 }
 
 impl Panel {
@@ -63,6 +68,8 @@ impl Panel {
             self.probed_at = None;
             self.snapshot = None;
             self.tools_open = false;
+            self.emulation_preset = DeviceEmulationPreset::NativeOdin3;
+            self.emulation_open = false;
         }
     }
 
@@ -92,6 +99,7 @@ impl Panel {
             && self.snapshot.is_some();
         if !fresh {
             self.snapshot = Some(runtime_config::inspect_game(owned, app_id, &installed.install_dir));
+            self.emulation_preset = device_emulation::effective_policy(app_id).preset;
             self.key = Some(key);
             self.probed_at = Some(Instant::now());
         }
@@ -319,6 +327,55 @@ pub(super) fn wayland_proton_notice(state: ProtonWaylandState) -> Option<String>
         ),
         _ => None,
     }
+}
+
+/// Selectable per-game handheld device emulation presets in Manage -> Compatibility.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) const SELECTABLE_DEVICE_PRESETS: [DeviceEmulationPreset; 4] = [
+    DeviceEmulationPreset::NativeOdin3,
+    DeviceEmulationPreset::SteamDeckOled,
+    DeviceEmulationPreset::SteamDeckLcd,
+    DeviceEmulationPreset::GenericLinuxHandheld,
+];
+
+/// Localized label for a per-game handheld device emulation preset.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn device_preset_label(preset: DeviceEmulationPreset) -> &'static str {
+    match preset {
+        DeviceEmulationPreset::NativeOdin3 => t!("Native Odin 3"),
+        DeviceEmulationPreset::SteamDeckOled => t!("Steam Deck OLED"),
+        DeviceEmulationPreset::SteamDeckLcd => t!("Steam Deck LCD"),
+        DeviceEmulationPreset::GenericLinuxHandheld => t!("Generic Linux handheld"),
+        DeviceEmulationPreset::Custom => t!("Custom"),
+    }
+}
+
+/// Update only `preset` in Aurora's per-game `device-emulation.json` store,
+/// preserving any saved `face_layout` and `custom_env` without clobbering.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn save_device_preset_preserving_at(
+    path: &std::path::Path,
+    app_id: model::AppId,
+    preset: DeviceEmulationPreset,
+) -> std::io::Result<DeviceEmulationPolicy> {
+    if app_id == 0 {
+        return Ok(DeviceEmulationPolicy::native_odin3());
+    }
+    let mut policy = device_emulation::persisted_policy_at(path, app_id);
+    policy.preset = preset;
+    let _ = device_emulation::persist_policy_at(path, app_id, policy.clone())?;
+    Ok(policy)
+}
+
+#[cfg(target_os = "linux")]
+fn save_device_preset_preserving(
+    app_id: AppId,
+    preset: DeviceEmulationPreset,
+) -> Option<DeviceEmulationPreset> {
+    let path = device_emulation::store_path();
+    let updated = save_device_preset_preserving_at(&path, app_id, preset).ok()?;
+    device_emulation::load(device_emulation::load_policies_from_path(&path));
+    Some(updated.preset)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -642,7 +699,59 @@ pub(super) fn show(
     .bottom()
         + 10.0 * s;
 
-    // 5. Link to Display & full Compatibility page (Wayland/Xwayland + review flow).
+    // 5. Per-game handheld Device Emulation Preset selector (Aurora JSON only, preserves face_layout & custom_env).
+    let current_preset = bp.manage.runtime.emulation_preset;
+    let preset_label = device_preset_label(current_preset);
+    if compact_row(
+        bp,
+        ui,
+        f,
+        Id::unique(("bp-manage-device-emulation", id)),
+        Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
+        icons::CONTROLLER,
+        t!("Device emulation preset"),
+        preset_label,
+    )
+    .activated
+    {
+        bp.manage.runtime.emulation_open = !bp.manage.runtime.emulation_open;
+    }
+    *y += row_step;
+
+    if bp.manage.runtime.emulation_open {
+        let indent = 20.0 * s;
+        let sub_w = (width - indent).max(200.0 * s);
+        let sub_h = 52.0 * s;
+        let sub_step = 58.0 * s;
+        for preset in SELECTABLE_DEVICE_PRESETS {
+            let selected = current_preset == preset;
+            let icon = if selected { icons::CHECK } else { icons::GEAR };
+            let status = if selected { t!("Selected") } else { "" };
+            if compact_row(
+                bp,
+                ui,
+                f,
+                Id::unique(("bp-manage-device-emulation-choice", id, preset)),
+                Rect::from_min_size(pos2(left + indent, *y), vec2(sub_w, sub_h)),
+                icon,
+                device_preset_label(preset),
+                status,
+            )
+            .activated
+                && !busy
+                && !selected
+            {
+                if let Some(saved) = save_device_preset_preserving(id, preset) {
+                    bp.manage.runtime.emulation_preset = saved;
+                    bp.manage.runtime.invalidate();
+                }
+            }
+            *y += sub_step;
+        }
+        *y += 6.0 * s;
+    }
+
+    // 6. Link to Display & full Compatibility page (Wayland/Xwayland + review flow).
     if compact_row(
         bp,
         ui,
@@ -1029,5 +1138,49 @@ mod tests {
         assert!(wayland_proton_notice(ProtonWaylandState::Enabled).is_none());
         assert!(wayland_proton_notice(ProtonWaylandState::NotApplicable).is_none());
         assert!(wayland_proton_notice(ProtonWaylandState::UnsupportedTool).is_some());
+    }
+
+    #[test]
+    fn device_emulation_preset_labels_and_preserving_save_do_not_clobber_fields() {
+        assert_eq!(device_preset_label(DeviceEmulationPreset::NativeOdin3), t!("Native Odin 3"));
+        assert_eq!(device_preset_label(DeviceEmulationPreset::SteamDeckOled), t!("Steam Deck OLED"));
+        assert_eq!(device_preset_label(DeviceEmulationPreset::SteamDeckLcd), t!("Steam Deck LCD"));
+        assert_eq!(
+            device_preset_label(DeviceEmulationPreset::GenericLinuxHandheld),
+            t!("Generic Linux handheld")
+        );
+        assert_eq!(device_preset_label(DeviceEmulationPreset::Custom), t!("Custom"));
+        assert_eq!(SELECTABLE_DEVICE_PRESETS.len(), 4);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join(device_emulation::STORE_FILE_NAME);
+        let initial = DeviceEmulationPolicy {
+            preset: DeviceEmulationPreset::SteamDeckOled,
+            face_layout: Some(device_emulation::FaceButtonLayout::Nintendo),
+            custom_env: std::collections::BTreeMap::from([("FOO".to_owned(), "bar".to_owned())]),
+        };
+        device_emulation::persist_policy_at(&store, 553420, initial).unwrap();
+
+        let updated = save_device_preset_preserving_at(
+            &store,
+            553420,
+            DeviceEmulationPreset::GenericLinuxHandheld,
+        )
+        .unwrap();
+        assert_eq!(updated.preset, DeviceEmulationPreset::GenericLinuxHandheld);
+        assert_eq!(updated.face_layout, Some(device_emulation::FaceButtonLayout::Nintendo));
+        assert_eq!(updated.custom_env.get("FOO").map(String::as_str), Some("bar"));
+
+        // Switching back to NativeOdin3 must also preserve saved face_layout & custom_env.
+        let native = save_device_preset_preserving_at(
+            &store,
+            553420,
+            DeviceEmulationPreset::NativeOdin3,
+        )
+        .unwrap();
+        assert_eq!(native.preset, DeviceEmulationPreset::NativeOdin3);
+        assert_eq!(native.face_layout, Some(device_emulation::FaceButtonLayout::Nintendo));
+        assert_eq!(native.custom_env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(device_emulation::persisted_policy_at(&store, 553420), native);
     }
 }

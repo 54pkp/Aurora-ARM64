@@ -1023,6 +1023,107 @@ pub(crate) fn steam_input_env_vars(
     env
 }
 
+const VIRTUAL_CONTROLLERS_FILENAME: &str = "game_virtual_controllers.json";
+const VIRTUAL_CONTROLLERS_SCHEMA_VERSION: u32 = 1;
+const MAX_VIRTUAL_CONTROLLERS_BYTES: usize = 256 * 1024;
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct SavedVirtualControllerGame {
+    face_layout: Option<crate::pads::emulation::FaceButtonLayout>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(default)]
+struct SavedVirtualControllerStore {
+    schema_version: u32,
+    global_face_layout: crate::pads::emulation::FaceButtonLayout,
+    games: std::collections::BTreeMap<AppId, SavedVirtualControllerGame>,
+}
+
+impl Default for SavedVirtualControllerStore {
+    fn default() -> Self {
+        Self {
+            schema_version: VIRTUAL_CONTROLLERS_SCHEMA_VERSION,
+            global_face_layout: crate::pads::emulation::FaceButtonLayout::default(),
+            games: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+fn map_pad_face_layout(
+    layout: crate::pads::emulation::FaceButtonLayout,
+) -> device_emulation::FaceButtonLayout {
+    match layout {
+        crate::pads::emulation::FaceButtonLayout::XboxABXY => {
+            device_emulation::FaceButtonLayout::Xbox
+        }
+        crate::pads::emulation::FaceButtonLayout::NintendoABXY => {
+            device_emulation::FaceButtonLayout::Nintendo
+        }
+    }
+}
+
+/// Read the saved face-button label preference (`XboxABXY` -> `0`, `NintendoABXY` -> `1`)
+/// from Aurora's `game_virtual_controllers.json` (per-game entry first, falling back to
+/// `global_face_layout`). Returns `None` when the file is absent, invalid, or unreadable.
+fn saved_face_layout_from_path(
+    path: &Path,
+    app_id: AppId,
+) -> Option<device_emulation::FaceButtonLayout> {
+    if app_id == 0 {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() as usize > MAX_VIRTUAL_CONTROLLERS_BYTES
+    {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let store = serde_json::from_str::<SavedVirtualControllerStore>(&raw).ok()?;
+    if store.schema_version != VIRTUAL_CONTROLLERS_SCHEMA_VERSION {
+        return None;
+    }
+    let effective = store
+        .games
+        .get(&app_id)
+        .and_then(|game| game.face_layout)
+        .unwrap_or(store.global_face_layout);
+    Some(map_pad_face_layout(effective))
+}
+
+fn effective_emulation_policy_with_face_layout(
+    mut policy: device_emulation::DeviceEmulationPolicy,
+    saved_face_layout: Option<device_emulation::FaceButtonLayout>,
+) -> device_emulation::DeviceEmulationPolicy {
+    let custom_defines_labels = policy.preset == device_emulation::DeviceEmulationPreset::Custom
+        && policy
+            .custom_env
+            .contains_key(device_emulation::ENV_SDL_BUTTON_LABELS);
+    if policy.face_layout.is_none() && !custom_defines_labels {
+        policy.face_layout = saved_face_layout;
+    }
+    policy
+}
+
+fn apply_device_emulation_and_face_layout(
+    app_id: AppId,
+    user_launch_options: &str,
+    cmd: &mut Command,
+) {
+    let saved_face = saved_face_layout_from_path(
+        &crate::store::config_dir().join(VIRTUAL_CONTROLLERS_FILENAME),
+        app_id,
+    );
+    let policy = effective_emulation_policy_with_face_layout(
+        device_emulation::effective_policy(app_id),
+        saved_face,
+    );
+    device_emulation::apply_for_launch(app_id, &policy, user_launch_options, cmd);
+}
+
 /// Pass Aurora's SDL3 controller mappings (`SDL_GAMECONTROLLERCONFIG`) and,
 /// when an external OS virtual Xbox 360 pad is translating non-Xbox controllers,
 /// suppress raw physical non-Xbox VID:PIDs in SDL games (`SDL_GAMECONTROLLER_IGNORE_DEVICES`)
@@ -1190,8 +1291,7 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
         let mut cmd = cmd;
         crate::perf_profile::apply_to_command(&mut cmd, steam_app_id);
         if let Some(id) = steam_app_id.filter(|&id| id != 0) {
-            let emulation_policy = device_emulation::effective_policy(id);
-            device_emulation::apply_for_launch(id, &emulation_policy, args, &mut cmd);
+            apply_device_emulation_and_face_layout(id, args, &mut cmd);
         }
         return cmd
             .spawn()
@@ -1219,8 +1319,7 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
             let mut cmd = opts.wrap(cmd);
             crate::perf_profile::apply_to_command(&mut cmd, steam_app_id);
             if let Some(id) = steam_app_id.filter(|&id| id != 0) {
-                let emulation_policy = device_emulation::effective_policy(id);
-                device_emulation::apply_for_launch(id, &emulation_policy, args, &mut cmd);
+                apply_device_emulation_and_face_layout(id, args, &mut cmd);
             }
             match cmd.spawn() {
                 Ok(child) => return Ok(Some(child)),
@@ -1280,8 +1379,7 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_op
     let cmd = odin_scope(cmd, Some(app.app_id));
     let mut cmd = cmd;
     crate::perf_profile::apply_to_command(&mut cmd, Some(app.app_id));
-    let emulation_policy = device_emulation::effective_policy(app.app_id);
-    device_emulation::apply_for_launch(app.app_id, &emulation_policy, user_launch_options, &mut cmd);
+    apply_device_emulation_and_face_layout(app.app_id, user_launch_options, &mut cmd);
     #[cfg(target_os = "linux")]
     if colon::colon_folder(install_dir).is_some() && linux::plan(app, install_dir).is_ok_and(|p| !p.uses_proton()) {
         return colon::redirect(cmd, install_dir);
@@ -6938,6 +7036,75 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             device_emulation::persisted_policy_at(&json_path, 400),
             device_emulation::DeviceEmulationPolicy::native_odin3()
         );
+    }
+
+    #[test]
+    fn saved_virtual_controller_face_layout_applies_sdl_labels_and_respects_user_launch_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let vc_path = dir.path().join(VIRTUAL_CONTROLLERS_FILENAME);
+
+        // Missing file yields None (strictly opt-in, no unexpected env mutation).
+        assert_eq!(saved_face_layout_from_path(&vc_path, 553420), None);
+
+        std::fs::write(
+            &vc_path,
+            r#"{
+                "schema_version": 1,
+                "global_face_layout": "NintendoABXY",
+                "games": {
+                    "400": { "target": "deck_uhid", "face_layout": "XboxABXY" },
+                    "553420": { "target": "xbox_series", "face_layout": "NintendoABXY" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Per-game override wins over global_face_layout; unconfigured game falls back to global.
+        assert_eq!(
+            saved_face_layout_from_path(&vc_path, 400),
+            Some(device_emulation::FaceButtonLayout::Xbox)
+        );
+        assert_eq!(
+            saved_face_layout_from_path(&vc_path, 553420),
+            Some(device_emulation::FaceButtonLayout::Nintendo)
+        );
+        assert_eq!(
+            saved_face_layout_from_path(&vc_path, 1091500),
+            Some(device_emulation::FaceButtonLayout::Nintendo)
+        );
+        assert_eq!(saved_face_layout_from_path(&vc_path, 0), None);
+
+        // NativeOdin3 + saved NintendoABXY emits SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1 without Deck spoofing.
+        let policy_nintendo = effective_emulation_policy_with_face_layout(
+            device_emulation::DeviceEmulationPolicy::native_odin3(),
+            saved_face_layout_from_path(&vc_path, 553420),
+        );
+        let env_n = policy_nintendo.resolve_env_for_launch_options("");
+        assert_eq!(
+            env_n.get(device_emulation::ENV_SDL_BUTTON_LABELS).map(String::as_str),
+            Some("1")
+        );
+        assert!(!env_n.contains_key(device_emulation::ENV_STEAM_DECK));
+
+        // Explicit user launch options override MUST win over saved face_layout.
+        let env_user_override = policy_nintendo
+            .resolve_env_for_launch_options("SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0 %command%");
+        assert!(!env_user_override.contains_key(device_emulation::ENV_SDL_BUTTON_LABELS));
+
+        let env_user_unset = policy_nintendo
+            .resolve_env_for_launch_options("env -u SDL_GAMECONTROLLER_USE_BUTTON_LABELS %command%");
+        assert!(!env_user_unset.contains_key(device_emulation::ENV_SDL_BUTTON_LABELS));
+
+        // Explicit device-emulation.json face_layout is preserved over game_virtual_controllers.json.
+        let explicit_xbox = device_emulation::DeviceEmulationPolicy::from_preset(
+            device_emulation::DeviceEmulationPreset::SteamDeckOled,
+        )
+        .with_face_layout(device_emulation::FaceButtonLayout::Xbox);
+        let merged = effective_emulation_policy_with_face_layout(
+            explicit_xbox,
+            saved_face_layout_from_path(&vc_path, 553420),
+        );
+        assert_eq!(merged.face_layout, Some(device_emulation::FaceButtonLayout::Xbox));
     }
 }
 

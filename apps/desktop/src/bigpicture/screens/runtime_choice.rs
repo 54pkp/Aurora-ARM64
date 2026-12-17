@@ -2,15 +2,12 @@
 //! catalog, including legacy aliases. No prefix setup or trial launches.
 use super::{AppId, BigPicture, Frame, Id, Rect, Ui, compact_row, compatibility_choices, heading, icons, paint, pos2, vec2, w};
 use crate::bigpicture::focus::Place;
+use client::device_emulation::{self, DeviceEmulationPreset};
 use egui::{Align2, Color32, Stroke, StrokeKind};
 use i18n::t;
 use local::compat::{self, CompatTool};
 use local::odin_storage::{self, LibraryId, StorageError};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-const DEVICE_EMULATION_STORE: &str = "device-emulation.json";
 
 fn is_zh_cn() -> bool {
     i18n::language() == i18n::Lang::SimplifiedChinese
@@ -20,129 +17,40 @@ fn tr_bilingual(zh: &'static str, en: &'static str) -> &'static str {
     if is_zh_cn() { zh } else { en }
 }
 
-/// Per-game handheld device emulation preset exposed alongside Proton/FEX/Wayland
-/// choices. Wire-compatible with `crates/client/src/launch/device_emulation.rs`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum DeviceEmulationPresetChoice {
-    #[default]
-    NativeOdin3,
-    SteamDeckOled,
-    SteamDeckLcd,
-    GenericLinuxHandheld,
-    #[serde(other)]
-    Custom,
-}
+const SELECTABLE_DEVICE_PRESETS: [DeviceEmulationPreset; 4] = [
+    DeviceEmulationPreset::NativeOdin3,
+    DeviceEmulationPreset::SteamDeckOled,
+    DeviceEmulationPreset::SteamDeckLcd,
+    DeviceEmulationPreset::GenericLinuxHandheld,
+];
 
-impl DeviceEmulationPresetChoice {
-    const SELECTABLE: [Self; 4] = [
-        Self::NativeOdin3,
-        Self::SteamDeckOled,
-        Self::SteamDeckLcd,
-        Self::GenericLinuxHandheld,
-    ];
-
-    fn label_for_lang(self, lang: i18n::Lang) -> &'static str {
-        let zh = lang == i18n::Lang::SimplifiedChinese;
-        match self {
-            Self::NativeOdin3 => if zh { "Odin 3 原生" } else { "Native Odin 3" },
-            Self::SteamDeckOled => "Steam Deck OLED",
-            Self::SteamDeckLcd => "Steam Deck LCD",
-            Self::GenericLinuxHandheld => if zh { "通用掌机" } else { "Generic Handheld" },
-            Self::Custom => if zh { "自定义" } else { "Custom" },
-        }
-    }
-
-    fn label(self) -> &'static str {
-        self.label_for_lang(i18n::language())
+fn device_preset_label(preset: DeviceEmulationPreset) -> &'static str {
+    match preset {
+        DeviceEmulationPreset::NativeOdin3 => t!("Native Odin 3"),
+        DeviceEmulationPreset::SteamDeckOled => t!("Steam Deck OLED"),
+        DeviceEmulationPreset::SteamDeckLcd => t!("Steam Deck LCD"),
+        DeviceEmulationPreset::GenericLinuxHandheld => t!("Generic Linux handheld"),
+        DeviceEmulationPreset::Custom => t!("Custom"),
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-struct StoredDeviceEmulationPolicy {
-    #[serde(default)]
-    preset: DeviceEmulationPresetChoice,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    face_layout: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    custom_env: BTreeMap<String, String>,
+fn load_emulation_preset_at(path: &Path, id: AppId) -> DeviceEmulationPreset {
+    device_emulation::persisted_policy_at(path, id).preset
 }
 
-impl StoredDeviceEmulationPolicy {
-    fn is_default(&self) -> bool {
-        self.preset == DeviceEmulationPresetChoice::NativeOdin3
-            && self.face_layout.is_none()
-            && self.custom_env.is_empty()
-    }
-}
-
-fn device_emulation_store_path() -> PathBuf {
-    client::store::config_dir().join(DEVICE_EMULATION_STORE)
-}
-
-fn load_emulation_map(path: &Path) -> BTreeMap<AppId, StoredDeviceEmulationPolicy> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return BTreeMap::new();
-    };
-    let Ok(parsed) = serde_json::from_slice::<BTreeMap<AppId, StoredDeviceEmulationPolicy>>(&bytes) else {
-        return BTreeMap::new();
-    };
-    parsed
-        .into_iter()
-        .filter(|(app_id, policy)| *app_id != 0 && !policy.is_default())
-        .collect()
-}
-
-fn load_emulation_preset_at(path: &Path, id: AppId) -> DeviceEmulationPresetChoice {
-    if id == 0 {
-        return DeviceEmulationPresetChoice::NativeOdin3;
-    }
-    load_emulation_map(path)
-        .get(&id)
-        .map(|policy| policy.preset)
-        .unwrap_or_default()
-}
-
+/// Update only `preset` in Aurora's per-game `device-emulation.json` store,
+/// preserving any saved `face_layout` and `custom_env` without clobbering.
 fn save_emulation_preset_at(
     path: &Path,
     id: AppId,
-    preset: DeviceEmulationPresetChoice,
+    preset: DeviceEmulationPreset,
 ) -> std::io::Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if id == 0 {
         return Ok(());
     }
-    let mut map = load_emulation_map(path);
-    if preset == DeviceEmulationPresetChoice::NativeOdin3 {
-        map.remove(&id);
-    } else {
-        map.insert(
-            id,
-            StoredDeviceEmulationPolicy {
-                preset,
-                face_layout: None,
-                custom_env: BTreeMap::new(),
-            },
-        );
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let payload = serde_json::to_vec_pretty(&map)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(
-        ".{DEVICE_EMULATION_STORE}.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    if let Err(e) = std::fs::write(&tmp, payload) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    let mut policy = device_emulation::persisted_policy_at(path, id);
+    policy.preset = preset;
+    let _ = device_emulation::persist_policy_at(path, id, policy)?;
     Ok(())
 }
 
@@ -279,7 +187,7 @@ struct Picker {
     saved: Check,
     draft: Option<Check>,
     changed: bool,
-    emulation: DeviceEmulationPresetChoice,
+    emulation: DeviceEmulationPreset,
 }
 
 fn clean(name: &str) -> String {
@@ -583,7 +491,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 }
             }
             bp.compat_cache = Some((id, native, default, builds));
-            let emulation = load_emulation_preset_at(&device_emulation_store_path(), id);
+            let emulation = load_emulation_preset_at(&device_emulation::store_path(), id);
             Picker { visit, saved, draft: None, changed: false, emulation }
         });
 
@@ -676,7 +584,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         refresh = picker.draft.is_none() && row(bp, ui, f, y, visit.with("refresh"), icons::REFRESH, t!("Refresh"), "");
         if picker.draft.is_none() && !refresh {
             *y += 12.0 * f.s;
-            heading(ui, f, y, tr_bilingual("设备模拟预设", "Device Emulation Preset"));
+            heading(ui, f, y, t!("Device emulation preset"));
             note(
                 ui,
                 f,
@@ -686,7 +594,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                     "Per-game handheld identity override (saved in Aurora JSON only; never modifies Steam VDF and preserves Auto-HDR/LSFG/Vela settings).",
                 ),
             );
-            if picker.emulation == DeviceEmulationPresetChoice::Custom {
+            if picker.emulation == DeviceEmulationPreset::Custom {
                 note(
                     ui,
                     f,
@@ -697,13 +605,15 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                     ),
                 );
             }
-            for preset in DeviceEmulationPresetChoice::SELECTABLE {
+            for preset in SELECTABLE_DEVICE_PRESETS {
                 let selected = picker.emulation == preset;
                 let item = visit.with(("device-emulation", preset));
                 let icon = if selected { icons::CHECK } else { icons::GEAR };
                 let status = if selected { t!("Selected") } else { "" };
-                if row(bp, ui, f, y, item, icon, preset.label(), status) && !selected {
-                    if save_emulation_preset_at(&device_emulation_store_path(), id, preset).is_ok() {
+                if row(bp, ui, f, y, item, icon, device_preset_label(preset), status) && !selected {
+                    let store_path = device_emulation::store_path();
+                    if save_emulation_preset_at(&store_path, id, preset).is_ok() {
+                        device_emulation::load(device_emulation::load_policies_from_path(&store_path));
                         picker.emulation = preset;
                     }
                     ui.ctx().request_repaint();
@@ -804,21 +714,21 @@ mod tests {
     }
 
     #[test]
-    fn device_emulation_preset_roundtrips_aurora_json_and_matches_client_schema() {
+    fn device_emulation_preset_roundtrips_aurora_json_and_preserves_face_layout_and_custom_env() {
         let dir = tempfile::tempdir().unwrap();
-        let store_file = dir.path().join(DEVICE_EMULATION_STORE);
+        let store_file = dir.path().join(device_emulation::STORE_FILE_NAME);
         let vdf_file = dir.path().join("config.vdf");
         let vdf_original = b"\"InstallConfigStore\" {}\n";
         std::fs::write(&vdf_file, vdf_original).unwrap();
 
         assert_eq!(
             load_emulation_preset_at(&store_file, 553420),
-            DeviceEmulationPresetChoice::NativeOdin3
+            DeviceEmulationPreset::NativeOdin3
         );
 
-        save_emulation_preset_at(&store_file, 553420, DeviceEmulationPresetChoice::SteamDeckOled).unwrap();
-        save_emulation_preset_at(&store_file, 1091500, DeviceEmulationPresetChoice::SteamDeckLcd).unwrap();
-        save_emulation_preset_at(&store_file, 1245620, DeviceEmulationPresetChoice::GenericLinuxHandheld).unwrap();
+        save_emulation_preset_at(&store_file, 553420, DeviceEmulationPreset::SteamDeckOled).unwrap();
+        save_emulation_preset_at(&store_file, 1091500, DeviceEmulationPreset::SteamDeckLcd).unwrap();
+        save_emulation_preset_at(&store_file, 1245620, DeviceEmulationPreset::GenericLinuxHandheld).unwrap();
 
         let raw = std::fs::read_to_string(&store_file).unwrap();
         assert!(raw.contains("\"steam_deck_oled\""));
@@ -827,59 +737,61 @@ mod tests {
 
         assert_eq!(
             load_emulation_preset_at(&store_file, 553420),
-            DeviceEmulationPresetChoice::SteamDeckOled
+            DeviceEmulationPreset::SteamDeckOled
         );
         assert_eq!(
             load_emulation_preset_at(&store_file, 1091500),
-            DeviceEmulationPresetChoice::SteamDeckLcd
+            DeviceEmulationPreset::SteamDeckLcd
         );
         assert_eq!(
             load_emulation_preset_at(&store_file, 1245620),
-            DeviceEmulationPresetChoice::GenericLinuxHandheld
+            DeviceEmulationPreset::GenericLinuxHandheld
         );
 
-        // Resetting back to NativeOdin3 removes the override cleanly.
-        save_emulation_preset_at(&store_file, 553420, DeviceEmulationPresetChoice::NativeOdin3).unwrap();
+        // Resetting back to NativeOdin3 removes a plain override cleanly.
+        save_emulation_preset_at(&store_file, 553420, DeviceEmulationPreset::NativeOdin3).unwrap();
         assert_eq!(
             load_emulation_preset_at(&store_file, 553420),
-            DeviceEmulationPresetChoice::NativeOdin3
+            DeviceEmulationPreset::NativeOdin3
         );
         assert_eq!(
             load_emulation_preset_at(&store_file, 1091500),
-            DeviceEmulationPresetChoice::SteamDeckLcd
+            DeviceEmulationPreset::SteamDeckLcd
         );
+
+        // Saving a preset MUST preserve existing face_layout and custom_env without clobbering.
+        let rich = device_emulation::DeviceEmulationPolicy {
+            preset: DeviceEmulationPreset::SteamDeckOled,
+            face_layout: Some(device_emulation::FaceButtonLayout::Nintendo),
+            custom_env: std::collections::BTreeMap::from([("CUSTOM_FLAG".to_owned(), "1".to_owned())]),
+        };
+        device_emulation::persist_policy_at(&store_file, 730, rich).unwrap();
+        save_emulation_preset_at(&store_file, 730, DeviceEmulationPreset::SteamDeckLcd).unwrap();
+        let after_lcd = device_emulation::persisted_policy_at(&store_file, 730);
+        assert_eq!(after_lcd.preset, DeviceEmulationPreset::SteamDeckLcd);
+        assert_eq!(after_lcd.face_layout, Some(device_emulation::FaceButtonLayout::Nintendo));
+        assert_eq!(after_lcd.custom_env.get("CUSTOM_FLAG").map(String::as_str), Some("1"));
+
+        save_emulation_preset_at(&store_file, 730, DeviceEmulationPreset::NativeOdin3).unwrap();
+        let after_native = device_emulation::persisted_policy_at(&store_file, 730);
+        assert_eq!(after_native.preset, DeviceEmulationPreset::NativeOdin3);
+        assert_eq!(after_native.face_layout, Some(device_emulation::FaceButtonLayout::Nintendo));
+        assert_eq!(after_native.custom_env.get("CUSTOM_FLAG").map(String::as_str), Some("1"));
 
         // Steam VDF remains untouched.
         assert_eq!(std::fs::read(&vdf_file).unwrap(), vdf_original);
     }
 
     #[test]
-    fn device_emulation_labels_cover_zh_cn_and_en() {
+    fn device_emulation_labels_use_contracted_i18n_keys() {
+        assert_eq!(device_preset_label(DeviceEmulationPreset::NativeOdin3), t!("Native Odin 3"));
+        assert_eq!(device_preset_label(DeviceEmulationPreset::SteamDeckOled), t!("Steam Deck OLED"));
+        assert_eq!(device_preset_label(DeviceEmulationPreset::SteamDeckLcd), t!("Steam Deck LCD"));
         assert_eq!(
-            DeviceEmulationPresetChoice::NativeOdin3.label_for_lang(i18n::Lang::SimplifiedChinese),
-            "Odin 3 原生"
+            device_preset_label(DeviceEmulationPreset::GenericLinuxHandheld),
+            t!("Generic Linux handheld")
         );
-        assert_eq!(
-            DeviceEmulationPresetChoice::SteamDeckOled.label_for_lang(i18n::Lang::SimplifiedChinese),
-            "Steam Deck OLED"
-        );
-        assert_eq!(
-            DeviceEmulationPresetChoice::SteamDeckLcd.label_for_lang(i18n::Lang::SimplifiedChinese),
-            "Steam Deck LCD"
-        );
-        assert_eq!(
-            DeviceEmulationPresetChoice::GenericLinuxHandheld.label_for_lang(i18n::Lang::SimplifiedChinese),
-            "通用掌机"
-        );
-
-        assert_eq!(
-            DeviceEmulationPresetChoice::NativeOdin3.label_for_lang(i18n::Lang::English),
-            "Native Odin 3"
-        );
-        assert_eq!(
-            DeviceEmulationPresetChoice::GenericLinuxHandheld.label_for_lang(i18n::Lang::English),
-            "Generic Handheld"
-        );
+        assert_eq!(device_preset_label(DeviceEmulationPreset::Custom), t!("Custom"));
     }
 
     #[test]

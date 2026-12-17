@@ -1510,7 +1510,9 @@ pub fn resolve_runtime(input: &ResolveInput<'_>, prefer_arm64: bool) -> RuntimeR
     let anti_cheat = anti_cheat.filter(|system| !system.trim().is_empty());
 
     // Guest Steamworks DLL safety: DRM and anti-cheat ALWAYS block unconditionally,
-    // regardless of the per-game opt-in state.
+    // regardless of the per-game opt-in state. On ARM64, a verified sibling
+    // steamclient32.dll + steamclient64.dll pair auto-activates for clean Windows
+    // x86/x64 Proton launches (matching `verified_arm_guest_dll()`).
     let guest_steamclient = if input.has_steam_drm {
         GuestSteamclientState::BlockedDrm
     } else if let Some(ac) = anti_cheat {
@@ -1520,12 +1522,12 @@ pub fn resolve_runtime(input: &ResolveInput<'_>, prefer_arm64: bool) -> RuntimeR
         EffectiveRuntime::WindowsViaProton { is_64bit: Some(_), .. }
     ) {
         GuestSteamclientState::NotApplicable
+    } else if input.verified_guest_pair_present && (input.config.arm_guest_steamclient || prefer_arm64) {
+        GuestSteamclientState::Active
     } else if !input.config.arm_guest_steamclient {
         GuestSteamclientState::Off
-    } else if !input.verified_guest_pair_present {
-        GuestSteamclientState::MissingVerifiedPair
     } else {
-        GuestSteamclientState::Active
+        GuestSteamclientState::MissingVerifiedPair
     };
 
     let proton_wayland = match &effective {
@@ -1607,7 +1609,7 @@ pub fn inspect_game(app: Option<&OwnedApp>, app_id: AppId, install_dir: &Path) -
     .ok()
     .map(|t| t.display.clone());
 
-    let resolution = resolve_runtime(
+    let mut resolution = resolve_runtime(
         &ResolveInput {
             binary,
             has_native_build,
@@ -1623,6 +1625,9 @@ pub fn inspect_game(app: Option<&OwnedApp>, app_id: AppId, install_dir: &Path) -
         },
         prefer_arm64,
     );
+    if arm_guest_env_opted_out() && resolution.guest_steamclient == GuestSteamclientState::Active {
+        resolution.guest_steamclient = GuestSteamclientState::Off;
+    }
 
     GameRuntimeSnapshot {
         config,
@@ -2352,8 +2357,9 @@ mod tests {
             prefer_wayland_proton: false,
         };
 
-        // 1. Default OFF: even on clean Windows x64 with verified DLL pair present, guest layer stays OFF.
-        let res_default = resolve_runtime(
+        // 1a. ARM64 auto-activation: clean Windows x64 with verified sibling DLL pair
+        // reports Active even when per-game opt-in is false (matching verified_arm_guest_dll()).
+        let res_arm64_auto = resolve_runtime(
             &ResolveInput {
                 binary: BinaryKind::WindowsX64ViaProtonFex,
                 has_native_build: false,
@@ -2369,8 +2375,47 @@ mod tests {
             },
             true,
         );
-        assert_eq!(res_default.guest_steamclient, GuestSteamclientState::Off);
-        assert!(!res_default.guest_steamclient.is_active());
+        assert_eq!(res_arm64_auto.guest_steamclient, GuestSteamclientState::Active);
+        assert!(res_arm64_auto.guest_steamclient.is_active());
+
+        // 1b. Without verified DLL pair (or on non-ARM64 without opt-in), default stays Off.
+        let res_default_missing = resolve_runtime(
+            &ResolveInput {
+                binary: BinaryKind::WindowsX64ViaProtonFex,
+                has_native_build: false,
+                has_windows_build: true,
+                config: &default_cfg,
+                global_proton: None,
+                discovered_tools: &tools,
+                steam_default_tool: None,
+                steam_forced_tool: false,
+                has_steam_drm: false,
+                anti_cheat: None,
+                verified_guest_pair_present: false,
+            },
+            true,
+        );
+        assert_eq!(res_default_missing.guest_steamclient, GuestSteamclientState::Off);
+        assert!(!res_default_missing.guest_steamclient.is_active());
+
+        let res_non_arm64_default = resolve_runtime(
+            &ResolveInput {
+                binary: BinaryKind::WindowsX64ViaProtonFex,
+                has_native_build: false,
+                has_windows_build: true,
+                config: &default_cfg,
+                global_proton: None,
+                discovered_tools: &tools,
+                steam_default_tool: None,
+                steam_forced_tool: false,
+                has_steam_drm: false,
+                anti_cheat: None,
+                verified_guest_pair_present: true,
+            },
+            false,
+        );
+        assert_eq!(res_non_arm64_default.guest_steamclient, GuestSteamclientState::Off);
+        assert!(!res_non_arm64_default.guest_steamclient.is_active());
 
         // 2. Opted in + Steam DRM: MUST stay blocked (never bypasses DRM).
         let res_drm = resolve_runtime(
