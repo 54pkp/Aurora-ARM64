@@ -8,12 +8,12 @@ import {components, move, setView, change, focusFirst, pointer, back as closePop
 import {captureRouteFocus,prepareRouteFocus,recoverRouteFocus} from "./ui/focus.js";
 import {text,updateLocale,visible as viewVisible} from "./ui/runtime.js";
 import {finishWebKeyboard,cancelWebKeyboard} from "./keyboard.js";
-import {installTransport} from "./transport.js";
+import * as transportMod from "./transport.js";
 import {requests} from "./requests.js";
 import {contextsFor} from "./contexts.js";
 import style from "./style.css";
 import {installServices} from "./services.js";
-let services,transport=null,observer,closing=0;
+let services,transport=null,httpFetch=null,observer,closing=0,themeStyleEl=null;
 
 const post=message=>window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(message));
 const send=message=>{if(alive)post(message)};
@@ -70,15 +70,150 @@ function emit({name,args}){
     catch(e){fault(e,"warning")}
   }
 }
-function toasts({title,body}={}){
+const MAX_THEME_CSS_LEN=32768;
+const ALLOWED_BACKEND_ROUTES=new Set([
+  "loader/get_plugins",
+  "utilities/get_user_info",
+  "utilities/install_plugin",
+  "loader/reload_plugin",
+]);
+function applyThemeCss(cssText){
+  if(typeof cssText!=="string")return;
+  const bounded=cssText.slice(0,MAX_THEME_CSS_LEN);
+  if(!themeStyleEl){
+    themeStyleEl=document.getElementById("aurora-theme");
+    if(!themeStyleEl){
+      themeStyleEl=document.createElement("style");
+      themeStyleEl.id="aurora-theme";
+      themeStyleEl.setAttribute("id","aurora-theme");
+      document.head.appendChild(themeStyleEl);
+    }
+  }
+  themeStyleEl.textContent=bounded;
+  changed();
+}
+let activeToast=null,toastSeq=0,toastTimer=null;
+const toastListeners=new Set();
+function notifyToast(){
+  for(const cb of [...toastListeners]){
+    try{cb()}catch{}
+  }
+  changed();
+}
+function clearToast(id){
+  if(id!=null && activeToast?.id!==id)return;
+  clearTimeout(toastTimer);
+  toastTimer=null;
+  if(activeToast){
+    activeToast=null;
+    notifyToast();
+  }
+}
+function clampToastDuration(duration){
+  if(typeof duration!=="number"||!Number.isFinite(duration))return 3800;
+  return Math.min(15000,Math.max(1000,Math.round(duration)));
+}
+function hasRenderableNode(value){
+  return value!==undefined && value!==null && value!==false && value!=="";
+}
+function toasts(options={}){
   if(!alive)return;
-  const label=[title,body].filter(v=>typeof v==="string"&&v).join(" · ");
-  if(!label)return;
-  const el=document.getElementById("toast");
-  el.textContent=label.slice(0,300);el.hidden=false;
-  clearTimeout(toasts.timer);
-  toasts.timer=setTimeout(()=>{el.hidden=true;el.textContent=""},3800);
-  return {dismiss:()=>{el.hidden=true}};
+  const opts=typeof options==="string"?{title:options}:(options && typeof options==="object"?options:{});
+  const {title,body,icon,duration,onClick}=opts;
+  if(!hasRenderableNode(title)&&!hasRenderableNode(body)&&!hasRenderableNode(icon))return;
+  const id=++toastSeq;
+  const ms=clampToastDuration(duration);
+  const legacyEl=document.getElementById("toast");
+  if(legacyEl){legacyEl.hidden=true;legacyEl.textContent=""}
+  clearTimeout(toastTimer);
+  activeToast={
+    id,
+    title,
+    body,
+    icon,
+    onClick:typeof onClick==="function"?onClick:null,
+  };
+  notifyToast();
+  toastTimer=setTimeout(()=>clearToast(id),ms);
+  return {dismiss:()=>clearToast(id)};
+}
+function subscribeToast(cb){
+  toastListeners.add(cb);
+  return ()=>toastListeners.delete(cb);
+}
+function getActiveToast(){return activeToast}
+function ToastHost(){
+  const current=React.useSyncExternalStore(subscribeToast,getActiveToast,getActiveToast);
+  const btnRef=React.useRef(null);
+  React.useEffect(()=>{
+    const node=btnRef.current;
+    if(!node||!current?.onClick)return;
+    const onPad=e=>{
+      if(e?.detail?.key==="accept"){
+        e.preventDefault?.();
+        const cb=current.onClick;
+        clearToast(current.id);
+        try{Promise.resolve(cb()).catch(err=>fault(err,"warning"))}catch(err){fault(err,"warning")}
+      }
+    };
+    node.addEventListener("aurora-gamepad",onPad);
+    return ()=>node.removeEventListener("aurora-gamepad",onPad);
+  },[current]);
+  if(!current)return null;
+  const interactive=typeof current.onClick==="function";
+  const activate=()=>{
+    const cb=current.onClick;
+    clearToast(current.id);
+    if(typeof cb==="function"){
+      try{Promise.resolve(cb()).catch(err=>fault(err,"warning"))}catch(err){fault(err,"warning")}
+    }
+  };
+  const baseStyle={
+    position:"fixed",
+    zIndex:2000,
+    left:16,
+    right:16,
+    bottom:20,
+    padding:"12px 18px",
+    background:"#243d50",
+    color:"var(--decky-text, #f3f8fc)",
+    boxShadow:"0 4px 20px #0009",
+    borderInlineStart:"4px solid var(--dfl-accent, #1a9fff)",
+    borderRadius:4,
+    display:"flex",
+    alignItems:"center",
+    gap:12,
+    textAlign:"start",
+    pointerEvents:interactive?"auto":"none",
+    ...(interactive?{width:"calc(100% - 32px)",border:"none",borderInlineStart:"4px solid var(--dfl-accent, #1a9fff)",font:"inherit",cursor:"pointer"}:{}),
+  };
+  const showTitle=hasRenderableNode(current.title);
+  const showBody=hasRenderableNode(current.body);
+  const content=<>
+    {hasRenderableNode(current.icon)&&<span className="aurora-toast-icon">{current.icon}</span>}
+    <span className="aurora-toast-copy">
+      {showTitle&&<span className="aurora-toast-title">{current.title}</span>}
+      {showTitle&&showBody&&" · "}
+      {showBody&&<span className="aurora-toast-body">{current.body}</span>}
+    </span>
+  </>;
+  if(interactive){
+    return <button
+      ref={btnRef}
+      type="button"
+      className="aurora-toast aurora-toast-interactive"
+      role="status"
+      style={baseStyle}
+      onClick={activate}
+      onKeyDown={e=>{
+        if(e.key==="Enter"||e.key===" "){
+          e.preventDefault?.();
+          activate();
+        }
+      }}
+    >{content}</button>;
+  }
+  return <div className="aurora-toast" role="status" style={baseStyle}>{content}</div>;
 }
 // History describes visits, never mounted components or plugin data. A
 // removed registration cannot be revived by a new owner or a shorter prefix.
@@ -226,23 +361,57 @@ function fetchNoCors(input,options={}){
   return request("fetch_no_cors",{url:parsed.href,method,headers,body},"service")
     .then(res=>wrapFetchResponse(res,parsed.href));
 }
-function openFilePicker(selectionType,startPath,includeFiles=true,validFileExtensions,fileRegex,defaultHidden=false,includeFolders=false){
+function serializeFilter(filter){
+  if(filter instanceof RegExp||Object.prototype.toString.call(filter)==="[object RegExp]")return filter.source;
+  if(typeof filter==="string")return filter;
+  return undefined;
+}
+function openFilePicker(
+  selectionType=0,
+  startPath="",
+  includeFiles=true,
+  includeFolders=true,
+  filter=undefined,
+  validFileExtensions=undefined,
+  defaultHidden=false,
+  allowAllFiles=true,
+  max=undefined
+){
   if(!alive||failed)return unavailable();
   return request("open_file_picker",{
-    selectionType:typeof selectionType==="number"?selectionType:0,
+    selectionType:typeof selectionType==="number"&&Number.isFinite(selectionType)?selectionType:0,
     startPath:typeof startPath==="string"?startPath:"",
     includeFiles:!!includeFiles,
-    validFileExtensions:Array.isArray(validFileExtensions)?validFileExtensions.filter(x=>typeof x==="string"):undefined,
-    fileRegex:typeof fileRegex==="string"?fileRegex:undefined,
-    defaultHidden:!!defaultHidden,
     includeFolders:!!includeFolders,
+    fileRegex:serializeFilter(filter),
+    validFileExtensions:Array.isArray(validFileExtensions)?validFileExtensions.filter(x=>typeof x==="string"):undefined,
+    defaultHidden:!!defaultHidden,
+    allowAllFiles:!!allowAllFiles,
+    max:typeof max==="number"&&Number.isFinite(max)&&max>=0?Math.trunc(max):undefined,
   },"service");
 }
-function openFilePickerV2(selectionType,startPath,includeFiles=true,includeFolders=false,filter,defaultHidden=false){
-  return openFilePicker(selectionType,startPath,includeFiles,
-    Array.isArray(filter)?filter:undefined,
-    typeof filter==="string"?filter:undefined,
-    defaultHidden,includeFolders);
+function openFilePickerV2(
+  selectionType=0,
+  startPath="",
+  includeFiles=true,
+  includeFolders=true,
+  filter=undefined,
+  validFileExtensions=undefined,
+  defaultHidden=false,
+  allowAllFiles=true,
+  max=undefined
+){
+  return openFilePicker(
+    selectionType,
+    startPath,
+    includeFiles,
+    includeFolders,
+    filter,
+    validFileExtensions,
+    defaultHidden,
+    allowAllFiles,
+    max
+  );
 }
 function getExternalResourceURL(input){
   return typeof input==="string"?input:"";
@@ -318,7 +487,14 @@ function bind(){
     send:(id,data)=>send({type:"bridge_send",id,data}),
     close:id=>send({type:"bridge_close",id}),
   }:null;
-  transport=installTransport(window,()=>send({type:"warning",code:"socket_unavailable"}),localBridge);
+  transport=transportMod.installTransport(window,()=>send({type:"warning",code:"socket_unavailable"}),localBridge);
+  const installLoopbackFetch=transportMod["installLoopbackFetch"];
+  httpFetch=typeof installLoopbackFetch==="function"
+    ?installLoopbackFetch(window,{
+      request,
+      warn:()=>send({type:"warning",code:"loopback_fetch_unavailable"}),
+    })
+    :null;
   const router={get currentPath(){return openRoute},Navigate:navigate,GoBack:back,CloseSideMenus:closeSoon,
     MainRunningApp:context.game??undefined,OpenQuickAccessMenu:()=>{},CloseQuickAccessMenu:()=>send({type:"close"})};
   const {ui:uiContext,services:serviceContext}=contextsFor(context);
@@ -329,6 +505,9 @@ function bind(){
       return request("call_plugin_method",{
         plugin:args[0],method:args[1],args:args.slice(2),legacy:route==="loader/call_legacy_plugin_method"
       },"service");
+    }
+    if(typeof route==="string"&&ALLOWED_BACKEND_ROUTES.has(route)){
+      return request("decky_backend_call",{route,args},"service");
     }
     return unavailable();
   };
@@ -352,11 +531,16 @@ function bind(){
     },
   };
   const plugins=Array.isArray(context.plugins)?Object.freeze([...context.plugins]):Object.freeze([]);
+  const deckyState=Object.freeze({
+    plugins,
+    activePlugin:context.name,
+    setActivePlugin:()=>{},
+  });
   const SP_JSX_DEV=Object.freeze({...jsx,jsxDEV:jsx.jsx});
   Object.assign(window,{SP_REACT:React,SP_JSX:jsx,SP_JSX_DEV,SP_REACTDOM:compatReactDOM,DFL,
     React,ReactDOM:compatReactDOM,Router:router,DeckyBackend:{call:backend,callable:route=>(...args)=>backend(route,...args)},
     DeckyPluginLoader:{
-      routerHook,toaster,plugins,
+      routerHook,toaster,plugins,deckyState,
       hasPlugin:name=>plugins.some(p=>p===name||p?.name===name),
       callServerMethod:(method,args={})=>call(method,args),
       callPluginMethod:(method,args={})=>call(method,args),
@@ -381,11 +565,13 @@ function render(){
   const globals=[...globalComponents.entries()].map(([name,Comp])=>
     React.createElement(Boundary,{key:"global:"+name},typeof Comp==="function"?React.createElement(Comp):Comp)
   );
+  const titleNode=plugin.titleView??plugin.title;
   ReactDOM.flushSync(()=>root.render(<>
-    <Boundary key={openRoute==null?"quick":openVersion+":"+openRoute}>
+    <Boundary key={openRoute==null?"quick":String(openVersion)}>
       <div className="plugin-content">
-        {openRoute==null && plugin.titleView && <div className="plugin-title-view">{plugin.titleView}</div>}
+        {openRoute==null && hasRenderableNode(titleNode) && <div className="plugin-title-view">{titleNode}</div>}
         {view}
+        <ToastHost/>
       </div>
     </Boundary>
     {globals}
@@ -412,6 +598,7 @@ async function boot(data){
   unhookStorage=installStorageSync(storage);
   bind();
   const css=document.createElement("style");css.textContent=style;document.head.appendChild(css);
+  if(typeof config.themeCss==="string")applyThemeCss(config.themeCss);
   root=createRoot(document.getElementById("root"));
   url=URL.createObjectURL(new Blob([source],{type:"text/javascript"}));
   const entry=(await import(url)).default;
@@ -451,11 +638,13 @@ let releasedReceipt;
 function release(){
   if(released)return releasedReceipt;
   released=true;
-  clearTimeout(toasts.timer);
+  clearTimeout(toastTimer);toastTimer=null;activeToast=null;toastListeners.clear();
   observer?.disconnect();
   for(const evt of ["scroll","input","change","focusin","focusout"])document.removeEventListener(evt,changed,true);
   const revoked=cancelWebKeyboard()??null;
+  httpFetch?.dispose?.();httpFetch=null;
   transport?.dispose();transport=null;
+  themeStyleEl?.parentNode?.removeChild?.(themeStyleEl);themeStyleEl=null;
   cleanup(()=>setView(false));
   cleanup(()=>root?.unmount());
   const dismounted=dismount(plugin);
@@ -488,10 +677,18 @@ window.AuroraDecky=Object.freeze({
       return;
     }
     updateLocale(data);
+    if("themeCss" in data)applyThemeCss(data.themeCss);
     services?.update(data);
   },
   pointer(data){if(alive&&!failed&&ready)pointer(data)},
-  bridge(data){if(alive&&!failed&&data&&typeof data==="object")transport?.receive(data)},
+  bridge(data){
+    if(!alive||failed||!data||typeof data!=="object")return;
+    if(data.kind==="http_chunk"||data.kind==="http_close"){
+      httpFetch?.handleBridge?.(data);
+      return;
+    }
+    transport?.receive(data);
+  },
   key(k){if(!alive||failed||!ready)return;if(k==="back")back();else move(k);changed()},
   visible(visible){if(!alive||failed)return;if(!visible)cancelWebKeyboard();setView(visible)},
   input(data){if(alive&&!failed&&ready)finishWebKeyboard(data,change)}
