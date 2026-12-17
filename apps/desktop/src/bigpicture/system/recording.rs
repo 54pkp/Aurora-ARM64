@@ -758,6 +758,7 @@ pub(crate) struct RecordingManager {
     active_staging: Option<PathBuf>,
     backend_override: Option<BackendCaps>,
     async_save: Arc<Mutex<AsyncSaveStatus>>,
+    is_global_singleton: bool,
     #[cfg(target_os = "linux")]
     ring: Option<RingCapture>,
     #[cfg(target_os = "linux")]
@@ -795,6 +796,7 @@ impl RecordingManager {
             active_staging: None,
             backend_override: None,
             async_save: Arc::new(Mutex::new(AsyncSaveStatus::default())),
+            is_global_singleton: true,
             #[cfg(target_os = "linux")]
             ring: None,
             #[cfg(target_os = "linux")]
@@ -829,6 +831,7 @@ impl RecordingManager {
             active_staging: None,
             backend_override: Some(backend_override),
             async_save: Arc::new(Mutex::new(AsyncSaveStatus::default())),
+            is_global_singleton: false,
             #[cfg(target_os = "linux")]
             ring: None,
             #[cfg(target_os = "linux")]
@@ -1095,6 +1098,7 @@ impl RecordingManager {
         let max_bytes = self.config.max_storage_bytes();
         let ffmpeg = self.effective_caps().ffmpeg;
         let async_save = Arc::clone(&self.async_save);
+        let is_global_singleton = self.is_global_singleton;
         #[cfg(target_os = "linux")]
         let child = self.child.take();
 
@@ -1123,6 +1127,12 @@ impl RecordingManager {
                     Ok(output)
                 };
                 record_async_save_outcome(&async_save, result);
+                if is_global_singleton {
+                    let mut mgr = RecordingManager::global()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    mgr.sync_async_state();
+                }
             });
 
         if spawn.is_err() {
@@ -1189,6 +1199,7 @@ impl RecordingManager {
         let dir_owned = dir.clone();
         let max_bytes = self.config.max_storage_bytes();
         let async_save = Arc::clone(&self.async_save);
+        let is_global_singleton = self.is_global_singleton;
 
         if !self.is_recording() {
             self.state = RecordingState::Saving;
@@ -1213,6 +1224,12 @@ impl RecordingManager {
                 )
                 .map(Some);
                 record_async_save_outcome(&async_save, res);
+                if is_global_singleton {
+                    let mut mgr = RecordingManager::global()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    mgr.sync_async_state();
+                }
             });
 
         if spawn.is_err() {
@@ -1991,5 +2008,70 @@ mod tests {
         assert!(!mgr.is_saving());
         assert!(mgr.last_error().is_some());
         assert!(matches!(mgr.take_completed_save(), Some(Err(_))));
+    }
+
+    #[test]
+    fn async_save_completion_syncs_saving_to_idle_and_preserves_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recordings");
+        let ring_dir = rec_dir.join(RING_SUBDIR_NAME);
+        fs::create_dir_all(&ring_dir).unwrap();
+        let out_file = rec_dir.join("aurora_clip_70300_1700000123.mp4");
+        fs::write(&out_file, b"mp4-placeholder").unwrap();
+
+        let mut mgr = RecordingManager::new_for_test(
+            dir.path().join("recording.json"),
+            rec_dir,
+            BackendCaps {
+                recorder: Some(RecorderBackend::WfRecorder(PathBuf::from("/bin/false"))),
+                ffmpeg: None,
+            },
+        );
+        assert!(!mgr.is_global_singleton);
+        mgr.config.mode = RecordingMode::Background;
+        mgr.state = RecordingState::Saving;
+        {
+            let mut guard = mgr.async_save.lock().unwrap();
+            guard.in_flight = true;
+            guard.last_error = None;
+        }
+
+        // While worker is still in flight, sync_async_state() must not transition early.
+        mgr.sync_async_state();
+        assert_eq!(mgr.state, RecordingState::Saving);
+
+        // Simulate lock-order-safe worker completion:
+        // 1. record_async_save_outcome acquires and fully drops `async_save`.
+        // 2. sync_async_state acquires manager first, then `async_save`.
+        let async_save = Arc::clone(&mgr.async_save);
+        record_async_save_outcome(&async_save, Ok(Some(out_file.clone())));
+        mgr.sync_async_state();
+
+        // Internal state must now be Idle (not merely masked by `state()` getter),
+        // while pending_delivery remains intact for Media Gallery's `take_completed_save()`.
+        assert_eq!(mgr.state, RecordingState::Idle);
+        assert!(!mgr.is_saving());
+        assert_eq!(mgr.last_completed_clip(), Some(out_file.clone()));
+        assert_eq!(mgr.last_error(), None);
+        assert_eq!(mgr.take_completed_save(), Some(Ok(out_file)));
+        assert_eq!(mgr.take_completed_save(), None);
+
+        // Error completion also transitions Saving -> Idle and preserves the error delivery.
+        mgr.state = RecordingState::Saving;
+        {
+            let mut guard = mgr.async_save.lock().unwrap();
+            guard.in_flight = true;
+        }
+        record_async_save_outcome(&async_save, Err("Failed to finalize recording"));
+        mgr.sync_async_state();
+
+        assert_eq!(mgr.state, RecordingState::Idle);
+        assert!(!mgr.is_saving());
+        assert_eq!(mgr.last_error(), Some("Failed to finalize recording"));
+        assert_eq!(
+            mgr.take_completed_save(),
+            Some(Err("Failed to finalize recording"))
+        );
+        assert_eq!(mgr.take_completed_save(), None);
     }
 }

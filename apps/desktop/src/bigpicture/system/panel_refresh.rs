@@ -509,6 +509,7 @@ impl Default for PanelRefreshConfig {
 pub(crate) struct PanelRefreshStore {
     path: PathBuf,
     config: PanelRefreshConfig,
+    baseline_user_modified: bool,
     #[cfg(any(test, target_os = "linux"))]
     last_active_app: Option<u32>,
 }
@@ -527,14 +528,25 @@ fn save_json_atomic(path: &Path, json: &str) -> Result<(), std::io::Error> {
 impl PanelRefreshStore {
     /// Returns the process-wide singleton store backed by
     /// `$XDG_CONFIG_HOME/aurora/panel_refresh.json`.
+    ///
+    /// When `panel_refresh.json` does not yet exist (or is corrupt), this
+    /// initializes immediately with [`ODIN3_LAUNCHER_BASELINE_RATE`] without
+    /// blocking the UI thread and spawns a single detached
+    /// `aurora-refresh-probe` background thread to detect the live panel rate.
     pub(crate) fn global() -> &'static Mutex<Self> {
-        PANEL_REFRESH_STORE.get_or_init(|| {
+        let mut needs_probe = false;
+        let store = PANEL_REFRESH_STORE.get_or_init(|| {
             let path = client::store::config_dir().join(PANEL_REFRESH_FILENAME);
-            Mutex::new(Self::load_or_init_from_path(
-                path,
-                probe_live_odin3_refresh_rate,
-            ))
-        })
+            let loaded = Self::load_or_init_from_path(path, || {
+                needs_probe = true;
+                None
+            });
+            Mutex::new(loaded)
+        });
+        if needs_probe {
+            spawn_background_refresh_probe(store);
+        }
+        store
     }
 
     /// Load `panel_refresh.json` from `path`, or initialize from `live_probe`
@@ -543,16 +555,23 @@ impl PanelRefreshStore {
         path: PathBuf,
         live_probe: impl FnOnce() -> Option<OdinRefreshRate>,
     ) -> Self {
-        let config = std::fs::read_to_string(&path)
+        let persisted = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|raw| serde_json::from_str::<PanelRefreshConfig>(&raw).ok())
-            .unwrap_or_else(|| PanelRefreshConfig {
-                baseline: live_probe().unwrap_or(ODIN3_LAUNCHER_BASELINE_RATE),
-                per_game: BTreeMap::new(),
-            });
+            .and_then(|raw| serde_json::from_str::<PanelRefreshConfig>(&raw).ok());
+        let (config, baseline_user_modified) = match persisted {
+            Some(cfg) => (cfg, true),
+            None => (
+                PanelRefreshConfig {
+                    baseline: live_probe().unwrap_or(ODIN3_LAUNCHER_BASELINE_RATE),
+                    per_game: BTreeMap::new(),
+                },
+                false,
+            ),
+        };
         Self {
             path,
             config,
+            baseline_user_modified,
             #[cfg(any(test, target_os = "linux"))]
             last_active_app: None,
         }
@@ -579,8 +598,20 @@ impl PanelRefreshStore {
 
     /// Persist a new global baseline refresh rate atomically.
     pub(crate) fn set_baseline(&mut self, rate: OdinRefreshRate) -> Result<(), std::io::Error> {
+        self.baseline_user_modified = true;
         self.config.baseline = rate;
         self.save()
+    }
+
+    /// Apply a late-arriving detached live probe result unless the baseline was
+    /// already explicitly modified via [`Self::set_baseline`] or loaded from a
+    /// persisted `panel_refresh.json`.
+    pub(crate) fn apply_probed_baseline(&mut self, rate: OdinRefreshRate) -> bool {
+        if self.baseline_user_modified {
+            return false;
+        }
+        self.config.baseline = rate;
+        true
     }
 
     /// Persist a per-game refresh override for `app_id` atomically.
@@ -626,6 +657,17 @@ impl PanelRefreshStore {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         save_json_atomic(&self.path, &json)
     }
+}
+
+fn spawn_background_refresh_probe(store: &'static Mutex<PanelRefreshStore>) {
+    let _ = std::thread::Builder::new()
+        .name("aurora-refresh-probe".to_owned())
+        .spawn(move || {
+            if let Some(rate) = probe_live_odin3_refresh_rate() {
+                let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                guard.apply_probed_baseline(rate);
+            }
+        });
 }
 
 /// Observe active game transitions on Linux and spawn a non-blocking refresh-rate
@@ -772,5 +814,56 @@ mod tests {
             .clear_game_override(70300)
             .expect("clear per-game override");
         assert_eq!(reloaded.effective_rate(Some(70300)), OdinRefreshRate::Hz120);
+    }
+
+    #[test]
+    fn user_set_baseline_wins_over_late_background_probe() {
+        use std::sync::{Arc, mpsc};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("panel_refresh.json");
+
+        // Unmodified first-boot store defaults immediately to 120Hz and accepts
+        // a detached probe result before any explicit user change.
+        let mut fresh = PanelRefreshStore::load_or_init_from_path(path.clone(), || None);
+        assert_eq!(fresh.baseline(), ODIN3_LAUNCHER_BASELINE_RATE);
+        assert!(fresh.apply_probed_baseline(OdinRefreshRate::Hz60));
+        assert_eq!(fresh.baseline(), OdinRefreshRate::Hz60);
+
+        // Simulate a late-arriving detached `aurora-refresh-probe` thread racing
+        // against an explicit `set_baseline()` call: the user's choice must win.
+        let race_path = dir.path().join("panel_refresh_race.json");
+        let shared = Arc::new(Mutex::new(PanelRefreshStore::load_or_init_from_path(
+            race_path.clone(),
+            || None,
+        )));
+        let (tx, rx) = mpsc::channel::<()>();
+        let worker_store = Arc::clone(&shared);
+        let worker = std::thread::Builder::new()
+            .name("aurora-refresh-probe-test".to_owned())
+            .spawn(move || {
+                rx.recv().expect("release probe");
+                let mut guard = worker_store.lock().unwrap_or_else(|e| e.into_inner());
+                guard.apply_probed_baseline(OdinRefreshRate::Hz60)
+            })
+            .expect("spawn probe test thread");
+
+        shared
+            .lock()
+            .unwrap()
+            .set_baseline(OdinRefreshRate::Hz120)
+            .expect("persist explicit user baseline");
+        tx.send(()).expect("signal probe");
+
+        let applied = worker.join().expect("join probe test thread");
+        assert!(!applied, "late probe must not overwrite user-modified baseline");
+        assert_eq!(shared.lock().unwrap().baseline(), OdinRefreshRate::Hz120);
+
+        // A store reloaded from an existing persisted config also ignores late probes.
+        let mut reloaded = PanelRefreshStore::load_or_init_from_path(race_path, || {
+            panic!("live probe must not run when persisted config exists")
+        });
+        assert!(!reloaded.apply_probed_baseline(OdinRefreshRate::Hz60));
+        assert_eq!(reloaded.baseline(), OdinRefreshRate::Hz120);
     }
 }
