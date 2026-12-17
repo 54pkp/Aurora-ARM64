@@ -40,6 +40,39 @@ fn permissions_approved(manifest: &[Permission], approved: &BTreeSet<Permission>
     manifest.iter().all(|p| approved.contains(p))
 }
 
+/// Translate raw plugin timeout, IPC, permission, or IO failure strings into
+/// localized, path-redacted user messages while leaving full details in logs.
+pub(crate) fn format_plugin_error(error: &str) -> String {
+    let trimmed = error.trim();
+    if trimmed.is_empty() {
+        return t!("Something went wrong").into();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("etimedout")
+        || lower.contains("deadline elapsed")
+    {
+        t!("Plugin request timed out. Try refreshing the plugin list.").into()
+    } else if lower.contains("permission denied")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+        || lower.contains("access is denied")
+    {
+        t!("File permission denied. Check folder access rights.").into()
+    } else if lower.contains("ipc")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("channel closed")
+        || lower.contains("disconnected")
+    {
+        t!("Connection error").into()
+    } else {
+        super::library::format_generic_io_error(trimmed)
+    }
+}
+
 impl Plugins {
     pub fn new() -> Self {
         let base = client::store::config_dir();
@@ -68,7 +101,11 @@ impl Plugins {
         for r in plugins::discover(&self.dir) {
             match r {
                 Ok(p) => self.list.push(p),
-                Err((path, e)) => self.broken.push((path, e.to_string())),
+                Err((path, e)) => {
+                    let raw = e.to_string();
+                    tracing::warn!(path = %path.display(), error = %raw, "Failed to load plugin");
+                    self.broken.push((path, format_plugin_error(&raw)));
+                }
             }
         }
         let ids: Vec<String> = self.enabled.keys().cloned().collect();
@@ -236,7 +273,7 @@ impl Extension for Plugins {
                     }
                 });
                 if let Some(e) = &p.error {
-                    ui.label(w::text(format!("{}  {e}", icons::WARNING), 13.0, t.danger));
+                    ui.label(w::text(format!("{}  {}", icons::WARNING, format_plugin_error(e)), 13.0, t.danger));
                 }
                 ui.add_space(10.0);
                 render(ui, &t, ctx, &widgets, &mut clicked, 0);
@@ -301,7 +338,7 @@ impl Extension for Plugins {
                 });
                 if let Some(e) = &p.error {
                     ui.add_space(4.0);
-                    ui.label(w::text(format!("{}  {e}", icons::WARNING), 12.5, t.danger));
+                    ui.label(w::text(format!("{}  {}", icons::WARNING, format_plugin_error(e)), 12.5, t.danger));
                 }
                 let logs = p.logs();
                 if !logs.is_empty() {
@@ -325,7 +362,7 @@ impl Extension for Plugins {
             w::card(&t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(w::text_semibold(path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(), 15.0, t.text));
-                ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Can't load: {error}", error = e)), 12.5, t.danger));
+                ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Can't load: {error}", error = format_plugin_error(e))), 12.5, t.danger));
             });
             ui.add_space(8.0);
         }
@@ -557,5 +594,28 @@ mod tests {
         assert!(!p.is_running(), "escalated plugin must stop and require fresh consent");
         assert!(!host.enabled.contains_key("escalate"));
         assert_eq!(host.consent.as_deref(), Some("escalate"));
+    }
+
+    #[test]
+    fn c05_05_format_plugin_error_translates_timeout_ipc_permission_and_redacts_paths() {
+        assert_eq!(
+            format_plugin_error("plugin request timed out after 5s"),
+            t!("Plugin request timed out. Try refreshing the plugin list.")
+        );
+        assert_eq!(
+            format_plugin_error("IPC deadline elapsed waiting for response"),
+            t!("Plugin request timed out. Try refreshing the plugin list.")
+        );
+        assert_eq!(
+            format_plugin_error("Permission denied (os error 13): /home/odin/.config/aurora/plugins/demo/plugin.toml"),
+            t!("File permission denied. Check folder access rights.")
+        );
+        assert_eq!(
+            format_plugin_error("plugin IPC channel closed unexpectedly"),
+            t!("Connection error")
+        );
+        let missing = format_plugin_error("failed to read /run/media/sd/plugins/x/main.rhai: No such file or directory");
+        assert_eq!(missing, t!("The selected storage device is unavailable."));
+        assert!(!missing.contains("/run/media"));
     }
 }

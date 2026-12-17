@@ -414,23 +414,139 @@ fn is_cancelled_download_error(error: Option<&str>) -> bool {
     })
 }
 
+/// Returns `true` when `s` appears to embed a raw host filesystem path
+/// (Unix `/home/...`, `/run/media/...`, Windows `C:\...`, or UNC `\\...`).
+pub(crate) fn contains_raw_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'/' {
+            let prev_delim = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'(' | b'[' | b'"' | b'\'' | b':' | b'=' | b'`'
+                );
+            let next_path_char = bytes
+                .get(i + 1)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'~'));
+            if prev_delim && next_path_char {
+                return true;
+            }
+        } else if b == b'\\' {
+            if bytes
+                .get(i + 1)
+                .is_some_and(|c| *c == b'\\' || c.is_ascii_alphanumeric() || *c == b'.')
+            {
+                return true;
+            }
+        } else if b == b':' && i >= 1 && bytes[i - 1].is_ascii_alphabetic() {
+            if bytes.get(i + 1).is_some_and(|c| matches!(c, b'\\' | b'/'))
+                && (i == 1 || !bytes[i - 2].is_ascii_alphanumeric())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn format_shortcut_error(error: &str) -> String {
-    if error == "program file unavailable" || error.starts_with("program file unavailable: ") {
+    let trimmed = error.trim();
+    if trimmed.is_empty() {
+        return t!("Shortcut launch failed. Check the program path and permissions.").into();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "program file unavailable" || lower.starts_with("program file unavailable:") {
         t!("Program not found. Reconnect the drive or edit the program path in Aurora’s desktop library.").into()
-    } else if error == "working directory not found" || error.starts_with("working directory not found: ") {
+    } else if lower == "working directory not found" || lower.starts_with("working directory not found:") {
         t!("Start folder not found. Reconnect the drive or edit the start folder in Aurora’s desktop library.").into()
-    } else if error.starts_with("couldn't start ") {
-        t!("Could not start the shortcut. Check its program, permissions and launch options.").into()
-    } else if error.starts_with("couldn't create the Proton prefix: ") {
+    } else if lower.starts_with("couldn't create the proton prefix:") {
         t!("Could not create the Proton environment. Check free space and write access.").into()
-    } else if error == "Windows games need a Steam install for Proton" {
+    } else if trimmed == "Windows games need a Steam install for Proton" {
         t!("The Steam library used for Proton is unavailable. Check the library folder.").into()
-    } else if error == "No Proton is installed. Install one in Steam (Library → Tools → Proton)." {
+    } else if trimmed == "No Proton is installed. Install one in Steam (Library → Tools → Proton)." {
         t!("No compatible Proton installation was found. Check the library drive and installed tools.").into()
-    } else if error == "no data folder" {
+    } else if trimmed == "no data folder" {
         t!("Could not find Aurora’s data folder. Check access to your home folder.").into()
+    } else if lower.contains("permission denied")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+        || lower.contains("access is denied")
+    {
+        t!("File permission denied. Check folder access rights.").into()
+    } else if lower.contains("timed out") || lower.contains("timeout") || lower.contains("etimedout") {
+        t!("request timed out").into()
+    } else if lower.contains("read-only file system") || lower.contains("erofs") {
+        t!("This drive is read-only").into()
+    } else if lower.contains("no space left") || lower.contains("enospc") || lower.contains("disk full") {
+        t!("This drive is full").into()
+    } else if lower.contains("exec format error")
+        || lower.contains("enoexec")
+        || lower.contains("is a directory")
+        || lower.contains("eisdir")
+        || lower.contains("not a directory")
+        || lower.contains("enotdir")
+        || lower.starts_with("couldn't start ")
+        || lower.contains("failed to spawn")
+        || lower.contains("no such file")
+        || lower.contains("enoent")
+        || lower.contains("cannot find the file")
+        || lower.contains("cannot find the path")
+    {
+        t!("Shortcut launch failed. Check the program path and permissions.").into()
+    } else if contains_raw_path(trimmed) || trimmed.contains("://") {
+        tracing::warn!(error = %trimmed, "Redacted raw path from shortcut error");
+        t!("Shortcut launch failed. Check the program path and permissions.").into()
     } else {
-        i18n::tr_dyn(error)
+        i18n::tr_dyn(trimmed)
+    }
+}
+
+pub(crate) fn format_generic_io_error(error: &str) -> String {
+    let trimmed = error.trim();
+    if trimmed.is_empty() {
+        return t!("Something went wrong").into();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+        || lower.contains("access is denied")
+    {
+        t!("File permission denied. Check folder access rights.").into()
+    } else if lower.contains("read-only file system") || lower.contains("erofs") {
+        t!("This drive is read-only").into()
+    } else if lower.contains("no space left") || lower.contains("enospc") || lower.contains("disk full") {
+        t!("This drive is full").into()
+    } else if lower.contains("timed out") || lower.contains("timeout") || lower.contains("etimedout") {
+        t!("request timed out").into()
+    } else if lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("network is unreachable")
+        || lower.contains("host unreachable")
+        || lower.contains("econnrefused")
+        || lower.contains("econnreset")
+        || lower.contains("dns error")
+        || lower.contains("lookup address")
+    {
+        t!("Connection error").into()
+    } else if lower.contains("program file unavailable")
+        || lower.contains("working directory not found")
+        || lower.contains("no such file")
+        || lower.contains("enoent")
+        || lower.contains("cannot find the file")
+        || lower.contains("cannot find the path")
+        || lower.contains("is a directory")
+        || lower.contains("eisdir")
+        || lower.contains("not a directory")
+        || lower.contains("enotdir")
+    {
+        t!("The selected storage device is unavailable.").into()
+    } else if contains_raw_path(trimmed) || trimmed.contains("://") {
+        tracing::warn!(error = %trimmed, "Redacted raw path from IO error");
+        t!("Check your connection, game access and pending file operations.").into()
+    } else {
+        i18n::tr_dyn(trimmed)
     }
 }
 
@@ -720,13 +836,16 @@ impl Extension for Library {
                         ctx.act(extensions::Action::ReloadLocal);
                     }
                     Err(e) => {
+                        tracing::warn!(app_id = *app_id, error = %e, "Move finished with error");
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         {
-                            ctx.toast(i18n::tr_dyn(&install_storage::failure(e)));
+                            let msg = install_storage::failure(e);
+                            let shown = if msg == e { format_generic_io_error(e) } else { i18n::tr_dyn(&msg) };
+                            ctx.toast(shown);
                             ctx.act(extensions::Action::ReloadLocal);
                         }
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        ctx.toast(i18n::tr_dyn(e));
+                        ctx.toast(format_generic_io_error(e));
                     }
                 }
             }
@@ -740,10 +859,15 @@ impl Extension for Library {
                 match result {
                     Ok(rep) => ctx.toast(t!("{name} backed up to {path}", name = name, path = rep.backup_dir.display())),
                     Err(e) => {
+                        tracing::warn!(app_id = *app_id, error = %e, "Backup finished with error");
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        ctx.toast(i18n::tr_dyn(&install_storage::failure(e)));
+                        {
+                            let msg = install_storage::failure(e);
+                            let shown = if msg == e { format_generic_io_error(e) } else { i18n::tr_dyn(&msg) };
+                            ctx.toast(shown);
+                        }
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        ctx.toast(i18n::tr_dyn(e));
+                        ctx.toast(format_generic_io_error(e));
                     }
                 }
             }
@@ -753,10 +877,15 @@ impl Extension for Library {
                     ctx.act(extensions::Action::ReloadLocal);
                 }
                 Err(e) => {
+                    tracing::warn!(error = %e, "Restore finished with error");
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    ctx.toast(i18n::tr_dyn(&install_storage::failure(e)));
+                    {
+                        let msg = install_storage::failure(e);
+                        let shown = if msg == e { format_generic_io_error(e) } else { i18n::tr_dyn(&msg) };
+                        ctx.toast(shown);
+                    }
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    ctx.toast(i18n::tr_dyn(e));
+                    ctx.toast(format_generic_io_error(e));
                 }
             },
             client::Event::LoggedIn { steam_id, .. } => {
@@ -887,7 +1016,8 @@ impl Extension for Library {
                     ctx.toast(t!("{name}: newer saves downloaded from Steam Cloud", name = name));
                 }
                 if let Some((_, e)) = report.errors.first() {
-                    ctx.toast(t!("Steam Cloud: {error}", error = i18n::tr_dyn(e)));
+                    tracing::warn!(app_id = report.app_id, error = %e, "Steam Cloud sync error");
+                    ctx.toast(t!("Steam Cloud: {error}", error = format_generic_io_error(e)));
                 }
             }
             _ => {}
@@ -903,8 +1033,8 @@ impl Extension for Library {
                         self.shortcut_for_finished(ctx, *app_id);
                     }
                     Err(e) => {
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        let e = install_storage::failure(e);
+                        tracing::warn!(app_id = *app_id, error = %e, "Download finished with error");
+                        let e = super::downloads::format_download_error(e);
                         match ctx.state.app_name(*app_id).filter(|n| !n.is_empty()) {
                             Some(name) => ctx.toast(t!("{name}: download failed. {error}", name = name, error = e)),
                             None => ctx.toast(t!("Download failed: {error}", error = e)),
@@ -4170,7 +4300,10 @@ impl Library {
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
         match crate::links::desktop_shortcut(id, &g.name, crate::links::game_icon(owned, &g.install_dir)) {
             Ok(_) => ctx.toast(t!("Shortcut added to your desktop")),
-            Err(e) => ctx.toast(e),
+            Err(e) => {
+                tracing::warn!(app_id = id, error = %e, "Failed to create desktop shortcut");
+                ctx.toast(format_generic_io_error(&e));
+            }
         }
     }
 
@@ -4241,7 +4374,8 @@ impl Library {
                     // Remembered, so games installed there show up (with or
                     // without a Steam install).
                     if let Err(e) = local::add_library(&p) {
-                        ctx.toast(format!("{}: {e}", p.display()));
+                        tracing::warn!(path = %p.display(), error = %e, "Failed to add library folder");
+                        ctx.toast(format_generic_io_error(&e.to_string()));
                     }
                     dlg.libraries.push(p.clone());
                     dlg.library = p;
@@ -4335,7 +4469,8 @@ impl Library {
         let report = match result {
             Ok(r) => r,
             Err(e) => {
-                ctx.toast(i18n::tr_dyn(e).to_string());
+                tracing::warn!(app_id = id, error = %e, "Game verification failed");
+                ctx.toast(format_generic_io_error(e));
                 return;
             }
         };
@@ -4366,7 +4501,8 @@ impl Library {
         let report = match result {
             Ok(r) => r.clone(),
             Err(e) => {
-                ctx.toast(i18n::tr_dyn(e).to_string());
+                tracing::warn!(app_id = id, error = %e, "Game verification failed");
+                ctx.toast(format_generic_io_error(e));
                 return;
             }
         };
@@ -5174,7 +5310,10 @@ impl Library {
                         ctx.toast(t!("{name} was uninstalled", name = name));
                     }
                 }
-                Some(Err(e)) => ctx.toast(e),
+                Some(Err(e)) => {
+                    tracing::warn!(app_id = id, error = %e, "Game uninstall failed");
+                    ctx.toast(format_generic_io_error(&e));
+                }
                 None => {}
             }
             ctx.act(extensions::Action::ReloadLocal);
@@ -8258,4 +8397,107 @@ fn collections_rev_and_borrowed_getters_track_mutations() {
     });
     lib.delete_collection(0);
     assert_ne!(lib.collections_rev(), r2);
+}
+
+#[cfg(test)]
+#[test]
+fn c05_05_format_shortcut_error_covers_os_failures_and_redacts_paths() {
+    // Missing executable and working directory.
+    let prog = format_shortcut_error("program file unavailable: /home/odin/Games/demo.sh");
+    assert_eq!(prog, t!("Program not found. Reconnect the drive or edit the program path in Aurora’s desktop library."));
+    assert!(!prog.contains("/home/odin"));
+
+    let cwd = format_shortcut_error("working directory not found: /run/media/sdcard/work");
+    assert_eq!(cwd, t!("Start folder not found. Reconnect the drive or edit the start folder in Aurora’s desktop library."));
+    assert!(!cwd.contains("/run/media"));
+
+    // Permission denied (EACCES / EPERM / OS message).
+    for raw in [
+        "couldn't start /home/odin/game: Permission denied (os error 13)",
+        "EACCES: /run/media/sd/bin/run",
+        "Access is denied. (os error 5) C:\\Games\\app.exe",
+    ] {
+        let out = format_shortcut_error(raw);
+        assert_eq!(out, t!("File permission denied. Check folder access rights."), "raw={raw}");
+        assert!(!contains_raw_path(&out), "path leaked in {out:?}");
+    }
+
+    // ENOENT / Exec format error / Is a directory / generic spawn failure.
+    for raw in [
+        "No such file or directory (os error 2): /home/odin/missing",
+        "Exec format error (os error 8) for /run/media/sd/win.exe",
+        "Is a directory (os error 21): /home/odin/dir",
+        "couldn't start /home/odin/app: unknown spawn failure",
+        "",
+    ] {
+        let out = format_shortcut_error(raw);
+        assert_eq!(out, t!("Shortcut launch failed. Check the program path and permissions."), "raw={raw}");
+        assert!(!contains_raw_path(&out), "path leaked in {out:?}");
+    }
+
+    // Timeout.
+    let timeout = format_shortcut_error("launch timed out waiting for /home/odin/helper");
+    assert_eq!(timeout, t!("request timed out"));
+    assert!(!timeout.contains("/home/odin"));
+
+    // Unknown error containing a raw Unix/Windows/UNC path must be redacted.
+    for raw in [
+        "unexpected failure opening /home/deck/.local/share/secret.bin",
+        "unexpected failure opening /run/media/mmcblk0p1/SteamLibrary/foo",
+        "unexpected failure opening C:\\Users\\Alice\\game.exe",
+        "unexpected failure opening \\\\nas\\share\\game.exe",
+    ] {
+        let out = format_shortcut_error(raw);
+        assert_eq!(out, t!("Shortcut launch failed. Check the program path and permissions."), "raw={raw}");
+        assert!(!contains_raw_path(&out), "path leaked in {out:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn c05_05_format_generic_io_error_translates_os_errors_and_redacts_paths() {
+    assert_eq!(
+        format_generic_io_error("Permission denied (os error 13) on /home/odin/.config/aurora"),
+        t!("File permission denied. Check folder access rights.")
+    );
+    assert_eq!(
+        format_generic_io_error("EACCES opening /run/media/sd/file"),
+        t!("File permission denied. Check folder access rights.")
+    );
+    assert_eq!(
+        format_generic_io_error("No such file or directory (os error 2): /run/media/sd/missing"),
+        t!("The selected storage device is unavailable.")
+    );
+    assert_eq!(
+        format_generic_io_error("Is a directory (os error 21): /home/odin/games"),
+        t!("The selected storage device is unavailable.")
+    );
+    assert_eq!(
+        format_generic_io_error("operation timed out (ETIMEDOUT)"),
+        t!("request timed out")
+    );
+    assert_eq!(
+        format_generic_io_error("Read-only file system (os error 30)"),
+        t!("This drive is read-only")
+    );
+    assert_eq!(
+        format_generic_io_error("No space left on device (os error 28)"),
+        t!("This drive is full")
+    );
+    assert_eq!(
+        format_generic_io_error("connection refused"),
+        t!("Connection error")
+    );
+
+    // Arbitrary error embedding a raw host path never leaks the path.
+    let redacted = format_generic_io_error("corrupt metadata at /home/odin/.local/share/aurora/state.json");
+    assert_eq!(redacted, t!("Check your connection, game access and pending file operations."));
+    assert!(!redacted.contains("/home/odin"));
+    assert!(!contains_raw_path(&redacted));
+
+    // Known safe validation message without paths passes through tr_dyn intact.
+    assert_eq!(
+        format_generic_io_error("Cover image file not found."),
+        i18n::tr_dyn("Cover image file not found.")
+    );
 }

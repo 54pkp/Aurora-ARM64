@@ -146,7 +146,7 @@ pub(crate) fn show_active_page(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actio
         actions: &mut *actions,
     };
     if !app.registry.show_page(&page, ui, env) {
-        w::empty(ui, t, icons::WARNING, "Page not found", &page);
+        w::empty(ui, t, icons::WARNING, t!("Something went wrong"), &page);
     }
 }
 
@@ -1013,7 +1013,8 @@ fn show_activate_dialog(
                 }
             }
             Some(Err(e)) => {
-                ui.label(w::text(format!("{}  {}", icons::WARNING, i18n::tr_dyn(e)), 13.5, t.danger));
+                let msg = crate::builtin::library::format_generic_io_error(e);
+                ui.label(w::text(format!("{}  {}", icons::WARNING, msg), 13.5, t.danger));
             }
             None => {}
         }
@@ -1604,7 +1605,9 @@ pub fn toasts(
 ) {
     let now = ctx.input(|i| i.time);
     if let Some(message) = crate::links::take_page_error(ctx) {
-        app.toast(now, message, "");
+        tracing::warn!(error = %message, "Page link error");
+        let localized = crate::builtin::library::format_generic_io_error(&message);
+        app.toast(now, localized, "");
     }
     let hide_chat_previews = app.prefs.hide_chat_previews;
     let t = app.prefs.theme.clone();
@@ -1797,7 +1800,8 @@ pub fn friend_dialogs(app: &mut SteamApp, ctx: &egui::Context) {
                         ui.label(w::text(t!("Asking the server…"), 13.0, t.text_dim));
                     }
                     Some(Err(e)) => {
-                        ui.label(w::text(e, 13.0, t.text_dim));
+                        let msg = crate::builtin::library::format_generic_io_error(e);
+                        ui.label(w::text(msg, 13.0, t.text_dim));
                     }
                     Some(Ok(s)) => {
                         egui::Grid::new("server-info").num_columns(2).spacing(vec2(14.0, 6.0)).show(ui, |ui| {
