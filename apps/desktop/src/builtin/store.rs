@@ -3183,7 +3183,7 @@ mod tests {
             super::normalize_wishlist_batch_ids(&[777, 900, 42])
         );
 
-        let fake_item = |app_id: AppId| store::query::QueryItem {
+        let fake_item = |app_id: super::AppId| store::query::QueryItem {
             app_id,
             name: format!("App {app_id}"),
             header: String::new(),

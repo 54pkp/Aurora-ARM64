@@ -5783,7 +5783,6 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         wishlist_page_window(visible.len(), page, BP_WISHLIST_PAGE_SIZE);
     page = clamped_page;
     let page_rows = &visible[start..end];
-    let first_row_id = page_rows.first().map(|r| Id::unique(("bp-wish-row", r.app_id)));
 
     let is_demo = f.app.demo;
     let editable = !bp.in_game()
@@ -5879,8 +5878,10 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         }
         if page_changed {
             bp.focus.current = None;
-            if let Some(first_id) = first_row_id {
-                bp.preferred = Some(first_id);
+            let (_, _, next_start, _) =
+                wishlist_page_window(visible.len(), page, BP_WISHLIST_PAGE_SIZE);
+            if let Some(first_row) = visible.get(next_start) {
+                bp.preferred = Some(Id::unique(("bp-wish-row", first_row.app_id)));
             }
             let sc = bp.scroller("page");
             sc.pos = 0.0;
