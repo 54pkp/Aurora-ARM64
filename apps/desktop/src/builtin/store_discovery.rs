@@ -194,6 +194,61 @@ impl Store {
         (from == pos).then_some(to)
     }
 
+    /// Big Picture: whether the user is following `id`.
+    pub(crate) fn bp_discovery_is_followed(&self, ctx: &Ctx, id: AppId) -> bool {
+        self.is_followed(ctx, id)
+    }
+
+    /// Big Picture: whether the user has marked `id` as Not interested.
+    pub(crate) fn bp_discovery_is_ignored(&self, ctx: &Ctx, id: AppId) -> bool {
+        self.is_ignored(ctx, id)
+    }
+
+    /// Big Picture: toggle Follow state for `id` with immediate toast feedback.
+    pub(crate) fn bp_discovery_toggle_follow(&mut self, ctx: &mut Ctx, id: AppId) -> Option<bool> {
+        self.drawn_frame = self.frames;
+        let next = !self.is_followed(ctx, id);
+        if ctx.state.account == "demo" {
+            self.demo_followed.insert(id, next);
+        } else {
+            if !ctx.state.online() || ctx.state.steam_id == 0 {
+                ctx.toast(t!("You're offline"));
+                return None;
+            }
+            ctx.send(Command::FollowApp { app_id: id, follow: next });
+        }
+        ctx.toast(if next { t!("Following") } else { t!("Follow") });
+        Some(next)
+    }
+
+    /// Big Picture: toggle Not interested (`IgnoreApp`) for `id`, advancing the queue
+    /// when newly ignored so the user moves immediately to the next recommendation.
+    pub(crate) fn bp_discovery_ignore_and_advance(
+        &mut self,
+        ctx: &mut Ctx,
+        pos: usize,
+        id: AppId,
+    ) -> Option<usize> {
+        self.drawn_frame = self.frames;
+        let next = !self.is_ignored(ctx, id);
+        if ctx.state.account == "demo" {
+            self.demo_ignored.insert(id, next);
+        } else {
+            if !ctx.state.online() || ctx.state.steam_id == 0 {
+                ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
+                return None;
+            }
+            ctx.send(Command::IgnoreApp { app_id: id, ignore: next });
+        }
+        if next {
+            ctx.toast(t!("Not interested"));
+            self.bp_discovery_advance(ctx, pos, id)
+        } else {
+            ctx.toast(t!("Interested again"));
+            None
+        }
+    }
+
     fn is_followed(&self, ctx: &Ctx, id: AppId) -> bool {
         if ctx.state.account == "demo" {
             if let Some(&v) = self.demo_followed.get(&id) {

@@ -705,6 +705,14 @@ impl Store {
     }
 }
 
+/// Normalize wishlist app IDs for chunked batch hydration (removes `0`, sorts, deduplicates).
+pub(crate) fn normalize_wishlist_batch_ids(app_ids: &[AppId]) -> Vec<AppId> {
+    let mut ids: Vec<AppId> = app_ids.iter().copied().filter(|&id| id != 0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// What Big Picture reads from the store: the same data, cache and
 /// content filter as the store page.
 impl Store {
@@ -769,6 +777,39 @@ impl Store {
             return None;
         }
         self.details(id)
+    }
+
+    /// Batch-hydrate wishlist items using `IStoreBrowseService/GetItems` (`api.items`),
+    /// sharing the same `wish_items` cache as desktop Wishlist so large wishlists never
+    /// issue N+1 `/api/appdetails` requests and trigger HTTP 429 rate limits.
+    pub(crate) fn bp_wishlist_items(
+        &mut self,
+        ctx: &Ctx,
+        app_ids: &[AppId],
+    ) -> Option<Result<Arc<[store::query::QueryItem]>, String>> {
+        if !self.sync_locale(ctx) {
+            return None;
+        }
+        let sorted_ids = normalize_wishlist_batch_ids(app_ids);
+        if sorted_ids.is_empty() {
+            return Some(Ok(Arc::from(Vec::new())));
+        }
+        if self.wish_items.as_ref().is_none_or(|(k, _)| *k != sorted_ids) {
+            let (api, ids2) = (self.api.clone(), sorted_ids.clone());
+            let slot = self.fetch(async move { api.items(&ids2).await.map(Arc::from) });
+            self.wish_items = Some((sorted_ids, slot));
+        }
+        let (_, slot) = self.wish_items.as_ref()?;
+        match &*slot.lock().unwrap() {
+            Load::Loading => None,
+            Load::Ready(v) => Some(Ok(v.clone())),
+            Load::Failed(e) => Some(Err(e.clone())),
+        }
+    }
+
+    /// Clear cached batch wishlist hydration so Big Picture can retry after a failure.
+    pub(crate) fn bp_retry_wishlist_items(&mut self) {
+        self.wish_items = None;
     }
 
     /// `Some(true)` = fine to show, `Some(false)` = hidden by the mature
@@ -2980,6 +3021,70 @@ mod tests {
         let demo_queue = with_ctx(&demo_state, &tx, |ctx| demo_store.bp_discovery_state(ctx));
         assert!(matches!(demo_queue, Some(Ok(q)) if !q.is_empty()));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bp_wishlist_batch_normalizes_and_bounds_chunk_requests() {
+        let mut raw = vec![0, 570, 730, 570, 0, 440];
+        for id in 1000..1305 {
+            raw.push(id);
+        }
+        let normalized = normalize_wishlist_batch_ids(&raw);
+        assert!(!normalized.contains(&0));
+        assert_eq!(normalized.len(), 308);
+        assert!(normalized.windows(2).all(|w| w[0] < w[1]));
+        let chunks = normalized.chunks(50).count();
+        assert_eq!(chunks, 7, "308 wishlisted apps must hydrate in <= ceil(N/50) batches");
+    }
+
+    #[test]
+    fn bp_discovery_ignore_and_follow_work_in_demo_and_online() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut demo_state = client::State::default();
+        demo_state.account = "demo".into();
+        let (_rt, mut store) = offline_store();
+
+        assert!(!with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_is_followed(ctx, 1145360)));
+        let followed = with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_toggle_follow(ctx, 1145360));
+        assert_eq!(followed, Some(true));
+        assert!(with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_is_followed(ctx, 1145360)));
+
+        // Ignoring in demo mode marks ignored and advances immediately to pos + 1.
+        let next = with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_ignore_and_advance(ctx, 0, 1145360));
+        assert_eq!(next, Some(1));
+        assert!(with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_is_ignored(ctx, 1145360)));
+        assert!(rx.try_recv().is_err());
+
+        // Online mode emits real Command::FollowApp and Command::IgnoreApp + SkipDiscoveryQueueItem.
+        let mut online_state = client::State::default();
+        online_state.apply(&client::Event::LoggedIn {
+            steam_id: 76561198000000001,
+            account: "alice".into(),
+        });
+        online_state.apply(&client::Event::Link(client::Link::Online));
+        let (_rt2, mut online_store) = offline_store();
+
+        assert_eq!(
+            with_ctx(&online_state, &tx, |ctx| online_store.bp_discovery_toggle_follow(ctx, 413150)),
+            Some(true)
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(client::Command::FollowApp { app_id: 413150, follow: true })
+        ));
+
+        let pending = with_ctx(&online_state, &tx, |ctx| {
+            online_store.bp_discovery_ignore_and_advance(ctx, 2, 413150)
+        });
+        assert_eq!(pending, None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(client::Command::IgnoreApp { app_id: 413150, ignore: true })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(client::Command::SkipDiscoveryQueueItem { app_id: 413150, .. })
+        ));
     }
 }
 

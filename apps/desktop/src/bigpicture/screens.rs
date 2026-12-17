@@ -2997,12 +2997,36 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
     let width = right - left;
     let (tile, gap, row_h, cols) = if steam_skin {
         let grid_scale = (f.view.width() / 1280.0).max(0.5);
-        let col_gap = 18.0 * grid_scale;
-        let row_gap = 20.0 * grid_scale;
-        let cols = super::steam_skin_library::responsive_library_columns(width, col_gap, grid_scale);
-        let card_w = ((width - col_gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(40.0);
-        let card_h = card_w / super::steam_skin_library::CAPSULE_PORTRAIT_RATIO;
-        (vec2(card_w, card_h), col_gap, card_h + row_gap, cols)
+        let grid_cfg = super::steam_skin_library::LibraryGridConfig {
+            side_margin: lib_pad / grid_scale,
+            col_gap: 18.0,
+            row_gap: 20.0,
+            ui_scale: grid_scale,
+            ..Default::default()
+        };
+        let active_cat = if view.great_on_deck {
+            super::steam_skin_library::LibraryCategory::GreatOnDeck
+        } else if view.filters.kind == Some("music") {
+            super::steam_skin_library::LibraryCategory::Soundtracks
+        } else {
+            match active_filter {
+                LibraryFilter::Installed => super::steam_skin_library::LibraryCategory::Installed,
+                LibraryFilter::Favorites => super::steam_skin_library::LibraryCategory::Favorites,
+                LibraryFilter::NonSteam => super::steam_skin_library::LibraryCategory::NonSteam,
+                _ => super::steam_skin_library::LibraryCategory::AllGames,
+            }
+        };
+        let grid_layout = super::steam_skin_library::compute_library_grid_layout(
+            f.view,
+            active_cat,
+            filtered.len(),
+            None,
+            &grid_cfg,
+        );
+        let col_gap = (grid_cfg.col_gap * grid_scale).max(8.0);
+        let row_gap = (grid_cfg.row_gap * grid_scale).max(8.0);
+        let _rows = grid_layout.rows;
+        (grid_layout.card_size, col_gap, grid_layout.card_size.y + row_gap, grid_layout.columns)
     } else {
         let tile = vec2(190.0 * s, 285.0 * s);
         let gap = 26.0 * s;
@@ -4806,8 +4830,12 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
                     }
                 }
             }
-            if hit.focused && !steam_skin {
-                bp.focus.ring_around(rect, 12.0 * s);
+            if hit.focused {
+                if steam_skin {
+                    bp.focus.hide_ring();
+                } else {
+                    bp.focus.ring_around(rect, 12.0 * s);
+                }
             }
             if hit.activated {
                 if !n.read && !f.app.demo {
@@ -4998,13 +5026,13 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         let next_id = Id::unique(("bp-dq-next", pos));
         let det_id = Id::unique(("bp-dq-details", pos));
         let wish_id = Id::unique(("bp-dq-wish", pos));
-        let back_id = Id::unique(("bp-dq-back", pos));
+        let ignore_id = Id::unique(("bp-dq-ignore", pos));
         bp.preferred = Some(next_id);
         let action_ids = [
             (ssse::DiscoveryAction::Next, next_id),
             (ssse::DiscoveryAction::ViewStorePage, det_id),
             (ssse::DiscoveryAction::AddToWishlist, wish_id),
-            (ssse::DiscoveryAction::Ignore, back_id),
+            (ssse::DiscoveryAction::Ignore, ignore_id),
         ];
         let clip = ui.clip_rect();
         let mut focused_action = None;
@@ -5050,31 +5078,93 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         ssse::paint_discovery_card(ui.painter(), &layout, &spec, s);
         let _ = w::paint_cover(ui, layout.hero_art, &header_url, paint::radius(6.0 * s));
 
+        let mut extra_y = layout.card.bottom() + 16.0 * s;
+        let mut extra_x = layout.card.left();
+        let followed = with_store(f.app, f.actions, |st, cx| st.bp_discovery_is_followed(cx, id)).unwrap_or(false);
+        let follow_icon = if followed { icons::CHECK } else { icons::BELL };
+        let follow_label = if followed { t!("Following") } else { t!("Follow") };
+        let (r_follow, hit_follow) = button(
+            bp,
+            ui,
+            f,
+            Id::unique(("bp-dq-follow", pos)),
+            pos2(extra_x, extra_y),
+            0.0,
+            Some(follow_icon),
+            follow_label,
+            Kind::Secondary,
+            None,
+        );
+        if hit_follow.activated {
+            with_store(f.app, f.actions, |st, cx| st.bp_discovery_toggle_follow(cx, id));
+        }
+        extra_x = r_follow.right() + 14.0 * s;
+        if pos > 0 {
+            let (r_prev, hit_prev) = button(
+                bp,
+                ui,
+                f,
+                Id::unique(("bp-dq-prev", pos)),
+                pos2(extra_x, extra_y),
+                0.0,
+                Some(icons::ARROW_LEFT),
+                t!("Previous"),
+                Kind::Secondary,
+                None,
+            );
+            if hit_prev.activated {
+                with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
+                bp.replace_top(Page::DiscoveryQueue(pos - 1), f.now);
+                return extra_y - top + 96.0 * s;
+            }
+            extra_x = r_prev.right() + 14.0 * s;
+        }
+        let (_, hit_back) = button(
+            bp,
+            ui,
+            f,
+            Id::unique(("bp-dq-back", pos)),
+            pos2(extra_x, extra_y),
+            0.0,
+            Some(icons::ARROW_LEFT),
+            t!("Back"),
+            Kind::Secondary,
+            None,
+        );
+        if hit_back.activated {
+            with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
+            bp.back(f.now);
+            return extra_y - top + 96.0 * s;
+        }
+        extra_y += 76.0 * s;
+
         if let Some(act) = activated_action {
             match act {
                 ssse::DiscoveryAction::Next if !advancing => {
                     if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_advance(cx, pos, id)).flatten() {
                         bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
-                        return layout.card.bottom() - top + 30.0 * s;
+                        return extra_y - top + 24.0 * s;
                     }
                 }
                 ssse::DiscoveryAction::ViewStorePage => {
                     bp.open(Page::StoreApp(id), f.now);
-                    return layout.card.bottom() - top + 30.0 * s;
+                    return extra_y - top + 24.0 * s;
                 }
                 ssse::DiscoveryAction::AddToWishlist => {
                     if let Some(is_wished) = wished {
                         with_store(f.app, f.actions, |st, cx| st.toggle_wishlist(cx, id, is_wished));
                     }
                 }
-                ssse::DiscoveryAction::Ignore => {
-                    with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
-                    bp.back(f.now);
+                ssse::DiscoveryAction::Ignore if !advancing => {
+                    if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_ignore_and_advance(cx, pos, id)).flatten() {
+                        bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
+                        return extra_y - top + 24.0 * s;
+                    }
                 }
-                ssse::DiscoveryAction::Next => {}
+                ssse::DiscoveryAction::Next | ssse::DiscoveryAction::Ignore => {}
             }
         }
-        return layout.card.bottom() - top + 30.0 * s;
+        return extra_y - top + 24.0 * s;
     }
 
     let header = Rect::from_min_size(pos2(left, y), vec2(560.0 * s, 262.0 * s));
@@ -5179,6 +5269,33 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         }
         x = r_wish.right() + 18.0 * s;
     }
+    let followed = with_store(f.app, f.actions, |st, cx| st.bp_discovery_is_followed(cx, id)).unwrap_or(false);
+    let follow_icon = if followed { icons::CHECK } else { icons::BELL };
+    let follow_label = if followed { t!("Following") } else { t!("Follow") };
+    if x + paint::pill_width(ui, true, follow_label, s) > f.view.right() - f.pad {
+        x = left;
+        y += 88.0 * s;
+    }
+    let (r_follow, hit_follow) = button(bp, ui, f, Id::unique(("bp-dq-follow", pos)), pos2(x, y), 0.0, Some(follow_icon), follow_label, Kind::Secondary, None);
+    if hit_follow.activated {
+        with_store(f.app, f.actions, |st, cx| st.bp_discovery_toggle_follow(cx, id));
+    }
+    x = r_follow.right() + 18.0 * s;
+    let ignored = with_store(f.app, f.actions, |st, cx| st.bp_discovery_is_ignored(cx, id)).unwrap_or(false);
+    let ignore_icon = if ignored { icons::EYE } else { icons::EYE_SLASH };
+    let ignore_label = if ignored { t!("Interested again") } else { t!("Not interested") };
+    if x + paint::pill_width(ui, true, ignore_label, s) > f.view.right() - f.pad {
+        x = left;
+        y += 88.0 * s;
+    }
+    let (r_ign, hit_ign) = button(bp, ui, f, Id::unique(("bp-dq-ignore", pos)), pos2(x, y), 0.0, Some(ignore_icon), ignore_label, Kind::Secondary, None);
+    if hit_ign.activated && !advancing {
+        if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_ignore_and_advance(cx, pos, id)).flatten() {
+            bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
+            return y - top + 120.0 * s;
+        }
+    }
+    x = r_ign.right() + 18.0 * s;
     let back_label = t!("Back");
     if x + paint::pill_width(ui, true, back_label, s) > f.view.right() - f.pad {
         x = left;
@@ -5489,22 +5606,37 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
     heading(ui, f, &mut y, t!("Your wishlist"));
 
     let raw_entries: Vec<(AppId, u64)> = f.app.state.wishlist.clone().unwrap_or_default();
+    let app_ids: Vec<AppId> = raw_entries.iter().map(|(id, _)| *id).collect();
+    let batch = if app_ids.is_empty() {
+        Some(Ok(std::sync::Arc::<[store::query::QueryItem]>::from(Vec::new())))
+    } else {
+        with_store(f.app, f.actions, |st, cx| st.bp_wishlist_items(cx, &app_ids)).flatten()
+    };
+    let batch_map: std::collections::HashMap<AppId, &store::query::QueryItem> = match &batch {
+        Some(Ok(items)) => items.iter().map(|it| (it.app_id, it)).collect(),
+        _ => std::collections::HashMap::new(),
+    };
     let mut all_rows: Vec<WishlistRow> = Vec::with_capacity(raw_entries.len());
     for (rank, (app_id, added)) in raw_entries.into_iter().enumerate() {
-        let details = with_store(f.app, f.actions, |st, cx| st.details_for(cx, app_id)).flatten();
-        let name = details
-            .as_ref()
-            .map(|d| d.name.clone())
+        let item = batch_map.get(&app_id).copied();
+        let name = item
+            .map(|it| it.name.clone())
             .filter(|n| !n.trim().is_empty())
             .or_else(|| f.app.state.app_name(app_id).map(String::from))
             .unwrap_or_else(|| format!("App {app_id}"));
-        let discount = details
-            .as_ref()
-            .and_then(|d| d.price.as_ref())
-            .map_or(0, |p| p.discount);
-        let price_label = details
-            .as_deref()
-            .and_then(crate::builtin::localized_details_price)
+        let discount = item.map_or(0, |it| it.price.discount);
+        let price_label = item
+            .map(|it| {
+                if it.is_free {
+                    t!("Free").to_string()
+                } else if let Some(formatted) = &it.formatted_price {
+                    formatted.clone()
+                } else if let Some(cents) = it.price.final_ {
+                    store::Price::format(cents, &it.price.currency)
+                } else {
+                    String::new()
+                }
+            })
             .unwrap_or_default();
         all_rows.push(WishlistRow {
             app_id,
@@ -5517,8 +5649,24 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
     }
 
     let on_sale_count = all_rows.iter().filter(|r| r.discount > 0).count();
+    let batch_failed = matches!(batch, Some(Err(_)));
+    let batch_loading = !all_rows.is_empty() && batch.is_none();
+    let batch_missing = match &batch {
+        Some(Ok(items)) => all_rows.len().saturating_sub(items.len()),
+        _ => 0,
+    };
     if !all_rows.is_empty() {
-        let summary = t!("{n} games · {sale} on sale now", n = all_rows.len(), sale = on_sale_count);
+        let mut summary = t!("{n} games · {sale} on sale now", n = all_rows.len(), sale = on_sale_count);
+        if batch_loading {
+            summary = format!("{summary}  ·  {}", t!("Loading…"));
+        } else if batch_failed {
+            summary = format!("{summary}  ·  {}", t!("Couldn't load the games on your wishlist."));
+        } else if batch_missing > 0 {
+            summary = format!(
+                "{summary}  ·  {}",
+                t!("Store details unavailable for {n} wishlist entries.", n = batch_missing)
+            );
+        }
         paint::line(
             ui.painter(),
             pos2(left, y),
@@ -5569,7 +5717,13 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         && let Some(retry) = f.app.state.wishlist_load(true)
         && place_chip(bp, ui, f, Id::unique("bp-wish-reload"), Some(icons::REFRESH), t!("Reload wishlist"), false, &mut x, &mut y)
     {
+        with_store(f.app, f.actions, |st, _| st.bp_retry_wishlist_items());
         f.app.client.send(retry);
+    } else if (batch_failed || batch_missing > 0)
+        && place_chip(bp, ui, f, Id::unique("bp-wish-retry-items"), Some(icons::REFRESH), t!("Try again"), false, &mut x, &mut y)
+    {
+        with_store(f.app, f.actions, |st, _| st.bp_retry_wishlist_items());
+        ui.ctx().request_repaint();
     }
 
     ui.ctx().data_mut(|d| d.insert_temp(state_key, (filter, sort)));
@@ -5686,15 +5840,25 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                 }
             }
         }
+        const STEAM_MARKET_PAGE_SIZE: usize = 8;
+        let page_key = Id::unique(("bp-market-page", tab));
+        let mut page = ui.ctx().data(|d| d.get_temp::<usize>(page_key)).unwrap_or(0);
         let mut row_owned: Vec<(String, String, String, bool)> = Vec::new();
+        let mut row_prices: Vec<(u64, i32)> = Vec::new();
+        let mut total_items: usize = 0;
         let status = match tab {
             MarketTab::BuyOrders => match &f.app.state.my_listings {
                 None => SteamMarketStatus::Loading(t!("Loading your listings…")),
                 Some(Err(err)) => SteamMarketStatus::Error(t!("Couldn't load your listings"), err.as_str()),
                 Some(Ok(data)) => {
-                    for order in data.buy_orders.iter().take(8) {
+                    total_items = data.buy_orders.len();
+                    let total_pages = total_items.div_ceil(STEAM_MARKET_PAGE_SIZE).max(1);
+                    page = page.min(total_pages - 1);
+                    let start = page * STEAM_MARKET_PAGE_SIZE;
+                    for order in data.buy_orders.iter().skip(start).take(STEAM_MARKET_PAGE_SIZE) {
                         let (title, price) = market_buy_order_summary(order);
                         row_owned.push((title, price, t!("Buy orders").to_string(), true));
+                        row_prices.push((order.price, order.currency));
                     }
                     if row_owned.is_empty() {
                         SteamMarketStatus::Empty(t!("No buy orders right now"))
@@ -5707,9 +5871,14 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                 None => SteamMarketStatus::Loading(t!("Loading…")),
                 Some(Err(err)) => SteamMarketStatus::Error(t!("Couldn't load your market history"), err.as_str()),
                 Some(Ok(history)) => {
-                    for entry in history.entries.iter().take(8) {
+                    total_items = history.entries.len();
+                    let total_pages = total_items.div_ceil(STEAM_MARKET_PAGE_SIZE).max(1);
+                    page = page.min(total_pages - 1);
+                    let start = page * STEAM_MARKET_PAGE_SIZE;
+                    for entry in history.entries.iter().skip(start).take(STEAM_MARKET_PAGE_SIZE) {
                         let (title, price) = market_history_summary(entry);
                         row_owned.push((title, price, market_history_kind_label(entry.kind).to_string(), false));
+                        row_prices.push((entry.price, entry.currency));
                     }
                     if row_owned.is_empty() {
                         SteamMarketStatus::Empty(t!("No market history yet"))
@@ -5722,13 +5891,18 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                 None => SteamMarketStatus::Loading(t!("Loading your listings…")),
                 Some(Err(err)) => SteamMarketStatus::Error(t!("Couldn't load your listings"), err.as_str()),
                 Some(Ok(data)) => {
-                    for l in data.listings.iter().take(8) {
+                    total_items = data.listings.len();
+                    let total_pages = total_items.div_ceil(STEAM_MARKET_PAGE_SIZE).max(1);
+                    page = page.min(total_pages - 1);
+                    let start = page * STEAM_MARKET_PAGE_SIZE;
+                    for l in data.listings.iter().skip(start).take(STEAM_MARKET_PAGE_SIZE) {
                         let price = if l.amount > 1 && l.buyer_pays > 0 {
                             format!("{} × {}", l.amount, market_money(l.buyer_pays, l.currency))
                         } else {
                             market_money(l.buyer_pays, l.currency)
                         };
                         row_owned.push((l.name.clone(), price, t!("On sale").to_string(), true));
+                        row_prices.push((l.buyer_pays, l.currency));
                     }
                     if row_owned.is_empty() {
                         SteamMarketStatus::Empty(t!("Nothing on the market"))
@@ -5738,6 +5912,8 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                 }
             },
         };
+        let total_pages = total_items.div_ceil(STEAM_MARKET_PAGE_SIZE).max(1);
+        page = page.min(total_pages - 1);
         let vp = Rect::from_min_size(pos2(f.view.left(), y), vec2(f.view.width(), f.view.height().max(540.0 * s)));
         let layout = ssse::compute_market_layout(vp, s, row_owned.len());
         let active_ssse_tab = match tab {
@@ -5782,12 +5958,14 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
             return layout.panel.bottom() - top + 24.0 * s;
         }
         let mut row_specs: Vec<ssse::MarketListingRowSpec<'_>> = Vec::with_capacity(row_owned.len());
+        let mut focused_row_idx: Option<usize> = None;
         for (i, (item_name, listing_price, status, highlight)) in row_owned.iter().enumerate() {
             let focused = layout
                 .row_rects
                 .get(i)
-                .is_some_and(|r| bp.focus.item(ui, Id::unique(("bp-market-steam-row", i)), *r, clip, Place::Page).focused);
+                .is_some_and(|r| bp.focus.item(ui, Id::unique(("bp-market-steam-row", tab, page, i)), *r, clip, Place::Page).focused);
             if focused {
+                focused_row_idx = Some(i);
                 bp.focus.hide_ring();
             }
             row_specs.push(ssse::MarketListingRowSpec {
@@ -5894,7 +6072,107 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
             }
         }
 
-        return layout.panel.bottom() - top + 24.0 * s;
+        let mut footer_y = layout.panel.bottom() + 14.0 * s;
+        if total_pages > 1 {
+            let mut px = layout.panel.left();
+            if page > 0 {
+                let (r_prev, hit_prev) = button(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique(("bp-market-page-prev", tab)),
+                    pos2(px, footer_y),
+                    0.0,
+                    Some(icons::ARROW_LEFT),
+                    t!("Previous"),
+                    Kind::Secondary,
+                    None,
+                );
+                if hit_prev.activated {
+                    page = page.saturating_sub(1);
+                    ui.ctx().request_repaint();
+                }
+                px = r_prev.right() + 14.0 * s;
+            }
+            if page + 1 < total_pages {
+                let (r_next, hit_next) = button(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique(("bp-market-page-next", tab)),
+                    pos2(px, footer_y),
+                    0.0,
+                    Some(icons::ARROW_RIGHT),
+                    t!("Next"),
+                    Kind::Secondary,
+                    None,
+                );
+                if hit_next.activated {
+                    page = (page + 1).min(total_pages - 1);
+                    ui.ctx().request_repaint();
+                }
+                px = r_next.right() + 16.0 * s;
+            }
+            let page_summary = format!("{} / {}  ·  {}", page + 1, total_pages, total_items);
+            paint::line(
+                ui.painter(),
+                pos2(px, footer_y + 30.0 * s),
+                Align2::LEFT_CENTER,
+                &page_summary,
+                w::font_medium(16.0 * s),
+                ssl::STEAM_TEXT_SECONDARY,
+                (layout.panel.right() - px).max(80.0),
+            );
+            footer_y += 76.0 * s;
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(page_key, page));
+
+        // Read-only seller fee preview for the focused (or first visible) market item.
+        if let Some(preview_idx) = focused_row_idx.or_else(|| (!row_prices.is_empty()).then_some(0))
+            && let Some(&(buyer_price, currency)) = row_prices.get(preview_idx)
+            && buyer_price > 0
+        {
+            let fee = client::market::preview_seller_fees(
+                buyer_price,
+                model::fees::DEFAULT_GAME,
+                &f.app.state.fee_rules,
+            );
+            let card_rect = Rect::from_min_size(
+                pos2(layout.panel.left(), footer_y),
+                vec2(layout.panel.width(), 56.0 * s),
+            );
+            let rr = paint::radius(6.0 * s);
+            ui.painter().rect_filled(card_rect, rr, ssl::STEAM_ELEVATED);
+            ui.painter().rect_stroke(
+                card_rect,
+                rr,
+                egui::Stroke::new(1.0 * s, ssl::STEAM_BORDER),
+                egui::StrokeKind::Inside,
+            );
+            let line = format!(
+                "{}: {}   ·   {}: {}   ·   {}: {}   ·   {}: {}",
+                t!("Buyer pays"),
+                market_money(fee.buyer_pays, currency),
+                t!("You receive"),
+                market_money(fee.you_receive, currency),
+                t!("Steam fee"),
+                market_money(fee.steam_fee, currency),
+                t!("Game fee"),
+                market_money(fee.game_fee, currency),
+            );
+            paint::line(
+                ui.painter(),
+                pos2(card_rect.left() + 16.0 * s, card_rect.center().y),
+                Align2::LEFT_CENTER,
+                &line,
+                w::font_medium(15.5 * s),
+                ssl::STEAM_TEXT_SECONDARY,
+                (card_rect.width() - 32.0 * s).max(80.0),
+            );
+            footer_y = card_rect.bottom() + 14.0 * s;
+        }
+
+        return footer_y - top + 24.0 * s;
     }
     heading(ui, f, &mut y, t!("Community Market"));
     y = paint::wrapped(
@@ -6327,7 +6605,11 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             c.painter().text(shown.center(), Align2::CENTER_CENTER, icons::PLAY, w::font(34.0 * s), Color32::WHITE);
             paint::line(c.painter(), shown.left_bottom() + vec2(16.0 * s, -16.0 * s), Align2::LEFT_BOTTOM, &trailers[i].name, w::font_semibold(19.0 * s), Color32::WHITE, shown.width() - 32.0 * s);
             if hit.focused {
-                bp.focus.ring_around(shown, 10.0 * s);
+                if is_steam_skin(ui.ctx()) {
+                    bp.focus.hide_ring();
+                } else {
+                    bp.focus.ring_around(shown, 10.0 * s);
+                }
             }
             if hit.activated {
                 bp.open(Page::Video(id, i), f.now);
@@ -6348,7 +6630,11 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 let sheen = (f.now - bp.focus.changed_at) as f32 / 0.7;
                 let shown = paint::art_tile(&mut c, &f.t, r.translate(vec2(0.0, dy * s)), &[&shots[i].thumb], "", &hit, s, sheen);
                 if hit.focused {
-                    bp.focus.ring_around(shown, 10.0 * s);
+                    if is_steam_skin(ui.ctx()) {
+                        bp.focus.hide_ring();
+                    } else {
+                        bp.focus.ring_around(shown, 10.0 * s);
+                    }
                 }
                 if hit.activated {
                     bp.open(Page::Shots(id, i), f.now);
@@ -8449,6 +8735,61 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
 
     // Inline draft preview strip + optional 6-column emoticon picker tray above the composer.
     let mut stack_bottom = field.top() - 12.0 * s;
+    let pending_url_key = Id::unique(("bp-chat-pending-url", target));
+    let mut pending_url = ui.ctx().data(|d| d.get_temp::<Option<String>>(pending_url_key)).flatten();
+    if let Some(confirm_url) = pending_url.clone() {
+        let bar_h = 92.0 * s;
+        let bar = Rect::from_min_max(pos2(left, stack_bottom - bar_h), pos2(right, stack_bottom));
+        let rad = paint::radius(if steam_skin { 6.0 * s } else { 14.0 * s });
+        let fill = if steam_skin { super::steam_skin_views::STEAM_SURFACE_ELEVATED } else { f.t.surface };
+        let border = if steam_skin { chat_history::STEAM_BORDER_SUBTLE } else { f.t.border };
+        let fg = if steam_skin { super::steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
+        let fg_dim = if steam_skin { chat_history::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
+        p.rect_filled(bar, rad, fill);
+        p.rect_stroke(bar, rad, egui::Stroke::new(1.0 * s, border), egui::StrokeKind::Inside);
+
+        let cancel_label = t!("Cancel");
+        let open_label = t!("Open in browser");
+        let cancel_w = paint::pill_width(ui, false, cancel_label, s);
+        let open_w = paint::pill_width(ui, true, open_label, s);
+        let btn_y = bar.center().y - 36.0 * s;
+        let open_x = bar.right() - 14.0 * s - open_w;
+        let cancel_x = open_x - 12.0 * s - cancel_w;
+        let text_w = (cancel_x - bar.left() - 28.0 * s).max(120.0 * s);
+        paint::line(
+            &p,
+            pos2(bar.left() + 16.0 * s, bar.top() + 16.0 * s),
+            Align2::LEFT_TOP,
+            t!("Open in browser"),
+            w::font_semibold(18.0 * s),
+            fg,
+            text_w,
+        );
+        paint::line(
+            &p,
+            pos2(bar.left() + 16.0 * s, bar.top() + 46.0 * s),
+            Align2::LEFT_TOP,
+            &confirm_url,
+            w::font(16.0 * s),
+            fg_dim,
+            text_w,
+        );
+        let cancel_id = Id::unique(("bp-chat-url-cancel", target));
+        bp.preferred = Some(cancel_id);
+        let (_, cancel_hit) = button(bp, ui, f, cancel_id, pos2(cancel_x, btn_y), cancel_w, None, cancel_label, Kind::Primary, None);
+        let (_, open_hit) = button(bp, ui, f, Id::unique(("bp-chat-url-open", target)), pos2(open_x, btn_y), open_w, Some(icons::EXTERNAL), open_label, Kind::Secondary, None);
+        if cancel_hit.activated {
+            pending_url = None;
+            ui.ctx().request_repaint();
+        } else if open_hit.activated {
+            if let Some(safe_url) = ui::steam_text::validate_chat_url(&confirm_url) {
+                crate::links::open_http(&safe_url);
+            }
+            pending_url = None;
+            ui.ctx().request_repaint();
+        }
+        stack_bottom -= bar_h + 10.0 * s;
+    }
     stack_bottom -= chat_emoticons::draw_draft_preview(ui, f, left, right, stack_bottom, &bp.drafts.text, steam_skin);
     if bp.chat_emoticon_picker {
         let (tray_h, picked) = chat_emoticons::draw_tray(bp, ui, f, left, right, stack_bottom, head_bottom, steam_skin);
@@ -8628,15 +8969,37 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             let link = if *invited { None } else { text.split_whitespace().find_map(|word| {
                 crate::builtin::hub::route(word.trim_matches(|ch| matches!(ch, '(' | ')' | '<' | '>' | ',' | '.')))
             }) };
+            let pieces = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
+            let external_url = if *invited {
+                None
+            } else {
+                pieces.iter().find_map(|piece| match piece {
+                    ui::steam_text::Piece::Text(_, st) | ui::steam_text::Piece::Emoticon(_, st) => {
+                        st.link.as_deref().and_then(ui::steam_text::validate_chat_url)
+                    }
+                    _ => None,
+                })
+            };
             let message_id = Id::unique(("bp-message", target, time, at.to_bits()));
             let response = if let Some(link) = link {
                 let hit = bp.focus.item(ui, message_id, bubble.intersect(area), area, Place::Page);
                 if hit.focused {
-                    bp.focus.ring_around(bubble.intersect(area), 16.0 * s);
+                    bp.focus.ring_around(bubble.intersect(area), if steam_skin { 6.0 * s } else { 16.0 * s });
                 }
                 if hit.activated {
                     let (page, arg) = link.to_page();
                     f.actions.push(Action::Navigate { page, arg });
+                }
+                hit.response
+            } else if let Some(ext_url) = external_url {
+                let hit = bp.focus.item(ui, message_id, bubble.intersect(area), area, Place::Page);
+                if hit.focused {
+                    bp.focus.ring_around(bubble.intersect(area), if steam_skin { 6.0 * s } else { 16.0 * s });
+                }
+                if hit.activated {
+                    // A7: opening any external URL from Big Picture requires explicit confirmation.
+                    pending_url = Some(ext_url);
+                    ui.ctx().request_repaint();
                 }
                 hit.response
             } else {
@@ -8656,20 +9019,29 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 paint::radius(if steam_skin { 6.0 * s } else { 16.0 * s }),
                 chat_history::bubble_fill(mine, &f.t, steam_skin),
             );
-            let pieces = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
-            if chat_emoticons::has_preview_media(&pieces) {
+            let bubble_fg = if steam_skin { super::steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
+            if ui::steam_text::has_rich_content(&pieces) {
                 let inner = bubble.shrink2(vec2(18.0 * s, 12.0 * s));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
                 child.set_clip_rect(child.clip_rect().intersect(area.shrink(2.0)));
-                let _ = ui::steam_text::show_pieces(&mut child, &f.t, &pieces, 22.0 * s, f.t.text);
+                if let Some(clicked_url) = ui::steam_text::show_pieces(&mut child, &f.t, &pieces, 22.0 * s, bubble_fg) {
+                    if let Some(hub_link) = crate::builtin::hub::route(&clicked_url) {
+                        let (page, arg) = hub_link.to_page();
+                        f.actions.push(Action::Navigate { page, arg });
+                    } else if let Some(safe_url) = ui::steam_text::validate_chat_url(&clicked_url) {
+                        pending_url = Some(safe_url);
+                        ui.ctx().request_repaint();
+                    }
+                }
             } else {
-                clip.galley(bubble.min + vec2(18.0 * s, 12.0 * s), g.clone(), f.t.text);
+                clip.galley(bubble.min + vec2(18.0 * s, 12.0 * s), g.clone(), bubble_fg);
             }
             let (anchor, align) = if mine { (bubble.right_bottom() + vec2(-4.0 * s, 4.0 * s), Align2::RIGHT_TOP) } else { (bubble.left_bottom() + vec2(4.0 * s, 4.0 * s), Align2::LEFT_TOP) };
             clip.text(anchor, align, ui::ago(time), w::font(15.0 * s), f.t.text_faint);
         }
         bp.chat_layout_cache = Some(cache);
     }
+    ui.ctx().data_mut(|d| d.insert_temp(pending_url_key, pending_url));
     // Where you are in a long conversation.
     if max > 0.0 {
         let track = Rect::from_min_max(pos2(area.right() - 10.0 * s, area.top() + 14.0 * s), pos2(area.right() - 5.0 * s, area.bottom() - 14.0 * s));
@@ -8993,8 +9365,22 @@ fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Op
         f.app.registry.navigate(page, arg);
         bp.embedded = Some(want);
     }
+    let steam_skin = is_steam_skin(ui.ctx());
     let area = f.view.shrink2(vec2(f.pad * 0.5, 6.0 * f.s));
-    ui.painter().rect_filled(area, paint::radius(14.0 * f.s), f.t.bg);
+    if steam_skin {
+        let vp_fill = Rect::from_min_size(pos2(f.view.left(), f.view.top()), vec2(f.view.width(), f.view.height()));
+        ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, super::steam_skin_library::STEAM_VIEWPORT_BG);
+        let rad = paint::radius(6.0 * f.s);
+        ui.painter().rect_filled(area, rad, super::steam_skin_views::STEAM_BG_DEEP);
+        ui.painter().rect_stroke(
+            area,
+            rad,
+            egui::Stroke::new(1.0 * f.s, super::steam_skin_views::STEAM_BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        ui.painter().rect_filled(area, paint::radius(14.0 * f.s), f.t.bg);
+    }
     let content_area = if page == "inventory" {
         let strip_h = embedded_inventory_controls(bp, ui, f, area, arg);
         Rect::from_min_max(
@@ -9009,7 +9395,8 @@ fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Op
     let app = &mut *f.app;
     let env = extensions::Env { state: &app.state, local: &app.local, theme: &f.t, zoom: app.prefs.zoom, client: &app.client, actions: f.actions };
     if !app.registry.show_page(page, &mut child, env) {
-        ui.painter().text(content_area.center(), Align2::CENTER_CENTER, t!("This page isn't available"), w::font(24.0 * f.s), f.t.text_dim);
+        let msg_fg = if steam_skin { super::steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
+        ui.painter().text(content_area.center(), Align2::CENTER_CENTER, t!("This page isn't available"), w::font(24.0 * f.s), msg_fg);
     }
     f.view.height()
 }

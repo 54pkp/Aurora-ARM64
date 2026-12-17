@@ -796,13 +796,128 @@ async fn fetch_ssr_buy_orders(web: &Web) -> Result<Vec<model::BuyOrder>, MyListi
     Ok(out)
 }
 
+/// Strictly read-only preview of Steam Community Market fees for a buyer-facing price.
+/// Never initiates or modifies any listing or transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SellerFeePreview {
+    pub buyer_pays: u64,
+    pub you_receive: u64,
+    pub steam_fee: u64,
+    pub game_fee: u64,
+    pub total_fee: u64,
+}
+
+/// Compute a read-only seller fee breakdown from a buyer-facing price in minor units (cents).
+pub fn preview_seller_fees(
+    buyer_pays: u64,
+    game_fee_rate: f64,
+    rules: &model::fees::Rules,
+) -> SellerFeePreview {
+    if buyer_pays == 0 {
+        return SellerFeePreview {
+            buyer_pays: 0,
+            you_receive: 0,
+            steam_fee: 0,
+            game_fee: 0,
+            total_fee: 0,
+        };
+    }
+    let you_receive = model::fees::you_receive(buyer_pays, game_fee_rate, rules);
+    if you_receive == 0 {
+        return SellerFeePreview {
+            buyer_pays,
+            you_receive: 0,
+            steam_fee: 0,
+            game_fee: 0,
+            total_fee: 0,
+        };
+    }
+    let (steam_fee, game_fee) = model::fees::split(you_receive, game_fee_rate, rules);
+    let total_fee = steam_fee.saturating_add(game_fee);
+    SellerFeePreview {
+        buyer_pays: you_receive.saturating_add(total_fee),
+        you_receive,
+        steam_fee,
+        game_fee,
+        total_fee,
+    }
+}
+
+/// Merge the 4 independent Market SSR section results with partial-failure tolerance:
+/// - Any `Auth` failure propagates immediately so callers can refresh the expired web session.
+/// - If at least one section succeeds, healthy listings and buy orders are preserved and the
+///   failed section names are returned for diagnostics instead of blanking the whole page.
+/// - Only returns `Err` when all 4 sections fail (preferring `RateLimited` over `Other`).
+pub(crate) fn merge_ssr_my_listings_sections(
+    active: Result<Vec<model::MyListing>, MyListingsError>,
+    pending: Result<Vec<model::MyListing>, MyListingsError>,
+    on_hold: Result<Vec<model::MyListing>, MyListingsError>,
+    buy_orders: Result<Vec<model::BuyOrder>, MyListingsError>,
+) -> Result<(model::MyListings, Vec<&'static str>), MyListingsError> {
+    let mut out = model::MyListings::default();
+    let mut succeeded = 0usize;
+    let mut failed_sections: Vec<&'static str> = Vec::new();
+    let mut first_err: Option<MyListingsError> = None;
+
+    let mut record_err = |section: &'static str, err: MyListingsError| -> Result<(), MyListingsError> {
+        if matches!(err, MyListingsError::Auth(_)) {
+            return Err(err);
+        }
+        failed_sections.push(section);
+        match (&first_err, &err) {
+            (None, _) | (Some(MyListingsError::Other(_)), MyListingsError::RateLimited(_)) => {
+                first_err = Some(err);
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+
+    for (section, res) in [
+        ("active", active),
+        ("pendingconfirmation", pending),
+        ("onhold", on_hold),
+    ] {
+        match res {
+            Ok(items) => {
+                out.listings.extend(items);
+                succeeded += 1;
+            }
+            Err(err) => record_err(section, err)?,
+        }
+    }
+    match buy_orders {
+        Ok(orders) => {
+            out.buy_orders = orders;
+            succeeded += 1;
+        }
+        Err(err) => record_err("buy_orders", err)?,
+    }
+
+    if succeeded > 0 {
+        Ok((out, failed_sections))
+    } else {
+        Err(first_err.unwrap_or_else(|| {
+            MyListingsError::Other("Couldn't load your listings.".into())
+        }))
+    }
+}
+
 /// Your active listings, ones waiting for confirmation, and buy orders (with classified errors).
 pub async fn my_listings_checked(web: &Web) -> Result<model::MyListings, MyListingsError> {
-    let mut out = model::MyListings::default();
-    out.listings.extend(fetch_ssr_listings_category(web, "active", model::ListingStatus::Active).await?);
-    out.listings.extend(fetch_ssr_listings_category(web, "pendingconfirmation", model::ListingStatus::NeedsConfirmation).await?);
-    out.listings.extend(fetch_ssr_listings_category(web, "onhold", model::ListingStatus::OnHold).await?);
-    out.buy_orders = fetch_ssr_buy_orders(web).await?;
+    let active = fetch_ssr_listings_category(web, "active", model::ListingStatus::Active).await;
+    let pending = fetch_ssr_listings_category(web, "pendingconfirmation", model::ListingStatus::NeedsConfirmation).await;
+    let on_hold = fetch_ssr_listings_category(web, "onhold", model::ListingStatus::OnHold).await;
+    let buy_orders = fetch_ssr_buy_orders(web).await;
+    let (out, failed_sections) = merge_ssr_my_listings_sections(active, pending, on_hold, buy_orders)?;
+    if !failed_sections.is_empty() {
+        tracing::warn!(
+            sections = ?failed_sections,
+            listings = out.listings.len(),
+            buy_orders = out.buy_orders.len(),
+            "market SSR returned partial listings; keeping healthy sections"
+        );
+    }
     Ok(out)
 }
 
@@ -1877,6 +1992,87 @@ var g_strInventoryLoadURL = "x";</script>"#;
         let err = http.get(format!("http://{addr}/start")).send().await.unwrap_err();
         assert!(err.is_redirect(), "expected redirect policy error, got {err}");
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn merge_ssr_my_listings_survives_partial_section_failures() {
+        let active_item = model::MyListing {
+            listing_id: 1,
+            app_id: 730,
+            name: "AK-47 | Redline".into(),
+            game: "CS2".into(),
+            icon: String::new(),
+            name_color: None,
+            buyer_pays: 1150,
+            you_receive: 1000,
+            currency: 1,
+            amount: 1,
+            created: 1700000000,
+            status: model::ListingStatus::Active,
+            market_hash_name: "AK-47 | Redline".into(),
+        };
+        let order = model::BuyOrder {
+            order_id: 2,
+            app_id: 440,
+            name: "Key".into(),
+            icon: String::new(),
+            price: 200,
+            currency: 1,
+            quantity: 1,
+            remaining: 1,
+            market_hash_name: "Key".into(),
+        };
+
+        // One failing section (onhold 429) must not blank healthy Active Listings or Buy Orders.
+        let (merged, failed) = super::merge_ssr_my_listings_sections(
+            Ok(vec![active_item.clone()]),
+            Ok(Vec::new()),
+            Err(super::MyListingsError::RateLimited("429".into())),
+            Ok(vec![order.clone()]),
+        )
+        .expect("partial success must preserve healthy sections");
+        assert_eq!(merged.listings.len(), 1);
+        assert_eq!(merged.buy_orders.len(), 1);
+        assert_eq!(failed, vec!["onhold"]);
+
+        // Auth failure must still propagate immediately for session refresh.
+        let auth_err = super::merge_ssr_my_listings_sections(
+            Ok(vec![active_item]),
+            Err(super::MyListingsError::Auth("expired".into())),
+            Ok(Vec::new()),
+            Ok(vec![order]),
+        )
+        .unwrap_err();
+        assert!(matches!(auth_err, super::MyListingsError::Auth(_)));
+
+        // All 4 failing returns an error, prioritizing RateLimited over Other.
+        let all_err = super::merge_ssr_my_listings_sections(
+            Err(super::MyListingsError::Other("err1".into())),
+            Err(super::MyListingsError::RateLimited("429".into())),
+            Err(super::MyListingsError::Other("err3".into())),
+            Err(super::MyListingsError::Other("err4".into())),
+        )
+        .unwrap_err();
+        assert!(matches!(all_err, super::MyListingsError::RateLimited(_)));
+    }
+
+    #[test]
+    fn preview_seller_fees_computes_readonly_steam_and_game_fees() {
+        let rules = model::fees::Rules::default();
+        let preview = super::preview_seller_fees(115, model::fees::DEFAULT_GAME, &rules);
+        assert_eq!(preview.buyer_pays, 115);
+        assert_eq!(preview.you_receive, 100);
+        assert_eq!(preview.steam_fee, 5);
+        assert_eq!(preview.game_fee, 10);
+        assert_eq!(preview.total_fee, 15);
+
+        let zero = super::preview_seller_fees(0, model::fees::DEFAULT_GAME, &rules);
+        assert_eq!(zero.you_receive, 0);
+        assert_eq!(zero.total_fee, 0);
+
+        let below_min = super::preview_seller_fees(2, model::fees::DEFAULT_GAME, &rules);
+        assert_eq!(below_min.you_receive, 0);
+        assert_eq!(below_min.total_fee, 0);
     }
 }
 

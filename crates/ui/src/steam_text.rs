@@ -313,7 +313,7 @@ fn bbcode(out: &mut Out, st: &mut State, tag: &str, src: &str, at: usize, end: u
     let name = body[..name_end].to_ascii_lowercase();
     let value = body[name_end..].trim_start().strip_prefix('=').map(|v| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
     if mode == Mode::Chat {
-        // Chat keeps only stickers (and Steam's raw emoticon tags).
+        // Chat supports stickers, raw emoticons, and safe BBCode ([spoiler], [code], [quote], [url], [img]).
         return match (name.as_str(), closing) {
             ("sticker", false) => {
                 let kind = attr(body, "type").filter(|kind| valid_media_name(kind))?;
@@ -332,6 +332,100 @@ fn bbcode(out: &mut Out, st: &mut State, tag: &str, src: &str, at: usize, end: u
                 out.text(&src[text_start..at], st);
                 out.pieces.push(Piece::Emoticon(name.to_string(), st.style()));
                 Some(Consumed::Through(close + "[/emoticon]".len()))
+            }
+            ("spoiler", false) => {
+                out.text(&src[text_start..at], st);
+                st.spoiler += 1;
+                Some(Consumed::Tag)
+            }
+            ("spoiler", true) => {
+                if st.spoiler == 0 {
+                    return None;
+                }
+                out.text(&src[text_start..at], st);
+                st.spoiler = st.spoiler.saturating_sub(1);
+                Some(Consumed::Tag)
+            }
+            ("code", false) => {
+                out.text(&src[text_start..at], st);
+                st.code += 1;
+                Some(Consumed::Tag)
+            }
+            ("code", true) => {
+                if st.code == 0 {
+                    return None;
+                }
+                out.text(&src[text_start..at], st);
+                st.code = st.code.saturating_sub(1);
+                Some(Consumed::Tag)
+            }
+            ("quote", false) => {
+                out.text(&src[text_start..at], st);
+                if !matches!(out.pieces.last(), None | Some(Piece::Break)) {
+                    out.brk();
+                }
+                st.quote += 1;
+                if let Some(author) = value.filter(|a| !a.is_empty()) {
+                    let mut s = State { quote: 1, bold: 1, ..Default::default() };
+                    s.colors = st.colors.clone();
+                    out.text(&format!("{} ", author.split(';').next().unwrap_or_default()), &s);
+                    out.brk();
+                }
+                Some(Consumed::Tag)
+            }
+            ("quote", true) => {
+                if st.quote == 0 {
+                    return None;
+                }
+                out.text(&src[text_start..at], st);
+                st.quote = st.quote.saturating_sub(1);
+                out.brk();
+                Some(Consumed::Tag)
+            }
+            ("url", false) => {
+                match value {
+                    Some(v) => {
+                        let safe = validate_chat_url(&v)?;
+                        out.text(&src[text_start..at], st);
+                        st.open_urls.push(safe.clone());
+                        st.links.push(safe);
+                        Some(Consumed::Tag)
+                    }
+                    None => {
+                        let close = src[end + 1..].find("[/url]").map(|c| c + end + 1)?;
+                        let raw = src[end + 1..close].trim();
+                        let safe = validate_chat_url(raw)?;
+                        out.text(&src[text_start..at], st);
+                        st.links.push(safe.clone());
+                        out.text(&safe, st);
+                        st.links.pop();
+                        host_hint(out, st, &safe);
+                        Some(Consumed::Through(close + "[/url]".len()))
+                    }
+                }
+            }
+            ("url", true) => {
+                if st.links.is_empty() {
+                    return None;
+                }
+                out.text(&src[text_start..at], st);
+                st.links.pop();
+                if let Some(url) = st.open_urls.pop() {
+                    host_hint(out, st, &url);
+                }
+                Some(Consumed::Tag)
+            }
+            ("img", false) => {
+                let close = src[end + 1..].find("[/img]").map(|c| c + end + 1)?;
+                let raw = src[end + 1..close].trim();
+                let safe = validate_chat_image_url(raw)?;
+                let host = link_host(&safe).unwrap_or_else(|| "image".to_string());
+                out.text(&src[text_start..at], st);
+                let mut chip_style = st.style();
+                chip_style.code = true;
+                chip_style.link = Some(safe);
+                out.pieces.push(Piece::Text(format!("[Image: {host}]"), chip_style));
+                Some(Consumed::Through(close + "[/img]".len()))
             }
             _ => None,
         };
@@ -752,9 +846,144 @@ fn is_steam_host(host: &str) -> bool {
 /// which looks like a colon but isn't one.
 const EMOTICON_COLON: char = 'ː';
 
+/// Validate a chat `[url]` target: strictly `https://` or `http://`, no control
+/// characters, whitespace, or dangerous schemes (`javascript:`, `file:`, `data:`, `steam:`).
+pub fn validate_chat_url(raw: &str) -> Option<String> {
+    let cleaned = clean_link(raw);
+    if cleaned.is_empty() || cleaned.len() > 2048 {
+        return None;
+    }
+    if cleaned.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if host_port.is_empty() {
+        return None;
+    }
+    let host = extract_authority_host(host_port)?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// Validate a chat `[img]` target: strictly public `https://` only.
+/// Rejects `http://`, `file://`, `data:`, loopback, RFC1918 private networks,
+/// link-local, CGNAT, ULA IPv6, integer/hex/octal obfuscated IPs, and local hostnames.
+pub fn validate_chat_image_url(raw: &str) -> Option<String> {
+    let cleaned = validate_chat_url(raw)?;
+    let lower = cleaned.to_ascii_lowercase();
+    let rest = lower.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let host = extract_authority_host(authority)?;
+    if !is_public_image_host(host) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn extract_authority_host(host_port: &str) -> Option<&str> {
+    if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        let ipv6 = &after_bracket[..end];
+        let tail = &after_bracket[end + 1..];
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return None;
+        }
+        return (!ipv6.is_empty()).then_some(ipv6);
+    }
+    let host = host_port.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    let is_cgnat = a == 100 && (64..=127).contains(&b);
+    let is_benchmark = a == 198 && (18..=19).contains(&b);
+    let is_reserved = a == 0 || a >= 240;
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_broadcast()
+        && !ip.is_documentation()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !is_cgnat
+        && !is_benchmark
+        && !is_reserved
+}
+
+fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !is_ula
+        && !is_link_local
+}
+
+fn is_public_image_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return is_public_ipv4(ip);
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        return is_public_ipv6(ip);
+    }
+    // Reject integer / hex / octal IPv4 obfuscations (e.g. 2130706433, 0x7f000001, 0177.0.0.1).
+    if host.starts_with("0x") || host.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if host.split('.').all(|part| {
+        !part.is_empty()
+            && (part.starts_with("0x")
+                || part.chars().all(|c| c.is_ascii_digit()))
+    }) {
+        return false;
+    }
+    // Require a multi-label DNS name (rejects single-label intranet hosts like `metadata`).
+    host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// Whether parsed pieces contain inline Steam emoticons, Unicode emoji, or stickers.
 pub fn has_inline_media(pieces: &[Piece]) -> bool {
     pieces.iter().any(|p| matches!(p, Piece::Emoticon(..) | Piece::Emoji(..) | Piece::Sticker(..)))
+}
+
+/// Whether parsed pieces contain any rich chat formatting (media, spoilers, code, quotes, or links).
+pub fn has_rich_content(pieces: &[Piece]) -> bool {
+    has_inline_media(pieces)
+        || pieces.iter().any(|p| match p {
+            Piece::Text(_, st) => st.spoiler || st.code || st.quote || st.link.is_some(),
+            Piece::Break | Piece::Rule => true,
+            Piece::Emoticon(..) | Piece::Emoji(..) | Piece::Sticker(..) => true,
+        })
 }
 
 /// `:name:` or `ːnameː` at the start of `s` (an emoticon): its byte length and name.
@@ -920,7 +1149,9 @@ pub fn show_pieces(ui: &mut Ui, t: &Theme, pieces: &[Piece], size: f32, color: C
             match piece {
                 Piece::Text(s, st) => {
                     let id = base_id.with(("steam-text", i));
-                    let revealed = st.spoiler && ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                    let toggled_id = id.with("toggled");
+                    let mut toggled = st.spoiler && ui.ctx().data(|d| d.get_temp::<bool>(toggled_id)).unwrap_or(false);
+                    let revealed = st.spoiler && (toggled || ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false));
                     let mut fg = st.color.filter(|c| *c != Color32::PLACEHOLDER).unwrap_or(if st.heading > 0 { HEADING } else { color });
                     if st.link.is_some() {
                         fg = t.link_color();
@@ -953,6 +1184,10 @@ pub fn show_pieces(ui: &mut Ui, t: &Theme, pieces: &[Piece], size: f32, color: C
                     let sense = if st.link.is_some() || st.spoiler { Sense::click() } else { Sense::hover() };
                     let resp = ui.add(egui::Label::new(job).sense(sense));
                     if st.spoiler {
+                        if resp.clicked() {
+                            toggled = !toggled;
+                            ui.ctx().data_mut(|d| d.insert_temp(toggled_id, toggled));
+                        }
                         ui.ctx().data_mut(|d| d.insert_temp(id, resp.hovered()));
                     }
                     if let Some(url) = &st.link {
@@ -1258,5 +1493,69 @@ mod tests {
         });
         assert!(!out.shapes.is_empty());
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn chat_bbcode_parses_safe_tags_and_rejects_malicious_urls_and_ssrf_images() {
+        let rich = parse(
+            "[spoiler]secret[/spoiler] [code]x = 1[/code] [quote=Alice]hi[/quote] [url=https://example.com/path]site[/url] [img]https://cdn.example.com/pic.png[/img]",
+            Mode::Chat,
+        );
+        assert!(has_rich_content(&rich));
+        assert!(rich.iter().any(|p| matches!(p, Piece::Text(s, st) if s == "secret" && st.spoiler)));
+        assert!(rich.iter().any(|p| matches!(p, Piece::Text(s, st) if s == "x = 1" && st.code)));
+        assert!(rich.iter().any(|p| matches!(p, Piece::Text(s, st) if s == "hi" && st.quote)));
+        assert!(rich.iter().any(|p| matches!(p, Piece::Text(s, st) if s == "site" && st.link.as_deref() == Some("https://example.com/path"))));
+        assert!(rich.iter().any(|p| matches!(p, Piece::Text(s, st) if s == "[Image: cdn.example.com]" && st.code && st.link.as_deref() == Some("https://cdn.example.com/pic.png"))));
+
+        // A7: dangerous [url] schemes and control characters must never produce links.
+        for bad_url in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "steam://run/570",
+            "https://example.com/\r\nInjected",
+            "https://example.com/\0null",
+        ] {
+            assert!(validate_chat_url(bad_url).is_none(), "must reject chat url: {bad_url}");
+            let p1 = parse(&format!("[url={bad_url}]click[/url]"), Mode::Chat);
+            assert!(
+                !p1.iter().any(|p| matches!(p, Piece::Text(_, st) if st.link.is_some())),
+                "must not create link for {bad_url}"
+            );
+            let p2 = parse(&format!("[url]{bad_url}[/url]"), Mode::Chat);
+            assert!(
+                !p2.iter().any(|p| matches!(p, Piece::Text(_, st) if st.link.is_some())),
+                "must not create bare [url] link for {bad_url}"
+            );
+        }
+
+        // A7: [img] must reject http://, file://, loopback, RFC1918, link-local, ULA, and obfuscated IPs.
+        for bad_img in [
+            "http://cdn.example.com/pic.png",
+            "file:///etc/passwd",
+            "https://127.0.0.1/a.png",
+            "https://localhost/a.png",
+            "https://sub.localhost/a.png",
+            "https://10.0.0.1/a.png",
+            "https://172.16.0.1/a.png",
+            "https://192.168.1.5/a.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/a.png",
+            "https://[fc00::1]/a.png",
+            "https://[::ffff:127.0.0.1]/a.png",
+            "https://2130706433/a.png",
+            "https://0x7f000001/a.png",
+            "https://metadata/a.png",
+            "https://user@cdn.example.com/a.png",
+        ] {
+            assert!(validate_chat_image_url(bad_img).is_none(), "must reject chat img: {bad_img}");
+            let parsed = parse(&format!("[img]{bad_img}[/img]"), Mode::Chat);
+            assert!(
+                !parsed.iter().any(|p| matches!(p, Piece::Text(s, _) if s.starts_with("[Image:"))),
+                "must not create [Image: ...] chip for {bad_img}"
+            );
+        }
     }
 }

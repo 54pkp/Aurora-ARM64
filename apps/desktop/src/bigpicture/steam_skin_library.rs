@@ -18,14 +18,12 @@
 //!    buttons (Controller, Properties/Gear, Info, Favorite).
 
 use egui::epaint::Shadow;
-#[cfg(test)]
 use egui::Vec2;
 use egui::{
     Align2, Color32, CornerRadius, Mesh, Painter, Rect, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use ui::{icons, widgets as w};
 
-#[cfg(test)]
 use super::paint::MIN_HIT_TARGET_PX;
 use super::paint::{line, radius};
 use super::steam_skin::SpPalette;
@@ -647,7 +645,6 @@ pub fn paint_recent_carousel_card(
 // ---------------------------------------------------------------------------
 
 /// SteamOS Library horizontal category tabs in exact display order.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LibraryCategory {
     #[default]
@@ -659,9 +656,9 @@ pub enum LibraryCategory {
     Soundtracks,
 }
 
-#[cfg(test)]
 impl LibraryCategory {
     /// All six Steam Game Mode Library tabs in display order.
+    #[cfg(test)]
     pub const ALL: [Self; 6] = [
         Self::AllGames,
         Self::Installed,
@@ -672,6 +669,7 @@ impl LibraryCategory {
     ];
 
     /// Localized Chinese Steam Game Mode tab label.
+    #[cfg(test)]
     pub const fn label(self) -> &'static str {
         match self {
             Self::AllGames => "全部游戏",
@@ -695,7 +693,6 @@ pub enum DeckCompatBadge {
 }
 
 /// Configuration for the Library Tabbed Grid layout calculator.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LibraryGridConfig {
     pub side_margin: f32,
@@ -707,11 +704,11 @@ pub struct LibraryGridConfig {
     pub row_gap: f32,
     pub focus_zoom: f32,
     pub overlay_strip_height: f32,
+    #[cfg(test)]
     pub card_rounding: f32,
     pub ui_scale: f32,
 }
 
-#[cfg(test)]
 impl Default for LibraryGridConfig {
     fn default() -> Self {
         Self {
@@ -724,6 +721,7 @@ impl Default for LibraryGridConfig {
             row_gap: 22.0,
             focus_zoom: GRID_FOCUS_ZOOM,
             overlay_strip_height: 28.0,
+            #[cfg(test)]
             card_rounding: 5.0,
             ui_scale: 1.0,
         }
@@ -749,17 +747,22 @@ pub struct LibraryGridCellLayout {
 }
 
 /// Computed layout for the complete Library Tabbed Grid view.
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct LibraryGridLayout {
+    #[cfg(test)]
     pub viewport: Rect,
+    #[cfg(test)]
     pub tab_bar_rect: Rect,
+    #[cfg(test)]
     pub tabs: Vec<LibraryTabLayout>,
+    #[cfg(test)]
     pub grid_area_rect: Rect,
     pub columns: usize,
     pub rows: usize,
     pub card_size: Vec2,
+    #[cfg(test)]
     pub cells: Vec<LibraryGridCellLayout>,
+    #[cfg(test)]
     pub total_content_height: f32,
 }
 
@@ -798,7 +801,6 @@ pub fn responsive_library_columns(content_width: f32, col_gap: f32, ui_scale: f3
 }
 
 /// Compute exact layout rectangles for the Steam-style Library Tabbed Grid.
-#[cfg(test)]
 pub fn compute_library_grid_layout(
     viewport: Rect,
     active_tab: LibraryCategory,
@@ -806,6 +808,7 @@ pub fn compute_library_grid_layout(
     _focused_index: Option<usize>,
     config: &LibraryGridConfig,
 ) -> LibraryGridLayout {
+    let _ = active_tab;
     let origin = if viewport.min.x.is_finite() && viewport.min.y.is_finite() {
         viewport.min
     } else {
@@ -829,6 +832,7 @@ pub fn compute_library_grid_layout(
     } else {
         GRID_FOCUS_ZOOM
     };
+    let _ = (tab_gap, focus_zoom);
 
     let tab_bar_rect = Rect::from_min_size(
         pos2(safe_vp.left() + side_margin, safe_vp.top() + top_offset),
@@ -836,25 +840,29 @@ pub fn compute_library_grid_layout(
     );
 
     // Distribute the 6 category tabs cleanly across the tab bar without overlap.
-    let tab_count = LibraryCategory::ALL.len();
-    let total_tab_gaps = tab_gap * (tab_count.saturating_sub(1) as f32);
-    let single_tab_w = ((content_w - total_tab_gaps) / tab_count as f32).max(24.0);
-    let underline_h = (3.0 * s).max(2.0);
-    let mut tabs = Vec::with_capacity(tab_count);
-    for (i, category) in LibraryCategory::ALL.into_iter().enumerate() {
-        let tx = tab_bar_rect.left() + i as f32 * (single_tab_w + tab_gap);
-        let rect = Rect::from_min_size(pos2(tx, tab_bar_rect.top()), vec2(single_tab_w, tab_bar_h));
-        let underline_rect = Rect::from_min_size(
-            pos2(rect.left() + 6.0 * s, rect.bottom() - underline_h),
-            vec2((rect.width() - 12.0 * s).max(8.0), underline_h),
-        );
-        tabs.push(LibraryTabLayout {
-            category,
-            rect,
-            underline_rect,
-            active: category == active_tab,
-        });
-    }
+    #[cfg(test)]
+    let tabs = {
+        let tab_count = LibraryCategory::ALL.len();
+        let total_tab_gaps = tab_gap * (tab_count.saturating_sub(1) as f32);
+        let single_tab_w = ((content_w - total_tab_gaps) / tab_count as f32).max(24.0);
+        let underline_h = (3.0 * s).max(2.0);
+        let mut tabs = Vec::with_capacity(tab_count);
+        for (i, category) in LibraryCategory::ALL.into_iter().enumerate() {
+            let tx = tab_bar_rect.left() + i as f32 * (single_tab_w + tab_gap);
+            let rect = Rect::from_min_size(pos2(tx, tab_bar_rect.top()), vec2(single_tab_w, tab_bar_h));
+            let underline_rect = Rect::from_min_size(
+                pos2(rect.left() + 6.0 * s, rect.bottom() - underline_h),
+                vec2((rect.width() - 12.0 * s).max(8.0), underline_h),
+            );
+            tabs.push(LibraryTabLayout {
+                category,
+                rect,
+                underline_rect,
+                active: category == active_tab,
+            });
+        }
+        tabs
+    };
 
     let columns = responsive_library_columns(content_w, col_gap, s);
     let card_w = ((content_w - col_gap * (columns.saturating_sub(1) as f32)) / columns as f32).max(40.0);
@@ -869,45 +877,60 @@ pub fn compute_library_grid_layout(
     };
 
     let strip_h = (config.overlay_strip_height * s).min(card_h * 0.25).max(16.0);
-    let mut cells = Vec::with_capacity(item_count);
-    for index in 0..item_count {
-        let row = index / columns;
-        let col = index % columns;
-        let cx = safe_vp.left() + side_margin + col as f32 * (card_w + col_gap);
-        let cy = grid_top + row as f32 * (card_h + row_gap);
-        let base_rect = Rect::from_min_size(pos2(cx, cy), card_size);
-        let focused_rect = scale_rect_from_center(base_rect, focus_zoom);
-        let overlay_strip_rect = Rect::from_min_max(
-            pos2(base_rect.left(), base_rect.bottom() - strip_h),
-            base_rect.max,
-        );
-        cells.push(LibraryGridCellLayout {
-            base_rect,
-            focused_rect,
-            overlay_strip_rect,
-        });
-    }
-
-    let grid_h = if rows == 0 {
-        0.0
-    } else {
-        rows as f32 * card_h + (rows.saturating_sub(1) as f32) * row_gap
+    let _ = (grid_top, row_gap, strip_h);
+    #[cfg(test)]
+    let cells = {
+        let mut cells = Vec::with_capacity(item_count);
+        for index in 0..item_count {
+            let row = index / columns;
+            let col = index % columns;
+            let cx = safe_vp.left() + side_margin + col as f32 * (card_w + col_gap);
+            let cy = grid_top + row as f32 * (card_h + row_gap);
+            let base_rect = Rect::from_min_size(pos2(cx, cy), card_size);
+            let focused_rect = scale_rect_from_center(base_rect, focus_zoom);
+            let overlay_strip_rect = Rect::from_min_max(
+                pos2(base_rect.left(), base_rect.bottom() - strip_h),
+                base_rect.max,
+            );
+            cells.push(LibraryGridCellLayout {
+                base_rect,
+                focused_rect,
+                overlay_strip_rect,
+            });
+        }
+        cells
     };
-    let grid_area_rect = Rect::from_min_size(
-        pos2(safe_vp.left() + side_margin, grid_top),
-        vec2(content_w, grid_h.max(1.0)),
-    );
-    let total_content_height = (grid_top - safe_vp.top()) + grid_h + 48.0 * s;
+
+    #[cfg(test)]
+    let (grid_area_rect, total_content_height) = {
+        let grid_h = if rows == 0 {
+            0.0
+        } else {
+            rows as f32 * card_h + (rows.saturating_sub(1) as f32) * row_gap
+        };
+        let grid_area_rect = Rect::from_min_size(
+            pos2(safe_vp.left() + side_margin, grid_top),
+            vec2(content_w, grid_h.max(1.0)),
+        );
+        let total_content_height = (grid_top - safe_vp.top()) + grid_h + 48.0 * s;
+        (grid_area_rect, total_content_height)
+    };
 
     LibraryGridLayout {
+        #[cfg(test)]
         viewport: safe_vp,
+        #[cfg(test)]
         tab_bar_rect,
+        #[cfg(test)]
         tabs,
+        #[cfg(test)]
         grid_area_rect,
         columns,
         rows,
         card_size,
+        #[cfg(test)]
         cells,
+        #[cfg(test)]
         total_content_height,
     }
 }
@@ -1762,5 +1785,31 @@ mod tests {
         );
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn compute_library_grid_layout_live_path_preserves_5_columns_and_portrait_ratio() {
+        for (name, vp) in [
+            ("1080p_150", ViewportMetrics::handheld_1080p_150().logical_rect()),
+            ("1080p_100", Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0))),
+        ] {
+            let grid_scale = (vp.width() / 1280.0).max(0.5);
+            let lib_pad = (vp.width() * 0.035).max(24.0);
+            let cfg = LibraryGridConfig {
+                side_margin: lib_pad / grid_scale,
+                col_gap: 18.0,
+                row_gap: 20.0,
+                ui_scale: grid_scale,
+                ..Default::default()
+            };
+            let layout = compute_library_grid_layout(vp, LibraryCategory::Installed, 23, None, &cfg);
+            assert!(layout.columns >= 5, "{name}: expected >= 5 cols, got {}", layout.columns);
+            assert_eq!(layout.rows, 23usize.div_ceil(layout.columns), "{name}: row count mismatch");
+            let ratio = layout.card_size.x / layout.card_size.y;
+            assert!(
+                (ratio - CAPSULE_PORTRAIT_RATIO).abs() < 1e-3,
+                "{name}: expected 2:3 ratio, got {ratio:.4}"
+            );
+        }
     }
 }

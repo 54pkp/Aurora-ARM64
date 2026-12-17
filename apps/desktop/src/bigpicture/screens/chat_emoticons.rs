@@ -242,7 +242,7 @@ pub(super) fn draw_draft_preview(
         return 0.0;
     }
     let pieces = steam_text::parse(draft, Mode::Chat);
-    if !has_preview_media(&pieces) {
+    if !has_preview_media(&pieces) && !steam_text::has_rich_content(&pieces) {
         return 0.0;
     }
     let s = f.s;
@@ -291,7 +291,8 @@ pub(super) fn draw_draft_preview(
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         child.set_clip_rect(child.clip_rect().intersect(content_rect));
-        let _ = steam_text::show_pieces(&mut child, &f.t, &pieces, 20.0 * s, f.t.text);
+        let preview_fg = if steam_skin { ssv::STEAM_TEXT_PRIMARY } else { f.t.text };
+        let _ = steam_text::show_pieces(&mut child, &f.t, &pieces, 20.0 * s, preview_fg);
     }
 
     strip_h + gap
