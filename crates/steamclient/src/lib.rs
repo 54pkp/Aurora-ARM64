@@ -23,7 +23,7 @@ pub mod protocol;
 /// directly, like the probe example).
 #[doc(hidden)]
 pub fn slot_of(version: &str, method: &str) -> Option<usize> {
-    vt::layout(version)?.1.iter().position(|m| *m == method)
+    vt::target_layout(version)?.1.iter().position(|m| *m == method)
 }
 
 mod extras;
@@ -51,7 +51,7 @@ mod sns;
 mod state;
 mod tables;
 mod trace;
-#[cfg_attr(not(target_arch = "x86"), allow(dead_code))]
+#[cfg_attr(not(all(windows, target_arch = "x86")), allow(dead_code))]
 mod tables32;
 mod tables_old;
 mod ugc;

@@ -315,6 +315,9 @@ pub fn lock() -> MutexGuard<'static, Global> {
     G.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(test)]
+pub(crate) static TEST_SESSION_LOCK: Mutex<()> = Mutex::new(());
+
 type Task = Box<dyn FnOnce() + Send>;
 static LATER: Mutex<Vec<Task>> = Mutex::new(Vec::new());
 

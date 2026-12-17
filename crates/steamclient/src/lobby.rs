@@ -312,9 +312,19 @@ extern "C" fn request_list(_t: This) -> u64 {
     call
 }
 
+fn lobby_id_by_index(i: i32) -> u64 {
+    lobbies().list.get(i.max(0) as usize).copied().unwrap_or(0)
+}
+
+#[cfg(windows)]
 extern "C" fn lobby_by_index(_t: This, ret: *mut u64, i: i32) -> *mut u64 {
-    put(ret, lobbies().list.get(i.max(0) as usize).copied().unwrap_or(0));
+    put(ret, lobby_id_by_index(i));
     ret
+}
+
+#[cfg(unix)]
+extern "C" fn lobby_by_index(_t: This, i: i32) -> crate::vt::CSteamID {
+    crate::vt::CSteamID(lobby_id_by_index(i))
 }
 
 // ------------------------------------------------------ joining, leaving
@@ -400,10 +410,19 @@ extern "C" fn num_members(_t: This, lobby: u64) -> i32 {
     l.known.get(&lobby).map(|x| x.members.len() as i32).unwrap_or(0)
 }
 
+fn lobby_member_id_by_index(lobby: u64, i: i32) -> u64 {
+    lobbies().known.get(&lobby).and_then(|x| x.members.get(i.max(0) as usize)).map(|m| m.steam_id).unwrap_or(0)
+}
+
+#[cfg(windows)]
 extern "C" fn member_by_index(_t: This, ret: *mut u64, lobby: u64, i: i32) -> *mut u64 {
-    let id = lobbies().known.get(&lobby).and_then(|x| x.members.get(i.max(0) as usize)).map(|m| m.steam_id).unwrap_or(0);
-    put(ret, id);
+    put(ret, lobby_member_id_by_index(lobby, i));
     ret
+}
+
+#[cfg(unix)]
+extern "C" fn member_by_index(_t: This, lobby: u64, i: i32) -> crate::vt::CSteamID {
+    crate::vt::CSteamID(lobby_member_id_by_index(lobby, i))
 }
 
 /// Lobbies the player is in (for P2P: who to reach).
@@ -577,10 +596,20 @@ fn change_settings(lobby: u64, f: impl FnOnce(&mut Lobby)) -> bool {
     true
 }
 
-extern "C" fn owner(_t: This, ret: *mut u64, lobby: u64) -> *mut u64 {
+fn lobby_owner_id(lobby: u64) -> u64 {
     let l = lobbies();
-    put(ret, if l.joined.contains(&lobby) { l.known.get(&lobby).map(|x| x.owner).unwrap_or(0) } else { 0 });
+    if l.joined.contains(&lobby) { l.known.get(&lobby).map(|x| x.owner).unwrap_or(0) } else { 0 }
+}
+
+#[cfg(windows)]
+extern "C" fn owner(_t: This, ret: *mut u64, lobby: u64) -> *mut u64 {
+    put(ret, lobby_owner_id(lobby));
     ret
+}
+
+#[cfg(unix)]
+extern "C" fn owner(_t: This, lobby: u64) -> crate::vt::CSteamID {
+    crate::vt::CSteamID(lobby_owner_id(lobby))
 }
 
 extern "C" fn set_owner(_t: This, lobby: u64, new_owner: u64) -> bool {
