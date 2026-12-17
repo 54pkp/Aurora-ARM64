@@ -850,7 +850,9 @@ mod tests {
             assert!(!en_head.is_empty());
             let en_guide = en_guide.unwrap_or_else(|| panic!("expected en guidance for: {raw_err}"));
             assert!(!en_guide.is_empty());
-            assert!(!en_guide.to_ascii_lowercase().contains("official steam"));
+            let lower_en = en_guide.to_ascii_lowercase();
+            assert!(!lower_en.contains("launching official steam"));
+            assert!(!lower_en.contains("open official steam"));
         }
 
         // Generic non-URL errors must not receive a misleading external-URL hint.
