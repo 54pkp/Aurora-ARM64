@@ -40,6 +40,12 @@ pub(super) struct UpdateCheckView<'a> {
     pub candidates: Option<&'a [staging::StoreUpdateCandidate]>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OverlapContext<'a> {
+    pub launch_options: Option<&'a str>,
+    pub armada_tweaks_active: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PluginControls {
     pub read_only: bool,
@@ -200,6 +206,7 @@ pub(super) fn list(
     catalog: Option<&Catalog>,
     show_grants: bool,
     updates: UpdateCheckView<'_>,
+    overlap: OverlapContext<'_>,
 ) -> Option<Intent> {
     rows.heading(t!("Manage plugins"));
     if let Some(text) = message(notice) {
@@ -308,16 +315,6 @@ pub(super) fn list(
     if catalog.local.unavailable || catalog.local.truncated || catalog.local.unreadable > 0 {
         rows.note(t!("The local plugin list is incomplete. Some actions are unavailable."));
     }
-    let active_plugins: Vec<String> = if !catalog.entries().is_empty() {
-        catalog
-            .entries()
-            .iter()
-            .filter(|e| !e.disabled)
-            .map(|e| e.name.clone())
-            .collect()
-    } else {
-        catalog.local.plugins.iter().map(|p| p.name.clone()).collect()
-    };
     let active_profile = rows
         .ui
         .ctx()
@@ -327,13 +324,7 @@ pub(super) fn list(
             ))
         })
         .unwrap_or_default();
-    let notices = client::perf_profile::evaluate_plugin_overlaps(&client::perf_profile::PluginOverlapInput {
-        active_plugins: &active_plugins,
-        launch_options: None,
-        env: None,
-        profile: active_profile,
-        armada_tweaks_active: false,
-    });
+    let notices = evaluate_overlap_notices(catalog.entries(), &catalog.local.plugins, active_profile, overlap);
     super::super::super::perf_profile::render_conflict_banners(rows, &notices);
     for (index, entry) in catalog.entries().iter().enumerate() {
         let read_only = staging::is_npu_locked(&entry.name);
@@ -379,6 +370,30 @@ pub(super) fn list(
         }
     }
     None
+}
+
+fn evaluate_overlap_notices(
+    entries: &[Entry],
+    local_plugins: &[Plugin],
+    active_profile: client::perf_profile::PerformanceProfile,
+    overlap: OverlapContext<'_>,
+) -> Vec<client::perf_profile::PluginConflictNotice> {
+    let active_plugins: Vec<String> = if !entries.is_empty() {
+        entries
+            .iter()
+            .filter(|e| !e.disabled)
+            .map(|e| e.name.clone())
+            .collect()
+    } else {
+        local_plugins.iter().map(|p| p.name.clone()).collect()
+    };
+    client::perf_profile::evaluate_plugin_overlaps(&client::perf_profile::PluginOverlapInput {
+        active_plugins: &active_plugins,
+        launch_options: overlap.launch_options,
+        env: None,
+        profile: active_profile,
+        armada_tweaks_active: overlap.armada_tweaks_active,
+    })
 }
 
 fn summary(rows: &mut DrawerRows<'_>, id: Id, icon: &str, name: &str, state: &str, text: &str) -> bool {
@@ -1236,5 +1251,80 @@ impl GrantReview {
         }
         ctx.request_repaint_after(self.until.saturating_duration_since(now));
         Decision::Wait
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use client::perf_profile::{FpsLimit, PerformanceProfile, PluginConflictKind};
+
+    fn entry(name: &str, disabled: bool) -> Entry {
+        Entry {
+            name: name.into(),
+            version: Some("1.0.0".into()),
+            hidden: false,
+            disabled,
+        }
+    }
+
+    #[test]
+    fn overlap_context_forwards_launch_options_and_armada_tweaks_active() {
+        let profile = PerformanceProfile {
+            fps_limit: FpsLimit::Fps60,
+            ..Default::default()
+        };
+        let entries = vec![entry("Vela", false)];
+
+        // Without live OverlapContext, neither launch_options nor armada_tweaks_active fire.
+        let baseline = evaluate_overlap_notices(&entries, &[], profile, OverlapContext::default());
+        assert!(!baseline.iter().any(|n| n.kind == PluginConflictKind::DualFrameGen));
+        assert!(!baseline.iter().any(|n| n.kind == PluginConflictKind::MangoHudContradiction));
+        assert!(!baseline.iter().any(|n| n.kind == PluginConflictKind::PowerProfileOverlap));
+
+        // With live OverlapContext forwarding launch_options and armada_tweaks_active,
+        // all corresponding overlap notices are produced.
+        let live = evaluate_overlap_notices(
+            &entries,
+            &[],
+            profile,
+            OverlapContext {
+                launch_options: Some("MANGOHUD=0 lsfg %command%"),
+                armada_tweaks_active: true,
+            },
+        );
+        assert!(live.iter().any(|n| n.kind == PluginConflictKind::DualFrameGen));
+        assert!(live.iter().any(|n| n.kind == PluginConflictKind::MangoHudContradiction));
+        let power = live
+            .iter()
+            .find(|n| n.kind == PluginConflictKind::PowerProfileOverlap)
+            .expect("expected PowerProfileOverlap when armada_tweaks_active is true");
+        assert!(power.armada_tweaks_active);
+    }
+
+    #[test]
+    fn overlap_context_skips_disabled_loader_entries_and_preserves_npu_read_only_badge() {
+        let profile = PerformanceProfile::default();
+        let entries = vec![
+            entry("Vela", true),
+            entry("Odin3 NPU Power", false),
+        ];
+        let notices = evaluate_overlap_notices(
+            &entries,
+            &[],
+            profile,
+            OverlapContext {
+                launch_options: Some("lsfg %command%"),
+                armada_tweaks_active: false,
+            },
+        );
+        assert!(
+            !notices.iter().any(|n| n.kind == PluginConflictKind::DualFrameGen),
+            "disabled Vela entry must not trigger DualFrameGen"
+        );
+        assert!(
+            notices.iter().any(|n| n.kind == PluginConflictKind::NpuReadOnlyInvariant),
+            "Odin3 NPU Power read-only coexistence badge must remain active"
+        );
     }
 }

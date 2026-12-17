@@ -175,7 +175,7 @@ pub(super) fn match_static(
     {
         return Err(Mismatch::Version);
     }
-    if plugin.api_version != Some(1) {
+    if !matches!(plugin.api_version, Some(0 | 1 | 2)) {
         return Err(Mismatch::Api);
     }
     if plugin.status != Status::Loaded {
@@ -305,7 +305,7 @@ mod tests {
         wrong.loaded_version = Some("0.9.0".into());
         assert_eq!(match_static(&d, &wrong, front, Some(launcher), None), Err(Mismatch::Version));
         wrong.loaded_version = Some("1.0.0".into());
-        wrong.api_version = Some(2);
+        wrong.api_version = Some(3);
         assert_eq!(match_static(&d, &wrong, front, Some(launcher), None), Err(Mismatch::Api));
         wrong.api_version = Some(1);
         wrong.status = Status::Disabled;
@@ -324,6 +324,55 @@ mod tests {
         assert!(persistent_allowed(&complete, Some(installed)));
         assert!(!persistent_allowed(&complete, Some(leaked('c'))));
         assert!(!persistent_allowed(&d, Some(installed)));
+    }
+
+    #[test]
+    fn static_identity_accepts_api_versions_0_1_2_and_rejects_v3_or_none() {
+        let d = synthetic(Some(leaked('b')));
+        let front = leaked('f');
+        let launcher = leaked('l');
+        let installed = leaked('b');
+
+        for version in [0u32, 1, 2] {
+            let mut p = plugin("Fixture Local", Some("1.0.0"));
+            p.api_version = Some(version);
+            assert_eq!(
+                match_static(&d, &p, front, Some(launcher), Some(installed)),
+                Ok(Some(d.backend_sha256.unwrap())),
+                "expected api_version Some({version}) to be accepted"
+            );
+        }
+
+        for rejected in [Some(3), None] {
+            let mut p = plugin("Fixture Local", Some("1.0.0"));
+            p.api_version = rejected;
+            assert_eq!(
+                match_static(&d, &p, front, Some(launcher), Some(installed)),
+                Err(Mismatch::Api),
+                "expected api_version {rejected:?} to fail with Mismatch::Api"
+            );
+        }
+
+        // Wine Cellar 0.1.7 SHA-256 pinning remains enforced across accepted API versions.
+        let wc = wine_cellar();
+        let mut wc_plugin = plugin("Wine Cellar", Some("0.1.7"));
+        wc_plugin.api_version = Some(2);
+        assert_eq!(
+            match_static(wc, &wc_plugin, wc.frontend_sha256, Some(wc.launcher_sha256), wc.backend_sha256),
+            Ok(wc.backend_sha256)
+        );
+        assert_eq!(
+            match_static(wc, &wc_plugin, leaked('x'), Some(wc.launcher_sha256), wc.backend_sha256),
+            Err(Mismatch::Frontend)
+        );
+        assert_eq!(
+            match_static(wc, &wc_plugin, wc.frontend_sha256, Some(leaked('x')), wc.backend_sha256),
+            Err(Mismatch::Launcher)
+        );
+        assert_eq!(
+            match_static(wc, &wc_plugin, wc.frontend_sha256, Some(wc.launcher_sha256), Some(leaked('x'))),
+            Err(Mismatch::Backend)
+        );
     }
 
     #[test]
