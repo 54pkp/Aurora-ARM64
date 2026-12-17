@@ -382,7 +382,24 @@ impl Review {
         let (keep_local, keep_cloud) = match choice {
             ConflictChoice::Cancel => return ResolutionPlan::Cancelled,
             ConflictChoice::KeepLocal => (self.files.keys().cloned().collect(), Vec::new()),
-            ConflictChoice::KeepCloud => (Vec::new(), self.files.keys().cloned().collect()),
+            ConflictChoice::KeepCloud => {
+                // Partition remote conflicts into `keep_cloud` and keep local-only
+                // Auto-Cloud files in `keep_local` so they are never deleted or overwritten.
+                // If every entry is local-only (zero remote copies), `KeepCloud` is invalid.
+                let mut local_only = Vec::new();
+                let mut remote = Vec::new();
+                for (name, version) in &self.files {
+                    if version.remote.is_empty() {
+                        local_only.push(name.clone());
+                    } else {
+                        remote.push(name.clone());
+                    }
+                }
+                if remote.is_empty() {
+                    return ResolutionPlan::Refresh;
+                }
+                (local_only, remote)
+            }
             ConflictChoice::PerFile {
                 keep_local,
                 keep_cloud,
@@ -1594,6 +1611,53 @@ mod cloud_policy {
                 keep_local: vec!["local-only.sav".into()],
                 keep_cloud: Vec::new(),
             }
+        );
+
+        // Mixed review (remote conflict + local-only Auto-Cloud file):
+        // KeepCloud and partitioned PerFile both apply cleanly while rejecting
+        // explicit PerFile placement of a local-only file into keep_cloud.
+        let mut mixed_initial = Review::new(&target(), None, None);
+        assert!(mixed_initial.observe(&row1, &slot1, &sha_local1, &remote1, None, &[]));
+        assert!(mixed_initial.observe_local(&lo_row, &slot2, &sha_local2, None, &[]));
+        let mut mixed_report = CloudReport {
+            app_id: 7,
+            conflicts: vec![row1.clone(), lo_row.clone()],
+            ..Default::default()
+        };
+        let mixed_pub = mixed_initial.publish(&mut mixed_report).unwrap();
+        let mut mixed_ans = Review::new(&target(), Some(mixed_pub), mixed_report.review.as_ref());
+        assert!(mixed_ans.observe(&row1, &slot1, &sha_local1, &remote1, None, &[]));
+        assert!(mixed_ans.observe_local(&lo_row, &slot2, &sha_local2, None, &[]));
+
+        assert_eq!(
+            mixed_ans.resolve_choice(Mode::Sync, &ConflictChoice::KeepCloud),
+            ResolutionPlan::Apply {
+                keep_local: vec!["local-only.sav".into()],
+                keep_cloud: vec!["slots/slot1.sav".into()],
+            }
+        );
+        assert_eq!(
+            mixed_ans.resolve_choice(
+                Mode::Sync,
+                &ConflictChoice::PerFile {
+                    keep_local: vec!["local-only.sav".into()],
+                    keep_cloud: vec!["slots/slot1.sav".into()],
+                }
+            ),
+            ResolutionPlan::Apply {
+                keep_local: vec!["local-only.sav".into()],
+                keep_cloud: vec!["slots/slot1.sav".into()],
+            }
+        );
+        assert_eq!(
+            mixed_ans.resolve_choice(
+                Mode::Sync,
+                &ConflictChoice::PerFile {
+                    keep_local: Vec::new(),
+                    keep_cloud: vec!["slots/slot1.sav".into(), "local-only.sav".into()],
+                }
+            ),
+            ResolutionPlan::Refresh
         );
     }
 

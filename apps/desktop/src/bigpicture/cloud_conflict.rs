@@ -9,8 +9,9 @@
 //!   rapid controller button spam cannot activate two actions in a row.
 //! - Presents clear local vs cloud metadata (file count, latest modified
 //!   timestamp, total size, and drive location: Internal vs SD card).
-//! - Disables `Use cloud & back up local first` whenever any conflicting file
-//!   has no remote cloud copy (`offline_ui::can_restore_cloud`).
+//! - Disables `Use cloud & back up local first` whenever no conflicting file
+//!   has a remote cloud copy (`offline_ui::can_restore_cloud`), and preserves
+//!   local-only Auto-Cloud files untouched when restoring remote conflicts.
 //! - Re-validates destructive choices against the live report before applying
 //!   them, and never auto-resolves a conflict on open or receipt change.
 
@@ -290,6 +291,20 @@ pub(crate) fn conflict_names(report: &CloudReport) -> Vec<String> {
         }
     }
     names
+}
+
+/// Build the explicit `ConflictChoice` for `ConflictAction::UseCloudWithBackup`:
+/// restores all conflicts that have a remote copy while keeping local-only
+/// Auto-Cloud files out of `keep_cloud` so they are never deleted or rejected.
+pub(crate) fn cloud_restore_choice(report: &CloudReport) -> client::cloud::ConflictChoice {
+    if !crate::offline_ui::can_restore_cloud(report) {
+        return client::cloud::ConflictChoice::Cancel;
+    }
+    let (remote_conflicts, local_only) = crate::offline_ui::partition_conflicts(report);
+    client::cloud::ConflictChoice::PerFile {
+        keep_local: local_only,
+        keep_cloud: remote_conflicts,
+    }
 }
 
 /// In-flight resolution state kept open inside the modal until the sync RPC
@@ -1239,7 +1254,7 @@ pub(crate) fn show(
                     let report = session.report.clone();
                     let install_dir = session.install_dir.clone();
                     let held = session.held_launch.take();
-                    let names = conflict_names(&report);
+                    let choice = cloud_restore_choice(&report);
                     session.begin_resolving(ConflictAction::UseCloudWithBackup);
                     if held.is_some() {
                         screens::with_library(f.app, f.actions, |lib, _| lib.clear_cloud_hold(app_id));
@@ -1247,10 +1262,7 @@ pub(crate) fn show(
                     f.app.client.resolve_cloud_choice(
                         &report,
                         install_dir,
-                        client::cloud::ConflictChoice::PerFile {
-                            keep_local: vec![],
-                            keep_cloud: names,
-                        },
+                        choice,
                         held,
                     );
                 }
@@ -1388,6 +1400,23 @@ mod tests {
         }
     }
 
+    fn sample_local_only_report() -> CloudReport {
+        CloudReport {
+            app_id: 440,
+            finished: 1_767_229_300,
+            conflicts: vec![CloudConflict {
+                name: "profile.dat".into(),
+                local_time: 1_767_229_200,
+                cloud_time: 0,
+                local_size: 1_024,
+                cloud_size: 0,
+            }],
+            files: Vec::new(),
+            review: Some(Arc::new(())),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn conflict_modal_defaults_focus_to_cancel_and_blocks_stale_open_frame_confirm() {
         let report = sample_report(true);
@@ -1445,13 +1474,13 @@ mod tests {
         // Pressing B from a destructive focus still cancels safely.
         assert_eq!(modal.handle_press(Press::B, 7), Some(ConflictAction::Cancel));
 
-        // When any conflicting file has no cloud copy, UseCloudWithBackup is unavailable.
+        // When every conflicting file is local-only (no cloud copy), UseCloudWithBackup is unavailable.
         let mut local_only = ReviewModal::default();
         local_only.open_manual(
             76561198000000001,
             440,
             PathBuf::from("/home/user/.local/share/Steam/steamapps/common/Game"),
-            sample_report(false),
+            sample_local_only_report(),
             DriveLocation::Internal,
             20,
         );
@@ -1460,6 +1489,23 @@ mod tests {
         assert_eq!(local_only.focused(), Some(ConflictAction::KeepLocalUpload));
         local_only.handle_press(Press::Move(Dir::Right), 21);
         assert_eq!(local_only.focused(), Some(ConflictAction::KeepLocalUpload));
+
+        // When a remote conflict is paired with a local-only Auto-Cloud file, UseCloudWithBackup IS enabled.
+        let mut mixed = ReviewModal::default();
+        mixed.open_manual(
+            76561198000000001,
+            440,
+            PathBuf::from("/home/user/.local/share/Steam/steamapps/common/Game"),
+            sample_report(false),
+            DriveLocation::Internal,
+            30,
+        );
+        assert_eq!(mixed.focused(), Some(ConflictAction::Cancel));
+        mixed.handle_press(Press::Move(Dir::Right), 31);
+        assert_eq!(mixed.focused(), Some(ConflictAction::KeepLocalUpload));
+        mixed.handle_press(Press::Move(Dir::Right), 31);
+        assert_eq!(mixed.focused(), Some(ConflictAction::UseCloudWithBackup));
+        assert_eq!(mixed.handle_press(Press::A, 31), Some(ConflictAction::UseCloudWithBackup));
     }
 
     #[test]
@@ -1494,7 +1540,13 @@ mod tests {
         assert_eq!(partial.local_file_count, 2);
         assert_eq!(partial.cloud_file_count, 1);
         assert_eq!(partial.cloud_total_bytes, 2_048);
-        assert!(!partial.can_use_cloud);
+        assert!(partial.can_use_cloud);
+
+        let local_only_summary = ConflictSummary::from_report(&sample_local_only_report(), DriveLocation::Internal);
+        assert_eq!(local_only_summary.local_file_count, 1);
+        assert_eq!(local_only_summary.cloud_file_count, 0);
+        assert_eq!(local_only_summary.cloud_total_bytes, 0);
+        assert!(!local_only_summary.can_use_cloud);
 
         let steam_root = Path::new("/home/deck/.local/share/Steam");
         assert_eq!(
@@ -1703,11 +1755,17 @@ mod tests {
 
     #[test]
     fn stale_or_partial_reports_can_only_cancel() {
-        let partial = sample_report(false);
-        assert!(!action_allowed(ConflictAction::UseCloudWithBackup, &partial, false));
-        assert!(action_allowed(ConflictAction::KeepLocalUpload, &partial, false));
-        assert!(!action_allowed(ConflictAction::PlayWithoutSyncing, &partial, false));
-        assert!(action_allowed(ConflictAction::Cancel, &partial, false));
+        let local_only = sample_local_only_report();
+        assert!(!action_allowed(ConflictAction::UseCloudWithBackup, &local_only, false));
+        assert!(action_allowed(ConflictAction::KeepLocalUpload, &local_only, false));
+        assert!(!action_allowed(ConflictAction::PlayWithoutSyncing, &local_only, false));
+        assert!(action_allowed(ConflictAction::Cancel, &local_only, false));
+
+        let mixed = sample_report(false);
+        assert!(action_allowed(ConflictAction::UseCloudWithBackup, &mixed, false));
+        assert!(action_allowed(ConflictAction::KeepLocalUpload, &mixed, false));
+        assert!(!action_allowed(ConflictAction::PlayWithoutSyncing, &mixed, false));
+        assert!(action_allowed(ConflictAction::Cancel, &mixed, false));
 
         let mut empty_name = sample_report(true);
         empty_name.conflicts[0].name.clear();
@@ -1727,11 +1785,19 @@ mod tests {
 
         let owner = 76561198000000002;
         let dir = PathBuf::from("/home/deck/Game");
-        let partial_session =
+        let local_only_session =
+            ReviewSession::open(owner, 440, dir.clone(), sample_local_only_report(), None, DriveLocation::Internal, 1);
+        assert_eq!(local_only_session.actions(), vec![ConflictAction::Cancel, ConflictAction::KeepLocalUpload]);
+        assert!(!local_only_session.can_apply(ConflictAction::UseCloudWithBackup));
+        assert!(local_only_session.can_apply(ConflictAction::Cancel));
+
+        let mixed_session =
             ReviewSession::open(owner, 440, dir.clone(), sample_report(false), None, DriveLocation::Internal, 1);
-        assert_eq!(partial_session.actions(), vec![ConflictAction::Cancel, ConflictAction::KeepLocalUpload]);
-        assert!(!partial_session.can_apply(ConflictAction::UseCloudWithBackup));
-        assert!(partial_session.can_apply(ConflictAction::Cancel));
+        assert_eq!(
+            mixed_session.actions(),
+            vec![ConflictAction::Cancel, ConflictAction::KeepLocalUpload, ConflictAction::UseCloudWithBackup]
+        );
+        assert!(mixed_session.can_apply(ConflictAction::UseCloudWithBackup));
 
         let mut modal = ReviewModal::default();
         modal.open_manual(owner, 440, dir, sample_report(true), DriveLocation::Internal, 1);
@@ -1981,5 +2047,29 @@ mod tests {
         let done = CloudReport { app_id: 440, downloaded: 1, ..Default::default() };
         modal.revalidate(owner, true, |_| false, None, None, |_| Some(&done));
         assert!(!modal.is_open());
+    }
+
+    #[test]
+    fn mixed_remote_and_local_only_partitions_cloud_restore_choice() {
+        let local_only = sample_local_only_report();
+        assert_eq!(cloud_restore_choice(&local_only), client::cloud::ConflictChoice::Cancel);
+
+        let mixed = sample_report(false);
+        assert_eq!(
+            cloud_restore_choice(&mixed),
+            client::cloud::ConflictChoice::PerFile {
+                keep_local: vec!["profile.dat".into()],
+                keep_cloud: vec!["saves/slot1.sav".into()],
+            }
+        );
+
+        let all_remote = sample_report(true);
+        assert_eq!(
+            cloud_restore_choice(&all_remote),
+            client::cloud::ConflictChoice::PerFile {
+                keep_local: Vec::new(),
+                keep_cloud: vec!["saves/slot1.sav".into(), "profile.dat".into()],
+            }
+        );
     }
 }
