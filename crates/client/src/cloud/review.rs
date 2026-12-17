@@ -7,9 +7,7 @@ use std::sync::Arc;
 
 pub(super) const CHANGED: &str = "The saves changed while you were deciding. Check Steam Cloud again.";
 
-#[cfg_attr(not(test), allow(dead_code))]
 const BACKUP_MANIFEST: &str = "manifest.json";
-#[cfg_attr(not(test), allow(dead_code))]
 const BACKUP_FILES_DIR: &str = "files";
 
 fn is_valid_sha1(s: &str) -> bool {
@@ -244,6 +242,10 @@ impl Review {
         }
     }
 
+    pub(super) fn receipt(&self) -> Arc<()> {
+        self.receipt.clone()
+    }
+
     /// Called by the session loop only after its generation and grant checks.
     pub(crate) fn publish(mut self, report: &mut CloudReport) -> Option<Self> {
         if self.account == 0 || self.app == 0 || report.app_id != self.app {
@@ -271,7 +273,7 @@ impl Review {
     /// Build a dual-side conflict summary exposing BOTH local and cloud versions
     /// (file counts, paths, timestamps, byte sizes, and exact consequences),
     /// with `ConflictChoice::Cancel` as the mandatory default action.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn summary(&self) -> ConflictSummary {
         let mut items = Vec::with_capacity(self.files.len());
         let mut local_bytes: u64 = 0;
@@ -376,7 +378,6 @@ impl Review {
 
     /// Evaluate an explicit user choice against this verified review.
     /// `ConflictChoice::Cancel` ALWAYS aborts with zero local or cloud mutations.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resolve_choice(&self, mode: Mode, choice: &ConflictChoice) -> ResolutionPlan {
         let (keep_local, keep_cloud) = match choice {
             ConflictChoice::Cancel => return ResolutionPlan::Cancelled,
@@ -409,9 +410,8 @@ impl Review {
 
 /// Explicit resolution choice for a Steam Cloud conflict review.
 /// Default is ALWAYS `Cancel` (never auto-overwrite or silently auto-resolve).
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) enum ConflictChoice {
+pub enum ConflictChoice {
     /// Default safe action: keep both local and cloud saves completely untouched.
     #[default]
     Cancel,
@@ -427,7 +427,7 @@ pub(crate) enum ConflictChoice {
 }
 
 /// Version metadata for one side (local or cloud) of a conflicting save file.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SideVersion {
     pub(crate) exists: bool,
@@ -437,7 +437,7 @@ pub(crate) struct SideVersion {
 }
 
 /// Aggregate file count, total byte size, and timestamp span for one conflict side.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SideAggregate {
     pub(crate) file_count: usize,
@@ -447,7 +447,7 @@ pub(crate) struct SideAggregate {
 }
 
 /// Dual-side details and explicit consequences for a single conflicting save file.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConflictItem {
     pub(crate) cloud_name: String,
@@ -459,7 +459,7 @@ pub(crate) struct ConflictItem {
 }
 
 /// Complete dual-side conflict presentation for UI review dialogs.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConflictSummary {
     pub(crate) app_id: u32,
@@ -474,7 +474,6 @@ pub(crate) struct ConflictSummary {
 }
 
 /// Outcome of evaluating a user's `ConflictChoice` against a verified `Review`.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResolutionPlan {
     /// User chose Cancel (or left default): zero files modified.
@@ -491,36 +490,32 @@ pub(crate) enum ResolutionPlan {
 }
 
 /// One backed-up local save entry inside a timestamped pre-overwrite backup.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct BackupEntry {
-    pub(crate) cloud_name: String,
-    pub(crate) original_path: PathBuf,
-    pub(crate) backup_rel_path: PathBuf,
-    pub(crate) sha1: String,
-    pub(crate) size_bytes: u64,
+pub struct BackupEntry {
+    pub cloud_name: String,
+    pub original_path: PathBuf,
+    pub backup_rel_path: PathBuf,
+    pub sha1: String,
+    pub size_bytes: u64,
 }
 
 /// Recoverable manifest for an atomic timestamped pre-overwrite local backup.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct BackupReceipt {
-    pub(crate) account: u64,
-    pub(crate) app_id: u32,
-    pub(crate) timestamp: u64,
-    pub(crate) backup_dir: PathBuf,
-    pub(crate) entries: Vec<BackupEntry>,
+pub struct BackupReceipt {
+    pub account: u64,
+    pub app_id: u32,
+    pub timestamp: u64,
+    pub backup_dir: PathBuf,
+    pub entries: Vec<BackupEntry>,
 }
 
 /// Result of restoring local save files from a pre-overwrite backup.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RestoreOutcome {
-    pub(crate) restored_files: usize,
-    pub(crate) backup_dir: PathBuf,
+pub struct RestoreOutcome {
+    pub restored_files: usize,
+    pub backup_dir: PathBuf,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn is_safe_rel_path(path: &Path) -> bool {
     let mut non_empty = false;
     for comp in path.components() {
@@ -532,7 +527,6 @@ fn is_safe_rel_path(path: &Path) -> bool {
     non_empty
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn verify_no_symlink_components(root: &Path, rel: &Path) -> Result<PathBuf, String> {
     if !is_safe_rel_path(rel) {
         return Err("invalid relative backup path".into());
@@ -560,10 +554,9 @@ fn verify_no_symlink_components(root: &Path, rel: &Path) -> Result<PathBuf, Stri
     Ok(cur)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl BackupReceipt {
     /// Load and validate a persisted backup manifest from disk for recovery.
-    pub(crate) fn load(backup_dir: &Path) -> Result<Self, String> {
+    pub fn load(backup_dir: &Path) -> Result<Self, String> {
         let dir_meta = std::fs::symlink_metadata(backup_dir).map_err(|e| e.to_string())?;
         if super::is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
             return Err("backup directory is not a valid directory".into());
@@ -587,7 +580,7 @@ impl BackupReceipt {
     }
 
     /// Verify every backed-up file exists, is not a symlink, and matches its SHA-1 and byte size.
-    pub(crate) fn verify(&self) -> Result<(), String> {
+    pub fn verify(&self) -> Result<(), String> {
         if self.account == 0 || self.app_id == 0 || self.entries.is_empty() {
             return Err("backup receipt is incomplete".into());
         }
@@ -611,7 +604,6 @@ impl BackupReceipt {
 /// Create an atomic, verifiable, timestamped pre-overwrite backup of every existing
 /// local save file in `targets`. If ANY validation, copy, checksum check, or manifest
 /// write fails, removes any partial backup directory and returns `Err` fail-closed.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn create_atomic_backup<'a>(
     backup_root: &Path,
     account: u64,
@@ -708,7 +700,6 @@ pub(crate) fn create_atomic_backup<'a>(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
@@ -734,8 +725,7 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// Cleanly restore every local save file recorded in `receipt` from the verified
 /// pre-overwrite backup without removing the backup itself.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn restore_from_backup(receipt: &BackupReceipt) -> Result<RestoreOutcome, String> {
+pub fn restore_from_backup(receipt: &BackupReceipt) -> Result<RestoreOutcome, String> {
     receipt.verify()?;
     for entry in &receipt.entries {
         if entry.original_path.parent().is_none() {
@@ -766,7 +756,6 @@ pub(crate) fn restore_from_backup(receipt: &BackupReceipt) -> Result<RestoreOutc
 }
 
 /// Transfer direction tracked by an idempotent conflict-resolution retry journal.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum RetryDirection {
     /// Cloud wins: back up existing local saves first, then overwrite with cloud bytes.
@@ -776,7 +765,6 @@ pub(crate) enum RetryDirection {
 }
 
 /// One planned transfer inside a conflict-resolution batch.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlannedTransfer {
     pub(crate) cloud_name: String,
@@ -785,7 +773,7 @@ pub(crate) struct PlannedTransfer {
 }
 
 /// Summary of one execution attempt on a `RetryJournal`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RetryOutcome {
     pub(crate) applied_this_attempt: usize,
@@ -794,7 +782,6 @@ pub(crate) struct RetryOutcome {
     pub(crate) backup: Option<BackupReceipt>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn batch_fingerprint(
     account: u64,
     app_id: u32,
@@ -846,7 +833,6 @@ fn batch_fingerprint(
 /// Preserves the original pre-overwrite backup across interrupted retries, skips
 /// already-committed files (never duplicating commits or overwriting the original
 /// backup), and rejects stale retries if the batch items change.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RetryJournal {
     account: u64,
@@ -857,7 +843,6 @@ pub(crate) struct RetryJournal {
     committed: BTreeMap<String, String>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl RetryJournal {
     pub(crate) fn new(
         account: u64,
@@ -876,8 +861,39 @@ impl RetryJournal {
         })
     }
 
+    pub(crate) fn load_or_new(
+        path: &Path,
+        account: u64,
+        app_id: u32,
+        direction: RetryDirection,
+        items: &[PlannedTransfer],
+    ) -> Result<Self, String> {
+        let fresh = Self::new(account, app_id, direction, items)?;
+        if let Ok(existing) = Self::load(path)
+            && existing.account == fresh.account
+            && existing.app_id == fresh.app_id
+            && existing.direction == fresh.direction
+            && existing.fingerprint == fresh.fingerprint
+        {
+            return Ok(existing);
+        }
+        Ok(fresh)
+    }
+
     pub(crate) fn backup_receipt(&self) -> Option<&BackupReceipt> {
         self.backup.as_ref()
+    }
+
+    pub(crate) fn attach_backup(&mut self, receipt: BackupReceipt) {
+        self.backup = Some(receipt);
+    }
+
+    pub(crate) fn mark_committed(&mut self, cloud_name: String, target_sha: String) {
+        self.committed.insert(cloud_name, target_sha);
+    }
+
+    pub(crate) fn has_committed(&self) -> bool {
+        !self.committed.is_empty()
     }
 
     pub(crate) fn is_committed(&self, cloud_name: &str, target_sha: &str) -> bool {
@@ -921,6 +937,7 @@ impl RetryJournal {
     /// Execute (or idempotently retry) a Cloud-wins conflict resolution.
     /// Creates and verifies a recoverable local backup BEFORE fetching or
     /// modifying any target file; aborts fail-closed if backup fails.
+    #[cfg(test)]
     pub(crate) fn execute_cloud_wins(
         &mut self,
         backup_root: &Path,
@@ -998,6 +1015,7 @@ impl RetryJournal {
 
     /// Execute (or idempotently retry) a Local-wins conflict resolution without
     /// duplicating uploads or commits for already-committed files.
+    #[cfg(test)]
     pub(crate) fn execute_local_wins(
         &mut self,
         items: &[PlannedTransfer],

@@ -1013,6 +1013,30 @@ impl Client {
         self.send_with_review(cmd, Some(report.review.clone().unwrap_or_default()));
     }
 
+    /// Answer a reviewed cloud conflict using an explicit [`cloud::ConflictChoice`]
+    /// (including [`cloud::ConflictChoice::PerFile`]). `ConflictChoice::Cancel` is a no-op.
+    pub fn resolve_cloud_choice(
+        &self,
+        report: &model::CloudReport,
+        install_dir: PathBuf,
+        choice: cloud::ConflictChoice,
+        then_launch: Option<LaunchArgs>,
+    ) {
+        let (keep_local, keep_cloud) = match choice {
+            cloud::ConflictChoice::Cancel => return,
+            cloud::ConflictChoice::KeepLocal => (
+                report.conflicts.iter().map(|c| c.name.clone()).collect(),
+                Vec::new(),
+            ),
+            cloud::ConflictChoice::KeepCloud => (
+                Vec::new(),
+                report.conflicts.iter().map(|c| c.name.clone()).collect(),
+            ),
+            cloud::ConflictChoice::PerFile { keep_local, keep_cloud } => (keep_local, keep_cloud),
+        };
+        self.resolve_cloud(report, install_dir, keep_local, keep_cloud, then_launch);
+    }
+
     fn send_with_review(&self, cmd: Command, review: Option<Arc<()>>) {
         match &self.tx {
             ClientTx::Engine(tx, inbox) => {

@@ -73,7 +73,7 @@ pub(super) fn scope(t: &Target, storage: &Storage) -> Result<String, &'static st
         let _ = meta;
     }
     parts.push(vec![u8::from(t.steam_root.is_some()), u8::from(t.prefix_user.is_some())]);
-    parts.push(serde_json::to_vec(&t.config.as_ref().map(|c| &c.save_files)).map_err(|_| PAUSED)?);
+    parts.push(serde_json::to_vec(&t.config.as_ref().map(|c| (&c.save_files, &c.root_overrides))).map_err(|_| PAUSED)?);
     Ok(digest(&parts.iter().map(Vec::as_slice).collect::<Vec<_>>()))
 }
 
@@ -168,8 +168,7 @@ fn watch_folders(t: &Target) -> Result<Storage, &'static str> {
     }
     let mut dirs = std::collections::BTreeSet::from([t.remote_dir()]);
     for rule in t.config.iter().flat_map(|c| &c.save_files) {
-        let Some(base) = t.root_dir(&rule.root) else { continue };
-        let sub = t.expand(&super::rule_dir(&rule.path));
+        let Some((base, sub)) = t.rule_local_base_and_sub(rule) else { continue };
         dirs.insert(base.clone());
         // scan_folder skips a missing intermediate component. We still
         // need the closest existing parent for first-run mount checks.
@@ -1102,7 +1101,9 @@ mod cloud_ownership {
                 path: "saves".into(),
                 pattern: "*.sav".into(),
                 recursive: false,
+                platforms: vec![],
             }],
+            root_overrides: vec![],
         };
         let target_a = Target {
             app_id: 42,
@@ -1164,6 +1165,7 @@ mod cloud_ownership {
             quota: 1024 * 1024,
             max_files: 32,
             save_files: vec![],
+            root_overrides: vec![],
         };
         let auto_cloud_only = model::CloudConfig {
             quota: 0,
@@ -1173,12 +1175,15 @@ mod cloud_ownership {
                 path: "saves".into(),
                 pattern: "*.sav".into(),
                 recursive: false,
+                platforms: vec![],
             }],
+            root_overrides: vec![],
         };
         let empty_cfg = model::CloudConfig {
             quota: 0,
             max_files: 0,
             save_files: vec![],
+            root_overrides: vec![],
         };
 
         assert!(supports_cloud(Some(&supported)));
@@ -1279,6 +1284,7 @@ mod cloud_ownership {
             quota: 4096,
             max_files: 16,
             save_files: vec![],
+            root_overrides: vec![],
         };
         let mut guard = SyncScopeGuard::new(A, true, []);
         let target_a = Target {
@@ -1469,6 +1475,7 @@ mod cloud_ownership {
             quota: 4096,
             max_files: 16,
             save_files: vec![],
+            root_overrides: vec![],
         };
         let target = Target {
             app_id: 440,
@@ -1569,6 +1576,7 @@ mod cloud_ownership {
                 quota: 0,
                 max_files: 0,
                 save_files: vec![],
+                root_overrides: vec![],
             }),
             ..none_target
         };

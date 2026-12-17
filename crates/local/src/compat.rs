@@ -380,10 +380,19 @@ pub fn prefix_dir(install_dir: &Path, app: AppId) -> Option<PathBuf> {
 }
 
 /// The Windows user folder inside a game's Proton prefix, where its saves
-/// go (`…/pfx/drive_c/users/steamuser`), if the prefix exists.
+/// go (`…/pfx/drive_c/users/steamuser`).
+///
+/// Resolves deterministically pre-launch as soon as the game's library
+/// `steamapps` directory (or `compatdata/<app>`) exists, so initial Steam Cloud
+/// downloads can stage saves before Proton initializes the prefix on first run.
 pub fn prefix_user_dir(install_dir: &Path, app: AppId) -> Option<PathBuf> {
-    let dir = compat_data(install_dir, app)?.join("pfx").join("drive_c").join("users").join("steamuser");
-    dir.is_dir().then_some(dir)
+    let data = compat_data(install_dir, app)?;
+    let dir = data.join("pfx").join("drive_c").join("users").join("steamuser");
+    if dir.is_dir() {
+        return Some(dir);
+    }
+    let steamapps = data.parent()?.parent()?;
+    (data.is_dir() || steamapps.is_dir()).then_some(dir)
 }
 
 #[cfg(test)]
@@ -702,6 +711,21 @@ mod tests {
         let second = tools.iter().find(|t| t.name == "WineCellar-Proton-10-arm64").expect("standalone Wine Cellar tool");
         assert!(second.is_wine_cellar());
         assert!(second.is_arm64());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefix_user_dir_resolves_deterministically_pre_launch() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-prefix-prelaunch-{}-{nonce}", std::process::id()));
+        let install_dir = root.join("steamapps").join("common").join("TUNIC");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let expected = root.join("steamapps").join("compatdata").join("553420").join("pfx").join("drive_c").join("users").join("steamuser");
+        // Prefix does not exist yet, but steamapps does -> deterministic path returned.
+        assert_eq!(prefix_user_dir(&install_dir, 553420), Some(expected));
+        // Non-existent library root returns None.
+        let missing = root.join("missing-lib").join("steamapps").join("common").join("TUNIC");
+        assert_eq!(prefix_user_dir(&missing, 553420), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

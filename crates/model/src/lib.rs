@@ -148,6 +148,9 @@ pub struct CloudConfig {
     pub max_files: u32,
     /// Auto-Cloud: folders the game saves into by itself.
     pub save_files: Vec<SaveRule>,
+    /// Cross-platform root remappings from `ufs.rootoverrides`.
+    #[serde(default)]
+    pub root_overrides: Vec<RootOverride>,
 }
 
 /// One Auto-Cloud rule: files matching `pattern` under `root`/`path`.
@@ -158,6 +161,39 @@ pub struct SaveRule {
     pub path: String,
     pub pattern: String,
     pub recursive: bool,
+    /// Target OSes this rule applies to (lowercase, e.g. `["windows"]`, `["linux"]`, `["all"]`).
+    /// Empty means all platforms.
+    #[serde(default)]
+    pub platforms: Vec<String>,
+}
+
+/// One path rewrite inside a Steam Cloud `ufs.rootoverrides` entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathTransform {
+    #[serde(default)]
+    pub find: String,
+    #[serde(default)]
+    pub replace: String,
+}
+
+/// One cross-platform root remapping from `ufs.rootoverrides`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootOverride {
+    /// Source root name (e.g. "WinMyDocuments").
+    pub root: String,
+    /// Target OS this override applies to (lowercase, e.g. "linux", "windows", "macos").
+    pub os: String,
+    /// Comparison operator (typically "="; empty treated as "=").
+    #[serde(default)]
+    pub os_compare: String,
+    /// Replacement root name (e.g. "LinuxXdgDataHome").
+    pub use_instead: String,
+    /// Optional path prefix prepended after remapping the root.
+    #[serde(default)]
+    pub add_path: String,
+    /// Ordered find/replace path transforms applied to the relative path.
+    #[serde(default)]
+    pub path_transforms: Vec<PathTransform>,
 }
 
 /// What a Steam Cloud sync did, or found.

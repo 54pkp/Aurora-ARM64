@@ -523,6 +523,15 @@ impl Library {
             if backups.exists() && w::button(ui, t, Some(icons::FOLDER), t!("Backups of replaced saves"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 local::open_folder(&backups);
             }
+            if let Some(receipt) = client::cloud::latest_backup(app, ctx.state.steam_id)
+                && ready
+                && w::button(ui, t, Some(icons::REFRESH), t!("Restore last rollback backup"), w::Kind::Ghost, w::Size::Sm).clicked()
+            {
+                match client::cloud::restore_from_backup(&receipt) {
+                    Ok(outcome) => ctx.toast(t!("Restored {n} local save files from rollback backup.", n = outcome.restored_files)),
+                    Err(err) => ctx.toast(t!("Could not restore rollback backup: {err}", err = err)),
+                }
+            }
             if let Some(summary) = notice {
                 ui.label(w::text(summary, 12.5, t.away));
             } else if let Some(r) = &report {

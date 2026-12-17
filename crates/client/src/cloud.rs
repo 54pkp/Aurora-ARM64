@@ -22,6 +22,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod review;
 pub(crate) mod ownership;
 pub(crate) use review::Review;
+pub use review::{
+    BackupEntry, BackupReceipt, ConflictChoice, RestoreOutcome, restore_from_backup,
+};
 
 /// What to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,10 +59,29 @@ impl Target {
         (self.steam_id & 0xFFFF_FFFF) as u32
     }
 
+    /// Derive the effective OS for rule/rootoverride selection from existing
+    /// fields (`prefix_user` indicates a Windows build running under Proton on Linux).
+    fn build_os(&self) -> &'static str {
+        if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else if self.prefix_user.is_some() {
+            "windows"
+        } else {
+            "linux"
+        }
+    }
+
+    /// Steam's `<Steam>/userdata/<account>` directory (`SteamUserBaseStorage`).
+    fn user_base_storage_dir(&self) -> PathBuf {
+        let root = self.steam_root.clone().unwrap_or_else(|| crate::store::config_dir().join("steam"));
+        root.join("userdata").join(self.account().to_string())
+    }
+
     /// Where API-saved files live.
     fn remote_dir(&self) -> PathBuf {
-        let root = self.steam_root.clone().unwrap_or_else(|| crate::store::config_dir().join("steam"));
-        root.join("userdata").join(self.account().to_string()).join(self.app_id.to_string()).join("remote")
+        self.user_base_storage_dir().join(self.app_id.to_string()).join("remote")
     }
 
     /// Folder for a Steam root name like "WinMyDocuments" or "%GameInstall%".
@@ -67,19 +89,25 @@ impl Target {
         let key = root.trim_matches('%').to_lowercase();
         // A Proton game: Windows folders are inside its prefix.
         if let Some(u) = &self.prefix_user {
-            let sub = match key.as_str() {
-                "winmydocuments" => Some("Documents"),
-                "winappdatalocal" => Some("AppData/Local"),
-                "winappdataroaming" => Some("AppData/Roaming"),
-                "winappdatalocallow" => Some("AppData/LocalLow"),
-                "winsavedgames" => Some("Saved Games"),
-                "winpictures" => Some("Pictures"),
-                "winvideos" => Some("Videos"),
-                "winmusic" => Some("Music"),
-                _ => None,
-            };
-            if let Some(sub) = sub {
-                return Some(u.join(sub));
+            match key.as_str() {
+                "winmydocuments" => return Some(u.join("Documents")),
+                "winappdatalocal" => return Some(u.join("AppData/Local")),
+                "winappdataroaming" => return Some(u.join("AppData/Roaming")),
+                "winappdatalocallow" => return Some(u.join("AppData/LocalLow")),
+                "winsavedgames" => return Some(u.join("Saved Games")),
+                "winpictures" => return Some(u.join("Pictures")),
+                "winvideos" => return Some(u.join("Videos")),
+                "winmusic" => return Some(u.join("Music")),
+                "winpublicdocuments" => {
+                    return u.parent().map(|users| users.join("Public").join("Documents"));
+                }
+                "winprogramdata" => {
+                    return u
+                        .parent()
+                        .and_then(|users| users.parent())
+                        .map(|drive_c| drive_c.join("ProgramData"));
+                }
+                _ => {}
             }
         }
         let user = directories::UserDirs::new();
@@ -88,6 +116,7 @@ impl Target {
         Some(match key.as_str() {
             "gameinstall" => self.install_dir.clone(),
             "steamclouddocuments" => self.remote_dir(),
+            "steamuserbasestorage" => self.user_base_storage_dir(),
             "winmydocuments" if cfg!(target_os = "windows") => user.as_ref()?.document_dir()?.to_path_buf(),
             "winappdatalocal" if cfg!(target_os = "windows") => base.as_ref()?.data_local_dir().to_path_buf(),
             "winappdataroaming" if cfg!(target_os = "windows") => base.as_ref()?.data_dir().to_path_buf(),
@@ -96,6 +125,14 @@ impl Target {
             "winpictures" if cfg!(target_os = "windows") => user.as_ref()?.picture_dir()?.to_path_buf(),
             "winvideos" if cfg!(target_os = "windows") => user.as_ref()?.video_dir()?.to_path_buf(),
             "winmusic" if cfg!(target_os = "windows") => user.as_ref()?.audio_dir()?.to_path_buf(),
+            "winprogramdata" if cfg!(target_os = "windows") => {
+                std::env::var_os("PROGRAMDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            }
+            "winpublicdocuments" if cfg!(target_os = "windows") => {
+                std::env::var_os("PUBLIC")
+                    .map(|p| PathBuf::from(p).join("Documents"))
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\Documents"))
+            }
             // Steam's Linux roots, for native Linux games.
             "linuxhome" if cfg!(target_os = "linux") => home?,
             "linuxxdgdatahome" if cfg!(target_os = "linux") => base.as_ref()?.data_dir().to_path_buf(),
@@ -114,6 +151,45 @@ impl Target {
     /// Steam's placeholders in Auto-Cloud paths.
     fn expand(&self, path: &str) -> String {
         path.replace("{64BitSteamID}", &self.steam_id.to_string()).replace("{Steam3AccountID}", &self.account().to_string())
+    }
+
+    fn root_override_for(&self, root: &str) -> Option<&model::RootOverride> {
+        let cfg = self.config.as_ref()?;
+        let target_os = self.build_os();
+        let canonical = canonical_root(root);
+        cfg.root_overrides.iter().find(|ov| {
+            if !canonical_root(&ov.root).eq_ignore_ascii_case(&canonical) {
+                return false;
+            }
+            let cmp = ov.os_compare.trim();
+            if cmp == "!=" {
+                !ov.os.eq_ignore_ascii_case(target_os)
+            } else {
+                ov.os.eq_ignore_ascii_case(target_os)
+            }
+        })
+    }
+
+    pub(super) fn rule_local_base_and_sub(&self, rule: &model::SaveRule) -> Option<(PathBuf, String)> {
+        let target_os = self.build_os();
+        let expanded_rule = rule_dir(&self.expand(&rule.path));
+        if let Some(ov) = self.root_override_for(&rule.root) {
+            let base = self.root_dir(&ov.use_instead)?;
+            let transformed = apply_path_transforms(&expanded_rule, &ov.path_transforms);
+            let add = rule_dir(&self.expand(&ov.add_path));
+            let sub = join_rule_paths(&add, &transformed);
+            return Some((base, sub));
+        }
+        if !rule.platforms.is_empty()
+            && !rule
+                .platforms
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("all") || p.eq_ignore_ascii_case(target_os))
+        {
+            return None;
+        }
+        let base = self.root_dir(&rule.root)?;
+        Some((base, expanded_rule))
     }
 
     fn resolve_cloud_target(&self, name: &str) -> Option<(PathBuf, Vec<String>)> {
@@ -142,7 +218,7 @@ impl Target {
         if !canonical_root(raw_root).eq_ignore_ascii_case(&canonical_root(&rule.root)) {
             return None;
         }
-        let base = self.root_dir(&rule.root)?;
+        let (base, local_sub) = self.rule_local_base_and_sub(rule)?;
         safe_rel_segments(after_root)?;
         let segs = safe_rel_segments(&self.expand(after_root))?;
         let rule_sub = rule_dir(&self.expand(&rule.path));
@@ -161,8 +237,12 @@ impl Target {
         if !glob(&rule.pattern, file_name) {
             return None;
         }
-        let mut out_segs = rule_segs;
-        out_segs.extend_from_slice(&segs[out_segs.len()..]);
+        let mut out_segs = if local_sub.is_empty() {
+            Vec::new()
+        } else {
+            safe_rel_segments(&local_sub)?
+        };
+        out_segs.extend_from_slice(&segs[rule_segs.len()..]);
         Some((base, out_segs))
     }
 
@@ -186,9 +266,9 @@ impl Target {
             }
         }
         for rule in self.config.iter().flat_map(|c| c.save_files.iter()) {
-            let Some(base) = self.root_dir(&rule.root) else { continue };
-            let sub = self.expand(&rule_dir(&rule.path));
-            let Some(dir) = scan_folder(&base, &sub)? else { continue };
+            let Some((base, local_sub)) = self.rule_local_base_and_sub(rule) else { continue };
+            let Some(dir) = scan_folder(&base, &local_sub)? else { continue };
+            let cloud_sub = rule_dir(&rule.path);
             for file in walk(&dir, rule.recursive, true)? {
                 let Some(fname) = file.file_name().and_then(|n| n.to_str()) else { continue };
                 if !glob(&rule.pattern, fname) {
@@ -196,8 +276,8 @@ impl Target {
                 }
                 let Ok(rel) = file.strip_prefix(&dir) else { continue };
                 let mut name = format!("%{}%", canonical_root(&rule.root));
-                if !sub.is_empty() {
-                    name.push_str(&rule_dir(&rule.path));
+                if !cloud_sub.is_empty() {
+                    name.push_str(&cloud_sub);
                     name.push('/');
                 }
                 name.push_str(&slashes(rel));
@@ -205,6 +285,37 @@ impl Target {
             }
         }
         Ok(out)
+    }
+}
+
+fn apply_path_transforms(path: &str, transforms: &[model::PathTransform]) -> String {
+    let mut cur = rule_dir(path);
+    for t in transforms {
+        let find = rule_dir(&t.find);
+        let replace = rule_dir(&t.replace);
+        if find.is_empty() {
+            continue;
+        }
+        if cur.eq_ignore_ascii_case(&find) {
+            cur = replace;
+        } else if cur.len() > find.len()
+            && cur.is_char_boundary(find.len())
+            && cur[..find.len()].eq_ignore_ascii_case(&find)
+            && cur.as_bytes().get(find.len()) == Some(&b'/')
+        {
+            let rest = &cur[find.len() + 1..];
+            cur = join_rule_paths(&replace, rest);
+        }
+    }
+    cur
+}
+
+fn join_rule_paths(a: &str, b: &str) -> String {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => a.to_string(),
+        (true, false) => b.to_string(),
+        (false, false) => format!("{a}/{b}"),
     }
 }
 
@@ -257,12 +368,33 @@ struct Storage(Vec<(PathBuf, std::fs::Metadata)>);
 impl Storage {
     fn capture(t: &Target) -> std::io::Result<Self> {
         let mut roots = Vec::new();
-        for path in std::iter::once(&t.install_dir).chain(&t.steam_root).chain(&t.prefix_user) {
+        for path in std::iter::once(&t.install_dir).chain(&t.steam_root) {
             let meta = std::fs::metadata(path)?;
             if !meta.is_dir() {
                 return Err(std::io::ErrorKind::NotADirectory.into());
             }
             roots.push((path.clone(), meta));
+        }
+        // A Proton prefix may not exist yet before the game's first launch.
+        // Anchor to the prefix itself when present, or its nearest existing
+        // ancestor directory so the underlying storage volume is still bound.
+        if let Some(prefix) = &t.prefix_user {
+            let mut bound = false;
+            for ancestor in prefix.ancestors() {
+                match std::fs::metadata(ancestor) {
+                    Ok(meta) if meta.is_dir() => {
+                        roots.push((ancestor.to_path_buf(), meta));
+                        bound = true;
+                        break;
+                    }
+                    Ok(_) => return Err(std::io::ErrorKind::NotADirectory.into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            if !bound {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
         }
         Ok(Self(roots))
     }
@@ -459,6 +591,7 @@ fn canonical_root(root: &str) -> String {
     match root.trim_matches('%').to_lowercase().as_str() {
         "gameinstall" => "GameInstall".into(),
         "steamclouddocuments" => "SteamCloudDocuments".into(),
+        "steamuserbasestorage" => "SteamUserBaseStorage".into(),
         "winmydocuments" => "WinMyDocuments".into(),
         "winappdatalocal" => "WinAppDataLocal".into(),
         "winappdataroaming" => "WinAppDataRoaming".into(),
@@ -467,6 +600,8 @@ fn canonical_root(root: &str) -> String {
         "winpictures" => "WinPictures".into(),
         "winvideos" => "WinVideos".into(),
         "winmusic" => "WinMusic".into(),
+        "winprogramdata" => "WinProgramData".into(),
+        "winpublicdocuments" => "WinPublicDocuments".into(),
         "linuxhome" => "LinuxHome".into(),
         "linuxxdgdatahome" => "LinuxXdgDataHome".into(),
         "linuxxdgconfighome" => "LinuxXdgConfigHome".into(),
@@ -708,6 +843,7 @@ fn create_rollback_dir(base: &Path, stamp: u64) -> Result<PathBuf, String> {
 
 /// Every confirmed overwrite target requires a matching rollback copy.
 /// Only an empty plan may return without creating a backup directory.
+#[cfg(test)]
 pub(crate) fn backup_files_before_overwrite<'a>(
     base: &Path,
     stamp: u64,
@@ -763,6 +899,41 @@ fn backup_into(dir: &Path, name: &str, path: &Path) -> Result<PathBuf, String> {
 /// Timestamped pre-overwrite rollback backups under Aurora's local data dir.
 pub fn backups_dir(app_id: AppId) -> PathBuf {
     crate::store::local_data_dir().join("cloud-backups").join(app_id.to_string())
+}
+
+/// Find the most recent verified atomic pre-overwrite rollback backup for `app_id`
+/// (scoped to `account` when `account != 0`).
+pub fn latest_backup(app_id: AppId, account: u64) -> Option<BackupReceipt> {
+    let base = backups_dir(app_id);
+    let entries = std::fs::read_dir(&base).ok()?;
+    let mut receipts: Vec<BackupReceipt> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let path = e.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return None;
+            }
+            let receipt = BackupReceipt::load(&path).ok()?;
+            if account != 0 && receipt.account != account {
+                return None;
+            }
+            Some(receipt)
+        })
+        .collect();
+    receipts.sort_by(|a, b| {
+        b.timestamp
+            .cmp(&a.timestamp)
+            .then_with(|| b.backup_dir.cmp(&a.backup_dir))
+    });
+    receipts.into_iter().next()
+}
+
+/// Restore the most recent verified atomic rollback backup for `app_id` (and `account`).
+pub fn restore_latest_backup(app_id: AppId, account: u64) -> Result<RestoreOutcome, String> {
+    let receipt = latest_backup(app_id, account)
+        .ok_or_else(|| "No verified rollback backup found for this game.".to_string())?;
+    restore_from_backup(&receipt)
 }
 
 struct RemoteFile {
@@ -884,8 +1055,11 @@ fn decide(local: Option<&str>, remote: Option<&str>, last: Option<&str>) -> Plan
 
 // A list-only check before deletion leaves no last-sync record. A
 // tombstone is still evidence that this is not a brand new local slot.
-fn needs_upload_review(mode: Mode, plan: Plan, shared: bool, tombstone: bool) -> bool {
-    matches!(mode, Mode::Sync | Mode::Upload) && plan == Plan::Upload && (shared || tombstone)
+// Keep upload-review classification mode-invariant across Check/Download/Upload/Sync
+// so local-only files never jump between `transfers` and `files` when resolving a
+// conflict (eliminating the `review_changed` trap).
+fn needs_upload_review(_mode: Mode, plan: Plan, shared: bool, tombstone: bool) -> bool {
+    plan == Plan::Upload && (shared || tombstone)
 }
 
 fn hash_local(path: &Path) -> std::io::Result<(String, u64)> {
@@ -1004,9 +1178,177 @@ pub(crate) async fn sync_guarded(
     report
 }
 
+#[derive(Clone, Copy)]
+enum CloudTransport<'a> {
+    Live(&'a Connection),
+    MockLocal(&'a Path),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct MockRemoteEntry {
+    raw: String,
+    sha: String,
+    time: u64,
+    size: u64,
+}
+
+/// Strictly validate an `AURORA_CLOUD_MOCK_DIR` path: must canonicalize strictly
+/// inside `/tmp/` (rejecting symlinks, `..` traversal, or `/tmp` itself).
+pub fn validate_mock_cloud_dir(raw: &Path) -> Option<PathBuf> {
+    if raw.as_os_str().is_empty() || !raw.is_absolute() {
+        return None;
+    }
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let tmp_canon = std::fs::canonicalize(Path::new("/tmp")).ok()?;
+        let canon = match std::fs::symlink_metadata(raw) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    return None;
+                }
+                std::fs::canonicalize(raw).ok()?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let parent = raw.parent()?;
+                let leaf = raw.file_name()?;
+                let p_meta = std::fs::symlink_metadata(parent).ok()?;
+                if is_symlink_or_reparse(&p_meta) || !p_meta.is_dir() {
+                    return None;
+                }
+                std::fs::canonicalize(parent).ok()?.join(leaf)
+            }
+            Err(_) => return None,
+        };
+        if canon == tmp_canon || !canon.starts_with(&tmp_canon) {
+            return None;
+        }
+        Some(canon)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = raw;
+        None
+    }
+}
+
+fn mock_app_dir(root: &Path, app_id: AppId) -> PathBuf {
+    root.join("remote").join(app_id.to_string())
+}
+
+fn mock_load_remote(root: &Path, app_id: AppId) -> Result<Vec<MockRemoteEntry>, String> {
+    let index = mock_app_dir(root, app_id).join("index.json");
+    match std::fs::read(&index) {
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|e| format!("Invalid mock cloud index: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("Could not read mock cloud index: {e}")),
+    }
+}
+
+fn mock_save_remote(root: &Path, app_id: AppId, entries: &[MockRemoteEntry]) -> Result<(), String> {
+    let dir = mock_app_dir(root, app_id);
+    crate::store::ensure_private_dir(&dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(entries).map_err(|e| e.to_string())?;
+    crate::store::write_private(&dir.join("index.json"), &bytes).map_err(|e| e.to_string())
+}
+
+/// Stateful isolated mock-Cloud session for `--demo --separate` + `AURORA_CLOUD_MOCK_DIR=/tmp/...`.
+/// Routes directly through production `sync_reviewed_inner` with 0 Steam CM RPCs and 0 VDF touch.
+pub struct MockCloudSession {
+    root: PathBuf,
+    reviews: HashMap<AppId, Review>,
+}
+
+impl MockCloudSession {
+    /// Construct a session only if `raw_dir` passes strict `/tmp/` validation.
+    pub fn new(raw_dir: &Path) -> Option<Self> {
+        let root = validate_mock_cloud_dir(raw_dir)?;
+        Some(Self { root, reviews: HashMap::new() })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Execute a full production `sync_reviewed` pass against the isolated `/tmp/...` mock store.
+    pub async fn sync(
+        &mut self,
+        t: &Target,
+        mode: Mode,
+        keep_local: &[String],
+        keep_cloud: &[String],
+        receipt: Option<&std::sync::Arc<()>>,
+    ) -> CloudReport {
+        let previous = self.reviews.remove(&t.app_id);
+        let mut review = Review::new(t, previous, receipt);
+        let claim = Ok(crate::offline::Claim::Absent);
+        let mut report = sync_reviewed_inner(
+            CloudTransport::MockLocal(&self.root),
+            t,
+            mode,
+            keep_local,
+            keep_cloud,
+            &|| true,
+            &mut review,
+            &claim,
+            false,
+        )
+        .await;
+        if let Some(published) = review.publish(&mut report) {
+            self.reviews.insert(t.app_id, published);
+        }
+        report
+    }
+
+    /// Convenience entrypoint for `--demo --separate` where `Client::from_sender`
+    /// delivers `Command::CloudSync` without an out-of-band receipt channel.
+    pub async fn sync_demo(
+        &mut self,
+        t: &Target,
+        mode: Mode,
+        keep_local: &[String],
+        keep_cloud: &[String],
+    ) -> CloudReport {
+        let receipt = if !keep_local.is_empty() || !keep_cloud.is_empty() {
+            self.reviews.get(&t.app_id).map(|r| r.receipt())
+        } else {
+            None
+        };
+        self.sync(t, mode, keep_local, keep_cloud, receipt.as_ref()).await
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_reviewed(
     conn: &Connection,
+    t: &Target,
+    mode: Mode,
+    keep_local: &[String],
+    keep_cloud: &[String],
+    valid: &(dyn Fn() -> bool + Sync),
+    review: &mut Review,
+    claim: &Result<crate::offline::Claim, &'static str>,
+    automatic: bool,
+) -> CloudReport {
+    sync_reviewed_inner(
+        CloudTransport::Live(conn),
+        t,
+        mode,
+        keep_local,
+        keep_cloud,
+        valid,
+        review,
+        claim,
+        automatic,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_reviewed_inner(
+    transport: CloudTransport<'_>,
     t: &Target,
     mode: Mode,
     keep_local: &[String],
@@ -1040,58 +1382,85 @@ pub(crate) async fn sync_reviewed(
         return report;
     }
     // What's in the cloud.
-    let list: CCloudGetAppFileChangelistResponse = match conn
-        .call("Cloud.GetAppFileChangelist#1", &CCloudGetAppFileChangelistRequest { appid: Some(t.app_id), synced_change_number: Some(0) })
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            report.errors.push((String::new(), format!("Couldn't reach Steam Cloud: {e}")));
-            return report;
-        }
-    };
-    if list.is_only_delta() {
-        return ownership::pause(report, ownership::PAUSED);
-    }
     let mut unavailable: HashMap<String, Vec<Tombstone>> = HashMap::new();
     let mut remote: HashMap<String, RemoteFile> = HashMap::new();
-    for f in &list.files {
-        let prefix = match f.path_prefix_index {
-            Some(i) => match list.path_prefixes.get(i as usize) {
-                Some(prefix) => prefix.as_str(),
-                None => return ownership::pause(report, ownership::PAUSED),
-            },
-            None => "",
-        };
-        let name = format!("{prefix}{}", f.file_name());
-        let key = clean_name(&name);
-        if f.persist_state() != ECloudStoragePersistState::KECloudStoragePersistStatePersisted {
-            unavailable.entry(key).or_default().push(Tombstone {
-                raw: name,
-                state: f.persist_state(),
-                time: f.time_stamp,
-                size: f.raw_file_size,
-                sha: f.sha_file.clone(),
-            });
-            continue;
+    match transport {
+        CloudTransport::Live(conn) => {
+            let list: CCloudGetAppFileChangelistResponse = match conn
+                .call("Cloud.GetAppFileChangelist#1", &CCloudGetAppFileChangelistRequest { appid: Some(t.app_id), synced_change_number: Some(0) })
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    report.errors.push((String::new(), format!("Couldn't reach Steam Cloud: {e}")));
+                    return report;
+                }
+            };
+            if list.is_only_delta() {
+                return ownership::pause(report, ownership::PAUSED);
+            }
+            for f in &list.files {
+                let prefix = match f.path_prefix_index {
+                    Some(i) => match list.path_prefixes.get(i as usize) {
+                        Some(prefix) => prefix.as_str(),
+                        None => return ownership::pause(report, ownership::PAUSED),
+                    },
+                    None => "",
+                };
+                let name = format!("{prefix}{}", f.file_name());
+                let key = clean_name(&name);
+                if f.persist_state() != ECloudStoragePersistState::KECloudStoragePersistStatePersisted {
+                    unavailable.entry(key).or_default().push(Tombstone {
+                        raw: name,
+                        state: f.persist_state(),
+                        time: f.time_stamp,
+                        size: f.raw_file_size,
+                        sha: f.sha_file.clone(),
+                    });
+                    continue;
+                }
+                let file = RemoteFile { raw: name, sha: hex(f.sha_file()), time: f.time_stamp(), size: f.raw_file_size() as u64 };
+                if let Err(reason) = insert_remote(&mut remote, key, file) {
+                    return ownership::pause(report, reason);
+                }
+                report.cloud_bytes += f.raw_file_size() as u64;
+            }
+            report.cloud_files = remote.len() as u32;
+            report.files = remote.iter().map(|(name, r)| model::CloudFile { raw: r.raw.clone(), name: name.clone(), size: r.size, time: r.time }).collect();
+            report.files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            if revoked(&mut report, valid) {
+                return report;
+            }
+            if let Ok(q) = conn.call::<_, CCloudClientGetAppQuotaUsageResponse>("Cloud.ClientGetAppQuotaUsage#1", &CCloudClientGetAppQuotaUsageRequest { appid: Some(t.app_id) }).await {
+                if q.max_num_bytes() > 0 {
+                    report.quota_bytes = q.max_num_bytes();
+                }
+                report.cloud_bytes = report.cloud_bytes.max(q.existing_bytes());
+            }
         }
-        let file = RemoteFile { raw: name, sha: hex(f.sha_file()), time: f.time_stamp(), size: f.raw_file_size() as u64 };
-        if let Err(reason) = insert_remote(&mut remote, key, file) {
-            return ownership::pause(report, reason);
+        CloudTransport::MockLocal(mock_root) => {
+            let entries = match mock_load_remote(mock_root, t.app_id) {
+                Ok(e) => e,
+                Err(e) => {
+                    report.errors.push((String::new(), e));
+                    return report;
+                }
+            };
+            for entry in entries {
+                let key = clean_name(&entry.raw);
+                let file = RemoteFile { raw: entry.raw, sha: entry.sha, time: entry.time, size: entry.size };
+                if let Err(reason) = insert_remote(&mut remote, key, file) {
+                    return ownership::pause(report, reason);
+                }
+                report.cloud_bytes += entry.size;
+            }
+            report.cloud_files = remote.len() as u32;
+            report.files = remote.iter().map(|(name, r)| model::CloudFile { raw: r.raw.clone(), name: name.clone(), size: r.size, time: r.time }).collect();
+            report.files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            if report.quota_bytes == 0 {
+                report.quota_bytes = 10 * 1024 * 1024;
+            }
         }
-        report.cloud_bytes += f.raw_file_size() as u64;
-    }
-    report.cloud_files = remote.len() as u32;
-    report.files = remote.iter().map(|(name, r)| model::CloudFile { raw: r.raw.clone(), name: name.clone(), size: r.size, time: r.time }).collect();
-    report.files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    if revoked(&mut report, valid) {
-        return report;
-    }
-    if let Ok(q) = conn.call::<_, CCloudClientGetAppQuotaUsageResponse>("Cloud.ClientGetAppQuotaUsage#1", &CCloudClientGetAppQuotaUsageRequest { appid: Some(t.app_id) }).await {
-        if q.max_num_bytes() > 0 {
-            report.quota_bytes = q.max_num_bytes();
-        }
-        report.cloud_bytes = report.cloud_bytes.max(q.existing_bytes());
     }
 
     if revoked(&mut report, valid) {
@@ -1257,9 +1626,29 @@ pub(crate) async fn sync_reviewed(
             Err(reason) => return ownership::pause(report, reason),
         }
     }
-    match review.decide(mode, keep_local, keep_cloud) {
-        review::Decision::Inspect => { if !report.conflicts.is_empty() { return report; } }
-        review::Decision::Refresh => {
+    let resolution = if keep_local.is_empty() && keep_cloud.is_empty() {
+        match review.decide(mode, keep_local, keep_cloud) {
+            review::Decision::Inspect => review::ResolutionPlan::Inspect,
+            review::Decision::Refresh => review::ResolutionPlan::Refresh,
+            review::Decision::Apply => review::ResolutionPlan::Apply {
+                keep_local: Vec::new(),
+                keep_cloud: Vec::new(),
+            },
+        }
+    } else {
+        let choice = ConflictChoice::PerFile {
+            keep_local: keep_local.to_vec(),
+            keep_cloud: keep_cloud.to_vec(),
+        };
+        review.resolve_choice(mode, &choice)
+    };
+    match resolution {
+        review::ResolutionPlan::Cancelled | review::ResolutionPlan::Inspect => {
+            if !report.conflicts.is_empty() {
+                return report;
+            }
+        }
+        review::ResolutionPlan::Refresh => {
             // Removal or convergence can turn a conflict into an ordinary
             // upload/download. Even then, never apply the stale answer.
             report.review_changed = true;
@@ -1268,16 +1657,19 @@ pub(crate) async fn sync_reviewed(
             }
             return report;
         }
-        review::Decision::Apply => {
-            if local_only.iter().any(|(name, _, _, _)| !keep_local.contains(name)) {
+        review::ResolutionPlan::Apply {
+            keep_local: resolved_local,
+            keep_cloud: resolved_cloud,
+        } => {
+            if local_only.iter().any(|(name, _, _, _)| !resolved_local.contains(name)) {
                 return ownership::pause(report, ownership::LOCAL_ONLY);
             }
             uploads.extend(local_only);
             for (name, path, remote, sha, local_size) in conflicts {
-                if keep_local.contains(name) {
+                if resolved_local.contains(name) {
                     // Use exactly the cloud name that was shown and rechecked.
                     uploads.push((remote.raw.clone(), path.clone(), sha, local_size));
-                } else {
+                } else if resolved_cloud.contains(name) {
                     downloads.push((name, path, remote, Some(sha)));
                 }
             }
@@ -1301,10 +1693,28 @@ pub(crate) async fn sync_reviewed(
         report.errors.push(error);
         return report;
     }
-    if batch_ready(&report) {
-        // Before overwriting any local save, copy every local file slated for
-        // replacement into a single timestamped rollback backup directory under
-        // Aurora's local data dir. If backup fails, abort before touching disk.
+    if batch_ready(&report) && !downloads.is_empty() {
+        // Before overwriting any local save, create a verifiable atomic rollback
+        // backup (with SHA-1 manifest.json) tracked by an idempotent RetryJournal.
+        // If backup fails, abort fail-closed before touching any target save.
+        let planned_downloads: Vec<review::PlannedTransfer> = downloads
+            .iter()
+            .map(|(_, path, remote, _)| review::PlannedTransfer {
+                cloud_name: remote.raw.clone(),
+                local_path: (*path).clone(),
+                target_sha: remote.sha.clone(),
+            })
+            .collect();
+        let backup_base = backups_dir(t.app_id);
+        let journal_path = backup_base.join("retry-download-journal.json");
+        let mut journal = review::RetryJournal::load_or_new(
+            &journal_path,
+            t.steam_id,
+            t.app_id,
+            review::RetryDirection::CloudWins,
+            &planned_downloads,
+        )
+        .ok();
         let overwrite_targets: Vec<(String, PathBuf, String)> = downloads
             .iter()
             .filter_map(|(_, path, remote, local_sha)| {
@@ -1319,27 +1729,63 @@ pub(crate) async fn sync_reviewed(
             if revoked(&mut report, valid) {
                 return report;
             }
-            let backup_base = backups_dir(t.app_id);
-            let backup_res = tokio::task::spawn_blocking(move || {
-                backup_files_before_overwrite(
-                    &backup_base,
-                    stamp,
-                    overwrite_targets.iter().map(|(name, path, sha)| (name.as_str(), path.as_path(), sha.as_str())),
-                )
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r);
-            match backup_res {
-                Ok(dir) => {
-                    if let Some(dir) = &dir {
-                        tracing::info!("backed up local saves for app {} to {}", t.app_id, dir.display());
-                    }
-                    dir.is_some()
-                }
-                Err(e) => {
-                    report.errors.push((String::new(), format!("Could not back up local saves before overwriting: {e}")));
+            if let Some(existing_receipt) = journal.as_ref().and_then(|j| j.backup_receipt()) {
+                if let Err(e) = existing_receipt.verify() {
+                    report.errors.push((String::new(), format!("Existing rollback backup failed verification: {e}")));
                     return report;
+                }
+                true
+            } else if journal.as_ref().is_some_and(|j| j.has_committed()) {
+                true
+            } else {
+                let backup_root = backup_base.clone();
+                let account = t.steam_id;
+                let app_id = t.app_id;
+                let expected_hashes: Vec<(String, String)> = overwrite_targets
+                    .iter()
+                    .map(|(name, _, sha)| (clean_name(name), sha.clone()))
+                    .collect();
+                let backup_res = tokio::task::spawn_blocking(move || {
+                    let receipt = review::create_atomic_backup(
+                        &backup_root,
+                        account,
+                        app_id,
+                        stamp,
+                        overwrite_targets.iter().map(|(name, path, _)| (name.as_str(), path.as_path())),
+                    )?;
+                    if let Some(ref r) = receipt {
+                        for (clean, expected) in &expected_hashes {
+                            let matched = r.entries.iter().any(|e| &e.cloud_name == clean && &e.sha1 == expected);
+                            if !matched {
+                                let _ = std::fs::remove_dir_all(&r.backup_dir);
+                                return Err("save changed during sync".into());
+                            }
+                        }
+                    }
+                    Ok(receipt)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                match backup_res {
+                    Ok(Some(receipt)) => {
+                        tracing::info!(
+                            "backed up {} local save(s) for app {} to {}",
+                            receipt.entries.len(),
+                            t.app_id,
+                            receipt.backup_dir.display()
+                        );
+                        if let Some(j) = journal.as_mut() {
+                            j.attach_backup(receipt);
+                            let _ = j.save(&journal_path);
+                        }
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(e) => {
+                        report.errors.push((String::new(), format!("Could not back up local saves before overwriting: {e}")));
+                        return report;
+                    }
                 }
             }
         } else {
@@ -1349,9 +1795,26 @@ pub(crate) async fn sync_reviewed(
             if revoked(&mut report, valid) {
                 return report;
             }
+            if journal.as_ref().is_some_and(|j| j.is_committed(&remote.raw, &remote.sha)) {
+                report.downloaded += 1;
+                snap.record(t, name.clone(), remote.sha.clone());
+                continue;
+            }
             let already_backed_up = pre_backed_up && local_sha.is_some();
-            match download(conn, t, remote, path, stamp, local_sha.as_deref(), already_backed_up, valid, &storage).await {
+            let dl_res = match transport {
+                CloudTransport::Live(conn) => {
+                    download(conn, t, remote, path, stamp, local_sha.as_deref(), already_backed_up, valid, &storage).await
+                }
+                CloudTransport::MockLocal(mock_root) => {
+                    download_mock_local(mock_root, t, remote, path, stamp, local_sha.as_deref(), already_backed_up, valid, &storage).await
+                }
+            };
+            match dl_res {
                 Ok(sha) => {
+                    if let Some(j) = journal.as_mut() {
+                        j.mark_committed(remote.raw.clone(), sha.clone());
+                        let _ = j.save(&journal_path);
+                    }
                     report.downloaded += 1;
                     snap.record(t, name.clone(), sha);
                 }
@@ -1361,23 +1824,67 @@ pub(crate) async fn sync_reviewed(
                 }
             }
         }
+        if journal.as_ref().is_some_and(|j| j.is_complete(&planned_downloads)) {
+            let _ = std::fs::remove_file(&journal_path);
+        }
     }
     if !uploads.is_empty() && batch_ready(&report) && valid() {
-        let lost = std::sync::atomic::AtomicBool::new(false);
-        let allowed = || upload_allowed(&lost, valid, || storage.verify().is_ok());
-        let result = upload(conn, t, &uploads, &allowed).await;
-        if lost.load(std::sync::atomic::Ordering::Relaxed) {
-            report.errors.push((String::new(), SCAN_FAILED.into()));
-            return report;
-        }
-        match result {
-            Ok(done) => {
-                for (name, sha) in done {
+        let planned_uploads: Vec<review::PlannedTransfer> = uploads
+            .iter()
+            .map(|(name, path, sha, _)| review::PlannedTransfer {
+                cloud_name: name.clone(),
+                local_path: path.clone(),
+                target_sha: sha.clone(),
+            })
+            .collect();
+        let upload_journal_path = backups_dir(t.app_id).join("retry-upload-journal.json");
+        let mut upload_journal = review::RetryJournal::load_or_new(
+            &upload_journal_path,
+            t.steam_id,
+            t.app_id,
+            review::RetryDirection::LocalWins,
+            &planned_uploads,
+        )
+        .ok();
+        let pending_uploads: Vec<(String, PathBuf, String, u64)> = uploads
+            .into_iter()
+            .filter(|(name, _, sha, _)| {
+                if upload_journal.as_ref().is_some_and(|j| j.is_committed(name, sha)) {
                     report.uploaded += 1;
-                    snap.record(t, clean_name(&name), sha);
+                    snap.record(t, clean_name(name), sha.clone());
+                    false
+                } else {
+                    true
                 }
+            })
+            .collect();
+        if !pending_uploads.is_empty() {
+            let lost = std::sync::atomic::AtomicBool::new(false);
+            let allowed = || upload_allowed(&lost, valid, || storage.verify().is_ok());
+            let result = match transport {
+                CloudTransport::Live(conn) => upload(conn, t, &pending_uploads, &allowed).await,
+                CloudTransport::MockLocal(mock_root) => upload_mock_local(mock_root, t, &pending_uploads, &allowed).await,
+            };
+            if lost.load(std::sync::atomic::Ordering::Relaxed) {
+                report.errors.push((String::new(), SCAN_FAILED.into()));
+                return report;
             }
-            Err(e) => report.errors.push((String::new(), e)),
+            match result {
+                Ok(done) => {
+                    for (name, sha) in done {
+                        if let Some(j) = upload_journal.as_mut() {
+                            j.mark_committed(name.clone(), sha.clone());
+                            let _ = j.save(&upload_journal_path);
+                        }
+                        report.uploaded += 1;
+                        snap.record(t, clean_name(&name), sha);
+                    }
+                }
+                Err(e) => report.errors.push((String::new(), e)),
+            }
+        }
+        if upload_journal.as_ref().is_some_and(|j| j.is_complete(&planned_uploads)) {
+            let _ = std::fs::remove_file(&upload_journal_path);
         }
     }
     if !revoked(&mut report, valid) && mode != Mode::Check {
@@ -1391,6 +1898,103 @@ pub(crate) async fn sync_reviewed(
     }
     report.finished = now();
     report
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_mock_local(
+    mock_root: &Path,
+    t: &Target,
+    remote: &RemoteFile,
+    path: &Path,
+    stamp: u64,
+    original: Option<&str>,
+    pre_backed_up: bool,
+    valid: &(dyn Fn() -> bool + Sync),
+    storage: &Storage,
+) -> Result<String, String> {
+    still_allowed(valid)?;
+    let name = remote.raw.as_str();
+    let clean = clean_name(name);
+    let (base, segs) = t.resolve_cloud_target(&clean).ok_or_else(|| "Cloud file is not allowed by save rules".to_string())?;
+    let expected = resolve_under_root(&base, &segs).ok_or_else(|| "Cloud file path traverses a symlink".to_string())?;
+    if expected != path {
+        return Err("Cloud file target path mismatch".into());
+    }
+    let blob_path = mock_app_dir(mock_root, t.app_id).join("blobs").join(&remote.sha);
+    let data = tokio::task::spawn_blocking(move || std::fs::read(&blob_path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Mock cloud blob missing: {e}"))?;
+    let sha = sha1(&data);
+    if hex(&sha) != remote.sha {
+        return Err("Mock cloud blob failed SHA-1 verification".into());
+    }
+    verify_destination(path, original).await?;
+    storage.verify()?;
+    still_allowed(valid)?;
+    if !pre_backed_up {
+        backup(t, name, path, stamp)?;
+    }
+    storage.verify()?;
+    still_allowed(valid)?;
+    let verified = prepare_parent_under_root(&base, &segs)?;
+    let mut tmp = cloud_temp(verified.parent().ok_or("missing cloud target parent")?).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut tmp, &data).map_err(|e| e.to_string())?;
+    still_allowed(valid)?;
+    if resolve_under_root(&base, &segs).as_deref() != Some(path) {
+        return Err("save changed during sync".into());
+    }
+    let file = if original.is_some() {
+        verify_destination(&verified, original).await?;
+        storage.verify()?;
+        still_allowed(valid)?;
+        tmp.persist(&verified)
+    } else {
+        storage.verify()?;
+        still_allowed(valid)?;
+        tmp.persist_noclobber(&verified)
+    }
+    .map_err(|e| e.to_string())?;
+    if remote.time > 0 {
+        let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(remote.time));
+    }
+    Ok(hex(&sha))
+}
+
+async fn upload_mock_local(
+    mock_root: &Path,
+    t: &Target,
+    files: &[(String, PathBuf, String, u64)],
+    valid: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<(String, String)>, String> {
+    still_allowed(valid)?;
+    let mut entries = mock_load_remote(mock_root, t.app_id)?;
+    let blobs_dir = mock_app_dir(mock_root, t.app_id).join("blobs");
+    crate::store::ensure_private_dir(&blobs_dir).map_err(|e| e.to_string())?;
+    let mut done = Vec::with_capacity(files.len());
+    for (name, path, expected_sha, size) in files {
+        still_allowed(valid)?;
+        let p = path.clone();
+        let exp = expected_sha.clone();
+        let sz = *size;
+        let (data, sha) = tokio::task::spawn_blocking(move || read_for_upload(&p, &exp, sz))
+            .await
+            .map_err(|e| e.to_string())??;
+        let sha_hex = hex(&sha);
+        crate::store::write_private(&blobs_dir.join(&sha_hex), &data).map_err(|e| e.to_string())?;
+        let ts = now();
+        let key = clean_name(name);
+        entries.retain(|e| clean_name(&e.raw) != key);
+        entries.push(MockRemoteEntry {
+            raw: name.clone(),
+            sha: sha_hex.clone(),
+            time: ts,
+            size: data.len() as u64,
+        });
+        done.push((name.clone(), sha_hex));
+    }
+    mock_save_remote(mock_root, t.app_id, &entries)?;
+    Ok(done)
 }
 
 async fn bounded_body(mut response: reqwest::Response, limit: u64) -> Result<Vec<u8>, String> {
@@ -2028,6 +2632,7 @@ mod cloud_policy {
             quota: 1024 * 1024,
             max_files: 16,
             save_files: vec![],
+            root_overrides: vec![],
         };
         let base_target = Target {
             app_id: 440,
@@ -2043,7 +2648,7 @@ mod cloud_policy {
         // 1) App without ufs config (None or empty) -> quiet skip, zero network/conflicts/uploads.
         for cfg in [
             None,
-            Some(CloudConfig { quota: 0, max_files: 0, save_files: vec![] }),
+            Some(CloudConfig { quota: 0, max_files: 0, save_files: vec![], root_overrides: vec![] }),
         ] {
             let unsupported = Target { config: cfg, ..base_target.clone() };
             let report = sync_guarded(
@@ -2309,8 +2914,9 @@ mod tests {
             config: Some(CloudConfig {
                 quota: 1000, max_files: 10,
                 save_files: ["bad/../dir", "slots/{Steam3AccountID}"].map(|path| model::SaveRule {
-                    root: "GameInstall".into(), path: path.into(), pattern: "*".into(), recursive: true,
+                    root: "GameInstall".into(), path: path.into(), pattern: "*".into(), recursive: true, platforms: vec![],
                 }).to_vec(),
+                root_overrides: vec![],
             }),
         };
         let api = t.remote_dir();
@@ -2344,8 +2950,9 @@ mod tests {
             config: Some(CloudConfig {
                 quota: 1000, max_files: 10,
                 save_files: vec![model::SaveRule {
-                    root: "GameInstall".into(), path: "linked/slots".into(), pattern: "*".into(), recursive: false,
+                    root: "GameInstall".into(), path: "linked/slots".into(), pattern: "*".into(), recursive: false, platforms: vec![],
                 }],
+                root_overrides: vec![],
             }),
         };
         assert!(t.scan_local().unwrap().is_empty());
@@ -2361,12 +2968,11 @@ mod tests {
     #[test]
     fn deleted_slot_without_snapshot_requires_review() {
         let plan = decide(Some("local"), None, None);
-        for mode in [Mode::Sync, Mode::Upload] {
+        for mode in [Mode::Check, Mode::Download, Mode::Sync, Mode::Upload] {
             assert!(needs_upload_review(mode, plan, false, true));
             assert!(needs_upload_review(mode, plan, true, false));
             assert!(!needs_upload_review(mode, plan, false, false));
         }
-        assert!(!needs_upload_review(Mode::Check, plan, false, true));
         assert_eq!(decide(Some("local"), None, Some("old")), Plan::Skip);
     }
 
@@ -2392,7 +2998,8 @@ mod tests {
         let cfg = CloudConfig {
             quota: 1000,
             max_files: 10,
-            save_files: vec![model::SaveRule { root: "GameInstall".into(), path: "saves".into(), pattern: "*.sav".into(), recursive: false }],
+            save_files: vec![model::SaveRule { root: "GameInstall".into(), path: "saves".into(), pattern: "*.sav".into(), recursive: false, platforms: vec![] }],
+            root_overrides: vec![],
         };
         let t = Target { app_id: 10, steam_id: 76561197960265729, install_dir: PathBuf::from("C:/Games/X"), steam_root: Some(PathBuf::from("C:/Steam")), config: Some(cfg), cell_id: 0, prefix_user: None };
         assert_eq!(t.local_path("%GameInstall%saves/a.sav").unwrap(), PathBuf::from("C:/Games/X").join("saves").join("a.sav"));
@@ -2419,7 +3026,7 @@ mod tests {
         assert!(t_none.local_path("../escape.dat").is_none());
         assert!(t_none.local_path("").is_none());
 
-        let t_empty = base_target(Some(CloudConfig { quota: 1000, max_files: 10, save_files: vec![] }));
+        let t_empty = base_target(Some(CloudConfig { quota: 1000, max_files: 10, save_files: vec![], root_overrides: vec![] }));
         assert!(t_empty.local_path("%GameInstall%saves/a.sav").is_none());
 
         // Configured rules: enforce canonical root, rule_dir prefix, recursive flag, and glob pattern.
@@ -2427,9 +3034,10 @@ mod tests {
             quota: 1000,
             max_files: 10,
             save_files: vec![
-                model::SaveRule { root: "GameInstall".into(), path: "Saves/{Steam3AccountID}".into(), pattern: "*.sav".into(), recursive: false },
-                model::SaveRule { root: "GameInstall".into(), path: "Profiles".into(), pattern: "*.cfg".into(), recursive: true },
+                model::SaveRule { root: "GameInstall".into(), path: "Saves/{Steam3AccountID}".into(), pattern: "*.sav".into(), recursive: false, platforms: vec![] },
+                model::SaveRule { root: "GameInstall".into(), path: "Profiles".into(), pattern: "*.cfg".into(), recursive: true, platforms: vec![] },
             ],
+            root_overrides: vec![],
         };
         let t_ruled = base_target(Some(cfg));
         assert_eq!(
@@ -2495,7 +3103,8 @@ mod tests {
             config: Some(CloudConfig {
                 quota: 1000,
                 max_files: 10,
-                save_files: vec![model::SaveRule { root: "GameInstall".into(), path: "saves".into(), pattern: "*.sav".into(), recursive: false }],
+                save_files: vec![model::SaveRule { root: "GameInstall".into(), path: "saves".into(), pattern: "*.sav".into(), recursive: false, platforms: vec![] }],
+                root_overrides: vec![],
             }),
             cell_id: 0,
             prefix_user: None,
@@ -2631,5 +3240,87 @@ mod tests {
                 &backup_base, 1_767_225_601, [("symlink.sav", sym.as_path(), profile_sha.as_str())],
             ).is_err());
         }
+    }
+
+    #[test]
+    fn root_overrides_and_extended_roots_resolve_cleanly() {
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        let steam = root.path().join("steam");
+        let pfx_user = root.path().join("pfx/drive_c/users/steamuser");
+        std::fs::create_dir_all(game.join("remapped/slots")).unwrap();
+        std::fs::write(game.join("remapped/slots/save1.sav"), b"v1").unwrap();
+
+        let target_os = if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "linux"
+        };
+        let cfg = CloudConfig {
+            quota: 4096,
+            max_files: 16,
+            save_files: vec![model::SaveRule {
+                root: "WinMyDocuments".into(),
+                path: "My Games/Demo".into(),
+                pattern: "*.sav".into(),
+                recursive: false,
+                platforms: vec!["windows".into()],
+            }],
+            root_overrides: vec![model::RootOverride {
+                root: "WinMyDocuments".into(),
+                os: target_os.into(),
+                os_compare: "=".into(),
+                use_instead: "GameInstall".into(),
+                add_path: "remapped".into(),
+                path_transforms: vec![model::PathTransform {
+                    find: "My Games/Demo".into(),
+                    replace: "slots".into(),
+                }],
+            }],
+        };
+        let t = Target {
+            app_id: 70300,
+            steam_id: 76561197960265729,
+            install_dir: game.clone(),
+            steam_root: Some(steam.clone()),
+            config: Some(cfg),
+            cell_id: 0,
+            prefix_user: None,
+        };
+        let scanned = t.scan_local().unwrap();
+        assert_eq!(
+            scanned.get("%WinMyDocuments%My Games/Demo/save1.sav"),
+            Some(&game.join("remapped/slots/save1.sav"))
+        );
+        assert_eq!(
+            t.local_path("%WinMyDocuments%My Games/Demo/save1.sav"),
+            Some(game.join("remapped/slots/save1.sav"))
+        );
+        assert_eq!(
+            t.root_dir("SteamUserBaseStorage"),
+            Some(steam.join("userdata").join("1"))
+        );
+
+        let mut proton = t;
+        proton.prefix_user = Some(pfx_user);
+        assert_eq!(
+            proton.root_dir("WinProgramData"),
+            Some(root.path().join("pfx/drive_c/ProgramData"))
+        );
+        assert_eq!(
+            proton.root_dir("WinPublicDocuments"),
+            Some(root.path().join("pfx/drive_c/users/Public/Documents"))
+        );
+    }
+
+    #[test]
+    fn mock_cloud_dir_rejects_traversal_and_outside_tmp() {
+        assert!(validate_mock_cloud_dir(Path::new("")).is_none());
+        assert!(validate_mock_cloud_dir(Path::new("relative/path")).is_none());
+        assert!(validate_mock_cloud_dir(Path::new("/tmp/../etc")).is_none());
+        assert!(validate_mock_cloud_dir(Path::new("/tmp")).is_none());
+        assert!(validate_mock_cloud_dir(Path::new("/var/home/armada")).is_none());
     }
 }

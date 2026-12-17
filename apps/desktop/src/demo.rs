@@ -3,9 +3,51 @@
 
 use client::Event;
 use model::{
-    ChatGroup, ChatGroupMember, ChatMessage, ChatRole, ChatRoleActions, ChatRoomChannel, GroupInviteInfo, GroupInviteLink, GroupInviteRef, GroupMessage,
-    GroupServerMessage, MessageReaction, OwnedApp, Persona, PersonaState, Relationship, steam_id_to_account,
+    AppId, ChatGroup, ChatGroupMember, ChatMessage, ChatRole, ChatRoleActions, ChatRoomChannel, CloudConfig, GroupInviteInfo, GroupInviteLink, GroupInviteRef, GroupMessage,
+    GroupServerMessage, MessageReaction, OwnedApp, Persona, PersonaState, Relationship, SaveRule, steam_id_to_account,
 };
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Return the validated `AURORA_CLOUD_MOCK_DIR` path ONLY when `--separate` is
+/// explicitly present on `argv` AND the canonicalized path is strictly inside `/tmp/`.
+/// Never touches official Steam VDFs or live Steam CM endpoints.
+pub fn mock_cloud_dir() -> Option<PathBuf> {
+    if !std::env::args().any(|a| a == "--separate") {
+        return None;
+    }
+    let raw = std::env::var_os("AURORA_CLOUD_MOCK_DIR")?;
+    client::cloud::validate_mock_cloud_dir(Path::new(&raw))
+}
+
+/// Whether the strictly gated `--demo --separate` + `AURORA_CLOUD_MOCK_DIR=/tmp/...`
+/// isolated mock-Cloud harness is active in this process.
+pub fn mock_cloud_active() -> bool {
+    mock_cloud_dir().is_some()
+}
+
+fn load_mock_cloud_configs(mock_root: &Path) -> HashMap<AppId, CloudConfig> {
+    let path = mock_root.join("apps.json");
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<HashMap<AppId, CloudConfig>>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn default_mock_cloud_config() -> CloudConfig {
+    CloudConfig {
+        quota: 10 * 1024 * 1024,
+        max_files: 64,
+        save_files: vec![SaveRule {
+            root: "GameInstall".into(),
+            path: "saves".into(),
+            pattern: "*".into(),
+            recursive: true,
+            platforms: vec![],
+        }],
+        root_overrides: vec![],
+    }
+}
 
 pub fn events(local: &local::LocalState) -> Vec<Event> {
     const BASE: u64 = 76561197960265728;
@@ -31,6 +73,23 @@ pub fn events(local: &local::LocalState) -> Vec<Event> {
     if let Some(a) = apps.iter_mut().find(|a| a.app_id == 413150) {
         let depot = |id, os: &str, size| model::DepotInfo { id, os: os.into(), manifests: vec![("public".into(), 1, size)], ..Default::default() };
         a.depots = vec![depot(413151, "windows", 640_000_000), depot(413153, "linux", 655_000_000)];
+    }
+    if let Some(mock_root) = mock_cloud_dir() {
+        let custom = load_mock_cloud_configs(&mock_root);
+        for a in &mut apps {
+            if let Some(cfg) = custom.get(&a.app_id) {
+                a.cloud = Some(cfg.clone());
+            } else if local.games.iter().any(|g| g.app_id == a.app_id) {
+                a.cloud = Some(default_mock_cloud_config());
+            }
+        }
+        for (&app_id, cfg) in &custom {
+            if !apps.iter().any(|a| a.app_id == app_id) {
+                let mut entry = app(app_id, &format!("Mock Cloud App {app_id}"));
+                entry.cloud = Some(cfg.clone());
+                apps.push(entry);
+            }
+        }
     }
 
     let friends = [
@@ -759,6 +818,18 @@ pub fn spawn(rt: &tokio::runtime::Handle, local: &local::LocalState, sink: clien
             _ => None,
         })
         .unwrap_or_default();
+    let app_configs: HashMap<AppId, CloudConfig> = initial
+        .iter()
+        .find_map(|e| match e {
+            Event::Apps(apps) => Some(
+                apps.iter()
+                    .filter_map(|a| Some((a.app_id, a.cloud.clone()?)))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut mock_cloud = mock_cloud_dir().and_then(|d| client::cloud::MockCloudSession::new(&d));
     let mut demo_edit = demo_profile_edit();
     for e in initial {
         sink(e);
@@ -770,6 +841,24 @@ pub fn spawn(rt: &tokio::runtime::Handle, local: &local::LocalState, sink: clien
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         while let Some(cmd) = rx.recv().await {
             match cmd {
+                Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch } => {
+                    if let Some(session) = mock_cloud.as_mut() {
+                        sink(Event::CloudSyncing { app_id });
+                        let steam_root = session.root().join("steam-userdata");
+                        let _ = std::fs::create_dir_all(&steam_root);
+                        let target = client::cloud::Target {
+                            app_id,
+                            steam_id: me,
+                            install_dir,
+                            steam_root: Some(steam_root),
+                            config: app_configs.get(&app_id).cloned().or_else(|| Some(default_mock_cloud_config())),
+                            cell_id: 0,
+                            prefix_user: None,
+                        };
+                        let report = session.sync_demo(&target, mode, &keep_local, &keep_cloud).await;
+                        sink(Event::CloudReport { report, held_launch: then_launch });
+                    }
+                }
                 Command::SendMessage { to, text } => {
                     let parsed = model::chat::parse_message(&text);
                     sink(Event::Message(ChatMessage {
