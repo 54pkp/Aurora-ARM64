@@ -54,6 +54,10 @@ pub(crate) enum Plan {
     /// The launcher is already on its home workspace as its only view; make
     /// it fullscreen again.
     ShowHome { home: String },
+    /// The launcher is already fullscreen on the active home workspace, but
+    /// Sway left it unfocused (`focused != true`). Re-focus and enforce
+    /// fullscreen so Aurora Home does not remain stranded without focus.
+    FocusHome { home: String },
     /// The launcher is restored, visible to the user, or changed by someone
     /// else. Stop watching it.
     Done,
@@ -430,7 +434,7 @@ impl Pair {
         let home = locate_home(root, &self.home);
         let on_home = home.as_ref().is_some_and(|h| h.workspace["id"] == launcher_ws["id"]);
         if on_home {
-            return self.plan_home(launcher);
+            return self.plan_home(launcher, &focus);
         }
         if launcher_name != PARK {
             // The launcher was moved elsewhere (or its workspace was renamed).
@@ -474,14 +478,27 @@ impl Pair {
         Plan::Move { from: PARK.to_owned(), to }
     }
 
-    fn plan_home(&self, launcher: Located<'_>) -> Plan {
+    fn plan_home(&self, launcher: Located<'_>, focus: &Focus<'_>) -> Plan {
         let workspace = launcher.workspace;
         if !sole_view(workspace, self.launcher) {
             // Other windows share the home workspace; leave them alone.
             return Plan::Done;
         }
+        let on_focused_workspace = focus.workspace["id"] == workspace["id"];
         if launcher.view["fullscreen_mode"] == 1 {
-            return Plan::Done;
+            if launcher.view["focused"] == true || !on_focused_workspace {
+                return Plan::Done;
+            }
+            if !eligible_known_launcher(launcher.view)
+                || launcher.view["shell"] != "xdg_shell"
+                || !launcher.view["window"].is_null()
+            {
+                return Plan::Done;
+            }
+            let Some(home) = workspace["name"].as_str().filter(|name| safe_name(name)).map(str::to_owned) else {
+                return Plan::Done;
+            };
+            return Plan::FocusHome { home };
         }
         if restorable_launcher(launcher.view) != Some(self.launcher) {
             return Plan::Done;
@@ -833,7 +850,17 @@ mod tests {
         assert_eq!(pair.restore_command("9001; exit", "1"), None);
         assert_eq!(pair.plan(&on_home(false, false)), Plan::ShowHome { home: "1".into() });
         assert_eq!(pair.plan(&on_home(true, true)), Plan::Done);
+        assert_eq!(pair.plan(&on_home(true, false)), Plan::FocusHome { home: "1".into() });
         assert_eq!(pair.plan(&on_home(false, true)), Plan::ShowHome { home: "1".into() });
+
+        // Background fullscreen on home while the user is on workspace 2 remains Done.
+        let mut bg_launcher = view(LAUNCHER.id, LAUNCHER.pid, "SteamInRust", false, false, 0, 1);
+        bg_launcher["rect"] = rect();
+        let bg_home = workspace(3, "1", false, vec![bg_launcher], vec![]);
+        let other = view(20, 401, "Other", true, true, 0, 0);
+        let second = workspace(11, "2", false, vec![other], vec![]);
+        let bg_tree = root(vec![output("DSI-1", "2", vec![bg_home, second])]);
+        assert_eq!(pair.plan(&bg_tree), Plan::Done);
     }
 
     #[test]

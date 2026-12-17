@@ -30,6 +30,17 @@ pub(super) struct Process {
     console: bool,
 }
 
+#[cfg(test)]
+impl Process {
+    pub(super) fn test_game(scope: &str, started: u64) -> Self {
+        Self {
+            scope: scope.to_owned(),
+            started,
+            console: false,
+        }
+    }
+}
+
 fn launch_scope(cgroup: &str, launcher: u32) -> Option<&str> {
     if launcher < 2 || cgroup.len() > 4096 {
         return None;
@@ -278,6 +289,16 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 return None;
             }
             "focus" => {
+                let is_console = self
+                    .mapped
+                    .get(&view.id)
+                    .is_some_and(|w| w.view == view && w.process.console);
+                if is_console || is_transient_or_placeholder_focus(window) {
+                    // Preserve `launcher_focused` across transient/console/1x1
+                    // focus bounces so the real game window still restores
+                    // fullscreen when it receives focus right after.
+                    return None;
+                }
                 let from_launcher = std::mem::take(&mut self.launcher_focused);
                 if from_launcher && window["fullscreen_mode"] == 0 {
                     if let Some(w) = self.mapped.get_mut(&view.id).filter(|w| w.view == view)
@@ -452,7 +473,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         }
         let mut views = Vec::new();
         scene_all(root, None, &mut views)?;
-        if views.len() != 2 {
+        if views.len() < 2 {
             return None;
         }
         let (workspace, _) = *views.first()?;
@@ -481,8 +502,13 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     return None;
                 }
                 launcher = true;
-            } else if key == game && target.is_none() && (eligible(view) || eligible_xwayland_game(view)) {
+            } else if key == game
+                && target.is_none()
+                && (eligible_known_game(view) || eligible_known_xwayland_game(view))
+            {
                 target = Some(view);
+            } else if is_harmless_refocus_companion(self, view, key, &main.process.scope) {
+                continue;
             } else {
                 return None;
             }
@@ -668,6 +694,39 @@ fn eligible_known_launcher(v: &Value) -> bool {
     eligible_inner(v, true)
 }
 
+/// Refocusing an already-tracked game window must not be blocked if XWayland or
+/// Proton set `_NET_WM_STATE_DEMANDS_ATTENTION` (`urgent=true`) while backgrounded.
+fn eligible_known_game(v: &Value) -> bool {
+    eligible_inner(v, true)
+}
+
+fn is_transient_or_placeholder_focus(v: &Value) -> bool {
+    if is_placeholder_surface(v) {
+        return true;
+    }
+    let p = &v["window_properties"];
+    p.is_object()
+        && (p["transient_for"].as_u64().is_some()
+            || matches!(p["window_type"].as_str(), Some("dialog" | "splash" | "utility" | "notification")))
+}
+
+fn is_harmless_refocus_companion<F: Fn(u32) -> Option<Process>>(
+    watch: &Watch<F>,
+    view: &Value,
+    key: View,
+    game_scope: &str,
+) -> bool {
+    if view["fullscreen_mode"] != 0 {
+        return false;
+    }
+    if is_placeholder_surface(view) {
+        return true;
+    }
+    watch
+        .still_owned(key)
+        .is_some_and(|w| w.process.console && w.process.scope == game_scope)
+}
+
 fn raw_size(value: &Value) -> Option<(u64, u64)> {
     Some((value["width"].as_u64()?, value["height"].as_u64()?))
 }
@@ -713,10 +772,10 @@ fn is_steam_handoff_class(v: &Value) -> bool {
     !id.is_empty() && id != "0" && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn eligible_xwayland_game(v: &Value) -> bool {
+fn eligible_xwayland_game_inner(v: &Value, allow_urgent: bool) -> bool {
     if !matches!(v["type"].as_str(), Some("con" | "floating_con"))
         || v["sticky"] == true
-        || v["urgent"] == true
+        || (!allow_urgent && v["urgent"] == true)
         || v["fullscreen_mode"] != 0
         || v["shell"] != "xwayland"
     {
@@ -729,12 +788,20 @@ fn eligible_xwayland_game(v: &Value) -> bool {
         && (p["window_type"].is_null() || p["window_type"] == "normal")
 }
 
+fn eligible_xwayland_game(v: &Value) -> bool {
+    eligible_xwayland_game_inner(v, false)
+}
+
+fn eligible_known_xwayland_game(v: &Value) -> bool {
+    eligible_xwayland_game_inner(v, true)
+}
+
 fn scene_all<'a>(v: &'a Value, mut workspace: Option<&'a Value>, found: &mut Vec<(&'a Value, &'a Value)>) -> Option<()> {
     if v["type"] == "workspace" {
         workspace = Some(v);
     }
     if !v["pid"].is_null() || v["shell"].is_string() || v["window"].is_number() {
-        if found.len() >= 3 {
+        if found.len() >= 4 {
             return None;
         }
         found.push((workspace?, v));
@@ -966,5 +1033,144 @@ mod robustness_tests {
             }]
         });
         assert_eq!(watch.select(&floating_tree, why, now), Some(GAME));
+    }
+
+    #[test]
+    fn select_refocus_game_allows_urgent_preserves_launcher_focus_and_tolerates_companions() {
+        const CONSOLE: View = View { id: 217, pid: 202 };
+        const PLACEHOLDER: View = View { id: 218, pid: 203 };
+        let now = Instant::now();
+        let mut watch = Watch::new(APP, |pid| {
+            if pid == GAME.pid {
+                Some(Process {
+                    scope: "app.slice/app-aurora-game42-57.scope".to_string(),
+                    started: pid as u64,
+                    console: false,
+                })
+            } else if pid == CONSOLE.pid {
+                Some(Process {
+                    scope: "app.slice/app-aurora-game42-57.scope".to_string(),
+                    started: pid as u64,
+                    console: true,
+                })
+            } else {
+                None
+            }
+        });
+
+        // Map game fullscreen + conhost.exe companion.
+        assert_eq!(
+            watch.event(
+                &json!({
+                    "change": "new",
+                    "container": {"id": GAME.id, "pid": GAME.pid, "shell": "xwayland", "fullscreen_mode": 1}
+                }),
+                now,
+            ),
+            None
+        );
+        let _ = watch.event(
+            &json!({
+                "change": "new",
+                "container": {"id": CONSOLE.id, "pid": CONSOLE.pid, "shell": "xwayland", "fullscreen_mode": 0}
+            }),
+            now,
+        );
+
+        // User opens Aurora -> launcher gains focus.
+        assert_eq!(
+            watch.event(
+                &json!({
+                    "change": "focus",
+                    "container": {"id": LAUNCHER.id, "pid": LAUNCHER.pid, "fullscreen_mode": 0}
+                }),
+                now,
+            ),
+            None
+        );
+
+        // Transient 1x1 placeholder and conhost.exe focus bounces must NOT clear launcher_focused.
+        assert_eq!(
+            watch.event(
+                &json!({
+                    "change": "focus",
+                    "container": {
+                        "id": PLACEHOLDER.id, "pid": PLACEHOLDER.pid, "shell": "xwayland",
+                        "fullscreen_mode": 0, "rect": {"width": 1, "height": 1}, "geometry": {"width": 1, "height": 1}
+                    }
+                }),
+                now,
+            ),
+            None
+        );
+        assert_eq!(
+            watch.event(
+                &json!({
+                    "change": "focus",
+                    "container": {"id": CONSOLE.id, "pid": CONSOLE.pid, "shell": "xwayland", "fullscreen_mode": 0}
+                }),
+                now,
+            ),
+            None
+        );
+
+        // Real game receives focus -> RefocusGame still triggers.
+        let why = watch
+            .event(
+                &json!({
+                    "change": "focus",
+                    "container": {"id": GAME.id, "pid": GAME.pid, "shell": "xwayland", "fullscreen_mode": 0}
+                }),
+                now,
+            )
+            .expect("expected RefocusGame after transient/console bounces");
+        assert_eq!(why, Reason::RefocusGame { game: GAME });
+
+        // Scene has urgent=true on the game + 1x1 placeholder + conhost.exe companion.
+        let tree_with_companions = json!({
+            "type": "workspace", "output": "DSI-1", "rect": {"width": 1920, "height": 1080},
+            "nodes": [
+                {
+                    "pid": APP, "id": LAUNCHER.id, "type": "con", "app_id": "SteamInRust",
+                    "shell": "xdg_shell", "focused": false, "visible": true, "fullscreen_mode": 0
+                },
+                {
+                    "pid": CONSOLE.pid, "id": CONSOLE.id, "type": "con",
+                    "shell": "xwayland", "focused": false, "visible": true, "fullscreen_mode": 0,
+                    "rect": {"width": 640, "height": 400}, "geometry": {"width": 640, "height": 400}
+                }
+            ],
+            "floating_nodes": [
+                {
+                    "pid": GAME.pid, "id": GAME.id, "type": "floating_con",
+                    "shell": "xwayland", "focused": true, "visible": true, "urgent": true,
+                    "fullscreen_mode": 0,
+                    "window_properties": {
+                        "class": "steam_app_553420",
+                        "instance": "steam_app_553420",
+                        "transient_for": null,
+                        "window_role": "",
+                        "window_type": "normal"
+                    },
+                    "rect": {"width": 1280, "height": 720},
+                    "geometry": {"width": 1280, "height": 720}
+                },
+                {
+                    "pid": PLACEHOLDER.pid, "id": PLACEHOLDER.id, "type": "floating_con",
+                    "shell": "xwayland", "focused": false, "visible": true, "fullscreen_mode": 0,
+                    "rect": {"width": 1, "height": 1}, "geometry": {"width": 1, "height": 1}
+                }
+            ]
+        });
+        assert_eq!(watch.select(&tree_with_companions, why, now), Some(GAME));
+
+        // An unrelated third window still rejects refocus.
+        let mut with_stranger = tree_with_companions.clone();
+        with_stranger["floating_nodes"][1] = json!({
+            "pid": 999, "id": 999, "type": "floating_con",
+            "shell": "xdg_shell", "focused": false, "visible": true, "fullscreen_mode": 0,
+            "rect": {"width": 800, "height": 600}, "geometry": {"width": 800, "height": 600}
+        });
+        assert_eq!(watch.select(&with_stranger, why, now), None);
     }
 }

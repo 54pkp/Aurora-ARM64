@@ -31,6 +31,11 @@ const DEBOUNCE: Duration = Duration::from_millis(85);
 /// Cap restore delay in unit tests so async scenarios finish rapidly.
 #[cfg(test)]
 const RESTORE_DELAY: Duration = Duration::from_millis(20);
+#[cfg(test)]
+const RESTORE_WAIT_RETRY: Duration = Duration::from_millis(200);
+#[cfg(not(test))]
+const RESTORE_WAIT_RETRY: Duration = Duration::from_millis(250);
+const MAX_RESTORE_WAIT_RETRIES: u8 = 8;
 const ACTION_TIMEOUT: Duration = Duration::from_millis(800);
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 #[cfg(any(test, target_os = "linux"))]
@@ -181,11 +186,47 @@ pub(super) async fn window_tree<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) ->
     request(s, GET_TREE, "").await
 }
 
+pub(super) trait CommandSocket: AsyncRead + AsyncWrite + Unpin + Sized {
+    #[cfg(target_os = "linux")]
+    fn reconnect_command_socket(
+        target: Option<&(String, u32)>,
+    ) -> impl std::future::Future<Output = Option<Result<Self>>> {
+        let _ = target;
+        async { None }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn connect_verified_socket(path: &str, pid: u32, role: &str) -> Result<UnixStream> {
+    let fd = tokio::time::timeout(IPC_CONNECT_TIMEOUT, UnixStream::connect(path))
+        .await
+        .map_err(|_| format!("Sway IPC {role} socket connect timed out"))??;
+    let cred = fd.peer_cred()?;
+    // SAFETY: geteuid has no preconditions.
+    if cred.pid() != Some(pid as i32) || cred.uid() != unsafe { libc::geteuid() } {
+        return Err("IPC peer changed".into());
+    }
+    Ok(fd)
+}
+
+#[cfg(target_os = "linux")]
+impl CommandSocket for UnixStream {
+    async fn reconnect_command_socket(target: Option<&(String, u32)>) -> Option<Result<Self>> {
+        let (path, pid) = target?;
+        Some(connect_verified_socket(path, *pid, "command").await)
+    }
+}
+
+#[cfg(test)]
+impl CommandSocket for tokio::io::DuplexStream {}
+
 pub(super) struct Events<S> {
     stream: S,
     commands: S,
     #[cfg(target_os = "linux")]
     reconnect: Option<(String, u32)>,
+    #[cfg(test)]
+    reconnect_commands_override: Option<Box<dyn FnMut() -> Option<S>>>,
 }
 
 #[cfg(test)]
@@ -196,7 +237,16 @@ impl<S> Events<S> {
             commands,
             #[cfg(target_os = "linux")]
             reconnect: None,
+            reconnect_commands_override: None,
         }
+    }
+
+    pub(super) fn with_command_reconnector(
+        mut self,
+        reconnector: impl FnMut() -> Option<S> + 'static,
+    ) -> Self {
+        self.reconnect_commands_override = Some(Box::new(reconnector));
+        self
     }
 }
 
@@ -304,19 +354,8 @@ where
 #[cfg(target_os = "linux")]
 impl Events<UnixStream> {
     pub(super) async fn connect(path: &str, pid: u32) -> Result<Self> {
-        let mut stream = tokio::time::timeout(IPC_CONNECT_TIMEOUT, UnixStream::connect(path))
-            .await
-            .map_err(|_| "Sway IPC event socket connect timed out")??;
-        let commands = tokio::time::timeout(IPC_CONNECT_TIMEOUT, UnixStream::connect(path))
-            .await
-            .map_err(|_| "Sway IPC command socket connect timed out")??;
-        for fd in [&stream, &commands] {
-            let cred = fd.peer_cred()?;
-            // SAFETY: geteuid has no preconditions.
-            if cred.pid() != Some(pid as i32) || cred.uid() != unsafe { libc::geteuid() } {
-                return Err("IPC peer changed".into());
-            }
-        }
+        let mut stream = connect_verified_socket(path, pid, "event").await?;
+        let commands = connect_verified_socket(path, pid, "command").await?;
         if request(&mut stream, SUBSCRIBE, r#"["window","workspace","output"]"#).await?["success"] != true {
             return Err("window event subscription failed".into());
         }
@@ -324,6 +363,8 @@ impl Events<UnixStream> {
             stream,
             commands,
             reconnect: Some((path.to_owned(), pid)),
+            #[cfg(test)]
+            reconnect_commands_override: None,
         })
     }
 
@@ -362,7 +403,7 @@ async fn follow_with_reconnect<S, Conn, Fut, F>(
     max_attempts: usize,
     backoff_override: Option<Duration>,
 ) where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: CommandSocket,
     Conn: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Events<S>>>,
     F: Fn(u32) -> Option<Process> + Clone,
@@ -433,7 +474,36 @@ fn park_split_enabled(headless: bool, value: Option<&std::ffi::OsStr>) -> bool {
     super::drm_default_enabled(headless, value)
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
+async fn reconnect_commands_after_timeout<S: CommandSocket>(
+    commands: &mut S,
+    #[cfg(target_os = "linux")] reconnect: Option<&(String, u32)>,
+    #[cfg(test)] reconnect_override: &mut Option<Box<dyn FnMut() -> Option<S>>>,
+) {
+    let _ = &*commands;
+    #[cfg(test)]
+    if let Some(factory) = reconnect_override
+        && let Some(fresh) = factory()
+    {
+        *commands = fresh;
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(res) = S::reconnect_command_socket(reconnect).await {
+        match res {
+            Ok(fresh) => {
+                *commands = fresh;
+                eprintln!("aurora-sway: reconnected Sway IPC command socket after transient timeout");
+            }
+            Err(err) => {
+                eprintln!(
+                    "aurora-sway: failed to reconnect Sway IPC command socket after transient timeout: {err}"
+                );
+            }
+        }
+    }
+}
+
+impl<S: CommandSocket> Events<S> {
     pub(super) async fn run<F: Fn(u32) -> Option<Process>>(
         &mut self,
         pid: u32,
@@ -458,6 +528,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
         let mut pending: Option<(tokio::time::Instant, Action)> = None;
         let mut parked: Option<Lease> = None;
         let mut restore: Option<Restore> = None;
+        let mut restore_wait_retries: u8 = 0;
         let mut launcher_dedupe = RefocusDedupe::default();
         let mut launcher_restore_pending = false;
         let mut consecutive_timeouts: u32 = 0;
@@ -520,14 +591,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                             BoundedAction::Ok(Some(Outcome::Parked(lease))) => {
                                 parked = Some(lease);
                                 restore = None;
+                                restore_wait_retries = 0;
                                 watchdog.begin_game_launch(started.elapsed().as_millis() as u64);
                             }
                             BoundedAction::Ok(Some(Outcome::Restore(RestoreFlow::Release))) => {
                                 parked = None;
                                 restore = None;
+                                restore_wait_retries = 0;
                             }
-                            BoundedAction::Ok(Some(Outcome::Restore(RestoreFlow::Wait)) | None) => {}
+                            BoundedAction::Ok(Some(Outcome::Restore(RestoreFlow::Wait))) => {
+                                if parked.is_some()
+                                    && restore.is_some()
+                                    && restore_wait_retries < MAX_RESTORE_WAIT_RETRIES
+                                {
+                                    restore_wait_retries += 1;
+                                    pending = Some((
+                                        tokio::time::Instant::now() + RESTORE_WAIT_RETRY,
+                                        Action::Restore,
+                                    ));
+                                }
+                            }
+                            BoundedAction::Ok(None) => {}
                             BoundedAction::TransientTimeout => {
+                                reconnect_commands_after_timeout(
+                                    &mut self.commands,
+                                    #[cfg(target_os = "linux")]
+                                    self.reconnect.as_ref(),
+                                    #[cfg(test)]
+                                    &mut self.reconnect_commands_override,
+                                )
+                                .await;
                                 if matches!(reason, Action::Restore) && parked.is_some() {
                                     pending = Some((tokio::time::Instant::now() + DEBOUNCE, Action::Restore));
                                 }
@@ -551,6 +644,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                                     Some("focus" | "init" | "empty" | "move" | "rename")
                                 ));
                         if relevant && !matches!(pending, Some((_, Action::Restore))) {
+                            restore_wait_retries = 0;
                             pending = Some((tokio::time::Instant::now(), Action::Restore));
                         }
                     } else if kind == OUTPUT
@@ -560,6 +654,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                         // A parked game may have exited while suspended; restore
                         // the launcher once the output returns and the scope is empty.
                         restore = Some(Restore { since: Instant::now() });
+                        restore_wait_retries = 0;
                         watchdog.begin_game_exit(started.elapsed().as_millis() as u64);
                         pending = Some((tokio::time::Instant::now(), Action::Restore));
                     }
@@ -571,7 +666,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                     }
                 }
                 if kind == OUTPUT && pending.is_none() {
-                    if let BoundedAction::Ok(restored) = run_bounded_action(
+                    match run_bounded_action(
                         restore_launcher_if_needed(
                             &mut self.commands,
                             pid,
@@ -586,9 +681,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                         started,
                     )
                     .await?
-                        && restored
                     {
-                        launcher_restore_pending = false;
+                        BoundedAction::Ok(true) => {
+                            launcher_restore_pending = false;
+                        }
+                        BoundedAction::Ok(false) => {}
+                        BoundedAction::TransientTimeout => {
+                            reconnect_commands_after_timeout(
+                                &mut self.commands,
+                                #[cfg(target_os = "linux")]
+                                self.reconnect.as_ref(),
+                                #[cfg(test)]
+                                &mut self.reconnect_commands_override,
+                            )
+                            .await;
+                        }
                     }
                 }
                 continue;
@@ -603,6 +710,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                     // Nothing to bring back.
                     parked = None;
                     restore = None;
+                    restore_wait_retries = 0;
                     pending = None;
                 } else if restore.is_some() {
                     // The user may have returned to the launcher's workspace,
@@ -613,6 +721,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                         Some("close" | "new" | "focus" | "fullscreen_mode" | "floating" | "move")
                     ) && !matches!(pending, Some((_, Action::Restore)))
                     {
+                        restore_wait_retries = 0;
                         pending = Some((tokio::time::Instant::now(), Action::Restore));
                     }
                 } else if close && view == Some(pair.game()) {
@@ -627,6 +736,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                     #[cfg(test)]
                     let delay = delay.min(RESTORE_DELAY);
                     restore = Some(Restore { since: Instant::now() });
+                    restore_wait_retries = 0;
                     watchdog.begin_game_exit(started.elapsed().as_millis() as u64);
                     pending = Some((tokio::time::Instant::now() + delay, Action::Restore));
                 }
@@ -694,7 +804,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                     BoundedAction::Ok(true) => {
                         launcher_restore_pending = false;
                     }
-                    BoundedAction::Ok(false) | BoundedAction::TransientTimeout => {
+                    BoundedAction::Ok(false) => {
+                        if view.is_some_and(|v| v.pid != pid) && !watch.has_mapped_games() {
+                            launcher_restore_pending = true;
+                        }
+                    }
+                    BoundedAction::TransientTimeout => {
+                        reconnect_commands_after_timeout(
+                            &mut self.commands,
+                            #[cfg(target_os = "linux")]
+                            self.reconnect.as_ref(),
+                            #[cfg(test)]
+                            &mut self.reconnect_commands_override,
+                        )
+                        .await;
                         if view.is_some_and(|v| v.pid != pid) && !watch.has_mapped_games() {
                             launcher_restore_pending = true;
                         }
@@ -705,7 +828,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                 && event["change"] == "focus"
                 && event["container"]["fullscreen_mode"] == 0
             {
-                if let BoundedAction::Ok(true) = run_bounded_action(
+                match run_bounded_action(
                     restore_launcher_if_needed(
                         &mut self.commands,
                         pid,
@@ -721,7 +844,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                 )
                 .await?
                 {
-                    launcher_restore_pending = false;
+                    BoundedAction::Ok(true) => {
+                        launcher_restore_pending = false;
+                    }
+                    BoundedAction::Ok(false) => {}
+                    BoundedAction::TransientTimeout => {
+                        self.reconnect_commands_after_timeout().await;
+                    }
                 }
             }
         }
@@ -781,6 +910,14 @@ async fn restore_now<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + 
                     return Ok(RestoreFlow::Wait);
                 }
             }
+            Plan::FocusHome { .. } => {
+                if pair.plan(&window_tree(s).await?) != plan {
+                    continue;
+                }
+                if !focus_and_fullscreen(s, pair.launcher()).await? {
+                    return Ok(RestoreFlow::Wait);
+                }
+            }
         }
     }
     Ok(RestoreFlow::Wait)
@@ -795,6 +932,17 @@ async fn fullscreen<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S, v: View
     )
     .await?;
     Ok(reply[0]["success"] == true)
+}
+
+async fn focus_and_fullscreen<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S, v: View) -> Result<bool> {
+    let reply = run_command(
+        commands,
+        &format!("[con_id={} pid={} tiling] focus, fullscreen enable", v.id, v.pid),
+    )
+    .await?;
+    Ok(reply
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty() && arr.iter().all(|r| r["success"] == true)))
 }
 
 async fn fullscreen_borderless<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S, v: View) -> Result<bool> {
@@ -853,14 +1001,19 @@ async fn restore_launcher_if_needed<S: AsyncRead + AsyncWrite + Unpin>(
     ineligible_msg: &str,
 ) -> Result<bool> {
     let tree = window_tree(commands).await?;
-    let Some(id) = restore_target(&tree, pid, launcher) else {
+    let Some(found) = restore_target(&tree, pid, launcher) else {
         return Ok(false);
     };
-    let target = View { id, pid };
+    let target = View { id: found.id, pid };
     if dedupe.is_duplicate(target, now) {
         return Ok(true);
     }
-    if fullscreen(commands, target).await? {
+    let ok = if found.needs_focus {
+        focus_and_fullscreen(commands, target).await?
+    } else {
+        fullscreen(commands, target).await?
+    };
+    if ok {
         dedupe.record(target, now);
         Ok(true)
     } else {
@@ -934,9 +1087,15 @@ async fn reconcile_orphaned_parked_launcher<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(true)
 }
 
-fn restore_target(tree: &Value, pid: u32, launcher: &str) -> Option<u64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RestoreTarget {
+    id: u64,
+    needs_focus: bool,
+}
+
+fn restore_target(tree: &Value, pid: u32, launcher: &str) -> Option<RestoreTarget> {
     // A dialog or another game might still be present. Restrict restoration
-    // to one focused native launcher on the active workspace.
+    // to a sole native launcher on the active workspace.
     if tree["type"] == "workspace" {
         fn windows<'a>(node: &'a Value, found: &mut Vec<&'a Value>) {
             if node["pid"].is_u64() || node["shell"].is_string() {
@@ -953,15 +1112,29 @@ fn restore_target(tree: &Value, pid: u32, launcher: &str) -> Option<u64> {
         let [v] = views.as_slice() else {
             return None;
         };
-        return (v["pid"] == pid
-            && v["app_id"] == launcher
-            && v["type"] == "con"
-            && v["shell"] == "xdg_shell"
-            && v["focused"] == true
-            && v["fullscreen_mode"] == 0)
-            .then(|| v["id"].as_u64())
-            .flatten()
-            .filter(|&id| id > 0 && id <= i32::MAX as u64);
+        if v["pid"] != pid
+            || v["app_id"] != launcher
+            || v["type"] != "con"
+            || v["shell"] != "xdg_shell"
+        {
+            return None;
+        }
+        let id = v["id"]
+            .as_u64()
+            .filter(|&id| id > 0 && id <= i32::MAX as u64)?;
+        if v["focused"] == true && v["fullscreen_mode"] == 0 {
+            return Some(RestoreTarget { id, needs_focus: false });
+        }
+        // If Sway left the sole native launcher unfocused on the active
+        // workspace (whether tiled or fullscreen), explicitly focus and
+        // enforce fullscreen so Aurora Home is never stranded unfocused.
+        if v["focused"] == false
+            && matches!(v["fullscreen_mode"].as_u64(), Some(0 | 1))
+            && (tree["focused"] == true || v["visible"] == true)
+        {
+            return Some(RestoreTarget { id, needs_focus: true });
+        }
+        return None;
     }
     tree["nodes"]
         .as_array()?
@@ -978,7 +1151,10 @@ mod tests {
         let view =
             json!({"pid":42,"id":301,"type":"con","shell":"xdg_shell","app_id":"SteamInRust","focused":true,"fullscreen_mode":0});
         let mut tree = json!({"type":"workspace","nodes":[view]});
-        assert_eq!(restore_target(&tree, 42, "SteamInRust"), Some(301));
+        assert_eq!(
+            restore_target(&tree, 42, "SteamInRust"),
+            Some(RestoreTarget { id: 301, needs_focus: false })
+        );
         assert_eq!(restore_target(&tree, 99, "SteamInRust"), None);
         for (key, val) in [
             ("focused", json!(false)),
@@ -992,6 +1168,25 @@ mod tests {
             altered["nodes"][0][key] = val;
             assert_eq!(restore_target(&altered, 42, "SteamInRust"), None);
         }
+        // Unfocused sole launcher on the active workspace (or visible) must
+        // request `focus, fullscreen enable` for both tiled and fullscreen states.
+        for mode in [0, 1] {
+            let mut stranded = tree.clone();
+            stranded["focused"] = json!(true);
+            stranded["nodes"][0]["focused"] = json!(false);
+            stranded["nodes"][0]["fullscreen_mode"] = json!(mode);
+            assert_eq!(
+                restore_target(&stranded, 42, "SteamInRust"),
+                Some(RestoreTarget { id: 301, needs_focus: true })
+            );
+        }
+        let mut visible_stranded = tree.clone();
+        visible_stranded["nodes"][0]["focused"] = json!(false);
+        visible_stranded["nodes"][0]["visible"] = json!(true);
+        assert_eq!(
+            restore_target(&visible_stranded, 42, "SteamInRust"),
+            Some(RestoreTarget { id: 301, needs_focus: true })
+        );
         tree["floating_nodes"] = json!([{"pid":43}]);
         assert_eq!(restore_target(&tree, 42, "SteamInRust"), None);
     }
@@ -1458,5 +1653,254 @@ mod tests {
             reconnect_attempts.load(std::sync::atomic::Ordering::SeqCst) >= 1,
             "expected at least one reconnect attempt"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unfocused_sole_launcher_on_active_workspace_issues_focus_and_fullscreen() {
+        const APP: u32 = 57;
+        let (mut compositor, stream) = tokio::io::duplex(64 * 1024);
+        let (mut control, commands) = tokio::io::duplex(64 * 1024);
+        let mut events = Events::mock_connection(stream, commands);
+        let watch = Watch::new(APP, |_| None);
+
+        let stranded_tree = json!({
+            "type": "workspace",
+            "focused": true,
+            "nodes": [{
+                "pid": APP, "id": 7, "type": "con", "shell": "xdg_shell",
+                "app_id": "SteamInRust", "focused": false, "visible": true, "fullscreen_mode": 0
+            }]
+        });
+
+        let scenario = async {
+            compositor
+                .write_all(&ipc_packet(
+                    WINDOW,
+                    &json!({"change":"close","container":{"id":216,"pid":201,"fullscreen_mode":0}}),
+                ))
+                .await
+                .unwrap();
+            ipc_exchange(&mut control, GET_TREE, "", &stranded_tree).await;
+            ipc_exchange(
+                &mut control,
+                RUN_COMMAND,
+                "[con_id=7 pid=57 tiling] focus, fullscreen enable",
+                &json!([{"success":true},{"success":true}]),
+            )
+            .await;
+        };
+
+        tokio::select! {
+            state = events.run_with(APP, watch, false) => panic!("observer ended early: {state:?}"),
+            done = tokio::time::timeout(Duration::from_secs(2), scenario) => done.unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn transient_timeout_reconnects_command_socket_to_avoid_late_reply_desync() {
+        const APP: u32 = 57;
+        let (mut compositor, stream) = tokio::io::duplex(64 * 1024);
+        let (mut control1, commands1) = tokio::io::duplex(64 * 1024);
+        let (mut control2, commands2) = tokio::io::duplex(64 * 1024);
+        let mut replacement = Some(commands2);
+        let mut events = Events::mock_connection(stream, commands1)
+            .with_command_reconnector(move || replacement.take());
+        let watch = Watch::new(APP, |_| None);
+
+        let focused_tree = json!({
+            "type": "workspace",
+            "nodes": [{
+                "pid": APP, "id": 7, "type": "con", "shell": "xdg_shell",
+                "app_id": "SteamInRust", "focused": true, "fullscreen_mode": 0
+            }]
+        });
+
+        let scenario = async {
+            // 1. Trigger GET_TREE on control1 and let IPC_READ_TIMEOUT expire.
+            compositor
+                .write_all(&ipc_packet(
+                    WINDOW,
+                    &json!({"change":"close","container":{"id":216,"pid":201,"fullscreen_mode":0}}),
+                ))
+                .await
+                .unwrap();
+            let mut stalled_hdr = [0u8; 14];
+            tokio::time::timeout(Duration::from_secs(2), control1.read_exact(&mut stalled_hdr))
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep(IPC_READ_TIMEOUT + Duration::from_millis(60)).await;
+
+            // Even if a late stale reply arrives on the old command socket, the
+            // reconnected socket (control2) handles subsequent commands cleanly.
+            let _ = control1.write_all(&ipc_packet(RUN_COMMAND, &json!([{"success":false}]))).await;
+
+            compositor
+                .write_all(&ipc_packet(
+                    WINDOW,
+                    &json!({"change":"focus","container":{"id":7,"pid":APP,"fullscreen_mode":0}}),
+                ))
+                .await
+                .unwrap();
+            ipc_exchange(&mut control2, GET_TREE, "", &focused_tree).await;
+            ipc_exchange(
+                &mut control2,
+                RUN_COMMAND,
+                "[con_id=7 pid=57 tiling] fullscreen enable",
+                &json!([{"success":true}]),
+            )
+            .await;
+        };
+
+        tokio::select! {
+            state = events.run_with(APP, watch, false) => panic!("observer ended early: {state:?}"),
+            done = tokio::time::timeout(Duration::from_secs(3), scenario) => done.unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn restore_flow_wait_rearms_bounded_retry_without_further_events() {
+        const APP: u32 = 57;
+        const GAME_PID: u32 = 201;
+        let (mut compositor, stream) = tokio::io::duplex(64 * 1024);
+        let (mut control, commands) = tokio::io::duplex(64 * 1024);
+        let mut events = Events::mock_connection(stream, commands);
+        let populated = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(1));
+        let mut watch = Watch::new(APP, |pid| {
+            (pid == GAME_PID).then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", 44))
+        });
+        let pop_clone = std::sync::Arc::clone(&populated);
+        watch.pin_override = Some(Box::new(move |pair| Some(Lease::mock(pair, pop_clone.clone()))));
+
+        let split_tree = json!({
+            "type": "root",
+            "nodes": [
+                {"name": "__i3", "type": "output", "nodes": [{"name": "__i3_scratch", "type": "workspace", "nodes": [], "floating_nodes": []}], "floating_nodes": []},
+                {
+                    "type": "output", "name": "DSI-1", "current_workspace": "1",
+                    "active": true, "power": true, "scale": 1.0, "transform": "90",
+                    "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                    "nodes": [{
+                        "type": "workspace", "name": "1", "id": 3, "layout": "splith", "output": "DSI-1",
+                        "urgent": false, "focused": false,
+                        "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                        "nodes": [
+                            {"id": 7, "pid": APP, "shell": "xdg_shell", "type": "con", "app_id": "SteamInRust", "focused": false, "visible": true, "rect": {"x": 0, "y": 0, "width": 960, "height": 1080}, "nodes": [], "floating_nodes": [], "fullscreen_mode": 0, "window": null},
+                            {"id": 8, "pid": GAME_PID, "shell": "xdg_shell", "type": "con", "app_id": "game", "focused": true, "visible": true, "rect": {"x": 960, "y": 0, "width": 960, "height": 1080}, "nodes": [], "floating_nodes": [], "fullscreen_mode": 0, "window": null}
+                        ],
+                        "floating_nodes": []
+                    }],
+                    "floating_nodes": []
+                }
+            ],
+            "floating_nodes": []
+        });
+        // Transient empty-focus tree triggers Plan::Wait -> RestoreFlow::Wait.
+        let transient_wait_tree = json!({
+            "type": "root",
+            "nodes": [
+                {"name": "__i3", "type": "output", "nodes": [{"name": "__i3_scratch", "type": "workspace", "nodes": [], "floating_nodes": []}], "floating_nodes": []},
+                {
+                    "type": "output", "name": "DSI-1", "current_workspace": "1",
+                    "active": true, "power": true, "scale": 1.0, "transform": "90",
+                    "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                    "nodes": [
+                        {"type": "workspace", "name": "1", "id": 3, "layout": "splith", "output": "DSI-1", "urgent": false, "focused": false, "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}, "nodes": [], "floating_nodes": []},
+                        {"type": "workspace", "name": "9001", "id": 9, "layout": "splith", "output": "DSI-1", "urgent": false, "focused": false, "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}, "nodes": [
+                            {"id": 7, "pid": APP, "shell": "xdg_shell", "type": "con", "app_id": "SteamInRust", "focused": false, "visible": false, "rect": {"x": 0, "y": 0, "width": 960, "height": 1080}, "nodes": [], "floating_nodes": [], "fullscreen_mode": 0, "window": null}
+                        ], "floating_nodes": []}
+                    ],
+                    "floating_nodes": []
+                }
+            ],
+            "floating_nodes": []
+        });
+        let parked_ready_tree = json!({
+            "type": "root",
+            "nodes": [
+                {"name": "__i3", "type": "output", "nodes": [{"name": "__i3_scratch", "type": "workspace", "nodes": [], "floating_nodes": []}], "floating_nodes": []},
+                {
+                    "type": "output", "name": "DSI-1", "current_workspace": "1",
+                    "active": true, "power": true, "scale": 1.0, "transform": "90",
+                    "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                    "nodes": [
+                        {"type": "workspace", "name": "1", "id": 3, "layout": "splith", "output": "DSI-1", "urgent": false, "focused": true, "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}, "nodes": [], "floating_nodes": []},
+                        {"type": "workspace", "name": "9001", "id": 9, "layout": "splith", "output": "DSI-1", "urgent": false, "focused": false, "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}, "nodes": [
+                            {"id": 7, "pid": APP, "shell": "xdg_shell", "type": "con", "app_id": "SteamInRust", "focused": false, "visible": false, "rect": {"x": 0, "y": 0, "width": 960, "height": 1080}, "nodes": [], "floating_nodes": [], "fullscreen_mode": 0, "window": null}
+                        ], "floating_nodes": []}
+                    ],
+                    "floating_nodes": []
+                }
+            ],
+            "floating_nodes": []
+        });
+        let shown_tree = json!({
+            "type": "root",
+            "nodes": [
+                {"name": "__i3", "type": "output", "nodes": [{"name": "__i3_scratch", "type": "workspace", "nodes": [], "floating_nodes": []}], "floating_nodes": []},
+                {
+                    "type": "output", "name": "DSI-1", "current_workspace": "1",
+                    "active": true, "power": true, "scale": 1.0, "transform": "90",
+                    "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                    "nodes": [
+                        {"type": "workspace", "name": "1", "id": 3, "layout": "splith", "output": "DSI-1", "urgent": false, "focused": false, "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}, "nodes": [
+                            {"id": 7, "pid": APP, "shell": "xdg_shell", "type": "con", "app_id": "SteamInRust", "focused": true, "visible": true, "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}, "nodes": [], "floating_nodes": [], "fullscreen_mode": 1, "window": null}
+                        ], "floating_nodes": []}
+                    ],
+                    "floating_nodes": []
+                }
+            ],
+            "floating_nodes": []
+        });
+
+        let scenario = async {
+            // 1. Park launcher on workspace 9001.
+            for (change, mode) in [("new", 0), ("fullscreen_mode", 1), ("fullscreen_mode", 0)] {
+                compositor
+                    .write_all(&ipc_packet(
+                        WINDOW,
+                        &json!({"change": change, "container": {"id": 8, "pid": GAME_PID, "fullscreen_mode": mode}}),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            ipc_exchange(&mut control, GET_TREE, "", &split_tree).await;
+            ipc_exchange(&mut control, GET_TREE, "", &split_tree).await;
+            ipc_exchange(
+                &mut control,
+                RUN_COMMAND,
+                r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^1$" tiling] move container to workspace number 9001"#,
+                &json!([{"success":true}]),
+            )
+            .await;
+
+            // 2. Game closes and scope empties, but initial GET_TREE has no focused node -> RestoreFlow::Wait.
+            populated.store(0, std::sync::atomic::Ordering::SeqCst);
+            compositor
+                .write_all(&ipc_packet(
+                    WINDOW,
+                    &json!({"change": "close", "container": {"id": 8, "pid": GAME_PID, "fullscreen_mode": 0}}),
+                ))
+                .await
+                .unwrap();
+            ipc_exchange(&mut control, GET_TREE, "", &transient_wait_tree).await;
+
+            // 3. Without ANY further Sway events, bounded retry fires after RESTORE_WAIT_RETRY and restores.
+            ipc_exchange(&mut control, GET_TREE, "", &parked_ready_tree).await;
+            ipc_exchange(&mut control, GET_TREE, "", &parked_ready_tree).await;
+            ipc_exchange(
+                &mut control,
+                RUN_COMMAND,
+                r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^9001$" tiling] move container to workspace 1"#,
+                &json!([{"success":true}]),
+            )
+            .await;
+            ipc_exchange(&mut control, GET_TREE, "", &shown_tree).await;
+        };
+
+        tokio::select! {
+            state = events.run_with(APP, watch, true) => panic!("observer ended early: {state:?}"),
+            done = tokio::time::timeout(Duration::from_secs(3), scenario) => done.unwrap(),
+        }
     }
 }

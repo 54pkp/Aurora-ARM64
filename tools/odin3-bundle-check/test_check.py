@@ -500,6 +500,84 @@ class Check(unittest.TestCase):
             if rc:
                 self.assertEqual(result["action"], "keep-previous")
 
+    def test_allow_ci_guests_validates_standalone_ci_guest_pair_and_cli(self):
+        data = guests(private=False)
+        digest = synthesize(self.dir, data, private=False)
+        # Default CI check still rejects top-level guest DLLs without --allow-ci-guests.
+        with self.assertRaisesRegex(CheckError, "unexpected-component"):
+            self.verify(sha256=digest)
+
+        # With allow_ci_guests=True, valid 32-bit + 64-bit PE DLLs in a CI archive pass.
+        result = self.verify(sha256=digest, allow_ci_guests=True)
+        self.assertEqual(result["profile"], "github-linux-arm64")
+        self.assertEqual(result["guest_pair"], "ci-standalone-static-headers")
+        self.assertEqual(result["checksum"], "sidecar+pin")
+        self.assertEqual(result["provenance"], "unverified")
+        self.assertFalse(result["executed"])
+
+        # CLI --allow-ci-guests works without --sha256 and redacts sandbox path.
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = check.main(["--sandbox", str(self.dir), "--allow-ci-guests"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(output.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["profile"], "github-linux-arm64")
+        self.assertEqual(payload["guest_pair"], "ci-standalone-static-headers")
+        self.assertNotIn(self.dir.name, output.getvalue())
+
+        # CI archive without guests still passes with allow_ci_guests=True and omits guest_pair.
+        plain_digest = synthesize(self.dir, fixture(private=False), private=False)
+        plain = self.verify(sha256=plain_digest, allow_ci_guests=True)
+        self.assertEqual(plain["profile"], "github-linux-arm64")
+        self.assertNotIn("guest_pair", plain)
+
+    def test_allow_ci_guests_rejects_partial_invalid_private_and_conflicting_options(self):
+        data = guests(private=False)
+        # Missing either guest DLL fails with missing-component.
+        for omit in (GUESTS[0], GUESTS[1]):
+            partial = {k: v for k, v in data.items() if k != omit}
+            synthesize(self.dir, partial, private=False)
+            with self.subTest(omit=omit), self.assertRaisesRegex(CheckError, "missing-component"):
+                self.verify(allow_ci_guests=True)
+
+        # Swapped 32/64 bitness, executable mode, symlink, or truncated PE are rejected.
+        swapped = {**data, GUESTS[0]: data[GUESTS[1]], GUESTS[1]: data[GUESTS[0]]}
+        synthesize(self.dir, swapped, private=False)
+        with self.assertRaisesRegex(CheckError, "guest-type-or-bitness"):
+            self.verify(allow_ci_guests=True)
+
+        for label, bad_item in (
+            ("wrong-mode", (0o755, guest_header(32))),
+            ("symlink", (0o644, "aurora")),
+            ("truncated", (0o644, guest_header(32)[:-1])),
+            ("not-pe", (0o644, b"not a guest")),
+        ):
+            synthesize(self.dir, {**data, GUESTS[0]: bad_item}, private=False)
+            with self.subTest(case=label), self.assertRaises(CheckError):
+                self.verify(allow_ci_guests=True)
+
+        # Private archive with guests is NOT accepted via allow_ci_guests (requires guest_pins).
+        priv_data = guests(private=True)
+        priv_digest = synthesize(self.dir, priv_data, private=True)
+        with self.assertRaisesRegex(CheckError, "unexpected-component"):
+            self.verify(sha256=priv_digest, allow_ci_guests=True)
+
+        # Conflicting or non-bool API options fail explicitly.
+        expected = pins(priv_data)
+        with self.assertRaisesRegex(CheckError, "conflicting-guest-options"):
+            self.verify(sha256=priv_digest, guest_pins=expected, allow_ci_guests=True)
+        with self.assertRaisesRegex(CheckError, "invalid-guest-option"):
+            self.verify(allow_ci_guests="yes")
+
+        # CLI rejects combining --allow-ci-guests with --guest-pins or --trial.
+        for bad_args in (
+            ["--sandbox", str(self.dir), "--sha256", priv_digest, "--allow-ci-guests", "--guest-pins", *expected],
+            ["--trial", str(self.dir), "--allow-ci-guests"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                check.main(bad_args)
+
 
 if __name__ == "__main__":
     unittest.main()
