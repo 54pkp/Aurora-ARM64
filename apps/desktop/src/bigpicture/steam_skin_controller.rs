@@ -4,8 +4,6 @@
 //! (`#ffffff` fill with `#0e141b` ink) with `#1a9fff` active accent and `#59bf40`
 //! active status badges.
 
-#![allow(dead_code)]
-
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
@@ -13,7 +11,7 @@ use i18n::Lang;
 use ui::widgets as w;
 
 use super::paint;
-use super::steam_sp_tokens::SpPalette;
+use super::steam_skin::SpPalette;
 
 // ---------------------------------------------------------------------------
 // Exact SteamOS Game Mode (sp.css) neutral-grey palette (single-source SpPalette)
@@ -57,7 +55,6 @@ pub(crate) const SECTION_RAIL_WIDTH: f32 = 240.0;
 pub(crate) const RAIL_ROW_MIN_HEIGHT: f32 = 44.0;
 pub(crate) const BINDING_ROW_HEIGHT: f32 = 50.0;
 pub(crate) const GYRO_BANNER_HEIGHT: f32 = 44.0;
-pub(crate) const RADIAL_MIN_SLOTS: usize = 4;
 pub(crate) const RADIAL_MAX_SLOTS: usize = 16;
 
 /// Sanitizes an arbitrary UI scale factor, clamping valid positive values to `[0.5, 3.0]`
@@ -120,22 +117,20 @@ impl ControllerBindingSection {
         }
     }
 
-    pub(crate) const fn from_index(index: usize) -> Self {
-        Self::ALL[index % Self::ALL.len()]
-    }
-
     /// Cycle forward (D-pad Down) with wraparound.
     pub(crate) const fn next(self) -> Self {
         Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
 
     /// Cycle backward (D-pad Up) with wraparound.
+    #[cfg(test)]
     pub(crate) const fn prev(self) -> Self {
         let len = Self::ALL.len();
         Self::ALL[(self.index() + len - 1) % len]
     }
 
     /// Cycle by signed delta (D-pad Up/Down) with clean Euclidean wraparound.
+    #[cfg(test)]
     pub(crate) fn step(self, delta: isize) -> Self {
         let len = Self::ALL.len() as isize;
         let idx = (self.index() as isize + delta).rem_euclid(len) as usize;
@@ -172,10 +167,6 @@ impl ControllerBindingSection {
             _ => self.title_en(),
         }
     }
-
-    pub(crate) fn localized_title(self) -> &'static str {
-        self.title(i18n::language())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +194,7 @@ impl ControllerHeaderAction {
 /// One binding row rendered in the right-hand binding list (`50px` row height).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BindingRowSpec {
+    #[cfg(test)]
     pub section: ControllerBindingSection,
     /// Short controller glyph text (e.g. `"A"`, `"RT"`, `"L4"`, `"GYRO"`).
     pub input_glyph: String,
@@ -224,7 +216,10 @@ impl BindingRowSpec {
         mapped_action: impl Into<String>,
         activator: Option<String>,
     ) -> Self {
+        #[cfg(not(test))]
+        let _ = section;
         Self {
+            #[cfg(test)]
             section,
             input_glyph: input_glyph.into(),
             input_label: input_label.into(),
@@ -260,6 +255,7 @@ impl ControllerLayoutSummarySpec {
     }
 
     /// Switches the active action set (LB = `-1`, RB = `+1`) with wraparound.
+    #[cfg(test)]
     pub(crate) fn cycle_action_set(&mut self, delta: isize) {
         let len = self.action_set_names.len();
         if len == 0 {
@@ -271,6 +267,7 @@ impl ControllerLayoutSummarySpec {
     }
 
     /// Filters `binding_rows` for the selected input section.
+    #[cfg(test)]
     pub(crate) fn rows_for_section(&self, section: ControllerBindingSection) -> Vec<&BindingRowSpec> {
         self.binding_rows.iter().filter(|row| row.section == section).collect()
     }
@@ -283,6 +280,7 @@ impl ControllerLayoutSummarySpec {
 /// Non-overlapping SteamOS Controller Layout screen geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ControllerSkinLayout {
+    #[cfg(test)]
     pub viewport: Rect,
     /// 76px header summary bar (clamped cleanly on tiny viewports).
     pub header: Rect,
@@ -297,6 +295,7 @@ pub(crate) struct ControllerSkinLayout {
     /// 38px horizontal action-set tab strip (LB/RB switchable).
     pub action_set_bar: Rect,
     /// Dual-pane body area below `action_set_bar`.
+    #[cfg(test)]
     pub body: Rect,
     /// 240px left input-section rail (`#171d25`).
     pub section_rail: Rect,
@@ -465,6 +464,7 @@ pub(crate) fn compute_controller_layout(viewport: Rect) -> ControllerSkinLayout 
     let binding_row_height = BINDING_ROW_HEIGHT.min(binding_pane.height().max(0.0));
 
     ControllerSkinLayout {
+        #[cfg(test)]
         viewport: vp,
         header,
         header_device_badge,
@@ -472,6 +472,7 @@ pub(crate) fn compute_controller_layout(viewport: Rect) -> ControllerSkinLayout 
         header_edit_button,
         header_browse_button,
         action_set_bar,
+        #[cfg(test)]
         body,
         section_rail,
         binding_pane,
@@ -982,9 +983,10 @@ pub(crate) fn paint_gyro_unsupported_banner(
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RadialSectorGeometry {
     pub index: usize,
+    #[cfg(test)]
     pub start_angle: f32,
+    #[cfg(test)]
     pub end_angle: f32,
-    pub mid_angle: f32,
     pub badge_center: Pos2,
     pub polygon: Vec<Pos2>,
     pub is_active: bool,
@@ -995,6 +997,7 @@ pub(crate) struct RadialSectorGeometry {
 pub(crate) struct RadialPreviewGeometry {
     pub card_rect: Rect,
     pub header_rect: Rect,
+    #[cfg(test)]
     pub canvas_rect: Rect,
     pub center: Pos2,
     pub outer_radius: f32,
@@ -1063,9 +1066,10 @@ pub(crate) fn compute_radial_menu_preview_geometry(
             );
             sectors.push(RadialSectorGeometry {
                 index: idx,
+                #[cfg(test)]
                 start_angle,
+                #[cfg(test)]
                 end_angle,
-                mid_angle,
                 badge_center,
                 polygon,
                 is_active,
@@ -1076,6 +1080,7 @@ pub(crate) fn compute_radial_menu_preview_geometry(
     Some(RadialPreviewGeometry {
         card_rect: rect,
         header_rect,
+        #[cfg(test)]
         canvas_rect,
         center,
         outer_radius,
@@ -1260,8 +1265,6 @@ pub(crate) fn paint_radial_menu_preview(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TouchTileGeometry {
     pub index: usize,
-    pub row: usize,
-    pub col: usize,
     pub rect: Rect,
     pub is_active: bool,
 }
@@ -1271,8 +1274,11 @@ pub(crate) struct TouchTileGeometry {
 pub(crate) struct TouchPreviewGeometry {
     pub card_rect: Rect,
     pub header_rect: Rect,
+    #[cfg(test)]
     pub grid_rect: Rect,
+    #[cfg(test)]
     pub cols: usize,
+    #[cfg(test)]
     pub rows: usize,
     pub tiles: Vec<TouchTileGeometry>,
     pub active_slot: Option<usize>,
@@ -1324,8 +1330,6 @@ pub(crate) fn compute_touch_menu_preview_geometry(
             let tile_rect = Rect::from_min_size(pos2(x, y), vec2(tile_w, tile_h));
             tiles.push(TouchTileGeometry {
                 index: idx,
-                row,
-                col,
                 rect: tile_rect,
                 is_active: active == Some(idx),
             });
@@ -1335,8 +1339,11 @@ pub(crate) fn compute_touch_menu_preview_geometry(
     Some(TouchPreviewGeometry {
         card_rect: rect,
         header_rect,
+        #[cfg(test)]
         grid_rect,
+        #[cfg(test)]
         cols: safe_cols,
+        #[cfg(test)]
         rows,
         tiles,
         active_slot: active,

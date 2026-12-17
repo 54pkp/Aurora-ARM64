@@ -8,7 +8,6 @@ mod progress;
 mod family_copy;
 
 use super::focus::{Focus, Place};
-use super::game_properties::GamePropertyTab;
 use super::nav_sound::{self, Cue};
 use super::paint::{self, Kind};
 use super::screens::{button, compact_row, heading, with_library};
@@ -24,6 +23,49 @@ use ui::{icons, widgets as w};
 
 fn zh_or_en(zh: &'static str, en: &'static str) -> &'static str {
     if i18n::language() == i18n::Lang::SimplifiedChinese { zh } else { en }
+}
+
+/// Tabs in the Steam Game Mode Game -> Properties sheet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum GamePropertyTab {
+    #[default]
+    General,
+    Compatibility,
+    Updates,
+    InstalledFiles,
+    Betas,
+}
+
+impl GamePropertyTab {
+    const fn index(self) -> usize {
+        match self {
+            Self::General => 0,
+            Self::Compatibility => 1,
+            Self::Updates => 2,
+            Self::InstalledFiles => 3,
+            Self::Betas => 4,
+        }
+    }
+
+    const fn title(self, zh_cn: bool) -> &'static str {
+        if zh_cn {
+            match self {
+                Self::General => "通用",
+                Self::Compatibility => "兼容性",
+                Self::Updates => "更新",
+                Self::InstalledFiles => "已安装文件",
+                Self::Betas => "测试版",
+            }
+        } else {
+            match self {
+                Self::General => "General",
+                Self::Compatibility => "Compatibility",
+                Self::Updates => "Updates",
+                Self::InstalledFiles => "Installed Files",
+                Self::Betas => "Betas",
+            }
+        }
+    }
 }
 
 /// Preview of a pending beta/version branch switch before touching any game files.

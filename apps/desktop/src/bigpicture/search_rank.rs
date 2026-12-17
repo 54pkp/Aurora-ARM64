@@ -4,10 +4,9 @@
 //! slices. It never writes search queries, Pinyin input, or history to disk,
 //! and keeps no global mutable state.
 
-#![allow(dead_code)]
-
 use std::cmp::Ordering;
 
+#[cfg(test)]
 use model::AppId;
 
 /// Reusable scratch buffers for zero-allocation-per-candidate search ranking.
@@ -194,6 +193,7 @@ impl CompiledQuery {
 }
 
 /// A library item considered by [`rank_candidates`].
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SearchCandidate<'a> {
     pub app_id: AppId,
@@ -214,6 +214,7 @@ pub(crate) enum MatchTier {
 }
 
 /// A candidate that matched the query, paired with its winning [`MatchTier`].
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RankedCandidate<'a> {
     pub candidate: &'a SearchCandidate<'a>,
@@ -238,6 +239,7 @@ pub(crate) struct RankedCandidate<'a> {
 /// 1. `installed` (`true` before `false`),
 /// 2. `last_played` (more recent timestamp first),
 /// 3. normalized title ascending, then raw title ascending, then `app_id` ascending.
+#[cfg(test)]
 pub(crate) fn rank_candidates<'a>(
     query: &str,
     candidates: &'a [SearchCandidate<'a>],
@@ -248,6 +250,7 @@ pub(crate) fn rank_candidates<'a>(
 
 /// Rank `candidates` against `query` reusing caller-owned [`SearchScratch`]
 /// buffers to avoid per-keystroke heap churn across 13,569+ game libraries.
+#[cfg(test)]
 pub(crate) fn rank_candidates_with_scratch<'a>(
     query: &str,
     candidates: &'a [SearchCandidate<'a>],
@@ -284,6 +287,7 @@ fn best_tier(a: Option<MatchTier>, b: Option<MatchTier>) -> Option<MatchTier> {
     }
 }
 
+#[cfg(test)]
 fn sort_ranked(ranked: &mut [RankedCandidate<'_>]) {
     ranked.sort_by(|a, b| {
         a.tier

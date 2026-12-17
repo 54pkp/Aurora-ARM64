@@ -2,13 +2,11 @@
 //! hero banner: primary action bar, compact icon actions, metadata columns,
 //! sub-tab bar, and achievement progress card.
 
-#![allow(dead_code)]
-
 use egui::text::LayoutJob;
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use ui::{icons, widgets as w};
 
-use super::steam_sp_tokens::SpPalette;
+use super::steam_skin::SpPalette;
 
 /// SteamOS Game Mode exact `sp.css` neutral-grey palette tokens for the detail header,
 /// consolidated onto [`SpPalette`] as single source of truth.
@@ -18,6 +16,7 @@ pub const STEAM_UPDATE_BLUE: Color32 = SpPalette::BLUE_8;
 pub const STEAM_RESUME_BLUE: Color32 = SpPalette::BLUE_9;
 pub const STEAM_UNAVAILABLE_BG: Color32 = SpPalette::GREYNEUTRAL_8;
 
+#[cfg(test)]
 pub const STEAM_VIEWPORT_BG: Color32 = SpPalette::GREYNEUTRAL_3;
 pub const STEAM_STRIP_BG: Color32 = SpPalette::GREYNEUTRAL_3;
 pub const STEAM_CARD_BG: Color32 = SpPalette::GREYNEUTRAL_6;
@@ -27,9 +26,12 @@ pub const STEAM_ICON_BTN_FOCUS_BG: Color32 = SpPalette::GREYNEUTRAL_7;
 pub const STEAM_TEXT_PRIMARY: Color32 = SpPalette::HIGH_EMPHASIS;
 pub const STEAM_TEXT_ON_ACCENT: Color32 = SpPalette::FOCUS_INK;
 pub const STEAM_TEXT_MUTED: Color32 = SpPalette::GREYNEUTRAL_11;
+#[cfg(test)]
 pub const STEAM_TEXT_DIM: Color32 = SpPalette::GREYNEUTRAL_10;
+#[cfg(test)]
 pub const STEAM_FAVORITE_GOLD: Color32 = SpPalette::AMBER;
 pub const STEAM_WARNING_AMBER: Color32 = SpPalette::AMBER;
+#[cfg(test)]
 pub const STEAM_ERROR_RED: Color32 = SpPalette::DANGER;
 /// WCAG AA lightened tint of [`SpPalette::DANGER`] for legible error text on [`SpPalette::GREYNEUTRAL_3`].
 pub const STEAM_ERROR_TEXT: Color32 = Color32::from_rgb(0xf2, 0x6b, 0x52);
@@ -56,6 +58,7 @@ pub enum PrimaryActionKind {
 }
 
 impl PrimaryActionKind {
+    #[cfg(test)]
     pub const ALL: [Self; 6] = [
         Self::Play,
         Self::Running,
@@ -65,6 +68,7 @@ impl PrimaryActionKind {
         Self::Unavailable,
     ];
 
+    #[cfg(test)]
     pub fn label(self, zh_cn: bool) -> &'static str {
         if zh_cn {
             match self {
@@ -87,6 +91,7 @@ impl PrimaryActionKind {
         }
     }
 
+    #[cfg(test)]
     pub fn label_for(self, lang: i18n::Lang) -> &'static str {
         self.label(lang == i18n::Lang::SimplifiedChinese)
     }
@@ -111,6 +116,7 @@ impl PrimaryActionKind {
         }
     }
 
+    #[cfg(test)]
     pub fn icon(self) -> &'static str {
         match self {
             Self::Play => icons::PLAY,
@@ -132,13 +138,16 @@ impl PrimaryActionKind {
 pub enum CloudBadgeState {
     #[default]
     UpToDate,
+    #[cfg(test)]
     Syncing,
+    #[cfg(test)]
     Conflict,
     OfflineLocal,
     Unsupported,
 }
 
 impl CloudBadgeState {
+    #[cfg(test)]
     pub const ALL: [Self; 5] = [
         Self::UpToDate,
         Self::Syncing,
@@ -151,7 +160,9 @@ impl CloudBadgeState {
         if zh_cn {
             match self {
                 Self::UpToDate => "最新",
+                #[cfg(test)]
                 Self::Syncing => "正在同步",
+                #[cfg(test)]
                 Self::Conflict => "云冲突",
                 Self::OfflineLocal => "本地存档",
                 Self::Unsupported => "不支持",
@@ -159,7 +170,9 @@ impl CloudBadgeState {
         } else {
             match self {
                 Self::UpToDate => "Up to date",
+                #[cfg(test)]
                 Self::Syncing => "Syncing",
+                #[cfg(test)]
                 Self::Conflict => "Cloud conflict",
                 Self::OfflineLocal => "Offline local",
                 Self::Unsupported => "Unsupported",
@@ -170,7 +183,9 @@ impl CloudBadgeState {
     pub fn color(self) -> Color32 {
         match self {
             Self::UpToDate => STEAM_PLAY_GREEN,
+            #[cfg(test)]
             Self::Syncing => STEAM_ACTION_BLUE,
+            #[cfg(test)]
             Self::Conflict => STEAM_WARNING_AMBER,
             Self::OfflineLocal => STEAM_TEXT_MUTED,
             Self::Unsupported => STEAM_TEXT_MUTED,
@@ -180,7 +195,9 @@ impl CloudBadgeState {
     pub fn icon(self) -> &'static str {
         match self {
             Self::UpToDate => icons::CLOUD_CHECK,
+            #[cfg(test)]
             Self::Syncing => icons::REFRESH,
+            #[cfg(test)]
             Self::Conflict => icons::WARNING,
             Self::OfflineLocal => icons::DRIVES,
             Self::Unsupported => icons::MINUS,
@@ -200,6 +217,7 @@ pub enum CompatBadgeKind {
 }
 
 impl CompatBadgeKind {
+    #[cfg(test)]
     pub const ALL: [Self; 5] = [
         Self::VerifiedOdin3,
         Self::Playable,
@@ -282,10 +300,12 @@ impl GameDetailSubTab {
         }
     }
 
+    #[cfg(test)]
     pub fn next(self) -> Self {
         Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
 
+    #[cfg(test)]
     pub fn prev(self) -> Self {
         Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
     }
@@ -298,6 +318,7 @@ impl GameDetailSubTab {
     }
 
     /// Localized tab label via `i18n::t!()` for the active application language.
+    #[cfg(test)]
     pub fn localized_label(self) -> &'static str {
         match self {
             Self::Activity => i18n::t!("Activity"),
@@ -332,28 +353,13 @@ impl GameDetailSubTab {
     }
 }
 
-/// Focus target within the Game Detail action bar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DetailActionFocus {
-    Primary,
-    Controller,
-    Manage,
-    Info,
-    Favorite,
-}
-
 /// Complete specification for rendering the Game Detail header & sub-tabs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameDetailHeaderSpec {
-    pub title: String,
-    pub primary_action: PrimaryActionKind,
     pub play_time_label: String,
     pub last_played_label: String,
     pub cloud_state: CloudBadgeState,
     pub compat_badge: CompatBadgeKind,
-    pub is_favorite: bool,
-    pub has_controller_layout: bool,
-    pub active_tab: GameDetailSubTab,
 }
 
 /// Achievement progress summary rendered inside the content viewport.
@@ -381,17 +387,23 @@ impl AchievementProgressSpec {
 /// Non-overlapping SteamOS Game Detail layout rects derived from `viewport`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DetailLayout {
+    #[cfg(test)]
     pub viewport: Rect,
+    #[cfg(test)]
     pub hero_banner: Rect,
+    #[cfg(test)]
     pub action_meta_strip: Rect,
+    #[cfg(test)]
     pub primary_button: Rect,
     /// Compact icon buttons: `[Controller, Manage/Gear, Game Info, Favorite]`.
+    #[cfg(test)]
     pub icon_buttons: [Rect; 4],
     pub metadata_strip: Rect,
     /// Metadata columns: `[Last Played, Play Time, Cloud Saves, Compatibility]`.
     pub metadata_columns: [Rect; 4],
     pub subtab_bar: Rect,
     pub subtab_rects: [Rect; 6],
+    #[cfg(test)]
     pub content_viewport: Rect,
 }
 
@@ -411,6 +423,7 @@ pub fn compute_detail_layout(viewport: Rect) -> DetailLayout {
     let top = safe_viewport.top().min(safe_viewport.bottom());
     let width = (safe_viewport.right() - safe_viewport.left()).max(0.0);
     let height = (safe_viewport.bottom() - safe_viewport.top()).max(0.0);
+    #[cfg(test)]
     let norm_viewport = Rect::from_min_size(pos2(left, top), vec2(width, height));
 
     let fixed_bars = ACTION_STRIP_HEIGHT + SUBTAB_BAR_HEIGHT;
@@ -429,7 +442,9 @@ pub fn compute_detail_layout(viewport: Rect) -> DetailLayout {
     let hero_banner = Rect::from_min_size(pos2(left, top), vec2(width, hero_h));
     let action_meta_strip = Rect::from_min_size(pos2(left, hero_banner.bottom()), vec2(width, action_h));
     let subtab_bar = Rect::from_min_size(pos2(left, action_meta_strip.bottom()), vec2(width, subtab_h));
+    #[cfg(test)]
     let content_h = (norm_viewport.bottom() - subtab_bar.bottom()).max(0.0);
+    #[cfg(test)]
     let content_viewport = Rect::from_min_size(pos2(left, subtab_bar.bottom()), vec2(width, content_h));
 
     // Horizontal partition of the action + metadata strip.
@@ -453,7 +468,7 @@ pub fn compute_detail_layout(viewport: Rect) -> DetailLayout {
     let rem_after_primary = (inner_right - primary_button.right()).max(0.0);
     let icons_full_need = nominal_gap + 4.0 * nominal_icon + 3.0 * nominal_gap;
 
-    let (icon_w, icon_h, icon_gap) = if rem_after_primary >= icons_full_need + 24.0 {
+    let (icon_w, _icon_h, icon_gap) = if rem_after_primary >= icons_full_need + 24.0 {
         (nominal_icon, nominal_icon, nominal_gap)
     } else {
         let icon_budget = rem_after_primary * 0.52;
@@ -462,14 +477,19 @@ pub fn compute_detail_layout(viewport: Rect) -> DetailLayout {
         let h_each = w_each.min(action_h);
         (w_each, h_each, gap)
     };
-    let icon_top = action_meta_strip.center().y - icon_h * 0.5;
+    #[cfg(test)]
+    let icon_top = action_meta_strip.center().y - _icon_h * 0.5;
 
+    #[cfg(test)]
     let mut icon_buttons = [Rect::NOTHING; 4];
     let mut cursor_x = primary_button.right();
-    for slot in &mut icon_buttons {
+    for _idx in 0..4 {
         let x0 = (cursor_x + icon_gap).min(inner_right);
         let x1 = (x0 + icon_w).min(inner_right);
-        *slot = Rect::from_min_max(pos2(x0, icon_top), pos2(x1, icon_top + icon_h));
+        #[cfg(test)]
+        {
+            icon_buttons[_idx] = Rect::from_min_max(pos2(x0, icon_top), pos2(x1, icon_top + _icon_h));
+        }
         cursor_x = x1;
     }
 
@@ -514,15 +534,21 @@ pub fn compute_detail_layout(viewport: Rect) -> DetailLayout {
     }
 
     DetailLayout {
+        #[cfg(test)]
         viewport: norm_viewport,
+        #[cfg(test)]
         hero_banner,
+        #[cfg(test)]
         action_meta_strip,
+        #[cfg(test)]
         primary_button,
+        #[cfg(test)]
         icon_buttons,
         metadata_strip,
         metadata_columns,
         subtab_bar,
         subtab_rects,
+        #[cfg(test)]
         content_viewport,
     }
 }
@@ -555,94 +581,6 @@ fn paint_clipped_line(
     let galley = painter.layout_job(job);
     let rect = align.anchor_size(pos, galley.size());
     painter.galley(rect.min, galley, color);
-}
-
-/// Paint the SteamOS Game Detail action bar (primary CTA + 4 compact icon buttons).
-pub fn paint_detail_action_bar(
-    painter: &Painter,
-    layout: &DetailLayout,
-    spec: &GameDetailHeaderSpec,
-    zh_cn: bool,
-    focused_action: Option<DetailActionFocus>,
-) {
-    let strip = layout.action_meta_strip;
-    if !rect_is_finite(strip) || strip.width() <= 0.5 || strip.height() <= 0.5 {
-        return;
-    }
-
-    painter.rect_filled(strip, CornerRadius::ZERO, STEAM_STRIP_BG);
-    // Subtle bottom hairline separator.
-    let hairline = Rect::from_min_max(
-        pos2(strip.left(), (strip.bottom() - 1.0).max(strip.top())),
-        strip.max,
-    );
-    painter.rect_filled(hairline, CornerRadius::ZERO, STEAM_BORDER);
-
-    // Primary action button (#59bf40 green Play, #1a9fff blue Install/Running, etc.).
-    let btn = layout.primary_button;
-    if btn.width() > 4.0 && btn.height() > 4.0 {
-        let is_focused = focused_action == Some(DetailActionFocus::Primary);
-        let fill = if is_focused && spec.primary_action.is_interactive() {
-            w::mix(spec.primary_action.fill_color(), Color32::WHITE, 0.12)
-        } else {
-            spec.primary_action.fill_color()
-        };
-        let r = corner_radius(4.0);
-        painter.rect_filled(btn, r, fill);
-        if is_focused {
-            painter.rect_stroke(btn, r, Stroke::new(2.0, STEAM_TEXT_PRIMARY), StrokeKind::Inside);
-        }
-        let label = format!("{}  {}", spec.primary_action.icon(), spec.primary_action.label(zh_cn));
-        let font_size = (btn.height() * 0.40).clamp(11.0, 18.0);
-        paint_clipped_line(
-            painter,
-            btn.center(),
-            Align2::CENTER_CENTER,
-            &label,
-            w::font_bold(font_size),
-            spec.primary_action.text_color(),
-            (btn.width() - 16.0).max(4.0),
-        );
-    }
-
-    // Compact circular/pill icon buttons: Controller, Manage/Gear, Game Info, Favorite.
-    let icon_specs: [(DetailActionFocus, &str, Color32); 4] = [
-        (
-            DetailActionFocus::Controller,
-            icons::CONTROLLER,
-            if spec.has_controller_layout { STEAM_ACTION_BLUE } else { STEAM_TEXT_PRIMARY },
-        ),
-        (DetailActionFocus::Manage, icons::GEAR, STEAM_TEXT_PRIMARY),
-        (DetailActionFocus::Info, icons::INFO, STEAM_TEXT_PRIMARY),
-        (
-            DetailActionFocus::Favorite,
-            icons::STAR,
-            if spec.is_favorite { STEAM_FAVORITE_GOLD } else { STEAM_TEXT_MUTED },
-        ),
-    ];
-
-    for (idx, (focus_kind, glyph, fg)) in icon_specs.into_iter().enumerate() {
-        let rect = layout.icon_buttons[idx];
-        if rect.width() < 8.0 || rect.height() < 8.0 {
-            continue;
-        }
-        let is_focused = focused_action == Some(focus_kind);
-        let bg = if is_focused { STEAM_ICON_BTN_FOCUS_BG } else { STEAM_ICON_BTN_BG };
-        let fg = if is_focused && focus_kind == DetailActionFocus::Favorite && !spec.is_favorite {
-            STEAM_TEXT_PRIMARY
-        } else {
-            fg
-        };
-        let r = corner_radius(rect.height() * 0.5);
-        painter.rect_filled(rect, r, bg);
-        if is_focused {
-            painter.rect_stroke(rect, r, Stroke::new(2.0, STEAM_TEXT_PRIMARY), StrokeKind::Inside);
-        } else {
-            painter.rect_stroke(rect, r, Stroke::new(1.0, STEAM_BORDER), StrokeKind::Inside);
-        }
-        let font_size = (rect.height() * 0.45).clamp(10.0, 18.0);
-        painter.text(rect.center(), Align2::CENTER_CENTER, glyph, w::font(font_size), fg);
-    }
 }
 
 /// Paint the right-side metadata columns: Last Played, Play Time, Cloud Saves, Compatibility.

@@ -597,8 +597,7 @@ pub struct Overlay {
     /// Collapsible Table of Contents visibility & selected section index in Guides reader.
     guide_toc_open: bool,
     guide_toc_selected: Option<usize>,
-    /// Steam Game Recording backend & compact `#AppOverlay_GR` toolbar state (Contract B6).
-    recording: crate::bigpicture::system::recording::RecordingManager,
+    /// Steam Game Recording compact `#AppOverlay_GR` toolbar state (Contract B6).
     recording_toolbar_open: bool,
     recording_status: Option<(String, bool)>,
 }
@@ -692,7 +691,6 @@ impl Overlay {
             guide_bookmarks: GuideBookmarkStore::load_default(),
             guide_toc_open: false,
             guide_toc_selected: None,
-            recording: crate::bigpicture::system::recording::RecordingManager::load_or_default(),
             recording_toolbar_open: false,
             recording_status: None,
         }
@@ -1192,17 +1190,26 @@ impl Overlay {
     }
 
     pub(crate) fn is_recording(&self) -> bool {
-        self.recording.is_recording()
+        crate::bigpicture::system::recording::RecordingManager::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_recording()
     }
 
     pub(crate) fn recording_elapsed_secs(&self) -> u64 {
-        self.recording.elapsed_secs(unix_now_secs())
+        crate::bigpicture::system::recording::RecordingManager::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed_secs(unix_now_secs())
     }
 
     pub(crate) fn toggle_recording(&mut self) -> Result<bool, &'static str> {
         let app_id = self.game.map(|(id, _)| id);
-        if self.recording.is_recording() {
-            match self.recording.stop_and_save() {
+        let mut rec = crate::bigpicture::system::recording::RecordingManager::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if rec.is_recording() {
+            match rec.stop_and_save() {
                 Ok(_) => {
                     self.recording_status = None;
                     Ok(false)
@@ -1213,7 +1220,7 @@ impl Overlay {
                 }
             }
         } else {
-            match self.recording.start_manual(app_id, unix_now_secs()) {
+            match rec.start_manual(app_id, unix_now_secs()) {
                 Ok(()) => {
                     self.recording_toolbar_open = true;
                     self.recording_status = Some((t!("Recording active").into(), false));
@@ -1229,7 +1236,10 @@ impl Overlay {
 
     pub(crate) fn save_recent_clip_30s(&mut self) -> Result<std::path::PathBuf, &'static str> {
         let app_id = self.game.map(|(id, _)| id);
-        match self.recording.save_recent_clip(30, app_id) {
+        let mut rec = crate::bigpicture::system::recording::RecordingManager::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match rec.save_recent_clip(30, app_id) {
             Ok(path) => {
                 self.recording_status = Some((t!("Save 30s clip").into(), false));
                 Ok(path)
@@ -3751,19 +3761,24 @@ fn timer_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
 }
 
 fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, active: bool, steam_skin: bool) {
-    use crate::bigpicture::system::recording::RecordingState;
-    let is_recording = app.overlay.recording.is_recording();
+    use crate::bigpicture::system::recording::{RecordingManager, RecordingState};
+    let (is_recording, unavailable) = {
+        let rec = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+        (
+            rec.is_recording(),
+            matches!(rec.state(), RecordingState::Unavailable { .. }),
+        )
+    };
     if !active || (!app.overlay.recording_toolbar_open && !is_recording) {
         return;
     }
-    let unavailable = matches!(app.overlay.recording.state(), RecordingState::Unavailable { .. });
     let bg = if steam_skin {
-        crate::bigpicture::steam_sp_tokens::SpPalette::GREYNEUTRAL_6
+        crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_6
     } else {
         t.chrome
     };
     let border = if steam_skin {
-        crate::bigpicture::steam_sp_tokens::SpPalette::GREYNEUTRAL_8
+        crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_8
     } else {
         t.border
     };

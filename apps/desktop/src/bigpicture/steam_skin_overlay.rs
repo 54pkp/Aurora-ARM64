@@ -6,18 +6,17 @@
 //! All painters operate purely on `&egui::Painter` and never allocate focusable
 //! widgets, ensuring toasts and overlays never steal input focus from a running game.
 
-#![allow(dead_code)]
-
 use egui::epaint::Shadow;
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
 use ui::{icons, widgets as w};
 
 use super::paint;
-use super::steam_sp_tokens::SpPalette;
+use super::steam_skin::SpPalette;
 
 /// Minimum accessible touch/controller target height in logical px.
 pub(crate) const MIN_DRAWER_ITEM_HEIGHT: f32 = 44.0;
 
+#[cfg(test)]
 #[inline]
 fn rect_is_finite(r: Rect) -> bool {
     r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
@@ -33,13 +32,11 @@ fn sanitize_viewport(viewport: Rect) -> Rect {
 }
 
 // ---------------------------------------------------------------------------
-// SteamOS Game Mode Palette (Single-Source from `steam_sp_tokens::SpPalette`)
+// SteamOS Game Mode Palette (Single-Source from `steam_skin::SpPalette`)
 // ---------------------------------------------------------------------------
 
 /// Translucent dark scrim (`#0e141b`, `sp.css` `--color-greyneutral-2`).
 pub(crate) const COLOR_SCRIM_BASE: Color32 = SpPalette::GREYNEUTRAL_2;
-/// SteamOS canvas / recessed backdrop (`#141a21`, `sp.css` `--color-greyneutral-3`).
-pub(crate) const COLOR_CANVAS_BG: Color32 = SpPalette::GREYNEUTRAL_3;
 /// SteamOS drawer & card surface (`#23262e`, `sp.css` `--color-greyneutral-6`).
 pub(crate) const COLOR_PANEL_BG: Color32 = SpPalette::GREYNEUTRAL_6;
 /// Elevated row / card fill (`#2d323d`, `sp.css` `--color-greyneutral-7`).
@@ -58,8 +55,6 @@ pub(crate) const COLOR_TEXT_SECONDARY: Color32 = SpPalette::GREYNEUTRAL_12;
 pub(crate) const COLOR_DANGER: Color32 = SpPalette::DANGER;
 /// Rare achievement gold glow (`SpPalette::AMBER_BRIGHT`).
 pub(crate) const COLOR_RARE_GOLD: Color32 = SpPalette::AMBER_BRIGHT;
-/// Battery low warning amber (`SpPalette::AMBER`).
-pub(crate) const COLOR_WARNING_AMBER: Color32 = SpPalette::AMBER;
 /// Subtle panel border (`#3d4450`, `sp.css` `--color-greyneutral-8`).
 pub(crate) const COLOR_BORDER_SUBTLE: Color32 = SpPalette::GREYNEUTRAL_8;
 
@@ -129,14 +124,6 @@ impl OverlayMenuItem {
             Self::GameRecording => icons::CIRCLE,
             Self::ExitGame => icons::POWER,
         }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        self.localized_label()
-    }
-
-    pub(crate) const fn badge_glyph(self) -> &'static str {
-        self.icon_glyph()
     }
 
     pub(crate) const fn is_danger(self) -> bool {
@@ -507,6 +494,7 @@ pub(crate) const TOAST_HEIGHT: f32 = 76.0;
 /// Viewport safe margin for bottom-right toast placement.
 pub(crate) const TOAST_MARGIN: f32 = 20.0;
 /// SteamOS rare achievement threshold (`rare_percent <= 10.0%`).
+#[cfg(test)]
 pub(crate) const RARE_ACHIEVEMENT_THRESHOLD: f32 = 10.0;
 
 /// Privacy redaction placeholders used when `hide_preview` is enabled on friend notifications.
@@ -516,21 +504,15 @@ pub(crate) const REDACTED_FRIEND_BODY: &str = "通知内容已隐藏";
 /// Toast notification variants matching SteamOS Game Mode.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SteamToastKind {
+    #[cfg(test)]
     AchievementUnlock {
         title: String,
         description: String,
         rare_percent: f32,
     },
-    ScreenshotSaved {
-        caption: String,
-        count_label: String,
-    },
     FriendStatus {
         display_name_redacted: String,
         status_text: String,
-    },
-    BatteryLow {
-        percent: u8,
     },
 }
 
@@ -550,6 +532,7 @@ impl SteamToastSpec {
     /// Returns true if this toast is an achievement unlock meeting the rare threshold (`<= 10.0%`).
     pub(crate) fn is_rare_achievement(&self) -> bool {
         match &self.kind {
+            #[cfg(test)]
             SteamToastKind::AchievementUnlock { rare_percent, .. } => {
                 is_rare_achievement(*rare_percent)
             }
@@ -560,6 +543,7 @@ impl SteamToastSpec {
     /// Resolve display `(header_tag, title, subtitle)` applying `hide_preview` privacy redaction.
     pub(crate) fn resolved_copy(&self) -> (&'static str, String, String) {
         match &self.kind {
+            #[cfg(test)]
             SteamToastKind::AchievementUnlock {
                 title,
                 description,
@@ -571,9 +555,6 @@ impl SteamToastSpec {
                     "成就已解锁"
                 };
                 (tag, title.clone(), description.clone())
-            }
-            SteamToastKind::ScreenshotSaved { caption, count_label } => {
-                ("屏幕截图已保存", caption.clone(), count_label.clone())
             }
             SteamToastKind::FriendStatus {
                 display_name_redacted,
@@ -594,16 +575,12 @@ impl SteamToastSpec {
                     ("好友", name, status_text.clone())
                 }
             }
-            SteamToastKind::BatteryLow { percent } => (
-                "电量不足",
-                format!("电池电量剩余 {}%", percent),
-                "请连接电源适配器".to_string(),
-            ),
         }
     }
 }
 
 /// Returns true iff `rare_percent` is finite and within `0.0..=10.0`.
+#[cfg(test)]
 pub(crate) fn is_rare_achievement(rare_percent: f32) -> bool {
     rare_percent.is_finite() && (0.0..=RARE_ACHIEVEMENT_THRESHOLD).contains(&rare_percent)
 }
@@ -665,6 +642,7 @@ pub(crate) fn compute_toast_rect(viewport: Rect) -> Rect {
 /// Resolve the toast border color (gold/blue rare glow for rare achievements `<= 10.0%`).
 pub(crate) fn toast_border_color(spec: &SteamToastSpec) -> Color32 {
     match &spec.kind {
+        #[cfg(test)]
         SteamToastKind::AchievementUnlock { rare_percent, .. } => {
             if is_rare_achievement(*rare_percent) {
                 COLOR_RARE_GOLD
@@ -672,9 +650,7 @@ pub(crate) fn toast_border_color(spec: &SteamToastSpec) -> Color32 {
                 COLOR_BORDER_SUBTLE
             }
         }
-        SteamToastKind::ScreenshotSaved { .. } => COLOR_STEAM_BLUE,
         SteamToastKind::FriendStatus { .. } => COLOR_BORDER_SUBTLE,
-        SteamToastKind::BatteryLow { .. } => COLOR_WARNING_AMBER,
     }
 }
 
@@ -755,6 +731,7 @@ pub(crate) fn paint_steam_toast(
     );
 
     let (glyph, badge_bg, badge_fg) = match &spec.kind {
+        #[cfg(test)]
         SteamToastKind::AchievementUnlock { rare_percent, .. } => {
             if is_rare_achievement(*rare_percent) {
                 (icons::TROPHY, w::mix(COLOR_RARE_GOLD, COLOR_PANEL_BG, 0.72), COLOR_RARE_GOLD)
@@ -762,9 +739,7 @@ pub(crate) fn paint_steam_toast(
                 (icons::TROPHY, COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE)
             }
         }
-        SteamToastKind::ScreenshotSaved { .. } => (icons::CAMERA, COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE),
         SteamToastKind::FriendStatus { .. } => (icons::USER, COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE),
-        SteamToastKind::BatteryLow { .. } => (icons::WARNING, COLOR_SURFACE_ELEVATED, COLOR_WARNING_AMBER),
     };
 
     if icon_rect.is_positive() {
@@ -785,8 +760,6 @@ pub(crate) fn paint_steam_toast(
 
     let tag_color = if is_rare {
         COLOR_RARE_GOLD
-    } else if matches!(spec.kind, SteamToastKind::BatteryLow { .. }) {
-        COLOR_WARNING_AMBER
     } else {
         COLOR_STEAM_BLUE
     };
@@ -889,6 +862,7 @@ pub(crate) struct ChordSheetLayout {
     pub header_rect: Rect,
     pub cells: Vec<ChordCellLayout>,
     pub footer_rect: Rect,
+    #[cfg(test)]
     pub columns: usize,
 }
 
@@ -970,6 +944,7 @@ pub(crate) fn compute_chord_sheet_layout(viewport: Rect) -> ChordSheetLayout {
         header_rect,
         cells,
         footer_rect,
+        #[cfg(test)]
         columns,
     }
 }
@@ -1336,8 +1311,7 @@ mod tests {
         );
         for item in OverlayMenuItem::ALL {
             assert!(!item.localized_label().is_empty(), "{item:?} label empty");
-            assert_eq!(item.label(), item.localized_label());
-            assert_eq!(item.badge_glyph(), item.icon_glyph());
+            assert!(!item.icon_glyph().is_empty(), "{item:?} icon empty");
             assert_eq!(item.is_danger(), item == OverlayMenuItem::ExitGame);
         }
     }
@@ -1597,7 +1571,6 @@ mod tests {
     #[test]
     fn calibrated_sp_css_palette_tokens() {
         assert_eq!(COLOR_SCRIM_BASE, SpPalette::GREYNEUTRAL_2);
-        assert_eq!(COLOR_CANVAS_BG, SpPalette::GREYNEUTRAL_3);
         assert_eq!(COLOR_PANEL_BG, SpPalette::GREYNEUTRAL_6);
         assert_eq!(COLOR_SURFACE_ELEVATED, SpPalette::GREYNEUTRAL_7);
         assert_eq!(COLOR_STEAM_BLUE, SpPalette::BLUE_8);
@@ -1607,7 +1580,6 @@ mod tests {
         assert_eq!(COLOR_TEXT_SECONDARY, SpPalette::GREYNEUTRAL_12);
         assert_eq!(COLOR_DANGER, SpPalette::DANGER);
         assert_eq!(COLOR_RARE_GOLD, SpPalette::AMBER_BRIGHT);
-        assert_eq!(COLOR_WARNING_AMBER, SpPalette::AMBER);
         assert_eq!(COLOR_BORDER_SUBTLE, SpPalette::GREYNEUTRAL_8);
     }
 }

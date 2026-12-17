@@ -599,12 +599,6 @@ pub(crate) struct RecordingManager {
     child: Option<std::process::Child>,
 }
 
-impl Default for RecordingManager {
-    fn default() -> Self {
-        Self::load_or_default()
-    }
-}
-
 impl RecordingManager {
     /// Access the process-wide shared [`RecordingManager`] (poison-safe).
     pub(crate) fn global() -> &'static Mutex<RecordingManager> {
@@ -613,7 +607,7 @@ impl RecordingManager {
 
     /// Load persisted config from `$XDG_CONFIG_HOME/aurora/recording.json` (or
     /// defaults) and warm off-thread backend detection without stalling UI frames.
-    pub(crate) fn load_or_default() -> Self {
+    fn load_or_default() -> Self {
         warm_backend_probe();
         let config_path = default_config_path();
         let recordings_dir = default_recordings_dir();

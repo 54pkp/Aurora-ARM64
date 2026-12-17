@@ -1,17 +1,11 @@
 //! SteamOS-grade smooth handheld animation, easing, and reduced-motion engine.
 //!
 //! Provides deterministic, frame-pacer-friendly primitives for Big Picture:
-//! - Exact SteamOS motion timing presets (`MotionPreset`).
-//! - Scalar interpolator (`AnimValue`) and smooth `egui::Rect` focus glide
-//!   (`FocusRectSpring`) with strict `dt` clamping (`0.0..=0.05` s) so waking
-//!   from sleep or a frame stall never overshoots or produces `NaN`.
+//! - Smooth `egui::Rect` focus glide (`FocusRectSpring`) with strict `dt` clamping
+//!   (`0.0..=0.05` s) so waking from sleep or a frame stall never overshoots or produces `NaN`.
 //! - Strict `reduced_motion` support that snaps immediately in 0 ms with
 //!   `is_animating() == false` (zero wasted frames).
-//! - Critically damped smooth scroll (`ScrollMomentum`) for D-pad and stick
-//!   page scrolling with target clamping inside `[0.0, max_scroll]` and crisp
-//!   snap when `< 0.5 px` remaining.
-
-#![allow(dead_code)]
+//! - Verbatim `sp.css` 4-stage `.FocusRing` animation (`SteamFocusRingAnim`).
 
 use egui::{Rect, pos2};
 
@@ -20,25 +14,9 @@ use egui::{Rect, pos2};
 /// Prevents sleep/wake jumps or GC/OS pauses from causing wild overshoot or `NaN`.
 pub const MAX_DT_SECS: f32 = 0.05;
 
-/// Resting scale for an unfocused game capsule card.
-pub const CARD_SCALE_REST: f32 = 1.0;
-
 /// Popped scale for a focused game capsule card.
 pub const CARD_SCALE_FOCUSED: f32 = 1.04;
 
-/// Starting scale for a modal dialog fading in.
-pub const MODAL_SCALE_HIDDEN: f32 = 0.96;
-
-/// Resting scale for a fully visible modal dialog.
-pub const MODAL_SCALE_VISIBLE: f32 = 1.0;
-
-/// Distance threshold (in logical pixels) below which `ScrollMomentum` snaps cleanly to target.
-pub const SCROLL_SNAP_EPSILON_PX: f32 = 0.5;
-
-/// Default angular frequency (rad/s) for critically damped handheld scroll momentum.
-pub const DEFAULT_SCROLL_OMEGA: f32 = 18.0;
-
-const VALUE_EPSILON: f32 = 1e-4;
 const RECT_EPSILON_PX: f32 = 0.25;
 
 /// Clamp a frame delta time strictly into `0.0..=0.05` seconds.
@@ -197,24 +175,6 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     }
 }
 
-/// Scale `rect` uniformly around its center by `scale`.
-///
-/// Non-finite input rectangles safely fall back to `Rect::ZERO`, and
-/// non-finite/negative scales or overflow fall back cleanly to finite bounds.
-#[inline]
-pub fn scale_rect_around_center(rect: Rect, scale: f32) -> Rect {
-    if !rect_is_finite(rect) {
-        return Rect::ZERO;
-    }
-    let s = if scale.is_finite() && scale >= 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    let scaled = Rect::from_center_size(rect.center(), rect.size() * s);
-    if rect_is_finite(scaled) { scaled } else { rect }
-}
-
 #[inline]
 fn rect_is_finite(rect: Rect) -> bool {
     rect.min.x.is_finite()
@@ -239,47 +199,19 @@ fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
     )
 }
 
-/// Exact SteamOS handheld motion presets.
+/// Exact SteamOS handheld motion preset for focus glide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MotionPreset {
-    /// 220 ms, cubic ease-out — Left Steam Menu & Right QAM drawers.
-    DrawerSlide,
     /// 140 ms, cubic ease-out — focus ring / selection pill transition.
     FocusGlide,
-    /// 120 ms, cubic ease-out — 1.00 -> 1.04 focused game capsule pop.
-    CardScalePop,
-    /// 160 ms, cubic ease-out — 0.96 -> 1.00 scale + opacity modal transition.
-    ModalFadeScale,
-    /// 200 ms, cubic ease-out — toast notification slide.
-    ToastSlide,
-    /// 320 ms, `cubic-bezier(0.17, 0.45, 0.14, 0.83)` — verbatim `sp.css` item focus transform.
-    SteamItemFocus,
 }
 
 impl MotionPreset {
-    /// Preset duration in milliseconds.
-    #[inline]
-    pub const fn duration_ms(self) -> u32 {
-        match self {
-            Self::DrawerSlide => 220,
-            Self::FocusGlide => 140,
-            Self::CardScalePop => 120,
-            Self::ModalFadeScale => 160,
-            Self::ToastSlide => 200,
-            Self::SteamItemFocus => 320,
-        }
-    }
-
     /// Preset duration in seconds.
     #[inline]
     pub const fn duration_secs(self) -> f32 {
         match self {
-            Self::DrawerSlide => 0.22,
             Self::FocusGlide => 0.14,
-            Self::CardScalePop => 0.12,
-            Self::ModalFadeScale => 0.16,
-            Self::ToastSlide => 0.20,
-            Self::SteamItemFocus => 0.32,
         }
     }
 
@@ -287,231 +219,11 @@ impl MotionPreset {
     #[inline]
     pub fn ease(self, t: f32) -> f32 {
         match self {
-            Self::DrawerSlide
-            | Self::FocusGlide
-            | Self::CardScalePop
-            | Self::ModalFadeScale
-            | Self::ToastSlide => ease_out_cubic(t),
-            Self::SteamItemFocus => cubic_bezier_steam_focus(t),
+            Self::FocusGlide => ease_out_cubic(t),
         }
-    }
-
-    /// Sample an eased value between `from` and `to` at normalized time `t`.
-    #[inline]
-    pub fn sample_range(self, from: f32, to: f32, t: f32) -> f32 {
-        lerp(from, to, self.ease(t))
-    }
-
-    /// Compute the game capsule pop scale (`1.00..=1.04`) for normalized time `t`.
-    #[inline]
-    pub fn card_scale_pop(t: f32) -> f32 {
-        Self::CardScalePop
-            .sample_range(CARD_SCALE_REST, CARD_SCALE_FOCUSED, t)
-            .clamp(CARD_SCALE_REST, CARD_SCALE_FOCUSED)
-    }
-
-    /// Compute `(scale, opacity)` for a modal transition (`0.96..=1.00`, `0.0..=1.0`).
-    #[inline]
-    pub fn modal_fade_scale(t: f32) -> (f32, f32) {
-        let eased = Self::ModalFadeScale.ease(t);
-        let scale = lerp(MODAL_SCALE_HIDDEN, MODAL_SCALE_VISIBLE, eased)
-            .clamp(MODAL_SCALE_HIDDEN, MODAL_SCALE_VISIBLE);
-        let opacity = eased.clamp(0.0, 1.0);
-        (scale, opacity)
     }
 }
 
-/// Scalar `f32` interpolator driven by a `MotionPreset`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AnimValue {
-    preset: MotionPreset,
-    start: f32,
-    current: f32,
-    target: f32,
-    elapsed: f32,
-    animating: bool,
-}
-
-impl AnimValue {
-    /// Create a settled `AnimValue` at `initial` using `preset`.
-    pub fn new(initial: f32, preset: MotionPreset) -> Self {
-        let safe = if initial.is_finite() { initial } else { 0.0 };
-        Self {
-            preset,
-            start: safe,
-            current: safe,
-            target: safe,
-            elapsed: 0.0,
-            animating: false,
-        }
-    }
-
-    /// Create a `CardScalePop` animator initialized to rest (`1.00`) or focused (`1.04`).
-    pub fn card_scale(focused: bool) -> Self {
-        let initial = if focused {
-            CARD_SCALE_FOCUSED
-        } else {
-            CARD_SCALE_REST
-        };
-        Self::new(initial, MotionPreset::CardScalePop)
-    }
-
-    /// Create a `ModalFadeScale` animator initialized to hidden (`0.0`) or visible (`1.0`).
-    pub fn modal_progress(visible: bool) -> Self {
-        Self::new(if visible { 1.0 } else { 0.0 }, MotionPreset::ModalFadeScale)
-    }
-
-    /// Active motion preset.
-    #[inline]
-    pub const fn preset(&self) -> MotionPreset {
-        self.preset
-    }
-
-    /// Update the motion preset used for subsequent transitions.
-    #[inline]
-    pub fn set_preset(&mut self, preset: MotionPreset) {
-        self.preset = preset;
-    }
-
-    /// Current interpolated value.
-    #[inline]
-    pub const fn value(&self) -> f32 {
-        self.current
-    }
-
-    /// Current target value.
-    #[inline]
-    pub const fn target(&self) -> f32 {
-        self.target
-    }
-
-    /// Normalized progress in `[0.0, 1.0]`. Returns `1.0` when settled.
-    #[inline]
-    pub fn progress(&self) -> f32 {
-        if !self.animating {
-            return 1.0;
-        }
-        let duration = self.preset.duration_secs();
-        if duration <= 0.0 {
-            1.0
-        } else if !self.elapsed.is_finite() || self.elapsed <= 0.0 {
-            0.0
-        } else {
-            (self.elapsed / duration).clamp(0.0, 1.0)
-        }
-    }
-
-    /// Returns `true` while a transition is still in progress.
-    ///
-    /// Frame pacers can drop back to idle the exact frame this returns `false`.
-    #[inline]
-    pub const fn is_animating(&self) -> bool {
-        self.animating
-    }
-
-    /// Immediately snap to `value` with zero animation frames.
-    pub fn snap_to(&mut self, value: f32) {
-        if !value.is_finite() {
-            return;
-        }
-        self.start = value;
-        self.current = value;
-        self.target = value;
-        self.elapsed = 0.0;
-        self.animating = false;
-    }
-
-    /// Set a new target value.
-    ///
-    /// When `reduced_motion` is `true`, snaps immediately to `target` in 0 ms
-    /// (`is_animating() == false`).
-    pub fn set_target(&mut self, target: f32, reduced_motion: bool) {
-        if !target.is_finite() {
-            return;
-        }
-        if reduced_motion {
-            self.snap_to(target);
-            return;
-        }
-        if (self.target - target).abs() <= VALUE_EPSILON {
-            if !self.animating {
-                self.snap_to(target);
-            }
-            return;
-        }
-        if (self.current - target).abs() <= VALUE_EPSILON {
-            self.snap_to(target);
-            return;
-        }
-        self.start = self.current;
-        self.target = target;
-        self.elapsed = 0.0;
-        self.animating = true;
-    }
-
-    /// Convenience helper for `CardScalePop` animators: targets `1.04` when focused, `1.00` otherwise.
-    pub fn set_card_focused(&mut self, focused: bool, reduced_motion: bool) {
-        let target = if focused {
-            CARD_SCALE_FOCUSED
-        } else {
-            CARD_SCALE_REST
-        };
-        self.set_target(target, reduced_motion);
-    }
-
-    /// Advance the animation by `dt` seconds (strictly clamped to `0.0..=0.05` s).
-    ///
-    /// Returns the updated value.
-    pub fn advance(&mut self, dt: f32, reduced_motion: bool) -> f32 {
-        if reduced_motion {
-            if self.target.is_finite() {
-                self.snap_to(self.target);
-            } else {
-                self.snap_to(if self.current.is_finite() { self.current } else { 0.0 });
-            }
-            return self.current;
-        }
-        if !self.animating {
-            return self.current;
-        }
-        if !self.start.is_finite() || !self.target.is_finite() {
-            let safe = if self.target.is_finite() {
-                self.target
-            } else if self.current.is_finite() {
-                self.current
-            } else {
-                0.0
-            };
-            self.snap_to(safe);
-            return self.current;
-        }
-        if !self.elapsed.is_finite() || self.elapsed < 0.0 {
-            self.elapsed = 0.0;
-        }
-        let dt = clamp_dt(dt);
-        if dt == 0.0 {
-            return self.current;
-        }
-        self.elapsed += dt;
-        let duration = self.preset.duration_secs();
-        if duration <= 0.0 || self.elapsed >= duration {
-            self.current = self.target;
-            self.start = self.target;
-            self.elapsed = duration;
-            self.animating = false;
-        } else {
-            let t = (self.elapsed / duration).clamp(0.0, 1.0);
-            let eased = self.preset.ease(t);
-            let next = lerp(self.start, self.target, eased);
-            if !next.is_finite() {
-                self.snap_to(self.target);
-            } else {
-                self.current = next;
-            }
-        }
-        self.current
-    }
-}
 
 /// Smooth `egui::Rect` focus ring / selection pill glide interpolator.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -533,13 +245,8 @@ impl Default for FocusRectSpring {
 impl FocusRectSpring {
     /// Create a new `FocusRectSpring` using `MotionPreset::FocusGlide` (140 ms).
     pub const fn new() -> Self {
-        Self::with_preset(MotionPreset::FocusGlide)
-    }
-
-    /// Create a new `FocusRectSpring` with a custom `MotionPreset`.
-    pub const fn with_preset(preset: MotionPreset) -> Self {
         Self {
-            preset,
+            preset: MotionPreset::FocusGlide,
             start: None,
             current: None,
             target: None,
@@ -548,19 +255,15 @@ impl FocusRectSpring {
         }
     }
 
-    /// Active motion preset.
-    #[inline]
-    pub const fn preset(&self) -> MotionPreset {
-        self.preset
-    }
-
     /// Current interpolated focus rectangle, if initialized.
+    #[cfg(test)]
     #[inline]
     pub const fn rect(&self) -> Option<Rect> {
         self.current
     }
 
     /// Target focus rectangle, if initialized.
+    #[cfg(test)]
     #[inline]
     pub const fn target(&self) -> Option<Rect> {
         self.target
@@ -686,199 +389,6 @@ impl FocusRectSpring {
     }
 }
 
-/// Critically damped smooth scroll controller for D-pad and stick page scrolling.
-///
-/// Uses the closed-form analytical solution for a critically damped harmonic
-/// oscillator (`zeta = 1.0`), guaranteeing zero overshoot, unconditional
-/// numerical stability, strict `[0.0, max_scroll]` target clamping, and crisp
-/// snapping when `< 0.5 px` remains.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScrollMomentum {
-    offset: f32,
-    target: f32,
-    velocity: f32,
-    max_scroll: f32,
-    omega: f32,
-    animating: bool,
-}
-
-impl Default for ScrollMomentum {
-    fn default() -> Self {
-        Self::new(0.0)
-    }
-}
-
-impl ScrollMomentum {
-    /// Create a new `ScrollMomentum` with `max_scroll` (clamped to `>= 0.0`).
-    pub fn new(max_scroll: f32) -> Self {
-        Self::with_omega(max_scroll, DEFAULT_SCROLL_OMEGA)
-    }
-
-    /// Create a new `ScrollMomentum` with custom angular frequency `omega` (rad/s).
-    pub fn with_omega(max_scroll: f32, omega: f32) -> Self {
-        let safe_max = if max_scroll.is_finite() && max_scroll > 0.0 {
-            max_scroll
-        } else {
-            0.0
-        };
-        let safe_omega = if omega.is_finite() && omega > 0.0 {
-            omega
-        } else {
-            DEFAULT_SCROLL_OMEGA
-        };
-        Self {
-            offset: 0.0,
-            target: 0.0,
-            velocity: 0.0,
-            max_scroll: safe_max,
-            omega: safe_omega,
-            animating: false,
-        }
-    }
-
-    /// Current scroll offset in logical pixels (`0.0..=max_scroll`).
-    #[inline]
-    pub const fn offset(&self) -> f32 {
-        self.offset
-    }
-
-    /// Target scroll offset in logical pixels (`0.0..=max_scroll`).
-    #[inline]
-    pub const fn target(&self) -> f32 {
-        self.target
-    }
-
-    /// Current maximum scroll bound (`>= 0.0`).
-    #[inline]
-    pub const fn max_scroll(&self) -> f32 {
-        self.max_scroll
-    }
-
-    /// Current scroll velocity in logical pixels per second.
-    #[inline]
-    pub const fn velocity(&self) -> f32 {
-        self.velocity
-    }
-
-    /// Returns `true` while scroll momentum is still settling toward `target`.
-    #[inline]
-    pub const fn is_animating(&self) -> bool {
-        self.animating
-    }
-
-    /// Update the maximum scroll extent, re-clamping `offset` and `target` inside `[0.0, max_scroll]`.
-    pub fn set_max_scroll(&mut self, max_scroll: f32, reduced_motion: bool) {
-        self.max_scroll = if max_scroll.is_finite() && max_scroll > 0.0 {
-            max_scroll
-        } else {
-            0.0
-        };
-        self.target = self.target.clamp(0.0, self.max_scroll);
-        self.offset = self.offset.clamp(0.0, self.max_scroll);
-        if reduced_motion || (self.target - self.offset).abs() < SCROLL_SNAP_EPSILON_PX {
-            self.offset = self.target;
-            self.velocity = 0.0;
-            self.animating = false;
-        }
-    }
-
-    /// Immediately snap scroll offset and target to `offset` (clamped to `[0.0, max_scroll]`).
-    pub fn snap_to(&mut self, offset: f32) {
-        if !offset.is_finite() {
-            return;
-        }
-        let clamped = offset.clamp(0.0, self.max_scroll);
-        self.offset = clamped;
-        self.target = clamped;
-        self.velocity = 0.0;
-        self.animating = false;
-    }
-
-    /// Set a new target scroll offset, strictly clamped inside `[0.0, max_scroll]`.
-    ///
-    /// Snaps immediately when `reduced_motion` is `true` or `< 0.5 px` remains.
-    pub fn set_target(&mut self, target: f32, reduced_motion: bool) {
-        if !target.is_finite() {
-            return;
-        }
-        let clamped = target.clamp(0.0, self.max_scroll);
-        self.target = clamped;
-        if reduced_motion || (self.target - self.offset).abs() < SCROLL_SNAP_EPSILON_PX {
-            self.offset = clamped;
-            self.velocity = 0.0;
-            self.animating = false;
-        } else {
-            self.animating = true;
-        }
-    }
-
-    /// Adjust the target scroll offset by `delta_px` (clamped inside `[0.0, max_scroll]`).
-    pub fn scroll_by(&mut self, delta_px: f32, reduced_motion: bool) {
-        if !delta_px.is_finite() {
-            return;
-        }
-        let next = (self.target + delta_px).clamp(0.0, self.max_scroll);
-        self.set_target(next, reduced_motion);
-    }
-
-    /// Advance critically damped scroll physics by `dt` seconds (clamped to `0.0..=0.05` s).
-    ///
-    /// Snaps cleanly to `target` with `is_animating() == false` once `< 0.5 px` remains.
-    pub fn advance(&mut self, dt: f32, reduced_motion: bool) -> f32 {
-        if reduced_motion {
-            self.offset = self.target;
-            self.velocity = 0.0;
-            self.animating = false;
-            return self.offset;
-        }
-        if !self.animating {
-            return self.offset;
-        }
-        let dt = clamp_dt(dt);
-        if dt == 0.0 {
-            return self.offset;
-        }
-
-        let x0 = self.offset - self.target;
-        let v0 = self.velocity;
-        let w = self.omega;
-        let decay = (-w * dt).exp();
-        let coeff = v0 + w * x0;
-        let next_x = decay * (x0 + coeff * dt);
-        let next_v = decay * (v0 - w * coeff * dt);
-        let mut next_offset = self.target + next_x;
-        let mut next_velocity = next_v;
-
-        if !next_offset.is_finite() || !next_velocity.is_finite() {
-            self.offset = self.target;
-            self.velocity = 0.0;
-            self.animating = false;
-            return self.offset;
-        }
-
-        if next_offset <= 0.0 {
-            next_offset = 0.0;
-            if next_velocity < 0.0 {
-                next_velocity = 0.0;
-            }
-        } else if next_offset >= self.max_scroll {
-            next_offset = self.max_scroll;
-            if next_velocity > 0.0 {
-                next_velocity = 0.0;
-            }
-        }
-
-        if (self.target - next_offset).abs() < SCROLL_SNAP_EPSILON_PX {
-            self.offset = self.target;
-            self.velocity = 0.0;
-            self.animating = false;
-        } else {
-            self.offset = next_offset;
-            self.velocity = next_velocity;
-        }
-        self.offset
-    }
-}
 
 const FOCUS_RING_COLLAPSE_START_PX: f32 = 12.0;
 const FOCUS_RING_COLLAPSE_END_PX: f32 = 2.0;
@@ -1053,13 +563,7 @@ mod tests {
 
     #[test]
     fn preset_durations_match_steamos_spec() {
-        assert_eq!(MotionPreset::DrawerSlide.duration_ms(), 220);
-        assert_eq!(MotionPreset::FocusGlide.duration_ms(), 140);
-        assert_eq!(MotionPreset::CardScalePop.duration_ms(), 120);
-        assert_eq!(MotionPreset::ModalFadeScale.duration_ms(), 160);
-        assert_eq!(MotionPreset::ToastSlide.duration_ms(), 200);
-        assert_eq!(MotionPreset::SteamItemFocus.duration_ms(), 320);
-        assert!((MotionPreset::SteamItemFocus.duration_secs() - 0.32).abs() < 1e-6);
+        assert!((MotionPreset::FocusGlide.duration_secs() - 0.14).abs() < 1e-6);
         assert_eq!(CARD_SCALE_FOCUSED, 1.04);
     }
 
@@ -1093,18 +597,6 @@ mod tests {
 
     #[test]
     fn reduced_motion_snaps_immediately_with_zero_wasted_frames() {
-        let mut anim = AnimValue::new(0.0, MotionPreset::DrawerSlide);
-        anim.set_target(1.0, true);
-        assert_eq!(anim.value(), 1.0);
-        assert!(!anim.is_animating());
-
-        // Switching reduced_motion on mid-flight also snaps immediately on next advance.
-        let mut mid = AnimValue::new(0.0, MotionPreset::ToastSlide);
-        mid.set_target(1.0, false);
-        assert!(mid.is_animating());
-        assert_eq!(mid.advance(0.016, true), 1.0);
-        assert!(!mid.is_animating());
-
         // FocusRectSpring snaps immediately under reduced_motion.
         let r1 = Rect::from_min_size(pos2(10.0, 20.0), vec2(100.0, 40.0));
         let r2 = Rect::from_min_size(pos2(300.0, 120.0), vec2(180.0, 60.0));
@@ -1115,12 +607,6 @@ mod tests {
         spring.set_target(r2, true);
         assert_eq!(spring.rect(), Some(r2));
         assert!(!spring.is_animating());
-
-        // ScrollMomentum snaps immediately under reduced_motion.
-        let mut scroll = ScrollMomentum::new(1000.0);
-        scroll.set_target(420.0, true);
-        assert_eq!(scroll.offset(), 420.0);
-        assert!(!scroll.is_animating());
     }
 
     #[test]
@@ -1132,24 +618,6 @@ mod tests {
         assert_eq!(clamp_dt(0.0), 0.0);
         assert_eq!(clamp_dt(0.016), 0.016);
         assert_eq!(clamp_dt(100.0), MAX_DT_SECS);
-
-        // AnimValue: dt = NaN does not poison; dt = 100.0 clamps to 0.05 s (partway through 220 ms).
-        let mut anim = AnimValue::new(0.0, MotionPreset::DrawerSlide);
-        anim.set_target(1.0, false);
-        let after_nan = anim.advance(f32::NAN, false);
-        assert!(after_nan.is_finite());
-        assert_eq!(after_nan, 0.0);
-        assert!(anim.is_animating());
-
-        let after_wake = anim.advance(100.0, false);
-        assert!(after_wake.is_finite());
-        assert!(after_wake > 0.0 && after_wake < 1.0);
-        assert!(anim.is_animating());
-
-        // Non-finite target is ignored safely.
-        anim.set_target(f32::NAN, false);
-        assert!(anim.target().is_finite());
-        assert!(anim.value().is_finite());
 
         // FocusRectSpring: dt = NaN and dt = 100.0 stay finite and bounded within 140 ms.
         let r1 = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 50.0));
@@ -1163,60 +631,6 @@ mod tests {
         assert!(rect_is_finite(after_wake_rect));
         assert!(after_wake_rect.min.x > r1.min.x && after_wake_rect.min.x < r2.min.x);
         assert!(spring.is_animating());
-
-        // ScrollMomentum: dt = NaN and dt = 100.0 never overshoot or produce NaN.
-        let mut scroll = ScrollMomentum::new(500.0);
-        scroll.set_target(300.0, false);
-        let s_nan = scroll.advance(f32::NAN, false);
-        assert_eq!(s_nan, 0.0);
-        let s_wake = scroll.advance(100.0, false);
-        assert!(s_wake.is_finite());
-        assert!(s_wake > 0.0 && s_wake <= 300.0);
-    }
-
-    #[test]
-    fn card_scale_pop_stays_within_exact_bounds() {
-        for step in 0..=100 {
-            let t = step as f32 / 100.0;
-            let scale = MotionPreset::card_scale_pop(t);
-            assert!(
-                (CARD_SCALE_REST..=CARD_SCALE_FOCUSED).contains(&scale),
-                "card_scale_pop({t}) = {scale} outside 1.0..=1.04"
-            );
-        }
-        assert_eq!(MotionPreset::card_scale_pop(0.0), 1.0);
-        assert_eq!(MotionPreset::card_scale_pop(1.0), 1.04);
-
-        // Animate focus in (1.00 -> 1.04) and out (1.04 -> 1.00) over 120 ms.
-        let mut card = AnimValue::card_scale(false);
-        assert_eq!(card.value(), 1.0);
-        card.set_card_focused(true, false);
-        assert!(card.is_animating());
-        for _ in 0..10 {
-            let s = card.advance(0.016, false);
-            assert!((1.0..=1.04).contains(&s), "scale {s} outside 1.0..=1.04");
-        }
-        assert!(!card.is_animating());
-        assert_eq!(card.value(), 1.04);
-
-        card.set_card_focused(false, false);
-        assert!(card.is_animating());
-        for _ in 0..10 {
-            let s = card.advance(0.016, false);
-            assert!((1.0..=1.04).contains(&s), "scale {s} outside 1.0..=1.04");
-        }
-        assert!(!card.is_animating());
-        assert_eq!(card.value(), 1.0);
-    }
-
-    #[test]
-    fn modal_fade_scale_stays_within_bounds() {
-        assert_eq!(MotionPreset::modal_fade_scale(0.0), (0.96, 0.0));
-        assert_eq!(MotionPreset::modal_fade_scale(1.0), (1.0, 1.0));
-        let (scale, opacity) = MotionPreset::modal_fade_scale(0.5);
-        assert!((0.96..=1.0).contains(&scale));
-        assert!((0.0..=1.0).contains(&opacity));
-        assert!(opacity > 0.5);
     }
 
     #[test]
@@ -1245,47 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_momentum_clamps_target_and_converges_without_overshoot() {
-        let mut scroll = ScrollMomentum::new(600.0);
-
-        // Target clamps inside [0.0, max_scroll].
-        scroll.set_target(999.0, false);
-        assert_eq!(scroll.target(), 600.0);
-        assert!(scroll.is_animating());
-
-        let mut prev = scroll.offset();
-        let mut frames = 0;
-        while scroll.is_animating() && frames < 120 {
-            let cur = scroll.advance(0.016, false);
-            assert!(cur >= prev, "scroll must approach monotonically without bounce");
-            assert!(cur <= 600.0, "critically damped scroll must not overshoot target");
-            prev = cur;
-            frames += 1;
-        }
-        assert!(!scroll.is_animating(), "scroll should settle well within 120 frames");
-        assert_eq!(scroll.offset(), 600.0);
-        assert_eq!(scroll.velocity(), 0.0);
-
-        // Negative scroll clamps to 0.0 and snaps cleanly when < 0.5 px remaining.
-        scroll.scroll_by(-10_000.0, false);
-        assert_eq!(scroll.target(), 0.0);
-        let mut down_frames = 0;
-        while scroll.is_animating() && down_frames < 120 {
-            let cur = scroll.advance(0.016, false);
-            assert!((0.0..=600.0).contains(&cur));
-            down_frames += 1;
-        }
-        assert!(!scroll.is_animating());
-        assert_eq!(scroll.offset(), 0.0);
-
-        // Target within < 0.5 px snaps immediately without starting an animation.
-        scroll.set_target(0.4, false);
-        assert!(!scroll.is_animating());
-        assert_eq!(scroll.offset(), 0.4);
-    }
-
-    #[test]
-    fn lerp_and_scale_rect_harden_against_nan_inf_and_overflow() {
+    fn lerp_hardens_against_nan_inf_and_overflow() {
         assert_eq!(lerp(f32::NAN, 10.0, 0.5), 10.0);
         assert_eq!(lerp(10.0, f32::NAN, 0.5), 10.0);
         assert_eq!(lerp(f32::NAN, f32::INFINITY, 0.5), 0.0);
@@ -1298,14 +672,6 @@ mod tests {
         assert!(wide.is_finite());
         assert_eq!(lerp(-f32::MAX, f32::MAX, 0.0), -f32::MAX);
         assert_eq!(lerp(-f32::MAX, f32::MAX, 1.0), f32::MAX);
-
-        // Non-finite input rect or scale never produces NaN/Inf.
-        assert_eq!(scale_rect_around_center(Rect::NOTHING, 1.04), Rect::ZERO);
-        let finite = Rect::from_min_size(pos2(10.0, 20.0), vec2(100.0, 50.0));
-        assert_eq!(scale_rect_around_center(finite, f32::NAN), finite);
-        assert_eq!(scale_rect_around_center(finite, -2.0), finite);
-        assert_eq!(scale_rect_around_center(finite, f32::INFINITY), finite);
-        assert!(rect_is_finite(scale_rect_around_center(finite, f32::MAX)));
     }
 
     #[test]
@@ -1347,36 +713,6 @@ mod tests {
         let snapped = spring.advance(0.008, true).unwrap();
         assert_eq!(snapped, r2);
         assert!(!spring.is_animating());
-    }
-
-    #[test]
-    fn scroll_momentum_handles_overflow_nan_suspend_and_midflight_reduced_motion() {
-        let mut scroll = ScrollMomentum::new(1_000.0);
-        scroll.scroll_by(f32::MAX, false);
-        assert_eq!(scroll.target(), 1_000.0);
-        assert!(scroll.is_animating());
-
-        // Non-finite delta/target ignored safely.
-        scroll.scroll_by(f32::NAN, false);
-        scroll.scroll_by(f32::INFINITY, false);
-        scroll.set_target(f32::NEG_INFINITY, false);
-        assert_eq!(scroll.target(), 1_000.0);
-
-        // Suspend/resume spike clamps to MAX_DT_SECS without overshoot.
-        let after_suspend = scroll.advance(7_200.0, false);
-        assert!(after_suspend.is_finite());
-        assert!(after_suspend > 0.0 && after_suspend <= 1_000.0);
-
-        // Enabling reduced_motion mid-flight snaps immediately and zeroes velocity.
-        let snapped = scroll.advance(0.008, true);
-        assert_eq!(snapped, 1_000.0);
-        assert_eq!(scroll.velocity(), 0.0);
-        assert!(!scroll.is_animating());
-
-        // Negative overflow clamps cleanly to 0.0.
-        scroll.scroll_by(-f32::MAX, true);
-        assert_eq!(scroll.offset(), 0.0);
-        assert_eq!(scroll.target(), 0.0);
     }
 
     #[test]

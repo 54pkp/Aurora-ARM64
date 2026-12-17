@@ -4,13 +4,11 @@
 //! Uses the exact `sp.css` neutral-grey SteamOS Game Mode palette and enforces
 //! strict read-only / no-purchase-trigger invariants.
 
-#![allow(dead_code)]
-
 use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use ui::widgets as w;
 
 use super::paint;
-use super::steam_sp_tokens::SpPalette;
+use super::steam_skin::SpPalette;
 
 /// Exact SteamOS Game Mode (`sp.css`) neutral-grey palette for Store extra views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +101,6 @@ fn fit_aspect_16_9(max_w: f32, max_h: f32) -> (f32, f32) {
 /// Handheld compatibility tier shown on the Discovery Queue card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompatTier {
-    Odin3Verified,
     DeckVerified,
     Playable,
     Unsupported,
@@ -113,7 +110,6 @@ pub(crate) enum CompatTier {
 impl CompatTier {
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Odin3Verified => "Odin 3 · 已验证",
             Self::DeckVerified => "Deck · 已验证",
             Self::Playable => "Odin 3 / Deck · 可玩",
             Self::Unsupported => "暂不支持",
@@ -123,7 +119,7 @@ impl CompatTier {
 
     pub(crate) const fn badge_accent(self) -> Color32 {
         match self {
-            Self::Odin3Verified | Self::DeckVerified => STEAM_STORE_PALETTE.price_green,
+            Self::DeckVerified => STEAM_STORE_PALETTE.price_green,
             Self::Playable => STEAM_STORE_PALETTE.accent,
             Self::Unsupported | Self::Unknown => STEAM_STORE_PALETTE.text_muted,
         }
@@ -156,11 +152,6 @@ impl DiscoveryAction {
             Self::AddToWishlist => "加入愿望单",
             Self::Ignore => "忽略",
         }
-    }
-
-    /// Compile-time and runtime guarantee that Discovery Queue actions never trigger purchases.
-    pub(crate) const fn triggers_purchase(self) -> bool {
-        false
     }
 }
 
@@ -196,9 +187,11 @@ pub(crate) struct DiscoveryQueueLayout {
     pub header_bar: Rect,
     pub progress_pill: Rect,
     pub hero_art: Rect,
+    #[cfg(test)]
     pub info_panel: Rect,
     pub title_rect: Rect,
     pub tags_rect: Rect,
+    #[cfg(test)]
     pub meta_row: Rect,
     pub price_badge: Rect,
     pub compat_pill: Rect,
@@ -212,9 +205,11 @@ impl DiscoveryQueueLayout {
         header_bar: Rect::ZERO,
         progress_pill: Rect::ZERO,
         hero_art: Rect::ZERO,
+        #[cfg(test)]
         info_panel: Rect::ZERO,
         title_rect: Rect::ZERO,
         tags_rect: Rect::ZERO,
+        #[cfg(test)]
         meta_row: Rect::ZERO,
         price_badge: Rect::ZERO,
         compat_pill: Rect::ZERO,
@@ -330,9 +325,11 @@ pub(crate) fn compute_discovery_layout(viewport: Rect, scale: f32) -> DiscoveryQ
         header_bar,
         progress_pill,
         hero_art,
+        #[cfg(test)]
         info_panel,
         title_rect,
         tags_rect,
+        #[cfg(test)]
         meta_row,
         price_badge,
         compat_pill,
@@ -585,7 +582,6 @@ impl MarketTab {
 /// A single price-history sample for the pure-egui sparkline chart.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MarketPricePoint {
-    pub timestamp_secs: i64,
     pub price: f32,
 }
 
@@ -615,11 +611,6 @@ impl<'a> MarketViewSpec<'a> {
     pub(crate) const fn read_only_badge(&self) -> &'static str {
         READ_ONLY_MARKET_BADGE
     }
-
-    /// Structural invariant: Community Market in Aurora is strictly read-only.
-    pub(crate) const fn is_read_only(&self) -> bool {
-        true
-    }
 }
 
 /// Normalized geometry output for the price-history sparkline.
@@ -628,8 +619,11 @@ pub(crate) struct SparklineGeometry {
     pub points: Vec<Pos2>,
     pub min_price: Option<f32>,
     pub max_price: Option<f32>,
+    #[cfg(test)]
     pub is_constant: bool,
+    #[cfg(test)]
     pub valid_count: usize,
+    #[cfg(test)]
     pub ignored_non_finite: usize,
 }
 
@@ -642,12 +636,16 @@ pub(crate) fn normalize_sparkline_points(
     plot_rect: Rect,
 ) -> SparklineGeometry {
     let mut valid_prices: Vec<f32> = Vec::with_capacity(data.len());
+    #[cfg(test)]
     let mut ignored_non_finite = 0usize;
     for pt in data {
         if pt.price.is_finite() {
             valid_prices.push(pt.price);
         } else {
-            ignored_non_finite += 1;
+            #[cfg(test)]
+            {
+                ignored_non_finite += 1;
+            }
         }
     }
 
@@ -656,8 +654,11 @@ pub(crate) fn normalize_sparkline_points(
             points: Vec::new(),
             min_price: None,
             max_price: None,
+            #[cfg(test)]
             is_constant: false,
+            #[cfg(test)]
             valid_count: 0,
+            #[cfg(test)]
             ignored_non_finite,
         };
     }
@@ -699,8 +700,11 @@ pub(crate) fn normalize_sparkline_points(
         points,
         min_price: Some(min_p),
         max_price: Some(max_p),
+        #[cfg(test)]
         is_constant,
+        #[cfg(test)]
         valid_count: count,
+        #[cfg(test)]
         ignored_non_finite,
     }
 }
@@ -1284,7 +1288,6 @@ mod tests {
             price_history: &[],
             rows: &[],
         };
-        assert!(spec.is_read_only());
         assert_eq!(spec.read_only_badge(), "只读浏览 · 不触发交易");
         assert_eq!(READ_ONLY_MARKET_BADGE, "只读浏览 · 不触发交易");
         assert_eq!(MarketTab::MyListings.label(), "我的挂单");
@@ -1295,9 +1298,6 @@ mod tests {
     fn discovery_queue_actions_never_trigger_purchases() {
         let labels: Vec<&str> = DiscoveryAction::ALL.iter().map(|a| a.label()).collect();
         assert_eq!(labels, vec!["下一个", "查看商店页", "加入愿望单", "忽略"]);
-        for action in DiscoveryAction::ALL {
-            assert!(!action.triggers_purchase());
-        }
         let spec = DiscoveryQueueCardSpec {
             queue_index: 1,
             queue_total: 12,
@@ -1306,7 +1306,7 @@ mod tests {
             price_label: "¥108.00",
             original_price_label: None,
             discount_percent: None,
-            compat: CompatTier::Odin3Verified,
+            compat: CompatTier::DeckVerified,
             focused_action: Some(DiscoveryAction::Next),
             wishlisted: false,
         };
@@ -1329,7 +1329,7 @@ mod tests {
     #[test]
     fn sparkline_single_point_centers_safely() {
         let plot = Rect::from_min_size(pos2(10.0, 20.0), vec2(400.0, 100.0));
-        let data = [MarketPricePoint { timestamp_secs: 100, price: 42.5 }];
+        let data = [MarketPricePoint { price: 42.5 }];
         let geom = normalize_sparkline_points(&data, plot);
         assert_eq!(geom.points.len(), 1);
         assert!(geom.is_constant);
@@ -1343,10 +1343,10 @@ mod tests {
     fn sparkline_constant_series_avoids_div_by_zero() {
         let plot = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 80.0));
         let data = [
-            MarketPricePoint { timestamp_secs: 1, price: 15.0 },
-            MarketPricePoint { timestamp_secs: 2, price: 15.0 },
-            MarketPricePoint { timestamp_secs: 3, price: 15.0 },
-            MarketPricePoint { timestamp_secs: 4, price: 15.0 },
+            MarketPricePoint { price: 15.0 },
+            MarketPricePoint { price: 15.0 },
+            MarketPricePoint { price: 15.0 },
+            MarketPricePoint { price: 15.0 },
         ];
         let geom = normalize_sparkline_points(&data, plot);
         assert_eq!(geom.points.len(), 4);
@@ -1365,11 +1365,11 @@ mod tests {
     fn sparkline_spike_maps_min_to_bottom_and_max_to_top() {
         let plot = Rect::from_min_size(pos2(20.0, 10.0), vec2(400.0, 100.0));
         let data = [
-            MarketPricePoint { timestamp_secs: 1, price: 10.0 },
-            MarketPricePoint { timestamp_secs: 2, price: 10.0 },
-            MarketPricePoint { timestamp_secs: 3, price: 110.0 },
-            MarketPricePoint { timestamp_secs: 4, price: 60.0 },
-            MarketPricePoint { timestamp_secs: 5, price: 10.0 },
+            MarketPricePoint { price: 10.0 },
+            MarketPricePoint { price: 10.0 },
+            MarketPricePoint { price: 110.0 },
+            MarketPricePoint { price: 60.0 },
+            MarketPricePoint { price: 10.0 },
         ];
         let geom = normalize_sparkline_points(&data, plot);
         assert_eq!(geom.points.len(), 5);
@@ -1389,11 +1389,11 @@ mod tests {
     fn sparkline_filters_nan_and_infinity_safely() {
         let plot = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0));
         let mixed = [
-            MarketPricePoint { timestamp_secs: 1, price: f32::NAN },
-            MarketPricePoint { timestamp_secs: 2, price: 5.0 },
-            MarketPricePoint { timestamp_secs: 3, price: f32::INFINITY },
-            MarketPricePoint { timestamp_secs: 4, price: 25.0 },
-            MarketPricePoint { timestamp_secs: 5, price: f32::NEG_INFINITY },
+            MarketPricePoint { price: f32::NAN },
+            MarketPricePoint { price: 5.0 },
+            MarketPricePoint { price: f32::INFINITY },
+            MarketPricePoint { price: 25.0 },
+            MarketPricePoint { price: f32::NEG_INFINITY },
         ];
         let geom = normalize_sparkline_points(&mixed, plot);
         assert_eq!(geom.valid_count, 2);
@@ -1404,8 +1404,8 @@ mod tests {
         assert!((geom.points[1].y - plot.top()).abs() < 1e-3);
 
         let all_nan = [
-            MarketPricePoint { timestamp_secs: 1, price: f32::NAN },
-            MarketPricePoint { timestamp_secs: 2, price: f32::INFINITY },
+            MarketPricePoint { price: f32::NAN },
+            MarketPricePoint { price: f32::INFINITY },
         ];
         let empty = normalize_sparkline_points(&all_nan, plot);
         assert!(empty.points.is_empty());
