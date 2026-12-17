@@ -14,7 +14,7 @@
 
 #![allow(dead_code)]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Built-in `systemd` epoch observed in Odin 3 `journalctl -b -8/-9`:
 /// `Sun 2026-10-18 00:00:00 UTC` (`2026-10-18 08:00:00 CST` in Asia/Shanghai).
@@ -28,8 +28,19 @@ pub(crate) const DEFAULT_CLOCK_SKEW_THRESHOLD_SECS: u64 = 120;
 /// monotonic time that signals an NTP step requiring reconnect.
 pub(crate) const DEFAULT_CLOCK_JUMP_THRESHOLD_SECS: u64 = 60;
 
+/// Default multi-step clock jump debounce window (milliseconds).
+///
+/// When `systemd-timesyncd` and `chronyd` step the clock in multiple rapid
+/// stages during cold boot, follow-up jumps within this window are coalesced
+/// instead of triggering a Steam CM reconnect storm.
+pub(crate) const DEFAULT_JUMP_DEBOUNCE_MS: u64 = 5_000;
+
 /// Strict upper bound on plain-HTTP date probe timeout (3 seconds).
 pub(crate) const MAX_HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Strict total wall-time budget across all plain-HTTP fallback endpoints so
+/// offline cold boots never stall the UI or background recovery worker.
+pub(crate) const MAX_TOTAL_HTTP_PROBE_BUDGET: Duration = Duration::from_secs(5);
 
 /// Minimum allowed plain-HTTP date probe timeout when clamping caller input.
 pub(crate) const MIN_HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -39,6 +50,16 @@ pub(crate) const MIN_HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 pub(crate) const TRUSTED_PLAIN_HTTP_DATE_ENDPOINTS: [&str; 2] = [
     "http://fedoraproject.org/static/hotspot.txt",
     "http://connectivitycheck.gstatic.com/generate_204",
+];
+
+/// Extended multi-region plain-HTTP fallback endpoints (including endpoints
+/// reachable from mainland China and global networks) used when TLS fails with
+/// `CERT_NOT_YET_VALID`.
+pub(crate) const EXTENDED_PLAIN_HTTP_DATE_ENDPOINTS: [&str; 4] = [
+    "http://fedoraproject.org/static/hotspot.txt",
+    "http://connectivitycheck.gstatic.com/generate_204",
+    "http://captive.apple.com/hotspot-detect.html",
+    "http://connect.rom.miui.com/generate_204",
 ];
 
 /// Current state of the cold-boot clock recovery state machine.
@@ -131,12 +152,16 @@ pub(crate) fn is_tls_clock_skew_error(err_msg: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
 
     // Unambiguous certificate validity-window error markers.
-    const DIRECT_MARKERS: [&str; 12] = [
+    const DIRECT_MARKERS: [&str; 16] = [
         "notvalidyet",
+        "notyetvalid",
         "cert_not_yet_valid",
         "cert_has_expired",
         "cert_expired",
         "cert_e_expired",
+        "cert_date_invalid",
+        "err_cert_date_invalid",
+        "sec_e_cert_expired",
         "certificate is not yet valid",
         "certificate not yet valid",
         "certificate is not valid yet",
@@ -191,12 +216,17 @@ pub(crate) struct ClockJumpEvent {
 }
 
 /// Tracks `(last_wall_utc, last_monotonic_ms)` to detect forward wall-clock
-/// steps (`> threshold_secs`, default 60s) relative to monotonic elapsed time.
+/// steps (`> threshold_secs`, default 60s) relative to monotonic elapsed time,
+/// with multi-step jump debouncing so rapid multi-stage NTP steps coalesce
+/// instead of triggering reconnect storms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClockJumpDetector {
     last_wall_utc: Option<u64>,
     last_monotonic_ms: Option<u64>,
     threshold_secs: u64,
+    debounce_ms: u64,
+    last_emit_monotonic_ms: Option<u64>,
+    pending_coalesced_secs: u64,
 }
 
 impl Default for ClockJumpDetector {
@@ -207,7 +237,25 @@ impl Default for ClockJumpDetector {
 
 impl ClockJumpDetector {
     pub(crate) const fn new(threshold_secs: u64) -> Self {
-        Self { last_wall_utc: None, last_monotonic_ms: None, threshold_secs }
+        Self {
+            last_wall_utc: None,
+            last_monotonic_ms: None,
+            threshold_secs,
+            debounce_ms: DEFAULT_JUMP_DEBOUNCE_MS,
+            last_emit_monotonic_ms: None,
+            pending_coalesced_secs: 0,
+        }
+    }
+
+    pub(crate) const fn with_debounce(threshold_secs: u64, debounce_ms: u64) -> Self {
+        Self {
+            last_wall_utc: None,
+            last_monotonic_ms: None,
+            threshold_secs,
+            debounce_ms,
+            last_emit_monotonic_ms: None,
+            pending_coalesced_secs: 0,
+        }
     }
 
     pub(crate) const fn with_initial(
@@ -219,6 +267,9 @@ impl ClockJumpDetector {
             last_wall_utc: Some(wall_utc),
             last_monotonic_ms: Some(monotonic_ms),
             threshold_secs,
+            debounce_ms: DEFAULT_JUMP_DEBOUNCE_MS,
+            last_emit_monotonic_ms: None,
+            pending_coalesced_secs: 0,
         }
     }
 
@@ -234,16 +285,32 @@ impl ClockJumpDetector {
         self.threshold_secs
     }
 
+    pub(crate) const fn debounce_ms(&self) -> u64 {
+        self.debounce_ms
+    }
+
+    pub(crate) const fn pending_coalesced_jump_secs(&self) -> u64 {
+        self.pending_coalesced_secs
+    }
+
+    pub(crate) const fn last_emit_monotonic_ms(&self) -> Option<u64> {
+        self.last_emit_monotonic_ms
+    }
+
     pub(crate) fn reset(&mut self) {
         self.last_wall_utc = None;
         self.last_monotonic_ms = None;
+        self.last_emit_monotonic_ms = None;
+        self.pending_coalesced_secs = 0;
     }
 
     /// Observe a `(wall_utc, monotonic_ms)` sample.
     ///
     /// Returns `Some(ClockJumpEvent { jumped_secs })` whenever the wall clock
     /// jumped forward by strictly more than `threshold_secs` relative to
-    /// elapsed monotonic time since the previous observation.
+    /// elapsed monotonic time since the previous observation. Follow-up jumps
+    /// arriving within `debounce_ms` of the previous emission are coalesced
+    /// and emitted once the debounce window settles.
     pub(crate) fn observe(&mut self, wall_utc: u64, monotonic_ms: u64) -> Option<ClockJumpEvent> {
         let prev = match (self.last_wall_utc, self.last_monotonic_ms) {
             (Some(w), Some(m)) => Some((w, m)),
@@ -256,8 +323,27 @@ impl ClockJumpDetector {
         let elapsed_mono_secs = monotonic_ms.saturating_sub(prev_monotonic_ms) / 1_000;
         let expected_wall_utc = prev_wall_utc.saturating_add(elapsed_mono_secs);
         let jumped_secs = wall_utc.saturating_sub(expected_wall_utc);
+
+        let in_debounce = self.debounce_ms > 0
+            && self
+                .last_emit_monotonic_ms
+                .is_some_and(|last_emit| monotonic_ms.saturating_sub(last_emit) < self.debounce_ms);
+
         if jumped_secs > self.threshold_secs {
-            Some(ClockJumpEvent { jumped_secs })
+            if in_debounce {
+                self.pending_coalesced_secs =
+                    self.pending_coalesced_secs.saturating_add(jumped_secs);
+                return None;
+            }
+            let total = self.pending_coalesced_secs.saturating_add(jumped_secs);
+            self.pending_coalesced_secs = 0;
+            self.last_emit_monotonic_ms = Some(monotonic_ms);
+            Some(ClockJumpEvent { jumped_secs: total })
+        } else if self.pending_coalesced_secs > 0 && !in_debounce {
+            let total = self.pending_coalesced_secs;
+            self.pending_coalesced_secs = 0;
+            self.last_emit_monotonic_ms = Some(monotonic_ms);
+            Some(ClockJumpEvent { jumped_secs: total })
         } else {
             None
         }
@@ -297,6 +383,16 @@ impl PlainHttpDateProbeConfig {
         Self { endpoints: filtered, timeout: clamped_timeout }
     }
 
+    /// Construct a multi-region fallback probe configuration with a tight
+    /// per-endpoint timeout (`1.5s`) so all endpoints stay well inside the
+    /// strict `5s` total offline budget.
+    pub(crate) fn with_extended_fallbacks() -> Self {
+        Self::new(
+            EXTENDED_PLAIN_HTTP_DATE_ENDPOINTS.iter().map(|url| (*url).to_owned()).collect(),
+            Duration::from_millis(1_500),
+        )
+    }
+
     /// True when at least one `http://` endpoint is configured and timeout is
     /// strictly positive and `<= 3s`.
     pub(crate) fn is_valid(&self) -> bool {
@@ -305,6 +401,62 @@ impl PlainHttpDateProbeConfig {
             && !self.timeout.is_zero()
             && self.timeout <= MAX_HTTP_PROBE_TIMEOUT
     }
+
+    /// Strict total wall-time budget across all configured endpoints, clamped
+    /// to [`MAX_TOTAL_HTTP_PROBE_BUDGET`] (5s) so offline boot never stalls UI.
+    pub(crate) fn total_budget(&self) -> Duration {
+        let count = u32::try_from(self.endpoints.len()).unwrap_or(u32::MAX);
+        self.timeout.saturating_mul(count).min(MAX_TOTAL_HTTP_PROBE_BUDGET)
+    }
+
+    /// Compute the bounded timeout for the next endpoint given `remaining`
+    /// total budget. Returns `None` once remaining time drops below
+    /// [`MIN_HTTP_PROBE_TIMEOUT`].
+    pub(crate) fn per_endpoint_budget(&self, remaining: Duration) -> Option<Duration> {
+        if remaining < MIN_HTTP_PROBE_TIMEOUT {
+            return None;
+        }
+        Some(self.timeout.min(remaining).min(MAX_HTTP_PROBE_TIMEOUT))
+    }
+
+    /// Execute a multi-endpoint plain-HTTP `Date` probe using a caller-supplied
+    /// transport closure `fetch(url, bounded_timeout) -> Option<raw_headers>`,
+    /// stopping at the first valid `Date:` header or when [`Self::total_budget`]
+    /// is exhausted.
+    pub(crate) fn probe_http_date_with_runner<F>(&self, mut fetch: F) -> Option<u64>
+    where
+        F: FnMut(&str, Duration) -> Option<String>,
+    {
+        if !self.is_valid() {
+            return None;
+        }
+        let budget = self.total_budget();
+        let started = Instant::now();
+        for endpoint in &self.endpoints {
+            let remaining = budget.saturating_sub(started.elapsed());
+            let Some(step_timeout) = self.per_endpoint_budget(remaining) else {
+                break;
+            };
+            if let Some(raw_headers) = fetch(endpoint, step_timeout) {
+                if let Some(utc) = parse_http_response_date_header(&raw_headers) {
+                    return Some(utc);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Parse the first valid `Date:` header across multiple plain-HTTP responses,
+/// allowing callers to fall back seamlessly across endpoints when one fails or
+/// returns a malformed/captive-portal header.
+pub(crate) fn parse_http_response_date_header_multi(raw_responses: &[&str]) -> Option<u64> {
+    for raw in raw_responses {
+        if let Some(utc) = parse_http_response_date_header(raw) {
+            return Some(utc);
+        }
+    }
+    None
 }
 
 /// Extract and parse the `Date:` header from raw HTTP response headers into a
@@ -321,8 +473,9 @@ pub(crate) fn parse_http_response_date_header(raw_http_headers: &str) -> Option<
         }
         if let Some((name, value)) = line.split_once(':')
             && name.trim().eq_ignore_ascii_case("date")
+            && let Some(utc) = parse_rfc2822_date_utc(value.trim())
         {
-            return parse_rfc2822_date_utc(value.trim());
+            return Some(utc);
         }
     }
     None
@@ -774,6 +927,41 @@ impl ClockRecoveryEngine {
         raw_http_headers: &str,
     ) -> Option<ClockRecoveryStatus> {
         let network_utc = parse_http_response_date_header(raw_http_headers)?;
+        Some(self.apply_network_utc(local_utc, network_utc))
+    }
+
+    /// Evaluate multiple plain-HTTP responses in order, applying the first
+    /// valid `Date:` header timestamp.
+    pub(crate) fn on_multi_endpoint_http_headers(
+        &mut self,
+        local_utc: u64,
+        raw_responses: &[&str],
+    ) -> Option<ClockRecoveryStatus> {
+        let network_utc = parse_http_response_date_header_multi(raw_responses)?;
+        Some(self.apply_network_utc(local_utc, network_utc))
+    }
+
+    /// Handle a TLS error (e.g. `CERT_NOT_YET_VALID`) and immediately run a
+    /// strictly bounded multi-endpoint plain-HTTP `Date:` header fallback.
+    pub(crate) fn on_tls_error_with_http_fallback<F>(
+        &mut self,
+        local_utc: u64,
+        err_msg: &str,
+        fetch: F,
+    ) -> ClockRecoveryStatus
+    where
+        F: FnMut(&str, Duration) -> Option<String>,
+    {
+        if !self.on_tls_error(err_msg) {
+            return self.status;
+        }
+        if let Some(network_utc) = self.probe_config.probe_http_date_with_runner(fetch) {
+            return self.apply_network_utc(local_utc, network_utc);
+        }
+        self.status
+    }
+
+    fn apply_network_utc(&mut self, local_utc: u64, network_utc: u64) -> ClockRecoveryStatus {
         let assessed = assess_http_date_skew(local_utc, network_utc, self.skew_threshold_secs);
         if !assessed.is_synced() {
             self.status = assessed;
@@ -785,7 +973,7 @@ impl ClockRecoveryEngine {
         ) {
             self.status = ClockRecoveryStatus::Synced;
         }
-        Some(self.status)
+        self.status
     }
 
     pub(crate) fn begin_sync(&mut self) {
@@ -1129,5 +1317,132 @@ mod tests {
         engine.acknowledge_reconnect();
         assert_eq!(engine.status(), ClockRecoveryStatus::Synced);
         assert_eq!(engine.banner(BannerLocale::En), None);
+    }
+
+    #[test]
+    fn multi_step_jump_debounce_coalesces_rapid_ntp_steps() {
+        let mut detector = ClockJumpDetector::with_debounce(60, 5_000);
+        assert_eq!(detector.debounce_ms(), 5_000);
+        assert_eq!(detector.pending_coalesced_jump_secs(), 0);
+
+        // Seed baseline at Boot -8 t+8s.
+        assert_eq!(detector.observe(BOOT_8_LOCAL_UTC, 8_000), None);
+
+        // Step 1 at t=10s: systemd-timesyncd steps +3,000,000s -> emits immediately.
+        let wall_1 = BOOT_8_LOCAL_UTC + 2 + 3_000_000;
+        assert_eq!(
+            detector.observe(wall_1, 10_000),
+            Some(ClockJumpEvent { jumped_secs: 3_000_000 })
+        );
+        assert_eq!(detector.last_emit_monotonic_ms(), Some(10_000));
+
+        // Step 2 at t=11.5s (inside 5s debounce): chronyd coarse step +2,155,000s -> coalesced.
+        let wall_2 = wall_1 + 1 + 2_155_000;
+        assert_eq!(detector.observe(wall_2, 11_500), None);
+        assert_eq!(detector.pending_coalesced_jump_secs(), 2_155_000);
+
+        // Step 3 at t=13.0s (still inside 5s debounce): fine step +145s -> coalesced.
+        let wall_3 = wall_2 + 1 + 145;
+        assert_eq!(detector.observe(wall_3, 13_000), None);
+        assert_eq!(detector.pending_coalesced_jump_secs(), 2_155_145);
+
+        // Normal tick at t=14.0s (4s since last emit) -> still debouncing.
+        let wall_4 = wall_3 + 1;
+        assert_eq!(detector.observe(wall_4, 14_000), None);
+        assert_eq!(detector.pending_coalesced_jump_secs(), 2_155_145);
+
+        // Normal tick at t=15.0s (5s since last emit) -> emits coalesced multi-step jump.
+        let wall_5 = wall_4 + 1;
+        assert_eq!(
+            detector.observe(wall_5, 15_000),
+            Some(ClockJumpEvent { jumped_secs: 2_155_145 })
+        );
+        assert_eq!(detector.pending_coalesced_jump_secs(), 0);
+        assert_eq!(detector.last_emit_monotonic_ms(), Some(15_000));
+
+        // Reset clears all tracked state.
+        detector.reset();
+        assert_eq!(detector.last_wall_utc(), None);
+        assert_eq!(detector.last_emit_monotonic_ms(), None);
+        assert_eq!(detector.pending_coalesced_jump_secs(), 0);
+    }
+
+    #[test]
+    fn tls_cert_not_yet_valid_triggers_multi_endpoint_plain_http_fallback_with_bounded_timeouts() {
+        let cfg = PlainHttpDateProbeConfig::with_extended_fallbacks();
+        assert!(cfg.is_valid());
+        assert_eq!(cfg.endpoints.len(), 4);
+        assert_eq!(cfg.timeout, Duration::from_millis(1_500));
+        assert_eq!(cfg.total_budget(), MAX_TOTAL_HTTP_PROBE_BUDGET);
+        assert_eq!(cfg.per_endpoint_budget(Duration::from_millis(50)), None);
+        assert_eq!(
+            cfg.per_endpoint_budget(Duration::from_millis(800)),
+            Some(Duration::from_millis(800))
+        );
+        assert_eq!(
+            cfg.per_endpoint_budget(Duration::from_secs(10)),
+            Some(Duration::from_millis(1_500))
+        );
+
+        // Multi-endpoint parser skips malformed / missing Date headers and picks first valid one.
+        let bad_resp = "HTTP/1.1 503 Service Unavailable\r\nDate: garbage\r\n\r\n";
+        let good_resp = "HTTP/1.1 204 No Content\r\nDate: Wed, 16 Dec 2026 15:59:13 GMT\r\n\r\n";
+        assert_eq!(
+            parse_http_response_date_header_multi(&["", bad_resp, good_resp]),
+            Some(REAL_2026_12_16_155913_UTC)
+        );
+
+        // Duplicate malformed Date header before valid Date header in same response.
+        let dup_headers =
+            "HTTP/1.1 200 OK\r\nDate: not-valid\r\nDate: Wed, 16 Dec 2026 15:59:13 GMT\r\n\r\n";
+        assert_eq!(
+            parse_http_response_date_header(dup_headers),
+            Some(REAL_2026_12_16_155913_UTC)
+        );
+
+        // Engine fallback: first endpoint fails (e.g. offline/blocked), second returns valid Date.
+        let mut engine = ClockRecoveryEngine::default();
+        let mut seen_endpoints: Vec<(String, Duration)> = Vec::new();
+        let status = engine.on_tls_error_with_http_fallback(
+            BOOT_8_LOCAL_UTC,
+            "X509_V_ERR_CERT_NOT_YET_VALID",
+            |url, timeout| {
+                seen_endpoints.push((url.to_owned(), timeout));
+                assert!(timeout >= MIN_HTTP_PROBE_TIMEOUT && timeout <= MAX_HTTP_PROBE_TIMEOUT);
+                if seen_endpoints.len() == 1 {
+                    None
+                } else {
+                    Some(good_resp.to_owned())
+                }
+            },
+        );
+        assert_eq!(seen_endpoints.len(), 2);
+        assert_eq!(
+            status,
+            ClockRecoveryStatus::SkewDetectedViaHttpDate {
+                local_utc: BOOT_8_LOCAL_UTC,
+                network_utc: REAL_2026_12_16_155913_UTC,
+                delta_secs: CHRONYD_STEP_SECS as i64,
+            }
+        );
+
+        // Offline boot: all plain-HTTP endpoints fail quickly -> stays TlsErrorSuspectsClockSkew.
+        let mut offline_engine = ClockRecoveryEngine::default();
+        let offline_status = offline_engine.on_tls_error_with_http_fallback(
+            BOOT_8_LOCAL_UTC,
+            "ERR_CERT_DATE_INVALID",
+            |_url, timeout| {
+                assert!(timeout <= MAX_HTTP_PROBE_TIMEOUT);
+                None
+            },
+        );
+        assert_eq!(offline_status, ClockRecoveryStatus::TlsErrorSuspectsClockSkew);
+    }
+
+    #[test]
+    fn extended_tls_clock_skew_markers_recognized() {
+        assert!(is_tls_clock_skew_error("NotYetValid"));
+        assert!(is_tls_clock_skew_error("NET::ERR_CERT_DATE_INVALID"));
+        assert!(is_tls_clock_skew_error("SEC_E_CERT_EXPIRED"));
     }
 }
