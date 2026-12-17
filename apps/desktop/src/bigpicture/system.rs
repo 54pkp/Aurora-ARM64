@@ -56,6 +56,18 @@ impl SystemStatus {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         { self.battery_percent.map(|p| if self.battery_charging { format!("{bolt} {p}%") } else { format!("{p}%") }) }
     }
+
+    pub(crate) fn bluetooth_active(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            matches!(self.health.bluetooth.power, telemetry::BluetoothPower::On)
+                || matches!(self.controls.radios.bluetooth, controls::RadioState::On)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
 }
 
 static RUNTIME_TOUCHSCREEN: AtomicBool = AtomicBool::new(false);

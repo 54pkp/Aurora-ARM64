@@ -1286,7 +1286,9 @@ impl BigPicture {
     pub(crate) fn observe_clock_event(&mut self, event: &client::Event) {
         match event {
             client::Event::ConnectionError { message, .. } | client::Event::LoginFailed(message) => {
-                if system::clock_recovery::is_tls_clock_skew_error(message) {
+                if system::clock_recovery::is_tls_clock_skew_error(message)
+                    || client::session::is_tls_clock_skew_error(message)
+                {
                     self.clock_recovery_status =
                         system::clock_recovery::ClockRecoveryStatus::TlsErrorSuspectsClockSkew;
                 }
@@ -2715,11 +2717,7 @@ impl BigPicture {
         }
 
         // Paint active Bluetooth indicator next to Wi-Fi when Bluetooth is active.
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let bt_active = matches!(self.sys_status.health.bluetooth.power, system::telemetry::BluetoothPower::On)
-            || matches!(self.sys_status.controls.radios.bluetooth, system::controls::RadioState::On);
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let bt_active = false;
+        let bt_active = self.sys_status.bluetooth_active();
         if bt_active && layout.header.wifi_rect.is_positive() {
             let bt_size = (18.0 * s).min(layout.header.wifi_rect.height());
             let bt_rect = Rect::from_center_size(
