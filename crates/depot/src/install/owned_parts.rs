@@ -1,14 +1,15 @@
-//! ARM: stage writes privately for one pinned download. Never adopt previous
-//! .sirpart files or infer permission to unlink something from a manifest.
+//! ARM: stage writes privately for one pinned download. Supports both ephemeral
+//! non-resumable stages (`Parts::new`) and deterministic, lock-protected
+//! resumable `.aurora-stage-<appid>-<manifest_hash>.sirpart/` stages with atomic
+//! `stage.json` checkpointing and chunk-level SHA-1 verification (`Parts::resumable`).
 use super::{Error, Progress, Result, resolve_inside};
+use sha1::{Digest, Sha1};
 use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read};
-#[cfg(test)]
-use sha1::{Digest, Sha1};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, atomic::Ordering};
 
@@ -125,8 +126,88 @@ struct Receipt {
     published: bool,
 }
 
+struct ResumableMeta {
+    app_id: u32,
+    manifest_hash: String,
+    depots: Vec<(u32, u64)>,
+}
+
+fn json_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_depots_json(depots: &[(u32, u64)]) -> String {
+    let mut out = String::from("[");
+    for (i, (depot, gid)) in depots.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(out, "[{depot},{gid}]");
+    }
+    out.push(']');
+    out
+}
+
+fn journal_matches_meta(text: &str, meta: &ResumableMeta) -> bool {
+    let app_needle = format!("\"app_id\":{}", meta.app_id);
+    let hash_needle = format!("\"manifest_hash\":\"{}\"", json_escape(&meta.manifest_hash));
+    let depots_needle = format!("\"depots\":{}", format_depots_json(&meta.depots));
+    text.contains("\"version\":1")
+        && text.contains(&app_needle)
+        && text.contains(&hash_needle)
+        && text.contains(&depots_needle)
+}
+
+fn remove_stage_contents(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn cleanup_stale_app_stages(game_dir: &Path, app_id: u32, active_name: &str) {
+    let prefix = format!(".aurora-stage-{app_id}-");
+    let Ok(entries) = fs::read_dir(game_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if name_str == active_name || !name_str.starts_with(&prefix) || !name_str.ends_with(".sirpart") {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                remove_stage_contents(&path);
+                let _ = fs::remove_dir(&path);
+            }
+        }
+    }
+}
+
 pub struct Parts {
     name: String,
+    resumable: Option<ResumableMeta>,
     // Recheck the selected volume, install directory and original app at
     // each phase. The caller retains the original directory lock throughout.
     game: Box<dyn Fn() -> Result<File> + Send + Sync>,
@@ -142,12 +223,43 @@ impl Parts {
         let nonce = RandomState::new().build_hasher().finish();
         Self {
             name: format!(".aurora-{nonce:016x}.sirpart"),
+            resumable: None,
             game: Box::new(game),
             stage: OnceLock::new(),
             entries: Mutex::new(Vec::new()),
             skipped: Mutex::new(Vec::new()),
             planned_files: Mutex::new(std::collections::VecDeque::new()),
         }
+    }
+
+    /// Construct a deterministic, lock-protected resumable stage directory
+    /// `.aurora-stage-<appid>-<manifest_hash>.sirpart/` with atomic `stage.json`
+    /// checkpointing and chunk-level SHA-1 verification on resume.
+    pub fn resumable(
+        app_id: u32,
+        mut depots: Vec<(u32, u64)>,
+        manifest_hash: String,
+        game: impl Fn() -> Result<File> + Send + Sync + 'static,
+    ) -> Self {
+        depots.sort_unstable();
+        let name = format!(".aurora-stage-{app_id}-{manifest_hash}.sirpart");
+        Self {
+            name,
+            resumable: Some(ResumableMeta {
+                app_id,
+                manifest_hash,
+                depots,
+            }),
+            game: Box::new(game),
+            stage: OnceLock::new(),
+            entries: Mutex::new(Vec::new()),
+            skipped: Mutex::new(Vec::new()),
+            planned_files: Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    pub fn stage_name(&self) -> &str {
+        &self.name
     }
 
     // A file may be created or edited while the rest of the depots are
@@ -193,14 +305,43 @@ impl Parts {
     pub(super) fn begin(&self, dir: &Path) -> Result<()> {
         let game = (self.game)()?;
         same_dir(&game, dir)?;
-        let root = fd(&game).join(&self.name);
-        // A collision is an error. Never open an old interrupted stage.
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let private = File::open(&root)?;
-        same_dir(&private, &root)?;
-        self.stage
-            .set(Stage { game, private })
-            .map_err(|_| changed())
+        let game_fd = fd(&game);
+        let root = game_fd.join(&self.name);
+        if let Some(meta) = &self.resumable {
+            // Manifest GID changed: clean up older deterministic stages for this app.
+            cleanup_stale_app_stages(&game_fd, meta.app_id, &self.name);
+            match fs::DirBuilder::new().mode(0o700).create(&root) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let m = fs::symlink_metadata(&root)?;
+                    if m.file_type().is_symlink() || !m.is_dir() {
+                        return Err(changed());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let private = File::open(&root)?;
+            same_dir(&private, &root)?;
+            rustix::fs::flock(&private, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                .map_err(|e| Error::Io(io::Error::from(e)))?;
+            let journal_path = fd(&private).join("stage.json");
+            if let Ok(text) = fs::read_to_string(&journal_path) {
+                if !journal_matches_meta(&text, meta) {
+                    remove_stage_contents(&fd(&private));
+                }
+            }
+            self.stage
+                .set(Stage { game, private })
+                .map_err(|_| changed())
+        } else {
+            // A collision is an error. Never open an old interrupted stage.
+            fs::DirBuilder::new().mode(0o700).create(&root)?;
+            let private = File::open(&root)?;
+            same_dir(&private, &root)?;
+            self.stage
+                .set(Stage { game, private })
+                .map_err(|_| changed())
+        }
     }
 
     fn current(&self) -> Result<&Stage> {
@@ -211,7 +352,7 @@ impl Parts {
         Ok(stage)
     }
 
-    pub(super) fn allocate(&self, index: usize, rel: &str, entry: std::sync::Arc<super::FileEntry>) -> Result<()> {
+    pub(super) fn allocate(&self, index: usize, rel: &str, entry: std::sync::Arc<super::FileEntry>) -> Result<Vec<bool>> {
         validate_layout(&entry)?;
         if rel != entry.name { return Err(changed()); }
         let size = entry.size;
@@ -228,20 +369,113 @@ impl Parts {
             item
         };
         if name != rel || inspect(&dst)? != previous { return Err(changed()); }
-        let file = File::create_new(stage.part(index))?;
-        file.set_len(size)?;
-        let last = stamp(file.metadata()?)?;
-        if last.len != size {
-            return Err(changed());
-        }
+        let part_path = stage.part(index);
+        let mut written = vec![false; entry.chunks.len()];
+        let last = if self.resumable.is_some() {
+            let existing = inspect(&part_path)?;
+            if existing.is_some_and(|m| m.len == size) {
+                let file = OpenOptions::new().read(true).write(true).open(&part_path)?;
+                let verified_stamp = stamp(file.metadata()?)?;
+                if verified_stamp.len != size {
+                    return Err(changed());
+                }
+                let mut buf = Vec::new();
+                for (ci, c) in entry.chunks.iter().enumerate() {
+                    let len = c.size as usize;
+                    buf.resize(len, 0);
+                    if file.read_exact_at(&mut buf, c.offset).is_ok()
+                        && Sha1::digest(&buf).as_slice() == c.sha.as_slice()
+                    {
+                        written[ci] = true;
+                    }
+                }
+                verified_stamp
+            } else {
+                if existing.is_some() {
+                    let _ = fs::remove_file(&part_path);
+                }
+                let file = File::create_new(&part_path)?;
+                file.set_len(size)?;
+                let st = stamp(file.metadata()?)?;
+                if st.len != size {
+                    return Err(changed());
+                }
+                st
+            }
+        } else {
+            let file = File::create_new(&part_path)?;
+            file.set_len(size)?;
+            let st = stamp(file.metadata()?)?;
+            if st.len != size {
+                return Err(changed());
+            }
+            st
+        };
         entries.push(Receipt {
-            written: vec![false; entry.chunks.len()],
+            written: written.clone(),
             entry,
             previous,
             last,
             published: false,
         });
-        Ok(())
+        Ok(written)
+    }
+
+    /// Atomically persist `stage.json` recording depot GIDs and verified
+    /// per-file chunk bitmaps so transient failures/pauses resume cleanly.
+    pub fn flush_journal(&self) {
+        let Some(meta) = &self.resumable else { return };
+        let Ok(stage) = self.current() else { return };
+        let Ok(entries) = self.entries.lock() else { return };
+
+        let mut json = String::new();
+        use std::fmt::Write as _;
+        let _ = write!(
+            json,
+            "{{\"version\":1,\"app_id\":{},\"manifest_hash\":\"{}\",\"depots\":{},\"files\":[",
+            meta.app_id,
+            json_escape(&meta.manifest_hash),
+            format_depots_json(&meta.depots),
+        );
+        for (idx, item) in entries.iter().enumerate() {
+            if idx > 0 {
+                json.push(',');
+            }
+            let _ = write!(
+                json,
+                "{{\"index\":{idx},\"rel\":\"{}\",\"size\":{},\"verified_chunks\":[",
+                json_escape(&item.entry.name),
+                item.entry.size,
+            );
+            let mut first = true;
+            for (ci, &ok) in item.written.iter().enumerate() {
+                if ok {
+                    if !first {
+                        json.push(',');
+                    }
+                    first = false;
+                    let _ = write!(json, "{ci}");
+                }
+            }
+            json.push_str("]}");
+        }
+        json.push_str("]}");
+        drop(entries);
+
+        let dir = fd(&stage.private);
+        let tmp = dir.join("stage.json.tmp");
+        let dst = dir.join("stage.json");
+        let _ = fs::remove_file(&tmp);
+        if let Ok(mut f) = File::create_new(&tmp) {
+            if f.write_all(json.as_bytes()).is_ok()
+                && f.sync_all().is_ok()
+                && fs::rename(&tmp, &dst).is_ok()
+            {
+                let _ = stage.private.sync_all();
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
     }
 
     pub(super) fn open(&self, index: usize) -> Result<File> {
@@ -376,6 +610,11 @@ impl Parts {
             if matches!(inspect(&path),Ok(Some(m)) if m==item.last) {
                 let _ = fs::remove_file(path);
             }
+        }
+        if self.resumable.is_some() {
+            let dir = fd(&stage.private);
+            let _ = fs::remove_file(dir.join("stage.json"));
+            let _ = fs::remove_file(dir.join("stage.json.tmp"));
         }
         let root = fd(&stage.game).join(&self.name);
         if same_dir(&stage.private, &root).is_ok() {
@@ -694,6 +933,69 @@ mod tests {
             assert!(!dir.join("first").exists());
             fs::remove_file(&replacement).unwrap();
             fs::remove_dir(replacement.parent().unwrap()).unwrap();
+        });
+    }
+
+    #[test]
+    fn resumable_stage_adopts_verified_chunks_persists_journal_and_cleans_stale_gids() {
+        example("resumable-adopt", |dir| {
+            let root = dir.to_owned();
+            let mk = |depots: Vec<(u32, u64)>, hash: &str| {
+                let r = root.clone();
+                Parts::resumable(777, depots, hash.into(), move || Ok(File::open(&r)?))
+            };
+            let file_entry = entry("pak.bin", b"aaabbbccc");
+            let first = mk(vec![(100, 1)], "1111222233334444");
+            assert_eq!(first.stage_name(), ".aurora-stage-777-1111222233334444.sirpart");
+            first.begin(dir).unwrap();
+            assert!(!first.intact(&dir.join("pak.bin"), &file_entry, &Progress::default(), false).unwrap());
+            let initial_written = first.allocate(0, "pak.bin", Arc::new(file_entry.clone())).unwrap();
+            assert_eq!(initial_written, vec![false, false, false]);
+            // Write only the first two chunks (6 bytes), then simulate transient 403/network failure.
+            let f = first.open(0).unwrap();
+            f.write_all_at(b"aaa", 0).unwrap();
+            first.check(0, &f, Some((0, 3))).unwrap();
+            f.write_all_at(b"bbb", 3).unwrap();
+            first.check(0, &f, Some((3, 3))).unwrap();
+            drop(f);
+            first.flush_journal();
+            let stage_dir = dir.join(first.stage_name());
+            let journal_text = fs::read_to_string(stage_dir.join("stage.json")).unwrap();
+            assert!(journal_text.contains("\"app_id\":777"), "{journal_text}");
+            assert!(journal_text.contains("\"verified_chunks\":[0,1]"), "{journal_text}");
+            // Drop without cleanup (preserving .sirpart stage on transient error).
+            drop(first);
+            assert!(stage_dir.exists());
+
+            // Resume with identical manifest_hash: chunks 0 and 1 are SHA-1 verified & skipped!
+            let resumed = mk(vec![(100, 1)], "1111222233334444");
+            resumed.begin(dir).unwrap();
+            assert!(!resumed.intact(&dir.join("pak.bin"), &file_entry, &Progress::default(), false).unwrap());
+            let reused = resumed.allocate(0, "pak.bin", Arc::new(file_entry.clone())).unwrap();
+            assert_eq!(reused, vec![true, true, false]);
+            // Write only chunk 2 and commit.
+            let f2 = resumed.open(0).unwrap();
+            f2.write_all_at(b"ccc", 6).unwrap();
+            resumed.check(0, &f2, Some((6, 3))).unwrap();
+            drop(f2);
+            resumed.commit(&Progress::default(), 1).unwrap();
+            resumed.cleanup();
+            assert!(!stage_dir.exists());
+            assert_eq!(fs::read(dir.join("pak.bin")).unwrap(), b"aaabbbccc");
+
+            // Simulate a leftover stage from an older manifest GID; a new manifest GID cleans it up.
+            let old_stage = mk(vec![(100, 1)], "aaaa0000bbbb1111");
+            old_stage.begin(dir).unwrap();
+            old_stage.flush_journal();
+            let old_path = dir.join(old_stage.stage_name());
+            assert!(old_path.exists());
+            drop(old_stage);
+
+            let new_stage = mk(vec![(100, 2)], "cccc2222dddd3333");
+            new_stage.begin(dir).unwrap();
+            assert!(!old_path.exists(), "manifest GID change must clean stale stage");
+            new_stage.cleanup();
+            fs::remove_file(dir.join("pak.bin")).unwrap();
         });
     }
 }

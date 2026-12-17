@@ -38,6 +38,8 @@ pub enum Reason {
     PausedFailure(Option<String>),
     Legacy,
     Storage(String),
+    /// Resumable CDN/network/auth failure with `.sirpart` preserved for manual Retry.
+    Transfer(String),
     NotReady,
     ReleaseChanged,
 }
@@ -358,11 +360,20 @@ impl Queue {
         self.finish(id, req, result.is_ok());
         if let (Err(failure), Some(req)) = (result, req.filter(|r| r.app_id == id)) {
             let storage = failure.storage;
-            if paused {
-                let detail = storage.or(previous).map(|e| e.to_string());
-                self.hold(req.clone(), Reason::PausedFailure(detail));
+            if failure.kind == super::failure::FailureKind::Paused {
+                self.hold(req.clone(), Reason::Paused);
+            } else if paused {
+                if failure.kind != super::failure::FailureKind::Cancelled {
+                    let detail = storage
+                        .or(previous)
+                        .map(|e| e.to_string())
+                        .or_else(|| failure.is_resumable_hold().then(|| failure.message.clone()));
+                    self.hold(req.clone(), Reason::PausedFailure(detail));
+                }
             } else if let Some(error) = storage {
                 self.hold(req.clone(), Reason::Storage(error.to_string()));
+            } else if failure.is_resumable_hold() {
+                self.hold(req.clone(), Reason::Transfer(failure.message.clone()));
             } else {
                 self.failed.insert(id, frozen(req).cloned());
             }
@@ -489,6 +500,12 @@ impl Queue {
                         .map(str::to_owned),
                 ),
                 Some(value) if value == "paused" => Reason::Paused,
+                Some(value) if value == "transfer" => Reason::Transfer(
+                    item.get("transfer_error")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
                 Some(value) if value == "version" => Reason::ReleaseChanged,
                 Some(value) if value == "waiting" => Reason::NotReady,
                 Some(value) => Reason::Storage(value.as_str().map(str::to_owned)
@@ -526,6 +543,10 @@ impl Queue {
                     if let Some(error) = detail { item["pause_storage"] = error.clone().into(); }
                 }
                 Reason::Paused => item["held"] = "paused".into(),
+                Reason::Transfer(reason) => {
+                    item["held"] = "transfer".into();
+                    item["transfer_error"] = reason.clone().into();
+                }
                 Reason::ReleaseChanged => item["held"] = "version".into(),
                 Reason::Storage(reason) => item["held"] = reason.clone().into(),
                 _ => item["held"] = "waiting".into(),
@@ -1369,5 +1390,50 @@ mod tests {
             sd_persisted.request.library,
             std::path::Path::new("/run/media/odin/SDCARD/SteamLibrary")
         );
+    }
+
+    #[test]
+    fn cdn_auth_and_network_failures_stay_in_resumable_held_state_and_paused_never_becomes_paused_failure() {
+        let mut q = live();
+        let mut req = request("public");
+        let current = app("public", 55);
+        q.pin(&mut req, Some(&current));
+
+        // Network / NoEligibleServers / ManifestRequestCodeDenied -> held as Reason::Transfer
+        for err in [
+            depot::Error::NoServers,
+            depot::Error::NoEligibleServers {
+                cell_id: 47,
+                total_returned: 8,
+                https_only_filtered: 0,
+            },
+            depot::Error::ManifestRequestCodeDenied {
+                depot: 1001,
+                gid: 2002,
+                eresult: 15,
+            },
+        ] {
+            q.rows.clear();
+            assert!(q.dispatch(&mut req, &current));
+            let failure = super::Failure::from(err);
+            q.complete(17, Some(&req), Err(&failure));
+            assert_eq!(q.rows.len(), 1, "resumable transfer failure must stay in held");
+            assert!(matches!(&q.rows[0].reason, Reason::Transfer(msg) if !msg.is_empty()));
+            assert!(!q.failed.contains_key(&17), "must not dump resumable failure into unrecoverable failed");
+            // Survives restart cleanly as Reason::Transfer.
+            let reloaded = restart(&q, &VecDeque::new());
+            assert_eq!(reloaded.rows.len(), 1);
+            assert!(matches!(&reloaded.rows[0].reason, Reason::Transfer(msg) if !msg.is_empty()));
+        }
+
+        // Clean pause outcome never becomes PausedFailure even when manual_pause is set.
+        q.rows.clear();
+        assert!(q.dispatch(&mut req, &current));
+        q.manual_control(17, true);
+        let paused = super::Failure::paused();
+        q.complete(17, Some(&req), Err(&paused));
+        assert_eq!(q.rows.len(), 1);
+        assert!(matches!(q.rows[0].reason, Reason::Paused));
+        assert!(!q.rows[0].reason.is_paused_failure());
     }
 }

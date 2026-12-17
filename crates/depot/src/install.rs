@@ -50,6 +50,8 @@ pub struct Progress {
     /// Bytes actually written to disk (not files found already complete),
     /// for an honest disk speed.
     pub written: AtomicU64,
+    /// Bytes verified and reused from existing `.sirpart` staging or prior installs.
+    pub bytes_reused: AtomicU64,
     /// KB/s, 0 = unlimited.
     pub limit_kbps: AtomicU64,
     /// Parallel chunk downloads.
@@ -95,11 +97,79 @@ pub struct Report {
 /// One unit of work: produce `chunk` for `file` (download or copy).
 struct Work {
     file: usize,
+    chunk_index: usize,
     depot: u32,
     key: Arc<crypto::DepotKey>,
     chunk: Chunk,
     /// Where an identical chunk sits in the currently installed file.
     reuse_from: Option<(PathBuf, u64)>,
+}
+
+/// Derive a deterministic 16-hex-char manifest fingerprint from `jobs` so
+/// ARM64 resumable `.sirpart` stage directories bind tightly to depot GIDs.
+pub fn manifest_hash_for_jobs(jobs: &[DepotJob]) -> String {
+    let mut pairs: Vec<(u32, u64, usize)> = jobs
+        .iter()
+        .map(|j| (j.depot, j.manifest.gid, j.manifest.files.len()))
+        .collect();
+    pairs.sort_unstable();
+    let mut h = Sha1::new();
+    for (depot, gid, file_count) in pairs {
+        h.update(depot.to_le_bytes());
+        h.update(gid.to_le_bytes());
+        h.update((file_count as u64).to_le_bytes());
+    }
+    let digest = h.finalize();
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn wait_if_paused_sync(progress: &Progress) -> Result<()> {
+    loop {
+        if progress.cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if !progress.paused.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+async fn wait_if_paused_async(progress: &Progress) -> Result<()> {
+    loop {
+        if progress.cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if !progress.paused.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn verify_existing_part_chunks(file: &mut File, entry: &FileEntry, progress: &Progress) -> Result<Vec<bool>> {
+    let mut verified = vec![false; entry.chunks.len()];
+    let mut buf = Vec::new();
+    for (ci, c) in entry.chunks.iter().enumerate() {
+        wait_if_paused_sync(progress)?;
+        if c.sha.len() != 20 || c.size == 0 {
+            continue;
+        }
+        let len = c.size as usize;
+        buf.resize(len, 0);
+        if file.seek(SeekFrom::Start(c.offset)).is_ok()
+            && file.read_exact(&mut buf).is_ok()
+            && chunk::verify(&buf, &c.sha)
+        {
+            verified[ci] = true;
+        }
+    }
+    Ok(verified)
 }
 
 fn sha1_file_with_buf(path: &Path, buf: &mut [u8]) -> Option<Vec<u8>> {
@@ -314,10 +384,16 @@ pub async fn install_recorded(
     preflight: impl FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send + 'static,
 ) -> Result<Report> {
     let result = install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), Some(writer.clone()), Some(parts.clone())).await;
-    // The pin also outlives the async caller if it leaves during cleanup.
+    // Preserve `.sirpart` stage on transient 403/network/pause/suspend errors.
+    // Run cleanup() ONLY on successful commit or explicit user cancel.
+    let should_cleanup = matches!(result, Ok(_) | Err(Error::Cancelled));
     let _ = tokio::task::spawn_blocking(move || {
         let _pin = writer;
-        parts.cleanup();
+        if should_cleanup {
+            parts.cleanup();
+        } else {
+            parts.flush_journal();
+        }
     }).await;
     result
 }
@@ -329,6 +405,7 @@ async fn install_inner(
     parts: Option<Arc<owned_parts::Parts>>,
 ) -> Result<Report> {
     progress.set_phase(Phase::Checking);
+    wait_if_paused_async(&progress).await?;
     let dir_buf = dir.to_path_buf();
     let progress_plan = progress.clone();
 
@@ -337,10 +414,11 @@ async fn install_inner(
     let plan_writer = writer.clone();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let stage = parts.clone();
-    let (jobs, mut report, files, work) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (jobs, mut report, files, work, remaining_counts, pre_reused) = tokio::task::spawn_blocking(move || -> Result<_> {
         let _pin = plan_writer;
         let dir = dir_buf.as_path();
         let mut report = Report::default();
+        wait_if_paused_sync(&progress_plan)?;
         ensure_real_dir(dir)?;
         for job in &jobs {
             for f in &job.manifest.files {
@@ -399,6 +477,7 @@ async fn install_inner(
                 }
             }
             for f in &job.manifest.files {
+                wait_if_paused_sync(&progress_plan)?;
                 let path = resolve_inside(dir, &f.name)?;
                 if f.directory {
                     if preflight.is_some() {
@@ -440,7 +519,7 @@ async fn install_inner(
                     continue;
                 }
                 let idx = files.len();
-                for c in &f.chunks {
+                for (chunk_index, c) in f.chunks.iter().enumerate() {
                     let reuse_from = if c.sha.len() == 20 {
                         old_chunks.get(c.sha.as_slice()).cloned()
                     } else {
@@ -449,7 +528,7 @@ async fn install_inner(
                     if reuse_from.is_none() {
                         progress_plan.download_total.fetch_add(c.compressed as u64, Ordering::Relaxed);
                     }
-                    work.push(Work { file: idx, depot: job.depot, key: key.clone(), chunk: c.clone(), reuse_from });
+                    work.push(Work { file: idx, chunk_index, depot: job.depot, key: key.clone(), chunk: c.clone(), reuse_from });
                 }
                 let planned = f.clone();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -486,61 +565,107 @@ async fn install_inner(
             }
         }
 
-        // Pre-allocate partial files.
+        // Pre-allocate partial files and verify any existing `.sirpart` chunks via SHA-1.
+        wait_if_paused_sync(&progress_plan)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(stage) = &stage {
-            if progress_plan.cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
             stage.begin(dir)?;
         }
+        let mut verified_by_file: Vec<Vec<bool>> = Vec::with_capacity(files.len());
         for (_idx, (path, rel, f)) in files.iter().enumerate() {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if stage.is_some() && progress_plan.cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+            wait_if_paused_sync(&progress_plan)?;
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
             let checked = resolve_inside(dir, rel)?;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let Some(stage) = &stage {
-                stage.allocate(_idx, rel, Arc::clone(f))?;
+                let verified = stage.allocate(_idx, rel, Arc::clone(f))?;
+                verified_by_file.push(verified);
                 continue;
             }
             let part = part_path(&checked);
             ensure_not_symlink(&part)?;
-            let file = OpenOptions::new().create(true).write(true).truncate(false).open(&part)?;
-            file.set_len(f.size)?;
+            let existing_size_ok = fs::symlink_metadata(&part)
+                .map(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() == f.size)
+                .unwrap_or(false);
+            let mut file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&part)?;
+            let verified = if existing_size_ok && !f.chunks.is_empty() {
+                verify_existing_part_chunks(&mut file, f, &progress_plan)?
+            } else {
+                file.set_len(f.size)?;
+                vec![false; f.chunks.len()]
+            };
+            verified_by_file.push(verified);
         }
-        // Empty files are complete immediately.
-        for (path, rel, f) in &files {
-            if f.chunks.is_empty() {
+
+        // Skip chunks already SHA-1 verified in `.sirpart` and credit telemetry cleanly.
+        let mut pre_reused = 0u64;
+        let mut subtracted_download = 0u64;
+        let mut remaining_counts: Vec<usize> = Vec::with_capacity(files.len());
+        work.retain(|w| {
+            let already_ok = verified_by_file
+                .get(w.file)
+                .and_then(|v| v.get(w.chunk_index))
+                .copied()
+                .unwrap_or(false);
+            if already_ok {
+                pre_reused = pre_reused.saturating_add(w.chunk.size as u64);
+                if w.reuse_from.is_none() {
+                    subtracted_download = subtracted_download.saturating_add(w.chunk.compressed as u64);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if pre_reused > 0 {
+            progress_plan.disk_done.fetch_add(pre_reused, Ordering::Relaxed);
+            progress_plan.bytes_reused.fetch_add(pre_reused, Ordering::Relaxed);
+        }
+        if subtracted_download > 0 {
+            let prev = progress_plan.download_total.load(Ordering::Relaxed);
+            progress_plan.download_total.store(prev.saturating_sub(subtracted_download), Ordering::Relaxed);
+        }
+
+        // Empty files or files whose `.sirpart` chunks are 100% verified are complete immediately.
+        for (idx, (path, rel, f)) in files.iter().enumerate() {
+            let unverified = verified_by_file[idx].iter().filter(|&&v| !v).count();
+            if f.chunks.is_empty() || unverified == 0 {
+                remaining_counts.push(usize::MAX);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if stage.is_some() {
-                    if progress_plan.cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+                    wait_if_paused_sync(&progress_plan)?;
                     progress_plan.files_done.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 resolve_inside(dir, rel)?;
                 finish_file(path)?;
                 progress_plan.files_done.fetch_add(1, Ordering::Relaxed);
+            } else {
+                remaining_counts.push(unverified);
             }
         }
-        Ok((jobs, report, files, work))
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(stage) = &stage {
+            stage.flush_journal();
+        }
+        Ok((jobs, report, files, work, remaining_counts, pre_reused))
     })
     .await
     .map_err(|e| Error::Format(format!("install plan task failed: {e}")))??;
 
     let remaining: Arc<Vec<AtomicUsize>> = Arc::new(
-        files
-            .iter()
-            .map(|(_, _, f)| AtomicUsize::new(if f.chunks.is_empty() { usize::MAX } else { f.chunks.len() }))
-            .collect(),
+        remaining_counts.into_iter().map(AtomicUsize::new).collect(),
     );
 
+    wait_if_paused_async(&progress).await?;
     progress.set_phase(Phase::Downloading);
     let files = Arc::new(files);
     // Keep a small bounded pool of open `.sirpart` handles so multi-thousand-chunk
     // files use positional writes (`pwrite`/`seek_write`) instead of open+close per chunk.
     let open_handles: Arc<Mutex<HashMap<usize, Arc<File>>>> = Arc::new(Mutex::new(HashMap::new()));
-    let reused = Arc::new(AtomicU64::new(0));
+    let reused = Arc::new(AtomicU64::new(pre_reused));
     let clock = Arc::new(Mutex::new(RateClock::default()));
     let dir_buf = dir.to_path_buf();
     let concurrency = progress.concurrency.load(Ordering::Relaxed).clamp(1, 64) as usize;
@@ -586,7 +711,9 @@ async fn install_inner(
                     .flatten();
                     match reused_data {
                         Some(d) => {
-                            reused.fetch_add(d.len() as u64, Ordering::Relaxed);
+                            let len = d.len() as u64;
+                            reused.fetch_add(len, Ordering::Relaxed);
+                            progress.bytes_reused.fetch_add(len, Ordering::Relaxed);
                             d
                         }
                         None => {
@@ -744,6 +871,7 @@ fn obsolete_files(jobs: &[DepotJob]) -> impl Iterator<Item = &FileEntry> {
 async fn download(cdn: &Cdn, w: &Work, progress: &Progress, clock: &Mutex<RateClock>) -> Result<Vec<u8>> {
     let mut last = None;
     for _ in 0..3 {
+        wait_if_paused_async(progress).await?;
         let requested = Instant::now();
         let raw = cdn.chunk(w.depot, &w.chunk.sha).await?;
         let len = raw.len() as u64;
@@ -1275,6 +1403,102 @@ mod security_tests {
         assert_eq!(report.downloaded_bytes, 0);
         assert_eq!(fs::read(dir.join("done.bin")).unwrap(), done_bytes);
         assert!(dir.join("empty.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_hash_for_jobs_is_deterministic_and_gid_sensitive() {
+        let mk = |depot: u32, gid: u64| DepotJob {
+            depot,
+            manifest: Manifest { depot, gid, ..Default::default() },
+            key: vec![0; 32],
+            old: None,
+        };
+        let a = manifest_hash_for_jobs(&[mk(10, 100), mk(20, 200)]);
+        let b = manifest_hash_for_jobs(&[mk(20, 200), mk(10, 100)]);
+        let c = manifest_hash_for_jobs(&[mk(10, 101), mk(20, 200)]);
+        assert_eq!(a.len(), 16);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[tokio::test]
+    async fn resume_reuses_sha1_verified_chunks_from_existing_sirpart() {
+        let root = std::env::temp_dir().join(format!("sir-chunk-reuse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"chunk-zero-data!chunk-one-data!!";
+        // Pre-populate the `.sirpart` file on disk with both verified chunks.
+        fs::write(dir.join("resumed.bin.sirpart"), payload).unwrap();
+
+        let chunks: Vec<Chunk> = payload
+            .chunks(16)
+            .enumerate()
+            .map(|(i, data)| Chunk {
+                sha: Sha1::digest(data).to_vec(),
+                offset: (i * 16) as u64,
+                size: data.len() as u32,
+                compressed: data.len() as u32,
+            })
+            .collect();
+        let entry = FileEntry {
+            name: "resumed.bin".into(),
+            size: payload.len() as u64,
+            sha: Sha1::digest(payload).to_vec(),
+            chunks,
+            directory: false,
+            executable: false,
+            link: None,
+        };
+        let manifest = Manifest {
+            depot: 1,
+            gid: 7,
+            files: vec![entry],
+            ..Default::default()
+        };
+        let job = DepotJob { depot: 1, manifest, key: vec![0; 32], old: None };
+        let progress = Arc::new(Progress::default());
+        // With 0 CDN servers, install succeeds ONLY if both `.sirpart` chunks are SHA-1 verified & skipped.
+        let report = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], progress.clone()).await.unwrap();
+        assert_eq!(report.reused_bytes, payload.len() as u64);
+        assert_eq!(report.downloaded_bytes, 0);
+        assert_eq!(progress.bytes_reused.load(Ordering::Relaxed), payload.len() as u64);
+        assert_eq!(fs::read(dir.join("resumed.bin")).unwrap(), payload);
+        assert!(!dir.join("resumed.bin.sirpart").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn checking_phase_honors_pause_and_cancel_without_failing() {
+        let root = std::env::temp_dir().join(format!("sir-pause-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+
+        let manifest = Manifest {
+            depot: 1,
+            gid: 9,
+            files: vec![empty_file("ok.txt")],
+            ..Default::default()
+        };
+        let job = DepotJob { depot: 1, manifest, key: vec![0; 32], old: None };
+        let progress = Arc::new(Progress::default());
+        progress.paused.store(true, Ordering::Release);
+
+        let dir_clone = dir.clone();
+        let prog_clone = progress.clone();
+        let handle = tokio::spawn(async move {
+            install(Arc::new(Cdn::new(vec![])), &dir_clone, vec![job], prog_clone).await
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!dir.join("ok.txt").exists(), "must stay paused in Checking before writing");
+
+        progress.paused.store(false, Ordering::Release);
+        let report = handle.await.unwrap().unwrap();
+        assert_eq!(report.files, 1);
+        assert!(dir.join("ok.txt").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

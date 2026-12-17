@@ -736,6 +736,81 @@ pub(crate) fn cdn_auth_provider_live(
     Arc::new(SteamCdnAuth { conn_rx, app_id })
 }
 
+struct SteamServerRefresher {
+    conn_rx: tokio::sync::watch::Receiver<Connection>,
+    cell_id: u32,
+    app_ids: Vec<AppId>,
+}
+
+impl depot::cdn::ServerPoolRefresher for SteamServerRefresher {
+    fn refresh(&self) -> depot::cdn::ServerRefreshFuture {
+        let mut conn_rx = self.conn_rx.clone();
+        let cell_id = self.cell_id;
+        let app_ids = self.app_ids.clone();
+        Box::pin(async move {
+            let conn = SteamCdnAuth::live_connection(&mut conn_rx)
+                .await
+                .ok_or_else(|| "CM connection unavailable for server pool refresh".to_string())?;
+            content_servers_for_apps(&conn, cell_id, &app_ids)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepareControl {
+    Cancelled,
+    Paused,
+}
+
+async fn wait_prepare_control(progress: &depot::Progress) -> PrepareControl {
+    loop {
+        if progress.cancel.load(Ordering::Acquire) {
+            return PrepareControl::Cancelled;
+        }
+        if progress.paused.load(Ordering::Acquire) {
+            return PrepareControl::Paused;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_if_paused(progress: &depot::Progress) -> Result<(), depot::Error> {
+    loop {
+        if progress.cancel.load(Ordering::Acquire) {
+            return Err(depot::Error::Cancelled);
+        }
+        if !progress.paused.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Run an async `Preparing` step while honoring `progress.paused` and
+/// `progress.cancel` immediately. If paused mid-RPC, drops the in-flight call,
+/// suspends cleanly in `Paused` state (never returning `PausedFailure`), and
+/// re-runs the step once resumed.
+async fn run_pausable<T, E, F, Fut>(progress: &depot::Progress, mut op: F) -> Result<T, E>
+where
+    E: From<depot::Error>,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    loop {
+        wait_if_paused(progress).await.map_err(E::from)?;
+        tokio::select! {
+            biased;
+            sig = wait_prepare_control(progress) => match sig {
+                PrepareControl::Cancelled => return Err(E::from(depot::Error::Cancelled)),
+                PrepareControl::Paused => continue,
+            },
+            res = op() => return res,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DepotKeyError {
     #[error("your license doesn't include depot {0}")]
@@ -863,7 +938,7 @@ pub fn status(app_id: AppId, p: &depot::Progress, speed: u64) -> DownloadStatus 
         speed,
         paused: p.paused.load(Ordering::Relaxed),
         error: None,
-        reused: 0,
+        reused: p.bytes_reused.load(Ordering::Relaxed),
         notes: p.notes.lock().map(|n| n.clone()).unwrap_or_default(),
         install_dir: None,
         disk_speed: 0,
@@ -994,6 +1069,7 @@ pub(crate) async fn run_tracked(
         progress.limit_kbps.store(policy_kbps, Ordering::Relaxed);
     }
     progress.set_phase(depot::Phase::Preparing);
+    wait_if_paused(&progress).await?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (placement, writer) = odin::open_writer(&req)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1021,8 +1097,12 @@ pub(crate) async fn run_tracked(
             }
         }
     }
-    let conn = conn_rx.borrow().clone();
-    let mut servers = content_servers_for_apps(&conn, cell_id, &filter_app_ids).await?;
+    let mut servers = run_pausable(&progress, || {
+        let conn = conn_rx.borrow().clone();
+        let ids = filter_app_ids.clone();
+        async move { content_servers_for_apps(&conn, cell_id, &ids).await }
+    })
+    .await?;
     // A host the player picked goes first (preserving its rich Server metadata if present).
     let valid_preferred = preferred_host.filter(|h| depot::cdn::valid_host(h));
     if let Some(host) = valid_preferred.as_ref() {
@@ -1035,7 +1115,13 @@ pub(crate) async fn run_tracked(
     }
     let mut cdn_builder = depot::Cdn::new(servers)
         .with_proxy(cdn_proxy_config())
-        .with_auth_provider(cdn_auth_provider_live(conn_rx.clone(), app.app_id));
+        .with_progress(progress.clone())
+        .with_auth_provider(cdn_auth_provider_live(conn_rx.clone(), app.app_id))
+        .with_server_refresher(Arc::new(SteamServerRefresher {
+            conn_rx: conn_rx.clone(),
+            cell_id,
+            app_ids: filter_app_ids.clone(),
+        }));
     if let Some(host) = valid_preferred {
         cdn_builder = cdn_builder.with_preferred_host(host);
     }
@@ -1048,7 +1134,9 @@ pub(crate) async fn run_tracked(
         }
         .into());
     }
+    wait_if_paused(&progress).await?;
     cdn.rank().await;
+    wait_if_paused(&progress).await?;
 
     let mut jobs = Vec::new();
     let mut installed = Vec::new();
@@ -1057,8 +1145,15 @@ pub(crate) async fn run_tracked(
     let picked: HashSet<u32> = depots.iter().map(|d| d.id).collect();
     for d in depots {
         let Some((gid, size)) = d.manifest(&req.branch) else { continue };
-        let live_conn = conn_rx.borrow().clone();
-        let key = match depot_key(&live_conn, app.app_id, d.id).await {
+        wait_if_paused(&progress).await?;
+        let key_res: Result<Result<Vec<u8>, DepotKeyError>, depot::Error> = run_pausable(&progress, || {
+            let live_conn = conn_rx.borrow().clone();
+            let app_id = app.app_id;
+            let depot_id = d.id;
+            async move { Ok(depot_key(&live_conn, app_id, depot_id).await) }
+        })
+        .await;
+        let key = match key_res? {
             Ok(k) => k,
             Err(DepotKeyError::Failed(e)) => return Err(e.into()),
             Err(e @ DepotKeyError::Excluded(_)) => {
@@ -1075,20 +1170,32 @@ pub(crate) async fn run_tracked(
                 continue;
             }
         };
-        let code = request_code(&live_conn, app.app_id, d.id, gid, &req.branch).await?;
+        let code = run_pausable(&progress, || {
+            let live_conn = conn_rx.borrow().clone();
+            let app_id = app.app_id;
+            let depot_id = d.id;
+            let branch = req.branch.clone();
+            async move { request_code(&live_conn, app_id, depot_id, gid, &branch).await }
+        })
+        .await?;
+        wait_if_paused(&progress).await?;
         let raw = match cdn.manifest(d.id, gid, code).await {
             Ok(raw) => raw,
             Err(err) if err.is_auth_forbidden() => {
                 // MRCs rotate on 5-minute buckets; refresh MRC once on 401/403 before failing.
-                let fresh_conn = conn_rx.borrow().clone();
-                if let Ok(fresh_code) = request_code(&fresh_conn, app.app_id, d.id, gid, &req.branch).await {
-                    if fresh_code != code {
-                        cdn.manifest(d.id, gid, fresh_code).await?
-                    } else {
-                        return Err(err.into());
-                    }
-                } else {
-                    return Err(err.into());
+                wait_if_paused(&progress).await?;
+                let fresh_code = run_pausable(&progress, || {
+                    let fresh_conn = conn_rx.borrow().clone();
+                    let app_id = app.app_id;
+                    let depot_id = d.id;
+                    let branch = req.branch.clone();
+                    async move { request_code(&fresh_conn, app_id, depot_id, gid, &branch).await }
+                })
+                .await;
+                match fresh_code {
+                    Ok(fresh_code) if fresh_code != code => cdn.manifest(d.id, gid, fresh_code).await?,
+                    Err(depot::Error::Cancelled) => return Err(depot::Error::Cancelled.into()),
+                    _ => return Err(err.into()),
                 }
             }
             Err(err) => return Err(err.into()),
@@ -1158,11 +1265,18 @@ pub(crate) async fn run_tracked(
     let result = {
         let check = req.clone();
         let active = req.clone();
-        let parts = Arc::new(depot::install::owned_parts::Parts::new(move || {
-            odin::open(&active)
-                .and_then(|p| p.game.ok_or(local::odin_storage::StorageError::GameMissing))
-                .map_err(|e| depot::Error::Io(std::io::Error::other(e)))
-        }));
+        let depot_gids: Vec<(u32, u64)> = jobs.iter().map(|j| (j.depot, j.manifest.gid)).collect();
+        let manifest_hash = depot::install::manifest_hash_for_jobs(&jobs);
+        let parts = Arc::new(depot::install::owned_parts::Parts::resumable(
+            req.app_id,
+            depot_gids,
+            manifest_hash,
+            move || {
+                odin::open(&active)
+                    .and_then(|p| p.game.ok_or(local::odin_storage::StorageError::GameMissing))
+                    .map_err(|e| depot::Error::Io(std::io::Error::other(e)))
+            },
+        ));
         depot::install::install_recorded(cdn, &dir, jobs, progress, writer.clone(), parts, move |parts| odin::before_write(&check, parts)).await
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -2336,5 +2450,51 @@ mod throttle_tests {
 
         // Restore default global policy so other tests see a clean state.
         set_active_throttle_policy(ThrottlePolicy::default());
+    }
+
+    #[tokio::test]
+    async fn pause_during_preparing_suspends_cleanly_without_network_calls_or_failure() {
+        use std::sync::atomic::AtomicUsize;
+
+        let progress = Arc::new(depot::Progress::default());
+        progress.set_phase(depot::Phase::Preparing);
+        progress.paused.store(true, Ordering::Release);
+
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let rpc_calls_inner = rpc_calls.clone();
+        let prog_task = progress.clone();
+        let handle = tokio::spawn(async move {
+            run_pausable(&prog_task, || {
+                let calls = rpc_calls_inner.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok::<u32, depot::Error>(42)
+                }
+            })
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(
+            rpc_calls.load(Ordering::SeqCst),
+            0,
+            "pause during Preparing must emit 0 RPC/CDN calls"
+        );
+        let snap = status(553420, &progress, 0);
+        assert!(snap.paused);
+        assert_eq!(snap.phase, DownloadPhase::Preparing);
+        assert!(snap.error.is_none());
+
+        progress.paused.store(false, Ordering::Release);
+        assert_eq!(handle.await.unwrap().unwrap(), 42);
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 1);
+
+        // Explicit cancel while paused aborts cleanly as Cancelled.
+        progress.paused.store(true, Ordering::Release);
+        progress.cancel.store(true, Ordering::Release);
+        let err = run_pausable(&progress, || async { Ok::<u32, depot::Error>(99) })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, depot::Error::Cancelled));
     }
 }
