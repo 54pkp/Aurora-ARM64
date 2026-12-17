@@ -117,19 +117,45 @@ impl ColorMatrix3x3 {
 
     /// Check whether every entry matches the identity matrix within `eps`.
     pub(crate) fn is_identity(&self, eps: f64) -> bool {
+        if !eps.is_finite() || eps < 0.0 {
+            return false;
+        }
         self.m
             .iter()
             .zip(Self::IDENTITY.m.iter())
-            .all(|(a, b)| (a - b).abs() <= eps)
+            .all(|(a, b)| a.is_finite() && (a - b).abs() <= eps)
+    }
+
+    /// Return a sanitized copy with non-finite entries replaced by identity entries
+    /// and finite entries clamped within `[-CTM_ENTRY_LIMIT, CTM_ENTRY_LIMIT]`.
+    pub(crate) fn sanitized(&self) -> Self {
+        let mut out = [0.0_f64; 9];
+        for (i, &val) in self.m.iter().enumerate() {
+            out[i] = if val.is_finite() {
+                val.clamp(-CTM_ENTRY_LIMIT, CTM_ENTRY_LIMIT)
+            } else {
+                Self::IDENTITY.m[i]
+            };
+        }
+        Self { m: out }
     }
 
     /// Apply this linear-RGB matrix to a linear RGB triplet.
+    /// Non-finite inputs or matrix entries are sanitized so the output is always finite.
     pub(crate) fn apply_linear_rgb(&self, rgb: [f64; 3]) -> [f64; 3] {
-        let [r, g, b] = rgb;
+        let r = if rgb[0].is_finite() { rgb[0] } else { 0.0 };
+        let g = if rgb[1].is_finite() { rgb[1] } else { 0.0 };
+        let b = if rgb[2].is_finite() { rgb[2] } else { 0.0 };
+        let m = self.sanitized().m;
+        let out = [
+            m[0] * r + m[1] * g + m[2] * b,
+            m[3] * r + m[4] * g + m[5] * b,
+            m[6] * r + m[7] * g + m[8] * b,
+        ];
         [
-            self.m[0] * r + self.m[1] * g + self.m[2] * b,
-            self.m[3] * r + self.m[4] * g + self.m[5] * b,
-            self.m[6] * r + self.m[7] * g + self.m[8] * b,
+            if out[0].is_finite() { out[0] } else { 0.0 },
+            if out[1].is_finite() { out[1] } else { 0.0 },
+            if out[2].is_finite() { out[2] } else { 0.0 },
         ]
     }
 
@@ -474,7 +500,7 @@ pub(crate) fn f64_to_drm_s31_32(value: f64) -> u64 {
 
     let negative = value.is_sign_negative();
     let scaled = (value.abs() * SCALE).round();
-    let mag = if scaled >= (SIGN_BIT as f64) {
+    let mag = if !scaled.is_finite() || scaled >= (SIGN_BIT as f64) {
         MAX_MAGNITUDE
     } else {
         scaled as u64
@@ -741,5 +767,65 @@ mod tests {
         let empty: DisplayColorSettings =
             serde_json::from_str("{}").expect("deserialize empty settings");
         assert_eq!(empty, DisplayColorSettings::default());
+    }
+
+    #[test]
+    fn ctm_nan_inf_sanitization_and_drm_s31_32_edge_guards() {
+        const SIGN_BIT: u64 = 1u64 << 63;
+        const MAX_MAG: u64 = SIGN_BIT - 1;
+
+        // Non-finite vibrancy falls back to identity when temperature is D65.
+        assert_eq!(compute_display_ctm(f64::NAN, DEFAULT_TEMPERATURE_K), ColorMatrix3x3::IDENTITY);
+        assert_eq!(
+            compute_display_ctm(f64::INFINITY, DEFAULT_TEMPERATURE_K),
+            ColorMatrix3x3::IDENTITY
+        );
+        assert_eq!(
+            compute_display_ctm(f64::NEG_INFINITY, DEFAULT_TEMPERATURE_K),
+            ColorMatrix3x3::IDENTITY
+        );
+
+        // Corrupted matrix entries sanitize cleanly and never produce NaN RGB output.
+        let dirty = ColorMatrix3x3 {
+            m: [f64::NAN, 99.0, -99.0, f64::INFINITY, 1.0, 0.0, 0.0, 0.0, f64::NEG_INFINITY],
+        };
+        assert!(!dirty.is_identity(1e-6));
+        assert!(!ColorMatrix3x3::IDENTITY.is_identity(f64::NAN));
+        assert!(!ColorMatrix3x3::IDENTITY.is_identity(-1e-6));
+
+        let clean = dirty.sanitized();
+        assert_eq!(clean.m[0], 1.0);
+        assert_eq!(clean.m[1], CTM_ENTRY_LIMIT);
+        assert_eq!(clean.m[2], -CTM_ENTRY_LIMIT);
+        assert_eq!(clean.m[3], 0.0);
+        assert_eq!(clean.m[8], 1.0);
+
+        let rgb = dirty.apply_linear_rgb([f64::NAN, 0.5, f64::INFINITY]);
+        assert!(rgb.iter().all(|c| c.is_finite()));
+
+        // DRM S31.32 edge values: subnormal/tiny negative -> 0 (no stray sign bit),
+        // negative zero encoded raw decodes to +0.0, f64::MAX saturates cleanly.
+        assert_eq!(f64_to_drm_s31_32(-1e-20), 0);
+        assert_eq!(f64_to_drm_s31_32(f64::NEG_INFINITY), 0);
+        assert_eq!(f64_to_drm_s31_32(f64::MAX), MAX_MAG);
+        assert_eq!(f64_to_drm_s31_32(f64::MIN), SIGN_BIT | MAX_MAG);
+        let neg_zero_decoded = drm_s31_32_to_f64(SIGN_BIT);
+        assert_eq!(neg_zero_decoded, 0.0);
+        assert!(neg_zero_decoded.is_sign_positive());
+
+        // Simultaneous HDR + Auto-HDR still strictly bypasses and blocks LUT writes.
+        let both_hdr = HdrColorGuard {
+            hdr_active: true,
+            auto_hdr_active: true,
+        };
+        assert!(both_hdr.is_hdr_protected());
+        let mut settings = DisplayColorSettings::default();
+        settings.set_vibrancy(1.75);
+        settings.set_temperature_k(4000);
+        let out = both_hdr.evaluate(&settings);
+        assert!(out.bypassed_for_hdr);
+        assert!(!out.allow_hardware_lut_write);
+        assert_eq!(out.matrix, ColorMatrix3x3::IDENTITY);
+        assert_eq!(out.drm_ctm, ColorMatrix3x3::IDENTITY.to_drm_s31_32());
     }
 }

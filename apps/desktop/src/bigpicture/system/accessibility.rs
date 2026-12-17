@@ -16,6 +16,13 @@ pub const MAX_UI_TEXT_SCALE_PCT: u8 = 150;
 /// Default Big Picture UI text scale percentage.
 pub const DEFAULT_UI_TEXT_SCALE_PCT: u8 = 100;
 
+/// Minimum supported Big Picture UI text scale multiplier.
+pub const MIN_UI_TEXT_SCALE_FACTOR: f32 = 1.0;
+/// Maximum supported Big Picture UI text scale multiplier.
+pub const MAX_UI_TEXT_SCALE_FACTOR: f32 = 1.5;
+/// Defensive upper bound for clamped UI animation durations in seconds.
+pub const MAX_ANIMATION_DURATION_SECS: f32 = 2.0;
+
 /// Minimum colorblind compensation strength (identity matrix).
 pub const MIN_COLORBLIND_STRENGTH: f32 = 0.0;
 /// Maximum colorblind compensation strength (full Daltonization matrix).
@@ -298,6 +305,24 @@ impl AccessibilityConfig {
         f32::from(clamp_ui_text_scale_pct(self.ui_text_scale_pct)) / 100.0
     }
 
+    /// Set `ui_text_scale_pct` from a floating-point scale factor clamped to `1.0..=1.5`.
+    pub fn set_ui_text_scale_factor(&mut self, factor: f32) {
+        let clamped = clamp_ui_text_scale_factor(factor);
+        self.ui_text_scale_pct = clamp_ui_text_scale_pct((clamped * 100.0).round() as u8);
+    }
+
+    /// Clamp a requested UI animation duration (seconds), returning `0.0` when
+    /// `reduced_motion` is enabled or `duration_secs` is non-finite / non-positive.
+    pub fn effective_animation_duration_secs(&self, duration_secs: f32) -> f32 {
+        clamp_animation_duration_secs(duration_secs, self.reduced_motion)
+    }
+
+    /// Clamp a motion/parallax amplitude factor into `0.0..=1.0`, returning `0.0`
+    /// whenever `reduced_motion` is enabled or `factor` is non-finite / non-positive.
+    pub fn effective_motion_factor(&self, factor: f32) -> f32 {
+        clamp_motion_factor(factor, self.reduced_motion)
+    }
+
     /// Set `colorblind_strength` clamped to `0.0..=1.0` (NaN maps to `0.0`).
     pub fn set_colorblind_strength(&mut self, strength: f32) {
         self.colorblind_strength = clamp_colorblind_strength(strength);
@@ -332,12 +357,44 @@ pub const fn clamp_ui_text_scale_pct(pct: u8) -> u8 {
     }
 }
 
+/// Clamp a floating-point UI text scale factor to `1.0..=1.5`, mapping non-finite
+/// values to `1.0`.
+pub fn clamp_ui_text_scale_factor(factor: f32) -> f32 {
+    if !factor.is_finite() {
+        return MIN_UI_TEXT_SCALE_FACTOR;
+    }
+    factor.clamp(MIN_UI_TEXT_SCALE_FACTOR, MAX_UI_TEXT_SCALE_FACTOR)
+}
+
+/// Clamp a UI animation duration in seconds under the active `reduced_motion` setting.
+///
+/// - When `reduced_motion` is `true`, always returns `0.0` (instant transition).
+/// - Non-finite or non-positive durations return `0.0`.
+/// - Positive finite durations clamp to `0.0..=MAX_ANIMATION_DURATION_SECS`.
+pub fn clamp_animation_duration_secs(duration_secs: f32, reduced_motion: bool) -> f32 {
+    if reduced_motion || !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return 0.0;
+    }
+    duration_secs.clamp(0.0, MAX_ANIMATION_DURATION_SECS)
+}
+
+/// Clamp a normalized motion/parallax amplitude factor into `0.0..=1.0`.
+///
+/// Always returns `0.0` when `reduced_motion` is `true` or `factor` is non-finite / `<= 0.0`.
+pub fn clamp_motion_factor(factor: f32, reduced_motion: bool) -> f32 {
+    if reduced_motion || !factor.is_finite() || factor <= 0.0 {
+        return 0.0;
+    }
+    factor.clamp(0.0, 1.0)
+}
+
 /// Clamp colorblind filter strength to `0.0..=1.0`, mapping `NaN` to `0.0`.
 pub fn clamp_colorblind_strength(strength: f32) -> f32 {
     if strength.is_nan() {
         MIN_COLORBLIND_STRENGTH
     } else {
-        strength.clamp(MIN_COLORBLIND_STRENGTH, MAX_COLORBLIND_STRENGTH)
+        let clamped = strength.clamp(MIN_COLORBLIND_STRENGTH, MAX_COLORBLIND_STRENGTH);
+        if clamped == 0.0 { 0.0 } else { clamped }
     }
 }
 
@@ -825,5 +882,49 @@ mod tests {
         let mag_decoded: ScreenMagnifierState =
             serde_json::from_str(&mag_json).expect("deserialize ScreenMagnifierState");
         assert_eq!(mag_decoded, mag);
+    }
+
+    #[test]
+    fn scale_factor_and_reduced_motion_clamping_guards() {
+        // Float scale factor clamping handles bounds and non-finite inputs.
+        assert_eq!(clamp_ui_text_scale_factor(0.5), MIN_UI_TEXT_SCALE_FACTOR);
+        assert_eq!(clamp_ui_text_scale_factor(1.0), 1.0);
+        assert_eq!(clamp_ui_text_scale_factor(1.25), 1.25);
+        assert_eq!(clamp_ui_text_scale_factor(1.5), MAX_UI_TEXT_SCALE_FACTOR);
+        assert_eq!(clamp_ui_text_scale_factor(3.0), MAX_UI_TEXT_SCALE_FACTOR);
+        assert_eq!(clamp_ui_text_scale_factor(f32::NAN), MIN_UI_TEXT_SCALE_FACTOR);
+        assert_eq!(clamp_ui_text_scale_factor(f32::INFINITY), MIN_UI_TEXT_SCALE_FACTOR);
+        assert_eq!(clamp_ui_text_scale_factor(f32::NEG_INFINITY), MIN_UI_TEXT_SCALE_FACTOR);
+
+        let mut cfg = AccessibilityConfig::default();
+        cfg.set_ui_text_scale_factor(1.35);
+        assert_eq!(cfg.ui_text_scale_pct, 135);
+        cfg.set_ui_text_scale_factor(f32::NAN);
+        assert_eq!(cfg.ui_text_scale_pct, 100);
+        cfg.set_ui_text_scale_factor(2.4);
+        assert_eq!(cfg.ui_text_scale_pct, 150);
+
+        // Normal motion clamps negative/non-finite to 0.0 and caps extreme durations.
+        assert!(!cfg.reduced_motion);
+        assert_eq!(cfg.effective_animation_duration_secs(-0.2), 0.0);
+        assert_eq!(cfg.effective_animation_duration_secs(f32::NAN), 0.0);
+        assert_eq!(cfg.effective_animation_duration_secs(f32::INFINITY), 0.0);
+        assert!((cfg.effective_animation_duration_secs(0.25) - 0.25).abs() <= 1e-6);
+        assert_eq!(cfg.effective_animation_duration_secs(99.0), MAX_ANIMATION_DURATION_SECS);
+        assert!((cfg.effective_motion_factor(0.6) - 0.6).abs() <= 1e-6);
+        assert_eq!(cfg.effective_motion_factor(2.5), 1.0);
+        assert_eq!(cfg.effective_motion_factor(f32::NAN), 0.0);
+
+        // Reduced motion strictly zeroes animation duration and motion amplitude.
+        cfg.reduced_motion = true;
+        assert_eq!(cfg.effective_animation_duration_secs(0.25), 0.0);
+        assert_eq!(cfg.effective_animation_duration_secs(1.5), 0.0);
+        assert_eq!(cfg.effective_motion_factor(1.0), 0.0);
+        assert_eq!(cfg.effective_motion_factor(0.5), 0.0);
+
+        // Negative zero strength normalizes cleanly to +0.0.
+        let zero = clamp_colorblind_strength(-0.0);
+        assert_eq!(zero, 0.0);
+        assert!(zero.is_sign_positive());
     }
 }

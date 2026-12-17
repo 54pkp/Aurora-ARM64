@@ -41,6 +41,16 @@ pub const NIGHT_MODE_STRENGTH_MIN: f32 = 0.0;
 /// Maximum allowed Night Mode strength.
 pub const NIGHT_MODE_STRENGTH_MAX: f32 = 1.0;
 
+/// Total minutes in a 24-hour day.
+pub const MINUTES_PER_DAY: u16 = 24 * 60;
+/// Default Night Mode schedule start (`22:00`, minute 1320).
+pub const DEFAULT_NIGHT_MODE_START_MIN: u16 = 22 * 60;
+/// Default Night Mode schedule end (`07:00`, minute 420).
+pub const DEFAULT_NIGHT_MODE_END_MIN: u16 = 7 * 60;
+
+/// Defensive clamp bound for each CTM entry before DRM s31.32 encoding.
+const CTM_ENTRY_CLAMP: f32 = 4.0;
+
 /// Hard upper bound on Tier 2 viewport overlay alpha (~37.6% opacity).
 /// Guarantees Night Mode or extreme warmth tint can never black out or
 /// obscure the screen, even if a caller supplies an out-of-range alpha.
@@ -120,7 +130,10 @@ impl DisplayColorParams {
         };
         let temperature_k = self.temperature_k.clamp(TEMPERATURE_MIN_K, TEMPERATURE_MAX_K);
         let night_mode_strength = if self.night_mode_strength.is_finite() {
-            self.night_mode_strength.clamp(NIGHT_MODE_STRENGTH_MIN, NIGHT_MODE_STRENGTH_MAX)
+            let clamped = self
+                .night_mode_strength
+                .clamp(NIGHT_MODE_STRENGTH_MIN, NIGHT_MODE_STRENGTH_MAX);
+            if clamped == 0.0 { 0.0 } else { clamped }
         } else {
             NIGHT_MODE_STRENGTH_MIN
         };
@@ -163,13 +176,100 @@ pub enum ColorPassPlan {
     },
 }
 
+/// Daily Night Mode schedule using half-open `[start_minute, end_minute)`
+/// minute-of-day boundaries (`0..1440`), supporting midnight-wrap windows
+/// such as the default `22:00–07:00`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NightModeSchedule {
+    /// Inclusive start minute of day (`0..1440`, default `1320` = 22:00).
+    pub start_minute: u16,
+    /// Exclusive end minute of day (`0..1440`, default `420` = 07:00).
+    pub end_minute: u16,
+}
+
+impl Default for NightModeSchedule {
+    fn default() -> Self {
+        Self {
+            start_minute: DEFAULT_NIGHT_MODE_START_MIN,
+            end_minute: DEFAULT_NIGHT_MODE_END_MIN,
+        }
+    }
+}
+
+impl NightModeSchedule {
+    /// Construct a schedule normalized into `0..1440`.
+    pub const fn new(start_minute: u16, end_minute: u16) -> Self {
+        Self {
+            start_minute: start_minute % MINUTES_PER_DAY,
+            end_minute: end_minute % MINUTES_PER_DAY,
+        }
+    }
+
+    /// Construct a schedule from 24-hour `(hour, minute)` pairs, returning `None`
+    /// if any hour is `>= 24` or any minute is `>= 60`.
+    pub const fn from_hm(start_hour: u8, start_min: u8, end_hour: u8, end_min: u8) -> Option<Self> {
+        if start_hour >= 24 || start_min >= 60 || end_hour >= 24 || end_min >= 60 {
+            return None;
+        }
+        Some(Self {
+            start_minute: (start_hour as u16) * 60 + (start_min as u16),
+            end_minute: (end_hour as u16) * 60 + (end_min as u16),
+        })
+    }
+
+    /// Return a copy with both endpoints normalized modulo `MINUTES_PER_DAY`.
+    pub const fn sanitized(self) -> Self {
+        Self::new(self.start_minute, self.end_minute)
+    }
+
+    /// Returns `true` when the normalized window wraps across midnight (`start > end`).
+    pub const fn is_midnight_wrap(&self) -> bool {
+        let s = self.start_minute % MINUTES_PER_DAY;
+        let e = self.end_minute % MINUTES_PER_DAY;
+        s > e
+    }
+
+    /// Returns `true` if `minute_of_day` (normalized modulo 1440) falls inside
+    /// the half-open schedule window `[start_minute, end_minute)`.
+    ///
+    /// - When `start == end`, the window is empty and returns `false`.
+    /// - When `start < end` (same-day), active iff `start <= m < end`.
+    /// - When `start > end` (midnight-wrap, e.g. 22:00–07:00), active iff `m >= start || m < end`.
+    pub const fn is_active_at(&self, minute_of_day: u16) -> bool {
+        let m = minute_of_day % MINUTES_PER_DAY;
+        let start = self.start_minute % MINUTES_PER_DAY;
+        let end = self.end_minute % MINUTES_PER_DAY;
+        if start == end {
+            false
+        } else if start < end {
+            m >= start && m < end
+        } else {
+            m >= start || m < end
+        }
+    }
+
+    /// Returns `true` if `(hour, minute)` is a valid 24-hour clock time inside this schedule.
+    pub const fn is_active_at_hm(&self, hour: u8, minute: u8) -> bool {
+        if hour >= 24 || minute >= 60 {
+            return false;
+        }
+        self.is_active_at((hour as u16) * 60 + (minute as u16))
+    }
+}
+
 /// Computes the effective color temperature in Kelvin after applying Night Mode.
 fn effective_temperature_k(params: &DisplayColorParams) -> f32 {
-    let base = params.temperature_k as f32;
-    if params.night_mode_enabled && params.night_mode_strength > 0.0 {
+    let p = params.sanitized();
+    let base = p.temperature_k as f32;
+    if p.night_mode_enabled && p.night_mode_strength > 0.0 {
         let target = TEMPERATURE_MIN_K as f32;
-        let blended = base + (target - base) * params.night_mode_strength;
-        blended.min(base).clamp(TEMPERATURE_MIN_K as f32, TEMPERATURE_MAX_K as f32)
+        let blended = base + (target - base) * p.night_mode_strength;
+        if blended.is_finite() {
+            blended.min(base).clamp(TEMPERATURE_MIN_K as f32, TEMPERATURE_MAX_K as f32)
+        } else {
+            base
+        }
     } else {
         base
     }
@@ -177,7 +277,12 @@ fn effective_temperature_k(params: &DisplayColorParams) -> f32 {
 
 /// Tanner Helland blackbody approximation returning normalized linear-ish RGB in `[0.0, 1.0]`.
 fn kelvin_to_rgb_raw(kelvin: f32) -> [f32; 3] {
-    let temp = (kelvin / 100.0).clamp(10.0, 400.0);
+    let safe_k = if kelvin.is_finite() {
+        kelvin
+    } else {
+        TEMPERATURE_DEFAULT_K as f32
+    };
+    let temp = (safe_k / 100.0).clamp(10.0, 400.0);
 
     let r = if temp <= 66.0 {
         255.0
@@ -205,7 +310,7 @@ fn kelvin_to_rgb_raw(kelvin: f32) -> [f32; 3] {
 /// Computes white-balance RGB gains normalized so 6500K is exact `[1.0, 1.0, 1.0]`
 /// and the brightest channel is `1.0` (never clips SDR highlights).
 fn white_balance_gains(kelvin: f32) -> [f32; 3] {
-    if (kelvin - TEMPERATURE_DEFAULT_K as f32).abs() <= 1e-2 {
+    if !kelvin.is_finite() || (kelvin - TEMPERATURE_DEFAULT_K as f32).abs() <= 1e-2 {
         return [1.0, 1.0, 1.0];
     }
     let raw = kelvin_to_rgb_raw(kelvin);
@@ -216,6 +321,9 @@ fn white_balance_gains(kelvin: f32) -> [f32; 3] {
         raw[2] / d65[2].max(1e-6),
     ];
     let peak = rel[0].max(rel[1]).max(rel[2]).max(1e-6);
+    if !peak.is_finite() {
+        return [1.0, 1.0, 1.0];
+    }
     [
         (rel[0] / peak).clamp(0.0, 1.0),
         (rel[1] / peak).clamp(0.0, 1.0),
@@ -225,7 +333,7 @@ fn white_balance_gains(kelvin: f32) -> [f32; 3] {
 
 /// Rec.709 luminance-preserving saturation matrix (exact identity at `s == 1.0`).
 fn saturation_matrix(s: f32) -> [[f32; 3]; 3] {
-    if (s - 1.0).abs() <= 1e-6 {
+    if !s.is_finite() || (s - 1.0).abs() <= 1e-6 {
         return IDENTITY_CTM;
     }
     let inv = 1.0 - s;
@@ -239,12 +347,17 @@ fn saturation_matrix(s: f32) -> [[f32; 3]; 3] {
     ]
 }
 
-/// Multiplies two row-major 3x3 matrices: `a * b`.
+/// Multiplies two row-major 3x3 matrices: `a * b`, guarding against non-finite entries.
 fn mat3_mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     let mut out = [[0.0f32; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
-            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+            let v = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+            out[i][j] = if v.is_finite() {
+                v.clamp(-CTM_ENTRY_CLAMP, CTM_ENTRY_CLAMP)
+            } else {
+                IDENTITY_CTM[i][j]
+            };
         }
     }
     out
@@ -381,6 +494,35 @@ pub fn evaluate_color_pipeline(
     }
 }
 
+/// Evaluates the 2-Tier SDR display color pipeline with an optional [`NightModeSchedule`]
+/// evaluated at `minute_of_day` (`0..1440`, normalized modulo 1440).
+///
+/// Enforces the mandatory HDR guard first: when `hdr_or_auto_hdr_active` is `true`,
+/// returns `ColorPassPlan::BypassedForHdr` regardless of schedule or compositor state.
+pub fn evaluate_color_pipeline_scheduled(
+    params: &DisplayColorParams,
+    schedule: Option<&NightModeSchedule>,
+    minute_of_day: u16,
+    hdr_or_auto_hdr_active: bool,
+    compositor_supports_ctm: bool,
+) -> ColorPassPlan {
+    if hdr_or_auto_hdr_active {
+        return ColorPassPlan::BypassedForHdr;
+    }
+    let mut effective = params.sanitized();
+    if let Some(sched) = schedule {
+        if effective.night_mode_enabled && !sched.is_active_at(minute_of_day) {
+            effective.night_mode_enabled = false;
+            effective.night_mode_strength = NIGHT_MODE_STRENGTH_MIN;
+        }
+    }
+    evaluate_color_pipeline(&effective, false, compositor_supports_ctm)
+}
+
+fn rect_is_finite(r: Rect) -> bool {
+    r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
+}
+
 /// Paints the Tier 2 universal live viewport color tint on a strictly
 /// click-through `Order::Foreground` layer (`ctx.layer_painter`, zero pointer
 /// hit-testing or focus capture).
@@ -396,7 +538,7 @@ pub fn paint_tier2_color_pass(ctx: &egui::Context, plan: &ColorPassPlan) {
     }
 
     let screen = ctx.content_rect();
-    if screen.width() <= 0.0 || screen.height() <= 0.0 {
+    if !rect_is_finite(screen) || screen.width() <= 0.0 || screen.height() <= 0.0 {
         return;
     }
 
@@ -413,7 +555,11 @@ pub fn paint_tier2_color_pass(ctx: &egui::Context, plan: &ColorPassPlan) {
 }
 
 /// Applies a 3x3 CTM to an 8-bit sRGB triplet for live preview swatches.
+/// If any matrix entry is non-finite, returns `rgb` unchanged (identity fallback).
 pub fn apply_ctm_to_srgb(ctm: &[[f32; 3]; 3], rgb: [u8; 3]) -> [u8; 3] {
+    if ctm.iter().flatten().any(|v| !v.is_finite()) {
+        return rgb;
+    }
     let r = f32::from(rgb[0]) / 255.0;
     let g = f32::from(rgb[1]) / 255.0;
     let b = f32::from(rgb[2]) / 255.0;
@@ -450,7 +596,7 @@ pub fn paint_color_preview_swatches(
     params: &DisplayColorParams,
     hdr_or_auto_hdr_active: bool,
 ) {
-    if rect.width() <= 4.0 || rect.height() <= 4.0 {
+    if !rect_is_finite(rect) || rect.width() <= 4.0 || rect.height() <= 4.0 {
         return;
     }
 
@@ -734,5 +880,123 @@ mod tests {
         let from_empty: DisplayColorParams =
             serde_json::from_str("{}").expect("empty object should use defaults");
         assert_eq!(from_empty, DisplayColorParams::default());
+    }
+
+    #[test]
+    fn night_mode_schedule_midnight_wrap_22_00_to_07_00_boundaries() {
+        let sched = NightModeSchedule::default();
+        assert_eq!(sched.start_minute, 22 * 60);
+        assert_eq!(sched.end_minute, 7 * 60);
+        assert!(sched.is_midnight_wrap());
+
+        // Exact boundary accuracy around 22:00 and 07:00 (half-open [22:00, 07:00)).
+        assert!(!sched.is_active_at_hm(21, 59));
+        assert!(sched.is_active_at_hm(22, 0));
+        assert!(sched.is_active_at_hm(22, 1));
+        assert!(sched.is_active_at_hm(23, 59));
+        assert!(sched.is_active_at_hm(0, 0));
+        assert!(sched.is_active_at(MINUTES_PER_DAY)); // 1440 wraps to 00:00
+        assert!(sched.is_active_at_hm(6, 59));
+        assert!(!sched.is_active_at_hm(7, 0));
+        assert!(!sched.is_active_at_hm(7, 1));
+        assert!(!sched.is_active_at_hm(12, 0));
+
+        // Invalid 24-hour times never activate.
+        assert!(!sched.is_active_at_hm(24, 0));
+        assert!(!sched.is_active_at_hm(22, 60));
+        assert!(NightModeSchedule::from_hm(24, 0, 7, 0).is_none());
+        assert!(NightModeSchedule::from_hm(22, 0, 7, 60).is_none());
+
+        // Same-day schedule [09:00, 17:00).
+        let daytime = NightModeSchedule::from_hm(9, 0, 17, 0).expect("valid daytime schedule");
+        assert!(!daytime.is_midnight_wrap());
+        assert!(!daytime.is_active_at_hm(8, 59));
+        assert!(daytime.is_active_at_hm(9, 0));
+        assert!(daytime.is_active_at_hm(16, 59));
+        assert!(!daytime.is_active_at_hm(17, 0));
+
+        // Equal endpoints represent an empty (inactive) schedule.
+        let empty = NightModeSchedule::new(22 * 60, 22 * 60);
+        assert!(!empty.is_midnight_wrap());
+        assert!(!empty.is_active_at_hm(22, 0));
+        assert!(!empty.is_active_at_hm(0, 0));
+    }
+
+    #[test]
+    fn scheduled_color_pipeline_respects_midnight_wrap_and_hdr_bypass() {
+        let sched = NightModeSchedule::default();
+        let params = DisplayColorParams {
+            night_mode_enabled: true,
+            night_mode_strength: 0.8,
+            ..Default::default()
+        };
+
+        // At 21:59 (outside window) -> Identity.
+        assert_eq!(
+            evaluate_color_pipeline_scheduled(&params, Some(&sched), 21 * 60 + 59, false, false),
+            ColorPassPlan::Identity
+        );
+        // At 22:00 (inclusive start) -> Tier 2 warm tint.
+        assert!(matches!(
+            evaluate_color_pipeline_scheduled(&params, Some(&sched), 22 * 60, false, false),
+            ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], .. } if a > 0 && a <= MAX_TIER2_TINT_ALPHA
+        ));
+        // At 00:00 (midnight) -> Tier 2 warm tint.
+        assert!(matches!(
+            evaluate_color_pipeline_scheduled(&params, Some(&sched), 0, false, false),
+            ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], .. } if a > 0 && a <= MAX_TIER2_TINT_ALPHA
+        ));
+        // At 06:59 -> Tier 2 warm tint.
+        assert!(matches!(
+            evaluate_color_pipeline_scheduled(&params, Some(&sched), 6 * 60 + 59, false, false),
+            ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], .. } if a > 0 && a <= MAX_TIER2_TINT_ALPHA
+        ));
+        // At 07:00 (exclusive end) -> Identity.
+        assert_eq!(
+            evaluate_color_pipeline_scheduled(&params, Some(&sched), 7 * 60, false, false),
+            ColorPassPlan::Identity
+        );
+        // Auto-HDR active strictly bypasses even inside Night Mode window.
+        assert_eq!(
+            evaluate_color_pipeline_scheduled(&params, Some(&sched), 23 * 60, true, false),
+            ColorPassPlan::BypassedForHdr
+        );
+        assert_eq!(
+            evaluate_color_pipeline_scheduled(&params, Some(&sched), 23 * 60, true, true),
+            ColorPassPlan::BypassedForHdr
+        );
+    }
+
+    #[test]
+    fn apply_ctm_to_srgb_and_tier2_nan_guards() {
+        let nan_ctm = [
+            [f32::NAN, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        assert_eq!(apply_ctm_to_srgb(&nan_ctm, [120, 80, 40]), [120, 80, 40]);
+
+        let inf_ctm = [
+            [f32::INFINITY, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        assert_eq!(apply_ctm_to_srgb(&inf_ctm, [12, 34, 56]), [12, 34, 56]);
+
+        // Non-finite params still produce finite CTM and valid Tier 2 plan.
+        let dirty = DisplayColorParams {
+            vibrancy: f32::INFINITY,
+            temperature_k: 99_999,
+            night_mode_enabled: true,
+            night_mode_strength: f32::NAN,
+            color_profile: ColorGamutProfile::Boosted,
+        };
+        let ctm = compute_ctm_3x3(&dirty);
+        assert!(ctm.iter().flatten().all(|v| v.is_finite()));
+        assert!(matches!(
+            evaluate_color_pipeline(&dirty, false, false),
+            ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], saturation_hint }
+                if a <= MAX_TIER2_TINT_ALPHA && saturation_hint.is_finite()
+        ));
     }
 }
