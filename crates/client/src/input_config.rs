@@ -807,6 +807,255 @@ pub async fn inspect(conn: &Connection, app_id: AppId, me: u64, steam_root: &Pat
     report
 }
 
+// ------------------------------------------------------------ Per-game controller runtime config
+
+const GAME_CONTROLLER_CONFIG_FILENAME: &str = "game_controller_config.json";
+const GAME_CONTROLLER_CONFIGS_LEGACY_FILENAME: &str = "game_controller_configs.json";
+const GAME_CONTROLLER_CONFIG_SCHEMA_VERSION: u32 = 1;
+const MAX_GAME_CONTROLLER_CONFIG_BYTES: usize = 256 * 1024;
+const GAME_CONFIG_RELOAD_POLL_MS: u64 = 250;
+
+/// Schema-compatible mirror of per-game gyro behavior mode persisted by `controller_layout.rs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GyroBehaviorMode {
+    #[default]
+    Off,
+    AsRightStick,
+    AsMouse,
+}
+
+/// Schema-compatible mirror of per-game trigger curve preset persisted by `controller_layout.rs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerCurvePreset {
+    #[default]
+    Linear,
+    Relaxed,
+    Aggressive,
+    HairTrigger,
+}
+
+/// Schema-compatible mirror of per-game back-paddle bindings persisted by `controller_layout.rs`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct BackPaddleBindings {
+    pub l4: String,
+    pub r4: String,
+    pub l5: String,
+    pub r5: String,
+}
+
+impl Default for BackPaddleBindings {
+    fn default() -> Self {
+        Self {
+            l4: "A".to_owned(),
+            r4: "B".to_owned(),
+            l5: "X".to_owned(),
+            r5: "Y".to_owned(),
+        }
+    }
+}
+
+/// Map a configured paddle action label (e.g. `"A"`, `"B"`, `"X"`, `"Y"`, `"L3"`, `"R3"`,
+/// `"LB"`, `"RB"`, `"Start"`, `"Back"`, `"Unbound"`) into its XInput button bitmask.
+pub fn paddle_action_button_mask(action: &str) -> u16 {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "a" => 0x1000,
+        "b" => 0x2000,
+        "x" => 0x4000,
+        "y" => 0x8000,
+        "lb" | "l1" => 0x0100,
+        "rb" | "r1" => 0x0200,
+        "l3" => 0x0040,
+        "r3" => 0x0080,
+        "start" => 0x0010,
+        "back" | "select" => 0x0020,
+        "dpad_up" | "up" => 0x0001,
+        "dpad_down" | "down" => 0x0002,
+        "dpad_left" | "left" => 0x0004,
+        "dpad_right" | "right" => 0x0008,
+        _ => 0,
+    }
+}
+
+impl BackPaddleBindings {
+    /// Remap live SDL3 `PADDLE1..4` booleans (in SDL3 order `[R4, L4, R5, L5]`)
+    /// into an XInput button bitmask using this game's configured back-paddle bindings.
+    pub fn remap_buttons(&self, paddles: [bool; 4]) -> u16 {
+        let mut mask = 0u16;
+        if paddles[0] {
+            mask |= paddle_action_button_mask(&self.r4);
+        }
+        if paddles[1] {
+            mask |= paddle_action_button_mask(&self.l4);
+        }
+        if paddles[2] {
+            mask |= paddle_action_button_mask(&self.r5);
+        }
+        if paddles[3] {
+            mask |= paddle_action_button_mask(&self.l5);
+        }
+        mask
+    }
+}
+
+/// Per-game controller runtime overrides loaded read-only from `game_controller_config.json`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct GameControllerRuntimeConfig {
+    pub active_action_set: usize,
+    pub gyro_behavior: GyroBehaviorMode,
+    pub stick_deadzone_pct: u8,
+    pub trigger_curve: TriggerCurvePreset,
+    pub back_paddles: BackPaddleBindings,
+}
+
+impl Default for GameControllerRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            active_action_set: 0,
+            gyro_behavior: GyroBehaviorMode::Off,
+            stick_deadzone_pct: 10,
+            trigger_curve: TriggerCurvePreset::Linear,
+            back_paddles: BackPaddleBindings::default(),
+        }
+    }
+}
+
+impl GameControllerRuntimeConfig {
+    /// Clamped radial stick deadzone in `0.0..=0.50`.
+    pub fn stick_deadzone_f32(&self) -> f32 {
+        f32::from(self.stick_deadzone_pct.min(50)) / 100.0
+    }
+}
+
+/// Read-only document model matching `controller_layout.rs`'s `GameControllerConfigStore`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct GameControllerRuntimeStore {
+    pub schema_version: u32,
+    pub games: BTreeMap<AppId, GameControllerRuntimeConfig>,
+}
+
+impl Default for GameControllerRuntimeStore {
+    fn default() -> Self {
+        Self {
+            schema_version: GAME_CONTROLLER_CONFIG_SCHEMA_VERSION,
+            games: BTreeMap::new(),
+        }
+    }
+}
+
+fn game_controller_config_path() -> PathBuf {
+    let dir = crate::store::config_dir();
+    let primary = dir.join(GAME_CONTROLLER_CONFIG_FILENAME);
+    if std::fs::symlink_metadata(&primary).is_ok() {
+        primary
+    } else {
+        let legacy = dir.join(GAME_CONTROLLER_CONFIGS_LEGACY_FILENAME);
+        if std::fs::symlink_metadata(&legacy).is_ok() {
+            legacy
+        } else {
+            primary
+        }
+    }
+}
+
+/// Read-only, symlink-safe loader for `game_controller_config.json`.
+pub fn load_game_controller_configs_from_path(path: &Path) -> GameControllerRuntimeStore {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return GameControllerRuntimeStore::default();
+    };
+    if !meta.file_type().is_file()
+        || storage::is_link(&meta)
+        || meta.len() as usize > MAX_GAME_CONTROLLER_CONFIG_BYTES
+    {
+        return GameControllerRuntimeStore::default();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<GameControllerRuntimeStore>(&raw).ok())
+        .filter(|s| s.schema_version == GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)
+        .map(|mut s| {
+            s.games.remove(&0);
+            s
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Default)]
+struct CachedGameControllerConfigs {
+    path: Option<PathBuf>,
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    last_checked: Option<std::time::Instant>,
+    store: GameControllerRuntimeStore,
+}
+
+impl CachedGameControllerConfigs {
+    fn refresh_if_stale(&mut self, path: &Path, force: bool) {
+        let now = std::time::Instant::now();
+        if !force
+            && self.path.as_deref() == Some(path)
+            && self
+                .last_checked
+                .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(GAME_CONFIG_RELOAD_POLL_MS))
+        {
+            return;
+        }
+        self.last_checked = Some(now);
+        let meta = std::fs::symlink_metadata(path).ok();
+        let next_mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let next_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        if self.path.as_deref() == Some(path) && self.mtime == next_mtime && self.len == next_len {
+            return;
+        }
+        self.store = load_game_controller_configs_from_path(path);
+        self.path = Some(path.to_path_buf());
+        self.mtime = next_mtime;
+        self.len = next_len;
+    }
+}
+
+static ACTIVE_GAME_APP_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static GAME_CONTROLLER_CONFIG_CACHE: OnceLock<Mutex<CachedGameControllerConfigs>> = OnceLock::new();
+
+fn game_config_cache() -> &'static Mutex<CachedGameControllerConfigs> {
+    GAME_CONTROLLER_CONFIG_CACHE.get_or_init(|| Mutex::new(CachedGameControllerConfigs::default()))
+}
+
+/// Set the currently active game `AppId` (or `0` when no game is running) for
+/// live per-game controller config lookup, forcing an mtime check on next read.
+pub fn set_active_game_app_id(app_id: AppId) {
+    let prev = ACTIVE_GAME_APP_ID.swap(app_id, std::sync::atomic::Ordering::AcqRel);
+    if prev != app_id {
+        let mut guard = game_config_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_checked = None;
+    }
+}
+
+pub fn active_game_app_id() -> AppId {
+    ACTIVE_GAME_APP_ID.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Look up per-game controller runtime overrides for `app_id` with mtime-checked reload.
+pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConfig> {
+    if app_id == 0 {
+        return None;
+    }
+    let path = game_controller_config_path();
+    let mut guard = game_config_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.refresh_if_stale(&path, false);
+    guard.store.games.get(&app_id).cloned()
+}
+
+/// Look up per-game controller runtime overrides for the currently active game, if any.
+pub fn active_game_controller_config() -> Option<GameControllerRuntimeConfig> {
+    let app_id = active_game_app_id();
+    game_controller_config(app_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -925,5 +1174,78 @@ mod tests {
         assert!(sets.len() <= MAX_SUMMARY_SETS);
         let total_bindings: usize = sets.iter().map(|s| s.bindings.len()).sum();
         assert!(total_bindings <= MAX_SUMMARY_TOTAL_BINDINGS);
+    }
+
+    #[test]
+    fn game_controller_config_loader_parses_schema_remaps_paddles_and_reloads_on_change() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("sir-game-ctrl-cfg-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(GAME_CONTROLLER_CONFIG_FILENAME);
+
+        // Exact JSON shape written by controller_layout.rs (including extra fields ignored via serde default).
+        let json_v1 = r#"{
+            "schema_version": 1,
+            "games": {
+                "70300": {
+                    "active_action_set": 1,
+                    "gyro_behavior": "as_right_stick",
+                    "stick_deadzone_pct": 20,
+                    "trigger_curve": "hair_trigger",
+                    "back_paddles": {
+                        "l4": "A",
+                        "r4": "B",
+                        "l5": "L3",
+                        "r5": "Unbound"
+                    },
+                    "radial_menu": { "enabled": false, "slots": ["Quick Save"] }
+                }
+            }
+        }"#;
+        std::fs::write(&path, json_v1).unwrap();
+
+        let mut cache = CachedGameControllerConfigs::default();
+        cache.refresh_if_stale(&path, true);
+        let cfg = cache.store.games.get(&70300).expect("loaded game 70300");
+        assert_eq!(cfg.stick_deadzone_pct, 20);
+        assert!((cfg.stick_deadzone_f32() - 0.20).abs() < 1e-6);
+        assert_eq!(cfg.trigger_curve, TriggerCurvePreset::HairTrigger);
+        assert_eq!(cfg.gyro_behavior, GyroBehaviorMode::AsRightStick);
+
+        // SDL3 paddle order: [R4, L4, R5, L5]
+        assert_eq!(cfg.back_paddles.remap_buttons([true, false, false, false]), 0x2000); // R4 -> B
+        assert_eq!(cfg.back_paddles.remap_buttons([false, true, false, false]), 0x1000); // L4 -> A
+        assert_eq!(cfg.back_paddles.remap_buttons([false, false, true, false]), 0x0000); // R5 -> Unbound
+        assert_eq!(cfg.back_paddles.remap_buttons([false, false, false, true]), 0x0040); // L5 -> L3
+        assert_eq!(
+            cfg.back_paddles.remap_buttons([true, true, false, true]),
+            0x2000 | 0x1000 | 0x0040
+        );
+
+        // Modify file with different length/content -> mtime/len cache reloads cleanly.
+        let json_v2 = r#"{
+            "schema_version": 1,
+            "games": {
+                "70300": {
+                    "stick_deadzone_pct": 15,
+                    "trigger_curve": "aggressive",
+                    "back_paddles": { "l4": "X", "r4": "Y", "l5": "R3", "r5": "Screenshot" }
+                }
+            }
+        }"#;
+        std::fs::write(&path, json_v2).unwrap();
+        cache.refresh_if_stale(&path, true);
+        let cfg2 = cache.store.games.get(&70300).expect("reloaded game 70300");
+        assert_eq!(cfg2.stick_deadzone_pct, 15);
+        assert_eq!(cfg2.trigger_curve, TriggerCurvePreset::Aggressive);
+        assert_eq!(cfg2.back_paddles.remap_buttons([false, true, false, false]), 0x4000); // L4 -> X
+        assert_eq!(cfg2.back_paddles.remap_buttons([true, false, false, false]), 0x8000); // R4 -> Y
+        assert_eq!(cfg2.back_paddles.remap_buttons([false, false, false, true]), 0x0080); // L5 -> R3
+        assert_eq!(cfg2.back_paddles.remap_buttons([false, false, true, false]), 0x0000); // R5 -> Screenshot (non-XInput)
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

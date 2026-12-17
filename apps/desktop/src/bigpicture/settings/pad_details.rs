@@ -72,12 +72,23 @@ pub(super) fn update_ergonomics(change: impl FnOnce(&mut ControllerErgonomicsPro
     let snapshot = guard.clone();
     drop(guard);
     let _ = save_ergonomics_to_path(&ergonomics_path(), &snapshot);
+    client::pads::reload_ergonomics(snapshot.clone());
     snapshot
 }
 
-fn slot_manager() -> &'static Mutex<ControllerSlotManager> {
-    static MGR: OnceLock<Mutex<ControllerSlotManager>> = OnceLock::new();
-    MGR.get_or_init(|| Mutex::new(ControllerSlotManager::default()))
+struct SlotState {
+    mgr: ControllerSlotManager,
+    seeded: bool,
+}
+
+fn slot_manager() -> &'static Mutex<SlotState> {
+    static MGR: OnceLock<Mutex<SlotState>> = OnceLock::new();
+    MGR.get_or_init(|| {
+        Mutex::new(SlotState {
+            mgr: ControllerSlotManager::default(),
+            seeded: false,
+        })
+    })
 }
 
 fn detected_to_discovered(pads: &[DetectedController]) -> Vec<DiscoveredDevice> {
@@ -113,13 +124,35 @@ fn detected_to_discovered(pads: &[DetectedController]) -> Vec<DiscoveredDevice> 
 
 pub(super) fn reconcile_controller_slots(pads: &[DetectedController]) -> Vec<SlotAssignment> {
     let discovered = detected_to_discovered(pads);
-    let mut mgr = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
-    mgr.reconcile(&discovered).slots
+    let mut st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
+    let mut slots = st.mgr.reconcile(&discovered).slots;
+    if !st.seeded && !slots.is_empty() {
+        let persisted = client::pads::slot_order();
+        if !persisted.is_empty() {
+            let mut target = 0usize;
+            for key in &persisted {
+                if st.mgr.move_to_slot(key, target) {
+                    target += 1;
+                }
+            }
+            slots = st.mgr.slots().to_vec();
+        }
+        st.seeded = true;
+    }
+    slots
 }
 
 pub(super) fn reorder_controller_slot(from_slot: usize, to_slot: usize) -> bool {
-    let mut mgr = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
-    mgr.reorder(from_slot, to_slot)
+    let (moved, order) = {
+        let mut st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
+        let moved = st.mgr.reorder(from_slot, to_slot);
+        let order = moved.then(|| st.mgr.preferred_order().to_vec());
+        (moved, order)
+    };
+    if let Some(order) = order {
+        let _ = client::pads::save_slot_order(&order);
+    }
+    moved
 }
 
 /// Interactive stick response curve selector (`Linear`/`Relaxed`/`Aggressive`/`Wide`/`ExtraWide`).
@@ -680,6 +713,7 @@ mod tests {
         let reordered = reconcile_controller_slots(&pads);
         assert_eq!(reordered[0].physical_key, second_key);
         assert_eq!(reordered[1].physical_key, first_key);
+        assert_eq!(client::pads::slot_order().first(), Some(&second_key));
         assert!(controller_order_row(&pads, 0).is_some());
     }
 }

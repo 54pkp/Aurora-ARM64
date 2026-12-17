@@ -229,6 +229,16 @@ impl Default for OskState {
     }
 }
 
+fn ui_haptics_allowed(strength: client::pads::haptics::HapticUiStrength) -> bool {
+    strength != client::pads::haptics::HapticUiStrength::Off
+}
+
+fn emit_osk_haptic(side: client::HapticSide, kind: client::TouchpadHaptic) {
+    if ui_haptics_allowed(client::pads::ergonomics().rumble.ui_haptics) {
+        client::trigger_touchpad_haptic(side, kind);
+    }
+}
+
 impl OskState {
     /// A local, single-line draft has no system clipboard, tabs or
     /// launcher function-key actions. Those caps offer editing actions instead.
@@ -615,7 +625,7 @@ impl OskState {
                     } else {
                         client::HapticSide::Right
                     };
-                    client::trigger_touchpad_haptic(side, client::TouchpadHaptic::PressClick);
+                    emit_osk_haptic(side, client::TouchpadHaptic::PressClick);
                 }
             }
         } else {
@@ -2379,7 +2389,7 @@ fn draw_panel(
                     } else {
                         client::HapticSide::Right
                     };
-                    client::trigger_touchpad_haptic(side, client::TouchpadHaptic::KeyCross);
+                    emit_osk_haptic(side, client::TouchpadHaptic::KeyCross);
                 }
                 state.last_hovered_key[idx] = hovered_id;
             }
@@ -2460,7 +2470,7 @@ fn draw_panel(
                 } else {
                     operations.push((hold.id, hold.secondary));
                 }
-                client::trigger_touchpad_haptic(client::HapticSide::Both, client::TouchpadHaptic::LongPress);
+                emit_osk_haptic(client::HapticSide::Both, client::TouchpadHaptic::LongPress);
             } else if !hold.long_fired {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((threshold - elapsed).max(0.016)));
             }
@@ -2522,7 +2532,7 @@ fn draw_panel(
                 } else {
                     operations.push((hold.id, hold.secondary));
                 }
-                client::trigger_touchpad_haptic(client::HapticSide::Both, client::TouchpadHaptic::LongPress);
+                emit_osk_haptic(client::HapticSide::Both, client::TouchpadHaptic::LongPress);
             } else if !hold.long_fired {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((threshold - elapsed).max(0.016)));
             }
@@ -2571,7 +2581,7 @@ fn draw_panel(
                     } else {
                         client::HapticSide::Right
                     };
-                    client::trigger_touchpad_haptic(side, client::TouchpadHaptic::LongPress);
+                    emit_osk_haptic(side, client::TouchpadHaptic::LongPress);
                 } else if !hold.long_fired {
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((LONG_PRESS_SECS - elapsed).max(0.016)));
                 }
@@ -5361,5 +5371,14 @@ mod tests {
         assert!(!state.pinyin_enabled && !state.cyrillic);
         state.switch_layout();
         assert!(!state.pinyin_enabled && !state.cyrillic, "sensitive field must never enable Pinyin");
+    }
+
+    #[test]
+    fn ui_haptics_off_gates_all_osk_haptic_emissions() {
+        use client::pads::haptics::HapticUiStrength;
+        assert!(!ui_haptics_allowed(HapticUiStrength::Off));
+        assert!(ui_haptics_allowed(HapticUiStrength::Low));
+        assert!(ui_haptics_allowed(HapticUiStrength::Medium));
+        assert!(ui_haptics_allowed(HapticUiStrength::High));
     }
 }
