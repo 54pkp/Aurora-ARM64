@@ -2,7 +2,7 @@
 use super::{BigPicture, Frame, Page, screens::{compact_row, heading}};
 use super::screens::library_search::{copy_titles, usable_title};
 use client::collections::local::{self, Edit, Error, Shelf};
-use egui::{Id, Rect, Ui, pos2, vec2};
+use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
 use model::{AppId, SteamId};
@@ -119,6 +119,79 @@ fn collection_titles<'a>(app: &'a crate::app::SteamApp) -> impl Fn(AppId) -> &'a
     }
 }
 
+fn collection_row(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    id: Id,
+    rect: Rect,
+    icon: &str,
+    label: &str,
+    hint: &str,
+) -> super::focus::Hit {
+    if !f.is_steam_skin() {
+        return compact_row(bp, ui, f, id, rect, icon, label, hint);
+    }
+    let s = f.s;
+    let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+    let p = ui.painter();
+    let r = super::paint::radius(4.0 * s);
+    let (fill, ink, sub_ink, border) = if hit.focused {
+        (
+            Color32::WHITE,
+            Color32::from_rgb(0x0e, 0x14, 0x1b),
+            Color32::from_rgb(0x23, 0x26, 0x2e),
+            Color32::WHITE,
+        )
+    } else {
+        (
+            Color32::from_rgb(0x23, 0x26, 0x2e),
+            Color32::from_rgb(0xdc, 0xde, 0xdf),
+            Color32::from_rgb(0x8b, 0x92, 0x9a),
+            Color32::from_rgb(0x3d, 0x44, 0x50),
+        )
+    };
+    p.rect_filled(rect, r, fill);
+    p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
+    let cy = rect.center().y;
+    let icon_x = rect.left() + 18.0 * s;
+    p.text(
+        pos2(icon_x, cy),
+        Align2::LEFT_CENTER,
+        icon,
+        ui::widgets::font(19.0 * s),
+        if hit.focused { ink } else { Color32::from_rgb(0x1a, 0x9f, 0xff) },
+    );
+    let hint_w = if hint.is_empty() {
+        0.0
+    } else {
+        let hw = super::paint::text_width(p, hint, ui::widgets::font_semibold(15.0 * s));
+        super::paint::line(
+            p,
+            pos2(rect.right() - 16.0 * s, cy),
+            Align2::RIGHT_CENTER,
+            hint,
+            ui::widgets::font_semibold(15.0 * s),
+            sub_ink,
+            (rect.width() * 0.35).max(1.0),
+        );
+        hw + 24.0 * s
+    };
+    if !label.is_empty() {
+        let text_x = icon_x + 30.0 * s;
+        super::paint::line(
+            p,
+            pos2(text_x, cy),
+            Align2::LEFT_CENTER,
+            label,
+            ui::widgets::font_semibold(18.0 * s),
+            ink,
+            (rect.right() - text_x - hint_w - 16.0 * s).max(1.0),
+        );
+    }
+    hit
+}
+
 fn collection_label(name: &str, count: usize) -> String {
     format!("{name} ({count})")
 }
@@ -165,11 +238,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     }
     let mut row = |bp: &mut BigPicture, code: u8, key: u64, icon: &str, label: &str, hint: &str| {
         let id = item(code, key);
-        let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, 72.0 * s));
-        y += 82.0 * s;
+        let row_h = (72.0 * s).max(44.0);
+        let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, row_h));
+        y += row_h + (10.0 * s).max(6.0);
         if code == 1 && bp.library_search_open { bp.osk.field_rect = Some(rect); }
         let typing = code == 1 && bp.library_search_open;
-        let hit = compact_row(bp, ui, f, id, rect, icon, if typing { "" } else { label }, if typing { "" } else { hint });
+        let hit = collection_row(bp, ui, f, id, rect, icon, if typing { "" } else { label }, if typing { "" } else { hint });
         if typing {
             let inner = Rect::from_min_max(pos2(rect.left() + 52.0 * s, rect.top() + 8.0 * s),
                 pos2(rect.right() - 18.0 * s, rect.bottom() - 8.0 * s));

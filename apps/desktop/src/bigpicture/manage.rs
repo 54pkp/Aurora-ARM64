@@ -8,12 +8,13 @@ mod progress;
 mod family_copy;
 
 use super::focus::{Focus, Place};
+use super::game_properties::GamePropertyTab;
 use super::nav_sound::{self, Cue};
 use super::paint::{self, Kind};
 use super::screens::{button, compact_row, heading, with_library};
 use super::{BigPicture, Frame, Page};
 use client::Command;
-use egui::{Align2, Id, Rect, Ui, pos2, vec2};
+use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
 use std::collections::BTreeSet;
@@ -281,6 +282,7 @@ pub struct ManageState {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     family_copy: family_copy::Panel,
     runtime: runtime_ui::Panel,
+    property_tab: GamePropertyTab,
 }
 
 impl ManageState {
@@ -326,6 +328,7 @@ impl ManageState {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.family_copy.clear_view();
             self.runtime.clear();
+            self.property_tab = GamePropertyTab::General;
         } else {
             self.runtime.invalidate();
         }
@@ -365,6 +368,7 @@ impl ManageState {
     pub(crate) fn cancel_inline_confirm(&mut self, focus: &mut Focus) -> bool {
         if self.confirm_uninstall {
             self.confirm_uninstall = false;
+            self.property_tab = GamePropertyTab::InstalledFiles;
             if let Some(id) = self.app_id {
                 let target = Id::unique(("bp-manage-uninst", id));
                 self.uninstall_focus = Some(target);
@@ -541,16 +545,133 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         y = paint::wrapped(ui.painter(), pos2(left, y), &subtitle, w::font(18.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 18.0 * s;
     }
 
-    let row_h = 58.0 * s;
-    let row_step = 66.0 * s;
+    let row_h = (58.0 * s).max(44.0);
+    let row_step = row_h + (8.0 * s).max(6.0);
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if retry::show(bp, ui, f, id, snap.verify_report.is_some_and(|(_, _, healthy)| !healthy), op_busy, &mut y, width) {
         return y - top;
     }
 
+    let steam_skin = f.is_steam_skin();
+    const STEAM_MANAGE_TABS: [GamePropertyTab; 5] = [
+        GamePropertyTab::General,
+        GamePropertyTab::Compatibility,
+        GamePropertyTab::Updates,
+        GamePropertyTab::InstalledFiles,
+        GamePropertyTab::Betas,
+    ];
+    let has_inline_confirm = bp.manage.confirm_uninstall
+        || bp.manage.cleanup_plan.is_some()
+        || bp.manage.beta_preview.is_some()
+        || bp.manage.dlc_plan.is_some();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let has_move_review = bp.manage.review.is_some();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let has_move_review = false;
+
+    if steam_skin {
+        if !has_inline_confirm && !has_move_review && bp.manage.launch.is_none() {
+            let cur_idx = STEAM_MANAGE_TABS
+                .iter()
+                .position(|&tab| tab == bp.manage.property_tab)
+                .unwrap_or(0);
+            if f.lt {
+                let next_idx = (cur_idx + STEAM_MANAGE_TABS.len() - 1) % STEAM_MANAGE_TABS.len();
+                bp.manage.property_tab = STEAM_MANAGE_TABS[next_idx];
+                bp.focus.current = None;
+                ui.ctx().request_repaint();
+            } else if f.rt {
+                let next_idx = (cur_idx + 1) % STEAM_MANAGE_TABS.len();
+                bp.manage.property_tab = STEAM_MANAGE_TABS[next_idx];
+                bp.focus.current = None;
+                ui.ctx().request_repaint();
+            }
+        }
+        let bar_h = (46.0 * s).max(44.0);
+        let bar_rect = Rect::from_min_size(pos2(left, y), vec2(width, bar_h));
+        let bar_r = paint::radius(4.0 * s);
+        ui.painter()
+            .rect_filled(bar_rect, bar_r, Color32::from_rgb(0x17, 0x1d, 0x25));
+        ui.painter().rect_stroke(
+            bar_rect,
+            bar_r,
+            Stroke::new(1.0, Color32::from_rgb(0x3d, 0x44, 0x50)),
+            StrokeKind::Inside,
+        );
+        let tab_gap = 6.0 * s;
+        let pad_x = 6.0 * s;
+        let pad_y = 4.0 * s;
+        let count = STEAM_MANAGE_TABS.len() as f32;
+        let tab_w = ((bar_rect.width() - 2.0 * pad_x - tab_gap * (count - 1.0)) / count).max(44.0);
+        let is_zh = i18n::language() == i18n::Lang::SimplifiedChinese;
+        for (idx, tab) in STEAM_MANAGE_TABS.into_iter().enumerate() {
+            let tx = bar_rect.left() + pad_x + idx as f32 * (tab_w + tab_gap);
+            let trect = Rect::from_min_size(
+                pos2(tx, bar_rect.top() + pad_y),
+                vec2(tab_w, (bar_rect.height() - 2.0 * pad_y).max(36.0)),
+            );
+            let tab_id = Id::unique(("bp-manage-prop-tab", id, tab.index()));
+            let hit = bp.focus.item(ui, tab_id, trect, ui.clip_rect(), Place::Page);
+            let active = bp.manage.property_tab == tab;
+            let tr = paint::radius(4.0 * s);
+            let (fill, ink) = if hit.focused {
+                (Color32::WHITE, Color32::from_rgb(0x0e, 0x14, 0x1b))
+            } else if active {
+                (Color32::from_rgb(0x23, 0x26, 0x2e), Color32::WHITE)
+            } else {
+                (Color32::TRANSPARENT, Color32::from_rgb(0x8b, 0x92, 0x9a))
+            };
+            if fill != Color32::TRANSPARENT {
+                ui.painter().rect_filled(trect, tr, fill);
+            }
+            if active && !hit.focused {
+                let ul = Rect::from_min_max(
+                    pos2(trect.left() + 8.0 * s, (trect.bottom() - 2.5 * s).max(trect.top())),
+                    pos2((trect.right() - 8.0 * s).max(trect.left() + 8.0 * s), trect.bottom()),
+                );
+                if ul.is_positive() {
+                    ui.painter()
+                        .rect_filled(ul, paint::radius(1.5), Color32::from_rgb(0x1a, 0x9f, 0xff));
+                }
+            }
+            paint::line(
+                ui.painter(),
+                trect.center(),
+                Align2::CENTER_CENTER,
+                tab.title(is_zh),
+                if active || hit.focused {
+                    w::font_semibold(14.5 * s)
+                } else {
+                    w::font(14.5 * s)
+                },
+                ink,
+                (trect.width() - 10.0 * s).max(1.0),
+            );
+            if hit.activated {
+                bp.manage.property_tab = tab;
+                ui.ctx().request_repaint();
+            }
+        }
+        y = bar_rect.bottom() + 14.0 * s;
+    }
+
+    let active_tab = bp.manage.property_tab;
+    let show_general = !steam_skin || active_tab == GamePropertyTab::General;
+    let show_compat = !steam_skin || active_tab == GamePropertyTab::Compatibility;
+    let show_updates = !steam_skin || active_tab == GamePropertyTab::Updates;
+    let show_betas = !steam_skin || active_tab == GamePropertyTab::Betas || bp.manage.beta_preview.is_some();
+    let show_dlc = !steam_skin || active_tab == GamePropertyTab::General || bp.manage.dlc_plan.is_some();
+    let show_installed = !steam_skin
+        || active_tab == GamePropertyTab::InstalledFiles
+        || bp.manage.confirm_uninstall
+        || bp.manage.cleanup_plan.is_some()
+        || has_move_review;
+
     let fav_id = Id::unique(("bp-manage-fav", id));
-    bp.preferred = Some(fav_id);
+    if show_general {
+        bp.preferred = Some(fav_id);
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if installed.is_none() && !op_busy && !launch_pending
         && install::entry(bp, ui, f, id, &mut y, width)
@@ -559,6 +680,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     }
 
     // ---- General & Quick toggles ----
+    if show_general {
     heading(ui, f, &mut y, t!("General"));
     if compact_row(
         bp,
@@ -704,7 +826,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             y += row_step;
         }
     }
+    }
 
+    if show_compat {
     if let Some(g) = installed.as_ref().filter(|_| !f.app.demo) {
         let ctrl_label = match client::app_controller(id) {
             1 => t!("Enable Steam Input"),
@@ -743,7 +867,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         #[cfg(not(target_os = "linux"))]
         let _ = g;
     }
+    }
 
+    if show_general {
     if let Some(notice) = super::remote_play::game_notice(
         owned.as_ref().map_or(&[], |a| a.categories.as_slice()),
     ) {
@@ -958,8 +1084,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             }
         }
     }
+    }
 
     // ---- Updates & Betas ----
+    if show_updates {
     y += 14.0 * s;
     heading(ui, f, &mut y, t!("Updates"));
     if compact_row(
@@ -995,8 +1123,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         with_library(f.app, f.actions, |lib, _| lib.set_game_background_downloads(id, next));
     }
     y += row_step;
+    }
 
     // Public / passwordless betas.
+    if show_betas {
     if let Some(o) = &owned {
         let installed_branch = crate::builtin::library::display_branch("", &bp.manage.installed_build.1);
         let chosen = crate::builtin::library::display_branch(&snap.branch, installed_branch);
@@ -1235,10 +1365,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             }
         }
     }
+    }
 
     // ---- DLC ----
     let dlcs = f.app.state.apps.as_ref().map(|apps| dlc_rows(apps.values(), id)).unwrap_or_default();
-    if !dlcs.is_empty() {
+    if show_dlc && !dlcs.is_empty() {
         y += 14.0 * s;
         heading(ui, f, &mut y, &t!("DLC ({n})", n = dlcs.len()));
         for (dlc_id, name) in &dlcs {
@@ -1495,7 +1626,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     }
 
     // ---- Installed files: Verify, Move, Uninstall ----
-    if let Some(g) = installed {
+    if let Some(g) = installed.filter(|_| show_installed) {
         y += 14.0 * s;
         heading(ui, f, &mut y, t!("Installed files"));
 
@@ -1562,11 +1693,33 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     if op_busy {
                         notify_locked(bp, f, busy_message());
                     } else {
-                        f.app.client.send(Command::MoveGame {
-                            game: g.clone(),
-                            dest_library: dest,
-                        });
-                        f.actions.push(extensions::Action::Toast(t!("Moving game…").into()));
+                        let running_apps: Vec<AppId> = f
+                            .app
+                            .state
+                            .playing
+                            .into_iter()
+                            .chain(f.app.state.launching)
+                            .collect();
+                        match local::storage_breakdown::preflight_move_game(
+                            &g,
+                            &dest,
+                            &running_apps,
+                            None,
+                        ) {
+                            Ok(_) => {
+                                f.app.client.send(Command::MoveGame {
+                                    game: g.clone(),
+                                    dest_library: dest,
+                                });
+                                f.actions
+                                    .push(extensions::Action::Toast(t!("Moving game…").into()));
+                            }
+                            Err(reason) => {
+                                f.actions.push(extensions::Action::Toast(
+                                    t!("Move preflight check failed: {reason}", reason = reason),
+                                ));
+                            }
+                        }
                     }
                 }
                 y += row_step;

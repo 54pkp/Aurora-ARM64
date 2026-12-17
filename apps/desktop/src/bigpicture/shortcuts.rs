@@ -5,7 +5,7 @@ use super::paint::{self, Kind};
 use super::screens::library_search::Query;
 use super::screens::{apply_page_target, button, compact_row, empty, heading, library_search_box, page_target, with_library};
 use super::{BigPicture, Frame, Page, Tab};
-use egui::{Id, Rect, Ui, pos2, vec2};
+use egui::{Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
 use local::shortcuts::Shortcut;
@@ -523,24 +523,61 @@ fn shortcut_game_hit(
         return false;
     }
     let s = f.s;
+    let steam_skin = f.is_steam_skin();
     let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
     let p = ui.painter();
-    p.rect_filled(rect, paint::radius(10.0 * s), ui::widgets::mix(f.t.surface, f.t.surface_hover, hit.glow));
+    let card_r = paint::radius(if steam_skin { 4.0 * s } else { 10.0 * s });
+    if steam_skin {
+        let (fill, border) = if hit.focused {
+            (Color32::WHITE, Color32::WHITE)
+        } else {
+            (
+                Color32::from_rgb(0x23, 0x26, 0x2e),
+                Color32::from_rgb(0x3d, 0x44, 0x50),
+            )
+        };
+        p.rect_filled(rect, card_r, fill);
+        p.rect_stroke(rect, card_r, Stroke::new(1.0, border), StrokeKind::Inside);
+    } else {
+        p.rect_filled(rect, card_r, ui::widgets::mix(f.t.surface, f.t.surface_hover, hit.glow));
+    }
     let thumb = Rect::from_center_size(pos2(rect.left() + 34.0 * s, rect.center().y), vec2(44.0 * s, 58.0 * s));
-    let painted_cover = cover_url.is_some_and(|url| ui::widgets::paint_cover(ui, thumb, url, paint::radius(6.0 * s)));
+    let thumb_r = paint::radius(if steam_skin { 4.0 * s } else { 6.0 * s });
+    let painted_cover = cover_url.is_some_and(|url| ui::widgets::paint_cover(ui, thumb, url, thumb_r));
     if !painted_cover {
-        p.rect_filled(thumb, paint::radius(6.0 * s), f.t.raised);
-        p.text(thumb.center(), egui::Align2::CENTER_CENTER, icon, ui::widgets::font(22.0 * s), f.t.accent);
+        let (tf, ti) = if steam_skin {
+            (
+                if hit.focused {
+                    Color32::from_rgb(0x0e, 0x14, 0x1b)
+                } else {
+                    Color32::from_rgb(0x14, 0x1a, 0x21)
+                },
+                Color32::from_rgb(0x1a, 0x9f, 0xff),
+            )
+        } else {
+            (f.t.raised, f.t.accent)
+        };
+        p.rect_filled(thumb, thumb_r, tf);
+        p.text(thumb.center(), egui::Align2::CENTER_CENTER, icon, ui::widgets::font(22.0 * s), ti);
     }
     let text_x = thumb.right() + 18.0 * s;
     let value_width = if status.is_empty() { 0.0 } else { (rect.width() * 0.28).min(200.0 * s) };
+    let (name_ink, status_ink) = if steam_skin {
+        if hit.focused {
+            (Color32::from_rgb(0x0e, 0x14, 0x1b), Color32::from_rgb(0x23, 0x26, 0x2e))
+        } else {
+            (Color32::from_rgb(0xdc, 0xde, 0xdf), Color32::from_rgb(0x8b, 0x92, 0x9a))
+        }
+    } else {
+        (f.t.text, f.t.text_dim)
+    };
     paint::line(
         p,
         pos2(text_x, rect.center().y),
         egui::Align2::LEFT_CENTER,
         name,
         ui::widgets::font_semibold(21.0 * s),
-        f.t.text,
+        name_ink,
         (rect.right() - text_x - value_width - 16.0 * s).max(1.0),
     );
     if !status.is_empty() {
@@ -550,11 +587,11 @@ fn shortcut_game_hit(
             egui::Align2::RIGHT_CENTER,
             status,
             ui::widgets::font_medium(18.0 * s),
-            f.t.text_dim,
+            status_ink,
             value_width,
         );
     }
-    if hit.focused {
+    if hit.focused && !steam_skin {
         bp.focus.ring_around(rect, 10.0 * s);
     }
     hit.activated && accepts_input(bp, ui)

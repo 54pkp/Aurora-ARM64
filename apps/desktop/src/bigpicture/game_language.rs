@@ -4,7 +4,7 @@ use super::paint;
 use super::screens::{compact_row, heading, with_library};
 use super::{BigPicture, Frame, Page};
 use client::game_language::{choices, in_game_only};
-use egui::{Id, Rect, Ui, pos2, vec2};
+use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::{AppId, InstallState, InstalledGame, OwnedApp};
 use std::path::PathBuf;
@@ -146,16 +146,110 @@ impl Update {
 }
 
 fn paragraph(ui: &Ui, f: &Frame, y: &mut f32, width: f32, text: &str) {
+    let color = if f.is_steam_skin() {
+        Color32::from_rgb(0xb8, 0xbc, 0xbf)
+    } else {
+        f.t.text_dim
+    };
     let line = paint::wrapped(
         ui.painter(),
         pos2(f.view.left() + f.pad, *y),
         text,
         w::font(20.0 * f.s),
-        f.t.text_dim,
+        color,
         width,
         usize::MAX,
     );
     *y = line.bottom() + 16.0 * f.s;
+}
+
+fn lang_row(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    id: Id,
+    rect: Rect,
+    icon: &str,
+    label_text: &str,
+    status: &str,
+    selected: bool,
+) -> super::focus::Hit {
+    if !f.is_steam_skin() {
+        return compact_row(bp, ui, f, id, rect, icon, label_text, status);
+    }
+    let s = f.s;
+    let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+    let p = ui.painter();
+    let r = paint::radius(4.0 * s);
+    let (fill, ink, sub_ink, border) = if hit.focused {
+        (
+            Color32::WHITE,
+            Color32::from_rgb(0x0e, 0x14, 0x1b),
+            Color32::from_rgb(0x23, 0x26, 0x2e),
+            Color32::WHITE,
+        )
+    } else {
+        (
+            Color32::from_rgb(0x23, 0x26, 0x2e),
+            Color32::from_rgb(0xdc, 0xde, 0xdf),
+            Color32::from_rgb(0x1a, 0x9f, 0xff),
+            Color32::from_rgb(0x3d, 0x44, 0x50),
+        )
+    };
+    p.rect_filled(rect, r, fill);
+    p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
+    if selected && !hit.focused {
+        let accent = Rect::from_min_size(
+            pos2(rect.left(), rect.top() + 6.0 * s),
+            vec2(3.5 * s, (rect.height() - 12.0 * s).max(4.0)),
+        );
+        p.rect_filled(accent, paint::radius(1.5), Color32::from_rgb(0x1a, 0x9f, 0xff));
+    }
+    let cy = rect.center().y;
+    let icon_x = rect.left() + 18.0 * s;
+    p.text(
+        pos2(icon_x, cy),
+        Align2::LEFT_CENTER,
+        icon,
+        w::font(18.0 * s),
+        if hit.focused {
+            ink
+        } else if selected {
+            Color32::from_rgb(0x1a, 0x9f, 0xff)
+        } else {
+            Color32::from_rgb(0x8b, 0x92, 0x9a)
+        },
+    );
+    let status_w = if status.is_empty() {
+        0.0
+    } else {
+        let sw = paint::text_width(p, status, w::font_semibold(15.0 * s));
+        paint::line(
+            p,
+            pos2(rect.right() - 16.0 * s, cy),
+            Align2::RIGHT_CENTER,
+            status,
+            w::font_semibold(15.0 * s),
+            sub_ink,
+            (rect.width() * 0.35).max(1.0),
+        );
+        sw + 24.0 * s
+    };
+    let text_x = icon_x + 28.0 * s;
+    paint::line(
+        p,
+        pos2(text_x, cy),
+        Align2::LEFT_CENTER,
+        label_text,
+        if hit.focused || selected {
+            w::font_semibold(17.0 * s)
+        } else {
+            w::font(17.0 * s)
+        },
+        ink,
+        (rect.right() - text_x - status_w - 16.0 * s).max(1.0),
+    );
+    hit
 }
 
 fn next_update(bp: &mut BigPicture, f: &mut Frame, id: AppId, language: &str, busy: bool) -> Option<Update> {
@@ -273,10 +367,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         );
     }
     if let Some(update) = update {
-        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 54.0 * s));
+        let row_h = (54.0 * s).max(44.0);
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let update_id = Id::unique(("language-update", id, &update.language, update.target_build));
         let already_focused = bp.focus.current == Some(update_id);
-        let hit = compact_row(
+        let hit = lang_row(
             bp,
             ui,
             f,
@@ -285,6 +380,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             icons::DOWNLOAD,
             &t!("Update to use {language}", language = label(&update.language)),
             "",
+            true,
         );
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         if deliberate_activate(ready, hit.activated, bp.focus.moved, already_focused, clicked) {
@@ -328,15 +424,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         } else {
             ""
         };
-        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 54.0 * s));
+        let row_h = (54.0 * s).max(44.0);
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let icon = if selected { icons::CHECK } else { icons::GLOBE };
         let already_focused = bp.focus.current == Some(row);
-        let hit = compact_row(bp, ui, f, row, rect, icon, title, status);
+        let hit = lang_row(bp, ui, f, row, rect, icon, title, status, selected);
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         if deliberate_activate(ready, hit.activated, bp.focus.moved, already_focused, clicked) && !selected {
             with_library(f.app, f.actions, |lib, _| lib.set_game_language(id, code));
         }
-        y += 62.0 * s;
+        y += row_h + (8.0 * s).max(6.0);
     }
     if !extras.is_empty() {
         y += 14.0 * s;
@@ -412,19 +509,21 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let (can_act, _) = readiness(bp, ui, visit, rows, false);
     let cancel = Id::unique(("language-cancel", id));
     bp.preferred = Some(cancel);
-    let rect = Rect::from_min_size(pos2(left, y), vec2(width, 56.0 * s));
-    let cancel_hit = compact_row(bp, ui, f, cancel, rect, icons::GLOBE, t!("Cancel"), "");
+    let row_h = (56.0 * s).max(44.0);
+    let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+    let cancel_hit = lang_row(bp, ui, f, cancel, rect, icons::GLOBE, t!("Cancel"), "", false);
     let accept = Id::unique(("language-accept", id, &update.language, update.target_build));
     let already_focused = bp.focus.current == Some(accept);
-    let accept_hit = compact_row(
+    let accept_hit = lang_row(
         bp,
         ui,
         f,
         accept,
-        rect.translate(vec2(0.0, 66.0 * s)),
+        rect.translate(vec2(0.0, row_h + (10.0 * s).max(6.0))),
         icons::DOWNLOAD,
         t!("Download update"),
         "",
+        true,
     );
     let accept_clicked = accept_hit
         .response

@@ -1,5 +1,6 @@
 //! Read-only game and account help. Never load tickets or enter the profile editor.
 use super::*;
+use egui::{Stroke, StrokeKind};
 use model::{InstallState, SteamId, Visibility};
 
 fn destination(app: Option<AppId>) -> Option<String> {
@@ -93,6 +94,77 @@ fn restore_focus_after_consent(bp: &mut BigPicture, scope: (SteamId, Option<AppI
     bp.focus.by_pointer = false;
 }
 
+fn support_row(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    id: Id,
+    rect: Rect,
+    icon: &str,
+    label: &str,
+    badge: &str,
+) -> Hit {
+    if !f.is_steam_skin() {
+        return compact_row(bp, ui, f, id, rect, icon, label, badge);
+    }
+    let s = f.s;
+    let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+    let p = ui.painter();
+    let r = paint::radius(4.0 * s);
+    let (fill, ink, sub_ink, border) = if hit.focused {
+        (
+            Color32::WHITE,
+            Color32::from_rgb(0x0e, 0x14, 0x1b),
+            Color32::from_rgb(0x23, 0x26, 0x2e),
+            Color32::WHITE,
+        )
+    } else {
+        (
+            Color32::from_rgb(0x23, 0x26, 0x2e),
+            Color32::from_rgb(0xdc, 0xde, 0xdf),
+            Color32::from_rgb(0x8b, 0x92, 0x9a),
+            Color32::from_rgb(0x3d, 0x44, 0x50),
+        )
+    };
+    p.rect_filled(rect, r, fill);
+    p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
+    let cy = rect.center().y;
+    let icon_x = rect.left() + 18.0 * s;
+    p.text(
+        pos2(icon_x, cy),
+        Align2::LEFT_CENTER,
+        icon,
+        w::font(19.0 * s),
+        if hit.focused { ink } else { Color32::from_rgb(0x1a, 0x9f, 0xff) },
+    );
+    let badge_w = if badge.is_empty() {
+        0.0
+    } else {
+        let bw = paint::text_width(p, badge, w::font_semibold(15.0 * s));
+        paint::line(
+            p,
+            pos2(rect.right() - 16.0 * s, cy),
+            Align2::RIGHT_CENTER,
+            badge,
+            w::font_semibold(15.0 * s),
+            sub_ink,
+            (rect.width() * 0.35).max(1.0),
+        );
+        bw + 24.0 * s
+    };
+    let text_x = icon_x + 30.0 * s;
+    paint::line(
+        p,
+        pos2(text_x, cy),
+        Align2::LEFT_CENTER,
+        label,
+        w::font_semibold(18.0 * s),
+        ink,
+        (rect.right() - text_x - badge_w - 16.0 * s).max(1.0),
+    );
+    hit
+}
+
 fn visibility(value: Visibility) -> &'static str {
     match value {
         Visibility::Public => t!("Public"),
@@ -129,9 +201,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     let mut y = top + 18.0 * s;
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
-    let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, 62.0 * s));
+    let row_h = (62.0 * s).max(44.0);
+    let row_step = row_h + (12.0 * s).max(8.0);
+    let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
     let line = |y: &mut f32, text: &str| {
-        let r = paint::wrapped(ui.painter(), pos2(left, *y), text, w::font(21.0 * s), f.t.text, width, usize::MAX);
+        let color = if f.is_steam_skin() {
+            Color32::from_rgb(0xdc, 0xde, 0xdf)
+        } else {
+            f.t.text
+        };
+        let r = paint::wrapped(ui.painter(), pos2(left, *y), text, w::font(21.0 * s), color, width, usize::MAX);
         *y = r.bottom() + 14.0 * s;
     };
     let key = |tag: &'static str| support_key(scope, tag);
@@ -151,7 +230,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         line(&mut y, topic.as_deref().unwrap_or_else(|| t!("Privacy and security")));
         line(&mut y, &url);
         bp.preferred = Some(key("cancel"));
-        let cancel = compact_row(
+        let cancel = support_row(
             bp,
             ui,
             f,
@@ -162,8 +241,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             EntryKind::Local.badge(t!("Aurora")),
         )
         .activated;
-        y += 74.0 * s;
-        let open = compact_row(
+        y += row_step;
+        let open = support_row(
             bp,
             ui,
             f,
@@ -174,8 +253,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             EntryKind::ExternalWeb.badge(""),
         )
         .activated;
-        y += 74.0 * s;
-        let copy = compact_row(
+        y += row_step;
+        let copy = support_row(
             bp,
             ui,
             f,
@@ -212,7 +291,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     );
     bp.preferred = Some(key("back"));
     let can_act = page_active && !bp.focus.moved && ui.ctx().current_pass_index() == 0;
-    if compact_row(
+    if support_row(
         bp,
         ui,
         f,
@@ -228,7 +307,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         bp.back(f.now);
         return 0.0;
     }
-    y += 76.0 * s;
+    y += row_step;
     let mut local_action = None;
     if let Some(id) = app {
         let mut games = f.app.local.games.iter().filter(|g| g.app_id == id);
@@ -282,7 +361,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             LocalAction::Downloads => ("local-downloads", icons::DOWNLOAD, t!("Open Downloads")),
             LocalAction::Manage(_) => ("local-manage", icons::GEAR, t!("Manage")),
         };
-        let hit = compact_row(
+        let hit = support_row(
             bp,
             ui,
             f,
@@ -296,14 +375,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             open_local_action(bp, action, f.now);
             return 0.0;
         }
-        y += 76.0 * s;
+        y += row_step;
     }
     if !online {
         line(&mut y, t!("You're offline"));
     } else if bp.in_game() {
         line(&mut y, &format!("{} · {}", t!("Steam Support"), t!("Available in the launcher")));
     } else {
-        let request = compact_row(
+        let request = support_row(
             bp,
             ui,
             f,
@@ -317,7 +396,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             bp.support_pending = Some((scope, frame));
             ui.ctx().request_repaint();
         }
-        y += 76.0 * s;
+        y += row_step;
     }
     y - top + 20.0 * s
 }

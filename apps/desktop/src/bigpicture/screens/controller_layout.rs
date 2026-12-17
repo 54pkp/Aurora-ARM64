@@ -6,16 +6,23 @@ use crate::bigpicture::{
     focus::Place,
     handoff,
     settings::game_input::{self, InputModeState, Item, SavedStatus, Selection, Visit},
+    steam_skin_controller::{
+        self, BindingRowSpec, ControllerBindingSection, ControllerHeaderAction,
+        ControllerLayoutSummarySpec,
+    },
 };
 use client::pads::action_layers::{
     ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind,
 };
+use client::pads::emulation::FaceButtonLayout;
 use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout};
 use client::{BindingChoice, LayoutDocument};
-use egui::{Id, Rect, Ui, pos2, vec2};
+use egui::{CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Mutex, OnceLock};
 use ui::{icons, widgets as w};
 
 fn is_zh() -> bool {
@@ -28,6 +35,566 @@ fn zh(en: &'static str, zh_cn: &'static str) -> &'static str {
 
 fn locale_code() -> &'static str {
     if is_zh() { "zh-CN" } else { "en" }
+}
+
+const CONTROLLER_CONFIG_FILENAME: &str = "game_controller_config.json";
+const CONTROLLER_CONFIG_SCHEMA_VERSION: u32 = 1;
+const MAX_CONTROLLER_CONFIG_BYTES: usize = 256 * 1024;
+const ACTION_SET_NAMES: [&str; 3] = ["Default", "Combat", "Menu"];
+const STICK_DEADZONES: [u8; 5] = [5, 10, 15, 20, 25];
+const PADDLE_ACTIONS: [&str; 9] = [
+    "Unbound",
+    "A",
+    "B",
+    "X",
+    "Y",
+    "L3",
+    "R3",
+    "Screenshot",
+    "Quick Access",
+];
+const VIRTUAL_MENU_ACTIONS: [&str; 8] = [
+    "Quick Save",
+    "Quick Load",
+    "Inventory",
+    "Map",
+    "Weapon 1",
+    "Weapon 2",
+    "Heal",
+    "Interact",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GyroBehaviorMode {
+    #[default]
+    Off,
+    AsRightStick,
+    AsMouse,
+}
+
+impl GyroBehaviorMode {
+    const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::AsRightStick,
+            Self::AsRightStick => Self::AsMouse,
+            Self::AsMouse => Self::Off,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => zh("Off", "关闭"),
+            Self::AsRightStick => zh("As Right Stick", "映射为右摇杆"),
+            Self::AsMouse => zh("As Mouse", "映射为鼠标"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TriggerCurvePreset {
+    #[default]
+    Linear,
+    Relaxed,
+    Aggressive,
+    HairTrigger,
+}
+
+impl TriggerCurvePreset {
+    const fn next(self) -> Self {
+        match self {
+            Self::Linear => Self::Relaxed,
+            Self::Relaxed => Self::Aggressive,
+            Self::Aggressive => Self::HairTrigger,
+            Self::HairTrigger => Self::Linear,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Linear => zh("Linear", "线性"),
+            Self::Relaxed => zh("Relaxed", "柔和"),
+            Self::Aggressive => zh("Aggressive", "灵敏"),
+            Self::HairTrigger => zh("Hair Trigger", "微动扳机"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct BackPaddleBindings {
+    l4: String,
+    r4: String,
+    l5: String,
+    r5: String,
+}
+
+impl Default for BackPaddleBindings {
+    fn default() -> Self {
+        Self {
+            l4: "A".to_owned(),
+            r4: "B".to_owned(),
+            l5: "X".to_owned(),
+            r5: "Y".to_owned(),
+        }
+    }
+}
+
+impl BackPaddleBindings {
+    fn cycle_action(current: &str) -> String {
+        let idx = PADDLE_ACTIONS
+            .iter()
+            .position(|a| *a == current)
+            .map(|i| (i + 1) % PADDLE_ACTIONS.len())
+            .unwrap_or(0);
+        PADDLE_ACTIONS[idx].to_owned()
+    }
+
+    fn cycle(&mut self, index: usize) {
+        match index {
+            0 => self.l4 = Self::cycle_action(&self.l4),
+            1 => self.r4 = Self::cycle_action(&self.r4),
+            2 => self.l5 = Self::cycle_action(&self.l5),
+            _ => self.r5 = Self::cycle_action(&self.r5),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct VirtualMenuConfig {
+    enabled: bool,
+    slots: Vec<String>,
+}
+
+impl Default for VirtualMenuConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            slots: VIRTUAL_MENU_ACTIONS[..4]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        }
+    }
+}
+
+impl VirtualMenuConfig {
+    const MIN_SLOTS: usize = 4;
+    const MAX_SLOTS: usize = 8;
+
+    fn normalized(&mut self) {
+        if self.slots.len() < Self::MIN_SLOTS {
+            while self.slots.len() < Self::MIN_SLOTS {
+                let idx = self.slots.len() % VIRTUAL_MENU_ACTIONS.len();
+                self.slots.push(VIRTUAL_MENU_ACTIONS[idx].to_owned());
+            }
+        } else if self.slots.len() > Self::MAX_SLOTS {
+            self.slots.truncate(Self::MAX_SLOTS);
+        }
+    }
+
+    fn cycle_slot_count(&mut self) {
+        self.normalized();
+        if !self.enabled {
+            self.enabled = true;
+            return;
+        }
+        if self.slots.len() < Self::MAX_SLOTS {
+            let idx = self.slots.len() % VIRTUAL_MENU_ACTIONS.len();
+            self.slots.push(VIRTUAL_MENU_ACTIONS[idx].to_owned());
+        } else {
+            self.enabled = false;
+            self.slots.truncate(Self::MIN_SLOTS);
+        }
+    }
+
+    fn cycle_slot_action(&mut self, slot_idx: usize) {
+        self.normalized();
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
+            return;
+        };
+        let next = VIRTUAL_MENU_ACTIONS
+            .iter()
+            .position(|a| *a == slot.as_str())
+            .map(|i| (i + 1) % VIRTUAL_MENU_ACTIONS.len())
+            .unwrap_or(0);
+        *slot = VIRTUAL_MENU_ACTIONS[next].to_owned();
+    }
+
+    fn summary(&self) -> String {
+        if !self.enabled {
+            zh("Off (4-8 slots)", "关闭（支持 4-8 槽位）").to_owned()
+        } else if is_zh() {
+            format!("已启用 · {} 个槽位", self.slots.len().clamp(Self::MIN_SLOTS, Self::MAX_SLOTS))
+        } else {
+            format!("On · {} slots", self.slots.len().clamp(Self::MIN_SLOTS, Self::MAX_SLOTS))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct GameControllerConfig {
+    active_action_set: usize,
+    gyro_behavior: GyroBehaviorMode,
+    stick_deadzone_pct: u8,
+    trigger_curve: TriggerCurvePreset,
+    back_paddles: BackPaddleBindings,
+    radial_menu: VirtualMenuConfig,
+    touch_menu: VirtualMenuConfig,
+}
+
+impl Default for GameControllerConfig {
+    fn default() -> Self {
+        Self {
+            active_action_set: 0,
+            gyro_behavior: GyroBehaviorMode::Off,
+            stick_deadzone_pct: 10,
+            trigger_curve: TriggerCurvePreset::Linear,
+            back_paddles: BackPaddleBindings::default(),
+            radial_menu: VirtualMenuConfig::default(),
+            touch_menu: VirtualMenuConfig::default(),
+        }
+    }
+}
+
+impl GameControllerConfig {
+    fn cycle_action_set(&mut self, delta: isize) {
+        let len = ACTION_SET_NAMES.len() as isize;
+        let cur = (self.active_action_set % ACTION_SET_NAMES.len()) as isize;
+        self.active_action_set = (cur + delta).rem_euclid(len) as usize;
+    }
+
+    fn cycle_deadzone(&mut self) {
+        let idx = STICK_DEADZONES
+            .iter()
+            .position(|&v| v == self.stick_deadzone_pct)
+            .map(|i| (i + 1) % STICK_DEADZONES.len())
+            .unwrap_or(0);
+        self.stick_deadzone_pct = STICK_DEADZONES[idx];
+    }
+
+    fn action_set_name(&self) -> &'static str {
+        ACTION_SET_NAMES[self.active_action_set % ACTION_SET_NAMES.len()]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct GameControllerConfigStore {
+    schema_version: u32,
+    games: BTreeMap<AppId, GameControllerConfig>,
+}
+
+impl Default for GameControllerConfigStore {
+    fn default() -> Self {
+        Self {
+            schema_version: CONTROLLER_CONFIG_SCHEMA_VERSION,
+            games: BTreeMap::new(),
+        }
+    }
+}
+
+impl GameControllerConfigStore {
+    fn get(&self, app_id: AppId) -> GameControllerConfig {
+        if app_id == 0 {
+            return GameControllerConfig::default();
+        }
+        let mut cfg = self.games.get(&app_id).cloned().unwrap_or_default();
+        cfg.radial_menu.normalized();
+        cfg.touch_menu.normalized();
+        cfg
+    }
+
+    fn set(&mut self, app_id: AppId, mut cfg: GameControllerConfig) -> bool {
+        if app_id == 0 {
+            return false;
+        }
+        cfg.active_action_set %= ACTION_SET_NAMES.len();
+        cfg.radial_menu.normalized();
+        cfg.touch_menu.normalized();
+        self.games.insert(app_id, cfg);
+        true
+    }
+}
+
+fn controller_config_path() -> PathBuf {
+    client::store::config_dir().join(CONTROLLER_CONFIG_FILENAME)
+}
+
+fn load_controller_config_from_path(path: &Path) -> GameControllerConfigStore {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return GameControllerConfigStore::default();
+    };
+    if !meta.file_type().is_file() || meta.len() as usize > MAX_CONTROLLER_CONFIG_BYTES {
+        return GameControllerConfigStore::default();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<GameControllerConfigStore>(&raw).ok())
+        .filter(|s| s.schema_version == CONTROLLER_CONFIG_SCHEMA_VERSION)
+        .map(|mut s| {
+            s.games.remove(&0);
+            for cfg in s.games.values_mut() {
+                cfg.active_action_set %= ACTION_SET_NAMES.len();
+                cfg.radial_menu.normalized();
+                cfg.touch_menu.normalized();
+            }
+            s
+        })
+        .unwrap_or_default()
+}
+
+fn save_controller_config_to_path(
+    path: &Path,
+    store: &GameControllerConfigStore,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(store)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn controller_config_store() -> &'static Mutex<GameControllerConfigStore> {
+    static STORE: OnceLock<Mutex<GameControllerConfigStore>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(load_controller_config_from_path(&controller_config_path())))
+}
+
+fn controller_config(app_id: AppId) -> GameControllerConfig {
+    controller_config_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(app_id)
+}
+
+fn update_controller_config(app_id: AppId, update: impl FnOnce(&mut GameControllerConfig)) {
+    let mut guard = controller_config_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut cfg = guard.get(app_id);
+    update(&mut cfg);
+    if guard.set(app_id, cfg) {
+        let snapshot = guard.clone();
+        drop(guard);
+        let _ = save_controller_config_to_path(&controller_config_path(), &snapshot);
+    }
+}
+
+fn face_layout_label(layout: FaceButtonLayout) -> &'static str {
+    match layout {
+        FaceButtonLayout::XboxABXY => "Xbox (ABXY)",
+        FaceButtonLayout::NintendoABXY => "Nintendo (BAYX)",
+    }
+}
+
+fn toggle_face_layout(app_id: AppId) -> FaceButtonLayout {
+    let next = match game_input::virtual_face_layout(app_id) {
+        FaceButtonLayout::XboxABXY => FaceButtonLayout::NintendoABXY,
+        FaceButtonLayout::NintendoABXY => FaceButtonLayout::XboxABXY,
+    };
+    let _ = game_input::set_virtual_face_layout(app_id, next);
+    next
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteamRowAction {
+    CycleVirtualTarget,
+    ToggleFaceLayout,
+    CycleTriggerCurve,
+    CycleStickDeadzone,
+    CycleBackPaddle(usize),
+    CycleGyroBehavior,
+    CycleActionSet,
+    CycleRadialMenuCount,
+    CycleRadialMenuSlot(usize),
+    CycleTouchMenuCount,
+    CycleTouchMenuSlot(usize),
+}
+
+fn build_steam_controller_spec(
+    game_title: String,
+    active_template_name: String,
+    active_target: client::pads::emulation::EmulatedDevice,
+    face_layout: FaceButtonLayout,
+    steam_input_enabled: bool,
+    cfg: &GameControllerConfig,
+) -> (ControllerLayoutSummarySpec, Vec<(ControllerBindingSection, SteamRowAction)>) {
+    let mut rows = Vec::new();
+    let mut actions = Vec::new();
+
+    // Buttons
+    rows.push(BindingRowSpec::new(
+        ControllerBindingSection::Buttons,
+        "ABXY",
+        t!("Face button labels"),
+        face_layout_label(face_layout),
+        Some(zh("Toggle", "切换").to_owned()),
+    ));
+    actions.push((ControllerBindingSection::Buttons, SteamRowAction::ToggleFaceLayout));
+
+    rows.push(BindingRowSpec::new(
+        ControllerBindingSection::Buttons,
+        "PAD",
+        zh("Virtual controller target", "虚拟控制器目标"),
+        active_target.label_localized(is_zh()),
+        Some(zh("Cycle", "切换").to_owned()),
+    ));
+    actions.push((ControllerBindingSection::Buttons, SteamRowAction::CycleVirtualTarget));
+
+    // D-Pad
+    rows.push(BindingRowSpec::new(
+        ControllerBindingSection::Dpad,
+        "DPAD",
+        zh("Directional Pad", "方向键"),
+        zh("8-Way Standard", "八向标准"),
+        None,
+    ));
+    actions.push((ControllerBindingSection::Dpad, SteamRowAction::CycleActionSet));
+
+    // Triggers
+    rows.push(BindingRowSpec::new(
+        ControllerBindingSection::Triggers,
+        "LT/RT",
+        zh("Trigger response curve", "扳机响应曲线"),
+        cfg.trigger_curve.label(),
+        Some(zh("Cycle", "切换").to_owned()),
+    ));
+    actions.push((ControllerBindingSection::Triggers, SteamRowAction::CycleTriggerCurve));
+
+    // Joysticks
+    rows.push(BindingRowSpec::new(
+        ControllerBindingSection::Joysticks,
+        "LS/RS",
+        zh("Stick deadzone", "摇杆死区"),
+        format!("{}%", cfg.stick_deadzone_pct),
+        Some(zh("Cycle", "切换").to_owned()),
+    ));
+    actions.push((ControllerBindingSection::Joysticks, SteamRowAction::CycleStickDeadzone));
+
+    // Back Paddles (L4 / R4 / L5 / R5)
+    for (idx, (glyph, label, mapped)) in [
+        ("L4", zh("Left Rear Upper", "左背上键"), cfg.back_paddles.l4.as_str()),
+        ("R4", zh("Right Rear Upper", "右背上键"), cfg.back_paddles.r4.as_str()),
+        ("L5", zh("Left Rear Lower", "左背下键"), cfg.back_paddles.l5.as_str()),
+        ("R5", zh("Right Rear Lower", "右背下键"), cfg.back_paddles.r5.as_str()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row = BindingRowSpec::new(
+            ControllerBindingSection::BackPaddles,
+            glyph,
+            label,
+            mapped,
+            Some(zh("Cycle", "切换").to_owned()),
+        );
+        row.is_modified = mapped != "Unbound";
+        rows.push(row);
+        actions.push((
+            ControllerBindingSection::BackPaddles,
+            SteamRowAction::CycleBackPaddle(idx),
+        ));
+    }
+
+    // Gyro
+    let mut gyro_row = BindingRowSpec::new(
+        ControllerBindingSection::Gyro,
+        "GYRO",
+        zh("Gyro behavior", "陀螺仪行为"),
+        cfg.gyro_behavior.label(),
+        Some(zh("Cycle", "切换").to_owned()),
+    );
+    gyro_row.is_modified = cfg.gyro_behavior != GyroBehaviorMode::Off;
+    rows.push(gyro_row);
+    actions.push((ControllerBindingSection::Gyro, SteamRowAction::CycleGyroBehavior));
+
+    // Action Sets + Radial Menu + Touch Menu
+    rows.push(BindingRowSpec::new(
+        ControllerBindingSection::ActionSets,
+        "SET",
+        zh("Active Action Set", "当前操作集"),
+        cfg.action_set_name(),
+        Some("LB / RB".to_owned()),
+    ));
+    actions.push((ControllerBindingSection::ActionSets, SteamRowAction::CycleActionSet));
+
+    let mut radial_row = BindingRowSpec::new(
+        ControllerBindingSection::ActionSets,
+        "RAD",
+        t!("Radial menu"),
+        cfg.radial_menu.summary(),
+        Some(zh("4-8 slots", "4-8 槽位").to_owned()),
+    );
+    radial_row.is_modified = cfg.radial_menu.enabled;
+    rows.push(radial_row);
+    actions.push((
+        ControllerBindingSection::ActionSets,
+        SteamRowAction::CycleRadialMenuCount,
+    ));
+
+    if cfg.radial_menu.enabled {
+        for (idx, slot) in cfg.radial_menu.slots.iter().enumerate() {
+            rows.push(BindingRowSpec::new(
+                ControllerBindingSection::ActionSets,
+                format!("R{}", idx + 1),
+                format!("{} #{}", t!("Radial menu"), idx + 1),
+                slot.as_str(),
+                Some(zh("Cycle", "切换").to_owned()),
+            ));
+            actions.push((
+                ControllerBindingSection::ActionSets,
+                SteamRowAction::CycleRadialMenuSlot(idx),
+            ));
+        }
+    }
+
+    let mut touch_row = BindingRowSpec::new(
+        ControllerBindingSection::ActionSets,
+        "TCH",
+        t!("Touch menu"),
+        cfg.touch_menu.summary(),
+        Some(zh("4-8 slots", "4-8 槽位").to_owned()),
+    );
+    touch_row.is_modified = cfg.touch_menu.enabled;
+    rows.push(touch_row);
+    actions.push((
+        ControllerBindingSection::ActionSets,
+        SteamRowAction::CycleTouchMenuCount,
+    ));
+
+    if cfg.touch_menu.enabled {
+        for (idx, slot) in cfg.touch_menu.slots.iter().enumerate() {
+            rows.push(BindingRowSpec::new(
+                ControllerBindingSection::ActionSets,
+                format!("T{}", idx + 1),
+                format!("{} #{}", t!("Touch menu"), idx + 1),
+                slot.as_str(),
+                Some(zh("Cycle", "切换").to_owned()),
+            ));
+            actions.push((
+                ControllerBindingSection::ActionSets,
+                SteamRowAction::CycleTouchMenuSlot(idx),
+            ));
+        }
+    }
+
+    let spec = ControllerLayoutSummarySpec {
+        game_title,
+        active_template_name,
+        target_device_label: active_target.label().to_owned(),
+        steam_input_enabled,
+        gyro_supported: active_target.is_motion_capable(),
+        action_set_names: ACTION_SET_NAMES.iter().map(|s| (*s).to_owned()).collect(),
+        active_action_set: cfg.active_action_set % ACTION_SET_NAMES.len(),
+        binding_rows: rows,
+    };
+    (spec, actions)
 }
 
 fn build_action_layer_engine(layout: &GameControllerLayout) -> ActionLayerEngine {
@@ -186,6 +753,7 @@ pub(in crate::bigpicture) struct Picker {
     seen: u64,
     wake: Option<InputStamp>,
     template_undo: Option<(AppId, Option<GameControllerLayout>)>,
+    steam_section: ControllerBindingSection,
 }
 
 impl Picker {
@@ -725,44 +1293,444 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 };
                 // Per-game virtual controller target selector (Aurora JSON only, never Steam VDF).
                 let active_target = game_input::virtual_target(id);
-                let target_value = if active_target.is_motion_capable() {
-                    format!("{} · {}", active_target.label_localized(is_zh()), zh("Gyro OK", "支持陀螺仪"))
-                } else {
-                    format!("{} · {}", active_target.label_localized(is_zh()), zh("No Gyro", "无陀螺仪"))
-                };
-                let target_hit = compact_row(
-                    bp,
-                    ui,
-                    f,
-                    stage2_key("virtual-target"),
-                    rect(y),
-                    icons::CONTROLLER,
-                    zh("Virtual controller target", "虚拟控制器目标"),
-                    &target_value,
-                );
-                y += step;
-                if ready && target_hit.activated {
-                    let _ = game_input::cycle_virtual_target(id, 1);
-                    ui.ctx().request_repaint();
-                }
-
-                // Built-in Steam Deck 7 templates browser + Action Layers summary.
+                let active_face = game_input::virtual_face_layout(id);
                 let (tpl_store, _) = templates::load_store();
                 let active_tpl_layout = tpl_store.layout_for(id);
-                let tpl_hit = compact_row(
-                    bp,
-                    ui,
-                    f,
-                    stage2_key("builtin-templates"),
-                    rect(y),
-                    icons::SLIDERS,
-                    zh("Steam Deck templates (7)", "Steam Deck 内置模板（7 套）"),
-                    active_tpl_layout.template_id.name(locale_code()),
-                );
-                y += step;
-                note(ui, f, &mut y, &action_layers_summary(&active_tpl_layout));
-                if ready && tpl_hit.activated {
-                    picker.switch(View::Templates);
+                let cfg = controller_config(id);
+
+                if f.is_steam_skin() {
+                    if ready && f.lt {
+                        update_controller_config(id, |c| c.cycle_action_set(-1));
+                        ui.ctx().request_repaint();
+                    } else if ready && f.rt {
+                        update_controller_config(id, |c| c.cycle_action_set(1));
+                        ui.ctx().request_repaint();
+                    }
+                    let game_title = f
+                        .app
+                        .state
+                        .app_name(id)
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("App {id}"));
+                    let steam_input_enabled = InputModeState::resolve(
+                        client::app_controller(id),
+                        &client::controller_settings().families,
+                    ) == InputModeState::SteamInputActive;
+                    let (spec, row_actions) = build_steam_controller_spec(
+                        game_title,
+                        active_tpl_layout.template_id.name(locale_code()).to_owned(),
+                        active_target,
+                        active_face,
+                        steam_input_enabled,
+                        &cfg,
+                    );
+                    let section_rows: Vec<(&BindingRowSpec, SteamRowAction)> = spec
+                        .binding_rows
+                        .iter()
+                        .zip(row_actions.into_iter())
+                        .filter(|(_, (sec, _))| *sec == picker.steam_section)
+                        .map(|(row, (_, act))| (row, act))
+                        .collect();
+                    let min_list_h = (section_rows.len().max(4) as f32)
+                        * (steam_skin_controller::BINDING_ROW_HEIGHT + 8.0)
+                        + 32.0
+                        + if spec.gyro_supported {
+                            0.0
+                        } else {
+                            steam_skin_controller::GYRO_BANNER_HEIGHT
+                        };
+                    let panel_h = (steam_skin_controller::HEADER_HEIGHT
+                        + steam_skin_controller::ACTION_SET_BAR_HEIGHT
+                        + min_list_h.max(360.0))
+                    .max(480.0);
+                    let panel_rect = Rect::from_min_size(pos2(left, y), vec2(width, panel_h));
+                    let layout = steam_skin_controller::compute_controller_layout(panel_rect);
+
+                    // Paint pane backdrop (#141a21)
+                    ui.painter().rect_filled(
+                        layout.binding_pane,
+                        CornerRadius::ZERO,
+                        steam_skin_controller::SP_BG_PANE,
+                    );
+
+                    // Header interactive buttons
+                    let edit_hit = bp.focus.item(
+                        ui,
+                        stage2_key("steam-hdr-edit"),
+                        layout.header_edit_button,
+                        ui.clip_rect(),
+                        Place::Page,
+                    );
+                    let browse_hit = bp.focus.item(
+                        ui,
+                        stage2_key("steam-hdr-browse"),
+                        layout.header_browse_button,
+                        ui.clip_rect(),
+                        Place::Page,
+                    );
+                    let focused_hdr = if edit_hit.focused {
+                        Some(ControllerHeaderAction::EditLayout)
+                    } else if browse_hit.focused {
+                        Some(ControllerHeaderAction::BrowseTemplates)
+                    } else {
+                        None
+                    };
+                    steam_skin_controller::paint_controller_header(
+                        ui.painter(),
+                        &layout,
+                        &spec,
+                        focused_hdr,
+                        i18n::language(),
+                    );
+                    if ready && browse_hit.activated {
+                        picker.switch(View::Templates);
+                    } else if ready && edit_hit.activated {
+                        picker.steam_section = picker.steam_section.next();
+                        ui.ctx().request_repaint();
+                    }
+
+                    // Action set tab strip (LB/RB or activate)
+                    let action_tab_hit = bp.focus.item(
+                        ui,
+                        stage2_key("steam-action-set-bar"),
+                        layout.action_set_bar,
+                        ui.clip_rect(),
+                        Place::Page,
+                    );
+                    steam_skin_controller::paint_action_set_tabs(
+                        ui.painter(),
+                        &layout,
+                        &spec,
+                        action_tab_hit.focused,
+                    );
+                    if ready && action_tab_hit.activated {
+                        update_controller_config(id, |c| c.cycle_action_set(1));
+                        ui.ctx().request_repaint();
+                    }
+
+                    // Left section rail (7 ControllerBindingSections)
+                    let rail_rect = layout.section_rail;
+                    let rail_count = ControllerBindingSection::ALL.len();
+                    let rail_pad_x = 12.0_f32.min(rail_rect.width() * 0.08);
+                    let rail_pad_y = 12.0_f32.min(rail_rect.height() * 0.05);
+                    let rail_inner_h = (rail_rect.height() - 2.0 * rail_pad_y).max(0.0);
+                    let rail_gap = 4.0_f32.min(rail_inner_h / (rail_count as f32 * 4.0));
+                    let rail_total_gaps = rail_gap * (rail_count.saturating_sub(1) as f32);
+                    let rail_item_h = 44.0_f32.min(
+                        ((rail_inner_h - rail_total_gaps).max(0.0)) / rail_count as f32,
+                    );
+                    let mut focused_section = None;
+                    for (idx, sec) in ControllerBindingSection::ALL.into_iter().enumerate() {
+                        let item_top = rail_rect.top() + rail_pad_y + idx as f32 * (rail_item_h + rail_gap);
+                        let item_rect = Rect::from_min_max(
+                            pos2(rail_rect.left() + rail_pad_x, item_top),
+                            pos2(
+                                (rail_rect.right() - rail_pad_x).max(rail_rect.left() + rail_pad_x),
+                                (item_top + rail_item_h).min(rail_rect.bottom()),
+                            ),
+                        );
+                        let hit = bp.focus.item(
+                            ui,
+                            Id::unique(("bp-steam-ctrl-sec", scope.owner, id, scope.opened, epoch, idx)),
+                            item_rect,
+                            ui.clip_rect(),
+                            Place::Page,
+                        );
+                        if hit.focused {
+                            focused_section = Some(sec);
+                        }
+                        if ready && hit.activated {
+                            picker.steam_section = sec;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    steam_skin_controller::paint_controller_section_rail(
+                        ui.painter(),
+                        rail_rect,
+                        picker.steam_section,
+                        focused_section,
+                        i18n::language(),
+                    );
+
+                    // Gyro unsupported warning banner (when target has no native gyro)
+                    if let Some(banner_rect) = layout.gyro_banner_rect(spec.gyro_supported) {
+                        steam_skin_controller::paint_gyro_unsupported_banner(
+                            ui.painter(),
+                            banner_rect,
+                            &spec.target_device_label,
+                            i18n::language(),
+                        );
+                    }
+
+                    // Right pane binding rows
+                    let list_rect = layout.binding_list_rect(spec.gyro_supported);
+                    for (idx, (row_spec, action)) in section_rows.into_iter().enumerate() {
+                        let row_rect = layout.binding_row_rect(list_rect, idx);
+                        let hit = bp.focus.item(
+                            ui,
+                            Id::unique((
+                                "bp-steam-ctrl-row",
+                                scope.owner,
+                                id,
+                                scope.opened,
+                                epoch,
+                                picker.steam_section.index(),
+                                idx,
+                            )),
+                            row_rect,
+                            ui.clip_rect(),
+                            Place::Page,
+                        );
+                        steam_skin_controller::paint_binding_row(
+                            ui.painter(),
+                            row_rect,
+                            row_spec,
+                            hit.focused,
+                        );
+                        if ready && hit.activated {
+                            match action {
+                                SteamRowAction::CycleVirtualTarget => {
+                                    let _ = game_input::cycle_virtual_target(id, 1);
+                                }
+                                SteamRowAction::ToggleFaceLayout => {
+                                    let _ = toggle_face_layout(id);
+                                }
+                                SteamRowAction::CycleTriggerCurve => {
+                                    update_controller_config(id, |c| {
+                                        c.trigger_curve = c.trigger_curve.next();
+                                    });
+                                }
+                                SteamRowAction::CycleStickDeadzone => {
+                                    update_controller_config(id, |c| c.cycle_deadzone());
+                                }
+                                SteamRowAction::CycleBackPaddle(p) => {
+                                    update_controller_config(id, |c| c.back_paddles.cycle(p));
+                                }
+                                SteamRowAction::CycleGyroBehavior => {
+                                    update_controller_config(id, |c| {
+                                        c.gyro_behavior = c.gyro_behavior.next();
+                                    });
+                                }
+                                SteamRowAction::CycleActionSet => {
+                                    update_controller_config(id, |c| c.cycle_action_set(1));
+                                }
+                                SteamRowAction::CycleRadialMenuCount => {
+                                    update_controller_config(id, |c| {
+                                        c.radial_menu.cycle_slot_count();
+                                    });
+                                }
+                                SteamRowAction::CycleRadialMenuSlot(slot_idx) => {
+                                    update_controller_config(id, |c| {
+                                        c.radial_menu.cycle_slot_action(slot_idx);
+                                    });
+                                }
+                                SteamRowAction::CycleTouchMenuCount => {
+                                    update_controller_config(id, |c| {
+                                        c.touch_menu.cycle_slot_count();
+                                    });
+                                }
+                                SteamRowAction::CycleTouchMenuSlot(slot_idx) => {
+                                    update_controller_config(id, |c| {
+                                        c.touch_menu.cycle_slot_action(slot_idx);
+                                    });
+                                }
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                    }
+
+                    y = panel_rect.bottom() + 16.0 * s;
+                } else {
+                    let target_value = if active_target.is_motion_capable() {
+                        format!(
+                            "{} · {}",
+                            active_target.label_localized(is_zh()),
+                            zh("Gyro OK", "支持陀螺仪")
+                        )
+                    } else {
+                        format!(
+                            "{} · {}",
+                            active_target.label_localized(is_zh()),
+                            zh("No Gyro", "无陀螺仪")
+                        )
+                    };
+                    let target_hit = compact_row(
+                        bp,
+                        ui,
+                        f,
+                        stage2_key("virtual-target"),
+                        rect(y),
+                        icons::CONTROLLER,
+                        zh("Virtual controller target", "虚拟控制器目标"),
+                        &target_value,
+                    );
+                    y += step;
+                    if ready && target_hit.activated {
+                        let _ = game_input::cycle_virtual_target(id, 1);
+                        ui.ctx().request_repaint();
+                    }
+
+                    // Per-game Face button labels (Xbox ABXY vs Nintendo BAYX).
+                    let face_hit = compact_row(
+                        bp,
+                        ui,
+                        f,
+                        stage2_key("face-layout"),
+                        rect(y),
+                        icons::CONTROLLER,
+                        t!("Face button labels"),
+                        face_layout_label(active_face),
+                    );
+                    y += step;
+                    if ready && face_hit.activated {
+                        let _ = toggle_face_layout(id);
+                        ui.ctx().request_repaint();
+                    }
+
+                    // Action Set switcher, Gyro behavior, Stick deadzone, Trigger curve.
+                    let action_set_hit = compact_row(
+                        bp,
+                        ui,
+                        f,
+                        stage2_key("action-set"),
+                        rect(y),
+                        icons::SLIDERS,
+                        zh("Active Action Set", "当前操作集"),
+                        cfg.action_set_name(),
+                    );
+                    y += step;
+                    if ready && action_set_hit.activated {
+                        update_controller_config(id, |c| c.cycle_action_set(1));
+                        ui.ctx().request_repaint();
+                    }
+
+                    let gyro_hit = compact_row(
+                        bp,
+                        ui,
+                        f,
+                        stage2_key("gyro-behavior"),
+                        rect(y),
+                        icons::SLIDERS,
+                        zh("Gyro behavior", "陀螺仪行为"),
+                        cfg.gyro_behavior.label(),
+                    );
+                    y += step;
+                    if ready && gyro_hit.activated {
+                        update_controller_config(id, |c| c.gyro_behavior = c.gyro_behavior.next());
+                        ui.ctx().request_repaint();
+                    }
+
+                    let deadzone_val = format!("{}%", cfg.stick_deadzone_pct);
+                    let deadzone_hit = compact_row(
+                        bp,
+                        ui,
+                        f,
+                        stage2_key("stick-deadzone"),
+                        rect(y),
+                        icons::SLIDERS,
+                        zh("Stick deadzone", "摇杆死区"),
+                        &deadzone_val,
+                    );
+                    y += step;
+                    if ready && deadzone_hit.activated {
+                        update_controller_config(id, |c| c.cycle_deadzone());
+                        ui.ctx().request_repaint();
+                    }
+
+                    let trigger_hit = compact_row(
+                        bp,
+                        ui,
+                        f,
+                        stage2_key("trigger-curve"),
+                        rect(y),
+                        icons::SLIDERS,
+                        zh("Trigger response curve", "扳机响应曲线"),
+                        cfg.trigger_curve.label(),
+                    );
+                    y += step;
+                    if ready && trigger_hit.activated {
+                        update_controller_config(id, |c| c.trigger_curve = c.trigger_curve.next());
+                        ui.ctx().request_repaint();
+                    }
+
+                    // Rear paddles L4 / R4 / L5 / R5
+                    for (idx, (tag, label, val)) in [
+                        ("paddle-l4", "L4", cfg.back_paddles.l4.as_str()),
+                        ("paddle-r4", "R4", cfg.back_paddles.r4.as_str()),
+                        ("paddle-l5", "L5", cfg.back_paddles.l5.as_str()),
+                        ("paddle-r5", "R5", cfg.back_paddles.r5.as_str()),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let p_hit = compact_row(
+                            bp,
+                            ui,
+                            f,
+                            stage2_key(tag),
+                            rect(y),
+                            icons::CONTROLLER,
+                            label,
+                            val,
+                        );
+                        y += step;
+                        if ready && p_hit.activated {
+                            update_controller_config(id, |c| c.back_paddles.cycle(idx));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+
+                    // Radial menu & Touch menu (4-8 configurable slots)
+                    let radial_summary = cfg.radial_menu.summary();
+                    let radial_hit = compact_row(
+                        bp,
+                        ui,
+                        f,
+                        stage2_key("radial-menu"),
+                        rect(y),
+                        icons::SLIDERS,
+                        t!("Radial menu"),
+                        &radial_summary,
+                    );
+                    y += step;
+                    if ready && radial_hit.activated {
+                        update_controller_config(id, |c| c.radial_menu.cycle_slot_count());
+                        ui.ctx().request_repaint();
+                    }
+
+                    let touch_summary = cfg.touch_menu.summary();
+                    let touch_hit = compact_row(
+                        bp,
+                        ui,
+                        f,
+                        stage2_key("touch-menu"),
+                        rect(y),
+                        icons::SLIDERS,
+                        t!("Touch menu"),
+                        &touch_summary,
+                    );
+                    y += step;
+                    if ready && touch_hit.activated {
+                        update_controller_config(id, |c| c.touch_menu.cycle_slot_count());
+                        ui.ctx().request_repaint();
+                    }
+
+                    // Built-in Steam Deck 7 templates browser + Action Layers summary.
+                    let tpl_hit = compact_row(
+                        bp,
+                        ui,
+                        f,
+                        stage2_key("builtin-templates"),
+                        rect(y),
+                        icons::SLIDERS,
+                        zh("Steam Deck templates (7)", "Steam Deck 内置模板（7 套）"),
+                        active_tpl_layout.template_id.name(locale_code()),
+                    );
+                    y += step;
+                    note(ui, f, &mut y, &action_layers_summary(&active_tpl_layout));
+                    if ready && tpl_hit.activated {
+                        picker.switch(View::Templates);
+                    }
                 }
                 if let Some(text) = mode_note {
                     note(ui, f, &mut y, text);
@@ -1411,5 +2379,64 @@ mod tests {
         assert!(picker.back() && picker.view == View::Templates);
         assert!(picker.back() && picker.view == View::Browse);
         assert!(picker.back() && picker.view == View::Closed);
+    }
+
+    #[test]
+    fn radial_and_touch_menu_config_persists_per_game_in_tempdir() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-w7-ctrl-cfg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("game_controller_config.json");
+
+        let mut store = GameControllerConfigStore::default();
+        let mut cfg = store.get(570);
+        cfg.gyro_behavior = GyroBehaviorMode::AsMouse;
+        cfg.stick_deadzone_pct = 15;
+        cfg.trigger_curve = TriggerCurvePreset::HairTrigger;
+        cfg.back_paddles.cycle(0);
+        cfg.radial_menu.cycle_slot_count(); // enable with 4 slots
+        cfg.radial_menu.cycle_slot_count(); // 5 slots
+        cfg.radial_menu.cycle_slot_action(0);
+        cfg.touch_menu.cycle_slot_count(); // enable with 4 slots
+        cfg.touch_menu.cycle_slot_count(); // 5 slots
+        cfg.touch_menu.cycle_slot_count(); // 6 slots
+        assert!(store.set(570, cfg.clone()));
+
+        save_controller_config_to_path(&path, &store).expect("save config");
+        let reloaded = load_controller_config_from_path(&path);
+        let loaded_570 = reloaded.get(570);
+        assert_eq!(loaded_570, cfg);
+        assert!(loaded_570.radial_menu.enabled);
+        assert_eq!(loaded_570.radial_menu.slots.len(), 5);
+        assert!(loaded_570.touch_menu.enabled);
+        assert_eq!(loaded_570.touch_menu.slots.len(), 6);
+        // Unconfigured game remains default.
+        assert_eq!(reloaded.get(730), GameControllerConfig::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn face_button_layout_toggles_cleanly_and_action_set_bar_meets_touch_floor() {
+        assert!(steam_skin_controller::ACTION_SET_BAR_HEIGHT >= 44.0);
+        assert_eq!(face_layout_label(FaceButtonLayout::XboxABXY), "Xbox (ABXY)");
+        assert_eq!(face_layout_label(FaceButtonLayout::NintendoABXY), "Nintendo (BAYX)");
+
+        let mut cfg = GameControllerConfig::default();
+        cfg.radial_menu.cycle_slot_count();
+        let (spec, actions) = build_steam_controller_spec(
+            "Hades II".to_owned(),
+            "Gamepad".to_owned(),
+            client::pads::emulation::EmulatedDevice::XboxSeries,
+            FaceButtonLayout::NintendoABXY,
+            true,
+            &cfg,
+        );
+        assert!(!spec.gyro_supported);
+        assert_eq!(spec.binding_rows.len(), actions.len());
+        assert!(spec.rows_for_section(ControllerBindingSection::BackPaddles).len() == 4);
+        assert!(spec.rows_for_section(ControllerBindingSection::ActionSets).len() >= 7);
     }
 }

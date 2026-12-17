@@ -1,6 +1,8 @@
 //! Per-visit ARM64 tool picker. Resolve through the launcher's public tool
 //! catalog, including legacy aliases. No prefix setup or trial launches.
 use super::{AppId, BigPicture, Frame, Id, Rect, Ui, compact_row, compatibility_choices, heading, icons, paint, pos2, vec2, w};
+use crate::bigpicture::focus::Place;
+use egui::{Align2, Color32, Stroke, StrokeKind};
 use i18n::t;
 use local::compat::{self, CompatTool};
 use local::odin_storage::{self, LibraryId, StorageError};
@@ -306,17 +308,171 @@ fn description(check: &Check) -> String {
     line
 }
 
+fn missing_compat_tool_warning(saved: &Check) -> Option<String> {
+    if saved.issue.is_none() {
+        return None;
+    }
+    let name = match saved.choice.as_deref() {
+        Some(client::DEFAULT_PROTON) | None => t!("Default Proton").to_string(),
+        Some(client::NATIVE) => t!("Native (Linux)").to_string(),
+        Some(raw) => {
+            let cleaned = clean(raw);
+            if cleaned.is_empty() {
+                t!("Default Proton").to_string()
+            } else {
+                cleaned
+            }
+        }
+    };
+    Some(t!(
+        "Selected compatibility tool '{name}' is unavailable. Reset to Automatic or choose an installed tool.",
+        name = name
+    ))
+}
+
+fn reset_to_automatic_with(saved: &mut Check, clear: impl FnOnce() -> bool) -> bool {
+    if !clear() {
+        return false;
+    }
+    saved.choice = None;
+    saved.issue = None;
+    true
+}
+
+fn paint_missing_tool_banner(ui: &Ui, f: &Frame, y: &mut f32, msg: &str) {
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).min(950.0 * s);
+    let pad_x = 16.0 * s;
+    let pad_y = 12.0 * s;
+    let amber = Color32::from_rgb(0xe8, 0xa2, 0x38);
+    let bg = Color32::from_rgb(0x28, 0x23, 0x1b);
+    let text_color = if f.is_steam_skin() {
+        Color32::from_rgb(0xff, 0xd4, 0x80)
+    } else {
+        amber
+    };
+    let text_left = left + pad_x + 8.0 * s;
+    let text_w = (width - 2.0 * pad_x - 8.0 * s).max(120.0 * s);
+    let measured = paint::wrapped(
+        ui.painter(),
+        pos2(text_left, *y + pad_y),
+        msg,
+        w::font_semibold(18.0 * s),
+        Color32::TRANSPARENT,
+        text_w,
+        4,
+    );
+    let banner_h = (measured.height() + 2.0 * pad_y).max(52.0 * s);
+    let rect = Rect::from_min_size(pos2(left, *y), vec2(width, banner_h));
+    let r = paint::radius(if f.is_steam_skin() { 4.0 * s } else { 8.0 * s });
+    ui.painter().rect_filled(rect, r, bg);
+    ui.painter()
+        .rect_stroke(rect, r, Stroke::new(1.5, amber), StrokeKind::Inside);
+    let strip = Rect::from_min_size(rect.min, vec2(4.0 * s, rect.height()));
+    ui.painter().rect_filled(strip, paint::radius(2.0), amber);
+    let _ = paint::wrapped(
+        ui.painter(),
+        pos2(text_left, rect.top() + pad_y),
+        msg,
+        w::font_semibold(18.0 * s),
+        text_color,
+        text_w,
+        4,
+    );
+    *y = rect.bottom() + 12.0 * s;
+}
+
 fn note(ui: &Ui, f: &Frame, y: &mut f32, text: &str) {
     let left = f.view.left() + f.pad;
-    *y = paint::wrapped(ui.painter(), pos2(left, *y), text, w::font(20.0 * f.s), f.t.text_dim, f.view.width() - 2.0 * f.pad, usize::MAX)
+    let color = if f.is_steam_skin() {
+        Color32::from_rgb(0xb8, 0xbc, 0xbf)
+    } else {
+        f.t.text_dim
+    };
+    *y = paint::wrapped(ui.painter(), pos2(left, *y), text, w::font(20.0 * f.s), color, f.view.width() - 2.0 * f.pad, usize::MAX)
         .bottom()
         + 16.0 * f.s;
 }
 
 fn row(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id, icon: &str, label: &str, status: &str) -> bool {
-    let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2((f.view.width() - 2.0 * f.pad).min(950.0 * f.s), 54.0 * f.s));
-    *y += 62.0 * f.s;
-    compact_row(bp, ui, f, key, rect, icon, label, status).activated
+    let h = (54.0 * f.s).max(44.0);
+    let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2((f.view.width() - 2.0 * f.pad).min(950.0 * f.s), h));
+    *y += h + (8.0 * f.s).max(6.0);
+    let hit = if f.is_steam_skin() {
+        let hit = bp.focus.item(ui, key, rect, ui.clip_rect(), Place::Page);
+        let p = ui.painter();
+        let r = paint::radius(4.0 * f.s);
+        let is_selected = !status.is_empty();
+        let (fill, ink, sub_ink, border) = if hit.focused {
+            (
+                Color32::WHITE,
+                Color32::from_rgb(0x0e, 0x14, 0x1b),
+                Color32::from_rgb(0x23, 0x26, 0x2e),
+                Color32::WHITE,
+            )
+        } else {
+            (
+                Color32::from_rgb(0x23, 0x26, 0x2e),
+                Color32::from_rgb(0xdc, 0xde, 0xdf),
+                Color32::from_rgb(0x1a, 0x9f, 0xff),
+                Color32::from_rgb(0x3d, 0x44, 0x50),
+            )
+        };
+        p.rect_filled(rect, r, fill);
+        p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
+        if is_selected && !hit.focused {
+            let accent = Rect::from_min_size(
+                pos2(rect.left(), rect.top() + 6.0 * f.s),
+                vec2(3.5 * f.s, (rect.height() - 12.0 * f.s).max(4.0)),
+            );
+            p.rect_filled(accent, paint::radius(1.5), Color32::from_rgb(0x1a, 0x9f, 0xff));
+        }
+        let cy = rect.center().y;
+        let icon_x = rect.left() + 18.0 * f.s;
+        let icon_color = if hit.focused {
+            ink
+        } else if is_selected {
+            Color32::from_rgb(0x1a, 0x9f, 0xff)
+        } else {
+            Color32::from_rgb(0x8b, 0x92, 0x9a)
+        };
+        p.text(pos2(icon_x, cy), Align2::LEFT_CENTER, icon, w::font(18.0 * f.s), icon_color);
+        let status_w = if status.is_empty() {
+            0.0
+        } else {
+            let sw = paint::text_width(p, status, w::font_semibold(15.0 * f.s));
+            paint::line(
+                p,
+                pos2(rect.right() - 16.0 * f.s, cy),
+                Align2::RIGHT_CENTER,
+                status,
+                w::font_semibold(15.0 * f.s),
+                sub_ink,
+                (rect.width() * 0.35).max(1.0),
+            );
+            sw + 24.0 * f.s
+        };
+        let text_left = icon_x + 28.0 * f.s;
+        let max_w = (rect.right() - text_left - status_w - 16.0 * f.s).max(1.0);
+        paint::line(
+            p,
+            pos2(text_left, cy),
+            Align2::LEFT_CENTER,
+            label,
+            if hit.focused || is_selected {
+                w::font_semibold(17.0 * f.s)
+            } else {
+                w::font(17.0 * f.s)
+            },
+            ink,
+            max_w,
+        );
+        hit
+    } else {
+        compact_row(bp, ui, f, key, rect, icon, label, status)
+    };
+    hit.activated
         && ui.is_enabled()
         && !bp.focus.moved
         && !bp.launch_dialog
@@ -460,6 +616,18 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         }
     } else {
         let (_, native, default, builds) = bp.compat_cache.as_ref().unwrap().clone();
+        if let Some(warning) = missing_compat_tool_warning(&picker.saved) {
+            paint_missing_tool_banner(ui, f, y, &warning);
+            let reset_id = visit.with("reset-to-automatic");
+            bp.preferred = Some(reset_id);
+            if row(bp, ui, f, y, reset_id, icons::RESTORE, t!("Reset to Automatic"), "") {
+                if reset_to_automatic_with(&mut picker.saved, || {
+                    client::runtime_config::set_compat_tool(id, None).is_ok()
+                }) {
+                    refresh = true;
+                }
+            }
+        }
         let selected = format!("{} · {}", t!("Selected"), description(&picker.saved));
         note(ui, f, y, &selected);
         if !has_app {
@@ -712,5 +880,29 @@ mod tests {
             DeviceEmulationPresetChoice::GenericLinuxHandheld.label_for_lang(i18n::Lang::English),
             "Generic Handheld"
         );
+    }
+
+    #[test]
+    fn missing_saved_tool_triggers_warning_and_reset_clears_override() {
+        let mut saved = Check {
+            choice: Some("GE-Proton9-99".to_owned()),
+            tool: None,
+            runtime: None,
+            linux: false,
+            issue: Some(MISSING),
+            source: None,
+        };
+        let warning = missing_compat_tool_warning(&saved).expect("missing tool warning");
+        assert!(warning.contains("GE-Proton9-99"));
+
+        let mut cleared = false;
+        assert!(reset_to_automatic_with(&mut saved, || {
+            cleared = true;
+            true
+        }));
+        assert!(cleared);
+        assert!(saved.choice.is_none());
+        assert!(saved.issue.is_none());
+        assert!(missing_compat_tool_warning(&saved).is_none());
     }
 }

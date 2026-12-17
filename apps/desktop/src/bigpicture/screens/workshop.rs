@@ -1,7 +1,7 @@
 //! Read-only session evidence. No catalog fetches, file scans, or mutations.
 use super::{Place, BigPicture, Frame, Page, compact_row, heading, paint};
 use client::{Event, hub::Response, read_cache::ReadCache};
-use egui::{Id, Rect, Ui, pos2, vec2};
+use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::{AppId, SteamId};
 use ui::{icons, widgets as w};
@@ -411,9 +411,85 @@ impl History {
 }
 
 fn caption(ui: &Ui, f: &Frame, y: &mut f32, text: &str) {
+    let color = if f.is_steam_skin() {
+        Color32::from_rgb(0xb8, 0xbc, 0xbf)
+    } else {
+        f.t.text_dim
+    };
     let rect = paint::wrapped(ui.painter(), pos2(f.view.left() + f.pad, *y), text,
-        w::font(19.0 * f.s), f.t.text_dim, f.view.width() - 2.0 * f.pad, 3);
+        w::font(19.0 * f.s), color, f.view.width() - 2.0 * f.pad, 3);
     *y += rect.height() + 14.0 * f.s;
+}
+
+fn ws_row(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    id: Id,
+    rect: Rect,
+    icon: &str,
+    label: &str,
+    hint: &str,
+) -> super::Hit {
+    if !f.is_steam_skin() {
+        return compact_row(bp, ui, f, id, rect, icon, label, hint);
+    }
+    let s = f.s;
+    let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+    let p = ui.painter();
+    let r = paint::radius(4.0 * s);
+    let (fill, ink, sub_ink, border) = if hit.focused {
+        (
+            Color32::WHITE,
+            Color32::from_rgb(0x0e, 0x14, 0x1b),
+            Color32::from_rgb(0x23, 0x26, 0x2e),
+            Color32::WHITE,
+        )
+    } else {
+        (
+            Color32::from_rgb(0x23, 0x26, 0x2e),
+            Color32::from_rgb(0xdc, 0xde, 0xdf),
+            Color32::from_rgb(0x8b, 0x92, 0x9a),
+            Color32::from_rgb(0x3d, 0x44, 0x50),
+        )
+    };
+    p.rect_filled(rect, r, fill);
+    p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
+    let cy = rect.center().y;
+    let icon_x = rect.left() + 18.0 * s;
+    p.text(
+        pos2(icon_x, cy),
+        Align2::LEFT_CENTER,
+        icon,
+        w::font(19.0 * s),
+        if hit.focused { ink } else { Color32::from_rgb(0x1a, 0x9f, 0xff) },
+    );
+    let hint_w = if hint.is_empty() {
+        0.0
+    } else {
+        let hw = paint::text_width(p, hint, w::font_semibold(15.0 * s));
+        paint::line(
+            p,
+            pos2(rect.right() - 16.0 * s, cy),
+            Align2::RIGHT_CENTER,
+            hint,
+            w::font_semibold(15.0 * s),
+            sub_ink,
+            (rect.width() * 0.35).max(1.0),
+        );
+        hw + 24.0 * s
+    };
+    let text_x = icon_x + 30.0 * s;
+    paint::line(
+        p,
+        pos2(text_x, cy),
+        Align2::LEFT_CENTER,
+        label,
+        w::font_semibold(18.0 * s),
+        ink,
+        (rect.right() - text_x - hint_w - 16.0 * s).max(1.0),
+    );
+    hit
 }
 
 fn item_row_id(owner: SteamId, app: AppId, id: u64) -> Id {
@@ -463,10 +539,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let (x, rw) = (f.view.left() + f.pad, f.view.width() - 2.0 * f.pad);
     let mut y = top + 20.0 * s;
     heading(ui, f, &mut y, t!("Workshop activity"));
-    let rect = |y| Rect::from_min_size(pos2(x, y), vec2(rw, 64.0 * s));
+    let row_h = (64.0 * s).max(44.0);
+    let rect = |y| Rect::from_min_size(pos2(x, y), vec2(rw, row_h));
     let back_id = Id::unique(("ws-back", owner, app, selected));
     bp.preferred = Some(back_id);
-    if compact_row(bp, ui, f, back_id, rect(y),
+    if ws_row(bp, ui, f, back_id, rect(y),
         icons::CARET_LEFT, t!("Back"), t!("Read only")).activated && active {
         if selected.is_some()
             && bp.workshop.list_anchor.is_some_and(|a| a.owner == owner && a.app == app)
@@ -528,17 +605,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             for (child, name, state) in related {
                 let bounds = rect(y);
                 let key = Id::unique(("ws-related", owner, app, id, child));
-                let hit = bp.focus.item(ui, key, bounds, ui.clip_rect(), Place::Page);
-                if hit.activated && active {
-                    open_dependency(bp, DependencyLink { app, parent: id, child }, f.now);
-                    return 0.0;
-                }
-                if hit.focused { bp.focus.ring_around(bounds, 8.0 * s); }
                 let row_text = format_detail_header(child, state, &name);
-                paint::wrapped(ui.painter(), pos2(bounds.left() + 10.0 * s, y + 6.0 * s),
-                    &row_text, w::font(19.0 * s), f.t.accent,
-                    bounds.width() - 20.0 * s, 2);
-                y += 72.0 * s;
+                if f.is_steam_skin() {
+                    let hit = ws_row(bp, ui, f, key, bounds, icons::CUBE, &row_text, "");
+                    if hit.activated && active {
+                        open_dependency(bp, DependencyLink { app, parent: id, child }, f.now);
+                        return 0.0;
+                    }
+                } else {
+                    let hit = bp.focus.item(ui, key, bounds, ui.clip_rect(), Place::Page);
+                    if hit.activated && active {
+                        open_dependency(bp, DependencyLink { app, parent: id, child }, f.now);
+                        return 0.0;
+                    }
+                    if hit.focused { bp.focus.ring_around(bounds, 8.0 * s); }
+                    paint::wrapped(ui.painter(), pos2(bounds.left() + 10.0 * s, y + 6.0 * s),
+                        &row_text, w::font(19.0 * s), f.t.accent,
+                        bounds.width() - 20.0 * s, 2);
+                }
+                y += row_h + (8.0 * s).max(6.0);
             }
         } else if let Some((parent, name)) = dependency {
             caption(ui, f, &mut y, &format_detail_header(id, t!("Subscription unknown"), name));
@@ -577,7 +662,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 first_item = false;
             }
             let bounds = rect(y);
-            let hit = compact_row(bp, ui, f, item_key, bounds, icons::CUBE, &label, hint);
+            let hit = ws_row(bp, ui, f, item_key, bounds, icons::CUBE, &label, hint);
             if hit.focused || (hit.activated && active) {
                 let anchor = ListAnchor {
                     owner,

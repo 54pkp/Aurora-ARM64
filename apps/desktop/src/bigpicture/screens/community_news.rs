@@ -3,6 +3,7 @@
 use super::*;
 use crate::builtin::hub::rich::{self, Block};
 use client::hub::News;
+use egui::{Stroke, StrokeKind};
 use model::SteamId;
 use std::sync::Arc;
 
@@ -405,14 +406,73 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         if y == first && bp.preferred.is_none() {
             bp.preferred = Some(id);
         }
-        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 62.0 * s));
-        let hit = compact_row(bp, ui, f, id, rect, icons::NOTE, title, value);
+        let row_h = (62.0 * s).max(44.0);
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        let hit = if f.is_steam_skin() {
+            let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+            let p = ui.painter();
+            let r = paint::radius(4.0 * s);
+            let (fill, ink, sub_ink, border) = if hit.focused {
+                (
+                    Color32::WHITE,
+                    Color32::from_rgb(0x0e, 0x14, 0x1b),
+                    Color32::from_rgb(0x23, 0x26, 0x2e),
+                    Color32::WHITE,
+                )
+            } else {
+                (
+                    Color32::from_rgb(0x23, 0x26, 0x2e),
+                    Color32::from_rgb(0xdc, 0xde, 0xdf),
+                    Color32::from_rgb(0x8b, 0x92, 0x9a),
+                    Color32::from_rgb(0x3d, 0x44, 0x50),
+                )
+            };
+            p.rect_filled(rect, r, fill);
+            p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
+            let cy = rect.center().y;
+            let icon_x = rect.left() + 18.0 * s;
+            p.text(
+                pos2(icon_x, cy),
+                Align2::LEFT_CENTER,
+                icons::NOTE,
+                w::font(19.0 * s),
+                if hit.focused { ink } else { Color32::from_rgb(0x1a, 0x9f, 0xff) },
+            );
+            let val_w = if value.is_empty() {
+                0.0
+            } else {
+                let vw = paint::text_width(p, value, w::font_semibold(15.0 * s));
+                paint::line(
+                    p,
+                    pos2(rect.right() - 16.0 * s, cy),
+                    Align2::RIGHT_CENTER,
+                    value,
+                    w::font_semibold(15.0 * s),
+                    sub_ink,
+                    (rect.width() * 0.35).max(1.0),
+                );
+                vw + 24.0 * s
+            };
+            let text_x = icon_x + 30.0 * s;
+            paint::line(
+                p,
+                pos2(text_x, cy),
+                Align2::LEFT_CENTER,
+                title,
+                w::font_semibold(18.0 * s),
+                ink,
+                (rect.right() - text_x - val_w - 16.0 * s).max(1.0),
+            );
+            hit
+        } else {
+            compact_row(bp, ui, f, id, rect, icons::NOTE, title, value)
+        };
         // Back normally restores the exact scroll offset. If a feed refresh
         // moved this item outside the viewport, reveal it once on return.
         if hit.focused && reveal_now && !f.view.contains_rect(rect) {
             bp.scroller("page").reveal(y - top, y - top + rect.height(), height, 12.0 * s);
         }
-        y += 72.0 * s;
+        y += row_h + (10.0 * s).max(6.0);
         (hit.focused, active && hit.activated && !bp.focus.moved)
     };
     match view {

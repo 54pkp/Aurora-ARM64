@@ -185,7 +185,7 @@ pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, y: &
     if with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, None)) != Some(MainAction::Install) {
         return false;
     }
-    let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2(width, 58.0 * f.s));
+    let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2(width, (58.0 * f.s).max(44.0)));
     *y = rect.bottom() + 14.0 * f.s;
     if online {
         bp.preferred = Some(key);
@@ -422,7 +422,8 @@ pub(crate) fn locations(
             let title = format!("{} · {folder}", index + 1);
             let canonical = probe.as_ref().ok().map(|(lib_id, _)| lib_id.canonical_root());
             let media = library_storage_breakdown(&f.app.state, &f.app.local.installations, path, canonical);
-            let hit = compact_row(bp, ui, f, key, Rect::from_min_size(pos2(left, *y), vec2(width, 62.0 * s)),
+            let row_h = (62.0 * s).max(44.0);
+            let hit = compact_row(bp, ui, f, key, Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
                 if selected { icons::CHECK } else { icons::DRIVES }, &title, &status);
             details.observe(&title, &status, media, usable, is_chosen, hit.focused);
             if shown && !changed && !bp.focus.moved && hit.activated && let Some(choice) = bp.install.as_mut() {
@@ -434,7 +435,7 @@ pub(crate) fn locations(
                 }
                 changed = true;
             }
-            *y += 76.0 * s;
+            *y += row_h + (14.0 * s).max(8.0);
         }
         if entries.is_empty() {
             heading(ui, f, y, t!("No library folders found"));
