@@ -29,10 +29,11 @@ pub(super) use manager::{
     BridgeCommand, BridgeOutput, BridgeStatus, Prepared, prepare, start, verify_plugin_loopback,
 };
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[allow(dead_code)]
 const DECKY_LOADER_PORT: u16 = 1337;
@@ -40,6 +41,29 @@ const DECKY_LOADER_PORT: u16 = 1337;
 const MIN_UNPRIVILEGED_PORT: u16 = 1024;
 #[allow(dead_code)]
 const MAX_TREE_DEPTH: usize = 32;
+
+#[allow(dead_code)]
+pub(super) const MAX_HTTP_STREAMS_PER_VIEW: usize = 8;
+#[allow(dead_code)]
+pub(super) const MAX_HTTP_CHUNK_BYTES: usize = 32 * 1024;
+#[allow(dead_code)]
+const MAX_ONESHOT_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+#[allow(dead_code)]
+const MAX_HTTP_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+#[allow(dead_code)]
+const MAX_HTTP_HEADERS: usize = 64;
+#[allow(dead_code)]
+const MAX_HEADER_NAME_BYTES: usize = 128;
+#[allow(dead_code)]
+const MAX_HEADER_VALUE_BYTES: usize = 4096;
+#[allow(dead_code)]
+const MAX_STREAM_CHUNKS_PER_SEC: u32 = 256;
+#[allow(dead_code)]
+const MAX_STREAM_BYTES_PER_SEC: usize = 4 * 1024 * 1024;
+#[allow(dead_code)]
+const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+#[allow(dead_code)]
+const STREAM_OPEN_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +113,60 @@ pub(super) enum LoopbackVerifyError {
     WrongOwner,
     NotLoaderOwned,
     PluginMismatch,
+    InvalidMethod,
+    InvalidHeader,
+    TooManyStreams,
+    ResponseTooLarge,
+    TransportError,
+}
+
+impl LoopbackVerifyError {
+    /// Short redacted error code safe for logs and JS bridge replies.
+    /// Never includes URLs, headers, tokens, or daemon payloads.
+    #[allow(dead_code)]
+    pub(super) fn redacted_code(self) -> &'static str {
+        match self {
+            Self::InvalidUrl => "invalid_url",
+            Self::ForbiddenPort => "forbidden_port",
+            Self::NonLoopbackHost => "non_loopback_host",
+            Self::UnreadableProcfs => "unreadable_procfs",
+            Self::NotListening => "not_listening",
+            Self::AmbiguousListener => "ambiguous_listener",
+            Self::WrongOwner => "wrong_owner",
+            Self::NotLoaderOwned => "not_loader_owned",
+            Self::PluginMismatch => "plugin_mismatch",
+            Self::InvalidMethod => "invalid_method",
+            Self::InvalidHeader => "invalid_header",
+            Self::TooManyStreams => "too_many_streams",
+            Self::ResponseTooLarge => "response_too_large",
+            Self::TransportError => "transport_error",
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LoopbackHttpRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LoopbackHttpResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LoopbackStreamEvent {
+    Chunk { stream_id: u64, data: String },
+    Closed { stream_id: u64, error: Option<String> },
 }
 
 /// Shared `reqwest::Client` for generalized loopback HTTP proxy requests.
@@ -103,6 +181,25 @@ pub(super) fn loopback_http_client() -> Option<&'static reqwest::Client> {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(5))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Shared `reqwest::Client` for long-lived loopback NDJSON/HTTP streams.
+/// Uses a bounded connect timeout (`5s`) with no total read timeout; streams
+/// are strictly bounded by per-chunk caps, rate limiting, and explicit abort
+/// handles owned by [`LoopbackHttpStreams`].
+#[allow(dead_code)]
+pub(super) fn loopback_stream_client() -> Option<&'static reqwest::Client> {
+    static STREAM_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    STREAM_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(STREAM_CONNECT_TIMEOUT)
                 .build()
                 .ok()
         })
@@ -403,6 +500,461 @@ pub(super) fn verify_loopback_target(
     Ok((target, listener))
 }
 
+/// Returns `true` for HTTP header names that may carry secrets/credentials and
+/// must be redacted from logs, diagnostics, and untrusted reflections.
+#[allow(dead_code)]
+pub(super) fn is_sensitive_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-decky-auth"
+            | "x-api-key"
+            | "x-auth-token"
+    )
+}
+
+/// Returns a copy of `headers` with sensitive credential values replaced by
+/// `"[REDACTED]"`. Safe for diagnostic/error inspection.
+#[allow(dead_code)]
+pub(super) fn redact_http_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            if is_sensitive_header(k) {
+                (k.clone(), "[REDACTED]".to_owned())
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect()
+}
+
+#[allow(dead_code)]
+fn parse_loopback_http_target(raw: &str) -> Result<LoopbackTarget, LoopbackVerifyError> {
+    let target = parse_loopback_target(raw)?;
+    if target.scheme != LoopbackScheme::Http {
+        return Err(LoopbackVerifyError::InvalidUrl);
+    }
+    Ok(target)
+}
+
+#[allow(dead_code)]
+fn parse_http_method(raw: &str) -> Result<reqwest::Method, LoopbackVerifyError> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "" | "GET" => Ok(reqwest::Method::GET),
+        "HEAD" => Ok(reqwest::Method::HEAD),
+        "POST" => Ok(reqwest::Method::POST),
+        "PUT" => Ok(reqwest::Method::PUT),
+        "PATCH" => Ok(reqwest::Method::PATCH),
+        "DELETE" => Ok(reqwest::Method::DELETE),
+        _ => Err(LoopbackVerifyError::InvalidMethod),
+    }
+}
+
+#[allow(dead_code)]
+fn format_loopback_endpoint(target: &LoopbackTarget) -> String {
+    let host = if target.host == "::1" {
+        "[::1]"
+    } else {
+        target.host.as_str()
+    };
+    format!("http://{host}:{}{}", target.port, target.path)
+}
+
+#[allow(dead_code)]
+fn build_http_request(
+    client: &reqwest::Client,
+    target: &LoopbackTarget,
+    req: &LoopbackHttpRequest,
+) -> Result<reqwest::RequestBuilder, LoopbackVerifyError> {
+    let method = parse_http_method(&req.method)?;
+    if req.headers.len() > MAX_HTTP_HEADERS {
+        return Err(LoopbackVerifyError::InvalidHeader);
+    }
+    if let Some(body) = &req.body
+        && body.len() > MAX_HTTP_REQUEST_BODY_BYTES
+    {
+        return Err(LoopbackVerifyError::ResponseTooLarge);
+    }
+    let endpoint = format_loopback_endpoint(target);
+    let mut builder = client.request(method.clone(), &endpoint);
+    for (raw_name, raw_value) in &req.headers {
+        let name_trimmed = raw_name.trim();
+        if name_trimmed.is_empty()
+            || name_trimmed.len() > MAX_HEADER_NAME_BYTES
+            || raw_value.len() > MAX_HEADER_VALUE_BYTES
+            || name_trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            || raw_value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(LoopbackVerifyError::InvalidHeader);
+        }
+        let lower = name_trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "proxy-authorization"
+                | "proxy-connection"
+        ) {
+            continue;
+        }
+        let header_name = reqwest::header::HeaderName::from_bytes(name_trimmed.as_bytes())
+            .map_err(|_| LoopbackVerifyError::InvalidHeader)?;
+        let header_value = reqwest::header::HeaderValue::from_str(raw_value)
+            .map_err(|_| LoopbackVerifyError::InvalidHeader)?;
+        builder = builder.header(header_name, header_value);
+    }
+    if let Some(body) = &req.body
+        && !matches!(method, reqwest::Method::GET | reqwest::Method::HEAD)
+    {
+        builder = builder.body(body.clone());
+    }
+    Ok(builder)
+}
+
+#[allow(dead_code)]
+fn collect_response_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (name, value) in headers.iter() {
+        if out.len() >= MAX_HTTP_HEADERS {
+            break;
+        }
+        let key = name.as_str();
+        if is_sensitive_header(key) {
+            continue;
+        }
+        if let Ok(val) = value.to_str()
+            && val.len() <= MAX_HEADER_VALUE_BYTES
+            && !val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            out.push((key.to_owned(), val.to_owned()));
+        }
+    }
+    out
+}
+
+/// Decodes arbitrary byte chunks into UTF-8 strings bounded to
+/// `<= MAX_HTTP_CHUNK_BYTES`, preserving incomplete multi-byte UTF-8 sequences
+/// in `pending` across chunk boundaries and replacing genuinely invalid bytes
+/// with U+FFFD.
+#[allow(dead_code)]
+fn decode_utf8_chunks(pending: &mut Vec<u8>, input: &[u8], max_chunk_bytes: usize) -> Vec<String> {
+    let max_chunk_bytes = max_chunk_bytes.max(4);
+    let mut out = Vec::new();
+    let mut combined = Vec::with_capacity(pending.len().saturating_add(input.len()));
+    combined.extend_from_slice(pending);
+    pending.clear();
+    combined.extend_from_slice(input);
+
+    let mut slice = combined.as_slice();
+    while !slice.is_empty() {
+        let mut emitted = String::new();
+        while !slice.is_empty() && emitted.len() < max_chunk_bytes {
+            let budget = max_chunk_bytes.saturating_sub(emitted.len());
+            let take = slice.len().min(budget);
+            match std::str::from_utf8(&slice[..take]) {
+                Ok(valid) => {
+                    emitted.push_str(valid);
+                    slice = &slice[take..];
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // SAFETY: `valid_up_to` is guaranteed valid UTF-8 by `from_utf8`.
+                        if let Ok(valid) = std::str::from_utf8(&slice[..valid_up_to]) {
+                            emitted.push_str(valid);
+                        }
+                        slice = &slice[valid_up_to..];
+                    } else if let Some(invalid_len) = err.error_len() {
+                        emitted.push('\u{FFFD}');
+                        slice = &slice[invalid_len..];
+                    } else if take < slice.len() {
+                        // Split fell inside a multi-byte UTF-8 sequence; emit current
+                        // buffer so the next iteration has the full budget for this char.
+                        if !emitted.is_empty() {
+                            break;
+                        }
+                        // Budget was < 4 bytes (impossible with max(4)), fall back safely.
+                        emitted.push('\u{FFFD}');
+                        slice = &slice[1..];
+                    } else {
+                        // Incomplete multi-byte sequence at the end of `input`: carry over.
+                        pending.extend_from_slice(slice);
+                        slice = &[];
+                    }
+                }
+            }
+        }
+        if !emitted.is_empty() {
+            out.push(emitted);
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+struct ActiveHttpStream {
+    abort: tokio::task::AbortHandle,
+    tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
+}
+
+/// Manages bounded, procfs-verified loopback HTTP requests and cancellable
+/// NDJSON/text streams for a single Decky plugin view.
+///
+/// Tracks up to [`MAX_HTTP_STREAMS_PER_VIEW`] active abort handles and aborts
+/// all in-flight streams cleanly on [`Drop`].
+#[allow(dead_code)]
+pub(super) struct LoopbackHttpStreams {
+    active: BTreeMap<u64, ActiveHttpStream>,
+}
+
+impl Default for LoopbackHttpStreams {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for LoopbackHttpStreams {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+impl LoopbackHttpStreams {
+    #[allow(dead_code)]
+    pub(super) fn new() -> Self {
+        Self {
+            active: BTreeMap::new(),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn reap_finished(&mut self) {
+        self.active.retain(|_, entry| !entry.abort.is_finished());
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn active_count(&mut self) -> usize {
+        self.reap_finished();
+        self.active.len()
+    }
+
+    /// Execute a single bounded (`<= 4 MiB`) loopback HTTP request against a
+    /// procfs-verified same-UID loopback listener (`port >= 1024 && port != 1337`).
+    #[allow(dead_code)]
+    pub(super) async fn execute_oneshot(
+        req: &LoopbackHttpRequest,
+    ) -> Result<LoopbackHttpResponse, LoopbackVerifyError> {
+        let target = parse_loopback_http_target(&req.url)?;
+        let verify_target = target.clone();
+        let policy = LoopbackPolicy::UserApprovedDaemon { port: target.port };
+        tokio::task::spawn_blocking(move || verify_loopback_listener(&verify_target, &policy))
+            .await
+            .map_err(|_| LoopbackVerifyError::UnreadableProcfs)??;
+
+        let client = loopback_http_client().ok_or(LoopbackVerifyError::TransportError)?;
+        let builder = build_http_request(client, &target, req)?;
+        let mut resp = builder
+            .send()
+            .await
+            .map_err(|_| LoopbackVerifyError::TransportError)?;
+
+        let status = resp.status().as_u16();
+        let status_text = resp.status().canonical_reason().unwrap_or("").to_owned();
+        let headers = collect_response_headers(resp.headers());
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|_| LoopbackVerifyError::TransportError)?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_ONESHOT_RESPONSE_BYTES {
+                return Err(LoopbackVerifyError::ResponseTooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(LoopbackHttpResponse {
+            status,
+            status_text,
+            headers,
+            body,
+        })
+    }
+
+    /// Open a cancellable loopback HTTP/NDJSON stream against a procfs-verified
+    /// same-UID loopback listener. Returns response status/headers immediately
+    /// and forwards bounded (`<= 32 KiB`) UTF-8 chunks onto `tx`, guaranteeing a
+    /// terminal [`LoopbackStreamEvent::Closed`] on EOF, error, or cancellation.
+    #[allow(dead_code)]
+    pub(super) async fn open_stream(
+        &mut self,
+        stream_id: u64,
+        req: LoopbackHttpRequest,
+        tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
+    ) -> Result<LoopbackHttpResponse, LoopbackVerifyError> {
+        self.reap_finished();
+        if stream_id == 0 || self.active.contains_key(&stream_id) {
+            return Err(LoopbackVerifyError::InvalidUrl);
+        }
+        if self.active.len() >= MAX_HTTP_STREAMS_PER_VIEW {
+            return Err(LoopbackVerifyError::TooManyStreams);
+        }
+
+        let target = parse_loopback_http_target(&req.url)?;
+        let verify_target = target.clone();
+        let policy = LoopbackPolicy::UserApprovedDaemon { port: target.port };
+        tokio::task::spawn_blocking(move || verify_loopback_listener(&verify_target, &policy))
+            .await
+            .map_err(|_| LoopbackVerifyError::UnreadableProcfs)??;
+
+        let client = loopback_stream_client().ok_or(LoopbackVerifyError::TransportError)?;
+        let builder = build_http_request(client, &target, &req)?;
+        let mut resp = tokio::time::timeout(STREAM_OPEN_HEADER_TIMEOUT, builder.send())
+            .await
+            .map_err(|_| LoopbackVerifyError::TransportError)?
+            .map_err(|_| LoopbackVerifyError::TransportError)?;
+
+        let status = resp.status().as_u16();
+        let status_text = resp.status().canonical_reason().unwrap_or("").to_owned();
+        let headers = collect_response_headers(resp.headers());
+
+        let task_tx = tx.clone();
+        let handle = tokio::spawn(async move {
+            let mut pending = Vec::new();
+            let mut rate = protocol::RateGate::new(
+                Instant::now(),
+                MAX_STREAM_CHUNKS_PER_SEC,
+                MAX_STREAM_BYTES_PER_SEC,
+            );
+            let close_error = loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let mut rate_limited = false;
+                        for piece in decode_utf8_chunks(&mut pending, &chunk, MAX_HTTP_CHUNK_BYTES) {
+                            if !rate.allow(Instant::now(), piece.len()) {
+                                rate_limited = true;
+                                break;
+                            }
+                            if task_tx
+                                .send(LoopbackStreamEvent::Chunk {
+                                    stream_id,
+                                    data: piece,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        if rate_limited {
+                            break Some("rate_limited".to_owned());
+                        }
+                    }
+                    Ok(None) => {
+                        if !pending.is_empty() {
+                            let tail = String::from_utf8_lossy(&pending).into_owned();
+                            if task_tx
+                                .send(LoopbackStreamEvent::Chunk {
+                                    stream_id,
+                                    data: tail,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        break None;
+                    }
+                    Err(_) => break Some("stream_error".to_owned()),
+                }
+            };
+            let _ = task_tx
+                .send(LoopbackStreamEvent::Closed {
+                    stream_id,
+                    error: close_error,
+                })
+                .await;
+        });
+
+        self.active.insert(
+            stream_id,
+            ActiveHttpStream {
+                abort: handle.abort_handle(),
+                tx,
+            },
+        );
+
+        Ok(LoopbackHttpResponse {
+            status,
+            status_text,
+            headers,
+            body: String::new(),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn close_stream(&mut self, stream_id: u64) -> bool {
+        let Some(entry) = self.active.remove(&stream_id) else {
+            return false;
+        };
+        let was_running = !entry.abort.is_finished();
+        entry.abort.abort();
+        if was_running {
+            let _ = entry.tx.try_send(LoopbackStreamEvent::Closed {
+                stream_id,
+                error: None,
+            });
+        }
+        true
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn close_all(&mut self) {
+        let entries = std::mem::take(&mut self.active);
+        for (stream_id, entry) in entries {
+            let was_running = !entry.abort.is_finished();
+            entry.abort.abort();
+            if was_running {
+                let _ = entry.tx.try_send(LoopbackStreamEvent::Closed {
+                    stream_id,
+                    error: None,
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn register_test_stream(
+        &mut self,
+        stream_id: u64,
+        abort: tokio::task::AbortHandle,
+        tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
+    ) -> Result<(), LoopbackVerifyError> {
+        self.reap_finished();
+        if stream_id == 0 || self.active.contains_key(&stream_id) {
+            return Err(LoopbackVerifyError::InvalidUrl);
+        }
+        if self.active.len() >= MAX_HTTP_STREAMS_PER_VIEW {
+            return Err(LoopbackVerifyError::TooManyStreams);
+        }
+        self.active.insert(stream_id, ActiveHttpStream { abort, tx });
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod generic_proxy_tests {
     use super::*;
@@ -540,5 +1092,179 @@ sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid 
         .unwrap();
         assert_eq!(clash_verified.pid, 300);
         assert_eq!(clash_verified.inode, 5002);
+    }
+
+    #[test]
+    fn http_target_parser_and_method_validation_block_unsafe_inputs() {
+        assert!(parse_loopback_http_target("http://127.0.0.1:9090/configs").is_ok());
+        assert!(parse_loopback_http_target("http://localhost:9090/traffic").is_ok());
+        assert!(parse_loopback_http_target("http://[::1]:9090/memory").is_ok());
+
+        // ws:// is rejected for HTTP proxy calls.
+        assert_eq!(
+            parse_loopback_http_target("ws://127.0.0.1:8887/"),
+            Err(LoopbackVerifyError::InvalidUrl)
+        );
+        // Port 1337, privileged ports (< 1024), and external hosts are blocked.
+        assert_eq!(
+            parse_loopback_http_target("http://127.0.0.1:1337/auth/token"),
+            Err(LoopbackVerifyError::ForbiddenPort)
+        );
+        assert_eq!(
+            parse_loopback_http_target("http://localhost:1023/"),
+            Err(LoopbackVerifyError::ForbiddenPort)
+        );
+        assert_eq!(
+            parse_loopback_http_target("http://192.168.1.5:9090/configs"),
+            Err(LoopbackVerifyError::NonLoopbackHost)
+        );
+
+        for ok_method in ["", "GET", "get", "HEAD", "POST", "PUT", "PATCH", "DELETE"] {
+            assert!(parse_http_method(ok_method).is_ok(), "method {ok_method}");
+        }
+        for bad_method in ["CONNECT", "TRACE", "OPTIONS", "PROPFIND"] {
+            assert_eq!(
+                parse_http_method(bad_method),
+                Err(LoopbackVerifyError::InvalidMethod)
+            );
+        }
+    }
+
+    #[test]
+    fn header_redaction_masks_sensitive_credentials_and_strips_response_secrets() {
+        let input = vec![
+            ("Authorization".to_owned(), "Bearer super-secret-clash-token".to_owned()),
+            ("x-decky-auth".to_owned(), "uuid-1234".to_owned()),
+            ("Cookie".to_owned(), "sid=secret".to_owned()),
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+        ];
+        let redacted = redact_http_headers(&input);
+        assert_eq!(redacted[0], ("Authorization".to_owned(), "[REDACTED]".to_owned()));
+        assert_eq!(redacted[1], ("x-decky-auth".to_owned(), "[REDACTED]".to_owned()));
+        assert_eq!(redacted[2], ("Cookie".to_owned(), "[REDACTED]".to_owned()));
+        assert_eq!(
+            redacted[3],
+            ("Content-Type".to_owned(), "application/json".to_owned())
+        );
+
+        let mut map = reqwest::header::HeaderMap::new();
+        map.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        map.insert(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_static("secret=1"),
+        );
+        map.insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_static("Bearer leak"),
+        );
+        let collected = collect_response_headers(&map);
+        assert_eq!(
+            collected,
+            vec![("content-type".to_owned(), "application/json".to_owned())]
+        );
+
+        // Redacted error codes are short static strings with zero secret leakage.
+        assert_eq!(LoopbackVerifyError::ForbiddenPort.redacted_code(), "forbidden_port");
+        assert_eq!(LoopbackVerifyError::TooManyStreams.redacted_code(), "too_many_streams");
+    }
+
+    #[test]
+    fn decode_utf8_chunks_preserves_multibyte_boundaries_and_caps_chunk_size() {
+        let mut pending = Vec::new();
+        // Split 3-byte UTF-8 character '中' (E4 B8 AD) across two chunks.
+        let part1 = decode_utf8_chunks(&mut pending, b"hi\xE4\xB8", MAX_HTTP_CHUNK_BYTES);
+        assert_eq!(part1, vec!["hi".to_owned()]);
+        assert_eq!(pending, vec![0xE4, 0xB8]);
+
+        let part2 = decode_utf8_chunks(&mut pending, b"\xAD!", MAX_HTTP_CHUNK_BYTES);
+        assert_eq!(part2, vec!["中!".to_owned()]);
+        assert!(pending.is_empty());
+
+        // Large payload is split into pieces each <= MAX_HTTP_CHUNK_BYTES.
+        let large = vec![b'a'; MAX_HTTP_CHUNK_BYTES * 2 + 17];
+        let pieces = decode_utf8_chunks(&mut pending, &large, MAX_HTTP_CHUNK_BYTES);
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces.iter().all(|p| p.len() <= MAX_HTTP_CHUNK_BYTES));
+        assert_eq!(pieces.iter().map(String::len).sum::<usize>(), large.len());
+    }
+
+    #[tokio::test]
+    async fn loopback_http_streams_enforces_max_streams_and_aborts_on_drop() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let mut streams = LoopbackHttpStreams::new();
+        let mut handles = Vec::new();
+
+        for id in 1..=(MAX_HTTP_STREAMS_PER_VIEW as u64) {
+            let h = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            streams
+                .register_test_stream(id, h.abort_handle(), tx.clone())
+                .unwrap();
+            handles.push(h);
+        }
+        assert_eq!(streams.active_count(), MAX_HTTP_STREAMS_PER_VIEW);
+
+        // 9th stream is rejected with TooManyStreams before network/procfs I/O.
+        let overflow_req = LoopbackHttpRequest {
+            url: "http://127.0.0.1:9090/traffic".to_owned(),
+            method: "GET".to_owned(),
+            headers: Vec::new(),
+            body: None,
+        };
+        assert_eq!(
+            streams.open_stream(99, overflow_req, tx.clone()).await,
+            Err(LoopbackVerifyError::TooManyStreams)
+        );
+
+        // Closing one stream aborts it and emits a Closed event.
+        assert!(streams.close_stream(1));
+        assert!(!streams.close_stream(1));
+        let closed_1 = rx.recv().await.unwrap();
+        assert_eq!(
+            closed_1,
+            LoopbackStreamEvent::Closed {
+                stream_id: 1,
+                error: None,
+            }
+        );
+
+        // Dropping the manager aborts all remaining active streams cleanly.
+        drop(streams);
+        let mut closed_ids = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let LoopbackStreamEvent::Closed { stream_id, error } = ev {
+                assert_eq!(error, None);
+                closed_ids.push(stream_id);
+            }
+        }
+        closed_ids.sort_unstable();
+        assert_eq!(closed_ids, (2..=(MAX_HTTP_STREAMS_PER_VIEW as u64)).collect::<Vec<_>>());
+
+        for h in handles {
+            let joined = h.await;
+            assert!(joined.is_err(), "expected stream task to be aborted");
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_oneshot_blocks_forbidden_targets_before_procfs() {
+        for (url, expected) in [
+            ("http://127.0.0.1:1337/auth/token", LoopbackVerifyError::ForbiddenPort),
+            ("http://127.0.0.1:80/", LoopbackVerifyError::ForbiddenPort),
+            ("http://example.com:9090/configs", LoopbackVerifyError::NonLoopbackHost),
+            ("ws://127.0.0.1:9090/traffic", LoopbackVerifyError::InvalidUrl),
+        ] {
+            let req = LoopbackHttpRequest {
+                url: url.to_owned(),
+                method: "GET".to_owned(),
+                headers: Vec::new(),
+                body: None,
+            };
+            assert_eq!(LoopbackHttpStreams::execute_oneshot(&req).await, Err(expected));
+        }
     }
 }
