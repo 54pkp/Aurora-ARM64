@@ -119,6 +119,96 @@ impl SpPalette {
     pub const OSK_MODIFIER_BG: Color32 = Color32::BLACK;
     /// OSK one-shot shift/modifier toggle background (`rgba(10, 70, 73, 0.439)`).
     pub const OSK_ONESHOT_BG: Color32 = Color32::from_rgba_unmultiplied_const(10, 70, 73, 112);
+
+    // -------------------------------------------------------------------------
+    // M1 empirical sp.css chrome, toggle, slider & telemetry tokens
+    // -------------------------------------------------------------------------
+
+    /// Verbatim `sp.css` `mod 30557` / `mod 11555` translucent top/bottom bar fill (`rgba(0, 0, 0, 0.5)`).
+    pub const BAR_TRANSLUCENT_BG: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 128);
+    /// Verbatim `.BasicFooter` top 1px gradient peak (`rgba(255, 255, 255, 0.05)`).
+    pub const FOOTER_TOP_HAIRLINE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 13);
+    /// Verbatim `hsla(0, 0%, 100%, 0.15)` translucent surface (toggle OFF track, slider focus halo).
+    pub const SURFACE_TRANSLUCENT_15: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 38);
+    /// Dark slate unfilled slider track when rendered over a `#ffffff` focused legacy row (`rgba(14, 20, 27, 0.28)`).
+    pub const SLIDER_UNFILLED_ON_LIGHT: Color32 = Color32::from_rgba_unmultiplied_const(14, 20, 27, 72);
+    /// Soft handle drop shadow (`0 0 5px rgba(0, 0, 0, 0.35)` on `ToggleSwitch` & `SliderHandle`).
+    pub const SHADOW_SUBTLE: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 90);
+    /// Soft white label / idle icon ink (`#dcdedf`, `mod 2053 .FieldLabel`).
+    pub const FIELD_LABEL: Color32 = Color32::from_rgb(0xdc, 0xde, 0xdf);
+    /// Low battery warning yellow (`#ffc82c`, `mod 34544 .LowBattery`).
+    pub const BATTERY_LOW_YELLOW: Color32 = Color32::from_rgb(0xff, 0xc8, 0x2c);
+    /// Critical battery / destructive / recording indicator red (`#de3618`, `mod 34544 .ReallyLow` / `mod 6276`).
+    pub const DESTRUCTIVE_RED: Color32 = Color32::from_rgb(0xde, 0x36, 0x18);
+}
+
+/// Empirical SteamOS Game Mode logical pixel metrics (`1280px` logical width baseline = 1.0x).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct SpMetrics;
+
+impl SpMetrics {
+    /// `--gamepad-header-height: 40px` (`mod 30557`).
+    pub const HEADER_HEIGHT: f32 = 40.0;
+    /// `.BasicFooter { height: 40px }` (`mod 11555`).
+    pub const FOOTER_HEIGHT: f32 = 40.0;
+    /// `.FooterGlyphSize { height: 25px }` (`mod 35552`).
+    pub const FOOTER_GLYPH_HEIGHT: f32 = 25.0;
+    /// `.CurrentUserAvatar { width: 32px; height: 32px }` square avatar (`mod 30557`).
+    pub const AVATAR_SIZE: f32 = 32.0;
+    /// Header utility icon height (`18px`: search, bell, wifi — `mod 30557` / `mod 61651`).
+    pub const HEADER_ICON_SIZE: f32 = 18.0;
+    /// Header battery SVG height (`22px`, `mod 30557 .BatteryIcon`).
+    pub const HEADER_BATTERY_HEIGHT: f32 = 22.0;
+    /// Horizontal viewport safe gutter (`2.8vw`, `sp.css`).
+    pub const PAGE_GUTTER_VW: f32 = 0.028;
+    /// Standard sharp SteamOS control radius (`2px`: buttons, avatar, inputs, tabs).
+    pub const RADIUS_SM: f32 = 2.0;
+    /// Footer prompt / menu group end-cap radius (`6px`, `mod 35552 .ActionButtonLegend`).
+    pub const RADIUS_MD: f32 = 6.0;
+    /// Valve compact toggle width (`38px`, `mod 2053 .Toggle`).
+    pub const TOGGLE_WIDTH: f32 = 38.0;
+    /// Valve compact toggle height (`22px`, `mod 2053 .Toggle`).
+    pub const TOGGLE_HEIGHT: f32 = 22.0;
+    /// Valve toggle circular switch diameter (`22px`, `mod 2053 .ToggleSwitch`).
+    pub const TOGGLE_THUMB_DIAMETER: f32 = 22.0;
+    /// Valve toggle horizontal thumb travel (`16px` = `38 - 22`, `mod 2053`).
+    pub const TOGGLE_TRAVEL_PX: f32 = 16.0;
+    /// Valve slim slider track height (`6px`, `mod 52733 .SliderTrack`).
+    pub const SLIDER_TRACK_HEIGHT: f32 = 6.0;
+    /// Valve slim slider track corner radius (`3px`, `mod 52733 .SliderTrack`).
+    pub const SLIDER_TRACK_RADIUS: f32 = 3.0;
+    /// Valve circular slider handle diameter (`24px`, `mod 52733 .SliderHandle`).
+    pub const SLIDER_HANDLE_DIAMETER: f32 = 24.0;
+    /// Focused slider outer halo ring thickness (`3px`, `mod 52733`).
+    pub const SLIDER_FOCUS_HALO_PX: f32 = 3.0;
+    /// `.FocusRing` outline offset (`2px`, `mod 18402`).
+    pub const FOCUS_RING_OFFSET: f32 = 2.0;
+}
+
+/// Empirical SteamOS Game Mode typography scale (logical `px` at 1.0x).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct SpTypography;
+
+impl SpTypography {
+    /// Top bar clock & battery percentage (`16px` medium tabular-nums, `mod 30557`).
+    pub const HEADER_STATUS: f32 = 16.0;
+    /// Top bar search placeholder / page title (`15px`, `mod 61651`).
+    pub const HEADER_SEARCH: f32 = 15.0;
+    /// Bottom `.ActionButtonLabel` (`12px` bold uppercase, `0.5px` tracking, `mod 35552`).
+    pub const FOOTER_LABEL: f32 = 12.0;
+    /// Compact status badge / download % (`10px` bold, `mod 52733`).
+    pub const BADGE_TINY: f32 = 10.0;
+}
+
+/// Empirical SteamOS Game Mode motion durations (seconds; collapse to `0.0` under `reduced_motion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct SpMotion;
+
+impl SpMotion {
+    /// Top header search bar expand animation (`160ms`, `mod 61651`).
+    pub const SEARCH_EXPAND_SECS: f32 = 0.16;
+    /// Toggle switch travel transition (`200ms`, `mod 2053 .ToggleSwitch`).
+    pub const TOGGLE_SECS: f32 = 0.20;
 }
 
 /// Verified on-screen keyboard colors from `virtualkeyboard.css`.
@@ -304,5 +394,59 @@ mod tests {
         assert!(wcag_contrast_ratio(SpPalette::BLUE_8, SpPalette::GREYNEUTRAL_6) >= 3.0);
         assert!(wcag_contrast_ratio(SpPalette::PLAY_GREEN, SpPalette::GREYNEUTRAL_3) >= 3.0);
         assert!(wcag_contrast_ratio(SpPalette::PLAY_GREEN, SpPalette::GREYNEUTRAL_6) >= 3.0);
+    }
+
+    #[test]
+    fn m1_empirical_metrics_typography_and_motion_exact() {
+        assert_eq!(SpMetrics::HEADER_HEIGHT, 40.0);
+        assert_eq!(SpMetrics::FOOTER_HEIGHT, 40.0);
+        assert_eq!(SpMetrics::FOOTER_GLYPH_HEIGHT, 25.0);
+        assert_eq!(SpMetrics::AVATAR_SIZE, 32.0);
+        assert_eq!(SpMetrics::HEADER_ICON_SIZE, 18.0);
+        assert_eq!(SpMetrics::HEADER_BATTERY_HEIGHT, 22.0);
+        assert!((SpMetrics::PAGE_GUTTER_VW - 0.028).abs() < 1e-6);
+        assert_eq!(SpMetrics::RADIUS_SM, 2.0);
+        assert_eq!(SpMetrics::RADIUS_MD, 6.0);
+        assert_eq!(SpMetrics::TOGGLE_WIDTH, 38.0);
+        assert_eq!(SpMetrics::TOGGLE_HEIGHT, 22.0);
+        assert_eq!(SpMetrics::TOGGLE_THUMB_DIAMETER, 22.0);
+        assert_eq!(SpMetrics::TOGGLE_TRAVEL_PX, 16.0);
+        assert_eq!(SpMetrics::SLIDER_TRACK_HEIGHT, 6.0);
+        assert_eq!(SpMetrics::SLIDER_TRACK_RADIUS, 3.0);
+        assert_eq!(SpMetrics::SLIDER_HANDLE_DIAMETER, 24.0);
+        assert_eq!(SpMetrics::SLIDER_FOCUS_HALO_PX, 3.0);
+        assert_eq!(SpMetrics::FOCUS_RING_OFFSET, 2.0);
+
+        assert_eq!(SpTypography::HEADER_STATUS, 16.0);
+        assert_eq!(SpTypography::HEADER_SEARCH, 15.0);
+        assert_eq!(SpTypography::FOOTER_LABEL, 12.0);
+        assert_eq!(SpTypography::BADGE_TINY, 10.0);
+
+        assert!((SpMotion::SEARCH_EXPAND_SECS - 0.16).abs() < 1e-6);
+        assert!((SpMotion::TOGGLE_SECS - 0.20).abs() < 1e-6);
+
+        assert_eq!(
+            SpPalette::BAR_TRANSLUCENT_BG,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 128)
+        );
+        assert_eq!(
+            SpPalette::FOOTER_TOP_HAIRLINE,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 13)
+        );
+        assert_eq!(
+            SpPalette::SURFACE_TRANSLUCENT_15,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 38)
+        );
+        assert_eq!(
+            SpPalette::SLIDER_UNFILLED_ON_LIGHT,
+            Color32::from_rgba_unmultiplied(14, 20, 27, 72)
+        );
+        assert_eq!(
+            SpPalette::SHADOW_SUBTLE,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 90)
+        );
+        assert_eq!(to_hex(SpPalette::FIELD_LABEL), 0xdcdedf);
+        assert_eq!(to_hex(SpPalette::BATTERY_LOW_YELLOW), 0xffc82c);
+        assert_eq!(to_hex(SpPalette::DESTRUCTIVE_RED), 0xde3618);
     }
 }
