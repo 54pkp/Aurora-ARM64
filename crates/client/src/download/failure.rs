@@ -10,10 +10,16 @@ use std::io;
 pub(crate) enum FailureKind {
     /// Local storage / filesystem error (full, read-only, unmounted, changed, permission denied).
     Storage,
-    /// CDN HTTP 401/403 authorization rejection.
+    /// No eligible Steam content servers returned for the current download region/cell.
+    NoEligibleServers,
+    /// Steam denied a manifest request code (MRC == 0 or EResult error).
+    ManifestRequestCodeDenied,
+    /// Terminal CDN HTTP 401/403 authorization rejection across all tried servers.
     CdnAuth,
     /// Transient network / CDN server error (retryable without discarding verified files on disk).
     Network,
+    /// Clean pause suspension (never treated as a failure).
+    Paused,
     /// User-initiated cancellation.
     Cancelled,
     /// Other non-storage failure (manifest format, decryption, account exclusion, etc.).
@@ -42,12 +48,40 @@ impl Failure {
         }
     }
 
+    pub(crate) fn paused() -> Self {
+        Self {
+            message: "Paused".to_owned(),
+            kind: FailureKind::Paused,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            storage: None,
+        }
+    }
+
     pub(crate) fn is_storage(&self) -> bool {
         self.kind == FailureKind::Storage
     }
 
     pub(crate) fn is_transient_network(&self) -> bool {
-        matches!(self.kind, FailureKind::CdnAuth | FailureKind::Network)
+        matches!(
+            self.kind,
+            FailureKind::CdnAuth
+                | FailureKind::Network
+                | FailureKind::NoEligibleServers
+                | FailureKind::ManifestRequestCodeDenied
+        )
+    }
+
+    /// Whether this failure should be retained in resumable `held` state with
+    /// `.sirpart` preserved on disk for manual Retry instead of being discarded
+    /// into unrecoverable `failed`.
+    pub(crate) fn is_resumable_hold(&self) -> bool {
+        matches!(
+            self.kind,
+            FailureKind::CdnAuth
+                | FailureKind::Network
+                | FailureKind::NoEligibleServers
+                | FailureKind::ManifestRequestCodeDenied
+        )
     }
 
     pub(crate) fn preserves_verified_files(&self) -> bool {
@@ -155,19 +189,43 @@ impl From<depot::Error> for Failure {
     fn from(error: depot::Error) -> Self {
         if error.is_auth_forbidden() {
             return Self {
-                message: depot::cdn::CDN_AUTH_EXPIRED_NOTICE.to_owned(),
+                message: depot::cdn::CDN_AUTH_TERMINAL_NOTICE.to_owned(),
                 kind: FailureKind::CdnAuth,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 storage: None,
             };
         }
+        let custom_message = match &error {
+            depot::Error::NoEligibleServers {
+                cell_id,
+                total_returned,
+                ..
+            } => Some(format!(
+                "No eligible Steam content servers available for download region (cell {cell_id}, {total_returned} returned). Check your download region or proxy settings and retry."
+            )),
+            depot::Error::ManifestRequestCodeDenied {
+                depot,
+                eresult,
+                ..
+            } => {
+                if *eresult != 0 {
+                    Some(format!(
+                        "Steam denied manifest access for depot {depot} (EResult {eresult}). Check account ownership or retry later."
+                    ))
+                } else {
+                    Some(format!(
+                        "Steam denied manifest access for depot {depot}. Check account ownership or retry later."
+                    ))
+                }
+            }
+            _ => None,
+        };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (kind, storage_opt) = match &error {
             depot::Error::Cancelled => (FailureKind::Cancelled, None),
-            depot::Error::Http(_)
-            | depot::Error::NoServers
-            | depot::Error::NoEligibleServers { .. } => (FailureKind::Network, None),
-            depot::Error::ManifestRequestCodeDenied { .. } => (FailureKind::CdnAuth, None),
+            depot::Error::NoEligibleServers { .. } => (FailureKind::NoEligibleServers, None),
+            depot::Error::ManifestRequestCodeDenied { .. } => (FailureKind::ManifestRequestCodeDenied, None),
+            depot::Error::Http(_) | depot::Error::NoServers => (FailureKind::Network, None),
             depot::Error::Io(io_err) => {
                 let reason = storage_reason(io_err);
                 (
@@ -182,10 +240,9 @@ impl From<depot::Error> for Failure {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let kind = match &error {
             depot::Error::Cancelled => FailureKind::Cancelled,
-            depot::Error::Http(_)
-            | depot::Error::NoServers
-            | depot::Error::NoEligibleServers { .. } => FailureKind::Network,
-            depot::Error::ManifestRequestCodeDenied { .. } => FailureKind::CdnAuth,
+            depot::Error::NoEligibleServers { .. } => FailureKind::NoEligibleServers,
+            depot::Error::ManifestRequestCodeDenied { .. } => FailureKind::ManifestRequestCodeDenied,
+            depot::Error::Http(_) | depot::Error::NoServers => FailureKind::Network,
             depot::Error::Io(io_err) => {
                 if is_storage_io_error(io_err) {
                     FailureKind::Storage
@@ -198,7 +255,7 @@ impl From<depot::Error> for Failure {
             }
         };
         Self {
-            message: error.to_string(),
+            message: custom_message.unwrap_or_else(|| error.to_string()),
             kind,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             storage: storage_opt,
@@ -290,5 +347,31 @@ mod classification_tests {
         let msg_storage = Failure::storage_message("unmounted sd".into());
         assert!(msg_storage.is_storage());
         assert!(msg_storage.preserves_verified_files());
+
+        let no_servers = Failure::from(depot::Error::NoEligibleServers {
+            cell_id: 47,
+            total_returned: 12,
+            https_only_filtered: 0,
+        });
+        assert_eq!(no_servers.kind, FailureKind::NoEligibleServers);
+        assert!(no_servers.is_resumable_hold());
+        assert!(no_servers.message.contains("No eligible Steam content servers"));
+        assert!(!no_servers.message.contains("Retrying on another server"));
+
+        let mrc_denied = Failure::from(depot::Error::ManifestRequestCodeDenied {
+            depot: 553421,
+            gid: 999,
+            eresult: 15,
+        });
+        assert_eq!(mrc_denied.kind, FailureKind::ManifestRequestCodeDenied);
+        assert!(mrc_denied.is_resumable_hold());
+        assert!(mrc_denied.message.contains("denied manifest access"));
+        assert!(mrc_denied.message.contains("EResult 15"));
+        assert!(!mrc_denied.message.contains("Retrying on another server"));
+
+        let paused = Failure::paused();
+        assert_eq!(paused.kind, FailureKind::Paused);
+        assert!(!paused.is_resumable_hold());
+        assert!(paused.preserves_verified_files());
     }
 }

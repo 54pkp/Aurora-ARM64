@@ -273,9 +273,34 @@ pub(crate) fn format_download_error(error: &str) -> String {
             return i18n::tr_dyn(&storage);
         }
     }
+    if lower.contains("no eligible") || lower.contains("no https content servers") {
+        return t!(
+            "No eligible Steam content servers available for your download region. Check your region or proxy settings and retry."
+        )
+        .to_owned();
+    }
+    if lower.contains("manifest request code") || lower.contains("denied manifest access") {
+        return t!(
+            "Steam denied manifest access for this depot. Check account ownership or retry later."
+        )
+        .to_owned();
+    }
+    if lower.contains("refused authorization")
+        || lower.contains("cdn authorization")
+        || lower.contains("403")
+        || lower.contains("401")
+        || lower.contains("forbidden")
+        || lower.contains("unauthorized")
+    {
+        return t!(
+            "Steam content server refused authorization (HTTP 403). Your partial progress is saved; retry when ready."
+        )
+        .to_owned();
+    }
     if lower.contains("http status")
         || lower.contains("http ")
         || lower.contains("cdn")
+        || lower.contains("no content servers")
         || lower.contains("connection refused")
         || lower.contains("connection reset")
         || lower.contains("connection closed")
@@ -291,7 +316,6 @@ pub(crate) fn format_download_error(error: &str) -> String {
         || lower.contains("certificate")
         || lower.contains("bad gateway")
         || lower.contains("service unavailable")
-        || lower.contains("forbidden")
         || lower.contains("server error")
         || lower.contains("reqwest")
         || lower.contains("hyper")
@@ -1752,6 +1776,7 @@ pub(crate) mod held_ui {
             Reason::ReleaseChanged => t!("Version changed or skipped. Check automatic updates or choose a new download.").to_string(),
             Reason::NotReady => t!("Check your connection, game access and pending file operations.").to_string(),
             Reason::Storage(text) => super::format_download_error(text),
+            Reason::Transfer(text) => super::format_download_error(text),
         }
     }
 
@@ -1783,7 +1808,14 @@ pub(crate) mod held_ui {
             Step::Idle => {
                 let reason = hold_reason(&row.reason);
                 let mut buttons = Vec::new();
-                if req.target.is_some() { buttons.push((Action::Review, t!("Review location"))); }
+                if req.target.is_some() {
+                    let primary = match &row.reason {
+                        Reason::Transfer(_) => t!("Retry / Resume"),
+                        Reason::Paused => t!("Resume"),
+                        _ => t!("Review location"),
+                    };
+                    buttons.push((Action::Review, primary));
+                }
                 buttons.push((Action::AskRemove, t!("Remove task")));
                 (reason, buttons)
             }
@@ -2305,5 +2337,26 @@ mod download_policy_tests {
         let perm = format_download_error("Permission denied (os error 13): /run/media/sd/SteamLibrary");
         assert_eq!(perm, t!("File permission denied. Check folder access rights."));
         assert!(!perm.contains("/run/media"));
+    }
+
+    #[test]
+    fn format_download_error_distinguishes_no_servers_mrc_denied_and_terminal_403() {
+        let no_servers = format_download_error(
+            "No eligible Steam content servers available for download region (cell 47, 12 returned).",
+        );
+        let mrc_denied = format_download_error(
+            "Steam denied manifest access for depot 553421 (EResult 15).",
+        );
+        let cdn_auth = format_download_error(
+            "Steam content server refused authorization (HTTP 403). Your partial progress is saved; retry when ready.",
+        );
+        let network = format_download_error("connection reset by peer");
+
+        assert_ne!(no_servers, network);
+        assert_ne!(mrc_denied, network);
+        assert_ne!(cdn_auth, network);
+        assert_ne!(no_servers, cdn_auth);
+        assert_ne!(mrc_denied, cdn_auth);
+        assert!(!cdn_auth.contains("Retrying on another server"));
     }
 }

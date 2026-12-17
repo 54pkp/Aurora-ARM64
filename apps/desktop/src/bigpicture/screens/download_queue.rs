@@ -682,4 +682,25 @@ mod tests {
         assert!(!deliberate(false, false, true, false, false));
         assert!(!deliberate(true, false, true, true, false));
     }
+
+    #[test]
+    fn detail_renders_distinct_root_causes_for_no_servers_mrc_denied_and_terminal_403() {
+        let no_servers = detail(
+            "No eligible Steam content servers available for download region (cell 47, 12 returned).",
+        );
+        let mrc_denied = detail(
+            "Steam denied manifest access for depot 553421 (EResult 15).",
+        );
+        let terminal_403 = detail(
+            "Steam content server refused authorization (HTTP 403). Your partial progress is saved; retry when ready.",
+        );
+        let network = detail("download failed: error sending request");
+
+        assert_ne!(no_servers, network);
+        assert_ne!(mrc_denied, network);
+        assert_ne!(terminal_403, network);
+        assert_ne!(no_servers, terminal_403);
+        assert_ne!(mrc_denied, terminal_403);
+        assert!(!terminal_403.contains("Retrying on another server"));
+    }
 }

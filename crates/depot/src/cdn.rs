@@ -8,7 +8,9 @@
 
 use crate::{Error, Result};
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::future::Future;
+use std::hash::{BuildHasher, Hasher};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -157,6 +159,12 @@ pub trait AuthTokenProvider: Send + Sync {
     fn token(&self, depot: u32, host: &str) -> TokenFuture;
 }
 
+pub type ServerRefreshFuture = Pin<Box<dyn Future<Output = std::result::Result<Vec<Server>, String>> + Send>>;
+
+pub trait ServerPoolRefresher: Send + Sync {
+    fn refresh(&self) -> ServerRefreshFuture;
+}
+
 #[derive(Debug, Clone)]
 struct CachedToken {
     query: String,
@@ -189,6 +197,10 @@ pub struct Cdn {
     preferred_host: Option<String>,
     requests: AtomicUsize,
     auth: Option<Arc<dyn AuthTokenProvider>>,
+    progress: Option<Arc<crate::install::Progress>>,
+    server_refresher: Option<Arc<dyn ServerPoolRefresher>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    last_server_refresh: Mutex<Option<Instant>>,
     tokens: Mutex<HashMap<(u32, String), CachedToken>>,
     token_locks: Mutex<HashMap<(u32, String), Arc<tokio::sync::Mutex<()>>>>,
     token_gen: AtomicU64,
@@ -201,6 +213,8 @@ pub struct Cdn {
     retry_backoff: Duration,
     #[cfg(test)]
     auth_cooldown_duration: Duration,
+    #[cfg(test)]
+    server_refresh_cooldown: Duration,
 }
 
 /// Servers that share the requests while being measured.
@@ -213,10 +227,19 @@ const SLOW_LEADER_BPS: f64 = 2.0 * 1_048_576.0;
 const MIN_SAMPLE: usize = 64 << 10;
 /// How long to bypass a `(depot, host)` pair after HTTP 401/403 persists past token refresh.
 const AUTH_COOLDOWN: Duration = Duration::from_secs(60);
+/// Minimum interval between mid-download `GetServersForSteamPipe` pool refreshes.
+const SERVER_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+/// Maximum duration honored from an HTTP `Retry-After` header.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// Canonical user-facing notice key when CDN authorization fails and Aurora
+/// Canonical notice key when CDN authorization fails mid-transfer and Aurora
 /// fails over to another content server.
 pub const CDN_AUTH_EXPIRED_NOTICE: &str = "CDN authorization expired. Retrying on another server…";
+
+/// Canonical terminal user-facing notice when all CDN servers refuse authorization
+/// (HTTP 401/403) and the download is paused/held for retry.
+pub const CDN_AUTH_TERMINAL_NOTICE: &str =
+    "Steam content server refused authorization (HTTP 403). Your partial progress is saved; retry when ready.";
 
 impl Error {
     /// Returns `true` when this error is an HTTP 401/403 CDN authorization rejection.
@@ -258,6 +281,52 @@ fn http_error(error: reqwest::Error) -> Error {
 
 fn access_denied(status: Option<reqwest::StatusCode>) -> bool {
     matches!(status, Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN))
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
+/// Compute exponential backoff `base_ms * 2^attempt` + jitter, honoring any
+/// explicit HTTP `Retry-After` duration on 429/503 responses.
+pub fn compute_backoff(
+    base_ms: u64,
+    attempt: usize,
+    jitter_seed: u64,
+    retry_after: Option<Duration>,
+) -> Duration {
+    if let Some(ra) = retry_after {
+        return ra.min(MAX_RETRY_AFTER);
+    }
+    if base_ms == 0 {
+        return Duration::ZERO;
+    }
+    let exp_ms = base_ms
+        .saturating_mul(1u64 << attempt.min(6))
+        .min(16_000);
+    let jitter_span = (exp_ms / 2).max(1);
+    let jitter_ms = jitter_seed % jitter_span;
+    Duration::from_millis(exp_ms.saturating_add(jitter_ms).min(24_000))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlSignal {
+    Cancelled,
+    Paused,
+}
+
+async fn wait_control(progress: &crate::install::Progress) -> ControlSignal {
+    loop {
+        if progress.cancel.load(Ordering::Acquire) {
+            return ControlSignal::Cancelled;
+        }
+        if progress.paused.load(Ordering::Acquire) {
+            return ControlSignal::Paused;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn format_auth_query(token: &str) -> Option<String> {
@@ -339,6 +408,10 @@ impl Cdn {
             preferred_host: None,
             requests: AtomicUsize::new(0),
             auth: None,
+            progress: None,
+            server_refresher: None,
+            refresh_lock: tokio::sync::Mutex::new(()),
+            last_server_refresh: Mutex::new(None),
             tokens: Mutex::new(HashMap::new()),
             token_locks: Mutex::new(HashMap::new()),
             token_gen: AtomicU64::new(0),
@@ -349,6 +422,8 @@ impl Cdn {
             retry_backoff: Duration::from_millis(250),
             #[cfg(test)]
             auth_cooldown_duration: AUTH_COOLDOWN,
+            #[cfg(test)]
+            server_refresh_cooldown: SERVER_REFRESH_COOLDOWN,
         }
     }
 
@@ -376,6 +451,47 @@ impl Cdn {
         self
     }
 
+    pub fn with_progress(mut self, progress: Arc<crate::install::Progress>) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
+    pub fn with_server_refresher(mut self, refresher: Arc<dyn ServerPoolRefresher>) -> Self {
+        self.server_refresher = Some(refresher);
+        self
+    }
+
+    /// Replace the active content-server pool (e.g. after a mid-download
+    /// `GetServersForSteamPipe` refresh), preserving any user-pinned
+    /// `preferred_host` at index 0.
+    pub fn replace_servers(&self, servers: Vec<Server>) -> usize {
+        let mut next: Vec<(Server, f64)> = servers
+            .into_iter()
+            .filter(|s| {
+                !s.use_as_proxy
+                    && valid_host(&s.host)
+                    && (s.vhost.is_empty() || valid_host(&s.vhost))
+            })
+            .map(|s| (s, 0.0))
+            .collect();
+        if next.is_empty() {
+            return 0;
+        }
+        sort_servers(&mut next);
+        if let Some(pref) = self.preferred_host.as_deref() {
+            if let Some(pos) = next
+                .iter()
+                .position(|(s, _)| s.host == pref || s.effective_vhost() == pref)
+            {
+                let entry = next.remove(pos);
+                next.insert(0, entry);
+            }
+        }
+        let count = next.len();
+        *lock_unpoisoned(&self.servers) = next;
+        count
+    }
+
     #[cfg(test)]
     fn new_http_for_test(servers: Vec<Server>) -> Self {
         let http = build_http_client(&ProxyConfig::Direct);
@@ -395,6 +511,10 @@ impl Cdn {
             preferred_host: None,
             requests: AtomicUsize::new(0),
             auth: None,
+            progress: None,
+            server_refresher: None,
+            refresh_lock: tokio::sync::Mutex::new(()),
+            last_server_refresh: Mutex::new(None),
             tokens: Mutex::new(HashMap::new()),
             token_locks: Mutex::new(HashMap::new()),
             token_gen: AtomicU64::new(0),
@@ -402,6 +522,7 @@ impl Cdn {
             force_http_for_test: true,
             retry_backoff: Duration::ZERO,
             auth_cooldown_duration: AUTH_COOLDOWN,
+            server_refresh_cooldown: Duration::ZERO,
         }
     }
 
@@ -415,14 +536,117 @@ impl Cdn {
         server.scheme()
     }
 
-    fn retry_delay(&self, attempt: usize) -> Duration {
+    fn retry_delay_for(&self, attempt: usize, retry_after: Option<Duration>) -> Duration {
+        let seed = RandomState::new().build_hasher().finish();
+        #[cfg(test)]
+        let base_ms = self.retry_backoff.as_millis() as u64;
+        #[cfg(not(test))]
+        let base_ms = 250u64;
+        compute_backoff(base_ms, attempt, seed, retry_after)
+    }
+
+    fn server_refresh_cooldown(&self) -> Duration {
         #[cfg(test)]
         {
-            self.retry_backoff.saturating_mul((attempt as u32) + 1)
+            self.server_refresh_cooldown
         }
         #[cfg(not(test))]
         {
-            Duration::from_millis(250 * (attempt as u64 + 1))
+            SERVER_REFRESH_COOLDOWN
+        }
+    }
+
+    async fn wait_while_paused(&self) -> Result<()> {
+        let Some(progress) = self.progress.as_ref() else {
+            return Ok(());
+        };
+        loop {
+            if progress.cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            if !progress.paused.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn run_controlled<T, F: Future<Output = T>>(
+        &self,
+        fut: F,
+    ) -> std::result::Result<T, ControlSignal> {
+        let Some(progress) = self.progress.as_ref() else {
+            return Ok(fut.await);
+        };
+        if progress.cancel.load(Ordering::Acquire) {
+            return Err(ControlSignal::Cancelled);
+        }
+        if progress.paused.load(Ordering::Acquire) {
+            return Err(ControlSignal::Paused);
+        }
+        tokio::select! {
+            biased;
+            sig = wait_control(progress) => Err(sig),
+            val = fut => Ok(val),
+        }
+    }
+
+    fn all_servers_in_cooldown(&self, depot: u32) -> bool {
+        let now = Instant::now();
+        let cooled: std::collections::HashSet<String> = {
+            let mut map = lock_unpoisoned(&self.auth_cooldown);
+            map.retain(|_, &mut exp| exp > now);
+            map.iter()
+                .filter_map(|((d, host), _)| (*d == depot).then(|| host.clone()))
+                .collect()
+        };
+        let servers = lock_unpoisoned(&self.servers);
+        !servers.is_empty() && servers.iter().all(|(s, _)| cooled.contains(s.auth_host()))
+    }
+
+    async fn try_refresh_servers(&self, depot: u32) -> Result<bool> {
+        let Some(refresher) = self.server_refresher.as_ref() else {
+            return Ok(false);
+        };
+        let _guard = match self.run_controlled(self.refresh_lock.lock()).await {
+            Ok(g) => g,
+            Err(ControlSignal::Cancelled) => return Err(Error::Cancelled),
+            Err(ControlSignal::Paused) => {
+                self.wait_while_paused().await?;
+                return Ok(false);
+            }
+        };
+        let cooldown = self.server_refresh_cooldown();
+        if let Some(last) = *lock_unpoisoned(&self.last_server_refresh) {
+            if last.elapsed() < cooldown {
+                return Ok(false);
+            }
+        }
+        let refreshed = match self.run_controlled(refresher.refresh()).await {
+            Ok(res) => res,
+            Err(ControlSignal::Cancelled) => return Err(Error::Cancelled),
+            Err(ControlSignal::Paused) => {
+                self.wait_while_paused().await?;
+                return Ok(false);
+            }
+        };
+        *lock_unpoisoned(&self.last_server_refresh) = Some(Instant::now());
+        match refreshed {
+            Ok(servers) if !servers.is_empty() => {
+                let count = self.replace_servers(servers);
+                if count > 0 {
+                    let mut map = lock_unpoisoned(&self.auth_cooldown);
+                    map.retain(|(d, _), _| *d != depot);
+                    tracing::info!(depot, count, "refreshed Steam content server pool mid-download");
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Ok(_) => Ok(false),
+            Err(e) => {
+                tracing::debug!(depot, detail = sanitize_log_detail(&e), "mid-download server pool refresh failed");
+                Ok(false)
+            }
         }
     }
 
@@ -589,6 +813,9 @@ impl Cdn {
     /// promoted to rank #1, and preserves any user-pinned `preferred_host` at
     /// index 0.
     pub async fn rank(&self) {
+        if self.wait_while_paused().await.is_err() {
+            return;
+        }
         let pinned_first = {
             let servers = lock_unpoisoned(&self.servers);
             self.preferred_host.as_ref().is_some_and(|pref| {
@@ -604,7 +831,7 @@ impl Cdn {
             .take(8)
             .map(|s| s.0.clone())
             .collect();
-        let mut timed: Vec<(Server, f64)> = futures_util::future::join_all(list.into_iter().map(|s| {
+        let probe_fut = futures_util::future::join_all(list.into_iter().map(|s| {
             let req = self.build_request(reqwest::Method::HEAD, &s, "/", None);
             async move {
                 let start = Instant::now();
@@ -623,8 +850,11 @@ impl Cdn {
                 };
                 (s, ms)
             }
-        }))
-        .await;
+        }));
+        let mut timed: Vec<(Server, f64)> = match self.run_controlled(probe_fut).await {
+            Ok(results) => results,
+            Err(_) => return,
+        };
         if !timed.is_empty() {
             timed.sort_by(|a, b| a.1.total_cmp(&b.1));
             tracing::info!("fastest content server: {} ({:.0} ms)", timed[0].0.host, timed[0].1);
@@ -752,8 +982,24 @@ impl Cdn {
     async fn get(&self, depot: u32, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
         let mut last = None;
         let mut tried: Vec<String> = Vec::new();
-        let max_attempts = self.server_count().clamp(1, 8);
-        for attempt in 0..max_attempts {
+        let initial_count = self.server_count();
+        if initial_count == 0 {
+            return Err(Error::NoServers);
+        }
+        let mut max_attempts = initial_count.clamp(3, 8);
+        let mut attempt = 0usize;
+        let mut refreshed_pool = false;
+        while attempt < max_attempts {
+            self.wait_while_paused().await?;
+            if !refreshed_pool && self.all_servers_in_cooldown(depot) {
+                if self.try_refresh_servers(depot).await? {
+                    refreshed_pool = true;
+                    tried.clear();
+                    attempt = 0;
+                    max_attempts = self.server_count().clamp(3, 8);
+                    continue;
+                }
+            }
             let s = self.pick_unvisited(depot, attempt, &tried)?;
             tried.push(s.host.clone());
             let auth_host = s.auth_host();
@@ -762,10 +1008,34 @@ impl Cdn {
                 Some((q, g)) => (Some(q), g),
                 None => (None, 0),
             };
-            let (server_err, immediate_failover) = loop {
+            let (server_err, immediate_failover, retry_after) = loop {
+                self.wait_while_paused().await?;
                 let req = self.build_request(reqwest::Method::GET, &s, path, auth_query.as_deref());
                 let start = Instant::now();
-                match req.send().await.and_then(|r| r.error_for_status()) {
+                let send_result = match self.run_controlled(req.send()).await {
+                    Ok(res) => res,
+                    Err(ControlSignal::Cancelled) => return Err(Error::Cancelled),
+                    Err(ControlSignal::Paused) => {
+                        self.wait_while_paused().await?;
+                        continue;
+                    }
+                };
+                let (resp_result, retry_after) = match send_result {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let ra = if matches!(
+                            status,
+                            reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        ) {
+                            parse_retry_after(resp.headers())
+                        } else {
+                            None
+                        };
+                        (resp.error_for_status(), ra)
+                    }
+                    Err(e) => (Err(e), None),
+                };
+                match resp_result {
                     Ok(mut r) => {
                         if r.content_length().is_some_and(|n| n > max_bytes as u64) {
                             return Err(Error::Format(format!("CDN response exceeds {} byte limit", max_bytes)));
@@ -773,23 +1043,33 @@ impl Cdn {
                         let cap = r.content_length().map(|n| (n as usize).min(max_bytes)).unwrap_or(0);
                         let mut buf = Vec::with_capacity(cap);
                         let mut stream_err = None;
+                        let mut paused_mid_stream = false;
                         loop {
-                            match r.chunk().await {
-                                Ok(Some(chunk)) => {
+                            match self.run_controlled(r.chunk()).await {
+                                Ok(Ok(Some(chunk))) => {
                                     if buf.len().saturating_add(chunk.len()) > max_bytes {
                                         return Err(Error::Format(format!("CDN response exceeds {} byte limit", max_bytes)));
                                     }
                                     buf.extend_from_slice(&chunk);
                                 }
-                                Ok(None) => break,
-                                Err(e) => {
+                                Ok(Ok(None)) => break,
+                                Ok(Err(e)) => {
                                     stream_err = Some(http_error(e));
+                                    break;
+                                }
+                                Err(ControlSignal::Cancelled) => return Err(Error::Cancelled),
+                                Err(ControlSignal::Paused) => {
+                                    paused_mid_stream = true;
                                     break;
                                 }
                             }
                         }
+                        if paused_mid_stream {
+                            self.wait_while_paused().await?;
+                            continue;
+                        }
                         if let Some(e) = stream_err {
-                            break (e, false);
+                            break (e, false, None);
                         } else {
                             self.clear_auth_cooldown(depot, auth_host);
                             self.record(&s.host, buf.len(), start.elapsed());
@@ -800,10 +1080,24 @@ impl Cdn {
                         if access_denied(e.status()) {
                             if !refreshed_token {
                                 refreshed_token = true;
-                                if let Some((fresh, fresh_gen)) = self
-                                    .refresh_token_singleflight(depot, auth_host, auth_query.as_deref(), token_gen)
+                                let refresh_res = match self
+                                    .run_controlled(self.refresh_token_singleflight(
+                                        depot,
+                                        auth_host,
+                                        auth_query.as_deref(),
+                                        token_gen,
+                                    ))
                                     .await
                                 {
+                                    Ok(val) => val,
+                                    Err(ControlSignal::Cancelled) => return Err(Error::Cancelled),
+                                    Err(ControlSignal::Paused) => {
+                                        self.wait_while_paused().await?;
+                                        refreshed_token = false;
+                                        continue;
+                                    }
+                                };
+                                if let Some((fresh, fresh_gen)) = refresh_res {
                                     auth_query = Some(fresh);
                                     token_gen = fresh_gen;
                                     continue;
@@ -820,16 +1114,35 @@ impl Cdn {
                                 has_token = auth_query.is_some(),
                                 "{CDN_AUTH_EXPIRED_NOTICE}"
                             );
-                            break (http_error(e), true);
+                            break (http_error(e), true, None);
                         }
-                        break (http_error(e), false);
+                        break (http_error(e), false, retry_after);
                     }
                 }
             };
             last = Some(server_err);
             self.demote(&s.host);
-            if attempt + 1 < max_attempts && !immediate_failover {
-                tokio::time::sleep(self.retry_delay(attempt)).await;
+            attempt += 1;
+            if attempt >= max_attempts && !refreshed_pool {
+                if self.try_refresh_servers(depot).await? {
+                    refreshed_pool = true;
+                    tried.clear();
+                    attempt = 0;
+                    max_attempts = self.server_count().clamp(3, 8);
+                    continue;
+                }
+            }
+            if attempt < max_attempts && (!immediate_failover || retry_after.is_some()) {
+                let delay = self.retry_delay_for(attempt - 1, retry_after);
+                if !delay.is_zero() {
+                    match self.run_controlled(tokio::time::sleep(delay)).await {
+                        Ok(()) => {}
+                        Err(ControlSignal::Cancelled) => return Err(Error::Cancelled),
+                        Err(ControlSignal::Paused) => {
+                            self.wait_while_paused().await?;
+                        }
+                    }
+                }
             }
         }
         Err(last.unwrap_or(Error::NoServers))
@@ -1282,5 +1595,118 @@ mod tests {
         let cdn = Cdn::new_http_for_test(vec![Server::simple("127.0.0.1:9", true, 0.0)]);
         let err = cdn.manifest(10, 20, 0).await.unwrap_err();
         assert!(matches!(err, Error::ManifestRequestCodeDenied { depot: 10, gid: 20, eresult: 0 }));
+    }
+
+    #[test]
+    fn compute_backoff_applies_exponential_jitter_and_honors_retry_after() {
+        let d0 = compute_backoff(250, 0, 0, None);
+        let d1 = compute_backoff(250, 1, 0, None);
+        let d2 = compute_backoff(250, 2, 0, None);
+        assert_eq!(d0, Duration::from_millis(250));
+        assert_eq!(d1, Duration::from_millis(500));
+        assert_eq!(d2, Duration::from_millis(1000));
+
+        // Nonzero jitter seed adds bounded jitter within [exp, 1.5*exp).
+        let j1 = compute_backoff(250, 1, 123, None);
+        assert!(j1 >= Duration::from_millis(500) && j1 < Duration::from_millis(750), "{j1:?}");
+
+        // Explicit Retry-After overrides exponential backoff and is capped at MAX_RETRY_AFTER.
+        assert_eq!(
+            compute_backoff(250, 0, 99, Some(Duration::from_secs(7))),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            compute_backoff(250, 0, 99, Some(Duration::from_secs(999))),
+            MAX_RETRY_AFTER
+        );
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "4".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(4)));
+        headers.insert(reqwest::header::RETRY_AFTER, "999".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(MAX_RETRY_AFTER));
+    }
+
+    #[tokio::test]
+    async fn single_server_pool_retries_up_to_three_times() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let host = spawn_mock_cdn(move |_| {
+            let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                (503, Vec::new())
+            } else {
+                (200, b"third-try-ok".to_vec())
+            }
+        })
+        .await;
+        let cdn = Cdn::new_http_for_test(vec![Server::simple(host, true, 0.0)]);
+        let data = cdn.chunk(10, &[0x11, 0x22]).await.unwrap();
+        assert_eq!(data, b"third-try-ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn paused_cdn_emits_zero_gets_until_resumed_and_cancel_aborts_immediately() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let host = spawn_mock_cdn(move |_| {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            (200, b"resumed-ok".to_vec())
+        })
+        .await;
+
+        let progress = Arc::new(crate::install::Progress::default());
+        progress.paused.store(true, Ordering::Release);
+        let cdn = Arc::new(
+            Cdn::new_http_for_test(vec![Server::simple(host, true, 0.0)])
+                .with_progress(progress.clone()),
+        );
+
+        let cdn_task = cdn.clone();
+        let handle = tokio::spawn(async move { cdn_task.chunk(11, &[0xaa]).await });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "must emit 0 CDN GETs while paused");
+
+        progress.paused.store(false, Ordering::Release);
+        let bytes = handle.await.unwrap().unwrap();
+        assert_eq!(bytes, b"resumed-ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Cancelling while paused returns Error::Cancelled immediately with 0 GETs.
+        progress.paused.store(true, Ordering::Release);
+        progress.cancel.store(true, Ordering::Release);
+        let err = cdn.chunk(11, &[0xbb]).await.unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn mid_download_server_refresh_recovers_after_all_servers_cooldown() {
+        let bad_host = spawn_mock_cdn(|_| (403, Vec::new())).await;
+        let fresh_host = spawn_mock_cdn(|_| (200, b"from-refreshed-pool".to_vec())).await;
+
+        struct MockRefresher {
+            calls: AtomicUsize,
+            fresh: String,
+        }
+        impl ServerPoolRefresher for MockRefresher {
+            fn refresh(&self) -> ServerRefreshFuture {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let fresh = self.fresh.clone();
+                Box::pin(async move { Ok(vec![Server::simple(fresh, true, 0.0)]) })
+            }
+        }
+
+        let refresher = Arc::new(MockRefresher {
+            calls: AtomicUsize::new(0),
+            fresh: fresh_host,
+        });
+        let cdn = Cdn::new_http_for_test(vec![Server::simple(bad_host, true, 0.0)])
+            .with_server_refresher(refresher.clone());
+
+        let data = cdn.chunk(33, &[0xde, 0xad]).await.unwrap();
+        assert_eq!(data, b"from-refreshed-pool");
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
     }
 }
