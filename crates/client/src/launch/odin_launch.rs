@@ -480,7 +480,8 @@ pub(super) fn diagnose_launch_error(error: &str) -> super::runtime_config::Launc
         ),
         _ if error.starts_with("The selected Proton version '")
             || error.starts_with("The Proton version '")
-            || error.starts_with("Selected compatibility tool '") =>
+            || error.starts_with("Selected compatibility tool '")
+            || error.starts_with("Saved compatibility tool ") =>
         {
             LaunchFailureDiagnostic::ordinary(
                 OrdinaryLaunchFault::MissingCompatTool,
