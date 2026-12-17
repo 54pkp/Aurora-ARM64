@@ -25,21 +25,13 @@ const MAX_FETCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_URL_BYTES: usize = 4096;
 #[allow(dead_code)]
 const MAX_PATH_BYTES: usize = 1024;
-#[allow(dead_code)]
 const MAX_PICKER_EXTENSIONS: usize = 64;
-#[allow(dead_code)]
 const MAX_PICKER_EXTENSION_LEN: usize = 32;
-#[allow(dead_code)]
 const MAX_BACKEND_ARGS: usize = 16;
-#[allow(dead_code)]
 const MAX_BACKEND_ARGS_BYTES: usize = 64 * 1024;
-#[allow(dead_code)]
 const MAX_COLLECTION_NAME_CHARS: usize = 128;
-#[allow(dead_code)]
 const MAX_COLLECTION_SYNC_APPS: usize = 4096;
-#[allow(dead_code)]
 const MAX_COLLECTION_SYNC_RAW_APPS: usize = 8192;
-#[allow(dead_code)]
 const MAX_STREAM_ID: u64 = (1u64 << 53) - 1;
 
 /// Shared `reqwest::Client` reused across Decky host `fetchNoCors` requests so
@@ -416,7 +408,6 @@ pub(super) struct FilePickerRequest {
     pub max_depth: Option<u8>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LoopbackFetchRequest {
     pub url: String,
@@ -425,7 +416,6 @@ pub(super) struct LoopbackFetchRequest {
     pub body: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DeckyBackendRequest {
     pub route: String,
@@ -433,7 +423,6 @@ pub(super) struct DeckyBackendRequest {
     pub requires_confirmation: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CollectionSyncRequest {
     pub name: String,
@@ -492,7 +481,6 @@ fn validate_http_url(raw: &str, block_loader_port: bool) -> Result<String, Servi
     Ok(trimmed.to_owned())
 }
 
-#[allow(dead_code)]
 fn path_within_prefix(path: &str, prefix: &str) -> bool {
     let base = prefix.trim_end_matches('/');
     !base.is_empty()
@@ -500,7 +488,6 @@ fn path_within_prefix(path: &str, prefix: &str) -> bool {
             || (path.starts_with(base) && path.as_bytes().get(base.len()) == Some(&b'/')))
 }
 
-#[allow(dead_code)]
 fn contains_forbidden_steam_config_segment(normalized_lower: &str) -> bool {
     for segment in ["/.local/share/steam/config", "/.steam/steam/config"] {
         if let Some(idx) = normalized_lower.find(segment) {
@@ -513,7 +500,6 @@ fn contains_forbidden_steam_config_segment(normalized_lower: &str) -> bool {
     normalized_lower.ends_with(".vdf")
 }
 
-#[allow(dead_code)]
 fn default_picker_home() -> String {
     if let Ok(home) = std::env::var("HOME") {
         let trimmed = home.trim();
@@ -556,7 +542,6 @@ fn validate_picker_path(raw: &str) -> Result<String, ServiceError> {
     Ok(trimmed.to_owned())
 }
 
-#[allow(dead_code)]
 fn parse_optional_bool(
     obj: &serde_json::Map<String, Value>,
     snake: &str,
@@ -570,7 +555,6 @@ fn parse_optional_bool(
     }
 }
 
-#[allow(dead_code)]
 fn parse_http_method_headers_body(
     obj: &serde_json::Map<String, Value>,
 ) -> Result<(String, Vec<(String, String)>, Option<String>), ServiceError> {
@@ -634,7 +618,6 @@ fn parse_http_method_headers_body(
     Ok((method, headers, body))
 }
 
-#[allow(dead_code)]
 fn parse_stream_id(obj: &serde_json::Map<String, Value>) -> Result<u64, ServiceError> {
     let id = obj
         .get("stream_id")
@@ -647,7 +630,6 @@ fn parse_stream_id(obj: &serde_json::Map<String, Value>) -> Result<u64, ServiceE
     Ok(id)
 }
 
-#[allow(dead_code)]
 fn parse_loopback_request(obj: &serde_json::Map<String, Value>) -> Result<LoopbackFetchRequest, ServiceError> {
     let raw_url = obj.get("url").and_then(Value::as_str).ok_or(ServiceError::InvalidArgs)?;
     let target = parse_loopback_target(raw_url).map_err(|err| match err {
@@ -666,7 +648,6 @@ fn parse_loopback_request(obj: &serde_json::Map<String, Value>) -> Result<Loopba
     })
 }
 
-#[allow(dead_code)]
 fn parse_decky_backend_call(obj: &serde_json::Map<String, Value>) -> Result<DeckyBackendRequest, ServiceError> {
     let route = obj
         .get("route")
@@ -702,7 +683,6 @@ fn parse_decky_backend_call(obj: &serde_json::Map<String, Value>) -> Result<Deck
     })
 }
 
-#[allow(dead_code)]
 fn has_disallowed_control_or_bidi(s: &str) -> bool {
     s.chars().any(|c| {
         c.is_control()
@@ -717,7 +697,6 @@ fn has_disallowed_control_or_bidi(s: &str) -> bool {
     })
 }
 
-#[allow(dead_code)]
 fn parse_collection_sync_local(
     obj: &serde_json::Map<String, Value>,
 ) -> Result<CollectionSyncRequest, ServiceError> {

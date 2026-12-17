@@ -154,41 +154,6 @@ impl Panel {
     // Returning to the picker requires a fresh, explicit user selection.
     #[cfg(target_arch = "aarch64")]
     pub(super) fn revoke_view(&mut self, section: &mut SectionState) -> bool {
-        let active_skin = rows
-            .ui
-            .ctx()
-            .data(|d| {
-                d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
-            })
-            .unwrap_or_default();
-        let ui_scale_pct = if f.app.prefs.bigpicture_scale.is_finite() && f.app.prefs.bigpicture_scale > 0.0 {
-            (f.app.prefs.bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
-        } else {
-            100
-        };
-        let live_theme_css = theme_bridge::DeckyVisualPrefs::from_active_skin(
-            active_skin,
-            f.app.prefs.bigpicture_instant_menus,
-            f.app.prefs.fps_high_contrast,
-            ui_scale_pct,
-        )
-        .render_css_variables();
-        let live_lock_screen = rows
-            .ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(Id::unique(native_modal::LOCK_SCREEN_CTX_KEY)))
-            .unwrap_or(self.lock_screen_active);
-        rows.ui.ctx().data_mut(|d| {
-            d.insert_temp(Id::unique(native_modal::HUB_CTX_KEY), self.native_modals.clone());
-            d.insert_temp(Id::unique(native_modal::LIVE_THEME_CTX_KEY), live_theme_css.clone());
-            d.insert_temp(Id::unique(native_modal::LIVE_LOCK_CTX_KEY), live_lock_screen);
-        });
-        if let Some(msg) = self.native_modals.take_status_toast() {
-            self.status_toast = Some((msg, Instant::now() + Duration::from_secs(4)));
-        }
-        if self.status_toast.is_some_and(|(_, until)| Instant::now() >= until) {
-            self.status_toast = None;
-        }
         if self.management.is_open() {
             self.cancel();
             *section = SectionState::default();
@@ -214,7 +179,6 @@ impl Panel {
         }
     }
 
-    #[allow(dead_code)]
     pub(super) fn set_lock_screen_active(&mut self, active: bool) {
         self.lock_screen_active = active;
     }
@@ -652,41 +616,6 @@ impl Panel {
     }
 
     pub(super) fn subpage_default_focus(&self) -> Option<Id> {
-        let active_skin = rows
-            .ui
-            .ctx()
-            .data(|d| {
-                d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
-            })
-            .unwrap_or_default();
-        let ui_scale_pct = if f.app.prefs.bigpicture_scale.is_finite() && f.app.prefs.bigpicture_scale > 0.0 {
-            (f.app.prefs.bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
-        } else {
-            100
-        };
-        let live_theme_css = theme_bridge::DeckyVisualPrefs::from_active_skin(
-            active_skin,
-            f.app.prefs.bigpicture_instant_menus,
-            f.app.prefs.fps_high_contrast,
-            ui_scale_pct,
-        )
-        .render_css_variables();
-        let live_lock_screen = rows
-            .ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(Id::unique(native_modal::LOCK_SCREEN_CTX_KEY)))
-            .unwrap_or(self.lock_screen_active);
-        rows.ui.ctx().data_mut(|d| {
-            d.insert_temp(Id::unique(native_modal::HUB_CTX_KEY), self.native_modals.clone());
-            d.insert_temp(Id::unique(native_modal::LIVE_THEME_CTX_KEY), live_theme_css.clone());
-            d.insert_temp(Id::unique(native_modal::LIVE_LOCK_CTX_KEY), live_lock_screen);
-        });
-        if let Some(msg) = self.native_modals.take_status_toast() {
-            self.status_toast = Some((msg, Instant::now() + Duration::from_secs(4)));
-        }
-        if self.status_toast.is_some_and(|(_, until)| Instant::now() >= until) {
-            self.status_toast = None;
-        }
         if self.management.is_open() {
             Some(self.management.default_focus())
         } else if self.detail.is_some() {
@@ -786,7 +715,7 @@ fn condition_error_text(condition: loader::standard::LoaderCondition) -> &'stati
 
 pub(super) const MIN_RECONNECT_BUTTON_HEIGHT: f32 = 44.0;
 
-pub(super) const fn is_recoverable_failure(failure: Failure) -> bool {
+const fn is_recoverable_failure(failure: Failure) -> bool {
     matches!(
         failure,
         Failure::Busy

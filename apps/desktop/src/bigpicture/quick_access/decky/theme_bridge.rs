@@ -343,6 +343,7 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
 /// - Strictly bounded DOM scan (`MAX_SCAN_NODES = 512`) so large plugin trees
 ///   cannot stall the renderer.
 /// - Idempotent installation under `window.__auroraDeckyFocusBridge`.
+#[cfg(test)]
 const GAMEPAD_FOCUS_POLYFILL_JS: &str = r#"(() => {
   "use strict";
   if (window.__auroraDeckyFocusBridge) {
@@ -499,6 +500,7 @@ const GAMEPAD_FOCUS_POLYFILL_JS: &str = r#"(() => {
 "#;
 
 /// Returns the deterministic, strictly bounded gamepad focus walker JS polyfill.
+#[cfg(test)]
 pub const fn generate_gamepad_focus_polyfill_js() -> &'static str {
     GAMEPAD_FOCUS_POLYFILL_JS
 }

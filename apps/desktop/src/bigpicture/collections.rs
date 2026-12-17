@@ -244,7 +244,6 @@ fn validate_local_shelf_upsert<'a>(
 
 /// Upserts a collection strictly inside Aurora's local Shelf (`collections.json`).
 /// NEVER reads or mutates Steam VDFs.
-#[allow(dead_code)]
 pub(crate) fn upsert_local_shelf_collection(
     owner: model::SteamId,
     name: &str,

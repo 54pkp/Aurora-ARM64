@@ -1554,33 +1554,6 @@ fn runtime_bridge_ok(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run(
-    plugin: Plugin,
-    info: Value,
-    preview: Option<super::super::collection_preview::Preview>,
-    fixture: bool,
-    bridge_ok: bool,
-    size: [u32; 2],
-    actions: mpsc::Receiver<Action>,
-    client: &Client,
-    owner: Option<u64>,
-) -> R<()> {
-    run_with_hooks(
-        plugin,
-        info,
-        preview,
-        fixture,
-        bridge_ok,
-        size,
-        actions,
-        client,
-        owner,
-        RuntimeHooks::default(),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_with_hooks(
     plugin: Plugin,
     info: Value,
@@ -2531,7 +2504,11 @@ async fn serve<'a>(
                                                 "body": resp.body,
                                             })
                                         })
-                                        .map_err(|_| {
+                                        .map_err(|err| {
+                                            tracing::debug!(
+                                                code = err.redacted_code(),
+                                                "decky loopback_fetch blocked"
+                                            );
                                             CallError::Service(t!("Loopback daemon request blocked by safety policy."))
                                         });
                                     (id, res)
@@ -2571,7 +2548,11 @@ async fn serve<'a>(
                                     )
                                     .await?;
                                 }
-                                Err(_) => {
+                                Err(err) => {
+                                    tracing::debug!(
+                                        code = err.redacted_code(),
+                                        "decky loopback_stream_open blocked"
+                                    );
                                     reply(write, id, Err(t!("Loopback daemon request blocked by safety policy.")))
                                         .await?;
                                 }

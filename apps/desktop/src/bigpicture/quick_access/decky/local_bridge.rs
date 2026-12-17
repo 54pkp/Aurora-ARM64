@@ -42,27 +42,16 @@ const MIN_UNPRIVILEGED_PORT: u16 = 1024;
 #[allow(dead_code)]
 const MAX_TREE_DEPTH: usize = 32;
 
-#[allow(dead_code)]
 pub(super) const MAX_HTTP_STREAMS_PER_VIEW: usize = 8;
-#[allow(dead_code)]
 pub(super) const MAX_HTTP_CHUNK_BYTES: usize = 32 * 1024;
-#[allow(dead_code)]
 const MAX_ONESHOT_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-#[allow(dead_code)]
 const MAX_HTTP_REQUEST_BODY_BYTES: usize = 1024 * 1024;
-#[allow(dead_code)]
 const MAX_HTTP_HEADERS: usize = 64;
-#[allow(dead_code)]
 const MAX_HEADER_NAME_BYTES: usize = 128;
-#[allow(dead_code)]
 const MAX_HEADER_VALUE_BYTES: usize = 4096;
-#[allow(dead_code)]
 const MAX_STREAM_CHUNKS_PER_SEC: u32 = 256;
-#[allow(dead_code)]
 const MAX_STREAM_BYTES_PER_SEC: usize = 4 * 1024 * 1024;
-#[allow(dead_code)]
 const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-#[allow(dead_code)]
 const STREAM_OPEN_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[allow(dead_code)]
@@ -123,7 +112,6 @@ pub(super) enum LoopbackVerifyError {
 impl LoopbackVerifyError {
     /// Short redacted error code safe for logs and JS bridge replies.
     /// Never includes URLs, headers, tokens, or daemon payloads.
-    #[allow(dead_code)]
     pub(super) fn redacted_code(self) -> &'static str {
         match self {
             Self::InvalidUrl => "invalid_url",
@@ -144,7 +132,6 @@ impl LoopbackVerifyError {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LoopbackHttpRequest {
     pub url: String,
@@ -153,7 +140,6 @@ pub(super) struct LoopbackHttpRequest {
     pub body: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LoopbackHttpResponse {
     pub status: u16,
@@ -162,7 +148,6 @@ pub(super) struct LoopbackHttpResponse {
     pub body: String,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LoopbackStreamEvent {
     Chunk { stream_id: u64, data: String },
@@ -191,7 +176,6 @@ pub(super) fn loopback_http_client() -> Option<&'static reqwest::Client> {
 /// Uses a bounded connect timeout (`5s`) with no total read timeout; streams
 /// are strictly bounded by per-chunk caps, rate limiting, and explicit abort
 /// handles owned by [`LoopbackHttpStreams`].
-#[allow(dead_code)]
 pub(super) fn loopback_stream_client() -> Option<&'static reqwest::Client> {
     static STREAM_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     STREAM_CLIENT
@@ -502,7 +486,6 @@ pub(super) fn verify_loopback_target(
 
 /// Returns `true` for HTTP header names that may carry secrets/credentials and
 /// must be redacted from logs, diagnostics, and untrusted reflections.
-#[allow(dead_code)]
 pub(super) fn is_sensitive_header(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
@@ -519,7 +502,7 @@ pub(super) fn is_sensitive_header(name: &str) -> bool {
 
 /// Returns a copy of `headers` with sensitive credential values replaced by
 /// `"[REDACTED]"`. Safe for diagnostic/error inspection.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn redact_http_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
@@ -533,7 +516,6 @@ pub(super) fn redact_http_headers(headers: &[(String, String)]) -> Vec<(String, 
         .collect()
 }
 
-#[allow(dead_code)]
 fn parse_loopback_http_target(raw: &str) -> Result<LoopbackTarget, LoopbackVerifyError> {
     let target = parse_loopback_target(raw)?;
     if target.scheme != LoopbackScheme::Http {
@@ -542,7 +524,6 @@ fn parse_loopback_http_target(raw: &str) -> Result<LoopbackTarget, LoopbackVerif
     Ok(target)
 }
 
-#[allow(dead_code)]
 fn parse_http_method(raw: &str) -> Result<reqwest::Method, LoopbackVerifyError> {
     match raw.trim().to_ascii_uppercase().as_str() {
         "" | "GET" => Ok(reqwest::Method::GET),
@@ -555,7 +536,6 @@ fn parse_http_method(raw: &str) -> Result<reqwest::Method, LoopbackVerifyError> 
     }
 }
 
-#[allow(dead_code)]
 fn format_loopback_endpoint(target: &LoopbackTarget) -> String {
     let host = if target.host == "::1" {
         "[::1]"
@@ -565,7 +545,6 @@ fn format_loopback_endpoint(target: &LoopbackTarget) -> String {
     format!("http://{host}:{}{}", target.port, target.path)
 }
 
-#[allow(dead_code)]
 fn build_http_request(
     client: &reqwest::Client,
     target: &LoopbackTarget,
@@ -618,7 +597,6 @@ fn build_http_request(
     Ok(builder)
 }
 
-#[allow(dead_code)]
 fn collect_response_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (name, value) in headers.iter() {
@@ -643,7 +621,6 @@ fn collect_response_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String
 /// `<= MAX_HTTP_CHUNK_BYTES`, preserving incomplete multi-byte UTF-8 sequences
 /// in `pending` across chunk boundaries and replacing genuinely invalid bytes
 /// with U+FFFD.
-#[allow(dead_code)]
 fn decode_utf8_chunks(pending: &mut Vec<u8>, input: &[u8], max_chunk_bytes: usize) -> Vec<String> {
     let max_chunk_bytes = max_chunk_bytes.max(4);
     let mut out = Vec::new();
@@ -698,7 +675,6 @@ fn decode_utf8_chunks(pending: &mut Vec<u8>, input: &[u8], max_chunk_bytes: usiz
     out
 }
 
-#[allow(dead_code)]
 struct ActiveHttpStream {
     abort: tokio::task::AbortHandle,
     tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
@@ -709,7 +685,6 @@ struct ActiveHttpStream {
 ///
 /// Tracks up to [`MAX_HTTP_STREAMS_PER_VIEW`] active abort handles and aborts
 /// all in-flight streams cleanly on [`Drop`].
-#[allow(dead_code)]
 pub(super) struct LoopbackHttpStreams {
     active: BTreeMap<u64, ActiveHttpStream>,
 }
@@ -727,19 +702,16 @@ impl Drop for LoopbackHttpStreams {
 }
 
 impl LoopbackHttpStreams {
-    #[allow(dead_code)]
     pub(super) fn new() -> Self {
         Self {
             active: BTreeMap::new(),
         }
     }
 
-    #[allow(dead_code)]
     fn reap_finished(&mut self) {
         self.active.retain(|_, entry| !entry.abort.is_finished());
     }
 
-    #[allow(dead_code)]
     pub(super) fn active_count(&mut self) -> usize {
         self.reap_finished();
         self.active.len()
@@ -747,7 +719,6 @@ impl LoopbackHttpStreams {
 
     /// Execute a single bounded (`<= 4 MiB`) loopback HTTP request against a
     /// procfs-verified same-UID loopback listener (`port >= 1024 && port != 1337`).
-    #[allow(dead_code)]
     pub(super) async fn execute_oneshot(
         req: &LoopbackHttpRequest,
     ) -> Result<LoopbackHttpResponse, LoopbackVerifyError> {
@@ -794,18 +765,17 @@ impl LoopbackHttpStreams {
     /// same-UID loopback listener. Returns response status/headers immediately
     /// and forwards bounded (`<= 32 KiB`) UTF-8 chunks onto `tx`, guaranteeing a
     /// terminal [`LoopbackStreamEvent::Closed`] on EOF, error, or cancellation.
-    #[allow(dead_code)]
     pub(super) async fn open_stream(
         &mut self,
         stream_id: u64,
         req: LoopbackHttpRequest,
         tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
     ) -> Result<LoopbackHttpResponse, LoopbackVerifyError> {
-        self.reap_finished();
+        let active = self.active_count();
         if stream_id == 0 || self.active.contains_key(&stream_id) {
             return Err(LoopbackVerifyError::InvalidUrl);
         }
-        if self.active.len() >= MAX_HTTP_STREAMS_PER_VIEW {
+        if active >= MAX_HTTP_STREAMS_PER_VIEW {
             return Err(LoopbackVerifyError::TooManyStreams);
         }
 
@@ -905,7 +875,6 @@ impl LoopbackHttpStreams {
         })
     }
 
-    #[allow(dead_code)]
     pub(super) fn close_stream(&mut self, stream_id: u64) -> bool {
         let Some(entry) = self.active.remove(&stream_id) else {
             return false;
@@ -921,7 +890,6 @@ impl LoopbackHttpStreams {
         true
     }
 
-    #[allow(dead_code)]
     pub(super) fn close_all(&mut self) {
         let entries = std::mem::take(&mut self.active);
         for (stream_id, entry) in entries {
@@ -943,11 +911,11 @@ impl LoopbackHttpStreams {
         abort: tokio::task::AbortHandle,
         tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
     ) -> Result<(), LoopbackVerifyError> {
-        self.reap_finished();
+        let active = self.active_count();
         if stream_id == 0 || self.active.contains_key(&stream_id) {
             return Err(LoopbackVerifyError::InvalidUrl);
         }
-        if self.active.len() >= MAX_HTTP_STREAMS_PER_VIEW {
+        if active >= MAX_HTTP_STREAMS_PER_VIEW {
             return Err(LoopbackVerifyError::TooManyStreams);
         }
         self.active.insert(stream_id, ActiveHttpStream { abort, tx });

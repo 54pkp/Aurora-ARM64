@@ -11,9 +11,7 @@ use std::sync::OnceLock;
 const MAX_PREVIEW_CANDIDATES: usize = 64;
 #[allow(dead_code)]
 const MAX_PROJECTED_COLLECTIONS: usize = 256;
-#[allow(dead_code)]
 const MAX_COLLECTION_NAME_CHARS: usize = 128;
-#[allow(dead_code)]
 const MAX_CANDIDATE_APPS: usize = 4096;
 #[allow(dead_code)]
 const MAX_CATEGORY_LEN: usize = 64;
