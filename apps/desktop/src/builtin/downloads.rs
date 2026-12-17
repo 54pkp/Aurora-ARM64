@@ -251,6 +251,59 @@ pub struct Downloads {
 /// Seconds of speed history the graph shows.
 const HISTORY: usize = 120;
 
+/// Translate raw download, network, HTTP/CDN, or filesystem error strings into
+/// localized, path-redacted user messages.
+pub(crate) fn format_download_error(error: &str) -> String {
+    let trimmed = error.trim();
+    if trimmed.is_empty() {
+        return t!("The last download did not finish.").to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "cancelled"
+        || lower == "canceled"
+        || lower == "download canceled."
+        || lower == "download cancelled."
+    {
+        return t!("Download canceled.").to_owned();
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let storage = super::library::install_storage::failure(trimmed);
+        if storage != trimmed {
+            return i18n::tr_dyn(&storage);
+        }
+    }
+    if lower.contains("http status")
+        || lower.contains("http ")
+        || lower.contains("cdn")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("etimedout")
+        || lower.contains("dns")
+        || lower.contains("lookup address")
+        || lower.contains("network")
+        || lower.contains("unreachable")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("bad gateway")
+        || lower.contains("service unavailable")
+        || lower.contains("forbidden")
+        || lower.contains("server error")
+        || lower.contains("reqwest")
+        || lower.contains("hyper")
+        || lower.contains("eof while")
+        || lower.contains("broken pipe")
+    {
+        t!("Download failed due to a network or server error.").to_owned()
+    } else {
+        super::library::format_generic_io_error(trimmed)
+    }
+}
+
 fn is_running(d: &model::DownloadStatus) -> bool {
     !matches!(
         d.phase,
@@ -1011,7 +1064,7 @@ impl Downloads {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         let detail = held_ui::failure_detail(e);
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        let detail = i18n::tr_dyn(e);
+                        let detail = format_download_error(e);
                         ui.label(w::text(detail, 12.5, t.danger));
                     } else if failed {
                         ui.label(w::text(t!("Failed"), 12.5, t.danger));
@@ -1692,24 +1745,18 @@ pub(crate) mod held_ui {
             Reason::Saved => t!("Waiting for the library or automatic downloads").to_string(),
             Reason::PausedFailure(reason) => {
                 let text = t!("Download failed while paused. Review before resuming.");
-                reason.as_ref().map_or_else(|| text.to_owned(), |r| format!("{}  {}", text, install_storage::failure(r)))
+                reason.as_ref().map_or_else(|| text.to_owned(), |r| format!("{}  {}", text, super::format_download_error(r)))
             }
             Reason::Paused => t!("Paused").to_string(),
             Reason::Legacy => t!("Original location unverified. Remove this task and choose a library again.").to_string(),
             Reason::ReleaseChanged => t!("Version changed or skipped. Check automatic updates or choose a new download.").to_string(),
             Reason::NotReady => t!("Check your connection, game access and pending file operations.").to_string(),
-            Reason::Storage(text) => install_storage::failure(text),
+            Reason::Storage(text) => super::format_download_error(text),
         }
     }
 
     pub(crate) fn failure_detail(error: &str) -> String {
-        match error.trim() {
-            "" => t!("The last download did not finish.").to_owned(),
-            s if s.eq_ignore_ascii_case("cancelled") || s.eq_ignore_ascii_case("canceled") => {
-                t!("Download canceled.").to_owned()
-            }
-            reason => i18n::tr_dyn(&install_storage::failure(reason)),
-        }
+        super::format_download_error(error)
     }
 
     #[test]
@@ -2237,5 +2284,26 @@ mod download_policy_tests {
         assert!(fin_sum.exit_safety(true).requires_confirmation());
         assert_eq!(fin_sum.primary_app, Some(55));
         assert_eq!(fin_sum.speed_card_message(), Some(t!("Finishing…")));
+    }
+
+    #[test]
+    fn c05_05_format_download_error_translates_network_timeout_permission_and_cancelled() {
+        assert_eq!(format_download_error("  "), t!("The last download did not finish."));
+        for raw in ["cancelled", "canceled", "Download canceled.", "Download cancelled."] {
+            assert_eq!(format_download_error(raw), t!("Download canceled."));
+        }
+        for raw in [
+            "connection reset by peer",
+            "dns error: failed to lookup address information",
+            "reqwest::Error: request timed out",
+            "TLS handshake error: invalid certificate",
+            "CDN server error 502 Bad Gateway",
+        ] {
+            let out = format_download_error(raw);
+            assert_eq!(out, t!("Download failed due to a network or server error."), "raw={raw}");
+        }
+        let perm = format_download_error("Permission denied (os error 13): /run/media/sd/SteamLibrary");
+        assert_eq!(perm, t!("File permission denied. Check folder access rights."));
+        assert!(!perm.contains("/run/media"));
     }
 }

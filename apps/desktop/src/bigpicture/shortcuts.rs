@@ -721,7 +721,10 @@ pub(super) fn games(
                 with_library(f.app, f.actions, |lib, ctx| {
                     match apply_cover_update(lib, row.key, Some(&raw)) {
                         Ok(_) => ctx.toast(t!("Custom cover updated.")),
-                        Err(err) => ctx.toast(i18n::tr_dyn(err)),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Failed to update shortcut custom cover");
+                            ctx.toast(crate::builtin::library::format_generic_io_error(err));
+                        }
                     }
                 });
                 ui.ctx().request_repaint();
@@ -730,7 +733,10 @@ pub(super) fn games(
             with_library(f.app, f.actions, |lib, ctx| {
                 match apply_cover_update(lib, row.key, None) {
                     Ok(_) => ctx.toast(t!("Custom cover cleared.")),
-                    Err(err) => ctx.toast(i18n::tr_dyn(err)),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed to clear shortcut custom cover");
+                        ctx.toast(crate::builtin::library::format_generic_io_error(err));
+                    }
                 }
             });
             bp.focus.current = Some(row.key);
@@ -744,6 +750,7 @@ pub(super) fn games(
         } else if clicked && !row.running && viewer != 0 {
             with_library(f.app, f.actions, |lib, ctx| {
                 if let Err(error) = lib.request_shortcut(row.key, ui.ctx(), ctx) {
+                    tracing::warn!(error = %error, "Big Picture shortcut launch failed");
                     ctx.toast(shortcut_error(&error));
                 }
             });
