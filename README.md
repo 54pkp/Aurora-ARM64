@@ -34,21 +34,21 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 
 ### Feature acceptance
 
-**Feature checks passed: 588/842 (69.8%).** 26 failed, 196 blocked, 32 untested. 3 unsupported checks are excluded.
+**Feature checks passed: 597/842 (70.9%).** 17 failed, 196 blocked, 32 untested. 3 unsupported checks are excluded.
 
 | Module | In scope | Passed | Failed | Blocked | Untested | Excluded |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Builds, sessions and rollback | 41 | 37 | 1 | 3 | 0 | 0 |
 | Wayland, direct scanout and HDR | 108 | 92 | 4 | 7 | 5 | 0 |
-| Accounts, offline mode and Chinese support | 84 | 75 | 2 | 7 | 0 | 0 |
-| Home, library and installation | 97 | 79 | 2 | 15 | 1 | 0 |
+| Accounts, offline mode and Chinese support | 84 | 77 | 0 | 7 | 0 | 0 |
+| Home, library and installation | 97 | 80 | 1 | 15 | 1 | 0 |
 | Game launch, overlay and cloud saves | 112 | 81 | 4 | 23 | 4 | 3 |
 | Controllers and in-game keyboard | 40 | 25 | 2 | 9 | 4 | 0 |
-| System controls, performance and suspend | 82 | 62 | 3 | 15 | 2 | 0 |
+| System controls, performance and suspend | 82 | 64 | 1 | 15 | 2 | 0 |
 | Store, social features and community | 79 | 65 | 2 | 12 | 0 | 0 |
-| Decky Loader and plugin UI host | 40 | 34 | 1 | 5 | 0 | 0 |
-| Plugin features and interoperability | 159 | 38 | 5 | 100 | 16 | 0 |
-| **Total** | 842 | 588 | 26 | 196 | 32 | 3 |
+| Decky Loader and plugin UI host | 40 | 35 | 0 | 5 | 0 | 0 |
+| Plugin features and interoperability | 159 | 41 | 2 | 100 | 16 | 0 |
+| **Total** | 842 | 597 | 17 | 196 | 32 | 3 |
 
 [Feature evidence](docs/odin3-features.zh-CN.md) tracks the latest documented result across builds. Each in-scope check counts once. A saved setting and its effect in a running game are separate checks. Scenario verdicts remain independent.
 

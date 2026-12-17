@@ -52,6 +52,15 @@
 | 商店和社交 | N01.09、N02.04、N04.08、N07.06 | 愿望单详情、返回退出激活框、表情、挂单加载 |
 | 插件 | D03.04、P02c.01、P04a.01、P05a.02、P06d.01、P08.01、P09a.03 | 许可轮询、服务连接、图层上报、收藏预览与状态刷新 |
 
+## 2026-12-17 第二十八轮实体屏历史失败复测
+
+继续在 `72bfdab`（`kwin_wayland` 120 Hz `DSI-1`，双保活锁 `5988`/`7518` 稳定在线）上复验 15 项历史失败条目，实机转绿 **9 项（`588 -> 597/842`，`70.9%`，失败项 `26 -> 17`）**，并定位 1 处高价值 ARM64 Proton/FEX 实机根因；全轮 7/7 Steam VDF、15/15 `TUNIC`、2/2 `VVVVVV`、8/8 `Megabonk`、2/2 `~/.steam/sdk64/` SHA-256 100% 一致，`/run/vela-npu/power/` 零写入，`decky-grants` 保持 `"records":[]`，`perf_profiles.json` 已还原，`ZERO_PANEL_DPU_ERRORS`、`CLEAN_NO_TMP_R28`、`ZERO_RESIDUAL_TEST_PROCS`：
+
+- **性能变量与单游戏覆盖（S04.10、S04.03）**：实屏切换 `TUNIC`/`VVVVVV` `使用单游戏配置` 并验证 `perf_profiles.json` 持久化与还原；实查 `VVVVVV` 进程 `/proc/<pid>/environ` 确认完整注入 `AURORA_PERF_OVERLAY=detailed`、`MANGOHUD=1`、`MANGOHUD_CONFIG` 与 `LD_PRELOAD`。
+- **自定义封面与错误中文化（L05.08、C05.05、C05.06）**：在隔离 `--demo --separate`（零触碰真实 `shortcuts.vdf`）实屏验证添加/编辑非 Steam 快捷方式均暴露 `自定义封面` 入口、失效路径弹出纯简中 Toast；在 `unshare -Urn` 对挂起 `127.0.0.1:1337` 实屏验证 Decky 超时提示纯简中无英文泄漏。
+- **真实 Decky 插件只读链路（D03.04、P02c.01、P04a.01、P06d.01）**：单次只读授权后，`Armada Control 0.1.0`（拒绝 setter、零轮询弹窗轰炸）、`Armada Store 0.2.0`（加载 5 大分类目录、零权限循环）、`LSFG-VK + SGSR`（即刻显示 Vela 待命 / 2× FP16 / SGSR 2.0 / 120Hz，不再卡“连接中”）均实屏通过；`Wine Cellar 0.1.7`（`P05a.02`）正常绘出 UI 并清晰提示独立端口后端受限；`Tech Collections`（`P08.01`）安全计入 `已隐藏: 1` 且零写 VDF。
+- **定位 P0 实机根因（阻塞 S04.04、G12.01/05/08）**：`TUNIC`（`553420`）与 `Megabonk`（`3405340`）均成功挂接 `libVkLayer_aurora_overlay.so`（`1920x1080`）并完成 `Request::Hello`，但约 40 ms 后 `crates/steamclient/src/lib.rs:238-254`（`steam_drm_check`）在 ARM64 Proton/FEX 栈回溯中因仅查首帧并将无 PE 模块帧 `Some(None)` 判为 SteamStub DRM，误发 `Request::SteamDrm` 提前退出游戏。已立即置顶排入 Wave 29 `W29-F` 修复。
+
 ## 2026-12-17 第二十七轮实体屏 Wave 25 与 SteamGameMode 验收
 
 在全绿 Wave 25 里程碑包 `72bfdab`（独立并行目录 `.aurora-iso-r7-72bfdab/Aurora/`，完整保留 `.aurora-iso-r5-df03993/` 与 `.aurora-iso-r6-605857d/` 双旧包；双保活锁 `5988`/`7518` 稳定在线零断连）上完成 3 分钟冒烟（`03:25`，`Adreno 830`）、`odin3-host-check` **5/5 通过**，实机转绿 **3 项历史失败项（`585 -> 588/842`，`69.8%`，失败项 `29 -> 26`）** 并完成 Linux 原生 `steamclient.so` 与阶段三 `ActiveSkin::SteamGameMode` 8 大页面真机验收；全轮 7/7 Steam VDF、15/15 `TUNIC`、2/2 `VVVVVV`、2/2 `~/.steam/sdk64/` 文件 SHA-256 100% 一致，`/run/vela-npu/power/` 零写入，`decky-grants` 保持 `"records":[]`，`ZERO_PANEL_DPU_ERRORS`：

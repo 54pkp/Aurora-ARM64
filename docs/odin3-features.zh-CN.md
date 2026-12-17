@@ -216,8 +216,8 @@
 | C05.02 | 重开保留语言 | 通过 | [C05](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C05.03 | 标准手柄模板翻译 | 通过 | [C05](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C05.04 | 商店免费价格翻译 | 通过 | [C05](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
-| C05.05 | 快捷方式错误中文化 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · 两条英文报错 |
-| C05.06 | 插件超时中文化 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 英文提示 |
+| C05.05 | 快捷方式错误中文化 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 隔离 `--demo --separate` 实屏验证失效非 Steam 路径弹出纯简中 Toast（`找不到程序…`） |
+| C05.06 | 插件超时中文化 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` `unshare -Urn` 挂起 `127.0.0.1:1337` 实屏验证 Decky 超时提示纯简中（`等待 Decky Loader 响应超时…`） |
 | C05.07 | 游戏叠加层中文提示 | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
 | C06.01 | 150%缩放中英混排 | 通过 | [C06](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C06.02 | 游戏名显示 | 通过 | [C06](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
@@ -311,7 +311,7 @@
 | L05.05 | 更新参数后启动 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L05.06 | 删除本机条目 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L05.07 | 原快捷方式文件未变 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| L05.08 | 自定义封面 | 失败 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) · `c009c82` 无自定义封面入口（新构建已实现） |
+| L05.08 | 自定义封面 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 隔离环境添加/编辑非 Steam 快捷方式实屏可见 `自定义封面` 入口且零写 `shortcuts.vdf` |
 | L05.09 | 换号隔离快捷方式 | 受阻 | [L05](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺第二账号 |
 | L06.01 | 游戏详情 | 通过 | [L06](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L06.02 | 查看游玩时长 | 通过 | [L06](odin3-game-mode.zh-CN.md#首页库安装与数据) |
@@ -482,14 +482,14 @@
 
 | 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
 | --- | --- | --- | --- |
-| G12.01 | 原生Vulkan叠加 | 失败 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) · `c009c82` 游戏中未拉起叠加层（新构建已修） |
+| G12.01 | 原生Vulkan叠加 | 失败 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `libVkLayer_aurora_overlay.so` 已挂接（`1920x1080`），但 `steamclient64.dll` 在 ARM64 Proton/FEX 下约 40 ms 误报 `Request::SteamDrm` 导致游戏退出（已排入 Wave 29 P0 修复） |
 | G12.02 | Proton叠加 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `TUNIC` Proton 实机挂载 `libVkLayer_aurora_overlay.so`（`1920x1002`）原生渲染叠加层 |
 | G12.03 | 不支持叠加时提示 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 非 Vulkan `VVVVVV` 运行中明确提示「游戏内覆盖层未连接」并提供独立窗口回退 |
 | G12.04 | 游戏内消息 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` 游戏内聊天只读核验双好友草稿严格隔离零误发 |
-| G12.05 | 游戏内成就面板 | 失败 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) · `c009c82` 游戏中未拉起叠加层（新构建已修） |
+| G12.05 | 游戏内成就面板 | 失败 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · 受同源 `steamclient64.dll` ARM64 Proton 误报 `Request::SteamDrm` 阻塞（已排入 Wave 29 P0 修复） |
 | G12.06 | 游戏内笔记 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层「笔记」正常输入/回删/关闭，真实存档零改动 |
 | G12.07 | 游戏内指南 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层「指南」正常渲染搜索、排序与社区指南卡片 |
-| G12.08 | 游戏内好友 | 失败 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) · `c009c82` 游戏中未拉起叠加层（新构建已修） |
+| G12.08 | 游戏内好友 | 失败 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · 受同源 `steamclient64.dll` ARM64 Proton 误报 `Request::SteamDrm` 阻塞（已排入 Wave 29 P0 修复） |
 | G12.09 | 游戏概览 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层「游戏概览」正常展示游玩时长、成就与快捷入口 |
 | G12.10 | 置顶 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层 `📌` 置顶开关视觉状态切换与取消正常 |
 | G12.11 | 透明度调节 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层置顶透明度滑块下调与恢复正常 |
@@ -572,14 +572,14 @@
 | S03.12 | 拔出恢复内屏 | 受阻 | [S03](odin3-game-mode.zh-CN.md#系统与性能) · 未连接 |
 | S04.01 | 全局性能档保存 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S04.02 | 恢复性能默认值 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| S04.03 | 性能变量传入游戏 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · 未见预期变量 |
-| S04.04 | 启用FPS浮层 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · 未加载MangoHud |
+| S04.03 | 性能变量传入游戏 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 实测 `/proc/<pid>/environ` 精准注入 `AURORA_PERF_OVERLAY=detailed`、`MANGOHUD=1`、`MANGOHUD_CONFIG`、`LD_PRELOAD` |
+| S04.04 | 启用FPS浮层 | 失败 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · 变量注入已通，但 Proton Vulkan 实测受 `steamclient64.dll` 误报 `Request::SteamDrm` 阻塞，待 Wave 29 P0 修复后复验 |
 | S04.05 | 实际限帧 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | S04.06 | 刷新率提示消费 | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
 | S04.07 | 允许撕裂生效 | 通过 | [S04](odin3-game-mode.zh-CN.md#系统与性能) |
 | S04.08 | 最近邻缩放输出 | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
 | S04.09 | 锐度调节 | 通过 | [第十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第十七轮实体屏补测) |
-| S04.10 | 逐游戏覆盖 | 失败 | [S04](odin3-game-mode.zh-CN.md#系统与性能) · 旧构建 c009c82 未暴露逐游戏性能开关 |
+| S04.10 | 逐游戏覆盖 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 实屏切换 `TUNIC`/`VVVVVV` `使用单游戏配置` 并验证 `perf_profiles.json` 持久化与还原 |
 | S04.11 | 换游戏清除覆盖 | 受阻 | [S04](odin3-game-mode.zh-CN.md#系统与性能) · 受 S04.10 旧构建未暴露开关阻塞 |
 | S05.01 | 同亮度首页空闲采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S05.02 | 快捷菜单负载采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
@@ -730,7 +730,7 @@
 | D03.01 | 首页无游戏目标 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | D03.02 | 详情游戏ID正确 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | D03.03 | 关闭插件释放WebKit进程 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| D03.04 | 单次许可后轮询可用 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 重复确认 |
+| D03.04 | 单次许可后轮询可用 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` `Armada Control`/`Armada Store` 单次允许只读 getter 后持续轮询零重复弹窗 |
 | D03.05 | 永久许可 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | D03.06 | 撤销许可 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | D03.07 | 运行中目标切换 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `QAM -> Decky -> Vela` 只读核验 `551730` → `70300` 目标实时切换 |
@@ -791,7 +791,7 @@
 | P02b.04 | Armada Control · 校准取消 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02b.05 | Armada Control · 屏幕刷新率 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02b.06 | Armada Control · 附屏检测 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 无附屏 |
-| P02c.01 | Armada Control · 持续读取控制面板 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 重复请求许可 |
+| P02c.01 | Armada Control · 持续读取控制面板 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 只读渲染控制面板实时界面，安全拒绝 setter 且零重复弹窗 |
 | P02c.02 | Armada Control · SSH状态控制 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02c.03 | Armada Control · MTP | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02c.04 | Armada Control · 桌面入口 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
@@ -812,7 +812,7 @@
 | P03b.03 | Armada Emulation · 移除指定条目 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
 | P03b.04 | Armada Emulation · 重载入口 | 未测 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P03b.05 | Armada Emulation · 桌面入口 | 未测 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P04a.01 | Armada Store · 商店持续读取 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 重复请求许可 |
+| P04a.01 | Armada Store · 商店持续读取 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 单次允许只读 getter 后实屏加载 5 大分类目录，零权限循环 |
 | P04a.02 | Armada Store · Android搜索 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P04a.03 | Armada Store · 手选导入 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P04a.04 | Armada Store · 应用安装 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试包 |
@@ -827,7 +827,7 @@
 | P04b.05 | Armada Store · 重载应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P04b.06 | Armada Store · 切换应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P05a.01 | Wine Cellar · WineCellar原界面显示 | 通过 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P05a.02 | Wine Cellar · 工具管理服务连接 | 失败 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 状态不可用 |
+| P05a.02 | Wine Cellar · 工具管理服务连接 | 失败 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 原装 UI 正常绘制，明确提示独立端口后端受限（架构边界） |
 | P05a.03 | Wine Cellar · 读取设置 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
 | P05a.04 | Wine Cellar · 保存设置 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
 | P05a.05 | Wine Cellar · 可用版本列表 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
@@ -848,7 +848,7 @@
 | P06a.07 | LSFG-VK + SGSR · 配置重置 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 核验全局视图隐藏 `reset_game_override` 防误清且写路径受默认拒绝守卫 |
 | P06a.08 | LSFG-VK + SGSR · 界面语言 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 LSFG-VK + SGSR QAM 中文界面渲染清晰无乱码，零永久授权 |
 | P06a.09 | LSFG-VK + SGSR · DLL重扫 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 信息页准确显示 `lsfg-vk.dll` 就绪并与磁盘一致，重扫受权限守卫保护 |
-| P06d.01 | LSFG-VK + SGSR · 读取层最新上报 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 面板停在连接 |
+| P06d.01 | LSFG-VK + SGSR · 读取层最新上报 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 实屏即刻渲染 Vela 待命 / 2× FP16 / SGSR 2.0 / 120Hz 实时上报，不再卡在“连接中” |
 | P06d.02 | LSFG-VK + SGSR · 识别游戏目标 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
 | P06d.03 | LSFG-VK + SGSR · 全局状态 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
 | P06d.04 | LSFG-VK + SGSR · 逐游戏状态 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
@@ -880,7 +880,7 @@
 | P07.08 | Odin3 NPU Power · 深眠设置显示 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.09 | Odin3 NPU Power · Vela服务状态 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.10 | Odin3 NPU Power · 无写入操作 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P08.01 | Tech Collections · 已登录账号预览匹配项 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · Steam账号未就绪 |
+| P08.01 | Tech Collections · 已登录账号预览匹配项 | 失败 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 已识别并计入 `已隐藏: 1`（零写 Steam VDF），管理页取消隐藏与预览待后续复测 |
 | P08.02 | Tech Collections · 筛选匹配项 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.03 | Tech Collections · 手选生成收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.04 | Tech Collections · 修改收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
