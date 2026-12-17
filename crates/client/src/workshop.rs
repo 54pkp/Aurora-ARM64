@@ -11,13 +11,29 @@ use model::{AppId, SteamId};
 use net::Connection;
 use proto::*;
 use sha1::{Digest, Sha1};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 const LEGACY_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LEGACY_ITEM_BYTES: usize = 512 * 1024 * 1024;
+
+/// Sentinel `query_type` passed in `Command::WorkshopQuery` to list the
+/// signed-in account's subscribed Workshop items via `PublishedFile.GetUserFiles#1`
+/// without altering `Command`/`Event` enums in `crates/client/src/lib.rs`.
+pub const WORKSHOP_QUERY_SUBSCRIBED: u32 = u32::MAX;
+
+/// Maximum BFS traversal depth when resolving recursive Workshop `d.children` dependencies.
+pub const MAX_DEPENDENCY_DEPTH: usize = 4;
+
+/// Maximum total items (seeds + recursive dependencies) resolved in a single sync pass.
+pub const MAX_DEPENDENCY_ITEMS: usize = 128;
+
+/// Returns `true` when `query_type` requests the user's subscribed Workshop items.
+pub const fn is_subscribed_query(query_type: u32) -> bool {
+    query_type == WORKSHOP_QUERY_SUBSCRIBED
+}
 
 /// Download settings for a Workshop sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,8 +119,62 @@ fn workshop_details_must_belong_to_the_requested_game() {
     assert_eq!(pending, [11].into());
 }
 
+/// Resolve seed items and their transitive `children` dependencies using
+/// bounded BFS (`depth <= max_depth`, total unique items `<= max_items`,
+/// `HashSet` visited guard for cycle safety).
+async fn resolve_dependencies_bfs<T, F, Fut>(
+    seeds: Vec<u64>,
+    max_depth: usize,
+    max_items: usize,
+    mut fetch_batch: F,
+) -> Result<(Vec<(u64, T)>, HashSet<u64>, Vec<u64>), String>
+where
+    F: FnMut(Vec<u64>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<(u64, T, Vec<u64>)>, String>>,
+{
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut frontier: Vec<(u64, usize)> = Vec::new();
+    for id in seeds {
+        if id != 0 && visited.len() < max_items && visited.insert(id) {
+            frontier.push((id, 0));
+        }
+    }
+    let mut resolved = Vec::new();
+    let mut missing = Vec::new();
+    while !frontier.is_empty() {
+        let batch_ids: Vec<u64> = frontier.iter().map(|&(id, _)| id).collect();
+        let depth_by_id: HashMap<u64, usize> = frontier.iter().copied().collect();
+        let fetched = fetch_batch(batch_ids.clone()).await?;
+        let mut returned: HashSet<u64> = HashSet::new();
+        let mut next_frontier = Vec::new();
+        for (id, item, children) in fetched {
+            let Some(&depth) = depth_by_id.get(&id) else { continue };
+            if !returned.insert(id) {
+                continue;
+            }
+            resolved.push((id, item));
+            if depth < max_depth {
+                for cid in children {
+                    if cid != 0 && visited.len() < max_items && visited.insert(cid) {
+                        next_frontier.push((cid, depth + 1));
+                    }
+                }
+            }
+        }
+        for id in batch_ids {
+            if !returned.contains(&id) {
+                missing.push(id);
+            }
+        }
+        frontier = next_frontier;
+    }
+    Ok((resolved, visited, missing))
+}
+
 /// Download (or update) `items`, or every subscribed item when `items` is
-/// empty. Items already installed at the current version are skipped.
+/// empty. Traverses `d.children` dependencies via bounded BFS (depth cap `<= 4`,
+/// item cap `<= 128`, cycle-safe) on both single-item and full-app sync, and
+/// prunes unsubscribed local folders + `appworkshop_<app>.acf` on full-app sync.
 pub async fn sync(
     conn: &Connection,
     me: SteamId,
@@ -114,21 +184,59 @@ pub async fn sync(
     items: Vec<u64>,
     options: SyncOptions,
 ) -> Result<Report, String> {
-    let ids = if items.is_empty() { subscribed(conn, me, app).await? } else { items };
+    let full_sync = items.is_empty();
+    let ids = if full_sync { subscribed(conn, me, app).await? } else { items };
     let mut report = Report::default();
-    if ids.is_empty() {
-        return Ok(report);
-    }
-    let mut pending: std::collections::BTreeSet<_> = ids.iter().copied().filter(|id| *id != 0).collect();
-    if pending.is_empty() {
-        return Ok(report);
-    }
-    let req = CPublishedFileGetDetailsRequest { publishedfileids: ids, includechildren: Some(true), ..Default::default() };
-    let details: CPublishedFileGetDetailsResponse = conn.call("PublishedFile.GetDetails#1", &req).await.map_err(|e| e.to_string())?;
     let ws = library.join("steamapps").join("workshop");
     let mut record = Record::load(&ws, app);
+    let seed_ids: Vec<u64> = ids.into_iter().filter(|&id| id != 0).collect();
+    if seed_ids.is_empty() {
+        if full_sync {
+            let _ = prune_unsubscribed_in_sync(&ws, app, &mut record, &HashSet::new())?;
+        }
+        return Ok(report);
+    }
+
+    let (resolved, keep_ids, missing) = resolve_dependencies_bfs(
+        seed_ids,
+        MAX_DEPENDENCY_DEPTH,
+        MAX_DEPENDENCY_ITEMS,
+        |batch| async move {
+            let req = CPublishedFileGetDetailsRequest {
+                publishedfileids: batch,
+                includechildren: Some(true),
+                ..Default::default()
+            };
+            let resp: CPublishedFileGetDetailsResponse = conn
+                .call("PublishedFile.GetDetails#1", &req)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(resp
+                .publishedfiledetails
+                .into_iter()
+                .map(|d| {
+                    let id = d.publishedfileid();
+                    let valid = d.result() == 1 && app != 0 && d.consumer_appid() == app && !d.banned();
+                    let children = if valid {
+                        d.children
+                            .iter()
+                            .filter(|c| c.file_type() == 0)
+                            .map(|c| c.publishedfileid())
+                            .filter(|&cid| cid != 0 && cid != id)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (id, d, children)
+                })
+                .collect())
+        },
+    )
+    .await?;
+
+    let mut pending: std::collections::BTreeSet<u64> = resolved.iter().map(|(id, _)| *id).collect();
     let mut cdn: Option<Arc<depot::Cdn>> = None;
-    for d in &details.publishedfiledetails {
+    for (_, d) in &resolved {
         let id = d.publishedfileid();
         match take_detail(&mut pending, app, id, d.consumer_appid(), d.banned(), d.result() == 1) {
             None => continue,
@@ -200,8 +308,11 @@ pub async fn sync(
             }
         }
     }
-    for id in pending {
+    for id in missing.into_iter().chain(pending) {
         report.failed.push((id, id.to_string(), "Steam returned no details for Workshop item".into()));
+    }
+    if full_sync {
+        let _ = prune_unsubscribed_in_sync(&ws, app, &mut record, &keep_ids)?;
     }
     Ok(report)
 }
@@ -554,8 +665,79 @@ impl Record {
                 .with_obj("WorkshopItemDetails", details),
         );
         std::fs::create_dir_all(ws)?;
-        std::fs::write(ws.join(format!("appworkshop_{app}.acf")), vdf::write(&doc))
+        let acf = ws.join(format!("appworkshop_{app}.acf"));
+        let tmp = ws.join(format!("appworkshop_{app}.acf.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, vdf::write(&doc))?;
+        if let Err(e) = std::fs::rename(&tmp, &acf) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
+}
+
+fn workshop_item_handle(ws: &Path, app: AppId, file_id: u64, size: u64, updated: u64) -> local::manage::WorkshopItem {
+    local::manage::WorkshopItem {
+        id: file_id,
+        size,
+        updated,
+        folder: ws.join("content").join(app.to_string()).join(file_id.to_string()),
+    }
+}
+
+/// Safely prune all installed Workshop items for `app` that are no longer in `keep_ids`.
+/// Deletes each stale `content/<app>/<id>` strictly through `local::manage::delete_workshop_files`
+/// and atomically updates `appworkshop_<app>.acf` (never mutating official Steam VDFs).
+fn prune_unsubscribed_in_sync(
+    ws: &Path,
+    app: AppId,
+    record: &mut Record,
+    keep_ids: &HashSet<u64>,
+) -> Result<Vec<u64>, String> {
+    if app == 0 {
+        return Ok(Vec::new());
+    }
+    let stale: Vec<(u64, u64, u64)> = record
+        .installed
+        .iter()
+        .filter(|(&id, _)| !keep_ids.contains(&id))
+        .map(|(&id, i)| (id, i.size, i.updated as u64))
+        .collect();
+    let mut pruned = Vec::new();
+    for (id, size, updated) in stale {
+        let item = workshop_item_handle(ws, app, id, size, updated);
+        match local::manage::delete_workshop_files(&item) {
+            Ok(()) => {
+                record.installed.remove(&id);
+                pruned.push(id);
+            }
+            Err(e) => {
+                tracing::warn!("workshop {app}/{id}: skipped pruning unsubscribed folder: {e}");
+            }
+        }
+    }
+    if !pruned.is_empty() {
+        record.save(ws, app).map_err(|e| e.to_string())?;
+    }
+    Ok(pruned)
+}
+
+/// Safely prune one unsubscribed Workshop item's local directory and `appworkshop_<app>.acf`
+/// entry strictly via `local::manage::delete_workshop_files` (symlink/escape-checked).
+pub fn prune_unsubscribed_item(library: &Path, app: AppId, file_id: u64) -> Result<bool, String> {
+    if app == 0 || file_id == 0 {
+        return Err("invalid Workshop item identifier".into());
+    }
+    let ws = library.join("steamapps").join("workshop");
+    let item = workshop_item_handle(&ws, app, file_id, 0, 0);
+    let existed = item.folder.exists();
+    local::manage::delete_workshop_files(&item)?;
+    let mut record = Record::load(&ws, app);
+    let removed_record = record.installed.remove(&file_id).is_some();
+    if removed_record {
+        record.save(&ws, app).map_err(|e| e.to_string())?;
+    }
+    Ok(existed || removed_record)
 }
 
 /// Policy for local files when unsubscribing from a Workshop item.
@@ -618,25 +800,7 @@ pub fn apply_unsubscribe_local_policy(
     if policy == LocalDeleteConfirmation::KeepLocalFiles {
         return Ok(false);
     }
-    if app == 0 || file_id == 0 {
-        return Err("invalid Workshop item identifier".into());
-    }
-    let ws = library.join("steamapps").join("workshop");
-    let dir = depot::install::resolve_inside(&ws, &format!("content/{app}/{file_id}"))
-        .map_err(|e| e.to_string())?;
-    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
-        if is_symlink_or_reparse(&meta) {
-            return Err("refusing to delete symlink Workshop directory".into());
-        }
-        if meta.is_dir() {
-            std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
-        }
-    }
-    let mut record = Record::load(&ws, app);
-    if record.installed.remove(&file_id).is_some() {
-        record.save(&ws, app).map_err(|e| e.to_string())?;
-    }
-    Ok(true)
+    prune_unsubscribed_item(library, app, file_id)
 }
 
 #[cfg(test)]
@@ -743,5 +907,150 @@ mod tests {
         let installed: std::collections::BTreeSet<u64> = [10, 30].into();
         let missing = missing_dependencies(&[0, 10, 20, 30, 40, 20, 40], &subscribed, &installed);
         assert_eq!(missing, vec![20, 30, 40]);
+    }
+
+    #[test]
+    fn workshop_query_subscribed_sentinel_routes_uniquely() {
+        assert_eq!(WORKSHOP_QUERY_SUBSCRIBED, u32::MAX);
+        assert!(is_subscribed_query(WORKSHOP_QUERY_SUBSCRIBED));
+        for standard in [0, 1, 3, 9, 12, 14, 21] {
+            assert!(!is_subscribed_query(standard));
+        }
+    }
+
+    #[test]
+    fn bounded_bfs_resolves_dag_and_terminates_on_cycles() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            // Graph with diamond + cycle: 1 -> [2, 3], 2 -> [4, 1], 3 -> [4, 5], 4 -> [2], 5 -> []
+            let graph: HashMap<u64, Vec<u64>> = [
+                (1, vec![2, 3, 0]),
+                (2, vec![4, 1]),
+                (3, vec![4, 5]),
+                (4, vec![2]),
+                (5, vec![]),
+            ]
+            .into();
+            let (resolved, visited, missing) = resolve_dependencies_bfs(
+                vec![1, 1, 0],
+                MAX_DEPENDENCY_DEPTH,
+                MAX_DEPENDENCY_ITEMS,
+                |batch| {
+                    let g = graph.clone();
+                    async move {
+                        Ok(batch
+                            .into_iter()
+                            .filter_map(|id| g.get(&id).map(|ch| (id, format!("mod-{id}"), ch.clone())))
+                            .collect())
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            let ids: Vec<u64> = resolved.into_iter().map(|(id, _)| id).collect();
+            assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+            assert_eq!(visited, [1, 2, 3, 4, 5].into_iter().collect());
+            assert!(missing.is_empty());
+        });
+    }
+
+    #[test]
+    fn bounded_bfs_enforces_depth_cap_and_item_cap() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            // Linear chain 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7; depth cap = 4 -> stops at 5 (depth 4).
+            let (resolved, visited, missing) = resolve_dependencies_bfs(
+                vec![1],
+                MAX_DEPENDENCY_DEPTH,
+                MAX_DEPENDENCY_ITEMS,
+                |batch| async move {
+                    Ok(batch
+                        .into_iter()
+                        .map(|id| (id, id, if id < 7 { vec![id + 1] } else { vec![] }))
+                        .collect())
+                },
+            )
+            .await
+            .unwrap();
+            let ids: Vec<u64> = resolved.into_iter().map(|(id, _)| id).collect();
+            assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+            assert!(!visited.contains(&6));
+            assert!(missing.is_empty());
+
+            // Wide fanout of 200 children from root 1; item cap = 128 -> caps strictly at 128.
+            let (capped, visited_cap, _) = resolve_dependencies_bfs(
+                vec![1],
+                MAX_DEPENDENCY_DEPTH,
+                MAX_DEPENDENCY_ITEMS,
+                |batch| async move {
+                    Ok(batch
+                        .into_iter()
+                        .map(|id| {
+                            let children = if id == 1 { (2..=201).collect() } else { vec![] };
+                            (id, id, children)
+                        })
+                        .collect())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(capped.len(), MAX_DEPENDENCY_ITEMS);
+            assert_eq!(visited_cap.len(), MAX_DEPENDENCY_ITEMS);
+        });
+    }
+
+    #[test]
+    fn sync_pruning_removes_unsubscribed_items_and_updates_acf_safely() {
+        let lib = std::env::temp_dir().join(format!("sir-ws-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        let ws = lib.join("steamapps").join("workshop");
+        let keep_dir = ws.join("content").join("620").join("101");
+        let drop_dir = ws.join("content").join("620").join("102");
+        let other_app_dir = ws.join("content").join("440").join("102");
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        std::fs::create_dir_all(&drop_dir).unwrap();
+        std::fs::create_dir_all(&other_app_dir).unwrap();
+        std::fs::write(keep_dir.join("keep.pak"), b"keep").unwrap();
+        std::fs::write(drop_dir.join("drop.pak"), b"drop").unwrap();
+        std::fs::write(other_app_dir.join("other.pak"), b"other").unwrap();
+
+        let mut rec = Record { installed: BTreeMap::new() };
+        rec.installed.insert(101, Installed { size: 4, updated: 10, manifest: 1, subscribed_by: 77 });
+        rec.installed.insert(102, Installed { size: 4, updated: 11, manifest: 2, subscribed_by: 77 });
+        rec.save(&ws, 620).unwrap();
+
+        let keep: HashSet<u64> = [101].into_iter().collect();
+        let pruned = prune_unsubscribed_in_sync(&ws, 620, &mut rec, &keep).unwrap();
+        assert_eq!(pruned, vec![102]);
+        assert!(keep_dir.join("keep.pak").is_file());
+        assert!(!drop_dir.exists());
+        assert!(other_app_dir.join("other.pak").is_file());
+
+        let reloaded = Record::load(&ws, 620);
+        assert!(reloaded.installed.contains_key(&101));
+        assert!(!reloaded.installed.contains_key(&102));
+
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_unsubscribed_item_refuses_symlink_escape() {
+        let root = std::env::temp_dir().join(format!("sir-ws-prune-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("important.txt"), b"safe").unwrap();
+
+        let lib = root.join("lib");
+        let ws = lib.join("steamapps").join("workshop");
+        let app_dir = ws.join("content").join("620");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, app_dir.join("555")).unwrap();
+
+        let res = prune_unsubscribed_item(&lib, 620, 555);
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(outside.join("important.txt")).unwrap(), b"safe");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

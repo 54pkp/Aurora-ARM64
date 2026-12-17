@@ -4458,30 +4458,56 @@ fn parse_workshop_items(game: &InstalledGame, ws: &Path, text: Option<String>) -
 }
 
 /// Delete a workshop item's downloaded files (Steam re-downloads it unless
-/// you also unsubscribe).
+/// you also unsubscribe). Refuses symlinks/reparse points at every Workshop
+/// directory boundary (`workshop`, `content`, `<app>`, `<item>`) and verifies
+/// canonical containment so a crafted symlink can never escape.
 pub fn delete_workshop_files(item: &WorkshopItem) -> Result<(), String> {
     // Only ever delete <library>/steamapps/workshop/content/<app>/<item>.
-    if !crate::has_only_normal_components(&item.folder) {
+    if item.id == 0 || !crate::has_only_normal_components(&item.folder) {
         return Err("unexpected workshop folder".into());
     }
     let named_right = item.folder.file_name().is_some_and(|n| n.to_string_lossy() == item.id.to_string());
     let Some(app_dir) = item.folder.parent() else {
         return Err("unexpected workshop folder".into());
     };
-    let in_content = app_dir
-        .parent()
-        .is_some_and(|p| p.file_name().is_some_and(|n| n == "content") && p.parent().is_some_and(|w| w.file_name().is_some_and(|n| n == "workshop")));
-    if !named_right || !in_content {
+    let app_ok = app_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|s| s.parse::<AppId>().ok())
+        .is_some_and(|app| app != 0);
+    let Some(content_dir) = app_dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "content")) else {
         return Err("unexpected workshop folder".into());
+    };
+    let Some(ws_dir) = content_dir.parent().filter(|w| w.file_name().is_some_and(|n| n == "workshop")) else {
+        return Err("unexpected workshop folder".into());
+    };
+    if !named_right || !app_ok {
+        return Err("unexpected workshop folder".into());
+    }
+    // Reject symlinks/reparse points on the workshop root chain before touching disk.
+    for ancestor in [ws_dir, content_dir, app_dir] {
+        match fs::symlink_metadata(ancestor) {
+            Ok(m) if crate::is_symlink_or_reparse(&m) => {
+                return Err("workshop folder escapes content directory".into());
+            }
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err("unexpected workshop folder".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        }
     }
     match fs::symlink_metadata(&item.folder) {
         Ok(m) if crate::is_symlink_or_reparse(&m) => {
-            crate::unlink_symlink_or_junction(&item.folder, &m).map_err(|e| e.to_string())?;
+            return Err("workshop folder escapes content directory".into());
         }
         Ok(m) if m.is_dir() => {
+            let canon_ws = ws_dir.canonicalize().map_err(|e| e.to_string())?;
             let canon_parent = app_dir.canonicalize().map_err(|e| e.to_string())?;
             let canon_item = item.folder.canonicalize().map_err(|e| e.to_string())?;
-            if canon_item == canon_parent || canon_item.parent() != Some(canon_parent.as_path()) {
+            if !canon_parent.starts_with(&canon_ws)
+                || canon_item == canon_parent
+                || canon_item.parent() != Some(canon_parent.as_path())
+            {
                 return Err("workshop folder escapes content directory".into());
             }
             fs::remove_dir_all(&item.folder).map_err(|e| e.to_string())?;
@@ -5065,5 +5091,75 @@ mod scoped_cleanup_tests {
             preserved_paths: vec![],
         };
         assert!(execute_cleanup(&forged, true).is_err());
+    }
+
+    #[test]
+    fn delete_workshop_files_prunes_only_target_and_rejects_invalid_paths() {
+        let tmp = TestDir::new("ws-delete");
+        let ws = tmp.path().join("SteamLibrary").join("steamapps").join("workshop");
+        let item_dir = ws.join("content").join("620").join("9001");
+        let sibling_dir = ws.join("content").join("620").join("9002");
+        fs::create_dir_all(&item_dir).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+        fs::write(item_dir.join("mod.pak"), b"remove-me").unwrap();
+        fs::write(sibling_dir.join("keep.pak"), b"keep-me").unwrap();
+
+        let item = WorkshopItem { id: 9001, size: 9, updated: 100, folder: item_dir.clone() };
+        delete_workshop_files(&item).unwrap();
+        assert!(!item_dir.exists());
+        assert_eq!(fs::read(sibling_dir.join("keep.pak")).unwrap(), b"keep-me");
+
+        // Deleting an already-absent folder is a safe no-op.
+        delete_workshop_files(&item).unwrap();
+
+        // Wrong id / zero app id / non-workshop path are all refused.
+        let wrong_id = WorkshopItem { id: 9003, size: 0, updated: 0, folder: sibling_dir.clone() };
+        assert!(delete_workshop_files(&wrong_id).is_err());
+        let zero_app = WorkshopItem {
+            id: 9002,
+            size: 0,
+            updated: 0,
+            folder: ws.join("content").join("0").join("9002"),
+        };
+        assert!(delete_workshop_files(&zero_app).is_err());
+        let outside = WorkshopItem { id: 9002, size: 0, updated: 0, folder: tmp.path().join("9002") };
+        assert!(delete_workshop_files(&outside).is_err());
+        assert_eq!(fs::read(sibling_dir.join("keep.pak")).unwrap(), b"keep-me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_workshop_files_refuses_symlink_escape() {
+        let tmp = TestDir::new("ws-symlink-escape");
+        let outside = tmp.path().join("victim");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious.txt"), b"do-not-delete").unwrap();
+
+        let ws = tmp.path().join("SteamLibrary").join("steamapps").join("workshop");
+        let app_dir = ws.join("content").join("620");
+        fs::create_dir_all(&app_dir).unwrap();
+        let sym_item = app_dir.join("9001");
+        std::os::unix::fs::symlink(&outside, &sym_item).unwrap();
+
+        let item = WorkshopItem { id: 9001, size: 0, updated: 0, folder: sym_item.clone() };
+        assert!(delete_workshop_files(&item).is_err());
+        assert_eq!(fs::read(outside.join("precious.txt")).unwrap(), b"do-not-delete");
+
+        // Also refuse when `content/<app>` itself is a symlink escaping outside `workshop`.
+        let ws2 = tmp.path().join("SteamLibrary2").join("steamapps").join("workshop");
+        fs::create_dir_all(ws2.join("content")).unwrap();
+        let outside_app = tmp.path().join("outside_app");
+        fs::create_dir_all(outside_app.join("9002")).unwrap();
+        fs::write(outside_app.join("9002").join("keep.txt"), b"safe").unwrap();
+        std::os::unix::fs::symlink(&outside_app, ws2.join("content").join("620")).unwrap();
+
+        let escaped = WorkshopItem {
+            id: 9002,
+            size: 0,
+            updated: 0,
+            folder: ws2.join("content").join("620").join("9002"),
+        };
+        assert!(delete_workshop_files(&escaped).is_err());
+        assert_eq!(fs::read(outside_app.join("9002").join("keep.txt")).unwrap(), b"safe");
     }
 }
