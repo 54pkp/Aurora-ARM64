@@ -6,6 +6,10 @@ import struct
 CI = "Aurora-Linux-aarch64"
 PRIVATE = "Aurora"
 GUESTS = ("steamclient32.dll", "steamclient64.dll")
+LINUX_GUESTS = {
+    "libexec/steamclient/aarch64/steamclient.so": 183,
+    "libexec/steamclient/x86_64/steamclient.so": 62,
+}
 # Canonical LF bytes from LICENSE and apps/desktop/src/bigpicture/pinyin/NOTICE.txt.
 # Review changes alongside the source notices. These are not publisher signatures.
 NOTICES = {
@@ -106,17 +110,24 @@ def require(condition, code):
         raise CheckError(code)
 
 
-def check_elf(m, shared):
-    """Check a normal Linux AArch64 ELF header, not loader or dependency health."""
+def check_elf(m, shared, machine=183):
+    """Check a normal Linux ELF64 header, not loader or dependency health."""
     h = m.head
     require(len(h) >= 64 and h[:7] == b"\x7fELF\x02\x01\x01", "bad-elf")
     kind, cpu, version = struct.unpack_from("<HHI", h, 16)
-    require(cpu == 183 and version == 1 and kind in ((3,) if shared else (2, 3)),
+    require(cpu == machine and version == 1 and kind in ((3,) if shared else (2, 3)),
             "wrong-elf-target")
     table = struct.unpack_from("<Q", h, 32)[0]
     size, stride, count = struct.unpack_from("<HHH", h, 52)
     require(size == 64 and stride == 56 and table >= size and 0 < count < 65535
             and table + stride * count <= m.size, "bad-elf-table")
+
+
+def check_linux_guest(m, machine):
+    """Check a Linux guest steamclient.so ELF64 ET_DYN header."""
+    require(m.kind == "file" and 64 <= m.size <= 128 * 1024 * 1024, "empty-or-wrong-type")
+    require(m.mode in (0o644, 0o755), "wrong-mode")
+    check_elf(m, shared=True, machine=machine)
 
 
 def check_regular(m, role):
@@ -214,6 +225,10 @@ def layout(archive, *, guest_pins=None, archive_pin=None, allow_ci_guests=False)
         require(all(name in files for name in GUESTS), "missing-component")
         expected.update(dict.fromkeys(GUESTS, "data"))
         ci_guest_pair = True
+    linux_guest_pair = False
+    if any(name in files for name in LINUX_GUESTS):
+        require(all(name in files for name in LINUX_GUESTS), "missing-component")
+        linux_guest_pair = True
     # Older verified archives only shipped the English README.
     if "README.zh-CN.md" in files:
         expected["README.zh-CN.md"] = "data"
@@ -223,7 +238,8 @@ def layout(archive, *, guest_pins=None, archive_pin=None, allow_ci_guests=False)
         if lab:
             expected.update(LAB)
     require(set(expected) <= files.keys(), "missing-component")
-    require(all(path in expected or (private and path.startswith("webkit/"))
+    require(all(path in expected or (linux_guest_pair and path in LINUX_GUESTS)
+                or (private and path.startswith("webkit/"))
                 for path in files), "unexpected-component")
     # The scanner verifies all explicit parents. Reject extra empty profile dirs too.
     parents = {""}
@@ -254,6 +270,13 @@ def layout(archive, *, guest_pins=None, archive_pin=None, allow_ci_guests=False)
         require(m32.sha256 != m64.sha256, "duplicate-guest-digest")
         require(files["aurora"].sha256 not in (m32.sha256, m64.sha256),
                 "guest-matches-host")
+    if linux_guest_pair:
+        for path, machine in LINUX_GUESTS.items():
+            check_linux_guest(files[path], machine)
+        arm_so, x64_so = (files[p] for p in LINUX_GUESTS)
+        require(arm_so.sha256 != x64_so.sha256, "duplicate-linux-guest-digest")
+        require(files["aurora"].sha256 not in (arm_so.sha256, x64_so.sha256),
+                "linux-guest-matches-host")
     for path, digest in NOTICES.items():
         require(files[path].sha256 == digest, "notice-mismatch")
     require(files["libexec/decky/NOTICE"].head.startswith(b"react "), "decky-notice")
@@ -266,6 +289,9 @@ def layout(archive, *, guest_pins=None, archive_pin=None, allow_ci_guests=False)
         else {"guest_pair": "ci-standalone-static-headers"} if ci_guest_pair
         else {}
     )
+    linux_guest_status = (
+        {"linux_guest_pair": "elf64-static-headers"} if linux_guest_pair else {}
+    )
     return {
         "profile": "odin3-private" if private else "github-linux-arm64",
         "primary_elf_headers": sum(role in ("elf", "so") for role in expected.values()),
@@ -274,6 +300,7 @@ def layout(archive, *, guest_pins=None, archive_pin=None, allow_ci_guests=False)
         "decky_webkit6": "external-unverified",
         "runtime": "unverified",
         **guest_status,
+        **linux_guest_status,
     }
 
 

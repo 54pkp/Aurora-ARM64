@@ -29,6 +29,27 @@ def header(bits):
                      1, 224 if bits == 32 else 240, 0x2002, 267 if bits == 32 else 523)
     return bytes(buf)
 
+
+def elf_so(machine, kind=3, tag=b""):
+    hdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01",
+        kind,
+        machine,
+        1,
+        0,
+        64,
+        0,
+        0,
+        64,
+        56,
+        1,
+        0,
+        0,
+        0,
+    )
+    return hdr + bytes(56) + tag
+
 class Bundle(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -242,6 +263,86 @@ class Bundle(unittest.TestCase):
         f.write_bytes(header(64)+b"x")
         self.records()
         self.reject()
+
+    def test_linux_guest_elf_validation_and_bundle_preservation(self):
+        arm_so = elf_so(183, tag=b"arm")
+        x64_so = elf_so(62, tag=b"x64")
+        client.validate_linux_elf(arm_so, 183)
+        client.validate_linux_elf(x64_so, 62)
+        for bad, arch in (
+            (arm_so, 62),
+            (x64_so, 183),
+            (elf_so(183, kind=2), 183),
+            (arm_so[:64], 183),
+            (b"not-an-elf" * 16, 62),
+        ):
+            with self.assertRaises(ValueError):
+                client.validate_linux_elf(bad, arch)
+
+        linux_guests = {
+            "libexec/steamclient/aarch64/steamclient.so": (0o755, arm_so),
+            "libexec/steamclient/x86_64/steamclient.so": (0o755, x64_so),
+        }
+        self.inputs = self.inputs[3:]
+        self.component(
+            "aurora",
+            "Aurora-Linux-aarch64",
+            "aurora launch-aurora aurora-html-helper libexec/ libexec/aurora-html-helper "
+            "start-aurora-sway start-aurora-wayland LICENSE PINYIN-NOTICE.txt libexec/decky/ "
+            "libexec/decky/start-host libexec/decky/bridge.py libexec/decky/host.js libexec/decky/NOTICE "
+            "libexec/steamclient/ libexec/steamclient/aarch64/ libexec/steamclient/x86_64/",
+            extra_files=linux_guests,
+        )
+        aurora_tgz = self.inputs[-2]
+        # --check-aurora validates the Linux guest ELF64 pair cleanly.
+        with patch.object(sys, "argv", [str(HERE / "odin3-bundle.py"), "--check-aurora", aurora_tgz]):
+            runpy.run_path(str(HERE / "odin3-bundle.py"), run_name="__main__")
+
+        # Bundling preserves both Linux guest .so files even under --no-ci-guests and --client-evidence.
+        self.invoke(False, extra_args=("--no-ci-guests",))
+        with tarfile.open(self.out) as tar:
+            linux_members = {
+                m.name: sha(tar.extractfile(m).read())
+                for m in tar
+                if m.name.endswith("steamclient.so")
+            }
+        self.assertEqual(
+            linux_members,
+            {
+                "Aurora/libexec/steamclient/aarch64/steamclient.so": sha(arm_so),
+                "Aurora/libexec/steamclient/x86_64/steamclient.so": sha(x64_so),
+            },
+        )
+        self.out.unlink()
+        (self.root / "bundle.tar.gz.sha256").unlink()
+        self.inputs = self.inputs[-3:] + self.inputs[:-3]
+        self.records()
+        dlls = self.invoke(True)
+        self.assertEqual(dlls, {"Aurora/" + k: v for k, v in self.build["files"].items()})
+        with tarfile.open(self.out) as tar:
+            names = {m.name for m in tar}
+        self.assertIn("Aurora/libexec/steamclient/aarch64/steamclient.so", names)
+        self.assertIn("Aurora/libexec/steamclient/x86_64/steamclient.so", names)
+
+        # Top-level steamclient.so and swapped-arch Linux guest .so remain rejected.
+        self.out.unlink()
+        (self.root / "bundle.tar.gz.sha256").unlink()
+        bad_swapped = {
+            "libexec/steamclient/aarch64/steamclient.so": (0o755, x64_so),
+            "libexec/steamclient/x86_64/steamclient.so": (0o755, arm_so),
+        }
+        self.inputs = self.inputs[3:]
+        self.component(
+            "aurora",
+            "Aurora-Linux-aarch64",
+            "aurora launch-aurora aurora-html-helper libexec/ libexec/aurora-html-helper "
+            "start-aurora-sway start-aurora-wayland LICENSE PINYIN-NOTICE.txt libexec/decky/ "
+            "libexec/decky/start-host libexec/decky/bridge.py libexec/decky/host.js libexec/decky/NOTICE "
+            "libexec/steamclient/ libexec/steamclient/aarch64/ libexec/steamclient/x86_64/",
+            extra_files=bad_swapped,
+        )
+        with self.assertRaisesRegex(ValueError, "invalid Linux guest ELF"):
+            self.invoke(False)
 
 if __name__ == "__main__":
     unittest.main()

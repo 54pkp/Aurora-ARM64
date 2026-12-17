@@ -1212,31 +1212,41 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     // keeps the bridge for this one launch. The DLL draws the Shift+Tab
     // overlay inside D3D11 games and reaches the app over loopback.
     #[cfg(not(windows))]
-    let disable_lsteamclient = {
-        let root = local::find_steam_root().ok_or(if STANDALONE_ARM {
-            odin_launch::ROOT
-        } else {
-            "Steam Play needs a Steam install for Proton"
-        })?;
-        cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", linux::client_shim(&root, app.app_id)?);
-        if STANDALONE_ARM {
-            cmd.env(runtime_config::ENV_ARM_GUEST_STEAMCLIENT, "1");
-        }
-        let knows = prefix_knows_client(app, install_dir);
-        if knows || STANDALONE_ARM {
-            if !knows {
-                tracing::warn!(
-                    app_id = app.app_id,
-                    "{}: prefix user.reg missing ActiveProcess keys; enforcing PROTON_DISABLE_LSTEAMCLIENT=1 + lsteamclient=d anyway",
-                    app.name
-                );
+    let (disable_lsteamclient, linux_guest_so) = {
+        let plan = linux::plan(app, install_dir)?;
+        if plan.uses_proton() {
+            let root = local::find_steam_root().ok_or(if STANDALONE_ARM {
+                odin_launch::ROOT
+            } else {
+                "Steam Play needs a Steam install for Proton"
+            })?;
+            cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", linux::client_shim(&root, app.app_id)?);
+            if STANDALONE_ARM {
+                cmd.env(runtime_config::ENV_ARM_GUEST_STEAMCLIENT, "1");
             }
-            cmd.env("PROTON_DISABLE_LSTEAMCLIENT", "1");
-            true
+            let knows = prefix_knows_client(app, install_dir);
+            if knows || STANDALONE_ARM {
+                if !knows {
+                    tracing::warn!(
+                        app_id = app.app_id,
+                        "{}: prefix user.reg missing ActiveProcess keys; enforcing PROTON_DISABLE_LSTEAMCLIENT=1 + lsteamclient=d anyway",
+                        app.name
+                    );
+                }
+                cmd.env("PROTON_DISABLE_LSTEAMCLIENT", "1");
+                (true, None)
+            } else {
+                // `prefix_setup` normally ran first; if it failed, this launch keeps the bridge.
+                tracing::info!("{}: new Proton prefix, Steam features from our steamclient from the next launch", app.name);
+                (false, None)
+            }
         } else {
-            // `prefix_setup` normally ran first; if it failed, this launch keeps the bridge.
-            tracing::info!("{}: new Proton prefix, Steam features from our steamclient from the next launch", app.name);
-            false
+            let binary_kind = runtime_config::detect_binary(&plan.exe(install_dir));
+            let src_so = runtime_config::verified_linux_guest_so(binary_kind)
+                .ok_or_else(|| format!("Aurora Linux guest steamclient.so is unavailable or invalid for {binary_kind:?}"))?;
+            let staged_so = linux::stage_linux_guest_so(binary_kind, &src_so)?;
+            linux::apply_linux_guest_env(&mut cmd, &staged_so);
+            (false, Some(staged_so))
         }
     };
     let mut cmd = finish(app, install_dir, &opts, &args.user, cmd);
@@ -1247,6 +1257,10 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
             "lsteamclient=d",
         );
         cmd.env("WINEDLLOVERRIDES", merged);
+    }
+    #[cfg(not(windows))]
+    if let Some(staged_so) = linux_guest_so.as_deref() {
+        cmd = linux::maybe_shadow_steam_sdk64(cmd, staged_so);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     crate::odin_uri::attach(app.app_id, &mut cmd, &opts.wrapper)?;
@@ -4795,10 +4809,221 @@ mod linux {
         proton_client_env: Option<&std::ffi::OsStr>,
         resolve_dll: impl FnOnce(bool) -> Option<PathBuf>,
     ) -> Option<PathBuf> {
-        if !plan.uses_proton() || proton_client_env == Some(std::ffi::OsStr::new("0")) {
+        client_dll_with_linux(
+            plan,
+            install_dir,
+            proton_client_env,
+            resolve_dll,
+            super::runtime_config::verified_linux_guest_so,
+        )
+    }
+
+    pub(super) fn client_dll_with_linux(
+        plan: &Plan,
+        install_dir: &Path,
+        proton_client_env: Option<&std::ffi::OsStr>,
+        resolve_dll: impl FnOnce(bool) -> Option<PathBuf>,
+        resolve_linux_so: impl FnOnce(super::runtime_config::BinaryKind) -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        if proton_client_env == Some(std::ffi::OsStr::new("0")) {
             return None;
         }
+        if !plan.uses_proton() {
+            let kind = super::runtime_config::detect_binary(&plan.exe(install_dir));
+            return resolve_linux_so(kind);
+        }
         resolve_dll(super::pe_is_64bit(&plan.exe(install_dir))?)
+    }
+
+    fn open_validated_linux_guest_so(path: &Path, expected_machine: u16) -> Option<std::fs::File> {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let lmeta = std::fs::symlink_metadata(path).ok()?;
+        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() || lmeta.nlink() != 1 {
+            return None;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let fmeta = f.metadata().ok()?;
+        if !fmeta.file_type().is_file()
+            || fmeta.nlink() != 1
+            || fmeta.dev() != lmeta.dev()
+            || fmeta.ino() != lmeta.ino()
+        {
+            return None;
+        }
+        let mut head = [0u8; 64];
+        f.read_exact(&mut head).ok()?;
+        if !super::runtime_config::validate_linux_guest_elf_header(&head, fmeta.len(), expected_machine) {
+            return None;
+        }
+        f.seek(SeekFrom::Start(0)).ok()?;
+        Some(f)
+    }
+
+    /// Stage a validated Linux guest `steamclient.so` into Aurora's private
+    /// `data_dir/linux-steamclient/{aarch64,x86_64}/steamclient.so` with mode `0o755`.
+    pub(super) fn stage_linux_guest_so_in(
+        data_dir: &Path,
+        binary: super::runtime_config::BinaryKind,
+        src: &Path,
+    ) -> Result<PathBuf, String> {
+        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let (arch_dir, expected_machine) = super::runtime_config::linux_guest_elf_machine(binary)
+            .ok_or_else(|| format!("unsupported Linux guest binary kind: {binary:?}"))?;
+        let base = data_dir.join("linux-steamclient");
+        if std::fs::symlink_metadata(&base).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{}: unexpected symlink", base.display()));
+        }
+        let stage_dir = base.join(arch_dir);
+        if std::fs::symlink_metadata(&stage_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{}: unexpected symlink", stage_dir.display()));
+        }
+        std::fs::create_dir_all(&stage_dir).map_err(|e| format!("{}: {e}", stage_dir.display()))?;
+
+        let mut file = open_validated_linux_guest_so(src, expected_machine)
+            .ok_or_else(|| format!("invalid Linux guest steamclient.so: {}", src.display()))?;
+        let src_meta = file.metadata().map_err(|e| format!("{}: {e}", src.display()))?;
+        let src_sha = sha256_file(&mut file).map_err(|e| format!("{}: {e}", src.display()))?;
+        let dst = stage_dir.join("steamclient.so");
+        if let Some(mut existing) = open_validated_linux_guest_so(&dst, expected_machine) {
+            if let Ok(dst_meta) = existing.metadata() {
+                let mtime_ok = matches!(
+                    (src_meta.modified(), dst_meta.modified()),
+                    (Ok(sm), Ok(dm)) if dm >= sm
+                );
+                let mode_ok = (dst_meta.permissions().mode() & 0o777) == 0o755;
+                if src_meta.len() == dst_meta.len()
+                    && mtime_ok
+                    && mode_ok
+                    && sha256_file(&mut existing).is_ok_and(|dst_sha| dst_sha == src_sha)
+                {
+                    return Ok(dst);
+                }
+            }
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("{}: {e}", src.display()))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = stage_dir.join(format!(".steamclient.so.{}.{seq}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("{}: {e}", dst.display()))?;
+        let copy = std::io::copy(&mut file, &mut out);
+        drop(out);
+        if let Err(e) = copy {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", dst.display()));
+        }
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", dst.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", dst.display()));
+        }
+        let mut staged = open_validated_linux_guest_so(&dst, expected_machine)
+            .ok_or_else(|| format!("staged Linux guest steamclient.so failed ELF validation: {}", dst.display()))?;
+        let staged_sha = sha256_file(&mut staged).map_err(|e| format!("{}: {e}", dst.display()))?;
+        if staged_sha != src_sha {
+            return Err(format!("staged Linux guest steamclient.so SHA-256 mismatch: {}", dst.display()));
+        }
+        Ok(dst)
+    }
+
+    pub(super) fn stage_linux_guest_so(
+        binary: super::runtime_config::BinaryKind,
+        src: &Path,
+    ) -> Result<PathBuf, String> {
+        let data_dir = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
+            .ok_or("no data folder")?
+            .data_dir()
+            .to_path_buf();
+        stage_linux_guest_so_in(&data_dir, binary, src)
+    }
+
+    /// Configure non-Proton Linux guest `steamclient.so` discovery via
+    /// `LD_LIBRARY_PATH` and `STEAM_CLIENT_PATH` without setting any Proton/Wine
+    /// environment variables.
+    pub(super) fn apply_linux_guest_env(cmd: &mut Command, staged_so: &Path) {
+        cmd.env("STEAM_CLIENT_PATH", staged_so);
+        if let Some(dir) = staged_so.parent() {
+            let dir_str = dir.to_string_lossy();
+            let merged = match super::existing_cmd_env(cmd, "LD_LIBRARY_PATH") {
+                Some(existing) if !existing.is_empty() => {
+                    if existing.split(':').next() == Some(dir_str.as_ref()) {
+                        existing
+                    } else {
+                        format!("{dir_str}:{existing}")
+                    }
+                }
+                _ => dir_str.into_owned(),
+            };
+            cmd.env("LD_LIBRARY_PATH", merged);
+        }
+    }
+
+    /// If `~/.steam/sdk64/steamclient.so` exists on the host, shadow it read-only
+    /// inside a private `bwrap` mount namespace so `libsteam_api.so` loads
+    /// Aurora's staged `steamclient.so` without ever mutating `~/.steam/sdk64/`.
+    pub(super) fn maybe_shadow_steam_sdk64_with(
+        cmd: Command,
+        staged_so: &Path,
+        sdk64_so: &Path,
+        bwrap: Option<&Path>,
+    ) -> Command {
+        if std::fs::symlink_metadata(sdk64_so).is_err() {
+            return cmd;
+        }
+        let Some(bwrap_bin) = bwrap.filter(|p| p.is_file()) else {
+            tracing::warn!(
+                sdk64 = %sdk64_so.display(),
+                "host ~/.steam/sdk64/steamclient.so exists and bwrap is unavailable; falling back to LD_LIBRARY_PATH + STEAM_CLIENT_PATH without mutating ~/.steam/sdk64"
+            );
+            return cmd;
+        };
+        let mut w = Command::new(bwrap_bin);
+        w.arg("--dev-bind")
+            .arg("/")
+            .arg("/")
+            .arg("--ro-bind")
+            .arg(staged_so)
+            .arg(sdk64_so)
+            .arg("--")
+            .arg(cmd.get_program())
+            .args(cmd.get_args());
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(v) => w.env(k, v),
+                None => w.env_remove(k),
+            };
+        }
+        if let Some(dir) = cmd.get_current_dir() {
+            w.current_dir(dir);
+        }
+        std::os::unix::process::CommandExt::process_group(&mut w, 0);
+        w
+    }
+
+    pub(super) fn maybe_shadow_steam_sdk64(cmd: Command, staged_so: &Path) -> Command {
+        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+            return cmd;
+        };
+        let sdk64_so = PathBuf::from(home).join(".steam/sdk64/steamclient.so");
+        let bwrap = Path::new("/usr/bin/bwrap");
+        maybe_shadow_steam_sdk64_with(cmd, staged_so, &sdk64_so, bwrap.is_file().then_some(bwrap))
     }
 
     /// A stand-in for the Steam folder, given to Proton as
@@ -7433,6 +7658,171 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             "/usr/bin/armada-run".into(),
             "/usr/bin/vela-launch".into(),
         ]));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_non_proton_guest_resolution_staging_env_and_sdk64_shadowing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn fake_elf64(machine: u16, e_type: u16, tag: &[u8]) -> Vec<u8> {
+            let mut buf = vec![0u8; 64 + 56];
+            buf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+            buf[18..20].copy_from_slice(&machine.to_le_bytes());
+            buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+            buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+            buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+            buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(tag);
+            buf
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let game_dir = tmp.path().join("game");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::create_dir_all(bin_dir.join("libexec/steamclient/aarch64")).unwrap();
+        std::fs::create_dir_all(bin_dir.join("libexec/steamclient/x86_64")).unwrap();
+
+        let arm_game = game_dir.join("game_arm64");
+        let x64_game = game_dir.join("VVVVVV");
+        std::fs::write(&arm_game, fake_elf64(183, 2, b"arm-exe")).unwrap();
+        std::fs::write(&x64_game, fake_elf64(62, 2, b"x64-exe")).unwrap();
+
+        let arm_so_src = bin_dir.join(runtime_config::LINUX_GUEST_SO_AARCH64);
+        let x64_so_src = bin_dir.join(runtime_config::LINUX_GUEST_SO_X86_64);
+        let arm_so_bytes = fake_elf64(183, 3, b"arm-so");
+        let x64_so_bytes = fake_elf64(62, 3, b"x64-so");
+        std::fs::write(&arm_so_src, &arm_so_bytes).unwrap();
+        std::fs::write(&x64_so_src, &x64_so_bytes).unwrap();
+
+        let mk_app = |exe: &str| OwnedApp {
+            app_id: 70300,
+            name: "VVVVVV".into(),
+            launch: vec![model::LaunchOption {
+                executable: exe.into(),
+                os_list: "linux".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let arm_plan = linux::plan_at(&mk_app("game_arm64"), &game_dir, None, None, None).unwrap();
+        let x64_plan = linux::plan_at(&mk_app("VVVVVV"), &game_dir, None, None, None).unwrap();
+        assert!(!arm_plan.uses_proton());
+        assert!(!x64_plan.uses_proton());
+
+        let resolve_linux = |kind| runtime_config::verified_linux_guest_so_in(&bin_dir, kind);
+        let never_windows = |_: bool| -> Option<PathBuf> {
+            panic!("non-Proton Linux plan must never resolve Windows PE guest DLLs")
+        };
+
+        // Matching NativeArm64 and LinuxX86_64ViaFex resolve to their validated ELF64 .so.
+        assert_eq!(
+            linux::client_dll_with_linux(&arm_plan, &game_dir, None, never_windows, resolve_linux),
+            Some(arm_so_src.clone())
+        );
+        assert_eq!(
+            linux::client_dll_with_linux(&x64_plan, &game_dir, None, never_windows, resolve_linux),
+            Some(x64_so_src.clone())
+        );
+        // Opt-out via STEAMINRUST_PROTON_CLIENT=0 returns None.
+        assert_eq!(
+            linux::client_dll_with_linux(
+                &x64_plan,
+                &game_dir,
+                Some(std::ffi::OsStr::new("0")),
+                never_windows,
+                resolve_linux,
+            ),
+            None
+        );
+
+        // Wrong-arch or missing Linux guest .so returns None (fallback to NoSteam).
+        std::fs::write(&x64_so_src, &arm_so_bytes).unwrap();
+        assert_eq!(
+            linux::client_dll_with_linux(&x64_plan, &game_dir, None, never_windows, resolve_linux),
+            None
+        );
+        std::fs::write(&x64_so_src, &x64_so_bytes).unwrap();
+
+        // Staging writes 0o755 regular ELF under data_dir/linux-steamclient/{aarch64,x86_64}/steamclient.so.
+        let staged_x64 = linux::stage_linux_guest_so_in(
+            &data_dir,
+            runtime_config::BinaryKind::LinuxX86_64ViaFex,
+            &x64_so_src,
+        )
+        .unwrap();
+        assert_eq!(staged_x64, data_dir.join("linux-steamclient/x86_64/steamclient.so"));
+        assert_eq!(std::fs::read(&staged_x64).unwrap(), x64_so_bytes);
+        assert_eq!(std::fs::metadata(&staged_x64).unwrap().permissions().mode() & 0o777, 0o755);
+        // Re-staging when already up-to-date succeeds.
+        assert_eq!(
+            linux::stage_linux_guest_so_in(
+                &data_dir,
+                runtime_config::BinaryKind::LinuxX86_64ViaFex,
+                &x64_so_src,
+            )
+            .unwrap(),
+            staged_x64
+        );
+
+        // Non-Proton Linux env sets LD_LIBRARY_PATH + STEAM_CLIENT_PATH + valid STEAMINRUST_IPC,
+        // and never sets WINEDLLOVERRIDES or PROTON_DISABLE_LSTEAMCLIENT.
+        let mut cmd = Command::new(&x64_game);
+        let ipc = "tcp:127.0.0.1:41234/41235|tok";
+        cmd.env(crate::ipc::protocol::ENV_IPC, strip_ipc_overlay_port(ipc));
+        linux::apply_linux_guest_env(&mut cmd, &staged_x64);
+        let envs: std::collections::BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("STEAM_CLIENT_PATH").map(String::as_str), Some(staged_x64.to_str().unwrap()));
+        assert!(envs.get("LD_LIBRARY_PATH").unwrap().starts_with(staged_x64.parent().unwrap().to_str().unwrap()));
+        assert_eq!(envs.get(crate::ipc::protocol::ENV_IPC).map(String::as_str), Some("tcp:127.0.0.1:41234|tok"));
+        assert!(!envs.contains_key("WINEDLLOVERRIDES"));
+        assert!(!envs.contains_key("PROTON_DISABLE_LSTEAMCLIENT"));
+
+        // When host ~/.steam/sdk64/steamclient.so does not exist, command is not wrapped.
+        let missing_sdk64 = tmp.path().join("home/.steam/sdk64/steamclient.so");
+        let fake_bwrap = tmp.path().join("bwrap");
+        std::fs::write(&fake_bwrap, b"#!/bin/sh\n").unwrap();
+        let unwrapped = linux::maybe_shadow_steam_sdk64_with(
+            Command::new(&x64_game),
+            &staged_x64,
+            &missing_sdk64,
+            Some(&fake_bwrap),
+        );
+        assert_eq!(unwrapped.get_program(), x64_game.as_os_str());
+
+        // When host ~/.steam/sdk64/steamclient.so exists, bwrap --ro-bind shadows it without mutating disk.
+        std::fs::create_dir_all(missing_sdk64.parent().unwrap()).unwrap();
+        std::fs::write(&missing_sdk64, b"official-valve-steamclient").unwrap();
+        let wrapped = linux::maybe_shadow_steam_sdk64_with(
+            Command::new(&x64_game),
+            &staged_x64,
+            &missing_sdk64,
+            Some(&fake_bwrap),
+        );
+        assert_eq!(wrapped.get_program(), fake_bwrap.as_os_str());
+        let args: Vec<String> = wrapped.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            args,
+            vec![
+                "--dev-bind",
+                "/",
+                "/",
+                "--ro-bind",
+                staged_x64.to_str().unwrap(),
+                missing_sdk64.to_str().unwrap(),
+                "--",
+                x64_game.to_str().unwrap(),
+            ]
+        );
+        assert_eq!(std::fs::read(&missing_sdk64).unwrap(), b"official-valve-steamclient");
     }
 }
 

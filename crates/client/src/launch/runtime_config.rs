@@ -32,6 +32,11 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// (matching `tools/odin3-guest-pair.py` / `tools/odin3_client.py`).
 pub const GUEST_DLL_NAMES: [&str; 2] = ["steamclient32.dll", "steamclient64.dll"];
 
+/// Relative paths of the offline-verified Linux ELF64 guest `steamclient.so`
+/// shared libraries shipped under Aurora's `libexec/steamclient/` directory.
+pub const LINUX_GUEST_SO_AARCH64: &str = "libexec/steamclient/aarch64/steamclient.so";
+pub const LINUX_GUEST_SO_X86_64: &str = "libexec/steamclient/x86_64/steamclient.so";
+
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_GUEST_DLL: u64 = 128 * 1024 * 1024;
 /// Bounded DOS/PE prefix, optional header, and up to 96 section entries
@@ -920,6 +925,105 @@ fn verify_guest_dll_file(path: &Path, bits: u8) -> bool {
     }
     head.truncate(read);
     validate_guest_pe_prefix(&head, live.len(), bits)
+}
+
+/// Map a Linux executable [`BinaryKind`] to its Aurora guest `steamclient.so`
+/// architecture directory name and required ELF64 `e_machine` constant
+/// (`EM_AARCH64 = 183`, `EM_X86_64 = 62`).
+pub fn linux_guest_elf_machine(binary: BinaryKind) -> Option<(&'static str, u16)> {
+    match binary {
+        BinaryKind::NativeArm64 => Some(("aarch64", 183)),
+        BinaryKind::LinuxX86_64ViaFex => Some(("x86_64", 62)),
+        _ => None,
+    }
+}
+
+/// Validate a 64-byte ELF64 header and total file size for a Linux guest
+/// `steamclient.so` shared library (`ET_DYN == 3`, `EM_AARCH64 == 183` or
+/// `EM_X86_64 == 62`), mirroring `tools/odin3-bundle-check/policy.py`.
+pub fn validate_linux_guest_elf_header(head: &[u8], total_len: u64, expected_machine: u16) -> bool {
+    if !matches!(expected_machine, 62 | 183) {
+        return false;
+    }
+    if head.len() < 64 || total_len < 64 || total_len > MAX_GUEST_DLL {
+        return false;
+    }
+    if &head[..7] != b"\x7fELF\x02\x01\x01" {
+        return false;
+    }
+    let e_type = u16::from_le_bytes([head[16], head[17]]);
+    let e_machine = u16::from_le_bytes([head[18], head[19]]);
+    let e_version = u32::from_le_bytes([head[20], head[21], head[22], head[23]]);
+    if e_type != 3 || e_machine != expected_machine || e_version != 1 {
+        return false;
+    }
+    let e_phoff = u64::from_le_bytes([
+        head[32], head[33], head[34], head[35], head[36], head[37], head[38], head[39],
+    ]);
+    let e_ehsize = u16::from_le_bytes([head[52], head[53]]) as u64;
+    let e_phentsize = u16::from_le_bytes([head[54], head[55]]) as u64;
+    let e_phnum = u16::from_le_bytes([head[56], head[57]]) as u64;
+    if e_ehsize != 64
+        || e_phentsize != 56
+        || e_phoff < e_ehsize
+        || e_phnum == 0
+        || e_phnum >= 65535
+    {
+        return false;
+    }
+    let Some(table_bytes) = e_phentsize.checked_mul(e_phnum) else {
+        return false;
+    };
+    let Some(table_end) = e_phoff.checked_add(table_bytes) else {
+        return false;
+    };
+    table_end <= total_len
+}
+
+/// Offline-verify a Linux guest `steamclient.so` file on disk (rejects symlinks,
+/// non-regular files, wrong ELF64 `e_machine`, non-`ET_DYN`, and truncated tables).
+pub fn verify_linux_guest_so_file(path: &Path, expected_machine: u16) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 64 || meta.len() > MAX_GUEST_DLL {
+        return false;
+    }
+    let Ok(Some(mut file)) = open_regular_readonly(path) else {
+        return false;
+    };
+    let Ok(live) = file.metadata() else {
+        return false;
+    };
+    if !live.is_file() || live.len() < 64 || live.len() > MAX_GUEST_DLL {
+        return false;
+    }
+    let mut head = [0u8; 64];
+    if file.read_exact(&mut head).is_err() {
+        return false;
+    }
+    validate_linux_guest_elf_header(&head, live.len(), expected_machine)
+}
+
+/// Locate and offline-verify the matching Linux guest `steamclient.so` under
+/// `base_dir` for `binary` (`NativeArm64` -> `EM_AARCH64=183`,
+/// `LinuxX86_64ViaFex` -> `EM_X86_64=62`).
+pub fn verified_linux_guest_so_in(base_dir: &Path, binary: BinaryKind) -> Option<PathBuf> {
+    let (arch, machine) = linux_guest_elf_machine(binary)?;
+    let rel = match arch {
+        "aarch64" => LINUX_GUEST_SO_AARCH64,
+        "x86_64" => LINUX_GUEST_SO_X86_64,
+        _ => return None,
+    };
+    let candidate = base_dir.join(rel);
+    verify_linux_guest_so_file(&candidate, machine).then_some(candidate)
+}
+
+/// Locate and offline-verify the matching Linux guest `steamclient.so` shipped
+/// beside the Aurora executable.
+pub fn verified_linux_guest_so(binary: BinaryKind) -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    verified_linux_guest_so_in(&dir, binary)
 }
 
 /// Returns `true` when `value` explicitly disables the standalone ARM64 guest
@@ -4074,5 +4178,63 @@ mod tests {
         let reloaded = load_from(dir.path(), app_id);
         assert_eq!(reloaded, reset);
         assert!(config_path_in(dir.path(), app_id).is_file());
+    }
+
+    fn fake_elf64_so(machine: u16, e_type: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; 64 + 56];
+        buf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+        buf[18..20].copy_from_slice(&machine.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn verified_linux_guest_so_validates_matching_elf64_and_rejects_bad_images() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let arm_path = tmp.path().join(LINUX_GUEST_SO_AARCH64);
+        let x64_path = tmp.path().join(LINUX_GUEST_SO_X86_64);
+        std::fs::create_dir_all(arm_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(x64_path.parent().unwrap()).unwrap();
+
+        // Missing files return None.
+        assert_eq!(verified_linux_guest_so_in(tmp.path(), BinaryKind::NativeArm64), None);
+        assert_eq!(verified_linux_guest_so_in(tmp.path(), BinaryKind::LinuxX86_64ViaFex), None);
+
+        // Valid ET_DYN ELF64 images for EM_AARCH64(183) and EM_X86_64(62) pass.
+        std::fs::write(&arm_path, fake_elf64_so(183, 3)).unwrap();
+        std::fs::write(&x64_path, fake_elf64_so(62, 3)).unwrap();
+        assert_eq!(
+            verified_linux_guest_so_in(tmp.path(), BinaryKind::NativeArm64),
+            Some(arm_path.clone())
+        );
+        assert_eq!(
+            verified_linux_guest_so_in(tmp.path(), BinaryKind::LinuxX86_64ViaFex),
+            Some(x64_path.clone())
+        );
+        assert_eq!(verified_linux_guest_so_in(tmp.path(), BinaryKind::WindowsX64ViaProtonFex), None);
+        assert_eq!(verified_linux_guest_so_in(tmp.path(), BinaryKind::LinuxX86ViaFex), None);
+        assert_eq!(verified_linux_guest_so_in(tmp.path(), BinaryKind::Unknown), None);
+
+        // Wrong architecture (swapped), non-ET_DYN, and truncated images fail closed.
+        std::fs::write(&arm_path, fake_elf64_so(62, 3)).unwrap();
+        assert_eq!(verified_linux_guest_so_in(tmp.path(), BinaryKind::NativeArm64), None);
+        std::fs::write(&arm_path, fake_elf64_so(183, 2)).unwrap();
+        assert_eq!(verified_linux_guest_so_in(tmp.path(), BinaryKind::NativeArm64), None);
+        std::fs::write(&x64_path, &fake_elf64_so(62, 3)[..64]).unwrap();
+        assert_eq!(verified_linux_guest_so_in(tmp.path(), BinaryKind::LinuxX86_64ViaFex), None);
+
+        #[cfg(unix)]
+        {
+            let real_arm = tmp.path().join("real-arm.so");
+            std::fs::write(&real_arm, fake_elf64_so(183, 3)).unwrap();
+            std::fs::remove_file(&arm_path).unwrap();
+            std::os::unix::fs::symlink(&real_arm, &arm_path).unwrap();
+            assert_eq!(verified_linux_guest_so_in(tmp.path(), BinaryKind::NativeArm64), None);
+        }
     }
 }
