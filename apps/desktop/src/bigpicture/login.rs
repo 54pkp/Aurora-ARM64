@@ -8,6 +8,7 @@ use super::nav_sound::{self, Cue};
 use super::osk;
 pub(crate) use super::osk::{Key as OskKey, OskState, apply_key, draw_desktop};
 use super::paint::{self, Kind};
+use super::steam_skin::SpPalette;
 use super::{BigPicture, Frame};
 use crate::app::SteamApp;
 use crate::login::LoginField;
@@ -668,6 +669,18 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     ));
 }
 
+fn steam_exit_pill_colors(focused: bool) -> (Color32, Color32, Color32) {
+    if focused {
+        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK, SpPalette::FOCUS_BG)
+    } else {
+        (
+            SpPalette::GREYNEUTRAL_6,
+            SpPalette::HIGH_EMPHASIS,
+            SpPalette::GREYNEUTRAL_8,
+        )
+    }
+}
+
 fn header_bar(bp: &mut BigPicture, ui: &mut Ui, t: &Theme, s: f32, bar: Rect, pad: f32) -> bool {
     let p = ui.painter().clone();
     w::gradient(&p, bar, t.bg.gamma_multiply(0.92), t.bg.gamma_multiply(0.0), false);
@@ -697,16 +710,11 @@ fn header_bar(bp: &mut BigPicture, ui: &mut Ui, t: &Theme, s: f32, bar: Rect, pa
     let exit_r = Rect::from_min_size(pos2(rx - exit_w, bar.center().y - exit_h / 2.0), vec2(exit_w, exit_h));
     let exit_hit = bp.focus.item(ui, exit_bp_id(), exit_r, bar, Place::Bar);
     if steam_skin {
+        if exit_hit.focused {
+            bp.focus.hide_ring();
+        }
         let r = paint::radius(4.0 * s);
-        let (fill, ink, border) = if exit_hit.focused {
-            (Color32::WHITE, Color32::from_rgb(0x0e, 0x14, 0x1b), Color32::WHITE)
-        } else {
-            (
-                Color32::from_rgb(0x23, 0x26, 0x2e),
-                Color32::from_rgb(0xdc, 0xde, 0xdf),
-                Color32::from_rgb(0x3d, 0x44, 0x50),
-            )
-        };
+        let (fill, ink, border) = steam_exit_pill_colors(exit_hit.focused);
         p.rect_filled(exit_r, r, fill);
         p.rect_stroke(exit_r, r, Stroke::new(1.0, border), StrokeKind::Inside);
         p.text(exit_r.center(), Align2::CENTER_CENTER, exit_label, exit_font, ink);
@@ -2068,5 +2076,68 @@ mod login_focus_safety_tests {
         });
         output.textures_delta.clear();
         assert_eq!(focus.current, Some(form_password_id()));
+    }
+
+    #[test]
+    fn header_exit_pill_uses_sp_palette_and_suppresses_outer_ring_only_in_steam_skin() {
+        assert_eq!(
+            steam_exit_pill_colors(true),
+            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK, SpPalette::FOCUS_BG)
+        );
+        assert_eq!(
+            steam_exit_pill_colors(false),
+            (
+                SpPalette::GREYNEUTRAL_6,
+                SpPalette::HIGH_EMPHASIS,
+                SpPalette::GREYNEUTRAL_8,
+            )
+        );
+
+        let count_ring_strokes = |steam_skin: bool, focus_exit: bool| -> usize {
+            let run_once = |paint_ring: bool| -> usize {
+                let ctx = egui::Context::default();
+                let mut bp = BigPicture::default();
+                if steam_skin {
+                    bp.skin.set_skin(super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+                    ctx.data_mut(|d| {
+                        d.insert_temp(
+                            Id::unique("aurora_active_skin"),
+                            super::super::steam_skin_switch::ActiveSkin::SteamGameMode,
+                        );
+                    });
+                }
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+                let bar = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 84.0));
+                let view = Rect::from_min_max(pos2(0.0, 84.0), pos2(1280.0, 652.0));
+                let other_id = Id::unique("bp-login-other-focus");
+                let other_rect = Rect::from_min_size(pos2(40.0, 120.0), vec2(240.0, 54.0));
+                let theme = Theme::default();
+                bp.focus.current = Some(if focus_exit { exit_bp_id() } else { other_id });
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    let _ = header_bar(&mut bp, ui, &theme, 1.0, bar, 24.0);
+                    bp.focus.item(ui, other_id, other_rect, view, Place::Page);
+                    bp.focus.end(&[other_id], exit_bp_id());
+                    if paint_ring {
+                        bp.focus.paint_ring(ui, &theme, 1.0, if steam_skin { 4.0 } else { 12.0 }, view);
+                    }
+                });
+                output.textures_delta.clear();
+                output
+                    .shapes
+                    .iter()
+                    .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+                    .count()
+            };
+
+            let without_ring = run_once(false);
+            let with_ring = run_once(true);
+            assert!(with_ring >= without_ring);
+            with_ring - without_ring
+        };
+
+        assert_eq!(count_ring_strokes(true, true), 0);
+        assert!(count_ring_strokes(false, true) > 0);
+        assert!(count_ring_strokes(true, false) > 0);
     }
 }
