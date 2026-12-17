@@ -433,6 +433,79 @@ fn encode_shm_frame_to_png(
     Ok(png)
 }
 
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct WaylandOutputInfo {
+    name: Option<String>,
+    transform: OutputTransform,
+}
+
+/// Select the preferred `wl_output` index for screencopy:
+/// 1. Exact match for `focused_sway_output` (non-empty) when present.
+/// 2. Odin 3 internal panel `"DSI-1"` when present.
+/// 3. First enumerated output (`0`) as deterministic fallback.
+#[cfg(any(test, target_os = "linux"))]
+fn select_preferred_output_index(
+    outputs: &[WaylandOutputInfo],
+    focused_sway_output: Option<&str>,
+) -> Option<usize> {
+    if outputs.is_empty() {
+        return None;
+    }
+    if outputs.len() == 1 {
+        return Some(0);
+    }
+    if let Some(focused) = focused_sway_output.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(idx) = outputs.iter().position(|o| o.name.as_deref() == Some(focused))
+    {
+        return Some(idx);
+    }
+    if let Some(idx) = outputs.iter().position(|o| o.name.as_deref() == Some("DSI-1")) {
+        return Some(idx);
+    }
+    Some(0)
+}
+
+/// Parse read-only `swaymsg -t get_outputs -r` JSON to find the focused output name.
+#[cfg(any(test, target_os = "linux"))]
+fn parse_focused_sway_output(raw_json: &str) -> Option<String> {
+    let serde_json::Value::Array(outputs) =
+        serde_json::from_str::<serde_json::Value>(raw_json).ok()?
+    else {
+        return None;
+    };
+    outputs.into_iter().find_map(|out| {
+        let focused = out.get("focused").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !focused {
+            return None;
+        }
+        out.get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn query_focused_sway_output() -> Option<String> {
+    let has_sway = std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
+    if !has_sway {
+        return None;
+    }
+    let output = std::process::Command::new("swaymsg")
+        .args(["-t", "get_outputs", "-r"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    parse_focused_sway_output(stdout)
+}
+
 #[cfg(target_os = "linux")]
 fn capture_wlr_screencopy_png() -> Result<Vec<u8>, String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -448,7 +521,7 @@ fn capture_wlr_screencopy_png() -> Result<Vec<u8>, String> {
 
     #[derive(Default)]
     struct ScreencopyState {
-        transform: OutputTransform,
+        outputs: Vec<WaylandOutputInfo>,
         format: Option<wl_shm::Format>,
         width: u32,
         height: u32,
@@ -519,26 +592,35 @@ fn capture_wlr_screencopy_png() -> Result<Vec<u8>, String> {
         }
     }
 
-    impl Dispatch<wl_output::WlOutput, ()> for ScreencopyState {
+    impl Dispatch<wl_output::WlOutput, usize> for ScreencopyState {
         fn event(
             state: &mut Self,
             _: &wl_output::WlOutput,
             event: wl_output::Event,
-            _: &(),
+            idx: &usize,
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
-            if let wl_output::Event::Geometry { transform, .. } = event {
-                state.transform = match transform {
-                    WEnum::Value(wl_output::Transform::_90) => OutputTransform::Rot90,
-                    WEnum::Value(wl_output::Transform::_180) => OutputTransform::Rot180,
-                    WEnum::Value(wl_output::Transform::_270) => OutputTransform::Rot270,
-                    WEnum::Value(wl_output::Transform::Flipped) => OutputTransform::Flipped,
-                    WEnum::Value(wl_output::Transform::Flipped90) => OutputTransform::Flipped90,
-                    WEnum::Value(wl_output::Transform::Flipped180) => OutputTransform::Flipped180,
-                    WEnum::Value(wl_output::Transform::Flipped270) => OutputTransform::Flipped270,
-                    _ => OutputTransform::Normal,
-                };
+            let Some(info) = state.outputs.get_mut(*idx) else {
+                return;
+            };
+            match event {
+                wl_output::Event::Geometry { transform, .. } => {
+                    info.transform = match transform {
+                        WEnum::Value(wl_output::Transform::_90) => OutputTransform::Rot90,
+                        WEnum::Value(wl_output::Transform::_180) => OutputTransform::Rot180,
+                        WEnum::Value(wl_output::Transform::_270) => OutputTransform::Rot270,
+                        WEnum::Value(wl_output::Transform::Flipped) => OutputTransform::Flipped,
+                        WEnum::Value(wl_output::Transform::Flipped90) => OutputTransform::Flipped90,
+                        WEnum::Value(wl_output::Transform::Flipped180) => OutputTransform::Flipped180,
+                        WEnum::Value(wl_output::Transform::Flipped270) => OutputTransform::Flipped270,
+                        _ => OutputTransform::Normal,
+                    };
+                }
+                wl_output::Event::Name { name } => {
+                    info.name = Some(name);
+                }
+                _ => {}
             }
         }
     }
@@ -591,14 +673,41 @@ fn capture_wlr_screencopy_png() -> Result<Vec<u8>, String> {
     let (globals, mut queue) = registry_queue_init::<ScreencopyState>(&conn).map_err(wayland_capture_failed_err)?;
     let qh = queue.handle();
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(wayland_tool_unavailable_err)?;
-    let output: wl_output::WlOutput = globals.bind(&qh, 1..=4, ()).map_err(wayland_tool_unavailable_err)?;
+    let output_globals: Vec<(u32, u32)> = globals.contents().with_list(|list| {
+        list.iter()
+            .filter(|g| g.interface == "wl_output" && g.version >= 1)
+            .map(|g| (g.name, g.version.min(4)))
+            .collect()
+    });
+    if output_globals.is_empty() {
+        return Err(wayland_tool_unavailable_err("no wl_output global available"));
+    }
+    let registry = globals.registry();
+    let mut outputs: Vec<wl_output::WlOutput> = Vec::with_capacity(output_globals.len());
+    let mut state = ScreencopyState::default();
+    state
+        .outputs
+        .resize_with(output_globals.len(), WaylandOutputInfo::default);
+    for (idx, (name, version)) in output_globals.into_iter().enumerate() {
+        let output: wl_output::WlOutput = registry.bind(name, version, &qh, idx);
+        outputs.push(output);
+    }
     let manager: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 =
         globals.bind(&qh, 1..=3, ()).map_err(wayland_tool_unavailable_err)?;
 
-    let mut state = ScreencopyState::default();
     queue.roundtrip(&mut state).map_err(wayland_capture_failed_err)?;
 
-    let frame = manager.capture_output(0, &output, &qh, ());
+    let focused_output = if outputs.len() > 1 {
+        query_focused_sway_output()
+    } else {
+        None
+    };
+    let selected_idx = select_preferred_output_index(&state.outputs, focused_output.as_deref())
+        .ok_or_else(|| wayland_tool_unavailable_err("no wl_output global available"))?;
+    let selected_output = &outputs[selected_idx];
+    let selected_transform = state.outputs[selected_idx].transform;
+
+    let frame = manager.capture_output(0, selected_output, &qh, ());
     queue.roundtrip(&mut state).map_err(wayland_capture_failed_err)?;
 
     if state.failed || !state.buffer_received {
@@ -674,7 +783,7 @@ fn capture_wlr_screencopy_png() -> Result<Vec<u8>, String> {
         state.stride,
         pixel_fmt,
         state.y_invert,
-        state.transform,
+        selected_transform,
     )
 }
 
@@ -1183,5 +1292,65 @@ mod tests {
 
         let err = capture_spectacle_png_with(bad_script.as_os_str()).unwrap_err();
         assert!(err.contains("invalid PNG data") || !err.is_empty());
+    }
+
+    #[test]
+    fn multi_output_ranking_prefers_sway_focused_then_dsi1_then_first() {
+        assert_eq!(select_preferred_output_index(&[], Some("DSI-1")), None);
+
+        // Single-output fast path returns index 0 regardless of output name.
+        let single = vec![WaylandOutputInfo {
+            name: None,
+            transform: OutputTransform::Rot270,
+        }];
+        assert_eq!(select_preferred_output_index(&single, None), Some(0));
+
+        // Docked multi-output: focused Sway output wins, else DSI-1, else first.
+        let docked = vec![
+            WaylandOutputInfo {
+                name: Some("HDMI-A-1".to_string()),
+                transform: OutputTransform::Normal,
+            },
+            WaylandOutputInfo {
+                name: Some("DSI-1".to_string()),
+                transform: OutputTransform::Rot270,
+            },
+        ];
+        let hdmi_idx = select_preferred_output_index(&docked, Some("HDMI-A-1")).unwrap();
+        assert_eq!(hdmi_idx, 0);
+        assert_eq!(docked[hdmi_idx].transform, OutputTransform::Normal);
+
+        let dsi_idx = select_preferred_output_index(&docked, Some("DSI-1")).unwrap();
+        assert_eq!(dsi_idx, 1);
+        assert_eq!(docked[dsi_idx].transform, OutputTransform::Rot270);
+
+        assert_eq!(select_preferred_output_index(&docked, None), Some(1));
+        assert_eq!(select_preferred_output_index(&docked, Some("DP-1")), Some(1));
+
+        // Multi-output without DSI-1 falls back to first when focused is unknown.
+        let external_only = vec![
+            WaylandOutputInfo {
+                name: Some("DP-1".to_string()),
+                transform: OutputTransform::Rot90,
+            },
+            WaylandOutputInfo {
+                name: Some("HDMI-A-1".to_string()),
+                transform: OutputTransform::Normal,
+            },
+        ];
+        assert_eq!(
+            select_preferred_output_index(&external_only, Some("HDMI-A-1")),
+            Some(1)
+        );
+        assert_eq!(select_preferred_output_index(&external_only, None), Some(0));
+
+        // Sway JSON focused output parser.
+        let sway_json = r#"[
+            {"name": "DSI-1", "active": true, "focused": false},
+            {"name": "HDMI-A-1", "active": true, "focused": true}
+        ]"#;
+        assert_eq!(parse_focused_sway_output(sway_json).as_deref(), Some("HDMI-A-1"));
+        assert_eq!(parse_focused_sway_output(r#"[{"name":"DSI-1","focused":false}]"#), None);
+        assert_eq!(parse_focused_sway_output("not json"), None);
     }
 }

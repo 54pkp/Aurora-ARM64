@@ -514,6 +514,10 @@ pub(crate) enum SteamToastKind {
         display_name_redacted: String,
         status_text: String,
     },
+    SystemFeedback {
+        title: String,
+        subtitle: String,
+    },
 }
 
 /// Complete specification for a non-focus-stealing SteamOS toast.
@@ -535,7 +539,7 @@ impl SteamToastSpec {
             SteamToastKind::AchievementUnlock { rare_percent, .. } => {
                 is_rare_achievement(*rare_percent)
             }
-            SteamToastKind::FriendStatus { .. } => false,
+            SteamToastKind::FriendStatus { .. } | SteamToastKind::SystemFeedback { .. } => false,
         }
     }
 
@@ -572,6 +576,14 @@ impl SteamToastSpec {
                     };
                     (i18n::t!("Friends"), name, status_text.clone())
                 }
+            }
+            SteamToastKind::SystemFeedback { title, subtitle } => {
+                let heading = if title.trim().is_empty() {
+                    i18n::t!("Notifications").to_string()
+                } else {
+                    title.clone()
+                };
+                (i18n::t!("Notifications"), heading, subtitle.clone())
             }
         }
     }
@@ -646,7 +658,9 @@ pub(crate) fn toast_border_color(spec: &SteamToastSpec) -> Color32 {
                 COLOR_BORDER_SUBTLE
             }
         }
-        SteamToastKind::FriendStatus { .. } => COLOR_BORDER_SUBTLE,
+        SteamToastKind::FriendStatus { .. } | SteamToastKind::SystemFeedback { .. } => {
+            COLOR_BORDER_SUBTLE
+        }
     }
 }
 
@@ -735,6 +749,9 @@ pub(crate) fn paint_steam_toast(
             }
         }
         SteamToastKind::FriendStatus { .. } => (icons::USER, COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE),
+        SteamToastKind::SystemFeedback { .. } => {
+            (icons::BELL, COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE)
+        }
     };
 
     if icon_rect.is_positive() {
@@ -1623,6 +1640,56 @@ mod tests {
         assert!(!REDACTED_FRIEND_BODY.is_empty());
         assert!(!title_hidden.contains("Alice_Secret"));
         assert!(!body_hidden.contains("秘密测试版"));
+    }
+
+    #[test]
+    fn system_feedback_toast_never_redacted_and_never_uses_friends_tag() {
+        for hide_preview in [false, true] {
+            let toast = SteamToastSpec {
+                kind: SteamToastKind::SystemFeedback {
+                    title: "Screenshot saved".to_string(),
+                    subtitle: "TUNIC".to_string(),
+                },
+                elapsed_ms: 1000,
+                duration_ms: 4000,
+                hide_preview,
+            };
+            assert!(!toast.is_rare_achievement());
+            assert_eq!(toast_border_color(&toast), COLOR_BORDER_SUBTLE);
+            let (tag, title, subtitle) = toast.resolved_copy();
+            assert_eq!(tag, i18n::t!("Notifications"));
+            assert_ne!(tag, i18n::t!("Friends"));
+            assert_ne!(tag, "好友");
+            assert_eq!(title, "Screenshot saved");
+            assert_eq!(subtitle, "TUNIC");
+        }
+
+        let empty_title = SteamToastSpec {
+            kind: SteamToastKind::SystemFeedback {
+                title: "   ".to_string(),
+                subtitle: "Clip saved locally".to_string(),
+            },
+            elapsed_ms: 1000,
+            duration_ms: 4000,
+            hide_preview: true,
+        };
+        let (tag, title, subtitle) = empty_title.resolved_copy();
+        assert_eq!(tag, i18n::t!("Notifications"));
+        assert_eq!(title, i18n::t!("Notifications"));
+        assert_eq!(subtitle, "Clip saved locally");
+
+        // Exercise paint_steam_toast with SystemFeedback (icons::BELL badge).
+        let ctx = egui::Context::default();
+        let vp = viewport(1280.0, 720.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(vp),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            let painted = paint_steam_toast(ui.painter(), vp, &empty_title);
+            assert!(painted.is_some());
+        });
+        assert!(!out.shapes.is_empty());
     }
 
     #[test]
