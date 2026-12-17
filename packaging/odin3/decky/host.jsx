@@ -4,7 +4,7 @@ import * as React from "react";
 import * as jsx from "react/jsx-runtime";
 import * as ReactDOM from "react-dom";
 import {createRoot} from "react-dom/client";
-import {components, move, setView, change, focusFirst, pointer, back as closePopup} from "./ui.jsx";
+import {components, move, setView, change, focusFirst, pointer, back as closePopup, RouteParamsContext} from "./ui.jsx";
 import {captureRouteFocus,prepareRouteFocus,recoverRouteFocus} from "./ui/focus.js";
 import {text,updateLocale,visible as viewVisible} from "./ui/runtime.js";
 import {finishWebKeyboard,cancelWebKeyboard} from "./keyboard.js";
@@ -16,8 +16,18 @@ import {installServices} from "./services.js";
 let services,transport=null,httpFetch=null,observer,closing=0,themeStyleEl=null;
 
 const post=message=>window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(message));
+let pendingLegacy=false;
 const send=message=>{if(alive)post(message)};
-const rpc=requests(send), {request,reply}=rpc;
+const sendRpc=message=>{
+  if(!alive)return;
+  if(pendingLegacy && message?.type==="call"){
+    pendingLegacy=false;
+    post({...message,legacy:true});
+    return;
+  }
+  post(message);
+};
+const rpc=requests(sendRpc), {request,reply}=rpc;
 const listeners=new Map(), routes=new Map(), routePatches=new Map(), globalComponents=new Map();
 let plugin=null,root=null,url=null,context=null,openRoute=null,alive=true,started=false;
 let dirty=false,ready=false,failed=false,released=false,acknowledged=false,unhookStorage=null;
@@ -45,6 +55,11 @@ function fault(error,kind="error"){
   if(!acknowledged)post({type:kind,message});
 }
 const call=(method,...args)=>request(method,args);
+function callLegacy(method,kwargs={}){
+  const args=kwargs && typeof kwargs==="object" && !Array.isArray(kwargs)?kwargs:{};
+  pendingLegacy=true;
+  try{return request(method,args)}finally{pendingLegacy=false}
+}
 const on=(name,cb)=>{
   if(!alive||failed)return cb;
   if(!listeners.has(name))listeners.set(name,new Map());
@@ -71,6 +86,33 @@ function emit({name,args}){
   }
 }
 const MAX_THEME_CSS_LEN=32768;
+const MAX_INJECTED_CSS_COUNT=32;
+const ALLOWED_CSS_TABS=new Set(["QuickAccess","SP"]);
+const injectedCss=new Map();
+let injectedCssSeq=0;
+function injectCssIntoTab(tab,css){
+  if(!alive||failed||typeof tab!=="string"||!ALLOWED_CSS_TABS.has(tab)||typeof css!=="string")return unavailable();
+  if(injectedCss.size>=MAX_INJECTED_CSS_COUNT)return Promise.reject(new Error("Too many injected stylesheets"));
+  const id="decky-css-"+(++injectedCssSeq);
+  const el=document.createElement("style");
+  el.setAttribute("data-decky-css-id",id);
+  el.setAttribute("data-decky-css-tab",tab);
+  el.textContent=css.slice(0,MAX_THEME_CSS_LEN);
+  document.head.appendChild(el);
+  injectedCss.set(id,{tab,el});
+  changed();
+  return Promise.resolve(id);
+}
+function removeCssFromTab(tab,id){
+  if(!alive||failed||typeof tab!=="string"||!ALLOWED_CSS_TABS.has(tab))return unavailable();
+  if(typeof id!=="string"||!id)return Promise.resolve(false);
+  const entry=injectedCss.get(id);
+  if(!entry||entry.tab!==tab)return Promise.resolve(false);
+  injectedCss.delete(id);
+  entry.el?.parentNode?.removeChild?.(entry.el);
+  changed();
+  return Promise.resolve(true);
+}
 const ALLOWED_BACKEND_ROUTES=new Set([
   "loader/get_plugins",
   "utilities/get_user_info",
@@ -92,7 +134,9 @@ function applyThemeCss(cssText){
   themeStyleEl.textContent=bounded;
   changed();
 }
+const MAX_TOAST_QUEUE=16;
 let activeToast=null,toastSeq=0,toastTimer=null;
+const toastQueue=[];
 const toastListeners=new Set();
 function notifyToast(){
   for(const cb of [...toastListeners]){
@@ -100,10 +144,33 @@ function notifyToast(){
   }
   changed();
 }
-function clearToast(id){
-  if(id!=null && activeToast?.id!==id)return;
+function showNextToast(){
   clearTimeout(toastTimer);
   toastTimer=null;
+  if(!alive||!toastQueue.length){
+    if(activeToast){
+      activeToast=null;
+      notifyToast();
+    }
+    return;
+  }
+  const next=toastQueue.shift();
+  activeToast=next;
+  notifyToast();
+  toastTimer=setTimeout(()=>clearToast(next.id),next.ms);
+}
+function clearToast(id){
+  if(id!=null && activeToast?.id!==id){
+    const idx=toastQueue.findIndex(t=>t.id===id);
+    if(idx!==-1)toastQueue.splice(idx,1);
+    return;
+  }
+  clearTimeout(toastTimer);
+  toastTimer=null;
+  if(toastQueue.length && alive){
+    showNextToast();
+    return;
+  }
   if(activeToast){
     activeToast=null;
     notifyToast();
@@ -119,22 +186,34 @@ function hasRenderableNode(value){
 function toasts(options={}){
   if(!alive)return;
   const opts=typeof options==="string"?{title:options}:(options && typeof options==="object"?options:{});
-  const {title,body,icon,duration,onClick}=opts;
-  if(!hasRenderableNode(title)&&!hasRenderableNode(body)&&!hasRenderableNode(icon))return;
+  const {title,body,icon,logo,duration,onClick,critical,className}=opts;
+  if(!hasRenderableNode(title)&&!hasRenderableNode(body)&&!hasRenderableNode(icon)&&!hasRenderableNode(logo))return;
   const id=++toastSeq;
   const ms=clampToastDuration(duration);
   const legacyEl=document.getElementById("toast");
   if(legacyEl){legacyEl.hidden=true;legacyEl.textContent=""}
-  clearTimeout(toastTimer);
-  activeToast={
+  const item={
     id,
     title,
     body,
     icon,
+    logo,
+    ms,
+    critical:Boolean(critical),
+    className:typeof className==="string"&&className.trim()?className.trim():"",
     onClick:typeof onClick==="function"?onClick:null,
   };
-  notifyToast();
-  toastTimer=setTimeout(()=>clearToast(id),ms);
+  if(!activeToast){
+    activeToast=item;
+    notifyToast();
+    toastTimer=setTimeout(()=>clearToast(id),ms);
+  }else{
+    if(toastQueue.length>=MAX_TOAST_QUEUE){
+      const dropIdx=toastQueue.findIndex(t=>!t.critical);
+      toastQueue.splice(dropIdx!==-1?dropIdx:0,1);
+    }
+    toastQueue.push(item);
+  }
   return {dismiss:()=>clearToast(id)};
 }
 function subscribeToast(cb){
@@ -168,6 +247,7 @@ function ToastHost(){
       try{Promise.resolve(cb()).catch(err=>fault(err,"warning"))}catch(err){fault(err,"warning")}
     }
   };
+  const borderColor=current.critical?"#e05252":"var(--dfl-accent, #1a9fff)";
   const baseStyle={
     position:"fixed",
     zIndex:2000,
@@ -175,21 +255,29 @@ function ToastHost(){
     right:16,
     bottom:20,
     padding:"12px 18px",
-    background:"#243d50",
+    background:current.critical?"#4a1f24":"#243d50",
     color:"var(--decky-text, #f3f8fc)",
     boxShadow:"0 4px 20px #0009",
-    borderInlineStart:"4px solid var(--dfl-accent, #1a9fff)",
+    borderInlineStart:`4px solid ${borderColor}`,
     borderRadius:4,
     display:"flex",
     alignItems:"center",
     gap:12,
     textAlign:"start",
     pointerEvents:interactive?"auto":"none",
-    ...(interactive?{width:"calc(100% - 32px)",border:"none",borderInlineStart:"4px solid var(--dfl-accent, #1a9fff)",font:"inherit",cursor:"pointer"}:{}),
+    ...(interactive?{width:"calc(100% - 32px)",border:"none",borderInlineStart:`4px solid ${borderColor}`,font:"inherit",cursor:"pointer"}:{}),
   };
   const showTitle=hasRenderableNode(current.title);
   const showBody=hasRenderableNode(current.body);
+  const toastClass=[
+    "aurora-toast",
+    interactive&&"aurora-toast-interactive",
+    current.critical&&"aurora-toast-critical",
+    current.className,
+  ].filter(Boolean).join(" ");
+  const role=current.critical?"alert":"status";
   const content=<>
+    {hasRenderableNode(current.logo)&&<span className="aurora-toast-logo">{current.logo}</span>}
     {hasRenderableNode(current.icon)&&<span className="aurora-toast-icon">{current.icon}</span>}
     <span className="aurora-toast-copy">
       {showTitle&&<span className="aurora-toast-title">{current.title}</span>}
@@ -201,8 +289,10 @@ function ToastHost(){
     return <button
       ref={btnRef}
       type="button"
-      className="aurora-toast aurora-toast-interactive"
-      role="status"
+      tabIndex={0}
+      className={toastClass}
+      role={role}
+      data-critical={current.critical?"true":undefined}
       style={baseStyle}
       onClick={activate}
       onKeyDown={e=>{
@@ -213,7 +303,7 @@ function ToastHost(){
       }}
     >{content}</button>;
   }
-  return <div className="aurora-toast" role="status" style={baseStyle}>{content}</div>;
+  return <div className={toastClass} role={role} data-critical={current.critical?"true":undefined} style={baseStyle}>{content}</div>;
 }
 // History describes visits, never mounted components or plugin data. A
 // removed registration cannot be revived by a new owner or a shorter prefix.
@@ -235,15 +325,18 @@ const routerHook={
     if(!alive||failed||typeof path!=="string"||typeof patch!=="function")return patch;
     if(!routePatches.has(path))routePatches.set(path,new Set());
     routePatches.get(path).add(patch);
+    if(root && plugin)render();
     return patch;
   },
   removePatch(path,patch){
     if(!alive||failed||typeof path!=="string")return;
     const group=routePatches.get(path);
     if(!group)return;
-    if(patch)group.delete(patch);
-    else group.clear();
+    let changedAny=false;
+    if(patch)changedAny=group.delete(patch);
+    else if(group.size){group.clear();changedAny=true}
     if(group.size===0)routePatches.delete(path);
+    if(changedAny && root && plugin)render();
   },
   addGlobalComponent(name,component){
     if(!alive||failed||typeof name!=="string"||!name||!component)return;
@@ -263,8 +356,73 @@ function retireRoute(previous){
   closing++;
   returnToParent();
 }
+function splitRoutePath(path){
+  const clean=path.length>1 && path.endsWith("/")?path.slice(0,-1):path;
+  return clean.split("/");
+}
+function matchParamPattern(pattern,path){
+  if(typeof pattern!=="string"||typeof path!=="string"||!pattern.includes(":"))return null;
+  const patSegs=splitRoutePath(pattern);
+  const pathSegs=splitRoutePath(path);
+  if(pathSegs.length!==patSegs.length)return null;
+  const params={};
+  let staticCount=0;
+  for(let i=0;i<patSegs.length;i++){
+    const seg=patSegs[i];
+    if(seg.startsWith(":")&&seg.length>1){
+      if(!pathSegs[i])return null;
+      let val=pathSegs[i];
+      try{val=decodeURIComponent(val)}catch{}
+      params[seg.slice(1)]=val;
+    }else if(seg===pathSegs[i]){
+      staticCount++;
+    }else{
+      return null;
+    }
+  }
+  return {params,staticCount};
+}
+function matchRouteEntry(path){
+  if(typeof path!=="string")return null;
+  if(routes.has(path))return {pattern:path,entry:routes.get(path),params:{}};
+  let bestParam=null;
+  for(const [pattern,entry] of routes){
+    const matched=matchParamPattern(pattern,path);
+    if(!matched)continue;
+    if(!bestParam || matched.staticCount>bestParam.staticCount || (matched.staticCount===bestParam.staticCount && pattern.length>bestParam.pattern.length)){
+      bestParam={pattern,entry,params:matched.params,staticCount:matched.staticCount};
+    }
+  }
+  if(bestParam)return {pattern:bestParam.pattern,entry:bestParam.entry,params:bestParam.params};
+  const prefix=[...routes.keys()]
+    .filter(k=>!k.includes(":")&&(path===k||path.startsWith(k+"/")))
+    .sort((a,b)=>b.length-a.length)[0];
+  if(prefix)return {pattern:prefix,entry:routes.get(prefix),params:{}};
+  return null;
+}
 function matchRoute(path){
-  return typeof path==="string" && [...routes.keys()].filter(k=>path===k||path.startsWith(k+"/")).sort((a,b)=>b.length-a.length)[0];
+  return matchRouteEntry(path)?.pattern;
+}
+function matchesPatchPath(pattern,effectivePath){
+  if(pattern==="*"||pattern===effectivePath)return true;
+  if(pattern.includes(":"))return matchParamPattern(pattern,effectivePath)!==null;
+  return pattern.length>1 && effectivePath.startsWith(pattern+"/");
+}
+function applyRoutePatches(activePath,view){
+  if(!routePatches.size)return view;
+  const effectivePath=activePath??"/";
+  let props={path:effectivePath,children:view};
+  for(const [pattern,group] of routePatches){
+    if(!matchesPatchPath(pattern,effectivePath))continue;
+    for(const patchFn of [...group]){
+      try{
+        const next=patchFn(props);
+        if(React.isValidElement(next))props={...props,children:next};
+        else if(next && typeof next==="object" && "children" in next)props=next;
+      }catch(e){fault(e,"warning")}
+    }
+  }
+  return props.children;
 }
 function closeSoon(){
   const tag=++closing;
@@ -328,22 +486,65 @@ function makeFetchHeaders(raw){
     [Symbol.iterator]:()=>map.entries(),
   };
 }
+const BASE64_TABLE="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function decodeBase64ToBytes(raw){
+  const clean=String(raw).replace(/[\s=]+/g,"");
+  const out=new Uint8Array(Math.floor((clean.length*3)/4));
+  let pos=0,buf=0,bits=0;
+  for(let i=0;i<clean.length;i++){
+    const idx=BASE64_TABLE.indexOf(clean[i]);
+    if(idx===-1)continue;
+    buf=(buf<<6)|idx;
+    bits+=6;
+    if(bits>=8){
+      bits-=8;
+      out[pos++]=(buf>>bits)&0xff;
+    }
+  }
+  return out.subarray(0,pos);
+}
+function encodeUtf8Bytes(text){
+  if(typeof TextEncoder==="function")return new TextEncoder().encode(text);
+  const bin=unescape(encodeURIComponent(text));
+  const out=new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i)&0xff;
+  return out;
+}
+function decodeUtf8Bytes(bytes){
+  if(typeof TextDecoder==="function")return new TextDecoder().decode(bytes);
+  let bin="";
+  for(let i=0;i<bytes.length;i++)bin+=String.fromCharCode(bytes[i]);
+  try{return decodeURIComponent(escape(bin))}catch{return bin}
+}
 function wrapFetchResponse(res,url){
   const status=Number.isInteger(res?.status)?res.status:Number(res?.status)||0;
   const statusText=typeof res?.statusText==="string"?res.statusText:"";
-  const bodyText=typeof res?.body==="string"?res.body:"";
+  const rawBody=typeof res?.body==="string"?res.body:"";
+  const isBase64=res?.bodyBase64===true;
   const rawHeaders=res?.headers;
   const headers=makeFetchHeaders(rawHeaders);
+  const toBytes=()=>isBase64?decodeBase64ToBytes(rawBody):encodeUtf8Bytes(rawBody);
+  const toText=()=>isBase64?decodeUtf8Bytes(toBytes()):rawBody;
   return Object.freeze({
     ok:status>=200&&status<300,
     status,
     statusText,
     url,
     headers,
-    body:bodyText,
-    text:()=>Promise.resolve(bodyText),
-    json:()=>Promise.resolve().then(()=>JSON.parse(bodyText)),
-    clone:()=>wrapFetchResponse({status,statusText,headers:rawHeaders,body:bodyText},url),
+    body:rawBody,
+    bodyBase64:isBase64,
+    text:()=>Promise.resolve().then(toText),
+    json:()=>Promise.resolve().then(()=>JSON.parse(toText())),
+    arrayBuffer:()=>Promise.resolve().then(()=>{
+      const b=toBytes();
+      return b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength);
+    }),
+    blob:()=>Promise.resolve().then(()=>{
+      const b=toBytes();
+      const type=headers.get("content-type")??"";
+      return new Blob([b],type?{type}:undefined);
+    }),
+    clone:()=>wrapFetchResponse({status,statusText,headers:rawHeaders,body:rawBody,bodyBase64:isBase64},url),
   });
 }
 function fetchNoCors(input,options={}){
@@ -417,8 +618,8 @@ function getExternalResourceURL(input){
   return typeof input==="string"?input:"";
 }
 function createLegacyPluginAPI(pluginName){
-  const callPluginMethod=(method,args={})=>call(method,args);
-  const callServerMethod=(method,args={})=>call(method,args);
+  const callPluginMethod=(method,args={})=>callLegacy(method,args);
+  const callServerMethod=(method,args={})=>callLegacy(method,args);
   return Object.freeze({
     pluginName,
     callPluginMethod,
@@ -432,8 +633,8 @@ function createLegacyPluginAPI(pluginName){
     addEventListener:on,
     removeEventListener:off,
     executeInTab:unavailable,
-    injectCssIntoTab:unavailable,
-    removeCssFromTab:unavailable,
+    injectCssIntoTab,
+    removeCssFromTab,
   });
 }
 function connect(version,name){
@@ -441,7 +642,7 @@ function connect(version,name){
   return Object.freeze({_version:version,call,callable:method=>(...args)=>call(method,...args),
     useQuickAccessVisible:window.DFL.useQuickAccessVisible,addEventListener:on,removeEventListener:off,toaster,routerHook,
     openFilePicker,openFilePickerV2,fetchNoCors,getExternalResourceURL,
-    executeInTab:unavailable,injectCssIntoTab:unavailable,removeCssFromTab:unavailable});
+    executeInTab:unavailable,injectCssIntoTab,removeCssFromTab});
 }
 function installStorageSync(initial){
   const storage=window.localStorage;
@@ -481,8 +682,14 @@ function installStorageSync(initial){
 }
 function bind(){
   window.__auroraDirty=changed;
-  const localBridge=context.localBridge && typeof context.localBridge.url==="string"?{
-    local:Object.freeze({url:context.localBridge.url,readOnly:context.localBridge.readOnly===true}),
+  const hasLocalUrl=typeof context.localBridge?.url==="string";
+  const allowLoopbackProxy=context.localBridge?.allowLoopbackProxy===true;
+  const localBridge=(hasLocalUrl||allowLoopbackProxy)?{
+    local:Object.freeze({
+      url:hasLocalUrl?context.localBridge.url:null,
+      readOnly:context.localBridge.readOnly===true,
+      allowLoopbackProxy,
+    }),
     open:(id,url)=>send({type:"bridge_open",id,url}),
     send:(id,data)=>send({type:"bridge_send",id,data}),
     close:id=>send({type:"bridge_close",id}),
@@ -501,9 +708,10 @@ function bind(){
   const DFL=components({router,toasts,changed,context:uiContext});
   const backend=(route,...args)=>{
     if((route==="loader/call_plugin_method"||route==="loader/call_legacy_plugin_method")&&typeof args[0]==="string"&&args[0]){
-      if(args[0]===context.name)return call(...args.slice(1));
+      const isLegacy=route==="loader/call_legacy_plugin_method";
+      if(args[0]===context.name)return isLegacy?callLegacy(args[1],args[2]):call(...args.slice(1));
       return request("call_plugin_method",{
-        plugin:args[0],method:args[1],args:args.slice(2),legacy:route==="loader/call_legacy_plugin_method"
+        plugin:args[0],method:args[1],args:args.slice(2),legacy:isLegacy
       },"service");
     }
     if(typeof route==="string"&&ALLOWED_BACKEND_ROUTES.has(route)){
@@ -542,8 +750,8 @@ function bind(){
     DeckyPluginLoader:{
       routerHook,toaster,plugins,deckyState,
       hasPlugin:name=>plugins.some(p=>p===name||p?.name===name),
-      callServerMethod:(method,args={})=>call(method,args),
-      callPluginMethod:(method,args={})=>call(method,args),
+      callServerMethod:(method,args={})=>callLegacy(method,args),
+      callPluginMethod:(method,args={})=>callLegacy(method,args),
     },
     createLegacyPluginAPI,
     LocalizationManager:{m_strLanguage:context.language,GetLanguage:()=>context.language},
@@ -559,21 +767,26 @@ class Boundary extends React.Component{
 }
 function render(){
   const version=++renderVersion;
-  const sub=routes.get(matchRoute(openRoute));
+  const matched=matchRouteEntry(openRoute);
+  const sub=matched?.entry;
+  const routeParams=Object.freeze(matched?.params??{});
   openVersion=sub?.version;
-  const view=sub?React.createElement(sub.component,sub.props??{}):plugin.content;
+  const baseView=sub?React.createElement(sub.component,sub.props??{}):plugin.content;
+  const view=applyRoutePatches(openRoute,baseView);
   const globals=[...globalComponents.entries()].map(([name,Comp])=>
     React.createElement(Boundary,{key:"global:"+name},typeof Comp==="function"?React.createElement(Comp):Comp)
   );
   const titleNode=plugin.titleView??plugin.title;
   ReactDOM.flushSync(()=>root.render(<>
-    <Boundary key={openRoute==null?"quick":String(openVersion)}>
-      <div className="plugin-content">
-        {openRoute==null && hasRenderableNode(titleNode) && <div className="plugin-title-view">{titleNode}</div>}
-        {view}
-        <ToastHost/>
-      </div>
-    </Boundary>
+    <RouteParamsContext.Provider value={routeParams}>
+      <Boundary key={openRoute==null?"quick":String(openVersion)}>
+        <div className="plugin-content">
+          {openRoute==null && hasRenderableNode(titleNode) && <div className="plugin-title-view">{titleNode}</div>}
+          {view}
+          <ToastHost/>
+        </div>
+      </Boundary>
+    </RouteParamsContext.Provider>
     {globals}
   </>));
   queueMicrotask(()=>{if(alive && version===renderVersion){focusFirst();changed()}});
@@ -638,7 +851,9 @@ let releasedReceipt;
 function release(){
   if(released)return releasedReceipt;
   released=true;
-  clearTimeout(toastTimer);toastTimer=null;activeToast=null;toastListeners.clear();
+  clearTimeout(toastTimer);toastTimer=null;activeToast=null;toastQueue.length=0;toastListeners.clear();
+  for(const entry of injectedCss.values())entry.el?.parentNode?.removeChild?.(entry.el);
+  injectedCss.clear();
   observer?.disconnect();
   for(const evt of ["scroll","input","change","focusin","focusout"])document.removeEventListener(evt,changed,true);
   const revoked=cancelWebKeyboard()??null;

@@ -74,8 +74,9 @@ function gameAppId(gameid) {
 
 export function createApps(bridge) {
   const library = new Map(), rows = new Map(), listeners = new Map(), loading = new Map();
+  const gameActionStart = channel(bridge), gameActionEnd = channel(bridge);
   const summaries = new WeakMap();
-  let game, allApps, loaded = false;
+  let game, allApps, appMap, loaded = false;
   let beforeGame, activeSource, displayRevision = 0;
   function summary(row) {
     if (!row) return undefined;
@@ -83,9 +84,24 @@ export function createApps(bridge) {
     return summaries.get(row);
   }
   const lookup = value => rows.get(appId(value));
+  function getAllApps() {
+    return allApps ??= Object.freeze(Array.from(library.values(), summary));
+  }
+  function getAppMap() {
+    if (!appMap) {
+      appMap = new Map();
+      for (const [id, row] of library) appMap.set(id, summary(row));
+    }
+    return appMap;
+  }
   const appStore = bridge.api("appStore", {
+    get allApps() { return getAllApps(); },
+    get m_mapApps() { return getAppMap(); },
     GetAppOverviewByAppID(value) {
       return summary(lookup(value));
+    },
+    GetAppOverviewByGameID(gameid) {
+      try { return summary(lookup(gameAppId(gameid))); } catch { return undefined; }
     },
     GetIconURLForApp(app) {
       const url = lookup(app?.appid)?.icon_url;
@@ -248,6 +264,8 @@ export function createApps(bridge) {
       ).then(list => Object.freeze(list.map(freezePluginShortcut)));
     },
     RunGame: runGame,
+    RegisterForGameActionStart: cb => gameActionStart.subscribe(cb),
+    RegisterForGameActionEnd: cb => gameActionEnd.subscribe(cb),
   });
 
   return {
@@ -264,7 +282,7 @@ export function createApps(bridge) {
       },
     }),
     GetGlobalCompatTools: () => tools({}),
-    all: () => allApps ??= Object.freeze(Array.from(library.values(), summary)),
+    all: getAllApps,
     has: id => library.has(id),
     get loaded() { return loaded; },
     running: () => game && appStore.GetAppOverviewByAppID(game.appid),
@@ -278,6 +296,7 @@ export function createApps(bridge) {
       if ("apps" in data) {
         loaded = Array.isArray(data.apps);
         allApps = undefined;
+        appMap = undefined;
         loading.clear();
         library.clear();
         rows.clear();
@@ -315,12 +334,15 @@ export function createApps(bridge) {
     reset() {
       for (const group of listeners.values()) group.clear();
       listeners.clear();
+      gameActionStart.clear();
+      gameActionEnd.clear();
       library.clear();
       rows.clear();
       loading.clear();
       displayRevision++;
       game = activeSource = beforeGame = undefined;
       allApps = undefined;
+      appMap = undefined;
       loaded = false;
     },
   };

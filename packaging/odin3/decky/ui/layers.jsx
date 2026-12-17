@@ -82,12 +82,19 @@ function showPopup(view, options, menu) {
       if (before === menuRevision) close();
     }
   }
-  const content = typeof view.type === "string" || view.type === React.Fragment ?
-    view : React.cloneElement(view, {closeModal: close});
-  root.render(<Layer close={close} select={menu ? select : undefined}>
-    <PopupBoundary close={close}>{content}</PopupBoundary>
-  </Layer>);
-  return {Close: close};
+  function renderView(targetView) {
+    const content = typeof targetView.type === "string" || targetView.type === React.Fragment ?
+      targetView : React.cloneElement(targetView, {closeModal: close});
+    root.render(<Layer close={close} select={menu ? select : undefined}>
+      <PopupBoundary close={close}>{content}</PopupBoundary>
+    </Layer>);
+  }
+  function update(nextView) {
+    if (closed || !React.isValidElement(nextView)) return;
+    renderView(nextView);
+  }
+  renderView(view);
+  return {Close: close, Update: update};
 }
 export function showModal(view, parent, options = {}) {
   return showPopup(view, options, view?.type === Menu);
@@ -121,10 +128,19 @@ function region(base) {
   };
 }
 export const DialogBody = region("dfl-body");
+export const DialogBodyText = region("dfl-body-text");
 export const DialogControlsSection = region("dfl-controls");
 export const DialogControlsSectionHeader = region("dfl-section-title");
 export const DialogHeader = region("dfl-header");
+export const DialogSubHeader = region("dfl-subheader");
+export const DialogLabel = region("dfl-label");
 export const DialogFooter = region("dfl-footer");
+export const ModalPosition = region("dfl-modal-position");
+
+export function SimpleModal({active = true, children, className, ...props}) {
+  if (active === false) return null;
+  return <ModalRoot {...props} className={classes("dfl-simple-modal", className)}>{children}</ModalRoot>;
+}
 
 export function ConfirmModal({strTitle, strDescription, strOKButtonText, strCancelButtonText,
   bDestructiveWarning, bOKDisabled, bCancelDisabled, onOK, onCancel, closeModal, children, ...props}) {

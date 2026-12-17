@@ -317,3 +317,54 @@ test("loopback fetch streams NDJSON chunks through response.body.getReader() and
   httpFetch.handleBridge({kind: "http_close", id: openedId, error: "daemon_reset"});
   await assert.rejects(() => errReader.read(), {message: "daemon_reset"});
 });
+
+test("B2 generalized loopback WS proxy honors allowLoopbackProxy while blocking 1337, privileged ports and non-loopback", () => {
+  const {scope, calls, controller, drain, advance} = fixture({
+    url: null,
+    readOnly: false,
+    allowLoopbackProxy: true,
+  });
+
+  // Allowed loopback WS targets
+  const s1 = new scope.WebSocket("ws://127.0.0.1:9090/traffic?token=abc");
+  const s2 = new scope.WebSocket("ws://localhost:8887/events");
+  assert.equal(calls.open.length, 2);
+  assert.equal(calls.open[0][1], "ws://127.0.0.1:9090/traffic?token=abc");
+  assert.equal(calls.open[1][1], "ws://localhost:8887/events");
+  assert.equal(calls.warn, 0);
+
+  const ev1 = observe(s1);
+  controller.receive({id: calls.open[0][0], event: "open"});
+  controller.receive({id: calls.open[0][0], event: "message", data: '{"up":10}'});
+  assert.deepEqual(ev1, ["open", ["message", '{"up":10}']]);
+
+  // Blocked targets stay isolated and never reach bridge.open
+  for (const bad of [
+    "ws://127.0.0.1:1337/ws",
+    "ws://localhost:1337/",
+    "ws://127.0.0.1:80/ws",
+    "ws://127.0.0.1:1023/ws",
+    "ws://127.0.0.1:09090/ws",
+    "ws://LOCALHOST:9090/ws",
+    "wss://127.0.0.1:9090/ws",
+    "ws://192.168.1.5:9090/ws",
+    "ws://example.com:9090/ws",
+    "ws://user@127.0.0.1:9090/ws",
+    "ws://127.0.0.1:9090/ws#frag",
+  ]) {
+    let sock;
+    try {
+      sock = new scope.WebSocket(bad);
+    } catch {
+      continue;
+    }
+    const ev = observe(sock);
+    advance(600);
+    drain();
+    assert.deepEqual(ev, ["error", ["close", 1006, sock.CLOSED]], bad);
+  }
+  assert.equal(calls.open.length, 2, "blocked WS URLs must never reach host bridge");
+  assert.equal(calls.warn, 1);
+  s1.close();
+  s2.close();
+});

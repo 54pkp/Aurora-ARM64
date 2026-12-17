@@ -128,6 +128,15 @@ export function DialogCheckbox({checked, onChange, onClick, label, description, 
 export function ScrollPanel({children, className, ...props}) {
   return <Focusable {...props} className={classes("dfl-scroll-panel", className)}>{children}</Focusable>;
 }
+export function ControlsList({children, alignItems, spacing, className, style, ...props}) {
+  const gap = spacing === "extra" ? 16 : spacing === "standard" ? 8 : spacing;
+  const mergedStyle = (alignItems || gap != null || style)
+    ? {...(alignItems ? {alignItems} : null), ...(gap != null ? {gap} : null), ...style}
+    : undefined;
+  return <Focusable {...props} className={classes("dfl-controls", className)} style={mergedStyle}>
+    {children}
+  </Focusable>;
+}
 export function PanelSection({title, children, className, ...props}) {
   useFocusRecovery(props);
   return <section {...domProps(props)} className={classes("dfl-section", className)}>
