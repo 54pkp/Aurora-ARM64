@@ -13,6 +13,7 @@ use egui::{Align2, Color32, CornerRadius, Painter, Rect, Stroke, StrokeKind, pos
 use ui::{icons, widgets as w};
 
 use super::paint;
+use super::steam_sp_tokens::SpPalette;
 
 /// Minimum accessible touch/controller target height in logical px.
 pub(crate) const MIN_DRAWER_ITEM_HEIGHT: f32 = 44.0;
@@ -32,35 +33,35 @@ fn sanitize_viewport(viewport: Rect) -> Rect {
 }
 
 // ---------------------------------------------------------------------------
-// SteamOS Game Mode Palette
+// SteamOS Game Mode Palette (Single-Source from `steam_sp_tokens::SpPalette`)
 // ---------------------------------------------------------------------------
 
-/// Translucent dark scrim (`#0e141b`).
-pub(crate) const COLOR_SCRIM_BASE: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+/// Translucent dark scrim (`#0e141b`, `sp.css` `--color-greyneutral-2`).
+pub(crate) const COLOR_SCRIM_BASE: Color32 = SpPalette::GREYNEUTRAL_2;
 /// SteamOS canvas / recessed backdrop (`#141a21`, `sp.css` `--color-greyneutral-3`).
-pub(crate) const COLOR_CANVAS_BG: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
+pub(crate) const COLOR_CANVAS_BG: Color32 = SpPalette::GREYNEUTRAL_3;
 /// SteamOS drawer & card surface (`#23262e`, `sp.css` `--color-greyneutral-6`).
-pub(crate) const COLOR_PANEL_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+pub(crate) const COLOR_PANEL_BG: Color32 = SpPalette::GREYNEUTRAL_6;
 /// Elevated row / card fill (`#2d323d`, `sp.css` `--color-greyneutral-7`).
-pub(crate) const COLOR_SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
-/// SteamOS primary accent blue (`#1a9fff`).
-pub(crate) const COLOR_STEAM_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-/// Focused crisp white fill/text.
-pub(crate) const COLOR_FOCUS_WHITE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+pub(crate) const COLOR_SURFACE_ELEVATED: Color32 = SpPalette::GREYNEUTRAL_7;
+/// SteamOS primary accent blue (`#1a9fff`, `sp.css` `--color-blue-8`).
+pub(crate) const COLOR_STEAM_BLUE: Color32 = SpPalette::BLUE_8;
+/// Focused crisp white fill/text (`#ffffff`).
+pub(crate) const COLOR_FOCUS_WHITE: Color32 = SpPalette::FOCUS_BG;
 /// Dark text on bright focused surface (`#0e141b`).
-pub(crate) const COLOR_TEXT_ON_FOCUS: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-/// Primary light text (`#eef3f8`).
-pub(crate) const COLOR_TEXT_PRIMARY: Color32 = Color32::from_rgb(0xee, 0xf3, 0xf8);
+pub(crate) const COLOR_TEXT_ON_FOCUS: Color32 = SpPalette::FOCUS_INK;
+/// Primary light text (`#ffffff`, `SpPalette::HIGH_EMPHASIS`).
+pub(crate) const COLOR_TEXT_PRIMARY: Color32 = SpPalette::HIGH_EMPHASIS;
 /// Secondary muted text (`#b8bcbf`, `sp.css` `--color-greyneutral-12`).
-pub(crate) const COLOR_TEXT_SECONDARY: Color32 = Color32::from_rgb(0xb8, 0xbc, 0xbf);
-/// Danger cue for Exit Game hover/focus (`#d94141`).
-pub(crate) const COLOR_DANGER: Color32 = Color32::from_rgb(0xd9, 0x41, 0x41);
-/// Rare achievement gold glow (`#f5c542`).
-pub(crate) const COLOR_RARE_GOLD: Color32 = Color32::from_rgb(0xf5, 0xc5, 0x42);
-/// Battery low warning amber (`#f0a52b`).
-pub(crate) const COLOR_WARNING_AMBER: Color32 = Color32::from_rgb(0xf0, 0xa5, 0x2b);
+pub(crate) const COLOR_TEXT_SECONDARY: Color32 = SpPalette::GREYNEUTRAL_12;
+/// Danger cue for Exit Game hover/focus (`SpPalette::DANGER`).
+pub(crate) const COLOR_DANGER: Color32 = SpPalette::DANGER;
+/// Rare achievement gold glow (`SpPalette::AMBER_BRIGHT`).
+pub(crate) const COLOR_RARE_GOLD: Color32 = SpPalette::AMBER_BRIGHT;
+/// Battery low warning amber (`SpPalette::AMBER`).
+pub(crate) const COLOR_WARNING_AMBER: Color32 = SpPalette::AMBER;
 /// Subtle panel border (`#3d4450`, `sp.css` `--color-greyneutral-8`).
-pub(crate) const COLOR_BORDER_SUBTLE: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+pub(crate) const COLOR_BORDER_SUBTLE: Color32 = SpPalette::GREYNEUTRAL_8;
 
 // ---------------------------------------------------------------------------
 // 1. In-Game Left Steam Overlay Drawer
@@ -76,21 +77,25 @@ pub(crate) enum OverlayMenuItem {
     Achievements,
     Guides,
     Notes,
+    Timer,
     Friends,
     ControllerSettings,
     Screenshots,
+    GameRecording,
     ExitGame,
 }
 
 impl OverlayMenuItem {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Overview,
         Self::Achievements,
         Self::Guides,
         Self::Notes,
+        Self::Timer,
         Self::Friends,
         Self::ControllerSettings,
         Self::Screenshots,
+        Self::GameRecording,
         Self::ExitGame,
     ];
 
@@ -101,9 +106,11 @@ impl OverlayMenuItem {
             Self::Achievements => i18n::t!("Achievements"),
             Self::Guides => i18n::t!("Guides"),
             Self::Notes => i18n::t!("Notes"),
+            Self::Timer => i18n::t!("Timer & Clock"),
             Self::Friends => i18n::t!("Friends"),
             Self::ControllerSettings => i18n::t!("Controller settings"),
             Self::Screenshots => i18n::t!("Screenshots"),
+            Self::GameRecording => i18n::t!("Game Recording"),
             Self::ExitGame => i18n::t!("Stop game"),
         }
     }
@@ -115,9 +122,11 @@ impl OverlayMenuItem {
             Self::Achievements => icons::TROPHY,
             Self::Guides => icons::BOOKS,
             Self::Notes => icons::NOTE,
+            Self::Timer => icons::CLOCK,
             Self::Friends => icons::USERS,
             Self::ControllerSettings => icons::CONTROLLER,
             Self::Screenshots => icons::CAMERA,
+            Self::GameRecording => icons::CIRCLE,
             Self::ExitGame => icons::POWER,
         }
     }
@@ -144,11 +153,11 @@ pub(crate) enum OverlayFocusTarget {
 }
 
 impl OverlayFocusTarget {
-    /// Total focusable targets in the drawer (`ResumeGame` + 8 `OverlayMenuItem` entries).
+    /// Total focusable targets in the drawer (`ResumeGame` + 10 `OverlayMenuItem` entries).
     pub(crate) const COUNT: usize = 1 + OverlayMenuItem::ALL.len();
 
     /// Step focus forward/backward by `delta`, wrapping cleanly between
-    /// `ResumeGame` and `OverlayMenuItem::ALL[0..8]` (Contract B).
+    /// `ResumeGame` and `OverlayMenuItem::ALL[0..10]` (Contract B).
     pub(crate) fn step(self, delta: isize) -> Self {
         let cur: isize = match self {
             Self::ResumeGame => 0,
@@ -238,8 +247,8 @@ pub(crate) fn compute_ingame_overlay_layout(
     let usable_h = (vp_h - pad_top - pad_bottom).max(0.0);
 
     // Nominal heights: header 76, gap 14, resume 48, divider_gap 18,
-    // 8 items * 44 + 7 * 6 gap = 394. Total nominal = 550.
-    let nominal_total = 550.0_f32;
+    // 10 items * 44 + 9 * 6 gap = 494. Total nominal = 650.
+    let nominal_total = 650.0_f32;
     let v_scale = if usable_h < nominal_total && nominal_total > 0.0 {
         (usable_h / nominal_total).clamp(0.0, 1.0)
     } else {
@@ -1252,7 +1261,7 @@ mod tests {
             assert_inside(layout.header_rect, layout.panel_rect, name);
             assert_inside(layout.resume_rect, layout.panel_rect, name);
 
-            assert_eq!(layout.item_rects.len(), 8);
+            assert_eq!(layout.item_rects.len(), 10);
             let mut all_rects = vec![layout.header_rect, layout.resume_rect];
             for (_, r) in &layout.item_rects {
                 assert_non_negative(*r, name);
@@ -1308,7 +1317,8 @@ mod tests {
         assert!((open.panel_rect.left() - 0.0).abs() < 0.01);
         assert!((open.panel_rect.width() - 320.0).abs() < 0.01);
 
-        assert_eq!(OverlayMenuItem::ALL.len(), 8);
+        assert_eq!(OverlayMenuItem::ALL.len(), 10);
+        assert_eq!(OverlayFocusTarget::COUNT, 11);
         assert_eq!(
             OverlayMenuItem::ALL,
             [
@@ -1316,9 +1326,11 @@ mod tests {
                 OverlayMenuItem::Achievements,
                 OverlayMenuItem::Guides,
                 OverlayMenuItem::Notes,
+                OverlayMenuItem::Timer,
                 OverlayMenuItem::Friends,
                 OverlayMenuItem::ControllerSettings,
                 OverlayMenuItem::Screenshots,
+                OverlayMenuItem::GameRecording,
                 OverlayMenuItem::ExitGame,
             ]
         );
@@ -1331,7 +1343,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_focus_target_step_wraps_all_9_targets() {
+    fn overlay_focus_target_step_wraps_all_11_targets() {
         let mut cur = OverlayFocusTarget::ResumeGame;
         assert_eq!(cur.step(0), OverlayFocusTarget::ResumeGame);
 
@@ -1584,10 +1596,18 @@ mod tests {
 
     #[test]
     fn calibrated_sp_css_palette_tokens() {
-        assert_eq!(COLOR_SCRIM_BASE, Color32::from_rgb(0x0e, 0x14, 0x1b));
-        assert_eq!(COLOR_CANVAS_BG, Color32::from_rgb(0x14, 0x1a, 0x21));
-        assert_eq!(COLOR_PANEL_BG, Color32::from_rgb(0x23, 0x26, 0x2e));
-        assert_eq!(COLOR_SURFACE_ELEVATED, Color32::from_rgb(0x2d, 0x32, 0x3d));
-        assert_eq!(COLOR_BORDER_SUBTLE, Color32::from_rgb(0x3d, 0x44, 0x50));
+        assert_eq!(COLOR_SCRIM_BASE, SpPalette::GREYNEUTRAL_2);
+        assert_eq!(COLOR_CANVAS_BG, SpPalette::GREYNEUTRAL_3);
+        assert_eq!(COLOR_PANEL_BG, SpPalette::GREYNEUTRAL_6);
+        assert_eq!(COLOR_SURFACE_ELEVATED, SpPalette::GREYNEUTRAL_7);
+        assert_eq!(COLOR_STEAM_BLUE, SpPalette::BLUE_8);
+        assert_eq!(COLOR_FOCUS_WHITE, SpPalette::FOCUS_BG);
+        assert_eq!(COLOR_TEXT_ON_FOCUS, SpPalette::FOCUS_INK);
+        assert_eq!(COLOR_TEXT_PRIMARY, SpPalette::HIGH_EMPHASIS);
+        assert_eq!(COLOR_TEXT_SECONDARY, SpPalette::GREYNEUTRAL_12);
+        assert_eq!(COLOR_DANGER, SpPalette::DANGER);
+        assert_eq!(COLOR_RARE_GOLD, SpPalette::AMBER_BRIGHT);
+        assert_eq!(COLOR_WARNING_AMBER, SpPalette::AMBER);
+        assert_eq!(COLOR_BORDER_SUBTLE, SpPalette::GREYNEUTRAL_8);
     }
 }

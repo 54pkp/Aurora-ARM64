@@ -742,8 +742,21 @@ impl Drawer {
             }
             if bp.menu.is_some() || bp.quick_access.is_some() {
                 let (pinned, opacity) = app.overlay.active_panel_pin_opacity();
-                let overlay_status = (app.overlay.ingame.is_some() || pinned)
-                    .then(|| format_overlay_panel_status(pinned, opacity));
+                let recording_active = app.overlay.is_recording();
+                let recording_elapsed = if recording_active {
+                    app.overlay.recording_elapsed_secs()
+                } else {
+                    0
+                };
+                let overlay_status = (app.overlay.ingame.is_some() || pinned || recording_active)
+                    .then(|| {
+                        format_overlay_panel_status_with_recording(
+                            pinned,
+                            opacity,
+                            recording_active,
+                            recording_elapsed,
+                        )
+                    });
                 paint_ingame_footer_hint_strip(
                     ui,
                     screen,
@@ -991,6 +1004,18 @@ pub(crate) fn step_ingame_overlay_opacity(app: &mut SteamApp, delta: f32) -> f32
     app.overlay.step_active_panel_opacity(delta)
 }
 
+/// Toggle Game Recording from the Odin in-game drawer (Contract B6).
+#[allow(dead_code)]
+pub(crate) fn toggle_ingame_recording(app: &mut SteamApp) -> Result<bool, &'static str> {
+    app.overlay.toggle_recording()
+}
+
+/// Save a 30-second recent Game Recording clip from the Odin in-game drawer (Contract B6).
+#[allow(dead_code)]
+pub(crate) fn save_ingame_recent_clip(app: &mut SteamApp) -> Result<std::path::PathBuf, &'static str> {
+    app.overlay.save_recent_clip_30s()
+}
+
 fn format_overlay_panel_status(pinned: bool, opacity: f32) -> String {
     let clamped = if opacity.is_finite() {
         opacity.clamp(0.20, 1.0)
@@ -1009,6 +1034,24 @@ fn format_overlay_panel_status(pinned: bool, opacity: f32) -> String {
     } else {
         format!("{} · {}", i18n::t!("Overlay panels"), opacity_text)
     }
+}
+
+fn format_overlay_panel_status_with_recording(
+    pinned: bool,
+    opacity: f32,
+    recording_active: bool,
+    recording_elapsed_secs: u64,
+) -> String {
+    let base = format_overlay_panel_status(pinned, opacity);
+    if !recording_active {
+        return base;
+    }
+    let mins = recording_elapsed_secs / 60;
+    let secs = recording_elapsed_secs % 60;
+    format!(
+        "{base} · {} {mins:02}:{secs:02}",
+        i18n::t!("Recording active")
+    )
 }
 
 fn should_show_ingame_toast_layer(
@@ -2031,5 +2074,13 @@ mod tests {
 
         let nan_fallback = format_overlay_panel_status(false, f32::NAN);
         assert!(nan_fallback.contains("100%"));
+
+        let rec = format_overlay_panel_status_with_recording(true, 0.80, true, 125);
+        assert!(rec.contains("80%"));
+        assert!(rec.contains(i18n::t!("Recording active")));
+        assert!(rec.contains("02:05"));
+
+        let idle = format_overlay_panel_status_with_recording(false, 0.85, false, 99);
+        assert!(!idle.contains(i18n::t!("Recording active")));
     }
 }
