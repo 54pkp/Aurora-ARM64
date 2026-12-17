@@ -9,6 +9,7 @@ import platform
 import stat
 import struct
 import sys
+import tempfile
 import zlib
 
 HERE = Path(__file__).resolve().parent
@@ -70,6 +71,38 @@ def digest(data):
 def verify_runtime(host):
     for name, sha in PIN.items():
         need(digest(regular(host / name, 128 * 1024)) == sha, "package-revision-" + name)
+
+
+HOST_JS_SOURCE_GLOBS = (
+    "*.js",
+    "*.jsx",
+    "*.css",
+    "services/*.js",
+    "ui/*.js",
+    "ui/*.jsx",
+)
+
+
+def verify_host_js_freshness(source_dir, *, require_dist=False):
+    """Fail if dist/host.js is older than any Decky JS/JSX/CSS source file."""
+    dist_host = source_dir / "dist" / "host.js"
+    try:
+        dist_info = dist_host.lstat()
+    except FileNotFoundError:
+        if require_dist:
+            raise Failure("missing-host-js") from None
+        return False
+    need(stat.S_ISREG(dist_info.st_mode) and dist_info.st_size > 0, "invalid-file")
+    dist_mtime = dist_info.st_mtime_ns
+    for pattern in HOST_JS_SOURCE_GLOBS:
+        for src in source_dir.glob(pattern):
+            try:
+                src_info = src.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(src_info.st_mode) and src_info.st_mtime_ns > dist_mtime:
+                raise Failure("stale-host-js")
+    return True
 
 
 def package(host, expected):
@@ -488,6 +521,31 @@ async def simulate(report):
         except (Failure, asyncio.IncompleteReadError, ValueError):
             continue
         raise Failure("invalid-stream-accepted-" + str(i))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "dist").mkdir()
+        (root / "services").mkdir()
+        (root / "ui").mkdir()
+        src = root / "host.jsx"
+        svc = root / "services" / "collections.js"
+        ui_src = root / "ui" / "tabs.jsx"
+        bundle = root / "dist" / "host.js"
+        src.write_text("// host\n", encoding="utf-8")
+        svc.write_text("// svc\n", encoding="utf-8")
+        ui_src.write_text("// ui\n", encoding="utf-8")
+        bundle.write_text("// bundle\n", encoding="utf-8")
+        os.utime(src, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(svc, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(ui_src, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(bundle, ns=(2_000_000_000, 2_000_000_000))
+        need(verify_host_js_freshness(root, require_dist=True), "freshness-valid")
+        os.utime(ui_src, ns=(3_000_000_000, 3_000_000_000))
+        try:
+            verify_host_js_freshness(root, require_dist=True)
+        except Failure as exc:
+            need(str(exc) == "stale-host-js", "freshness-error-code")
+        else:
+            raise Failure("stale-host-js-accepted")
     report.update(valid_streams=len(valid), rejected_streams=len(bad),
                   commands=counts["commands"], messages=counts["messages"])
 
@@ -500,7 +558,14 @@ async def main(argv):
             await simulate(report)
         elif argv == ["--check-source"]:
             report["stage"] = "source"
-            verify_runtime(HERE.parents[1] / "packaging/odin3/decky")
+            source_dir = HERE.parents[1] / "packaging/odin3/decky"
+            verify_runtime(source_dir)
+            report["host_js_fresh"] = verify_host_js_freshness(source_dir, require_dist=False)
+        elif argv == ["--check-freshness"]:
+            report["stage"] = "freshness"
+            source_dir = HERE.parents[1] / "packaging/odin3/decky"
+            verify_runtime(source_dir)
+            report["host_js_fresh"] = verify_host_js_freshness(source_dir, require_dist=True)
         elif len(argv) == 2 and argv[0] == "--check-package":
             report["stage"] = "package"
             _, report["host_js_sha256"] = package(Path(argv[1]), None)

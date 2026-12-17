@@ -63,6 +63,9 @@ pub(super) struct Panel {
     detail: Option<(usize, Option<Id>, SectionState)>,
     collection_disclosure: Option<CollectionDisclosure>,
     host: Option<host::Host>,
+    native_modals: native_modal::NativeModalHub,
+    status_toast: Option<(&'static str, Instant)>,
+    lock_screen_active: bool,
     fixture: bool,
     #[cfg(target_arch = "aarch64")]
     revoked: bool,
@@ -86,7 +89,10 @@ fn ready(p: &Plugin) -> bool {
     p.status == Status::Loaded
         && p.version.is_some()
         && p.loaded_version == p.version
-        && matches!(p.api_version, Some(0 | 1))
+        && matches!(p.api_version, Some(0 | 1 | 2))
+        && (!loader::standard::HostSafetyPolicy::is_npu_plugin(&p.name)
+            || (p.api_version == Some(1)
+                && p.version.as_deref() == Some(loader::standard::HostSafetyPolicy::NPU_AUDITED_VERSION)))
 }
 
 fn needs_collection_disclosure(plugin: &Plugin, owner: u64, logged_in: bool, isolated: bool) -> bool {
@@ -148,6 +154,41 @@ impl Panel {
     // Returning to the picker requires a fresh, explicit user selection.
     #[cfg(target_arch = "aarch64")]
     pub(super) fn revoke_view(&mut self, section: &mut SectionState) -> bool {
+        let active_skin = rows
+            .ui
+            .ctx()
+            .data(|d| {
+                d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
+            })
+            .unwrap_or_default();
+        let ui_scale_pct = if f.app.prefs.bigpicture_scale.is_finite() && f.app.prefs.bigpicture_scale > 0.0 {
+            (f.app.prefs.bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
+        } else {
+            100
+        };
+        let live_theme_css = theme_bridge::DeckyVisualPrefs::from_active_skin(
+            active_skin,
+            f.app.prefs.bigpicture_instant_menus,
+            f.app.prefs.fps_high_contrast,
+            ui_scale_pct,
+        )
+        .render_css_variables();
+        let live_lock_screen = rows
+            .ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(Id::unique(native_modal::LOCK_SCREEN_CTX_KEY)))
+            .unwrap_or(self.lock_screen_active);
+        rows.ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::unique(native_modal::HUB_CTX_KEY), self.native_modals.clone());
+            d.insert_temp(Id::unique(native_modal::LIVE_THEME_CTX_KEY), live_theme_css.clone());
+            d.insert_temp(Id::unique(native_modal::LIVE_LOCK_CTX_KEY), live_lock_screen);
+        });
+        if let Some(msg) = self.native_modals.take_status_toast() {
+            self.status_toast = Some((msg, Instant::now() + Duration::from_secs(4)));
+        }
+        if self.status_toast.is_some_and(|(_, until)| Instant::now() >= until) {
+            self.status_toast = None;
+        }
         if self.management.is_open() {
             self.cancel();
             *section = SectionState::default();
@@ -161,6 +202,8 @@ impl Panel {
 
     pub(super) fn cancel(&mut self) {
         self.management.close();
+        self.native_modals.cancel_all();
+        self.status_toast = None;
         self.detail = None;
         self.collection_disclosure = None;
         self.host = None;
@@ -169,6 +212,11 @@ impl Panel {
         if let Some((_, handle)) = self.pending.take() {
             handle.abort();
         }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_lock_screen_active(&mut self, active: bool) {
+        self.lock_screen_active = active;
     }
 
     pub(super) fn has_always_render_host(&self) -> bool {
@@ -310,6 +358,41 @@ impl Panel {
             f.app.state.steam_id,
             f.app.state.phase == client::state::Phase::LoggedIn,
         );
+        let active_skin = rows
+            .ui
+            .ctx()
+            .data(|d| {
+                d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
+            })
+            .unwrap_or_default();
+        let ui_scale_pct = if f.app.prefs.bigpicture_scale.is_finite() && f.app.prefs.bigpicture_scale > 0.0 {
+            (f.app.prefs.bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
+        } else {
+            100
+        };
+        let live_theme_css = theme_bridge::DeckyVisualPrefs::from_active_skin(
+            active_skin,
+            f.app.prefs.bigpicture_instant_menus,
+            f.app.prefs.fps_high_contrast,
+            ui_scale_pct,
+        )
+        .render_css_variables();
+        let live_lock_screen = rows
+            .ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(Id::unique(native_modal::LOCK_SCREEN_CTX_KEY)))
+            .unwrap_or(self.lock_screen_active);
+        rows.ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::unique(native_modal::HUB_CTX_KEY), self.native_modals.clone());
+            d.insert_temp(Id::unique(native_modal::LIVE_THEME_CTX_KEY), live_theme_css.clone());
+            d.insert_temp(Id::unique(native_modal::LIVE_LOCK_CTX_KEY), live_lock_screen);
+        });
+        if let Some(msg) = self.native_modals.take_status_toast() {
+            self.status_toast = Some((msg, Instant::now() + Duration::from_secs(4)));
+        }
+        if self.status_toast.is_some_and(|(_, until)| Instant::now() >= until) {
+            self.status_toast = None;
+        }
         if self.management.is_open() {
             if self.bound.is_some_and(|scope| scope != current) {
                 self.cancel();
@@ -352,11 +435,15 @@ impl Panel {
                         return collection_disclosure_sheet(rows, plugin, owner, &mut self.collection_disclosure);
                     }
                     self.bound = Some(current);
-                    let info = if self.fixture {
+                    let mut info = if self.fixture {
                         serde_json::json!({"language":"schinese","apps":[],"game":null})
                     } else {
                         context::snapshot(f, target, detail_game)
                     };
+                    if let Some(obj) = info.as_object_mut() {
+                        obj.insert("themeCss".to_owned(), serde_json::Value::String(live_theme_css.clone()));
+                        obj.insert("lockScreenActive".to_owned(), serde_json::Value::Bool(live_lock_screen));
+                    }
                     // Consume the one-view native collection disclosure decision
                     // (strictly read-only on Aurora's local Shelf; zero Steam VDF writes).
                     let decision = self.collection_disclosure.take();
@@ -373,8 +460,15 @@ impl Panel {
                         h.resume();
                     }
                     h.drain_ui_actions(f);
+                    if self.native_modals.has_active() {
+                        return self.native_modals.show(rows);
+                    }
+                    if let Some((toast, _)) = self.status_toast {
+                        rows.note(toast);
+                    }
                     let nav = h.show(rows, plugin);
                     if matches!(nav, Some(Navigation::Reconnect)) {
+                        self.native_modals.cancel_all();
                         self.host = None;
                         self.manual_reconnect(f, rows.ui.ctx().clone());
                         return Some(Navigation::Back);
@@ -535,6 +629,13 @@ impl Panel {
         self.fixture && self.host.as_mut().is_some_and(host::Host::preview)
     }
     pub(super) fn input(&mut self, p: super::Press) -> bool {
+        if self.native_modals.has_active() {
+            if p == super::Press::B {
+                self.native_modals.cancel_active();
+                return true;
+            }
+            return false;
+        }
         self.host.as_mut().is_some_and(|h| h.input(p))
     }
     pub(super) fn editing(&self) -> bool {
@@ -551,6 +652,41 @@ impl Panel {
     }
 
     pub(super) fn subpage_default_focus(&self) -> Option<Id> {
+        let active_skin = rows
+            .ui
+            .ctx()
+            .data(|d| {
+                d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
+            })
+            .unwrap_or_default();
+        let ui_scale_pct = if f.app.prefs.bigpicture_scale.is_finite() && f.app.prefs.bigpicture_scale > 0.0 {
+            (f.app.prefs.bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
+        } else {
+            100
+        };
+        let live_theme_css = theme_bridge::DeckyVisualPrefs::from_active_skin(
+            active_skin,
+            f.app.prefs.bigpicture_instant_menus,
+            f.app.prefs.fps_high_contrast,
+            ui_scale_pct,
+        )
+        .render_css_variables();
+        let live_lock_screen = rows
+            .ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(Id::unique(native_modal::LOCK_SCREEN_CTX_KEY)))
+            .unwrap_or(self.lock_screen_active);
+        rows.ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::unique(native_modal::HUB_CTX_KEY), self.native_modals.clone());
+            d.insert_temp(Id::unique(native_modal::LIVE_THEME_CTX_KEY), live_theme_css.clone());
+            d.insert_temp(Id::unique(native_modal::LIVE_LOCK_CTX_KEY), live_lock_screen);
+        });
+        if let Some(msg) = self.native_modals.take_status_toast() {
+            self.status_toast = Some((msg, Instant::now() + Duration::from_secs(4)));
+        }
+        if self.status_toast.is_some_and(|(_, until)| Instant::now() >= until) {
+            self.status_toast = None;
+        }
         if self.management.is_open() {
             Some(self.management.default_focus())
         } else if self.detail.is_some() {
@@ -614,6 +750,7 @@ impl Panel {
             return true;
         }
         if let Some((_, expected, list)) = self.detail.take() {
+            self.native_modals.cancel_all();
             self.collection_disclosure = None;
             self.host = None;
             self.bound = None;
@@ -831,6 +968,452 @@ fn details(rows: &mut DrawerRows<'_>, plugin: &Plugin, runtime: Result<(), Failu
     None
 }
 
+pub(super) mod native_modal {
+    use super::{DrawerRows, Navigation, qa_id, reconnect_button_logical_height, services};
+    use super::loader::standard::HostSafetyPolicy;
+    use egui::Id;
+    use i18n::t;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::oneshot;
+    use ui::icons;
+
+    pub(super) const HUB_CTX_KEY: &str = "aurora_decky_modal_hub";
+    pub(super) const LIVE_THEME_CTX_KEY: &str = "aurora_decky_live_theme_css";
+    pub(super) const LIVE_LOCK_CTX_KEY: &str = "aurora_decky_live_lock_screen";
+    pub(super) const LOCK_SCREEN_CTX_KEY: &str = "aurora_lock_screen_active";
+    pub(super) const CANCEL_BUTTON_KEY: &str = "decky-modal-cancel";
+    const MAX_PICKER_ENTRIES: usize = 128;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct PickerEntry {
+        pub name: String,
+        pub path: PathBuf,
+        pub is_dir: bool,
+    }
+
+    pub(super) enum NativeModalKind {
+        FilePicker {
+            plugin_name: String,
+            req: services::FilePickerRequest,
+            current_dir: PathBuf,
+            home_root: PathBuf,
+            entries: Vec<PickerEntry>,
+        },
+        CollectionSync {
+            plugin_name: String,
+            name: String,
+            appid_count: usize,
+        },
+        DeckyBackendCall {
+            plugin_name: String,
+            route: String,
+            args_preview: String,
+        },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) enum NativeModalOutcome {
+        FilePicked { path: String, realpath: String },
+        Confirmed,
+        Cancelled,
+    }
+
+    struct PendingModal {
+        view_token: u64,
+        kind: NativeModalKind,
+        reply: oneshot::Sender<NativeModalOutcome>,
+    }
+
+    #[derive(Default)]
+    struct HubState {
+        pending: Option<PendingModal>,
+        focused_view: Option<u64>,
+        status_toast: Option<&'static str>,
+    }
+
+    #[derive(Clone, Default)]
+    pub(super) struct NativeModalHub {
+        inner: Arc<Mutex<HubState>>,
+    }
+
+    impl NativeModalHub {
+        pub(super) fn request(
+            &self,
+            view_token: u64,
+            kind: NativeModalKind,
+        ) -> Option<oneshot::Receiver<NativeModalOutcome>> {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if state.pending.is_some() {
+                return None;
+            }
+            let (tx, rx) = oneshot::channel();
+            state.pending = Some(PendingModal {
+                view_token,
+                kind,
+                reply: tx,
+            });
+            state.focused_view = None;
+            Some(rx)
+        }
+
+        pub(super) fn cancel_for_view(&self, view_token: u64) {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if state.pending.as_ref().is_some_and(|p| p.view_token == view_token)
+                && let Some(pending) = state.pending.take()
+            {
+                let _ = pending.reply.send(NativeModalOutcome::Cancelled);
+                state.focused_view = None;
+            }
+        }
+
+        pub(super) fn cancel_all(&self) {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = state.pending.take() {
+                let _ = pending.reply.send(NativeModalOutcome::Cancelled);
+            }
+            state.focused_view = None;
+        }
+
+        pub(super) fn cancel_active(&self) {
+            self.cancel_all();
+        }
+
+        pub(super) fn has_active(&self) -> bool {
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending.is_some()
+        }
+
+        pub(super) fn set_status_toast(&self, msg: &'static str) {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.status_toast = Some(msg);
+        }
+
+        pub(super) fn take_status_toast(&self) -> Option<&'static str> {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.status_toast.take()
+        }
+
+        #[cfg(test)]
+        pub(super) fn default_focus_key(&self) -> &'static str {
+            CANCEL_BUTTON_KEY
+        }
+
+        pub(super) fn show(&self, rows: &mut DrawerRows<'_>) -> Option<Navigation> {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let state = &mut *guard;
+            let pending = state.pending.as_mut()?;
+            if state.focused_view != Some(pending.view_token) {
+                state.focused_view = Some(pending.view_token);
+                return Some(Navigation::Focus(CANCEL_BUTTON_KEY));
+            }
+
+            let mut resolved: Option<NativeModalOutcome> = None;
+            let mut navigate_dir: Option<PathBuf> = None;
+
+            match &mut pending.kind {
+                NativeModalKind::FilePicker {
+                    plugin_name,
+                    req,
+                    current_dir,
+                    home_root,
+                    entries,
+                } => {
+                    rows.heading(t!("Select file or folder"));
+                    rows.note(plugin_name);
+                    rows.note(&current_dir.display().to_string());
+
+                    // Cancel-default button is ALWAYS rendered first and receives default focus.
+                    if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
+                        resolved = Some(NativeModalOutcome::Cancelled);
+                    }
+
+                    let folder_flag = if req.include_folders || req.selection_type == 1 {
+                        t!("Include folders")
+                    } else {
+                        ""
+                    };
+                    if !folder_flag.is_empty() {
+                        rows.note(folder_flag);
+                    }
+
+                    if current_dir != home_root
+                        && let Some(parent) = current_dir.parent()
+                        && parent.starts_with(home_root.as_path())
+                        && modal_row_button(rows, qa_id("decky-picker-up"), icons::ARROW_LEFT, "..", "", false)
+                    {
+                        navigate_dir = Some(parent.to_path_buf());
+                    }
+
+                    if (req.include_folders || req.selection_type == 1)
+                        && modal_row_button(
+                            rows,
+                            qa_id("decky-picker-select-dir"),
+                            icons::CHECK,
+                            t!("Include folders"),
+                            &current_dir
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("~"),
+                            false,
+                        )
+                        && let Some(canonical) = validate_scoped_path(home_root, current_dir)
+                    {
+                        let path_str = canonical.to_string_lossy().into_owned();
+                        resolved = Some(NativeModalOutcome::FilePicked {
+                            path: path_str.clone(),
+                            realpath: path_str,
+                        });
+                    }
+
+                    for (idx, entry) in entries.iter().enumerate() {
+                        let icon = if entry.is_dir { icons::FOLDER } else { icons::NOTE };
+                        let id = qa_id("decky-picker-entry").with(idx);
+                        if modal_row_button(rows, id, icon, &entry.name, "", false) {
+                            if entry.is_dir {
+                                if req.selection_type == 1 {
+                                    if let Some(canonical) = validate_scoped_path(home_root, &entry.path) {
+                                        let path_str = canonical.to_string_lossy().into_owned();
+                                        resolved = Some(NativeModalOutcome::FilePicked {
+                                            path: path_str.clone(),
+                                            realpath: path_str,
+                                        });
+                                    }
+                                } else {
+                                    navigate_dir = Some(entry.path.clone());
+                                }
+                            } else if let Some(canonical) = validate_scoped_path(home_root, &entry.path) {
+                                let path_str = canonical.to_string_lossy().into_owned();
+                                resolved = Some(NativeModalOutcome::FilePicked {
+                                    path: path_str.clone(),
+                                    realpath: path_str,
+                                });
+                            }
+                        }
+                    }
+
+                    if let Some(next_dir) = navigate_dir
+                        && let Some(valid_dir) = validate_scoped_dir(home_root, &next_dir)
+                    {
+                        *entries = list_scoped_entries(home_root, &valid_dir, req);
+                        *current_dir = valid_dir;
+                        rows.ui.ctx().request_repaint();
+                    }
+                }
+                NativeModalKind::CollectionSync {
+                    plugin_name,
+                    name,
+                    appid_count,
+                } => {
+                    rows.heading(t!("Allow plugin to sync collections to Aurora local shelves?"));
+                    rows.note(plugin_name);
+                    rows.note(t!(
+                        "Syncs to Aurora local shelves only (never modifies Steam VDF)."
+                    ));
+                    rows.note(&format!("{name} ({appid_count})"));
+                    if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
+                        resolved = Some(NativeModalOutcome::Cancelled);
+                    }
+                    if modal_row_button(
+                        rows,
+                        qa_id("decky-modal-confirm-sync"),
+                        icons::CHECK,
+                        t!("Allow local sync"),
+                        "",
+                        false,
+                    ) {
+                        resolved = Some(NativeModalOutcome::Confirmed);
+                    }
+                }
+                NativeModalKind::DeckyBackendCall {
+                    plugin_name,
+                    route,
+                    args_preview,
+                } => {
+                    rows.heading(t!("Allow plugin to invoke Decky Loader management action?"));
+                    rows.note(plugin_name);
+                    rows.note(route);
+                    if !args_preview.is_empty() {
+                        rows.note(args_preview);
+                    }
+                    if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
+                        resolved = Some(NativeModalOutcome::Cancelled);
+                    }
+                    if modal_row_button(
+                        rows,
+                        qa_id("decky-modal-confirm-backend"),
+                        icons::CHECK,
+                        t!("Allow once"),
+                        "",
+                        false,
+                    ) {
+                        resolved = Some(NativeModalOutcome::Confirmed);
+                    }
+                }
+            }
+
+            if let Some(outcome) = resolved
+                && let Some(finished) = state.pending.take()
+            {
+                let _ = finished.reply.send(outcome);
+                state.focused_view = None;
+                rows.ui.ctx().request_repaint();
+            }
+            None
+        }
+    }
+
+    fn modal_row_button(
+        rows: &mut DrawerRows<'_>,
+        id: Id,
+        icon: &str,
+        label: &str,
+        value: &str,
+        danger: bool,
+    ) -> bool {
+        let r = rows.next_rect(reconnect_button_logical_height(rows.s));
+        let hit = rows.tile(id, r);
+        let color = if danger { rows.theme.danger } else { rows.theme.text };
+        rows.button_text(r, icon, label, value, color);
+        hit.activated
+    }
+
+    pub(super) fn resolve_home_root() -> Option<PathBuf> {
+        let raw = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))?;
+        std::fs::canonicalize(PathBuf::from(raw)).ok()
+    }
+
+    pub(super) fn is_blocked_picker_path(path: &Path) -> bool {
+        let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if HostSafetyPolicy::is_forbidden_write_path(&normalized) {
+            return true;
+        }
+        normalized.contains("/.local/share/steam/config")
+            || normalized.ends_with("/.local/share/steam/config")
+            || normalized.contains("/.steam/steam/config")
+            || normalized.ends_with("/.steam/steam/config")
+            || normalized.contains("/run/vela-npu/power")
+            || normalized.ends_with("/libraryfolders.vdf")
+            || normalized.ends_with("/loginusers.vdf")
+    }
+
+    pub(super) fn validate_scoped_path(home_root: &Path, candidate: &Path) -> Option<PathBuf> {
+        let raw = candidate.to_string_lossy();
+        if raw.is_empty() || raw.chars().any(char::is_control) || raw.contains("..") {
+            return None;
+        }
+        if is_blocked_picker_path(candidate) {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(candidate).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(candidate).ok()?;
+        if !canonical.starts_with(home_root) || is_blocked_picker_path(&canonical) {
+            return None;
+        }
+        Some(canonical)
+    }
+
+    pub(super) fn validate_scoped_dir(home_root: &Path, candidate: &Path) -> Option<PathBuf> {
+        let canonical = validate_scoped_path(home_root, candidate)?;
+        canonical.is_dir().then_some(canonical)
+    }
+
+    fn matches_simple_pattern(name: &str, pattern: &str) -> bool {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() || trimmed == ".*" || trimmed == "*" {
+            return true;
+        }
+        let lower_name = name.to_ascii_lowercase();
+        let lower_pat = trimmed.to_ascii_lowercase();
+        // Support common Decky fileRegex patterns like `\.ya?ml$`, `\.zip$`, `\.json$`, or plain substrings.
+        if let Some(ext_pat) = lower_pat.strip_prefix("\\.").and_then(|s| s.strip_suffix('$')) {
+            if ext_pat == "ya?ml" {
+                return lower_name.ends_with(".yaml") || lower_name.ends_with(".yml");
+            }
+            if ext_pat.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                return lower_name.ends_with(&format!(".{ext_pat}"));
+            }
+        }
+        let clean = lower_pat.trim_start_matches('^').trim_end_matches('$').replace("\\.", ".");
+        lower_name.contains(&clean)
+    }
+
+    pub(super) fn list_scoped_entries(
+        home_root: &Path,
+        dir: &Path,
+        req: &services::FilePickerRequest,
+    ) -> Vec<PickerEntry> {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for item in read_dir.flatten() {
+            if entries.len() >= MAX_PICKER_ENTRIES {
+                break;
+            }
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name.is_empty() || name.chars().any(char::is_control) {
+                continue;
+            }
+            if !req.default_hidden && name.starts_with('.') {
+                continue;
+            }
+            let path = item.path();
+            if is_blocked_picker_path(&path) {
+                continue;
+            }
+            let Some(canonical) = validate_scoped_path(home_root, &path) else {
+                continue;
+            };
+            let is_dir = ft.is_dir();
+            if is_dir {
+                if req.include_folders || req.include_files || req.selection_type == 1 {
+                    entries.push(PickerEntry {
+                        name,
+                        path: canonical,
+                        is_dir: true,
+                    });
+                }
+            } else if req.include_files && req.selection_type == 0 {
+                let ext_ok = req.valid_file_extensions.is_empty()
+                    || req.allow_all_files
+                    || req.valid_file_extensions.iter().any(|ext| {
+                        let clean = ext.trim_start_matches('.');
+                        !clean.is_empty()
+                            && canonical
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case(clean))
+                    });
+                let regex_ok = req
+                    .file_regex
+                    .as_deref()
+                    .is_none_or(|pat| matches_simple_pattern(&name, pat));
+                if ext_ok && regex_ok {
+                    entries.push(PickerEntry {
+                        name,
+                        path: canonical,
+                        is_dir: false,
+                    });
+                }
+            }
+        }
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        entries
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,6 +1438,8 @@ mod tests {
         p.api_version = Some(0);
         assert!(ready(&p));
         p.api_version = Some(2);
+        assert!(ready(&p));
+        p.api_version = Some(3);
         assert!(!ready(&p));
         p.api_version = Some(1);
         p.loaded_version = Some("2".into());
@@ -862,6 +1447,82 @@ mod tests {
         p.loaded_version = None;
         p.version = None;
         assert!(!ready(&p));
+
+        // Odin3 NPU Power stays strictly pinned to audited API 1 / version 0.1.1.
+        let mut npu = Plugin {
+            name: "Odin3 NPU Power".into(),
+            version: Some("0.1.1".into()),
+            loaded_version: Some("0.1.1".into()),
+            status: Status::Loaded,
+            root: true,
+            api_version: Some(1),
+        };
+        assert!(ready(&npu));
+        npu.api_version = Some(2);
+        assert!(!ready(&npu));
+        npu.api_version = Some(1);
+        npu.version = Some("0.1.2".into());
+        npu.loaded_version = Some("0.1.2".into());
+        assert!(!ready(&npu));
+    }
+
+    #[test]
+    fn native_file_picker_enforces_home_scope_and_blocks_vdf_and_npu() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let sub = home.join("downloads");
+        std::fs::create_dir_all(&sub).unwrap();
+        let safe_file = sub.join("config.yaml");
+        std::fs::write(&safe_file, b"ok").unwrap();
+        let steam_cfg = home.join(".local/share/Steam/config");
+        std::fs::create_dir_all(&steam_cfg).unwrap();
+        std::fs::write(steam_cfg.join("localconfig.vdf"), b"vdf").unwrap();
+
+        assert!(native_modal::validate_scoped_dir(&home, &sub).is_some());
+        assert!(native_modal::validate_scoped_path(&home, &safe_file).is_some());
+        assert!(native_modal::validate_scoped_dir(&home, &steam_cfg).is_none());
+        assert!(native_modal::is_blocked_picker_path(std::path::Path::new("/run/vela-npu/power/mode")));
+        assert!(native_modal::is_blocked_picker_path(&steam_cfg.join("localconfig.vdf")));
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_canon = std::fs::canonicalize(outside.path()).unwrap();
+        assert!(native_modal::validate_scoped_dir(&home, &outside_canon).is_none());
+    }
+
+    #[test]
+    fn native_modal_hub_defaults_to_cancel_and_cancels_on_view_teardown() {
+        let hub = native_modal::NativeModalHub::default();
+        assert_eq!(hub.default_focus_key(), native_modal::CANCEL_BUTTON_KEY);
+        let mut rx = hub
+            .request(
+                7,
+                native_modal::NativeModalKind::CollectionSync {
+                    plugin_name: "Tech Collections".into(),
+                    name: "My Shelf".into(),
+                    appid_count: 3,
+                },
+            )
+            .expect("first modal accepted");
+        assert!(hub.has_active());
+        // Second overlapping modal is rejected.
+        assert!(
+            hub.request(
+                7,
+                native_modal::NativeModalKind::DeckyBackendCall {
+                    plugin_name: "Other".into(),
+                    route: "loader/get_plugins".into(),
+                    args_preview: String::new(),
+                },
+            )
+            .is_none()
+        );
+        // Unrelated view token cannot cancel view 7's modal.
+        hub.cancel_for_view(8);
+        assert!(hub.has_active());
+        // View 7 teardown cancels cleanly with Cancelled outcome.
+        hub.cancel_for_view(7);
+        assert!(!hub.has_active());
+        assert_eq!(rx.try_recv().ok(), Some(native_modal::NativeModalOutcome::Cancelled));
     }
 
     #[test]

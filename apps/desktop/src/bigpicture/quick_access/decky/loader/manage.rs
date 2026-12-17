@@ -398,6 +398,76 @@ impl Target {
     }
 }
 
+/// Allowlisted `DeckyBackend.call` routes that may be invoked from the trusted
+/// host runtime after native user confirmation (Contract A4).
+pub(in super::super) const ALLOWLISTED_BACKEND_ROUTES: &[&str] = &[
+    "loader/get_plugins",
+    "utilities/get_user_info",
+    "utilities/install_plugin",
+    "loader/reload_plugin",
+];
+
+pub(in super::super) fn is_allowlisted_backend_route(route: &str) -> bool {
+    ALLOWLISTED_BACKEND_ROUTES.contains(&route)
+}
+
+pub(in super::super) fn validate_backend_call(route: &str, args: &[Value]) -> Result<(), Failure> {
+    if !is_allowlisted_backend_route(route) {
+        return Err(Failure::Rejected);
+    }
+    if args.len() > 8 || super::standard::HostSafetyPolicy::has_forbidden_npu_path_arg(args) {
+        return Err(Failure::Rejected);
+    }
+    if route == "loader/reload_plugin"
+        && args
+            .first()
+            .and_then(Value::as_str)
+            .is_some_and(super::standard::HostSafetyPolicy::is_npu_plugin)
+    {
+        return Err(Failure::Rejected);
+    }
+    Ok(())
+}
+
+/// Dispatch an allowlisted, host-confirmed `DeckyBackend.call` route directly
+/// to Decky Loader over a short-lived WebSocket connection (Contract A4).
+pub(in super::super) async fn call_allowlisted_backend_route(route: &str, args: Vec<Value>) -> Result<Value, Failure> {
+    validate_backend_call(route, &args)?;
+    let route = route.to_owned();
+    let is_write = matches!(route.as_str(), "utilities/install_plugin" | "loader/reload_plugin");
+    let limit = if is_write { WRITE_TIMEOUT } else { READ_TIMEOUT };
+    protected(async move {
+        let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
+        let id = request_id();
+        let payload = json!({"type": 0, "id": id, "route": route, "args": args}).to_string();
+        if payload.len() > LIMIT {
+            close(&mut ws).await;
+            return Err(Failure::Invalid);
+        }
+        let result = timeout(limit, async {
+            ws.send(Message::Text(payload.into()))
+                .await
+                .map_err(|_| Failure::Interrupted)?;
+            let mut wire = Wire {
+                socket: &mut ws,
+                expected: None,
+                observed: false,
+            };
+            loop {
+                if let Some(value) = wire.receive(Some(id)).await? {
+                    return Ok(value);
+                }
+            }
+        })
+        .await
+        .map_err(|_| Failure::Timeout)
+        .and_then(|inner| inner);
+        close(&mut ws).await;
+        result
+    })
+    .await
+}
+
 pub(in super::super) async fn inspect() -> Result<Snapshot, Failure> {
     protected(async {
         super::check_connect_backoff(std::time::Instant::now())?;
@@ -635,5 +705,31 @@ mod version_compat_tests {
         for rejected in ["v2.9.0", "2.9.0", "v3.3.0", "3.2.9", "v4.0.0", "3.3", "invalid", ""] {
             assert!(!is_supported_loader_version(rejected), "expected {rejected} to be rejected");
         }
+    }
+
+    #[test]
+    fn allowlisted_backend_routes_reject_arbitrary_and_npu_reload() {
+        for route in ALLOWLISTED_BACKEND_ROUTES {
+            assert!(is_allowlisted_backend_route(route));
+            assert!(validate_backend_call(route, &[]).is_ok());
+        }
+        for blocked in [
+            "utilities/settings/set",
+            "utilities/disable_plugin",
+            "loader/unload_plugin",
+            "arbitrary/route",
+        ] {
+            assert!(!is_allowlisted_backend_route(blocked));
+            assert!(matches!(validate_backend_call(blocked, &[]), Err(Failure::Rejected)));
+        }
+        assert!(matches!(
+            validate_backend_call("loader/reload_plugin", &[json!("Odin3 NPU Power")]),
+            Err(Failure::Rejected)
+        ));
+        assert!(validate_backend_call("loader/reload_plugin", &[json!("Decky Clash ARM64")]).is_ok());
+        assert!(matches!(
+            validate_backend_call("utilities/install_plugin", &[json!("/run/vela-npu/power/mode")]),
+            Err(Failure::Rejected)
+        ));
     }
 }
