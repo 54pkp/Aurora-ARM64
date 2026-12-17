@@ -72,10 +72,10 @@ pub enum Phase {
 
 impl Progress {
     pub fn set_phase(&self, p: Phase) {
-        *self.phase.lock().unwrap() = p;
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = p;
     }
     pub fn phase(&self) -> Phase {
-        *self.phase.lock().unwrap()
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn fraction(&self) -> f32 {
         let t = self.disk_total.load(Ordering::Relaxed).max(1);
@@ -613,7 +613,7 @@ async fn install_inner(
                 }
                 let (path, rel, _) = &files[file_idx];
                 let handle = {
-                    let existing = open_handles.lock().unwrap().get(&file_idx).cloned();
+                    let existing = open_handles.lock().unwrap_or_else(|e| e.into_inner()).get(&file_idx).cloned();
                     match existing {
                         Some(h) => h,
                         None => {
@@ -626,7 +626,7 @@ async fn install_inner(
                                 Ok(OpenOptions::new().write(true).open(&part)?)
                             };
                             let f = Arc::new(open()?);
-                            let mut map = open_handles.lock().unwrap();
+                            let mut map = open_handles.lock().unwrap_or_else(|e| e.into_inner());
                             if map.len() >= 32 {
                                 map.clear();
                             }
@@ -644,7 +644,7 @@ async fn install_inner(
                 progress.written.fetch_add(data_len, Ordering::Relaxed);
                 if remaining[file_idx].fetch_sub(1, Ordering::AcqRel) == 1 {
                     // Release any cached handle BEFORE rename (mandatory on Windows).
-                    open_handles.lock().unwrap().remove(&file_idx);
+                    open_handles.lock().unwrap_or_else(|e| e.into_inner()).remove(&file_idx);
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if stage.is_some() {
                         progress.files_done.fetch_add(1, Ordering::Relaxed);
@@ -677,7 +677,7 @@ async fn install_inner(
         let _drained = writes.acquire_many(concurrency as u32).await.expect("write semaphore is never closed");
         return Err(error);
     }
-    open_handles.lock().unwrap().clear();
+    open_handles.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
     // Remove files the new version no longer has and apply executable bits on blocking thread.
     progress.set_phase(Phase::Finishing);
@@ -797,7 +797,7 @@ impl RateClock {
 
 async fn throttle(progress: &Progress, bytes: u64, requested: Instant, clock: &Mutex<RateClock>) -> Result<()> {
     let (limit, deadline) = {
-        let mut clock = clock.lock().unwrap();
+        let mut clock = clock.lock().unwrap_or_else(|e| e.into_inner());
         let limit = progress.limit_kbps.load(Ordering::Relaxed);
         (limit, clock.reserve(requested, limit, bytes))
     };
@@ -807,7 +807,7 @@ async fn throttle(progress: &Progress, bytes: u64, requested: Instant, clock: &M
         let wait = deadline.saturating_duration_since(Instant::now());
         if progress.limit_kbps.load(Ordering::Relaxed) != limit {
             // A new chunk need not arrive during the unlimited interval.
-            let mut clock = clock.lock().unwrap();
+            let mut clock = clock.lock().unwrap_or_else(|e| e.into_inner());
             if clock.limit == limit && progress.limit_kbps.load(Ordering::Relaxed) != limit {
                 clock.next = None;
             }
@@ -929,10 +929,16 @@ fn make_executable(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Atomically promote `path.sirpart` to `path` within the same parent directory.
+/// On Unix (internal NVMe/UFS and removable microSD filesystems), `rename(2)`
+/// replaces `path` atomically without first unlinking any existing file; any
+/// filesystem error (`EXDEV`, `ENOSPC`, `EROFS`, `EIO`) propagates intact as
+/// [`Error::Io`].
 fn finish_file(path: &Path) -> Result<()> {
     let part = part_path(path);
     ensure_not_symlink(&part)?;
     ensure_not_symlink(path)?;
+    #[cfg(windows)]
     if path.exists() {
         fs::remove_file(path)?;
     }
@@ -1195,6 +1201,72 @@ mod security_tests {
         let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None };
         let res = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await;
         assert!(res.is_err(), "empty SHA must not skip verification");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finish_file_replaces_existing_file_and_propagates_io_errors_intact() {
+        let root = std::env::temp_dir().join(format!("sir-atomic-part-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let target = root.join("data.pak");
+        let part = part_path(&target);
+        fs::write(&target, b"old-verified-version").unwrap();
+        fs::write(&part, b"new-verified-version").unwrap();
+
+        finish_file(&target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-verified-version");
+        assert!(!part.exists());
+
+        // Missing .sirpart must leave existing target intact and propagate Error::Io.
+        let err = finish_file(&target).unwrap_err();
+        assert!(matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound));
+        assert_eq!(fs::read(&target).unwrap(), b"new-verified-version");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resume_skips_already_verified_files_without_redownloading() {
+        let root = std::env::temp_dir().join(format!("sir-resume-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+
+        let done_bytes = b"already-verified-content";
+        fs::write(dir.join("done.bin"), done_bytes).unwrap();
+
+        let done_entry = FileEntry {
+            name: "done.bin".into(),
+            size: done_bytes.len() as u64,
+            sha: Sha1::digest(done_bytes).to_vec(),
+            chunks: vec![Chunk {
+                sha: Sha1::digest(done_bytes).to_vec(),
+                offset: 0,
+                size: done_bytes.len() as u32,
+                compressed: done_bytes.len() as u32,
+            }],
+            directory: false,
+            executable: false,
+            link: None,
+        };
+        let empty_entry = empty_file("empty.txt");
+        let manifest = Manifest {
+            depot: 1,
+            gid: 2,
+            files: vec![done_entry, empty_entry],
+            ..Default::default()
+        };
+        let job = DepotJob { depot: 1, manifest, key: vec![0; 32], old: None };
+        let progress = Arc::new(Progress::default());
+        // No CDN servers needed because done.bin is verified on disk and empty.txt has 0 chunks.
+        let report = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], progress.clone()).await.unwrap();
+        assert_eq!(report.files, 2);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.downloaded_bytes, 0);
+        assert_eq!(fs::read(dir.join("done.bin")).unwrap(), done_bytes);
+        assert!(dir.join("empty.txt").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

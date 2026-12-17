@@ -1,22 +1,64 @@
 //! Preserve the reason for putting a download on hold across the worker
 //! boundary. Neither localized messages nor arbitrary server errors are
 //! evidence of a storage problem.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use local::odin_storage::StorageError;
 use std::io;
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    /// Local storage / filesystem error (full, read-only, unmounted, changed, permission denied).
+    Storage,
+    /// CDN HTTP 401/403 authorization rejection.
+    CdnAuth,
+    /// Transient network / CDN server error (retryable without discarding verified files on disk).
+    Network,
+    /// User-initiated cancellation.
+    Cancelled,
+    /// Other non-storage failure (manifest format, decryption, account exclusion, etc.).
+    Other,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub(crate) struct Failure {
     pub(crate) message: String,
+    #[allow(dead_code)]
+    pub(crate) kind: FailureKind,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) storage: Option<StorageError>,
+}
+
+#[allow(dead_code)]
+impl Failure {
+    #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+    pub(crate) fn storage_message(message: String) -> Self {
+        Self {
+            message,
+            kind: FailureKind::Storage,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            storage: None,
+        }
+    }
+
+    pub(crate) fn is_storage(&self) -> bool {
+        self.kind == FailureKind::Storage
+    }
+
+    pub(crate) fn is_transient_network(&self) -> bool {
+        matches!(self.kind, FailureKind::CdnAuth | FailureKind::Network)
+    }
+
+    pub(crate) fn preserves_verified_files(&self) -> bool {
+        self.kind != FailureKind::Cancelled
+    }
 }
 
 impl From<String> for Failure {
     fn from(message: String) -> Self {
         Self {
             message,
+            kind: FailureKind::Other,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             storage: None,
         }
@@ -34,44 +76,87 @@ impl From<StorageError> for Failure {
     fn from(reason: StorageError) -> Self {
         Self {
             message: reason.to_string(),
+            kind: FailureKind::Storage,
             storage: Some(reason),
         }
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn storage_reason(error: &io::Error) -> Option<StorageError> {
     if let Some(reason) = error.get_ref().and_then(|e| e.downcast_ref::<StorageError>()) {
         return Some(*reason);
     }
-    match error.raw_os_error()? {
-        libc::EDQUOT | libc::ENOSPC => Some(StorageError::Full),
-        libc::EROFS => Some(StorageError::ReadOnly),
-        libc::EACCES | libc::EPERM => Some(StorageError::PermissionDenied),
-        libc::EIO | libc::ENODEV | libc::ESTALE | libc::ENXIO => Some(StorageError::Unavailable),
-        _ => None,
+    #[cfg(unix)]
+    {
+        match error.raw_os_error()? {
+            libc::EDQUOT | libc::ENOSPC => Some(StorageError::Full),
+            libc::EROFS => Some(StorageError::ReadOnly),
+            libc::EACCES | libc::EPERM => Some(StorageError::PermissionDenied),
+            libc::EXDEV => Some(StorageError::LibraryChanged),
+            libc::EIO | libc::ENODEV | libc::ESTALE | libc::ENXIO => Some(StorageError::Unavailable),
+            _ => None,
+        }
+    }
+    #[cfg(windows)]
+    {
+        match error.raw_os_error() {
+            Some(112 | 39) => Some(StorageError::Full),
+            Some(19) => Some(StorageError::ReadOnly),
+            Some(17) => Some(StorageError::LibraryChanged),
+            Some(5) => Some(StorageError::PermissionDenied),
+            _ if error.kind() == io::ErrorKind::PermissionDenied => Some(StorageError::PermissionDenied),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        (error.kind() == io::ErrorKind::PermissionDenied).then_some(StorageError::PermissionDenied)
     }
 }
 
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
+        let reason = storage_reason(&error);
         Self {
             message: error.to_string(),
+            kind: if reason.is_some() { FailureKind::Storage } else { FailureKind::Other },
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            storage: storage_reason(&error),
+            storage: reason,
         }
     }
 }
 
 impl From<depot::Error> for Failure {
     fn from(error: depot::Error) -> Self {
+        if error.is_auth_forbidden() {
+            return Self {
+                message: depot::cdn::CDN_AUTH_EXPIRED_NOTICE.to_owned(),
+                kind: FailureKind::CdnAuth,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                storage: None,
+            };
+        }
+        let (kind, storage_opt) = match &error {
+            depot::Error::Cancelled => (FailureKind::Cancelled, None),
+            depot::Error::Http(_) | depot::Error::NoServers => (FailureKind::Network, None),
+            depot::Error::Io(io_err) => {
+                let reason = storage_reason(io_err);
+                (
+                    if reason.is_some() { FailureKind::Storage } else { FailureKind::Other },
+                    reason,
+                )
+            }
+            depot::Error::Format(_) | depot::Error::Decode(_) | depot::Error::Crypto(_) => {
+                (FailureKind::Other, None)
+            }
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = storage_opt;
         Self {
             message: error.to_string(),
+            kind,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            storage: match &error {
-                depot::Error::Io(io) => storage_reason(io),
-                _ => None,
-            },
+            storage: storage_opt,
         }
     }
 }
@@ -106,6 +191,7 @@ mod tests {
             (libc::EACCES, StorageError::PermissionDenied),
             (libc::ENODEV, StorageError::Unavailable),
             (libc::EIO, StorageError::Unavailable),
+            (libc::EXDEV, StorageError::LibraryChanged),
         ] {
             let direct = Failure::from(io::Error::from_raw_os_error(errno));
             let depot = Failure::from(depot::Error::Io(io::Error::from_raw_os_error(errno)));
@@ -122,5 +208,36 @@ mod tests {
         assert!(Failure::from(io::Error::other(text)).storage.is_none());
         assert!(Failure::from(depot::Error::Cancelled).storage.is_none());
         assert!(Failure::from(depot::Error::NoServers).storage.is_none());
+    }
+}
+
+#[cfg(test)]
+mod classification_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_storage_network_and_cancel_failures_deterministically() {
+        let storage_err = Failure::from(depot::Error::Io(io::Error::other(StorageError::Full)));
+        assert!(storage_err.is_storage());
+        assert!(!storage_err.is_transient_network());
+        assert!(storage_err.preserves_verified_files());
+
+        let net_err = Failure::from(depot::Error::NoServers);
+        assert!(net_err.is_transient_network());
+        assert!(!net_err.is_storage());
+        assert!(net_err.preserves_verified_files());
+
+        let cancelled = Failure::from(depot::Error::Cancelled);
+        assert_eq!(cancelled.kind, FailureKind::Cancelled);
+        assert!(!cancelled.preserves_verified_files());
+
+        let format = Failure::from(depot::Error::Format("corrupt".into()));
+        assert_eq!(format.kind, FailureKind::Other);
+        assert!(!format.is_storage());
+        assert!(format.preserves_verified_files());
+
+        let msg_storage = Failure::storage_message("unmounted sd".into());
+        assert!(msg_storage.is_storage());
+        assert!(msg_storage.preserves_verified_files());
     }
 }
