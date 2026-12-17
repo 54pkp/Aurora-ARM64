@@ -571,6 +571,370 @@ pub fn detect_binary(path: &Path) -> BinaryKind {
     }
 }
 
+const SCRIPT_INSPECT_MAX_BYTES: u64 = 8 * 1024;
+const MAX_SCRIPT_CANDIDATES: usize = 64;
+const MAX_DIR_SCAN_ENTRIES: usize = 128;
+const LINUX_WRAPPER_SCAN_SUBDIRS: [&str; 5] = ["bin", "bin64", "x86_64", "aarch64", "linux64"];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ArchConsensus {
+    Empty,
+    Single(BinaryKind),
+    Ambiguous,
+}
+
+impl ArchConsensus {
+    fn record(&mut self, kind: BinaryKind) {
+        *self = match (*self, kind) {
+            (Self::Empty, k) => Self::Single(k),
+            (Self::Single(prev), k) if prev == k => Self::Single(prev),
+            _ => Self::Ambiguous,
+        };
+    }
+}
+
+fn open_regular_readonly_nofollow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+fn detect_linux_elf64_arch_nofollow(path: &Path) -> Option<BinaryKind> {
+    let mut file = open_regular_readonly_nofollow(path).ok()??;
+    let mut head = [0u8; 20];
+    let mut n = 0usize;
+    while n < head.len() {
+        match file.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(got) => n += got,
+            Err(_) => return None,
+        }
+    }
+    if n < 20 || &head[..4] != b"\x7fELF" {
+        return None;
+    }
+    // ELF64 (`EI_CLASS == 2`), little-endian (`EI_DATA == 1`).
+    if head[4] != 2 || head[5] != 1 {
+        return None;
+    }
+    let e_type = u16::from_le_bytes([head[16], head[17]]);
+    // Accept ET_EXEC (2) and ET_DYN (3, PIE executables and shared objects).
+    if e_type != 2 && e_type != 3 {
+        return None;
+    }
+    let machine = u16::from_le_bytes([head[18], head[19]]);
+    match machine {
+        183 => Some(BinaryKind::NativeArm64),
+        62 => Some(BinaryKind::LinuxX86_64ViaFex),
+        _ => None,
+    }
+}
+
+fn resolve_contained_no_symlink(install_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let candidate = super::safe_install_rel(install_dir, rel)?;
+    let rel_tail = candidate.strip_prefix(install_dir).ok()?;
+    let mut cur = install_dir.to_path_buf();
+    for comp in rel_tail.components() {
+        cur.push(comp);
+        let lmeta = std::fs::symlink_metadata(&cur).ok()?;
+        if lmeta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    Some(candidate)
+}
+
+fn tokenize_shell_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth = 0usize;
+    let mut sub_double = false;
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            if paren_depth > 0 {
+                if c == '"' {
+                    sub_double = !sub_double;
+                    cur.push(c);
+                } else if !sub_double && c == ')' {
+                    paren_depth -= 1;
+                    cur.push(c);
+                } else if !sub_double && c == '$' && chars.peek() == Some(&'(') {
+                    paren_depth += 1;
+                    cur.push(c);
+                    if let Some(open) = chars.next() {
+                        cur.push(open);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            } else if c == '"' {
+                in_double = false;
+            } else if c == '$' && chars.peek() == Some(&'(') {
+                paren_depth += 1;
+                cur.push(c);
+                if let Some(open) = chars.next() {
+                    cur.push(open);
+                }
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        if paren_depth > 0 {
+            if c == '"' {
+                sub_double = !sub_double;
+                cur.push(c);
+            } else if !sub_double && c == ')' {
+                paren_depth -= 1;
+                cur.push(c);
+            } else if !sub_double && c == '$' && chars.peek() == Some(&'(') {
+                paren_depth += 1;
+                cur.push(c);
+                if let Some(open) = chars.next() {
+                    cur.push(open);
+                }
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        match c {
+            '#' => break,
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '$' if chars.peek() == Some(&'(') => {
+                paren_depth += 1;
+                cur.push(c);
+                if let Some(open) = chars.next() {
+                    cur.push(open);
+                }
+            }
+            c if c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|') => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn extract_script_rel_candidate(token: &str) -> Option<&str> {
+    let token = token.trim();
+    if token.is_empty() || token.starts_with('-') {
+        return None;
+    }
+    let rel = if let Some(rest) = token.strip_prefix("$(") {
+        let close = rest.rfind(')')?;
+        rest[close + 1..].strip_prefix('/')?
+    } else if let Some(rest) = token.strip_prefix("${") {
+        let close = rest.find('}')?;
+        rest[close + 1..].strip_prefix('/')?
+    } else if let Some(rest) = token.strip_prefix('`') {
+        let close = rest.find('`')?;
+        rest[close + 1..].strip_prefix('/')?
+    } else if let Some(rest) = token.strip_prefix('$') {
+        let slash = rest.find('/')?;
+        let var = &rest[..slash];
+        if var.is_empty() || !var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        &rest[slash + 1..]
+    } else {
+        if let Some(eq) = token.find('=') {
+            let slash = token.find('/').unwrap_or(usize::MAX);
+            if eq < slash {
+                return None;
+            }
+        }
+        token
+    };
+    if rel.is_empty() || rel.contains('$') || rel.contains('`') {
+        return None;
+    }
+    Some(rel)
+}
+
+fn script_parent_rel(exe: &Path, install_dir: &Path) -> Option<String> {
+    let parent = exe.parent()?;
+    let rel = parent.strip_prefix(install_dir).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return None;
+        };
+        parts.push(seg.to_str()?);
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn inspect_script_targets(exe: &Path, install_dir: &Path) -> ArchConsensus {
+    let Ok(Some(file)) = open_regular_readonly_nofollow(exe) else {
+        return ArchConsensus::Empty;
+    };
+    let mut buf = Vec::new();
+    if file.take(SCRIPT_INSPECT_MAX_BYTES).read_to_end(&mut buf).is_err() {
+        return ArchConsensus::Empty;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let parent_rel = script_parent_rel(exe, install_dir);
+    let mut consensus = ArchConsensus::Empty;
+    let mut checked = 0usize;
+
+    'lines: for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for token in tokenize_shell_line(trimmed) {
+            let Some(rel) = extract_script_rel_candidate(&token) else {
+                continue;
+            };
+            checked += 1;
+            if checked > MAX_SCRIPT_CANDIDATES {
+                break 'lines;
+            }
+            let mut resolved = Vec::new();
+            if let Some(sub) = parent_rel.as_deref() {
+                let joined = format!("{sub}/{rel}");
+                if let Some(p) = resolve_contained_no_symlink(install_dir, &joined) {
+                    resolved.push(p);
+                }
+            }
+            if let Some(p) = resolve_contained_no_symlink(install_dir, rel) {
+                if !resolved.contains(&p) {
+                    resolved.push(p);
+                }
+            }
+            for candidate in resolved {
+                if candidate == exe {
+                    continue;
+                }
+                if let Some(kind) = detect_linux_elf64_arch_nofollow(&candidate) {
+                    consensus.record(kind);
+                    if consensus == ArchConsensus::Ambiguous {
+                        return ArchConsensus::Ambiguous;
+                    }
+                }
+            }
+        }
+    }
+    consensus
+}
+
+fn is_shared_library_name(name: &str) -> bool {
+    name.ends_with(".so") || name.contains(".so.")
+}
+
+fn scan_install_dir_elf64(exe: &Path, install_dir: &Path) -> ArchConsensus {
+    let Ok(root_meta) = std::fs::symlink_metadata(install_dir) else {
+        return ArchConsensus::Empty;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return ArchConsensus::Empty;
+    }
+    let mut dirs = vec![install_dir.to_path_buf()];
+    if let Some(sub) = script_parent_rel(exe, install_dir) {
+        if let Some(p) = resolve_contained_no_symlink(install_dir, &sub) {
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    for subdir in LINUX_WRAPPER_SCAN_SUBDIRS {
+        if let Some(p) = resolve_contained_no_symlink(install_dir, subdir) {
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    let mut consensus = ArchConsensus::Empty;
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.take(MAX_DIR_SCAN_ENTRIES).flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path == exe {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name != "libsteam_api.so" && is_shared_library_name(&name) {
+                continue;
+            }
+            if let Some(kind) = detect_linux_elf64_arch_nofollow(&path) {
+                consensus.record(kind);
+                if consensus == ArchConsensus::Ambiguous {
+                    return ArchConsensus::Ambiguous;
+                }
+            }
+        }
+    }
+    consensus
+}
+
+/// Resolve the Linux guest ELF64 architecture for `exe` inside `install_dir`
+/// without executing anything. When `exe` is a shell script wrapper (e.g. `*.sh`
+/// or `#!` shebang), performs a bounded read-only inspection (at most 8 KiB of
+/// script text plus a bounded 1-level scan of `install_dir` and common binary
+/// subdirs, rejecting `..` traversal and symlinks via `O_NOFOLLOW`). Returns
+/// `BinaryKind::NativeArm64` or `BinaryKind::LinuxX86_64ViaFex` only when all
+/// discovered ELF64s unanimously agree; otherwise fails closed and returns the
+/// original `detect_binary(exe)` classification.
+pub fn resolve_linux_binary_kind(exe: &Path, install_dir: &Path) -> BinaryKind {
+    let initial = detect_binary(exe);
+    let is_shell_wrapper = initial == BinaryKind::LinuxScript
+        || (initial == BinaryKind::Unknown
+            && exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("sh")));
+    if !is_shell_wrapper {
+        return initial;
+    }
+    match inspect_script_targets(exe, install_dir) {
+        ArchConsensus::Single(kind) => return kind,
+        ArchConsensus::Ambiguous => return initial,
+        ArchConsensus::Empty => {}
+    }
+    match scan_install_dir_elf64(exe, install_dir) {
+        ArchConsensus::Single(kind) => kind,
+        ArchConsensus::Empty | ArchConsensus::Ambiguous => initial,
+    }
+}
+
 fn is_windows_ext(opt: &LaunchOption) -> bool {
     let lower = opt.executable.to_ascii_lowercase();
     lower.ends_with(".exe") || lower.ends_with(".bat") || lower.ends_with(".cmd")
@@ -4269,6 +4633,117 @@ mod tests {
             std::fs::remove_file(&arm_path).unwrap();
             std::os::unix::fs::symlink(&real_arm, &arm_path).unwrap();
             assert_eq!(verified_linux_guest_so_in(tmp.path(), BinaryKind::NativeArm64), None);
+        }
+    }
+
+    #[test]
+    fn resolve_linux_binary_kind_resolves_sh_wrapper_targets_for_x86_64_and_aarch64() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. VVVVVV-style shell wrapper referencing ./x86_64/VVVVVV
+        let x64_game_dir = tmp.path().join("vvvvvv");
+        std::fs::create_dir_all(x64_game_dir.join("x86_64")).unwrap();
+        let x64_script = x64_game_dir.join("VVVVVV.sh");
+        std::fs::write(&x64_script, b"#!/bin/sh\ncd \"$(dirname \"$0\")\"\nexec ./x86_64/VVVVVV \"$@\"\n").unwrap();
+        std::fs::write(x64_game_dir.join("x86_64/VVVVVV"), sample_elf(2, 62)).unwrap();
+        assert_eq!(detect_binary(&x64_script), BinaryKind::LinuxScript);
+        assert_eq!(
+            resolve_linux_binary_kind(&x64_script, &x64_game_dir),
+            BinaryKind::LinuxX86_64ViaFex
+        );
+
+        // 2. Wrapper using $DIR/bin/runner and $(dirname "$0")/bin/runner for aarch64
+        let arm_game_dir = tmp.path().join("arm_indie");
+        std::fs::create_dir_all(arm_game_dir.join("bin")).unwrap();
+        let arm_script = arm_game_dir.join("launch.sh");
+        std::fs::write(
+            &arm_script,
+            b"#!/usr/bin/env bash\nDIR=\"$(dirname \"$0\")\"\nexec \"$DIR/bin/game.arm64\" --fullscreen \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::write(arm_game_dir.join("bin/game.arm64"), sample_elf(2, 183)).unwrap();
+        assert_eq!(
+            resolve_linux_binary_kind(&arm_script, &arm_game_dir),
+            BinaryKind::NativeArm64
+        );
+
+        // 3. Generic script with no explicit path falls back to bounded 1-level scan (linux64/libsteam_api.so)
+        let scan_dir = tmp.path().join("scan_game");
+        std::fs::create_dir_all(scan_dir.join("linux64")).unwrap();
+        let generic_script = scan_dir.join("start.sh");
+        std::fs::write(&generic_script, b"#!/bin/sh\n# launcher\necho starting\n").unwrap();
+        std::fs::write(scan_dir.join("linux64/libsteam_api.so"), fake_elf64_so(62, 3)).unwrap();
+        assert_eq!(
+            resolve_linux_binary_kind(&generic_script, &scan_dir),
+            BinaryKind::LinuxX86_64ViaFex
+        );
+
+        // 4. Direct ELF64 binary returns immediately without scanning
+        let direct_arm = x64_game_dir.join("direct_arm64");
+        std::fs::write(&direct_arm, sample_elf(2, 183)).unwrap();
+        assert_eq!(
+            resolve_linux_binary_kind(&direct_arm, &x64_game_dir),
+            BinaryKind::NativeArm64
+        );
+    }
+
+    #[test]
+    fn resolve_linux_binary_kind_fails_closed_on_dual_arch_traversal_and_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Dual-arch script references both x86_64 and aarch64 -> fail closed to LinuxScript
+        let dual_dir = tmp.path().join("dual_script");
+        std::fs::create_dir_all(&dual_dir).unwrap();
+        let dual_sh = dual_dir.join("run.sh");
+        std::fs::write(
+            &dual_sh,
+            b"#!/bin/sh\nif [ \"$(uname -m)\" = aarch64 ]; then exec ./game.arm64; else exec ./game.x86_64; fi\n",
+        )
+        .unwrap();
+        std::fs::write(dual_dir.join("game.arm64"), sample_elf(2, 183)).unwrap();
+        std::fs::write(dual_dir.join("game.x86_64"), sample_elf(2, 62)).unwrap();
+        assert_eq!(resolve_linux_binary_kind(&dual_sh, &dual_dir), BinaryKind::LinuxScript);
+
+        // 2. Dual-arch install dir during bounded 1-level scan -> fail closed to LinuxScript
+        let dual_scan = tmp.path().join("dual_scan");
+        std::fs::create_dir_all(dual_scan.join("x86_64")).unwrap();
+        std::fs::create_dir_all(dual_scan.join("aarch64")).unwrap();
+        let scan_sh = dual_scan.join("run.sh");
+        std::fs::write(&scan_sh, b"#!/bin/sh\necho launch\n").unwrap();
+        std::fs::write(dual_scan.join("x86_64/game"), sample_elf(2, 62)).unwrap();
+        std::fs::write(dual_scan.join("aarch64/game"), sample_elf(2, 183)).unwrap();
+        assert_eq!(resolve_linux_binary_kind(&scan_sh, &dual_scan), BinaryKind::LinuxScript);
+
+        // 3. Parent-directory traversal (`../`) and absolute paths are rejected
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_elf = outside.join("evil_x64");
+        std::fs::write(&outside_elf, sample_elf(2, 62)).unwrap();
+        let trav_dir = tmp.path().join("trav_game");
+        std::fs::create_dir_all(&trav_dir).unwrap();
+        let trav_sh = trav_dir.join("run.sh");
+        std::fs::write(
+            &trav_sh,
+            format!("#!/bin/sh\nexec ../outside/evil_x64 \"$@\"\nexec {} \"$@\"\n", outside_elf.display()),
+        )
+        .unwrap();
+        assert_eq!(resolve_linux_binary_kind(&trav_sh, &trav_dir), BinaryKind::LinuxScript);
+
+        // 4. Symlink targets and symlinked subdirs are rejected (O_NOFOLLOW + symlink_metadata)
+        #[cfg(unix)]
+        {
+            let sym_dir = tmp.path().join("sym_game");
+            std::fs::create_dir_all(&sym_dir).unwrap();
+            let sym_sh = sym_dir.join("run.sh");
+            std::fs::write(&sym_sh, b"#!/bin/sh\nexec ./linked_bin \"$@\"\nexec ./bin/evil_x64 \"$@\"\n").unwrap();
+            std::os::unix::fs::symlink(&outside_elf, sym_dir.join("linked_bin")).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_dir.join("bin")).unwrap();
+            assert_eq!(resolve_linux_binary_kind(&sym_sh, &sym_dir), BinaryKind::LinuxScript);
+
+            // Symlinked wrapper script itself fails closed
+            let link_sh = sym_dir.join("link_run.sh");
+            std::os::unix::fs::symlink(&sym_sh, &link_sh).unwrap();
+            assert_eq!(resolve_linux_binary_kind(&link_sh, &sym_dir), BinaryKind::LinuxScript);
         }
     }
 }

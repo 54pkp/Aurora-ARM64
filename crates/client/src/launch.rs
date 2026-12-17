@@ -1241,7 +1241,7 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
                 (false, None)
             }
         } else {
-            let binary_kind = runtime_config::detect_binary(&plan.exe(install_dir));
+            let binary_kind = runtime_config::resolve_linux_binary_kind(&plan.exe(install_dir), install_dir);
             let src_so = runtime_config::verified_linux_guest_so(binary_kind)
                 .ok_or_else(|| format!("Aurora Linux guest steamclient.so is unavailable or invalid for {binary_kind:?}"))?;
             let staged_so = linux::stage_linux_guest_so(binary_kind, &src_so)?;
@@ -1334,6 +1334,8 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
                 .env("SteamGameId", &game_id)
                 .env("SteamOverlayGameId", &game_id);
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let _ = warn_if_user_wrapper_conflict(steam_app_id, &opts, true);
         let cmd = opts.wrap(cmd);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let cmd = odin_scope(cmd, steam_app_id);
@@ -1413,19 +1415,38 @@ pub fn previous_shortcut_prefix(exe: &str, id: u32) -> bool {
     linux::previous_shortcut_prefix(Path::new(exe.trim().trim_matches('"')), &root, dirs.data_dir(), id)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn warn_if_user_wrapper_conflict(
+    app_id: Option<AppId>,
+    opts: &UserOptions,
+    non_steam: bool,
+) -> Option<odin_wrapper::WrapperConflict> {
+    let Err(conflict) = odin_wrapper::detect_user_conflict(&opts.env, &opts.wrapper) else {
+        return None;
+    };
+    if non_steam {
+        tracing::warn!(
+            app_id = ?app_id,
+            conflict = ?conflict,
+            "non-Steam launch wrapper/env conflict detected; preserving user and plugin settings"
+        );
+    } else {
+        tracing::warn!(
+            app_id = app_id.unwrap_or(0),
+            conflict = ?conflict,
+            "launch wrapper/env conflict detected; preserving user and plugin settings"
+        );
+    }
+    Some(conflict)
+}
+
 /// The finished game command: the player's variables and wrapper
 /// (`UserOptions::wrap`), then, for a native game under a path with a colon,
 /// the private mount that lets it start (see `colon`), which must come last:
 /// rebuilding the command for a wrapper would drop it.
 fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_options: &str, cmd: Command) -> Command {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if let Err(conflict) = odin_wrapper::detect_user_conflict(&opts.env, &opts.wrapper) {
-        tracing::warn!(
-            app_id = app.app_id,
-            conflict = ?conflict,
-            "launch wrapper/env conflict detected; preserving user and plugin settings"
-        );
-    }
+    let _ = warn_if_user_wrapper_conflict(Some(app.app_id), opts, false);
     let cmd = opts.wrap(cmd);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let cmd = odin_scope(cmd, Some(app.app_id));
@@ -4829,7 +4850,7 @@ mod linux {
             return None;
         }
         if !plan.uses_proton() {
-            let kind = super::runtime_config::detect_binary(&plan.exe(install_dir));
+            let kind = super::runtime_config::resolve_linux_binary_kind(&plan.exe(install_dir), install_dir);
             return resolve_linux_so(kind);
         }
         resolve_dll(super::pe_is_64bit(&plan.exe(install_dir))?)
@@ -4986,6 +5007,24 @@ mod linux {
     ) -> Command {
         if std::fs::symlink_metadata(sdk64_so).is_err() {
             return cmd;
+        }
+        match std::fs::metadata(sdk64_so) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                tracing::warn!(
+                    sdk64 = %sdk64_so.display(),
+                    "host ~/.steam/sdk64/steamclient.so is not a regular file; skipping bwrap --ro-bind and falling back to LD_LIBRARY_PATH + STEAM_CLIENT_PATH without mutating ~/.steam/sdk64"
+                );
+                return cmd;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    sdk64 = %sdk64_so.display(),
+                    error = %err,
+                    "host ~/.steam/sdk64/steamclient.so is a dangling symlink or inaccessible; skipping bwrap --ro-bind and falling back to LD_LIBRARY_PATH + STEAM_CLIENT_PATH without mutating ~/.steam/sdk64"
+                );
+                return cmd;
+            }
         }
         let Some(bwrap_bin) = bwrap.filter(|p| p.is_file()) else {
             tracing::warn!(
@@ -7823,6 +7862,69 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             ]
         );
         assert_eq!(std::fs::read(&missing_sdk64).unwrap(), b"official-valve-steamclient");
+
+        // When host ~/.steam/sdk64/steamclient.so is a dangling symlink, skip bwrap without mutating disk.
+        let dangling_sdk64 = tmp.path().join("home/.steam/sdk64/dangling_steamclient.so");
+        let missing_target = tmp.path().join("home/.steam/sdk64/does-not-exist.so");
+        std::os::unix::fs::symlink(&missing_target, &dangling_sdk64).unwrap();
+        assert!(std::fs::symlink_metadata(&dangling_sdk64).is_ok());
+        assert!(std::fs::metadata(&dangling_sdk64).is_err());
+        let dangling_cmd = linux::maybe_shadow_steam_sdk64_with(
+            Command::new(&x64_game),
+            &staged_x64,
+            &dangling_sdk64,
+            Some(&fake_bwrap),
+        );
+        assert_eq!(dangling_cmd.get_program(), x64_game.as_os_str());
+        assert!(std::fs::symlink_metadata(&dangling_sdk64).unwrap().file_type().is_symlink());
+
+        // When host ~/.steam/sdk64/steamclient.so is a valid symlink to a regular file, bwrap shadows it safely.
+        let valid_link_sdk64 = tmp.path().join("home/.steam/sdk64/valid_link_steamclient.so");
+        std::os::unix::fs::symlink(&missing_sdk64, &valid_link_sdk64).unwrap();
+        let valid_link_cmd = linux::maybe_shadow_steam_sdk64_with(
+            Command::new(&x64_game),
+            &staged_x64,
+            &valid_link_sdk64,
+            Some(&fake_bwrap),
+        );
+        assert_eq!(valid_link_cmd.get_program(), fake_bwrap.as_os_str());
+
+        // .sh wrapper plans resolve their underlying ELF64 arch and stage the matching steamclient.so.
+        let sh_dir = tmp.path().join("sh-game");
+        std::fs::create_dir_all(sh_dir.join("x86_64")).unwrap();
+        std::fs::write(sh_dir.join("x86_64/VVVVVV"), fake_elf64(62, 3, b"sh-x64")).unwrap();
+        std::fs::write(sh_dir.join("VVVVVV.sh"), b"#!/bin/sh\nexec ./x86_64/VVVVVV \"$@\"\n").unwrap();
+        let sh_plan = linux::plan_at(&mk_app("VVVVVV.sh"), &sh_dir, None, None, None).unwrap();
+        assert!(!sh_plan.uses_proton());
+        assert_eq!(
+            linux::client_dll_with_linux(&sh_plan, &sh_dir, None, never_windows, resolve_linux),
+            Some(x64_so_src.clone())
+        );
+
+        let sh_arm_dir = tmp.path().join("sh-arm-game");
+        std::fs::create_dir_all(sh_arm_dir.join("aarch64")).unwrap();
+        std::fs::write(sh_arm_dir.join("aarch64/runner"), fake_elf64(183, 3, b"sh-arm")).unwrap();
+        std::fs::write(sh_arm_dir.join("run.sh"), b"#!/bin/sh\nexec ./aarch64/runner \"$@\"\n").unwrap();
+        let sh_arm_plan = linux::plan_at(&mk_app("run.sh"), &sh_arm_dir, None, None, None).unwrap();
+        assert!(!sh_arm_plan.uses_proton());
+        assert_eq!(
+            linux::client_dll_with_linux(&sh_arm_plan, &sh_arm_dir, None, never_windows, resolve_linux),
+            Some(arm_so_src.clone())
+        );
+    }
+
+    #[test]
+    fn non_steam_wrapper_conflict_logging_detects_conflicts_without_mutating_options() {
+        let conflicting = UserOptions::parse("lsfg-vk vela %command% --windowed");
+        let expected = UserOptions::parse("lsfg-vk vela %command% --windowed");
+        assert_eq!(
+            warn_if_user_wrapper_conflict(Some(0x8000_0001), &conflicting, true),
+            Some(odin_wrapper::WrapperConflict::ConflictingFrameGen)
+        );
+        assert_eq!(conflicting, expected);
+
+        let clean = UserOptions::parse("gamemoderun %command% --fast");
+        assert_eq!(warn_if_user_wrapper_conflict(None, &clean, true), None);
     }
 }
 
