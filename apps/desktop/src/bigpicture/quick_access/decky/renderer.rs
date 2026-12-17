@@ -60,7 +60,7 @@ pub(super) mod presentation {
 
     /// Paint the isolated Decky plugin viewport backdrop and crisp focus border
     /// when `ActiveSkin::SteamGameMode` is active (zero Aurora rounded pill bleed).
-    pub(super) fn paint_panel_surface(painter: &Painter, rect: Rect, steam_skin: bool, focused: bool) {
+    pub(in super::super) fn paint_panel_surface(painter: &Painter, rect: Rect, steam_skin: bool, focused: bool) {
         if !steam_skin {
             return;
         }

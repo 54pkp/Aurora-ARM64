@@ -4003,7 +4003,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             t!("Free").to_string()
         } else {
             details
-                .as_ref()
+                .as_deref()
                 .and_then(crate::builtin::localized_details_price)
                 .unwrap_or_default()
         };

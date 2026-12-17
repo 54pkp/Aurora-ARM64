@@ -1052,7 +1052,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                         f,
                     );
                 }
-                let perf_app = perf_profile_app(playing, bp.page());
+                let perf_app = perf_profile_app(playing, &bp.page());
                 drawer.perf_profile.show(&mut rows, f, perf_app, step);
                 performance_rows(&mut rows, bp, f, step, steam_skin, &palette, &mut drawer.display_color)
             }
