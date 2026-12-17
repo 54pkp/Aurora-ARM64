@@ -1250,6 +1250,91 @@ fn start_clock_diag_probe(
     rx
 }
 
+fn poll_clock_diag(bp: &mut BigPicture) {
+    if !bp.settings.clock_guard_loaded {
+        bp.settings.clock_guard_loaded = true;
+        bp.settings.clock_guard =
+            wifi_clock::ClockGuard::default_anchor_path().map(wifi_clock::ClockGuard::new);
+    }
+    if let Some(rx) = &bp.settings.clock_rx {
+        match rx.try_recv() {
+            Ok(snap) => {
+                if snap.status.is_synced()
+                    && snap.checked_unix > 0
+                    && let Some(guard) = bp.settings.clock_guard.as_mut()
+                {
+                    let _ = guard.record_known_good(snap.checked_unix);
+                }
+                bp.settings.clock_probe = Some((Instant::now(), snap));
+                bp.settings.clock_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                bp.settings.clock_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}
+
+fn format_clock_diag_status(bp: &BigPicture) -> String {
+    let now_unix = net_diag::current_unix_secs();
+    let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
+    if bp.settings.clock_rx.is_some()
+        || matches!(
+            bp.clock_recovery_status,
+            clock_recovery::ClockRecoveryStatus::SyncInProgress
+        )
+    {
+        bi("Probing NTP and HTTP Date…", "正在检测 NTP 与 HTTP 时间…").to_string()
+    } else if let Some((_, probe)) = &bp.settings.clock_probe {
+        let ntp_synced = probe.timedatectl.as_ref().and_then(|t| t.ntp_synchronized);
+        let ntp_str = match ntp_synced {
+            Some(true) => bi("NTP synced", "NTP 已同步"),
+            Some(false) => bi("NTP unsynced", "NTP 未同步"),
+            None => bi("NTP unknown", "NTP 未知"),
+        };
+        let report = net_diag::ClockSyncReport::evaluate(
+            probe.timedatectl.as_ref(),
+            probe.chrony.as_ref(),
+            Some(probe.checked_unix),
+        );
+        let http_tag = if probe.http_utc.is_some() { " · HTTP Date OK" } else { "" };
+        match probe.status {
+            clock_recovery::ClockRecoveryStatus::Synced if !report.is_waiting_for_ntp() => {
+                format!(
+                    "{} · {ntp_str}{http_tag}",
+                    bi("Healthy · RTC anchor saved", "正常 · RTC 锚点已保存")
+                )
+            }
+            clock_recovery::ClockRecoveryStatus::SkewDetectedViaHttpDate { delta_secs, .. } => {
+                format!(
+                    "{} ({delta_secs:+}s) · {ntp_str}{http_tag}",
+                    bi("Clock skew detected", "检测到时钟偏差")
+                )
+            }
+            clock_recovery::ClockRecoveryStatus::ColdBootEpochDetected { .. } => {
+                format!(
+                    "{} · {ntp_str}{http_tag}",
+                    bi("Cold-boot epoch detected", "检测到冷启动时钟回退")
+                )
+            }
+            _ => format!("{ntp_str}{http_tag} · {}", bi("Waiting for NTP sync", "等待 NTP 同步")),
+        }
+    } else {
+        let clock_diag = wifi_clock::diagnose_clock(now_unix.unwrap_or(0), anchor_secs, None);
+        let clock_plan = clock_diag.recovery_plan();
+        if !clock_diag.is_healthy() {
+            if is_zh_cn() {
+                clock_plan.message_zh_cn.to_string()
+            } else {
+                clock_plan.message_en.to_string()
+            }
+        } else {
+            bi("Healthy · Cold-boot RTC guard active", "正常 · 冷启动时间保护已就绪").to_string()
+        }
+    }
+}
+
 fn start_bluetooth_probe(
     f: &Frame,
     ctx: egui::Context,
@@ -2056,6 +2141,29 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             ]);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
+                let global_target = game_input::effective_global_target();
+                let targets = client::pads::emulation::EmulatedDevice::ARMADA_IP_TARGETS;
+                let target_idx = targets.iter().position(|d| *d == global_target).unwrap_or(0);
+                let target_note = if global_target.is_motion_capable() {
+                    t!("Native gyro supported")
+                } else {
+                    t!("No native gyro on this target")
+                };
+                out.push(choice(
+                    "ctrl-global-virtual-target",
+                    t!("Default virtual controller target"),
+                    target_note,
+                    global_target.label_localized(is_zh_cn()).to_string(),
+                    target_idx == 0,
+                    target_idx + 1 >= targets.len(),
+                    step_act(|_, _, _, delta| {
+                        let cur = game_input::effective_global_target();
+                        let targets = client::pads::emulation::EmulatedDevice::ARMADA_IP_TARGETS;
+                        let idx = targets.iter().position(|d| *d == cur).unwrap_or(0);
+                        let next = targets[step_index(targets.len(), idx, delta, delta > 1)];
+                        game_input::set_global_target(next);
+                    }),
+                ));
                 let face_layout = game_input::global_face_layout();
                 let is_nintendo = face_layout == client::pads::emulation::FaceButtonLayout::NintendoABXY;
                 out.push(choice(
@@ -2412,6 +2520,18 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     }),
                 });
             }
+            out.push(Row::Button {
+                key: "acct-activate".into(),
+                icon: icons::KEY,
+                label: t!("Activate a product…").into(),
+                danger: false,
+                checked: false,
+                act: act(|bp, f, ctx| {
+                    bp.settings.confirm_until = 0.0;
+                    bp.settings.signout_guard = None;
+                    bp.open_activate_product(f.app.state.steam_id, ctx.cumulative_frame_nr());
+                }),
+            });
             if !f.app.demo {
                 out.push(toggle(
                     "acct-offline",
@@ -2649,29 +2769,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             {
                 bp.settings.hw_rx = Some(start_hardware_probe(f, ctx.clone()));
             }
-            if !bp.settings.clock_guard_loaded {
-                bp.settings.clock_guard_loaded = true;
-                bp.settings.clock_guard =
-                    wifi_clock::ClockGuard::default_anchor_path().map(wifi_clock::ClockGuard::new);
-            }
-            if let Some(rx) = &bp.settings.clock_rx {
-                match rx.try_recv() {
-                    Ok(snap) => {
-                        if snap.status.is_synced()
-                            && snap.checked_unix > 0
-                            && let Some(guard) = bp.settings.clock_guard.as_mut()
-                        {
-                            let _ = guard.record_known_good(snap.checked_unix);
-                        }
-                        bp.settings.clock_probe = Some((Instant::now(), snap));
-                        bp.settings.clock_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        bp.settings.clock_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                }
-            }
+            poll_clock_diag(bp);
 
             let mode = bp.system_mode_label(f.app.demo);
             let mut display = format!("{:.0}×{:.0} · {:.0}%", screen.x, screen.y, f.s * 100.0);
@@ -2721,57 +2819,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 out.push(Row::Info { label: t!("Battery").into(), value: label });
             }
             // Stage 2: Cold-Boot Clock Sync status & live async NTP + plain-HTTP Date diagnostics.
-            let now_unix = net_diag::current_unix_secs();
             let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
-            let clock_status_val = if bp.settings.clock_rx.is_some() {
-                bi("Probing NTP and HTTP Date…", "正在检测 NTP 与 HTTP 时间…").to_string()
-            } else if let Some((_, probe)) = &bp.settings.clock_probe {
-                let ntp_synced = probe.timedatectl.as_ref().and_then(|t| t.ntp_synchronized);
-                let ntp_str = match ntp_synced {
-                    Some(true) => bi("NTP synced", "NTP 已同步"),
-                    Some(false) => bi("NTP unsynced", "NTP 未同步"),
-                    None => bi("NTP unknown", "NTP 未知"),
-                };
-                let report = net_diag::ClockSyncReport::evaluate(
-                    probe.timedatectl.as_ref(),
-                    probe.chrony.as_ref(),
-                    Some(probe.checked_unix),
-                );
-                let http_tag = if probe.http_utc.is_some() { " · HTTP Date OK" } else { "" };
-                match probe.status {
-                    clock_recovery::ClockRecoveryStatus::Synced if !report.is_waiting_for_ntp() => {
-                        format!(
-                            "{} · {ntp_str}{http_tag}",
-                            bi("Healthy · RTC anchor saved", "正常 · RTC 锚点已保存")
-                        )
-                    }
-                    clock_recovery::ClockRecoveryStatus::SkewDetectedViaHttpDate { delta_secs, .. } => {
-                        format!(
-                            "{} ({delta_secs:+}s) · {ntp_str}{http_tag}",
-                            bi("Clock skew detected", "检测到时钟偏差")
-                        )
-                    }
-                    clock_recovery::ClockRecoveryStatus::ColdBootEpochDetected { .. } => {
-                        format!(
-                            "{} · {ntp_str}{http_tag}",
-                            bi("Cold-boot epoch detected", "检测到冷启动时钟回退")
-                        )
-                    }
-                    _ => format!("{ntp_str}{http_tag} · {}", bi("Waiting for NTP sync", "等待 NTP 同步")),
-                }
-            } else {
-                let clock_diag = wifi_clock::diagnose_clock(now_unix.unwrap_or(0), anchor_secs, None);
-                let clock_plan = clock_diag.recovery_plan();
-                if !clock_diag.is_healthy() {
-                    if is_zh_cn() {
-                        clock_plan.message_zh_cn.to_string()
-                    } else {
-                        clock_plan.message_en.to_string()
-                    }
-                } else {
-                    bi("Healthy · Cold-boot RTC guard active", "正常 · 冷启动时间保护已就绪").to_string()
-                }
-            };
+            let clock_status_val = format_clock_diag_status(bp);
             out.push(Row::Info {
                 label: t!("Cold-Boot Clock Sync").into(),
                 value: clock_status_val,
@@ -3637,12 +3686,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             out
         }
         INTERNET => {
-            if !bp.settings.clock_guard_loaded {
-                bp.settings.clock_guard_loaded = true;
-                bp.settings.clock_guard =
-                    wifi_clock::ClockGuard::default_anchor_path().map(wifi_clock::ClockGuard::new);
-            }
+            poll_clock_diag(bp);
             let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
+            let clock_status_val = format_clock_diag_status(bp);
             let online = f.app.state.online();
             let mut out = vec![
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3658,6 +3704,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         t!("Offline mode").into()
                     },
                 },
+                Row::Info {
+                    label: t!("Cold-Boot Clock Sync").into(),
+                    value: clock_status_val,
+                },
                 Row::Button {
                     key: "net-clock-diag".into(),
                     icon: icons::REFRESH,
@@ -3668,7 +3718,17 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         if bp.settings.clock_rx.is_none() {
                             bp.settings.clock_rx = Some(start_clock_diag_probe(f, ctx.clone(), anchor_secs));
                         }
-                        bp.settings.section = SYSTEM;
+                    }),
+                },
+                Row::Button {
+                    key: "net-clock-sync-now".into(),
+                    icon: icons::CLOCK,
+                    label: t!("Sync System Clock Now").into(),
+                    danger: false,
+                    checked: false,
+                    act: act(|bp, _, ctx| {
+                        bp.settings.clock_probe = None;
+                        bp.trigger_clock_sync(ctx);
                     }),
                 },
             ];
@@ -5196,5 +5256,32 @@ mod tests {
         assert_eq!(steam_rail_width(1280.0, 1.0), 280.0);
         assert_eq!(steam_rail_width(1920.0, 1.0), 280.0);
         assert!(steam_rail_width(600.0, 1.0) <= 600.0 * 0.34 + 1e-3);
+    }
+
+    #[test]
+    fn inline_clock_diag_status_reflects_sync_in_progress_and_http_skew() {
+        let mut bp = BigPicture::default();
+        bp.clock_recovery_status = clock_recovery::ClockRecoveryStatus::SyncInProgress;
+        let in_progress = format_clock_diag_status(&bp);
+        assert!(in_progress.contains("NTP"));
+
+        bp.clock_recovery_status = clock_recovery::ClockRecoveryStatus::Synced;
+        bp.settings.clock_probe = Some((
+            Instant::now(),
+            ClockDiagSnapshot {
+                timedatectl: None,
+                chrony: None,
+                http_utc: Some(1_800_000_000),
+                status: clock_recovery::ClockRecoveryStatus::SkewDetectedViaHttpDate {
+                    local_utc: 1_799_999_880,
+                    network_utc: 1_800_000_000,
+                    delta_secs: -120,
+                },
+                checked_unix: 1_799_999_880,
+            },
+        ));
+        let skew = format_clock_diag_status(&bp);
+        assert!(skew.contains("-120s"));
+        assert!(skew.contains("HTTP Date OK"));
     }
 }

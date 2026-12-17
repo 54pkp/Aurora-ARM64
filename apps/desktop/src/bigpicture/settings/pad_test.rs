@@ -60,8 +60,64 @@ fn save_gyro_bias(bias: GyroBias) {
     let _ = save_gyro_bias_to_path(&gyro_bias_path(), bias);
 }
 
-fn controller_target_metadata(pad: &DetectedController) -> Option<Vec<String>> {
-    infer_virtual_target(pad).map(|target| vec![target.inputplumber_target_id().to_string()])
+fn configured_global_target() -> Option<EmulatedDevice> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Some(super::game_input::effective_global_target())
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        None
+    }
+}
+
+fn active_target_metadata(
+    pads: &[&DetectedController],
+    configured_global: Option<EmulatedDevice>,
+) -> Option<Vec<String>> {
+    if let Some(dev) = configured_global
+        && !dev.is_motion_capable()
+    {
+        return Some(vec![dev.inputplumber_target_id().to_owned()]);
+    }
+    let mut targets = Vec::new();
+    if let Some(dev) = configured_global {
+        targets.push(dev.inputplumber_target_id().to_owned());
+    }
+    for pad in pads {
+        if let Some(dev) = infer_virtual_target(pad) {
+            let id = dev.inputplumber_target_id();
+            if !targets.iter().any(|existing| existing == id) {
+                targets.push(id.to_owned());
+            }
+        }
+    }
+    (!targets.is_empty()).then_some(targets)
+}
+
+fn select_gyro_pad<'a>(
+    pads: &[&'a DetectedController],
+    configured_global: Option<EmulatedDevice>,
+) -> Option<&'a DetectedController> {
+    if let Some(imu_pad) = pads.iter().copied().find(|pad| check_controller_imu(pad).is_ok()) {
+        return Some(imu_pad);
+    }
+    if let Some(global) = configured_global
+        && let Some(matched) = pads
+            .iter()
+            .copied()
+            .find(|pad| infer_virtual_target(pad) == Some(global))
+    {
+        return Some(matched);
+    }
+    if let Some(motion_pad) = pads
+        .iter()
+        .copied()
+        .find(|pad| infer_virtual_target(pad).is_some_and(EmulatedDevice::is_motion_capable))
+    {
+        return Some(motion_pad);
+    }
+    pads.first().copied()
 }
 
 fn zh(en: &'static str, zh_cn: &'static str) -> &'static str {
@@ -818,12 +874,14 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
             }
         })
         .collect();
-    if let Some(primary) = devices
+    let addressable_pads: Vec<&DetectedController> = devices
         .controllers
         .iter()
-        .find(|pad| addressable(&devices.controllers, pad))
-    {
-        let active_targets = controller_target_metadata(primary);
+        .filter(|pad| addressable(&devices.controllers, pad))
+        .collect();
+    let configured_global = configured_global_target();
+    if let Some(primary) = select_gyro_pad(&addressable_pads, configured_global) {
+        let active_targets = active_target_metadata(&addressable_pads, configured_global);
         out.push(gyro_calibration_row(primary, active_targets.as_deref()));
     }
     out
@@ -1356,6 +1414,38 @@ mod selection_tests {
             _ => None,
         });
         assert!(gyro_row.is_some_and(|n| n.contains("xbox-series")));
+    }
+
+    #[test]
+    fn gyro_gate_prefers_motion_pad_and_effective_global_over_auxiliary_xb360() {
+        let mut xb360 = detected("pad-xb360", "Microsoft X-Box 360 pad", "SDL3", 0);
+        xb360.vendor_id = 0x045e;
+        xb360.product_id = 0x028e;
+        xb360.has_gyro = false;
+
+        let mut deck = detected("pad-deck", "Steam Deck", "SDL3", 1);
+        deck.vendor_id = 0x28de;
+        deck.product_id = 0x1205;
+        deck.has_gyro = true;
+
+        // Even when xb360 is enumerated first (aurora-pad order), deck-uhid + global DeckUhid is Ready.
+        let pads = [&xb360, &deck];
+        let picked = select_gyro_pad(&pads, Some(EmulatedDevice::DeckUhid)).expect("picked pad");
+        assert_eq!(picked.id, "pad-deck");
+        let targets = active_target_metadata(&pads, Some(EmulatedDevice::DeckUhid));
+        assert_eq!(
+            gyro_calibration_gate(picked, targets.as_deref()),
+            GyroCalibrationGate::Ready
+        );
+
+        // When global target is explicitly set to Xbox360, honestly report NoTargetMotion.
+        let xb_targets = active_target_metadata(&pads, Some(EmulatedDevice::Xbox360));
+        assert_eq!(
+            gyro_calibration_gate(picked, xb_targets.as_deref()),
+            GyroCalibrationGate::NoTargetMotion {
+                target: EmulatedDevice::Xbox360,
+            }
+        );
     }
 
     #[test]
