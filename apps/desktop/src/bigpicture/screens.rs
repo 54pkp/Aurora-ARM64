@@ -128,6 +128,7 @@ pub fn y_hint(bp: &BigPicture) -> Option<String> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::Install(_) => Some(t!("Recheck storage").into()),
         Page::ProfileGames(_) => Some(t!("Sort").into()),
+        Page::Chat(_) => Some(t!("Insert emoticon").into()),
         _ => None,
     }
 }
@@ -3688,7 +3689,11 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let note = t!("Override controller handling for this game.");
     let line = paint::wrapped(ui.painter(), pos2(left, y), note, w::font(17.5 * s), f.t.text_dim, width, usize::MAX);
     y = line.bottom() + 12.0 * s;
-    let step = ((f.view.height() - (y - top)) / 4.0).clamp(40.0 * s, 60.0 * s);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let row_divisor = 6.0;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let row_divisor = 4.0;
+    let step = ((f.view.height() - (y - top)) / row_divisor).clamp(40.0 * s, 60.0 * s);
     let size = vec2(width.min(950.0 * s), step - 6.0 * s);
     for (choice, label) in [(0, t!("Use the default settings")), (1, t!("Enable Steam Input")), (2, t!("Disable Steam Input"))] {
         let row = Id::unique(("bp-game-steam-input", id, choice));
@@ -3700,6 +3705,25 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         let hit = compact_row(bp, ui, f, row, Rect::from_min_size(pos2(left, y), size), icon, label, "");
         if hit.activated && !selected {
             with_library(f.app, f.actions, |lib, _| lib.set_game_controller(id, choice));
+        }
+        y += step;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let target_value = super::settings::game_input::virtual_target_row_value(id);
+        let target_hit = compact_row(
+            bp,
+            ui,
+            f,
+            Id::unique(("bp-game-virtual-target", id)),
+            Rect::from_min_size(pos2(left, y), size),
+            icons::CONTROLLER,
+            t!("Virtual controller target"),
+            &target_value,
+        );
+        if target_hit.activated {
+            let _ = super::settings::game_input::cycle_virtual_target_with_global(id, 1);
+            ui.ctx().request_repaint();
         }
         y += step;
     }
@@ -4347,10 +4371,23 @@ fn cart_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32) -> f32 {
             x = left;
             y += 88.0 * s;
         }
-        let (_, hit_redeem) = button(bp, ui, f, Id::unique("bp-cart-redeem"), pos2(x, y), 0.0,
+        let (r_redeem, hit_redeem) = button(bp, ui, f, Id::unique("bp-cart-redeem"), pos2(x, y), 0.0,
             Some(icons::EXTERNAL), redeem_label, Kind::Secondary, None);
         if hit_redeem.activated {
             bp.store_handoff = Some((StoreHandoff::RedeemCode, ui.ctx().cumulative_frame_nr()));
+            ui.ctx().request_repaint();
+            return y - top + 90.0 * s;
+        }
+        x = r_redeem.right() + 18.0 * s;
+        let activate_label = t!("Activate a product…");
+        if x + paint::pill_width(ui, true, activate_label, s) > f.view.right() - f.pad {
+            x = left;
+            y += 88.0 * s;
+        }
+        let (_, hit_activate) = button(bp, ui, f, Id::unique("bp-cart-activate"), pos2(x, y), 0.0,
+            Some(icons::KEY), activate_label, Kind::Secondary, None);
+        if hit_activate.activated {
+            bp.open_activate_product(f.app.state.steam_id, ui.ctx().cumulative_frame_nr());
             ui.ctx().request_repaint();
             return y - top + 90.0 * s;
         }
@@ -7017,6 +7054,7 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
     bottom - top
 }
 
+mod chat_emoticons;
 mod chat_history;
 mod chat_invites;
 
@@ -7113,11 +7151,13 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     };
 
     // The message box grows to four lines and keeps the caret visible.
+    let emo_label = t!("Emoticons");
+    let emo_w = paint::pill_width(ui, true, emo_label, s);
     let send_label = t!("Send");
     let send_w = paint::pill_width(ui, true, send_label, s);
-    let field_w = right - left - send_w - 18.0 * s;
+    let field_w = (right - left - emo_w - send_w - 32.0 * s).max(160.0 * s);
     let font = w::font_semibold(26.0 * s);
-    let text_w = field_w - 64.0 * s;
+    let text_w = (field_w - 64.0 * s).max(60.0 * s);
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(egui::text::LayoutJob::simple(bp.drafts.text.clone(), font.clone(), f.t.text, text_w)));
     let line_h = ui.fonts_mut(|fonts| fonts.row_height(&font));
     let lines = (galley.size().y / line_h).round().clamp(1.0, 4.0);
@@ -7163,19 +7203,57 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         p.vline(caret.right() + 3.0 * s, (caret.top() + 3.0 * s)..=(caret.bottom() - 3.0 * s), egui::Stroke::new(3.0 * s, caret_col.gamma_multiply(blink)));
     }
     if hit.activated || (!bp.chat_keys && f.x && ui.is_enabled()) {
+        bp.chat_emoticon_picker = false;
         bp.chat_keys = true;
         bp.osk.reset_focus();
         bp.focus.current = Some(input_id);
     }
+    let (emo_rect, emo_hit) = button(
+        bp,
+        ui,
+        f,
+        chat_emoticons::button_id(),
+        pos2(field.right() + 14.0 * s, bottom - 72.0 * s),
+        emo_w,
+        Some(icons::SPARKLE),
+        emo_label,
+        if bp.chat_emoticon_picker { Kind::Primary } else { Kind::Secondary },
+        None,
+    );
+    if emo_hit.activated || (!bp.chat_keys && f.y && ui.is_enabled()) {
+        bp.chat_emoticon_picker = !bp.chat_emoticon_picker;
+        if bp.chat_emoticon_picker {
+            bp.chat_keys = false;
+            bp.focus.current = Some(chat_emoticons::first_item_id());
+        } else {
+            bp.focus.current = Some(input_id);
+        }
+        ui.ctx().request_repaint();
+    }
     let empty_box = !connected || bp.drafts.text.trim().is_empty();
-    let (_, send_hit) = button(bp, ui, f, Id::unique(("bp-chat-send", target)), pos2(field.right() + 18.0 * s, bottom - 72.0 * s), send_w, Some(icons::SEND), send_label, if empty_box { Kind::Secondary } else { Kind::Primary }, None);
+    let (_, send_hit) = button(bp, ui, f, Id::unique(("bp-chat-send", target)), pos2(emo_rect.right() + 14.0 * s, bottom - 72.0 * s), send_w, Some(icons::SEND), send_label, if empty_box { Kind::Secondary } else { Kind::Primary }, None);
     if connected && send_hit.activated && !bp.osk.composing() {
         bp.drafts.request(target);
     }
     bp.preferred = Some(input_id);
 
+    // Inline draft preview strip + optional 6-column emoticon picker tray above the composer.
+    let mut stack_bottom = field.top() - 12.0 * s;
+    stack_bottom -= chat_emoticons::draw_draft_preview(ui, f, left, right, stack_bottom, &bp.drafts.text, steam_skin);
+    if bp.chat_emoticon_picker {
+        let (tray_h, picked) = chat_emoticons::draw_tray(bp, ui, f, left, right, stack_bottom, head_bottom, steam_skin);
+        stack_bottom -= tray_h;
+        if let Some(token) = picked {
+            if chat_emoticons::insert_token(&mut bp.osk, &mut bp.drafts.text, &token) {
+                ui.ctx().request_repaint();
+            }
+            bp.chat_emoticon_picker = false;
+            bp.focus.current = Some(input_id);
+        }
+    }
+
     // The history fills the rest and scrolls; newest at the bottom.
-    let mut area = Rect::from_min_max(pos2(left, head_bottom), pos2(right, field.top() - 18.0 * s));
+    let mut area = Rect::from_min_max(pos2(left, head_bottom), pos2(right, stack_bottom - 6.0 * s));
     if chat_invites::shortcut(bp, ui, f, target, &mut area) {
         return f.view.height();
     }
@@ -7244,14 +7322,10 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             let g = ui.fonts_mut(|fonts| fonts.layout_job(job));
             let pieces = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
             let mut size = g.size() + vec2(36.0 * s, 24.0 * s);
-            if ui::steam_text::has_inline_media(&pieces) {
-                let pic_only = pieces.iter().all(|p| match p {
-                    ui::steam_text::Piece::Text(t, _) => t.trim().is_empty(),
-                    ui::steam_text::Piece::Emoticon(..) | ui::steam_text::Piece::Emoji(..) => true,
-                    _ => false,
-                }) && pieces.iter().filter(|p| matches!(p, ui::steam_text::Piece::Emoticon(..) | ui::steam_text::Piece::Emoji(..))).count() <= 3;
-                let min_h = if pic_only { (22.0 * s * 2.6).round() + 24.0 * s } else { (22.0 * s * 1.35).round() + 24.0 * s };
-                size.y = size.y.max(min_h);
+            if chat_emoticons::has_preview_media(&pieces) {
+                let min_size = chat_emoticons::media_bubble_min_size(&pieces, 22.0 * s, s, wrap);
+                size.x = size.x.max(min_size.x);
+                size.y = size.y.max(min_size.y);
             }
             laid.push((total, size, *from == me, g, *time));
             total += size.y + 30.0 * s;
@@ -7370,7 +7444,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 chat_history::bubble_fill(mine, &f.t, steam_skin),
             );
             let pieces = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
-            if ui::steam_text::has_inline_media(&pieces) {
+            if chat_emoticons::has_preview_media(&pieces) {
                 let inner = bubble.shrink2(vec2(18.0 * s, 12.0 * s));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
                 child.set_clip_rect(child.clip_rect().intersect(area.shrink(2.0)));
