@@ -530,6 +530,10 @@ pub struct SettingsState {
     cache_clearing: bool,
     /// W06.07: Last observed process-wide wake epoch for immediate Night Mode re-evaluation.
     last_wake_epoch: u64,
+    /// W24 P2-03: Last wake epoch for which `Settings -> Display` triggered a one-shot
+    /// compositor feedback refresh (HDR + direct-scanout atomics).
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    last_feedback_wake_epoch: Option<u64>,
 }
 
 fn current_wake_epoch() -> u64 {
@@ -630,10 +634,10 @@ impl SettingsState {
         let env_hdr = env_hdr_on("ENABLE_HDR_WSI")
             || env_hdr_on("DXVK_HDR")
             || env_hdr_on("PROTON_ENABLE_HDR");
-        let dock_hdr = self
-            .dock_machine
-            .as_ref()
-            .is_some_and(|d| d.active_plan().auto_hdr_preserved);
+        let dock_hdr = self.dock_machine.as_ref().is_some_and(|d| {
+            matches!(d.active_plan().mode_state, dock_profile::DockMode::Docked { .. })
+                && d.active_plan().auto_hdr_preserved
+        });
         let hdr_or_auto_hdr_active = self.color_engine.hdr_guard.is_hdr_protected()
             || env_hdr
             || dock_hdr
@@ -3721,6 +3725,34 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
         DISPLAY => {
             ensure_display_color_loaded(&mut bp.settings, ctx);
             let _ = bp.settings.ensure_accessibility_loaded();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let wake_epoch = current_wake_epoch();
+                if bp.settings.last_feedback_wake_epoch != Some(wake_epoch) {
+                    bp.settings.last_feedback_wake_epoch = Some(wake_epoch);
+                    if let Some(request) = crate::odin_sway::feedback::Request::detect(f.app.demo) {
+                        let repaint_ctx = ctx.clone();
+                        let _ = f.app._rt.spawn(async move {
+                            let summary = request.read_summary().await;
+                            color_pass::set_live_output_hdr_active(
+                                summary.as_ref().is_some_and(|s| s.hdr == Some(true)),
+                            );
+                            color_pass::set_live_direct_scanout_active(
+                                summary.as_ref().is_some_and(|s| {
+                                    matches!(
+                                        s.view,
+                                        Some(crate::odin_sway::feedback::View::Output {
+                                            confirmed,
+                                            ..
+                                        }) if confirmed > 0
+                                    )
+                                }),
+                            );
+                            repaint_ctx.request_repaint();
+                        });
+                    }
+                }
+            }
             if let Some(rx) = &bp.settings.panel_cal_rx {
                 match rx.try_recv() {
                     Ok(cal) => {
@@ -7601,5 +7633,62 @@ mod tests {
         assert_eq!(step_power_sleep_preset(60, 1), 60);
         assert_eq!(format_power_sleep_mins(0, false), t!("Never sleep"));
         assert_eq!(format_power_sleep_mins(0, true), t!("Never dim"));
+    }
+
+    #[test]
+    fn active_color_pass_plan_gates_dock_hdr_on_docked_mode() {
+        let ctx = egui::Context::default();
+        let mut settings = SettingsState::default();
+        settings.color_loaded = true;
+        settings.accessibility_loaded = true;
+        settings.night_mode.enabled = true;
+        settings.night_mode.use_schedule = false;
+        settings.night_mode.color_temp_kelvin = 3400;
+
+        let mut dock = dock_profile::DockStateMachine::with_defaults();
+        let dp_hdr = [dock_profile::ExternalDisplayProbe {
+            connector_id: "DP-1".into(),
+            connected: true,
+            mode: Some(dock_profile::DisplayMode::new(2560, 1440, 120)),
+            hdr_active: true,
+        }];
+        let _ = dock.reconcile_hotplug(&dp_hdr);
+        settings.dock_machine = Some(dock);
+
+        assert_eq!(
+            settings.active_color_pass_plan(&ctx, "12:00"),
+            color_pass::ColorPassPlan::BypassedForHdr
+        );
+
+        // Undock -> Handheld SDR must resume Tier-2 color pass instead of staying HDR-bypassed.
+        let _ = settings
+            .dock_machine
+            .as_mut()
+            .expect("dock machine")
+            .reconcile_hotplug(&[]);
+        assert!(matches!(
+            settings.active_color_pass_plan(&ctx, "12:00"),
+            color_pass::ColorPassPlan::Tier2ViewportOverlay {
+                tint_rgba: [_, _, _, a],
+                ..
+            } if a > 0
+        ));
+
+        // Re-dock on DP-1 -> saved per-connector HDR flag re-engages BypassedForHdr.
+        let dp_redock = [dock_profile::ExternalDisplayProbe {
+            connector_id: "DP-1".into(),
+            connected: true,
+            mode: Some(dock_profile::DisplayMode::new(2560, 1440, 120)),
+            hdr_active: false,
+        }];
+        let _ = settings
+            .dock_machine
+            .as_mut()
+            .expect("dock machine")
+            .reconcile_hotplug(&dp_redock);
+        assert_eq!(
+            settings.active_color_pass_plan(&ctx, "12:00"),
+            color_pass::ColorPassPlan::BypassedForHdr
+        );
     }
 }

@@ -311,7 +311,7 @@ impl DockStateMachine {
                     let mut next = self.handheld_plan.clone();
                     next.mode_state = DockMode::Handheld;
                     next.connector_id = HANDHELD_CONNECTOR.to_string();
-                    next.auto_hdr_preserved |= self.active_plan.auto_hdr_preserved;
+                    next.auto_hdr_preserved = self.handheld_plan.auto_hdr_preserved;
                     self.active_plan = next.clone();
                     Some(next)
                 } else {
@@ -615,21 +615,74 @@ mod tests {
         assert!(!sway_cmd.iter().any(|a| a == HANDHELD_CONNECTOR));
         assert!(sway_cmd.iter().any(|a| a == "2560x1440@120Hz"));
 
-        // Disconnect DP-1 -> returns cleanly to Handheld (DSI-1) without dropping Auto-HDR.
+        // Disconnect DP-1 -> returns cleanly to Handheld (DSI-1) without latching external Auto-HDR.
         let returned = machine
             .reconcile_hotplug(&[])
             .expect("should return to Handheld");
         assert_eq!(returned.mode_state, DockMode::Handheld);
         assert_eq!(returned.connector_id, HANDHELD_CONNECTOR);
-        assert!(returned.auto_hdr_preserved);
+        assert!(!returned.auto_hdr_preserved);
         assert!(build_sway_output_mode_cmd(machine.active_plan()).is_none());
 
-        // Reconnect DP-1 -> restores saved Integer scaling & audio sink "52".
+        // Reconnect DP-1 -> restores saved Integer scaling, audio sink "52", and per-connector Auto-HDR.
         let redocked = machine
             .reconcile_hotplug(&dp_probe)
             .expect("should re-dock");
         assert_eq!(redocked.scaling, ScalingMode::Integer);
         assert_eq!(redocked.audio_sink, "52");
+        assert!(redocked.auto_hdr_preserved);
+    }
+
+    #[test]
+    fn external_hdr_is_scoped_per_connector_across_undock_and_redock() {
+        let mut machine = DockStateMachine::with_defaults();
+
+        // Dock on HDR DP-1.
+        let docked_hdr = machine
+            .reconcile_hotplug(&[ExternalDisplayProbe {
+                connector_id: "DP-1".into(),
+                connected: true,
+                mode: Some(DisplayMode::new(3840, 2160, 60)),
+                hdr_active: true,
+            }])
+            .expect("dock on HDR DP-1");
+        assert!(docked_hdr.auto_hdr_preserved);
+
+        // Undock to handheld SDR panel (DSI-1) -> Auto-HDR must not latch onto handheld.
+        let handheld = machine.reconcile_hotplug(&[]).expect("undock to handheld");
+        assert_eq!(handheld.mode_state, DockMode::Handheld);
+        assert_eq!(handheld.connector_id, HANDHELD_CONNECTOR);
+        assert!(!handheld.auto_hdr_preserved);
+
+        // Dock on a different SDR monitor (HDMI-A-1) -> stays SDR.
+        let other_sdr = machine
+            .reconcile_hotplug(&[ExternalDisplayProbe {
+                connector_id: "HDMI-A-1".into(),
+                connected: true,
+                mode: Some(DisplayMode::new(1920, 1080, 60)),
+                hdr_active: false,
+            }])
+            .expect("dock on SDR HDMI-A-1");
+        assert_eq!(
+            other_sdr.mode_state,
+            DockMode::Docked {
+                connector_id: "HDMI-A-1".into()
+            }
+        );
+        assert!(!other_sdr.auto_hdr_preserved);
+
+        // Undock and re-dock on DP-1 (even if probe transiently reports hdr_active: false)
+        // -> DP-1's saved per-connector auto_hdr_preserved flag is restored.
+        let _ = machine.reconcile_hotplug(&[]).expect("undock from HDMI-A-1");
+        let redocked_dp = machine
+            .reconcile_hotplug(&[ExternalDisplayProbe {
+                connector_id: "DP-1".into(),
+                connected: true,
+                mode: Some(DisplayMode::new(3840, 2160, 60)),
+                hdr_active: false,
+            }])
+            .expect("re-dock on DP-1");
+        assert!(redocked_dp.auto_hdr_preserved);
     }
 
     #[test]
