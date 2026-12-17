@@ -92,6 +92,53 @@ fn radio_error_note(error: RadioError) -> Option<&'static str> {
     }
 }
 
+fn steam_status_card_height(text_height_px: f32, s: f32) -> f32 {
+    if !s.is_finite() || s <= 0.0 {
+        return 48.0;
+    }
+    let text_h = if text_height_px.is_finite() {
+        text_height_px.max(0.0)
+    } else {
+        0.0
+    };
+    let logical_h = (text_h + 24.0 * s) / s.max(0.01);
+    if logical_h.is_finite() {
+        logical_h.max(48.0)
+    } else {
+        48.0
+    }
+}
+
+fn draw_steam_status_card(
+    rows: &mut DrawerRows<'_>,
+    key: &str,
+    text: &str,
+    max_rows: usize,
+    palette: &SteamSkinPalette,
+) {
+    let s = rows.s;
+    let max_width = (rows.span.span() - 24.0 * s).max(40.0);
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        w::font_medium(15.0 * s),
+        egui::Color32::PLACEHOLDER,
+        max_width,
+    );
+    job.wrap.max_rows = max_rows;
+    job.wrap.overflow_character = Some('…');
+    let galley = rows.ui.painter().layout_job(job);
+    let logical_h = steam_status_card_height(galley.size().y, s);
+    let rect = rows.next_rect(logical_h);
+    let (hit, steam_skin) = qa_tile(rows, qa_id(key), rect);
+    let fg = if steam_skin && hit.focused {
+        palette.focus_text
+    } else {
+        rows.theme.text
+    };
+    let text_y = (rect.center().y - galley.size().y * 0.5).max(rect.top() + 8.0 * s);
+    rows.ui.painter().galley(pos2(rect.left() + 12.0 * s, text_y), galley, fg);
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
@@ -254,18 +301,23 @@ impl Panel {
         }
         qa_caption(rows, t!("System"));
         let palette = SteamSkinPalette::steam_deck_dark();
+        let is_steam_skin = super::is_steam_skin(rows.ui.ctx());
         // Read-only focus targets let the D-pad reveal each status even on
         // the game layer where no wheel or right-stick event is available.
         for (key, text) in [
             ("system-battery", format!("{} · {}", t!("Battery"), sys.battery_detail())),
             ("system-wifi", format!("{} · {}", t!("Wi-Fi"), sys.wifi_detail())),
         ] {
-            let rect = rows.next_rect(84.0);
-            let (hit, steam_skin) = qa_tile(rows, qa_id(key), rect);
-            let s = rows.s;
-            let fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
-            paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
-                &text, w::font(17.5 * s), fg, (rect.width() - 24.0 * s).max(40.0), 3);
+            if is_steam_skin {
+                draw_steam_status_card(rows, key, &text, 3, &palette);
+            } else {
+                let rect = rows.next_rect(84.0);
+                let (hit, steam_skin) = qa_tile(rows, qa_id(key), rect);
+                let s = rows.s;
+                let fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
+                paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
+                    &text, w::font(17.5 * s), fg, (rect.width() - 24.0 * s).max(40.0), 3);
+            }
         }
         // Bluetooth: safe toggle when controllable, read-only status otherwise.
         let bt_detail = sys.bluetooth_detail();
@@ -288,13 +340,17 @@ impl Panel {
                 ctx.request_repaint();
             }
         } else {
-            let rect = rows.next_rect(64.0);
-            let (hit, steam_skin) = qa_tile(rows, qa_id("system-bluetooth"), rect);
-            let s = rows.s;
-            let fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
             let text = format!("{} · {bt_detail}", t!("Bluetooth"));
-            paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
-                &text, w::font(17.5 * s), fg, (rect.width() - 24.0 * s).max(40.0), 2);
+            if is_steam_skin {
+                draw_steam_status_card(rows, "system-bluetooth", &text, 2, &palette);
+            } else {
+                let rect = rows.next_rect(64.0);
+                let (hit, steam_skin) = qa_tile(rows, qa_id("system-bluetooth"), rect);
+                let s = rows.s;
+                let fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
+                paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
+                    &text, w::font(17.5 * s), fg, (rect.width() - 24.0 * s).max(40.0), 2);
+            }
         }
         // Inline hci*-only Bluetooth Quick Connect when Bluetooth is active.
         if sys.bluetooth_active() && !f.app.demo && !controls.unavailable {
@@ -911,5 +967,49 @@ mod tests {
             radio_error_note(RadioError::SshSessionActive),
             Some(t!("Airplane mode blocked while SSH is active."))
         );
+    }
+
+    #[test]
+    fn steam_status_card_height_compacts_single_line_expands_multiline_and_sanitizes_inputs() {
+        // Single-line text clamps cleanly to 48.0 logical height across display scales.
+        for (text_h, s) in [(18.0_f32, 1.0_f32), (27.0, 1.5), (12.0, 0.67), (0.0, 1.0)] {
+            let h = steam_status_card_height(text_h, s);
+            assert!(
+                (h - 48.0).abs() < 1e-3,
+                "single-line status card should clamp to 48.0, got {h} for text_h={text_h}, s={s}"
+            );
+        }
+
+        // 2-line and 3-line telemetry expand proportionally with >= 24.0 * s vertical padding.
+        for (text_h, s) in [(36.0_f32, 1.0_f32), (54.0, 1.0), (54.0, 1.5), (81.0, 1.5)] {
+            let h = steam_status_card_height(text_h, s);
+            assert!(h > 48.0, "multi-line text_h={text_h} at s={s} should expand past 48.0, got {h}");
+            assert!(
+                h * s >= text_h + 24.0 * s - 1e-3,
+                "card pixel height {} must leave >= 24*s padding for text_h={text_h}, s={s}",
+                h * s
+            );
+        }
+
+        // Non-finite, zero, and negative inputs never produce NaN or infinite heights.
+        for (text_h, s) in [
+            (20.0_f32, 0.0_f32),
+            (20.0, -1.0),
+            (20.0, f32::NAN),
+            (20.0, f32::INFINITY),
+            (20.0, f32::NEG_INFINITY),
+            (-15.0, 1.0),
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+            (f32::NEG_INFINITY, 1.0),
+            (f32::MAX, 0.01),
+        ] {
+            let h = steam_status_card_height(text_h, s);
+            assert!(h.is_finite(), "height must be finite for text_h={text_h}, s={s}");
+            assert!(
+                (h - 48.0).abs() < 1e-3,
+                "invalid input (text_h={text_h}, s={s}) should clamp to 48.0, got {h}"
+            );
+        }
     }
 }
