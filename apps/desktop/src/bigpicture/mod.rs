@@ -2073,6 +2073,23 @@ impl BigPicture {
             self.scroll.clear();
             self.bar_hide = 0.0;
         }
+        let reduced_motion = paint::is_reduced_motion_ctx(ctx);
+        ctx.data_mut(|d| {
+            let rm_key = Id::unique("aurora_decky_live_reduced_motion");
+            let hc_key = Id::unique("aurora_decky_live_high_contrast");
+            let sc_key = Id::unique("aurora_decky_live_scale_pct");
+            let rm_changed = d.get_temp::<bool>(rm_key) != Some(reduced_motion);
+            d.insert_temp(rm_key, reduced_motion);
+            if d.get_temp::<bool>(hc_key).is_none() {
+                d.insert_temp(hc_key, false);
+            }
+            if d.get_temp::<u8>(sc_key).is_none() {
+                d.insert_temp(sc_key, 100_u8);
+            }
+            if skin_changed || rm_changed {
+                let _ = d.remove_temp::<String>(Id::unique("aurora_decky_live_theme_css"));
+            }
+        });
         self.skin.sync_egui_style(ctx);
         set_frame_steam_skin(self.is_steam_skin());
     }
@@ -2204,6 +2221,27 @@ impl BigPicture {
         let ctx = ui.ctx().clone();
         self.poll_clock_sync(&ctx);
         paint::set_reduced_motion_ctx(&ctx, app.prefs.bigpicture_instant_menus);
+        let decky_scale_pct = if app.prefs.bigpicture_scale.is_finite() && app.prefs.bigpicture_scale > 0.0 {
+            (app.prefs.bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
+        } else {
+            100_u8
+        };
+        ctx.data_mut(|d| {
+            let rm_key = Id::unique("aurora_decky_live_reduced_motion");
+            let hc_key = Id::unique("aurora_decky_live_high_contrast");
+            let sc_key = Id::unique("aurora_decky_live_scale_pct");
+            let rm = app.prefs.bigpicture_instant_menus;
+            let hc = app.prefs.fps_high_contrast;
+            let changed = d.get_temp::<bool>(rm_key) != Some(rm)
+                || d.get_temp::<bool>(hc_key) != Some(hc)
+                || d.get_temp::<u8>(sc_key) != Some(decky_scale_pct);
+            d.insert_temp(rm_key, rm);
+            d.insert_temp(hc_key, hc);
+            d.insert_temp(sc_key, decky_scale_pct);
+            if changed {
+                let _ = d.remove_temp::<String>(Id::unique("aurora_decky_live_theme_css"));
+            }
+        });
         self.sync_skin_with_ctx(&ctx);
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
@@ -2775,6 +2813,9 @@ impl BigPicture {
                 sc.clamp(height, view.height());
                 ui.ctx().request_repaint();
             }
+            if self.is_steam_skin() && self.page() == Page::Settings {
+                self.focus.hide_ring();
+            }
             self.focus.paint_ring(ui, &t, s, 12.0 * s, content.clip_rect());
         }
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), view.bottom().max(screen.top())));
@@ -3195,21 +3236,14 @@ impl BigPicture {
 
         // Paint active Bluetooth indicator next to Wi-Fi when Bluetooth is active.
         let bt_active = self.sys_status.bluetooth_active();
-        if bt_active && layout.header.wifi_rect.is_positive() {
-            let bt_size = (18.0 * s).min(layout.header.wifi_rect.height());
-            let bt_rect = Rect::from_center_size(
-                pos2(layout.header.wifi_rect.left() - bt_size * 0.75 - 4.0 * s, layout.header.bar_rect.center().y),
-                vec2(bt_size, bt_size),
-            );
-            if bt_rect.left() > layout.header.bell_rect.right() {
-                steam_skin_chrome::paint_bluetooth_icon(&p, bt_rect, true, s);
-            }
+        if bt_active && layout.header.bt_rect.is_positive() {
+            steam_skin_chrome::paint_bluetooth_icon(&p, layout.header.bt_rect, true, s);
         }
 
         // Paint active download progress pill when a download is in flight.
         if let Some((dl_progress, dl_label)) = active_download_summary(&f.app.state.downloads) {
             let pill_h = (28.0 * s).min(layout.header.bar_rect.height() - 8.0 * s);
-            let pill_w = (76.0 * s).min((layout.header.search_pill_rect.left() - layout.header.tab_strip_rect.right() - 12.0 * s).max(0.0));
+            let pill_w = (76.0 * s).min((layout.header.search_pill_rect.left() - layout.header.tab_rects[5].right() - 12.0 * s).max(0.0));
             if pill_w >= 48.0 * s {
                 let pill_rect = Rect::from_min_size(
                     pos2(
@@ -4775,17 +4809,25 @@ mod layout_tests {
         assert!(bp.scroll.contains_key(&home_key));
         assert!((bp.bar_hide - 0.85).abs() < 1e-4);
 
-        // Skin toggle via ctx temp data clears scroll and resets bar_hide.
+        // Skin toggle via ctx temp data clears scroll, resets bar_hide, and invalidates cached Decky CSS.
         ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_decky_live_theme_css"), String::from(":root { --stale: 1; }"));
             d.insert_temp(
                 Id::unique("aurora_active_skin"),
                 steam_skin_switch::ActiveSkin::SteamGameMode,
-            )
+            );
         });
         bp.sync_skin_with_ctx(&ctx);
         assert!(bp.is_steam_skin());
         assert!(bp.scroll.is_empty());
         assert_eq!(bp.bar_hide, 0.0);
+        assert!(
+            ctx.data(|d| d.get_temp::<String>(Id::unique("aurora_decky_live_theme_css"))).is_none(),
+            "skin toggle must invalidate cached Decky live CSS"
+        );
+        assert_eq!(ctx.data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_reduced_motion"))), Some(false));
+        assert_eq!(ctx.data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast"))), Some(false));
+        assert_eq!(ctx.data(|d| d.get_temp::<u8>(Id::unique("aurora_decky_live_scale_pct"))), Some(100_u8));
 
         // Direct skin toggle via `bp.skin.set_skin` also clears scroll and resets bar_hide.
         bp.scroll.insert(home_key.clone(), make_scroller(240.0));

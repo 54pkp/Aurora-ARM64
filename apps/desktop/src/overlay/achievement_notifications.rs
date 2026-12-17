@@ -240,6 +240,45 @@ impl Notifications {
         if !content.width().is_finite() || !content.height().is_finite() || !content.is_positive() {
             return;
         }
+        if crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {
+            let duration_ms = TOAST_DURATION.as_millis() as u32;
+            let remaining_ms = self
+                .expires
+                .map(|until| until.saturating_duration_since(Instant::now()).as_millis() as u32)
+                .unwrap_or(duration_ms);
+            let elapsed_ms = duration_ms
+                .saturating_sub(remaining_ms)
+                .clamp(1, duration_ms.saturating_sub(1));
+            let title = self
+                .displayed_title(achievement)
+                .unwrap_or_else(|| t!("Achievement unlocked").to_string());
+            let description = if self.private {
+                String::new()
+            } else {
+                clean_toast_text(&achievement.description, MAX_TOAST_BODY_CHARS)
+            };
+            let rare_percent = if achievement.global_percent.is_finite() && achievement.global_percent > 0.0 {
+                achievement.global_percent
+            } else {
+                f32::NAN
+            };
+            let spec = crate::bigpicture::steam_skin_overlay::SteamToastSpec {
+                kind: crate::bigpicture::steam_skin_overlay::SteamToastKind::AchievementUnlock {
+                    title,
+                    description,
+                    rare_percent,
+                },
+                elapsed_ms,
+                duration_ms,
+                hide_preview: self.private,
+            };
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("overlay-achievement-notification-steam"),
+            ));
+            let _ = crate::bigpicture::steam_skin_overlay::paint_steam_toast(&painter, content, &spec);
+            return;
+        }
         let _scale = sanitize_scale(ctx.pixels_per_point());
         let max_w = toast_max_width(content.width());
         let max_h = toast_max_height(content.height());
@@ -456,5 +495,54 @@ mod tests {
         assert!(body_single.is_empty());
         let (_, body_visible) = format_hud_toast("New chat messages", "Visible DM", false);
         assert_eq!(body_visible, "Visible DM");
+    }
+
+    #[test]
+    fn steam_skin_renders_achievement_unlock_toast_without_changing_aurora_default() {
+        let mut n = Notifications::default();
+        n.start(553420);
+        n.enqueue_stored(
+            553420,
+            &[Achievement {
+                name: "Golden Path".into(),
+                description: "Solve the mountain door".into(),
+                global_percent: 4.2,
+                ..Achievement::default()
+            }],
+        );
+        n.expires = Some(Instant::now() + Duration::from_secs(3));
+
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("aurora_active_skin"),
+                crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let theme = Theme::aurora();
+        let mut out_steam = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            n.show(ui.ctx(), &theme);
+        });
+        out_steam.textures_delta.clear();
+        assert!(!out_steam.shapes.is_empty(), "SteamGameMode achievement toast must emit shapes");
+        let has_steam_title = out_steam.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains("Golden Path"),
+            _ => false,
+        });
+        assert!(has_steam_title, "SteamGameMode achievement toast must render achievement title");
+
+        // Switching back to AuroraDefault renders the native theme toast untouched.
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("aurora_active_skin"),
+                crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault,
+            );
+        });
+        let mut out_default = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            n.show(ui.ctx(), &theme);
+        });
+        out_default.textures_delta.clear();
+        assert!(!out_default.shapes.is_empty(), "AuroraDefault achievement toast must continue rendering");
     }
 }

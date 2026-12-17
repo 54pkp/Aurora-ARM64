@@ -68,6 +68,15 @@ impl ActiveSkin {
     }
 }
 
+/// Returns `true` when [`ActiveSkin::SteamGameMode`] is active in `ctx` temp storage.
+#[inline]
+pub(crate) fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<ActiveSkin>(egui::Id::unique("aurora_active_skin"))
+            .is_some_and(ActiveSkin::is_steam_game_mode)
+    })
+}
+
 const fn default_schema_version() -> u32 {
     SKIN_PREFERENCE_SCHEMA_VERSION
 }

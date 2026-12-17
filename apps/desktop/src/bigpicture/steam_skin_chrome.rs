@@ -368,6 +368,7 @@ pub struct HeaderMetrics {
     pub tab_rects: [Rect; 6],
     pub search_pill_rect: Rect,
     pub bell_rect: Rect,
+    pub bt_rect: Rect,
     pub wifi_rect: Rect,
     pub battery_rect: Rect,
     pub clock_rect: Rect,
@@ -442,6 +443,7 @@ fn compute_header_metrics(bar_rect: Rect, s: f32) -> HeaderMetrics {
     let battery_w = 76.0 * s;
     let battery_h = (28.0 * s).min(max_item_h);
     let wifi_w = (24.0 * s).min(max_item_h);
+    let bt_w = (20.0 * s).min(max_item_h);
     let bell_d = (36.0 * s).max(paint::MIN_HIT_TARGET_PX).min(max_item_h);
     let search_w = (144.0 * s).min((bar_rect.width() * 0.16).max(60.0 * s));
     let search_h = (36.0 * s).max(paint::MIN_HIT_TARGET_PX).min(max_item_h);
@@ -460,6 +462,9 @@ fn compute_header_metrics(bar_rect: Rect, s: f32) -> HeaderMetrics {
     let wifi_rect = Rect::from_min_size(pos2(rx - wifi_w, cy - wifi_w * 0.5), vec2(wifi_w, wifi_w));
     rx = wifi_rect.left() - gap;
 
+    let bt_rect = Rect::from_min_size(pos2(rx - bt_w, cy - bt_w * 0.5), vec2(bt_w, bt_w));
+    rx = bt_rect.left() - gap;
+
     let bell_rect = Rect::from_min_size(pos2(rx - bell_d, cy - bell_d * 0.5), vec2(bell_d, bell_d));
     rx = bell_rect.left() - gap;
 
@@ -477,7 +482,7 @@ fn compute_header_metrics(bar_rect: Rect, s: f32) -> HeaderMetrics {
     let tab_count = HeaderTab::ALL.len();
     let tab_gap = (8.0 * s).min((tab_strip_rect.width() * 0.02).max(2.0));
     let avail_w = (tab_strip_rect.width() - tab_gap * (tab_count as f32 - 1.0)).max(0.0);
-    let each_w = (avail_w / tab_count as f32).min(112.0 * s);
+    let each_w = (avail_w / tab_count as f32).min(96.0 * s);
 
     let mut tab_rects = [Rect::NOTHING; 6];
     let mut tx = tab_strip_rect.left();
@@ -492,6 +497,7 @@ fn compute_header_metrics(bar_rect: Rect, s: f32) -> HeaderMetrics {
         tab_rects,
         search_pill_rect,
         bell_rect,
+        bt_rect,
         wifi_rect,
         battery_rect,
         clock_rect,
@@ -1057,6 +1063,7 @@ mod tests {
                 ("tab_strip", h.tab_strip_rect),
                 ("search_pill", h.search_pill_rect),
                 ("bell", h.bell_rect),
+                ("bt", h.bt_rect),
                 ("wifi", h.wifi_rect),
                 ("battery", h.battery_rect),
                 ("clock", h.clock_rect),
@@ -1296,5 +1303,26 @@ mod tests {
             })
             .expect("scrolled header must paint bar background rect");
         assert_eq!(bar_bg.a(), (0.90_f32 * 255.0).round() as u8);
+    }
+
+    #[test]
+    fn header_allocates_visible_bt_rect_and_download_pill_room_at_1280x720() {
+        for (screen, scale) in [
+            (Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)), 1.0_f32),
+            (Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)), 0.67_f32),
+            (Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)), 1.5_f32),
+        ] {
+            let layout = compute_chrome_layout(screen, scale);
+            let h = &layout.header;
+            assert!(h.bt_rect.is_positive(), "bt_rect must be non-empty at scale={scale}");
+            assert!(h.bt_rect.left() > h.bell_rect.right(), "bt_rect must sit cleanly right of bell_rect");
+            assert!(h.bt_rect.right() < h.wifi_rect.left(), "bt_rect must sit cleanly left of wifi_rect");
+            let dl_avail = (h.search_pill_rect.left() - h.tab_rects[5].right() - 12.0 * scale).max(0.0);
+            assert!(
+                dl_avail >= 48.0 * scale,
+                "download pill room {dl_avail:.1} must be >= {:.1} at scale={scale}",
+                48.0 * scale
+            );
+        }
     }
 }

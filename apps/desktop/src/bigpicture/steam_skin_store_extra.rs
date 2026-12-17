@@ -561,20 +561,22 @@ pub(crate) fn paint_discovery_card(
 // 2. Read-Only Community Market View (N07.09 / N07.10)
 // ============================================================================
 
-/// Dual-tab selector for the Read-Only Community Market view.
+/// Three-tab selector for the Read-Only Community Market view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarketTab {
-    MyListings,
-    MarketTrends,
+    BuyOrders,
+    History,
+    Listings,
 }
 
 impl MarketTab {
-    pub(crate) const ALL: [MarketTab; 2] = [Self::MyListings, Self::MarketTrends];
+    pub(crate) const ALL: [MarketTab; 3] = [Self::BuyOrders, Self::History, Self::Listings];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::MyListings => "我的挂单",
-            Self::MarketTrends => "市场行情",
+            Self::BuyOrders => "求购单",
+            Self::History => "交易记录",
+            Self::Listings => "我的挂单",
         }
     }
 }
@@ -717,7 +719,7 @@ pub(crate) struct MarketLayout {
     pub title_rect: Rect,
     pub read_only_badge_rect: Rect,
     pub tab_strip_rect: Rect,
-    pub tab_rects: [Rect; 2],
+    pub tab_rects: [Rect; 3],
     pub sparkline_card_rect: Rect,
     pub sparkline_plot_rect: Rect,
     pub table_header_rect: Rect,
@@ -733,7 +735,7 @@ impl MarketLayout {
             title_rect: Rect::ZERO,
             read_only_badge_rect: Rect::ZERO,
             tab_strip_rect: Rect::ZERO,
-            tab_rects: [Rect::ZERO; 2],
+            tab_rects: [Rect::ZERO; 3],
             sparkline_card_rect: Rect::ZERO,
             sparkline_plot_rect: Rect::ZERO,
             table_header_rect: Rect::ZERO,
@@ -809,16 +811,21 @@ pub(crate) fn compute_market_layout(
     let title_right = (read_only_badge_rect.left() - header_gap).max(header_rect.left());
     let title_rect = Rect::from_min_max(header_rect.min, pos2(title_right, header_rect.bottom()));
 
-    // Dual-tab strip: "我的挂单" / "市场行情".
-    let tab_gap = (10.0 * s).min(tab_strip_rect.width() * 0.05);
-    let tab_w = ((tab_strip_rect.width() - tab_gap) * 0.5)
-        .min(180.0 * s)
+    // Three-tab strip: "求购单" / "交易记录" / "我的挂单".
+    let tab_gap = (10.0 * s).min(tab_strip_rect.width() * 0.04);
+    let tab_w = ((tab_strip_rect.width() - tab_gap * 2.0) / 3.0)
+        .min(168.0 * s)
         .max(0.0);
     let tab0 = Rect::from_min_size(tab_strip_rect.min, vec2(tab_w, tab_strip_rect.height()));
     let tab1_left = (tab0.right() + tab_gap).min(tab_strip_rect.right());
     let tab1 = Rect::from_min_max(
         pos2(tab1_left, tab_strip_rect.top()),
         pos2((tab1_left + tab_w).min(tab_strip_rect.right()), tab_strip_rect.bottom()),
+    );
+    let tab2_left = (tab1.right() + tab_gap).min(tab_strip_rect.right());
+    let tab2 = Rect::from_min_max(
+        pos2(tab2_left, tab_strip_rect.top()),
+        pos2((tab2_left + tab_w).min(tab_strip_rect.right()), tab_strip_rect.bottom()),
     );
 
     // Sparkline plot area inset inside sparkline_card_rect (leaving room for min/max labels).
@@ -855,7 +862,7 @@ pub(crate) fn compute_market_layout(
         title_rect,
         read_only_badge_rect,
         tab_strip_rect,
-        tab_rects: [tab0, tab1],
+        tab_rects: [tab0, tab1, tab2],
         sparkline_card_rect,
         sparkline_plot_rect,
         table_header_rect,
@@ -1282,16 +1289,18 @@ mod tests {
     fn read_only_market_badge_invariant() {
         let spec = MarketViewSpec {
             title: "社区市场",
-            active_tab: MarketTab::MyListings,
-            focused_tab: Some(MarketTab::MyListings),
+            active_tab: MarketTab::Listings,
+            focused_tab: Some(MarketTab::Listings),
             currency_symbol: "¥",
             price_history: &[],
             rows: &[],
         };
         assert_eq!(spec.read_only_badge(), "只读浏览 · 不触发交易");
         assert_eq!(READ_ONLY_MARKET_BADGE, "只读浏览 · 不触发交易");
-        assert_eq!(MarketTab::MyListings.label(), "我的挂单");
-        assert_eq!(MarketTab::MarketTrends.label(), "市场行情");
+        assert_eq!(MarketTab::ALL.len(), 3);
+        assert_eq!(MarketTab::BuyOrders.label(), "求购单");
+        assert_eq!(MarketTab::History.label(), "交易记录");
+        assert_eq!(MarketTab::Listings.label(), "我的挂单");
     }
 
     #[test]
@@ -1524,6 +1533,7 @@ mod tests {
         assert_non_negative_and_inside(&format!("{name}.tab_strip_rect"), l.tab_strip_rect, l.panel);
         assert_non_negative_and_inside(&format!("{name}.tab[0]"), l.tab_rects[0], l.tab_strip_rect);
         assert_non_negative_and_inside(&format!("{name}.tab[1]"), l.tab_rects[1], l.tab_strip_rect);
+        assert_non_negative_and_inside(&format!("{name}.tab[2]"), l.tab_rects[2], l.tab_strip_rect);
         assert_non_negative_and_inside(
             &format!("{name}.sparkline_card_rect"),
             l.sparkline_card_rect,
@@ -1559,7 +1569,11 @@ mod tests {
             ("read_only_badge_rect", l.read_only_badge_rect),
         ]);
         // Tabs must not overlap.
-        assert_pairwise_disjoint(&[("tab[0]", l.tab_rects[0]), ("tab[1]", l.tab_rects[1])]);
+        assert_pairwise_disjoint(&[
+            ("tab[0]", l.tab_rects[0]),
+            ("tab[1]", l.tab_rects[1]),
+            ("tab[2]", l.tab_rects[2]),
+        ]);
 
         // Listing rows must stay inside container and never overlap each other.
         let mut named_rows = Vec::with_capacity(l.row_rects.len());
