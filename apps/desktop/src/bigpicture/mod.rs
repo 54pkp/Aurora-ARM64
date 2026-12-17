@@ -380,6 +380,8 @@ pub struct BigPicture {
     pub(crate) focus_arbitrator: focus_arbitrator::FocusArbitratorState,
     /// Guide + LB screen magnifier toggle state.
     magnifier_active: bool,
+    /// Hold-Guide shortcut chord cheat-sheet overlay visibility (event-driven from `input.rs`).
+    guide_chord_sheet: bool,
     /// Live Big Picture visual skin switcher (`AuroraDefault` <-> `SteamGameMode`).
     pub(crate) skin: steam_skin_switch::SteamSkinSwitcher,
     /// Last `skin.change_revision()` synced with `egui::Context` temp storage.
@@ -615,6 +617,7 @@ impl BigPicture {
         self.stack.clear();
         self.menu = None;
         self.quick_access = None;
+        self.guide_chord_sheet = false;
         self.activate_product.close();
         self.close_pin_modal();
         let _ = self.focus_arbitrator.close_all_overlays();
@@ -1028,6 +1031,7 @@ impl BigPicture {
         self.modal_keys.clear();
         self.pointer_hint = None;
         self.quick_access = None;
+        self.guide_chord_sheet = false;
         self.menu = None;
         self.cloud_conflict.close();
         self.activate_product.close();
@@ -1160,6 +1164,7 @@ impl BigPicture {
         self.skin.restore_ctx_baseline(ctx);
         self.menu = None;
         self.quick_access = None;
+        self.guide_chord_sheet = false;
         self.cloud_conflict.close();
         self.activate_product.close();
         self.close_pin_modal();
@@ -1874,6 +1879,9 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     if !app.demo && (!focused || playing || !signed_in) {
         bp.settings.stop_input_test();
     }
+    if !focused || !bp.active || bp.in_game() {
+        bp.guide_chord_sheet = false;
+    }
     let Some(rx) = bp.pad.take() else { return false };
     let mut show_window = false;
     let mut save_clip_requested = false;
@@ -1884,6 +1892,9 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         }
         match event {
             PadEvent::Connected(n) => bp.controllers_connected(n),
+            PadEvent::GuideChordSheet(shown) => {
+                bp.guide_chord_sheet = shown && focused && bp.active && !bp.in_game() && !show_window;
+            }
             // Guide raised a different input surface. Keep connection changes,
             // but do not deliver the desktop batch to its first tile or modal.
             _ if show_window => continue,
@@ -1937,8 +1948,10 @@ fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
     match event {
         PadEvent::Press(_) => true,
         PadEvent::ConfirmDown(true, _) => true,
+        PadEvent::GuideChordSheet(true) => true,
         PadEvent::Touchpads(pads) => pads.iter().any(|t| t.down || t.click),
         PadEvent::ConfirmDown(false, _)
+        | PadEvent::GuideChordSheet(false)
         | PadEvent::Connected(_)
         | PadEvent::CancelTouchpads => false,
     }
@@ -3045,6 +3058,22 @@ impl BigPicture {
                 self.chat_follow = true;
                 ctx.request_repaint();
             }
+        }
+        if self.is_steam_skin()
+            && self.guide_chord_sheet
+            && !self.pin_modal_open()
+            && !self.cloud_conflict.is_open()
+            && !self.activate_product.is_open()
+            && !self.launch_dialog
+            && !osk_active
+        {
+            let pad_mode = self.effective_pad_mode(f.app.prefs.bigpicture_hints);
+            let _ = steam_skin_overlay::paint_chord_sheet_for_family(
+                ui.painter(),
+                screen,
+                1.0,
+                self.active_glyph_family(pad_mode),
+            );
         }
         self.intro(ui, &t, screen, s, now, f.app.demo, f.app.prefs.bigpicture_instant_menus);
 
@@ -5447,6 +5476,7 @@ mod layout_tests {
             true,
             Some(std::time::Instant::now()),
         )));
+        assert!(super::pad_event_counts_as_user_activity(&PadEvent::GuideChordSheet(true)));
         assert!(super::pad_event_counts_as_user_activity(&PadEvent::Touchpads(touched)));
         assert!(super::pad_event_counts_as_user_activity(&PadEvent::Touchpads(clicked)));
 
@@ -5457,6 +5487,7 @@ mod layout_tests {
             Some(std::time::Instant::now()),
         )));
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::ConfirmDown(false, None)));
+        assert!(!super::pad_event_counts_as_user_activity(&PadEvent::GuideChordSheet(false)));
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::Connected(1)));
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::CancelTouchpads));
     }

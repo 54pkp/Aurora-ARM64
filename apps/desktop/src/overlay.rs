@@ -810,6 +810,7 @@ impl Overlay {
             self.chat_with = None;
             self.group_ui = Default::default();
             self.screenshot_receipts.clear();
+            self.show_chord_sheet = false;
             self.steam_drawer_focus = crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame;
             // close() would focus the previous game. Retire that focus target
             // without forwarding its hotkey or opening over the next game.
@@ -964,6 +965,7 @@ impl Overlay {
         self.notes_status = None;
         self.notes_dirty = None;
         self.notes.clear();
+        self.show_chord_sheet = false;
         self.steam_drawer_focus = crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame;
         self.controller_route_enabled = None;
         self.controller_applied_source = None;
@@ -1101,6 +1103,7 @@ impl Overlay {
     }
 
     fn close(&mut self) {
+        self.show_chord_sheet = false;
         if !self.open {
             return;
         }
@@ -1354,6 +1357,7 @@ impl Overlay {
         self.notes_status = None;
         self.notes_dirty = None;
         self.notes.clear();
+        self.show_chord_sheet = false;
         self.steam_drawer_focus = crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame;
         self.chat_with = None;
         self.group_ui = Default::default();
@@ -2783,7 +2787,7 @@ fn content(
     };
     egui::CentralPanel::default().frame(egui::Frame::new().fill(fill)).show(ui, |ui| {
         if active {
-            top_strip(app, ui, chrome_t);
+            top_strip(app, ui, chrome_t, steam_skin);
             if let Some(notice) = session_isolation::fallback_banner_notice(app.overlay.game.map(|(id, _)| id), capture.is_some()) {
                 fallback_banner(app, ui, chrome_t, notice);
             }
@@ -2936,6 +2940,10 @@ fn content(
     } else {
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
+    // SteamGameMode chord sheet keys: F1 toggles, Esc dismisses the sheet before closing the overlay.
+    if handle_chord_sheet_keys(&ctx, &mut app.overlay.show_chord_sheet, steam_skin, active, nested) {
+        ctx.request_repaint();
+    }
     // Chat previews and dialogs get the first opportunity to consume back.
     let back = active && take_overlay_back(&ctx, nested);
     let close = active && app.overlay.open && (exit || back || drawer_resume);
@@ -2980,7 +2988,33 @@ fn strip_lanes(width: f32, game: bool) -> (f32, f32) {
     (side, cell)
 }
 
-fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
+fn handle_chord_sheet_keys(
+    ctx: &egui::Context,
+    show_chord_sheet: &mut bool,
+    steam_skin: bool,
+    active: bool,
+    nested: bool,
+) -> bool {
+    if !steam_skin || !active {
+        return false;
+    }
+    let before = *show_chord_sheet;
+    if !nested
+        && !ctx.text_edit_focused()
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F1))
+    {
+        *show_chord_sheet = !*show_chord_sheet;
+    }
+    if *show_chord_sheet
+        && !nested
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+    {
+        *show_chord_sheet = false;
+    }
+    *show_chord_sheet != before
+}
+
+fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme, steam_skin: bool) {
     let full = ui.max_rect();
     let strip = Rect::from_min_size(full.min, vec2(full.width(), STRIP));
     ui.painter().rect_filled(strip, CornerRadius::ZERO, t.chrome);
@@ -3070,6 +3104,21 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     r.set_clip_rect(r.clip_rect().intersect(right));
     if w::icon_button(&mut r, t, icons::X, t!("Close (Shift+Tab)"), false, 0).clicked() {
         app.overlay.close();
+    }
+    if steam_skin {
+        r.add_space(6.0);
+        if w::icon_button(
+            &mut r,
+            t,
+            icons::QUESTION,
+            t!("STEAM Shortcuts"),
+            app.overlay.show_chord_sheet,
+            0,
+        )
+        .clicked()
+        {
+            app.overlay.show_chord_sheet = !app.overlay.show_chord_sheet;
+        }
     }
     if right.width() < 128.0 {
         return;
@@ -5454,5 +5503,64 @@ mod overlay_page_tests {
         assert_eq!(chat_body, i18n::t!("Notification content hidden"));
         assert!(!chat_title.contains("Alice_Secret"));
         assert!(!chat_body.contains("Secret message"));
+    }
+
+    #[test]
+    fn chord_sheet_f1_toggle_esc_dismiss_first_and_reset_on_close() {
+        let ctx = egui::Context::default();
+        let mut overlay = Overlay::new(&ctx);
+        overlay.open = true;
+        assert!(!overlay.show_chord_sheet);
+
+        let key = |k: Key| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // AuroraDefault (steam_skin = false): F1 does not open chord sheet.
+        let _ = ctx.run_ui(egui::RawInput { events: vec![key(Key::F1)], ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            assert!(!handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, false, true, false));
+        });
+        assert!(!overlay.show_chord_sheet);
+
+        // SteamGameMode: F1 opens chord sheet.
+        let _ = ctx.run_ui(egui::RawInput { events: vec![key(Key::F1)], ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            assert!(handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
+        });
+        assert!(overlay.show_chord_sheet);
+
+        // Pressing Esc while chord sheet is open dismisses ONLY the sheet (overlay stays open).
+        let _ = ctx.run_ui(egui::RawInput { events: vec![key(Key::Escape)], ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            assert!(handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
+            assert!(!overlay.show_chord_sheet);
+            assert!(!take_overlay_back(ui.ctx(), false));
+        });
+
+        // Subsequent Esc with chord sheet closed passes through to take_overlay_back.
+        let _ = ctx.run_ui(egui::RawInput { events: vec![key(Key::Escape)], ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            assert!(!handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
+            assert!(take_overlay_back(ui.ctx(), false));
+        });
+
+        // F1 toggles open and close; Overlay::close() and game_stopped() reset show_chord_sheet.
+        let _ = ctx.run_ui(egui::RawInput { events: vec![key(Key::F1)], ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            assert!(handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
+        });
+        assert!(overlay.show_chord_sheet);
+        overlay.close();
+        assert!(!overlay.show_chord_sheet);
+
+        overlay.open = true;
+        overlay.show_chord_sheet = true;
+        overlay.game_stopped(&ctx);
+        assert!(!overlay.show_chord_sheet);
     }
 }
