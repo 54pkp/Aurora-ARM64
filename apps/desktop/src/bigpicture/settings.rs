@@ -5760,6 +5760,39 @@ fn follow_row(
     paused.is_none().then_some((top, bottom))
 }
 
+/// When focus returns to the first actionable row, extend the reveal span to
+/// `0.0` so leading non-focusable `Row::Info` cards above it are never clipped
+/// at the top edge—provided `0.0..=bottom` fits within the viewport.
+fn adjust_first_row_reveal(
+    reveal: Option<(f32, f32)>,
+    focused: Option<Id>,
+    first_row: Option<(Id, f32, f32)>,
+    view: f32,
+) -> Option<(f32, f32)> {
+    let (a, b) = reveal?;
+    if let Some((first_id, _, _)) = first_row
+        && focused == Some(first_id)
+        && a > 0.0
+        && b.is_finite()
+        && view.is_finite()
+        && b <= view
+    {
+        return Some((0.0, b));
+    }
+    Some((a, b))
+}
+
+/// Compute adaptive height for a wrapped SteamOS `Row::Info` card (stacked
+/// label + multi-line value) while preserving the minimum row/touch height.
+fn steam_wrapped_info_row_height(label_h: f32, value_h: f32, s: f32) -> f32 {
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let min_h = (steam_skin_settings::STANDARD_ROW_HEIGHT * s)
+        .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+    let label_h = if label_h.is_finite() { label_h.max(0.0) } else { 0.0 };
+    let value_h = if value_h.is_finite() { value_h.max(0.0) } else { 0.0 };
+    (label_h + 6.0 * s + value_h + 24.0 * s).max(min_h)
+}
+
 fn show_eject_confirm_modal(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -6570,17 +6603,60 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     continue;
                 }
                 if steam_skin {
-                    let h = (steam_skin_settings::STANDARD_ROW_HEIGHT * s)
-                        .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-                    let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                    y += h + 10.0 * s;
-                    steam_skin_settings::paint_settings_value_row(&q, r, &label, None, &value, false);
+                    let pad_x = 16.0 * s;
+                    let inner_w = (width - 2.0 * pad_x).max(40.0);
+                    let val_font = w::font_semibold(15.0 * s);
+                    let needs_wrap = !value.is_empty()
+                        && (value.contains('\n')
+                            || paint::text_width(&q, &value, val_font.clone()) > inner_w * 0.45);
+                    if needs_wrap {
+                        let label_g = layout_wrapped(
+                            &q,
+                            &label,
+                            w::font_semibold(16.0 * s),
+                            steam_skin_settings::COLOR_TEXT_PRIMARY,
+                            inner_w,
+                            2,
+                        );
+                        let val_g = layout_wrapped(
+                            &q,
+                            &value,
+                            val_font,
+                            steam_skin_settings::COLOR_ACCENT,
+                            inner_w,
+                            3,
+                        );
+                        let label_h = label_g.size().y;
+                        let val_h = val_g.size().y;
+                        let h = steam_wrapped_info_row_height(label_h, val_h, s);
+                        let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                        y += h + 10.0 * s;
+                        q.rect_filled(r, paint::radius(4.0 * s), steam_skin_settings::COLOR_ROW_SURFACE);
+                        let gap = 6.0 * s;
+                        let top_y = r.center().y - (label_h + gap + val_h) * 0.5;
+                        q.galley(
+                            pos2(r.left() + pad_x, top_y),
+                            label_g,
+                            steam_skin_settings::COLOR_TEXT_PRIMARY,
+                        );
+                        q.galley(
+                            pos2(r.left() + pad_x, top_y + label_h + gap),
+                            val_g,
+                            steam_skin_settings::COLOR_ACCENT,
+                        );
+                    } else {
+                        let h = (steam_skin_settings::STANDARD_ROW_HEIGHT * s)
+                            .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                        let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                        y += h + 10.0 * s;
+                        steam_skin_settings::paint_settings_value_row(&q, r, &label, None, &value, false);
+                    }
                     continue;
                 }
                 let (info_label_col, info_val_col, info_bg, info_rad) =
                     (f.t.text_dim, f.t.text, f.t.surface.gamma_multiply(0.55), paint::radius(14.0 * s));
                 let label_g = layout_wrapped(&q, &label, w::font_semibold(21.0 * s), info_label_col, (width * 0.54 - 24.0 * s).max(60.0), 2);
-                let val_g = layout_wrapped(&q, &value, w::font_medium(21.0 * s), info_val_col, (width * 0.42 - 24.0 * s).max(60.0), 2);
+                let val_g = layout_wrapped(&q, &value, w::font_medium(21.0 * s), info_val_col, (width * 0.42 - 24.0 * s).max(60.0), 3);
                 let h = (label_g.size().y.max(val_g.size().y) + 32.0 * s).max(76.0 * s);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + 10.0 * s;
@@ -6938,6 +7014,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     if entry.is_some() {
         sc.target = 0.0;
     }
+    let reveal = adjust_first_row_reveal(reveal, bp.focus.current, first_row, view);
     if let Some((a, b)) = reveal {
         sc.reveal(a, b, view, 20.0 * s);
     }
@@ -7714,5 +7791,44 @@ mod tests {
             assert!(seen.insert(label), "duplicate scaling label: {label}");
         }
         assert_eq!(seen.len(), dock_profile::ScalingMode::ALL.len());
+    }
+
+    #[test]
+    fn leading_info_top_reveal_and_wrapped_row_height() {
+        let first_id = Id::unique("rec-mode");
+        let second_id = Id::unique("rec-quality");
+        let first_row = Some((first_id, 106.0, 178.0));
+
+        // Returning focus to first_row with a leading Row::Info above it reveals from 0.0
+        // when 0.0..=bottom fits in the viewport, so the scroller returns all the way to 0.0.
+        let adjusted = adjust_first_row_reveal(Some((106.0, 178.0)), Some(first_id), first_row, 520.0);
+        assert_eq!(adjusted, Some((0.0, 178.0)));
+        let mut bp = BigPicture::default();
+        let sc = bp.scroller("rows");
+        sc.target = 200.0;
+        let (a, b) = adjusted.expect("adjusted span");
+        sc.reveal(a, b, 520.0, 20.0);
+        assert_eq!(sc.target, 0.0);
+
+        // If leading info rows exceed the viewport, keep the original first_row span.
+        assert_eq!(
+            adjust_first_row_reveal(Some((480.0, 560.0)), Some(first_id), Some((first_id, 480.0, 560.0)), 520.0),
+            Some((480.0, 560.0))
+        );
+
+        // Non-first rows and paused/manual scroll (None) remain unchanged.
+        assert_eq!(
+            adjust_first_row_reveal(Some((188.0, 260.0)), Some(second_id), first_row, 520.0),
+            Some((188.0, 260.0))
+        );
+        assert_eq!(adjust_first_row_reveal(None, Some(first_id), first_row, 520.0), None);
+
+        // Wrapped SteamOS Row::Info height enforces the standard floor and expands for multi-line text.
+        let min_h = steam_wrapped_info_row_height(10.0, 10.0, 1.0);
+        assert!(min_h >= steam_skin_settings::STANDARD_ROW_HEIGHT);
+        let two_line_h = steam_wrapped_info_row_height(20.0, 42.0, 1.0);
+        assert_eq!(two_line_h, 20.0 + 6.0 + 42.0 + 24.0);
+        let three_line_h = steam_wrapped_info_row_height(20.0, 63.0, 1.0);
+        assert!(three_line_h > two_line_h);
     }
 }
