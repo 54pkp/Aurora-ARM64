@@ -13,7 +13,7 @@ use super::color_pass::{
     ColorPreset, DISPLAY_TEMP_STEPS_K, DisplayColorEngine, VIBRANCY_MAX, VIBRANCY_MIN,
 };
 use super::system::display_ergonomics::{HDR_NIGHT_MODE_BYPASS_NOTICE, NightModeConfig};
-use super::system::recording::RecordingManager;
+use super::system::recording::{RecordingManager, RecordingState};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use super::system::panel_refresh::{self, OdinRefreshRate};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -884,6 +884,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     {
         return;
     }
+    let reserve_ingame_footer_clearance = steam_skin && bp.surface == super::PictureSurface::Drawer;
     let (panel, outside, content_pane, rail_rect) = if steam_skin {
         let panel = Rect::from_min_size(pos2(screen.right() - width * e, screen.top()), vec2(width, screen.height()));
         let outside_rect = Rect::from_min_max(screen.min, pos2(panel.left(), screen.bottom()));
@@ -891,7 +892,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             .max(paint::MIN_HIT_TARGET_PX)
             .min(width);
         let rail_bg = Rect::from_min_max(pos2(panel.right() - rail_w, panel.top()), panel.max);
-        let rail = qam_rail_slots_rect(panel, s);
+        let rail = qam_rail_slots_rect(panel, s, reserve_ingame_footer_clearance);
         let pane = Rect::from_min_max(panel.min, pos2(rail_bg.left(), panel.bottom()));
         let p = ui.painter().with_clip_rect(screen);
         p.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(6, 10, 14, (184.0 * e) as u8));
@@ -1050,7 +1051,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.last_wake_epoch = wake_epoch;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            drawer.color.invalidate();
+            drawer.color.reset_for_wake(wake_epoch);
             if let Ok(store) = panel_refresh::PanelRefreshStore::global().lock() {
                 drawer.selected_refresh = store.effective_rate(playing);
             }
@@ -1073,7 +1074,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         download.as_ref().map_or(0.0, |d| if d.verifying() { 82.0 * s } else { 146.0 * s })
     };
     let pinned = banner_height > 0.0 && content_pane.bottom() - banner_top - banner_height >= 140.0 * s;
-    let footer = qam_footer_height(content_pane.bottom() - banner_top, s, steam_skin);
+    let footer = qam_footer_height(content_pane.bottom() - banner_top, s, reserve_ingame_footer_clearance);
     let body_top = banner_top + if pinned { banner_height } else { 0.0 };
     let viewport = Rect::from_min_max(pos2(content_pane.left(), body_top), pos2(content_pane.right(), content_pane.bottom() - footer));
     let body_clip = viewport.intersect(screen);
@@ -1232,19 +1233,6 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             height,
             16.0 * s,
             palette.qam_panel_bg,
-        );
-        let footer_rect = Rect::from_min_max(
-            pos2(content_pane.left(), content_pane.bottom() - footer),
-            pos2(panel.right(), content_pane.bottom()),
-        );
-        paint_steam_qam_footer(
-            &ui.painter().with_clip_rect(screen),
-            footer_rect,
-            &theme,
-            &palette,
-            pad_mode,
-            super::input::swapped_ab(),
-            s,
         );
     }
     #[cfg(target_os = "linux")]
@@ -1976,116 +1964,24 @@ fn paint_steam_sp_slider_row(
     bar
 }
 
-fn qam_rail_slots_rect(panel: Rect, s: f32) -> Rect {
+fn qam_rail_slots_rect(panel: Rect, s: f32, reserve_ingame_footer_clearance: bool) -> Rect {
     let rail_w = (steam_skin_panels::QAM_RAIL_WIDTH * s)
         .max(paint::MIN_HIT_TARGET_PX)
         .min(panel.width());
     let header_h = steam_skin_panels::QAM_HEADER_HEIGHT * s;
-    let footer_h = qam_footer_height((panel.height() - header_h).max(0.0), s, true);
+    let footer_h = if reserve_ingame_footer_clearance {
+        qam_footer_height((panel.height() - header_h).max(0.0), s, true)
+    } else {
+        0.0
+    };
     Rect::from_min_max(
         pos2(panel.right() - rail_w, panel.top()),
         pos2(panel.right(), (panel.bottom() - footer_h).max(panel.top())),
     )
 }
 
-#[cfg(test)]
-fn paint_steam_qam_footer_entries(
-    p: &egui::Painter,
-    rect: Rect,
-    theme: &Theme,
-    palette: &SteamSkinPalette,
-    items: &[(&str, bool, &str)],
-    s: f32,
-) -> Vec<Rect> {
-    // Verbatim sp.css .QuickAccessFooter solid #000000 background under SteamGameMode.
-    p.rect_filled(rect, 0.0, Color32::BLACK);
-    p.line_segment(
-        [rect.left_top(), rect.right_top()],
-        Stroke::new(1.0 * s, palette.divider_hairline),
-    );
-    let hint_scale = (s * 0.72).clamp(0.55, 1.35);
-    let label_font = w::font_medium(14.5 * s);
-    let mut x = rect.left() + 14.0 * s;
-    let cy = rect.center().y;
-    let mut out = Vec::with_capacity(items.len());
-    for &(glyph, round, label) in items {
-        let item_left = x;
-        let g = paint::glyph(p, theme, pos2(x, cy), glyph, round, hint_scale, 0.0);
-        x = g.right() + 6.0 * s;
-        let max_text_w = (rect.right() - x - 12.0 * s).max(0.0);
-        if max_text_w > 12.0 {
-            let measured_w = paint::text_width(p, label, label_font.clone()).min(max_text_w);
-            paint::line(p, pos2(x, cy), Align2::LEFT_CENTER, label, label_font.clone(), palette.text_secondary, max_text_w);
-            out.push(Rect::from_min_max(
-                pos2(item_left, rect.top()),
-                pos2((x + measured_w).min(rect.right()), rect.bottom()),
-            ));
-            x += measured_w + 18.0 * s;
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-fn paint_steam_qam_footer_items(
-    p: &egui::Painter,
-    rect: Rect,
-    theme: &Theme,
-    palette: &SteamSkinPalette,
-    items: &[(&str, &str)],
-    s: f32,
-) -> Vec<Rect> {
-    let entries: Vec<(&str, bool, &str)> = items
-        .iter()
-        .map(|&(glyph, label)| (glyph, glyph.chars().count() == 1, label))
-        .collect();
-    paint_steam_qam_footer_entries(p, rect, theme, palette, &entries, s)
-}
-
-fn paint_steam_qam_footer(
-    p: &egui::Painter,
-    rect: Rect,
-    theme: &Theme,
-    palette: &SteamSkinPalette,
-    pad_mode: bool,
-    swap_ab: bool,
-    s: f32,
-) {
-    // Verbatim sp.css .QuickAccessFooter solid #000000 background under SteamGameMode.
-    p.rect_filled(rect, 0.0, Color32::BLACK);
-    p.line_segment(
-        [rect.left_top(), rect.right_top()],
-        Stroke::new(1.0 * s, palette.divider_hairline),
-    );
-    let hint_scale = (s * 0.72).clamp(0.55, 1.35);
-    let label_font = w::font_medium(14.5 * s);
-    let mut x = rect.left() + 14.0 * s;
-    let cy = rect.center().y;
-    for (action, label) in [
-        (paint::FaceAction::Confirm, t!("Select")),
-        (paint::FaceAction::Back, t!("Back")),
-    ] {
-        let g = paint::action_glyph(p, theme, pos2(x, cy), action, pad_mode, swap_ab, hint_scale, 0.0);
-        x = g.right() + 6.0 * s;
-        let max_text_w = (rect.right() - x - 12.0 * s).max(0.0);
-        if max_text_w > 12.0 {
-            let measured_w = paint::text_width(p, label, label_font.clone()).min(max_text_w);
-            paint::line(
-                p,
-                pos2(x, cy),
-                Align2::LEFT_CENTER,
-                label,
-                label_font.clone(),
-                palette.text_secondary,
-                max_text_w,
-            );
-            x += measured_w + 18.0 * s;
-        }
-    }
-}
-
-fn qam_footer_height(avail_h: f32, s: f32, steam_skin: bool) -> f32 {
-    if steam_skin {
+fn qam_footer_height(avail_h: f32, s: f32, reserve_ingame_footer_clearance: bool) -> f32 {
+    if reserve_ingame_footer_clearance {
         (steam_skin_panels::QAM_FOOTER_HEIGHT * s)
             .max(40.0)
             .min((avail_h * 0.25).max(0.0))
@@ -2192,49 +2088,79 @@ fn system_rows(
     let now_unix_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let (is_recording, elapsed) = {
+    let (rec_state, elapsed) = {
         let mgr = RecordingManager::global()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        (mgr.is_recording(), mgr.elapsed_secs(now_unix_secs))
+        (mgr.state(), mgr.elapsed_secs(now_unix_secs))
     };
-    if is_recording {
-        let badge = format!("{} · {}:{:02}", t!("Recording active"), elapsed / 60, elapsed % 60);
-        if qa_button(rows, qa_id("recording-toggle"), icons::STOP, t!("Stop recording"), &badge, true) {
-            play_sound(bp, f, Cue::Confirm);
-            let res = RecordingManager::global()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .stop_and_save();
-            match res {
-                Ok(_) => *recording_notice = None,
-                Err(err) => *recording_notice = Some(err.to_owned()),
+    match rec_state {
+        RecordingState::Unavailable { reason } => {
+            *recording_notice = None;
+            rows.note(reason);
+        }
+        RecordingState::Saving => {
+            rows.note(if is_zh_cn() {
+                "正在保存录像片段…"
+            } else {
+                "Saving recording clip…"
+            });
+            rows.ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        RecordingState::Recording { .. } => {
+            rows.ui.ctx().request_repaint_after(Duration::from_secs(1));
+            let badge = format!("{} · {}:{:02}", t!("Recording active"), elapsed / 60, elapsed % 60);
+            if qa_button(rows, qa_id("recording-toggle"), icons::STOP, t!("Stop recording"), &badge, true) {
+                play_sound(bp, f, Cue::Confirm);
+                let res = RecordingManager::global()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stop_and_save();
+                match res {
+                    Ok(_) => *recording_notice = None,
+                    Err(err) => *recording_notice = Some(err.to_owned()),
+                }
+                rows.ui.ctx().request_repaint();
             }
-            rows.ui.ctx().request_repaint();
+            if qa_button(rows, qa_id("recording-save-30s"), icons::DOWNLOAD, t!("Save 30s clip"), "", false) {
+                play_sound(bp, f, Cue::Confirm);
+                let res = RecordingManager::global()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .save_recent_clip(30, f.app.state.playing);
+                match res {
+                    Ok(_) => *recording_notice = None,
+                    Err(err) => *recording_notice = Some(err.to_owned()),
+                }
+                rows.ui.ctx().request_repaint();
+            }
         }
-    } else if qa_button(rows, qa_id("recording-toggle"), icons::PLAY, t!("Start recording"), "", false) {
-        play_sound(bp, f, Cue::Confirm);
-        let res = RecordingManager::global()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .start_manual(f.app.state.playing, now_unix_secs);
-        match res {
-            Ok(()) => *recording_notice = None,
-            Err(err) => *recording_notice = Some(err.to_owned()),
+        RecordingState::Idle => {
+            if qa_button(rows, qa_id("recording-toggle"), icons::PLAY, t!("Start recording"), "", false) {
+                play_sound(bp, f, Cue::Confirm);
+                let res = RecordingManager::global()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .start_manual(f.app.state.playing, now_unix_secs);
+                match res {
+                    Ok(()) => *recording_notice = None,
+                    Err(err) => *recording_notice = Some(err.to_owned()),
+                }
+                rows.ui.ctx().request_repaint();
+            }
+            if qa_button(rows, qa_id("recording-save-30s"), icons::DOWNLOAD, t!("Save 30s clip"), "", false) {
+                play_sound(bp, f, Cue::Confirm);
+                let res = RecordingManager::global()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .save_recent_clip(30, f.app.state.playing);
+                match res {
+                    Ok(_) => *recording_notice = None,
+                    Err(err) => *recording_notice = Some(err.to_owned()),
+                }
+                rows.ui.ctx().request_repaint();
+            }
         }
-        rows.ui.ctx().request_repaint();
-    }
-    if qa_button(rows, qa_id("recording-save-30s"), icons::DOWNLOAD, t!("Save 30s clip"), "", false) {
-        play_sound(bp, f, Cue::Confirm);
-        let res = RecordingManager::global()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .save_recent_clip(30, f.app.state.playing);
-        match res {
-            Ok(_) => *recording_notice = None,
-            Err(err) => *recording_notice = Some(err.to_owned()),
-        }
-        rows.ui.ctx().request_repaint();
     }
     if let Some(notice) = recording_notice.as_deref() {
         rows.note(notice);
@@ -3508,19 +3434,22 @@ fn steam_qam_banner_top_gives_12s_clearance_below_header() {
 
 #[cfg(test)]
 #[test]
-fn steam_qam_footer_reserves_40px_floor_while_aurora_default_stays_unchanged() {
-    let steam_h = qam_footer_height(600.0, 1.0, true);
-    assert!(steam_h >= 40.0, "SteamGameMode QAM footer must be >= 40px, got {steam_h}");
-    let aurora_h = qam_footer_height(600.0, 1.0, false);
-    assert!((aurora_h - 16.0).abs() < 1e-3, "AuroraDefault QAM footer must stay untouched at 16px");
+fn steam_qam_footer_reserves_40px_floor_only_for_ingame_drawer_while_launcher_and_aurora_use_16px() {
+    // SteamGameMode in-game Drawer reserves >= 40px clearance above the in-game footer strip.
+    let drawer_h = qam_footer_height(600.0, 1.0, true);
+    assert!(drawer_h >= 40.0, "SteamGameMode Drawer QAM footer clearance must be >= 40px, got {drawer_h}");
+
+    // SteamGameMode Launcher (drawer_screen already stops above global footer) and AuroraDefault
+    // both use only the clean 16.0 * s scroll-breathing margin.
+    let launcher_h = qam_footer_height(600.0, 1.0, false);
+    assert!((launcher_h - 16.0).abs() < 1e-3, "Launcher / AuroraDefault QAM footer inset must stay at 16px");
+    let launcher_scaled_h = qam_footer_height(900.0, 1.5, false);
+    assert!((launcher_scaled_h - 24.0).abs() < 1e-3, "Launcher / AuroraDefault QAM footer inset must scale at 16 * s");
 }
 
 #[cfg(test)]
 #[test]
-fn steam_qam_cjk_footer_uses_measured_width_and_rail_clamps_above_footer() {
-    let ctx = egui::Context::default();
-    let palette = SteamSkinPalette::steam_deck_dark();
-    let theme = steam_drawer_theme(&Theme::default(), &palette);
+fn steam_qam_rail_clamps_above_ingame_drawer_footer_and_reaches_panel_bottom_on_launcher() {
     for (screen_size, s) in [
         (vec2(1280.0, 720.0), 0.67_f32),
         (vec2(1280.0, 720.0), 1.0_f32),
@@ -3529,46 +3458,35 @@ fn steam_qam_cjk_footer_uses_measured_width_and_rail_clamps_above_footer() {
         let panel_w = (steam_skin_panels::QAM_TOTAL_WIDTH * s).min(screen_size.x * 0.90);
         let panel = Rect::from_min_size(pos2(screen_size.x - panel_w, 0.0), vec2(panel_w, screen_size.y));
         let header_h = steam_skin_panels::QAM_HEADER_HEIGHT * s;
-        let footer_h = qam_footer_height((panel.height() - header_h).max(0.0), s, true);
-        let footer_rect = Rect::from_min_max(pos2(panel.left(), panel.bottom() - footer_h), panel.max);
 
-        // Rail slots must clamp cleanly above the >= 40px QAM footer.
-        let rail = qam_rail_slots_rect(panel, s);
-        assert!(rail.bottom() <= footer_rect.top() + 1e-3);
-        let slots = steam_skin_panels::compute_qam_live_rail_slots(rail, 6, s);
-        assert_eq!(slots.len(), 6);
-        for slot in &slots {
-            assert!(slot.rect.bottom() <= footer_rect.top() + 1e-3);
+        // Launcher (`reserve_ingame_footer_clearance = false`): rail reaches panel.bottom() flush
+        // above the global contextual footer, while content viewport keeps only 16.0 * s inset.
+        let launcher_footer_h = qam_footer_height((panel.height() - header_h).max(0.0), s, false);
+        assert!(
+            (launcher_footer_h - (16.0 * s).min(((panel.height() - header_h).max(0.0) * 0.1).max(0.0))).abs() < 1e-3
+        );
+        let launcher_rail = qam_rail_slots_rect(panel, s, false);
+        assert!(
+            (launcher_rail.bottom() - panel.bottom()).abs() < 1e-3,
+            "Launcher rail must reach panel.bottom() flush above global footer"
+        );
+        let launcher_slots = steam_skin_panels::compute_qam_live_rail_slots(launcher_rail, 6, s);
+        assert_eq!(launcher_slots.len(), 6);
+        for slot in &launcher_slots {
+            assert!(slot.rect.bottom() <= panel.bottom() + 1e-3);
         }
 
-        // CJK footer labels must stay strictly inside footer_rect and never overlap.
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), screen_size);
-        let mut cjk_rects = Vec::new();
-        let mut en_rects = Vec::new();
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            cjk_rects = paint_steam_qam_footer_items(
-                ui.painter(),
-                footer_rect,
-                &theme,
-                &palette,
-                &[("A", "选择"), ("B", "返回")],
-                s,
-            );
-            en_rects = paint_steam_qam_footer_items(
-                ui.painter(),
-                footer_rect,
-                &theme,
-                &palette,
-                &[("A", "Select"), ("B", "Back")],
-                s,
-            );
-        });
-        out.textures_delta.clear();
-        for rects in [&cjk_rects, &en_rects] {
-            assert_eq!(rects.len(), 2);
-            assert!(footer_rect.contains_rect(rects[0]));
-            assert!(footer_rect.contains_rect(rects[1]));
-            assert!(rects[0].right() < rects[1].left(), "footer items must not overlap");
+        // In-game Drawer (`reserve_ingame_footer_clearance = true`): reserves >= 40px clearance
+        // and keeps all 6 right-rail slots strictly above the in-game footer hint strip.
+        let drawer_footer_h = qam_footer_height((panel.height() - header_h).max(0.0), s, true);
+        assert!(drawer_footer_h >= 40.0);
+        let footer_top = panel.bottom() - drawer_footer_h;
+        let drawer_rail = qam_rail_slots_rect(panel, s, true);
+        assert!(drawer_rail.bottom() <= footer_top + 1e-3);
+        let drawer_slots = steam_skin_panels::compute_qam_live_rail_slots(drawer_rail, 6, s);
+        assert_eq!(drawer_slots.len(), 6);
+        for slot in &drawer_slots {
+            assert!(slot.rect.bottom() <= footer_top + 1e-3);
         }
     }
 }

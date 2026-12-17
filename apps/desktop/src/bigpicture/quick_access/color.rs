@@ -151,6 +151,14 @@ impl Panel {
         self.requested = true;
     }
 
+    /// Clear stale compositor feedback on system wake while keeping the panel
+    /// eligible for one fresh `read_summary()` query on the next `before()`.
+    pub(super) fn reset_for_wake(&mut self, wake_epoch: u64) {
+        *self = Self::default();
+        self.last_wake_epoch = wake_epoch;
+        self.requested = false;
+    }
+
     /// Abort any stale compositor feedback task and allow a fresh one-shot
     /// query whenever the process-wide wake epoch advances.
     pub(super) fn sync_wake_epoch(&mut self, wake_epoch: u64) -> bool {
@@ -475,6 +483,50 @@ mod tests {
         assert!(panel.counters.is_none());
 
         // Subsequent calls at the new epoch stay idle once requested again.
+        panel.requested = true;
+        assert!(!panel.sync_wake_epoch(3));
+        assert!(panel.requested);
+    }
+
+    #[test]
+    fn reset_for_wake_clears_stale_feedback_and_stays_idempotent_for_next_before() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let _guard = rt.enter();
+
+        let mut panel = Panel::default();
+        panel.requested = true;
+        panel.last_wake_epoch = 2;
+        panel.summary = Some(OutputSummary {
+            view: Some(View::Output { frames: 60, confirmed: 60 }),
+            internal_active: true,
+            external_active: false,
+            virtual_active: false,
+            active_connector: Some("DSI-1".into()),
+            refresh_mhz: Some(120_000),
+            hdr: Some(false),
+        });
+        panel.snapshot = Some(View::Output { frames: 60, confirmed: 60 });
+        let (_tx, rx) = oneshot::channel();
+        let task = rt.spawn(async {
+            std::future::pending::<()>().await;
+        });
+        panel.counters = Some((rx, task));
+
+        panel.reset_for_wake(3);
+        assert!(panel.summary.is_none());
+        assert!(panel.snapshot.is_none());
+        assert!(panel.counters.is_none());
+        assert_eq!(panel.last_wake_epoch, 3);
+        assert!(!panel.requested, "reset_for_wake must leave requested=false so before() fires one fresh query");
+
+        // Subsequent sync_wake_epoch(3) in before() is an idempotent no-op and preserves requested=false.
+        assert!(!panel.sync_wake_epoch(3));
+        assert!(!panel.requested);
+
+        // Once before() dispatches the fresh query, sync_wake_epoch(3) stays idle.
         panel.requested = true;
         assert!(!panel.sync_wake_epoch(3));
         assert!(panel.requested);
