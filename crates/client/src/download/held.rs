@@ -1162,8 +1162,8 @@ mod tests {
             assert!(q.manually_paused(17));
             assert!(!q.game_pause(job, 5, false, true));
             let failure = match storage {
-                Some(err) => super::Failure::from(err),
-                None => super::Failure::from("network error"),
+                Some(err) => super::super::Failure::from(err),
+                None => super::super::Failure::from("network error"),
             };
             q.complete(17, Some(&req), Err(&failure));
             assert!(q.worker().is_none() && q.has(17));
@@ -1186,7 +1186,7 @@ mod tests {
         let next = app("public", 13);
         assert!(q.admit_manual(&mut req, Some(&next)));
         assert!(q.dispatch(&mut req, &next));
-        let failure = super::Failure::from("transient error");
+        let failure = super::super::Failure::from("transient error");
         q.complete(17, Some(&req), Err(&failure));
         assert!(q.skip_auto(17, Some(&release(13))));
         assert!(!q.skip_auto(17, Some(&release(14))));
@@ -1208,7 +1208,7 @@ mod tests {
         assert!(q.dispatch(&mut req, &app("public", 13)));
         q.manual_control(17, true);
         q.dismiss(&req);
-        let failure = super::Failure::from(StorageError::Full);
+        let failure = super::super::Failure::from(StorageError::Full);
         q.complete(17, None, Err(&failure));
         assert!(!q.has(17) && q.has_skip(17));
         assert!(!q.skip_auto(17, Some(&release(14))));
@@ -1259,7 +1259,7 @@ mod tests {
 
     #[test]
     fn paused_active_and_queued_downloads_persist_and_restore_cleanly() {
-        let mut q = live();
+        let q = live();
         let active_paused = request("public");
         let mut queued_req = request("beta");
         queued_req.app_id = 42;
@@ -1332,13 +1332,13 @@ mod tests {
         // Internal game fails while manually paused with a transient network/403 error (storage = None).
         assert!(q.dispatch(&mut internal_req, &internal_app));
         q.manual_control(17, true);
-        let net_failure = super::Failure::from("network error");
+        let net_failure = super::super::Failure::from("network error");
         q.complete(17, Some(&internal_req), Err(&net_failure));
 
         // SD card game fails while manually paused with StorageError::Unavailable (e.g. card unmounted).
         assert!(q.dispatch(&mut sd_req, &sd_app));
         q.manual_control(42, true);
-        let sd_failure = super::Failure::from(StorageError::Unavailable);
+        let sd_failure = super::super::Failure::from(StorageError::Unavailable);
         q.complete(42, Some(&sd_req), Err(&sd_failure));
 
         let bytes = q.encode(None, false, &VecDeque::new()).unwrap();
@@ -1415,7 +1415,7 @@ mod tests {
         ] {
             q.rows.clear();
             assert!(q.dispatch(&mut req, &current));
-            let failure = super::Failure::from(err);
+            let failure = super::super::Failure::from(err);
             q.complete(17, Some(&req), Err(&failure));
             assert_eq!(q.rows.len(), 1, "resumable transfer failure must stay in held");
             assert!(matches!(&q.rows[0].reason, Reason::Transfer(msg) if !msg.is_empty()));
@@ -1430,7 +1430,7 @@ mod tests {
         q.rows.clear();
         assert!(q.dispatch(&mut req, &current));
         q.manual_control(17, true);
-        let paused = super::Failure::paused();
+        let paused = super::super::Failure::paused();
         q.complete(17, Some(&req), Err(&paused));
         assert_eq!(q.rows.len(), 1);
         assert!(matches!(q.rows[0].reason, Reason::Paused));
