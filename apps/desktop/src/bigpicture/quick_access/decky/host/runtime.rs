@@ -56,8 +56,9 @@ pub(super) struct RuntimeHooks {
 
 const MAX_STORAGE_BYTES: usize = 256 * 1024;
 const MAX_STORAGE_KEYS: usize = 512;
-const MAX_STORAGE_KEY_LEN: usize = 256;
+const MAX_STORAGE_KEY_LEN: usize = 512;
 static STORAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static STORAGE_IO_LOCK: Mutex<()> = Mutex::new(());
 
 fn sanitize_storage_filename(plugin_name: &str) -> Option<String> {
     let trimmed = plugin_name.trim();
@@ -172,6 +173,7 @@ fn apply_storage_sync(dir: &std::path::Path, plugin_name: &str, msg: &Value) -> 
     let Some(op) = msg["op"].as_str() else {
         return false;
     };
+    let _guard = STORAGE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = load_plugin_storage(dir, plugin_name);
     match op {
         "set" => {
@@ -184,7 +186,11 @@ fn apply_storage_sync(dir: &std::path::Path, plugin_name: &str, msg: &Value) -> 
             if !map.contains_key(key) && map.len() >= MAX_STORAGE_KEYS {
                 return false;
             }
-            let value = msg.get("value").cloned().unwrap_or(Value::Null);
+            let value = msg
+                .get("value")
+                .or_else(|| msg.get("val"))
+                .cloned()
+                .unwrap_or(Value::Null);
             map.insert(key.to_owned(), value);
         }
         "remove" => {
@@ -582,6 +588,28 @@ impl Queue {
             .collect();
         let mut out = Vec::with_capacity(matching_ids.len());
         for id in matching_ids {
+            if let Some(wait) = self.pending.remove(&id) {
+                let approval = (now < wait.until && wait.context_gen == self.context_gen)
+                    .then(|| self.next_approval().1);
+                out.push((wait.req, approval));
+            }
+        }
+        out
+    }
+    fn approve_session_trusted(&mut self, session: &Session, now: Instant) -> Vec<(Request, Option<Approval>)> {
+        let trusted_ids: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, w)| {
+                matches!(w.req.target, RequestTarget::Loader)
+                    && !self.is_denied(&w.req.method, &w.req.args)
+                    && !redaction::is_outbound_report_method(&w.req.method)
+                    && session.access_with_trust(&w.req.method, &w.req.args, true) == Access::ReadOnly
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        let mut out = Vec::with_capacity(trusted_ids.len());
+        for id in trusted_ids {
             if let Some(wait) = self.pending.remove(&id) {
                 let approval = (now < wait.until && wait.context_gen == self.context_gen)
                     .then(|| self.next_approval().1);
@@ -1577,9 +1605,19 @@ async fn run_inner(
     if let Some(session) = session {
         session.close().await;
     }
-    if timeout(Duration::from_secs(3), &mut child).await.is_err() {
-        child.abort();
-        let _ = child.await;
+    match timeout(Duration::from_secs(3), &mut child).await {
+        Ok(Ok(Err(err))) => {
+            tracing::warn!(plugin = %plugin.name, ?err, "decky renderer exited with error");
+        }
+        Ok(Err(_)) => {
+            tracing::warn!(plugin = %plugin.name, "decky renderer task panicked");
+        }
+        Err(_) => {
+            tracing::warn!(plugin = %plugin.name, "decky renderer shutdown timed out; aborting");
+            child.abort();
+            let _ = child.await;
+        }
+        Ok(Ok(Ok(()))) => {}
     }
     result
 }
@@ -1666,6 +1704,8 @@ async fn serve<'a>(
     let mut painted = false;
     let mut health_reported = false;
     let mut warnings = 0_u8;
+    let mut session_trusted = false;
+    let mut storage_tx: Option<mpsc::Sender<Value>> = None;
     loop {
         if client.events.is_closed() {
             teardown_view(
@@ -1790,6 +1830,7 @@ async fn serve<'a>(
                             view_gen.advance();
                             session_grants.clear();
                             if transition.account_changed {
+                                session_trusted = false;
                                 invalidate_grants(&mut grants, &view_gen);
                                 if let Some(dst) = info.as_object_mut() {
                                     dst.remove("apps");
@@ -2045,6 +2086,46 @@ async fn serve<'a>(
                             grant_ops.insert(id,save_grant(grant,req,approval,seq,token,basis,deadline));
                         }
                     }
+                    Some(Action::TrustSession(id))=>{
+                        if client.events.is_closed(){return Ok(())}
+                        if npu_locked || id == local_bridge::REVIEW_ID {
+                            if let Some((req,_))=requests.decide(id,false,Instant::now()){
+                                reply(write,req.id,Err(t!("Not approved"))).await?;
+                            }
+                            continue;
+                        }
+                        if let Some((req,approval))=requests.decide(id,true,Instant::now()){
+                            if let Some(a @ Approval::Confirmed(seq))=approval{
+                                if matches!(req.target, RequestTarget::Loader) && session.is_some() {
+                                    session_trusted = true;
+                                    approvals.start(req.id,seq,req,a);
+                                    if let Some(s) = session {
+                                        for (dup_req, dup_approval) in
+                                            requests.approve_session_trusted(s, Instant::now())
+                                        {
+                                            client.post(Notice::Expired(dup_req.id))?;
+                                            if let Some(da @ Approval::Confirmed(dseq)) = dup_approval {
+                                                if calls.len() + approvals.pending_len() < PENDING {
+                                                    approvals.start(dup_req.id, dseq, dup_req, da);
+                                                } else {
+                                                    approvals.skip(dseq);
+                                                    reply(write, dup_req.id, Err(t!("Too many outstanding calls")))
+                                                        .await?;
+                                                }
+                                            } else {
+                                                reply(write, dup_req.id, Err(t!("Not approved"))).await?;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    approvals.skip(seq);
+                                    reply(write,id,Err(t!("Not approved"))).await?;
+                                }
+                            } else {
+                                reply(write,id,Err(t!("Not approved"))).await?;
+                            }
+                        }
+                    }
                 }
             }
             event=receive.recv()=>{
@@ -2074,7 +2155,12 @@ async fn serve<'a>(
                     renderer::Event::Message(value)=>value,
                 };
                 match msg["type"].as_str(){
-                    Some("mounted") if !mounted=>mounted=true,
+                    Some("mounted") if !mounted=>{
+                        mounted=true;
+                        if msg["alwaysRender"].as_bool() == Some(true) {
+                            let _ = client.post(Notice::AlwaysRender(true));
+                        }
+                    }
                     Some("back"|"close")=>{
                         teardown_view(
                             &mut fence,
@@ -2264,15 +2350,22 @@ async fn serve<'a>(
                         {
                             Access::Denied
                         } else {
-                            s.access_with_trust(&req.method, &req.args, false)
+                            s.access_with_trust(&req.method, &req.args, session_trusted)
                         };
                         match access{
                             Access::Denied=>reply(write,id,Err(t!("Permission denied"))).await?,
                             Access::ReadOnly=>{
-                                next_call+=1;
-                                call_ids.insert(id,next_call);
-                                call_gens.insert(next_call,fence.generation());
-                                calls.insert(next_call,rpc(s,req,Approval::Automatic));
+                                if s.access(&req.method, &req.args) == Access::ReadOnly {
+                                    next_call+=1;
+                                    call_ids.insert(id,next_call);
+                                    call_gens.insert(next_call,fence.generation());
+                                    calls.insert(next_call,rpc(s,req,Approval::Automatic));
+                                } else if calls.len()+approvals.pending_len()>=PENDING {
+                                    reply(write,id,Err(t!("Too many outstanding calls"))).await?;
+                                } else {
+                                    let (seq,approval)=requests.next_approval();
+                                    approvals.start(req.id,seq,req,approval);
+                                }
                             },
                             Access::Confirm=>{
                                 if redaction::is_outbound_report_method(&req.method) {
@@ -2344,18 +2437,60 @@ async fn serve<'a>(
                         }
                     }
                     Some("storage_sync") if matches!(msg["op"].as_str(), Some("set" | "remove" | "clear")) => {
-                        if !fixture
-                            && !npu_locked
-                            && let Some(storage_dir) = default_storage_dir()
-                        {
-                            let plugin_key = plugin_name.to_owned();
-                            let payload = msg.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = apply_storage_sync(&storage_dir, &plugin_key, &payload);
-                            });
+                        if !fixture && !npu_locked {
+                            if storage_tx.is_none()
+                                && let Some(storage_dir) = default_storage_dir()
+                            {
+                                let (tx, mut rx) = mpsc::channel::<Value>(64);
+                                let plugin_key = plugin_name.to_owned();
+                                tokio::spawn(async move {
+                                    while let Some(payload) = rx.recv().await {
+                                        let dir = storage_dir.clone();
+                                        let key = plugin_key.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            let _ = apply_storage_sync(&dir, &key, &payload);
+                                        })
+                                        .await;
+                                    }
+                                });
+                                storage_tx = Some(tx);
+                            }
+                            if let Some(tx) = &storage_tx {
+                                let _ = tx.try_send(msg);
+                            }
                         }
                     }
+                    Some("error") => {
+                        let raw = msg["message"].as_str().unwrap_or("");
+                        let redacted = redaction::redact_log_text(raw);
+                        tracing::warn!(
+                            plugin = %plugin_name,
+                            message = %redacted,
+                            "decky plugin reported fatal JS error"
+                        );
+                        teardown_view(
+                            &mut fence,
+                            &view_gen,
+                            &mut calls,
+                            &mut call_ids,
+                            &mut call_gens,
+                            &mut approvals,
+                            &mut grant_meta,
+                            &mut grant_ops,
+                            &mut session_grants,
+                            &mut requests,
+                            client,
+                        );
+                        return Err(Fault::Renderer);
+                    }
                     _=>{
+                        let msg_type = msg["type"].as_str().unwrap_or("<non-string>");
+                        let redacted_type = redaction::redact_log_text(msg_type);
+                        tracing::warn!(
+                            plugin = %plugin_name,
+                            msg_type = %redacted_type,
+                            "decky plugin sent unexpected renderer message"
+                        );
                         teardown_view(
                             &mut fence,
                             &view_gen,
@@ -3633,6 +3768,23 @@ mod tests {
             &json!({"type": "storage_sync", "op": "set", "key": "huge", "value": "x".repeat(MAX_STORAGE_BYTES + 16)})
         ));
         assert!(load_plugin_storage(&dir, plugin).is_empty());
+
+        // Legacy/JS `"val"` field is accepted alongside `"value"`, and 512-byte keys are allowed.
+        let long_key = "k".repeat(512);
+        assert!(apply_storage_sync(
+            &dir,
+            plugin,
+            &json!({"type": "storage_sync", "op": "set", "key": long_key, "val": "clash-config"})
+        ));
+        let loaded_val = load_plugin_storage(&dir, plugin);
+        assert_eq!(loaded_val.get(&long_key), Some(&json!("clash-config")));
+
+        // Key > 512 bytes is rejected.
+        assert!(!apply_storage_sync(
+            &dir,
+            plugin,
+            &json!({"type": "storage_sync", "op": "set", "key": "k".repeat(513), "val": "nope"})
+        ));
     }
 
     #[test]

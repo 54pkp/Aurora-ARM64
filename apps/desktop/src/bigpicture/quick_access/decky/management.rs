@@ -750,6 +750,7 @@ impl Grants {
 pub(super) fn apply_to_picker(local: &mut Inventory, state: &manage::Snapshot, saved_order: &[String]) {
     let entries = state.plugins();
     local.version = Some(state.loader_version().to_owned());
+    let mut hidden_count = 0usize;
     local.plugins.retain_mut(|plugin| {
         let entry = entries.iter().find(|p| p.name == plugin.name);
         plugin.loaded_version = entry.and_then(|p| p.version.clone());
@@ -758,8 +759,14 @@ pub(super) fn apply_to_picker(local: &mut Inventory, state: &manage::Snapshot, s
             Some(p) if p.disabled => Status::Disabled,
             Some(_) => Status::Loaded,
         };
-        !entry.is_some_and(|p| p.hidden)
+        if entry.is_some_and(|p| p.hidden) {
+            hidden_count += 1;
+            false
+        } else {
+            true
+        }
     });
+    local.hidden_count = hidden_count;
     if !state.alphabetical() && !saved_order.is_empty() {
         local.apply_order(saved_order);
     } else {

@@ -47,11 +47,61 @@ struct App<'a> {
     app_type: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     installed: Option<bool>,
-    // Only the known empty value is representable, never a user's arguments.
+    // Sanitized Aurora-local launch options only; credential-bearing or
+    // control-character strings are omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
-    launch_options: Option<&'static str>,
+    launch_options: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     global_compat_tools: Option<bool>,
+}
+
+const MAX_LAUNCH_OPTIONS_BYTES: usize = 2048;
+
+/// Sanitize an Aurora-local launch-options string so plugins (e.g. LSFG-VK,
+/// Vela, Armada Control) can read safe launch wrappers (`lsfg %command%`,
+/// `MANGOHUD=1 %command%`) while credentials, control/bidi characters, and
+/// `/run/vela-npu/power` paths are never exposed.
+pub(super) fn sanitize_launch_options(raw: &str) -> Option<&str> {
+    if raw.len() > MAX_LAUNCH_OPTIONS_BYTES {
+        return None;
+    }
+    if raw.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}'
+            )
+    }) {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    for sensitive in [
+        "--login=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "authorization:",
+        "bearer ",
+        "refresh_token",
+        "access_token",
+        "sessionid",
+        " -token ",
+        " -password ",
+        " -auth ",
+        "/run/vela-npu/power",
+    ] {
+        if lower.contains(sensitive) {
+            return None;
+        }
+    }
+    Some(raw)
 }
 
 type Catalog<'a> = BTreeMap<AppId, App<'a>>;
@@ -173,7 +223,7 @@ fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local:
                     display_name,
                     app_type,
                     installed,
-                    launch_options: library.empty_user_launch_options(id).then_some(""),
+                    launch_options: sanitize_launch_options(library.game_launch_options(id)),
                     global_compat_tools: (installed == Some(true) && windows_only(&app.launch)).then_some(true),
                 },
             );
@@ -190,7 +240,7 @@ fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local:
                     display_name,
                     app_type: Some(GAME),
                     installed: install_state(game.state),
-                    launch_options: library.empty_user_launch_options(id).then_some(""),
+                    launch_options: sanitize_launch_options(library.game_launch_options(id)),
                     global_compat_tools: None,
                 },
             );
@@ -1800,5 +1850,27 @@ mod tests {
             "loginStore": {"m_strAccountName": "leaked", "m_steamid": "76561198000054321"}
         });
         assert!(!scope_out.matches_snapshot(&leaked_login_store));
+    }
+
+    #[test]
+    fn sanitize_launch_options_allows_safe_wrappers_and_blocks_secrets() {
+        assert_eq!(sanitize_launch_options(""), Some(""));
+        assert_eq!(sanitize_launch_options("lsfg %command%"), Some("lsfg %command%"));
+        assert_eq!(
+            sanitize_launch_options("MANGOHUD=1 PROTON_ENABLE_NVAPI=1 %command%"),
+            Some("MANGOHUD=1 PROTON_ENABLE_NVAPI=1 %command%")
+        );
+        for blocked in [
+            "--login=secret %command%",
+            "PASSWORD=hunter2 %command%",
+            "token=abc %command%",
+            "Authorization: Bearer xyz",
+            "echo 1 > /run/vela-npu/power/mode",
+            "bad\nline",
+            "bidi\u{202e}spoof",
+        ] {
+            assert_eq!(sanitize_launch_options(blocked), None, "should block {blocked}");
+        }
+        assert_eq!(sanitize_launch_options(&"a".repeat(MAX_LAUNCH_OPTIONS_BYTES + 1)), None);
     }
 }

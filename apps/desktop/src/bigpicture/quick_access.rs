@@ -411,7 +411,7 @@ impl QuickAccess {
 
     pub fn close(&mut self, now: f64) {
         #[cfg(target_os = "linux")]
-        self.decky.cancel();
+        self.decky.pause_or_cancel();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.controls.cancel();
         self.perf_status.leave();
@@ -519,9 +519,13 @@ impl QuickAccess {
     fn leave_current_section(&mut self) {
         #[cfg(target_os = "linux")]
         if !self.help_active && self.section == Section::Decky {
-            // Leave every nested page on a section switch. B still goes back one level.
-            while self.decky.back(&mut self.sections[self.section.index()]) {}
-            self.decky.cancel();
+            if self.decky.has_always_render_host() {
+                self.decky.pause_or_cancel();
+            } else {
+                // Leave every nested page on a section switch. B still goes back one level.
+                while self.decky.back(&mut self.sections[self.section.index()]) {}
+                self.decky.cancel();
+            }
         }
         if !self.help_active && self.section == Section::Performance {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2323,7 +2327,7 @@ fn performance_rows(
             precompile,
         ) {
             client::shaders::set_precompile(!precompile);
-            client::apply_steam_prefs();
+            let _ = f.app._rt.spawn_blocking(client::apply_steam_prefs);
             play_sound(bp, f, Cue::Confirm);
             rows.ui.ctx().request_repaint();
         }
