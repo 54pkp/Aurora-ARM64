@@ -10,14 +10,59 @@ use crate::bigpicture::{Playback, input::Press};
 use super::pad_details::{addressable, controller_label, is_sysfs};
 use client::pads::emulation::EmulatedDevice;
 use client::pads::gyro::{
-    CalibrationState, GyroBehavior, GyroCalibrator, check_controller_imu,
+    CalibrationSampleOutcome, CalibrationState, GyroBias, GyroBehavior, GyroCalibrator,
+    check_controller_imu,
 };
 use client::{DetectedController, DetectionSnapshot, LiveInput, PadCalibration};
 use egui::{Context, Id, Ui};
 use i18n::t;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use ui::{Theme, icons};
+
+const GYRO_BIAS_FILENAME: &str = "gyro_bias.json";
+
+fn gyro_bias_path() -> PathBuf {
+    client::store::config_dir().join(GYRO_BIAS_FILENAME)
+}
+
+fn load_gyro_bias_from_path(path: &Path) -> GyroBias {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return GyroBias::default();
+    };
+    if !meta.file_type().is_file() || meta.len() > 16 * 1024 {
+        return GyroBias::default();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<GyroBias>(&raw).ok())
+        .map(GyroBias::sanitized)
+        .unwrap_or_default()
+}
+
+fn save_gyro_bias_to_path(path: &Path, bias: GyroBias) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&bias.sanitized())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn load_gyro_bias() -> GyroBias {
+    load_gyro_bias_from_path(&gyro_bias_path())
+}
+
+fn save_gyro_bias(bias: GyroBias) {
+    let _ = save_gyro_bias_to_path(&gyro_bias_path(), bias);
+}
+
+fn controller_target_metadata(pad: &DetectedController) -> Option<Vec<String>> {
+    infer_virtual_target(pad).map(|target| vec![target.inputplumber_target_id().to_string()])
+}
 
 fn zh(en: &'static str, zh_cn: &'static str) -> &'static str {
     if i18n::language() == i18n::Lang::SimplifiedChinese { zh_cn } else { en }
@@ -145,7 +190,7 @@ impl Default for GyroUiState {
     fn default() -> Self {
         Self {
             behavior: GyroBehavior::Off,
-            calibrator: GyroCalibrator::new(false),
+            calibrator: GyroCalibrator::with_prior_bias(false, load_gyro_bias()),
         }
     }
 }
@@ -674,7 +719,7 @@ impl Test {
             leaving: false,
             quiet_since: None,
             calibration: client::controller_settings().calibration.clamped(),
-            gyro_calibrator: GyroCalibrator::new(has_gyro),
+            gyro_calibrator: GyroCalibrator::with_prior_bias(has_gyro, load_gyro_bias()),
         }
     }
 
@@ -778,7 +823,8 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
         .iter()
         .find(|pad| addressable(&devices.controllers, pad))
     {
-        out.push(gyro_calibration_row(primary, None));
+        let active_targets = controller_target_metadata(primary);
+        out.push(gyro_calibration_row(primary, active_targets.as_deref()));
     }
     out
 }
@@ -825,7 +871,15 @@ pub(in crate::bigpicture) fn input_test(
         if live.has_motion && test.pad.has_gyro {
             test.gyro_calibrator.set_has_imu(true);
             if matches!(test.gyro_calibrator.state(), CalibrationState::Sampling { .. }) {
-                let _ = test.gyro_calibrator.push_sample(live.gyro);
+                if let Ok(CalibrationSampleOutcome::Completed(bias)) =
+                    test.gyro_calibrator.push_sample(live.gyro)
+                {
+                    save_gyro_bias(bias);
+                    if let Ok(mut st) = gyro_ui_state().lock() {
+                        st.calibrator = GyroCalibrator::with_prior_bias(true, bias);
+                    }
+                }
+                ui.ctx().request_repaint();
             }
         } else {
             test.gyro_calibrator.set_has_imu(false);
@@ -834,9 +888,23 @@ pub(in crate::bigpicture) fn input_test(
     let now = Instant::now();
     let back_key = presses.iter().any(|(p, key)| *p == Press::B && *key);
     test.leaving |= view.exit || back_key;
+    let can_calibrate = test.pad.has_gyro && !test.leaving;
+    let gyro_ui = Some(display::GyroCalUi {
+        state: test.gyro_calibrator.state(),
+        progress: test.gyro_calibrator.progress(),
+        bias: test.gyro_calibrator.bias(),
+        can_calibrate,
+    });
     // Only the reader can confirm that Back stayed down. A repaint
     // after a stalled or disconnected sample is not a fresh observation.
-    let clicked = display::draw(ui, theme, s, &test.pad, &view, test.calibration, test.leaving, swap);
+    let (clicked, calibrate_clicked) =
+        display::draw_with_gyro(ui, theme, s, &test.pad, &view, test.calibration, test.leaving, swap, gyro_ui);
+    if calibrate_clicked && can_calibrate {
+        test.gyro_calibrator.set_has_imu(true);
+        if test.gyro_calibrator.start().is_ok() {
+            ui.ctx().request_repaint();
+        }
+    }
     test.leaving |= clicked;
     // Drain the launcher queue and key/pointer releases. The host reader
     // suppresses held controls individually until neutral, so a drifting
@@ -1288,5 +1356,48 @@ mod selection_tests {
             _ => None,
         });
         assert!(gyro_row.is_some_and(|n| n.contains("xbox-series")));
+    }
+
+    #[test]
+    fn gyro_calibration_transitions_idle_sampling_completed_and_persists_bias() {
+        let mut cal = GyroCalibrator::with_params(true, 4, 15.0);
+        assert_eq!(cal.state(), CalibrationState::Idle);
+        cal.start().expect("start calibration");
+        assert!(matches!(
+            cal.state(),
+            CalibrationState::Sampling {
+                collected: 0,
+                target: 4,
+                ..
+            }
+        ));
+        let mut final_bias = None;
+        for sample in [
+            [0.2_f32, -0.4, 0.1],
+            [0.4_f32, -0.2, 0.3],
+            [0.3_f32, -0.3, 0.2],
+            [0.3_f32, -0.3, 0.2],
+        ] {
+            if let Ok(CalibrationSampleOutcome::Completed(bias)) = cal.push_sample(sample) {
+                final_bias = Some(bias);
+            }
+        }
+        assert_eq!(cal.state(), CalibrationState::Completed);
+        let bias = final_bias.expect("calibration should complete");
+        assert!(bias.calibrated);
+        assert!((bias.offset_deg_s[0] - 0.3).abs() < 0.01);
+        assert!((bias.offset_deg_s[1] + 0.3).abs() < 0.01);
+        assert!((bias.offset_deg_s[2] - 0.2).abs() < 0.01);
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("aurora-gyro-bias-test-{unique}"));
+        let path = dir.join(GYRO_BIAS_FILENAME);
+        save_gyro_bias_to_path(&path, bias).expect("save gyro bias");
+        let loaded = load_gyro_bias_from_path(&path);
+        assert_eq!(loaded, bias);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

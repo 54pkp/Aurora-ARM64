@@ -13,8 +13,8 @@ use super::focus::{Dir, Place};
 use super::steam_skin_settings;
 use super::steam_skin_switch::{ActiveSkin, SkinPreferenceStore};
 use super::system::{
-    audio_mixer, color_adjust, display_ergonomics, dock_profile, family_pin, hardware_info,
-    net_diag,
+    accessibility, audio_mixer, bluez_manager, clock_recovery, color_adjust, display_ergonomics,
+    dock_profile, family_pin, hardware_info, net_diag, notif_rules, panel_refresh,
     power::{ConfirmContext, ConfirmFocus, ConfirmModal, DestructiveAction, active_download_id},
     wifi_clock,
 };
@@ -35,6 +35,166 @@ struct StorageEntry {
     path: PathBuf,
     free_bytes: Option<u64>,
     summary: local::ContentSummary,
+    breakdown: local::storage_breakdown::LibraryStorageBreakdown,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HardwareProbeSnapshot {
+    system: hardware_info::OdinSystemSummary,
+    battery: hardware_info::BatteryHealthTelemetry,
+    npu: hardware_info::ReadOnlyNpuSummary,
+}
+
+#[derive(Clone, Debug)]
+struct ClockDiagSnapshot {
+    timedatectl: Option<net_diag::TimedatectlInfo>,
+    chrony: Option<net_diag::ChronyTrackingInfo>,
+    http_utc: Option<u64>,
+    status: clock_recovery::ClockRecoveryStatus,
+    checked_unix: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BluetoothProbeSnapshot {
+    adapter: bluez_manager::BluetoothAdapterState,
+    rfkill: Vec<bluez_manager::RfkillEntry>,
+    devices: Vec<bluez_manager::BluetoothDeviceInfo>,
+    available: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct DisplayColorPersist {
+    color_settings: color_adjust::DisplayColorSettings,
+    night_mode: display_ergonomics::NightModeConfig,
+}
+
+const DISPLAY_COLOR_FILENAME: &str = "display-color.json";
+const AUDIO_PREFS_FILENAME: &str = "audio_prefs.json";
+const ACCESSIBILITY_FILENAME: &str = "accessibility.json";
+const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
+
+fn load_display_color_from_path(path: &std::path::Path) -> DisplayColorPersist {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return DisplayColorPersist::default();
+    };
+    if !meta.file_type().is_file() || meta.len() > 64 * 1024 {
+        return DisplayColorPersist::default();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<DisplayColorPersist>(&raw).ok())
+        .map(|mut p| {
+            p.color_settings = p.color_settings.sanitized();
+            p.night_mode.color_temp_kelvin =
+                display_ergonomics::clamp_color_temp_kelvin(p.night_mode.color_temp_kelvin);
+            p
+        })
+        .unwrap_or_default()
+}
+
+fn save_display_color_to_path(
+    path: &std::path::Path,
+    data: &DisplayColorPersist,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let clean = DisplayColorPersist {
+        color_settings: data.color_settings.sanitized(),
+        night_mode: display_ergonomics::NightModeConfig {
+            color_temp_kelvin: display_ergonomics::clamp_color_temp_kelvin(
+                data.night_mode.color_temp_kelvin,
+            ),
+            ..data.night_mode
+        },
+    };
+    let json = serde_json::to_string_pretty(&clean)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn save_json_atomic(path: &std::path::Path, json: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn load_audio_prefs_from_disk() -> audio_mixer::AudioUiPrefs {
+    let path = client::store::config_dir().join(AUDIO_PREFS_FILENAME);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| audio_mixer::AudioUiPrefs::from_json_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_audio_prefs_to_disk(prefs: &audio_mixer::AudioUiPrefs) {
+    let path = client::store::config_dir().join(AUDIO_PREFS_FILENAME);
+    if let Ok(json) = prefs.to_json_string() {
+        let _ = save_json_atomic(&path, &json);
+    }
+}
+
+fn load_accessibility_from_disk() -> accessibility::AccessibilityConfig {
+    let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| accessibility::AccessibilityConfig::from_json(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_accessibility_to_disk(cfg: &accessibility::AccessibilityConfig) {
+    let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
+    if let Ok(json) = cfg.to_json_pretty() {
+        let _ = save_json_atomic(&path, &json);
+    }
+}
+
+fn load_notif_policy_from_disk() -> notif_rules::NotificationPolicy {
+    let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<notif_rules::NotificationPolicy>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_notif_policy_to_disk(policy: &notif_rules::NotificationPolicy) {
+    let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
+    if let Ok(json) = serde_json::to_string_pretty(policy) {
+        let _ = save_json_atomic(&path, &json);
+    }
+}
+
+fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &egui::Context) {
+    if settings.color_loaded {
+        return;
+    }
+    settings.color_loaded = true;
+    let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
+    let loaded = load_display_color_from_path(&path);
+    settings.color_engine.settings = loaded.color_settings;
+    settings.night_mode = loaded.night_mode;
+    settings.display_temp_k = Some(loaded.color_settings.temperature_k);
+    let eng = settings.color_engine;
+    let nm = settings.night_mode;
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::unique("aurora_display_color_engine"), eng);
+        d.insert_temp(Id::unique("aurora_night_mode_config"), nm);
+    });
+}
+
+fn persist_display_color(settings: &SettingsState) {
+    let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
+    let data = DisplayColorPersist {
+        color_settings: settings.color_engine.settings,
+        night_mode: settings.night_mode,
+    };
+    let _ = save_display_color_to_path(&path, &data);
 }
 
 /// What Big Picture's settings remember while open (including cached probes).
@@ -81,22 +241,45 @@ pub struct SettingsState {
     skin_loaded: bool,
     /// Stage 2: Display color adjustment (Vibrancy, Color Temp, Presets, HDR guard).
     color_engine: color_adjust::DisplayColorEngine,
+    color_loaded: bool,
     /// UI-selected color temperature in Kelvin (`2700..=9300 K`, default `6500 K`).
     display_temp_k: Option<u32>,
     /// Stage 2: Night Mode schedule and warmth configuration.
     night_mode: display_ergonomics::NightModeConfig,
+    /// Stage 2: Odin 3 60/120Hz panel refresh & calibration status.
+    panel_refresh_rate: Option<panel_refresh::OdinRefreshRate>,
+    panel_cal_cache: Option<(Instant, Option<panel_refresh::PanelCalibrationStatus>)>,
+    panel_cal_rx: Option<std::sync::mpsc::Receiver<Option<panel_refresh::PanelCalibrationStatus>>>,
+    /// Stage 2: Accessibility & Notification policy.
+    accessibility_cfg: accessibility::AccessibilityConfig,
+    accessibility_loaded: bool,
+    notif_policy: notif_rules::NotificationPolicy,
+    notif_policy_loaded: bool,
     /// Stage 2: Docked / Handheld external display profile state machine.
     dock_machine: Option<dock_profile::DockStateMachine>,
-    /// Stage 2: Cold-boot clock sync guard (`clock_anchor.json`).
+    /// Stage 2: Cold-boot clock sync guard (`clock_anchor.json`) & async diagnostic probe.
     clock_guard: Option<wifi_clock::ClockGuard>,
     clock_guard_loaded: bool,
-    /// Stage 2: Audio mixer UI preferences & device selection state.
+    clock_probe: Option<(Instant, ClockDiagSnapshot)>,
+    clock_rx: Option<std::sync::mpsc::Receiver<ClockDiagSnapshot>>,
+    /// Stage 2: Strictly read-only Hardware / NPU / Battery async telemetry probe.
+    hw_probe: Option<(Instant, HardwareProbeSnapshot)>,
+    hw_rx: Option<std::sync::mpsc::Receiver<HardwareProbeSnapshot>>,
+    /// Stage 2: Audio mixer UI preferences, live wpctl snapshot & device selection state.
     audio_prefs: audio_mixer::AudioUiPrefs,
+    audio_prefs_loaded: bool,
+    audio_snapshot: Option<(Instant, audio_mixer::WpctlStatusSnapshot)>,
+    audio_rx: Option<std::sync::mpsc::Receiver<audio_mixer::WpctlStatusSnapshot>>,
     audio_output_idx: usize,
     audio_input_muted: bool,
     audio_input_gain_pct: Option<u8>,
+    /// Stage 2: BlueZ Bluetooth async snapshot (SSH-safe hci*-only).
+    bt_cache: Option<(Instant, BluetoothProbeSnapshot)>,
+    bt_rx: Option<std::sync::mpsc::Receiver<BluetoothProbeSnapshot>>,
     /// Stage 2: Family View / Lock Screen PIN controller.
     pin_controller: Option<family_pin::PinLockController>,
+    /// P-P1-4: Async picture cache clear in flight.
+    cache_clearing: bool,
 }
 
 impl SettingsState {
@@ -130,6 +313,7 @@ impl SettingsState {
         ctx: &egui::Context,
         clock_hm: &str,
     ) -> super::color_pass::ColorPassPlan {
+        ensure_display_color_loaded(self, ctx);
         if let Some(cfg) = ctx.data(|d| {
             d.get_temp::<display_ergonomics::NightModeConfig>(Id::unique("aurora_night_mode_config"))
         }) && cfg != self.night_mode
@@ -225,6 +409,22 @@ pub(super) const DISPLAY: usize = 10;
 pub(super) const AUDIO: usize = 12;
 #[cfg(not(target_os = "linux"))]
 pub(super) const AUDIO: usize = 11;
+#[cfg(target_os = "linux")]
+pub(super) const BLUETOOTH: usize = 13;
+#[cfg(not(target_os = "linux"))]
+pub(super) const BLUETOOTH: usize = 12;
+#[cfg(target_os = "linux")]
+pub(super) const INTERNET: usize = 14;
+#[cfg(not(target_os = "linux"))]
+pub(super) const INTERNET: usize = 13;
+#[cfg(target_os = "linux")]
+pub(super) const POWER: usize = 15;
+#[cfg(not(target_os = "linux"))]
+pub(super) const POWER: usize = 14;
+#[cfg(target_os = "linux")]
+pub(super) const SECURITY: usize = 16;
+#[cfg(not(target_os = "linux"))]
+pub(super) const SECURITY: usize = 15;
 
 const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
 const DISPLAY_VIBRANCY_STEPS: [f32; 16] = [
@@ -419,6 +619,15 @@ enum Row {
         label: String,
         value: String,
     },
+    StorageBar {
+        label: String,
+        detail: String,
+        segments: Vec<(f32, Color32)>,
+    },
+    ColorPreview {
+        params: super::color_pass::DisplayColorParams,
+        hdr_bypass: bool,
+    },
 }
 
 fn toggle(key: impl Into<String>, label: &str, note: &str, on: bool, a: Act) -> Row {
@@ -544,7 +753,7 @@ pub(crate) fn choice_value_max_width(row_width: f32, s: f32) -> f32 {
 /// Chinese labels and descriptions never clip or truncate at 150% scale.
 pub(crate) fn compute_row_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 {
     let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-    let min_h = if has_note { 98.0 } else { 76.0 } * s;
+    let min_h = (if has_note { 98.0 } else { 76.0 } * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
     let content_h = if has_note {
         16.0 * s + label_h + 6.0 * s + note_h + 16.0 * s
     } else {
@@ -676,7 +885,11 @@ fn sections() -> Vec<(&'static str, &'static str)> {
     list.push((icons::WINDOWS, t!("Compatibility")));
     list.push((icons::INFO, t!("System")));
     list.push((icons::MONITOR, t!("Display")));
-    list.push((icons::SPEAKER_HIGH, bi("Audio", "音频")));
+    list.push((icons::SPEAKER_HIGH, t!("Audio")));
+    list.push((icons::LINK, t!("Bluetooth")));
+    list.push((icons::GLOBE, t!("Internet")));
+    list.push((icons::POWER, t!("Power")));
+    list.push((icons::SHIELD, t!("Security")));
     list
 }
 
@@ -765,10 +978,17 @@ fn start_storage_probe(
     f.app._rt.spawn_blocking(move || {
         let entries = summaries
             .into_iter()
-            .map(|(path, summary)| StorageEntry {
-                free_bytes: local::manage::available_space(&path),
-                path,
-                summary,
+            .map(|(path, summary)| {
+                let breakdown = local::storage_breakdown::library_storage_breakdown(&path);
+                let free_bytes = breakdown
+                    .free_space_bytes
+                    .or_else(|| local::manage::available_space(&path));
+                StorageEntry {
+                    free_bytes,
+                    path,
+                    summary,
+                    breakdown,
+                }
             })
             .collect();
         let cache = crate::image_cache::size();
@@ -776,6 +996,346 @@ fn start_storage_probe(
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     rx
+}
+
+fn start_panel_cal_probe(
+    f: &Frame,
+    ctx: egui::Context,
+) -> std::sync::mpsc::Receiver<Option<panel_refresh::PanelCalibrationStatus>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app._rt.spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let status = panel_refresh::query_panel_calibration_status().ok();
+        #[cfg(not(target_os = "linux"))]
+        let status = None;
+        let _ = tx.send(status);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRate) {
+    #[cfg(target_os = "linux")]
+    {
+        use panel_refresh::RefreshApplier as _;
+        f.app._rt.spawn_blocking(move || {
+            let mut applier = panel_refresh::SwayRefreshApplier::odin3();
+            let _ = applier.apply_rate(rate);
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (f, rate);
+    }
+}
+
+fn start_audio_probe(
+    f: &Frame,
+    ctx: egui::Context,
+) -> std::sync::mpsc::Receiver<audio_mixer::WpctlStatusSnapshot> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app._rt.spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let snap = std::process::Command::new("wpctl")
+            .arg("status")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|raw| audio_mixer::parse_wpctl_status(&raw))
+            .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let snap = audio_mixer::WpctlStatusSnapshot::default();
+        let _ = tx.send(snap);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+fn spawn_wpctl_or_pactl(f: &Frame, cmd: Result<audio_mixer::ArgvCommand, audio_mixer::AudioCommandError>, wpctl_args: Option<Vec<String>>) {
+    #[cfg(target_os = "linux")]
+    {
+        f.app._rt.spawn_blocking(move || {
+            if let Some(args) = wpctl_args {
+                let ok = std::process::Command::new("wpctl")
+                    .args(&args)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if ok {
+                    return;
+                }
+            }
+            if let Ok(argv) = cmd {
+                let _ = std::process::Command::new(&argv.program)
+                    .args(&argv.args)
+                    .status();
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (f, cmd, wpctl_args);
+    }
+}
+
+/// Strictly read-only hardware/battery/NPU telemetry probe (NEVER writes to `/run/vela-npu/power/`).
+fn start_hardware_probe(
+    f: &Frame,
+    ctx: egui::Context,
+) -> std::sync::mpsc::Receiver<HardwareProbeSnapshot> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app._rt.spawn_blocking(move || {
+        let mut snap = HardwareProbeSnapshot::default();
+        snap.system.aurora_build = env!("CARGO_PKG_VERSION").to_owned();
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(os_rel) = std::fs::read_to_string("/etc/os-release") {
+                let (name, ver) = hardware_info::OdinSystemSummary::parse_os_release(&os_rel);
+                if let Some(n) = name {
+                    snap.system.os_name = n;
+                }
+                if let Some(v) = ver {
+                    snap.system.os_version = v;
+                }
+            }
+            if let Ok(rel) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+                snap.system.kernel_release = rel.trim().to_owned();
+            }
+            snap.system.desktop_compositor = std::env::var("XDG_CURRENT_DESKTOP")
+                .or_else(|_| std::env::var("WAYLAND_DISPLAY"))
+                .unwrap_or_else(|_| "Sway".to_owned());
+            if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+                for entry in entries.flatten() {
+                    let uevent_path = entry.path().join("uevent");
+                    if let Ok(raw) = std::fs::read_to_string(&uevent_path)
+                        && raw.contains("POWER_SUPPLY_TYPE=Battery")
+                    {
+                        snap.battery = hardware_info::parse_power_supply_uevent(&raw);
+                        break;
+                    }
+                }
+            }
+            // Strictly read-only NPU telemetry inspection.
+            let svc_state = std::process::Command::new("systemctl")
+                .args(["is-active", hardware_info::ODIN3_NPU_SERVICE_NAME])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .unwrap_or_default();
+            let npu_dir = std::path::Path::new(hardware_info::ODIN3_NPU_RUNTIME_DIR);
+            let preset = std::fs::read_to_string(npu_dir.join("preset"))
+                .or_else(|_| std::fs::read_to_string(npu_dir.join("profile")))
+                .unwrap_or_default();
+            let hmx = std::fs::read_to_string(npu_dir.join("hmx_temp")).ok();
+            let hvx = std::fs::read_to_string(npu_dir.join("hvx_temp")).ok();
+            let ddr = std::fs::read_to_string(npu_dir.join("ddr_temp")).ok();
+            snap.npu = hardware_info::ReadOnlyNpuSummary::parse_read_only(
+                &svc_state,
+                &preset,
+                hmx.as_deref(),
+                hvx.as_deref(),
+                ddr.as_deref(),
+            );
+        }
+        debug_assert!(snap.npu.is_read_only());
+        let _ = tx.send(snap);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+fn probe_plain_http_date_utc(cfg: &clock_recovery::PlainHttpDateProbeConfig) -> Option<u64> {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpStream, ToSocketAddrs as _};
+    if !cfg.is_valid() {
+        return None;
+    }
+    for url in &cfg.endpoints {
+        let Some(rest) = url.strip_prefix("http://") else {
+            continue;
+        };
+        let (host_port, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        let addr_str = if host_port.contains(':') {
+            host_port.to_owned()
+        } else {
+            format!("{host_port}:80")
+        };
+        let Ok(mut addrs) = addr_str.to_socket_addrs() else {
+            continue;
+        };
+        let Some(addr) = addrs.next() else {
+            continue;
+        };
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, cfg.timeout) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(cfg.timeout));
+        let _ = stream.set_write_timeout(Some(cfg.timeout));
+        let req = format!("HEAD {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(req.as_bytes()).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 2048];
+        if let Ok(n) = stream.read(&mut buf)
+            && n > 0
+            && let Ok(text) = std::str::from_utf8(&buf[..n])
+            && let Some(utc) = clock_recovery::parse_http_response_date_header(text)
+        {
+            return Some(utc);
+        }
+    }
+    None
+}
+
+fn start_clock_diag_probe(
+    f: &Frame,
+    ctx: egui::Context,
+    anchor_secs: Option<u64>,
+) -> std::sync::mpsc::Receiver<ClockDiagSnapshot> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app._rt.spawn_blocking(move || {
+        let now_unix = net_diag::current_unix_secs().unwrap_or(0);
+        #[cfg(target_os = "linux")]
+        let timedatectl = std::process::Command::new("timedatectl")
+            .arg("show")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| net_diag::parse_timedatectl_show(&s));
+        #[cfg(not(target_os = "linux"))]
+        let timedatectl: Option<net_diag::TimedatectlInfo> = None;
+
+        #[cfg(target_os = "linux")]
+        let chrony = std::process::Command::new("chronyc")
+            .arg("tracking")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| net_diag::parse_chronyc_tracking(&s));
+        #[cfg(not(target_os = "linux"))]
+        let chrony: Option<net_diag::ChronyTrackingInfo> = None;
+
+        let http_cfg = clock_recovery::PlainHttpDateProbeConfig::default();
+        let http_utc = probe_plain_http_date_utc(&http_cfg);
+        let status = if let Some(net_utc) = http_utc {
+            clock_recovery::assess_http_date_skew(
+                now_unix,
+                net_utc,
+                clock_recovery::DEFAULT_CLOCK_SKEW_THRESHOLD_SECS,
+            )
+        } else if let Some(anchor) = anchor_secs {
+            clock_recovery::detect_cold_boot_epoch(
+                now_unix,
+                anchor,
+                clock_recovery::DEFAULT_CLOCK_SKEW_THRESHOLD_SECS,
+            )
+        } else {
+            clock_recovery::ClockRecoveryStatus::Synced
+        };
+
+        let _ = tx.send(ClockDiagSnapshot {
+            timedatectl,
+            chrony,
+            http_utc,
+            status,
+            checked_unix: now_unix,
+        });
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+fn start_bluetooth_probe(
+    f: &Frame,
+    ctx: egui::Context,
+) -> std::sync::mpsc::Receiver<BluetoothProbeSnapshot> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app._rt.spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let snap = {
+            let show_out = std::process::Command::new("bluetoothctl")
+                .arg("show")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok());
+            let mut adapter = show_out
+                .as_deref()
+                .and_then(bluez_manager::parse_bluetoothctl_show)
+                .unwrap_or_default();
+            let rfkill = std::process::Command::new("rfkill")
+                .arg("list")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|raw| bluez_manager::parse_rfkill_list(&raw))
+                .unwrap_or_default();
+            bluez_manager::apply_bluetooth_rfkill(&mut adapter, &rfkill);
+            let mut devices = std::process::Command::new("bluetoothctl")
+                .arg("devices")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|raw| bluez_manager::parse_bluetoothctl_devices(&raw))
+                .unwrap_or_default();
+            for dev in &mut devices {
+                if let Ok(out) = std::process::Command::new("bluetoothctl")
+                    .args(["info", &dev.mac])
+                    .output()
+                    && out.status.success()
+                    && let Ok(text) = String::from_utf8(out.stdout)
+                    && let Some(detailed) = bluez_manager::parse_bluetoothctl_info(&text)
+                {
+                    *dev = detailed;
+                }
+            }
+            devices.sort_by(bluez_manager::cmp_devices_for_game_mode);
+            BluetoothProbeSnapshot {
+                adapter,
+                rfkill,
+                devices,
+                available: show_out.is_some(),
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let snap = BluetoothProbeSnapshot::default();
+        let _ = tx.send(snap);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+/// Execute validated SSH-safe Bluetooth-only commands (`hci*` / `bluetoothctl` only; NEVER `wlan*` or `rfkill block all`).
+fn spawn_safe_bt_cmds(
+    f: &Frame,
+    ctx: egui::Context,
+    cmds: Vec<bluez_manager::ArgvCommand>,
+    rfkill_entries: Vec<bluez_manager::RfkillEntry>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        f.app._rt.spawn_blocking(move || {
+            for cmd in cmds {
+                if bluez_manager::validate_safe_radio_command(&cmd, &rfkill_entries).is_ok() {
+                    let _ = std::process::Command::new(&cmd.program)
+                        .args(&cmd.args)
+                        .status();
+                }
+            }
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (f, ctx, cmds, rfkill_entries);
+    }
 }
 
 fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
@@ -1007,6 +1567,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     Ok((entries, cache_size)) => {
                         bp.settings.storage_cache = Some((Instant::now(), entries, cache_size));
                         bp.settings.storage_rx = None;
+                        bp.settings.cache_clearing = false;
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         bp.settings.storage_rx = None;
@@ -1040,16 +1601,93 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     value: t!("None found").into(),
                 });
             } else {
-                for entry in entries {
-                    out.push(Row::Info {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let installed_games = &f.app.local.installations;
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let installed_games = &f.app.local.games;
+
+                for (drive_idx, entry) in entries.iter().enumerate() {
+                    let bd = &entry.breakdown;
+                    let drive_id = format!("drive-{drive_idx}");
+                    let drive_games: Vec<local::storage_ops::GameStorageEntry> = installed_games
+                        .iter()
+                        .filter(|g| g.library == entry.path)
+                        .map(|g| local::storage_ops::GameStorageEntry {
+                            app_id: g.app_id,
+                            name: g.name.clone(),
+                            drive_id: drive_id.clone(),
+                            base_bytes: g.size_on_disk,
+                            shader_cache_bytes: 0,
+                            compatdata_bytes: 0,
+                            workshop_bytes: 0,
+                            dlc_bytes: 0,
+                        })
+                        .collect();
+                    let drive_info = local::storage_ops::StorageDriveInfo {
+                        id: drive_id,
                         label: entry.path.display().to_string(),
-                        value: format_storage_detail(entry.summary, entry.free_bytes),
+                        mount_point: entry.path.clone(),
+                        kind: local::storage_ops::StorageDriveKind::InternalUfsNvme,
+                        total_bytes: bd.total_accounted_bytes(),
+                        available_bytes: entry.free_bytes.unwrap_or(0),
+                        writable: true,
+                        mounted: true,
+                        filesystem: String::new(),
+                    };
+                    let ops_summary = local::storage_ops::DriveStorageSummary::compute(&drive_info, &drive_games);
+                    let usage_pct = (ops_summary.usage_fraction() * 100.0).round() as u32;
+                    let segments = vec![
+                        (bd.category_fraction(bd.games_bytes), Color32::from_rgb(0x1a, 0x9f, 0xff)),
+                        (bd.category_fraction(bd.shader_cache_bytes), Color32::from_rgb(0xe5, 0xa9, 0x3c)),
+                        (bd.category_fraction(bd.compat_prefixes_bytes), Color32::from_rgb(0x8c, 0x6c, 0xf0)),
+                        (bd.category_fraction(bd.soundtracks_bytes), Color32::from_rgb(0x34, 0xc9, 0xa8)),
+                    ];
+                    let breakdown_detail = format!(
+                        "{} · {} ({usage_pct}%) · {} {} / {} {} / {} {}",
+                        format_storage_detail(entry.summary, entry.free_bytes),
+                        t!("Storage breakdown"),
+                        bi("Games", "游戏"),
+                        ui::bytes(bd.games_bytes),
+                        bi("Shaders", "着色器"),
+                        ui::bytes(bd.shader_cache_bytes),
+                        bi("Compatdata", "兼容层"),
+                        ui::bytes(bd.compat_prefixes_bytes),
+                    );
+                    out.push(Row::StorageBar {
+                        label: entry.path.display().to_string(),
+                        detail: breakdown_detail,
+                        segments,
+                    });
+                }
+
+                // Top installed games across libraries with direct Manage / Verify / Move access.
+                let mut top_games: Vec<&model::InstalledGame> = installed_games.iter().collect();
+                top_games.sort_by(|a, b| b.size_on_disk.cmp(&a.size_on_disk));
+                for game in top_games.into_iter().take(6) {
+                    let app_id = game.app_id;
+                    out.push(Row::Button {
+                        key: format!("storage-game-{app_id}"),
+                        icon: icons::DRIVES,
+                        label: format!(
+                            "{} · {} ({} / {})",
+                            game.name,
+                            ui::bytes(game.size_on_disk),
+                            t!("Manage"),
+                            t!("Move"),
+                        ),
+                        danger: false,
+                        checked: false,
+                        act: act(move |bp, f, _| bp.open(Page::GameManage(app_id), f.now)),
                     });
                 }
             }
             out.push(Row::Info {
                 label: t!("Picture cache").into(),
-                value: ui::bytes(cache_size),
+                value: if bp.settings.cache_clearing {
+                    bi("Clearing…", "正在清理…").into()
+                } else {
+                    ui::bytes(cache_size)
+                },
             });
             out.push(Row::Button {
                 key: "storage-clear-cache".into(),
@@ -1058,8 +1696,18 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 danger: false,
                 checked: false,
                 act: act(|bp, f, ctx| {
-                    crate::image_cache::clear(ctx);
+                    // P-P1-4: Drop GPU image references on UI thread and clear disk cache off-thread.
+                    ctx.forget_all_images();
+                    bp.settings.cache_clearing = true;
                     bp.settings.storage_cache = None;
+                    bp.settings.storage_rx = None;
+                    let wake = ctx.clone();
+                    f.app._rt.spawn_blocking(move || {
+                        let d = crate::image_cache::dir();
+                        let _ = std::fs::remove_dir_all(&d);
+                        let _ = std::fs::create_dir_all(&d);
+                        wake.request_repaint_of(egui::ViewportId::ROOT);
+                    });
                     f.actions.push(Action::Toast(t!("Picture cache cleared").into()));
                 }),
             });
@@ -1144,44 +1792,144 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             }
             out
         }
-        NOTIFICATIONS => vec![
-            toggle(
-                "notif-quiet",
-                t!("Do Not Disturb"),
-                t!("Pause chat, Steam and achievement pop-ups without changing the settings below."),
-                flags.do_not_disturb,
-                flag(|x| &mut x.do_not_disturb),
-            ),
-            toggle(
-                "notif-chat",
-                t!("New chat messages"),
-                t!("Show a pop-up when a friend messages you."),
-                flags.toast_messages,
-                flag(|x| &mut x.toast_messages),
-            ),
-            toggle(
-                "notif-hide-chat",
-                t!("Hide chat previews"),
-                t!("Hide names and messages in pop-ups. Notification history stays visible."),
-                flags.hide_chat_previews,
-                flag(|x| &mut x.hide_chat_previews),
-            ),
-            toggle(
-                "notif-steam",
-                t!("Steam notifications"),
-                t!("Show a pop-up for gifts, items, friend requests, sales and more."),
-                flags.toast_notifications,
-                flag(|x| &mut x.toast_notifications),
-            ),
-            Row::Button {
-                key: "notif-open-inbox".into(),
-                icon: icons::BELL,
-                label: t!("Open notifications").into(),
-                danger: false,
-                checked: false,
-                act: act(|bp, f, _| bp.open(Page::Notifications, f.now)),
-            },
-        ],
+        NOTIFICATIONS => {
+            if !bp.settings.notif_policy_loaded {
+                bp.settings.notif_policy_loaded = true;
+                bp.settings.notif_policy = load_notif_policy_from_disk();
+            }
+            const TOAST_CORNERS: [notif_rules::ToastCorner; 3] = [
+                notif_rules::ToastCorner::BottomRight,
+                notif_rules::ToastCorner::TopRight,
+                notif_rules::ToastCorner::BottomLeft,
+            ];
+            let corner = bp.settings.notif_policy.corner;
+            let corner_idx = TOAST_CORNERS.iter().position(|c| *c == corner).unwrap_or(0);
+            let corner_label = match corner {
+                notif_rules::ToastCorner::BottomRight => t!("Bottom right"),
+                notif_rules::ToastCorner::TopRight => t!("Top right"),
+                notif_rules::ToastCorner::BottomLeft => t!("Bottom left"),
+            };
+            let ach_rule = bp
+                .settings
+                .notif_policy
+                .rule_for(notif_rules::NotificationCategory::AchievementUnlocked);
+            let dl_rule = bp
+                .settings
+                .notif_policy
+                .rule_for(notif_rules::NotificationCategory::DownloadComplete);
+            vec![
+                toggle(
+                    "notif-quiet",
+                    t!("Do Not Disturb"),
+                    t!("Pause chat, Steam and achievement pop-ups without changing the settings below."),
+                    flags.do_not_disturb,
+                    flag(|x| &mut x.do_not_disturb),
+                ),
+                toggle(
+                    "notif-auto-dnd-ingame",
+                    bi("Auto Do Not Disturb in games", "游戏内自动开启免打扰"),
+                    bi(
+                        "Suppress non-critical pop-ups during gameplay (critical low-battery alerts still show).",
+                        "运行游戏时自动静音非关键弹窗（低电量安全提醒仍会显示）。",
+                    ),
+                    bp.settings.notif_policy.auto_dnd_in_game,
+                    act(|bp, _, _| {
+                        bp.settings.notif_policy.auto_dnd_in_game =
+                            !bp.settings.notif_policy.auto_dnd_in_game;
+                        save_notif_policy_to_disk(&bp.settings.notif_policy);
+                    }),
+                ),
+                choice(
+                    "notif-toast-corner",
+                    bi("Notification corner", "通知弹窗位置"),
+                    bi(
+                        "Choose which screen corner displays Game Mode notification toasts.",
+                        "选择游戏模式通知弹窗停靠的屏幕角落。",
+                    ),
+                    corner_label.to_string(),
+                    corner_idx == 0,
+                    corner_idx + 1 >= TOAST_CORNERS.len(),
+                    step_act(|bp, _, _, delta| {
+                        let cur = bp.settings.notif_policy.corner;
+                        let idx = TOAST_CORNERS.iter().position(|c| *c == cur).unwrap_or(0);
+                        let next = TOAST_CORNERS[step_index(TOAST_CORNERS.len(), idx, delta, delta > 1)];
+                        bp.settings.notif_policy.corner = next;
+                        save_notif_policy_to_disk(&bp.settings.notif_policy);
+                    }),
+                ),
+                toggle(
+                    "notif-chat",
+                    t!("New chat messages"),
+                    t!("Show a pop-up when a friend messages you."),
+                    flags.toast_messages,
+                    flag(|x| &mut x.toast_messages),
+                ),
+                toggle(
+                    "notif-hide-chat",
+                    t!("Hide chat previews"),
+                    t!("Hide names and messages in pop-ups. Notification history stays visible."),
+                    flags.hide_chat_previews,
+                    flag(|x| &mut x.hide_chat_previews),
+                ),
+                toggle(
+                    "notif-steam",
+                    t!("Steam notifications"),
+                    t!("Show a pop-up for gifts, items, friend requests, sales and more."),
+                    flags.toast_notifications,
+                    flag(|x| &mut x.toast_notifications),
+                ),
+                toggle(
+                    "notif-achievements",
+                    bi("Achievement unlocked pop-ups", "成就解锁弹窗"),
+                    bi(
+                        "Display a toast notification when an achievement unlocks.",
+                        "解锁游戏成就时显示弹窗通知。",
+                    ),
+                    ach_rule.show_toast,
+                    act(|bp, _, _| {
+                        let mut rule = bp
+                            .settings
+                            .notif_policy
+                            .rule_for(notif_rules::NotificationCategory::AchievementUnlocked);
+                        rule.show_toast = !rule.show_toast;
+                        bp.settings
+                            .notif_policy
+                            .rules
+                            .insert(notif_rules::NotificationCategory::AchievementUnlocked, rule);
+                        save_notif_policy_to_disk(&bp.settings.notif_policy);
+                    }),
+                ),
+                toggle(
+                    "notif-downloads",
+                    bi("Download complete pop-ups", "下载完成弹窗"),
+                    bi(
+                        "Display a toast notification when a game download finishes.",
+                        "游戏下载完成时显示弹窗通知。",
+                    ),
+                    dl_rule.show_toast,
+                    act(|bp, _, _| {
+                        let mut rule = bp
+                            .settings
+                            .notif_policy
+                            .rule_for(notif_rules::NotificationCategory::DownloadComplete);
+                        rule.show_toast = !rule.show_toast;
+                        bp.settings
+                            .notif_policy
+                            .rules
+                            .insert(notif_rules::NotificationCategory::DownloadComplete, rule);
+                        save_notif_policy_to_disk(&bp.settings.notif_policy);
+                    }),
+                ),
+                Row::Button {
+                    key: "notif-open-inbox".into(),
+                    icon: icons::BELL,
+                    label: t!("Open notifications").into(),
+                    danger: false,
+                    checked: false,
+                    act: act(|bp, f, _| bp.open(Page::Notifications, f.now)),
+                },
+            ]
+        }
         CONTROLLER => {
             let p = &f.app.prefs;
             let (swap, repeat, stick) = (p.bigpicture_swap_ab, p.bigpicture_repeat.min(2), p.bigpicture_stick.min(2));
@@ -1300,6 +2048,45 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 deadzone("ctrl-ldz", t!("Left stick deadzone"), cal.left_deadzone, |c| &mut c.left_deadzone),
                 deadzone("ctrl-rdz", t!("Right stick deadzone"), cal.right_deadzone, |c| &mut c.right_deadzone),
                 deadzone("ctrl-trig", t!("Trigger threshold"), cal.trigger_threshold, |c| &mut c.trigger_threshold),
+                pad_details::stick_curve_row(true),
+                pad_details::stick_curve_row(false),
+                pad_details::trigger_threshold_row(false),
+                pad_details::trigger_threshold_row(true),
+                pad_details::rumble_intensity_row(),
+            ]);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let face_layout = game_input::global_face_layout();
+                let is_nintendo = face_layout == client::pads::emulation::FaceButtonLayout::NintendoABXY;
+                out.push(choice(
+                    "ctrl-global-face-layout",
+                    bi("Global face button layout", "全局按键标签布局"),
+                    bi(
+                        "Default virtual controller face button labels (Xbox ABXY vs Nintendo BAYX).",
+                        "默认虚拟控制器按键标签（Xbox ABXY / Nintendo BAYX）。",
+                    ),
+                    game_input::face_layout_label(face_layout).to_string(),
+                    !is_nintendo,
+                    is_nintendo,
+                    step_act(|_, _, _, delta| {
+                        let cur = game_input::global_face_layout();
+                        let layouts = [
+                            client::pads::emulation::FaceButtonLayout::XboxABXY,
+                            client::pads::emulation::FaceButtonLayout::NintendoABXY,
+                        ];
+                        let idx = layouts.iter().position(|l| *l == cur).unwrap_or(0);
+                        let next = layouts[step_index(layouts.len(), idx, delta, delta > 1)];
+                        game_input::set_global_face_layout(next);
+                    }),
+                ));
+            }
+            let slot_count = pad_details::reconcile_controller_slots(&devices.controllers).len();
+            for slot_idx in 0..slot_count {
+                if let Some(order_row) = pad_details::controller_order_row(&devices.controllers, slot_idx) {
+                    out.push(order_row);
+                }
+            }
+            out.extend([
                 Row::Button {
                     key: "ctrl-reset".into(),
                     icon: icons::RESTORE,
@@ -1406,11 +2193,15 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 })
                 .clone();
 
+            let skin_label = match active_skin {
+                ActiveSkin::AuroraDefault => t!("Aurora Default"),
+                ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
+            };
             let mut out: Vec<Row> = vec![choice(
                 "appearance-interface-skin",
                 bi("Interface Skin", "界面皮肤"),
                 active_skin.description_for_lang(i18n::language()),
-                active_skin.label().to_string(),
+                skin_label.to_string(),
                 skin_idx == 0,
                 skin_idx + 1 >= ActiveSkin::ALL.len(),
                 step_act(move |bp, f, ctx, delta| {
@@ -1419,10 +2210,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     let next_idx = step_index(ActiveSkin::ALL.len(), cur_idx, delta, delta > 1);
                     let next_skin = ActiveSkin::ALL[next_idx];
                     apply_live_skin(ctx, &mut bp.settings, next_skin);
+                    let next_label = match next_skin {
+                        ActiveSkin::AuroraDefault => t!("Aurora Default"),
+                        ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
+                    };
                     f.actions.push(Action::Toast(format!(
                         "{}: {}",
                         bi("Interface Skin", "界面皮肤"),
-                        next_skin.label()
+                        next_label
                     )));
                 }),
             )];
@@ -1837,6 +2632,47 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             out
         }
         SYSTEM => {
+            if let Some(rx) = &bp.settings.hw_rx {
+                match rx.try_recv() {
+                    Ok(snap) => {
+                        bp.settings.hw_probe = Some((Instant::now(), snap));
+                        bp.settings.hw_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        bp.settings.hw_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if bp.settings.hw_rx.is_none()
+                && bp.settings.hw_probe.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(15))
+            {
+                bp.settings.hw_rx = Some(start_hardware_probe(f, ctx.clone()));
+            }
+            if !bp.settings.clock_guard_loaded {
+                bp.settings.clock_guard_loaded = true;
+                bp.settings.clock_guard =
+                    wifi_clock::ClockGuard::default_anchor_path().map(wifi_clock::ClockGuard::new);
+            }
+            if let Some(rx) = &bp.settings.clock_rx {
+                match rx.try_recv() {
+                    Ok(snap) => {
+                        if snap.status.is_synced()
+                            && snap.checked_unix > 0
+                            && let Some(guard) = bp.settings.clock_guard.as_mut()
+                        {
+                            let _ = guard.record_known_good(snap.checked_unix);
+                        }
+                        bp.settings.clock_probe = Some((Instant::now(), snap));
+                        bp.settings.clock_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        bp.settings.clock_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+
             let mode = bp.system_mode_label(f.app.demo);
             let mut display = format!("{:.0}×{:.0} · {:.0}%", screen.x, screen.y, f.s * 100.0);
             if let Some(ppi) = bp.sys_status.display_ppi {
@@ -1884,80 +2720,130 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 };
                 out.push(Row::Info { label: t!("Battery").into(), value: label });
             }
-            // Stage 2: Cold-Boot Clock Sync status & diagnostics (wifi_clock.rs + net_diag.rs).
-            if !bp.settings.clock_guard_loaded {
-                bp.settings.clock_guard_loaded = true;
-                bp.settings.clock_guard =
-                    wifi_clock::ClockGuard::default_anchor_path().map(wifi_clock::ClockGuard::new);
-            }
+            // Stage 2: Cold-Boot Clock Sync status & live async NTP + plain-HTTP Date diagnostics.
             let now_unix = net_diag::current_unix_secs();
             let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
-            let clock_diag = wifi_clock::diagnose_clock(now_unix.unwrap_or(0), anchor_secs, None);
-            let clock_report = net_diag::ClockSyncReport::evaluate(None, None, now_unix);
-            let clock_plan = clock_diag.recovery_plan();
-            let clock_status_val = if !clock_diag.is_healthy() {
-                if is_zh_cn() {
-                    clock_plan.message_zh_cn.to_string()
-                } else {
-                    clock_plan.message_en.to_string()
+            let clock_status_val = if bp.settings.clock_rx.is_some() {
+                bi("Probing NTP and HTTP Date…", "正在检测 NTP 与 HTTP 时间…").to_string()
+            } else if let Some((_, probe)) = &bp.settings.clock_probe {
+                let ntp_synced = probe.timedatectl.as_ref().and_then(|t| t.ntp_synchronized);
+                let ntp_str = match ntp_synced {
+                    Some(true) => bi("NTP synced", "NTP 已同步"),
+                    Some(false) => bi("NTP unsynced", "NTP 未同步"),
+                    None => bi("NTP unknown", "NTP 未知"),
+                };
+                let report = net_diag::ClockSyncReport::evaluate(
+                    probe.timedatectl.as_ref(),
+                    probe.chrony.as_ref(),
+                    Some(probe.checked_unix),
+                );
+                let http_tag = if probe.http_utc.is_some() { " · HTTP Date OK" } else { "" };
+                match probe.status {
+                    clock_recovery::ClockRecoveryStatus::Synced if !report.is_waiting_for_ntp() => {
+                        format!(
+                            "{} · {ntp_str}{http_tag}",
+                            bi("Healthy · RTC anchor saved", "正常 · RTC 锚点已保存")
+                        )
+                    }
+                    clock_recovery::ClockRecoveryStatus::SkewDetectedViaHttpDate { delta_secs, .. } => {
+                        format!(
+                            "{} ({delta_secs:+}s) · {ntp_str}{http_tag}",
+                            bi("Clock skew detected", "检测到时钟偏差")
+                        )
+                    }
+                    clock_recovery::ClockRecoveryStatus::ColdBootEpochDetected { .. } => {
+                        format!(
+                            "{} · {ntp_str}{http_tag}",
+                            bi("Cold-boot epoch detected", "检测到冷启动时钟回退")
+                        )
+                    }
+                    _ => format!("{ntp_str}{http_tag} · {}", bi("Waiting for NTP sync", "等待 NTP 同步")),
                 }
-            } else if clock_report.is_waiting_for_ntp() {
-                bi(
-                    "Waiting for NTP time sync (cold-boot RTC check)",
-                    "正在等待 NTP 网络时间同步（冷启动 RTC 校验）",
-                )
-                .to_string()
             } else {
-                bi("Healthy · Cold-boot RTC guard active", "正常 · 冷启动时间保护已就绪").to_string()
+                let clock_diag = wifi_clock::diagnose_clock(now_unix.unwrap_or(0), anchor_secs, None);
+                let clock_plan = clock_diag.recovery_plan();
+                if !clock_diag.is_healthy() {
+                    if is_zh_cn() {
+                        clock_plan.message_zh_cn.to_string()
+                    } else {
+                        clock_plan.message_en.to_string()
+                    }
+                } else {
+                    bi("Healthy · Cold-boot RTC guard active", "正常 · 冷启动时间保护已就绪").to_string()
+                }
             };
             out.push(Row::Info {
-                label: bi("Cold-Boot Clock Sync", "冷启动时钟同步状态").into(),
+                label: t!("Cold-Boot Clock Sync").into(),
                 value: clock_status_val,
             });
             out.push(Row::Button {
                 key: "sys-clock-sync-check".into(),
                 icon: icons::REFRESH,
-                label: bi("Run Clock Sync Diagnostics", "执行网络时间同步诊断").into(),
+                label: t!("Run Clock Sync Diagnostics").into(),
                 danger: false,
                 checked: false,
-                act: act(|bp, f, _| {
-                    let now_secs = net_diag::current_unix_secs();
-                    let anchor = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
-                    let diag = wifi_clock::diagnose_clock(now_secs.unwrap_or(0), anchor, None);
-                    let plan = diag.recovery_plan();
-                    if diag.is_healthy() {
-                        if let (Some(guard), Some(secs)) = (bp.settings.clock_guard.as_mut(), now_secs) {
-                            let _ = guard.record_known_good(secs);
-                        }
-                        f.actions.push(Action::Toast(
-                            if is_zh_cn() { plan.message_zh_cn } else { plan.message_en }.into(),
-                        ));
-                    } else {
-                        let hint = plan
-                            .commands
-                            .first()
-                            .map(|c| c.display_command())
-                            .unwrap_or_default();
-                        let msg = if is_zh_cn() {
-                            format!("{} ({})", plan.message_zh_cn, hint)
-                        } else {
-                            format!("{} ({})", plan.message_en, hint)
-                        };
-                        f.actions.push(Action::Toast(msg));
+                act: act(move |bp, f, ctx| {
+                    if bp.settings.clock_rx.is_none() {
+                        bp.settings.clock_rx = Some(start_clock_diag_probe(f, ctx.clone(), anchor_secs));
                     }
                 }),
             });
-            // Stage 2: Strictly read-only Hardware / NPU info (hardware_info.rs).
+            // Stage 2: Strictly read-only Hardware / Battery / NPU telemetry (hardware_info.rs).
             // Redline: Odin3 NPU Power 0.1.1 is strictly read-only; never writes to /run/vela-npu/power/.
-            let npu_summary = hardware_info::ReadOnlyNpuSummary::default();
-            debug_assert!(npu_summary.is_read_only());
-            out.push(Row::Info {
-                label: bi("Hardware / NPU Telemetry (Read-Only)", "硬件 / NPU 遥测（只读）").into(),
-                value: npu_summary.format_summary(hardware_info::DisplayLocale::current()),
-            });
+            let locale = hardware_info::DisplayLocale::current();
+            if let Some((_, hw)) = &bp.settings.hw_probe {
+                for (lbl, val) in hw.system.format_rows(locale) {
+                    if val != "Unknown" && val != "未知" {
+                        out.push(Row::Info { label: lbl.into(), value: val });
+                    }
+                }
+                if hw.battery.health_percent().is_some()
+                    || hw.battery.watts().is_some()
+                    || hw.battery.cycle_count.is_some()
+                {
+                    out.push(Row::Info {
+                        label: bi("Battery health", "电池健康状态").into(),
+                        value: hw.battery.format_summary(locale),
+                    });
+                }
+                debug_assert!(hw.npu.is_read_only());
+                out.push(Row::Info {
+                    label: t!("Hardware / NPU Telemetry (Read-Only)").into(),
+                    value: hw.npu.format_summary(locale),
+                });
+            } else {
+                let npu_summary = hardware_info::ReadOnlyNpuSummary::default();
+                debug_assert!(npu_summary.is_read_only());
+                out.push(Row::Info {
+                    label: t!("Hardware / NPU Telemetry (Read-Only)").into(),
+                    value: npu_summary.format_summary(locale),
+                });
+            }
             out
         }
         DISPLAY => {
+            ensure_display_color_loaded(&mut bp.settings, ctx);
+            if !bp.settings.accessibility_loaded {
+                bp.settings.accessibility_loaded = true;
+                bp.settings.accessibility_cfg = load_accessibility_from_disk();
+            }
+            if let Some(rx) = &bp.settings.panel_cal_rx {
+                match rx.try_recv() {
+                    Ok(cal) => {
+                        bp.settings.panel_cal_cache = Some((Instant::now(), cal));
+                        bp.settings.panel_cal_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        bp.settings.panel_cal_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if bp.settings.panel_cal_rx.is_none()
+                && bp.settings.panel_cal_cache.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(30))
+            {
+                bp.settings.panel_cal_rx = Some(start_panel_cal_probe(f, ctx.clone()));
+            }
             let zh = is_zh_cn();
             let color_settings = bp.settings.color_engine.settings;
             let color_output = bp.settings.color_engine.evaluate();
@@ -1988,6 +2874,28 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 .min_by_key(|&(_, &t)| t.abs_diff(night_cfg.color_temp_kelvin))
                 .map(|(i, _)| i)
                 .unwrap_or(2);
+            let preview_profile = match color_settings.preset {
+                color_adjust::ColorPreset::Native | color_adjust::ColorPreset::Custom => {
+                    super::color_pass::ColorGamutProfile::Native
+                }
+                color_adjust::ColorPreset::Srgb => super::color_pass::ColorGamutProfile::Srgb,
+                color_adjust::ColorPreset::Boosted => super::color_pass::ColorGamutProfile::Boosted,
+            };
+            let preview_night_strength = if night_cfg.enabled {
+                let k = f32::from(night_cfg.clamped_kelvin());
+                let span = (super::color_pass::TEMPERATURE_DEFAULT_K
+                    - super::color_pass::TEMPERATURE_MIN_K) as f32;
+                ((super::color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let preview_params = super::color_pass::DisplayColorParams {
+                vibrancy: color_settings.vibrancy,
+                temperature_k: temp_k,
+                night_mode_enabled: night_cfg.enabled,
+                night_mode_strength: preview_night_strength,
+                color_profile: preview_profile,
+            };
             let hdr_guard_notice = if color_output.bypassed_for_hdr {
                 if zh {
                     color_output.notice_zh.unwrap_or(display_ergonomics::HDR_NIGHT_MODE_BYPASS_NOTICE)
@@ -2031,7 +2939,66 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     plan.audio_sink,
                 ),
             };
+            let refresh_rate = bp
+                .settings
+                .panel_refresh_rate
+                .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE);
+            let is_120hz = refresh_rate == panel_refresh::OdinRefreshRate::Hz120;
+            let cal_status_text = match bp.settings.panel_cal_cache.as_ref().and_then(|(_, c)| c.as_ref()) {
+                Some(st) if st.supported => format!(
+                    "{} · 120Hz={:?} / 60Hz={:?}",
+                    if st.has_saved_overrides() {
+                        bi("Calibrated", "已校准")
+                    } else {
+                        bi("Factory default", "出厂默认")
+                    },
+                    st.live_120,
+                    st.live_60
+                ),
+                _ => bi("Read-only · Standard panel timing", "只读 · 标准面板时序").to_string(),
+            };
+            let acc_labels = accessibility::AccessibilityLabels::for_lang(i18n::language());
+            let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
+            let cb_idx = accessibility::ColorblindFilterMode::ALL
+                .iter()
+                .position(|m| *m == cb_mode)
+                .unwrap_or(0);
+            const TEXT_SCALE_STEPS: [u8; 6] = [100, 110, 120, 130, 140, 150];
+            let txt_pct = accessibility::clamp_ui_text_scale_pct(bp.settings.accessibility_cfg.ui_text_scale_pct);
+            let txt_idx = TEXT_SCALE_STEPS
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &v)| v.abs_diff(txt_pct))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+
             let mut out = vec![
+                Row::ColorPreview {
+                    params: preview_params,
+                    hdr_bypass: color_output.bypassed_for_hdr,
+                },
+                choice(
+                    "disp-refresh-rate",
+                    t!("Refresh rate"),
+                    &cal_status_text,
+                    refresh_rate.label().to_string(),
+                    !is_120hz,
+                    is_120hz,
+                    step_act(|bp, f, _, delta| {
+                        let cur = bp
+                            .settings
+                            .panel_refresh_rate
+                            .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE);
+                        let rates = [
+                            panel_refresh::OdinRefreshRate::Hz60,
+                            panel_refresh::OdinRefreshRate::Hz120,
+                        ];
+                        let idx = rates.iter().position(|r| *r == cur).unwrap_or(1);
+                        let next = rates[step_index(rates.len(), idx, delta, delta > 1)];
+                        bp.settings.panel_refresh_rate = Some(next);
+                        spawn_panel_refresh(f, next);
+                    }),
+                ),
                 choice(
                     "disp-color-preset",
                     bi("Color Gamut Preset", "显示色域预设"),
@@ -2052,13 +3019,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             [step_index(color_adjust::ColorPreset::ALL.len(), idx, delta, delta > 1)];
                         bp.settings.color_engine.settings.apply_preset(next);
                         bp.settings.display_temp_k = Some(bp.settings.color_engine.settings.temperature_k);
+                        persist_display_color(&bp.settings);
                         let eng = bp.settings.color_engine;
                         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
                     }),
                 ),
                 choice(
                     "disp-vibrancy",
-                    bi("Display Vibrancy", "显示鲜艳度"),
+                    t!("Color vibrancy"),
                     bi(
                         "Adjust Rec.709 luma-preserving saturation (0.50× to 2.00×).",
                         "调节 Rec.709 保亮度饱和度（0.50× 至 2.00×）。",
@@ -2069,13 +3037,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     step_act(|bp, _, ctx, delta| {
                         let next = step_f32(&DISPLAY_VIBRANCY_STEPS, bp.settings.color_engine.settings.vibrancy, delta);
                         bp.settings.color_engine.settings.set_vibrancy(next);
+                        persist_display_color(&bp.settings);
                         let eng = bp.settings.color_engine;
                         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
                     }),
                 ),
                 choice(
                     "disp-color-temp",
-                    bi("Color Temperature", "显示色温"),
+                    t!("Color temperature"),
                     bi(
                         "Adjust white-point warmth from 2700K (warm) to 9300K (cool).",
                         "调节屏幕白点色温（2700K 暖色至 9300K 冷色，默认 6500K）。",
@@ -2098,13 +3067,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             [step_index(DISPLAY_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
                         bp.settings.display_temp_k = Some(next);
                         bp.settings.color_engine.settings.set_temperature_k(next);
+                        persist_display_color(&bp.settings);
                         let eng = bp.settings.color_engine;
                         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
                     }),
                 ),
                 toggle(
                     "disp-night-mode",
-                    bi("Night Mode", "夜间模式"),
+                    t!("Night mode"),
                     &format!(
                         "{} ({}, {}K)",
                         bi("Reduce blue light with a warm tint", "降低蓝光并使用暖色调"),
@@ -2114,14 +3084,64 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     night_cfg.enabled,
                     act(|bp, _, ctx| {
                         bp.settings.night_mode.enabled = !bp.settings.night_mode.enabled;
-                        if bp.settings.night_mode.enabled {
-                            bp.settings.night_mode.use_schedule = false;
-                        }
+                        persist_display_color(&bp.settings);
+                        let cfg = bp.settings.night_mode;
+                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+                    }),
+                ),
+                toggle(
+                    "disp-night-use-schedule",
+                    t!("Use schedule"),
+                    &format!("{}: {}", t!("Night Mode Schedule"), night_cfg.schedule.format_window()),
+                    night_cfg.use_schedule,
+                    act(|bp, _, ctx| {
+                        bp.settings.night_mode.use_schedule = !bp.settings.night_mode.use_schedule;
+                        persist_display_color(&bp.settings);
                         let cfg = bp.settings.night_mode;
                         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
                     }),
                 ),
             ];
+            if night_cfg.use_schedule {
+                let start_h = (night_cfg.schedule.start_minute() / 60) as u8;
+                let end_h = (night_cfg.schedule.end_minute() / 60) as u8;
+                out.push(choice(
+                    "disp-night-from",
+                    t!("From"),
+                    t!("Night Mode Schedule"),
+                    hour(start_h),
+                    start_h == 0,
+                    start_h == 23,
+                    step_act(|bp, _, ctx, delta| {
+                        let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as usize;
+                        let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as u8;
+                        let next_start = step_index(24, cur_start, delta, delta > 1) as u8;
+                        bp.settings.night_mode.schedule =
+                            display_ergonomics::NightModeSchedule::from_hm(next_start, 0, cur_end, 0);
+                        persist_display_color(&bp.settings);
+                        let cfg = bp.settings.night_mode;
+                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+                    }),
+                ));
+                out.push(choice(
+                    "disp-night-to",
+                    t!("To"),
+                    t!("Night Mode Schedule"),
+                    hour(end_h),
+                    end_h == 0,
+                    end_h == 23,
+                    step_act(|bp, _, ctx, delta| {
+                        let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as u8;
+                        let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as usize;
+                        let next_end = step_index(24, cur_end, delta, delta > 1) as u8;
+                        bp.settings.night_mode.schedule =
+                            display_ergonomics::NightModeSchedule::from_hm(cur_start, 0, next_end, 0);
+                        persist_display_color(&bp.settings);
+                        let cfg = bp.settings.night_mode;
+                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+                    }),
+                ));
+            }
             if night_cfg.enabled {
                 out.push(choice(
                     "disp-night-temp",
@@ -2145,12 +3165,66 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             [step_index(NIGHT_MODE_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
                         bp.settings.night_mode.color_temp_kelvin =
                             display_ergonomics::clamp_color_temp_kelvin(next);
+                        persist_display_color(&bp.settings);
                         let cfg = bp.settings.night_mode;
                         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
                     }),
                 ));
             }
             out.extend([
+                choice(
+                    "disp-acc-text-scale",
+                    acc_labels.ui_text_scale,
+                    t!("Accessibility"),
+                    format!("{txt_pct}%"),
+                    txt_idx == 0,
+                    txt_idx + 1 >= TEXT_SCALE_STEPS.len(),
+                    step_act(|bp, f, _, delta| {
+                        let cur = bp.settings.accessibility_cfg.ui_text_scale_pct;
+                        let idx = TEXT_SCALE_STEPS
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|&(_, &v)| v.abs_diff(cur))
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                        let next = TEXT_SCALE_STEPS[step_index(TEXT_SCALE_STEPS.len(), idx, delta, delta > 1)];
+                        bp.settings.accessibility_cfg.set_ui_text_scale_pct(next);
+                        f.app.prefs.bigpicture_scale =
+                            clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
+                        save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                    }),
+                ),
+                toggle(
+                    "disp-acc-reduced-motion",
+                    acc_labels.reduced_motion,
+                    t!("Accessibility"),
+                    f.app.prefs.bigpicture_instant_menus,
+                    act(|bp, f, _| {
+                        f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus;
+                        bp.settings.accessibility_cfg.reduced_motion =
+                            f.app.prefs.bigpicture_instant_menus;
+                        save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                    }),
+                ),
+                choice(
+                    "disp-acc-colorblind",
+                    acc_labels.colorblind_filter,
+                    t!("Accessibility"),
+                    cb_mode.label(i18n::language()).to_string(),
+                    cb_idx == 0,
+                    cb_idx + 1 >= accessibility::ColorblindFilterMode::ALL.len(),
+                    step_act(|bp, _, _, delta| {
+                        let cur = bp.settings.accessibility_cfg.colorblind_mode;
+                        let idx = accessibility::ColorblindFilterMode::ALL
+                            .iter()
+                            .position(|m| *m == cur)
+                            .unwrap_or(0);
+                        let next = accessibility::ColorblindFilterMode::ALL
+                            [step_index(accessibility::ColorblindFilterMode::ALL.len(), idx, delta, delta > 1)];
+                        bp.settings.accessibility_cfg.colorblind_mode = next;
+                        save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                    }),
+                ),
                 Row::Info {
                     label: bi("HDR Color Guard", "HDR 色彩保护").into(),
                     value: hdr_guard_notice,
@@ -2168,6 +3242,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     act: act(|bp, f, ctx| {
                         bp.settings.color_engine.reset_to_default();
                         bp.settings.display_temp_k = Some(color_adjust::DEFAULT_TEMPERATURE_K);
+                        persist_display_color(&bp.settings);
                         let eng = bp.settings.color_engine;
                         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
                         f.actions.push(Action::Toast(
@@ -2180,16 +3255,47 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             out
         }
         AUDIO => {
-            let zh = is_zh_cn();
-            let out_idx = bp.settings.audio_output_idx.min(AUDIO_OUTPUT_KINDS.len() - 1);
-            let out_kind = AUDIO_OUTPUT_KINDS[out_idx];
-            let out_label = match bp.sys_status.volume_percent {
-                Some(pct) if bp.sys_status.volume_muted => {
-                    format!("{} ({} · {pct}%)", out_kind.display_name(zh), bi("Muted", "已静音"))
+            if !bp.settings.audio_prefs_loaded {
+                bp.settings.audio_prefs_loaded = true;
+                bp.settings.audio_prefs = load_audio_prefs_from_disk();
+            }
+            if let Some(rx) = &bp.settings.audio_rx {
+                match rx.try_recv() {
+                    Ok(snap) => {
+                        if let Some(def_src) = snap.sources.iter().find(|s| s.is_default) {
+                            bp.settings.audio_input_muted = def_src.muted;
+                            if let Some(vol) = def_src.volume_pct {
+                                bp.settings.audio_input_gain_pct = Some(vol);
+                            }
+                        }
+                        bp.settings.audio_snapshot = Some((Instant::now(), snap));
+                        bp.settings.audio_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        bp.settings.audio_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
-                Some(pct) => format!("{} ({pct}%)", out_kind.display_name(zh)),
-                None => out_kind.display_name(zh).to_string(),
-            };
+            }
+            if bp.settings.audio_rx.is_none()
+                && bp.settings.audio_snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(5))
+            {
+                bp.settings.audio_rx = Some(start_audio_probe(f, ctx.clone()));
+            }
+            let live_snap = bp
+                .settings
+                .audio_snapshot
+                .as_ref()
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
+            let zh = is_zh_cn();
+            let safe_ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
+            let safe_ceil_idx = SAFE_VOLUME_STEPS_PCT
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &v)| v.abs_diff(safe_ceil))
+                .map(|(i, _)| i)
+                .unwrap_or(5);
             let mic_gain = bp
                 .settings
                 .audio_input_gain_pct
@@ -2201,17 +3307,57 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 .min_by_key(|&(_, &g)| g.abs_diff(mic_gain))
                 .map(|(i, _)| i)
                 .unwrap_or(10);
-            let safe_ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
-            let safe_ceil_idx = SAFE_VOLUME_STEPS_PCT
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &v)| v.abs_diff(safe_ceil))
-                .map(|(i, _)| i)
-                .unwrap_or(5);
-            vec![
-                choice(
+
+            let mut out = Vec::new();
+            if !live_snap.sinks.is_empty() {
+                let sinks = live_snap.sinks.clone();
+                let cur_idx = sinks
+                    .iter()
+                    .position(|s| s.is_default)
+                    .unwrap_or_else(|| bp.settings.audio_output_idx.min(sinks.len() - 1));
+                let cur_sink = &sinks[cur_idx];
+                let out_label = match cur_sink.volume_pct {
+                    Some(pct) if cur_sink.muted => {
+                        format!("{} ({} · {pct}%)", cur_sink.friendly_name, bi("Muted", "已静音"))
+                    }
+                    Some(pct) => format!("{} ({pct}%)", cur_sink.friendly_name),
+                    None => cur_sink.friendly_name.clone(),
+                };
+                out.push(choice(
                     "audio-output-device",
-                    bi("Output Device", "音频输出设备"),
+                    t!("Audio output"),
+                    bi(
+                        "Live PipeWire output sink (switched via wpctl/pactl).",
+                        "实时 PipeWire 音频输出设备（通过 wpctl/pactl 切换）。",
+                    ),
+                    out_label,
+                    cur_idx == 0,
+                    cur_idx + 1 >= sinks.len(),
+                    step_act(move |bp, f, _, delta| {
+                        let next_idx = step_index(sinks.len(), cur_idx, delta, delta > 1);
+                        bp.settings.audio_output_idx = next_idx;
+                        let target_id = sinks[next_idx].id.clone();
+                        spawn_wpctl_or_pactl(
+                            f,
+                            audio_mixer::set_default_sink(&target_id),
+                            Some(vec!["set-default".into(), target_id]),
+                        );
+                        bp.settings.audio_snapshot = None;
+                    }),
+                ));
+            } else {
+                let out_idx = bp.settings.audio_output_idx.min(AUDIO_OUTPUT_KINDS.len() - 1);
+                let out_kind = AUDIO_OUTPUT_KINDS[out_idx];
+                let out_label = match bp.sys_status.volume_percent {
+                    Some(pct) if bp.sys_status.volume_muted => {
+                        format!("{} ({} · {pct}%)", out_kind.display_name(zh), bi("Muted", "已静音"))
+                    }
+                    Some(pct) => format!("{} ({pct}%)", out_kind.display_name(zh)),
+                    None => out_kind.display_name(zh).to_string(),
+                };
+                out.push(choice(
+                    "audio-output-device",
+                    t!("Audio output"),
                     bi(
                         "Select preferred PipeWire output sink (Speakers, Headphones, HDMI/DP, Bluetooth, USB).",
                         "选择首选音频输出设备（内置扬声器、有线耳机、HDMI/DP、蓝牙或 USB）。",
@@ -2224,46 +3370,102 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         bp.settings.audio_output_idx =
                             step_index(AUDIO_OUTPUT_KINDS.len(), cur, delta, delta > 1);
                     }),
+                ));
+            }
+
+            let default_source_id = live_snap
+                .sources
+                .iter()
+                .find(|s| s.is_default)
+                .map(|s| s.id.clone());
+            let mute_src_id = default_source_id.clone();
+            out.push(toggle(
+                "audio-mic-mute",
+                t!("Microphone mute"),
+                bi(
+                    "Mute the default capture microphone across games and voice chat.",
+                    "静音默认麦克风采集设备，适用于游戏与语音聊天。",
                 ),
-                toggle(
-                    "audio-mic-mute",
-                    bi("Mute Microphone Input", "静音麦克风输入"),
-                    bi(
-                        "Mute the default capture microphone across games and voice chat.",
-                        "静音默认麦克风采集设备，适用于游戏与语音聊天。",
-                    ),
-                    bp.settings.audio_input_muted,
-                    act(|bp, _, _| {
-                        bp.settings.audio_input_muted = !bp.settings.audio_input_muted;
+                bp.settings.audio_input_muted,
+                act(move |bp, f, _| {
+                    bp.settings.audio_input_muted = !bp.settings.audio_input_muted;
+                    let muted = bp.settings.audio_input_muted;
+                    let target = mute_src_id.unwrap_or_else(|| "@DEFAULT_AUDIO_SOURCE@".into());
+                    spawn_wpctl_or_pactl(
+                        f,
+                        audio_mixer::set_sink_mute(&target, muted),
+                        Some(vec![
+                            "set-mute".into(),
+                            target,
+                            if muted { "1" } else { "0" }.into(),
+                        ]),
+                    );
+                }),
+            ));
+            let gain_src_id = default_source_id;
+            out.push(choice(
+                "audio-mic-gain",
+                t!("Audio input"),
+                bi(
+                    "Adjust input capture gain (0% to 150%).",
+                    "调节麦克风输入增益（0% 至 150%）。",
+                ),
+                format!("{mic_gain}%"),
+                mic_gain_idx == 0,
+                mic_gain_idx + 1 >= AUDIO_GAIN_STEPS_PCT.len(),
+                step_act(move |bp, f, _, delta| {
+                    let cur = bp.settings.audio_input_gain_pct.unwrap_or(100);
+                    let idx = AUDIO_GAIN_STEPS_PCT
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|&(_, &g)| g.abs_diff(cur))
+                        .map(|(i, _)| i)
+                        .unwrap_or(10);
+                    let next = AUDIO_GAIN_STEPS_PCT
+                        [step_index(AUDIO_GAIN_STEPS_PCT.len(), idx, delta, delta > 1)];
+                    let clamped = next.min(audio_mixer::MAX_VOLUME_PCT);
+                    bp.settings.audio_input_gain_pct = Some(clamped);
+                    let target = gain_src_id.unwrap_or_else(|| "@DEFAULT_AUDIO_SOURCE@".into());
+                    spawn_wpctl_or_pactl(
+                        f,
+                        audio_mixer::set_source_gain_clamped(&target, u16::from(clamped)),
+                        Some(vec!["set-volume".into(), target, format!("{clamped}%")]),
+                    );
+                }),
+            ));
+            for stream in live_snap.streams.iter().take(4) {
+                let stream_id = stream.id.clone();
+                let cur_vol = stream.volume_pct.unwrap_or(100).min(safe_ceil);
+                let step_idx = AUDIO_GAIN_STEPS_PCT
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &v)| v.abs_diff(cur_vol))
+                    .map(|(i, _)| i)
+                    .unwrap_or(10);
+                out.push(choice(
+                    format!("audio-stream-{stream_id}"),
+                    &format!("{} · {}", t!("Per-app volume"), stream.friendly_name),
+                    if stream.muted { bi("Muted", "已静音") } else { "" },
+                    format!("{cur_vol}%"),
+                    step_idx == 0,
+                    cur_vol >= safe_ceil,
+                    step_act(move |bp, f, _, delta| {
+                        let ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
+                        let next_idx = step_index(AUDIO_GAIN_STEPS_PCT.len(), step_idx, delta, delta > 1);
+                        let next_vol = AUDIO_GAIN_STEPS_PCT[next_idx].min(ceil);
+                        spawn_wpctl_or_pactl(
+                            f,
+                            audio_mixer::set_stream_volume_clamped(&stream_id, u16::from(next_vol), ceil),
+                            Some(vec!["set-volume".into(), stream_id, format!("{next_vol}%")]),
+                        );
+                        bp.settings.audio_snapshot = None;
                     }),
-                ),
-                choice(
-                    "audio-mic-gain",
-                    bi("Microphone Gain", "麦克风增益"),
-                    bi(
-                        "Adjust input capture gain (0% to 150%).",
-                        "调节麦克风输入增益（0% 至 150%）。",
-                    ),
-                    format!("{mic_gain}%"),
-                    mic_gain_idx == 0,
-                    mic_gain_idx + 1 >= AUDIO_GAIN_STEPS_PCT.len(),
-                    step_act(|bp, _, _, delta| {
-                        let cur = bp.settings.audio_input_gain_pct.unwrap_or(100);
-                        let idx = AUDIO_GAIN_STEPS_PCT
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|&(_, &g)| g.abs_diff(cur))
-                            .map(|(i, _)| i)
-                            .unwrap_or(10);
-                        let next = AUDIO_GAIN_STEPS_PCT
-                            [step_index(AUDIO_GAIN_STEPS_PCT.len(), idx, delta, delta > 1)];
-                        bp.settings.audio_input_gain_pct =
-                            Some(next.min(audio_mixer::MAX_VOLUME_PCT));
-                    }),
-                ),
+                ));
+            }
+            out.extend([
                 toggle(
                     "audio-unplug-mute",
-                    bi("Auto-Mute Speakers on Headphone Unplug", "拔出耳机时自动静音扬声器"),
+                    t!("Auto-mute on unplug"),
                     bi(
                         "Automatically mute built-in speakers when wired or Bluetooth headphones disconnect.",
                         "当有线或蓝牙耳机断开连接时自动静音内置扬声器，防止声音外放。",
@@ -2272,11 +3474,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     act(|bp, _, _| {
                         bp.settings.audio_prefs.auto_mute_on_unplug =
                             !bp.settings.audio_prefs.auto_mute_on_unplug;
+                        save_audio_prefs_to_disk(&bp.settings.audio_prefs);
                     }),
                 ),
                 choice(
                     "audio-safe-ceiling",
-                    bi("Safe Volume Ceiling", "安全音量上限"),
+                    t!("Max safe volume"),
                     bi(
                         "Limit maximum output volume (50%–150%).",
                         "限制最大输出音量上限（50%–150%）。",
@@ -2296,6 +3499,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             [step_index(SAFE_VOLUME_STEPS_PCT.len(), idx, delta, delta > 1)];
                         bp.settings.audio_prefs.max_safe_volume_pct = next;
                         bp.settings.audio_prefs = bp.settings.audio_prefs.sanitized();
+                        save_audio_prefs_to_disk(&bp.settings.audio_prefs);
                     }),
                 ),
                 toggle(
@@ -2306,6 +3510,328 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     act(|bp, f, _| {
                         f.app.prefs.ui_nav_sounds = !f.app.prefs.ui_nav_sounds;
                         bp.settings.audio_prefs.ui_sounds_enabled = f.app.prefs.ui_nav_sounds;
+                        save_audio_prefs_to_disk(&bp.settings.audio_prefs);
+                    }),
+                ),
+            ]);
+            out
+        }
+        BLUETOOTH => {
+            if let Some(rx) = &bp.settings.bt_rx {
+                match rx.try_recv() {
+                    Ok(snap) => {
+                        bp.settings.bt_cache = Some((Instant::now(), snap));
+                        bp.settings.bt_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        bp.settings.bt_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if bp.settings.bt_rx.is_none()
+                && bp.settings.bt_cache.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(6))
+            {
+                bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
+            }
+            let snap = bp
+                .settings
+                .bt_cache
+                .as_ref()
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
+            let rfkill_for_toggle = snap.rfkill.clone();
+            let adapter = snap.adapter;
+            let mut out = vec![
+                toggle(
+                    "bt-power",
+                    t!("Bluetooth"),
+                    if !snap.available {
+                        bi(
+                            "BlueZ adapter status unavailable on this host (hci* only; Wi-Fi is never touched).",
+                            "当前主机未检测到 BlueZ 蓝牙适配器（仅控制 hci*，绝不影响 Wi-Fi/SSH）。",
+                        )
+                    } else if adapter.hard_blocked {
+                        bi("Bluetooth adapter is hard-blocked.", "蓝牙适配器已被硬件禁用。")
+                    } else {
+                        bi(
+                            "SSH-safe Bluetooth radio control (hci* only; Wi-Fi is never touched).",
+                            "安全蓝牙开关（仅控制 hci* 蓝牙，绝不影响 Wi-Fi/SSH）。",
+                        )
+                    },
+                    adapter.powered,
+                    act(move |bp, f, ctx| {
+                        if let Ok(cmds) = bluez_manager::build_set_adapter_power_cmds(!adapter.powered, &rfkill_for_toggle) {
+                            spawn_safe_bt_cmds(f, ctx.clone(), cmds, rfkill_for_toggle);
+                            bp.settings.bt_cache = None;
+                        }
+                    }),
+                ),
+                Row::Button {
+                    key: "bt-refresh".into(),
+                    icon: icons::REFRESH,
+                    label: t!("Bluetooth devices").into(),
+                    danger: false,
+                    checked: false,
+                    act: act(|bp, f, ctx| {
+                        bp.settings.bt_cache = None;
+                        if bp.settings.bt_rx.is_none() {
+                            bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
+                        }
+                    }),
+                },
+            ];
+            if snap.devices.is_empty() {
+                out.push(Row::Info {
+                    label: t!("Bluetooth devices").into(),
+                    value: t!("No paired devices").into(),
+                });
+            } else {
+                for dev in snap.devices {
+                    let mac = dev.mac.clone();
+                    let rfkill_copy = snap.rfkill.clone();
+                    let status_suffix = match (dev.connected, dev.battery_pct) {
+                        (true, Some(b)) => format!("{} · {b}%", t!("Disconnect")),
+                        (true, None) => t!("Disconnect").to_string(),
+                        (false, Some(b)) => format!("{} · {b}%", t!("Connect")),
+                        (false, None) => t!("Connect").to_string(),
+                    };
+                    let connected = dev.connected;
+                    out.push(Row::Button {
+                        key: format!("bt-dev-{mac}"),
+                        icon: icons::LINK,
+                        label: format!("{} ({status_suffix})", dev.name),
+                        danger: false,
+                        checked: connected,
+                        act: act(move |bp, f, ctx| {
+                            let cmd = if connected {
+                                bluez_manager::build_disconnect_cmd(&mac)
+                            } else {
+                                bluez_manager::build_connect_cmd(&mac)
+                            };
+                            if let Ok(c) = cmd {
+                                spawn_safe_bt_cmds(f, ctx.clone(), vec![c], rfkill_copy);
+                                bp.settings.bt_cache = None;
+                            }
+                        }),
+                    });
+                    if dev.paired {
+                        let forget_mac = dev.mac.clone();
+                        let forget_rfkill = snap.rfkill.clone();
+                        out.push(Row::Button {
+                            key: format!("bt-forget-{forget_mac}"),
+                            icon: icons::TRASH,
+                            label: format!("{} · {}", t!("Forget"), dev.name),
+                            danger: true,
+                            checked: false,
+                            act: act(move |bp, f, ctx| {
+                                if let Ok(c) = bluez_manager::build_remove_forget_cmd(&forget_mac) {
+                                    spawn_safe_bt_cmds(f, ctx.clone(), vec![c], forget_rfkill);
+                                    bp.settings.bt_cache = None;
+                                }
+                            }),
+                        });
+                    }
+                }
+            }
+            out
+        }
+        INTERNET => {
+            if !bp.settings.clock_guard_loaded {
+                bp.settings.clock_guard_loaded = true;
+                bp.settings.clock_guard =
+                    wifi_clock::ClockGuard::default_anchor_path().map(wifi_clock::ClockGuard::new);
+            }
+            let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
+            let online = f.app.state.online();
+            let mut out = vec![
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Row::Info {
+                    label: t!("Wi-Fi").into(),
+                    value: bp.sys_status.wifi_detail().into(),
+                },
+                Row::Info {
+                    label: t!("Internet").into(),
+                    value: if online {
+                        bi("Connected to Steam", "已连接至 Steam").into()
+                    } else {
+                        t!("Offline mode").into()
+                    },
+                },
+                Row::Button {
+                    key: "net-clock-diag".into(),
+                    icon: icons::REFRESH,
+                    label: t!("Run Clock Sync Diagnostics").into(),
+                    danger: false,
+                    checked: false,
+                    act: act(move |bp, f, ctx| {
+                        if bp.settings.clock_rx.is_none() {
+                            bp.settings.clock_rx = Some(start_clock_diag_probe(f, ctx.clone(), anchor_secs));
+                        }
+                        bp.settings.section = SYSTEM;
+                    }),
+                },
+            ];
+            if !f.app.demo {
+                out.push(toggle(
+                    "net-offline-mode",
+                    t!("Offline mode"),
+                    t!("Disconnect from Steam and play installed games offline."),
+                    !online,
+                    act(move |_, f, _| {
+                        if !f.app.login.offline_once.protected() {
+                            f.app.prefs.wants_offline = online;
+                        }
+                        f.app.client.send(if online { Command::GoOffline } else { Command::GoOnline });
+                    }),
+                ));
+            }
+            out
+        }
+        POWER => {
+            if let Some(rx) = &bp.settings.hw_rx {
+                match rx.try_recv() {
+                    Ok(snap) => {
+                        bp.settings.hw_probe = Some((Instant::now(), snap));
+                        bp.settings.hw_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        bp.settings.hw_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if bp.settings.hw_rx.is_none()
+                && bp.settings.hw_probe.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(15))
+            {
+                bp.settings.hw_rx = Some(start_hardware_probe(f, ctx.clone()));
+            }
+            let locale = hardware_info::DisplayLocale::current();
+            let mut out = Vec::new();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            out.push(Row::Info {
+                label: t!("Battery").into(),
+                value: bp.sys_status.battery_detail(),
+            });
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if let Some(pct) = bp.sys_status.battery_percent {
+                out.push(Row::Info {
+                    label: t!("Battery").into(),
+                    value: format!("{pct}%"),
+                });
+            }
+            if let Some((_, hw)) = &bp.settings.hw_probe {
+                out.push(Row::Info {
+                    label: bi("Battery health", "电池健康状态").into(),
+                    value: hw.battery.format_summary(locale),
+                });
+                debug_assert!(hw.npu.is_read_only());
+                out.push(Row::Info {
+                    label: t!("Hardware / NPU Telemetry (Read-Only)").into(),
+                    value: hw.npu.format_summary(locale),
+                });
+            }
+            out.push(Row::Button {
+                key: "power-open-menu".into(),
+                icon: icons::POWER,
+                label: t!("Power").into(),
+                danger: false,
+                checked: false,
+                act: act(|bp, f, _| bp.open_menu(f.now)),
+            });
+            out
+        }
+        SECURITY => {
+            let pin_ctrl = bp
+                .settings
+                .pin_controller
+                .get_or_insert_with(family_pin::PinLockController::unconfigured);
+            let pin_configured = pin_ctrl.is_configured();
+            let pin_state = pin_ctrl.state();
+            let pin_policy = pin_ctrl.policy();
+            let pin_status = match (pin_configured, pin_state) {
+                (false, _) => bi("Not configured", "未设置 PIN 码"),
+                (true, family_pin::PinLockState::Locked) => bi("PIN configured · Locked", "已设置 PIN 码 · 已锁定"),
+                (true, family_pin::PinLockState::Unlocked) => bi("PIN configured · Unlocked", "已设置 PIN 码 · 已解锁"),
+                (true, family_pin::PinLockState::CooldownUntil(_)) => {
+                    bi("PIN configured · Cooldown active", "已设置 PIN 码 · 冷却保护中")
+                }
+            };
+            vec![
+                Row::Info {
+                    label: t!("Security").into(),
+                    value: pin_status.into(),
+                },
+                toggle(
+                    "sec-pin-wake",
+                    bi("Lock on wake from sleep", "休眠唤醒时锁定"),
+                    bi(
+                        "Require your Family View PIN after waking the handheld from sleep.",
+                        "从休眠唤醒掌机时需要输入锁屏 PIN 码。",
+                    ),
+                    pin_policy.lock_on_wake,
+                    act(|bp, _, _| {
+                        let ctrl = bp
+                            .settings
+                            .pin_controller
+                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
+                        let mut pol = ctrl.policy();
+                        pol.lock_on_wake = !pol.lock_on_wake;
+                        ctrl.set_policy(pol);
+                    }),
+                ),
+                toggle(
+                    "sec-pin-login",
+                    bi("Lock on startup / sign-in", "开机与登录时锁定"),
+                    bi(
+                        "Require PIN before entering Big Picture on startup or sign-in.",
+                        "开机或登录进入游戏模式前要求验证 PIN 码。",
+                    ),
+                    pin_policy.lock_on_login,
+                    act(|bp, _, _| {
+                        let ctrl = bp
+                            .settings
+                            .pin_controller
+                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
+                        let mut pol = ctrl.policy();
+                        pol.lock_on_login = !pol.lock_on_login;
+                        ctrl.set_policy(pol);
+                    }),
+                ),
+                toggle(
+                    "sec-pin-desktop",
+                    bi("Lock when switching to Desktop Mode", "切换至桌面模式时锁定"),
+                    bi(
+                        "Protect switching out of Game Mode with your Lock Screen PIN.",
+                        "离开游戏模式切换到桌面模式时需要验证 PIN 码。",
+                    ),
+                    pin_policy.lock_on_desktop_switch,
+                    act(|bp, _, _| {
+                        let ctrl = bp
+                            .settings
+                            .pin_controller
+                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
+                        let mut pol = ctrl.policy();
+                        pol.lock_on_desktop_switch = !pol.lock_on_desktop_switch;
+                        ctrl.set_policy(pol);
+                    }),
+                ),
+                toggle(
+                    "sec-pin-restrict",
+                    bi("Restrict Store & Settings in Family View", "家庭监护限制商店与设置"),
+                    bi(
+                        "Require PIN unlock to access Store purchases and system settings.",
+                        "锁定状态下限制访问商店购买与系统设置页面。",
+                    ),
+                    pin_policy.restrict_store_and_settings,
+                    act(|bp, _, _| {
+                        let ctrl = bp
+                            .settings
+                            .pin_controller
+                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
+                        let mut pol = ctrl.policy();
+                        pol.restrict_store_and_settings = !pol.restrict_store_and_settings;
+                        ctrl.set_policy(pol);
                     }),
                 ),
             ]
@@ -2523,7 +4049,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     } else {
         nav_column_width(total_w, s)
     };
-    let nav_h = if steam_skin { 52.0 * s } else { 64.0 * s };
+    let nav_h = if steam_skin {
+        steam_skin_settings::scaled_rail_row_height(s)
+    } else {
+        (64.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
+    };
     let nav_gap = if steam_skin { 4.0 * s } else { 6.0 * s };
     let nav_area = Rect::from_min_max(
         pos2(left - 8.0 * s, body_top - 6.0 * s),
@@ -2610,42 +4140,68 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
         let on = bp.settings.section == i;
         if steam_skin {
-            let rounding = CornerRadius::same(4);
-            if hit.focused {
-                np.rect_filled(r, rounding, steam_skin_settings::COLOR_FOCUS_PILL);
-                np.rect_stroke(
-                    r,
-                    rounding,
-                    Stroke::new(1.5, steam_skin_settings::COLOR_ACCENT),
-                    StrokeKind::Inside,
-                );
-            } else if on {
-                np.rect_filled(r, rounding, steam_skin_settings::COLOR_RAIL_ACTIVE_IDLE);
-                let bar = Rect::from_min_size(
-                    pos2(r.left() + 2.0, r.top() + 8.0 * s),
-                    vec2(3.0, (r.height() - 16.0 * s).max(0.0)),
-                );
-                if bar.height() > 0.0 {
-                    np.rect_filled(bar, CornerRadius::same(2), steam_skin_settings::COLOR_ACCENT);
-                }
-            }
-            let (icon_c, text_c) = if hit.focused {
-                (steam_skin_settings::COLOR_FOCUS_TEXT, steam_skin_settings::COLOR_FOCUS_TEXT)
-            } else if on {
-                (steam_skin_settings::COLOR_ACCENT, steam_skin_settings::COLOR_TEXT_PRIMARY)
-            } else {
-                (steam_skin_settings::COLOR_TEXT_SECONDARY, steam_skin_settings::COLOR_TEXT_PRIMARY)
+            let steam_cat = match i {
+                GENERAL => Some(steam_skin_settings::SteamSettingsCategory::General),
+                DOWNLOADS => Some(steam_skin_settings::SteamSettingsCategory::Downloads),
+                STORAGE => Some(steam_skin_settings::SteamSettingsCategory::Storage),
+                NOTIFICATIONS => Some(steam_skin_settings::SteamSettingsCategory::Notifications),
+                CONTROLLER => Some(steam_skin_settings::SteamSettingsCategory::Controller),
+                APPEARANCE => Some(steam_skin_settings::SteamSettingsCategory::Customization),
+                SYSTEM => Some(steam_skin_settings::SteamSettingsCategory::System),
+                DISPLAY => Some(steam_skin_settings::SteamSettingsCategory::Display),
+                AUDIO => Some(steam_skin_settings::SteamSettingsCategory::Audio),
+                BLUETOOTH => Some(steam_skin_settings::SteamSettingsCategory::Bluetooth),
+                INTERNET => Some(steam_skin_settings::SteamSettingsCategory::Internet),
+                SECURITY => Some(steam_skin_settings::SteamSettingsCategory::SecurityAndFamily),
+                _ => None,
             };
-            np.text(pos2(r.left() + 26.0 * s, r.center().y), Align2::CENTER_CENTER, *icon, w::font(20.0 * s), icon_c);
-            paint::line(
-                &np,
-                pos2(r.left() + 50.0 * s, r.center().y),
-                Align2::LEFT_CENTER,
-                label,
-                if hit.focused || on { w::font_semibold(18.0 * s) } else { w::font(18.0 * s) },
-                text_c,
-                (r.width() - 60.0 * s).max(40.0),
-            );
+            if let Some(cat) = steam_cat {
+                steam_skin_settings::paint_settings_rail_row(
+                    &np,
+                    r,
+                    cat,
+                    i18n::language(),
+                    on,
+                    hit.focused,
+                );
+            } else {
+                let rounding = CornerRadius::same(4);
+                if hit.focused {
+                    np.rect_filled(r, rounding, steam_skin_settings::COLOR_FOCUS_PILL);
+                    np.rect_stroke(
+                        r,
+                        rounding,
+                        Stroke::new(1.5, steam_skin_settings::COLOR_ACCENT),
+                        StrokeKind::Inside,
+                    );
+                } else if on {
+                    np.rect_filled(r, rounding, steam_skin_settings::COLOR_RAIL_ACTIVE_IDLE);
+                    let bar = Rect::from_min_size(
+                        pos2(r.left() + 2.0, r.top() + 8.0 * s),
+                        vec2(3.0, (r.height() - 16.0 * s).max(0.0)),
+                    );
+                    if bar.height() > 0.0 {
+                        np.rect_filled(bar, CornerRadius::same(2), steam_skin_settings::COLOR_ACCENT);
+                    }
+                }
+                let (icon_c, text_c) = if hit.focused {
+                    (steam_skin_settings::COLOR_FOCUS_TEXT, steam_skin_settings::COLOR_FOCUS_TEXT)
+                } else if on {
+                    (steam_skin_settings::COLOR_ACCENT, steam_skin_settings::COLOR_TEXT_PRIMARY)
+                } else {
+                    (steam_skin_settings::COLOR_TEXT_SECONDARY, steam_skin_settings::COLOR_TEXT_PRIMARY)
+                };
+                np.text(pos2(r.left() + 26.0 * s, r.center().y), Align2::CENTER_CENTER, *icon, w::font(20.0 * s), icon_c);
+                paint::line(
+                    &np,
+                    pos2(r.left() + 50.0 * s, r.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    if hit.focused || on { w::font_semibold(18.0 * s) } else { w::font(18.0 * s) },
+                    text_c,
+                    (r.width() - 60.0 * s).max(40.0),
+                );
+            }
         } else {
             let fill = if on {
                 f.t.accent.gamma_multiply(0.32 + 0.2 * hit.glow)
@@ -2849,16 +4405,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     }
                     continue;
                 }
-                let (info_label_col, info_val_col, info_bg, info_rad) = if steam_skin {
-                    (
-                        steam_skin_settings::COLOR_TEXT_SECONDARY,
-                        steam_skin_settings::COLOR_TEXT_PRIMARY,
-                        steam_skin_settings::COLOR_ROW_SURFACE,
-                        CornerRadius::same(4),
-                    )
-                } else {
-                    (f.t.text_dim, f.t.text, f.t.surface.gamma_multiply(0.55), paint::radius(14.0 * s))
-                };
+                if steam_skin {
+                    let h = (steam_skin_settings::STANDARD_ROW_HEIGHT * s)
+                        .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                    let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                    y += h + 10.0 * s;
+                    steam_skin_settings::paint_settings_value_row(&q, r, &label, None, &value, false);
+                    continue;
+                }
+                let (info_label_col, info_val_col, info_bg, info_rad) =
+                    (f.t.text_dim, f.t.text, f.t.surface.gamma_multiply(0.55), paint::radius(14.0 * s));
                 let label_g = layout_wrapped(&q, &label, w::font_semibold(21.0 * s), info_label_col, (width * 0.54 - 24.0 * s).max(60.0), 2);
                 let val_g = layout_wrapped(&q, &value, w::font_medium(21.0 * s), info_val_col, (width * 0.42 - 24.0 * s).max(60.0), 2);
                 let h = (label_g.size().y.max(val_g.size().y) + 32.0 * s).max(76.0 * s);
@@ -2868,6 +4424,63 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 q.galley(pos2(r.left() + 24.0 * s, r.center().y - label_g.size().y * 0.5), label_g, info_label_col);
                 let vr = Align2::RIGHT_CENTER.anchor_size(pos2(r.right() - 24.0 * s, r.center().y), val_g.size());
                 q.galley(vr.min, val_g, info_val_col);
+            }
+            Row::StorageBar { label, detail, segments } => {
+                let h = (110.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                y += h + 10.0 * s;
+                let (bg, rad, lbl_col, dim_col) = if steam_skin {
+                    (
+                        steam_skin_settings::COLOR_ROW_SURFACE,
+                        CornerRadius::same(4),
+                        steam_skin_settings::COLOR_TEXT_PRIMARY,
+                        steam_skin_settings::COLOR_TEXT_SECONDARY,
+                    )
+                } else {
+                    (f.t.surface.gamma_multiply(0.65), paint::radius(14.0 * s), f.t.text, f.t.text_dim)
+                };
+                q.rect_filled(r, rad, bg);
+                let pad_x = 18.0 * s;
+                let inner_w = (r.width() - 2.0 * pad_x).max(40.0);
+                paint::line(
+                    &q,
+                    pos2(r.left() + pad_x, r.top() + 22.0 * s),
+                    Align2::LEFT_CENTER,
+                    &label,
+                    w::font_semibold(18.0 * s),
+                    lbl_col,
+                    inner_w,
+                );
+                let bar_rect = Rect::from_min_size(
+                    pos2(r.left() + pad_x, r.top() + 44.0 * s),
+                    vec2(inner_w, (16.0 * s).max(10.0)),
+                );
+                steam_skin_settings::paint_storage_breakdown_bar(&q, bar_rect, &segments);
+                paint::line(
+                    &q,
+                    pos2(r.left() + pad_x, r.bottom() - 20.0 * s),
+                    Align2::LEFT_CENTER,
+                    &detail,
+                    w::font(14.5 * s),
+                    dim_col,
+                    inner_w,
+                );
+            }
+            Row::ColorPreview { params, hdr_bypass } => {
+                let h = (76.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                y += h + 10.0 * s;
+                let (bg, rad) = if steam_skin {
+                    (steam_skin_settings::COLOR_ROW_SURFACE, CornerRadius::same(4))
+                } else {
+                    (f.t.surface.gamma_multiply(0.65), paint::radius(14.0 * s))
+                };
+                q.rect_filled(r, rad, bg);
+                let swatch_rect = Rect::from_min_size(
+                    pos2(r.left() + 18.0 * s, r.top() + 14.0 * s),
+                    vec2((r.width() - 36.0 * s).max(40.0), (r.height() - 28.0 * s).max(20.0)),
+                );
+                super::color_pass::paint_color_preview_swatches(&mut child, swatch_rect, &params, hdr_bypass);
             }
             Row::Toggle { key, label, note, on, enabled, act } => {
                 let predicted_focus =
@@ -3422,8 +5035,110 @@ mod tests {
     fn extended_sections_preserve_existing_indices_and_add_display_and_audio() {
         let s = sections();
         assert_eq!(s[DISPLAY].1, t!("Display"));
-        assert!(!s[AUDIO].1.is_empty());
-        assert!(s.len() > AUDIO);
+        assert_eq!(s[AUDIO].1, t!("Audio"));
+        assert_eq!(s[BLUETOOTH].1, t!("Bluetooth"));
+        assert_eq!(s[INTERNET].1, t!("Internet"));
+        assert_eq!(s[POWER].1, t!("Power"));
+        assert_eq!(s[SECURITY].1, t!("Security"));
+        assert!(s.len() >= 16);
+    }
+
+    #[test]
+    fn night_mode_schedule_persists_and_survives_toggle() {
+        let mut st = SettingsState::default();
+        st.night_mode.use_schedule = true;
+        st.night_mode.schedule = display_ergonomics::NightModeSchedule::from_hm(21, 0, 6, 0);
+        st.night_mode.color_temp_kelvin = 3400;
+        st.color_engine.settings.set_vibrancy(1.3);
+        st.color_engine.settings.set_temperature_k(5500);
+
+        // Toggling Night Mode enabled must NOT clear use_schedule.
+        st.night_mode.enabled = !st.night_mode.enabled;
+        assert!(st.night_mode.enabled);
+        assert!(st.night_mode.use_schedule);
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("aurora-disp-color-test-{unique}"));
+        let path = dir.join(DISPLAY_COLOR_FILENAME);
+        let payload = DisplayColorPersist {
+            color_settings: st.color_engine.settings,
+            night_mode: st.night_mode,
+        };
+        save_display_color_to_path(&path, &payload).expect("save display-color.json");
+        let loaded = load_display_color_from_path(&path);
+        assert!(loaded.night_mode.enabled);
+        assert!(loaded.night_mode.use_schedule);
+        assert_eq!(loaded.night_mode.schedule.format_window(), "21:00 - 06:00");
+        assert_eq!(loaded.night_mode.color_temp_kelvin, 3400);
+        assert!((loaded.color_settings.vibrancy - 1.3).abs() < 1e-3);
+        assert_eq!(loaded.color_settings.temperature_k, 5500);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_mixer_wpctl_empty_snapshot_does_not_panic_and_clamps_ceiling() {
+        let empty = audio_mixer::parse_wpctl_status("");
+        assert!(empty.sinks.is_empty());
+        assert!(empty.sources.is_empty());
+        assert!(empty.streams.is_empty());
+        let prefs = audio_mixer::AudioUiPrefs {
+            ui_sounds_enabled: true,
+            auto_mute_on_unplug: true,
+            max_safe_volume_pct: 250,
+        };
+        assert_eq!(prefs.sanitized().max_safe_volume_pct, audio_mixer::MAX_SAFE_VOLUME_PCT);
+    }
+
+    #[test]
+    fn nav_row_height_meets_44px_touch_floor_at_odin_scale() {
+        let s = 0.67_f32;
+        assert!(steam_skin_settings::scaled_rail_row_height(s) >= 44.0);
+        assert!(compute_row_height(16.0 * s, 0.0, false, s) >= 44.0);
+    }
+
+    #[test]
+    fn bluetooth_power_commands_never_touch_wifi_or_rfkill_all() {
+        let rfkill = vec![
+            bluez_manager::RfkillEntry {
+                index: 0,
+                name: "hci0".into(),
+                raw_type: "Bluetooth".into(),
+                kind: bluez_manager::RfkillKind::Bluetooth,
+                soft_blocked: true,
+                hard_blocked: false,
+            },
+            bluez_manager::RfkillEntry {
+                index: 1,
+                name: "phy0".into(),
+                raw_type: "Wireless LAN".into(),
+                kind: bluez_manager::RfkillKind::Wifi,
+                soft_blocked: false,
+                hard_blocked: false,
+            },
+        ];
+        for enable in [true, false] {
+            let cmds = bluez_manager::build_set_adapter_power_cmds(enable, &rfkill).expect("bt cmds");
+            for cmd in &cmds {
+                assert!(bluez_manager::validate_safe_radio_command(cmd, &rfkill).is_ok());
+                assert!(!cmd.args.iter().any(|a| a == "all" || a == "wifi" || a == "wlan" || a == "1"));
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_npu_summary_is_strictly_read_only() {
+        let npu = hardware_info::ReadOnlyNpuSummary::parse_read_only(
+            "active",
+            "balanced",
+            Some("42500"),
+            Some("41000"),
+            Some("39000"),
+        );
+        assert!(npu.is_read_only());
+        assert!(!npu.writable());
     }
 
     #[test]

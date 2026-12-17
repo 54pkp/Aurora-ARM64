@@ -28,6 +28,7 @@ pub(in crate::bigpicture) struct VirtualControllerPref {
 #[serde(default)]
 pub(in crate::bigpicture) struct GameVirtualControllerStore {
     pub(in crate::bigpicture) schema_version: u32,
+    pub(in crate::bigpicture) global_face_layout: FaceButtonLayout,
     pub(in crate::bigpicture) games: BTreeMap<model::AppId, VirtualControllerPref>,
 }
 
@@ -35,6 +36,7 @@ impl Default for GameVirtualControllerStore {
     fn default() -> Self {
         Self {
             schema_version: VIRTUAL_TARGETS_SCHEMA_VERSION,
+            global_face_layout: FaceButtonLayout::default(),
             games: BTreeMap::new(),
         }
     }
@@ -151,7 +153,6 @@ pub(in crate::bigpicture) fn cycle_virtual_target(
     next
 }
 
-#[allow(dead_code)]
 pub(in crate::bigpicture) fn virtual_face_layout(app_id: model::AppId) -> FaceButtonLayout {
     virtual_store()
         .lock()
@@ -160,7 +161,6 @@ pub(in crate::bigpicture) fn virtual_face_layout(app_id: model::AppId) -> FaceBu
         .face_layout
 }
 
-#[allow(dead_code)]
 pub(in crate::bigpicture) fn set_virtual_face_layout(
     app_id: model::AppId,
     layout: FaceButtonLayout,
@@ -173,6 +173,28 @@ pub(in crate::bigpicture) fn set_virtual_face_layout(
     drop(guard);
     let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
     true
+}
+
+pub(in crate::bigpicture) fn global_face_layout() -> FaceButtonLayout {
+    virtual_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .global_face_layout
+}
+
+pub(in crate::bigpicture) fn set_global_face_layout(layout: FaceButtonLayout) {
+    let mut guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    guard.global_face_layout = layout;
+    let snapshot = guard.clone();
+    drop(guard);
+    let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
+}
+
+pub(in crate::bigpicture) fn face_layout_label(layout: FaceButtonLayout) -> &'static str {
+    match layout {
+        FaceButtonLayout::XboxABXY => "Xbox (ABXY)",
+        FaceButtonLayout::NintendoABXY => "Nintendo (BAYX)",
+    }
 }
 
 pub(in crate::bigpicture) fn virtual_target_summary(app_id: model::AppId) -> String {
@@ -688,6 +710,7 @@ mod tests {
         assert!(store.set_target(730, EmulatedDevice::XboxSeries));
         assert!(store.set_target(440, EmulatedDevice::DualSense));
         assert!(store.set_face_layout(440, FaceButtonLayout::NintendoABXY));
+        store.global_face_layout = FaceButtonLayout::NintendoABXY;
 
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -697,6 +720,7 @@ mod tests {
         let path = dir.join(VIRTUAL_TARGETS_FILENAME);
         save_virtual_store_to_path(&path, &store).expect("save aurora json");
         let loaded = load_virtual_store_from_path(&path);
+        assert_eq!(loaded.global_face_layout, FaceButtonLayout::NintendoABXY);
         assert_eq!(loaded.get(730).target, EmulatedDevice::XboxSeries);
         assert_eq!(loaded.get(730).target.armada_target_devices(), &["xbox-series", "keyboard", "mouse", "touchpad"]);
         assert!(!loaded.get(730).target.is_motion_capable());

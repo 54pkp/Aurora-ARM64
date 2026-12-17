@@ -123,7 +123,6 @@ pub(super) fn reorder_controller_slot(from_slot: usize, to_slot: usize) -> bool 
 }
 
 /// Interactive stick response curve selector (`Linear`/`Relaxed`/`Aggressive`/`Wide`/`ExtraWide`).
-#[allow(dead_code)]
 pub(super) fn stick_curve_row(left: bool) -> Row {
     let profile = ergonomics_profile();
     let current = if left { profile.left_stick.curve } else { profile.right_stick.curve };
@@ -162,7 +161,6 @@ pub(super) fn stick_curve_row(left: bool) -> Row {
 }
 
 /// Interactive dual-stage trigger threshold selector (soft pull or full pull).
-#[allow(dead_code)]
 pub(super) fn trigger_threshold_row(full_pull: bool) -> Row {
     const SOFT_STEPS: [u8; 8] = [10, 20, 25, 35, 45, 55, 70, 85];
     const FULL_STEPS: [u8; 7] = [55, 65, 75, 85, 90, 95, 100];
@@ -221,7 +219,6 @@ pub(super) fn trigger_threshold_row(full_pull: bool) -> Row {
 }
 
 /// Interactive rumble intensity selector (`0%..=100%` in 10% steps).
-#[allow(dead_code)]
 pub(super) fn rumble_intensity_row() -> Row {
     let profile = ergonomics_profile();
     let step = (profile.rumble.intensity_pct / 10).min(10) as usize;
@@ -249,7 +246,6 @@ pub(super) fn rumble_intensity_row() -> Row {
 }
 
 /// Interactive multi-pad P1–P4 reorder row for one slot in [`ControllerSlotManager`].
-#[allow(dead_code)]
 pub(super) fn controller_order_row(pads: &[DetectedController], slot_index: usize) -> Option<Row> {
     let slots = reconcile_controller_slots(pads);
     let slot = slots.get(slot_index)?;
