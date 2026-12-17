@@ -625,11 +625,32 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             ui.ctx().request_repaint();
         }
         Some(MenuAction::Tab(tab)) => {
+            if tab == Tab::Store
+                && bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store)
+            {
+                bp.switch_tab(tab, now, true);
+                ui.ctx().request_repaint();
+                return;
+            }
             menu.navigated = true;
             bp.switch_tab(tab, now, true);
             menu.closing = Some(now);
         }
         Some(MenuAction::Page(page)) => {
+            let restricted = match &page {
+                Page::Settings => {
+                    bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings)
+                }
+                Page::StoreApp(_) | Page::Cart | Page::DiscoveryQueue(_) | Page::Market(_) => {
+                    bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store)
+                }
+                _ => false,
+            };
+            if restricted {
+                bp.open(page, now);
+                ui.ctx().request_repaint();
+                return;
+            }
             menu.navigated = true;
             bp.open(page, now);
             menu.closing = Some(now);
@@ -660,8 +681,15 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             return;
         }
         Some(MenuAction::Quit) => {
-            // Only confirm_rows can emit Quit. The download warning, if
-            // applicable, was part of the same reviewed question.
+            // If an active or queued download is running, delegate to SteamApp's
+            // unified exit-confirmation guard (Contract D / L08.14) instead of
+            // quitting immediately.
+            if BigPicture::has_active_downloads(&f.app.state) {
+                f.app.request_exit(ui.ctx());
+                ui.ctx().request_repaint();
+                return;
+            }
+            // Only confirm_rows can emit Quit.
             f.app.exiting = true;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
