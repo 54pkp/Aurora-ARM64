@@ -524,7 +524,7 @@
 | G16.05 | 备份恢复 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 一键回滚精准还原冲突前本地 SHA-1 |
 | G16.06 | 断网后重试 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
 | G16.07 | 离线游玩后对账 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
-| G17.01 | SDL标题页F12截图回执 | 失败 | [第十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第十七轮实体屏补测) · `df03993` F12 与 Guide+RB 无提示无新增截图 |
+| G17.01 | SDL标题页F12截图回执 | 通过 | [第二十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十七轮实体屏-wave-25-与-steamgamemode-验收) · `72bfdab` 非 Vulkan Wayland 截图成功写入缩略图并弹出 `截图已保存 / 大屏幕` Toast（已清理测试图） |
 | G17.02 | Vulkan截图写入 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `TUNIC` `F12` 成功写入非黑 `1920x1002` Vulkan 截图与缩略图 |
 | G17.03 | 截图预览 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) |
 | G17.04 | 定位文件 | 通过 | [第十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第十二轮实体屏补测) |
@@ -684,7 +684,7 @@
 | N05.02 | 全部已读入口 | 通过 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N05.03 | 勿扰开关还原 | 通过 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N05.04 | 隐藏预览开关 | 通过 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N05.05 | 游戏内通知出现 | 失败 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` `F12` 静默落盘截图，游戏画面上方未弹出可见通知 Toast |
+| N05.05 | 游戏内通知出现 | 通过 | [第二十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十七轮实体屏-wave-25-与-steamgamemode-验收) · `72bfdab` `Guide+RB` 实屏弹出可见 `截图已保存 / 大屏幕` 通知 Toast |
 | N05.06 | 去重 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | N05.07 | 静音生效 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | N05.08 | 隐私内容遮蔽 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) · 设置与 QAM 通知页核验「隐藏聊天预览」开关切换并还原 |
@@ -784,7 +784,7 @@
 | P02a.04 | Armada Control · 风扇曲线 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02a.05 | Armada Control · 充电与散热 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02a.06 | Armada Control · 灯效 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02a.07 | Armada Control · 退出游戏还原 | 失败 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` `/run/armada/perf-state.json` 将 `override.pid` 绑到 Aurora PID，退游后残留直至 Aurora 退出 |
+| P02a.07 | Armada Control · 退出游戏还原 | 通过 | [第二十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十七轮实体屏-wave-25-与-steamgamemode-验收) · `72bfdab` `VVVVVV` 运行期 `/run/armada/perf-state.json` 精准绑定子进程 PID 并在退游后干净清除 `override` |
 | P02b.01 | Armada Control · 控制器类型切换 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02b.02 | Armada Control · 陀螺仪方向 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02b.03 | Armada Control · 手势 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |

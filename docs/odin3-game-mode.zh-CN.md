@@ -52,6 +52,14 @@
 | 商店和社交 | N01.09、N02.04、N04.08、N07.06 | 愿望单详情、返回退出激活框、表情、挂单加载 |
 | 插件 | D03.04、P02c.01、P04a.01、P05a.02、P06d.01、P08.01、P09a.03 | 许可轮询、服务连接、图层上报、收藏预览与状态刷新 |
 
+## 2026-12-17 第二十七轮实体屏 Wave 25 与 SteamGameMode 验收
+
+在全绿 Wave 25 里程碑包 `72bfdab`（独立并行目录 `.aurora-iso-r7-72bfdab/Aurora/`，完整保留 `.aurora-iso-r5-df03993/` 与 `.aurora-iso-r6-605857d/` 双旧包；双保活锁 `5988`/`7518` 稳定在线零断连）上完成 3 分钟冒烟（`03:25`，`Adreno 830`）、`odin3-host-check` **5/5 通过**，实机转绿 **3 项历史失败项（`585 -> 588/842`，`69.8%`，失败项 `29 -> 26`）** 并完成 Linux 原生 `steamclient.so` 与阶段三 `ActiveSkin::SteamGameMode` 8 大页面真机验收；全轮 7/7 Steam VDF、15/15 `TUNIC`、2/2 `VVVVVV`、2/2 `~/.steam/sdk64/` 文件 SHA-256 100% 一致，`/run/vela-npu/power/` 零写入，`decky-grants` 保持 `"records":[]`，`ZERO_PANEL_DPU_ERRORS`：
+
+- **`A1` Linux 原生 `steamclient.so` + `P02a.07` 退游还原**：`VVVVVV`（`70300`）经 `bwrap --ro-bind` 挂载 `linux-steamclient/x86_64/steamclient.so`（零改 `~/.steam/sdk64/`），实机日志确认 `game 70300 (pid 33961) connected to Aurora's steamclient` 与 `Request::Hello attached`；运行期 `/run/armada/perf-state.json` 精准绑定游戏子进程 PID 并在退游后干净清除 `override`（`P02a.07` 转绿）。
+- **`G17.01` 非 Vulkan 截屏 + `N05.05` 通知 Toast + `B-01` 媒体库 `ffmpeg` 缩略图**：`Guide+RB` 成功保存 Wayland 截图并在实体屏弹出 `截图已保存 / 大屏幕` Toast（`G17.01`/`N05.05` 转绿，测试图已清理）；媒体库成功通过 `ffmpeg` 渲染录屏缩略图（验证 `B-01` 修复生效，临时片段已删）；同时实机定位 `A6` 录制后端缺少 GStreamer `pipewiresrc` 插件（留待下波探测与回退补齐）。
+- **阶段二通用 Decky/系统面板 & 阶段三 `ActiveSkin::SteamGameMode` 8 页真机验收**：`odin3-planes --samples 3` 返回 3 组 `stable: true`；Decky 冲突提示、生命周期安装入口与系统设置页正常渲染；`SteamGameMode` 主页/左菜单/库/详情/QAM/设置/OSK/社区市场 8 页在 150% DPI 下清晰、单焦框、无裁切并干净还原至 `极光默认`（记录 3 处轻微 UI 抛光项待下波优化）。
+
 ## 2026-12-17 第二十六轮实体屏硬骨头与修复验收
 
 在全绿 Hard-6 里程碑包 `605857d`（独立并行目录 `.aurora-iso-r6-605857d/Aurora/`，保留 `.aurora-iso-r5-df03993/` 秒回退；`kwin_wayland` 120 Hz `DSI-1`；启用内存态双保活锁 `systemd-inhibit` + `kde-inhibit` 零断连）上完成 3 分钟冒烟、`odin3-host-check` **5/5 通过**（含 `replayed_service`），并实机转绿 **18 项阶段一核心硬骨头与历史失败项（`567 -> 585/842`，`69.5%`）**；全轮 7/7 Steam VDF、10/10 `TUNIC`、2/2 `VVVVVV` 存档 SHA-256 100% 一致，`/run/vela-npu/power/` 零写入，`decky-grants` 保持 `"records":[]`，`ZERO_PANEL_DPU_ERRORS`、`CLEAN_NO_TMP_R26`、`ZERO_RESIDUAL_TEST_PROCS`：
