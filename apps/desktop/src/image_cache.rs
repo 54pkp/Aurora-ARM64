@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 /// Pictures older than this are checked again (in the background).
@@ -50,11 +51,14 @@ const MAX_FAILED_ENTRIES: usize = 2048;
 /// so long sessions do not grow unboundedly.
 const MAX_READY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_READY_ENTRIES: usize = 512;
-static WRITES_SINCE_TRIM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static TRIM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WRITES_SINCE_TRIM: AtomicUsize = AtomicUsize::new(0);
+static TRIM_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn maybe_schedule_trim(rt: &tokio::runtime::Handle, dir: &PathBuf) {
-    use std::sync::atomic::Ordering;
     if WRITES_SINCE_TRIM.fetch_add(1, Ordering::Relaxed) >= 64
         && !TRIM_RUNNING.swap(true, Ordering::AcqRel)
     {
@@ -90,6 +94,9 @@ pub struct ImageCache {
     trusted_http: reqwest::Client,
     slots: Arc<tokio::sync::Semaphore>,
     entries: Arc<Mutex<HashMap<String, Entry>>>,
+    /// Monotonic generation bumped on `forget_all()` (including `trim_for_game_launch`)
+    /// so in-flight async tasks from before the trim cannot repopulate RAM or wake egui.
+    generation: Arc<AtomicU64>,
 }
 
 /// Where pictures are kept: `<cache dir>/images`.
@@ -170,6 +177,7 @@ impl ImageCache {
             trusted_http,
             slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
             entries: Default::default(),
+            generation: Arc::new(AtomicU64::new(0)),
         }));
         // Once a picture is a texture, drop its downloaded and decoded copies
         // (the disk cache has it), and unload textures that are off screen.
@@ -228,8 +236,8 @@ fn insert_cache_entry(
                         _ => None,
                     })
                     .collect();
-                oldest.sort_unstable_by_key(|(at, _)| *at);
-                let drop_n = remaining_failed - (MAX_FAILED_ENTRIES / 2);
+                oldest.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let drop_n = remaining_failed.saturating_sub(MAX_FAILED_ENTRIES / 2);
                 for (_, k) in oldest.into_iter().take(drop_n) {
                     map.remove(&k);
                 }
@@ -266,7 +274,7 @@ fn evict_ready_lru(
             _ => None,
         })
         .collect();
-    oldest.sort_unstable_by_key(|(at, _, _)| *at);
+    oldest.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
     for (_, len, k) in oldest {
         if ready_bytes <= target_bytes && ready_count <= target_entries {
             break;
@@ -287,9 +295,9 @@ impl BytesLoader for ImageCache {
         if !(uri.starts_with("https://") || uri.starts_with("http://")) {
             return Err(LoadError::NotSupported);
         }
-        let trusted_cdn = {
+        let (trusted_cdn, load_epoch) = {
             let now = std::time::Instant::now();
-            let mut map = self.entries.lock().unwrap();
+            let mut map = lock_unpoisoned(&self.entries);
             let mut expired_failed = false;
             if let Some(e) = map.get_mut(uri) {
                 match e {
@@ -327,20 +335,33 @@ impl BytesLoader for ImageCache {
                     return Err(LoadError::Loading(err));
                 }
             };
+            let epoch = self.generation.load(Ordering::Acquire);
             map.insert(uri.to_string(), Entry::Pending);
-            is_trusted_https_steam_cdn_url(&parsed)
+            (is_trusted_https_steam_cdn_url(&parsed), epoch)
         };
         let (uri, ctx) = (uri.to_string(), ctx.clone());
         let cache_dir = self.dir.clone();
         let path = self.dir.join(Self::key(&uri));
         let http = if trusted_cdn { self.trusted_http.clone() } else { self.http.clone() };
-        let (slots, entries, rt_handle) = (self.slots.clone(), self.entries.clone(), self.rt.clone());
+        let (slots, entries, generation, rt_handle) = (
+            self.slots.clone(),
+            self.entries.clone(),
+            self.generation.clone(),
+            self.rt.clone(),
+        );
         self.rt.spawn(async move {
             let done = |e: Entry| {
-                let mut map = entries.lock().unwrap();
+                let mut map = lock_unpoisoned(&entries);
+                if generation.load(Ordering::Acquire) != load_epoch {
+                    return;
+                }
                 insert_cache_entry(&mut map, uri.clone(), e, std::time::Instant::now());
+                drop(map);
                 ctx.request_repaint();
             };
+            if generation.load(Ordering::Acquire) != load_epoch {
+                return;
+            }
             // 1. Check disk cache off the async worker threads so bursts of cached
             // pictures never stall network / Steam CM tasks.
             let probe_path = path.clone();
@@ -388,7 +409,13 @@ impl BytesLoader for ImageCache {
                 DiskHit::Miss => (false, Meta::default()),
             };
             // 2. Download, or revalidate an old copy.
+            if generation.load(Ordering::Acquire) != load_epoch {
+                return;
+            }
             let _slot = slots.acquire().await;
+            if generation.load(Ordering::Acquire) != load_epoch {
+                return;
+            }
             let mut req = http.get(&uri);
             if has_saved {
                 if let Some(etag) = &meta.etag {
@@ -424,6 +451,9 @@ impl BytesLoader for ImageCache {
                     .await;
                 }
                 Ok(resp) if resp.status().is_success() => {
+                    if generation.load(Ordering::Acquire) != load_epoch {
+                        return;
+                    }
                     let header = |name| resp.headers().get(name).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok()).map(String::from);
                     let meta = Meta { mime: header(reqwest::header::CONTENT_TYPE), etag: header(reqwest::header::ETAG), last_modified: header(reqwest::header::LAST_MODIFIED) };
                     match read_image_bytes(resp).await {
@@ -476,15 +506,20 @@ impl BytesLoader for ImageCache {
     }
 
     fn forget(&self, uri: &str) {
-        self.entries.lock().unwrap().remove(uri);
+        lock_unpoisoned(&self.entries).remove(uri);
     }
 
     fn forget_all(&self) {
-        self.entries.lock().unwrap().clear();
+        let mut map = lock_unpoisoned(&self.entries);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        map.clear();
     }
 
     fn byte_size(&self) -> usize {
-        self.entries.lock().unwrap().values().map(|e| if let Entry::Ready(b, _, _) = e { b.len() } else { 0 }).sum()
+        lock_unpoisoned(&self.entries)
+            .values()
+            .map(|e| if let Entry::Ready(b, _, _) = e { b.len() } else { 0 })
+            .sum()
     }
 }
 
@@ -492,24 +527,29 @@ impl BytesLoader for ImageCache {
 struct TextureUse {
     last_used: std::time::Instant,
     last_pass: u64,
+    last_seq: u64,
 }
 
 #[derive(Default)]
 struct TextureLru {
     used: HashMap<String, TextureUse>,
     current_pass: u64,
+    touch_seq: u64,
 }
 
 impl TextureLru {
     fn touch(&mut self, uri: &str, now: std::time::Instant) {
         let pass = self.current_pass;
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        let seq = self.touch_seq;
         match self.used.get_mut(uri) {
             Some(entry) => {
                 entry.last_used = now;
                 entry.last_pass = pass;
+                entry.last_seq = seq;
             }
             None => {
-                self.used.insert(uri.to_owned(), TextureUse { last_used: now, last_pass: pass });
+                self.used.insert(uri.to_owned(), TextureUse { last_used: now, last_pass: pass, last_seq: seq });
             }
         }
     }
@@ -527,7 +567,7 @@ impl TextureLru {
     }
 
     /// Collect textures idle longer than `unused_for` (and not used in the active pass)
-    /// and advance the pass counter.
+    /// in deterministic LRU order and advance the pass counter.
     fn finish_pass_and_take_expired(
         &mut self,
         now: std::time::Instant,
@@ -536,28 +576,41 @@ impl TextureLru {
     ) -> (u64, Vec<String>) {
         let active_pass = self.current_pass;
         self.current_pass = pass_index.saturating_add(1);
-        let stale: Vec<String> = self
+        let mut stale: Vec<(std::time::Instant, u64, u64, String)> = self
             .used
             .iter()
             .filter(|(_, u)| u.last_pass < active_pass && now.saturating_duration_since(u.last_used) > unused_for)
-            .map(|(uri, _)| uri.clone())
+            .map(|(uri, u)| (u.last_used, u.last_pass, u.last_seq, uri.clone()))
             .collect();
-        for uri in &stale {
+        stale.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        let stale_uris: Vec<String> = stale.into_iter().map(|(_, _, _, uri)| uri).collect();
+        for uri in &stale_uris {
             self.used.remove(uri);
         }
-        (active_pass, stale)
+        (active_pass, stale_uris)
     }
 
-    /// Return evictable textures (not drawn in `active_pass`) ordered least-recently-used first.
+    /// Return evictable textures (not drawn in `active_pass`) ordered least-recently-used first,
+    /// breaking identical-timestamp ties deterministically by touch sequence and URI.
     fn lru_candidates(&self, active_pass: u64) -> Vec<String> {
-        let mut candidates: Vec<(std::time::Instant, u64, String)> = self
+        let mut candidates: Vec<(std::time::Instant, u64, u64, String)> = self
             .used
             .iter()
             .filter(|(_, u)| u.last_pass < active_pass)
-            .map(|(uri, u)| (u.last_used, u.last_pass, uri.clone()))
+            .map(|(uri, u)| (u.last_used, u.last_pass, u.last_seq, uri.clone()))
             .collect();
-        candidates.sort_unstable_by_key(|(t, pass, _)| (*t, *pass));
-        candidates.into_iter().map(|(_, _, uri)| uri).collect()
+        candidates.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        candidates.into_iter().map(|(_, _, _, uri)| uri).collect()
     }
 }
 
@@ -580,30 +633,35 @@ impl egui::load::TextureLoader for UnloadUnused {
     fn load(&self, ctx: &egui::Context, uri: &str, texture_options: egui::TextureOptions, size_hint: egui::SizeHint) -> egui::load::TextureLoadResult {
         let result = self.inner.load(ctx, uri, texture_options, size_hint);
         if matches!(result, Ok(egui::load::TexturePoll::Ready { .. })) {
-            self.lru.lock().unwrap().touch(uri, std::time::Instant::now());
+            lock_unpoisoned(&self.lru).touch(uri, std::time::Instant::now());
         }
         result
     }
 
     fn forget(&self, uri: &str) {
-        self.lru.lock().unwrap().remove(uri);
+        lock_unpoisoned(&self.lru).remove(uri);
         self.inner.forget(uri);
     }
 
     fn forget_all(&self) {
-        self.lru.lock().unwrap().clear();
+        lock_unpoisoned(&self.lru).clear();
+        *lock_unpoisoned(&self.last_sweep) = None;
         self.inner.forget_all();
     }
 
     fn end_pass(&self, pass_index: u64) {
         self.inner.end_pass(pass_index);
         let now = std::time::Instant::now();
+        // Check GPU byte ceiling outside `self.lru` lock so spikes past
+        // MAX_TEXTURE_BYTES trigger immediate eviction on the same frame
+        // (never delayed up to 1s by the periodic sweep throttle).
+        let over_bytes = self.inner.byte_size() > MAX_TEXTURE_BYTES;
         let (active_pass, stale, over_entries) = {
-            let mut lru = self.lru.lock().unwrap();
-            let mut last = self.last_sweep.lock().unwrap();
+            let mut lru = lock_unpoisoned(&self.lru);
+            let mut last = lock_unpoisoned(&self.last_sweep);
             let over_entries = lru.len() > MAX_TEXTURE_ENTRIES;
             let due = last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1));
-            if !due && !over_entries {
+            if !due && !over_entries && !over_bytes {
                 lru.current_pass = pass_index.saturating_add(1);
                 return;
             }
@@ -616,14 +674,19 @@ impl egui::load::TextureLoader for UnloadUnused {
             self.inner.forget(&uri);
         }
         if over_entries || self.inner.byte_size() > MAX_TEXTURE_BYTES {
-            let candidates = self.lru.lock().unwrap().lru_candidates(active_pass);
+            let (candidates, mut lru_len) = {
+                let lru = lock_unpoisoned(&self.lru);
+                (lru.lru_candidates(active_pass), lru.len())
+            };
             for uri in candidates {
-                let over_cap = self.lru.lock().unwrap().len() > TARGET_TEXTURE_ENTRIES
+                let over_cap = lru_len > TARGET_TEXTURE_ENTRIES
                     || self.inner.byte_size() > TARGET_TEXTURE_BYTES;
                 if !over_cap {
                     break;
                 }
-                self.lru.lock().unwrap().remove(&uri);
+                if lock_unpoisoned(&self.lru).remove(&uri) {
+                    lru_len = lru_len.saturating_sub(1);
+                }
                 self.inner.forget(&uri);
             }
         }
@@ -661,7 +724,7 @@ fn trim(dir: &PathBuf) {
     if total <= MAX_BYTES {
         return;
     }
-    files.sort_by_key(|f| f.0);
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
     for (_, len, path) in files {
         if total <= MAX_BYTES / 10 * 8 {
             break;
@@ -1211,5 +1274,108 @@ mod tests {
         ctx.add_texture_loader(loader.clone());
         ImageCache::trim_for_game_launch(&ctx);
         assert_eq!(loader.lru.lock().unwrap().len(), 0);
+        assert!(loader.last_sweep.lock().unwrap().is_none());
+        // Repeated trim calls are safe and idempotent.
+        ImageCache::trim_for_game_launch(&ctx);
+        assert_eq!(loader.lru.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn ready_and_failed_eviction_is_deterministic_with_equal_timestamps() {
+        let same_time = std::time::Instant::now();
+        let mut ready_map = HashMap::new();
+        for name in ["d.png", "b.png", "e.png", "a.png", "c.png"] {
+            ready_map.insert(
+                format!("https://cdn.example/{name}"),
+                Entry::Ready(Bytes::from(vec![0u8; 100]), None, same_time),
+            );
+        }
+        // Cap 400 -> trims to <= 200 bytes (2 entries), preserving keep_uri (a.png) and lexicographically
+        // newest tie-broken URI (e.png) while deterministically evicting b.png, c.png, d.png first.
+        evict_ready_lru(&mut ready_map, Some("https://cdn.example/a.png"), 400, 100);
+        assert!(ready_map.contains_key("https://cdn.example/a.png"));
+        assert!(ready_map.contains_key("https://cdn.example/e.png"));
+        assert!(!ready_map.contains_key("https://cdn.example/b.png"));
+        assert!(!ready_map.contains_key("https://cdn.example/c.png"));
+        assert!(!ready_map.contains_key("https://cdn.example/d.png"));
+
+        // Failed cache eviction with identical timestamps deterministically drops lexicographically earliest keys.
+        let mut failed_map = HashMap::new();
+        for i in 0..MAX_FAILED_ENTRIES {
+            failed_map.insert(
+                format!("https://cdn.example/f-{i:05}.jpg"),
+                Entry::Failed { err: "HTTP 404".into(), at: same_time, disk_cached: false },
+            );
+        }
+        insert_cache_entry(
+            &mut failed_map,
+            "https://cdn.example/f-99999.jpg".into(),
+            Entry::Failed { err: "HTTP 404".into(), at: same_time, disk_cached: false },
+            same_time,
+        );
+        assert!(failed_map.len() <= MAX_FAILED_ENTRIES);
+        assert!(!failed_map.contains_key("https://cdn.example/f-00000.jpg"));
+        assert!(failed_map.contains_key("https://cdn.example/f-99999.jpg"));
+    }
+
+    #[test]
+    fn texture_lru_eviction_is_deterministic_with_identical_timestamps() {
+        let same_time = std::time::Instant::now();
+        let mut lru = TextureLru::default();
+
+        // Touch in a specific order with the exact same Instant in pass 0.
+        lru.touch("cover-z", same_time);
+        lru.touch("cover-a", same_time);
+        lru.touch("cover-m", same_time);
+        let (_, stale0) = lru.finish_pass_and_take_expired(same_time, 0, UNUSED_FOR);
+        assert!(stale0.is_empty());
+
+        // Pass 1: none of the three are touched; candidates must follow exact FIFO touch sequence.
+        let (active1, stale1) = lru.finish_pass_and_take_expired(same_time + Duration::from_secs(1), 1, UNUSED_FOR);
+        assert!(stale1.is_empty());
+        assert_eq!(
+            lru.lru_candidates(active1),
+            vec!["cover-z".to_string(), "cover-a".to_string(), "cover-m".to_string()]
+        );
+
+        // Re-touching cover-z during pass 2 protects it in pass 2 and moves it to the end in pass 3.
+        lru.touch("cover-z", same_time + Duration::from_secs(1));
+        let (active2, _) = lru.finish_pass_and_take_expired(same_time + Duration::from_secs(2), 2, UNUSED_FOR);
+        assert_eq!(
+            lru.lru_candidates(active2),
+            vec!["cover-a".to_string(), "cover-m".to_string()]
+        );
+        let (active3, _) = lru.finish_pass_and_take_expired(same_time + Duration::from_secs(3), 3, UNUSED_FOR);
+        assert_eq!(
+            lru.lru_candidates(active3),
+            vec!["cover-a".to_string(), "cover-m".to_string(), "cover-z".to_string()]
+        );
+    }
+
+    #[test]
+    fn trim_for_game_launch_bumps_generation_and_clears_bytes_loader() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let ctx = egui::Context::default();
+        let cache = Arc::new(ImageCache {
+            dir: std::env::temp_dir().join("aurora-image-cache-trim-test"),
+            rt: rt.handle().clone(),
+            http: reqwest::Client::new(),
+            trusted_http: reqwest::Client::new(),
+            slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
+            entries: Default::default(),
+            generation: Arc::new(AtomicU64::new(0)),
+        });
+        let before_epoch = cache.generation.load(Ordering::Acquire);
+        lock_unpoisoned(&cache.entries).insert(
+            "https://shared.fastly.steamstatic.com/test.jpg".into(),
+            Entry::Ready(Bytes::from(vec![1u8; 64]), Some("image/jpeg".into()), std::time::Instant::now()),
+        );
+        assert_eq!(cache.byte_size(), 64);
+
+        ctx.add_bytes_loader(cache.clone());
+        trim_for_game_launch(&ctx);
+
+        assert_eq!(cache.byte_size(), 0);
+        assert!(cache.generation.load(Ordering::Acquire) > before_epoch);
     }
 }

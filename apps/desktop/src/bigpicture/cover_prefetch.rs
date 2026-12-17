@@ -19,16 +19,21 @@ pub(crate) const DEFAULT_MAX_UPLOAD_BUDGET_US: u64 = 1_800;
 /// Default maximum number of resident GPU cover textures kept in the LRU cache.
 pub(crate) const DEFAULT_MAX_RESIDENT_TEXTURES: usize = 256;
 
+/// Default maximum resident GPU cover texture bytes (96 MiB, aligned with `image_cache`).
+pub(crate) const DEFAULT_MAX_RESIDENT_BYTES: usize = 96 * 1024 * 1024;
+
 /// Scheduling priority for a cover texture request.
 ///
 /// Lower discriminant values represent higher priority so standard `Ord`
-/// naturally orders `Visible` ahead of `PrefetchNear` and `PrefetchFar`.
+/// naturally orders `Visible` (visible tiles) > `PrefetchNear` (next row) >
+/// `PrefetchFar` (carousel / far prefetch) > `Idle` (idle background prefetch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub(crate) enum CoverPriority {
     Visible = 0,
     PrefetchNear = 1,
     PrefetchFar = 2,
+    Idle = 3,
 }
 
 /// A cover decode/upload request with priority and row distance from the viewport.
@@ -89,6 +94,7 @@ impl PendingEntry {
 #[derive(Debug)]
 pub(crate) struct CoverPrefetchScheduler {
     max_resident_textures: usize,
+    max_resident_bytes: usize,
     /// Latest desired viewport entries keyed by `app_id`.
     active_viewport: HashMap<u32, PendingEntry>,
     /// Uncached covers waiting to be dispatched to background decode workers.
@@ -99,12 +105,20 @@ pub(crate) struct CoverPrefetchScheduler {
     ready_for_upload: HashMap<u32, PendingEntry>,
     /// Resident GPU textures mapped to their monotonically increasing LRU tick.
     resident_ticks: HashMap<u32, u64>,
+    /// Optional per-texture GPU byte footprint for byte-ceiling LRU enforcement.
+    resident_bytes: HashMap<u32, usize>,
+    /// Sum of `resident_bytes` values.
+    total_resident_bytes: usize,
     /// Ordered index from LRU tick to `app_id` for O(log N) oldest-entry eviction.
     resident_order: BTreeMap<u64, u32>,
     /// Monotonic tick counter for LRU recency tracking.
     lru_tick: u64,
     /// Evicted resident texture IDs accumulated during `drain_uploads_within_budget`.
     pending_evictions: Vec<u32>,
+    /// Reusable scratch map for `update_viewport_*` to avoid per-frame allocations at 120 Hz.
+    scratch_desired: HashMap<u32, PendingEntry>,
+    /// Reusable scratch vector for sorting/partitioning without per-frame allocations.
+    scratch_entries: Vec<PendingEntry>,
     stats: SchedulerStats,
 }
 
@@ -117,16 +131,27 @@ impl Default for CoverPrefetchScheduler {
 impl CoverPrefetchScheduler {
     /// Creates a new scheduler with the given resident GPU texture capacity.
     pub(crate) fn new(max_resident_textures: usize) -> Self {
+        Self::with_limits(max_resident_textures, DEFAULT_MAX_RESIDENT_BYTES)
+    }
+
+    /// Creates a new scheduler with explicit resident texture count and byte ceilings.
+    pub(crate) fn with_limits(max_resident_textures: usize, max_resident_bytes: usize) -> Self {
+        let cap = max_resident_textures.min(1024);
         Self {
             max_resident_textures,
+            max_resident_bytes,
             active_viewport: HashMap::new(),
             pending: HashMap::new(),
             in_flight: HashSet::new(),
             ready_for_upload: HashMap::new(),
-            resident_ticks: HashMap::with_capacity(max_resident_textures.min(1024)),
+            resident_ticks: HashMap::with_capacity(cap),
+            resident_bytes: HashMap::with_capacity(cap),
+            total_resident_bytes: 0,
             resident_order: BTreeMap::new(),
             lru_tick: 0,
             pending_evictions: Vec::new(),
+            scratch_desired: HashMap::new(),
+            scratch_entries: Vec::new(),
             stats: SchedulerStats::default(),
         }
     }
@@ -145,41 +170,66 @@ impl CoverPrefetchScheduler {
         near_prefetch_ids: &[u32],
         far_prefetch_ids: &[u32],
     ) {
-        let total = visible_app_ids.len() + near_prefetch_ids.len() + far_prefetch_ids.len();
-        let mut requests = Vec::with_capacity(total);
+        self.update_viewport_tiered(visible_app_ids, near_prefetch_ids, far_prefetch_ids, &[]);
+    }
 
-        for &app_id in visible_app_ids {
-            requests.push(CoverRequest {
+    /// Updates the scheduler across all 4 priority tiers in strict order:
+    /// visible tiles > next row > carousel > idle background prefetch.
+    pub(crate) fn update_viewport_tiered(
+        &mut self,
+        visible_app_ids: &[u32],
+        next_row_ids: &[u32],
+        carousel_ids: &[u32],
+        idle_ids: &[u32],
+    ) {
+        let total = visible_app_ids.len()
+            + next_row_ids.len()
+            + carousel_ids.len()
+            + idle_ids.len();
+        let iter = visible_app_ids
+            .iter()
+            .map(|&app_id| CoverRequest {
                 app_id,
                 priority: CoverPriority::Visible,
                 distance_rows: 0,
-            });
-        }
-        for &app_id in near_prefetch_ids {
-            requests.push(CoverRequest {
+            })
+            .chain(next_row_ids.iter().map(|&app_id| CoverRequest {
                 app_id,
                 priority: CoverPriority::PrefetchNear,
                 distance_rows: 1,
-            });
-        }
-        for &app_id in far_prefetch_ids {
-            requests.push(CoverRequest {
+            }))
+            .chain(carousel_ids.iter().map(|&app_id| CoverRequest {
                 app_id,
                 priority: CoverPriority::PrefetchFar,
                 distance_rows: 2,
-            });
-        }
-
-        self.update_viewport_requests(&requests);
+            }))
+            .chain(idle_ids.iter().map(|&app_id| CoverRequest {
+                app_id,
+                priority: CoverPriority::Idle,
+                distance_rows: 3,
+            }));
+        self.update_viewport_iter(iter, total);
     }
 
     /// Updates the scheduler using explicit [`CoverRequest`] descriptors with
     /// caller-supplied `distance_rows`.
     pub(crate) fn update_viewport_requests(&mut self, requests: &[CoverRequest]) {
-        // 1. Build deduplicated desired viewport map; highest priority (and
-        //    smallest row distance) wins when an app_id appears multiple times.
-        let mut desired: HashMap<u32, PendingEntry> = HashMap::with_capacity(requests.len());
-        for (idx, &req) in requests.iter().enumerate() {
+        self.update_viewport_iter(requests.iter().copied(), requests.len());
+    }
+
+    fn update_viewport_iter<I>(&mut self, requests: I, capacity_hint: usize)
+    where
+        I: IntoIterator<Item = CoverRequest>,
+    {
+        // 1. Build deduplicated desired viewport map using reusable scratch storage;
+        //    highest priority (and smallest row distance) wins when an app_id appears
+        //    multiple times across tiers.
+        let mut desired = std::mem::take(&mut self.scratch_desired);
+        desired.clear();
+        if desired.capacity() < capacity_hint {
+            desired.reserve(capacity_hint - desired.capacity());
+        }
+        for (idx, req) in requests.into_iter().enumerate() {
             let order = u32::try_from(idx).unwrap_or(u32::MAX);
             desired
                 .entry(req.app_id)
@@ -200,16 +250,21 @@ impl CoverPrefetchScheduler {
         }
 
         // 2. Refresh LRU recency for already-resident covers in reverse priority
-        //    order (far -> near -> visible) so visible covers stay hottest.
-        let mut resident_in_view: Vec<PendingEntry> = desired
-            .values()
-            .copied()
-            .filter(|entry| self.resident_ticks.contains_key(&entry.request.app_id))
-            .collect();
+        //    order (idle -> carousel -> next row -> visible) so visible covers stay hottest.
+        let mut resident_in_view = std::mem::take(&mut self.scratch_entries);
+        resident_in_view.clear();
+        resident_in_view.extend(
+            desired
+                .values()
+                .copied()
+                .filter(|entry| self.resident_ticks.contains_key(&entry.request.app_id)),
+        );
         resident_in_view.sort_unstable_by_key(|entry| Reverse(entry.sort_key()));
-        for entry in resident_in_view {
+        for &entry in &resident_in_view {
             self.touch_resident(entry.request.app_id);
         }
+        resident_in_view.clear();
+        self.scratch_entries = resident_in_view;
 
         // 3. Cancel stale off-screen pending decode requests and ready uploads.
         let prev_pending_len = self.pending.len();
@@ -254,7 +309,9 @@ impl CoverPrefetchScheduler {
             }
         }
 
-        self.active_viewport = desired;
+        let mut prev_viewport = std::mem::replace(&mut self.active_viewport, desired);
+        prev_viewport.clear();
+        self.scratch_desired = prev_viewport;
     }
 
     /// Pops up to `max_workers` highest-priority uncached cover IDs for
@@ -264,18 +321,28 @@ impl CoverPrefetchScheduler {
             return Vec::new();
         }
 
-        let mut candidates: Vec<PendingEntry> = self.pending.values().copied().collect();
-        candidates.sort_unstable_by_key(PendingEntry::sort_key);
+        let mut candidates = std::mem::take(&mut self.scratch_entries);
+        candidates.clear();
+        candidates.extend(self.pending.values().copied());
 
         let count = max_workers.min(candidates.len());
+        if count < candidates.len() {
+            candidates.select_nth_unstable_by_key(count - 1, PendingEntry::sort_key);
+            candidates[..count].sort_unstable_by_key(PendingEntry::sort_key);
+        } else {
+            candidates.sort_unstable_by_key(PendingEntry::sort_key);
+        }
+
         let mut batch = Vec::with_capacity(count);
-        for entry in candidates.into_iter().take(count) {
+        for &entry in &candidates[..count] {
             let app_id = entry.request.app_id;
             self.pending.remove(&app_id);
             self.in_flight.insert(app_id);
             batch.push(app_id);
         }
 
+        candidates.clear();
+        self.scratch_entries = candidates;
         batch
     }
 
@@ -325,12 +392,21 @@ impl CoverPrefetchScheduler {
             return Vec::new();
         }
 
-        let mut candidates: Vec<PendingEntry> = self.ready_for_upload.values().copied().collect();
-        candidates.sort_unstable_by_key(PendingEntry::sort_key);
+        let mut candidates = std::mem::take(&mut self.scratch_entries);
+        candidates.clear();
+        candidates.extend(self.ready_for_upload.values().copied());
 
-        let mut drained = Vec::with_capacity(budget.max_uploads_per_frame.min(candidates.len()));
-        for entry in candidates {
-            if drained.len() >= budget.max_uploads_per_frame {
+        let count = budget.max_uploads_per_frame.min(candidates.len());
+        if count < candidates.len() {
+            candidates.select_nth_unstable_by_key(count - 1, PendingEntry::sort_key);
+            candidates[..count].sort_unstable_by_key(PendingEntry::sort_key);
+        } else {
+            candidates.sort_unstable_by_key(PendingEntry::sort_key);
+        }
+
+        let mut drained = Vec::with_capacity(count);
+        for &entry in &candidates[..count] {
+            if entry.request.priority > CoverPriority::Visible && self.would_evict_visible_tile() {
                 break;
             }
             if elapsed_us_fn() >= budget.max_upload_budget_us {
@@ -339,11 +415,13 @@ impl CoverPrefetchScheduler {
 
             let app_id = entry.request.app_id;
             self.ready_for_upload.remove(&app_id);
-            let evicted = self.insert_resident(app_id);
+            let evicted = self.insert_resident_with_bytes(app_id, 0);
             self.pending_evictions.extend(evicted);
             drained.push(app_id);
         }
 
+        candidates.clear();
+        self.scratch_entries = candidates;
         self.stats.total_uploads_drained += drained.len() as u64;
         drained
     }
@@ -351,16 +429,35 @@ impl CoverPrefetchScheduler {
     /// Marks `app_id` as resident in the bounded LRU set (refreshing recency if
     /// already resident) and returns any evicted cover IDs for GPU release.
     pub(crate) fn mark_resident(&mut self, app_id: u32) -> Vec<u32> {
+        self.mark_resident_with_bytes(app_id, 0)
+    }
+
+    /// Marks `app_id` as resident with an explicit GPU byte footprint, enforcing
+    /// both `max_resident_textures` and `max_resident_bytes` deterministically.
+    pub(crate) fn mark_resident_with_bytes(&mut self, app_id: u32, byte_size: usize) -> Vec<u32> {
         self.pending.remove(&app_id);
         self.in_flight.remove(&app_id);
         self.ready_for_upload.remove(&app_id);
-        self.insert_resident(app_id)
+        self.insert_resident_with_bytes(app_id, byte_size)
     }
 
     /// Drains and returns resident cover IDs evicted during prior budgeted
     /// upload operations so the caller can release their GPU textures.
+    ///
+    /// Deduplicates IDs in deterministic FIFO eviction order and filters out
+    /// any ID that has since become resident again.
     pub(crate) fn drain_evictions(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.pending_evictions)
+        if self.pending_evictions.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = HashSet::with_capacity(self.pending_evictions.len());
+        let mut out = Vec::with_capacity(self.pending_evictions.len());
+        for id in self.pending_evictions.drain(..) {
+            if !self.resident_ticks.contains_key(&id) && seen.insert(id) {
+                out.push(id);
+            }
+        }
+        out
     }
 
     /// Explicitly removes `app_id` from the resident set (e.g., on texture
@@ -368,6 +465,9 @@ impl CoverPrefetchScheduler {
     pub(crate) fn remove_resident(&mut self, app_id: u32) -> bool {
         if let Some(tick) = self.resident_ticks.remove(&app_id) {
             self.resident_order.remove(&tick);
+            if let Some(bytes) = self.resident_bytes.remove(&app_id) {
+                self.total_resident_bytes = self.total_resident_bytes.saturating_sub(bytes);
+            }
             true
         } else {
             false
@@ -384,6 +484,20 @@ impl CoverPrefetchScheduler {
         self.ready_for_upload.clear();
     }
 
+    /// Cancels all queued prefetch/upload work and releases all tracked resident
+    /// cover textures for game launch, returning evicted IDs in deterministic LRU order.
+    pub(crate) fn trim_for_game_launch(&mut self) -> Vec<u32> {
+        self.clear_queues();
+        let evicted: Vec<u32> = self.resident_order.values().copied().collect();
+        self.resident_ticks.clear();
+        self.resident_order.clear();
+        self.resident_bytes.clear();
+        self.total_resident_bytes = 0;
+        self.pending_evictions.clear();
+        self.stats.total_evictions += evicted.len() as u64;
+        evicted
+    }
+
     pub(crate) fn is_resident(&self, app_id: u32) -> bool {
         self.resident_ticks.contains_key(&app_id)
     }
@@ -394,6 +508,14 @@ impl CoverPrefetchScheduler {
 
     pub(crate) fn max_resident_textures(&self) -> usize {
         self.max_resident_textures
+    }
+
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.total_resident_bytes
+    }
+
+    pub(crate) fn max_resident_bytes(&self) -> usize {
+        self.max_resident_bytes
     }
 
     pub(crate) fn pending_len(&self) -> usize {
@@ -416,36 +538,73 @@ impl CoverPrefetchScheduler {
         self.stats
     }
 
-    fn touch_resident(&mut self, app_id: u32) {
-        if let Some(old_tick) = self.resident_ticks.get_mut(&app_id) {
-            let prev = *old_tick;
-            self.lru_tick += 1;
-            let next = self.lru_tick;
-            *old_tick = next;
-            self.resident_order.remove(&prev);
-            self.resident_order.insert(next, app_id);
+    fn next_lru_tick(&mut self) -> u64 {
+        if self.lru_tick == u64::MAX {
+            let ordered: Vec<u32> = self.resident_order.values().copied().collect();
+            self.resident_order.clear();
+            let mut next = 0u64;
+            for id in ordered {
+                next += 1;
+                self.resident_order.insert(next, id);
+                self.resident_ticks.insert(id, next);
+            }
+            self.lru_tick = next;
         }
+        self.lru_tick += 1;
+        self.lru_tick
     }
 
-    fn insert_resident(&mut self, app_id: u32) -> Vec<u32> {
-        if self.max_resident_textures == 0 {
+    fn touch_resident(&mut self, app_id: u32) {
+        if !self.resident_ticks.contains_key(&app_id) {
+            return;
+        }
+        let next = self.next_lru_tick();
+        if let Some(prev) = self.resident_ticks.insert(app_id, next) {
+            self.resident_order.remove(&prev);
+        }
+        self.resident_order.insert(next, app_id);
+    }
+
+    fn would_evict_visible_tile(&self) -> bool {
+        if self.max_resident_textures == 0 || self.resident_ticks.len() < self.max_resident_textures
+        {
+            return false;
+        }
+        self.resident_order
+            .first_key_value()
+            .and_then(|(_, oldest_id)| self.active_viewport.get(oldest_id))
+            .is_some_and(|entry| entry.request.priority == CoverPriority::Visible)
+    }
+
+    fn insert_resident_with_bytes(&mut self, app_id: u32, byte_size: usize) -> Vec<u32> {
+        if self.max_resident_textures == 0 || (byte_size > 0 && self.max_resident_bytes == 0) {
             return Vec::new();
         }
 
         if self.resident_ticks.contains_key(&app_id) {
+            let prev = self.resident_bytes.insert(app_id, byte_size).unwrap_or(0);
+            self.total_resident_bytes = self
+                .total_resident_bytes
+                .saturating_sub(prev)
+                .saturating_add(byte_size);
             self.touch_resident(app_id);
-            return Vec::new();
+        } else {
+            let tick = self.next_lru_tick();
+            self.resident_ticks.insert(app_id, tick);
+            self.resident_order.insert(tick, app_id);
+            self.resident_bytes.insert(app_id, byte_size);
+            self.total_resident_bytes = self.total_resident_bytes.saturating_add(byte_size);
         }
 
-        self.lru_tick += 1;
-        let tick = self.lru_tick;
-        self.resident_ticks.insert(app_id, tick);
-        self.resident_order.insert(tick, app_id);
-
         let mut evicted = Vec::new();
-        while self.resident_ticks.len() > self.max_resident_textures {
+        while self.resident_ticks.len() > self.max_resident_textures
+            || (self.total_resident_bytes > self.max_resident_bytes && self.resident_ticks.len() > 1)
+        {
             if let Some((_oldest_tick, oldest_id)) = self.resident_order.pop_first() {
                 self.resident_ticks.remove(&oldest_id);
+                if let Some(bytes) = self.resident_bytes.remove(&oldest_id) {
+                    self.total_resident_bytes = self.total_resident_bytes.saturating_sub(bytes);
+                }
                 evicted.push(oldest_id);
             } else {
                 break;
@@ -710,5 +869,117 @@ mod tests {
         assert!(!scheduler.is_resident(344));
         assert!(scheduler.is_resident(345));
         assert!(scheduler.is_resident(600));
+    }
+
+    #[test]
+    fn four_tier_priority_ordering_visible_next_row_carousel_idle_and_dedup() {
+        let mut scheduler = CoverPrefetchScheduler::default();
+        // Overlap across all 4 tiers: 10 appears in all 4 (must win as Visible),
+        // 20 appears in next_row + carousel + idle (must win as PrefetchNear),
+        // 30 appears in carousel + idle (must win as PrefetchFar).
+        scheduler.update_viewport_tiered(
+            &[10, 11],
+            &[10, 20, 21],
+            &[10, 20, 30, 31],
+            &[10, 20, 30, 40, 41],
+        );
+
+        assert_eq!(scheduler.pending_len(), 8);
+        assert_eq!(scheduler.pending_request(10).map(|r| r.priority), Some(CoverPriority::Visible));
+        assert_eq!(scheduler.pending_request(20).map(|r| r.priority), Some(CoverPriority::PrefetchNear));
+        assert_eq!(scheduler.pending_request(30).map(|r| r.priority), Some(CoverPriority::PrefetchFar));
+        assert_eq!(scheduler.pending_request(40).map(|r| r.priority), Some(CoverPriority::Idle));
+
+        let order = scheduler.pop_decode_batch(16);
+        assert_eq!(order, vec![10, 11, 20, 21, 30, 31, 40, 41]);
+
+        // Even if idle decodes finish first, uploads drain strictly visible > next row > carousel > idle.
+        for &id in order.iter().rev() {
+            assert!(scheduler.mark_decoded(id));
+        }
+        let batch1 = scheduler.drain_uploads_within_budget(FrameUploadBudget::default(), || 0);
+        let batch2 = scheduler.drain_uploads_within_budget(FrameUploadBudget::default(), || 0);
+        assert_eq!(batch1, vec![10, 11, 20, 21]);
+        assert_eq!(batch2, vec![30, 31, 40, 41]);
+    }
+
+    #[test]
+    fn byte_ceiling_evicts_deterministically_and_protects_visible_from_prefetch_thrash() {
+        // 1 MiB ceiling with up to 16 entries.
+        let mut scheduler = CoverPrefetchScheduler::with_limits(16, 1024 * 1024);
+        for id in 1..=4u32 {
+            assert!(scheduler.mark_resident_with_bytes(id, 256 * 1024).is_empty());
+        }
+        assert_eq!(scheduler.resident_bytes(), 1024 * 1024);
+
+        // Inserting a 512 KiB cover deterministically evicts oldest 1 and 2 (512 KiB freed).
+        let evicted = scheduler.mark_resident_with_bytes(5, 512 * 1024);
+        assert_eq!(evicted, vec![1, 2]);
+        assert_eq!(scheduler.resident_bytes(), 1024 * 1024);
+        assert_eq!(scheduler.resident_len(), 3);
+
+        // Tight count cap = 2 where both resident slots are Visible: a ready PrefetchNear
+        // upload must NOT evict a currently Visible tile.
+        let mut tight = CoverPrefetchScheduler::new(2);
+        assert!(tight.mark_resident(10).is_empty());
+        assert!(tight.mark_resident(11).is_empty());
+        tight.update_viewport_tiered(&[10, 11], &[12], &[], &[]);
+        assert_eq!(tight.pop_decode_batch(2), vec![12]);
+        assert!(tight.mark_decoded(12));
+        let uploaded = tight.drain_uploads_within_budget(FrameUploadBudget::default(), || 0);
+        assert!(uploaded.is_empty());
+        assert!(tight.is_resident(10));
+        assert!(tight.is_resident(11));
+    }
+
+    #[test]
+    fn drain_evictions_filters_re_resident_ids_and_trim_for_game_launch_is_safe() {
+        let mut scheduler = CoverPrefetchScheduler::new(2);
+        assert!(scheduler.mark_resident(1).is_empty());
+        assert!(scheduler.mark_resident(2).is_empty());
+
+        // Upload 3 via budget path -> evicts 1 into pending_evictions.
+        scheduler.update_viewport(&[3], &[], &[]);
+        assert_eq!(scheduler.pop_decode_batch(1), vec![3]);
+        assert!(scheduler.mark_decoded(3));
+        assert_eq!(
+            scheduler.drain_uploads_within_budget(FrameUploadBudget::default(), || 0),
+            vec![3]
+        );
+
+        // Before drain_evictions(), 1 becomes resident again (evicting 2).
+        let direct_evicted = scheduler.mark_resident(1);
+        assert_eq!(direct_evicted, vec![2]);
+        // drain_evictions() must NOT report 1 since 1 is currently resident again.
+        assert!(scheduler.drain_evictions().is_empty());
+
+        // Queue pending + in-flight work, then trim for game launch.
+        scheduler.update_viewport_tiered(&[10], &[11], &[12], &[13]);
+        let inflight = scheduler.pop_decode_batch(1);
+        assert_eq!(inflight, vec![10]);
+
+        let released = scheduler.trim_for_game_launch();
+        // Deterministic LRU order: 3 was older than 1.
+        assert_eq!(released, vec![3, 1]);
+        assert_eq!(scheduler.resident_len(), 0);
+        assert_eq!(scheduler.resident_bytes(), 0);
+        assert_eq!(scheduler.pending_len(), 0);
+        assert_eq!(scheduler.ready_upload_len(), 0);
+        // Late in-flight decode after game launch trim is discarded cleanly.
+        assert!(!scheduler.mark_decoded(10));
+        assert_eq!(scheduler.ready_upload_len(), 0);
+    }
+
+    #[test]
+    fn deduplicates_13569_game_catalog_across_four_tiers() {
+        let mut scheduler = CoverPrefetchScheduler::default();
+        let visible: Vec<u32> = (1..=18).collect();
+        let next_row: Vec<u32> = (13..=36).collect();
+        let carousel: Vec<u32> = (1..=60).collect();
+        let idle: Vec<u32> = (1..=13_569).collect();
+
+        scheduler.update_viewport_tiered(&visible, &next_row, &carousel, &idle);
+        assert_eq!(scheduler.pending_len(), 13_569);
+        assert_eq!(scheduler.pop_decode_batch(DEFAULT_MAX_UPLOADS_PER_FRAME), vec![1, 2, 3, 4]);
     }
 }
