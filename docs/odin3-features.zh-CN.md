@@ -98,7 +98,7 @@
 | W06.05 | HDR图层兼容 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W06.06 | 覆盖层按键坐标 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W06.07 | 特效睡眠恢复 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W06.08 | 特效不可用时回退提示 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W06.08 | 特效不可用时回退提示 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 隔离 `ENABLE_HDR_WSI=1` 下显示颜色页明确呈现 HDR 保护回退单位矩阵提示 |
 | W07.01 | 隔离GLES2旋转60Hz | 通过 | [W07](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W07.02 | 隔离GLES2旋转120Hz | 通过 | [W07](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W07.03 | 隔离Vulkan旋转60Hz | 通过 | [W07](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -110,10 +110,10 @@
 | W08.03 | 真实游戏旋转平面 | 通过 | [W03](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W08.04 | Xwayland逐帧直出 | 未测 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W08.05 | 呈现反馈与平面逐帧对齐 | 未测 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W08.06 | 无法直出时解释原因 | 未测 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W09.01 | 各合成器同负载实体帧间隔 | 未测 | [W09](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W09.02 | 各合成器稳态游戏资源占用 | 未测 | [W09](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W09.03 | 不同合成器呈现反馈对齐 | 未测 | [W09](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W08.06 | 无法直出时解释原因 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` QAM 性能页清晰展示 `合成器: Wayland` 与 `直接扫描输出: GPU 合成 · 1080×1920` |
+| W09.01 | 各合成器同负载实体帧间隔 | 受阻 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · 独立 `--odin-kwin-telemetry` 不附着外部 `kwin_wayland` 会话且机内无 Sway `frame_time_ms` 基线 |
+| W09.02 | 各合成器稳态游戏资源占用 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` `kwin_wayland`+Aurora+`VVVVVV` 稳态资源（CPU 95.4% 单核当量、总 `VmRSS 1,149.5 MiB`） |
+| W09.03 | 不同合成器呈现反馈对齐 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` `kwin_wayland` `wp_presentation v2`（`CLOCK_MONOTONIC`）与 telemetry 计数器对齐 |
 | W09.04 | 跨合成器功耗对比 | 受阻 | [W09](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 缺独立功耗计 |
 | W10.01 | 隔离Sway私有入口启动 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W10.02 | 隔离会话归属 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -132,7 +132,7 @@
 | W14.01 | 菜单打开时手柄接管 | 通过 | [菜单](odin3-game-mode.zh-CN.md#2026-12-17-游戏内菜单与直出复测) |
 | W14.02 | 热键异常中断后恢复 | 未测 | [W14](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W14.03 | 游戏崩溃释放手柄 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · SIGKILL 模拟崩溃后手柄拦截 0 且 UI 立即响应 |
-| W14.04 | 菜单进程异常退出恢复输入 | 未测 | [W14](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W14.04 | 菜单进程异常退出恢复输入 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 隔离终止 `controller-guard` 后 `InterceptMode=0`，`F2` 与游戏输入保持正常 |
 | W15.01 | 直出切换到菜单合成 | 通过 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W15.02 | 首次关闭菜单恢复直出 | 通过 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W15.03 | 跨页返回后稳定直出 | 失败 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 实测0/120 |
@@ -405,7 +405,7 @@
 | G02a.03 | 普通参数错误不唤起官方客户端 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | G02a.04 | 断网启动提示 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | G02a.05 | SD卡缺失恢复 | 受阻 | [G02a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 正在使用真实库 |
-| G02a.06 | 旧偏好失效提示 | 未测 | [G02a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G02a.06 | 旧偏好失效提示 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 隔离无效 `compat_tool` 在兼容性页明确提示失效并默认聚焦「自动」 |
 | G02a.07 | 外部链接路由 | 通过 | [第十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第十二轮实体屏补测) |
 | G03.01 | 拒绝后不启动 | 通过 | [G03](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G03.02 | 返回取消交接 | 通过 | [G03](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
@@ -484,15 +484,15 @@
 | --- | --- | --- | --- |
 | G12.01 | 原生Vulkan叠加 | 失败 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) · `c009c82` 游戏中未拉起叠加层（新构建已修） |
 | G12.02 | Proton叠加 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G12.03 | 不支持叠加时提示 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.03 | 不支持叠加时提示 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 非 Vulkan `VVVVVV` 运行中明确提示「游戏内覆盖层未连接」并提供独立窗口回退 |
 | G12.04 | 游戏内消息 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G12.05 | 游戏内成就面板 | 失败 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) · `c009c82` 游戏中未拉起叠加层（新构建已修） |
-| G12.06 | 游戏内笔记 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G12.07 | 游戏内指南 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.06 | 游戏内笔记 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层「笔记」正常输入/回删/关闭，真实存档零改动 |
+| G12.07 | 游戏内指南 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层「指南」正常渲染搜索、排序与社区指南卡片 |
 | G12.08 | 游戏内好友 | 失败 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) · `c009c82` 游戏中未拉起叠加层（新构建已修） |
-| G12.09 | 游戏概览 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G12.10 | 置顶 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G12.11 | 透明度调节 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.09 | 游戏概览 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层「游戏概览」正常展示游玩时长、成就与快捷入口 |
+| G12.10 | 置顶 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层 `📌` 置顶开关视觉状态切换与取消正常 |
+| G12.11 | 透明度调节 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层置顶透明度滑块下调与恢复正常 |
 | G13.01 | 已有成就详情百分比 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | G13.02 | 新解锁同步 | 未测 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G13.03 | 统计更新 | 未测 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
@@ -615,7 +615,7 @@
 | S08.05 | 退出账户取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
 | S08.06 | 退出大屏取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
 | S08.07 | 锁定不可用说明 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
-| S08.08 | 下载开始后旧确认失效 | 未测 | [第十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第十八轮实体屏补测) |
+| S08.08 | 下载开始后旧确认失效 | 受阻 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · 实机队列下载受 `Steam returned no HTTPS content servers` 与非破坏性边界阻断 |
 | S09.01 | 界面缩放还原 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
 | S09.02 | 滚动速度 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
 | S09.03 | 平滑滚动开关 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
@@ -703,8 +703,8 @@
 | N07.06 | 我的挂单加载 | 失败 | [第十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第十七轮实体屏补测) · `df03993` 原生只读市场页仍报无法加载挂单 |
 | N07.07 | 费用未知时禁售 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N07.08 | 费用确认预览 | 受阻 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) · 费用不可用 |
-| N07.09 | 求购管理 | 未测 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N07.10 | 交易历史 | 未测 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N07.09 | 求购管理 | 失败 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 社区市场只读「求购订单」页拉取返回 `Steam answered 404 Not Found` |
+| N07.10 | 交易历史 | 失败 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 社区市场只读「市场历史记录」页拉取返回 `Steam answered 404 Not Found` |
 | N08.01 | 客服入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N08.02 | 安全入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N08.03 | 排障入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |

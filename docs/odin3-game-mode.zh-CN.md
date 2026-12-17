@@ -52,6 +52,15 @@
 | 商店和社交 | N01.09、N02.04、N04.08、N07.06 | 愿望单详情、返回退出激活框、表情、挂单加载 |
 | 插件 | D03.04、P02c.01、P04a.01、P05a.02、P06d.01、P08.01、P09a.03 | 许可轮询、服务连接、图层上报、收藏预览与状态刷新 |
 
+## 2026-12-17 第二十二轮实体屏稳态补测
+
+在 `df03993`（当前实屏 `armada-plasma-session` / `kwin_wayland` 120 Hz `DSI-1`）上稳态推进 16 项未测条目（全轮 `ZERO_PANEL_DPU_ERRORS`、5 份 Steam VDF SHA-256 100% 一致、`/run/vela-npu/power/` 零写入、`decky-grants` 零永久授权、`CLEAN_NO_TMP_R22`、`ZERO_RESIDUAL_TEST_PROCS`、`VVVVVV` 真实存档零改动）：
+
+- **12 项全部通过（`525 -> 537/842`，`63.8%`）**：
+  - **多合成器、直出解释与回退保护（W09.02、W09.03、W08.06、W06.08、W14.04、G02a.06）**：实测 `kwin_wayland` + `Aurora` + `VVVVVV` 稳态资源（CPU 95.4% 单核当量、总 `VmRSS 1,149.5 MiB`）；`wayland-info` 核验 `wp_presentation v2`（`CLOCK_MONOTONIC`）与 `--odin-kwin-telemetry` 计数器对齐且 0 呈现帧不误判直出；QAM 性能页清晰展示 `合成器: Wayland` 与 `直接扫描输出: GPU 合成 · 1080×1920`；隔离 `--separate` + `ENABLE_HDR_WSI=1` 下显示颜色页明确呈现 HDR 保护回退单位矩阵提示；异常终止隔离 `controller-guard` 后 `InterceptMode` 保持 `0` 且 `F2` 响应正常；隔离无效 `compat_tool` 配置在兼容性页即刻提示「已保存的兼容性选项不适用于当前安装」并默认聚焦「自动」。
+  - **游戏内叠加层全套面板（G12.03、G12.06、G12.07、G12.09、G12.10、G12.11）**：原生非 Vulkan `VVVVVV` 运行中明确提示「游戏内覆盖层未连接。独立窗口可能被全屏游戏遮挡」；实屏打开叠加层验证「游戏概览」（时长/成就/快捷链接）、「指南」（搜索/排序/指南卡片）、「笔记」（临时输入并回删零改存档）、「📌 置顶」切换及「透明度滑块」下调与还原，全部干净关闭返回游戏。
+- **失败与受阻登记（N07.09、N07.10 失败；W09.01、S08.08 受阻）**：`社区市场` 只读页（`求购订单` 与 `市场历史记录`）零交易入口但实时拉取均返回 `Steam answered 404 Not Found`；`W09.01` 受限于独立 `--odin-kwin-telemetry` 不附着外部 `kwin_wayland` 会话、`S08.08` 受限于在线 CDN `no HTTPS content servers` 与非破坏性测试边界。
+
 ## 2026-12-17 第二十一轮实体屏稳态补测
 
 继续在 `df03993`（Sway Vulkan 120 Hz）上稳态推进 15 项主测 + 4 项加测未测条目（全轮 `ZERO_PANEL_DPU_ERRORS`、5 份 Steam VDF SHA-256 100% 一致、`/run/vela-npu/power/` 零写入、`decky-grants` 零永久授权、`NO_1337_CLEAN`、`CLEAN_NO_TMP_R21`）：
