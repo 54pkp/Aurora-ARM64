@@ -1,5 +1,6 @@
 //! Big Picture cancellation is a decision about one visible job. A queued
 //! removal must never turn into consent to delete an active download.
+use super::super::steam_skin::SpPalette;
 use super::{AppId, BigPicture, Command, Frame, Id, Kind, Page, Ui, button, heading, icons, paint, pos2, t, w};
 use crate::builtin::downloads::held_ui;
 use crate::odin_resume::{Input, InputStamp};
@@ -245,6 +246,25 @@ fn confirm_layout(left: f32, top: f32, width: f32, s: f32, state: QueueVisualSta
     }
 }
 
+fn suppress_confirm_ring(focus: &mut super::super::focus::Focus, steam_skin: bool, focused: bool) {
+    if steam_skin && focused {
+        focus.hide_ring();
+    }
+}
+
+fn steam_cancel_button_style(focused: bool) -> (egui::Color32, egui::Color32, f32, egui::Color32) {
+    if focused {
+        (SpPalette::DANGER, SpPalette::HIGH_EMPHASIS, 2.0, SpPalette::FOCUS_BG)
+    } else {
+        (
+            super::super::steam_skin_views::STEAM_SURFACE_ELEVATED,
+            egui::Color32::from_rgb(0xe9, 0x6b, 0x6b),
+            1.0,
+            super::super::steam_skin_views::STEAM_BORDER_SUBTLE,
+        )
+    }
+}
+
 pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review: Review) -> f32 {
     let input = input(ui);
     if !available(bp, ui, f) || Review::current(&f.app.state, review.id, input.as_ref()) != Some(review) {
@@ -281,7 +301,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         p.rect_filled(layout.card, paint::radius(16.0 * s), egui::Color32::from_black_alpha(110));
     }
     let steam_t = steam_skin.then(|| super::super::steam_skin_modals::steam_surface_theme(&f.t));
-    let away_color = if steam_skin { super::super::steam_skin::SpPalette::AMBER } else { f.t.away };
+    let away_color = if steam_skin { SpPalette::AMBER } else { f.t.away };
     let dim_color = if steam_skin { super::super::steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
     let title_color = if steam_skin { super::super::steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
     paint::line(p, layout.title_pos, egui::Align2::LEFT_TOP, &title, w::font_bold(26.0 * s), title_color, layout.text_w);
@@ -353,9 +373,10 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         let btn_h = min_button_height(s);
         let rect = egui::Rect::from_min_size(pos2(left, y), egui::vec2(btn_w, btn_h));
         let hit = bp.focus.item(ui, back, rect, ui.clip_rect(), super::Place::Page);
+        suppress_confirm_ring(&mut bp.focus, steam_skin, hit.focused);
         let rad = paint::radius(4.0 * s);
         let (fill, fg) = if hit.focused {
-            (egui::Color32::WHITE, super::super::steam_skin_views::STEAM_TEXT_ON_FOCUS)
+            (SpPalette::FOCUS_BG, super::super::steam_skin_views::STEAM_TEXT_ON_FOCUS)
         } else {
             (super::super::steam_skin_views::STEAM_SURFACE_ELEVATED, super::super::steam_skin_views::STEAM_TEXT_PRIMARY)
         };
@@ -379,20 +400,14 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         let btn_h = min_button_height(s);
         let rect = egui::Rect::from_min_size(pos2(left, y), egui::vec2(btn_w, btn_h));
         let hit = bp.focus.item(ui, accept, rect, ui.clip_rect(), super::Place::Page);
+        suppress_confirm_ring(&mut bp.focus, steam_skin, hit.focused);
         let rad = paint::radius(4.0 * s);
-        let (fill, fg) = if hit.focused {
-            (egui::Color32::from_rgb(0xd9, 0x41, 0x26), egui::Color32::WHITE)
-        } else {
-            (super::super::steam_skin_views::STEAM_SURFACE_ELEVATED, egui::Color32::from_rgb(0xe9, 0x6b, 0x6b))
-        };
+        let (fill, fg, border_w, border_col) = steam_cancel_button_style(hit.focused);
         ui.painter().rect_filled(rect, rad, fill);
         ui.painter().rect_stroke(
             rect,
             rad,
-            egui::Stroke::new(
-                if hit.focused { 2.0 } else { 1.0 },
-                if hit.focused { egui::Color32::WHITE } else { super::super::steam_skin_views::STEAM_BORDER_SUBTLE },
-            ),
+            egui::Stroke::new(border_w, border_col),
             egui::StrokeKind::Inside,
         );
         let text = format!("{}  {label}", icons::TRASH);
@@ -481,7 +496,7 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
     *y = rect.bottom() + 10.0 * f.s;
     if result == Outcome::Failed {
         let reason = detail(d.error.as_deref().unwrap_or_default());
-        let warn_col = if steam_skin { super::super::steam_skin::SpPalette::AMBER } else { f.t.away };
+        let warn_col = if steam_skin { SpPalette::AMBER } else { f.t.away };
         let text_rect = paint::wrapped(
             ui.painter(),
             pos2(left + 20.0 * f.s, *y),
@@ -696,5 +711,71 @@ mod tests {
         assert_ne!(no_servers, terminal_403);
         assert_ne!(mrc_denied, terminal_403);
         assert!(!terminal_403.contains("Retrying on another server"));
+    }
+
+    #[test]
+    fn confirm_buttons_suppress_outer_ring_only_in_steam_skin_when_focused() {
+        use crate::bigpicture::focus::{Focus, Place};
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use crate::bigpicture::steam_skin_views::{STEAM_BORDER_SUBTLE, STEAM_SURFACE_ELEVATED};
+        use egui::{Rect, vec2};
+
+        let (foc_fill, foc_fg, foc_bw, foc_bc) = steam_cancel_button_style(true);
+        assert_eq!(foc_fill, SpPalette::DANGER);
+        assert_eq!(foc_fg, SpPalette::HIGH_EMPHASIS);
+        assert_eq!(foc_bw, 2.0);
+        assert_eq!(foc_bc, SpPalette::FOCUS_BG);
+
+        let (unfoc_fill, unfoc_fg, unfoc_bw, unfoc_bc) = steam_cancel_button_style(false);
+        assert_eq!(unfoc_fill, STEAM_SURFACE_ELEVATED);
+        assert_eq!(unfoc_fg, egui::Color32::from_rgb(0xe9, 0x6b, 0x6b));
+        assert_eq!(unfoc_bw, 1.0);
+        assert_eq!(unfoc_bc, STEAM_BORDER_SUBTLE);
+
+        let count_ring_shapes = |steam_skin: bool, focused_btn: Option<usize>| -> usize {
+            let ctx = egui::Context::default();
+            if steam_skin {
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                });
+            }
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(640.0, 320.0));
+            let back_id = Id::unique("bp-dl-confirm-back-test");
+            let cancel_id = Id::unique("bp-dl-confirm-cancel-test");
+            let other_id = Id::unique("bp-dl-confirm-other-test");
+            let back_rect = Rect::from_min_size(pos2(24.0, 60.0), vec2(260.0, 56.0));
+            let cancel_rect = Rect::from_min_size(pos2(24.0, 140.0), vec2(260.0, 56.0));
+            let other_rect = Rect::from_min_size(pos2(320.0, 60.0), vec2(200.0, 56.0));
+            let mut focus = Focus::default();
+            focus.current = Some(match focused_btn {
+                Some(0) => back_id,
+                Some(1) => cancel_id,
+                _ => other_id,
+            });
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, false);
+                    let back_hit = focus.item(ui, back_id, back_rect, screen, Place::Page);
+                    suppress_confirm_ring(&mut focus, steam_skin, back_hit.focused);
+                    let cancel_hit = focus.item(ui, cancel_id, cancel_rect, screen, Place::Page);
+                    suppress_confirm_ring(&mut focus, steam_skin, cancel_hit.focused);
+                    focus.item(ui, other_id, other_rect, screen, Place::Page);
+                    focus.paint_ring(ui, &ui::Theme::default(), 1.0, 4.0, screen);
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+                .count()
+        };
+
+        assert_eq!(count_ring_shapes(true, Some(0)), 0);
+        assert_eq!(count_ring_shapes(true, Some(1)), 0);
+        assert!(count_ring_shapes(true, None) > 0);
+        assert!(count_ring_shapes(false, Some(0)) > 0);
+        assert!(count_ring_shapes(false, Some(1)) > 0);
     }
 }
