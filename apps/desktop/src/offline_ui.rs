@@ -7,6 +7,8 @@ use crate::app::SteamApp;
 use client::{Command, Event, Link};
 use egui::{Align2, Color32, CornerRadius, Margin, Sense, Stroke, Ui, vec2};
 use i18n::t;
+use std::borrow::Cow;
+use std::time::Duration;
 use ui::{Theme, icons, widgets as w};
 
 /// A queue entry identifies an app, never permission to upload its saves.
@@ -269,12 +271,83 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
     }
 }
 
+/// Non-destructive default choice when dismissing the connection-error dialog
+/// via Escape or cancel: always returns to the sign-in form without triggering
+/// a network login or mutating saved state.
+pub(crate) const fn default_connection_choice() -> ConnectionChoice {
+    ConnectionChoice::Back
+}
+
+fn clamp_finite_space(value: f32) -> f32 {
+    if value.is_finite() { value.max(0.0) } else { 0.0 }
+}
+
+pub(crate) fn badge_tooltip(link: Link) -> Cow<'static, str> {
+    match link {
+        Link::Online => Cow::Borrowed(""),
+        Link::Offline => Cow::Borrowed(t!("Offline mode. Click to go online.")),
+        Link::Reconnecting { retry_in: 0, .. } => Cow::Borrowed(t!("Connecting to Steam…")),
+        Link::Reconnecting { retry_in, .. } => {
+            Cow::Owned(t!("Next try in {n} s. Click to try now.", n = retry_in))
+        }
+    }
+}
+
+/// Only schedule a countdown repaint while visibly reconnecting with an active
+/// retry timer; never wake minimized windows or idle offline badges.
+pub(crate) fn badge_repaint_delay(link: Link, minimized: bool) -> Option<Duration> {
+    if minimized {
+        return None;
+    }
+    match link {
+        Link::Reconnecting { retry_in, .. } if retry_in > 0 => Some(Duration::from_millis(500)),
+        _ => None,
+    }
+}
+
+pub(crate) fn friends_offline_notice_text(link: Link) -> Option<&'static str> {
+    match link {
+        Link::Online => None,
+        Link::Offline => Some(t!("Offline: friends' status is unknown and chat is unavailable.")),
+        Link::Reconnecting { .. } => Some(t!("Reconnecting… Friends' status may be out of date.")),
+    }
+}
+
+pub(crate) fn downloads_offline_notice_text(online: bool) -> Option<&'static str> {
+    (!online).then(|| {
+        t!("Downloads are paused while you're offline. They continue once you're back online.")
+    })
+}
+
+pub(crate) fn offline_playtime_tooltip(
+    offline_total: u64,
+    not_sent: u64,
+    has_minutes: bool,
+) -> Option<String> {
+    if offline_total < 60 || !has_minutes || (not_sent != 0 && not_sent < 60) {
+        return None;
+    }
+    Some(if not_sent >= 60 {
+        t!(
+            "Includes {time} played offline that Steam doesn't have yet. It's sent to your Steam profile when you're back online.",
+            time = ui::playtime(not_sent / 60)
+        )
+    } else {
+        t!(
+            "{time} of it was played offline and has been sent to Steam.",
+            time = ui::playtime(offline_total / 60)
+        )
+    })
+}
+
 /// Steam's "Connection error" window, in the sign-in window.
 pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &ConnectionError) {
     // The desktop dialog has only 472 logical points for the translated
     // controls. Wrap the actions and keep raw diagnostics below them.
     let id = ("connection-recovery", app.login.saved_focus, err.offline_ready);
-    let mut choice = None;
+    let mut choice = (!ui.ctx().wants_keyboard_input()
+        && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+    .then(default_connection_choice);
     egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
         ui.vertical_centered(|ui| {
             ui.label(w::text(icons::PLUGS, 32.0, t.away));
@@ -323,46 +396,54 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
 /// "Offline" / "Reconnecting…" in the top bar (nothing while online).
 /// Clicking it tries to connect now.
 pub fn badge(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
-    let (label, tip, color) = match app.state.link {
+    let link = app.state.link;
+    let (icon, text, color) = match link {
         Link::Online => return,
-        Link::Offline => (format!("{}  {}", icons::PLUGS, t!("Offline")), t!("Offline mode. Click to go online.").to_string(), t.away),
-        Link::Reconnecting { retry_in: 0, .. } => (format!("{}  {}", icons::REFRESH, t!("Reconnecting…")), t!("Connecting to Steam…").to_string(), t.text_dim),
-        Link::Reconnecting { retry_in, .. } => (format!("{}  {}", icons::REFRESH, t!("Reconnecting…")), t!("Next try in {n} s. Click to try now.", n = retry_in), t.text_dim),
+        Link::Offline => (icons::PLUGS, t!("Offline"), t.away),
+        Link::Reconnecting { .. } => (icons::REFRESH, t!("Reconnecting…"), t.text_dim),
     };
-    let galley = ui.painter().layout_no_wrap(label, w::font_semibold(12.5), color);
+    let galley = ui.painter().layout_no_wrap(format!("{icon}  {text}"), w::font_semibold(12.5), color);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 22.0, 28.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
     ui.painter().rect(rect, CornerRadius::same(14), w::mix(color.gamma_multiply(0.12), color.gamma_multiply(0.22), hover), Stroke::new(1.0, color.gamma_multiply(0.6)), egui::StrokeKind::Inside);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
-    if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let clicked = resp.clicked();
+    if resp.hovered() {
+        resp.on_hover_text(badge_tooltip(link).as_ref());
+    }
+    if clicked {
         app.client.send(Command::GoOnline);
     }
-    if matches!(app.state.link, Link::Reconnecting { .. }) {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+    let minimized = ui.input(|i| i.viewport().minimized == Some(true));
+    if let Some(delay) = badge_repaint_delay(link, minimized) {
+        ui.ctx().request_repaint_after(delay);
     }
 }
 
 /// "Go online" / "Go offline" at the top of the account menu.
 pub fn account_items(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
-    let item = |ui: &mut Ui, icon: &str, label: String, color: Color32| w::menu_item_tinted(ui, t, icon, &label, (color != t.text).then_some(color)).clicked();
+    let item = |ui: &mut Ui, icon: &str, label: &str, color: Color32| {
+        w::menu_item_tinted(ui, t, icon, label, (color != t.text).then_some(color)).clicked()
+    };
     match app.state.link {
         Link::Online => {
-            if item(ui, icons::PLUGS, t!("Go offline").to_string(), t.text) {
+            if item(ui, icons::PLUGS, t!("Go offline"), t.text) {
                 app.client.send(Command::GoOffline);
             }
         }
         Link::Offline => {
             ui.label(w::text(format!("{}  {}", icons::PLUGS, t!("You're in offline mode")), 12.5, t.away));
-            if item(ui, icons::GLOBE, t!("Go online").to_string(), t.accent) {
+            if item(ui, icons::GLOBE, t!("Go online"), t.accent) {
                 app.client.send(Command::GoOnline);
             }
         }
         Link::Reconnecting { .. } => {
             ui.label(w::text(format!("{}  {}", icons::REFRESH, t!("Reconnecting…")), 12.5, t.text_dim));
-            if item(ui, icons::REFRESH, t!("Try again now").to_string(), t.text) {
+            if item(ui, icons::REFRESH, t!("Try again now"), t.text) {
                 app.client.send(Command::GoOnline);
             }
-            if item(ui, icons::PLUGS, t!("Go offline").to_string(), t.text) {
+            if item(ui, icons::PLUGS, t!("Go offline"), t.text) {
                 app.client.send(Command::GoOffline);
             }
         }
@@ -389,7 +470,7 @@ pub fn page(app: &mut SteamApp, ui: &mut Ui, page: &str) -> bool {
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            ui.add_space(((ui.available_width() - 340.0) / 2.0).max(0.0));
+            ui.add_space(clamp_finite_space((ui.available_width() - 340.0) / 2.0));
             let label = if reconnecting { t!("Try again now") } else { t!("Go online") };
             if w::button(ui, &t, Some(icons::GLOBE), label, w::Kind::Primary, w::Size::Md).clicked() {
                 app.client.send(Command::GoOnline);
@@ -403,9 +484,9 @@ pub fn page(app: &mut SteamApp, ui: &mut Ui, page: &str) -> bool {
 }
 
 /// A thin notice strip (friends list, downloads).
-fn notice(ui: &mut Ui, t: &Theme, text: String) {
+fn notice(ui: &mut Ui, t: &Theme, text: &str) {
     egui::Frame::new().fill(t.away.gamma_multiply(0.12)).corner_radius(t.corner_small()).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+        ui.set_width(clamp_finite_space(ui.available_width()));
         ui.add(egui::Label::new(w::text(format!("{}  {text}", icons::PLUGS), 12.5, t.away)).wrap());
     });
     ui.add_space(8.0);
@@ -413,18 +494,16 @@ fn notice(ui: &mut Ui, t: &Theme, text: String) {
 
 /// Friends while offline: their status is unknown.
 pub fn friends_notice(app: &SteamApp, ui: &mut Ui, t: &Theme) {
-    match app.state.link {
-        Link::Online => {}
-        Link::Offline => notice(ui, t, t!("Offline: friends' status is unknown and chat is unavailable.").to_string()),
-        Link::Reconnecting { .. } => notice(ui, t, t!("Reconnecting… Friends' status may be out of date.").to_string()),
+    if let Some(text) = friends_offline_notice_text(app.state.link) {
+        notice(ui, t, text);
     }
 }
 
 /// Downloads wait for the connection.
 pub fn downloads_notice(app: &SteamApp, ui: &mut Ui, t: &Theme) {
-    if !app.state.online() {
+    if let Some(text) = downloads_offline_notice_text(app.state.online()) {
         egui::Frame::new().inner_margin(Margin { left: 24, right: 24, top: 16, bottom: 0 }).show(ui, |ui| {
-            notice(ui, t, t!("Downloads are paused while you're offline. They continue once you're back online.").to_string());
+            notice(ui, t, text);
         });
     }
 }
@@ -561,14 +640,14 @@ impl PlayHistory {
 /// that Steam doesn't have yet.
 pub(crate) fn playtime_stat(ui: &mut Ui, t: &Theme, state: &client::State, app_id: model::AppId, history: &PlayHistory) {
     let (offline_total, not_sent) = state.offline_playtime.get(&app_id).copied().unwrap_or((0, 0));
-    let value = history.minutes.map(ui::playtime).unwrap_or_else(|| "—".into());
-    let r = ui.scope(|ui| w::stat(ui, t, t!("Play time"), &value)).response;
-    if offline_total >= 60 && history.minutes.is_some() && (not_sent == 0 || not_sent >= 60) {
-        let tip = if not_sent >= 60 {
-            t!("Includes {time} played offline that Steam doesn't have yet. It's sent to your Steam profile when you're back online.", time = ui::playtime(not_sent / 60))
-        } else {
-            t!("{time} of it was played offline and has been sent to Steam.", time = ui::playtime(offline_total / 60))
-        };
+    let value: Cow<'_, str> = history
+        .minutes
+        .map(|m| Cow::Owned(ui::playtime(m)))
+        .unwrap_or(Cow::Borrowed("—"));
+    let r = ui.scope(|ui| w::stat(ui, t, t!("Play time"), value.as_ref())).response;
+    if r.hovered()
+        && let Some(tip) = offline_playtime_tooltip(offline_total, not_sent, history.minutes.is_some())
+    {
         r.on_hover_text(tip);
     }
 }
@@ -740,5 +819,64 @@ pub fn cloud_pending(ui: &mut Ui, t: &Theme, state: &client::State, app_id: mode
     }
     let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icons::CLOUD_CHECK, w::font(16.0), t.away);
-    resp.on_hover_text(t!("Saves pending. Open this game’s Cloud saves in Properties."));
+    if resp.hovered() {
+        resp.on_hover_text(t!("Saves pending. Open this game’s Cloud saves in Properties."));
+    }
+}
+
+#[cfg(test)]
+mod offline_hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn badge_repaint_delay_gates_idle_and_minimized_states() {
+        assert_eq!(badge_repaint_delay(Link::Online, false), None);
+        assert_eq!(badge_repaint_delay(Link::Offline, false), None);
+        assert_eq!(
+            badge_repaint_delay(Link::Reconnecting { attempt: 1, retry_in: 0 }, false),
+            None
+        );
+        assert_eq!(
+            badge_repaint_delay(Link::Reconnecting { attempt: 2, retry_in: 5 }, true),
+            None
+        );
+        assert_eq!(
+            badge_repaint_delay(Link::Reconnecting { attempt: 2, retry_in: 5 }, false),
+            Some(Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn badge_tooltip_borrows_static_strings_and_formats_countdown() {
+        assert!(matches!(badge_tooltip(Link::Offline), Cow::Borrowed(s) if !s.is_empty()));
+        assert!(matches!(
+            badge_tooltip(Link::Reconnecting { attempt: 1, retry_in: 0 }),
+            Cow::Borrowed(s) if !s.is_empty()
+        ));
+        let countdown = badge_tooltip(Link::Reconnecting { attempt: 2, retry_in: 7 });
+        assert!(matches!(countdown, Cow::Owned(_)));
+        assert!(countdown.contains('7'));
+    }
+
+    #[test]
+    fn offline_notices_and_playtime_tooltips_are_localized_and_bounded() {
+        assert_eq!(default_connection_choice(), ConnectionChoice::Back);
+        assert_eq!(friends_offline_notice_text(Link::Online), None);
+        assert!(friends_offline_notice_text(Link::Offline).is_some());
+        assert!(friends_offline_notice_text(Link::Reconnecting { attempt: 1, retry_in: 3 }).is_some());
+        assert_eq!(downloads_offline_notice_text(true), None);
+        assert!(downloads_offline_notice_text(false).is_some());
+
+        assert_eq!(offline_playtime_tooltip(59, 0, true), None);
+        assert_eq!(offline_playtime_tooltip(120, 30, true), None);
+        assert_eq!(offline_playtime_tooltip(120, 120, false), None);
+        let unsent = offline_playtime_tooltip(180, 120, true).expect("unsent tooltip");
+        let sent = offline_playtime_tooltip(180, 0, true).expect("sent tooltip");
+        assert!(!unsent.is_empty() && !sent.is_empty() && unsent != sent);
+
+        assert_eq!(clamp_finite_space(f32::NAN), 0.0);
+        assert_eq!(clamp_finite_space(f32::NEG_INFINITY), 0.0);
+        assert_eq!(clamp_finite_space(-12.0), 0.0);
+        assert_eq!(clamp_finite_space(24.5), 24.5);
+    }
 }

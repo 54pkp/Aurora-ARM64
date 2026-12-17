@@ -29,21 +29,52 @@ impl AppPtr {
     }
 }
 
+const MIN_VIEWPORT_WIDTH: f32 = 300.0;
+const MAX_VIEWPORT_WIDTH: f32 = 1280.0;
+const MAX_LAYOUT_EXTENT: f32 = 4096.0;
+
+pub(crate) fn clamp_finite_extent(value: f32, min: f32, max: f32) -> f32 {
+    let lo = if min.is_finite() { min.max(0.0) } else { 0.0 };
+    let hi = if max.is_finite() { max.max(lo) } else { lo };
+    if value.is_finite() { value.clamp(lo, hi) } else { lo }
+}
+
+pub(crate) fn viewport_width(chat: Option<ChatTarget>, show_members: bool) -> f32 {
+    let raw = match chat {
+        None => 340.0,
+        Some(ChatTarget::Friend(_)) => 820.0,
+        Some(ChatTarget::Group(_)) => if show_members { 960.0 } else { 820.0 },
+    };
+    clamp_finite_extent(raw, MIN_VIEWPORT_WIDTH, MAX_VIEWPORT_WIDTH)
+}
+
+/// Skip rendering the standalone Friends viewport when closed, signed out, or
+/// minimized so hidden/idle windows never burn CPU or trigger spurious repaints.
+pub(crate) const fn should_render_viewport(open: bool, logged_in: bool, minimized: bool) -> bool {
+    open && logged_in && !minimized
+}
+
+/// Only wake the root viewport when there are pending actions to forward or
+/// when the Friends window just transitioned from open to closed.
+pub(crate) const fn should_wake_root(
+    was_open: bool,
+    is_open: bool,
+    has_pending_actions: bool,
+) -> bool {
+    has_pending_actions || (was_open && !is_open)
+}
+
 pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     actions.append(&mut app.friends_window.pending);
     if !app.friends_window.open {
         return;
     }
-    let width = match app.friends_window.chat {
-        None => 340.0,
-        Some(ChatTarget::Friend(_)) => 820.0,
-        Some(ChatTarget::Group(_)) => if app.friends_window.group_ui.show_members { 960.0 } else { 820.0 },
-    };
+    let width = viewport_width(app.friends_window.chat, app.friends_window.group_ui.show_members);
     // Our own title bar, like the main window (no Windows frame).
     let builder = egui::ViewportBuilder::default()
         .with_title(t!("Friends & Chat"))
         .with_inner_size([width, 720.0])
-        .with_min_inner_size([300.0, 420.0])
+        .with_min_inner_size([MIN_VIEWPORT_WIDTH, 420.0])
         .with_decorations(false)
         .with_icon(std::sync::Arc::new(ui::brand::window_icon(64)));
     let viewport = egui::ViewportId::from_hash_of("friends-window");
@@ -52,10 +83,24 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         ctx.show_viewport_deferred(viewport, builder, move |ui, _| {
             let app = unsafe { &mut *ptr.get() };
             let ctx = ui.ctx().clone();
+            let was_open = app.friends_window.open;
             let mut local_actions = std::mem::take(&mut app.friends_window.pending);
             app.drain_events(&ctx, &mut local_actions);
-            // This callback may itself have drained a sign-out or account switch.
-            if !app.friends_window.open || app.state.phase != client::state::Phase::LoggedIn {
+            let (close_requested, minimized) = ui.input(|i| {
+                let vp = i.viewport();
+                (vp.close_requested(), vp.minimized == Some(true))
+            });
+            if close_requested {
+                app.friends_window.open = false;
+            }
+            // This callback may itself have drained a sign-out or account switch,
+            // or the OS may have minimized the window.
+            let logged_in = app.state.phase == client::state::Phase::LoggedIn;
+            if !should_render_viewport(app.friends_window.open, logged_in, minimized) {
+                app.friends_window.pending = local_actions;
+                if should_wake_root(was_open, app.friends_window.open, !app.friends_window.pending.is_empty()) {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
                 return;
             }
             viewport_ui(app, ui, &mut local_actions);
@@ -75,13 +120,26 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
                 }
             }
             app.friends_window.pending = deferred_for_root;
-            if !app.friends_window.pending.is_empty() || !app.friends_window.open {
+            if should_wake_root(was_open, app.friends_window.open, !app.friends_window.pending.is_empty()) {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         });
     } else {
         ctx.show_viewport_immediate(viewport, builder, |ui, _| {
-            viewport_ui(app, ui, actions);
+            let (close_requested, minimized) = ui.input(|i| {
+                let vp = i.viewport();
+                (vp.close_requested(), vp.minimized == Some(true))
+            });
+            if close_requested {
+                app.friends_window.open = false;
+            }
+            if should_render_viewport(
+                app.friends_window.open,
+                app.state.phase == client::state::Phase::LoggedIn,
+                minimized,
+            ) {
+                viewport_ui(app, ui, actions);
+            }
         });
     }
 }
@@ -103,7 +161,8 @@ fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             .frame(egui::Frame::new().fill(t.bg).inner_margin(Margin { left: 16, right: 0, top: 0, bottom: 16 }))
             .show(ui, |ui| {
                 // Window buttons on the top edge of the chat side.
-                let top = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.max_rect().width(), 30.0));
+                let top_w = clamp_finite_extent(ui.max_rect().width(), 0.0, MAX_LAYOUT_EXTENT);
+                let top = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(top_w, 30.0));
                 crate::chrome::drag_area(ui, top, true);
                 ui.allocate_ui_with_layout(top.size(), Layout::right_to_left(Align::Min), |ui| crate::chrome::window_buttons(ui, &t, 30.0, true));
                 ui.add_space(4.0);
@@ -129,23 +188,28 @@ fn list(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let t = app.prefs.theme.clone();
     let me = app.state.me().cloned().unwrap_or_default();
     // The header drags the window (widgets on top of it still get their clicks).
-    let header = egui::Rect::from_min_size(ui.max_rect().min - egui::vec2(14.0, 12.0), egui::vec2(ui.max_rect().width() + 24.0, 64.0));
+    let header_w = clamp_finite_extent(ui.max_rect().width() + 24.0, 140.0, MAX_LAYOUT_EXTENT);
+    let header = egui::Rect::from_min_size(ui.max_rect().min - egui::vec2(14.0, 12.0), egui::vec2(header_w, 64.0));
     crate::chrome::drag_area(ui, header, true);
     // With no chat open, the window buttons live in this header's top right.
     if app.friends_window.chat.is_none() {
-        let corner = egui::Rect::from_min_max(egui::pos2(header.right() - 3.0 * 46.0, header.top()), egui::pos2(header.right(), header.top() + 30.0));
+        let corner_left = (header.right() - 3.0 * 46.0).max(header.left());
+        let corner = egui::Rect::from_min_max(egui::pos2(corner_left, header.top()), egui::pos2(header.right(), header.top() + 30.0));
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(corner).layout(Layout::right_to_left(Align::Min)));
         crate::chrome::window_buttons(&mut c, &t, 30.0, true);
     }
     ui.horizontal(|ui| {
         w::avatar(ui, &t, &art::avatar(me.avatar_hash.as_deref()), 40.0, Some(crate::shell::status_color(&t, &me)));
+        let text_max_w = clamp_finite_extent(ui.available_width(), 96.0, MAX_LAYOUT_EXTENT);
         ui.vertical(|ui| {
+            ui.set_max_width(text_max_w);
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(2.0);
-            ui.label(w::text_semibold(&app.state.persona_name, 15.0, t.text));
+            ui.add(egui::Label::new(w::text_semibold(&app.state.persona_name, 15.0, t.text)).truncate());
+            let combo_w = clamp_finite_extent(text_max_w, 96.0, 140.0);
             egui::ComboBox::from_id_salt("fw-status")
                 .selected_text(w::text(i18n::tr_dyn(me.state.label()), 12.5, crate::shell::status_color(&t, &me)))
-                .width(140.0)
+                .width(combo_w)
                 .show_ui(ui, |ui| {
                     for s in PersonaState::SELECTABLE {
                         if ui.selectable_label(me.state == s, i18n::tr_dyn(s.label())).clicked() {
@@ -156,7 +220,7 @@ fn list(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         });
     });
     ui.add_space(10.0);
-    let width = ui.available_width() - 4.0;
+    let width = clamp_finite_extent(ui.available_width() - 4.0, 80.0, MAX_LAYOUT_EXTENT);
     w::search(ui, &t, &mut app.friend_filter, t!("Search friends & groups"), width);
     ui.add_space(8.0);
     let sel_group = match app.friends_window.chat {
@@ -198,17 +262,22 @@ fn chat(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, id: SteamId)
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 w::avatar(ui, &t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(crate::shell::status_color(&t, &p)));
+                let text_max_w = clamp_finite_extent(ui.available_width(), 64.0, MAX_LAYOUT_EXTENT);
                 ui.vertical(|ui| {
+                    ui.set_max_width(text_max_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add(egui::Label::new(w::text_semibold(p.display_name(), 15.0, t.text)).truncate());
                     let status = crate::shell::status_text(&app.state, &p);
-                    ui.add(egui::Label::new(w::text(&status, 12.5, crate::shell::status_color(&t, &p))).truncate()).on_hover_text(&status);
+                    let status_resp = ui.add(egui::Label::new(w::text(&status, 12.5, crate::shell::status_color(&t, &p))).truncate());
+                    if status_resp.hovered() {
+                        status_resp.on_hover_text(&status);
+                    }
                 });
             });
         });
     });
     ui.separator();
-    let h = ui.available_height();
+    let h = clamp_finite_extent(ui.available_height(), 0.0, MAX_LAYOUT_EXTENT);
     actions.extend(crate::builtin::community::chat_body(ui, &t, &app.state, &app.client, id, app.friends_window.input.select(app.state.steam_id, id), h, false));
 }
 
@@ -227,7 +296,9 @@ fn group_panel(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, group
             group_chat::header_actions(ui, &t, &app.state, &app.client, &g, &mut app.friends_window.group_ui, false);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 group_chat::group_avatar(ui, &t, &g, &name, 36.0);
+                let text_max_w = clamp_finite_extent(ui.available_width(), 64.0, MAX_LAYOUT_EXTENT);
                 ui.vertical(|ui| {
+                    ui.set_max_width(text_max_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add(egui::Label::new(w::text_semibold(&name, 15.0, t.text)).truncate());
                     let sub = t!("{n} members", n = g.active_member_count.max(g.members.len() as u32));
@@ -237,6 +308,38 @@ fn group_panel(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, group
         });
     });
     ui.separator();
-    let h = ui.available_height();
+    let h = clamp_finite_extent(ui.available_height(), 0.0, MAX_LAYOUT_EXTENT);
     group_chat::group_view(ui, &t, &app.state, &app.client, group_id, &mut app.friends_window.group_ui, actions, false, h);
+}
+
+#[cfg(test)]
+mod friends_window_hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn viewport_render_and_root_wake_gate_minimized_and_idle_windows() {
+        assert!(should_render_viewport(true, true, false));
+        assert!(!should_render_viewport(true, true, true));
+        assert!(!should_render_viewport(false, true, false));
+        assert!(!should_render_viewport(true, false, false));
+
+        assert!(!should_wake_root(true, true, false));
+        assert!(!should_wake_root(false, false, false));
+        assert!(should_wake_root(true, true, true));
+        assert!(should_wake_root(true, false, false));
+    }
+
+    #[test]
+    fn layout_extents_and_viewport_widths_stay_finite_and_clamped() {
+        assert_eq!(clamp_finite_extent(f32::NAN, 64.0, 4096.0), 64.0);
+        assert_eq!(clamp_finite_extent(f32::INFINITY, 64.0, 4096.0), 64.0);
+        assert_eq!(clamp_finite_extent(-20.0, 64.0, 4096.0), 64.0);
+        assert_eq!(clamp_finite_extent(9999.0, 64.0, 4096.0), 4096.0);
+        assert_eq!(clamp_finite_extent(320.0, 64.0, 4096.0), 320.0);
+
+        assert_eq!(viewport_width(None, false), 340.0);
+        assert_eq!(viewport_width(Some(ChatTarget::Friend(1)), false), 820.0);
+        assert_eq!(viewport_width(Some(ChatTarget::Group(2)), false), 820.0);
+        assert_eq!(viewport_width(Some(ChatTarget::Group(2)), true), 960.0);
+    }
 }
