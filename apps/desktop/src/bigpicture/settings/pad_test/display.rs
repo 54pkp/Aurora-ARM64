@@ -373,20 +373,6 @@ impl Canvas<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draw(
-    ui: &mut Ui,
-    t: &Theme,
-    user_scale: f32,
-    pad: &Device,
-    view: &View,
-    c: PadCalibration,
-    leaving: bool,
-    swap: bool,
-) -> bool {
-    draw_with_gyro(ui, t, user_scale, pad, view, c, leaving, swap, None).0
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_with_gyro(
     ui: &mut Ui,
     t: &Theme,
