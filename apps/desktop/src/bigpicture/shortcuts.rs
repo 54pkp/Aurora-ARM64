@@ -4,8 +4,9 @@
 use super::paint::{self, Kind};
 use super::screens::library_search::Query;
 use super::screens::{apply_page_target, button, compact_row, empty, heading, library_search_box, page_target, with_library};
+use super::steam_skin::SpPalette;
 use super::{BigPicture, Frame, Page, Tab};
-use egui::{Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
 use local::shortcuts::Shortcut;
@@ -794,7 +795,7 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
     y += 88.0 * s;
     let path_str = browser.current_dir.to_string_lossy().into_owned();
     if !path_str.is_empty() {
-        let ink = if f.is_steam_skin() { Color32::from_rgb(0x8b, 0x92, 0x9a) } else { f.t.text_dim };
+        let ink = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_11 } else { f.t.text_dim };
         paint::line(
             ui.painter(),
             pos2(left, y + 14.0 * s),
@@ -1092,6 +1093,53 @@ fn shortcut_hit(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect, ico
     compact_row(bp, ui, f, id, rect, icon, name, status).activated && accepts_input(bp, ui)
 }
 
+fn steam_shortcut_row_colors(
+    focused: bool,
+) -> (
+    egui::Color32,
+    egui::Color32,
+    egui::Color32,
+    egui::Color32,
+    egui::Color32,
+    egui::Color32,
+) {
+    if focused {
+        (
+            SpPalette::FOCUS_BG,
+            SpPalette::FOCUS_BG,
+            SpPalette::GREYNEUTRAL_2,
+            SpPalette::BLUE_8,
+            SpPalette::FOCUS_INK,
+            SpPalette::GREYNEUTRAL_6,
+        )
+    } else {
+        (
+            SpPalette::GREYNEUTRAL_6,
+            SpPalette::GREYNEUTRAL_8,
+            SpPalette::GREYNEUTRAL_3,
+            SpPalette::BLUE_8,
+            SpPalette::HIGH_EMPHASIS,
+            SpPalette::GREYNEUTRAL_11,
+        )
+    }
+}
+
+fn apply_shortcut_game_focus_ring(
+    bp: &mut BigPicture,
+    steam_skin: bool,
+    focused: bool,
+    rect: Rect,
+    radius: f32,
+) {
+    if focused {
+        if steam_skin {
+            bp.focus.hide_ring();
+        } else {
+            bp.focus.ring_around(rect, radius);
+        }
+    }
+}
+
 /// Non-Steam shortcut row with optional local custom cover thumbnail and safe
 /// icon fallback when the custom cover is unset or missing on disk.
 fn shortcut_game_hit(
@@ -1106,7 +1154,10 @@ fn shortcut_game_hit(
     status: &str,
 ) -> bool {
     if !ui.clip_rect().intersects(rect) {
-        bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+        let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+        if f.is_steam_skin() && hit.focused {
+            bp.focus.hide_ring();
+        }
         return false;
     }
     let s = f.s;
@@ -1114,15 +1165,9 @@ fn shortcut_game_hit(
     let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
     let p = ui.painter();
     let card_r = paint::radius(if steam_skin { 4.0 * s } else { 10.0 * s });
+    let (fill, border, steam_thumb_bg, steam_thumb_icon, steam_name_ink, steam_status_ink) =
+        steam_shortcut_row_colors(hit.focused);
     if steam_skin {
-        let (fill, border) = if hit.focused {
-            (Color32::WHITE, Color32::WHITE)
-        } else {
-            (
-                Color32::from_rgb(0x23, 0x26, 0x2e),
-                Color32::from_rgb(0x3d, 0x44, 0x50),
-            )
-        };
         p.rect_filled(rect, card_r, fill);
         p.rect_stroke(rect, card_r, Stroke::new(1.0, border), StrokeKind::Inside);
     } else {
@@ -1133,14 +1178,7 @@ fn shortcut_game_hit(
     let painted_cover = cover_url.is_some_and(|url| ui::widgets::paint_cover(ui, thumb, url, thumb_r));
     if !painted_cover {
         let (tf, ti) = if steam_skin {
-            (
-                if hit.focused {
-                    Color32::from_rgb(0x0e, 0x14, 0x1b)
-                } else {
-                    Color32::from_rgb(0x14, 0x1a, 0x21)
-                },
-                Color32::from_rgb(0x1a, 0x9f, 0xff),
-            )
+            (steam_thumb_bg, steam_thumb_icon)
         } else {
             (f.t.raised, f.t.accent)
         };
@@ -1150,11 +1188,7 @@ fn shortcut_game_hit(
     let text_x = thumb.right() + 18.0 * s;
     let value_width = if status.is_empty() { 0.0 } else { (rect.width() * 0.28).min(200.0 * s) };
     let (name_ink, status_ink) = if steam_skin {
-        if hit.focused {
-            (Color32::from_rgb(0x0e, 0x14, 0x1b), Color32::from_rgb(0x23, 0x26, 0x2e))
-        } else {
-            (Color32::from_rgb(0xdc, 0xde, 0xdf), Color32::from_rgb(0x8b, 0x92, 0x9a))
-        }
+        (steam_name_ink, steam_status_ink)
     } else {
         (f.t.text, f.t.text_dim)
     };
@@ -1178,9 +1212,7 @@ fn shortcut_game_hit(
             value_width,
         );
     }
-    if hit.focused && !steam_skin {
-        bp.focus.ring_around(rect, 10.0 * s);
-    }
+    apply_shortcut_game_focus_ring(bp, steam_skin, hit.focused, rect, 10.0 * s);
     hit.activated && accepts_input(bp, ui)
 }
 
@@ -2194,5 +2226,64 @@ mod tests {
             std::os::unix::fs::symlink(&outside_dir, &dir_escape).unwrap();
             assert!(validate_cover_browser_dir(&dir_escape, &roots).is_err());
         }
+    }
+
+    #[test]
+    fn shortcut_game_row_uses_sp_palette_and_suppresses_outer_ring_only_in_steam_skin() {
+        assert_eq!(
+            steam_shortcut_row_colors(true),
+            (
+                SpPalette::FOCUS_BG,
+                SpPalette::FOCUS_BG,
+                SpPalette::GREYNEUTRAL_2,
+                SpPalette::BLUE_8,
+                SpPalette::FOCUS_INK,
+                SpPalette::GREYNEUTRAL_6,
+            )
+        );
+        assert_eq!(
+            steam_shortcut_row_colors(false),
+            (
+                SpPalette::GREYNEUTRAL_6,
+                SpPalette::GREYNEUTRAL_8,
+                SpPalette::GREYNEUTRAL_3,
+                SpPalette::BLUE_8,
+                SpPalette::HIGH_EMPHASIS,
+                SpPalette::GREYNEUTRAL_11,
+            )
+        );
+
+        let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
+            let ctx = egui::Context::default();
+            if steam_skin {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        Id::unique("aurora_active_skin"),
+                        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+                    );
+                });
+            }
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(480.0, 200.0));
+            let id = Id::unique("shortcut-game-row-ring-test");
+            let bounds = Rect::from_min_size(pos2(16.0, 40.0), vec2(440.0, 76.0));
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(id);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let hit = bp.focus.item(ui, id, bounds, screen, crate::bigpicture::focus::Place::Page);
+                apply_shortcut_game_focus_ring(&mut bp, steam_skin, hit.focused && focused_target, bounds, 10.0);
+                bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 8.0, screen);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+                .count()
+        };
+
+        assert_eq!(count_ring_shapes(true, true), 0);
+        assert!(count_ring_shapes(false, true) > 0);
+        assert!(count_ring_shapes(true, false) > 0);
     }
 }

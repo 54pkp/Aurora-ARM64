@@ -3172,7 +3172,7 @@ impl BigPicture {
                 self.game_backdrop = uri;
             }
             let scrim_base = if self.is_steam_skin() {
-                Color32::from_rgb(0x14, 0x1a, 0x21)
+                steam_skin::SpPalette::GREYNEUTRAL_3
             } else {
                 t.bg
             };
@@ -3207,7 +3207,7 @@ impl BigPicture {
         }
         // Darken toward the bottom and left so text stays readable.
         let scrim_base = if self.is_steam_skin() {
-            Color32::from_rgb(0x14, 0x1a, 0x21)
+            steam_skin::SpPalette::GREYNEUTRAL_3
         } else {
             t.bg
         };
@@ -3429,12 +3429,7 @@ impl BigPicture {
         );
         let p = ui.painter().clone();
         let steam = self.is_steam_skin();
-        let bg = if steam { Color32::from_rgb(0x23, 0x26, 0x2e) } else { f.t.raised };
-        let border = if steam { Color32::from_rgb(0x1a, 0x9f, 0xff) } else { f.t.away };
-        let fg = if steam { Color32::WHITE } else { f.t.text };
         let r = paint::radius(if steam { 4.0 * s } else { 10.0 * s });
-        p.rect_filled(banner, r, bg);
-        p.rect_stroke(banner, r, egui::Stroke::new(1.5, border), egui::StrokeKind::Inside);
 
         let btn_label = t!("Sync Clock Now");
         let btn_w = (paint::text_width(&p, btn_label, w::font_semibold(15.0 * s)) + 28.0 * s).max(120.0 * s);
@@ -3444,18 +3439,11 @@ impl BigPicture {
             vec2(btn_w, btn_h),
         );
         let btn_hit = self.focus.item(ui, clock_sync_now_id(), btn_rect, screen, Place::Bar);
-        let btn_fill = if btn_hit.focused {
-            Color32::WHITE
-        } else if steam {
-            Color32::from_rgb(0x1a, 0x9f, 0xff)
-        } else {
-            f.t.accent
-        };
-        let btn_fg = if btn_hit.focused || steam {
-            Color32::from_rgb(0x0e, 0x14, 0x1b)
-        } else {
-            f.t.on_accent
-        };
+        suppress_clock_sync_ring_if_steam(&mut self.focus, steam, btn_hit.focused);
+        let (bg, border, fg, btn_fill, btn_fg) =
+            clock_recovery_banner_colors(steam, btn_hit.focused, &f.t);
+        p.rect_filled(banner, r, bg);
+        p.rect_stroke(banner, r, egui::Stroke::new(1.5, border), egui::StrokeKind::Inside);
         p.rect_filled(btn_rect, paint::radius(4.0 * s), btn_fill);
         paint::line(
             &p,
@@ -4262,6 +4250,35 @@ fn top_download_id() -> Id {
 
 fn clock_sync_now_id() -> Id {
     Id::unique("bp-clock-sync-now")
+}
+
+fn clock_recovery_banner_colors(
+    steam: bool,
+    focused: bool,
+    theme: &Theme,
+) -> (Color32, Color32, Color32, Color32, Color32) {
+    let bg = if steam { steam_skin::SpPalette::GREYNEUTRAL_6 } else { theme.raised };
+    let border = if steam { steam_skin::SpPalette::BLUE_8 } else { theme.away };
+    let fg = if steam { steam_skin::SpPalette::HIGH_EMPHASIS } else { theme.text };
+    let btn_fill = if focused {
+        steam_skin::SpPalette::FOCUS_BG
+    } else if steam {
+        steam_skin::SpPalette::BLUE_8
+    } else {
+        theme.accent
+    };
+    let btn_fg = if focused || steam {
+        steam_skin::SpPalette::FOCUS_INK
+    } else {
+        theme.on_accent
+    };
+    (bg, border, fg, btn_fill, btn_fg)
+}
+
+fn suppress_clock_sync_ring_if_steam(focus: &mut Focus, steam: bool, focused: bool) {
+    if steam && focused {
+        focus.hide_ring();
+    }
 }
 
 fn active_download_summary(downloads: &HashMap<AppId, model::DownloadStatus>) -> Option<(f32, String)> {
@@ -5495,5 +5512,76 @@ mod layout_tests {
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::GuideChordSheet(false)));
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::Connected(1)));
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::CancelTouchpads));
+    }
+
+    #[test]
+    fn clock_recovery_banner_uses_sp_palette_and_suppresses_outer_ring_only_in_steam_skin() {
+        let theme = ui::Theme::default();
+        assert_eq!(
+            clock_recovery_banner_colors(true, true, &theme),
+            (
+                steam_skin::SpPalette::GREYNEUTRAL_6,
+                steam_skin::SpPalette::BLUE_8,
+                steam_skin::SpPalette::HIGH_EMPHASIS,
+                steam_skin::SpPalette::FOCUS_BG,
+                steam_skin::SpPalette::FOCUS_INK,
+            )
+        );
+        assert_eq!(
+            clock_recovery_banner_colors(true, false, &theme),
+            (
+                steam_skin::SpPalette::GREYNEUTRAL_6,
+                steam_skin::SpPalette::BLUE_8,
+                steam_skin::SpPalette::HIGH_EMPHASIS,
+                steam_skin::SpPalette::BLUE_8,
+                steam_skin::SpPalette::FOCUS_INK,
+            )
+        );
+        assert_eq!(
+            clock_recovery_banner_colors(false, true, &theme),
+            (
+                theme.raised,
+                theme.away,
+                theme.text,
+                steam_skin::SpPalette::FOCUS_BG,
+                steam_skin::SpPalette::FOCUS_INK,
+            )
+        );
+        assert_eq!(
+            clock_recovery_banner_colors(false, false, &theme),
+            (theme.raised, theme.away, theme.text, theme.accent, theme.on_accent)
+        );
+
+        let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
+            let ctx = egui::Context::default();
+            if steam_skin {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        Id::unique("aurora_active_skin"),
+                        steam_skin_switch::ActiveSkin::SteamGameMode,
+                    );
+                });
+            }
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(640.0, 200.0));
+            let btn_rect = Rect::from_min_size(pos2(420.0, 48.0), vec2(180.0, 40.0));
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(clock_sync_now_id());
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let hit = bp.focus.item(ui, clock_sync_now_id(), btn_rect, screen, Place::Bar);
+                suppress_clock_sync_ring_if_steam(&mut bp.focus, steam_skin, hit.focused && focused_target);
+                bp.focus.paint_ring(ui, &theme, 1.0, if steam_skin { 4.0 } else { 10.0 }, screen);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+                .count()
+        };
+
+        assert_eq!(count_ring_shapes(true, true), 0);
+        assert!(count_ring_shapes(false, true) > 0);
+        assert!(count_ring_shapes(true, false) > 0);
     }
 }
