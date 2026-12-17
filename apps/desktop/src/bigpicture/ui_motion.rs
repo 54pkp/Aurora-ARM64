@@ -68,6 +68,95 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     (1.0 - inv * inv * inv).clamp(0.0, 1.0)
 }
 
+/// Evaluate a CSS `cubic-bezier(x1, y1, x2, y2)` timing function at normalized
+/// time `t` in `[0.0, 1.0]` using safeguarded Newton-Raphson + bisection.
+fn eval_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    if !t.is_finite() {
+        return if t.is_infinite() && t.is_sign_positive() {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+
+    let cx = 3.0 * x1;
+    let bx = 3.0 * (x2 - x1) - cx;
+    let ax = 1.0 - cx - bx;
+
+    let cy = 3.0 * y1;
+    let by = 3.0 * (y2 - y1) - cy;
+    let ay = 1.0 - cy - by;
+
+    let sample_x = |u: f32| ((ax * u + bx) * u + cx) * u;
+    let sample_dx = |u: f32| (3.0 * ax * u + 2.0 * bx) * u + cx;
+    let sample_y = |u: f32| ((ay * u + by) * u + cy) * u;
+
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut u = t;
+
+    for _ in 0..8 {
+        let err = sample_x(u) - t;
+        if err.abs() < 1e-6 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let dx = sample_dx(u);
+        let next = if dx.abs() > 1e-6 {
+            u - err / dx
+        } else {
+            0.5 * (lo + hi)
+        };
+        u = if next > lo && next < hi {
+            next
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+
+    for _ in 0..12 {
+        let err = sample_x(u) - t;
+        if err.abs() < 1e-6 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+
+    sample_y(u).clamp(0.0, 1.0)
+}
+
+/// Verbatim SteamOS `sp.css` item-focus timing curve:
+/// `cubic-bezier(0.17, 0.45, 0.14, 0.83)`.
+#[inline]
+pub fn cubic_bezier_steam_focus(t: f32) -> f32 {
+    eval_cubic_bezier(0.17, 0.45, 0.14, 0.83, t)
+}
+
+#[inline]
+fn css_ease(t: f32) -> f32 {
+    eval_cubic_bezier(0.25, 0.1, 0.25, 1.0, t)
+}
+
+#[inline]
+fn css_ease_in_out(t: f32) -> f32 {
+    eval_cubic_bezier(0.42, 0.0, 0.58, 1.0, t)
+}
+
 /// Linear interpolation between `a` and `b` with `t` clamped to `[0.0, 1.0]`.
 ///
 /// Hardened against non-finite inputs (`NaN`, `±inf`) and large-magnitude
@@ -163,6 +252,8 @@ pub enum MotionPreset {
     ModalFadeScale,
     /// 200 ms, cubic ease-out — toast notification slide.
     ToastSlide,
+    /// 320 ms, `cubic-bezier(0.17, 0.45, 0.14, 0.83)` — verbatim `sp.css` item focus transform.
+    SteamItemFocus,
 }
 
 impl MotionPreset {
@@ -175,6 +266,7 @@ impl MotionPreset {
             Self::CardScalePop => 120,
             Self::ModalFadeScale => 160,
             Self::ToastSlide => 200,
+            Self::SteamItemFocus => 320,
         }
     }
 
@@ -187,6 +279,7 @@ impl MotionPreset {
             Self::CardScalePop => 0.12,
             Self::ModalFadeScale => 0.16,
             Self::ToastSlide => 0.20,
+            Self::SteamItemFocus => 0.32,
         }
     }
 
@@ -199,6 +292,7 @@ impl MotionPreset {
             | Self::CardScalePop
             | Self::ModalFadeScale
             | Self::ToastSlide => ease_out_cubic(t),
+            Self::SteamItemFocus => cubic_bezier_steam_focus(t),
         }
     }
 
@@ -786,6 +880,172 @@ impl ScrollMomentum {
     }
 }
 
+const FOCUS_RING_COLLAPSE_START_PX: f32 = 12.0;
+const FOCUS_RING_COLLAPSE_END_PX: f32 = 2.0;
+const FOCUS_RING_COLLAPSE_SECS: f32 = 0.4;
+const FOCUS_RING_FADE_IN_SECS: f32 = 0.4;
+const FOCUS_RING_BASE_ALPHA: f32 = 0.6;
+const FOCUS_RING_FLASH_START_ALPHA: f32 = 0.08;
+const FOCUS_RING_FLASH_SECS: f32 = 0.5;
+const FOCUS_RING_PULSE_DELAY_SECS: f32 = 0.4;
+const FOCUS_RING_PULSE_PERIOD_SECS: f32 = 1.2;
+const FOCUS_RING_PULSE_MIN_OPACITY: f32 = 0.4;
+const FOCUS_RING_PULSE_CYCLES: u32 = 20;
+const FOCUS_RING_TOTAL_SECS: f32 =
+    FOCUS_RING_PULSE_DELAY_SECS + FOCUS_RING_PULSE_PERIOD_SECS * (FOCUS_RING_PULSE_CYCLES as f32);
+
+/// Instantaneous sample of the verbatim `sp.css` 4-stage `.FocusRing` animation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SteamFocusRingSample {
+    /// Outline thickness in logical pixels (`12.0 -> 2.0` over `0.4s ease`).
+    pub outline_width_px: f32,
+    /// Outline white alpha (`0.0 -> 0.6` over `0.4s`, modulated by `1.2s` pulse `0.4..=1.0` × 20).
+    pub outline_alpha: f32,
+    /// White flash wash alpha (`0.08 -> 0.0` over `0.5s ease`).
+    pub flash_alpha: f32,
+    /// `true` while any of the 4 stages is still running.
+    pub animating: bool,
+}
+
+/// Verbatim `sp.css` 4-stage `.FocusRing` state machine:
+/// - `collapse`: `12px -> 2px` over `0.4s ease`
+/// - `flash`: `0.08 -> 0.0` white background wash over `0.5s ease`
+/// - `fadeIn`: `0.0 -> 0.6` outline alpha over `0.4s ease`
+/// - `pulse`: `1.2s ease-in-out` starting at `0.4s` for `20` cycles (`1.0 -> 0.4 -> 1.0`),
+///   then resting cleanly at `2.0px` @ `0.6` alpha with `is_animating() == false`.
+///
+/// Under `reduced_motion == true`, snaps immediately to steady `2.0px` @ `0.6` alpha
+/// with `flash_alpha == 0.0` and `animating == false` (zero wasted repaints).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SteamFocusRingAnim {
+    elapsed_secs: f32,
+    animating: bool,
+    reduced_motion: bool,
+}
+
+impl Default for SteamFocusRingAnim {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SteamFocusRingAnim {
+    /// Create a settled `SteamFocusRingAnim` at steady resting state (`is_animating() == false`).
+    pub fn new() -> Self {
+        Self {
+            elapsed_secs: FOCUS_RING_TOTAL_SECS,
+            animating: false,
+            reduced_motion: false,
+        }
+    }
+
+    /// Trigger the 4-stage `.FocusRing` animation on focus target change.
+    ///
+    /// When `reduced_motion` is `true`, snaps immediately to steady resting state
+    /// (`2.0px`, `0.6` alpha, `0.0` flash, `animating == false`).
+    pub fn trigger(&mut self, reduced_motion: bool) {
+        self.reduced_motion = reduced_motion;
+        if reduced_motion {
+            self.elapsed_secs = FOCUS_RING_TOTAL_SECS;
+            self.animating = false;
+        } else {
+            self.elapsed_secs = 0.0;
+            self.animating = true;
+        }
+    }
+
+    /// Advance the focus ring timeline by `dt_secs` (clamped to `0.0..=MAX_DT_SECS`).
+    pub fn advance(&mut self, dt_secs: f32, reduced_motion: bool) -> SteamFocusRingSample {
+        if reduced_motion {
+            self.reduced_motion = true;
+            self.elapsed_secs = FOCUS_RING_TOTAL_SECS;
+            self.animating = false;
+            return self.sample();
+        }
+        self.reduced_motion = false;
+        if !self.animating {
+            return self.sample();
+        }
+        if !self.elapsed_secs.is_finite() || self.elapsed_secs < 0.0 {
+            self.elapsed_secs = 0.0;
+        }
+        let dt = clamp_dt(dt_secs);
+        if dt > 0.0 {
+            self.elapsed_secs += dt;
+            if self.elapsed_secs >= FOCUS_RING_TOTAL_SECS {
+                self.elapsed_secs = FOCUS_RING_TOTAL_SECS;
+                self.animating = false;
+            }
+        }
+        self.sample()
+    }
+
+    /// Sample the current `.FocusRing` visual parameters without advancing time.
+    pub fn sample(&self) -> SteamFocusRingSample {
+        if self.reduced_motion || !self.animating {
+            return SteamFocusRingSample {
+                outline_width_px: FOCUS_RING_COLLAPSE_END_PX,
+                outline_alpha: FOCUS_RING_BASE_ALPHA,
+                flash_alpha: 0.0,
+                animating: false,
+            };
+        }
+
+        let t = if self.elapsed_secs.is_finite() && self.elapsed_secs > 0.0 {
+            self.elapsed_secs.min(FOCUS_RING_TOTAL_SECS)
+        } else {
+            0.0
+        };
+
+        let collapse_p = css_ease((t / FOCUS_RING_COLLAPSE_SECS).clamp(0.0, 1.0));
+        let outline_width_px = lerp(
+            FOCUS_RING_COLLAPSE_START_PX,
+            FOCUS_RING_COLLAPSE_END_PX,
+            collapse_p,
+        );
+
+        let flash_p = css_ease((t / FOCUS_RING_FLASH_SECS).clamp(0.0, 1.0));
+        let flash_alpha = lerp(FOCUS_RING_FLASH_START_ALPHA, 0.0, flash_p);
+
+        let fade_p = css_ease((t / FOCUS_RING_FADE_IN_SECS).clamp(0.0, 1.0));
+        let base_alpha = lerp(0.0, FOCUS_RING_BASE_ALPHA, fade_p);
+
+        let pulse_factor = if t <= FOCUS_RING_PULSE_DELAY_SECS {
+            1.0
+        } else {
+            let pulse_elapsed = t - FOCUS_RING_PULSE_DELAY_SECS;
+            let pulse_total = FOCUS_RING_PULSE_PERIOD_SECS * (FOCUS_RING_PULSE_CYCLES as f32);
+            if pulse_elapsed >= pulse_total {
+                1.0
+            } else {
+                let phase = (pulse_elapsed % FOCUS_RING_PULSE_PERIOD_SECS)
+                    / FOCUS_RING_PULSE_PERIOD_SECS;
+                if phase <= 0.5 {
+                    let u = (phase * 2.0).clamp(0.0, 1.0);
+                    lerp(1.0, FOCUS_RING_PULSE_MIN_OPACITY, css_ease_in_out(u))
+                } else {
+                    let u = ((phase - 0.5) * 2.0).clamp(0.0, 1.0);
+                    lerp(FOCUS_RING_PULSE_MIN_OPACITY, 1.0, css_ease_in_out(u))
+                }
+            }
+        };
+
+        let outline_alpha = (base_alpha * pulse_factor).clamp(0.0, FOCUS_RING_BASE_ALPHA);
+        SteamFocusRingSample {
+            outline_width_px,
+            outline_alpha,
+            flash_alpha,
+            animating: true,
+        }
+    }
+
+    /// Returns `true` while the 4-stage animation is active.
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        self.animating
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,6 +1058,9 @@ mod tests {
         assert_eq!(MotionPreset::CardScalePop.duration_ms(), 120);
         assert_eq!(MotionPreset::ModalFadeScale.duration_ms(), 160);
         assert_eq!(MotionPreset::ToastSlide.duration_ms(), 200);
+        assert_eq!(MotionPreset::SteamItemFocus.duration_ms(), 320);
+        assert!((MotionPreset::SteamItemFocus.duration_secs() - 0.32).abs() < 1e-6);
+        assert_eq!(CARD_SCALE_FOCUSED, 1.04);
     }
 
     #[test]
@@ -1114,5 +1377,144 @@ mod tests {
         scroll.scroll_by(-f32::MAX, true);
         assert_eq!(scroll.offset(), 0.0);
         assert_eq!(scroll.target(), 0.0);
+    }
+
+    #[test]
+    fn cubic_bezier_steam_focus_endpoints_monotonicity_and_nan_safety() {
+        assert_eq!(cubic_bezier_steam_focus(0.0), 0.0);
+        assert_eq!(cubic_bezier_steam_focus(1.0), 1.0);
+        assert_eq!(cubic_bezier_steam_focus(-2.5), 0.0);
+        assert_eq!(cubic_bezier_steam_focus(2.5), 1.0);
+        assert_eq!(cubic_bezier_steam_focus(f32::NAN), 0.0);
+        assert_eq!(cubic_bezier_steam_focus(f32::NEG_INFINITY), 0.0);
+        assert_eq!(cubic_bezier_steam_focus(f32::INFINITY), 1.0);
+
+        let mut prev = 0.0;
+        for step in 0..=200 {
+            let t = step as f32 / 200.0;
+            let v = cubic_bezier_steam_focus(t);
+            assert!(v.is_finite(), "cubic_bezier_steam_focus({t}) must be finite");
+            assert!(
+                (0.0..=1.0).contains(&v),
+                "cubic_bezier_steam_focus({t}) = {v} out of [0.0, 1.0]"
+            );
+            assert!(
+                v >= prev - 1e-6,
+                "cubic_bezier_steam_focus must be monotonic: {v} < {prev} at t={t}"
+            );
+            prev = v;
+        }
+
+        // Steam's cubic-bezier(0.17, 0.45, 0.14, 0.83) accelerates rapidly up front.
+        let mid = cubic_bezier_steam_focus(0.5);
+        assert!(mid > 0.75 && mid < 0.90, "expected ~0.83 at t=0.5, got {mid}");
+        assert_eq!(MotionPreset::SteamItemFocus.ease(0.5), mid);
+    }
+
+    #[test]
+    fn steam_focus_ring_4_stage_timeline_and_20_cycle_completion() {
+        let mut ring = SteamFocusRingAnim::new();
+        assert!(!ring.is_animating());
+        let idle = ring.sample();
+        assert_eq!(idle.outline_width_px, 2.0);
+        assert_eq!(idle.outline_alpha, 0.6);
+        assert_eq!(idle.flash_alpha, 0.0);
+        assert!(!idle.animating);
+
+        // t = 0.0 immediately after trigger(false)
+        ring.trigger(false);
+        assert!(ring.is_animating());
+        let s0 = ring.sample();
+        assert!((s0.outline_width_px - 12.0).abs() < 1e-5);
+        assert!(s0.outline_alpha.abs() < 1e-5);
+        assert!((s0.flash_alpha - 0.08).abs() < 1e-5);
+        assert!(s0.animating);
+
+        // Non-finite / negative dt does not advance or poison state.
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5, 0.0] {
+            let s = ring.advance(bad_dt, false);
+            assert_eq!(s, s0);
+        }
+
+        // Advance to t = 0.2s (4 * 0.05s)
+        let mut s_02 = s0;
+        for _ in 0..4 {
+            s_02 = ring.advance(0.05, false);
+        }
+        assert!(s_02.animating);
+        assert!(
+            s_02.outline_width_px > 2.0 && s_02.outline_width_px < 12.0,
+            "at t=0.2s collapse should be mid-flight, got {}",
+            s_02.outline_width_px
+        );
+        assert!(
+            s_02.outline_alpha > 0.0 && s_02.outline_alpha < 0.6,
+            "at t=0.2s fadeIn should be mid-flight, got {}",
+            s_02.outline_alpha
+        );
+        assert!(
+            s_02.flash_alpha > 0.0 && s_02.flash_alpha < 0.08,
+            "at t=0.2s flash should be decaying, got {}",
+            s_02.flash_alpha
+        );
+
+        // Advance to t = 0.4s (+4 * 0.05s): collapse & fadeIn finished, flash still active
+        let mut s_04 = s_02;
+        for _ in 0..4 {
+            s_04 = ring.advance(0.05, false);
+        }
+        assert!(s_04.animating);
+        assert!((s_04.outline_width_px - 2.0).abs() < 1e-4);
+        assert!((s_04.outline_alpha - 0.6).abs() < 1e-4);
+        assert!(s_04.flash_alpha > 0.0 && s_04.flash_alpha < 0.08);
+
+        // Advance to t = 1.0s (+12 * 0.05s): flash finished (0.0), pulse at 50% trough (0.6 * 0.4 = 0.24)
+        let mut s_10 = s_04;
+        for _ in 0..12 {
+            s_10 = ring.advance(0.05, false);
+        }
+        assert!(s_10.animating);
+        assert!((s_10.outline_width_px - 2.0).abs() < 1e-4);
+        assert!(s_10.flash_alpha.abs() < 1e-5);
+        assert!(
+            (s_10.outline_alpha - 0.24).abs() < 1e-3,
+            "at t=1.0s (pulse 50% trough) expected ~0.24, got {}",
+            s_10.outline_alpha
+        );
+
+        // Advance to t = 25.0s (+480 * 0.05s): all 20 pulse cycles complete (24.4s), clean rest
+        let mut s_25 = s_10;
+        for _ in 0..480 {
+            s_25 = ring.advance(0.05, false);
+        }
+        assert!(!ring.is_animating(), "must settle after 20 pulse cycles (24.4s)");
+        assert!(!s_25.animating);
+        assert_eq!(s_25.outline_width_px, 2.0);
+        assert_eq!(s_25.outline_alpha, 0.6);
+        assert_eq!(s_25.flash_alpha, 0.0);
+    }
+
+    #[test]
+    fn steam_focus_ring_reduced_motion_snaps_instantly_zero_repaints() {
+        let mut ring = SteamFocusRingAnim::new();
+        ring.trigger(true);
+        assert!(!ring.is_animating());
+        let s = ring.sample();
+        assert_eq!(s.outline_width_px, 2.0);
+        assert_eq!(s.outline_alpha, 0.6);
+        assert_eq!(s.flash_alpha, 0.0);
+        assert!(!s.animating);
+
+        // Mid-flight reduced_motion toggle snaps immediately on next advance.
+        ring.trigger(false);
+        assert!(ring.is_animating());
+        let _ = ring.advance(0.05, false);
+        assert!(ring.is_animating());
+        let snapped = ring.advance(0.016, true);
+        assert!(!ring.is_animating());
+        assert!(!snapped.animating);
+        assert_eq!(snapped.outline_width_px, 2.0);
+        assert_eq!(snapped.outline_alpha, 0.6);
+        assert_eq!(snapped.flash_alpha, 0.0);
     }
 }

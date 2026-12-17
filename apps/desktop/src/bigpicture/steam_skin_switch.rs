@@ -28,7 +28,7 @@ pub(crate) const SKIN_PREFERENCE_SCHEMA_VERSION: u32 = 1;
 /// Active Big Picture visual skin.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ActiveSkin {
+pub enum ActiveSkin {
     /// Aurora's native Big Picture theme.
     #[default]
     AuroraDefault,
@@ -38,36 +38,55 @@ pub(crate) enum ActiveSkin {
 
 impl ActiveSkin {
     /// All selectable skins in display order.
-    pub(crate) const ALL: [Self; 2] = [Self::AuroraDefault, Self::SteamGameMode];
+    pub const ALL: [Self; 2] = [Self::AuroraDefault, Self::SteamGameMode];
 
     /// Stable machine-readable identifier.
-    pub(crate) const fn id(self) -> &'static str {
+    pub const fn id(self) -> &'static str {
         match self {
             Self::AuroraDefault => "aurora_default",
             Self::SteamGameMode => "steam_game_mode",
         }
     }
 
+    /// Stable serialized slug matching `serde(rename_all = "snake_case")`.
+    pub const fn slug(self) -> &'static str {
+        self.id()
+    }
+
+    /// Parse a persisted slug (case-insensitive, trimmed).
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "aurora_default" | "aurora-default" | "default" => Some(Self::AuroraDefault),
+            "steam_game_mode" | "steam-game-mode" | "steam" => Some(Self::SteamGameMode),
+            _ => None,
+        }
+    }
+
     /// Returns `true` when the Steam Game Mode skin is active.
-    pub(crate) const fn is_steam_game_mode(self) -> bool {
+    pub const fn is_steam_game_mode(self) -> bool {
         matches!(self, Self::SteamGameMode)
     }
 
     /// Returns `true` when Aurora's default skin is active.
-    pub(crate) const fn is_aurora_default(self) -> bool {
+    pub const fn is_aurora_default(self) -> bool {
         matches!(self, Self::AuroraDefault)
     }
 
     /// Returns the opposite skin for live toggling.
-    pub(crate) const fn toggled(self) -> Self {
+    pub const fn toggled(self) -> Self {
         match self {
             Self::AuroraDefault => Self::SteamGameMode,
             Self::SteamGameMode => Self::AuroraDefault,
         }
     }
 
+    /// Cycle to the next skin option (alias of [`Self::toggled`]).
+    pub const fn next(self) -> Self {
+        self.toggled()
+    }
+
     /// Simplified Chinese (zh-CN) display label.
-    pub(crate) const fn label_zh_cn(self) -> &'static str {
+    pub const fn label_zh_cn(self) -> &'static str {
         match self {
             Self::AuroraDefault => "Aurora 默认",
             Self::SteamGameMode => "Steam 游戏模式",
@@ -75,23 +94,38 @@ impl ActiveSkin {
     }
 
     /// English (en) display label.
-    pub(crate) const fn label_en(self) -> &'static str {
+    pub const fn label_en(self) -> &'static str {
         match self {
             Self::AuroraDefault => "Aurora Default",
             Self::SteamGameMode => "Steam Game Mode",
         }
     }
 
+    /// Simplified Chinese (`zh-CN`) display name (alias of [`Self::label_zh_cn`]).
+    pub const fn display_name_zh(self) -> &'static str {
+        self.label_zh_cn()
+    }
+
+    /// English (`en`) display name (alias of [`Self::label_en`]).
+    pub const fn display_name_en(self) -> &'static str {
+        self.label_en()
+    }
+
     /// Display label for a given [`i18n::Lang`].
-    pub(crate) fn label_for_lang(self, lang: i18n::Lang) -> &'static str {
+    pub const fn label_for_lang(self, lang: i18n::Lang) -> &'static str {
         match lang {
             i18n::Lang::SimplifiedChinese => self.label_zh_cn(),
             _ => self.label_en(),
         }
     }
 
+    /// Display name for the given UI language (alias of [`Self::label_for_lang`]).
+    pub const fn display_name_for(self, lang: i18n::Lang) -> &'static str {
+        self.label_for_lang(lang)
+    }
+
     /// Display label for a BCP-47 locale tag (e.g. `"zh-CN"`, `"en"`).
-    pub(crate) fn label_for_locale(self, locale: &str) -> &'static str {
+    pub fn label_for_locale(self, locale: &str) -> &'static str {
         if locale
             .trim()
             .get(..2)
@@ -104,12 +138,17 @@ impl ActiveSkin {
     }
 
     /// Display label for the currently active application language.
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         self.label_for_lang(i18n::language())
     }
 
+    /// Display name for the currently active `i18n` language (alias of [`Self::label`]).
+    pub fn display_name(self) -> &'static str {
+        self.label()
+    }
+
     /// Short description in Simplified Chinese (zh-CN).
-    pub(crate) const fn description_zh_cn(self) -> &'static str {
+    pub const fn description_zh_cn(self) -> &'static str {
         match self {
             Self::AuroraDefault => "使用 Aurora 原生大屏幕视觉主题与布局间距。",
             Self::SteamGameMode => "即时切换为 Steam 游戏模式视觉风格，无需重启客户端。",
@@ -117,7 +156,7 @@ impl ActiveSkin {
     }
 
     /// Short description in English (en).
-    pub(crate) const fn description_en(self) -> &'static str {
+    pub const fn description_en(self) -> &'static str {
         match self {
             Self::AuroraDefault => "Use Aurora's native Big Picture theme and spacing.",
             Self::SteamGameMode => "Switch live to Steam Game Mode visuals without restarting.",
@@ -125,7 +164,7 @@ impl ActiveSkin {
     }
 
     /// Short description for a given [`i18n::Lang`].
-    pub(crate) fn description_for_lang(self, lang: i18n::Lang) -> &'static str {
+    pub const fn description_for_lang(self, lang: i18n::Lang) -> &'static str {
         match lang {
             i18n::Lang::SimplifiedChinese => self.description_zh_cn(),
             _ => self.description_en(),
@@ -538,26 +577,28 @@ impl SteamSkinCoverageMap {
     }
 }
 
-/// Steam Game Mode visual palette constants calibrated to verified Odin 3 `sp.css`
-/// cool neutral-grey ramp (`--color-greyneutral-1..12`).
+/// Steam Game Mode visual palette constants sourced directly from canonical
+/// [`super::steam_sp_tokens::SpPalette`] (single source of truth).
 mod steam_palette {
     use egui::Color32;
 
-    pub(super) const BG_EXTREME: Color32 = Color32::from_rgb(0x06, 0x0A, 0x0E);
-    pub(super) const BG_MENU: Color32 = Color32::from_rgb(0x0E, 0x14, 0x1B);
-    pub(super) const BG_BASE: Color32 = Color32::from_rgb(0x14, 0x1A, 0x21);
-    pub(super) const BG_SIDEBAR: Color32 = Color32::from_rgb(0x17, 0x1D, 0x25);
-    pub(super) const BG_WELL: Color32 = Color32::from_rgb(0x1D, 0x1F, 0x23);
-    pub(super) const BG_PANEL: Color32 = Color32::from_rgb(0x23, 0x26, 0x2E);
-    pub(super) const BG_HOVER: Color32 = Color32::from_rgb(0x2D, 0x32, 0x3D);
-    pub(super) const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x3D, 0x44, 0x50);
-    pub(super) const ACCENT_BLUE: Color32 = Color32::from_rgb(0x1A, 0x9F, 0xFF);
-    pub(super) const ACCENT_LINK: Color32 = Color32::from_rgb(0x56, 0xAB, 0xFF);
-    pub(super) const PLAY_GREEN: Color32 = Color32::from_rgb(0x59, 0xBF, 0x40);
-    pub(super) const FOCUS_WHITE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-    pub(super) const FOCUS_INK: Color32 = BG_MENU;
-    pub(super) const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xB8, 0xBC, 0xBF);
-    pub(super) const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x8B, 0x92, 0x9A);
+    use super::super::steam_sp_tokens::SpPalette;
+
+    pub(super) const BG_EXTREME: Color32 = SpPalette::GREYNEUTRAL_1;
+    pub(super) const BG_MENU: Color32 = SpPalette::GREYNEUTRAL_2;
+    pub(super) const BG_BASE: Color32 = SpPalette::GREYNEUTRAL_3;
+    pub(super) const BG_SIDEBAR: Color32 = SpPalette::GREYNEUTRAL_4;
+    pub(super) const BG_WELL: Color32 = SpPalette::GREYNEUTRAL_5;
+    pub(super) const BG_PANEL: Color32 = SpPalette::GREYNEUTRAL_6;
+    pub(super) const BG_HOVER: Color32 = SpPalette::GREYNEUTRAL_7;
+    pub(super) const BORDER_SUBTLE: Color32 = SpPalette::GREYNEUTRAL_8;
+    pub(super) const ACCENT_BLUE: Color32 = SpPalette::BLUE_8;
+    pub(super) const ACCENT_LINK: Color32 = SpPalette::BLUE_10;
+    pub(super) const PLAY_GREEN: Color32 = SpPalette::PLAY_GREEN;
+    pub(super) const FOCUS_WHITE: Color32 = SpPalette::FOCUS_BG;
+    pub(super) const FOCUS_INK: Color32 = SpPalette::FOCUS_INK;
+    pub(super) const TEXT_PRIMARY: Color32 = SpPalette::GREYNEUTRAL_12;
+    pub(super) const TEXT_SECONDARY: Color32 = SpPalette::GREYNEUTRAL_11;
 }
 
 #[derive(Clone)]
