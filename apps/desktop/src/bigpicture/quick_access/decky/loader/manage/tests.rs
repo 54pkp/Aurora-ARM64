@@ -96,6 +96,7 @@ async fn read(values: &Value) -> Snapshot {
         socket: &mut client,
         expected: None,
         observed: false,
+        ignore_unsolicited_lifecycle_events: false,
     };
     let (snapshot, ()) = tokio::join!(wire.snapshot(), peer.snapshot(values));
     snapshot.unwrap()
@@ -474,6 +475,7 @@ async fn snapshot_probe_sends_only_read_only_routes_and_never_calls_plugin_metho
             socket: &mut client,
             expected: None,
             observed: false,
+            ignore_unsolicited_lifecycle_events: false,
         };
         let server = async {
             let mut routes = Vec::new();
@@ -516,6 +518,7 @@ async fn call_read_only_rejects_write_requests_without_touching_wire() {
             socket: &mut client,
             expected: None,
             observed: false,
+            ignore_unsolicited_lifecycle_events: false,
         };
         let change = Change::Alphabetical(true);
         let result = wire.call_read_only(Request::Write(&change)).await;
@@ -535,6 +538,7 @@ async fn snapshot_returns_interrupted_on_mid_probe_connection_drop() {
             socket: &mut client,
             expected: None,
             observed: false,
+            ignore_unsolicited_lifecycle_events: false,
         };
         let server = async {
             let id = peer.expect("updater/get_version_info", json!([])).await;
@@ -553,7 +557,7 @@ fn post_commit_sync_serializes_routes_and_unconditionally_refuses_npu() {
     let import = post_commit_sync_message(PostCommitSync::Import, "CSS Loader", "css-loader", 11).unwrap();
     assert_eq!(
         import,
-        json!({"type": 0, "id": 11, "route": "loader/import_plugin", "args": ["CSS Loader"]})
+        json!({"type": 0, "id": 11, "route": "loader/import_plugins", "args": []})
     );
     let reload = post_commit_sync_message(PostCommitSync::Reload, "CSS Loader", "css-loader", 12).unwrap();
     assert_eq!(
@@ -589,4 +593,63 @@ fn post_commit_sync_serializes_routes_and_unconditionally_refuses_npu() {
             Err(Failure::Invalid)
         );
     }
+}
+
+#[tokio::test]
+async fn post_commit_sync_and_backend_route_ignore_interleaved_lifecycle_events() {
+    run(async {
+        // 1. PostCommitSync::Import sends loader/import_plugins with [] and ignores interleaved type: 5 events.
+        let (mut client, mut peer) = sockets().await;
+        let server = async {
+            let id = peer.expect("loader/import_plugins", json!([])).await;
+            peer.send(json!({"type": 5, "event": "loader/unload_plugin", "args": ["CSS Loader"]}))
+                .await;
+            peer.send(json!({"type": 5, "event": "loader/import_plugin", "args": ["CSS Loader", "2.1.0", 1, true, 15000]}))
+                .await;
+            peer.answer(id, &Value::Null).await;
+        };
+        let (result, ()) = tokio::join!(
+            sync_after_stage_commit_on(&mut client, PostCommitSync::Import, "CSS Loader", "css-loader", LIMIT_TEST),
+            server
+        );
+        assert_eq!(result, Ok(()));
+
+        // 2. PostCommitSync::Reload ignores interleaved type: 5 unload/import broadcasts.
+        let (mut client, mut peer) = sockets().await;
+        let server = async {
+            let id = peer.expect("loader/reload_plugin", json!(["CSS Loader"])).await;
+            peer.send(json!({"type": 5, "event": "loader/unload_plugin", "args": ["CSS Loader"]}))
+                .await;
+            peer.send(json!({"type": 5, "event": "loader/import_plugin", "args": ["CSS Loader", "2.1.0", 1, true, 15000]}))
+                .await;
+            peer.answer(id, &Value::Null).await;
+        };
+        let (result, ()) = tokio::join!(
+            sync_after_stage_commit_on(&mut client, PostCommitSync::Reload, "CSS Loader", "css-loader", LIMIT_TEST),
+            server
+        );
+        assert_eq!(result, Ok(()));
+
+        // 3. call_allowlisted_backend_route ignores interleaved type: 5 lifecycle events and returns the RPC result.
+        let (mut client, mut peer) = sockets().await;
+        let server = async {
+            let id = peer.expect("loader/reload_plugin", json!(["CSS Loader"])).await;
+            peer.send(json!({"type": 5, "event": "loader/unload_plugin", "args": ["CSS Loader"]}))
+                .await;
+            peer.send(json!({"type": 5, "event": "loader/import_plugin", "args": ["CSS Loader", "2.1.0", 1, true, 15000]}))
+                .await;
+            peer.answer(id, &json!({"reloaded": true})).await;
+        };
+        let (result, ()) = tokio::join!(
+            call_allowlisted_backend_route_on(
+                &mut client,
+                "loader/reload_plugin",
+                vec![json!("CSS Loader")],
+                LIMIT_TEST
+            ),
+            server
+        );
+        assert_eq!(result, Ok(json!({"reloaded": true})));
+    })
+    .await;
 }

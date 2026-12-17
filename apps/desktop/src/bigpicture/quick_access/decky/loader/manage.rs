@@ -266,6 +266,7 @@ impl Plan {
             socket,
             expected: None,
             observed: false,
+            ignore_unsolicited_lifecycle_events: false,
         };
         timeout(READ_TIMEOUT, async {
             if wire.snapshot().await? != self.before {
@@ -456,17 +457,51 @@ pub(in super::super) fn post_commit_sync_message(
     {
         return Err(Failure::Invalid);
     }
-    let route = match op {
-        PostCommitSync::Import => "loader/import_plugin",
-        PostCommitSync::Reload => "loader/reload_plugin",
-        PostCommitSync::Uninstall => "utilities/uninstall_plugin",
+    let (route, args) = match op {
+        PostCommitSync::Import => ("loader/import_plugins", json!([])),
+        PostCommitSync::Reload => ("loader/reload_plugin", json!([plugin_name])),
+        PostCommitSync::Uninstall => ("utilities/uninstall_plugin", json!([plugin_name])),
     };
     Ok(json!({
         "type": 0,
         "id": id,
         "route": route,
-        "args": [plugin_name],
+        "args": args,
     }))
+}
+
+async fn sync_after_stage_commit_on(
+    socket: &mut Socket,
+    op: PostCommitSync,
+    plugin_name: &str,
+    dir_name: &str,
+    limit: Duration,
+) -> Result<(), Failure> {
+    let id = request_id();
+    let payload = post_commit_sync_message(op, plugin_name, dir_name, id)?.to_string();
+    if payload.len() > LIMIT {
+        return Err(Failure::Invalid);
+    }
+    timeout(limit, async {
+        socket
+            .send(Message::Text(payload.into()))
+            .await
+            .map_err(|_| Failure::Interrupted)?;
+        let mut wire = Wire {
+            socket,
+            expected: None,
+            observed: false,
+            ignore_unsolicited_lifecycle_events: true,
+        };
+        loop {
+            if wire.receive(Some(id)).await?.is_some() {
+                return Ok(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| Failure::Timeout)
+    .and_then(|inner| inner)
 }
 
 /// Notify Decky Loader over a short-lived WebSocket connection after an atomic
@@ -481,30 +516,7 @@ pub(in super::super) async fn sync_after_stage_commit(
     let dir_name = dir_name.to_owned();
     protected(async move {
         let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
-        let id = request_id();
-        let payload = post_commit_sync_message(op, &plugin_name, &dir_name, id)?.to_string();
-        if payload.len() > LIMIT {
-            close(&mut ws).await;
-            return Err(Failure::Invalid);
-        }
-        let result = timeout(WRITE_TIMEOUT, async {
-            ws.send(Message::Text(payload.into()))
-                .await
-                .map_err(|_| Failure::Interrupted)?;
-            let mut wire = Wire {
-                socket: &mut ws,
-                expected: None,
-                observed: false,
-            };
-            loop {
-                if wire.receive(Some(id)).await?.is_some() {
-                    return Ok(());
-                }
-            }
-        })
-        .await
-        .map_err(|_| Failure::Timeout)
-        .and_then(|inner| inner);
+        let result = sync_after_stage_commit_on(&mut ws, op, &plugin_name, &dir_name, WRITE_TIMEOUT).await;
         close(&mut ws).await;
         result
     })
@@ -531,6 +543,40 @@ pub(in super::super) fn validate_backend_call(route: &str, args: &[Value]) -> Re
     super::standard::validate_allowlisted_backend_route(route, args)
 }
 
+async fn call_allowlisted_backend_route_on(
+    socket: &mut Socket,
+    route: &str,
+    args: Vec<Value>,
+    limit: Duration,
+) -> Result<Value, Failure> {
+    validate_backend_call(route, &args)?;
+    let id = request_id();
+    let payload = json!({"type": 0, "id": id, "route": route, "args": args}).to_string();
+    if payload.len() > LIMIT {
+        return Err(Failure::Invalid);
+    }
+    timeout(limit, async {
+        socket
+            .send(Message::Text(payload.into()))
+            .await
+            .map_err(|_| Failure::Interrupted)?;
+        let mut wire = Wire {
+            socket,
+            expected: None,
+            observed: false,
+            ignore_unsolicited_lifecycle_events: true,
+        };
+        loop {
+            if let Some(value) = wire.receive(Some(id)).await? {
+                return Ok(value);
+            }
+        }
+    })
+    .await
+    .map_err(|_| Failure::Timeout)
+    .and_then(|inner| inner)
+}
+
 /// Dispatch an allowlisted, host-confirmed `DeckyBackend.call` route directly
 /// to Decky Loader over a short-lived WebSocket connection (Contract A4).
 pub(in super::super) async fn call_allowlisted_backend_route(route: &str, args: Vec<Value>) -> Result<Value, Failure> {
@@ -540,30 +586,7 @@ pub(in super::super) async fn call_allowlisted_backend_route(route: &str, args: 
     let limit = if is_write { WRITE_TIMEOUT } else { READ_TIMEOUT };
     protected(async move {
         let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
-        let id = request_id();
-        let payload = json!({"type": 0, "id": id, "route": route, "args": args}).to_string();
-        if payload.len() > LIMIT {
-            close(&mut ws).await;
-            return Err(Failure::Invalid);
-        }
-        let result = timeout(limit, async {
-            ws.send(Message::Text(payload.into()))
-                .await
-                .map_err(|_| Failure::Interrupted)?;
-            let mut wire = Wire {
-                socket: &mut ws,
-                expected: None,
-                observed: false,
-            };
-            loop {
-                if let Some(value) = wire.receive(Some(id)).await? {
-                    return Ok(value);
-                }
-            }
-        })
-        .await
-        .map_err(|_| Failure::Timeout)
-        .and_then(|inner| inner);
+        let result = call_allowlisted_backend_route_on(&mut ws, &route, args, limit).await;
         close(&mut ws).await;
         result
     })
@@ -579,6 +602,7 @@ pub(in super::super) async fn inspect() -> Result<Snapshot, Failure> {
                 socket: &mut socket,
                 expected: None,
                 observed: false,
+                ignore_unsolicited_lifecycle_events: false,
             }
             .snapshot()
             .await;
@@ -670,6 +694,7 @@ struct Wire<'a> {
     socket: &'a mut Socket,
     expected: Option<&'a Target>,
     observed: bool,
+    ignore_unsolicited_lifecycle_events: bool,
 }
 
 impl Wire<'_> {
@@ -757,6 +782,9 @@ impl Wire<'_> {
                 msg["event"].as_str(),
                 Some("loader/import_plugin" | "loader/unload_plugin" | "loader/disable_plugin")
             ) {
+                if self.ignore_unsolicited_lifecycle_events && self.expected.is_none() {
+                    return Ok(None);
+                }
                 let target = self.expected.ok_or(Failure::Interrupted)?;
                 let event = if target.operation == Operation::Disable {
                     "loader/disable_plugin"
