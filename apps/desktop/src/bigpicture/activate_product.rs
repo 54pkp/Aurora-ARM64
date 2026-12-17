@@ -40,7 +40,7 @@ pub(crate) enum ModalOutcome {
     None,
     Close,
     OpenOsk,
-    Submit(String),
+    Submit,
 }
 
 /// Active state for one open "Activate a product on Steam" modal session.
@@ -132,7 +132,7 @@ impl Session {
                     }
                     ModalControl::Activate => {
                         if self.can_submit(online, demo, frame) {
-                            ModalOutcome::Submit(self.key.trim().to_string())
+                            ModalOutcome::Submit
                         } else {
                             ModalOutcome::None
                         }
@@ -260,6 +260,7 @@ impl ActivateProductModal {
     }
 
     /// Whether `Activate` is currently enabled and ready to submit.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn can_submit(&self, online: bool, demo: bool, frame: u64) -> bool {
         self.session
             .as_ref()
@@ -369,7 +370,7 @@ pub(crate) fn show(
             nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
             ui.ctx().request_repaint();
         }
-        ModalOutcome::Submit(_) => {
+        ModalOutcome::Submit => {
             if bp.activate_product.submit_with(&f.app.client, online, demo, frame) {
                 nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
                 ui.ctx().request_repaint();

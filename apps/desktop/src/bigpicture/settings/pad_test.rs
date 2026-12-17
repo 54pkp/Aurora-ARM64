@@ -813,6 +813,14 @@ fn focus_refresh(bp: &mut BigPicture) {
 }
 
 pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
+    rows_with_global_target(bp, devices, configured_global_target())
+}
+
+fn rows_with_global_target(
+    bp: &BigPicture,
+    devices: &DetectionSnapshot,
+    configured_global: Option<EmulatedDevice>,
+) -> Vec<Row> {
     if bp.in_game() || bp.playback != Playback::Idle {
         return vec![Row::Info {
             label: t!("Test Device Inputs").into(),
@@ -879,7 +887,6 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
         .iter()
         .filter(|pad| addressable(&devices.controllers, pad))
         .collect();
-    let configured_global = configured_global_target();
     if let Some(primary) = select_gyro_pad(&addressable_pads, configured_global) {
         let active_targets = active_target_metadata(&addressable_pads, configured_global);
         out.push(gyro_calibration_row(primary, active_targets.as_deref()));
@@ -1408,7 +1415,7 @@ mod selection_tests {
             controllers: vec![series],
             note: None,
         };
-        let items = rows(&bp, &snap);
+        let items = rows_with_global_target(&bp, &snap, None);
         let gyro_row = items.iter().find_map(|row| match row {
             Row::Choice { key, note, .. } if key == "ctrl-gyro-calibration" => Some(note.as_str()),
             _ => None,

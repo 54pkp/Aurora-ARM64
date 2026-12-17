@@ -411,7 +411,7 @@ impl NotificationDeduplicator {
                 if let Some(oldest_key) = self
                     .last_seen
                     .iter()
-                    .min_by_key(|(_, &ts)| ts)
+                    .min_by_key(|(_, ts)| **ts)
                     .map(|(k, _)| k.clone())
                 {
                     self.last_seen.remove(&oldest_key);

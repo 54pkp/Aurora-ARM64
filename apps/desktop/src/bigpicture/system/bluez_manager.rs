@@ -233,14 +233,14 @@ fn parse_yes_no(raw: &str) -> Option<bool> {
 /// Parses a `bluetoothctl info` RSSI value such as `0xffffffc6 (-58)`, `-58`,
 /// or `0xffffffc6 (-58 dBm)`.
 fn parse_rssi_value(raw: &str) -> Option<i16> {
-    let strip_dbm = |s: &str| -> &str {
+    fn strip_dbm(s: &str) -> &str {
         let t = s.trim();
         t.strip_suffix("dBm")
             .or_else(|| t.strip_suffix("dbm"))
             .or_else(|| t.strip_suffix("DBM"))
             .unwrap_or(t)
             .trim()
-    };
+    }
     let trimmed = strip_dbm(raw);
     if let Some(start) = trimmed.rfind('(')
         && let Some(end_rel) = trimmed[start + 1..].find(')')
@@ -267,7 +267,9 @@ fn parse_rssi_value(raw: &str) -> Option<i16> {
 /// Parses a `bluetoothctl info` Battery Percentage value such as `0x64 (100)`,
 /// `0x55 (85)`, `0x55 (85%)`, `85%`, `85`, or `0x55`. Values above 100 are rejected.
 fn parse_battery_pct_value(raw: &str) -> Option<u8> {
-    let strip_pct = |s: &str| -> &str { s.trim().trim_end_matches('%').trim() };
+    fn strip_pct(s: &str) -> &str {
+        s.trim().trim_end_matches('%').trim()
+    }
     let trimmed = raw.trim();
     if let Some(start) = trimmed.rfind('(')
         && let Some(end_rel) = trimmed[start + 1..].find(')')

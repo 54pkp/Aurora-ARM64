@@ -740,7 +740,7 @@ impl MicroSdFormatGuard {
 fn is_safe_device_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty() || raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
         return false;
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {

@@ -197,7 +197,9 @@ pub fn is_forbidden_npu_str(raw: &str) -> bool {
         return true;
     }
     if let Some(rest) = norm.strip_prefix(prefix.as_str()) {
-        return is_npu_path_boundary(rest);
+        if is_npu_path_boundary(rest) {
+            return true;
+        }
     }
     // Also catch embedded references such as `--path=/run/vela-npu/power/foo`
     // or quoted `"/run/vela-npu/power"` while avoiding false positives on

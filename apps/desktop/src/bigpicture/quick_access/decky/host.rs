@@ -280,7 +280,7 @@ impl Host {
                             return Some(Box::pin(async { Err(t!("Permission denied")) }));
                         }
                         Some(Box::pin(async move {
-                            let applied = tokio::task::spawn_blocking(move || {
+                            let applied = tokio::task::spawn_blocking(move || -> Result<String, &'static str> {
                                 if tool_name.is_empty() {
                                     client::set_app_proton(appid, None);
                                     return Ok(String::new());

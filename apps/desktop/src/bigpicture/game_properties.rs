@@ -746,7 +746,7 @@ impl GamePropertiesDraft {
         }
         let cur = self.clamp_focus_row(tab, row_count) as i128;
         let len = row_count as i128;
-        let next = (cur + i128::from(delta)).rem_euclid(len) as usize;
+        let next = (cur + delta as i128).rem_euclid(len) as usize;
         self.tab_focus_rows[tab.index()] = next;
         next
     }

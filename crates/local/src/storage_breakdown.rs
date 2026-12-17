@@ -153,14 +153,14 @@ pub fn dir_size_no_symlinks(root: &Path) -> u64 {
 
 /// Query free space for `library` without walking up to a parent filesystem.
 fn free_space_for_library(library: &Path) -> Option<u64> {
+    if !is_real_dir(library) {
+        return None;
+    }
     let steamapps = library.join("steamapps");
     if is_real_dir(&steamapps) {
         return fs4::available_space(&steamapps).ok();
     }
-    if is_real_dir(library) {
-        return fs4::available_space(library).ok();
-    }
-    None
+    fs4::available_space(library).ok()
 }
 
 fn is_real_dir(path: &Path) -> bool {
