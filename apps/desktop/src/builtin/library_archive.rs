@@ -22,6 +22,8 @@ impl From<&model::SteamCollection> for DynamicCollection {
     }
 }
 
+const MAX_DYNAMIC_RULE_CHARS: usize = 64;
+
 impl DynamicCollection {
     pub(crate) fn title(&self) -> String {
         let text = visible_name(&self.name);
@@ -32,19 +34,39 @@ impl DynamicCollection {
         }
     }
 
-    pub(crate) fn limit_summary(&self) -> String {
+    pub(crate) fn rule_badge_text(&self) -> String {
         match self.rule_spec.as_deref().map(visible_name).filter(|s| !s.is_empty()) {
-            Some(rule) => format!("{} · {} ({}) · 规则：{rule}", self.title(), t!("Unsupported"), self.games.len()),
-            None => format!("{} · {} ({}) · 规则受限（仅只读展示）", self.title(), t!("Unsupported"), self.games.len()),
+            Some(rule) => {
+                let capped = if rule.chars().count() > MAX_DYNAMIC_RULE_CHARS {
+                    let head: String = rule.chars().take(MAX_DYNAMIC_RULE_CHARS.saturating_sub(1)).collect();
+                    format!("{head}…")
+                } else {
+                    rule
+                };
+                t!("Filter rule: {rule}", rule = capped)
+            }
+            None => t!("Read-only dynamic rule (not synced to Steam)").to_owned(),
         }
+    }
+
+    pub(crate) fn limit_summary(&self) -> String {
+        format!(
+            "{} · {} ({}) · {}",
+            self.title(),
+            t!("Unsupported"),
+            self.games.len(),
+            self.rule_badge_text(),
+        )
     }
 }
 
-/// Clear Simplified Chinese limitation notice for Steam dynamic collections
-/// so filter rules are explicitly disclosed instead of silently dropped.
+/// Clear localized limitation notice for Steam dynamic collections so filter
+/// rules are explicitly disclosed instead of silently dropped.
 pub(crate) fn dynamic_collection_limitation_banner(count: usize) -> String {
     format!(
-        "动态合集规则受限（{count} 个）：Steam 动态合集的筛选规则暂不支持在 Aurora 中编辑或自动同步，仅以只读方式保留并展示规则说明，不会静默丢弃或写回 Steam。"
+        "{} · {}",
+        t!("Dynamic collections ({n})", n = count),
+        t!("Steam dynamic collection filter rules cannot be edited or synced back to Steam from Aurora."),
     )
 }
 
@@ -442,6 +464,20 @@ impl Library {
         merge_dynamic_records(self.device_collections.dynamic_view.iter().chain(acct.iter()))
     }
 
+    pub(crate) fn visible_dynamic_collections_for(&self, state: &client::State) -> Vec<DynamicCollection> {
+        if state.phase != client::state::Phase::LoggedIn
+            || state.steam_id == 0
+            || state.account == "demo"
+            || self.collection_demo
+            || self.hide_collections
+            || self.collection_owner != Some(state.steam_id)
+            || self.account != Some(state.steam_id)
+        {
+            return Vec::new();
+        }
+        self.visible_dynamic_collections(state.steam_id)
+    }
+
     pub(crate) fn device_groups(&self, state: &client::State) -> Option<Arc<Vec<Group>>> {
         (state.phase == client::state::Phase::LoggedIn && state.steam_id != 0 && state.account != "demo"
             && self.collection_owner == Some(state.steam_id) && self.account == Some(state.steam_id)
@@ -527,8 +563,9 @@ impl Library {
                     if !dynamic.is_empty() {
                         ui.add_space(12.0);
                         ui.group(|ui| {
-                            ui.label(w::text_semibold(format!("{} ({})", t!("Unsupported"), dynamic.len()), 15.0, t.away));
-                            ui.add(egui::Label::new(w::text(dynamic_collection_limitation_banner(dynamic.len()), 13.5, t.away)).wrap());
+                            ui.label(w::text_semibold(t!("Dynamic collections ({n})", n = dynamic.len()), 15.0, t.away));
+                            ui.add(egui::Label::new(w::text(t!("Dynamic collection rules are read-only in Aurora"), 14.0, t.away)).wrap());
+                            ui.add(egui::Label::new(w::text(dynamic_collection_limitation_banner(dynamic.len()), 13.5, t.text_dim)).wrap());
                         });
                         ui.add_space(6.0);
                         for row in &dynamic {
@@ -1061,7 +1098,7 @@ mod tests {
         assert_eq!(v.device_collections.view.len(), 1);
         assert_eq!(v.device_collections.view[0].games, [42]);
 
-        // Dynamic collection rules display a clear Simplified Chinese limitation banner.
+        // Dynamic collection rules display a clear localized limitation banner.
         login(&mut v, 7);
         assert!(v.has_collection_ownership());
         v.record_dynamic_rule(7, "uc-dyn-zh", "动作筛选", &[100, 200], Some("tag:Action && deck:verified"));
@@ -1070,10 +1107,125 @@ mod tests {
         state.steam_id = 7;
         let (_groups, summary) = v.device_overview(&state, None).unwrap();
         let banner = dynamic_collection_limitation_banner(1);
-        assert!(banner.contains("动态合集规则受限"));
-        assert!(banner.contains("只读"));
-        assert!(banner.contains("不会静默丢弃"));
+        assert!(banner.contains(&t!("Dynamic collections ({n})", n = 1)));
+        assert!(banner.contains(t!("Steam dynamic collection filter rules cannot be edited or synced back to Steam from Aurora.")));
         assert!(summary.contains(&banner));
-        assert!(summary.contains("规则：tag:Action && deck:verified"));
+        assert!(summary.contains(&t!("Filter rule: {rule}", rule = "tag:Action && deck:verified")));
+    }
+
+    #[test]
+    fn dynamic_collection_rule_badge_sanitizes_caps_and_falls_back_cleanly() {
+        let with_ctrl = DynamicCollection {
+            id: "uc-ctrl".into(),
+            name: "Action".into(),
+            games: vec![1, 2],
+            rule_spec: Some("  tag:Action\n\t\u{202e}&&  installed:true  ".into()),
+        };
+        assert_eq!(
+            with_ctrl.rule_badge_text(),
+            t!("Filter rule: {rule}", rule = "tag:Action && installed:true"),
+        );
+        assert!(with_ctrl.limit_summary().contains(t!("Unsupported")));
+        assert!(with_ctrl.limit_summary().contains("(2)"));
+        assert!(with_ctrl.limit_summary().contains(&with_ctrl.rule_badge_text()));
+
+        let blank_ctrl = DynamicCollection {
+            id: "uc-blank".into(),
+            name: "Blank".into(),
+            games: vec![],
+            rule_spec: Some(" \r\n\u{200f}\u{feff} ".into()),
+        };
+        assert_eq!(
+            blank_ctrl.rule_badge_text(),
+            t!("Read-only dynamic rule (not synced to Steam)"),
+        );
+
+        let none_rule = DynamicCollection {
+            id: "uc-none".into(),
+            name: "None".into(),
+            games: vec![9],
+            rule_spec: None,
+        };
+        assert_eq!(
+            none_rule.rule_badge_text(),
+            t!("Read-only dynamic rule (not synced to Steam)"),
+        );
+
+        let long_raw = "a".repeat(MAX_DYNAMIC_RULE_CHARS + 20);
+        let capped_rule = DynamicCollection {
+            id: "uc-long".into(),
+            name: "Long".into(),
+            games: vec![1],
+            rule_spec: Some(long_raw),
+        };
+        let expected_capped = format!("{}…", "a".repeat(MAX_DYNAMIC_RULE_CHARS - 1));
+        assert_eq!(
+            capped_rule.rule_badge_text(),
+            t!("Filter rule: {rule}", rule = expected_capped),
+        );
+    }
+
+    #[test]
+    fn visible_dynamic_collections_for_enforces_account_scoping_and_fail_closed_guards() {
+        let mut v = Library::default();
+        let device_dyn = DynamicCollection {
+            id: "uc-dev".into(),
+            name: "Device Shared".into(),
+            games: vec![10],
+            rule_spec: Some("installed:true".into()),
+        };
+        v.restore_collection_profiles(
+            None,
+            [(0, Profile { dynamic: vec![device_dyn], ..Default::default() })].into_iter().collect(),
+            Device::default(),
+        );
+
+        let mut state_a = client::State::default();
+        state_a.phase = client::state::Phase::LoggedIn;
+        state_a.steam_id = 7;
+
+        let mut state_b = client::State::default();
+        state_b.phase = client::state::Phase::LoggedIn;
+        state_b.steam_id = 8;
+
+        // Before login, fail closed.
+        assert!(v.visible_dynamic_collections_for(&state_a).is_empty());
+
+        login(&mut v, 7);
+        v.record_dynamic_rule(7, "uc-a", "Account A", &[101], Some("tag:RPG"));
+        let vis_a = v.visible_dynamic_collections_for(&state_a);
+        assert_eq!(vis_a.len(), 2);
+        assert!(vis_a.iter().any(|d| d.id == "uc-dev"));
+        assert!(vis_a.iter().any(|d| d.id == "uc-a"));
+
+        // Mismatched state viewer gets empty list.
+        assert!(v.visible_dynamic_collections_for(&state_b).is_empty());
+
+        // Demo account, logged out, steam_id == 0, collection_demo, and hide_collections all fail closed.
+        let mut demo_state = state_a.clone();
+        demo_state.account = "demo".into();
+        assert!(v.visible_dynamic_collections_for(&demo_state).is_empty());
+
+        let mut logged_out = state_a.clone();
+        logged_out.phase = client::state::Phase::LoggedOut;
+        assert!(v.visible_dynamic_collections_for(&logged_out).is_empty());
+
+        let mut zero_id = state_a.clone();
+        zero_id.steam_id = 0;
+        assert!(v.visible_dynamic_collections_for(&zero_id).is_empty());
+
+        v.hide_collections = true;
+        assert!(v.visible_dynamic_collections_for(&state_a).is_empty());
+        v.hide_collections = false;
+
+        v.collection_demo = true;
+        assert!(v.visible_dynamic_collections_for(&state_a).is_empty());
+        v.collection_demo = false;
+
+        // Switching to Account B hides Account A's dynamic rules while keeping device-wide snapshots.
+        login(&mut v, 8);
+        let vis_b = v.visible_dynamic_collections_for(&state_b);
+        assert_eq!(vis_b.len(), 1);
+        assert_eq!(vis_b[0].id, "uc-dev");
     }
 }
