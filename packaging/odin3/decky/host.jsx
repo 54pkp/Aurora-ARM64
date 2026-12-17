@@ -171,17 +171,60 @@ function returnToParent(){
 }
 function unavailable(){return Promise.reject(new Error("This host operation is not available"))}
 const toaster={toast:toasts};
+function makeFetchHeaders(raw){
+  const pairs=raw && typeof raw==="object"
+    ?Object.entries(raw).filter(([k,v])=>typeof k==="string"&&typeof v==="string")
+    :[];
+  if(typeof Headers==="function"){
+    try{return new Headers(pairs)}catch{}
+  }
+  const map=new Map();
+  for(const [k,v] of pairs){
+    const key=k.toLowerCase();
+    map.set(key,map.has(key)?map.get(key)+", "+v:v);
+  }
+  return {
+    get:k=>map.get(String(k).toLowerCase())??null,
+    has:k=>map.has(String(k).toLowerCase()),
+    entries:()=>map.entries(),
+    keys:()=>map.keys(),
+    values:()=>map.values(),
+    forEach(cb,thisArg){for(const [k,v] of map)cb.call(thisArg,v,k,this)},
+    [Symbol.iterator]:()=>map.entries(),
+  };
+}
+function wrapFetchResponse(res,url){
+  const status=Number.isInteger(res?.status)?res.status:Number(res?.status)||0;
+  const statusText=typeof res?.statusText==="string"?res.statusText:"";
+  const bodyText=typeof res?.body==="string"?res.body:"";
+  const rawHeaders=res?.headers;
+  const headers=makeFetchHeaders(rawHeaders);
+  return Object.freeze({
+    ok:status>=200&&status<300,
+    status,
+    statusText,
+    url,
+    headers,
+    body:bodyText,
+    text:()=>Promise.resolve(bodyText),
+    json:()=>Promise.resolve().then(()=>JSON.parse(bodyText)),
+    clone:()=>wrapFetchResponse({status,statusText,headers:rawHeaders,body:bodyText},url),
+  });
+}
 function fetchNoCors(input,options={}){
   if(!alive||failed||typeof input!=="string")return unavailable();
   let parsed;
   try{parsed=new URL(input)}catch{return Promise.reject(new Error("Invalid URL"))}
   if(!["http:","https:"].includes(parsed.protocol))return Promise.reject(new Error("Unsupported protocol"));
   const method=typeof options?.method==="string"?options.method.toUpperCase():"GET";
-  const headers=options?.headers && typeof options.headers==="object"?Object.fromEntries(
-    Object.entries(options.headers).filter(([k,v])=>typeof k==="string"&&typeof v==="string")
+  const rawHeaders=options?.headers;
+  const headers=rawHeaders && typeof rawHeaders==="object"?Object.fromEntries(
+    (typeof rawHeaders.entries==="function"?[...rawHeaders.entries()]:Object.entries(rawHeaders))
+      .filter(([k,v])=>typeof k==="string"&&typeof v==="string")
   ):undefined;
   const body=typeof options?.body==="string"?options.body:undefined;
-  return request("fetch_no_cors",{url:parsed.href,method,headers,body},"service");
+  return request("fetch_no_cors",{url:parsed.href,method,headers,body},"service")
+    .then(res=>wrapFetchResponse(res,parsed.href));
 }
 function openFilePicker(selectionType,startPath,includeFiles=true,validFileExtensions,fileRegex,defaultHidden=false,includeFolders=false){
   if(!alive||failed)return unavailable();
@@ -245,7 +288,7 @@ function installStorageSync(initial){
   }
   const sync=(op,key,val)=>{
     if(!alive||failed)return;
-    send({type:"storage_sync",action:"storage_sync",op,key,val});
+    send({type:"storage_sync",action:"storage_sync",op,key,val,value:val});
   };
   proto.setItem=function(key,val){
     const k=String(key), v=String(val);

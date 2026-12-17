@@ -10,7 +10,10 @@ use super::{
 use egui::{Align2, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 use ui::{Theme, widgets as w};
 
 const MAX_UNITS: usize = 4096;
@@ -31,18 +34,46 @@ pub(crate) struct WebCommit {
     pub(crate) value: String,
     /// Collapsed DOM selection, in UTF-16 code units.
     pub(crate) caret: usize,
+    secret: bool,
+}
+
+fn wipe_string(s: &mut String) {
+    // SAFETY: overwriting initialized UTF-8 bytes with ASCII NUL keeps valid UTF-8;
+    // volatile writes prevent dead-store elimination before clearing.
+    for byte in unsafe { s.as_bytes_mut() } {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+impl Drop for WebCommit {
+    fn drop(&mut self) {
+        if self.secret {
+            wipe_string(&mut self.value);
+        }
+    }
 }
 
 struct Draft {
     osk: OskState,
     web_id: Option<u64>,
     value: String,
+    secret: bool,
     fresh: bool,
     // A selection always ends at osk.caret. Both offsets count Rust chars.
     anchor: Option<usize>,
     limit: usize,
     too_long: bool,
     expires: Instant,
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        if self.secret {
+            wipe_string(&mut self.value);
+        }
+    }
 }
 
 /// Reject a split surrogate pair rather than silently moving the cursor.
@@ -60,9 +91,10 @@ fn scalar_offset(text: &str, mut units: usize) -> Option<usize> {
 
 impl Draft {
     fn from_request(focus: u64, msg: &Value) -> Option<Self> {
-        if msg.get("type")?.as_str()? != "keyboard" || msg.get("secret")?.as_bool()? {
+        if msg.get("type")?.as_str()? != "keyboard" {
             return None;
         }
+        let secret = msg.get("secret")?.as_bool()?;
         for flag in ["disabled", "readOnly", "readonly", "protected", "sensitive", "password", "isPassword", "bIsPassword"] {
             if let Some(value) = msg.get(flag)
                 && value.as_bool()?
@@ -70,7 +102,11 @@ impl Draft {
                 return None;
             }
         }
-        if let Some(kind) = msg.get("inputType")
+        if secret {
+            if msg.get("inputType")?.as_str()? != "password" {
+                return None;
+            }
+        } else if let Some(kind) = msg.get("inputType")
             && !matches!(kind.as_str()?, "text" | "search")
         {
             return None;
@@ -84,6 +120,9 @@ impl Draft {
         }
 
         let value = msg.get("value")?.as_str()?;
+        if secret && !value.is_empty() {
+            return None;
+        }
         let limit = match msg.get("maxLength") {
             None => MAX_UNITS,
             Some(n) => match n.as_i64()? {
@@ -121,13 +160,14 @@ impl Draft {
             last = value.chars().count();
         }
         let mut osk = OskState::local_draft();
-        osk.allow_pinyin(i18n::language() == i18n::Lang::SimplifiedChinese);
+        osk.allow_pinyin(!secret && i18n::language() == i18n::Lang::SimplifiedChinese);
         osk.sync_target(Id::unique(("web-input", focus)), value);
         osk.caret = last;
         Some(Self {
             osk,
             web_id: None,
             value: value.to_owned(),
+            secret,
             fresh: true,
             anchor: (first != last).then_some(first),
             limit,
@@ -181,6 +221,14 @@ impl Draft {
         }
     }
 
+    fn preview_text(&self) -> Cow<'_, str> {
+        if self.secret {
+            Cow::Owned("•".repeat(self.value.chars().count()))
+        } else {
+            Cow::Borrowed(&self.value)
+        }
+    }
+
     fn draw(&mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, input: OskInput) -> Vec<OverlayAction> {
         let top = screen.bottom() - osk::overlay_height(screen, s, &self.osk);
         let bar =
@@ -194,7 +242,13 @@ impl Draft {
             p,
             pos2(bar.left() + 28.0 * s, bar.center().y),
             Align2::LEFT_CENTER,
-            if self.too_long { t!("Text too long") } else { t!("Web keyboard") },
+            if self.too_long {
+                t!("Text too long")
+            } else if self.secret {
+                t!("Password input")
+            } else {
+                t!("Web keyboard")
+            },
             w::font_semibold(23.0 * s),
             if self.too_long { t.accent } else { t.text },
             bar.width() * 0.32,
@@ -204,10 +258,11 @@ impl Draft {
             pos2(bar.right() - 28.0 * s, bar.bottom() - 14.0 * s),
         );
         p.rect_filled(field, paint::radius(12.0 * s), t.surface);
+        let preview = self.preview_text();
         osk::paint_single_line_selection(
             p,
             field.shrink2(vec2(18.0 * s, 2.0 * s)),
-            &self.value,
+            &preview,
             "",
             w::font(23.0 * s),
             t,
@@ -288,7 +343,7 @@ impl WebInput {
     ) -> Option<Value> {
         let id = self.draft.as_ref()?.web_id?;
         if let Some(done) = self.frame(ui, screen, s, t, now, keys, Some(self.generation)) {
-            return Some(serde_json::json!({"id": id, "value": done.value, "caret": done.caret}));
+            return Some(serde_json::json!({"id": id, "value": &done.value, "caret": done.caret}));
         }
         (!self.is_open()).then(|| serde_json::json!({"id": id, "cancel": true}))
     }
@@ -310,7 +365,11 @@ impl WebInput {
     }
 
     pub(crate) fn cancel(&mut self) {
-        self.draft = None;
+        if let Some(mut draft) = self.draft.take()
+            && draft.secret
+        {
+            wipe_string(&mut draft.value);
+        }
     }
 
     fn current(&mut self, focus: Option<u64>, at: Instant) -> Option<&mut Draft> {
@@ -349,12 +408,15 @@ impl WebInput {
                 if draft.too_long {
                     return None;
                 }
-                let draft = self.draft.take()?;
+                let mut draft = self.draft.take()?;
                 let end = osk::char_to_byte(&draft.value, draft.osk.caret);
+                let caret = draft.value[..end].encode_utf16().count();
+                let value = std::mem::take(&mut draft.value);
                 return Some(WebCommit {
                     focus: self.generation,
-                    caret: draft.value[..end].encode_utf16().count(),
-                    value: draft.value,
+                    caret,
+                    value,
+                    secret: draft.secret,
                 });
             }
             draft.edit(action);
@@ -852,5 +914,57 @@ mod tests {
         assert!(pad.editor.open(3, &request()));
         assert!(pad.frame(&[Press::Rt, Press::Guide], true).is_none());
         assert!(!pad.editor.is_open());
+    }
+
+    #[test]
+    fn masked_password_accepts_only_empty_password_request_and_renders_dots() {
+        let mut editor = WebInput::default();
+        let valid = json!({
+            "type": "keyboard",
+            "id": 1,
+            "secret": true,
+            "inputType": "password",
+            "value": "",
+            "selectionStart": 0,
+            "selectionEnd": 0,
+            "maxLength": 32,
+        });
+        assert!(editor.message(&valid).is_none() && editor.is_open());
+        let draft = editor.draft.as_ref().unwrap();
+        assert!(draft.secret);
+        assert_eq!(draft.preview_text(), "");
+
+        let at = Instant::now();
+        assert!(editor.apply(Some(editor.generation), &[Char('p'), Char('w'), Char('1')], at).is_none());
+        let draft = editor.draft.as_ref().unwrap();
+        assert_eq!(draft.preview_text(), "•••");
+        assert!(!draft.preview_text().contains('p'));
+
+        let done = editor.apply(Some(editor.generation), &[Submit], at).unwrap();
+        assert!(done.secret);
+        assert_eq!((done.value.as_str(), done.caret), ("pw1", 3));
+        assert!(!editor.is_open());
+        drop(done);
+
+        // Reject non-empty secret, mismatched inputType, or missing inputType.
+        for bad in [
+            json!({"type": "keyboard", "id": 2, "secret": true, "inputType": "password", "value": "x"}),
+            json!({"type": "keyboard", "id": 3, "secret": true, "inputType": "text", "value": ""}),
+            json!({"type": "keyboard", "id": 4, "secret": true, "value": ""}),
+            json!({"type": "keyboard", "id": 5, "secret": false, "inputType": "password", "value": ""}),
+            json!({"type": "keyboard", "id": 6, "secret": true, "inputType": "password", "value": "", "password": true}),
+            json!({"type": "keyboard", "id": 7, "secret": true, "inputType": "password", "value": "", "autocomplete": "current-password"}),
+        ] {
+            let id = bad["id"].as_u64().unwrap();
+            assert_eq!(editor.message(&bad), Some(json!({"id": id, "cancel": true})));
+            assert!(!editor.is_open());
+        }
+    }
+
+    #[test]
+    fn wipe_string_clears_buffer() {
+        let mut secret = String::from("top-secret-token");
+        wipe_string(&mut secret);
+        assert!(secret.is_empty());
     }
 }

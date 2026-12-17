@@ -291,16 +291,12 @@ export function requestKeyboard(node) {
 function discardEdit(event) {
   if (editing === event.currentTarget) editing = null;
 }
-function secret(node) {
-  return node.type === "password" || node.hasAttribute("data-decky-secret")
-    || /password|one-time-code/i.test(node.autocomplete);
-}
 
 // Use the native setter so React's value tracker sees the edit as an input event.
 function writeValue(node, value, gesture) {
   const prototype = node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   const set = Object.getOwnPropertyDescriptor(prototype, "value").set;
-  const before = node.value;
+  const before = node.type === "range" ? node.value : undefined;
   set.call(node, value);
   if (node.type === "range") {
     // A controlled slider may revert until its owner acknowledges the edit.
@@ -331,7 +327,7 @@ export function change(text) {
   const node = editing;
   editing = null;
   if (!node || !visible || readOnly || node !== currentFocus() || !scope()?.contains(node)
-    || !usable(node) || node.readOnly || secret(node) || typeof text !== "string") return;
+    || !usable(node) || node.readOnly || typeof text !== "string") return;
   const value = node.maxLength >= 0 ? text.slice(0, node.maxLength) : text;
   // HTML limits count UTF-16 units. Avoid retaining half a supplementary glyph.
   writeValue(node, value.replace(/[\uD800-\uDBFF]$/, ""));

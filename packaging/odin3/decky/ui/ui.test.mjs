@@ -135,10 +135,14 @@ class Input extends Element {
   get value() { return this.currentValue ?? ""; }
   get valueAsNumber() { return Number(this.value); }
   set value(next) {
-    const min = Number(this.min || 0), max = Number(this.max || 100);
-    const step = Number(this.step || 1);
-    const snapped = step > 0 ? min + Math.round((Number(next) - min) / step) * step : Number(next);
-    this.currentValue = String(Number(Math.max(min, Math.min(max, snapped)).toFixed(8)));
+    if (this.type === "range") {
+      const min = Number(this.min || 0), max = Number(this.max || 100);
+      const step = Number(this.step || 1);
+      const snapped = step > 0 ? min + Math.round((Number(next) - min) / step) * step : Number(next);
+      this.currentValue = String(Number(Math.max(min, Math.min(max, snapped)).toFixed(8)));
+    } else {
+      this.currentValue = String(next ?? "");
+    }
   }
   stepUp(direction = 1) {
     if (this.step === "any") throw new Error("continuous sliders have no native step");
@@ -2271,4 +2275,42 @@ test("host lifecycle: a failed React panel is released before native disposal", 
   assert.equal(sent("error").length, 1);
   assert.equal(sent("disposed").length, 1);
   assert.deepEqual(exits(), []);
+});
+
+test("host keyboard: masked password TextField sends empty secret request and commits verified reply", async t => {
+  const edits = [];
+  const {bridge, active, document, sent} = await routePanel(t, (h, ui) => ({
+    content: h(ui.TextField, {
+      bIsPassword: true, defaultValue: "preexisting", maxLength: 32,
+      ref: el => { if (el) Object.assign(el, {selectionStart: 0, selectionEnd: 0, maxLength: 32, setSelectionRange() {}}); },
+      onChange: event => edits.push(event.target.value),
+    }),
+  }));
+  const input = document.querySelector("input");
+  assert.equal(input.type, "password");
+  assert.ok(input.hasAttribute("data-decky-secret"));
+  assert.ok(active() === input);
+
+  bridge.key("accept");
+  const openPacket = sent("keyboard").at(-1);
+  assert.deepEqual(openPacket, {
+    type: "keyboard", id: openPacket.id, secret: true, value: "",
+    selectionStart: 0, selectionEnd: 0, maxLength: 32, inputType: "password",
+  });
+
+  // Cancel does not write.
+  bridge.input({id: openPacket.id, cancel: true});
+  assert.deepEqual(edits, []);
+
+  // Reopen and commit a verified masked reply.
+  bridge.key("accept");
+  const second = sent("keyboard").at(-1);
+  assert.equal(second.secret, true);
+  assert.equal(second.inputType, "password");
+  assert.equal(second.value, "");
+  bridge.input({id: second.id, value: "s3cr3t!", caret: 7});
+  // Replay of the same ID is ignored.
+  bridge.input({id: second.id, value: "other", caret: 5});
+  assert.deepEqual(edits, ["s3cr3t!"]);
+  assert.equal(input.value, "s3cr3t!");
 });
