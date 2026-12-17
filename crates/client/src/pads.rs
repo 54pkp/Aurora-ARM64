@@ -16,6 +16,7 @@
 #[allow(dead_code)]
 mod shm;
 
+pub use crate::input_config::set_active_game_app_id;
 pub use shm::{
     ENV_INPUT_CALIBRATION, ENV_INPUT_FAMILIES, ENV_PADS, ENV_STEAM_INPUT, FAMILY_GENERIC,
     FAMILY_PLAYSTATION, FAMILY_SWITCH_PRO, FAMILY_XBOX, PadCalibration,
@@ -565,6 +566,7 @@ fn build_launcher_sample(
 }
 
 /// Build a [`LiveInput`] from raw normalized axes + XInput buttons and apply [`PadCalibration`].
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_live_input(
     buttons: u16,
@@ -615,6 +617,404 @@ fn build_live_input(
         has_motion,
         accel,
         gyro,
+    }
+}
+
+// ------------------------------------------------------------ Runtime Ergonomics, Gyro Bias & Slot Order
+
+const ERGONOMICS_FILENAME: &str = "controller_ergonomics.json";
+const GYRO_BIAS_FILENAME: &str = "gyro_bias.json";
+const CONTROLLER_SLOTS_FILENAME: &str = "controller_slots.json";
+const CONTROLLER_SLOTS_SCHEMA_VERSION: u32 = 1;
+
+fn load_ergonomics_from_path(path: &std::path::Path) -> haptics::ControllerErgonomicsProfile {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return haptics::ControllerErgonomicsProfile::default();
+    };
+    if !meta.file_type().is_file() || meta.len() > 128 * 1024 {
+        return haptics::ControllerErgonomicsProfile::default();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| haptics::ControllerErgonomicsProfile::from_json(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn ergonomics_lock() -> &'static Mutex<haptics::ControllerErgonomicsProfile> {
+    static STORE: OnceLock<Mutex<haptics::ControllerErgonomicsProfile>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        let path = crate::store::config_dir().join(ERGONOMICS_FILENAME);
+        Mutex::new(load_ergonomics_from_path(&path))
+    })
+}
+
+/// Snapshot the active global controller ergonomics profile (rumble, UI haptics,
+/// stick curves, dual-stage triggers).
+pub fn ergonomics() -> haptics::ControllerErgonomicsProfile {
+    ergonomics_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clamped()
+}
+
+/// Push an updated ergonomics profile into the live controller runtime immediately.
+pub fn reload_ergonomics(profile: haptics::ControllerErgonomicsProfile) {
+    *ergonomics_lock().lock().unwrap_or_else(|e| e.into_inner()) = profile.clamped();
+}
+
+/// Whether global UI haptics (OSK hover/click/long-press pulses) are currently enabled.
+pub fn ui_haptics_enabled() -> bool {
+    ergonomics().rumble.ui_haptics != haptics::HapticUiStrength::Off
+}
+
+/// Scale raw low/high rumble motor magnitudes according to global [`haptics::RumbleConfig`]
+/// and per-controller `pad_rumble_enabled`, short-circuiting cleanly at `0%`.
+pub fn scale_rumble_motors(
+    rumble: haptics::RumbleConfig,
+    pad_rumble_enabled: bool,
+    low: u16,
+    high: u16,
+) -> (u16, u16) {
+    let cfg = rumble.clamped();
+    if !pad_rumble_enabled || !cfg.enabled || cfg.intensity_pct == 0 {
+        return (0, 0);
+    }
+    (cfg.scale_motor(low), cfg.scale_motor(high))
+}
+
+fn scale_haptic_pulse(
+    pulse: (u16, u16, u32),
+    ui_haptics: haptics::HapticUiStrength,
+) -> Option<(u16, u16, u32)> {
+    let gain = ui_haptics.gain();
+    if gain <= 0.0 {
+        return None;
+    }
+    let scale = |v: u16| (f32::from(v) * gain).round().clamp(0.0, f32::from(u16::MAX)) as u16;
+    Some((scale(pulse.0), scale(pulse.1), pulse.2))
+}
+
+fn load_gyro_bias_from_path(path: &std::path::Path) -> gyro::GyroBias {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return gyro::GyroBias::default();
+    };
+    if !meta.file_type().is_file() || meta.len() > 16 * 1024 {
+        return gyro::GyroBias::default();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<gyro::GyroBias>(&raw).ok())
+        .map(gyro::GyroBias::sanitized)
+        .unwrap_or_default()
+}
+
+fn gyro_bias_lock() -> &'static Mutex<gyro::GyroBias> {
+    static STORE: OnceLock<Mutex<gyro::GyroBias>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        let path = crate::store::config_dir().join(GYRO_BIAS_FILENAME);
+        Mutex::new(load_gyro_bias_from_path(&path))
+    })
+}
+
+/// Snapshot the active calibrated gyroscope zero-rate bias.
+pub fn gyro_bias() -> gyro::GyroBias {
+    gyro_bias_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sanitized()
+}
+
+/// Push a newly calibrated [`gyro::GyroBias`] into the live controller runtime immediately.
+pub fn reload_gyro_bias(bias: gyro::GyroBias) {
+    *gyro_bias_lock().lock().unwrap_or_else(|e| e.into_inner()) = bias.sanitized();
+}
+
+/// Subtract calibrated [`gyro::GyroBias`] from raw SDL3 `SENSOR_GYRO` readings.
+pub fn apply_gyro_bias(raw_gyro: [f32; 3], bias: gyro::GyroBias) -> [f32; 3] {
+    if !bias.calibrated {
+        return [
+            if raw_gyro[0].is_finite() { raw_gyro[0] } else { 0.0 },
+            if raw_gyro[1].is_finite() { raw_gyro[1] } else { 0.0 },
+            if raw_gyro[2].is_finite() { raw_gyro[2] } else { 0.0 },
+        ];
+    }
+    bias.apply(raw_gyro)
+}
+
+/// Persisted P1–P4 controller slot preference (`controller_slots.json`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PersistedSlotOrder {
+    pub schema_version: u32,
+    pub preferred_order: Vec<reorder::PhysicalDeviceKey>,
+}
+
+impl Default for PersistedSlotOrder {
+    fn default() -> Self {
+        Self {
+            schema_version: CONTROLLER_SLOTS_SCHEMA_VERSION,
+            preferred_order: Vec::new(),
+        }
+    }
+}
+
+fn load_slot_order_from_path(path: &std::path::Path) -> Vec<reorder::PhysicalDeviceKey> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() || meta.len() > 64 * 1024 {
+        return Vec::new();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PersistedSlotOrder>(&raw).ok())
+        .filter(|doc| doc.schema_version == CONTROLLER_SLOTS_SCHEMA_VERSION)
+        .map(|doc| doc.preferred_order)
+        .unwrap_or_default()
+}
+
+fn save_slot_order_to_path(
+    path: &std::path::Path,
+    order: &[reorder::PhysicalDeviceKey],
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let doc = PersistedSlotOrder {
+        schema_version: CONTROLLER_SLOTS_SCHEMA_VERSION,
+        preferred_order: order.to_vec(),
+    };
+    let json = serde_json::to_string_pretty(&doc)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn slot_order_lock() -> &'static Mutex<Vec<reorder::PhysicalDeviceKey>> {
+    static STORE: OnceLock<Mutex<Vec<reorder::PhysicalDeviceKey>>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        let path = crate::store::config_dir().join(CONTROLLER_SLOTS_FILENAME);
+        Mutex::new(load_slot_order_from_path(&path))
+    })
+}
+
+/// Snapshot the persisted P1–P4 controller slot preference order.
+pub fn slot_order() -> Vec<reorder::PhysicalDeviceKey> {
+    slot_order_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Update the in-memory P1–P4 slot preference order immediately.
+pub fn reload_slot_order(order: Vec<reorder::PhysicalDeviceKey>) {
+    *slot_order_lock().lock().unwrap_or_else(|e| e.into_inner()) = order;
+}
+
+/// Atomically persist the P1–P4 controller slot order to `controller_slots.json`
+/// and push it into the live controller runtime immediately.
+pub fn save_slot_order(order: &[reorder::PhysicalDeviceKey]) -> std::io::Result<()> {
+    reload_slot_order(order.to_vec());
+    let path = crate::store::config_dir().join(CONTROLLER_SLOTS_FILENAME);
+    save_slot_order_to_path(&path, order)
+}
+
+/// Compute the deterministic sort rank of a live controller against `preferred` P1–P4 keys.
+/// Matches exact `(vid, pid, conn_id, name)` first, then hardware `(vid, pid, name)`,
+/// then `(vid, pid)` prefix so P1/P2 swaps survive SDL connection-ID churn across restarts.
+pub fn slot_order_rank(
+    preferred: &[reorder::PhysicalDeviceKey],
+    vendor: u16,
+    product: u16,
+    conn_id: &str,
+    name: &str,
+) -> usize {
+    if preferred.is_empty() {
+        return usize::MAX;
+    }
+    let exact = reorder::PhysicalDeviceKey::from_hardware(vendor, product, Some(conn_id), name);
+    if let Some(pos) = preferred.iter().position(|k| k == &exact) {
+        return pos;
+    }
+    let by_name = reorder::PhysicalDeviceKey::from_hardware(vendor, product, None, name);
+    if let Some(pos) = preferred.iter().position(|k| k == &by_name) {
+        return pos;
+    }
+    if vendor != 0 || product != 0 {
+        let prefix = format!("{vendor:04x}:{product:04x}:");
+        if let Some(pos) = preferred.iter().position(|k| k.as_str().starts_with(&prefix)) {
+            return pos;
+        }
+    }
+    usize::MAX
+}
+
+/// Shape a raw normalized stick vector `(raw_x, raw_y)` with radial deadzone and
+/// [`haptics::StickResponseCurve`], honoring per-game `stick_deadzone_pct` when active.
+fn apply_stick_ergonomics(
+    raw_x: f32,
+    raw_y: f32,
+    cal_deadzone: f32,
+    stick_cfg: haptics::StickCurveConfig,
+    game_deadzone: Option<f32>,
+) -> (f32, f32) {
+    let clamped = stick_cfg.clamped();
+    let inner_deadzone = match game_deadzone {
+        Some(gd) => gd.clamp(0.0, haptics::STICK_INNER_DEADZONE_MAX),
+        None => cal_deadzone.max(clamped.inner_deadzone),
+    };
+    let eff = haptics::StickCurveConfig {
+        inner_deadzone,
+        outer_deadzone: clamped.outer_deadzone,
+        anti_deadzone: clamped.anti_deadzone,
+        curve: clamped.curve,
+    };
+    haptics::apply_stick_curve(raw_x, raw_y, &eff)
+}
+
+/// Shape a raw normalized trigger pull (`0.0..=1.0`) with calibration threshold,
+/// [`haptics::DualStageTriggerConfig`] soft/full pull thresholds, and optional per-game
+/// [`crate::input_config::TriggerCurvePreset`].
+fn apply_trigger_ergonomics(
+    raw: f32,
+    cal_threshold: f32,
+    trig: haptics::DualStageTriggerConfig,
+    game_curve: Option<crate::input_config::TriggerCurvePreset>,
+) -> f32 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.0;
+    }
+    let raw = raw.clamp(0.0, 1.0);
+    let cfg = trig.clamped();
+    let floor = cal_threshold.clamp(0.0, 0.50);
+    if raw <= floor {
+        return 0.0;
+    }
+    let ceiling = cfg.full_pull_threshold.max(floor + 0.05);
+    if raw >= ceiling {
+        return 1.0;
+    }
+    let t = ((raw - floor) / (ceiling - floor)).clamp(0.0, 1.0);
+    let shaped = match game_curve.unwrap_or(crate::input_config::TriggerCurvePreset::Linear) {
+        crate::input_config::TriggerCurvePreset::Linear => t,
+        crate::input_config::TriggerCurvePreset::Relaxed => t.powf(1.5),
+        crate::input_config::TriggerCurvePreset::Aggressive => t.powf(0.65),
+        crate::input_config::TriggerCurvePreset::HairTrigger => {
+            if raw >= cfg.soft_pull_threshold { 1.0 } else { t }
+        }
+    };
+    shaped.clamp(0.0, 1.0)
+}
+
+/// Build a live [`LiveInput`] applying calibration, ergonomics stick curves & dual-stage
+/// triggers, calibrated gyro bias subtraction, and per-game back-paddle remapping.
+#[allow(clippy::too_many_arguments)]
+fn build_live_input_runtime(
+    buttons: u16,
+    misc: bool,
+    touchpad: bool,
+    paddles: [bool; 4],
+    raw_lx: f32,
+    raw_ly: f32,
+    raw_rx: f32,
+    raw_ry: f32,
+    raw_lt: f32,
+    raw_rt: f32,
+    accel: [f32; 3],
+    gyro: [f32; 3],
+    has_motion: bool,
+    cal: &PadCalibration,
+    ergo: &haptics::ControllerErgonomicsProfile,
+    bias: gyro::GyroBias,
+    game_cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
+) -> LiveInput {
+    let c = cal.clamped();
+    let raw_buttons = buttons;
+    let paddle_mask = game_cfg.map_or(0, |g| g.back_paddles.remap_buttons(paddles));
+    let mapped_buttons =
+        (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
+    let game_dz = game_cfg.map(crate::input_config::GameControllerRuntimeConfig::stick_deadzone_f32);
+    let game_trig = game_cfg.map(|g| g.trigger_curve);
+    let (lx, ly) = apply_stick_ergonomics(raw_lx, raw_ly, c.left_deadzone, ergo.left_stick, game_dz);
+    let (rx, ry) = apply_stick_ergonomics(raw_rx, raw_ry, c.right_deadzone, ergo.right_stick, game_dz);
+    let lt = apply_trigger_ergonomics(raw_lt, c.trigger_threshold, ergo.left_trigger, game_trig);
+    let rt = apply_trigger_ergonomics(raw_rt, c.trigger_threshold, ergo.right_trigger, game_trig);
+    let (has_motion, accel, gyro) = if c.gyro_enabled && has_motion {
+        let unbiased = apply_gyro_bias(gyro, bias);
+        (
+            true,
+            accel,
+            [
+                unbiased[0] * c.gyro_sensitivity,
+                unbiased[1] * c.gyro_sensitivity,
+                unbiased[2] * c.gyro_sensitivity,
+            ],
+        )
+    } else {
+        (false, [0.0; 3], [0.0; 3])
+    };
+    LiveInput {
+        raw_buttons,
+        buttons: mapped_buttons,
+        misc,
+        touchpad,
+        paddles,
+        lx,
+        ly,
+        rx,
+        ry,
+        raw_lx: raw_lx.clamp(-1.0, 1.0),
+        raw_ly: raw_ly.clamp(-1.0, 1.0),
+        raw_rx: raw_rx.clamp(-1.0, 1.0),
+        raw_ry: raw_ry.clamp(-1.0, 1.0),
+        lt,
+        rt,
+        raw_lt: raw_lt.clamp(0.0, 1.0),
+        raw_rt: raw_rt.clamp(0.0, 1.0),
+        has_motion,
+        accel,
+        gyro,
+    }
+}
+
+/// Build a [`crate::vpad::VirtualPadState`] applying calibration, ergonomics stick curves,
+/// dual-stage triggers, and per-game back-paddle remapping.
+fn build_virtual_pad_state(
+    buttons: u16,
+    paddles: [bool; 4],
+    sticks: [i16; 4],
+    triggers: [i16; 2],
+    cal: &PadCalibration,
+    ergo: &haptics::ControllerErgonomicsProfile,
+    game_cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
+) -> crate::vpad::VirtualPadState {
+    let c = cal.clamped();
+    let paddle_mask = game_cfg.map_or(0, |g| g.back_paddles.remap_buttons(paddles));
+    let mapped_buttons =
+        (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
+    let game_dz = game_cfg.map(crate::input_config::GameControllerRuntimeConfig::stick_deadzone_f32);
+    let game_trig = game_cfg.map(|g| g.trigger_curve);
+    let raw_lx = (sticks[0] as f32 / 32767.0).clamp(-1.0, 1.0);
+    let raw_ly = (sticks[1] as f32 / 32767.0).clamp(-1.0, 1.0);
+    let raw_rx = (sticks[2] as f32 / 32767.0).clamp(-1.0, 1.0);
+    let raw_ry = (sticks[3] as f32 / 32767.0).clamp(-1.0, 1.0);
+    let raw_lt = (triggers[0].max(0) as f32 / 32767.0).clamp(0.0, 1.0);
+    let raw_rt = (triggers[1].max(0) as f32 / 32767.0).clamp(0.0, 1.0);
+    let (lx, ly) = apply_stick_ergonomics(raw_lx, raw_ly, c.left_deadzone, ergo.left_stick, game_dz);
+    let (rx, ry) = apply_stick_ergonomics(raw_rx, raw_ry, c.right_deadzone, ergo.right_stick, game_dz);
+    let lt = apply_trigger_ergonomics(raw_lt, c.trigger_threshold, ergo.left_trigger, game_trig);
+    let rt = apply_trigger_ergonomics(raw_rt, c.trigger_threshold, ergo.right_trigger, game_trig);
+    let to_i16 = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+    crate::vpad::VirtualPadState {
+        buttons: mapped_buttons,
+        lx: to_i16(lx),
+        ly: to_i16(ly),
+        rx: to_i16(rx),
+        ry: to_i16(ry),
+        lt: to_u8(lt),
+        rt: to_u8(rt),
     }
 }
 
@@ -917,11 +1317,6 @@ mod sdl_dyn {
         (-(v as i32)).clamp(-32768, 32767) as i16
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn trigger_u8(v: i16) -> u8 {
-        (v.max(0) as u32 * 255 / 32767) as u8
-    }
-
     pub fn read_raw(sdl: &Sdl, gp: Gp) -> (u16, bool, bool, [bool; 4], [i16; 4], [i16; 2], Option<([f32; 3], [f32; 3])>) {
         let b = |i| unsafe { (sdl.button)(gp, i) };
         let a = |i| unsafe { (sdl.axis)(gp, i) };
@@ -1173,7 +1568,12 @@ pub(crate) fn stop_virtual_pads(include_xbox: bool) {
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
         ) {
-            Ok(_) => break,
+            Ok(_) => {
+                if n == 1 {
+                    crate::input_config::set_active_game_app_id(0);
+                }
+                break;
+            }
             Err(now) => n = now,
         }
     }
@@ -1295,6 +1695,9 @@ fn haptics_pending() -> bool {
 
 /// Queue feedback for the controller reader. Device I/O stays on its polling thread.
 pub fn trigger_touchpad_haptic(side: HapticSide, kind: TouchpadHaptic) {
+    if !ui_haptics_enabled() {
+        return;
+    }
     {
         let mut q = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
         q.push(side, kind, std::time::Instant::now());
@@ -1320,11 +1723,14 @@ fn next_haptic() -> Option<(HapticSide, TouchpadHaptic)> {
 
 fn dispatch_sdl_haptic(sdl: &sdl_dyn::Sdl, pads: impl Iterator<Item = (sdl_dyn::Gp, u16)> + Clone) -> bool {
     let Some((side, kind)) = next_haptic() else { return false };
+    let ui_haptics = ergonomics().rumble.ui_haptics;
+    let Some((low, high, ms)) = scale_haptic_pulse(kind.pulse(side), ui_haptics) else {
+        return false;
+    };
     let preferred = |(gp, vendor): &(sdl_dyn::Gp, u16)| {
         *vendor == 0x28de || sdl.num_touchpads.is_some_and(|count| unsafe { count(*gp) > 0 })
     };
     let has_preferred = pads.clone().any(|pad| preferred(&pad));
-    let (low, high, ms) = kind.pulse(side);
     let mut delivered = false;
     let mut deck_failed = false;
     for (gp, vendor) in pads.filter(|pad| !has_preferred || preferred(pad)) {
@@ -1401,8 +1807,8 @@ mod platform {
     use super::{
         ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FLUSH_NEUTRAL,
         FORCE_RESCAN, FamilyToggles, LauncherPadFrame, SOFT_REPROBE, SettingsCache, build_launcher_sample,
-        build_live_input, device_calibration_key, emit_launcher_frame, has_launcher_subscriber,
-        publish_summary_if_changed,
+        build_live_input_runtime, build_virtual_pad_state, device_calibration_key, emit_launcher_frame,
+        has_launcher_subscriber, publish_summary_if_changed,
         sdl_dyn::{self, Gp, Sdl},
         take_test_rumble, ui_active, vpad_active, vpad_include_xbox,
     };
@@ -1698,6 +2104,15 @@ mod platform {
             }
 
             let cfg = settings_cache.get();
+            let ergo = super::ergonomics();
+            let gyro_bias = super::gyro_bias();
+            let game_cfg = crate::input_config::active_game_controller_config();
+            let preferred_slots = super::slot_order();
+            if !preferred_slots.is_empty() && pads.len() > 1 {
+                pads.sort_by_key(|o| {
+                    super::slot_order_rank(&preferred_slots, o.vendor, o.product, &o.conn_id, &o.name)
+                });
+            }
             if last_families != Some(cfg.families) {
                 last_families = Some(cfg.families);
                 summary_dirty = true;
@@ -1744,29 +2159,42 @@ mod platform {
                     &pad_cal,
                 ));
 
+                let vstate = build_virtual_pad_state(
+                    buttons,
+                    paddles,
+                    sticks,
+                    triggers,
+                    &pad_cal,
+                    &ergo,
+                    game_cfg.as_ref(),
+                );
                 let raw_state = {
                     let mut st = State {
                         packet: 0,
-                        buttons,
+                        buttons: vstate.buttons,
                         paddles: paddles.iter().enumerate().fold(0, |mask, (i, down)| mask | (u8::from(*down) << i)),
-                        lx: sticks[0],
-                        ly: sticks[1],
-                        rx: sticks[2],
-                        ry: sticks[3],
-                        lt: sdl_dyn::trigger_u8(triggers[0]),
-                        rt: sdl_dyn::trigger_u8(triggers[1]),
+                        lx: vstate.lx,
+                        ly: vstate.ly,
+                        rx: vstate.rx,
+                        ry: vstate.ry,
+                        lt: vstate.lt,
+                        rt: vstate.rt,
                         family: o.family.slot_family(),
                         device_id: o.id,
                         ..Default::default()
                     };
                     if let Some((accel, gyro)) = motion {
-                        st.set_motion(accel, gyro);
+                        st.set_motion(accel, super::apply_gyro_bias(gyro, gyro_bias));
                     }
                     st
                 };
 
-                if rumble_target.as_deref() == Some(o.conn_id.as_str()) && pad_cal.rumble_enabled {
-                    unsafe { (sdl.rumble)(o.gp, 0xFFFF, 0xFFFF, 400) };
+                if rumble_target.as_deref() == Some(o.conn_id.as_str()) {
+                    let (low, high) =
+                        super::scale_rumble_motors(ergo.rumble, pad_cal.rumble_enabled, 0xFFFF, 0xFFFF);
+                    if low != 0 || high != 0 {
+                        unsafe { (sdl.rumble)(o.gp, low, high, 400) };
+                    }
                 }
 
                 // Publish enabled controllers not already backed by a native XInput slot.
@@ -1776,14 +2204,20 @@ mod platform {
                     && super::should_publish_to_shm(o.family, o.has_hid_path, &cfg.families, real_xinput_count, &mut xbox_skipped);
                 if want_shm {
                     if let Some(s) = shared {
-                        let mut calibrated = pad_cal.apply_to_state(raw_state);
+                        let mut calibrated = raw_state;
                         calibrated.packet = o.last_shm.packet;
                         if calibrated != o.last_shm {
                             calibrated.packet = calibrated.packet.wrapping_add(1);
                         }
                         o.last_shm = calibrated;
                         s.slots[shm_idx].write(Some(calibrated));
-                        let want = if pad_cal.rumble_enabled { s.slots[shm_idx].rumble() } else { (0, 0) };
+                        let raw_want = s.slots[shm_idx].rumble();
+                        let want = super::scale_rumble_motors(
+                            ergo.rumble,
+                            pad_cal.rumble_enabled,
+                            raw_want.0,
+                            raw_want.1,
+                        );
                         if want != o.rumble || (want != (0, 0) && o.rumbled.elapsed() > Duration::from_secs(20)) {
                             let ms = if want == (0, 0) { 0 } else { 30_000 };
                             unsafe { (sdl.rumble)(o.gp, want.0, want.1, ms) };
@@ -1812,21 +2246,16 @@ mod platform {
                         }
                     }
                     if let Some(vp) = o.vpad.as_mut() {
-                        let calibrated = pad_cal.apply_to_state(raw_state);
-                        let _ = vp.update(crate::vpad::VirtualPadState {
-                            buttons: calibrated.buttons,
-                            lx: calibrated.lx,
-                            ly: calibrated.ly,
-                            rx: calibrated.rx,
-                            ry: calibrated.ry,
-                            lt: calibrated.lt,
-                            rt: calibrated.rt,
-                        });
-                        if let Some((low, high)) = vp.poll_rumble() {
-                            if pad_cal.rumble_enabled {
-                                let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
-                                unsafe { (sdl.rumble)(o.gp, low, high, ms) };
-                            }
+                        let _ = vp.update(vstate);
+                        if let Some((raw_low, raw_high)) = vp.poll_rumble() {
+                            let (low, high) = super::scale_rumble_motors(
+                                ergo.rumble,
+                                pad_cal.rumble_enabled,
+                                raw_low,
+                                raw_high,
+                            );
+                            let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
+                            unsafe { (sdl.rumble)(o.gp, low, high, ms) };
                         }
                         assigned_slot = Some(vpad_idx);
                         vpad_idx += 1;
@@ -1841,7 +2270,7 @@ mod platform {
                         Some((a, g)) => (a, g, true),
                         None => ([0.0; 3], [0.0; 3], false),
                     };
-                    let live = build_live_input(
+                    let live = build_live_input_runtime(
                         buttons,
                         misc,
                         touchpad,
@@ -1856,6 +2285,9 @@ mod platform {
                         gyro,
                         has_m,
                         &pad_cal,
+                        &ergo,
+                        gyro_bias,
+                        game_cfg.as_ref(),
                     );
                     ui_list.push(DetectedController {
                         id: o.conn_id.clone(),
@@ -1966,6 +2398,9 @@ mod platform {
                 }
             }
             let cfg = settings_cache.get();
+            let ergo = super::ergonomics();
+            let gyro_bias = super::gyro_bias();
+            let game_cfg = crate::input_config::active_game_controller_config();
             let rumble_target = take_test_rumble();
             let ui_on = ui_active();
             let mut list = Vec::new();
@@ -1994,14 +2429,22 @@ mod platform {
                             Default::default(),
                             &pad_cal,
                         ));
-                        if rumble_target.as_deref() == Some(XINPUT_IDS[i]) && pad_cal.rumble_enabled
+                        if rumble_target.as_deref() == Some(XINPUT_IDS[i])
                             && let Some(set_fn) = set
                         {
-                            let mut v = [0x5000u16, 0x9000u16];
-                            unsafe { set_fn(i as u32, &mut v) };
+                            let (low, high) = super::scale_rumble_motors(
+                                ergo.rumble,
+                                pad_cal.rumble_enabled,
+                                0x5000,
+                                0x9000,
+                            );
+                            if low != 0 || high != 0 {
+                                let mut v = [low, high];
+                                unsafe { set_fn(i as u32, &mut v) };
+                            }
                         }
                         if ui_on {
-                            let live = build_live_input(
+                            let live = build_live_input_runtime(
                                 xp.buttons,
                                 false,
                                 false,
@@ -2016,6 +2459,9 @@ mod platform {
                                 [0.0; 3],
                                 false,
                                 &pad_cal,
+                                &ergo,
+                                gyro_bias,
+                                game_cfg.as_ref(),
                             );
                             list.push(DetectedController {
                                 id: XINPUT_IDS[i].to_owned(),
@@ -2064,13 +2510,12 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use super::shm::State;
     use super::{
         ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FLUSH_NEUTRAL,
         FORCE_RESCAN, FamilyToggles, LauncherPadFrame, LiveInput, SOFT_REPROBE, SettingsCache,
-        adaptive_sdl_interval_ms, build_launcher_sample, build_live_input, device_calibration_key,
-        emit_launcher_frame, has_active_launcher_input, has_launcher_subscriber, haptics_pending,
-        publish_summary_if_changed,
+        adaptive_sdl_interval_ms, build_launcher_sample, build_live_input_runtime, build_virtual_pad_state,
+        device_calibration_key, emit_launcher_frame, has_active_launcher_input, has_launcher_subscriber,
+        haptics_pending, publish_summary_if_changed,
         sdl_dyn::{self, Gp, Sdl},
         take_test_rumble, ui_active, vpad_active, vpad_include_xbox,
     };
@@ -2236,7 +2681,16 @@ mod platform {
 
     /// Trigger a short rumble pulse directly via Linux evdev `EVIOCSFF` + `EV_FF`
     /// as a fallback when SDL3 rumble returns false (common on Bluetooth Xbox pads).
-    fn evdev_rumble_fallback(identity: Option<&Path>, vendor: u16, product: u16) {
+    fn evdev_rumble_fallback(
+        identity: Option<&Path>,
+        vendor: u16,
+        product: u16,
+        strong_magnitude: u16,
+        weak_magnitude: u16,
+    ) {
+        if strong_magnitude == 0 && weak_magnitude == 0 {
+            return;
+        }
         let Some(kernel) = identity else { return };
         static RUMBLE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if RUMBLE_BUSY.swap(true, Ordering::AcqRel) {
@@ -2288,8 +2742,8 @@ mod platform {
                 trigger_interval: 0,
                 replay_length: 400,
                 replay_delay: 0,
-                strong_magnitude: 0xC000,
-                weak_magnitude: 0xC000,
+                strong_magnitude,
+                weak_magnitude,
                 _pad: [0u8; 28],
             };
             // EVIOCSFF = _IOW('E', 0x80, struct ff_effect)
@@ -2590,6 +3044,15 @@ mod platform {
                 }
             }
             let cfg = settings_cache.get();
+            let ergo = super::ergonomics();
+            let gyro_bias = super::gyro_bias();
+            let game_cfg = crate::input_config::active_game_controller_config();
+            let preferred_slots = super::slot_order();
+            if !preferred_slots.is_empty() && pads.len() > 1 {
+                pads.sort_by_key(|o| {
+                    super::slot_order_rank(&preferred_slots, o.vendor, o.product, &o.conn_id, &o.name)
+                });
+            }
             if last_families != Some(cfg.families) {
                 last_families = Some(cfg.families);
                 summary_dirty = true;
@@ -2632,11 +3095,15 @@ mod platform {
                     return false;
                 }
                 let pad_cal = cfg.calibration_for(&o.cal_key);
-                if rumble_target.as_deref() == Some(o.conn_id.as_str()) && pad_cal.rumble_enabled {
-                    rumble_dispatched = true;
-                    let ok = unsafe { (sdl.rumble)(o.gp, 0xFFFF, 0xFFFF, 400) };
-                    if !ok {
-                        evdev_rumble_fallback(o.kernel_input.as_deref(), o.vendor, o.product);
+                if rumble_target.as_deref() == Some(o.conn_id.as_str()) {
+                    let (low, high) =
+                        super::scale_rumble_motors(ergo.rumble, pad_cal.rumble_enabled, 0xFFFF, 0xFFFF);
+                    if low != 0 || high != 0 {
+                        rumble_dispatched = true;
+                        let ok = unsafe { (sdl.rumble)(o.gp, low, high, 400) };
+                        if !ok {
+                            evdev_rumble_fallback(o.kernel_input.as_deref(), o.vendor, o.product, low, high);
+                        }
                     }
                 }
                 let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
@@ -2691,27 +3158,15 @@ mod platform {
                     }
                     let mut recreate_failed = false;
                     if let Some(vp) = o.vpad.as_mut() {
-                        let raw_state = State {
+                        let vstate = build_virtual_pad_state(
                             buttons,
-                            lx: sticks[0],
-                            ly: sticks[1],
-                            rx: sticks[2],
-                            ry: sticks[3],
-                            lt: sdl_dyn::trigger_u8(triggers[0]),
-                            rt: sdl_dyn::trigger_u8(triggers[1]),
-                            family: o.family.slot_family(),
-                            ..Default::default()
-                        };
-                        let calibrated = pad_cal.apply_to_state(raw_state);
-                        let vstate = crate::vpad::VirtualPadState {
-                            buttons: calibrated.buttons,
-                            lx: calibrated.lx,
-                            ly: calibrated.ly,
-                            rx: calibrated.rx,
-                            ry: calibrated.ry,
-                            lt: calibrated.lt,
-                            rt: calibrated.rt,
-                        };
+                            paddles,
+                            sticks,
+                            triggers,
+                            &pad_cal,
+                            &ergo,
+                            game_cfg.as_ref(),
+                        );
                         if let Err(e) = vp.update(vstate) {
                             tracing::warn!(
                                 "controllers: virtual pad write failed for {} ({e}); recreating uinput device",
@@ -2728,12 +3183,25 @@ mod platform {
                                 }
                             }
                         }
-                        if !recreate_failed && let Some((low, high)) = vp.poll_rumble() {
-                            if pad_cal.rumble_enabled {
-                                let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
-                                let ok = unsafe { (sdl.rumble)(o.gp, low, high, ms) };
-                                if !ok && (low != 0 || high != 0) {
-                                    evdev_rumble_fallback(o.kernel_input.as_deref(), o.vendor, o.product);
+                        if !recreate_failed && let Some((raw_low, raw_high)) = vp.poll_rumble() {
+                            let (low, high) = super::scale_rumble_motors(
+                                ergo.rumble,
+                                pad_cal.rumble_enabled,
+                                raw_low,
+                                raw_high,
+                            );
+                            if low == 0 && high == 0 {
+                                let _ = unsafe { (sdl.rumble)(o.gp, 0, 0, 0) };
+                            } else {
+                                let ok = unsafe { (sdl.rumble)(o.gp, low, high, 30_000) };
+                                if !ok {
+                                    evdev_rumble_fallback(
+                                        o.kernel_input.as_deref(),
+                                        o.vendor,
+                                        o.product,
+                                        low,
+                                        high,
+                                    );
                                 }
                             }
                         }
@@ -2753,7 +3221,7 @@ mod platform {
                         Some((a, g)) => (a, g, true),
                         None => ([0.0; 3], [0.0; 3], false),
                     };
-                    let live = build_live_input(
+                    let live = build_live_input_runtime(
                         buttons,
                         misc,
                         touchpad,
@@ -2768,6 +3236,9 @@ mod platform {
                         gyro,
                         has_m,
                         &pad_cal,
+                        &ergo,
+                        gyro_bias,
+                        game_cfg.as_ref(),
                     );
                     let slot = (slot_idx < 4).then(|| {
                         let s = slot_idx;
@@ -3510,6 +3981,9 @@ mod platform {
                 sync_native_pad_keys(&nodes, &mut pad_keys);
                 summary_dirty = true;
             }
+            let ergo = super::ergonomics();
+            let gyro_bias = super::gyro_bias();
+            let game_cfg = crate::input_config::active_game_controller_config();
             for (idx, (pad, node)) in nodes.iter_mut().enumerate() {
                 let backend = match node {
                     OpenNode::Evdev { .. } => "evdev",
@@ -3541,7 +4015,7 @@ mod platform {
                 }
                 if ui_on {
                     let live = match node {
-                        OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } => build_live_input(
+                        OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } => build_live_input_runtime(
                             raw.buttons,
                             raw.misc,
                             raw.touchpads[0].click || raw.touchpads[1].click,
@@ -3556,6 +4030,9 @@ mod platform {
                             [0.0; 3],
                             false,
                             &pad_cal,
+                            &ergo,
+                            gyro_bias,
+                            game_cfg.as_ref(),
                         ),
                         OpenNode::MetadataOnly => LiveInput::default(),
                     };
@@ -3578,7 +4055,9 @@ mod platform {
                 }
             }
             #[cfg(target_os = "linux")]
-            if let Some((side, kind)) = super::next_haptic() {
+            if let Some((side, kind)) = super::next_haptic()
+                && super::ui_haptics_enabled()
+            {
                 hidraw_haptic(side, kind);
             }
             if summary_dirty {
@@ -4217,5 +4696,162 @@ mod tests {
             libc::close(read_fd);
             libc::close(write_fd);
         }
+    }
+
+    #[test]
+    fn rumble_scaling_and_ui_haptics_gating_enforce_ergonomics_profile() {
+        let zero = haptics::RumbleConfig {
+            enabled: true,
+            intensity_pct: 0,
+            ui_haptics: haptics::HapticUiStrength::Off,
+        };
+        assert_eq!(scale_rumble_motors(zero, true, 0xFFFF, 0xFFFF), (0, 0));
+        assert!(scale_haptic_pulse(TouchpadHaptic::PressClick.pulse(HapticSide::Both), zero.ui_haptics).is_none());
+
+        let half = haptics::RumbleConfig {
+            enabled: true,
+            intensity_pct: 50,
+            ui_haptics: haptics::HapticUiStrength::Low,
+        };
+        let (low_half, high_half) = scale_rumble_motors(half, true, 0xFFFF, 0x8000);
+        assert!((low_half as i32 - 32768).abs() <= 1);
+        assert!((high_half as i32 - 16384).abs() <= 1);
+        assert_eq!(scale_rumble_motors(half, false, 0xFFFF, 0xFFFF), (0, 0));
+
+        let full = haptics::RumbleConfig {
+            enabled: true,
+            intensity_pct: 100,
+            ui_haptics: haptics::HapticUiStrength::High,
+        };
+        assert_eq!(scale_rumble_motors(full, true, 0xFFFF, 0xC000), (0xFFFF, 0xC000));
+        assert_eq!(
+            scale_haptic_pulse(TouchpadHaptic::PressClick.pulse(HapticSide::Left), full.ui_haptics),
+            Some((0x8500, 0, 28))
+        );
+
+        let disabled = haptics::RumbleConfig {
+            enabled: false,
+            intensity_pct: 100,
+            ui_haptics: haptics::HapticUiStrength::Medium,
+        };
+        assert_eq!(scale_rumble_motors(disabled, true, 0xFFFF, 0xFFFF), (0, 0));
+    }
+
+    #[test]
+    fn runtime_stick_curves_dual_stage_triggers_gyro_bias_and_back_paddles_apply_live() {
+        let cal = PadCalibration {
+            left_deadzone: 0.10,
+            right_deadzone: 0.10,
+            trigger_threshold: 0.05,
+            gyro_enabled: true,
+            gyro_sensitivity: 1.0,
+            rumble_enabled: true,
+            nintendo_layout: false,
+        };
+        let mut ergo = haptics::ControllerErgonomicsProfile::default();
+        ergo.left_stick.curve = haptics::StickResponseCurve::Aggressive;
+        ergo.right_stick.curve = haptics::StickResponseCurve::Wide;
+        ergo.left_trigger.soft_pull_threshold = 0.25;
+        ergo.left_trigger.full_pull_threshold = 0.75;
+        ergo.right_trigger.soft_pull_threshold = 0.25;
+        ergo.right_trigger.full_pull_threshold = 0.90;
+
+        let bias = gyro::GyroBias {
+            offset_deg_s: [0.042, -0.031, 0.019],
+            calibrated: true,
+        };
+        let game_cfg = crate::input_config::GameControllerRuntimeConfig {
+            active_action_set: 0,
+            gyro_behavior: crate::input_config::GyroBehaviorMode::Off,
+            stick_deadzone_pct: 15,
+            trigger_curve: crate::input_config::TriggerCurvePreset::HairTrigger,
+            back_paddles: crate::input_config::BackPaddleBindings {
+                l4: "A".to_owned(),
+                r4: "B".to_owned(),
+                l5: "X".to_owned(),
+                r5: "Y".to_owned(),
+            },
+        };
+
+        // Stationary gyro reading equal to calibrated bias must zero out within |ω| < 0.01 rad/s.
+        let live = build_live_input_runtime(
+            0,
+            false,
+            false,
+            [true, true, false, false], // SDL3 [R4, L4, R5, L5] -> B | A
+            0.55,
+            0.0,
+            0.55,
+            0.0,
+            0.30, // above soft_pull_threshold with HairTrigger -> snaps to 1.0
+            0.90, // at full_pull_threshold -> 1.0
+            [0.0, 9.8, 0.0],
+            [0.0425, -0.0308, 0.0192],
+            true,
+            &cal,
+            &ergo,
+            bias,
+            Some(&game_cfg),
+        );
+        assert_eq!(live.buttons, 0x1000 | 0x2000);
+        // Aggressive left stick yields larger deflection than Wide right stick for identical raw 0.55.
+        assert!(live.lx > live.rx && live.rx > 0.0);
+        assert!((live.lt - 1.0).abs() < 1e-5);
+        assert!((live.rt - 1.0).abs() < 1e-5);
+        let gyro_mag = (live.gyro[0].powi(2) + live.gyro[1].powi(2) + live.gyro[2].powi(2)).sqrt();
+        assert!(gyro_mag < 0.01, "expected stationary drift < 0.01 rad/s, got {gyro_mag}");
+
+        // VirtualPadState also receives remapped paddle buttons & shaped sticks/triggers.
+        let vstate = build_virtual_pad_state(
+            0,
+            [false, true, false, true], // L4 -> A (0x1000), L5 -> X (0x4000)
+            [18_000, 0, 18_000, 0],
+            [24_576, 0], // LT = 0.75 -> full_pull_threshold -> 255
+            &cal,
+            &ergo,
+            Some(&game_cfg),
+        );
+        assert_eq!(vstate.buttons, 0x1000 | 0x4000);
+        assert!(vstate.lx > vstate.rx && vstate.rx > 0);
+        assert_eq!(vstate.lt, 255);
+        assert_eq!(vstate.rt, 0);
+    }
+
+    #[test]
+    fn persisted_slot_order_roundtrips_and_ranks_swapped_p1_p2_across_restarts() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("sir-slot-order-{}-{unique}", std::process::id()));
+        let path = dir.join(CONTROLLER_SLOTS_FILENAME);
+
+        let key_ds5 = reorder::PhysicalDeviceKey::from_hardware(
+            0x054c,
+            0x0ce6,
+            Some("sdl-2-1"),
+            "DualSense Wireless",
+        );
+        let key_odin = reorder::PhysicalDeviceKey::from_hardware(
+            0x28de,
+            0x1205,
+            Some("sdl-1-1"),
+            "AYN Odin 3",
+        );
+        // User swapped DualSense ahead of built-in Odin 3 (P1=DS5, P2=Odin3).
+        let order = vec![key_ds5.clone(), key_odin.clone()];
+        save_slot_order_to_path(&path, &order).expect("save slot order");
+        let loaded = load_slot_order_from_path(&path);
+        assert_eq!(loaded, order);
+
+        // Even after restart with new SDL connection IDs (`sdl-9-1`, `sdl-8-1`), DS5 still ranks before Odin 3.
+        let rank_ds5 = slot_order_rank(&loaded, 0x054c, 0x0ce6, "sdl-9-1", "DualSense Wireless");
+        let rank_odin = slot_order_rank(&loaded, 0x28de, 0x1205, "sdl-8-1", "AYN Odin 3");
+        let rank_unknown = slot_order_rank(&loaded, 0x045e, 0x028e, "sdl-7-1", "Xbox 360");
+        assert_eq!(rank_ds5, 0);
+        assert_eq!(rank_odin, 1);
+        assert_eq!(rank_unknown, usize::MAX);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

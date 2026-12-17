@@ -231,6 +231,9 @@ pub(in crate::bigpicture) fn per_game_virtual_target_override(
 }
 
 pub(in crate::bigpicture) fn virtual_target(app_id: model::AppId) -> EmulatedDevice {
+    if app_id != 0 {
+        client::pads::set_active_game_app_id(app_id);
+    }
     let system_default = armada_default_target();
     virtual_store()
         .lock()

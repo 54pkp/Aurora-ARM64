@@ -57,7 +57,9 @@ fn load_gyro_bias() -> GyroBias {
 }
 
 fn save_gyro_bias(bias: GyroBias) {
-    let _ = save_gyro_bias_to_path(&gyro_bias_path(), bias);
+    let sanitized = bias.sanitized();
+    let _ = save_gyro_bias_to_path(&gyro_bias_path(), sanitized);
+    client::pads::reload_gyro_bias(sanitized);
 }
 
 fn configured_global_target() -> Option<EmulatedDevice> {

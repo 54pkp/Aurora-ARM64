@@ -277,6 +277,23 @@ mod tests {
             [315, 314, 317, 318, 310, 311, 316, 304, 305, 307, 308]
         );
     }
+    #[test]
+    fn remapped_back_paddles_target_valid_uinput_xpad_buttons() {
+        let bindings = crate::input_config::BackPaddleBindings {
+            l4: "A".to_owned(),
+            r4: "B".to_owned(),
+            l5: "L3".to_owned(),
+            r5: "R3".to_owned(),
+        };
+        let mask = bindings.remap_buttons([true, true, true, true]);
+        assert_eq!(mask, 0x1000 | 0x2000 | 0x0040 | 0x0080);
+        for bit in [0x1000u16, 0x2000, 0x0040, 0x0080] {
+            assert!(
+                BUTTONS.iter().any(|&(m, _)| m == bit),
+                "uinput xpad map missing paddle target bit 0x{bit:04x}"
+            );
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn linux_uapi_numbers() {
