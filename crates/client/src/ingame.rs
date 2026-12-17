@@ -629,6 +629,33 @@ impl TextInputResult {
             0
         }
     }
+
+    /// Encode this completion into the loopback [`crate::ipc::protocol::GameEvent`]
+    /// pushed back to the requesting game token, bounding modal UTF-8 text cleanly
+    /// at a valid character boundary via [`copy_utf8_cstr`].
+    pub fn into_ipc_event(self, request_id: u64) -> crate::ipc::protocol::GameEvent {
+        if self.floating {
+            crate::ipc::protocol::GameEvent::FloatingGamepadTextInputDismissed { request_id }
+        } else {
+            let text = if self.submitted {
+                let mut bounded = vec![0u8; 4096];
+                let n = copy_utf8_cstr(&self.text, &mut bounded);
+                if n > 0 {
+                    String::from_utf8_lossy(&bounded[..n - 1]).into_owned()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            crate::ipc::protocol::GameEvent::GamepadTextInputDismissed {
+                request_id,
+                app_id: self.app_id,
+                submitted: self.submitted,
+                text,
+            }
+        }
+    }
 }
 
 /// Active in-game OSK editing session that keeps the original text separate from

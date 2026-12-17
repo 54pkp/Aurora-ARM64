@@ -130,6 +130,22 @@ pub enum Request {
     /// ActivateGameOverlay's names ("friends", "players", "community"…), or
     /// "user:<name>" (ActivateGameOverlayToUser; target: Steam ID).
     Overlay { dialog: String, target: String },
+    /// The game asked for the on-screen keyboard (`ISteamUtils::ShowGamepadTextInput`
+    /// or `ShowFloatingGamepadTextInput`).
+    TextInputOpen {
+        request_id: u64,
+        kind: TextInputKind,
+        input_mode: i32,
+        line_mode: i32,
+        description: String,
+        char_max: u32,
+        existing_text: String,
+        rect: Option<(i32, i32, i32, i32)>,
+    },
+    /// The game dismissed its active on-screen keyboard request.
+    TextInputDismiss {
+        request_id: u64,
+    },
     /// Steam's DRM wrapped around the game asked for Steam itself (not
     /// through steam_api): it will refuse to start on this DLL ("Application
     /// load error 3:0000065432"). Aurora starts it on Valve's engine.
@@ -356,6 +372,13 @@ pub struct Lobby {
     pub members: Vec<LobbyMember>,
 }
 
+/// Modal vs floating `ISteamUtils` on-screen keyboard request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextInputKind {
+    Modal,
+    Floating,
+}
+
 /// Something Steam told Aurora that the game needs to hear.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "e")]
@@ -373,6 +396,23 @@ pub enum GameEvent {
     /// runs: GameLobbyJoinRequested_t for a lobby, else
     /// GameRichPresenceJoinRequested_t with the connect string.
     JoinRequested { lobby: u64, friend: u64, connect: String },
+    /// Modal `ISteamUtils::ShowGamepadTextInput` completed (`k_iCallback = 714`).
+    GamepadTextInputDismissed {
+        request_id: u64,
+        app_id: u32,
+        submitted: bool,
+        text: String,
+    },
+    /// Floating `ISteamUtils::ShowFloatingGamepadTextInput` closed (`k_iCallback = 738`).
+    FloatingGamepadTextInputDismissed {
+        request_id: u64,
+    },
+    /// Host overlay / QAM / Menu / OSK opened or closed (`k_iCallback = 331`).
+    GameOverlayActivated {
+        active: bool,
+        user_initiated: bool,
+        app_id: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -460,6 +500,15 @@ pub struct Session {
     /// is false, stats come from the local cache and are sent later.
     #[serde(default)]
     pub offline: bool,
+    /// True when Aurora's in-game overlay or Odin Game Mode drawer is available.
+    #[serde(default)]
+    pub overlay_enabled: bool,
+    /// True when Aurora is running in Big Picture / Odin Game Mode.
+    #[serde(default)]
+    pub big_picture: bool,
+    /// True when Aurora is running on Odin handheld Game Mode (Steam Deck UI compat).
+    #[serde(default)]
+    pub steam_deck: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -67,6 +67,9 @@ pub fn imp(kind: &str, name: &str) -> Option<Fp> {
         ("ISteamUtils", "GetAPICallFailureReason") => f!(ut_call_failure),
         ("ISteamUtils", "GetAPICallResult") => f!(ut_call_result),
         ("ISteamUtils", "GetSteamUILanguage") => f!(ut_ui_language),
+        ("ISteamUtils", "IsOverlayEnabled") => f!(ut_is_overlay_enabled),
+        ("ISteamUtils", "IsSteamInBigPictureMode") => f!(ut_is_in_big_picture),
+        ("ISteamUtils", "IsSteamRunningOnSteamDeck") => f!(ut_is_on_steam_deck),
         ("ISteamUtils", "ShowGamepadTextInput") => f!(ut_show_gamepad_text_input),
         ("ISteamUtils", "GetEnteredGamepadTextLength") => f!(ut_get_entered_gamepad_text_length),
         ("ISteamUtils", "GetEnteredGamepadTextInput") => f!(ut_get_entered_gamepad_text_input),
@@ -1032,29 +1035,108 @@ extern "C" fn ut_ui_language(_t: This) -> *const c_char {
     let l = g.session.as_ref().map(|s| s.ui_language.clone()).unwrap_or_else(|| "english".into());
     g.intern(&l)
 }
+extern "C" fn ut_is_overlay_enabled(_t: This) -> bool {
+    lock().session.as_ref().is_some_and(|s| s.overlay_enabled)
+}
+extern "C" fn ut_is_in_big_picture(_t: This) -> bool {
+    lock().session.as_ref().is_some_and(|s| s.big_picture)
+}
+extern "C" fn ut_is_on_steam_deck(_t: This) -> bool {
+    lock().session.as_ref().is_some_and(|s| s.steam_deck)
+}
 
 /// Complete an active `ShowGamepadTextInput` request and post `GamepadTextInputDismissed_t`.
 ///
 /// When `submitted` is `true`, `entered` (UTF-8, e.g. Chinese Pinyin-composed text) is
 /// stored for `GetEnteredGamepadTextLength` / `GetEnteredGamepadTextInput`.
 /// When `submitted` is `false`, `original_text` is preserved untouched and `m_bSubmitted = false`.
-#[allow(dead_code)]
-pub(crate) fn finish_gamepad_text_input(submitted: bool, entered: Option<&str>) {
+pub(crate) fn finish_gamepad_text_input(request_id: u64, app_id: u32, submitted: bool, entered: Option<&str>) {
     let mut g = lock();
-    let app_id = g.app_id();
+    if request_id != 0 && g.gamepad_text.modal_request_id.is_some_and(|cur| cur != request_id) {
+        return;
+    }
+    let resolved_app_id = if app_id != 0 { app_id } else { g.app_id() };
     let (ok, len) = g.gamepad_text.complete_modal(submitted, entered);
-    g.post(cb::GAMEPAD_TEXT_INPUT_DISMISSED, state::gamepad_text_input_dismissed(ok, len, app_id));
+    g.post(cb::GAMEPAD_TEXT_INPUT_DISMISSED, state::gamepad_text_input_dismissed(ok, len, resolved_app_id));
 }
 
 /// Dismiss an active `ShowFloatingGamepadTextInput` request and post `FloatingGamepadTextInputDismissed_t`.
-pub(crate) fn finish_floating_gamepad_text_input() -> bool {
+pub(crate) fn finish_floating_gamepad_text_input(request_id: u64) -> bool {
     let mut g = lock();
     if !g.gamepad_text.floating_active {
         return false;
     }
+    if request_id != 0 && g.gamepad_text.floating_request_id.is_some_and(|cur| cur != request_id) {
+        return false;
+    }
     g.gamepad_text.floating_active = false;
+    g.gamepad_text.floating_request_id = None;
     g.post(cb::FLOATING_GAMEPAD_TEXT_INPUT_DISMISSED, vec![0]);
     true
+}
+
+fn show_gamepad_text_input_with(
+    input_mode: i32,
+    line_mode: i32,
+    desc: String,
+    char_max: u32,
+    existing: String,
+    send: impl FnOnce(Request) -> Option<Reply>,
+) -> bool {
+    let request_id = {
+        let mut g = lock();
+        let id = g.gamepad_text.alloc_request_id();
+        g.gamepad_text.begin_modal(id, input_mode, line_mode, desc.clone(), char_max, existing.clone());
+        id
+    };
+    let req = Request::TextInputOpen {
+        request_id,
+        kind: crate::protocol::TextInputKind::Modal,
+        input_mode,
+        line_mode,
+        description: desc,
+        char_max,
+        existing_text: existing,
+        rect: None,
+    };
+    if matches!(send(req), Some(Reply::Ok)) {
+        true
+    } else {
+        lock().gamepad_text.abort_modal(request_id);
+        false
+    }
+}
+
+fn show_floating_gamepad_text_input_with(
+    keyboard_mode: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    send: impl FnOnce(Request) -> Option<Reply>,
+) -> bool {
+    let request_id = {
+        let mut g = lock();
+        let id = g.gamepad_text.alloc_request_id();
+        g.gamepad_text.begin_floating(id);
+        id
+    };
+    let req = Request::TextInputOpen {
+        request_id,
+        kind: crate::protocol::TextInputKind::Floating,
+        input_mode: 0,
+        line_mode: keyboard_mode,
+        description: String::new(),
+        char_max: 0,
+        existing_text: String::new(),
+        rect: Some((x, y, width, height)),
+    };
+    if matches!(send(req), Some(Reply::Ok)) {
+        true
+    } else {
+        lock().gamepad_text.abort_floating(request_id);
+        false
+    }
 }
 
 extern "C" fn ut_show_gamepad_text_input(
@@ -1065,16 +1147,12 @@ extern "C" fn ut_show_gamepad_text_input(
     char_max: u32,
     existing_text: *const c_char,
 ) -> bool {
+    if crate::ipc::target().is_none() {
+        return false;
+    }
     let desc = unsafe { text(description) };
     let existing = unsafe { text(existing_text) };
-    {
-        let mut g = lock();
-        g.gamepad_text.begin_modal(input_mode, line_mode, desc, char_max, existing.clone());
-    }
-    if crate::ipc::target().is_some() {
-        overlay("gamepad_text_input".into(), existing);
-    }
-    true
+    show_gamepad_text_input_with(input_mode, line_mode, desc, char_max, existing, crate::ipc::request)
 }
 
 extern "C" fn ut_get_entered_gamepad_text_length(_t: This) -> u32 {
@@ -1093,13 +1171,24 @@ extern "C" fn ut_get_entered_gamepad_text_input(_t: This, out: *mut c_char, len:
 }
 
 extern "C" fn ut_dismiss_gamepad_text_input(_t: This) -> bool {
-    let mut g = lock();
-    if !g.gamepad_text.active {
-        return false;
+    let req_id = {
+        let mut g = lock();
+        if !g.gamepad_text.active {
+            return false;
+        }
+        let id = g.gamepad_text.modal_request_id;
+        let app_id = g.app_id();
+        let (ok, len) = g.gamepad_text.complete_modal(false, None);
+        g.post(cb::GAMEPAD_TEXT_INPUT_DISMISSED, state::gamepad_text_input_dismissed(ok, len, app_id));
+        id
+    };
+    if let Some(request_id) = req_id
+        && crate::ipc::target().is_some()
+    {
+        std::thread::spawn(move || {
+            let _ = crate::ipc::request(Request::TextInputDismiss { request_id });
+        });
     }
-    let app_id = g.app_id();
-    let (ok, len) = g.gamepad_text.complete_modal(false, None);
-    g.post(cb::GAMEPAD_TEXT_INPUT_DISMISSED, state::gamepad_text_input_dismissed(ok, len, app_id));
     true
 }
 
@@ -1111,21 +1200,24 @@ extern "C" fn ut_show_floating_gamepad_text_input(
     width: i32,
     height: i32,
 ) -> bool {
-    {
-        let mut g = lock();
-        g.gamepad_text.floating_active = true;
+    if crate::ipc::target().is_none() {
+        return false;
     }
-    if crate::ipc::target().is_some() {
-        overlay(
-            "floating_gamepad_text_input".into(),
-            format!("{keyboard_mode},{x},{y},{width},{height}"),
-        );
-    }
-    true
+    show_floating_gamepad_text_input_with(keyboard_mode, x, y, width, height, crate::ipc::request)
 }
 
 extern "C" fn ut_dismiss_floating_gamepad_text_input(_t: This) -> bool {
-    finish_floating_gamepad_text_input()
+    let req_id = lock().gamepad_text.floating_request_id;
+    let dismissed = finish_floating_gamepad_text_input(0);
+    if dismissed
+        && let Some(request_id) = req_id
+        && crate::ipc::target().is_some()
+    {
+        std::thread::spawn(move || {
+            let _ = crate::ipc::request(Request::TextInputDismiss { request_id });
+        });
+    }
+    dismissed
 }
 /// Newer FilterText(context, source, input, output, output size): no
 /// filtering, the text goes through unchanged.
@@ -2060,8 +2152,11 @@ mod tests {
         use std::ffi::CString;
         let this = std::ptr::null_mut();
 
-        // 1. Resolve all SteamUtils gamepad text input entry points.
+        // 1. Resolve all SteamUtils capability gates and gamepad text input entry points.
         for name in [
+            "IsOverlayEnabled",
+            "IsSteamInBigPictureMode",
+            "IsSteamRunningOnSteamDeck",
             "ShowGamepadTextInput",
             "GetEnteredGamepadTextLength",
             "GetEnteredGamepadTextInput",
@@ -2072,9 +2167,48 @@ mod tests {
             assert!(imp("ISteamUtils", name).is_some(), "missing ISteamUtils::{name}");
         }
 
-        // 2. Submit Chinese Pinyin-composed UTF-8 text -> callback with submitted = true & UTF-8 byte length.
+        // 1b. Capability gates reflect live Session flags honestly.
+        {
+            let mut g = lock();
+            g.session = Some(Session {
+                app_id: 553420,
+                overlay_enabled: true,
+                big_picture: true,
+                steam_deck: true,
+                ..Default::default()
+            });
+        }
+        assert!(ut_is_overlay_enabled(this));
+        assert!(ut_is_in_big_picture(this));
+        assert!(ut_is_on_steam_deck(this));
+        {
+            let mut g = lock();
+            g.session = Some(Session {
+                app_id: 553420,
+                overlay_enabled: false,
+                big_picture: false,
+                steam_deck: false,
+                ..Default::default()
+            });
+        }
+        assert!(!ut_is_overlay_enabled(this));
+        assert!(!ut_is_in_big_picture(this));
+        assert!(!ut_is_on_steam_deck(this));
+
+        // 1c. Without IPC target or on host rejection, Show* MUST return false (never hang the game).
         let desc = CString::new("角色名称").unwrap();
         let original = CString::new("原始玩家").unwrap();
+        if crate::ipc::target().is_none() {
+            assert!(!ut_show_gamepad_text_input(this, 0, 0, desc.as_ptr(), 8, original.as_ptr()));
+            assert!(!ut_show_floating_gamepad_text_input(this, 0, 100, 200, 320, 48));
+        }
+        assert!(!show_gamepad_text_input_with(0, 0, "角色名称".into(), 8, "原始玩家".into(), |_| None));
+        assert!(!show_gamepad_text_input_with(0, 0, "角色名称".into(), 8, "原始玩家".into(), |_| {
+            Some(Reply::Err { message: "rejected".into() })
+        }));
+        assert!(!show_floating_gamepad_text_input_with(0, 100, 200, 320, 48, |_| None));
+
+        // 2. Submit Chinese Pinyin-composed UTF-8 text -> callback with submitted = true & UTF-8 byte length.
         {
             let mut g = lock();
             g.queue.retain(|(k, _)| {
@@ -2082,10 +2216,36 @@ mod tests {
             });
             g.gamepad_text = state::GamepadTextInputState::default();
         }
-        assert!(ut_show_gamepad_text_input(this, 0, 0, desc.as_ptr(), 8, original.as_ptr()));
+        let mut captured_req = None;
+        assert!(show_gamepad_text_input_with(1, 1, "角色名称".into(), 8, "原始玩家".into(), |req| {
+            captured_req = Some(req);
+            Some(Reply::Ok)
+        }));
+        let req_id = match captured_req.expect("captured TextInputOpen") {
+            Request::TextInputOpen {
+                request_id,
+                kind,
+                input_mode,
+                line_mode,
+                description,
+                char_max,
+                existing_text,
+                rect,
+            } => {
+                assert_eq!(kind, crate::protocol::TextInputKind::Modal);
+                assert_eq!(input_mode, 1);
+                assert_eq!(line_mode, 1);
+                assert_eq!(description, "角色名称");
+                assert_eq!(char_max, 8);
+                assert_eq!(existing_text, "原始玩家");
+                assert_eq!(rect, None);
+                request_id
+            }
+            other => panic!("unexpected request: {other:?}"),
+        };
         assert_eq!(ut_get_entered_gamepad_text_length(this), 0);
 
-        finish_gamepad_text_input(true, Some("你好世界"));
+        finish_gamepad_text_input(req_id, 553420, true, Some("你好世界"));
         // "你好世界" is 12 UTF-8 bytes + 1 NUL = 13.
         assert_eq!(ut_get_entered_gamepad_text_length(this), 13);
         let dismissed = {
@@ -2096,6 +2256,7 @@ mod tests {
         assert_eq!(dismissed.len(), 12);
         assert_eq!(dismissed[0], 1); // m_bSubmitted = true
         assert_eq!(u32::from_le_bytes(dismissed[4..8].try_into().unwrap()), 13);
+        assert_eq!(u32::from_le_bytes(dismissed[8..12].try_into().unwrap()), 553420);
 
         // Full buffer receives exact UTF-8 string.
         let mut full = [0 as c_char; 16];
@@ -2110,7 +2271,7 @@ mod tests {
         assert!(!ut_get_entered_gamepad_text_input(this, tight.as_mut_ptr(), 0));
 
         // 3. Cancel / Dismiss emits submitted = false and preserves original text without overwriting buffer.
-        assert!(ut_show_gamepad_text_input(this, 0, 0, desc.as_ptr(), 8, original.as_ptr()));
+        assert!(show_gamepad_text_input_with(0, 0, "角色名称".into(), 8, "原始玩家".into(), |_| Some(Reply::Ok)));
         assert!(ut_dismiss_gamepad_text_input(this));
         assert!(!ut_dismiss_gamepad_text_input(this));
         assert_eq!(ut_get_entered_gamepad_text_length(this), 0);
@@ -2129,7 +2290,18 @@ mod tests {
         assert_eq!(unsafe { CStr::from_ptr(game_buf.as_ptr()) }.to_str().unwrap(), "原始玩家");
 
         // 4. Floating keyboard show & dismiss emits FloatingGamepadTextInputDismissed_t (738).
-        assert!(ut_show_floating_gamepad_text_input(this, 0, 100, 200, 320, 48));
+        let mut float_req = None;
+        assert!(show_floating_gamepad_text_input_with(0, 100, 200, 320, 48, |req| {
+            float_req = Some(req);
+            Some(Reply::Ok)
+        }));
+        match float_req.expect("captured floating TextInputOpen") {
+            Request::TextInputOpen { kind, rect, .. } => {
+                assert_eq!(kind, crate::protocol::TextInputKind::Floating);
+                assert_eq!(rect, Some((100, 200, 320, 48)));
+            }
+            other => panic!("unexpected floating request: {other:?}"),
+        }
         assert!(ut_dismiss_floating_gamepad_text_input(this));
         assert!(!ut_dismiss_floating_gamepad_text_input(this));
         let has_floating_cb = {
@@ -2138,6 +2310,7 @@ mod tests {
             pos.map(|i| g.queue.remove(i)).is_some()
         };
         assert!(has_floating_cb);
+        lock().session = None;
     }
 
     #[test]

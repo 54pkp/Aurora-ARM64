@@ -75,6 +75,7 @@ enum Work {
     Show { trace: bool },
     Render(Frame),
     Commit(String),
+    CommitFallback(String),
     Hide,
 }
 
@@ -122,6 +123,7 @@ impl Host {
             clock_id: None,
             seat: Default::default(),
             text: None,
+            clipboard: Default::default(),
         };
         std::thread::Builder::new().name("odin-layer".into()).spawn(move || {
             let mut state = state;
@@ -151,6 +153,10 @@ impl Host {
 
     pub fn commit_text(&mut self, text: String) -> bool {
         self.frames.try_send(Work::Commit(text)).is_ok() && self.wake.write_all(&[1]).is_ok()
+    }
+
+    pub fn commit_fallback_text(&mut self, text: String) -> bool {
+        self.frames.try_send(Work::CommitFallback(text)).is_ok() && self.wake.write_all(&[1]).is_ok()
     }
 
     // Keep the receiver alive until the worker has released the EGL surface,
@@ -185,6 +191,7 @@ struct State {
     clock_id: Option<u32>,
     seat: seat::Input,
     text: Option<text::Session>,
+    clipboard: text::ClipboardState,
 }
 
 impl State {
@@ -475,6 +482,21 @@ fn worker(
                             shutdown = true;
                             break 'active;
                         }
+                        Work::CommitFallback(value) => {
+                            if !text::commit_fallback(
+                                &conn,
+                                &mut queue,
+                                &globals,
+                                seat.as_ref(),
+                                state,
+                                target.as_ref(),
+                                value,
+                            ) {
+                                state.send(Message::NotInserted);
+                            }
+                            shutdown = true;
+                            break 'active;
+                        }
                     };
                     let size = state.size.ok_or("frame before configure")?;
                     if renderer.is_none() {
@@ -739,7 +761,7 @@ fn fold_parked_work(current: ParkedOutcome, item: Option<&Work>) -> ParkedOutcom
         (_, Some(Work::Hide)) => ParkedOutcome::StayParked { ack_hidden: true },
         // W15.03/W15.04: Drop stale renders/commits while parked without
         // recreating wl_surface / zwlr_layer_surface_v1.
-        (other, Some(Work::Render(_) | Work::Commit(_))) => other,
+        (other, Some(Work::Render(_) | Work::Commit(_) | Work::CommitFallback(_))) => other,
     }
 }
 

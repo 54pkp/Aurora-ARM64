@@ -1738,6 +1738,59 @@ impl SteamApp {
                 Event::GameOverlay { app_id, dialog, target } => {
                     self.handle_game_overlay(ctx, *app_id, dialog, target, actions);
                 }
+                Event::GameTextInputOpen {
+                    app_id,
+                    token,
+                    pid,
+                    request_id,
+                    floating,
+                    password,
+                    multiline,
+                    description,
+                    char_max,
+                    existing_text,
+                    rect,
+                } => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let opened = crate::bigpicture::odin::open_game_keyboard_for_request(
+                        self,
+                        ctx,
+                        crate::bigpicture::odin::SteamworksTextInputRequest {
+                            app_id: *app_id,
+                            token: token.clone(),
+                            pid: *pid,
+                            request_id: *request_id,
+                            floating: *floating,
+                            password: *password,
+                            multiline: *multiline,
+                            description: description.clone(),
+                            char_max: *char_max,
+                            existing_text: existing_text.clone(),
+                            rect: *rect,
+                        },
+                    );
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let opened = {
+                        let _ = (pid, password, multiline, description, char_max, rect);
+                        false
+                    };
+                    if !opened {
+                        self.client.send(Command::TextInputReply {
+                            token: token.clone(),
+                            request_id: *request_id,
+                            app_id: *app_id,
+                            floating: *floating,
+                            submitted: false,
+                            text: existing_text.clone(),
+                        });
+                    }
+                }
+                Event::GameTextInputDismiss { request_id, .. } => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    crate::bigpicture::odin::dismiss_game_keyboard_request(self, *request_id);
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let _ = request_id;
+                }
                 Event::AchievementUnlocks { app_id, since, achievements } => {
                     if popups.steam {
                         self.overlay.achievement_unlocked(*app_id, *since, achievements);
@@ -2011,11 +2064,23 @@ impl SteamApp {
                             self.bigpicture.apply_focus_event(
                                 crate::bigpicture::focus_arbitrator::FocusEvent::OpenInGameOverlay { app_id },
                             );
+                            self.client.send(Command::OverlayActivated {
+                                app_id,
+                                active: true,
+                                user_initiated: true,
+                            });
                         }
                     } else {
                         self.bigpicture.apply_focus_event(
                             crate::bigpicture::focus_arbitrator::FocusEvent::CloseTopOverlay,
                         );
+                        if let Some((app_id, _)) = self.overlay.game {
+                            self.client.send(Command::OverlayActivated {
+                                app_id,
+                                active: false,
+                                user_initiated: true,
+                            });
+                        }
                     }
                 }
                 Action::ToggleSmallMode => self.prefs.small_mode = !self.prefs.small_mode,

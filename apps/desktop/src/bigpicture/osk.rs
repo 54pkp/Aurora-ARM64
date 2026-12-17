@@ -173,6 +173,9 @@ pub struct OskState {
     opened_at: Option<f64>,
     reveal_pending: bool,
     pub field_rect: Option<Rect>,
+    /// Explicit game text-box rect to avoid (e.g. `ShowFloatingGamepadTextInput`);
+    /// overrides `OskPositionMode` so the floating keyboard always docks opposite.
+    pub avoid_rect: Option<Rect>,
     function_key: Option<egui::Key>,
     key_pop: Option<(Id, f64)>,
     last_caps: Vec<(Id, Rect)>,
@@ -218,6 +221,7 @@ impl Default for OskState {
             opened_at: None,
             reveal_pending: false,
             field_rect: None,
+            avoid_rect: None,
             function_key: None,
             key_pop: None,
             last_caps: Vec::new(),
@@ -1562,7 +1566,14 @@ fn apply_panel_opacity(color: Color32, state: &OskState) -> Color32 {
     color.gamma_multiply(state.prefs.opacity_alpha())
 }
 
-fn dock_at_top(state: &OskState, screen: Rect) -> bool {
+pub fn dock_at_top(state: &OskState, screen: Rect) -> bool {
+    if let Some(avoid) = state.avoid_rect {
+        let h = screen.height();
+        if h > 1.0 && h.is_finite() && avoid.center().y.is_finite() {
+            let frac = ((avoid.center().y - screen.top()) / h).clamp(0.0, 1.0);
+            return frac >= 0.5;
+        }
+    }
     match state.prefs.position {
         OskPositionMode::DockTop => true,
         OskPositionMode::DockBottom => false,

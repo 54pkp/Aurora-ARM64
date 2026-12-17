@@ -9,6 +9,7 @@ use std::time::Instant;
 
 /// Callback ids (k_iCallback values) used here.
 pub mod cb {
+    pub const GAME_OVERLAY_ACTIVATED: i32 = 331;
     pub const API_CALL_COMPLETED: i32 = 703;
     pub const GAMEPAD_TEXT_INPUT_DISMISSED: i32 = 714;
     pub const FLOATING_GAMEPAD_TEXT_INPUT_DISMISSED: i32 = 738;
@@ -126,6 +127,9 @@ impl StatsState {
 pub struct GamepadTextInputState {
     pub active: bool,
     pub floating_active: bool,
+    pub next_request_id: u64,
+    pub modal_request_id: Option<u64>,
+    pub floating_request_id: Option<u64>,
     pub input_mode: i32,
     pub line_mode: i32,
     pub description: String,
@@ -135,11 +139,20 @@ pub struct GamepadTextInputState {
     /// Last confirmed UTF-8 text (only valid when `submitted` is true).
     pub submitted_text: Option<String>,
     pub submitted: bool,
+    /// Clear `submitted_text` on the next `Steam_BGetCallback` after
+    /// `Steam_FreeLastCallback` releases `GamepadTextInputDismissed_t`.
+    pub awaiting_callback_clear: bool,
 }
 
 impl GamepadTextInputState {
+    pub fn alloc_request_id(&mut self) -> u64 {
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        self.next_request_id
+    }
+
     pub fn begin_modal(
         &mut self,
+        request_id: u64,
         input_mode: i32,
         line_mode: i32,
         description: String,
@@ -147,6 +160,7 @@ impl GamepadTextInputState {
         original_text: String,
     ) {
         self.active = true;
+        self.modal_request_id = Some(request_id);
         self.input_mode = input_mode;
         self.line_mode = line_mode;
         self.description = description;
@@ -154,6 +168,29 @@ impl GamepadTextInputState {
         self.original_text = original_text;
         self.submitted = false;
         self.submitted_text = None;
+        self.awaiting_callback_clear = false;
+    }
+
+    pub fn begin_floating(&mut self, request_id: u64) {
+        self.floating_active = true;
+        self.floating_request_id = Some(request_id);
+    }
+
+    pub fn abort_modal(&mut self, request_id: u64) {
+        if self.modal_request_id == Some(request_id) {
+            self.active = false;
+            self.modal_request_id = None;
+            self.submitted = false;
+            self.submitted_text = None;
+            self.awaiting_callback_clear = false;
+        }
+    }
+
+    pub fn abort_floating(&mut self, request_id: u64) {
+        if self.floating_request_id == Some(request_id) {
+            self.floating_active = false;
+            self.floating_request_id = None;
+        }
     }
 
     /// Finish the active modal text input session.
@@ -165,6 +202,7 @@ impl GamepadTextInputState {
     /// clears `submitted_text`, and returns `(false, 0)`.
     pub fn complete_modal(&mut self, submitted: bool, entered: Option<&str>) -> (bool, u32) {
         self.active = false;
+        self.modal_request_id = None;
         if submitted {
             let raw = entered.unwrap_or(&self.original_text);
             let mut clean = String::with_capacity(raw.len());
@@ -175,12 +213,20 @@ impl GamepadTextInputState {
             let len_with_nul = clean.len().saturating_add(1).min(u32::MAX as usize) as u32;
             self.submitted_text = Some(clean);
             self.submitted = true;
+            self.awaiting_callback_clear = true;
             (true, len_with_nul)
         } else {
             self.submitted = false;
             self.submitted_text = None;
+            self.awaiting_callback_clear = false;
             (false, 0)
         }
+    }
+
+    pub fn clear_submitted(&mut self) {
+        self.submitted = false;
+        self.submitted_text = None;
+        self.awaiting_callback_clear = false;
     }
 
     /// UTF-8 byte length including NUL terminator, or `0` when not submitted.
@@ -205,6 +251,18 @@ pub fn gamepad_text_input_dismissed(submitted: bool, submitted_len: u32, app_id:
     b.u8(0, submitted as u8)
         .u32(4, if submitted { submitted_len } else { 0 })
         .u32(8, app_id);
+    b.0
+}
+
+/// `GameOverlayActivated_t` (k_iCallback = 331):
+/// `uint8 m_bActive` (0), `bool m_bUserInitiated` (1), 2 bytes pad,
+/// `AppId_t m_nAppID` (4), `uint32 m_dwOverlayPID` (8).
+pub fn game_overlay_activated(active: bool, user_initiated: bool, app_id: u32) -> Vec<u8> {
+    let mut b = Bytes::new(12);
+    b.u8(0, active as u8)
+        .u8(1, user_initiated as u8)
+        .u32(4, app_id)
+        .u32(8, 0);
     b.0
 }
 
@@ -268,6 +326,7 @@ pub fn on_game_thread(f: impl FnOnce() + Send + 'static) {
 
 /// Run what [`on_game_thread`] queued (no lock is held while they run).
 pub fn run_game_thread_tasks() {
+    lock().clear_submitted_text_after_callback();
     loop {
         let tasks = std::mem::take(&mut *LATER.lock().unwrap_or_else(|e| e.into_inner()));
         if tasks.is_empty() {
@@ -330,6 +389,17 @@ impl Global {
 
     pub fn me(&self) -> u64 {
         self.session.as_ref().map(|s| s.steam_id).unwrap_or(0)
+    }
+
+    /// Clear `gamepad_text.submitted_text` once `GamepadTextInputDismissed_t`
+    /// has been popped and released by `Steam_FreeLastCallback` (`current = None`).
+    pub fn clear_submitted_text_after_callback(&mut self) {
+        if self.gamepad_text.awaiting_callback_clear
+            && self.current.is_none()
+            && !self.queue.iter().any(|(cb_id, _)| *cb_id == cb::GAMEPAD_TEXT_INPUT_DISMISSED)
+        {
+            self.gamepad_text.clear_submitted();
+        }
     }
 }
 
@@ -610,6 +680,61 @@ mod tests {
         std::fs::write(&file, "0\n").unwrap();
         assert_eq!(resolve_app_id_with(none, std::slice::from_ref(&file)), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitted_text_clears_only_after_free_last_callback() {
+        let mut g = Global {
+            session: None,
+            hello_attempts: 0,
+            started: Instant::now(),
+            queue: VecDeque::new(),
+            current: None,
+            calls: HashMap::new(),
+            next_call: 1,
+            stats: StatsState::default(),
+            other_stats: HashMap::new(),
+            rich: Vec::new(),
+            strings: HashSet::new(),
+            streams: HashMap::new(),
+            next_handle: 1,
+            read_results: HashMap::new(),
+            files: Vec::new(),
+            tickets: HashMap::new(),
+            encrypted_ticket: None,
+            gamepad_text: GamepadTextInputState::default(),
+        };
+        let req_id = g.gamepad_text.alloc_request_id();
+        g.gamepad_text.begin_modal(req_id, 0, 0, "Name".into(), 16, "old".into());
+        let (ok, len) = g.gamepad_text.complete_modal(true, Some("Aurora"));
+        assert!(ok && len == 7);
+        g.post(cb::GAMEPAD_TEXT_INPUT_DISMISSED, gamepad_text_input_dismissed(ok, len, 553420));
+
+        // While queued (before Steam_BGetCallback pops it), submitted text stays available.
+        g.clear_submitted_text_after_callback();
+        assert_eq!(g.gamepad_text.entered_text(), Some("Aurora"));
+
+        // While active in `current` (during callback dispatch), submitted text stays available.
+        let (_, payload) = g.queue.pop_front().unwrap();
+        g.current = Some(payload);
+        g.clear_submitted_text_after_callback();
+        assert_eq!(g.gamepad_text.entered_text(), Some("Aurora"));
+
+        // After Steam_FreeLastCallback sets `current = None`, submitted text is cleared cleanly.
+        g.current = None;
+        g.clear_submitted_text_after_callback();
+        assert_eq!(g.gamepad_text.entered_text(), None);
+        assert_eq!(g.gamepad_text.entered_text_len(), 0);
+    }
+
+    #[test]
+    fn game_overlay_activated_callback_layout() {
+        let buf = game_overlay_activated(true, true, 553420);
+        assert_eq!(buf.len(), 12);
+        assert_eq!(buf[0], 1);
+        assert_eq!(buf[1], 1);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 553420);
+        assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 0);
     }
 }
 

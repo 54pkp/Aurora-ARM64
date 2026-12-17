@@ -1570,4 +1570,44 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn push_to_unicasts_text_input_and_push_broadcasts_overlay_activated() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (server, _rx) = rt.block_on(async { Server::start() });
+        let tok_a = server.register(553420);
+        let tok_b = server.register(553420);
+        let tok_other = server.register(480);
+
+        server.push_to(
+            &tok_a,
+            GameEvent::GamepadTextInputDismissed {
+                request_id: 7,
+                app_id: 553420,
+                submitted: true,
+                text: "你好".into(),
+            },
+        );
+        {
+            let map = server.tokens.lock().unwrap();
+            assert_eq!(map.get(&tok_a).unwrap().events.len(), 1);
+            assert!(map.get(&tok_b).unwrap().events.is_empty());
+            assert!(map.get(&tok_other).unwrap().events.is_empty());
+        }
+
+        server.push(
+            553420,
+            GameEvent::GameOverlayActivated {
+                active: true,
+                user_initiated: true,
+                app_id: 553420,
+            },
+        );
+        {
+            let map = server.tokens.lock().unwrap();
+            assert_eq!(map.get(&tok_a).unwrap().events.len(), 2);
+            assert_eq!(map.get(&tok_b).unwrap().events.len(), 1);
+            assert!(map.get(&tok_other).unwrap().events.is_empty());
+        }
+    }
 }

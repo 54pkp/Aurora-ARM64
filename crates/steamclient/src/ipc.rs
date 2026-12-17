@@ -106,6 +106,8 @@ fn request_name(request: &Request) -> &'static str {
         Request::InputLayout { .. } => "InputLayout",
         Request::InputLayoutApplied { .. } => "InputLayoutApplied",
         Request::Overlay { .. } => "Overlay",
+        Request::TextInputOpen { .. } => "TextInputOpen",
+        Request::TextInputDismiss { .. } => "TextInputDismiss",
         Request::SteamDrm => "SteamDrm",
         Request::GameInvite { .. } => "GameInvite",
         Request::NetworkingCert { .. } => "NetworkingCert",

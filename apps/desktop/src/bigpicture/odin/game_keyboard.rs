@@ -1,6 +1,10 @@
-//! Guide + X on a native game. Compose into a disposable, local draft and
-//! commit the entire string to the active Wayland field only on confirmation.
-//! This is independent of the Steamworks request-and-callback API.
+//! Guide + X or Steamworks `ISteamUtils` in-game keyboard.
+//!
+//! Composes into a local draft and delivers either:
+//! - a typed Steamworks callback (`GamepadTextInputDismissed_t` / `FloatingGamepadTextInputDismissed_t`),
+//! - a direct `zwp_input_method_v2` UTF-8 commit, or
+//! - an atomic `odin_layer` `zwp_virtual_keyboard_v1` / `zwlr_data_control_v1` fallback commit
+//!   (never InputPlumber `SendEvent`, never `/usr/bin/xdotool`).
 use super::super::{
     Press,
     osk::{self, OskInput, OskState},
@@ -8,6 +12,7 @@ use super::super::{
 };
 use super::pinyin_probe;
 use crate::odin_layer::text::Status;
+use client::ingame::{TextInputRequest, TextInputSession};
 use egui::{Align2, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use ui::{Theme, widgets as w};
@@ -15,236 +20,52 @@ use ui::{Theme, widgets as w};
 // Even 1000 four-byte characters fit in the Wayland 4000 byte payload.
 const MAX_CHARS: usize = 1000;
 // Brief settle window before assuming an XWayland/Proton window does not
-// expose zwp_text_input_v3 and switching to InputPlumber virtual keyboard
-// fallback dispatch.
+// expose zwp_text_input_v3 and switching to Wayland virtual-keyboard fallback.
 const FALLBACK_WAIT_SECS: f64 = 0.18;
-const INPUTPLUMBER_BUS: &str = "org.shadowblip.InputPlumber";
-const INPUTPLUMBER_DEVICE: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
-const INPUTPLUMBER_COMPOSITE: &str = "org.shadowblip.Input.CompositeDevice";
 
-/// Map a printable ASCII character (or newline) to an InputPlumber virtual
-/// keyboard capability name and whether LeftShift must be held.
-fn inputplumber_key_for_char(ch: char) -> Option<(&'static str, bool)> {
-    let pair = match ch {
-        'a' => ("Keyboard:KeyA", false),
-        'b' => ("Keyboard:KeyB", false),
-        'c' => ("Keyboard:KeyC", false),
-        'd' => ("Keyboard:KeyD", false),
-        'e' => ("Keyboard:KeyE", false),
-        'f' => ("Keyboard:KeyF", false),
-        'g' => ("Keyboard:KeyG", false),
-        'h' => ("Keyboard:KeyH", false),
-        'i' => ("Keyboard:KeyI", false),
-        'j' => ("Keyboard:KeyJ", false),
-        'k' => ("Keyboard:KeyK", false),
-        'l' => ("Keyboard:KeyL", false),
-        'm' => ("Keyboard:KeyM", false),
-        'n' => ("Keyboard:KeyN", false),
-        'o' => ("Keyboard:KeyO", false),
-        'p' => ("Keyboard:KeyP", false),
-        'q' => ("Keyboard:KeyQ", false),
-        'r' => ("Keyboard:KeyR", false),
-        's' => ("Keyboard:KeyS", false),
-        't' => ("Keyboard:KeyT", false),
-        'u' => ("Keyboard:KeyU", false),
-        'v' => ("Keyboard:KeyV", false),
-        'w' => ("Keyboard:KeyW", false),
-        'x' => ("Keyboard:KeyX", false),
-        'y' => ("Keyboard:KeyY", false),
-        'z' => ("Keyboard:KeyZ", false),
-        'A' => ("Keyboard:KeyA", true),
-        'B' => ("Keyboard:KeyB", true),
-        'C' => ("Keyboard:KeyC", true),
-        'D' => ("Keyboard:KeyD", true),
-        'E' => ("Keyboard:KeyE", true),
-        'F' => ("Keyboard:KeyF", true),
-        'G' => ("Keyboard:KeyG", true),
-        'H' => ("Keyboard:KeyH", true),
-        'I' => ("Keyboard:KeyI", true),
-        'J' => ("Keyboard:KeyJ", true),
-        'K' => ("Keyboard:KeyK", true),
-        'L' => ("Keyboard:KeyL", true),
-        'M' => ("Keyboard:KeyM", true),
-        'N' => ("Keyboard:KeyN", true),
-        'O' => ("Keyboard:KeyO", true),
-        'P' => ("Keyboard:KeyP", true),
-        'Q' => ("Keyboard:KeyQ", true),
-        'R' => ("Keyboard:KeyR", true),
-        'S' => ("Keyboard:KeyS", true),
-        'T' => ("Keyboard:KeyT", true),
-        'U' => ("Keyboard:KeyU", true),
-        'V' => ("Keyboard:KeyV", true),
-        'W' => ("Keyboard:KeyW", true),
-        'X' => ("Keyboard:KeyX", true),
-        'Y' => ("Keyboard:KeyY", true),
-        'Z' => ("Keyboard:KeyZ", true),
-        '0' => ("Keyboard:Key0", false),
-        '1' => ("Keyboard:Key1", false),
-        '2' => ("Keyboard:Key2", false),
-        '3' => ("Keyboard:Key3", false),
-        '4' => ("Keyboard:Key4", false),
-        '5' => ("Keyboard:Key5", false),
-        '6' => ("Keyboard:Key6", false),
-        '7' => ("Keyboard:Key7", false),
-        '8' => ("Keyboard:Key8", false),
-        '9' => ("Keyboard:Key9", false),
-        ')' => ("Keyboard:Key0", true),
-        '!' => ("Keyboard:Key1", true),
-        '@' => ("Keyboard:Key2", true),
-        '#' => ("Keyboard:Key3", true),
-        '$' => ("Keyboard:Key4", true),
-        '%' => ("Keyboard:Key5", true),
-        '^' => ("Keyboard:Key6", true),
-        '&' => ("Keyboard:Key7", true),
-        '*' => ("Keyboard:Key8", true),
-        '(' => ("Keyboard:Key9", true),
-        ' ' => ("Keyboard:KeySpace", false),
-        '-' => ("Keyboard:KeyMinus", false),
-        '_' => ("Keyboard:KeyMinus", true),
-        '=' => ("Keyboard:KeyEqual", false),
-        '+' => ("Keyboard:KeyEqual", true),
-        '[' => ("Keyboard:KeyLeftBrace", false),
-        '{' => ("Keyboard:KeyLeftBrace", true),
-        ']' => ("Keyboard:KeyRightBrace", false),
-        '}' => ("Keyboard:KeyRightBrace", true),
-        '\\' => ("Keyboard:KeyBackslash", false),
-        '|' => ("Keyboard:KeyBackslash", true),
-        ';' => ("Keyboard:KeySemicolon", false),
-        ':' => ("Keyboard:KeySemicolon", true),
-        '\'' => ("Keyboard:KeyApostrophe", false),
-        '"' => ("Keyboard:KeyApostrophe", true),
-        '`' => ("Keyboard:KeyGrave", false),
-        '~' => ("Keyboard:KeyGrave", true),
-        ',' => ("Keyboard:KeyComma", false),
-        '<' => ("Keyboard:KeyComma", true),
-        '.' => ("Keyboard:KeyDot", false),
-        '>' => ("Keyboard:KeyDot", true),
-        '/' => ("Keyboard:KeySlash", false),
-        '?' => ("Keyboard:KeySlash", true),
-        '\n' | '\r' => ("Keyboard:KeyEnter", false),
-        _ => return None,
-    };
-    Some(pair)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SteamworksTextInputRequest {
+    pub app_id: model::AppId,
+    pub token: String,
+    pub pid: u32,
+    pub request_id: u64,
+    pub floating: bool,
+    pub password: bool,
+    pub multiline: bool,
+    pub description: String,
+    pub char_max: u32,
+    pub existing_text: String,
+    pub rect: Option<(i32, i32, i32, i32)>,
 }
 
-/// Encode UTF-8 text into a sequence of `(capability, pressed_value)` events
-/// for InputPlumber's virtual keyboard. Returns `None` if any character cannot
-/// be represented as an InputPlumber keystroke (e.g. non-ASCII/CJK).
-fn encode_inputplumber_text(text: &str) -> Option<Vec<(&'static str, f64)>> {
-    if text.is_empty() {
-        return None;
-    }
-    let mut ops = Vec::with_capacity(text.len() * 2);
-    for ch in text.chars() {
-        let (key, shift) = inputplumber_key_for_char(ch)?;
-        if shift {
-            ops.push(("Keyboard:KeyLeftShift", 1.0));
-        }
-        ops.push((key, 1.0));
-        ops.push((key, 0.0));
-        if shift {
-            ops.push(("Keyboard:KeyLeftShift", 0.0));
-        }
-    }
-    Some(ops)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SteamworksTextReply {
+    pub token: String,
+    pub request_id: u64,
+    pub app_id: model::AppId,
+    pub floating: bool,
+    pub submitted: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Submission {
+    pub wayland_commit: Option<String>,
+    pub virtual_keyboard_commit: Option<String>,
+    pub steamworks_reply: Option<SteamworksTextReply>,
+}
+
+struct SteamworksSession {
+    token: String,
+    request_id: u64,
+    rect: Option<(i32, i32, i32, i32)>,
+    session: TextInputSession,
 }
 
 fn xwayland_fallback_allowed() -> bool {
     std::env::var_os("AURORA_ISOLATED_PROBE").is_none()
-        && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-}
-
-async fn send_inputplumber_ops(ops: &[(&'static str, f64)]) -> Result<(), Box<dyn std::error::Error>> {
-    use std::time::Duration;
-    use zbus::{
-        Connection, Proxy,
-        proxy::{CacheProperties, MethodFlags},
-        zvariant::Value,
-    };
-    let bus = Connection::system().await?;
-    let dbus = zbus::proxy::Builder::<Proxy>::new(&bus)
-        .destination("org.freedesktop.DBus")?
-        .path("/org/freedesktop/DBus")?
-        .interface("org.freedesktop.DBus")?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await?;
-    let unique = dbus
-        .call_with_flags::<_, _, String>(
-            "GetNameOwner",
-            MethodFlags::NoAutoStart.into(),
-            &(INPUTPLUMBER_BUS,),
-        )
-        .await?
-        .ok_or("InputPlumber unavailable")?;
-    if !unique.starts_with(':') {
-        return Err("unexpected InputPlumber bus owner".into());
-    }
-    let composite = zbus::proxy::Builder::<Proxy>::new(&bus)
-        .destination(unique.as_str())?
-        .path(INPUTPLUMBER_DEVICE)?
-        .interface(INPUTPLUMBER_COMPOSITE)?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await?;
-    for &(cap, value) in ops {
-        let _ = composite
-            .call_with_flags::<_, _, ()>(
-                "SendEvent",
-                MethodFlags::NoAutoStart.into(),
-                &(cap, Value::F64(value)),
-            )
-            .await?;
-        tokio::time::sleep(Duration::from_millis(8)).await;
-    }
-    Ok(())
-}
-
-fn dispatch_x11_tool_fallback(text: &str) {
-    let Ok(display) = std::env::var("DISPLAY") else {
-        return;
-    };
-    if display.is_empty() || !std::path::Path::new("/usr/bin/xdotool").is_file() {
-        return;
-    }
-    let _ = std::process::Command::new("/usr/bin/xdotool")
-        .env("DISPLAY", display)
-        .args(["type", "--clearmodifiers", "--delay", "12", "--", text])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
-/// Dispatch confirmed game-keyboard text to an XWayland/Proton window off the
-/// UI thread via InputPlumber's virtual keyboard (with safe X11 fallback for
-/// non-ASCII text or when InputPlumber is unavailable).
-fn dispatch_fallback_text(text: String) {
-    if text.is_empty() || text.chars().any(|c| c.is_control() && c != '\n' && c != '\r') {
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("odin-vkbd".into())
-        .spawn(move || {
-            // Let the overlay surface unmap before synthesizing keystrokes so
-            // the XWayland game window receives every event cleanly.
-            std::thread::sleep(std::time::Duration::from_millis(35));
-            if let Some(ops) = encode_inputplumber_text(&text)
-                && let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_io()
-                    .enable_time()
-                    .build()
-            {
-                let budget = std::time::Duration::from_secs(5);
-                if matches!(
-                    rt.block_on(tokio::time::timeout(budget, send_inputplumber_ops(&ops))),
-                    Ok(Ok(()))
-                ) {
-                    return;
-                }
-            }
-            dispatch_x11_tool_fallback(&text);
-        });
+        && (std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()))
 }
 
 pub(super) struct Editor {
@@ -256,6 +77,7 @@ pub(super) struct Editor {
     closed: bool,
     submit: bool,
     too_long: bool,
+    steamworks: Option<SteamworksSession>,
     // Only advanced by the fixed demo destination in a virtual session.
     exercise: Option<u8>,
     budget: u8,
@@ -272,12 +94,82 @@ impl Editor {
             closed: false,
             submit: false,
             too_long: false,
+            steamworks: None,
             exercise: None,
             budget: 0,
         }
     }
+
+    pub(super) fn for_steamworks(req: SteamworksTextInputRequest) -> Self {
+        let max_chars = (req.char_max > 0).then_some(req.char_max as usize);
+        let session = TextInputSession::begin(TextInputRequest {
+            app_id: req.app_id,
+            floating: req.floating,
+            password: req.password,
+            multiline: req.multiline,
+            description: req.description,
+            max_chars,
+            original_text: req.existing_text,
+        });
+        let mut osk = OskState::game_draft();
+        let draft = if !req.floating {
+            let text = session.draft().to_string();
+            osk.caret = text.chars().count();
+            text
+        } else {
+            String::new()
+        };
+        Self {
+            osk,
+            draft,
+            status: Status::Waiting,
+            fallback: false,
+            since: None,
+            closed: false,
+            submit: false,
+            too_long: false,
+            steamworks: Some(SteamworksSession {
+                token: req.token,
+                request_id: req.request_id,
+                rect: req.rect,
+                session,
+            }),
+            exercise: None,
+            budget: 0,
+        }
+    }
+
+    pub(super) fn matches_steamworks_request(&self, request_id: u64) -> bool {
+        self.steamworks.as_ref().is_some_and(|s| s.request_id == request_id)
+    }
+
+    pub(super) fn dismiss_from_game(&mut self) {
+        self.steamworks = None;
+        self.cancel();
+    }
+
+    fn is_steamworks_modal(&self) -> bool {
+        self.steamworks.as_ref().is_some_and(|s| !s.session.is_floating())
+    }
+
+    fn effective_max_chars(&self) -> usize {
+        self.steamworks
+            .as_ref()
+            .and_then(|s| s.session.max_chars())
+            .map(|n| n.min(MAX_CHARS))
+            .unwrap_or(MAX_CHARS)
+    }
+
+    fn is_password(&self) -> bool {
+        self.steamworks.as_ref().is_some_and(|s| s.session.is_password())
+    }
+
+    fn is_multiline(&self) -> bool {
+        self.steamworks.as_ref().is_some_and(|s| s.session.is_multiline())
+    }
+
     fn can_edit(&self) -> bool {
-        self.status == Status::Active || self.fallback
+        self.is_steamworks_modal() || self.status == Status::Active || self.fallback
     }
 
     fn try_enable_fallback(&mut self, elapsed: f64, allowed: bool) -> bool {
@@ -317,22 +209,24 @@ impl Editor {
             return;
         }
         self.since = None;
-        if self.can_edit() && status != Status::Active {
-            // The new field must not see the previous field's draft, even
-            // momentarily, and must not inherit a pending button release.
-            self.discard_draft();
-        } else if self.fallback && status == Status::Active {
-            self.discard_draft();
+        if !self.is_steamworks_modal() {
+            if self.can_edit() && status != Status::Active {
+                // The new field must not see the previous field's draft, even
+                // momentarily, and must not inherit a pending button release.
+                self.discard_draft();
+            } else if self.fallback && status == Status::Active {
+                self.discard_draft();
+            }
+            self.closed |= status == Status::Lost;
         }
         self.status = status;
-        self.closed |= status == Status::Lost;
     }
 
     pub(super) fn label(&self) -> Option<&'static str> {
         if self.closed {
             return None;
         }
-        if self.fallback {
+        if self.is_steamworks_modal() || self.fallback {
             return Some("text-ready");
         }
         Some(match self.status {
@@ -350,8 +244,9 @@ impl Editor {
     }
 
     fn take_confirmed_draft(&mut self) -> Option<(String, bool)> {
+        let max_chars = self.effective_max_chars();
         if self.submit && self.closed && self.can_edit() && !self.too_long
-            && !self.osk.composing() && !self.draft.is_empty() && self.draft.chars().count() <= MAX_CHARS
+            && !self.osk.composing() && !self.draft.is_empty() && self.draft.chars().count() <= max_chars
         {
             let text = std::mem::take(&mut self.draft);
             let via_fallback = self.fallback;
@@ -362,14 +257,59 @@ impl Editor {
         }
     }
 
-    pub(super) fn take_submission(&mut self) -> Option<String> {
-        let (text, via_fallback) = self.take_confirmed_draft()?;
-        if via_fallback {
-            dispatch_fallback_text(text);
-            None
-        } else {
-            Some(text)
+    pub(super) fn take_submission(&mut self) -> Option<Submission> {
+        if !self.closed {
+            return None;
         }
+        if let Some(mut sw) = self.steamworks.take() {
+            if !sw.session.is_floating() {
+                let res = if self.submit && !self.too_long && !self.osk.composing() {
+                    let entered = std::mem::take(&mut self.draft);
+                    self.discard_draft();
+                    *sw.session.draft_mut() = entered;
+                    sw.session.submit()
+                } else {
+                    self.discard_draft();
+                    sw.session.cancel()
+                };
+                return Some(Submission {
+                    wayland_commit: None,
+                    virtual_keyboard_commit: None,
+                    steamworks_reply: Some(SteamworksTextReply {
+                        token: sw.token,
+                        request_id: sw.request_id,
+                        app_id: res.app_id,
+                        floating: false,
+                        submitted: res.submitted,
+                        text: res.text,
+                    }),
+                });
+            }
+            let (wayland_commit, virtual_keyboard_commit) = match self.take_confirmed_draft() {
+                Some((text, true)) => (None, Some(text)),
+                Some((text, false)) => (Some(text), None),
+                None => (None, None),
+            };
+            let res = sw.session.cancel();
+            return Some(Submission {
+                wayland_commit,
+                virtual_keyboard_commit,
+                steamworks_reply: Some(SteamworksTextReply {
+                    token: sw.token,
+                    request_id: sw.request_id,
+                    app_id: res.app_id,
+                    floating: true,
+                    submitted: false,
+                    text: String::new(),
+                }),
+            });
+        }
+        let (text, via_fallback) = self.take_confirmed_draft()?;
+        Some(Submission {
+            wayland_commit: (!via_fallback).then_some(text.clone()),
+            virtual_keyboard_commit: via_fallback.then_some(text),
+            steamworks_reply: None,
+        })
     }
 
     fn apply_actions(&mut self, actions: &[osk::OverlayAction]) -> bool {
@@ -381,6 +321,9 @@ impl Editor {
             self.cancel();
             return true;
         }
+        let max_chars = self.effective_max_chars();
+        let multiline = self.is_multiline();
+        let modal = self.is_steamworks_modal();
         let mut repaint = false;
         let mut checked_until = 0;
         for (i, &action) in actions.iter().enumerate() {
@@ -389,13 +332,13 @@ impl Editor {
             if i >= checked_until && matches!(action, Char(_)) && !self.osk.ctrl {
                 let count = actions[i..].iter().take_while(|a| matches!(a, Char(_))).count();
                 let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
-                if used + count > MAX_CHARS {
+                if used + count > max_chars {
                     self.too_long = true;
                     return true;
                 }
                 checked_until = i + count;
             }
-            let result = osk::apply_overlay_action(&mut self.osk, &mut self.draft, action, Some(MAX_CHARS), false);
+            let result = osk::apply_overlay_action(&mut self.osk, &mut self.draft, action, Some(max_chars), multiline);
             if result.hide {
                 self.cancel();
                 break;
@@ -404,7 +347,7 @@ impl Editor {
                 self.too_long = false;
                 repaint = true;
             }
-            if result.submitted && !self.too_long && !self.osk.composing() && !self.draft.is_empty() {
+            if result.submitted && !self.too_long && !self.osk.composing() && (modal || !self.draft.is_empty()) {
                 self.submit = true;
                 self.closed = true;
                 return true;
@@ -540,17 +483,43 @@ impl Editor {
             }
             input.handle_press(press, false);
         }
-        let top = screen.bottom() - osk::overlay_height(screen, s, &self.osk);
-        let box_ = Rect::from_min_max(
-            pos2(screen.left(), (top - 92.0 * s).max(screen.top())),
-            pos2(screen.right(), top),
-        );
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        self.osk.avoid_rect = self.steamworks.as_ref().and_then(|sw| sw.rect).map(|(x, y, w, h)| {
+            Rect::from_min_size(
+                pos2(x as f32 / ppp, y as f32 / ppp),
+                vec2((w.max(1)) as f32 / ppp, (h.max(1)) as f32 / ppp),
+            )
+        });
+        let dock_top = osk::dock_at_top(&self.osk, screen);
+        let osk_h = osk::overlay_height(screen, s, &self.osk);
+        let box_ = if dock_top {
+            let y0 = (screen.top() + osk_h).min(screen.bottom() - 92.0 * s).max(screen.top());
+            Rect::from_min_max(pos2(screen.left(), y0), pos2(screen.right(), (y0 + 92.0 * s).min(screen.bottom())))
+        } else {
+            let top = screen.bottom() - osk_h;
+            Rect::from_min_max(
+                pos2(screen.left(), (top - 92.0 * s).max(screen.top())),
+                pos2(screen.right(), top),
+            )
+        };
         p.rect_filled(box_, 0.0, t.bg);
+        let custom_desc = self
+            .steamworks
+            .as_ref()
+            .map(|sw| sw.session.description())
+            .filter(|d| !d.is_empty());
+        let header = if self.too_long {
+            t!("Text too long")
+        } else if let Some(desc) = custom_desc {
+            desc.to_string()
+        } else {
+            t!("Game keyboard")
+        };
         let caption = paint::line(
             p,
             pos2(box_.left() + 30.0 * s, box_.center().y),
             Align2::LEFT_CENTER,
-            if self.too_long { t!("Text too long") } else { t!("Game keyboard") },
+            &header,
             w::font_semibold(24.0 * s),
             t.text,
             box_.width() * 0.30,
@@ -560,10 +529,17 @@ impl Editor {
             pos2(box_.right() - 28.0 * s, box_.bottom() - 14.0 * s),
         );
         p.rect_filled(field, paint::radius(12.0 * s), t.surface);
+        let masked_draft;
+        let visible_draft = if self.is_password() {
+            masked_draft = "•".repeat(self.draft.chars().count());
+            masked_draft.as_str()
+        } else {
+            self.draft.as_str()
+        };
         osk::paint_single_line_field(
             p,
             field.shrink2(vec2(18.0 * s, 2.0 * s)),
-            &self.draft,
+            visible_draft,
             t!("Enter text to insert into the game"),
             w::font(23.0 * s),
             t,
@@ -599,7 +575,7 @@ mod tests {
         e.apply_actions(&[Backspace]);
         e.apply_actions(&word);
         e.apply_actions(&[Submit]);
-        assert!(e.take_submission().unwrap().ends_with("你好"));
+        assert!(e.take_submission().unwrap().wayland_commit.unwrap().ends_with("你好"));
     }
 
     #[test]
@@ -629,7 +605,7 @@ mod tests {
         e.submit = true;
         assert!(e.take_submission().is_none());
         e.closed = true;
-        assert_eq!(e.take_submission().as_deref(), Some("你好"));
+        assert_eq!(e.take_submission().and_then(|s| s.wayland_commit).as_deref(), Some("你好"));
         assert_eq!(e.take_submission(), None);
     }
 
@@ -670,7 +646,7 @@ mod tests {
         assert!(e.too_long && !e.closed && e.draft == "😀".repeat(999));
         assert!(e.take_submission().is_none());
         assert!(e.apply_actions(&[Char('😀'), Submit]));
-        assert_eq!(e.take_submission().unwrap().len(), 4000);
+        assert_eq!(e.take_submission().unwrap().wayland_commit.unwrap().len(), 4000);
         assert!(e.take_submission().is_none());
 
         let mut e = Editor::new();
@@ -678,7 +654,7 @@ mod tests {
         e.draft = "旧".repeat(MAX_CHARS);
         e.osk.ctrl = true;
         assert!(e.apply_actions(&[Char('a'), Char('你'), Char('好'), Submit]));
-        assert_eq!(e.take_submission().as_deref(), Some("你好"));
+        assert_eq!(e.take_submission().and_then(|s| s.wayland_commit).as_deref(), Some("你好"));
 
         let mut e = Editor::new();
         e.change(Status::Active);
@@ -760,7 +736,10 @@ mod tests {
             }
             frame(&mut e, finish, 1.0, 2.0);
             assert!(e.closed);
-            assert_eq!(e.take_submission().as_deref(), (!cancel).then_some("你好"));
+            assert_eq!(
+                e.take_submission().and_then(|s| s.wayland_commit).as_deref(),
+                (!cancel).then_some("你好")
+            );
             assert!(e.draft.is_empty() && e.take_submission().is_none());
 
             // A held trigger must not leak into the game after dismissal.
@@ -792,7 +771,7 @@ mod tests {
         // Confirming now submits the preserved draft cleanly and retires the layer.
         assert!(step(&mut e, OskInput { rt: true, ..Default::default() }, 2.0));
         assert!(e.closed && e.label().is_none());
-        assert_eq!(e.take_submission().as_deref(), Some(expected.as_str()));
+        assert_eq!(e.take_submission().and_then(|s| s.wayland_commit).as_deref(), Some(expected.as_str()));
         assert_eq!(e.take_submission(), None);
     }
 
@@ -825,25 +804,82 @@ mod tests {
     }
 
     #[test]
-    fn inputplumber_key_mapping_covers_ascii_and_shifted_symbols() {
-        let ops = encode_inputplumber_text("Hi!").expect("ASCII text should encode");
-        assert_eq!(
-            ops,
-            vec![
-                ("Keyboard:KeyLeftShift", 1.0),
-                ("Keyboard:KeyH", 1.0),
-                ("Keyboard:KeyH", 0.0),
-                ("Keyboard:KeyLeftShift", 0.0),
-                ("Keyboard:KeyI", 1.0),
-                ("Keyboard:KeyI", 0.0),
-                ("Keyboard:KeyLeftShift", 1.0),
-                ("Keyboard:Key1", 1.0),
-                ("Keyboard:Key1", 0.0),
-                ("Keyboard:KeyLeftShift", 0.0),
-            ]
-        );
-        assert!(encode_inputplumber_text("").is_none());
-        assert!(encode_inputplumber_text("你好").is_none());
+    fn steamworks_modal_submit_cancel_and_floating_rect_avoidance() {
+        use osk::OverlayAction::{Backspace, Char, Hide, Submit};
+
+        // 1. Modal submit: prefill existing_text, enforce char_max, password masking, emit SteamworksTextReply.
+        let mut modal = Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-modal".into(),
+            pid: 99,
+            request_id: 42,
+            floating: false,
+            password: true,
+            multiline: false,
+            description: "输入密码".into(),
+            char_max: 6,
+            existing_text: "ab".into(),
+            rect: None,
+        });
+        assert!(modal.can_edit());
+        assert!(modal.is_password());
+        assert_eq!(modal.draft, "ab");
+        assert!(modal.apply_actions(&[Char('c'), Char('d'), Submit]));
+        let sub = modal.take_submission().expect("modal submit reply");
+        assert!(sub.wayland_commit.is_none());
+        assert!(sub.virtual_keyboard_commit.is_none());
+        let reply = sub.steamworks_reply.expect("steamworks reply");
+        assert_eq!(reply.token, "tok-modal");
+        assert_eq!(reply.request_id, 42);
+        assert_eq!(reply.app_id, 553420);
+        assert!(!reply.floating);
+        assert!(reply.submitted);
+        assert_eq!(reply.text, "abcd");
+
+        // 2. Modal cancel preserves original_text and emits submitted=false.
+        let mut cancel_modal = Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-cancel".into(),
+            pid: 99,
+            request_id: 43,
+            floating: false,
+            password: false,
+            multiline: false,
+            description: "角色名".into(),
+            char_max: 10,
+            existing_text: "原名".into(),
+            rect: None,
+        });
+        assert!(cancel_modal.apply_actions(&[Backspace, Char('新'), Hide]));
+        let cancel_sub = cancel_modal.take_submission().expect("modal cancel reply");
+        let cancel_reply = cancel_sub.steamworks_reply.expect("steamworks cancel reply");
+        assert!(!cancel_reply.submitted);
+        assert_eq!(cancel_reply.text, "原名");
+
+        // 3. Floating mode avoids lower-half game rect (docks at top) and emits FloatingGamepadTextInputDismissed.
+        let mut floating = Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-float".into(),
+            pid: 99,
+            request_id: 44,
+            floating: true,
+            password: false,
+            multiline: false,
+            description: String::new(),
+            char_max: 0,
+            existing_text: String::new(),
+            rect: Some((100, 820, 400, 60)),
+        });
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        floating.osk.avoid_rect = Some(Rect::from_min_size(pos2(100.0, 540.0), vec2(400.0, 40.0)));
+        assert!(osk::dock_at_top(&floating.osk, screen));
+        assert!(floating.try_enable_fallback(FALLBACK_WAIT_SECS, true));
+        assert!(floating.apply_actions(&[Char('H'), Char('i'), Submit]));
+        let float_sub = floating.take_submission().expect("floating submission");
+        assert_eq!(float_sub.virtual_keyboard_commit.as_deref(), Some("Hi"));
+        let float_reply = float_sub.steamworks_reply.expect("floating dismiss reply");
+        assert!(float_reply.floating);
+        assert_eq!(float_reply.request_id, 44);
     }
 
     #[test]
@@ -868,8 +904,11 @@ mod tests {
 
         assert!(e.apply_actions(&[Char('G'), Char('G'), Submit]));
         assert!(e.closed);
-        assert_eq!(e.take_confirmed_draft(), Some(("GG".into(), true)));
-        assert_eq!(e.take_confirmed_draft(), None);
+        let sub = e.take_submission().expect("fallback submission");
+        assert!(sub.wayland_commit.is_none());
+        assert_eq!(sub.virtual_keyboard_commit.as_deref(), Some("GG"));
+        assert!(sub.steamworks_reply.is_none());
+        assert_eq!(e.take_submission(), None);
 
         // Unsupported XWayland window enters fallback immediately when allowed.
         let mut u = Editor::new();
