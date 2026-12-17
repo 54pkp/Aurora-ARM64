@@ -1,10 +1,86 @@
-//! Read-only session evidence. No catalog fetches, file scans, or mutations.
-use super::{Place, BigPicture, Frame, Page, compact_row, heading, paint};
-use client::{Event, hub::Response, read_cache::ReadCache};
-use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+//! Interactive gamepad-friendly Big Picture Workshop screen:
+//! Browse, Subscribed, and Session History tabs, OSK search, item detail
+//! preview with required dependencies, and Subscribe / Unsubscribe / Sync actions.
+use super::super::{osk, steam_skin::SpPalette};
+use super::{BigPicture, Frame, Page, Place, button, compact_row, heading, paint};
+use client::{
+    Command, Event,
+    hub::{self, Response},
+    read_cache::ReadCache,
+};
+use egui::{Align2, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
-use model::{AppId, SteamId};
+use model::{AppId, SteamId, WorkshopEntry};
 use ui::{icons, widgets as w};
+
+const CATALOG_PAGE_SIZE: u64 = 30;
+const WORKSHOP_REQ_BASE: u64 = 1_000_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WorkshopTab {
+    #[default]
+    Browse,
+    Subscribed,
+    History,
+}
+
+impl WorkshopTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Browse => t!("Browse"),
+            Self::Subscribed => t!("Subscribed"),
+            Self::History => t!("History"),
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Browse => Self::Subscribed,
+            Self::Subscribed => Self::History,
+            Self::History => Self::Browse,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::Browse => Self::History,
+            Self::Subscribed => Self::Browse,
+            Self::History => Self::Subscribed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WorkshopSort {
+    #[default]
+    Popular,
+    Recent,
+    TopRated,
+    MostSubscribed,
+}
+
+impl WorkshopSort {
+    const ALL: [Self; 4] = [Self::Popular, Self::Recent, Self::TopRated, Self::MostSubscribed];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Popular => t!("Popular"),
+            Self::Recent => t!("Recent"),
+            Self::TopRated => t!("Top rated"),
+            Self::MostSubscribed => t!("Most subscribed"),
+        }
+    }
+
+    /// `(EPublishedFileQueryType, days)` pair matching Steam's Workshop API.
+    fn query(self) -> (u32, u32) {
+        match self {
+            Self::Popular => (3, 7),
+            Self::Recent => (1, 0),
+            Self::TopRated => (0, 0),
+            Self::MostSubscribed => (9, 0),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChangeError {
@@ -16,6 +92,8 @@ enum ChangeError {
 struct Record {
     app: AppId,
     title: String,
+    description: String,
+    size: u64,
     related: Vec<(u64, String)>,
     // A missing time_subscribed is not proof of an unsubscribe.
     detail_subscribed: bool,
@@ -97,6 +175,29 @@ pub(crate) struct History {
     list_anchor: Option<ListAnchor>,
     dependency: Option<DependencyLink>,
     restore_on_list: bool,
+    // Interactive catalog / search / action state (scoped to `catalog_app` and `owner`).
+    active_tab: WorkshopTab,
+    sort: WorkshopSort,
+    catalog_app: AppId,
+    search_text: String,
+    submitted_search: String,
+    search_osk_open: bool,
+    next_req: u64,
+    browse_page: u32,
+    browse_total: u64,
+    browse_items: Vec<WorkshopEntry>,
+    browse_req: u64,
+    browse_loading: bool,
+    browse_loaded: bool,
+    sub_page: u32,
+    sub_total: u64,
+    sub_items: Vec<WorkshopEntry>,
+    sub_req: u64,
+    sub_loading: bool,
+    sub_loaded: bool,
+    detail_requested: std::collections::HashSet<(AppId, u64)>,
+    confirm_unsubscribe: Option<(AppId, u64)>,
+    sync_in_flight: Option<AppId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +260,47 @@ fn format_detail_header(id: u64, state: &str, name: &str) -> String {
     if name.is_empty() { format!("#{id} · {state}") } else { format!("#{id} · {state}  {name}") }
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    if bytes >= GB {
+        format!("{:.2} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{} KB", bytes / KB)
+    } else if bytes > 0 {
+        format!("{bytes} B")
+    } else {
+        String::new()
+    }
+}
+
+fn clean_description(s: &str) -> String {
+    let clean: String = s
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(280)
+        .collect();
+    clean.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn catalog_page_count(total: u64) -> u32 {
+    if total == 0 {
+        1
+    } else {
+        total.div_ceil(CATALOG_PAGE_SIZE).min(u32::MAX as u64) as u32
+    }
+}
+
 fn adjacent_neighbor(ids: &[u64], id: u64) -> Option<u64> {
     let pos = ids.iter().position(|&x| x == id)?;
     ids.get(pos + 1).copied().or_else(|| pos.checked_sub(1).and_then(|i| ids.get(i).copied()))
@@ -190,10 +332,110 @@ impl History {
         self.language = language;
         for row in self.items.values_mut() {
             row.title.clear();
+            row.description.clear();
             for (_, name) in &mut row.related {
                 name.clear();
             }
         }
+        self.browse_loaded = false;
+        self.sub_loaded = false;
+        self.detail_requested.clear();
+    }
+
+    fn reset_catalog_for_app(&mut self, app: AppId) {
+        if self.catalog_app == app {
+            return;
+        }
+        self.catalog_app = app;
+        self.search_text.clear();
+        self.submitted_search.clear();
+        self.search_osk_open = false;
+        self.browse_page = 1;
+        self.browse_total = 0;
+        self.browse_items.clear();
+        self.browse_req = 0;
+        self.browse_loading = false;
+        self.browse_loaded = false;
+        self.sub_page = 1;
+        self.sub_total = 0;
+        self.sub_items.clear();
+        self.sub_req = 0;
+        self.sub_loading = false;
+        self.sub_loaded = false;
+        self.detail_requested.clear();
+        self.confirm_unsubscribe = None;
+    }
+
+    fn allocate_req(&mut self) -> u64 {
+        if self.next_req < WORKSHOP_REQ_BASE {
+            self.next_req = WORKSHOP_REQ_BASE;
+        }
+        self.next_req += 1;
+        self.next_req
+    }
+
+    fn build_query_command(&mut self, app: AppId, tab: WorkshopTab, language: &str) -> Option<Command> {
+        if app == 0 {
+            return None;
+        }
+        match tab {
+            WorkshopTab::Browse => {
+                let req = self.allocate_req();
+                self.browse_req = req;
+                self.browse_loading = true;
+                let (query_type, days) = self.sort.query();
+                let page = self.browse_page.max(1);
+                self.browse_page = page;
+                Some(Command::WorkshopQuery {
+                    request_id: req,
+                    language: language.to_owned(),
+                    app_id: app,
+                    query_type,
+                    page,
+                    search: self.submitted_search.clone(),
+                    days,
+                    tags: Vec::new(),
+                })
+            }
+            WorkshopTab::Subscribed => {
+                let req = self.allocate_req();
+                self.sub_req = req;
+                self.sub_loading = true;
+                let page = self.sub_page.max(1);
+                self.sub_page = page;
+                Some(Command::WorkshopQuery {
+                    request_id: req,
+                    language: language.to_owned(),
+                    app_id: app,
+                    query_type: client::workshop::WORKSHOP_QUERY_SUBSCRIBED,
+                    page,
+                    search: self.submitted_search.clone(),
+                    days: 0,
+                    tags: Vec::new(),
+                })
+            }
+            WorkshopTab::History => None,
+        }
+    }
+
+    fn catalog_entry(&self, app: AppId, id: u64) -> Option<&WorkshopEntry> {
+        if self.catalog_app != app || id == 0 {
+            return None;
+        }
+        self.sub_items
+            .iter()
+            .find(|e| e.id == id)
+            .or_else(|| self.browse_items.iter().find(|e| e.id == id))
+    }
+
+    fn is_subscribed_in_view(&self, app: AppId, id: u64) -> Option<bool> {
+        if let Some(sub) = self.detail(app, id).and_then(Record::subscription) {
+            return Some(sub);
+        }
+        if self.catalog_app == app && self.sub_items.iter().any(|e| e.id == id) {
+            return Some(true);
+        }
+        None
     }
 
     fn hide(&mut self, app: AppId, file: u64) {
@@ -271,6 +513,13 @@ impl History {
                 if !fresh_title.is_empty() {
                     row.title = fresh_title;
                 }
+                let fresh_desc = clean_description(&e.description);
+                if !fresh_desc.is_empty() {
+                    row.description = fresh_desc;
+                }
+                if e.size > 0 {
+                    row.size = e.size;
+                }
                 row.detail_failed = false;
                 row.detail_subscribed = item.subscribed;
                 for (cid, name) in &mut related {
@@ -303,6 +552,23 @@ impl History {
                 }
                 row.change = Some(sub);
                 row.change_error = None;
+                self.sub_loaded = false;
+                if self.confirm_unsubscribe.is_some_and(|(_, id)| id == *file_id) {
+                    self.confirm_unsubscribe = None;
+                }
+            }
+            Event::WorkshopResults { request_id, total, items } if *request_id != 0 => {
+                if *request_id == self.browse_req {
+                    self.browse_total = *total;
+                    self.browse_items = items.clone();
+                    self.browse_loading = false;
+                    self.browse_loaded = true;
+                } else if *request_id == self.sub_req {
+                    self.sub_total = *total;
+                    self.sub_items = items.clone();
+                    self.sub_loading = false;
+                    self.sub_loaded = true;
+                }
             }
             Event::WorkshopSubscribed { file_id, result: Err(_) }
             | Event::WorkshopUnsubscribed { file_id, result: Err(_) } if *file_id != 0 => {
@@ -322,6 +588,9 @@ impl History {
                 }
             }
             Event::WorkshopSync { app_id, result } if *app_id != 0 => {
+                if self.sync_in_flight == Some(*app_id) {
+                    self.sync_in_flight = None;
+                }
                 if result.is_err() {
                     self.errors.insert(*app_id, true);
                 } else {
@@ -412,7 +681,7 @@ impl History {
 
 fn caption(ui: &Ui, f: &Frame, y: &mut f32, text: &str) {
     let color = if f.is_steam_skin() {
-        Color32::from_rgb(0xb8, 0xbc, 0xbf)
+        SpPalette::GREYNEUTRAL_12
     } else {
         f.t.text_dim
     };
@@ -436,21 +705,24 @@ fn ws_row(
     }
     let s = f.s;
     let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+    if hit.focused {
+        bp.focus.hide_ring();
+    }
     let p = ui.painter();
     let r = paint::radius(4.0 * s);
     let (fill, ink, sub_ink, border) = if hit.focused {
         (
-            Color32::WHITE,
-            Color32::from_rgb(0x0e, 0x14, 0x1b),
-            Color32::from_rgb(0x23, 0x26, 0x2e),
-            Color32::WHITE,
+            SpPalette::FOCUS_BG,
+            SpPalette::FOCUS_INK,
+            SpPalette::GREYNEUTRAL_6,
+            SpPalette::FOCUS_BG,
         )
     } else {
         (
-            Color32::from_rgb(0x23, 0x26, 0x2e),
-            Color32::from_rgb(0xdc, 0xde, 0xdf),
-            Color32::from_rgb(0x8b, 0x92, 0x9a),
-            Color32::from_rgb(0x3d, 0x44, 0x50),
+            SpPalette::GREYNEUTRAL_6,
+            SpPalette::GREYNEUTRAL_12,
+            SpPalette::GREYNEUTRAL_11,
+            SpPalette::GREYNEUTRAL_8,
         )
     };
     p.rect_filled(rect, r, fill);
@@ -462,7 +734,7 @@ fn ws_row(
         Align2::LEFT_CENTER,
         icon,
         w::font(19.0 * s),
-        if hit.focused { ink } else { Color32::from_rgb(0x1a, 0x9f, 0xff) },
+        if hit.focused { ink } else { SpPalette::BLUE_8 },
     );
     let hint_w = if hint.is_empty() {
         0.0
@@ -518,6 +790,211 @@ fn finish_list(bp: &mut BigPicture, activated: Option<ListAnchor>, now: f64, hei
     height
 }
 
+fn draw_pill_row(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    x: f32,
+    rw: f32,
+    y: &mut f32,
+    items: &[(Id, Option<&str>, &str, paint::Kind)],
+) -> Option<usize> {
+    let s = f.s;
+    let gap = 12.0 * s;
+    let pill_h = 72.0 * s;
+    let mut cx = x;
+    let mut cy = *y;
+    let mut activated = None;
+    for (idx, (id, icon, label, kind)) in items.iter().enumerate() {
+        let wdt = paint::pill_width(ui, icon.is_some(), label, s);
+        if cx > x && cx + wdt > x + rw {
+            cx = x;
+            cy += pill_h + gap;
+        }
+        let (r, hit) = button(bp, ui, f, *id, pos2(cx, cy), 0.0, *icon, label, *kind, None);
+        if hit.activated {
+            activated = Some(idx);
+        }
+        cx += r.width() + gap;
+    }
+    *y = cy + pill_h + (14.0 * s).max(8.0);
+    activated
+}
+
+fn draw_search_bar(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    x: f32,
+    rw: f32,
+    y: &mut f32,
+    owner: SteamId,
+    app: AppId,
+    active: bool,
+) -> bool {
+    let s = f.s;
+    let row_h = (60.0 * s).max(44.0);
+    let can_clear = !bp.workshop.search_text.is_empty();
+    let clear_w = if can_clear {
+        paint::pill_width(ui, true, t!("Clear"), s) + 12.0 * s
+    } else {
+        0.0
+    };
+    let field_w = (rw - clear_w).max(160.0 * s);
+    let field = Rect::from_min_size(pos2(x, *y), vec2(field_w, row_h));
+    let search_id = Id::unique(("ws-search", owner, app));
+    let hit = bp.focus.item(ui, search_id, field, ui.clip_rect(), Place::Page);
+
+    let editing = bp.workshop.search_osk_open;
+    let p = ui.painter();
+    let r = paint::radius(if f.is_steam_skin() { 4.0 * s } else { 10.0 * s });
+    let (fill, border, icon_col) = if f.is_steam_skin() {
+        if hit.focused || editing {
+            (SpPalette::GREYNEUTRAL_7, SpPalette::FOCUS_BG, SpPalette::BLUE_8)
+        } else {
+            (SpPalette::GREYNEUTRAL_6, SpPalette::GREYNEUTRAL_8, SpPalette::GREYNEUTRAL_11)
+        }
+    } else if hit.focused || editing {
+        (f.t.panel, f.t.accent, f.t.accent)
+    } else {
+        (f.t.panel, f.t.line, f.t.text_dim)
+    };
+    if hit.focused && f.is_steam_skin() {
+        bp.focus.hide_ring();
+    } else if hit.focused {
+        bp.focus.ring_around(field, 10.0 * s);
+    }
+    p.rect_filled(field, r, fill);
+    p.rect_stroke(field, r, Stroke::new(if hit.focused || editing { 2.0 } else { 1.0 }, border), StrokeKind::Inside);
+    p.text(
+        pos2(field.left() + 18.0 * s, field.center().y),
+        Align2::LEFT_CENTER,
+        icons::SEARCH,
+        w::font(19.0 * s),
+        icon_col,
+    );
+    let inner = Rect::from_min_max(
+        pos2(field.left() + 48.0 * s, field.top() + 8.0 * s),
+        pos2(field.right() - 16.0 * s, field.bottom() - 8.0 * s),
+    );
+    let caret = if editing {
+        bp.osk.caret
+    } else {
+        bp.workshop.search_text.chars().count()
+    };
+    osk::paint_single_line_field(
+        p,
+        inner,
+        &bp.workshop.search_text,
+        t!("Search the Workshop"),
+        w::font_semibold(18.0 * s),
+        &f.t,
+        f.now,
+        editing,
+        caret,
+        editing && bp.osk.selected_all,
+    );
+
+    let mut submit = false;
+    if active && (hit.activated || (f.x && !editing)) {
+        bp.workshop.search_osk_open = !bp.workshop.search_osk_open;
+        if bp.workshop.search_osk_open {
+            bp.osk.field_rect = Some(field);
+            bp.osk.sync_target(search_id, &bp.workshop.search_text);
+            bp.osk.reset_focus();
+        }
+        ui.ctx().request_repaint();
+    }
+
+    if can_clear {
+        let clear_id = Id::unique(("ws-search-clear", owner, app));
+        let clear_at = pos2(field.right() + 12.0 * s, *y + (row_h - 72.0 * s) * 0.5);
+        let (_, clear_hit) = button(
+            bp,
+            ui,
+            f,
+            clear_id,
+            clear_at,
+            0.0,
+            Some(icons::TRASH),
+            t!("Clear"),
+            paint::Kind::Secondary,
+            None,
+        );
+        if clear_hit.activated && active {
+            bp.workshop.search_text.clear();
+            bp.workshop.submitted_search.clear();
+            bp.workshop.search_osk_open = false;
+            submit = true;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    if bp.workshop.search_osk_open {
+        bp.osk.field_rect = Some(field);
+        let (phys_edited, _) = osk::edit_physical_segment(
+            &mut bp.osk,
+            &mut bp.workshop.search_text,
+            ui.ctx(),
+            true,
+            false,
+            true,
+            false,
+        );
+        if phys_edited {
+            ui.ctx().request_repaint();
+        }
+        let actions = osk::draw_overlay(
+            &mut bp.osk,
+            ui,
+            &f.t,
+            s,
+            f.view,
+            f.now,
+            t!("Search"),
+            osk::OskInput::default(),
+        );
+        for action in actions {
+            ui.ctx().request_repaint();
+            let out = osk::apply_overlay_action(
+                &mut bp.osk,
+                &mut bp.workshop.search_text,
+                action,
+                Some(96),
+                false,
+            );
+            if out.copy {
+                ui.ctx().copy_text(bp.workshop.search_text.clone());
+            }
+            if out.cut {
+                osk::delete_before_caret(&mut bp.osk, &mut bp.workshop.search_text, false);
+            }
+            if out.request_paste {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            if out.submitted {
+                bp.workshop.search_osk_open = false;
+                submit = true;
+            } else if out.hide {
+                bp.workshop.search_osk_open = false;
+            }
+        }
+    }
+
+    *y += row_h + (14.0 * s).max(8.0);
+    submit
+}
+
+fn trigger_catalog_query(bp: &mut BigPicture, f: &mut Frame, app: AppId, tab: WorkshopTab) {
+    if f.app.state.link != client::Link::Online {
+        return;
+    }
+    let language = i18n::language().steam_name();
+    if let Some(cmd) = bp.workshop.build_query_command(app, tab, language) {
+        f.app.client.send(cmd);
+    }
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                    owner: SteamId, app: AppId, selected: Option<u64>) -> f32 {
     let viewer = super::super::identity::viewer(&f.app.state);
@@ -527,6 +1004,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         bp.back(f.now);
         return 0.0;
     }
+    bp.workshop.reset_catalog_for_app(app);
     let active = bp.active
         && ui.ctx().current_pass_index() == 0
         && ui.is_enabled()
@@ -535,31 +1013,73 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         && bp.quick_access.is_none()
         && !bp.focus.moved
         && super::super::handoff::focused(ui.ctx());
+    let online = f.app.state.link == client::Link::Online;
     let s = f.s;
     let (x, rw) = (f.view.left() + f.pad, f.view.width() - 2.0 * f.pad);
     let mut y = top + 20.0 * s;
-    heading(ui, f, &mut y, t!("Workshop activity"));
+    heading(ui, f, &mut y, t!("Workshop"));
     let row_h = (64.0 * s).max(44.0);
     let rect = |y| Rect::from_min_size(pos2(x, y), vec2(rw, row_h));
     let back_id = Id::unique(("ws-back", owner, app, selected));
     bp.preferred = Some(back_id);
-    if ws_row(bp, ui, f, back_id, rect(y),
-        icons::CARET_LEFT, t!("Back"), t!("Read only")).activated && active {
-        if selected.is_some()
-            && bp.workshop.list_anchor.is_some_and(|a| a.owner == owner && a.app == app)
-        {
-            bp.workshop.restore_on_list = true;
-        }
-        bp.back(f.now);
-        ui.ctx().request_repaint();
-        return 0.0;
-    }
-    y += row_h + (14.0 * s).max(8.0);
+
     if access == AccessState::Unauthenticated {
+        if ws_row(bp, ui, f, back_id, rect(y), icons::CARET_LEFT, t!("Back"), "").activated && active {
+            bp.back(f.now);
+            ui.ctx().request_repaint();
+            return 0.0;
+        }
+        y += row_h + (14.0 * s).max(8.0);
         caption(ui, f, &mut y, t!("Sign in to view Workshop activity."));
         return y - top + 24.0 * s;
     }
-    caption(ui, f, &mut y, t!("Partial session history. Subscriptions and installed files have not been rechecked."));
+
+    // Top action bar: Back + Sync now (+ Refresh on catalog tabs).
+    let syncing = bp.workshop.sync_in_flight == Some(app);
+    let sync_id = Id::unique(("ws-sync", owner, app, selected));
+    let sync_label = if syncing { t!("Syncing") } else { t!("Sync now") };
+    let sync_kind = if !online || syncing { paint::Kind::Muted } else { paint::Kind::Primary };
+    let refresh_id = Id::unique(("ws-refresh", owner, app, selected));
+    let mut toolbar = vec![
+        (back_id, Some(icons::CARET_LEFT), t!("Back"), paint::Kind::Secondary),
+        (sync_id, Some(icons::DOWNLOAD), sync_label, sync_kind),
+    ];
+    if selected.is_none() && bp.workshop.active_tab != WorkshopTab::History {
+        toolbar.push((
+            refresh_id,
+            Some(icons::REFRESH),
+            t!("Refresh"),
+            if online { paint::Kind::Secondary } else { paint::Kind::Muted },
+        ));
+    }
+    if let Some(idx) = draw_pill_row(bp, ui, f, x, rw, &mut y, &toolbar) && active {
+        match idx {
+            0 => {
+                bp.workshop.search_osk_open = false;
+                bp.workshop.confirm_unsubscribe = None;
+                if selected.is_some()
+                    && bp.workshop.list_anchor.is_some_and(|a| a.owner == owner && a.app == app)
+                {
+                    bp.workshop.restore_on_list = true;
+                }
+                bp.back(f.now);
+                ui.ctx().request_repaint();
+                return 0.0;
+            }
+            1 if online && !syncing => {
+                bp.workshop.sync_in_flight = Some(app);
+                f.app.client.send(Command::SyncWorkshop { app_id: app });
+                ui.ctx().request_repaint();
+            }
+            2 if online => {
+                let tab = bp.workshop.active_tab;
+                trigger_catalog_query(bp, f, app, tab);
+                ui.ctx().request_repaint();
+            }
+            _ => {}
+        }
+    }
+
     if let Some(notice) = connection_notice(&f.app.state.link) {
         caption(ui, f, &mut y, notice);
     }
@@ -568,16 +1088,151 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     {
         caption(ui, f, &mut y, t!("Last Workshop check failed."));
     }
+
     if let Some(id) = selected {
-        let dependency = bp.workshop.dependency_context(app, id);
+        bp.workshop.search_osk_open = false;
+        if online && bp.workshop.detail_requested.insert((app, id)) {
+            f.app.client.send(Command::Hub(hub::Request::Item {
+                file_id: id,
+                language: i18n::language().steam_name().to_owned(),
+            }));
+        }
+
+        let dependency = bp
+            .workshop
+            .dependency_context(app, id)
+            .map(|(parent, name)| (parent, name.to_owned()));
+        let catalog = bp.workshop.catalog_entry(app, id).cloned();
+        let detail = bp.workshop.detail(app, id);
+        let sub_state = bp.workshop.is_subscribed_in_view(app, id);
+        let status_label = match sub_state {
+            Some(true) => t!("Subscribed"),
+            Some(false) => t!("Unsubscribed"),
+            None => t!("Subscription unknown"),
+        };
+
+        let display_name = detail
+            .map(|item| {
+                item.display_title(dependency.as_ref().map_or("", |(_, name)| name.as_str()))
+                    .to_owned()
+            })
+            .filter(|n| !n.is_empty())
+            .or_else(|| catalog.as_ref().map(|c| title(&c.title)).filter(|n| !n.is_empty()))
+            .or_else(|| dependency.as_ref().map(|(_, name)| name.clone()).filter(|n| !n.is_empty()))
+            .unwrap_or_default();
+
+        let size_bytes = detail
+            .map(|d| d.size)
+            .filter(|&sz| sz > 0)
+            .or_else(|| catalog.as_ref().map(|c| c.size))
+            .unwrap_or(0);
+        let desc_text = detail
+            .map(|d| d.description.clone())
+            .filter(|d| !d.is_empty())
+            .or_else(|| catalog.as_ref().map(|c| clean_description(&c.description)))
+            .unwrap_or_default();
+
+        if detail.is_none() && catalog.is_none() && dependency.is_none() {
+            caption(ui, f, &mut y, if online { t!("Loading…") } else { t!("No cached Workshop records.") });
+            return y - top + 24.0 * s;
+        }
+
+        let mut header = format_detail_header(id, status_label, &display_name);
+        let size_str = format_bytes(size_bytes);
+        if !size_str.is_empty() {
+            header.push_str(&format!(" · {size_str}"));
+        }
+        caption(ui, f, &mut y, &header);
+
+        if !desc_text.is_empty() {
+            let desc_col = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_11 } else { f.t.text };
+            let r = paint::wrapped(
+                ui.painter(),
+                pos2(x, y),
+                &desc_text,
+                w::font(17.0 * s),
+                desc_col,
+                rw,
+                4,
+            );
+            y += r.height() + 14.0 * s;
+        }
+
+        // Subscribe / Cancel-default Unsubscribe action controls.
+        let confirming_unsub = bp.workshop.confirm_unsubscribe == Some((app, id));
+        if confirming_unsub {
+            let card_h = (128.0 * s).max(108.0);
+            let card = Rect::from_min_size(pos2(x, y), vec2(rw, card_h));
+            let p = ui.painter();
+            let rad = paint::radius(if f.is_steam_skin() { 4.0 * s } else { 12.0 * s });
+            let (bg, border, text_col) = if f.is_steam_skin() {
+                (SpPalette::GREYNEUTRAL_6, SpPalette::AMBER, SpPalette::HIGH_EMPHASIS)
+            } else {
+                (f.t.panel, f.t.danger, f.t.text)
+            };
+            p.rect_filled(card, rad, bg);
+            p.rect_stroke(card, rad, Stroke::new(1.5, border), StrokeKind::Inside);
+            let mut inner_y = card.top() + 14.0 * s;
+            let prompt_r = paint::wrapped(
+                p,
+                pos2(card.left() + 16.0 * s, inner_y),
+                t!("Unsubscribe from this Workshop item and remove its downloaded files?"),
+                w::font_semibold(17.0 * s),
+                text_col,
+                card.width() - 32.0 * s,
+                2,
+            );
+            inner_y += prompt_r.height() + 12.0 * s;
+            let cancel_id = Id::unique(("ws-unsub-cancel", owner, app, id));
+            let confirm_id = Id::unique(("ws-unsub-confirm", owner, app, id));
+            bp.preferred = Some(cancel_id);
+            let btns = [
+                (cancel_id, None, t!("Cancel"), paint::Kind::Secondary),
+                (confirm_id, Some(icons::TRASH), t!("Confirm unsubscribe"), paint::Kind::Danger),
+            ];
+            if let Some(choice) = draw_pill_row(bp, ui, f, card.left() + 16.0 * s, card.width() - 32.0 * s, &mut inner_y, &btns) && active {
+                bp.workshop.confirm_unsubscribe = None;
+                if choice == 1 && online {
+                    f.app.client.send(Command::UnsubscribeWorkshop { app_id: app, file_id: id });
+                }
+                ui.ctx().request_repaint();
+            }
+            y = card.bottom().max(inner_y) + 14.0 * s;
+        } else {
+            let sub_btn_id = Id::unique(("ws-toggle-sub", owner, app, id));
+            let (btn_icon, btn_label, btn_kind, is_unsub) = if sub_state == Some(true) {
+                (
+                    Some(icons::MINUS),
+                    t!("Unsubscribe"),
+                    if online { paint::Kind::Danger } else { paint::Kind::Muted },
+                    true,
+                )
+            } else {
+                (
+                    Some(icons::PLUS),
+                    t!("Subscribe"),
+                    if online { paint::Kind::Play } else { paint::Kind::Muted },
+                    false,
+                )
+            };
+            let actions = [(sub_btn_id, btn_icon, btn_label, btn_kind)];
+            if let Some(0) = draw_pill_row(bp, ui, f, x, rw, &mut y, &actions) && active && online {
+                if is_unsub {
+                    bp.workshop.confirm_unsubscribe = Some((app, id));
+                    bp.focus.current = Some(Id::unique(("ws-unsub-cancel", owner, app, id)));
+                    bp.focus.by_pointer = false;
+                } else {
+                    f.app.client.send(Command::WorkshopSubscribe { app_id: app, file_id: id });
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+
         if let Some(item) = bp.workshop.detail(app, id) {
-            let name = item.display_title(dependency.map_or("", |(_, name)| name));
-            let header = format_detail_header(id, item.status(), name);
             let change_err = item.change_error_notice();
             let download = (item.subscription() != Some(false)).then_some(item.download).flatten();
             let related = bp.workshop.related_rows(app, id);
             let missing_deps = bp.workshop.missing_dependency_count(app, id);
-            caption(ui, f, &mut y, &header);
             if let Some(err_notice) = change_err {
                 caption(ui, f, &mut y, err_notice);
             }
@@ -600,90 +1255,274 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                         &t!("Required items: {total} (all confirmed subscribed).", total = related.len()),
                     );
                 }
-            }
-            caption(ui, f, &mut y, t!("Known related items only. Missing dependencies cannot be verified."));
-            for (child, name, state) in related {
-                let bounds = rect(y);
-                let key = Id::unique(("ws-related", owner, app, id, child));
-                let row_text = format_detail_header(child, state, &name);
-                if f.is_steam_skin() {
-                    let hit = ws_row(bp, ui, f, key, bounds, icons::CUBE, &row_text, "");
+                for (child, name, state) in related {
+                    let bounds = rect(y);
+                    let key = Id::unique(("ws-related", owner, app, id, child));
+                    let row_text = format_detail_header(child, state, &name);
+                    let hit = ws_row(bp, ui, f, key, bounds, icons::CUBE, &row_text, state);
                     if hit.activated && active {
                         open_dependency(bp, DependencyLink { app, parent: id, child }, f.now);
                         return 0.0;
                     }
-                } else {
-                    let hit = bp.focus.item(ui, key, bounds, ui.clip_rect(), Place::Page);
-                    if hit.activated && active {
-                        open_dependency(bp, DependencyLink { app, parent: id, child }, f.now);
-                        return 0.0;
-                    }
-                    if hit.focused { bp.focus.ring_around(bounds, 8.0 * s); }
-                    paint::wrapped(ui.painter(), pos2(bounds.left() + 10.0 * s, y + 6.0 * s),
-                        &row_text, w::font(19.0 * s), f.t.accent,
-                        bounds.width() - 20.0 * s, 2);
+                    y += row_h + (8.0 * s).max(6.0);
                 }
-                y += row_h + (8.0 * s).max(6.0);
             }
-        } else if let Some((parent, name)) = dependency {
-            caption(ui, f, &mut y, &format_detail_header(id, t!("Subscription unknown"), name));
+        } else if let Some((parent, _)) = dependency {
             caption(ui, f, &mut y, &t!("Required by item #{parent}. No other details are cached.", parent = parent));
-        } else {
-            // Keep Back reachable on eviction but never echo a stale or foreign ID.
-            caption(ui, f, &mut y, t!("No cached Workshop records."));
         }
-    } else {
-        bp.workshop.dependency = None;
-        let ids = bp.workshop.listed_ids(app);
-        let returning = bp.workshop.restore_on_list || (bp.slide < 0.0 && bp.page_since == f.now);
-        let focused_vanished = bp.workshop.list_anchor.is_some_and(|a| {
-            a.owner == owner && a.app == app
-                && bp.focus.current == Some(item_row_id(owner, app, a.item))
-                && !ids.contains(&a.item)
-        });
-        let reveal_focus = returning || focused_vanished;
-        if reveal_focus {
-            bp.workshop.restore_on_list = false;
-            let target = resolve_list_target(owner, app, &ids, bp.workshop.list_anchor, back_id);
-            bp.focus.current = Some(target);
-            bp.focus.by_pointer = false;
-            bp.preferred = Some(target);
-        }
-        if ids.is_empty() { caption(ui, f, &mut y, t!("No cached Workshop records.")); }
-        let mut first_item = !reveal_focus;
-        let mut activated = None;
-        for &id in &ids {
-            let Some((label, hint)) = bp.workshop.detail(app, id).map(|item| {
-                (format_item_label(id, &item.title), item.summary())
-            }) else { continue };
-            let item_key = item_row_id(owner, app, id);
-            if first_item {
-                bp.preferred = Some(item_key);
-                first_item = false;
-            }
-            let bounds = rect(y);
-            let hit = ws_row(bp, ui, f, item_key, bounds, icons::CUBE, &label, hint);
-            if hit.focused || (hit.activated && active) {
-                let anchor = ListAnchor {
-                    owner,
-                    app,
-                    item: id,
-                    neighbor: adjacent_neighbor(&ids, id),
-                };
-                bp.workshop.list_anchor = Some(anchor);
-                // The row may still be visible at pos while target would scroll it away.
-                if reveal_focus {
-                    bp.scroller("page").reveal(y - top, y - top + bounds.height(), f.view.height(), 12.0 * s);
-                }
-                if hit.activated && active {
-                    activated = Some(anchor);
-                }
-            }
-            y += row_h + (10.0 * s).max(6.0);
-        }
-        return finish_list(bp, activated, f.now, y - top + 24.0 * s);
+        return y - top + 24.0 * s;
     }
-    y - top + 24.0 * s
+
+    // List view: clear detail-only transient state.
+    bp.workshop.dependency = None;
+    bp.workshop.confirm_unsubscribe = None;
+
+    // LT / RT cycle Browse / Subscribed / History when not typing in OSK.
+    if active && !bp.workshop.search_osk_open && f.lt != f.rt {
+        bp.workshop.active_tab = if f.rt {
+            bp.workshop.active_tab.next()
+        } else {
+            bp.workshop.active_tab.prev()
+        };
+        ui.ctx().request_repaint();
+    }
+
+    // Tab pills: Browse / Subscribed / History.
+    let tabs = [
+        (
+            Id::unique(("ws-tab-browse", owner, app)),
+            Some(icons::SEARCH),
+            WorkshopTab::Browse.label(),
+            if bp.workshop.active_tab == WorkshopTab::Browse { paint::Kind::Primary } else { paint::Kind::Secondary },
+        ),
+        (
+            Id::unique(("ws-tab-sub", owner, app)),
+            Some(icons::CHECK),
+            WorkshopTab::Subscribed.label(),
+            if bp.workshop.active_tab == WorkshopTab::Subscribed { paint::Kind::Primary } else { paint::Kind::Secondary },
+        ),
+        (
+            Id::unique(("ws-tab-history", owner, app)),
+            Some(icons::CLOCK),
+            WorkshopTab::History.label(),
+            if bp.workshop.active_tab == WorkshopTab::History { paint::Kind::Primary } else { paint::Kind::Secondary },
+        ),
+    ];
+    if let Some(tab_idx) = draw_pill_row(bp, ui, f, x, rw, &mut y, &tabs) && active {
+        let next = match tab_idx {
+            0 => WorkshopTab::Browse,
+            1 => WorkshopTab::Subscribed,
+            _ => WorkshopTab::History,
+        };
+        if bp.workshop.active_tab != next {
+            bp.workshop.active_tab = next;
+            bp.workshop.search_osk_open = false;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    match bp.workshop.active_tab {
+        WorkshopTab::Browse | WorkshopTab::Subscribed => {
+            let tab = bp.workshop.active_tab;
+            let submitted = draw_search_bar(bp, ui, f, x, rw, &mut y, owner, app, active);
+            if submitted {
+                bp.workshop.submitted_search = bp.workshop.search_text.trim().to_owned();
+                if tab == WorkshopTab::Browse {
+                    bp.workshop.browse_page = 1;
+                } else {
+                    bp.workshop.sub_page = 1;
+                }
+                trigger_catalog_query(bp, f, app, tab);
+            }
+
+            if tab == WorkshopTab::Browse {
+                let sort_pills: Vec<_> = WorkshopSort::ALL
+                    .iter()
+                    .map(|&sort| {
+                        (
+                            Id::unique(("ws-sort", owner, app, sort as u8)),
+                            None,
+                            sort.label(),
+                            if bp.workshop.sort == sort { paint::Kind::Primary } else { paint::Kind::Secondary },
+                        )
+                    })
+                    .collect();
+                if let Some(sort_idx) = draw_pill_row(bp, ui, f, x, rw, &mut y, &sort_pills) && active {
+                    let chosen = WorkshopSort::ALL[sort_idx];
+                    if bp.workshop.sort != chosen {
+                        bp.workshop.sort = chosen;
+                        bp.workshop.browse_page = 1;
+                        trigger_catalog_query(bp, f, app, WorkshopTab::Browse);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+
+            // Auto-fetch once when entering Browse or Subscribed online.
+            let needs_load = if tab == WorkshopTab::Browse {
+                !bp.workshop.browse_loaded && !bp.workshop.browse_loading
+            } else {
+                !bp.workshop.sub_loaded && !bp.workshop.sub_loading
+            };
+            if online && needs_load {
+                trigger_catalog_query(bp, f, app, tab);
+            }
+
+            let (loading, total, page_num, entries) = if tab == WorkshopTab::Browse {
+                (
+                    bp.workshop.browse_loading,
+                    bp.workshop.browse_total,
+                    bp.workshop.browse_page.max(1),
+                    bp.workshop.browse_items.clone(),
+                )
+            } else {
+                (
+                    bp.workshop.sub_loading,
+                    bp.workshop.sub_total,
+                    bp.workshop.sub_page.max(1),
+                    bp.workshop.sub_items.clone(),
+                )
+            };
+
+            if loading && entries.is_empty() {
+                caption(ui, f, &mut y, t!("Loading…"));
+            } else if entries.is_empty() {
+                let empty_msg = if tab == WorkshopTab::Subscribed {
+                    t!("You're not subscribed to any Workshop items for this game.")
+                } else {
+                    t!("This game has no Workshop items that match.")
+                };
+                caption(ui, f, &mut y, empty_msg);
+            } else {
+                let mut activated_id = None;
+                for entry in &entries {
+                    let clean_name = title(&entry.title);
+                    let label = format_item_label(entry.id, &clean_name);
+                    let size_str = format_bytes(entry.size);
+                    let hint = if let Some(sub) = bp.workshop.is_subscribed_in_view(app, entry.id) {
+                        if sub {
+                            if size_str.is_empty() {
+                                t!("Subscribed").to_owned()
+                            } else {
+                                format!("{} · {size_str}", t!("Subscribed"))
+                            }
+                        } else {
+                            size_str
+                        }
+                    } else {
+                        size_str
+                    };
+                    let row_id = Id::unique(("ws-cat", owner, app, tab as u8, entry.id));
+                    let bounds = rect(y);
+                    let hit = ws_row(bp, ui, f, row_id, bounds, icons::CUBE, &label, &hint);
+                    if hit.activated && active && !bp.workshop.search_osk_open {
+                        activated_id = Some(entry.id);
+                    }
+                    y += row_h + (10.0 * s).max(6.0);
+                }
+                if let Some(id) = activated_id {
+                    bp.open(Page::Workshop(owner, app, Some(id)), f.now);
+                    ui.ctx().request_repaint();
+                    return y - top + 24.0 * s;
+                }
+
+                let pages = catalog_page_count(total);
+                if pages > 1 {
+                    let page_text = t!("Page {page} of {pages}", page = page_num, pages = pages);
+                    caption(ui, f, &mut y, &page_text);
+                    let prev_id = Id::unique(("ws-page-prev", owner, app, tab as u8));
+                    let next_id = Id::unique(("ws-page-next", owner, app, tab as u8));
+                    let pager = [
+                        (
+                            prev_id,
+                            Some(icons::CARET_LEFT),
+                            t!("Previous"),
+                            if page_num > 1 && online { paint::Kind::Secondary } else { paint::Kind::Muted },
+                        ),
+                        (
+                            next_id,
+                            Some(icons::CARET_RIGHT),
+                            t!("Next"),
+                            if page_num < pages && online { paint::Kind::Secondary } else { paint::Kind::Muted },
+                        ),
+                    ];
+                    if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active && online {
+                        let next_page = if dir == 0 && page_num > 1 {
+                            Some(page_num - 1)
+                        } else if dir == 1 && page_num < pages {
+                            Some(page_num + 1)
+                        } else {
+                            None
+                        };
+                        if let Some(np) = next_page {
+                            if tab == WorkshopTab::Browse {
+                                bp.workshop.browse_page = np;
+                            } else {
+                                bp.workshop.sub_page = np;
+                            }
+                            trigger_catalog_query(bp, f, app, tab);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+            }
+            y - top + 24.0 * s
+        }
+        WorkshopTab::History => {
+            bp.workshop.search_osk_open = false;
+            caption(ui, f, &mut y, t!("Partial session history. Subscriptions and installed files have not been rechecked."));
+            let ids = bp.workshop.listed_ids(app);
+            let returning = bp.workshop.restore_on_list || (bp.slide < 0.0 && bp.page_since == f.now);
+            let focused_vanished = bp.workshop.list_anchor.is_some_and(|a| {
+                a.owner == owner && a.app == app
+                    && bp.focus.current == Some(item_row_id(owner, app, a.item))
+                    && !ids.contains(&a.item)
+            });
+            let reveal_focus = returning || focused_vanished;
+            if reveal_focus {
+                bp.workshop.restore_on_list = false;
+                let target = resolve_list_target(owner, app, &ids, bp.workshop.list_anchor, back_id);
+                bp.focus.current = Some(target);
+                bp.focus.by_pointer = false;
+                bp.preferred = Some(target);
+            }
+            if ids.is_empty() {
+                caption(ui, f, &mut y, t!("No cached Workshop records."));
+            }
+            let mut first_item = !reveal_focus;
+            let mut activated = None;
+            for &id in &ids {
+                let Some((label, hint)) = bp.workshop.detail(app, id).map(|item| {
+                    (format_item_label(id, &item.title), item.summary())
+                }) else { continue };
+                let item_key = item_row_id(owner, app, id);
+                if first_item {
+                    bp.preferred = Some(item_key);
+                    first_item = false;
+                }
+                let bounds = rect(y);
+                let hit = ws_row(bp, ui, f, item_key, bounds, icons::CUBE, &label, hint);
+                if hit.focused || (hit.activated && active) {
+                    let anchor = ListAnchor {
+                        owner,
+                        app,
+                        item: id,
+                        neighbor: adjacent_neighbor(&ids, id),
+                    };
+                    bp.workshop.list_anchor = Some(anchor);
+                    // The row may still be visible at pos while target would scroll it away.
+                    if reveal_focus {
+                        bp.scroller("page").reveal(y - top, y - top + bounds.height(), f.view.height(), 12.0 * s);
+                    }
+                    if hit.activated && active {
+                        activated = Some(anchor);
+                    }
+                }
+                y += row_h + (10.0 * s).max(6.0);
+            }
+            finish_list(bp, activated, f.now, y - top + 24.0 * s)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1270,5 +2109,81 @@ mod tests {
         }));
         assert_eq!(h.detail(11, 7).unwrap().title, "中文标题");
         assert_eq!(h.related_rows(11, 7)[0].1, "中文依赖");
+    }
+
+    #[test]
+    fn interactive_tabs_queries_results_and_formatting() {
+        assert_eq!(WorkshopTab::Browse.next(), WorkshopTab::Subscribed);
+        assert_eq!(WorkshopTab::Subscribed.next(), WorkshopTab::History);
+        assert_eq!(WorkshopTab::History.next(), WorkshopTab::Browse);
+        assert_eq!(WorkshopTab::Browse.prev(), WorkshopTab::History);
+
+        assert_eq!(WorkshopSort::Popular.query(), (3, 7));
+        assert_eq!(WorkshopSort::Recent.query(), (1, 0));
+        assert_eq!(WorkshopSort::TopRated.query(), (0, 0));
+        assert_eq!(WorkshopSort::MostSubscribed.query(), (9, 0));
+
+        assert_eq!(format_bytes(0), "");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MB");
+        assert_eq!(catalog_page_count(0), 1);
+        assert_eq!(catalog_page_count(30), 1);
+        assert_eq!(catalog_page_count(31), 2);
+        assert_eq!(clean_description(" \u{202e}Hello\n\tWorld "), "Hello World");
+
+        let mut h = History::default();
+        h.bind(41);
+        h.reset_catalog_for_app(620);
+        h.submitted_search = "portal".into();
+
+        // Browse tab emits standard query_type; Subscribed emits WORKSHOP_QUERY_SUBSCRIBED.
+        let browse_cmd = h.build_query_command(620, WorkshopTab::Browse, "english").unwrap();
+        let browse_req = match browse_cmd {
+            Command::WorkshopQuery { request_id, app_id, query_type, search, .. } => {
+                assert_eq!(app_id, 620);
+                assert_eq!(query_type, 3);
+                assert_eq!(search, "portal");
+                request_id
+            }
+            other => panic!("unexpected command: {other:?}"),
+        };
+        let sub_cmd = h.build_query_command(620, WorkshopTab::Subscribed, "english").unwrap();
+        let sub_req = match sub_cmd {
+            Command::WorkshopQuery { request_id, app_id, query_type, .. } => {
+                assert_eq!(app_id, 620);
+                assert_eq!(query_type, client::workshop::WORKSHOP_QUERY_SUBSCRIBED);
+                request_id
+            }
+            other => panic!("unexpected command: {other:?}"),
+        };
+        assert!(h.build_query_command(620, WorkshopTab::History, "english").is_none());
+
+        let sample = WorkshopEntry {
+            id: 777,
+            title: "Portal Co-op Map".into(),
+            preview: None,
+            description: "Fun test chamber".into(),
+            size: 4096,
+            subscriptions: 12,
+            favorited: 3,
+            updated: 99,
+            votes_up: 10,
+            votes_down: 1,
+            tags: vec![],
+        };
+        h.event(&Event::WorkshopResults { request_id: browse_req, total: 1, items: vec![sample.clone()] });
+        assert_eq!(h.browse_items.len(), 1);
+        assert!(!h.browse_loading && h.browse_loaded);
+
+        h.event(&Event::WorkshopResults { request_id: sub_req, total: 1, items: vec![sample] });
+        assert_eq!(h.sub_items.len(), 1);
+        assert_eq!(h.is_subscribed_in_view(620, 777), Some(true));
+
+        // Switching to another app resets catalog state cleanly.
+        h.reset_catalog_for_app(440);
+        assert!(h.browse_items.is_empty());
+        assert!(h.sub_items.is_empty());
+        assert!(h.submitted_search.is_empty());
     }
 }

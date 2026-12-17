@@ -130,9 +130,9 @@ pub(super) struct Queued {
     pub(super) chat: Option<crate::chat_delivery::Attempt>,
     social_order: Option<u64>,
     pub(super) cloud_review: Option<std::sync::Arc<()>>,
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(target_os = "linux")]
     issued: u64,
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(target_os = "linux")]
     friend_join: Option<(SteamId, SteamId)>,
 }
 impl Queued {
@@ -152,6 +152,8 @@ impl Queued {
             Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
             | Command::CancelLaunch { .. } | Command::StopGame { .. }
         ) { odin_stop::order() } else { 0 };
+        #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+        let issued = 0u64;
         Self {
             social_order: crate::chat_delivery::stamp(&command),
             command,
@@ -159,9 +161,9 @@ impl Queued {
             cloud_revision,
             chat: None,
             cloud_review: None,
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            #[cfg(target_os = "linux")]
             issued,
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            #[cfg(target_os = "linux")]
             friend_join: None,
         }
     }
@@ -2190,6 +2192,8 @@ struct Online {
     wishlist: wishlist_sync::Worker,
     /// Pipe that games with our steamclient DLL talk to.
     ipc: crate::ipc::Server,
+    /// Account + connection-epoch guard for friend game/lobby joins.
+    join_epoch: friend_join::JoinEpoch,
     /// Each running game's token on that pipe.
     launch_tokens: HashMap<AppId, String>,
     launch_layouts: HashMap<AppId, std::sync::Arc<tokio::sync::Mutex<crate::input_config::LaunchLayout>>>,
@@ -2662,6 +2666,8 @@ async fn online(
     let download_login = crate::download::held::ticket();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut join_login = odin_stop::order();
+    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+    let mut join_login = 0u64;
     let generation_events = login_events::LoginEvents::new(sink);
     let sink = &generation_events.events;
     let chat_sink = &generation_events.chat;
@@ -2748,6 +2754,13 @@ async fn online(
         review_scope: Default::default(),
         wishlist: Default::default(),
         ipc: ipc_server,
+        join_epoch: {
+            let mut epoch = friend_join::JoinEpoch::new(me);
+            if offline_start {
+                epoch.invalidate();
+            }
+            epoch
+        },
         launch_tokens: HashMap::new(),
         launch_layouts: HashMap::new(),
         pad_users: HashSet::new(),
@@ -3119,9 +3132,9 @@ async fn online(
 
     loop {
         let conn = st.conn.clone();
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(target_os = "linux")]
         let mut issued = 0;
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(target_os = "linux")]
         let mut join_scope = None;
         let mut cloud_revision = 0;
         let mut chat_attempt = None;
@@ -3150,7 +3163,7 @@ async fn online(
                 chat_attempt = item.chat;
                 social_order = item.social_order;
                 cloud_review = item.cloud_review;
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                #[cfg(target_os = "linux")]
                 { issued = item.issued; join_scope = item.friend_join; }
                 item.command
             }) {
@@ -3173,6 +3186,7 @@ async fn online(
                     if !matches!(c, Command::LogOut | Command::CancelLogin) {
                         *next_login = Some(c);
                     }
+                    st.join_epoch.on_account_switch(0);
                     st.record_active_unconnected_play();
                     st.refresh_token.clear();
                     offline::clear_ephemeral(st.me);
@@ -3201,19 +3215,20 @@ async fn online(
                         let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
                         chat_window.disconnect(chat_sink);
                         chat_window = crate::chat_delivery::Window::new();
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        #[cfg(target_os = "linux")]
                         { join_login = 0; }
                         let (tx, rx) = st.drop_connection(sink, Link::Offline);
                         events = rx;
                         quiet_tx = Some(tx);
                     } else {
                         st.handoffs.invalidate();
+                        st.join_epoch.invalidate();
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         st.steam_exit.invalidate();
                         st.set_link(Link::Offline, sink);
                     }
                 }
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                #[cfg(target_os = "linux")]
                 Some(ref cmd) if join_scope.is_some_and(|scope|
                     !friend_join::allow_launch(&st, cmd, scope, join_login, issued, sink)) => continue,
                 Some(ref cmd) if st.inventory_writes.rejects(cmd, st.link, st.wallet_currency) => continue,
@@ -3222,11 +3237,14 @@ async fn online(
                     let _ = set_persona(&conn, s);
                 }
                 Some(Command::JoinRunningGame { app_id, friend, connect }) => {
-                    if !friend_join::allow_direct_join_running(&st, app_id, friend, &connect) {
+                    let Some(token) = st.join_epoch.issue_token(friend, app_id, connect) else {
+                        continue;
+                    };
+                    if !friend_join::allow_direct_join_running(&st, &token) {
                         continue;
                     }
-                    let lobby = lobby_of(&connect);
-                    st.ipc.push(app_id, crate::ipc::protocol::GameEvent::JoinRequested { lobby, friend, connect });
+                    let lobby = lobby_of(&token.connect);
+                    st.ipc.push(token.app_id, crate::ipc::protocol::GameEvent::JoinRequested { lobby, friend: token.friend, connect: token.connect });
                 }
                 Some(Command::TextInputReply { token, request_id, app_id, floating, submitted, text }) => {
                     let result = crate::ingame::TextInputResult {
@@ -4803,6 +4821,8 @@ async fn online(
                         chat_window = crate::chat_delivery::Window::new();
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         { join_login = odin_stop::order(); }
+                        #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+                        { join_login = join_login.wrapping_add(1).max(1); }
                         st.reconnected(c, info, sink);
                         st.pump(sink, &dl_tx);
                     }
@@ -5681,7 +5701,7 @@ impl Online {
     }
 
     fn unsubscribe(&self, app_id: AppId, file_id: u64, sink: &Sink) {
-        let (conn, sink) = (self.conn.clone(), sink.clone());
+        let (conn, sink, root) = (self.conn.clone(), sink.clone(), self.steam_root.clone());
         tokio::spawn(async move {
             let r: Result<CPublishedFileUnsubscribeResponse, _> = conn
                 .call(
@@ -5689,15 +5709,63 @@ impl Online {
                     &CPublishedFileUnsubscribeRequest { publishedfileid: Some(file_id), list_type: Some(1), appid: Some(app_id as i32), notify_client: Some(true) },
                 )
                 .await;
+            if r.is_ok() {
+                let library = tokio::task::spawn_blocking(move || {
+                    local::load(root)
+                        .ok()
+                        .and_then(|l| l.games.into_iter().find(|g| g.app_id == app_id))
+                        .map(|g| g.library)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(library) = library {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(e) = crate::workshop::prune_unsubscribed_item(&library, app_id, file_id) {
+                            tracing::warn!("workshop {app_id}/{file_id}: refused to prune unsubscribed files: {e}");
+                        }
+                    })
+                    .await;
+                }
+            }
             sink(Event::WorkshopUnsubscribed { file_id, result: r.map(|_| ()).map_err(|e| e.to_string()) });
         });
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn workshop_query(&self, request_id: u64, language: String, app_id: AppId, query_type: u32, page: u32, search: String, days: u32, tags: Vec<String>, sink: &Sink) {
-        let (conn, sink) = (self.conn.clone(), sink.clone());
+        let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
         tokio::spawn(async move {
+            if crate::workshop::is_subscribed_query(query_type) {
+                let req = CPublishedFileGetUserFilesRequest {
+                    steamid: Some(me),
+                    appid: Some(app_id),
+                    page: Some(page.max(1)),
+                    numperpage: Some(30),
+                    r#type: Some("mysubscriptions".into()),
+                    ids_only: Some(false),
+                    return_previews: Some(true),
+                    return_short_description: Some(true),
+                    return_vote_data: Some(true),
+                    return_tags: Some(true),
+                    language: Some(crate::hub::language_id(&language)),
+                    ..Default::default()
+                };
+                match conn.call::<_, CPublishedFileGetUserFilesResponse>("PublishedFile.GetUserFiles#1", &req).await {
+                    Ok(r) => {
+                        let raw_items: Vec<model::WorkshopEntry> = r
+                            .publishedfiledetails
+                            .iter()
+                            .filter(|d| d.result() == 1 && !d.banned())
+                            .map(workshop_entry_from_detail)
+                            .collect();
+                        let (items, total) = filter_subscribed_workshop_entries(raw_items, r.total() as u64, &search);
+                        sink(Event::WorkshopResults { request_id, total, items });
+                    }
+                    Err(e) => sink(Event::StoreError(e.to_string())),
+                }
+                return;
+            }
             let req = CPublishedFileQueryFilesRequest {
                 query_type: Some(if search.trim().is_empty() { query_type } else { 12 }),
                 page: Some(page.max(1)),
@@ -5720,19 +5788,7 @@ impl Online {
                     let items = r
                         .publishedfiledetails
                         .iter()
-                        .map(|d| model::WorkshopEntry {
-                            id: d.publishedfileid(),
-                            title: d.title().to_string(),
-                            preview: Some(d.preview_url().to_string()).filter(|p| !p.is_empty()),
-                            description: d.short_description().to_string(),
-                            size: d.file_size(),
-                            subscriptions: d.subscriptions() as u64,
-                            favorited: d.favorited() as u64,
-                            updated: d.time_updated() as u64,
-                            votes_up: d.vote_data.as_ref().map(|v| v.votes_up()).unwrap_or(0),
-                            votes_down: d.vote_data.as_ref().map(|v| v.votes_down()).unwrap_or(0),
-                            tags: d.tags.iter().filter(|t| !t.adminonly()).map(|t| t.tag().to_string()).filter(|t| !t.is_empty()).collect(),
-                        })
+                        .map(workshop_entry_from_detail)
                         .collect();
                     sink(Event::WorkshopResults { request_id, total: r.total() as u64, items });
                 }
@@ -7413,6 +7469,7 @@ impl Online {
         let _ = self.conn_tx.send(self.conn.clone());
         self.generation += 1;
         self.handoffs.invalidate();
+        self.join_epoch.invalidate();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.steam_exit.invalidate();
         self.probing = false;
@@ -7440,6 +7497,7 @@ impl Online {
         let _ = self.conn_tx.send(self.conn.clone());
         self.generation += 1;
         self.handoffs.invalidate();
+        self.join_epoch.on_reconnect(self.me);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.steam_exit.invalidate();
         self.last_rx = std::time::Instant::now();
@@ -7994,6 +8052,49 @@ fn logon_id() -> u32 {
     })
 }
 
+fn workshop_entry_from_detail(d: &PublishedFileDetails) -> model::WorkshopEntry {
+    model::WorkshopEntry {
+        id: d.publishedfileid(),
+        title: d.title().to_string(),
+        preview: Some(d.preview_url().to_string()).filter(|p| !p.is_empty()),
+        description: d.short_description().to_string(),
+        size: d.file_size(),
+        subscriptions: d.subscriptions() as u64,
+        favorited: d.favorited() as u64,
+        updated: d.time_updated() as u64,
+        votes_up: d.vote_data.as_ref().map(|v| v.votes_up()).unwrap_or(0),
+        votes_down: d.vote_data.as_ref().map(|v| v.votes_down()).unwrap_or(0),
+        tags: d
+            .tags
+            .iter()
+            .filter(|t| !t.adminonly())
+            .map(|t| t.tag().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+    }
+}
+
+fn filter_subscribed_workshop_entries(
+    items: Vec<model::WorkshopEntry>,
+    server_total: u64,
+    search: &str,
+) -> (Vec<model::WorkshopEntry>, u64) {
+    let needle = search.trim().to_lowercase();
+    if needle.is_empty() {
+        return (items, server_total);
+    }
+    let filtered: Vec<model::WorkshopEntry> = items
+        .into_iter()
+        .filter(|it| {
+            it.title.to_lowercase().contains(&needle)
+                || it.description.to_lowercase().contains(&needle)
+                || it.id.to_string().contains(&needle)
+        })
+        .collect();
+    let count = filtered.len() as u64;
+    (filtered, count)
+}
+
 /// Workshop downloads for a game, if it's installed (found in the Steam libraries).
 async fn sync_installed(
     conn: Connection,
@@ -8246,4 +8347,54 @@ async fn fetch_points_balance(conn: &net::Connection, refresh_token: &str, me: S
         .and_then(|p| p.as_u64().or_else(|| p.as_str().and_then(|s| s.parse().ok())))
         .ok_or_else(|| "Steam didn't return a points balance".to_string())?;
     Ok(pts)
+}
+
+#[cfg(test)]
+mod workshop_query_tests {
+    use super::*;
+
+    fn sample_entry(id: u64, title: &str, description: &str) -> model::WorkshopEntry {
+        model::WorkshopEntry {
+            id,
+            title: title.into(),
+            preview: None,
+            description: description.into(),
+            size: 1024,
+            subscriptions: 10,
+            favorited: 2,
+            updated: 100,
+            votes_up: 5,
+            votes_down: 0,
+            tags: vec![],
+        }
+    }
+
+    #[test]
+    fn subscribed_query_sentinel_and_search_filter_behave_cleanly() {
+        assert!(crate::workshop::is_subscribed_query(crate::workshop::WORKSHOP_QUERY_SUBSCRIBED));
+        assert!(!crate::workshop::is_subscribed_query(3));
+
+        let entries = vec![
+            sample_entry(101, "Portal HD Textures", "Crisp 4K pack"),
+            sample_entry(202, "Co-op Chamber", "Two-player puzzle map"),
+        ];
+        // Empty search preserves server_total (e.g. paginated total > page size).
+        let (all, total) = filter_subscribed_workshop_entries(entries.clone(), 42, "   ");
+        assert_eq!(all.len(), 2);
+        assert_eq!(total, 42);
+
+        // Case-insensitive title/description/id matching.
+        let (by_title, total_t) = filter_subscribed_workshop_entries(entries.clone(), 42, "portal");
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].id, 101);
+        assert_eq!(total_t, 1);
+
+        let (by_desc, _) = filter_subscribed_workshop_entries(entries.clone(), 42, "PUZZLE");
+        assert_eq!(by_desc.len(), 1);
+        assert_eq!(by_desc[0].id, 202);
+
+        let (by_id, _) = filter_subscribed_workshop_entries(entries, 42, "202");
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(by_id[0].id, 202);
+    }
 }

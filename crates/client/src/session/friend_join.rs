@@ -2,7 +2,7 @@
 //! Never fall back from an in-game request to starting another copy.
 use super::*;
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(target_os = "linux")]
 const UNAVAILABLE: &str = "Unable to join. Check your friend's game and try again.";
 
 static EPOCH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -12,7 +12,6 @@ fn next_epoch() -> u64 {
 }
 
 /// Account + connection-epoch token bound to a single pending game/lobby join.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingJoinToken {
     pub(crate) account: SteamId,
@@ -25,14 +24,12 @@ pub(crate) struct PendingJoinToken {
 /// Tracks the active logged-in account and connection epoch so any pending
 /// lobby invite or join token issued before a disconnect, reconnect, or
 /// account switch is strictly invalidated.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct JoinEpoch {
     account: SteamId,
     epoch: u64,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl JoinEpoch {
     pub(crate) fn new(account: SteamId) -> Self {
         let epoch = if account != 0 { next_epoch() } else { 0 };
@@ -97,23 +94,21 @@ impl JoinEpoch {
     }
 }
 
-/// Validate a direct `Command::JoinRunningGame` so stale, offline,
-/// cross-account, or mismatched-lobby requests never reach IPC.
+/// Validate a direct `Command::JoinRunningGame` through the active `JoinEpoch`
+/// and `PendingJoinToken` so stale, offline, cross-account, or mismatched-lobby
+/// requests never reach IPC.
 pub(super) fn allow_direct_join_running(
     st: &Online,
-    app_id: AppId,
-    friend: SteamId,
-    connect: &str,
+    token: &PendingJoinToken,
 ) -> bool {
-    st.link == Link::Online
-        && st.me != 0
-        && friend != st.me
-        && connect.len() < 256
-        && st.playing == Some(app_id)
-        && st.running.contains_key(&app_id)
-        && !st.pending_play.contains(&app_id)
-        && st.friends.get(&friend) == Some(&Relationship::Friend)
-        && valid_presence(st.personas.get(&friend), friend, app_id, connect)
+    st.join_epoch.validate_token(
+        token,
+        st.link == Link::Online,
+        st.friends.get(&token.friend).copied(),
+        st.personas.get(&token.friend),
+    ) && st.playing == Some(token.app_id)
+        && st.running.contains_key(&token.app_id)
+        && !st.pending_play.contains(&token.app_id)
 }
 
 /// Validate an outgoing `Command::InviteToLobby` against the live online
@@ -159,7 +154,7 @@ pub(super) fn valid_presence(
 
 // Only true for a fresh cold start. The ordinary launch branch still owns
 // validation, cloud policy, conflicts and cancellation.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(target_os = "linux")]
 pub(super) fn allow_launch(
     st: &Online,
     cmd: &Command,
@@ -180,10 +175,17 @@ pub(super) fn allow_launch(
         } if *target == friend => (*app_id, connect, true),
         _ => return false,
     };
-    let valid = st.link == Link::Online
-        && friend != owner
-        && st.friends.get(&friend) == Some(&Relationship::Friend)
-        && valid_presence(st.personas.get(&friend), friend, id, connect);
+    let valid = st
+        .join_epoch
+        .issue_token(friend, id, connect.as_str())
+        .is_some_and(|token| {
+            st.join_epoch.validate_token(
+                &token,
+                st.link == Link::Online,
+                st.friends.get(&friend).copied(),
+                st.personas.get(&friend),
+            )
+        });
     if valid
         && !running
         && st.playing.is_none()
@@ -193,16 +195,25 @@ pub(super) fn allow_launch(
     {
         return true;
     }
+    let accepts_join = {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            st.stop_routes
+                .get(&id)
+                .is_some_and(|gate| gate.accepts_join(issued))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            true
+        }
+    };
     if valid
         && running
         && connect.len() < 256
         && st.playing == Some(id)
         && st.running.contains_key(&id)
         && !st.pending_play.contains(&id)
-        && st
-            .stop_routes
-            .get(&id)
-            .is_some_and(|gate| gate.accepts_join(issued))
+        && accepts_join
         && st
             .stop_flags
             .get(&id)
@@ -345,5 +356,27 @@ mod tests {
         assert!(!epoch.validate_token(&token, true, Some(Relationship::None), Some(&p)));
         assert!(!epoch.validate_token(&token, true, None, Some(&p)));
         assert!(epoch.validate_token(&token, true, Some(Relationship::Friend), Some(&p)));
+    }
+
+    #[test]
+    fn join_epoch_zero_account_and_logout_switch_block_tokens() {
+        let zero = JoinEpoch::new(0);
+        assert!(zero.issue_token(31, 7, "+connect_lobby 5").is_none());
+
+        let mut active = JoinEpoch::new(100);
+        let tok = active.issue_token(31, 7, "+connect_lobby 5").unwrap();
+        let p = Persona {
+            steam_id: 31,
+            game_app_id: Some(7),
+            state: PersonaState::Online,
+            lobby: Some(5),
+            ..Default::default()
+        };
+        assert!(active.validate_token(&tok, true, Some(Relationship::Friend), Some(&p)));
+
+        // Logout clears account and epoch; old token and new token issuance both fail.
+        active.on_account_switch(0);
+        assert!(!active.validate_token(&tok, true, Some(Relationship::Friend), Some(&p)));
+        assert!(active.issue_token(31, 7, "+connect_lobby 5").is_none());
     }
 }
