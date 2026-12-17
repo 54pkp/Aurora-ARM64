@@ -9,8 +9,8 @@ use super::menu::{
 use super::nav_sound::{self, Cue};
 use super::steam_skin_panels::{self, SteamSkinPalette};
 use super::steam_skin_widgets;
-use super::system::color_adjust::{
-    ColorPreset, DisplayColorEngine, MAX_TEMPERATURE_K, MAX_VIBRANCY, MIN_TEMPERATURE_K, MIN_VIBRANCY,
+use super::color_pass::{
+    ColorPreset, DISPLAY_TEMP_STEPS_K, DisplayColorEngine, VIBRANCY_MAX, VIBRANCY_MIN,
 };
 use super::system::display_ergonomics::{HDR_NIGHT_MODE_BYPASS_NOTICE, NightModeConfig};
 use super::system::recording::RecordingManager;
@@ -330,7 +330,6 @@ pub struct QuickAccess {
     controls: host_controls::Panel,
     perf_profile: perf_profile::Panel,
     perf_status: perf_status::Panel,
-    recording: RecordingManager,
     recording_notice: Option<String>,
     opened: f64,
     closing: Option<f64>,
@@ -391,7 +390,6 @@ impl QuickAccess {
             controls: host_controls::Panel::default(),
             perf_profile: perf_profile::Panel::default(),
             perf_status: perf_status::Panel::default(),
-            recording: RecordingManager::load_or_default(),
             recording_notice: None,
             opened: now,
             closing: None,
@@ -1041,7 +1039,6 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                     steam_skin,
                     &palette,
                     &mut drawer.night_mode,
-                    &mut drawer.recording,
                     &mut drawer.recording_notice,
                 )
             }
@@ -1962,7 +1959,6 @@ fn system_rows(
     steam_skin: bool,
     palette: &SteamSkinPalette,
     night_mode: &mut NightModeConfig,
-    recording: &mut RecordingManager,
     recording_notice: &mut Option<String>,
 ) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -2000,12 +1996,21 @@ fn system_rows(
     let now_unix_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    if recording.is_recording() {
-        let elapsed = recording.elapsed_secs(now_unix_secs);
+    let (is_recording, elapsed) = {
+        let mgr = RecordingManager::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (mgr.is_recording(), mgr.elapsed_secs(now_unix_secs))
+    };
+    if is_recording {
         let badge = format!("{} · {}:{:02}", t!("Recording active"), elapsed / 60, elapsed % 60);
         if qa_button(rows, qa_id("recording-toggle"), icons::STOP, t!("Stop recording"), &badge, true) {
             play_sound(bp, f, Cue::Confirm);
-            match recording.stop_and_save() {
+            let res = RecordingManager::global()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stop_and_save();
+            match res {
                 Ok(_) => *recording_notice = None,
                 Err(err) => *recording_notice = Some(err.to_owned()),
             }
@@ -2013,7 +2018,11 @@ fn system_rows(
         }
     } else if qa_button(rows, qa_id("recording-toggle"), icons::PLAY, t!("Start recording"), "", false) {
         play_sound(bp, f, Cue::Confirm);
-        match recording.start_manual(f.app.state.playing, now_unix_secs) {
+        let res = RecordingManager::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .start_manual(f.app.state.playing, now_unix_secs);
+        match res {
             Ok(()) => *recording_notice = None,
             Err(err) => *recording_notice = Some(err.to_owned()),
         }
@@ -2021,7 +2030,11 @@ fn system_rows(
     }
     if qa_button(rows, qa_id("recording-save-30s"), icons::DOWNLOAD, t!("Save 30s clip"), "", false) {
         play_sound(bp, f, Cue::Confirm);
-        match recording.save_recent_clip(30, f.app.state.playing) {
+        let res = RecordingManager::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .save_recent_clip(30, f.app.state.playing);
+        match res {
             Ok(_) => *recording_notice = None,
             Err(err) => *recording_notice = Some(err.to_owned()),
         }
@@ -2033,7 +2046,9 @@ fn system_rows(
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));
     let hdr_active = hdr_env_active();
-    let nm_eval = night_mode.evaluate(0, hdr_active);
+    let minute_of_day = super::system::parse_hm_to_minute_of_day(&bp.sys_status.clock)
+        .unwrap_or_else(super::system::local_minute_of_day);
+    let nm_eval = night_mode.evaluate(minute_of_day, hdr_active);
     if toggle_row(
         rows,
         steam_skin,
@@ -2046,6 +2061,13 @@ fn system_rows(
         toggle_night_mode(night_mode);
         let cfg = *night_mode;
         rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+        let color_settings = rows
+            .ui
+            .ctx()
+            .data(|d| d.get_temp::<DisplayColorEngine>(Id::unique("aurora_display_color_engine")))
+            .map(|e| e.settings)
+            .unwrap_or_else(|| bp.settings.color_settings());
+        settings::persist_display_color_parts(color_settings, cfg);
         play_sound(bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
@@ -2061,6 +2083,13 @@ fn system_rows(
         night_mode.use_schedule = !night_mode.use_schedule;
         let cfg = *night_mode;
         rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+        let color_settings = rows
+            .ui
+            .ctx()
+            .data(|d| d.get_temp::<DisplayColorEngine>(Id::unique("aurora_display_color_engine")))
+            .map(|e| e.settings)
+            .unwrap_or_else(|| bp.settings.color_settings());
+        settings::persist_display_color_parts(color_settings, cfg);
         play_sound(bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
@@ -2421,7 +2450,7 @@ fn performance_rows(
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));
     display_color.hdr_guard.hdr_active = hdr_env_active();
-    let color_out = display_color.evaluate();
+    let hdr_notice = display_color.hdr_guard.localized_notice();
     let preset_label = if is_zh_cn() {
         display_color.settings.preset.label_zh()
     } else {
@@ -2441,6 +2470,12 @@ fn performance_rows(
             display_color.settings.apply_preset(next);
             let eng = *display_color;
             rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
+            let nm = rows
+                .ui
+                .ctx()
+                .data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config")))
+                .unwrap_or_else(|| bp.settings.night_mode_config());
+            settings::persist_display_color_parts(eng.settings, nm);
             play_sound(bp, f, Cue::Confirm);
             rows.ui.ctx().request_repaint();
         }
@@ -2448,7 +2483,7 @@ fn performance_rows(
     let s_cfg = display_color.settings.sanitized();
     // 16 notches: 0.50x .. 2.00x in 0.10x increments.
     let vib_notches = 16usize;
-    let vib_idx = (((s_cfg.vibrancy - MIN_VIBRANCY) / (MAX_VIBRANCY - MIN_VIBRANCY)) * (vib_notches - 1) as f32)
+    let vib_idx = (((s_cfg.vibrancy - VIBRANCY_MIN) / (VIBRANCY_MAX - VIBRANCY_MIN)) * (vib_notches - 1) as f32)
         .round()
         .clamp(0.0, (vib_notches - 1) as f32) as usize;
     let vib_text = format!("{:.2}x", s_cfg.vibrancy);
@@ -2462,20 +2497,27 @@ fn performance_rows(
         vib_notches,
         vib_idx,
     ) {
-        let next_vib = MIN_VIBRANCY + (MAX_VIBRANCY - MIN_VIBRANCY) * (next_idx as f32 / (vib_notches - 1) as f32);
+        let next_vib = VIBRANCY_MIN + (VIBRANCY_MAX - VIBRANCY_MIN) * (next_idx as f32 / (vib_notches - 1) as f32);
         display_color.settings.set_vibrancy(next_vib);
         let eng = *display_color;
         rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
+        let nm = rows
+            .ui
+            .ctx()
+            .data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config")))
+            .unwrap_or_else(|| bp.settings.night_mode_config());
+        settings::persist_display_color_parts(eng.settings, nm);
         play_sound(bp, f, Cue::FocusMove);
         rows.ui.ctx().request_repaint();
     }
-    // 12 notches: 3500K .. 9000K in 500K increments.
-    let temp_notches = 12usize;
-    let temp_span = (MAX_TEMPERATURE_K - MIN_TEMPERATURE_K) as f32;
-    let temp_idx = (((s_cfg.temperature_k.saturating_sub(MIN_TEMPERATURE_K)) as f32 / temp_span)
-        * (temp_notches - 1) as f32)
-        .round()
-        .clamp(0.0, (temp_notches - 1) as f32) as usize;
+    // 14 notches aligned with Settings: 2700K .. 9300K.
+    let temp_notches = DISPLAY_TEMP_STEPS_K.len();
+    let temp_idx = DISPLAY_TEMP_STEPS_K
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &t)| t.abs_diff(s_cfg.temperature_k))
+        .map(|(i, _)| i)
+        .unwrap_or(7);
     let temp_text = format!("{}K", s_cfg.temperature_k);
     if let Some(next_idx) = qa_notch_slider(
         rows,
@@ -2487,20 +2529,21 @@ fn performance_rows(
         temp_notches,
         temp_idx,
     ) {
-        let next_temp = MIN_TEMPERATURE_K
-            + ((temp_span * (next_idx as f32 / (temp_notches - 1) as f32)).round() as u32);
+        let next_temp = DISPLAY_TEMP_STEPS_K[next_idx.min(temp_notches - 1)];
         display_color.settings.set_temperature_k(next_temp);
         let eng = *display_color;
         rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
+        let nm = rows
+            .ui
+            .ctx()
+            .data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config")))
+            .unwrap_or_else(|| bp.settings.night_mode_config());
+        settings::persist_display_color_parts(eng.settings, nm);
         play_sound(bp, f, Cue::FocusMove);
         rows.ui.ctx().request_repaint();
     }
-    if color_out.bypassed_for_hdr {
-        let notice = if is_zh_cn() {
-            color_out.notice_zh.unwrap_or("")
-        } else {
-            color_out.notice_en.unwrap_or("")
-        };
+    if let Some((notice_zh, notice_en)) = hdr_notice {
+        let notice = if is_zh_cn() { notice_zh } else { notice_en };
         if !notice.is_empty() {
             rows.note(notice);
         }

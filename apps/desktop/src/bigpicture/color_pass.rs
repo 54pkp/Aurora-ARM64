@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! 2-Tier Odin 3 Display Color Grading & Night Mode Viewport Pass.
 //!
 //! Verified Odin 3 (`msm_dpu` CRTC 257) hardware & compositor constraints:
@@ -25,7 +23,7 @@ use serde::{Deserialize, Serialize};
 /// Minimum allowed vibrancy multiplier (desaturated).
 pub const VIBRANCY_MIN: f32 = 0.5;
 /// Maximum allowed vibrancy multiplier (vivid).
-pub const VIBRANCY_MAX: f32 = 1.5;
+pub const VIBRANCY_MAX: f32 = 2.0;
 /// Neutral vibrancy multiplier (identity).
 pub const VIBRANCY_DEFAULT: f32 = 1.0;
 
@@ -36,17 +34,15 @@ pub const TEMPERATURE_MAX_K: u32 = 9300;
 /// Neutral D65 white point in Kelvin (identity).
 pub const TEMPERATURE_DEFAULT_K: u32 = 6500;
 
+/// Canonical UI color temperature notches shared by Settings and Quick Access (`2700..=9300 K`).
+pub(crate) const DISPLAY_TEMP_STEPS_K: [u32; 14] = [
+    2700, 3500, 4000, 4500, 5000, 5500, 6000, 6500, 7000, 7500, 8000, 8500, 9000, 9300,
+];
+
 /// Minimum allowed Night Mode strength.
 pub const NIGHT_MODE_STRENGTH_MIN: f32 = 0.0;
 /// Maximum allowed Night Mode strength.
 pub const NIGHT_MODE_STRENGTH_MAX: f32 = 1.0;
-
-/// Total minutes in a 24-hour day.
-pub const MINUTES_PER_DAY: u16 = 24 * 60;
-/// Default Night Mode schedule start (`22:00`, minute 1320).
-pub const DEFAULT_NIGHT_MODE_START_MIN: u16 = 22 * 60;
-/// Default Night Mode schedule end (`07:00`, minute 420).
-pub const DEFAULT_NIGHT_MODE_END_MIN: u16 = 7 * 60;
 
 /// Defensive clamp bound for each CTM entry before DRM s31.32 encoding.
 const CTM_ENTRY_CLAMP: f32 = 4.0;
@@ -91,11 +87,231 @@ pub enum ColorGamutProfile {
     Boosted,
 }
 
+/// Steam Deck Game Mode display color presets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ColorPreset {
+    /// Native panel gamut (neutral identity pass-through).
+    #[default]
+    Native,
+    /// Calibrated sRGB target (restrained saturation on wide-gamut OLED panels).
+    Srgb,
+    /// Vivid / boosted saturation preset.
+    Boosted,
+    /// User-defined vibrancy and color temperature sliders.
+    Custom,
+}
+
+impl ColorPreset {
+    /// All presets in Game Mode UI order.
+    pub(crate) const ALL: [Self; 4] = [Self::Native, Self::Srgb, Self::Boosted, Self::Custom];
+
+    /// Simplified Chinese display name.
+    pub(crate) const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Native => "原生色域",
+            Self::Srgb => "sRGB 标准",
+            Self::Boosted => "鲜艳",
+            Self::Custom => "自定义",
+        }
+    }
+
+    /// English display name.
+    pub(crate) const fn label_en(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::Srgb => "sRGB",
+            Self::Boosted => "Boosted",
+            Self::Custom => "Custom",
+        }
+    }
+
+    /// Default `(vibrancy, temperature_k)` pair for built-in presets, or `None` for `Custom`.
+    pub(crate) const fn default_params(self) -> Option<(f32, u32)> {
+        match self {
+            Self::Native => Some((VIBRANCY_DEFAULT, TEMPERATURE_DEFAULT_K)),
+            Self::Srgb => Some((0.85, TEMPERATURE_DEFAULT_K)),
+            Self::Boosted => Some((1.25, TEMPERATURE_DEFAULT_K)),
+            Self::Custom => None,
+        }
+    }
+}
+
+/// Clamp vibrancy to `0.5..=2.0`, treating non-finite values as `VIBRANCY_DEFAULT`.
+pub(crate) fn clamp_vibrancy(vibrancy: f32) -> f32 {
+    if !vibrancy.is_finite() {
+        return VIBRANCY_DEFAULT;
+    }
+    vibrancy.clamp(VIBRANCY_MIN, VIBRANCY_MAX)
+}
+
+/// Clamp color temperature in Kelvin to `2700..=9300 K`.
+pub(crate) fn clamp_temperature_k(temperature_k: u32) -> u32 {
+    temperature_k.clamp(TEMPERATURE_MIN_K, TEMPERATURE_MAX_K)
+}
+
+/// Persistent Steam Game Mode display color adjustment settings (`display-color.json`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct DisplayColorSettings {
+    pub(crate) preset: ColorPreset,
+    /// Continuous vibrancy / saturation multiplier (`0.5..=2.0`, default `1.0`).
+    pub(crate) vibrancy: f32,
+    /// White-point color temperature in Kelvin (`2700..=9300`, default `6500`).
+    pub(crate) temperature_k: u32,
+}
+
+impl Default for DisplayColorSettings {
+    fn default() -> Self {
+        Self {
+            preset: ColorPreset::Native,
+            vibrancy: VIBRANCY_DEFAULT,
+            temperature_k: TEMPERATURE_DEFAULT_K,
+        }
+    }
+}
+
+impl DisplayColorSettings {
+    /// Clamp vibrancy and temperature into valid bounds (recovering from NaN/Inf).
+    pub(crate) fn sanitized(self) -> Self {
+        Self {
+            preset: self.preset,
+            vibrancy: clamp_vibrancy(self.vibrancy),
+            temperature_k: clamp_temperature_k(self.temperature_k),
+        }
+    }
+
+    /// Select a preset, updating vibrancy and temperature for built-in presets.
+    pub(crate) fn apply_preset(&mut self, preset: ColorPreset) {
+        self.preset = preset;
+        if let Some((vib, temp)) = preset.default_params() {
+            self.vibrancy = vib;
+            self.temperature_k = temp;
+        } else {
+            self.vibrancy = clamp_vibrancy(self.vibrancy);
+            self.temperature_k = clamp_temperature_k(self.temperature_k);
+        }
+    }
+
+    /// Set continuous vibrancy (`0.5..=2.0`) and switch to [`ColorPreset::Custom`].
+    pub(crate) fn set_vibrancy(&mut self, vibrancy: f32) {
+        self.vibrancy = clamp_vibrancy(vibrancy);
+        self.preset = ColorPreset::Custom;
+    }
+
+    /// Set continuous color temperature (`2700..=9300 K`) and switch to [`ColorPreset::Custom`].
+    pub(crate) fn set_temperature_k(&mut self, temperature_k: u32) {
+        self.temperature_k = clamp_temperature_k(temperature_k);
+        self.preset = ColorPreset::Custom;
+    }
+
+    /// Reset all adjustments to default (`Native`, `1.0`, `6500 K`), restoring the exact identity CTM.
+    pub(crate) fn reset_to_default(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Strict Auto-HDR / HDR preservation guard.
+///
+/// When HDR or Auto-HDR is active on the output, software CTM adjustments must
+/// never silently overwrite hardware HDR LUTs or tone-mapping pipelines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct HdrColorGuard {
+    /// True when the active display output is currently scanning out HDR.
+    pub(crate) hdr_active: bool,
+    /// True when Auto-HDR / inverse tone-mapping is active on the session.
+    pub(crate) auto_hdr_active: bool,
+}
+
+impl HdrColorGuard {
+    /// Guard state for a standard SDR output (color adjustments permitted).
+    #[cfg(test)]
+    pub(crate) const SDR: Self = Self {
+        hdr_active: false,
+        auto_hdr_active: false,
+    };
+
+    /// Guard state when native HDR output is active.
+    #[cfg(test)]
+    pub(crate) const HDR_ACTIVE: Self = Self {
+        hdr_active: true,
+        auto_hdr_active: false,
+    };
+
+    /// Guard state when Auto-HDR is active.
+    #[cfg(test)]
+    pub(crate) const AUTO_HDR_ACTIVE: Self = Self {
+        hdr_active: false,
+        auto_hdr_active: true,
+    };
+
+    /// Returns `true` when hardware HDR LUTs must be protected from overwrite.
+    pub(crate) const fn is_hdr_protected(&self) -> bool {
+        self.hdr_active || self.auto_hdr_active
+    }
+
+    /// Localized `(zh, en)` notice shown when HDR protection pauses color adjustment.
+    pub(crate) const fn localized_notice(&self) -> Option<(&'static str, &'static str)> {
+        if self.hdr_active {
+            Some((
+                "HDR 已启用，为保护硬件 HDR LUT 已自动暂停显示颜色调整（已回退为单位矩阵）。",
+                "HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix).",
+            ))
+        } else if self.auto_hdr_active {
+            Some((
+                "Auto-HDR 已启用，为保护硬件 HDR LUT 已自动暂停显示颜色调整（已回退为单位矩阵）。",
+                "Auto-HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix).",
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Stateful controller pairing [`DisplayColorSettings`] with [`HdrColorGuard`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct DisplayColorEngine {
+    pub(crate) settings: DisplayColorSettings,
+    pub(crate) hdr_guard: HdrColorGuard,
+}
+
+impl DisplayColorEngine {
+    /// Reset color settings to default (`Native`, `1.0`, `6500 K`), restoring exact identity CTM.
+    pub(crate) fn reset_to_default(&mut self) {
+        self.settings.reset_to_default();
+    }
+
+    /// Convert current settings + Night Mode state into [`DisplayColorParams`]
+    /// without double-scaling built-in gamut presets (`Srgb` / `Boosted`).
+    pub(crate) fn to_pass_params(
+        &self,
+        night_mode_enabled: bool,
+        night_mode_strength: f32,
+    ) -> DisplayColorParams {
+        let s = self.settings.sanitized();
+        let (color_profile, vibrancy) = match s.preset {
+            ColorPreset::Srgb => (ColorGamutProfile::Srgb, VIBRANCY_DEFAULT),
+            ColorPreset::Boosted => (ColorGamutProfile::Boosted, VIBRANCY_DEFAULT),
+            ColorPreset::Native | ColorPreset::Custom => (ColorGamutProfile::Native, s.vibrancy),
+        };
+        DisplayColorParams {
+            vibrancy,
+            temperature_k: s.temperature_k,
+            night_mode_enabled,
+            night_mode_strength,
+            color_profile,
+        }
+        .sanitized()
+    }
+}
+
 /// User-facing SDR display color grading and Night Mode parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplayColorParams {
-    /// Chroma/saturation multiplier, clamped to `0.5..=1.5` (default `1.0`).
+    /// Chroma/saturation multiplier, clamped to `0.5..=2.0` (default `1.0`).
     pub vibrancy: f32,
     /// White-point color temperature in Kelvin, clamped to `2700..=9300` (default `6500`).
     pub temperature_k: u32,
@@ -164,6 +380,7 @@ pub enum ColorPassPlan {
     /// HDR or Auto-HDR is active; SDR CTM and Tier 2 overlay are strictly bypassed.
     BypassedForHdr,
     /// Tier 1: Hardware 3x3 CTM encoded as 9 row-major Linux DRM s31.32 `u64` values.
+    #[cfg(test)]
     Tier1DrmCtm {
         matrix_s31_32: [u64; 9],
     },
@@ -172,90 +389,9 @@ pub enum ColorPassPlan {
         /// Unmultiplied `[R, G, B, A]` tint color (`A <= MAX_TIER2_TINT_ALPHA`).
         tint_rgba: [u8; 4],
         /// Effective saturation hint combining `vibrancy` and `color_profile`.
+        #[cfg(test)]
         saturation_hint: f32,
     },
-}
-
-/// Daily Night Mode schedule using half-open `[start_minute, end_minute)`
-/// minute-of-day boundaries (`0..1440`), supporting midnight-wrap windows
-/// such as the default `22:00–07:00`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default)]
-pub struct NightModeSchedule {
-    /// Inclusive start minute of day (`0..1440`, default `1320` = 22:00).
-    pub start_minute: u16,
-    /// Exclusive end minute of day (`0..1440`, default `420` = 07:00).
-    pub end_minute: u16,
-}
-
-impl Default for NightModeSchedule {
-    fn default() -> Self {
-        Self {
-            start_minute: DEFAULT_NIGHT_MODE_START_MIN,
-            end_minute: DEFAULT_NIGHT_MODE_END_MIN,
-        }
-    }
-}
-
-impl NightModeSchedule {
-    /// Construct a schedule normalized into `0..1440`.
-    pub const fn new(start_minute: u16, end_minute: u16) -> Self {
-        Self {
-            start_minute: start_minute % MINUTES_PER_DAY,
-            end_minute: end_minute % MINUTES_PER_DAY,
-        }
-    }
-
-    /// Construct a schedule from 24-hour `(hour, minute)` pairs, returning `None`
-    /// if any hour is `>= 24` or any minute is `>= 60`.
-    pub const fn from_hm(start_hour: u8, start_min: u8, end_hour: u8, end_min: u8) -> Option<Self> {
-        if start_hour >= 24 || start_min >= 60 || end_hour >= 24 || end_min >= 60 {
-            return None;
-        }
-        Some(Self {
-            start_minute: (start_hour as u16) * 60 + (start_min as u16),
-            end_minute: (end_hour as u16) * 60 + (end_min as u16),
-        })
-    }
-
-    /// Return a copy with both endpoints normalized modulo `MINUTES_PER_DAY`.
-    pub const fn sanitized(self) -> Self {
-        Self::new(self.start_minute, self.end_minute)
-    }
-
-    /// Returns `true` when the normalized window wraps across midnight (`start > end`).
-    pub const fn is_midnight_wrap(&self) -> bool {
-        let s = self.start_minute % MINUTES_PER_DAY;
-        let e = self.end_minute % MINUTES_PER_DAY;
-        s > e
-    }
-
-    /// Returns `true` if `minute_of_day` (normalized modulo 1440) falls inside
-    /// the half-open schedule window `[start_minute, end_minute)`.
-    ///
-    /// - When `start == end`, the window is empty and returns `false`.
-    /// - When `start < end` (same-day), active iff `start <= m < end`.
-    /// - When `start > end` (midnight-wrap, e.g. 22:00–07:00), active iff `m >= start || m < end`.
-    pub const fn is_active_at(&self, minute_of_day: u16) -> bool {
-        let m = minute_of_day % MINUTES_PER_DAY;
-        let start = self.start_minute % MINUTES_PER_DAY;
-        let end = self.end_minute % MINUTES_PER_DAY;
-        if start == end {
-            false
-        } else if start < end {
-            m >= start && m < end
-        } else {
-            m >= start || m < end
-        }
-    }
-
-    /// Returns `true` if `(hour, minute)` is a valid 24-hour clock time inside this schedule.
-    pub const fn is_active_at_hm(&self, hour: u8, minute: u8) -> bool {
-        if hour >= 24 || minute >= 60 {
-            return false;
-        }
-        self.is_active_at((hour as u16) * 60 + (minute as u16))
-    }
 }
 
 /// Computes the effective color temperature in Kelvin after applying Night Mode.
@@ -397,6 +533,7 @@ pub fn compute_ctm_3x3(params: &DisplayColorParams) -> [[f32; 3]; 3] {
 /// - Bits 62..0: unsigned 31.32 fixed-point magnitude (`round(|v| * 2^32)`).
 ///
 /// Non-finite `NaN` encodes to `0`. Signed `-0.0` normalizes to `0` (no stray sign bit).
+#[cfg(test)]
 pub fn encode_drm_s31_32(v: f32) -> u64 {
     const SIGN_BIT: u64 = 1u64 << 63;
     const MAX_MAGNITUDE: u64 = SIGN_BIT - 1;
@@ -419,6 +556,7 @@ pub fn encode_drm_s31_32(v: f32) -> u64 {
 }
 
 /// Encodes a 3x3 row-major CTM into the 9-element row-major Linux DRM s31.32 array.
+#[cfg(test)]
 pub fn encode_ctm_s31_32(ctm: &[[f32; 3]; 3]) -> [u64; 9] {
     [
         encode_drm_s31_32(ctm[0][0]),
@@ -453,19 +591,25 @@ pub fn evaluate_color_pipeline(
         return ColorPassPlan::Identity;
     }
 
+    #[cfg(test)]
     if compositor_supports_ctm {
         let ctm = compute_ctm_3x3(&p);
         return ColorPassPlan::Tier1DrmCtm {
             matrix_s31_32: encode_ctm_s31_32(&ctm),
         };
     }
+    #[cfg(not(test))]
+    let _ = compositor_supports_ctm;
 
-    let profile_sat = match p.color_profile {
-        ColorGamutProfile::Native => 1.0,
-        ColorGamutProfile::Srgb => 0.85,
-        ColorGamutProfile::Boosted => 1.15,
+    #[cfg(test)]
+    let saturation_hint = {
+        let profile_sat = match p.color_profile {
+            ColorGamutProfile::Native => 1.0,
+            ColorGamutProfile::Srgb => 0.85,
+            ColorGamutProfile::Boosted => 1.15,
+        };
+        (p.vibrancy * profile_sat).clamp(0.4, 2.0)
     };
-    let saturation_hint = (p.vibrancy * profile_sat).clamp(0.4, 1.75);
 
     let eff_k = effective_temperature_k(&p);
     let neutral_k = TEMPERATURE_DEFAULT_K as f32;
@@ -490,33 +634,9 @@ pub fn evaluate_color_pipeline(
 
     ColorPassPlan::Tier2ViewportOverlay {
         tint_rgba,
+        #[cfg(test)]
         saturation_hint,
     }
-}
-
-/// Evaluates the 2-Tier SDR display color pipeline with an optional [`NightModeSchedule`]
-/// evaluated at `minute_of_day` (`0..1440`, normalized modulo 1440).
-///
-/// Enforces the mandatory HDR guard first: when `hdr_or_auto_hdr_active` is `true`,
-/// returns `ColorPassPlan::BypassedForHdr` regardless of schedule or compositor state.
-pub fn evaluate_color_pipeline_scheduled(
-    params: &DisplayColorParams,
-    schedule: Option<&NightModeSchedule>,
-    minute_of_day: u16,
-    hdr_or_auto_hdr_active: bool,
-    compositor_supports_ctm: bool,
-) -> ColorPassPlan {
-    if hdr_or_auto_hdr_active {
-        return ColorPassPlan::BypassedForHdr;
-    }
-    let mut effective = params.sanitized();
-    if let Some(sched) = schedule {
-        if effective.night_mode_enabled && !sched.is_active_at(minute_of_day) {
-            effective.night_mode_enabled = false;
-            effective.night_mode_strength = NIGHT_MODE_STRENGTH_MIN;
-        }
-    }
-    evaluate_color_pipeline(&effective, false, compositor_supports_ctm)
 }
 
 fn rect_is_finite(r: Rect) -> bool {
@@ -883,88 +1003,78 @@ mod tests {
     }
 
     #[test]
-    fn night_mode_schedule_midnight_wrap_22_00_to_07_00_boundaries() {
-        let sched = NightModeSchedule::default();
-        assert_eq!(sched.start_minute, 22 * 60);
-        assert_eq!(sched.end_minute, 7 * 60);
-        assert!(sched.is_midnight_wrap());
+    fn color_preset_to_pass_params_avoids_double_scaling() {
+        let mut engine = DisplayColorEngine::default();
 
-        // Exact boundary accuracy around 22:00 and 07:00 (half-open [22:00, 07:00)).
-        assert!(!sched.is_active_at_hm(21, 59));
-        assert!(sched.is_active_at_hm(22, 0));
-        assert!(sched.is_active_at_hm(22, 1));
-        assert!(sched.is_active_at_hm(23, 59));
-        assert!(sched.is_active_at_hm(0, 0));
-        assert!(sched.is_active_at(MINUTES_PER_DAY)); // 1440 wraps to 00:00
-        assert!(sched.is_active_at_hm(6, 59));
-        assert!(!sched.is_active_at_hm(7, 0));
-        assert!(!sched.is_active_at_hm(7, 1));
-        assert!(!sched.is_active_at_hm(12, 0));
+        // Native -> Native profile, neutral 1.0 vibrancy, strict identity CTM.
+        let native_params = engine.to_pass_params(false, 0.0);
+        assert_eq!(native_params.color_profile, ColorGamutProfile::Native);
+        assert_eq!(native_params.vibrancy, VIBRANCY_DEFAULT);
+        assert_eq!(compute_ctm_3x3(&native_params), IDENTITY_CTM);
 
-        // Invalid 24-hour times never activate.
-        assert!(!sched.is_active_at_hm(24, 0));
-        assert!(!sched.is_active_at_hm(22, 60));
-        assert!(NightModeSchedule::from_hm(24, 0, 7, 0).is_none());
-        assert!(NightModeSchedule::from_hm(22, 0, 7, 60).is_none());
+        // sRGB preset -> ColorGamutProfile::Srgb with neutral 1.0 vibrancy (no 0.85 double-scaling).
+        engine.settings.apply_preset(ColorPreset::Srgb);
+        assert_eq!(engine.settings.preset, ColorPreset::Srgb);
+        let srgb_params = engine.to_pass_params(false, 0.0);
+        assert_eq!(srgb_params.color_profile, ColorGamutProfile::Srgb);
+        assert_eq!(srgb_params.vibrancy, VIBRANCY_DEFAULT);
+        assert_eq!(compute_ctm_3x3(&srgb_params), SRGB_CLAMP_CTM);
 
-        // Same-day schedule [09:00, 17:00).
-        let daytime = NightModeSchedule::from_hm(9, 0, 17, 0).expect("valid daytime schedule");
-        assert!(!daytime.is_midnight_wrap());
-        assert!(!daytime.is_active_at_hm(8, 59));
-        assert!(daytime.is_active_at_hm(9, 0));
-        assert!(daytime.is_active_at_hm(16, 59));
-        assert!(!daytime.is_active_at_hm(17, 0));
+        // Boosted preset -> ColorGamutProfile::Boosted with neutral 1.0 vibrancy (no 1.25 double-scaling).
+        engine.settings.apply_preset(ColorPreset::Boosted);
+        assert_eq!(engine.settings.preset, ColorPreset::Boosted);
+        let boosted_params = engine.to_pass_params(false, 0.0);
+        assert_eq!(boosted_params.color_profile, ColorGamutProfile::Boosted);
+        assert_eq!(boosted_params.vibrancy, VIBRANCY_DEFAULT);
+        assert_eq!(compute_ctm_3x3(&boosted_params), saturation_matrix(1.15));
 
-        // Equal endpoints represent an empty (inactive) schedule.
-        let empty = NightModeSchedule::new(22 * 60, 22 * 60);
-        assert!(!empty.is_midnight_wrap());
-        assert!(!empty.is_active_at_hm(22, 0));
-        assert!(!empty.is_active_at_hm(0, 0));
+        // Custom preset -> Native profile with full user vibrancy up to 2.0 and full 2700..=9300K range.
+        engine.settings.set_vibrancy(1.85);
+        engine.settings.set_temperature_k(2700);
+        assert_eq!(engine.settings.preset, ColorPreset::Custom);
+        let custom_params = engine.to_pass_params(false, 0.0);
+        assert_eq!(custom_params.color_profile, ColorGamutProfile::Native);
+        assert!((custom_params.vibrancy - 1.85).abs() < 1e-6);
+        assert_eq!(custom_params.temperature_k, 2700);
+
+        engine.reset_to_default();
+        assert_eq!(engine.settings, DisplayColorSettings::default());
+        assert_eq!(compute_ctm_3x3(&engine.to_pass_params(false, 0.0)), IDENTITY_CTM);
     }
 
     #[test]
-    fn scheduled_color_pipeline_respects_midnight_wrap_and_hdr_bypass() {
-        let sched = NightModeSchedule::default();
-        let params = DisplayColorParams {
-            night_mode_enabled: true,
-            night_mode_strength: 0.8,
-            ..Default::default()
-        };
+    fn display_color_settings_unified_bounds_and_serde_compat() {
+        assert_eq!(ColorPreset::Native.label_zh(), "原生色域");
+        assert_eq!(ColorPreset::Srgb.label_zh(), "sRGB 标准");
+        assert_eq!(ColorPreset::Boosted.label_zh(), "鲜艳");
+        assert_eq!(ColorPreset::Custom.label_zh(), "自定义");
 
-        // At 21:59 (outside window) -> Identity.
-        assert_eq!(
-            evaluate_color_pipeline_scheduled(&params, Some(&sched), 21 * 60 + 59, false, false),
-            ColorPassPlan::Identity
-        );
-        // At 22:00 (inclusive start) -> Tier 2 warm tint.
-        assert!(matches!(
-            evaluate_color_pipeline_scheduled(&params, Some(&sched), 22 * 60, false, false),
-            ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], .. } if a > 0 && a <= MAX_TIER2_TINT_ALPHA
-        ));
-        // At 00:00 (midnight) -> Tier 2 warm tint.
-        assert!(matches!(
-            evaluate_color_pipeline_scheduled(&params, Some(&sched), 0, false, false),
-            ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], .. } if a > 0 && a <= MAX_TIER2_TINT_ALPHA
-        ));
-        // At 06:59 -> Tier 2 warm tint.
-        assert!(matches!(
-            evaluate_color_pipeline_scheduled(&params, Some(&sched), 6 * 60 + 59, false, false),
-            ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], .. } if a > 0 && a <= MAX_TIER2_TINT_ALPHA
-        ));
-        // At 07:00 (exclusive end) -> Identity.
-        assert_eq!(
-            evaluate_color_pipeline_scheduled(&params, Some(&sched), 7 * 60, false, false),
-            ColorPassPlan::Identity
-        );
-        // Auto-HDR active strictly bypasses even inside Night Mode window.
-        assert_eq!(
-            evaluate_color_pipeline_scheduled(&params, Some(&sched), 23 * 60, true, false),
-            ColorPassPlan::BypassedForHdr
-        );
-        assert_eq!(
-            evaluate_color_pipeline_scheduled(&params, Some(&sched), 23 * 60, true, true),
-            ColorPassPlan::BypassedForHdr
-        );
+        // Backward-compatible display-color.json deserialization + clamping to unified bounds.
+        let dirty_json = r#"{"preset":"custom","vibrancy":99.0,"temperature_k":1200}"#;
+        let dirty: DisplayColorSettings =
+            serde_json::from_str(dirty_json).expect("deserialize DisplayColorSettings");
+        let clean = dirty.sanitized();
+        assert_eq!(clean.vibrancy, VIBRANCY_MAX);
+        assert_eq!(clean.temperature_k, TEMPERATURE_MIN_K);
+
+        let cool_json = r#"{"preset":"custom","vibrancy":-1.0,"temperature_k":15000}"#;
+        let cool: DisplayColorSettings =
+            serde_json::from_str(cool_json).expect("deserialize cool DisplayColorSettings");
+        let clean_cool = cool.sanitized();
+        assert_eq!(clean_cool.vibrancy, VIBRANCY_MIN);
+        assert_eq!(clean_cool.temperature_k, TEMPERATURE_MAX_K);
+
+        assert_eq!(clamp_vibrancy(f32::NAN), VIBRANCY_DEFAULT);
+        assert_eq!(clamp_vibrancy(f32::INFINITY), VIBRANCY_DEFAULT);
+        assert_eq!(clamp_temperature_k(9300), 9300);
+        assert_eq!(clamp_temperature_k(2700), 2700);
+
+        assert!(!HdrColorGuard::SDR.is_hdr_protected());
+        assert!(HdrColorGuard::SDR.localized_notice().is_none());
+        assert!(HdrColorGuard::HDR_ACTIVE.is_hdr_protected());
+        assert!(HdrColorGuard::HDR_ACTIVE.localized_notice().is_some());
+        assert!(HdrColorGuard::AUTO_HDR_ACTIVE.is_hdr_protected());
+        assert!(HdrColorGuard::AUTO_HDR_ACTIVE.localized_notice().is_some());
     }
 
     #[test]

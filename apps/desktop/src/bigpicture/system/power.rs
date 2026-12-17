@@ -105,7 +105,7 @@ fn normalized_actions(mut actions: [Availability; 4]) -> [Availability; 4] {
 /// Metadata a verified D-Bus reply must match before it is trusted. Kept
 /// independent of zbus so the rejection rules can be tested on every host;
 /// the Linux adapter maps incoming `zbus::Message`s to this shape.
-#[allow(dead_code)]
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplyKind {
     MethodReturn,
@@ -113,7 +113,7 @@ pub(crate) enum ReplyKind {
     Other,
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReplyMeta<'a> {
     pub serial: Option<u32>,
@@ -121,7 +121,7 @@ pub(crate) struct ReplyMeta<'a> {
     pub kind: ReplyKind,
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplyVerdict {
     Ignore,
@@ -132,7 +132,7 @@ pub(crate) enum ReplyVerdict {
 /// A forged success or forged error from any other sender is ignored; it can
 /// neither succeed nor fail the request. A forged reply alone therefore ends
 /// in the caller's timeout/unknown state, never in a false result.
-#[allow(dead_code)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) fn reply_verdict(expected_sender: &str, expected_serial: u32, reply: &ReplyMeta<'_>) -> ReplyVerdict {
     if reply.serial != Some(expected_serial) || reply.sender != Some(expected_sender) {
         return ReplyVerdict::Ignore;
@@ -296,7 +296,7 @@ pub(crate) fn classify_error_name(name: &str, detail: Option<&str>) -> Failure {
 
 /// Returns `true` if `path` targets an NPU / `vela-npu` / Odin 3 NPU power knob.
 /// System power and performance controls must never write to any matching path.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn is_forbidden_npu_power_path(path: &str) -> bool {
     let low = path.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -337,18 +337,21 @@ pub(crate) fn active_download_id(state: &client::State) -> Option<model::AppId> 
 
 /// Every destructive system or session action that requires an explicit
 /// confirmation modal defaulting focus to Cancel.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DestructiveAction {
+    #[cfg(test)]
     Sleep,
+    #[cfg(test)]
     Restart,
+    #[cfg(test)]
     PowerOff,
+    #[cfg(test)]
     ExitAurora,
     SignOut,
 }
 
 impl DestructiveAction {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 5] = [
         Self::Sleep,
         Self::Restart,
@@ -359,10 +362,15 @@ impl DestructiveAction {
 
     pub(crate) const fn power_action(self) -> Option<PowerAction> {
         match self {
+            #[cfg(test)]
             Self::Sleep => Some(PowerAction::Sleep),
+            #[cfg(test)]
             Self::Restart => Some(PowerAction::Restart),
+            #[cfg(test)]
             Self::PowerOff => Some(PowerAction::ShutDown),
-            Self::ExitAurora | Self::SignOut => None,
+            #[cfg(test)]
+            Self::ExitAurora => None,
+            Self::SignOut => None,
         }
     }
 }
@@ -388,7 +396,7 @@ pub(crate) struct ConfirmContext {
 }
 
 impl ConfirmContext {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn for_action(
         action: DestructiveAction,
         state: &client::State,
@@ -436,7 +444,7 @@ impl ConfirmModal {
     /// Open a modal only when the action is honestly available in `status`.
     /// System power actions that are blocked, loading, in flight, or
     /// indeterminate return `None` instead of presenting a fake prompt.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn open_for_status(action: DestructiveAction, status: &PowerStatus) -> Option<Self> {
         if let Some(power_action) = action.power_action() {
             let avail = status.confirm_availability(power_action)?;
@@ -447,17 +455,17 @@ impl ConfirmModal {
         Some(Self::open(action))
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) const fn action(&self) -> DestructiveAction {
         self.action
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) const fn focus(&self) -> ConfirmFocus {
         self.focus
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) const fn is_invalidated(&self) -> bool {
         self.invalidated
     }

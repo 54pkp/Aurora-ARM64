@@ -9,19 +9,18 @@ mod pad_details;
 mod pad_test;
 pub(super) use pad_test::input_test;
 
+use super::color_pass;
 use super::focus::{Dir, Place};
 use super::osk_prefs::{self, OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
 use super::steam_skin_settings;
 use super::steam_skin_switch::{ActiveSkin, SkinPreferenceStore};
 use super::steam_skin_widgets;
-#[cfg(target_os = "linux")]
-use super::system::armada_power;
 use super::system::{
-    accessibility, audio_mixer, bluez_manager, clock_recovery, color_adjust,
+    accessibility, armada_power, audio_mixer, bluez_manager, clock_recovery,
     display_ergonomics, dock_profile, family_pin, hardware_info, net_diag, notif_rules,
     panel_refresh,
     power::{ConfirmContext, ConfirmFocus, ConfirmModal, DestructiveAction, active_download_id},
-    power_policy, recording, wifi_clock,
+    recording,
 };
 use super::{BigPicture, ButtonHintMode, Frame, Page, paint};
 use crate::builtin::downloads::{DownloadSettings, Downloads};
@@ -49,7 +48,7 @@ struct HardwareProbeSnapshot {
     system: hardware_info::OdinSystemSummary,
     battery: hardware_info::BatteryHealthTelemetry,
     npu: hardware_info::ReadOnlyNpuSummary,
-    charge_limit: power_policy::ChargeLimitSupport,
+    charge_limit: armada_power::ChargeLimitSupport,
 }
 
 #[derive(Clone, Debug)]
@@ -72,7 +71,7 @@ struct BluetoothProbeSnapshot {
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct DisplayColorPersist {
-    color_settings: color_adjust::DisplayColorSettings,
+    color_settings: color_pass::DisplayColorSettings,
     night_mode: display_ergonomics::NightModeConfig,
 }
 
@@ -178,23 +177,23 @@ fn save_notif_policy_to_disk(policy: &notif_rules::NotificationPolicy) {
     }
 }
 
-fn load_charge_limit_policy_from_disk() -> power_policy::ChargeLimitPolicy {
+fn load_charge_limit_policy_from_disk() -> armada_power::ChargeLimitPolicy {
     let path = client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<power_policy::ChargeLimitPolicy>(&raw).ok())
-        .map(power_policy::ChargeLimitPolicy::sanitized)
+        .and_then(|raw| serde_json::from_str::<armada_power::ChargeLimitPolicy>(&raw).ok())
+        .map(armada_power::ChargeLimitPolicy::sanitized)
         .unwrap_or_default()
 }
 
-fn save_charge_limit_policy_to_disk(policy: power_policy::ChargeLimitPolicy) {
+fn save_charge_limit_policy_to_disk(policy: armada_power::ChargeLimitPolicy) {
     let path = client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
     if let Ok(json) = serde_json::to_string_pretty(&policy.sanitized()) {
         let _ = save_json_atomic(&path, &json);
     }
 }
 
-fn spawn_hardware_charge_limit(f: &Frame, policy: power_policy::ChargeLimitPolicy) {
+fn spawn_hardware_charge_limit(f: &Frame, policy: armada_power::ChargeLimitPolicy) {
     let clean = policy.sanitized();
     #[cfg(target_os = "linux")]
     {
@@ -223,7 +222,6 @@ fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &egui::Context
     let loaded = load_display_color_from_path(&path);
     settings.color_engine.settings = loaded.color_settings;
     settings.night_mode = loaded.night_mode;
-    settings.display_temp_k = Some(loaded.color_settings.temperature_k);
     let eng = settings.color_engine;
     let nm = settings.night_mode;
     ctx.data_mut(|d| {
@@ -232,13 +230,20 @@ fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &egui::Context
     });
 }
 
-fn persist_display_color(settings: &SettingsState) {
+pub(super) fn persist_display_color_parts(
+    color_settings: color_pass::DisplayColorSettings,
+    night_mode: display_ergonomics::NightModeConfig,
+) {
     let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
     let data = DisplayColorPersist {
-        color_settings: settings.color_engine.settings,
-        night_mode: settings.night_mode,
+        color_settings,
+        night_mode,
     };
     let _ = save_display_color_to_path(&path, &data);
+}
+
+fn persist_display_color(settings: &SettingsState) {
+    persist_display_color_parts(settings.color_engine.settings, settings.night_mode);
 }
 
 /// What Big Picture's settings remember while open (including cached probes).
@@ -284,10 +289,8 @@ pub struct SettingsState {
     skin_store: SkinPreferenceStore,
     skin_loaded: bool,
     /// Stage 2: Display color adjustment (Vibrancy, Color Temp, Presets, HDR guard).
-    color_engine: color_adjust::DisplayColorEngine,
+    color_engine: color_pass::DisplayColorEngine,
     color_loaded: bool,
-    /// UI-selected color temperature in Kelvin (`2700..=9300 K`, default `6500 K`).
-    display_temp_k: Option<u32>,
     /// Stage 2: Night Mode schedule and warmth configuration.
     night_mode: display_ergonomics::NightModeConfig,
     /// Stage 2: Odin 3 60/120Hz panel refresh & calibration status.
@@ -302,7 +305,7 @@ pub struct SettingsState {
     /// Stage 2: Docked / Handheld external display profile state machine.
     dock_machine: Option<dock_profile::DockStateMachine>,
     /// Stage 2: Cold-boot clock sync guard (`clock_anchor.json`) & async diagnostic probe.
-    clock_guard: Option<wifi_clock::ClockGuard>,
+    clock_guard: Option<clock_recovery::ClockGuard>,
     clock_guard_loaded: bool,
     clock_probe: Option<(Instant, ClockDiagSnapshot)>,
     clock_rx: Option<std::sync::mpsc::Receiver<ClockDiagSnapshot>>,
@@ -324,10 +327,8 @@ pub struct SettingsState {
     osk_prefs: OskPreferences,
     osk_prefs_loaded: bool,
     /// Wave 23: Battery charge-limit policy (`60..=100%`, default `80%`).
-    charge_limit_policy: power_policy::ChargeLimitPolicy,
+    charge_limit_policy: armada_power::ChargeLimitPolicy,
     charge_limit_loaded: bool,
-    /// Wave 23: Local Steam Game Recording manager (Contract B6).
-    recording_mgr: Option<recording::RecordingManager>,
     /// P-P1-4: Async picture cache clear in flight.
     cache_clearing: bool,
 }
@@ -354,6 +355,14 @@ impl SettingsState {
         }
     }
 
+    pub(super) fn color_settings(&self) -> color_pass::DisplayColorSettings {
+        self.color_engine.settings
+    }
+
+    pub(super) fn night_mode_config(&self) -> display_ergonomics::NightModeConfig {
+        self.night_mode
+    }
+
     /// Sync live Display Color & Night Mode state with `egui::Context` temp storage
     /// (shared with Quick Access Menu) and evaluate the 2-Tier SDR color pipeline plan.
     ///
@@ -362,7 +371,7 @@ impl SettingsState {
         &mut self,
         ctx: &egui::Context,
         clock_hm: &str,
-    ) -> super::color_pass::ColorPassPlan {
+    ) -> color_pass::ColorPassPlan {
         ensure_display_color_loaded(self, ctx);
         if let Some(cfg) = ctx.data(|d| {
             d.get_temp::<display_ergonomics::NightModeConfig>(Id::unique("aurora_night_mode_config"))
@@ -371,11 +380,10 @@ impl SettingsState {
             self.night_mode = cfg;
         }
         if let Some(eng) = ctx.data(|d| {
-            d.get_temp::<color_adjust::DisplayColorEngine>(Id::unique("aurora_display_color_engine"))
+            d.get_temp::<color_pass::DisplayColorEngine>(Id::unique("aurora_display_color_engine"))
         }) && eng != self.color_engine
         {
             self.color_engine = eng;
-            self.display_temp_k = None;
         }
 
         let env_hdr_on = |key: &str| {
@@ -399,41 +407,20 @@ impl SettingsState {
 
         let night_active = self.night_mode.enabled
             && (!self.night_mode.use_schedule
-                || parse_clock_minute_of_day(clock_hm)
+                || super::system::parse_hm_to_minute_of_day(clock_hm)
                     .is_some_and(|m| self.night_mode.schedule.is_active_at(m)));
         let night_mode_strength = if night_active {
             let k = f32::from(self.night_mode.clamped_kelvin());
-            let span = (super::color_pass::TEMPERATURE_DEFAULT_K
-                - super::color_pass::TEMPERATURE_MIN_K) as f32;
-            ((super::color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
+            let span = (color_pass::TEMPERATURE_DEFAULT_K - color_pass::TEMPERATURE_MIN_K) as f32;
+            ((color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let color_profile = match self.color_engine.settings.preset {
-            color_adjust::ColorPreset::Native | color_adjust::ColorPreset::Custom => {
-                super::color_pass::ColorGamutProfile::Native
-            }
-            color_adjust::ColorPreset::Srgb => super::color_pass::ColorGamutProfile::Srgb,
-            color_adjust::ColorPreset::Boosted => super::color_pass::ColorGamutProfile::Boosted,
-        };
-        let params = super::color_pass::DisplayColorParams {
-            vibrancy: self.color_engine.settings.vibrancy,
-            temperature_k: self
-                .display_temp_k
-                .unwrap_or(self.color_engine.settings.temperature_k),
-            night_mode_enabled: night_active,
-            night_mode_strength,
-            color_profile,
-        };
-        super::color_pass::evaluate_color_pipeline(&params, hdr_or_auto_hdr_active, false)
+        let params = self
+            .color_engine
+            .to_pass_params(night_active, night_mode_strength);
+        color_pass::evaluate_color_pipeline(&params, hdr_or_auto_hdr_active, false)
     }
-}
-
-fn parse_clock_minute_of_day(clock_hm: &str) -> Option<u16> {
-    let (h, m) = clock_hm.split_once(':')?;
-    let hh: u16 = h.trim().parse().ok()?;
-    let mm: u16 = m.trim().parse().ok()?;
-    (hh < 24 && mm < 60).then_some(hh * 60 + mm)
 }
 
 pub(super) const GENERAL: usize = 0;
@@ -504,9 +491,6 @@ const RECORDING_BUFFER_STEPS_MIN: [u16; 7] = [5, 15, 30, 45, 60, 90, 120];
 const RECORDING_STORAGE_STEPS_GB: [u16; 7] = [1, 4, 8, 16, 32, 48, 64];
 const DISPLAY_VIBRANCY_STEPS: [f32; 16] = [
     0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0,
-];
-const DISPLAY_TEMP_STEPS_K: [u32; 14] = [
-    2700, 3500, 4000, 4500, 5000, 5500, 6000, 6500, 7000, 7500, 8000, 8500, 9000, 9300,
 ];
 const NIGHT_MODE_TEMP_STEPS_K: [u16; 9] = [2700, 3000, 3400, 3800, 4200, 4800, 5400, 6000, 6500];
 const AUDIO_OUTPUT_KINDS: [audio_mixer::AudioDeviceKind; 5] = [
@@ -847,7 +831,7 @@ pub(crate) fn step_osk_trackpad_sensitivity_pct(current: u8, delta: i32) -> u8 {
 pub(crate) fn step_charge_limit_pct(current: u8, delta: i32) -> u8 {
     step_nearest_u8(
         &CHARGE_LIMIT_STEPS_PCT,
-        power_policy::clamp_charge_limit_pct(current),
+        armada_power::clamp_charge_limit_pct(current),
         delta,
     )
 }
@@ -1425,7 +1409,7 @@ fn start_hardware_probe(
                 ddr.as_deref(),
             );
         }
-        snap.charge_limit = power_policy::probe_system_charge_limit();
+        snap.charge_limit = armada_power::probe_system_charge_limit();
         debug_assert!(snap.npu.is_read_only());
         debug_assert!(!snap.npu.writable());
         let _ = tx.send(snap);
@@ -1544,7 +1528,7 @@ fn poll_clock_diag(bp: &mut BigPicture) {
     if !bp.settings.clock_guard_loaded {
         bp.settings.clock_guard_loaded = true;
         bp.settings.clock_guard =
-            wifi_clock::ClockGuard::default_anchor_path().map(wifi_clock::ClockGuard::new);
+            clock_recovery::ClockGuard::default_anchor_path().map(clock_recovery::ClockGuard::new);
     }
     if let Some(rx) = &bp.settings.clock_rx {
         match rx.try_recv() {
@@ -1611,7 +1595,7 @@ fn format_clock_diag_status(bp: &BigPicture) -> String {
             _ => format!("{ntp_str}{http_tag} · {}", bi("Waiting for NTP sync", "等待 NTP 同步")),
         }
     } else {
-        let clock_diag = wifi_clock::diagnose_clock(now_unix.unwrap_or(0), anchor_secs, None);
+        let clock_diag = clock_recovery::diagnose_clock(now_unix.unwrap_or(0), anchor_secs, None);
         let clock_plan = clock_diag.recovery_plan();
         if !clock_diag.is_healthy() {
             if is_zh_cn() {
@@ -3275,9 +3259,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 bp.settings.panel_cal_rx = Some(start_panel_cal_probe(f, ctx.clone()));
             }
             let zh = is_zh_cn();
-            let color_settings = bp.settings.color_engine.settings;
-            let color_output = bp.settings.color_engine.evaluate();
-            let preset_idx = color_adjust::ColorPreset::ALL
+            let color_settings = bp.settings.color_engine.settings.sanitized();
+            let hdr_notice = bp.settings.color_engine.hdr_guard.localized_notice();
+            let preset_idx = color_pass::ColorPreset::ALL
                 .iter()
                 .position(|p| *p == color_settings.preset)
                 .unwrap_or(0);
@@ -3287,11 +3271,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 color_settings.preset.label_en()
             };
             let vib_idx = nearest_f32_index(&DISPLAY_VIBRANCY_STEPS, color_settings.vibrancy);
-            let temp_k = bp
-                .settings
-                .display_temp_k
-                .unwrap_or(color_settings.temperature_k);
-            let temp_idx = DISPLAY_TEMP_STEPS_K
+            let temp_k = color_settings.temperature_k;
+            let temp_idx = color_pass::DISPLAY_TEMP_STEPS_K
                 .iter()
                 .enumerate()
                 .min_by_key(|&(_, &t)| t.abs_diff(temp_k))
@@ -3304,37 +3285,19 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 .min_by_key(|&(_, &t)| t.abs_diff(night_cfg.color_temp_kelvin))
                 .map(|(i, _)| i)
                 .unwrap_or(2);
-            let preview_profile = match color_settings.preset {
-                color_adjust::ColorPreset::Native | color_adjust::ColorPreset::Custom => {
-                    super::color_pass::ColorGamutProfile::Native
-                }
-                color_adjust::ColorPreset::Srgb => super::color_pass::ColorGamutProfile::Srgb,
-                color_adjust::ColorPreset::Boosted => super::color_pass::ColorGamutProfile::Boosted,
-            };
             let preview_night_strength = if night_cfg.enabled {
                 let k = f32::from(night_cfg.clamped_kelvin());
-                let span = (super::color_pass::TEMPERATURE_DEFAULT_K
-                    - super::color_pass::TEMPERATURE_MIN_K) as f32;
-                ((super::color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
+                let span = (color_pass::TEMPERATURE_DEFAULT_K - color_pass::TEMPERATURE_MIN_K) as f32;
+                ((color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let preview_params = super::color_pass::DisplayColorParams {
-                vibrancy: color_settings.vibrancy,
-                temperature_k: temp_k,
-                night_mode_enabled: night_cfg.enabled,
-                night_mode_strength: preview_night_strength,
-                color_profile: preview_profile,
-            };
-            let hdr_guard_notice = if color_output.bypassed_for_hdr {
-                if zh {
-                    color_output.notice_zh.unwrap_or(display_ergonomics::HDR_NIGHT_MODE_BYPASS_NOTICE)
-                } else {
-                    color_output.notice_en.unwrap_or(
-                        "HDR is active; display color adjustment is paused to preserve hardware HDR LUTs.",
-                    )
-                }
-                .to_string()
+            let preview_params = bp
+                .settings
+                .color_engine
+                .to_pass_params(night_cfg.enabled, preview_night_strength);
+            let hdr_guard_notice = if let Some((notice_zh, notice_en)) = hdr_notice {
+                if zh { notice_zh } else { notice_en }.to_string()
             } else {
                 bi(
                     "SDR active · Hardware HDR / Auto-HDR LUTs are automatically protected when enabled.",
@@ -3405,7 +3368,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             let mut out = vec![
                 Row::ColorPreview {
                     params: preview_params,
-                    hdr_bypass: color_output.bypassed_for_hdr,
+                    hdr_bypass: hdr_notice.is_some(),
                 },
                 choice(
                     "disp-refresh-rate",
@@ -3438,17 +3401,16 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     ),
                     preset_label.to_string(),
                     preset_idx == 0,
-                    preset_idx + 1 >= color_adjust::ColorPreset::ALL.len(),
+                    preset_idx + 1 >= color_pass::ColorPreset::ALL.len(),
                     step_act(|bp, _, ctx, delta| {
                         let cur = bp.settings.color_engine.settings.preset;
-                        let idx = color_adjust::ColorPreset::ALL
+                        let idx = color_pass::ColorPreset::ALL
                             .iter()
                             .position(|p| *p == cur)
                             .unwrap_or(0);
-                        let next = color_adjust::ColorPreset::ALL
-                            [step_index(color_adjust::ColorPreset::ALL.len(), idx, delta, delta > 1)];
+                        let next = color_pass::ColorPreset::ALL
+                            [step_index(color_pass::ColorPreset::ALL.len(), idx, delta, delta > 1)];
                         bp.settings.color_engine.settings.apply_preset(next);
-                        bp.settings.display_temp_k = Some(bp.settings.color_engine.settings.temperature_k);
                         persist_display_color(&bp.settings);
                         let eng = bp.settings.color_engine;
                         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
@@ -3481,21 +3443,17 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     ),
                     format!("{temp_k}K"),
                     temp_idx == 0,
-                    temp_idx + 1 >= DISPLAY_TEMP_STEPS_K.len(),
+                    temp_idx + 1 >= color_pass::DISPLAY_TEMP_STEPS_K.len(),
                     step_act(|bp, _, ctx, delta| {
-                        let cur = bp
-                            .settings
-                            .display_temp_k
-                            .unwrap_or(bp.settings.color_engine.settings.temperature_k);
-                        let idx = DISPLAY_TEMP_STEPS_K
+                        let cur = bp.settings.color_engine.settings.temperature_k;
+                        let idx = color_pass::DISPLAY_TEMP_STEPS_K
                             .iter()
                             .enumerate()
                             .min_by_key(|&(_, &t)| t.abs_diff(cur))
                             .map(|(i, _)| i)
                             .unwrap_or(7);
-                        let next = DISPLAY_TEMP_STEPS_K
-                            [step_index(DISPLAY_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
-                        bp.settings.display_temp_k = Some(next);
+                        let next = color_pass::DISPLAY_TEMP_STEPS_K
+                            [step_index(color_pass::DISPLAY_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
                         bp.settings.color_engine.settings.set_temperature_k(next);
                         persist_display_color(&bp.settings);
                         let eng = bp.settings.color_engine;
@@ -3671,7 +3629,6 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     checked: false,
                     act: act(|bp, f, ctx| {
                         bp.settings.color_engine.reset_to_default();
-                        bp.settings.display_temp_k = Some(color_adjust::DEFAULT_TEMPERATURE_K);
                         persist_display_color(&bp.settings);
                         let eng = bp.settings.color_engine;
                         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
@@ -4174,8 +4131,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 let pol = bp.settings.charge_limit_policy.sanitized();
                 let pct = pol.threshold_pct;
                 let thresh_label = t!("Charge limit threshold ({pct}%)", pct = pct);
-                let frac = f32::from(pct.saturating_sub(power_policy::CHARGE_LIMIT_MIN_PCT))
-                    / f32::from(power_policy::CHARGE_LIMIT_MAX_PCT - power_policy::CHARGE_LIMIT_MIN_PCT);
+                let frac = f32::from(pct.saturating_sub(armada_power::CHARGE_LIMIT_MIN_PCT))
+                    / f32::from(armada_power::CHARGE_LIMIT_MAX_PCT - armada_power::CHARGE_LIMIT_MIN_PCT);
                 out.push(toggle(
                     "power-charge-limit-enable",
                     t!("Battery charge limit"),
@@ -4201,8 +4158,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         "电量达到该阈值时停止充电（60%–100%）。",
                     ),
                     format!("{pct}%"),
-                    pct <= power_policy::CHARGE_LIMIT_MIN_PCT,
-                    pct >= power_policy::CHARGE_LIMIT_MAX_PCT,
+                    pct <= armada_power::CHARGE_LIMIT_MIN_PCT,
+                    pct >= armada_power::CHARGE_LIMIT_MAX_PCT,
                     frac,
                     step_act(|bp, f, _, delta| {
                         let cur = bp.settings.charge_limit_policy.threshold_pct;
@@ -4439,12 +4396,15 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             out
         }
         GAME_RECORDING => {
-            let mgr = bp
-                .settings
-                .recording_mgr
-                .get_or_insert_with(recording::RecordingManager::load_or_default);
-            let cfg = mgr.config().clone();
-            let unavailable = matches!(mgr.state(), recording::RecordingState::Unavailable { .. });
+            let (cfg, unavailable) = {
+                let mgr = recording::RecordingManager::global()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                (
+                    mgr.config().clone(),
+                    matches!(mgr.state(), recording::RecordingState::Unavailable { .. }),
+                )
+            };
             let mode_idx = RECORDING_MODES
                 .iter()
                 .position(|&m| m == cfg.mode)
@@ -4476,11 +4436,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     recording_mode_label(cfg.mode).to_string(),
                     mode_idx == 0,
                     mode_idx + 1 >= RECORDING_MODES.len(),
-                    step_act(|bp, _, _, delta| {
-                        let mgr = bp
-                            .settings
-                            .recording_mgr
-                            .get_or_insert_with(recording::RecordingManager::load_or_default);
+                    step_act(|_, _, _, delta| {
+                        let mut mgr = recording::RecordingManager::global()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         let mut next_cfg = mgr.config().clone();
                         next_cfg.mode = step_recording_mode(next_cfg.mode, delta);
                         let _ = mgr.update_config(next_cfg);
@@ -4497,11 +4456,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     buf_min <= 5,
                     buf_min >= 120,
                     buf_frac,
-                    step_act(|bp, _, _, delta| {
-                        let mgr = bp
-                            .settings
-                            .recording_mgr
-                            .get_or_insert_with(recording::RecordingManager::load_or_default);
+                    step_act(|_, _, _, delta| {
+                        let mut mgr = recording::RecordingManager::global()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         let mut next_cfg = mgr.config().clone();
                         next_cfg.buffer_minutes =
                             step_recording_buffer_minutes(next_cfg.buffer_minutes, delta);
@@ -4518,11 +4476,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     recording_quality_label(cfg.quality).to_string(),
                     qual_idx == 0,
                     qual_idx + 1 >= RECORDING_QUALITIES.len(),
-                    step_act(|bp, _, _, delta| {
-                        let mgr = bp
-                            .settings
-                            .recording_mgr
-                            .get_or_insert_with(recording::RecordingManager::load_or_default);
+                    step_act(|_, _, _, delta| {
+                        let mut mgr = recording::RecordingManager::global()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         let mut next_cfg = mgr.config().clone();
                         next_cfg.quality = step_recording_quality(next_cfg.quality, delta);
                         let _ = mgr.update_config(next_cfg);
@@ -4539,11 +4496,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     storage_gb <= 1,
                     storage_gb >= 64,
                     storage_frac,
-                    step_act(|bp, _, _, delta| {
-                        let mgr = bp
-                            .settings
-                            .recording_mgr
-                            .get_or_insert_with(recording::RecordingManager::load_or_default);
+                    step_act(|_, _, _, delta| {
+                        let mut mgr = recording::RecordingManager::global()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         let mut next_cfg = mgr.config().clone();
                         next_cfg.max_storage_gb =
                             step_recording_storage_gb(next_cfg.max_storage_gb, delta);
