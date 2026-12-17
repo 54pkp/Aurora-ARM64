@@ -180,24 +180,34 @@ pub(super) fn is_sway_screenshot_binding(event: &serde_json::Value) -> bool {
         && event["binding"]["command"].as_str() == Some(SWAY_SCREENSHOT_COMMAND)
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn wayland_tool_unavailable_err(err: impl std::fmt::Display) -> String {
+    t!("Wayland screenshot tool unavailable: {err}", err = err)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn wayland_capture_failed_err(err: impl std::fmt::Display) -> String {
+    t!("Wayland screenshot capture failed: {err}", err = err)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn capture_wayland_png_with(grim_bin: &OsStr) -> Result<Vec<u8>, String> {
     const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     let output = std::process::Command::new(grim_bin)
         .args(["-t", "png", "-"])
         .output()
-        .map_err(|e| format!("Wayland screenshot tool unavailable: {e}"))?;
+        .map_err(wayland_tool_unavailable_err)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let msg = stderr.trim();
         return Err(if msg.is_empty() {
-            format!("Wayland screenshot capture failed ({})", output.status)
+            wayland_capture_failed_err(output.status)
         } else {
-            format!("Wayland screenshot capture failed: {msg}")
+            wayland_capture_failed_err(msg)
         });
     }
     if !output.stdout.starts_with(PNG_MAGIC) {
-        return Err("Wayland screenshot capture returned invalid PNG data".into());
+        return Err(wayland_capture_failed_err("invalid PNG data"));
     }
     Ok(output.stdout)
 }
@@ -353,5 +363,13 @@ mod tests {
             "binding": { "command": "fullscreen toggle" }
         });
         assert!(!is_sway_screenshot_binding(&wrong_cmd));
+    }
+
+    #[test]
+    fn wayland_screenshot_errors_use_localized_templates() {
+        let unavail = wayland_tool_unavailable_err("not found");
+        assert!(unavail.contains("not found"));
+        let failed = wayland_capture_failed_err("exit status: 1");
+        assert!(failed.contains("exit status: 1"));
     }
 }

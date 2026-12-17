@@ -59,16 +59,16 @@ pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
     })
 }
 
-fn steam_label(en: &'static str, zh_cn: &'static str) -> &'static str {
-    if i18n::language() == i18n::Lang::SimplifiedChinese {
-        zh_cn
-    } else {
-        en
-    }
-}
-
 pub(super) fn steam_drawer_width(screen: Rect, s: f32) -> f32 {
     (STEAM_DRAWER_BASE_WIDTH * s).min(screen.width() * 0.92)
+}
+
+fn steam_row_height(s: f32) -> f32 {
+    paint::row_height(STEAM_ROW_HEIGHT, s)
+}
+
+fn steam_modal_button_height(s: f32) -> f32 {
+    paint::row_height(46.0, s)
 }
 
 pub(super) fn steam_modal_card_rect(screen: Rect, s: f32, content_height: f32) -> Rect {
@@ -208,6 +208,7 @@ pub struct Menu {
     dir: Option<Dir>,
     press: bool,
     stick: f32,
+    nav_sounds: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -236,6 +237,7 @@ impl Menu {
             dir: None,
             press: false,
             stick: 0.0,
+            nav_sounds: true,
         }
     }
 
@@ -413,17 +415,24 @@ impl Menu {
                     self.pad_target = None;
                     self.key_down = None;
                     self.dir = Some(*d);
+                    super::nav_sound::play(super::nav_sound::Cue::FocusMove, self.nav_sounds);
                 }
                 Press::A if *keyboard && self.on_confirm() => {
                     self.key_requested = true;
+                    super::nav_sound::play(super::nav_sound::Cue::Confirm, self.nav_sounds);
                 }
-                Press::A => self.press = true,
+                Press::A => {
+                    self.press = true;
+                    super::nav_sound::play(super::nav_sound::Cue::Confirm, self.nav_sounds);
+                }
                 Press::Scroll(delta) => self.stick += f32::from(*delta),
                 Press::Guide if self.view == View::Main && !self.cancelled
                     && !presses.iter().any(|(key, _)| matches!(key, Press::B | Press::Start)) => {
+                    super::nav_sound::play(super::nav_sound::Cue::Back, self.nav_sounds);
                     return Outcome::LeaveBigPicture;
                 }
                 Press::B | Press::Guide | Press::Start => {
+                    super::nav_sound::play(super::nav_sound::Cue::Back, self.nav_sounds);
                     if self.leave_to_parent() {
                         self.cancelled = true;
                     } else {
@@ -446,6 +455,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let Some(mut menu) = bp.menu.take() else {
         return;
     };
+    menu.nav_sounds = f.app.prefs.ui_nav_sounds;
     menu.capture_parent_focus(bp.focus.current);
     let steam_skin = is_steam_skin(ui.ctx());
     let (t, s, now) = (f.t.clone(), f.s, f.now);
@@ -1284,7 +1294,11 @@ struct SteamDrawerRows<'a> {
 
 impl SteamDrawerRows<'_> {
     fn next_rect(&mut self, height: f32) -> Rect {
-        let rect = Rect::from_min_size(pos2(self.span.min, self.y), vec2(self.span.span(), height * self.s));
+        self.next_rect_px(height * self.s)
+    }
+
+    fn next_rect_px(&mut self, height_px: f32) -> Rect {
+        let rect = Rect::from_min_size(pos2(self.span.min, self.y), vec2(self.span.span(), height_px));
         self.y = rect.bottom() + 2.0 * self.s;
         rect
     }
@@ -1328,7 +1342,7 @@ impl SteamDrawerRows<'_> {
 
     fn item(&mut self, id: Id, icon: &str, label: &str, value: &str, danger: bool) -> bool {
         let s = self.s;
-        let rect = self.next_rect(STEAM_ROW_HEIGHT);
+        let rect = self.next_rect_px(steam_row_height(s));
         let clip = if self.active { self.clip } else { Rect::NOTHING };
         let hit = self.focus.item(self.ui, id, rect, clip, self.place);
         let p = self.ui.painter();
@@ -1570,7 +1584,7 @@ fn steam_main_rows(rows: &mut SteamDrawerRows<'_>, state: &client::State, in_gam
     if let Some(id) = state.playing {
         rows.running_game(state, id);
         let resume_label = if in_game {
-            steam_label("Resume", "继续游戏")
+            t!("Resume")
         } else {
             t!("Game details")
         };
@@ -1580,7 +1594,7 @@ fn steam_main_rows(rows: &mut SteamDrawerRows<'_>, state: &client::State, in_gam
         if rows.item(
             menu_id("controller"),
             icons::CONTROLLER,
-            steam_label("Controller Settings", "控制器设置"),
+            t!("Controller settings"),
             "",
             false,
         ) {
@@ -1589,7 +1603,7 @@ fn steam_main_rows(rows: &mut SteamDrawerRows<'_>, state: &client::State, in_gam
         if rows.item(
             menu_id("stop"),
             icons::STOP,
-            steam_label("Exit Game", "退出游戏"),
+            t!("Stop game"),
             "",
             true,
         ) {
@@ -1623,13 +1637,13 @@ fn steam_main_rows(rows: &mut SteamDrawerRows<'_>, state: &client::State, in_gam
     if rows.item(
         menu_id("friends"),
         icons::USERS,
-        steam_label("Friends & Chat", "好友与聊天"),
+        t!("Friends & Chat"),
         online.as_str(),
         false,
     ) {
         action = Some(MenuAction::Tab(Tab::Friends));
     }
-    if rows.item(menu_id("media"), icons::IMAGE, steam_label("Media", "媒体"), "", false) {
+    if rows.item(menu_id("media"), icons::IMAGE, t!("Screenshots"), "", false) {
         #[cfg(target_os = "linux")]
         {
             action = Some(MenuAction::Page(Page::Media(state.playing.unwrap_or(0))));
@@ -1665,7 +1679,11 @@ struct SteamModalRows<'a> {
 
 impl SteamModalRows<'_> {
     fn next_rect(&mut self, height: f32) -> Rect {
-        let rect = Rect::from_min_size(pos2(self.span.min, self.y), vec2(self.span.span(), height * self.s));
+        self.next_rect_px(height * self.s)
+    }
+
+    fn next_rect_px(&mut self, height_px: f32) -> Rect {
+        let rect = Rect::from_min_size(pos2(self.span.min, self.y), vec2(self.span.span(), height_px));
         self.y = rect.bottom() + 8.0 * self.s;
         rect
     }
@@ -1764,7 +1782,7 @@ impl SteamModalRows<'_> {
     }
 
     fn button(&mut self, id: Id, icon: &str, label: &str, value: &str, danger: bool) -> bool {
-        let rect = self.next_rect(46.0);
+        let rect = self.next_rect_px(steam_modal_button_height(self.s));
         let hit = self.tile(id, rect, danger);
         self.button_label(rect, icon, label, value, hit.focused, danger);
         hit.activated
@@ -3164,5 +3182,13 @@ mod power_tests {
         assert!(m.input(&[(Press::B, false)], 1.0) == Outcome::None);
         assert!(m.closing.is_some());
         assert_eq!(drawer_position(1.0, m.opened, m.closing, OPEN_SECS, true), None);
+    }
+
+    #[test]
+    fn steam_row_and_modal_button_heights_enforce_44px_floor() {
+        assert!(steam_row_height(0.67) >= 44.0);
+        assert!(steam_modal_button_height(0.67) >= 44.0);
+        assert!(steam_row_height(1.0) >= STEAM_ROW_HEIGHT);
+        assert!(steam_modal_button_height(1.0) >= 46.0);
     }
 }

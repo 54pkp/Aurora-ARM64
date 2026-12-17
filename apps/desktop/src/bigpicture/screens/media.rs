@@ -26,14 +26,6 @@ fn is_steam_skin(ctx: &egui::Context) -> bool {
     })
 }
 
-fn steam_label(zh: &'static str, en: &'static str) -> &'static str {
-    if i18n::language() == i18n::Lang::SimplifiedChinese {
-        zh
-    } else {
-        en
-    }
-}
-
 /// Compute `(row_pitch, pill_height, vertical_gap)` for Media action pills,
 /// enforcing a handheld-ergonomic `>= 42 px` pill height (Scene 9 QoL).
 fn media_action_pill_metrics(scale: f32) -> (f32, f32, f32) {
@@ -915,6 +907,14 @@ impl Gallery {
             self.pending = None;
         }
         let (step, page_step, select_index) = self.take_carousel_steps();
+        if step != 0 || page_step != 0 || select_index.is_some() {
+            let cue = if page_step != 0 {
+                crate::bigpicture::nav_sound::Cue::TabSwitch
+            } else {
+                crate::bigpicture::nav_sound::Cue::FocusMove
+            };
+            crate::bigpicture::nav_sound::play(cue, app.prefs.ui_nav_sounds);
+        }
         let refresh = std::mem::take(&mut self.refresh);
         if !fresh
             && !switch
@@ -1574,7 +1574,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         } else if bp.media.shot_error.is_some() {
             t!("This screenshot file is missing or unreadable.")
         } else {
-            steam_label("暂无本地截图（仅本地保存，不自动上传）", t!("No screenshots yet"))
+            t!("No screenshots yet")
         };
         paint::line(
             &p,

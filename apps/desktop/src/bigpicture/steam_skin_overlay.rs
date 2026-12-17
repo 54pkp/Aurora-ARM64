@@ -20,10 +20,12 @@ use super::paint;
 
 /// Translucent dark scrim (`#0e141b`).
 pub(crate) const COLOR_SCRIM_BASE: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-/// SteamOS drawer & card surface (`#1b2838`).
-pub(crate) const COLOR_PANEL_BG: Color32 = Color32::from_rgb(0x1b, 0x28, 0x38);
-/// Elevated row / card fill (`#233346`).
-pub(crate) const COLOR_SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x33, 0x46);
+/// SteamOS canvas / recessed backdrop (`#141a21`, `sp.css` `--color-greyneutral-3`).
+pub(crate) const COLOR_CANVAS_BG: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
+/// SteamOS drawer & card surface (`#23262e`, `sp.css` `--color-greyneutral-6`).
+pub(crate) const COLOR_PANEL_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+/// Elevated row / card fill (`#2d323d`, `sp.css` `--color-greyneutral-7`).
+pub(crate) const COLOR_SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
 /// SteamOS primary accent blue (`#1a9fff`).
 pub(crate) const COLOR_STEAM_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
 /// Focused crisp white fill/text.
@@ -32,16 +34,16 @@ pub(crate) const COLOR_FOCUS_WHITE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff
 pub(crate) const COLOR_TEXT_ON_FOCUS: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
 /// Primary light text (`#eef3f8`).
 pub(crate) const COLOR_TEXT_PRIMARY: Color32 = Color32::from_rgb(0xee, 0xf3, 0xf8);
-/// Secondary muted text (`#9ab0c7`).
-pub(crate) const COLOR_TEXT_SECONDARY: Color32 = Color32::from_rgb(0x9a, 0xb0, 0xc7);
+/// Secondary muted text (`#b8bcbf`, `sp.css` `--color-greyneutral-12`).
+pub(crate) const COLOR_TEXT_SECONDARY: Color32 = Color32::from_rgb(0xb8, 0xbc, 0xbf);
 /// Danger cue for Exit Game hover/focus (`#d94141`).
 pub(crate) const COLOR_DANGER: Color32 = Color32::from_rgb(0xd9, 0x41, 0x41);
 /// Rare achievement gold glow (`#f5c542`).
 pub(crate) const COLOR_RARE_GOLD: Color32 = Color32::from_rgb(0xf5, 0xc5, 0x42);
 /// Battery low warning amber (`#f0a52b`).
 pub(crate) const COLOR_WARNING_AMBER: Color32 = Color32::from_rgb(0xf0, 0xa5, 0x2b);
-/// Subtle panel border (`#2d4158`).
-pub(crate) const COLOR_BORDER_SUBTLE: Color32 = Color32::from_rgb(0x2d, 0x41, 0x58);
+/// Subtle panel border (`#3d4450`, `sp.css` `--color-greyneutral-8`).
+pub(crate) const COLOR_BORDER_SUBTLE: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
 
 // ---------------------------------------------------------------------------
 // 1. In-Game Left Steam Overlay Drawer
@@ -1387,5 +1389,14 @@ mod tests {
         // Verify all required SteamOS hold-Guide chords are present.
         let keys: Vec<&str> = GUIDE_CHORDS.iter().map(|c| c.key_glyph).collect();
         assert_eq!(keys, vec!["A", "X", "RB", "LB", "方向键", "Start", "长按 B"]);
+    }
+
+    #[test]
+    fn calibrated_sp_css_palette_tokens() {
+        assert_eq!(COLOR_SCRIM_BASE, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(COLOR_CANVAS_BG, Color32::from_rgb(0x14, 0x1a, 0x21));
+        assert_eq!(COLOR_PANEL_BG, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(COLOR_SURFACE_ELEVATED, Color32::from_rgb(0x2d, 0x32, 0x3d));
+        assert_eq!(COLOR_BORDER_SUBTLE, Color32::from_rgb(0x3d, 0x44, 0x50));
     }
 }

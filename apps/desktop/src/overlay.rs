@@ -242,6 +242,14 @@ pub struct Overlay {
     pending: Vec<Action>,
     /// Live FPS reported by the in-game hook.
     fps: Option<u32>,
+    /// Rolling frametime history (ms) feeding the native 5-level SteamOS Perf HUD.
+    frametime_history: crate::bigpicture::perf_hud_layout::FrametimeRing,
+    /// Active SteamOS performance overlay level (0..=4).
+    perf_overlay_level: crate::bigpicture::perf_hud_layout::PerfOverlayLevel,
+    /// Whether the Steam hold-Guide chord cheat-sheet overlay is currently shown.
+    show_chord_sheet: bool,
+    /// Focused item in the Steam in-game left overlay drawer.
+    steam_drawer_focus: crate::bigpicture::steam_skin_overlay::OverlayFocusTarget,
     /// Cached list of local screenshots for the running game.
     screenshots: Vec<client::ingame::LocalScreenshot>,
     screenshots_dirty: bool,
@@ -331,6 +339,10 @@ impl Overlay {
             next_renderer: None,
             pending: Vec::new(),
             fps: None,
+            frametime_history: crate::bigpicture::perf_hud_layout::FrametimeRing::default(),
+            perf_overlay_level: crate::bigpicture::perf_hud_layout::PerfOverlayLevel::FpsOnly,
+            show_chord_sheet: false,
+            steam_drawer_focus: crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame,
             screenshots: Vec::new(),
             screenshots_dirty: true,
             screenshot_saves: Vec::new(),
@@ -425,6 +437,7 @@ impl Overlay {
             st.cancel_placement();
         }
         self.fps = None;
+        self.frametime_history.clear();
         self.screenshots.clear();
         self.screenshots_dirty = true;
         self.take_shot_requested = false;
@@ -532,6 +545,7 @@ impl Overlay {
         self.had_focus = false;
         self.game_window = 0;
         self.fps = None;
+        self.frametime_history.clear();
         self.screenshots.clear();
         self.screenshots_dirty = true;
         self.screenshot_receipts.clear();
@@ -1191,12 +1205,16 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         app.overlay.had_focus = false;
         app.overlay.game_window = 0;
         app.overlay.fps = None;
+        app.overlay.frametime_history.clear();
         app.overlay.checked = None;
         app.overlay.pressed.store(false, Ordering::Relaxed);
         return;
     }
     if let Some(fps) = res.fps {
         app.overlay.fps = Some(fps);
+        if fps > 0 {
+            app.overlay.frametime_history.push(1000.0_f32 / fps as f32);
+        }
     }
     if (!enabled || current != Some(origin_app)) && app.overlay.open {
         release_overlay_focus(&s.ctx, true);
@@ -1949,12 +1967,91 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
         prepare_overlay_return(&mut input.events, capture.is_none() && !app.overlay.registered, close)
     });
     // Dim the game, like Steam does (nothing but pinned windows when closed).
-    let fill = if active { Color32::from_black_alpha(150) } else { Color32::TRANSPARENT };
+    let steam_skin = is_steam_skin(app, &ctx);
+    let mut drawer_resume = false;
+    let fill = if active {
+        if steam_skin {
+            let scrim = crate::bigpicture::steam_skin_overlay::COLOR_SCRIM_BASE;
+            Color32::from_rgba_unmultiplied(scrim.r(), scrim.g(), scrim.b(), 175)
+        } else {
+            Color32::from_black_alpha(150)
+        }
+    } else {
+        Color32::TRANSPARENT
+    };
     egui::CentralPanel::default().frame(egui::Frame::new().fill(fill)).show(ui, |ui| {
         if active {
             top_strip(app, ui, t);
             if let Some(notice) = session_isolation::fallback_banner_notice(app.overlay.game.map(|(id, _)| id), capture.is_some()) {
                 fallback_banner(app, ui, t, notice);
+            }
+            if steam_skin
+                && let Some((app_id, since)) = app.overlay.game
+            {
+                use crate::bigpicture::steam_skin_overlay::{
+                    self, InGameOverlaySpec, OverlayFocusTarget, OverlayMenuItem,
+                };
+                let full = ui.max_rect();
+                let drawer_vp = Rect::from_min_max(
+                    pos2(full.left(), (full.top() + STRIP).min(full.bottom())),
+                    full.max,
+                );
+                let title = app
+                    .state
+                    .app_name(app_id)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| t!("App {id}", id = app_id));
+                let mut spec = InGameOverlaySpec::new(title, session_text(since));
+                spec.focused = app.overlay.steam_drawer_focus;
+                let hover_pos = ui.input(|i| i.pointer.hover_pos());
+                let clicked = ui.input(|i| i.pointer.primary_clicked());
+                let pre_layout = steam_skin_overlay::compute_ingame_overlay_layout(drawer_vp, &spec);
+                if let Some(pos) = hover_pos {
+                    if pre_layout.resume_rect.contains(pos) {
+                        spec.hovered = Some(OverlayFocusTarget::ResumeGame);
+                    } else if let Some((item, _)) =
+                        pre_layout.item_rects.iter().find(|(_, r)| r.contains(pos))
+                    {
+                        spec.hovered = Some(OverlayFocusTarget::MenuItem(*item));
+                    }
+                }
+                let layout = steam_skin_overlay::paint_ingame_overlay_drawer(
+                    ui.painter(),
+                    drawer_vp,
+                    &spec,
+                );
+                if clicked && let Some(pos) = hover_pos {
+                    if layout.resume_rect.contains(pos) {
+                        app.overlay.steam_drawer_focus = OverlayFocusTarget::ResumeGame;
+                        drawer_resume = true;
+                    } else if let Some((item, _)) =
+                        layout.item_rects.iter().find(|(_, r)| r.contains(pos))
+                    {
+                        app.overlay.steam_drawer_focus = OverlayFocusTarget::MenuItem(*item);
+                        match item {
+                            OverlayMenuItem::Achievements => app.overlay.show_panel(Win::Achievements),
+                            OverlayMenuItem::Guides => open_community(
+                                app,
+                                crate::builtin::hub::View::Guides(app_id),
+                                true,
+                            ),
+                            OverlayMenuItem::Notes => app.overlay.show_panel(Win::Notes),
+                            OverlayMenuItem::ControllerSettings => app.overlay.show_panel(Win::Controller),
+                            OverlayMenuItem::Screenshots => app.overlay.show_panel(Win::Screenshots),
+                            OverlayMenuItem::ExitGame => {
+                                app.client.send(Command::StopGame { app_id });
+                                drawer_resume = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if steam_skin && app.overlay.show_chord_sheet {
+                let _ = crate::bigpicture::steam_skin_overlay::paint_chord_sheet(
+                    ui.painter(),
+                    ui.max_rect(),
+                    1.0,
+                );
             }
         }
     });
@@ -2013,7 +2110,7 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     ctx.request_repaint_after(std::time::Duration::from_secs(1));
     // Chat previews and dialogs get the first opportunity to consume back.
     let back = active && take_overlay_back(&ctx, nested);
-    let close = active && app.overlay.open && (exit || back);
+    let close = active && app.overlay.open && (exit || back || drawer_resume);
     if active && (close || !app.overlay.open) && dedicated {
         release_overlay_focus(&ctx, capture.is_some());
     }
@@ -2232,9 +2329,15 @@ fn page_choices(specs: &[extensions::PageSpec]) -> impl Iterator<Item = &extensi
 }
 
 fn overlay_page_picker(ui: &mut Ui, t: &Theme, specs: &[extensions::PageSpec]) -> Option<String> {
+    let steam_skin = is_steam_skin_ctx(ui.ctx());
     let mut picked = None;
     ui.add_space(10.0);
-    ui.label(w::text_semibold(t!("Open a tab"), 16.0, t.text));
+    let heading_col = if steam_skin {
+        crate::bigpicture::steam_skin_overlay::COLOR_TEXT_PRIMARY
+    } else {
+        t.text
+    };
+    ui.label(w::text_semibold(t!("Open a tab"), 16.0, heading_col));
     ui.add_space(6.0);
     let choices: Vec<_> = page_choices(specs).collect();
     if choices.is_empty() {
@@ -2250,7 +2353,16 @@ fn overlay_page_picker(ui: &mut Ui, t: &Theme, specs: &[extensions::PageSpec]) -
                 for page in row {
                     let title = i18n::tr_dyn(&page.title);
                     let label = if page.icon.is_empty() { title.clone() } else { format!("{}  {title}", page.icon) };
-                    let button = egui::Button::new(w::text_medium(label, 15.0, t.text)).truncate();
+                    let button = if steam_skin {
+                        use crate::bigpicture::steam_skin_overlay as sso;
+                        egui::Button::new(w::text_medium(label, 15.0, sso::COLOR_TEXT_PRIMARY))
+                            .fill(sso::COLOR_PANEL_BG)
+                            .stroke(Stroke::new(1.0, sso::COLOR_BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(4))
+                            .truncate()
+                    } else {
+                        egui::Button::new(w::text_medium(label, 15.0, t.text)).truncate()
+                    };
                     let response = ui.push_id(&page.id, |ui| ui.add_sized(vec2(cell, 48.0), button)).inner;
                     if response.on_hover_text(title).clicked() {
                         picked = Some(page.id.clone());
@@ -3148,13 +3260,69 @@ fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions
     }
 }
 
+fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(
+            egui::Id::unique("aurora_active_skin"),
+        ) == Some(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode)
+    })
+}
+
+fn is_steam_skin(app: &SteamApp, ctx: &egui::Context) -> bool {
+    app.bigpicture.is_steam_skin() || is_steam_skin_ctx(ctx)
+}
+
+fn perf_hud_snapshot_for_overlay(
+    fps: u32,
+    history: &crate::bigpicture::perf_hud_layout::FrametimeRing,
+    battery_percent: Option<f32>,
+    ingame: bool,
+) -> crate::bigpicture::perf_hud_layout::PerfHudSnapshot {
+    let mut snap = crate::bigpicture::perf_hud_layout::PerfHudSnapshot {
+        native_fps: Some(fps as f32),
+        frametime_ms: (fps > 0).then(|| 1000.0_f32 / fps as f32),
+        frametime_history: history.clone(),
+        battery_percent,
+        scanout_mode: Some(if ingame {
+            "In-Game Hook".to_string()
+        } else {
+            "Composited".to_string()
+        }),
+        ..Default::default()
+    };
+    if snap.frametime_history.is_empty()
+        && let Some(ms) = snap.frametime_ms
+    {
+        snap.frametime_history.push(ms);
+    }
+    snap
+}
+
 fn fps_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
+    use crate::bigpicture::perf_hud_layout::{self, HudCorner, PerfOverlayLevel};
     use crate::builtin::settings::FpsCorner;
     let corner = app.prefs.fps_counter;
-    if corner == FpsCorner::Off {
+    let Some(hud_corner) = HudCorner::from_fps_corner(corner) else {
+        return;
+    };
+    let Some(fps) = app.overlay.fps else { return };
+    let steam_skin = is_steam_skin(app, ctx);
+    let level = app.overlay.perf_overlay_level;
+    if steam_skin || level > PerfOverlayLevel::FpsOnly {
+        let active_level = if level == PerfOverlayLevel::Off {
+            PerfOverlayLevel::FpsOnly
+        } else {
+            level
+        };
+        let snapshot = perf_hud_snapshot_for_overlay(
+            fps,
+            &app.overlay.frametime_history,
+            app.bigpicture.sys_status.battery_percent.map(f32::from),
+            app.overlay.ingame.is_some(),
+        );
+        let _ = perf_hud_layout::paint_perf_hud_current_locale(ctx, active_level, &snapshot, hud_corner);
         return;
     }
-    let Some(fps) = app.overlay.fps else { return };
     let (align, offset) = match corner {
         FpsCorner::Off => return,
         FpsCorner::TopLeft => (Align2::LEFT_TOP, vec2(12.0, if app.overlay.open { STRIP + 10.0 } else { 10.0 })),
@@ -3209,6 +3377,54 @@ fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme, achievement_shown:
     let content = ctx.content_rect();
     let max_w = achievement_notifications::toast_max_width(content.width());
     let max_h = achievement_notifications::toast_max_height(content.height());
+    if is_steam_skin(app, ctx) {
+        use crate::bigpicture::steam_skin_overlay::{
+            self, SteamToastKind, SteamToastSpec, TOAST_HEIGHT,
+        };
+        let now = ctx.input(|i| i.time);
+        let base_bottom_offset = if achievement_shown { max_h + 18.0 } else { 0.0 };
+        egui::Area::new(egui::Id::unique("ov-toasts-hud-steam"))
+            .fixed_pos(content.min)
+            .default_size(content.size())
+            .interactable(false)
+            .constrain(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let p = ui.painter();
+                for (idx, toast) in app.toasts.iter().rev().take(3).enumerate() {
+                    let (raw_title, raw_body) = toast.display_parts(app.prefs.hide_chat_previews);
+                    let (title, body) = achievement_notifications::format_hud_toast(
+                        &raw_title,
+                        &raw_body,
+                        app.prefs.hide_chat_previews,
+                    );
+                    if title.is_empty() && body.is_empty() {
+                        continue;
+                    }
+                    let remaining_ms = ((toast.until - now).max(0.0) * 1000.0) as u32;
+                    let duration_ms = 4000_u32;
+                    let elapsed_ms = duration_ms
+                        .saturating_sub(remaining_ms)
+                        .clamp(250, duration_ms.saturating_sub(1));
+                    let spec = SteamToastSpec {
+                        kind: SteamToastKind::FriendStatus {
+                            display_name_redacted: title,
+                            status_text: body,
+                        },
+                        elapsed_ms,
+                        duration_ms,
+                        hide_preview: app.prefs.hide_chat_previews,
+                    };
+                    let y_shift = base_bottom_offset + (idx as f32) * (TOAST_HEIGHT + 10.0);
+                    let slot_vp = Rect::from_min_max(
+                        content.min,
+                        pos2(content.max.x, (content.max.y - y_shift).max(content.min.y)),
+                    );
+                    let _ = steam_skin_overlay::paint_steam_toast(p, slot_vp, &spec);
+                }
+            });
+        return;
+    }
     let bottom_y = if achievement_shown { -(22.0 + max_h + 12.0) } else { -16.0 };
     egui::Area::new(egui::Id::unique("ov-toasts-hud"))
         .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, bottom_y))
@@ -3499,6 +3715,30 @@ mod overlay_page_tests {
         let _ = ctx.run_ui(Default::default(), |ui| {
             ui.memory_mut(|m| m.request_focus(a));
             assert!(!ui.memory(|m| m.has_focus(b)));
+        });
+    }
+
+    #[test]
+    fn perf_hud_snapshot_populates_frametime_and_renders_all_levels() {
+        use crate::bigpicture::perf_hud_layout::{
+            FrametimeRing, HudCorner, PerfOverlayLevel, paint_perf_hud_current_locale,
+        };
+        let mut ring = FrametimeRing::new(8);
+        ring.push(16.67);
+        ring.push(16.5);
+        let snap = perf_hud_snapshot_for_overlay(60, &ring, Some(82.0), true);
+        assert_eq!(snap.native_fps, Some(60.0));
+        assert!(snap.frametime_ms.is_some_and(|ms| (ms - 16.666_666).abs() < 0.01));
+        assert_eq!(snap.frametime_history.len(), 2);
+        assert_eq!(snap.battery_percent, Some(82.0));
+
+        let ctx = egui::Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
+            for level in PerfOverlayLevel::ALL {
+                let res = paint_perf_hud_current_locale(ui.ctx(), level, &snap, HudCorner::TopLeft);
+                assert_eq!(res.is_some(), level.is_visible());
+            }
         });
     }
 }

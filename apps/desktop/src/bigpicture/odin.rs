@@ -261,6 +261,7 @@ struct Drawer {
     trace: bool,
     tcg: bool,
     started: Instant,
+    drawer_opened_at: Option<f64>,
     last_label: Option<&'static str>,
     damage: damage::Damage,
 }
@@ -291,6 +292,7 @@ impl Drawer {
 
     fn close(&mut self, submission: Option<String>) {
         if self.trace { eprintln!("aurora-layer-step: close"); }
+        self.drawer_opened_at = None;
         if let Some(rt) = &self.runtime {
             rt.alive.store(false, Ordering::Release);
             if let Ok(mut pending) = rt.next.lock() {
@@ -409,6 +411,9 @@ impl Drawer {
                 }
             }
         };
+        if keyboard.is_some() {
+            super::nav_sound::play(super::nav_sound::Cue::Confirm, app.prefs.ui_nav_sounds);
+        }
         Ok(Self {
             runtime: Some(runtime),
             warm,
@@ -430,6 +435,7 @@ impl Drawer {
             trace,
             tcg,
             started,
+            drawer_opened_at: None,
             last_label: None,
             damage: damage::Damage::default(),
         })
@@ -631,26 +637,45 @@ impl Drawer {
             if let Some((_, from_keyboard)) = presses.last() {
                 bp.device = if *from_keyboard { Device::Keyboard } else { Device::Pad };
             }
+            let sound_enabled = app.prefs.ui_nav_sounds;
+            let instant_menus = app.prefs.bigpicture_instant_menus;
+            let was_open = bp.menu.is_some() || bp.quick_access.is_some();
             for (press, keyboard) in presses {
                 let opened = if bp.menu.is_none() && bp.quick_access.is_none() {
-                    0.0
+                    let ts = drawer_open_timestamp(now, instant_menus);
+                    self.drawer_opened_at = Some(ts);
+                    ts
                 } else {
-                    now
+                    self.drawer_opened_at.unwrap_or_else(|| {
+                        let ts = drawer_open_timestamp(now, instant_menus);
+                        self.drawer_opened_at = Some(ts);
+                        ts
+                    })
                 };
                 match press {
-                    Press::Guide | Press::Start if bp.menu.is_none() => bp.open_menu(opened),
+                    Press::Guide | Press::Start if bp.menu.is_none() => {
+                        super::nav_sound::play(super::nav_sound::Cue::Confirm, sound_enabled);
+                        bp.open_menu(opened);
+                    }
                     Press::QuickAccess if bp.quick_access.is_none() => {
-                        bp.open_quick_access(ui.ctx(), quick_access::Section::System, opened)
+                        super::nav_sound::play(super::nav_sound::Cue::Confirm, sound_enabled);
+                        bp.open_quick_access(ui.ctx(), quick_access::Section::System, opened);
                     }
                     _ if bp.menu.is_some() => {
                         // Guide toggles this in-game layer. Never exit Big
                         // Picture or switch sessions from a repeated Guide.
                         let key = if press == Press::Guide { Press::B } else { press };
+                        if let Some(cue) = nav_cue_for_press(key) {
+                            super::nav_sound::play(cue, sound_enabled);
+                        }
                         if let Some(m) = &mut bp.menu {
                             m.input(&[(key, keyboard)], now);
                         }
                     }
                     _ => {
+                        if let Some(cue) = nav_cue_for_press(press) {
+                            super::nav_sound::play(cue, sound_enabled);
+                        }
                         if let Some(qa) = &mut bp.quick_access {
                             qa.input(&[(press, keyboard)], now);
                         }
@@ -680,6 +705,12 @@ impl Drawer {
             if bp.quick_access.is_some() {
                 quick_access::show(bp, ui, &mut frame, screen);
             }
+            if bp.menu.is_some() || bp.quick_access.is_some() {
+                paint_ingame_footer_hint_strip(ui, screen, s, bp.device == Device::Keyboard);
+            } else if was_open {
+                self.drawer_opened_at = None;
+                super::nav_sound::play(super::nav_sound::Cue::Back, sound_enabled);
+            }
             if bp.surface == PictureSurface::Pages {
                 // A drawer opened a tab, chat, settings or another page.
                 // Repaint that page on this layer, even with the launcher
@@ -687,10 +718,17 @@ impl Drawer {
                 transitioned = true;
                 bp.menu = None;
                 bp.quick_access = None;
+                self.drawer_opened_at = None;
                 ui.ctx().request_repaint();
             } else if bp.menu.is_some() || bp.quick_access.is_some() {
-                // Only schedule clock rollover while a drawer actually remains open.
-                ui.ctx().request_repaint_after(Duration::from_secs(bp.sys_status.secs_until_next_minute.clamp(1, 60)));
+                if !instant_menus
+                    && self.drawer_opened_at.is_some_and(|at| (now - at) < 0.35)
+                {
+                    ui.ctx().request_repaint();
+                } else {
+                    // Only schedule clock rollover while a drawer actually remains open.
+                    ui.ctx().request_repaint_after(Duration::from_secs(bp.sys_status.secs_until_next_minute.clamp(1, 60)));
+                }
             }
         });
         std::mem::swap(&mut bp.system, &mut root.system);
@@ -1094,6 +1132,109 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
 }
 
+fn drawer_open_timestamp(now: f64, instant_menus: bool) -> f64 {
+    if instant_menus {
+        (now - 1.0).min(0.0)
+    } else {
+        now
+    }
+}
+
+fn nav_cue_for_press(press: Press) -> Option<super::nav_sound::Cue> {
+    use super::nav_sound::Cue;
+    match press {
+        Press::Move(_) => Some(Cue::FocusMove),
+        Press::A => Some(Cue::Confirm),
+        Press::B => Some(Cue::Back),
+        Press::Lb | Press::Rb | Press::Lt | Press::Rt => Some(Cue::TabSwitch),
+        Press::Guide | Press::Start | Press::QuickAccess => Some(Cue::Confirm),
+        _ => None,
+    }
+}
+
+fn paint_ingame_footer_hint_strip(ui: &egui::Ui, screen: Rect, s: f32, keyboard_mode: bool) {
+    let strip_h = (34.0 * s).clamp(28.0, 42.0);
+    if screen.height() < strip_h * 4.0 || screen.width() < 240.0 {
+        return;
+    }
+    let strip = Rect::from_min_max(
+        egui::pos2(screen.left(), screen.bottom() - strip_h),
+        screen.max,
+    );
+    let p = ui.painter();
+    p.rect_filled(
+        strip,
+        egui::CornerRadius::ZERO,
+        egui::Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 224),
+    );
+    p.hline(
+        strip.x_range(),
+        strip.top(),
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x3d, 0x44, 0x50)),
+    );
+    let hints: [(&str, &str); 3] = if keyboard_mode {
+        [
+            ("Enter", i18n::t!("Select")),
+            ("Esc", i18n::t!("Back")),
+            ("Tab", i18n::t!("Quick Access")),
+        ]
+    } else {
+        [
+            ("A", i18n::t!("Select")),
+            ("B", i18n::t!("Back")),
+            ("STEAM", i18n::t!("Menu")),
+        ]
+    };
+    let font = ui::widgets::font_medium((12.5 * s).clamp(11.0, 15.0));
+    let badge_font = ui::widgets::font_bold((11.5 * s).clamp(10.0, 14.0));
+    let mut x = strip.right() - 18.0 * s;
+    let cy = strip.center().y;
+    for &(glyph, label) in hints.iter().rev() {
+        let label_galley = p.layout_no_wrap(
+            label.to_string(),
+            font.clone(),
+            egui::Color32::from_rgb(0xb8, 0xbc, 0xbf),
+        );
+        let label_w = label_galley.size().x;
+        let glyph_galley = p.layout_no_wrap(
+            glyph.to_string(),
+            badge_font.clone(),
+            egui::Color32::from_rgb(0x0e, 0x14, 0x1b),
+        );
+        let badge_w = (glyph_galley.size().x + 12.0 * s).max(20.0 * s);
+        let badge_h = (20.0 * s).clamp(16.0, 24.0);
+        let total_w = badge_w + 6.0 * s + label_w;
+        if x - total_w < strip.left() + 12.0 * s {
+            break;
+        }
+        p.text(
+            egui::pos2(x, cy),
+            egui::Align2::RIGHT_CENTER,
+            label,
+            font.clone(),
+            egui::Color32::from_rgb(0xb8, 0xbc, 0xbf),
+        );
+        let badge_right = x - label_w - 6.0 * s;
+        let badge_rect = Rect::from_min_size(
+            egui::pos2(badge_right - badge_w, cy - badge_h * 0.5),
+            Vec2::new(badge_w, badge_h),
+        );
+        p.rect_filled(
+            badge_rect,
+            egui::CornerRadius::same(4),
+            egui::Color32::from_rgb(0xff, 0xff, 0xff),
+        );
+        p.text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            badge_font.clone(),
+            egui::Color32::from_rgb(0x0e, 0x14, 0x1b),
+        );
+        x = badge_rect.left() - 16.0 * s;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1146,5 +1287,21 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }
         );
+    }
+
+    #[test]
+    fn drawer_open_timestamp_respects_instant_menus_and_nav_cues() {
+        let now = 12.5_f64;
+        assert_eq!(drawer_open_timestamp(now, false), now);
+        let snapped = drawer_open_timestamp(now, true);
+        assert!(now - snapped >= 1.0);
+
+        assert_eq!(
+            nav_cue_for_press(Press::Move(super::super::focus::Dir::Down)),
+            Some(super::super::nav_sound::Cue::FocusMove)
+        );
+        assert_eq!(nav_cue_for_press(Press::A), Some(super::super::nav_sound::Cue::Confirm));
+        assert_eq!(nav_cue_for_press(Press::B), Some(super::super::nav_sound::Cue::Back));
+        assert_eq!(nav_cue_for_press(Press::Rb), Some(super::super::nav_sound::Cue::TabSwitch));
     }
 }

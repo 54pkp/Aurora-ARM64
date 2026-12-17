@@ -27,6 +27,15 @@ fn is_steam_skin(ctx: &egui::Context) -> bool {
             .is_some_and(|skin| skin.is_steam_game_mode())
     })
 }
+
+#[inline]
+fn is_reduced_motion(ctx: &egui::Context, state: &OskState) -> bool {
+    state.instant_menus
+        || ctx.data(|d| {
+            d.get_temp::<bool>(Id::unique("aurora_instant_menus")).unwrap_or(false)
+                || d.get_temp::<bool>(Id::unique("aurora_reduced_motion")).unwrap_or(false)
+        })
+}
 use i18n::t;
 use ui::{Theme, widgets as w};
 
@@ -66,6 +75,10 @@ pub struct OskState {
     pub fn_keys_page: bool,
     /// Enable light touchpad haptic ticks when crossing OSK keys (touch click feedback is always on).
     pub hover_haptics: bool,
+    /// When true, collapses OSK slide-in and key-pop animations (`bigpicture_instant_menus`).
+    pub instant_menus: bool,
+    /// When true, emits subtle navigation sounds on OSK key moves/presses.
+    pub nav_sounds: bool,
     pub caret: usize,
     pub selected_all: bool,
     active_target: Option<Id>,
@@ -103,6 +116,8 @@ impl Default for OskState {
             master_bar: false,
             fn_keys_page: false,
             hover_haptics: true,
+            instant_menus: false,
+            nav_sounds: true,
             caret: 0,
             selected_all: false,
             active_target: None,
@@ -921,16 +936,25 @@ pub fn apply_overlay_action(
 /// Uses the same base layers as the desktop sign-in screen.
 pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str) -> Option<Key> {
     let mut out = None;
+    let steam_skin = is_steam_skin(ui.ctx());
     let row_w = ui.available_width();
     let gap = 6.0;
     let top_pad = 8.0;
     let key_h = ((ui.available_height() - top_pad - 4.0 * gap) / 5.0).clamp(36.0, 42.0);
     let total_h = top_pad + 5.0 * key_h + 4.0 * gap;
     let (panel_rect, _) = ui.allocate_exact_size(vec2(row_w, total_h), egui::Sense::hover());
-    ui.painter().line_segment(
-        [panel_rect.left_top(), panel_rect.right_top()],
-        Stroke::new(1.0, t.border.gamma_multiply(0.45)),
-    );
+    if steam_skin {
+        ui.painter().rect_filled(panel_rect, paint::radius(4.0), STEAM_OSK_SHELL);
+        ui.painter().line_segment(
+            [panel_rect.left_top(), panel_rect.right_top()],
+            Stroke::new(1.0, STEAM_OSK_BORDER),
+        );
+    } else {
+        ui.painter().line_segment(
+            [panel_rect.left_top(), panel_rect.right_top()],
+            Stroke::new(1.0, t.border.gamma_multiply(0.45)),
+        );
+    }
     let start_x = panel_rect.left();
     let mut y = panel_rect.top() + top_pad;
     for (ri, row) in state.rows().iter().enumerate() {
@@ -941,7 +965,8 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
             let right = if ci + 1 == cols { panel_rect.right() } else { x + key_w };
             let r = Rect::from_min_max(pos2(x, y), pos2(right, y + key_h));
             let label = ch.to_string();
-            if desktop_key_cap(ui, t, Id::unique(("desk-osk-key", ri, ci)), r, &label, false, false) {
+            if desktop_key_cap(ui, t, Id::unique(("desk-osk-key", ri, ci)), r, &label, false, false, false) {
+                super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
                 out = Some(Key::Char(ch));
             }
         }
@@ -966,7 +991,9 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
     for (i, (weight, what, label, accent, active)) in specials.iter().enumerate() {
         let right = if i + 1 == specials.len() { panel_rect.right() } else { x + avail * weight / weight_sum };
         let r = Rect::from_min_max(pos2(x, y), pos2(right, y + key_h));
-        if desktop_key_cap(ui, t, Id::unique(("desk-osk-special", i)), r, label, *accent, *active) {
+        let is_modifier = *what != " ";
+        if desktop_key_cap(ui, t, Id::unique(("desk-osk-special", i)), r, label, *accent, *active, is_modifier) {
+            super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
             match *what {
                 " " => out = Some(Key::Char(' ')),
                 "del" => out = Some(Key::Del),
@@ -988,38 +1015,74 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
     out
 }
 
-fn desktop_key_cap(ui: &Ui, t: &Theme, id: Id, r: Rect, label: &str, accent: bool, active: bool) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn desktop_key_cap(
+    ui: &Ui,
+    t: &Theme,
+    id: Id,
+    r: Rect,
+    label: &str,
+    accent: bool,
+    active: bool,
+    modifier: bool,
+) -> bool {
     let resp = ui.interact(r, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(r) {
+        let steam_skin = is_steam_skin(ui.ctx());
         let hover = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
         let pressed = resp.is_pointer_button_down_on();
-        let base = if accent {
-            t.accent
-        } else if active {
-            w::mix(t.raised, t.accent, 0.28)
+        let (fill, border, text_color, radius) = if steam_skin {
+            let base = if accent || active {
+                STEAM_OSK_ACTIVE_TOGGLE
+            } else if modifier {
+                STEAM_OSK_MODIFIER
+            } else {
+                STEAM_OSK_KEY
+            };
+            let fill = if pressed {
+                STEAM_OSK_FOCUS_BG
+            } else if hover > 0.01 {
+                w::mix(base, STEAM_OSK_FOCUS_BG, 0.14 * hover)
+            } else {
+                base
+            };
+            let border = if accent || active {
+                Color32::TRANSPARENT
+            } else {
+                STEAM_OSK_BORDER
+            };
+            let tc = if pressed { STEAM_OSK_FOCUS_FG } else { STEAM_OSK_TEXT };
+            (fill, border, tc, paint::radius(4.0))
         } else {
-            w::mix(t.raised, t.surface, 0.25)
+            let base = if accent {
+                t.accent
+            } else if active {
+                w::mix(t.raised, t.accent, 0.28)
+            } else {
+                w::mix(t.raised, t.surface, 0.25)
+            };
+            let fill = if accent {
+                w::mix(base, Color32::WHITE, 0.12 * hover)
+            } else {
+                w::mix(base, t.surface_hover, hover)
+            };
+            let fill = if pressed { w::mix(fill, Color32::BLACK, 0.14) } else { fill };
+            let border = if active && !accent {
+                t.accent
+            } else if accent {
+                Color32::TRANSPARENT
+            } else {
+                w::mix(t.border.gamma_multiply(0.55), t.accent, hover * 0.55)
+            };
+            let tc = if accent { t.on_accent } else { t.text };
+            (fill, border, tc, t.corner_small())
         };
-        let fill = if accent {
-            w::mix(base, Color32::WHITE, 0.12 * hover)
-        } else {
-            w::mix(base, t.surface_hover, hover)
-        };
-        let fill = if pressed { w::mix(fill, Color32::BLACK, 0.14) } else { fill };
-        let border = if active && !accent {
-            t.accent
-        } else if accent {
-            Color32::TRANSPARENT
-        } else {
-            w::mix(t.border.gamma_multiply(0.55), t.accent, hover * 0.55)
-        };
-        ui.painter().rect_filled(r, t.corner_small(), fill);
+        ui.painter().rect_filled(r, radius, fill);
         if border != Color32::TRANSPARENT {
-            ui.painter().rect_stroke(r, t.corner_small(), Stroke::new(1.0, border), StrokeKind::Inside);
+            ui.painter().rect_stroke(r, radius, Stroke::new(1.0, border), StrokeKind::Inside);
         }
         let is_single = label.chars().count() == 1;
         let mut font_size = if is_single { 15.5 } else { 12.0 };
-        let text_color = if accent { t.on_accent } else { t.text };
         if !is_single {
             let max_w = (r.width() - 6.0).max(8.0);
             let measured = ui.painter().layout_no_wrap(label.to_string(), w::font_semibold(font_size), text_color).size().x;
@@ -1195,7 +1258,7 @@ fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f3
     let pad_y = (12.0 * s).clamp(8.0, 16.0);
     let key_h = (height * 0.084).clamp((44.0 * s).max(36.0), (80.0 * s).max(56.0));
     let extra_rows = usize::from(state.master_bar) + usize::from(state.pinyin_enabled);
-    let master_h = if extra_rows > 0 { (key_h * 0.78).clamp(34.0, 54.0) } else { 0.0 };
+    let master_h = if extra_rows > 0 { (key_h * 0.78).clamp(40.0, 54.0) } else { 0.0 };
     let total_h = pad_y * 2.0
         + 5.0 * key_h
         + 4.0 * gap
@@ -1393,10 +1456,12 @@ pub fn draw_overlay(
         });
     });
     if input.toggle {
+        super::nav_sound::play(super::nav_sound::Cue::Back, state.nav_sounds);
         state.reset_focus();
         return vec![OverlayAction::Hide];
     }
     if input.back {
+        super::nav_sound::play(super::nav_sound::Cue::Back, state.nav_sounds);
         if !state.pinyin.is_empty() {
             state.cancel_preedit();
             ui.ctx().request_repaint();
@@ -1405,10 +1470,15 @@ pub fn draw_overlay(
         state.reset_focus();
         return vec![OverlayAction::Hide];
     }
+    if input.dir.is_some() {
+        super::nav_sound::play(super::nav_sound::Cue::FocusMove, state.nav_sounds);
+    }
     if input.lt {
+        super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
         state.shift = !state.shift;
     }
     if input.l3 {
+        super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
         state.caps = !state.caps;
     }
     // Physical Enter and RT both select the first word. A simultaneous
@@ -1433,7 +1503,12 @@ pub fn draw_overlay(
 
     let (panel_h, key_h, master_h, gap, pad_y) = overlay_metrics(screen, s, state);
     let opened_at = *state.opened_at.get_or_insert(now);
-    let progress = super::focus::ease(((now - opened_at) / 0.16).clamp(0.0, 1.0) as f32);
+    let reduced_motion = is_reduced_motion(ui.ctx(), state);
+    let progress = if reduced_motion {
+        1.0_f32
+    } else {
+        super::focus::ease(((now - opened_at) / 0.16).clamp(0.0, 1.0) as f32)
+    };
     if progress < 1.0 {
         ui.ctx().request_repaint();
     }
@@ -2290,21 +2365,37 @@ fn paint_key_cap(
 ) -> (bool, bool) {
     let hit = state.focus.item(ui, id, rect, clip.intersect(ui.clip_rect()), Place::Page);
     let ptr_down = ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on());
+    let reduced_motion = is_reduced_motion(ui.ctx(), state);
     if hit.activated {
-        state.key_pop = Some((id, now));
+        super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
+        if !reduced_motion {
+            state.key_pop = Some((id, now));
+        }
     }
-    let pop = state
-        .key_pop
-        .filter(|(k, _)| *k == id)
-        .map(|(_, at)| ((now - at) / 0.14) as f32)
-        .filter(|e| *e < 1.0);
+    let pop = if reduced_motion {
+        None
+    } else {
+        state
+            .key_pop
+            .filter(|(k, _)| *k == id)
+            .map(|(_, at)| ((now - at) / 0.14) as f32)
+            .filter(|e| *e < 1.0)
+    };
     let bump = pop.map(|e| (e * std::f32::consts::PI).sin() * 0.08).unwrap_or(0.0);
     if pop.is_some() {
         ui.ctx().request_repaint();
     }
-    let shown = paint::grow(rect, 1.0 + 0.03 * hit.glow - bump);
-    let radius = (8.0 * s).clamp(5.0, 12.0);
+    let shown = if reduced_motion {
+        rect
+    } else {
+        paint::grow(rect, 1.0 + 0.03 * hit.glow - bump)
+    };
     let steam_skin = is_steam_skin(ui.ctx());
+    let radius = if steam_skin {
+        (4.0 * s).clamp(2.5, 6.0)
+    } else {
+        (8.0 * s).clamp(5.0, 12.0)
+    };
     let (fill, border_width, border_col, text_col, sec_col, badge_bg, badge_fg) = if steam_skin {
         let fill = if hit.focused {
             STEAM_OSK_FOCUS_BG
@@ -4276,7 +4367,7 @@ mod tests {
         // Verify comfortable keycap & candidate bar hit targets within 55% screen height.
         let (total_h, key_h, master_h, _, _) = overlay_metrics(screen, s, &state);
         assert!(key_h >= 46.0, "key_h={key_h}");
-        assert!(master_h >= 36.0, "master_h={master_h}");
+        assert!(master_h >= 40.0, "master_h={master_h}");
         assert!(total_h <= screen.height() * 0.55 + 0.5, "total_h={total_h}");
 
         let step = |state: &mut OskState, dir: Option<Dir>, now: f64| {
