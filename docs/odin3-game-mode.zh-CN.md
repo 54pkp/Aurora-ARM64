@@ -52,6 +52,15 @@
 | 商店和社交 | N01.09、N02.04、N04.08、N07.06 | 愿望单详情、返回退出激活框、表情、挂单加载 |
 | 插件 | D03.04、P02c.01、P04a.01、P05a.02、P06d.01、P08.01、P09a.03 | 许可轮询、服务连接、图层上报、收藏预览与状态刷新 |
 
+## 2026-12-17 第二十九轮实体屏 Wave 26-28 验收
+
+按 A/B 流程将全绿 Wave 26+27+28 里程碑包 `2ca7b01` 并行部署至 `.aurora-iso-r8-2ca7b01/Aurora/`（完整保留 `.aurora-iso-r7-72bfdab/Aurora/` 秒回退；全程不触发真实 `s2idle` 休眠），通过 3 分钟冒烟（`03:17`，`Adreno 830`，全程运行 45 分钟零崩溃）与 `odin3-host-check` **5/5 通过**；实机转绿 **2 项历史失败项（`597 -> 599/842`，`71.1%`，失败项 `17 -> 15`）** 并一次通过 Aurora 电源防休眠治本与 Wave 28 全部抛光项；全轮 34/34 基线文件（7 份 Steam VDF、15 份 `TUNIC`、2 份 `VVVVVV`、8 份 `Megabonk`、2 份 `~/.steam/sdk64/`）SHA-256 100% 一致，`/run/vela-npu/power/` 零写入，`decky-grants` 保持 `"records":[]`，`ZERO_PANEL_DPU_ERRORS`、`CLEAN_NO_TMP_R29`：
+
+- **Aurora 自身电源防休眠治本（w26/w1 + w26/w6 + P1-01/P1-02/P2-1）**：`设置 -> 电源` 动态切换 `5 分钟 <-> 永不休眠` 实时写入 `power_sleep_policy.json`；`systemd-inhibit --list` 确认 Aurora 进程持有 `idle` `block` 与 `sleep` `delay` 抑制锁（Polkit 优雅回退），D-Bus `org.freedesktop.PowerManagement.Inhibit.HasInhibit == true`；同时验证 `主菜单 -> 电源 -> 系统电源` 中的 `睡眠` 按钮保持可用未被自锁（仅只读查验、`Esc` 退出）。
+- **历史失败清零（N01.09、L08.03）**：`N01.09` 实测 6,548 项真实愿望单分批拉取 6,159 项封面/价格/标签与 499 款促销，零 HTTP 429 阻塞；`L08.03` 实测向 1 TB microSD（`/run/media/armada/EG8Y7`）下载《10 Second Ninja X》（`9.4 MB/s`，峰值 `10.1 MB/s`，零 403）并干净取消清理。
+- **Wave 28 抛光与阶段三抽检全通过（W28-A/B/C）**：`QAM -> 系统` 与 `设置 -> 游戏录制` 均如实提示 `录制不可用：系统缺少 GStreamer pipewiresrc 插件`；`设置 -> 显示` 干净展示 `出厂默认 · 120Hz 56 / 60Hz 2006` 零原始 `{:?}`；`SteamGameMode` QAM 呈现单底栏、紧凑垂直居中 Wi-Fi 卡片（含 SSH 活跃防误开飞行模式提示）、高对比聚焦墨色与 `P1-04` 右栏垂直焦点（`Right -> Down×2 -> Left`），且 `设置 -> 互联网`、个人资料、Decky 商店目录只读巡检正常并干净还原 `极光默认`。
+- **定位两项可落地根因（排入 Wave 30）**：① `N04.08` 实查奥丁 3 `/usr/share/fonts/` 仅预装 `Noto-COLRv1.ttf`（`COLR`/`CPAL` 矢量彩色字体，无 `CBDT`/`CBLC` 位图字体），需在 `crates/ui/src/theme.rs` 补齐 `COLR`/`CPAL` 渲染；② `P08.01` 逐行遍历 `管理插件` 末行仍止于 `Wine Cellar 0.1.7`，`已隐藏: 1` 的 `Tech Collections` 未露出取消隐藏行。
+
 ## 2026-12-17 第二十八轮实体屏历史失败复测
 
 继续在 `72bfdab`（`kwin_wayland` 120 Hz `DSI-1`，双保活锁 `5988`/`7518` 稳定在线）上复验 15 项历史失败条目，实机转绿 **9 项（`588 -> 597/842`，`70.9%`，失败项 `26 -> 17`）**，并定位 1 处高价值 ARM64 Proton/FEX 实机根因；全轮 7/7 Steam VDF、15/15 `TUNIC`、2/2 `VVVVVV`、8/8 `Megabonk`、2/2 `~/.steam/sdk64/` SHA-256 100% 一致，`/run/vela-npu/power/` 零写入，`decky-grants` 保持 `"records":[]`，`perf_profiles.json` 已还原，`ZERO_PANEL_DPU_ERRORS`、`CLEAN_NO_TMP_R28`、`ZERO_RESIDUAL_TEST_PROCS`：

@@ -328,7 +328,7 @@
 | L07.05 | 实装不回落到机身 | 未测 | [L07](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L08.01 | 新任务进入队列 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.02 | 机身下载开始传输 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 开启 `mihomo` 下 `dl.steam.clngaa.com`/`st.dl.eccdnx.com` 实测最高 `14.8 MB/s`，零 403 |
-| L08.03 | SD卡下载开始传输 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · HTTP403 |
+| L08.03 | SD卡下载开始传输 | 通过 | [第二十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十九轮实体屏-wave-26-28-验收) · `2ca7b01` 实测向 `/run/media/armada/EG8Y7` 下载《10 Second Ninja X》（`9.4 MB/s`，峰值 `10.1 MB/s`，零 HTTP 403）并干净取消清理 |
 | L08.04 | 零进度暂停 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.05 | 保留暂停失败任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.06 | 失败后详情与队列一致 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 零 `PausedFailure`/状态错配，下载队列与详情干净完成至 100% |
@@ -639,7 +639,7 @@
 | N01.06 | 发现队列首项 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N01.07 | 队列逐项推进 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 探索队列 `1/12 -> 2/12` 正常推进 |
 | N01.08 | 愿望单重新进入加载 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N01.09 | 愿望单详情完整 | 失败 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) · 389项未获取详情 |
+| N01.09 | 愿望单详情完整 | 通过 | [第二十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十九轮实体屏-wave-26-28-验收) · `2ca7b01` 实测 6,548 项真实愿望单分批拉取完成 6,159 项封面/价格/评价与 499 款促销（零 429 阻塞，389 项下架条目提供重试） |
 | N01.10 | 平台筛选及清除 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N01.11 | 预告片播放 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N01.12 | 视频暂停续播 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
@@ -676,7 +676,7 @@
 | N04.05 | 文字频道 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N04.06 | 群聊历史 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N04.07 | 成员栏 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N04.08 | 表情渲染 | 失败 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 好友昵称中部分 Unicode Emoji 仍显示豆腐块 `□`，需补齐字体回退 |
+| N04.08 | 表情渲染 | 失败 | [第二十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十九轮实体屏-wave-26-28-验收) · 实机定位根因：奥丁 3 仅预装 `Noto-COLRv1.ttf`（`COLR`/`CPAL` 矢量表，零 `CBDT`/`CBLC` 位图字体），需在 `theme.rs` 补齐 `COLR`/`CPAL` 矢量彩色渲染（已排入 Wave 30） |
 | N04.09 | 游戏邀请 | 受阻 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试对端 |
 | N04.10 | 消息送达 | 受阻 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试对端 |
 | N04.11 | 语音通话 | 受阻 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 仅有预告 |
@@ -880,7 +880,7 @@
 | P07.08 | Odin3 NPU Power · 深眠设置显示 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.09 | Odin3 NPU Power · Vela服务状态 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.10 | Odin3 NPU Power · 无写入操作 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P08.01 | Tech Collections · 已登录账号预览匹配项 | 失败 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 已识别并计入 `已隐藏: 1`（零写 Steam VDF），管理页取消隐藏与预览待后续复测 |
+| P08.01 | Tech Collections · 已登录账号预览匹配项 | 失败 | [第二十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十九轮实体屏-wave-26-28-验收) · `2ca7b01` 逐行遍历 `管理插件` 末行仍为 `Wine Cellar 0.1.7`，`已隐藏: 1` 的 `Tech Collections` 未露出取消隐藏行（零写 Steam VDF，已排入 Wave 30 排查） |
 | P08.02 | Tech Collections · 筛选匹配项 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.03 | Tech Collections · 手选生成收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.04 | Tech Collections · 修改收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
