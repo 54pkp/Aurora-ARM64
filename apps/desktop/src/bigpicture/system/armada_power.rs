@@ -16,6 +16,7 @@ use std::path::{Component, Path};
 use std::path::PathBuf;
 #[cfg(any(test, target_os = "linux"))]
 use std::process::Command;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -545,8 +546,51 @@ pub fn cmd_get_armada_property(property: ArmadaProperty) -> ArgvCommand {
     )
 }
 
+static LAST_REQUESTED_PROFILE: AtomicU8 = AtomicU8::new(0);
+
+fn record_last_requested_profile(profile: ArmadaPowerProfile) {
+    let code = match profile {
+        ArmadaPowerProfile::Eco => 1,
+        ArmadaPowerProfile::Balanced => 2,
+        ArmadaPowerProfile::Performance => 3,
+    };
+    LAST_REQUESTED_PROFILE.store(code, Ordering::Release);
+}
+
+/// Returns the most recently requested [`ArmadaPowerProfile`] recorded whenever
+/// [`cmd_set_profile`] was built, if any.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn last_requested_profile() -> Option<ArmadaPowerProfile> {
+    match LAST_REQUESTED_PROFILE.load(Ordering::Acquire) {
+        1 => Some(ArmadaPowerProfile::Eco),
+        2 => Some(ArmadaPowerProfile::Balanced),
+        3 => Some(ArmadaPowerProfile::Performance),
+        _ => None,
+    }
+}
+
+/// Build a validated post-wake Armada profile re-assertion command when the live
+/// `org.armada.Power1.Profile` drifted across `s2idle`. Strictly rejects any
+/// command targeting [`FORBIDDEN_NPU_PREFIX`] (`/run/vela-npu/power`).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn plan_post_wake_profile_reassert(
+    pre_sleep: Option<ArmadaPowerProfile>,
+    live: Option<ArmadaPowerProfile>,
+) -> Result<Option<ArgvCommand>, ArmadaPowerError> {
+    let Some(expected) = pre_sleep else {
+        return Ok(None);
+    };
+    if live == Some(expected) {
+        return Ok(None);
+    }
+    let cmd = cmd_set_profile(expected);
+    cmd.validate()?;
+    Ok(Some(cmd))
+}
+
 /// Build `busctl --system set-property` for `org.armada.Power1.Profile`.
 pub fn cmd_set_profile(profile: ArmadaPowerProfile) -> ArgvCommand {
+    record_last_requested_profile(profile);
     ArgvCommand::new(
         BUSCTL_PROGRAM,
         vec![
@@ -1122,5 +1166,45 @@ mod tests {
         assert_eq!(npu_probe.supply_name, None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn post_wake_armada_profile_drift_reasserts_and_rejects_npu_prefix() {
+        let _ = cmd_set_profile(ArmadaPowerProfile::Balanced);
+        assert_eq!(last_requested_profile(), Some(ArmadaPowerProfile::Balanced));
+
+        // No drift -> no command emitted.
+        assert_eq!(
+            plan_post_wake_profile_reassert(
+                Some(ArmadaPowerProfile::Balanced),
+                Some(ArmadaPowerProfile::Balanced)
+            ),
+            Ok(None)
+        );
+        // No pre-sleep profile -> no command emitted.
+        assert_eq!(
+            plan_post_wake_profile_reassert(None, Some(ArmadaPowerProfile::Eco)),
+            Ok(None)
+        );
+        // Drifted from Balanced -> Performance across s2idle -> re-assert Balanced.
+        let cmd = plan_post_wake_profile_reassert(
+            Some(ArmadaPowerProfile::Balanced),
+            Some(ArmadaPowerProfile::Performance),
+        )
+        .expect("reassert plan must succeed")
+        .expect("drifted profile must emit set-property command");
+        assert_eq!(cmd.program, BUSCTL_PROGRAM);
+        assert_eq!(cmd.args.last().map(String::as_str), Some("Balanced"));
+        assert!(cmd.validate().is_ok());
+
+        // Any command referencing /run/vela-npu/power/ is strictly rejected.
+        let bad = ArgvCommand::new(
+            BUSCTL_PROGRAM,
+            vec!["--path=/run/vela-npu/power/limit".to_string()],
+        );
+        assert!(matches!(
+            bad.validate(),
+            Err(ArmadaPowerError::ForbiddenNpuWrite { .. })
+        ));
     }
 }

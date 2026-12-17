@@ -5,8 +5,12 @@
 //! - Panel orientation: `3` (right), no `VRR_CAPABLE`
 //! - Calibration helper: `/usr/libexec/armada/panel-calibration status`
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
+use serde::{Deserialize, Serialize};
 #[cfg(any(test, target_os = "linux"))]
 use serde_json::Value;
 
@@ -28,6 +32,9 @@ pub(crate) const ODIN3_NATIVE_HEIGHT: u32 = 1920;
 
 /// Default launcher baseline refresh rate on Odin 3.
 pub(crate) const ODIN3_LAUNCHER_BASELINE_RATE: OdinRefreshRate = OdinRefreshRate::Hz120;
+
+/// Filename for persisted panel refresh baseline & per-game overrides.
+const PANEL_REFRESH_FILENAME: &str = "panel_refresh.json";
 
 /// Upper sanity bound for refresh rates in Hz.
 #[cfg(any(test, target_os = "linux"))]
@@ -115,9 +122,11 @@ pub(crate) fn query_panel_calibration_status() -> Result<PanelCalibrationStatus,
 }
 
 /// Supported discrete refresh rates on the Odin 3 DSI-1 panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum OdinRefreshRate {
     Hz60,
+    #[default]
     Hz120,
 }
 
@@ -128,6 +137,22 @@ impl OdinRefreshRate {
             Self::Hz60 => 60,
             Self::Hz120 => 120,
         }
+    }
+
+    /// Map a discrete refresh rate in Hz (`60` or `120`) to [`OdinRefreshRate`].
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) const fn from_hz(hz: u32) -> Option<Self> {
+        match hz {
+            59..=61 => Some(Self::Hz60),
+            115..=125 => Some(Self::Hz120),
+            _ => None,
+        }
+    }
+
+    /// Map a Sway millihertz refresh value (e.g. `60000`, `120000`) to [`OdinRefreshRate`].
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) const fn from_mhz(mhz: u32) -> Option<Self> {
+        Self::from_hz((mhz + 500) / 1000)
     }
 
     /// Human-readable label for UI display.
@@ -254,6 +279,373 @@ impl RefreshApplier for SwayRefreshApplier {
     }
 }
 
+/// Build a validated `kscreen-doctor` output mode argument:
+/// `output.<NAME>.mode.<W>x<H>@<HZ>`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn build_kscreen_doctor_mode_arg(
+    output_name: &str,
+    width: u32,
+    height: u32,
+    hz: u32,
+) -> Result<String, &'static str> {
+    validate_sway_output_name(output_name)?;
+    if width == 0 || height == 0 {
+        return Err("mode dimensions must be non-zero");
+    }
+    if width > MAX_SANE_DIMENSION_PX || height > MAX_SANE_DIMENSION_PX {
+        return Err("mode dimensions out of range");
+    }
+    if hz == 0 || hz > MAX_SANE_REFRESH_HZ {
+        return Err("refresh rate out of range");
+    }
+    Ok(format!("output.{output_name}.mode.{width}x{height}@{hz}"))
+}
+
+/// Fallback KWin/Plasma refresh applier invoking `kscreen-doctor` directly without a shell
+/// when `SWAYSOCK` is unset.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KScreenDoctorRefreshApplier {
+    output_name: String,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl KScreenDoctorRefreshApplier {
+    /// Create a KWin applier targeting Odin 3's `DSI-1` `1080x1920` panel.
+    pub(crate) fn odin3() -> Self {
+        Self {
+            output_name: ODIN3_SWAY_OUTPUT.to_owned(),
+            width: ODIN3_NATIVE_WIDTH,
+            height: ODIN3_NATIVE_HEIGHT,
+        }
+    }
+
+    /// Build the exact `kscreen-doctor` argv token for `rate`.
+    pub(crate) fn mode_arg_for(&self, rate: OdinRefreshRate) -> Result<String, &'static str> {
+        build_kscreen_doctor_mode_arg(&self.output_name, self.width, self.height, rate.as_hz())
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl RefreshApplier for KScreenDoctorRefreshApplier {
+    fn apply_rate(&mut self, rate: OdinRefreshRate) -> Result<(), &'static str> {
+        let arg = self.mode_arg_for(rate)?;
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::process::Command::new("kscreen-doctor")
+                .arg(&arg)
+                .status()
+                .map_err(|_| "failed to spawn kscreen-doctor")?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("kscreen-doctor rejected output mode command")
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = arg;
+            Err("kscreen-doctor output switching is only supported on Linux")
+        }
+    }
+}
+
+/// Parse `swaymsg -t get_outputs -r` JSON to detect the active refresh rate of `output_name`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn parse_sway_get_outputs_refresh(
+    raw: &str,
+    output_name: &str,
+) -> Option<OdinRefreshRate> {
+    let root: Value = serde_json::from_str(raw).ok()?;
+    let outputs = root.as_array()?;
+    for out in outputs {
+        let obj = out.as_object()?;
+        if obj.get("name").and_then(Value::as_str) != Some(output_name) {
+            continue;
+        }
+        if obj.get("active").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let refresh_mhz = obj
+            .get("current_mode")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("refresh"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())?;
+        return OdinRefreshRate::from_mhz(refresh_mhz);
+    }
+    None
+}
+
+/// Strip ANSI CSI escape sequences (`\x1b[...m`) emitted by `kscreen-doctor -o`.
+#[cfg(any(test, target_os = "linux"))]
+fn strip_ansi_csi(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Parse `kscreen-doctor -o` output to detect the active (`*`) refresh rate of `output_name`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn parse_kscreen_doctor_outputs_refresh(
+    raw: &str,
+    output_name: &str,
+) -> Option<OdinRefreshRate> {
+    let clean = strip_ansi_csi(raw);
+    let mut in_target = false;
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Output:") {
+            in_target = trimmed.split_whitespace().any(|tok| tok == output_name);
+            continue;
+        }
+        if !in_target {
+            continue;
+        }
+        for token in trimmed.split_whitespace() {
+            if !token.contains('*') {
+                continue;
+            }
+            let Some((_, after_at)) = token.split_once('@') else {
+                continue;
+            };
+            let hz_str: String = after_at
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(hz_f) = hz_str.parse::<f32>()
+                && hz_f.is_finite()
+                && hz_f > 0.0
+            {
+                if let Some(rate) = OdinRefreshRate::from_hz(hz_f.round() as u32) {
+                    return Some(rate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Probe the live Odin 3 `DSI-1` refresh rate read-only via Sway `GET_OUTPUTS`
+/// when `SWAYSOCK` is set, or `kscreen-doctor -o` under Plasma/KWin.
+pub(crate) fn probe_live_odin3_refresh_rate() -> Option<OdinRefreshRate> {
+    #[cfg(target_os = "linux")]
+    {
+        let has_sway = std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
+        if has_sway {
+            let output = std::process::Command::new("swaymsg")
+                .args(["-t", "get_outputs", "-r"])
+                .output()
+                .ok()?;
+            if output.status.success() {
+                let stdout = std::str::from_utf8(&output.stdout).ok()?;
+                return parse_sway_get_outputs_refresh(stdout, ODIN3_SWAY_OUTPUT);
+            }
+            return None;
+        }
+        let output = std::process::Command::new("kscreen-doctor")
+            .arg("-o")
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let stdout = std::str::from_utf8(&output.stdout).ok()?;
+            return parse_kscreen_doctor_outputs_refresh(stdout, ODIN3_SWAY_OUTPUT);
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Apply `rate` to Odin 3 `DSI-1` using Sway IPC when `SWAYSOCK` is set, or
+/// validated `kscreen-doctor` fallback when running under Plasma/KWin.
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_odin3_refresh_rate(rate: OdinRefreshRate) -> Result<(), &'static str> {
+    let has_sway = std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
+    if has_sway {
+        SwayRefreshApplier::odin3().apply_rate(rate)
+    } else {
+        KScreenDoctorRefreshApplier::odin3().apply_rate(rate)
+    }
+}
+
+/// Persisted global baseline refresh rate plus optional per-game `AppId` overrides
+/// (`$XDG_CONFIG_HOME/aurora/panel_refresh.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PanelRefreshConfig {
+    pub baseline: OdinRefreshRate,
+    pub per_game: BTreeMap<u32, OdinRefreshRate>,
+}
+
+impl Default for PanelRefreshConfig {
+    fn default() -> Self {
+        Self {
+            baseline: ODIN3_LAUNCHER_BASELINE_RATE,
+            per_game: BTreeMap::new(),
+        }
+    }
+}
+
+/// Process-wide persisted panel refresh store shared between QAM, Settings,
+/// and post-wake reconciliation.
+#[derive(Clone, Debug)]
+pub(crate) struct PanelRefreshStore {
+    path: PathBuf,
+    config: PanelRefreshConfig,
+    #[cfg(any(test, target_os = "linux"))]
+    last_active_app: Option<u32>,
+}
+
+static PANEL_REFRESH_STORE: OnceLock<Mutex<PanelRefreshStore>> = OnceLock::new();
+
+fn save_json_atomic(path: &Path, json: &str) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json.as_bytes())?;
+    std::fs::rename(&tmp, path)
+}
+
+impl PanelRefreshStore {
+    /// Returns the process-wide singleton store backed by
+    /// `$XDG_CONFIG_HOME/aurora/panel_refresh.json`.
+    pub(crate) fn global() -> &'static Mutex<Self> {
+        PANEL_REFRESH_STORE.get_or_init(|| {
+            let path = client::store::config_dir().join(PANEL_REFRESH_FILENAME);
+            Mutex::new(Self::load_or_init_from_path(
+                path,
+                probe_live_odin3_refresh_rate,
+            ))
+        })
+    }
+
+    /// Load `panel_refresh.json` from `path`, or initialize from `live_probe`
+    /// when absent/corrupt (falling back to [`ODIN3_LAUNCHER_BASELINE_RATE`]).
+    pub(crate) fn load_or_init_from_path(
+        path: PathBuf,
+        live_probe: impl FnOnce() -> Option<OdinRefreshRate>,
+    ) -> Self {
+        let config = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PanelRefreshConfig>(&raw).ok())
+            .unwrap_or_else(|| PanelRefreshConfig {
+                baseline: live_probe().unwrap_or(ODIN3_LAUNCHER_BASELINE_RATE),
+                per_game: BTreeMap::new(),
+            });
+        Self {
+            path,
+            config,
+            #[cfg(any(test, target_os = "linux"))]
+            last_active_app: None,
+        }
+    }
+
+    /// Global launcher baseline refresh rate (`60 Hz` or `120 Hz`).
+    pub(crate) fn baseline(&self) -> OdinRefreshRate {
+        self.config.baseline
+    }
+
+    /// Effective refresh rate for `active_app`, honoring per-game overrides when set.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn effective_rate(&self, active_app: Option<u32>) -> OdinRefreshRate {
+        active_app
+            .and_then(|id| self.config.per_game.get(&id).copied())
+            .unwrap_or(self.config.baseline)
+    }
+
+    /// Effective refresh rate for the most recently observed active game (or baseline).
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn current_target_rate(&self) -> OdinRefreshRate {
+        self.effective_rate(self.last_active_app)
+    }
+
+    /// Persist a new global baseline refresh rate atomically.
+    pub(crate) fn set_baseline(&mut self, rate: OdinRefreshRate) -> Result<(), std::io::Error> {
+        self.config.baseline = rate;
+        self.save()
+    }
+
+    /// Persist a per-game refresh override for `app_id` atomically.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn set_game_override(
+        &mut self,
+        app_id: u32,
+        rate: OdinRefreshRate,
+    ) -> Result<(), std::io::Error> {
+        self.config.per_game.insert(app_id, rate);
+        self.save()
+    }
+
+    /// Remove a per-game refresh override for `app_id` atomically.
+    #[cfg(test)]
+    pub(crate) fn clear_game_override(&mut self, app_id: u32) -> Result<(), std::io::Error> {
+        self.config.per_game.remove(&app_id);
+        self.save()
+    }
+
+    /// Read a per-game refresh override if present.
+    #[cfg(test)]
+    pub(crate) fn game_override(&self, app_id: u32) -> Option<OdinRefreshRate> {
+        self.config.per_game.get(&app_id).copied()
+    }
+
+    /// Track active game transitions (`None -> Some(id)`, `Some(id) -> None`, or
+    /// game switch). Returns `Some(target_rate)` whenever the effective refresh rate
+    /// changes (e.g. restoring baseline `120 Hz` when a `60 Hz`-overridden game exits).
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn observe_active_game(&mut self, active_app: Option<u32>) -> Option<OdinRefreshRate> {
+        if self.last_active_app == active_app {
+            return None;
+        }
+        let prev = self.effective_rate(self.last_active_app);
+        self.last_active_app = active_app;
+        let next = self.effective_rate(active_app);
+        (prev != next).then_some(next)
+    }
+
+    fn save(&self) -> Result<(), std::io::Error> {
+        let json = serde_json::to_string_pretty(&self.config)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        save_json_atomic(&self.path, &json)
+    }
+}
+
+/// Observe active game transitions on Linux and spawn a non-blocking refresh-rate
+/// restore/apply whenever the effective target rate changes (e.g. restoring baseline
+/// `120 Hz` immediately after a `60 Hz`-overridden game exits).
+#[cfg(target_os = "linux")]
+pub(crate) fn reconcile_active_game_refresh_background(active_app: Option<u32>) {
+    let target = PanelRefreshStore::global()
+        .lock()
+        .ok()
+        .and_then(|mut store| store.observe_active_game(active_app));
+    if let Some(rate) = target {
+        let _ = std::thread::Builder::new()
+            .name("aurora-panel-refresh".to_owned())
+            .spawn(move || {
+                let _ = apply_odin3_refresh_rate(rate);
+            });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +697,80 @@ mod tests {
         assert!(build_sway_output_mode_cmd("DSI-1; exec sh", 1080, 1920, 60).is_err());
         assert!(build_sway_output_mode_cmd("DSI-1", 0, 1920, 60).is_err());
         assert!(build_sway_output_mode_cmd("DSI-1", 1080, 1920, 481).is_err());
+    }
+
+    #[test]
+    fn kscreen_doctor_argv_validation_and_output_parsing() {
+        assert_eq!(
+            build_kscreen_doctor_mode_arg("DSI-1", 1080, 1920, 60),
+            Ok("output.DSI-1.mode.1080x1920@60".to_owned())
+        );
+        assert_eq!(
+            KScreenDoctorRefreshApplier::odin3().mode_arg_for(OdinRefreshRate::Hz120),
+            Ok("output.DSI-1.mode.1080x1920@120".to_owned())
+        );
+        assert!(build_kscreen_doctor_mode_arg("", 1080, 1920, 60).is_err());
+        assert!(build_kscreen_doctor_mode_arg("-DSI-1", 1080, 1920, 60).is_err());
+        assert!(build_kscreen_doctor_mode_arg("DSI-1; rm -rf /", 1080, 1920, 60).is_err());
+        assert!(build_kscreen_doctor_mode_arg("DSI-1", 0, 1920, 60).is_err());
+        assert!(build_kscreen_doctor_mode_arg("DSI-1", 1080, 1920, 481).is_err());
+
+        let kscreen_out = "\x1b[01;32mOutput: \x1b[0;0m1 DSI-1\n\
+            \tenabled\n\
+            \tModes:  1:1080x1920@120!  2:1080x1920@60* \n";
+        assert_eq!(
+            parse_kscreen_doctor_outputs_refresh(kscreen_out, "DSI-1"),
+            Some(OdinRefreshRate::Hz60)
+        );
+
+        let sway_out = r#"[{"name":"DSI-1","active":true,"current_mode":{"width":1080,"height":1920,"refresh":120000}}]"#;
+        assert_eq!(
+            parse_sway_get_outputs_refresh(sway_out, "DSI-1"),
+            Some(OdinRefreshRate::Hz120)
+        );
+    }
+
+    #[test]
+    fn panel_refresh_store_persists_baseline_and_restores_after_per_game_override() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("panel_refresh.json");
+
+        // Absent file initializes from live probe (60Hz).
+        let mut store = PanelRefreshStore::load_or_init_from_path(path.clone(), || {
+            Some(OdinRefreshRate::Hz60)
+        });
+        assert_eq!(store.baseline(), OdinRefreshRate::Hz60);
+
+        // Switching baseline to 120Hz persists atomically across reload.
+        store
+            .set_baseline(OdinRefreshRate::Hz120)
+            .expect("persist baseline");
+        store
+            .set_game_override(70300, OdinRefreshRate::Hz60)
+            .expect("persist per-game override");
+        assert_eq!(store.game_override(70300), Some(OdinRefreshRate::Hz60));
+
+        let mut reloaded = PanelRefreshStore::load_or_init_from_path(path, || {
+            panic!("live probe should not run when persisted config exists")
+        });
+        assert_eq!(reloaded.baseline(), OdinRefreshRate::Hz120);
+        assert_eq!(reloaded.effective_rate(None), OdinRefreshRate::Hz120);
+        assert_eq!(reloaded.effective_rate(Some(70300)), OdinRefreshRate::Hz60);
+
+        // Entering overridden game switches to 60Hz; exiting restores baseline 120Hz.
+        assert_eq!(
+            reloaded.observe_active_game(Some(70300)),
+            Some(OdinRefreshRate::Hz60)
+        );
+        assert_eq!(reloaded.observe_active_game(Some(70300)), None);
+        assert_eq!(
+            reloaded.observe_active_game(None),
+            Some(OdinRefreshRate::Hz120)
+        );
+
+        reloaded
+            .clear_game_override(70300)
+            .expect("clear per-game override");
+        assert_eq!(reloaded.effective_rate(Some(70300)), OdinRefreshRate::Hz120);
     }
 }

@@ -8,7 +8,42 @@
 //! (`panel-chipone-icna35xx` wedges with `-110` if userland toggles DPMS).
 
 type AppId = u32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use crate::bigpicture::system::armada_power::{ArmadaPowerError, ArgvCommand, BUSCTL_PROGRAM};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use crate::bigpicture::system::armada_power::{
+    self, ArmadaPowerProfile, ArmadaProperty, cmd_get_armada_property, parse_busctl_string,
+};
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use crate::bigpicture::system::display_ergonomics::BacklightCurve;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use crate::bigpicture::system::panel_refresh::OdinRefreshRate;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use crate::bigpicture::system::panel_refresh::{self, PanelRefreshStore};
+
+/// Process-wide monotonic wake epoch incremented on every completed wake or
+/// logind reconnect cycle so Settings, Quick Access, and Night Mode immediately
+/// invalidate stale caches and re-evaluate local time.
+static GLOBAL_WAKE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the process-wide monotonic wake epoch.
+pub(crate) fn global_wake_epoch() -> u64 {
+    GLOBAL_WAKE_EPOCH.load(Ordering::Acquire)
+}
+
+/// Verified Odin 3 DSI backlight sysfs device name (`ae94000.dsi.0`).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) const ODIN3_DSI_BACKLIGHT_DEVICE: &str = "ae94000.dsi.0";
+
+/// Verified Odin 3 DSI backlight sysfs directory (read-only probe; writes go via logind).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const ODIN3_DSI_BACKLIGHT_SYSFS_DIR: &str = "/sys/class/backlight/ae94000.dsi.0";
 
 /// Bounded post-wake reconnect grace budget (matches `session::INITIAL_CONNECT_BUDGET`).
 pub(crate) const RECONNECT_GRACE_BUDGET: Duration = Duration::from_secs(15);
@@ -907,10 +942,228 @@ impl ControllerDbusHealth {
     }
 }
 
+/// Read-only snapshot of pre-sleep DSI backlight hardware values.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreSleepBacklightSnapshot {
+    pub raw: u32,
+    pub max: u32,
+}
+
+/// Pre-sleep display/power effects snapshot captured on `PrepareForSleep(true)`
+/// so post-wake reconciliation can detect and restore drift without ever issuing DPMS.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PreSleepEffectsSnapshot {
+    backlight: Option<PreSleepBacklightSnapshot>,
+    armada_profile: Option<ArmadaPowerProfile>,
+    panel_refresh: Option<OdinRefreshRate>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+static LAST_PRE_SLEEP_EFFECTS: OnceLock<Mutex<PreSleepEffectsSnapshot>> = OnceLock::new();
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn pre_sleep_effects_store() -> &'static Mutex<PreSleepEffectsSnapshot> {
+    LAST_PRE_SLEEP_EFFECTS.get_or_init(|| Mutex::new(PreSleepEffectsSnapshot::default()))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn read_sysfs_u32(path: &str) -> Option<u32> {
+    std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn read_odin3_dsi_backlight() -> Option<PreSleepBacklightSnapshot> {
+    let raw = read_sysfs_u32(&format!("{ODIN3_DSI_BACKLIGHT_SYSFS_DIR}/brightness"))?;
+    let max = read_sysfs_u32(&format!("{ODIN3_DSI_BACKLIGHT_SYSFS_DIR}/max_brightness"))?;
+    (max > 0).then_some(PreSleepBacklightSnapshot { raw, max })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn capture_pre_sleep_effects_snapshot() {
+    let snap = PreSleepEffectsSnapshot {
+        backlight: read_odin3_dsi_backlight(),
+        armada_profile: armada_power::last_requested_profile(),
+        panel_refresh: PanelRefreshStore::global()
+            .lock()
+            .ok()
+            .map(|s| s.current_target_rate()),
+    };
+    if let Ok(mut guard) = pre_sleep_effects_store().lock() {
+        *guard = snap;
+    }
+}
+
+/// Pure post-wake backlight floor recovery planner.
+///
+/// If live DSI backlight dropped below `BacklightCurve::safe_min_visible_floor(max)`
+/// (e.g. `< 41` on `max = 4095`) while pre-sleep brightness was `>= floor`, returns
+/// the clamped pre-sleep raw brightness to restore via `logind` `SetBrightness`
+/// (zero DPMS toggles).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn plan_post_wake_backlight_restore(
+    pre_sleep: Option<PreSleepBacklightSnapshot>,
+    live_raw: u32,
+    live_max: u32,
+) -> Option<u32> {
+    let max = if live_max > 0 {
+        live_max
+    } else {
+        pre_sleep.map_or(0, |s| s.max)
+    };
+    if max == 0 {
+        return None;
+    }
+    let floor = BacklightCurve::safe_min_visible_floor(max);
+    if live_raw >= floor {
+        return None;
+    }
+    let prev = pre_sleep?;
+    if prev.raw < floor {
+        return None;
+    }
+    Some(prev.raw.clamp(floor, max))
+}
+
+/// Build a validated `busctl --system` command invoking `logind` `SetBrightness`
+/// (zero DPMS toggles, zero shell interpolation, strictly rejecting `/run/vela-npu/power/`).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn build_logind_set_brightness_cmd(
+    device: &str,
+    raw_brightness: u32,
+) -> Result<ArgvCommand, ArmadaPowerError> {
+    debug_assert!(!ALLOW_USERLAND_DPMS_TOGGLE);
+    if device.is_empty()
+        || device.len() > 64
+        || !device.as_bytes()[0].is_ascii_alphanumeric()
+        || !device
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(ArmadaPowerError::InvalidCommand {
+            reason: "invalid backlight device identifier".to_owned(),
+        });
+    }
+    let cmd = ArgvCommand::new(
+        BUSCTL_PROGRAM,
+        vec![
+            "--system".to_owned(),
+            "call".to_owned(),
+            "org.freedesktop.login1".to_owned(),
+            "/org/freedesktop/login1/session/auto".to_owned(),
+            "org.freedesktop.login1.Session".to_owned(),
+            "SetBrightness".to_owned(),
+            "ssu".to_owned(),
+            "backlight".to_owned(),
+            device.to_owned(),
+            raw_brightness.to_string(),
+        ],
+    );
+    cmd.validate()?;
+    let joined = format!("{} {}", cmd.program, cmd.args.join(" "));
+    if command_toggles_dpms(&joined) {
+        return Err(ArmadaPowerError::InvalidCommand {
+            reason: "userland DPMS toggle is forbidden on Odin 3 DSI".to_owned(),
+        });
+    }
+    Ok(cmd)
+}
+
+/// Pure post-wake refresh rate drift planner: returns `Some(expected)` when the
+/// live `DSI-1` refresh rate differs from the persisted target.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn plan_post_wake_refresh_reassert(
+    expected: OdinRefreshRate,
+    live: Option<OdinRefreshRate>,
+) -> Option<OdinRefreshRate> {
+    (live != Some(expected)).then_some(expected)
+}
+
+/// W06.07 zero-DPMS post-wake effects reconciler for Odin 3:
+/// 1. Restores DSI-1 backlight via `logind` `SetBrightness` if it dropped below
+///    `BacklightCurve::safe_min_visible_floor(max)`.
+/// 2. Re-applies persisted `panel_refresh` target if `DSI-1` drifted across `s2idle`.
+/// 3. Re-asserts pre-sleep `ArmadaPowerProfile` if `org.armada.Power1.Profile` drifted.
+/// Never toggles DPMS (`ALLOW_USERLAND_DPMS_TOGGLE == false`) and never writes to
+/// `/run/vela-npu/power/`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+async fn reconcile_post_wake_effects_linux() {
+    debug_assert!(!ALLOW_USERLAND_DPMS_TOGGLE);
+    let snap = pre_sleep_effects_store()
+        .lock()
+        .map(|g| *g)
+        .unwrap_or_default();
+    let expected_refresh = PanelRefreshStore::global()
+        .lock()
+        .ok()
+        .map(|s| s.current_target_rate())
+        .or(snap.panel_refresh);
+    let expected_profile = snap
+        .armada_profile
+        .or_else(armada_power::last_requested_profile);
+
+    let _ = tokio::time::timeout(Duration::from_millis(1200), tokio::task::spawn_blocking(move || {
+        let mut backlight_restored = false;
+        if let Some(live_bl) = read_odin3_dsi_backlight()
+            && let Some(target_raw) =
+                plan_post_wake_backlight_restore(snap.backlight, live_bl.raw, live_bl.max)
+            && let Ok(cmd) = build_logind_set_brightness_cmd(ODIN3_DSI_BACKLIGHT_DEVICE, target_raw)
+            && let Ok(mut std_cmd) = cmd.to_std_command()
+        {
+            backlight_restored = std_cmd.status().is_ok_and(|s| s.success());
+        }
+
+        let mut refresh_reapplied = false;
+        if let Some(expected) = expected_refresh {
+            let live = panel_refresh::probe_live_odin3_refresh_rate();
+            if let Some(rate) = plan_post_wake_refresh_reassert(expected, live) {
+                refresh_reapplied = panel_refresh::apply_odin3_refresh_rate(rate).is_ok();
+            }
+        }
+
+        let mut armada_reasserted = false;
+        if let Some(expected) = expected_profile {
+            let live = cmd_get_armada_property(ArmadaProperty::Profile)
+                .to_std_command()
+                .ok()
+                .and_then(|mut c| c.output().ok())
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .and_then(|raw| parse_busctl_string(&raw).ok())
+                .and_then(|val| ArmadaPowerProfile::parse_dbus(&val).ok());
+            if let Ok(Some(cmd)) = armada_power::plan_post_wake_profile_reassert(Some(expected), live)
+                && let Ok(mut std_cmd) = cmd.to_std_command()
+            {
+                armada_reasserted = std_cmd.status().is_ok_and(|s| s.success());
+            }
+        }
+
+        tracing::info!(
+            backlight_restored,
+            refresh_reapplied,
+            armada_reasserted,
+            dpms_toggles = 0usize,
+            "Odin W06.07 post-wake effects reconciliation completed"
+        );
+    }))
+    .await;
+}
+
 /// Strictly read-only post-wake D-Bus health check against InputPlumber
-/// (`Enabled == true`, `InterceptMode == 0`, `TargetDevices` intact).
+/// (`Enabled == true`, `InterceptMode == 0`, `TargetDevices` intact), paired
+/// concurrently with zero-DPMS W06.07 post-wake effects reconciliation.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) async fn check_inputplumber_wake_health() -> Option<ControllerDbusHealth> {
+    let (health, ()) = tokio::join!(
+        check_inputplumber_wake_health_only(),
+        reconcile_post_wake_effects_linux(),
+    );
+    health
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+async fn check_inputplumber_wake_health_only() -> Option<ControllerDbusHealth> {
     use zbus::{
         Connection, Proxy,
         proxy::{CacheProperties, MethodFlags},
@@ -1020,6 +1273,8 @@ impl Recovery {
     pub(crate) fn observe_awake(&mut self, snapshot: PreSleepSnapshot) {
         if self.phase != Phase::Sleeping && self.pending_reconcile.is_none() {
             self.last_awake = Some(snapshot);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            panel_refresh::reconcile_active_game_refresh_background(snapshot.activity.app_id());
         }
     }
 
@@ -1056,6 +1311,8 @@ impl Recovery {
             self.last_wake_at = None;
         }
         self.controller.clear_for_sleep_entry();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        capture_pre_sleep_effects_snapshot();
         SleepEffects {
             snapshot: current,
             pause_network_popups: true,
@@ -1100,6 +1357,7 @@ impl Recovery {
     ) -> WakeEffects {
         let had_prepare = self.pre_sleep.is_some();
         self.wake_epoch = self.wake_epoch.saturating_add(1);
+        GLOBAL_WAKE_EPOCH.fetch_add(1, Ordering::AcqRel);
         #[cfg(test)]
         {
             self.last_wake_at = Some(now);
@@ -2219,5 +2477,59 @@ mod tests {
             .tick_pad_rebind(now, false, false, || pads.clone())
             .expect("expected settled step");
         assert!(matches!(step, PadRebindStep::Settled { bindings } if bindings.len() == 1 && bindings[0].slot == 0));
+    }
+
+    #[test]
+    fn global_wake_epoch_and_zero_dpms_post_wake_reconciliation_plans() {
+        assert!(!ALLOW_USERLAND_DPMS_TOGGLE);
+
+        let before_epoch = global_wake_epoch();
+        let mut recovery = Recovery::default();
+        let now = Instant::now();
+        let state = big_picture_state(None, true);
+        let _ = recovery.on_wake(now, state, false);
+        let after_wake = global_wake_epoch();
+        assert!(after_wake > before_epoch);
+
+        let _ = recovery.on_reconnected(now + Duration::from_secs(1), state);
+        assert!(global_wake_epoch() > after_wake);
+        assert_eq!(recovery.dpms_toggles(), 0);
+
+        // Backlight floor recovery: Odin 3 max=4095 has floor=41.
+        let pre = PreSleepBacklightSnapshot { raw: 1638, max: 4095 };
+        assert_eq!(plan_post_wake_backlight_restore(Some(pre), 0, 4095), Some(1638));
+        assert_eq!(plan_post_wake_backlight_restore(Some(pre), 40, 4095), Some(1638));
+        assert_eq!(plan_post_wake_backlight_restore(Some(pre), 41, 4095), None);
+        assert_eq!(plan_post_wake_backlight_restore(Some(pre), 1638, 4095), None);
+        assert_eq!(
+            plan_post_wake_backlight_restore(
+                Some(PreSleepBacklightSnapshot { raw: 20, max: 4095 }),
+                0,
+                4095
+            ),
+            None
+        );
+
+        let cmd = build_logind_set_brightness_cmd(ODIN3_DSI_BACKLIGHT_DEVICE, 1638)
+            .expect("valid logind SetBrightness cmd");
+        assert_eq!(cmd.program, BUSCTL_PROGRAM);
+        assert!(cmd.args.iter().any(|a| a == "SetBrightness"));
+        assert!(cmd.args.iter().any(|a| a == "1638"));
+        assert!(!command_toggles_dpms(&format!("{} {}", cmd.program, cmd.args.join(" "))));
+        assert!(build_logind_set_brightness_cmd("/run/vela-npu/power/x", 100).is_err());
+
+        // Refresh rate drift detection.
+        assert_eq!(
+            plan_post_wake_refresh_reassert(OdinRefreshRate::Hz60, Some(OdinRefreshRate::Hz120)),
+            Some(OdinRefreshRate::Hz60)
+        );
+        assert_eq!(
+            plan_post_wake_refresh_reassert(OdinRefreshRate::Hz60, Some(OdinRefreshRate::Hz60)),
+            None
+        );
+        assert_eq!(
+            plan_post_wake_refresh_reassert(OdinRefreshRate::Hz60, None),
+            Some(OdinRefreshRate::Hz60)
+        );
     }
 }

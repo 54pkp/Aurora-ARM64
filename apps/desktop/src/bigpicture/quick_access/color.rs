@@ -198,6 +198,14 @@ impl Panel {
                 other => {
                     self.summary = other.unwrap_or(None);
                     self.snapshot = self.summary.as_ref().and_then(|s| s.view);
+                    crate::bigpicture::color_pass::set_live_output_hdr_active(
+                        self.summary.as_ref().is_some_and(|s| s.hdr == Some(true)),
+                    );
+                    crate::bigpicture::color_pass::set_live_direct_scanout_active(
+                        self.summary.as_ref().is_some_and(|s| {
+                            matches!(s.view, Some(View::Output { confirmed, .. }) if confirmed > 0)
+                        }),
+                    );
                     self.counters = None;
                 }
             }
@@ -266,7 +274,16 @@ impl Panel {
                 None if frame.app.demo => rows.note(t!("Could not read the recorded sample.")),
                 None => rows.note(t!("Could not read the internal panel. No display settings were changed.")),
             }
-            let avail = availability_from_panel(self.summary.as_ref(), result.as_ref(), false);
+            let fg_snapshot = super::framegen_status::detect_framegen_live();
+            let framegen_unavailable = matches!(
+                fg_snapshot.state,
+                super::framegen_status::FrameGenState::Unavailable
+            );
+            let avail = availability_from_panel(
+                self.summary.as_ref(),
+                result.as_ref(),
+                framegen_unavailable,
+            );
             let fallback = evaluate_display_effect_fallback(avail, &AutoHdrSettings::from_process_env());
             if let Some(notice) = fallback.fallback_notice_zh {
                 rows.note(&notice);
