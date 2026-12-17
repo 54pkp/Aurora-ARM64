@@ -59,17 +59,16 @@ impl WishSort {
 
 fn wishlist_platform_label(platform: u8) -> String {
     match platform {
-        0 => {
+        1 => i18n::tr_dyn("Windows"),
+        2 => i18n::tr_dyn("macOS"),
+        3 => i18n::tr_dyn("Linux"),
+        0 | _ => {
             if i18n::language() == i18n::Lang::SimplifiedChinese {
                 "不限平台".to_string()
             } else {
                 i18n::tr_dyn("Any platform")
             }
         }
-        1 => i18n::tr_dyn("Windows"),
-        2 => i18n::tr_dyn("macOS"),
-        3 => i18n::tr_dyn("Linux"),
-        _ => i18n::tr_dyn("Any platform"),
     }
 }
 
@@ -591,29 +590,6 @@ impl Store {
             w::empty(ui, t, icons::HEART, t!("Your wishlist is empty"), t!("Add games from their store pages and you'll be told when they go on sale."));
             return;
         }
-        let mut sorted_ids: Vec<AppId> = list.iter().map(|x| x.0).collect();
-        sorted_ids.sort_unstable();
-        sorted_ids.dedup();
-        if self.wish_items.as_ref().is_none_or(|(k, _)| *k != sorted_ids) {
-            let (api, ids2) = (self.api.clone(), sorted_ids.clone());
-            let slot = self.fetch(async move { api.items(&ids2).await.map(std::sync::Arc::from) });
-            self.wish_items = Some((sorted_ids, slot));
-        }
-        let items = match self.wish_items.as_ref().and_then(|(_, s)| snapshot(s)) {
-            Some(Ok(items)) => items,
-            Some(Err(_)) => {
-                w::empty(ui, t, icons::WARNING, t!("Couldn't load the games on your wishlist."), "");
-                if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
-                    self.wish_items = None;
-                }
-                return;
-            }
-            None => {
-                w::loading(ui, t, t!("Loading…"));
-                return;
-            }
-        };
-
         // Order by pending drag result, else Steam's wishlist rank order.
         let mut order: Vec<AppId> = if let Some(pending) = &self.wish.pending {
             let mut v = pending.clone();
@@ -630,10 +606,28 @@ impl Store {
         if order.is_empty() {
             order = list.iter().map(|(id, _)| *id).collect();
         }
+        let batch = self.wishlist_items_progressive(&order);
+        if batch.done && batch.items.is_empty() && batch.error.is_some() {
+            w::empty(ui, t, icons::WARNING, t!("Couldn't load the games on your wishlist."), "");
+            if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
+                self.wish_items = None;
+            }
+            return;
+        }
+        if !batch.done && batch.items.is_empty() {
+            w::loading(ui, t, t!("Loading…"));
+            return;
+        }
         let rank_of: std::collections::HashMap<AppId, usize> = order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         let total_ranked = order.len();
-        let items = wishlist_catalog(&rank_of, &items);
-        if items.len() < rank_of.len() {
+        let items = wishlist_catalog(&rank_of, &batch.items);
+        if !batch.done {
+            ui.label(w::text(
+                format!("{} ({} / {})", t!("Loading…"), items.len().min(batch.total_requested), batch.total_requested),
+                13.5,
+                t.text_dim,
+            ));
+        } else if items.len() < rank_of.len() {
             let missing = rank_of.len() - items.len();
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::Label::new(w::text(t!("Store details unavailable for {n} wishlist entries.", n = missing), 13.5, t.text_dim)).wrap());
@@ -743,7 +737,7 @@ impl Store {
                     return;
                 }
                 self.wish.rows.clear();
-                self.wish.reorderable = self.wish.sort == WishSort::Rank && !self.wish.grid && self.wishlist_editable(ctx);
+                self.wish.reorderable = batch.done && self.wish.sort == WishSort::Rank && !self.wish.grid && self.wishlist_editable(ctx);
                 if self.wish.grid {
                     let gap = 16.0;
                     let per = (((ui.available_width() + gap) / (250.0 + gap)).floor() as usize).max(1);
@@ -1903,6 +1897,7 @@ mod tests {
             assert_eq!(wishlist_platform_label(1), "Windows");
             assert_eq!(wishlist_platform_label(2), "macOS");
             assert_eq!(wishlist_platform_label(3), "Linux");
+            assert_eq!(wishlist_platform_label(99), "Any platform");
         });
         crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
             assert_eq!(WishSort::Rank.label(), "您的排序");
@@ -1910,6 +1905,7 @@ mod tests {
             assert_eq!(wishlist_platform_label(1), "Windows");
             assert_eq!(wishlist_platform_label(2), "macOS");
             assert_eq!(wishlist_platform_label(3), "Linux");
+            assert_eq!(wishlist_platform_label(99), "不限平台");
         });
     }
 }

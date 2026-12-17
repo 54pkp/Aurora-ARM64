@@ -5581,6 +5581,21 @@ fn filter_and_sort_wishlist_rows(
     out
 }
 
+const BP_WISHLIST_PAGE_SIZE: usize = 30;
+
+/// Compute `(clamped_page, total_pages, start_idx, end_idx)` for bounded Big Picture wishlist pagination.
+fn wishlist_page_window(total: usize, page: usize, page_size: usize) -> (usize, usize, usize, usize) {
+    let size = page_size.max(1);
+    if total == 0 {
+        return (0, 1, 0, 0);
+    }
+    let total_pages = total.div_ceil(size);
+    let clamped_page = page.min(total_pages - 1);
+    let start = clamped_page * size;
+    let end = (start + size).min(total);
+    (clamped_page, total_pages, start, end)
+}
+
 pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     use client::wishlist::{WishlistFilter, WishlistSort};
 
@@ -5598,23 +5613,30 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
     }
 
     let state_key = Id::unique(("bp-wishlist-view-state", f.app.state.steam_id));
-    let (mut filter, mut sort) = ui
+    let (mut filter, mut sort, mut page) = ui
         .ctx()
-        .data(|d| d.get_temp::<(WishlistFilter, WishlistSort)>(state_key))
-        .unwrap_or((WishlistFilter::All, WishlistSort::Rank));
+        .data(|d| d.get_temp::<(WishlistFilter, WishlistSort, usize)>(state_key))
+        .unwrap_or((WishlistFilter::All, WishlistSort::Rank, 0));
+    let prev_filter = filter;
+    let prev_sort = sort;
 
     heading(ui, f, &mut y, t!("Your wishlist"));
 
     let raw_entries: Vec<(AppId, u64)> = f.app.state.wishlist.clone().unwrap_or_default();
     let app_ids: Vec<AppId> = raw_entries.iter().map(|(id, _)| *id).collect();
     let batch = if app_ids.is_empty() {
-        Some(Ok(std::sync::Arc::<[store::query::QueryItem]>::from(Vec::new())))
+        Some(crate::builtin::store::WishlistItemsBatch {
+            items: std::sync::Arc::from(Vec::new()),
+            total_requested: 0,
+            done: true,
+            error: None,
+        })
     } else {
         with_store(f.app, f.actions, |st, cx| st.bp_wishlist_items(cx, &app_ids)).flatten()
     };
     let batch_map: std::collections::HashMap<AppId, &store::query::QueryItem> = match &batch {
-        Some(Ok(items)) => items.iter().map(|it| (it.app_id, it)).collect(),
-        _ => std::collections::HashMap::new(),
+        Some(b) => b.items.iter().map(|it| (it.app_id, it)).collect(),
+        None => std::collections::HashMap::new(),
     };
     let mut all_rows: Vec<WishlistRow> = Vec::with_capacity(raw_entries.len());
     for (rank, (app_id, added)) in raw_entries.into_iter().enumerate() {
@@ -5649,16 +5671,24 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
     }
 
     let on_sale_count = all_rows.iter().filter(|r| r.discount > 0).count();
-    let batch_failed = matches!(batch, Some(Err(_)));
-    let batch_loading = !all_rows.is_empty() && batch.is_none();
-    let batch_missing = match &batch {
-        Some(Ok(items)) => all_rows.len().saturating_sub(items.len()),
-        _ => 0,
+    let batch_done = batch.as_ref().is_some_and(|b| b.done);
+    let batch_failed = batch.as_ref().is_some_and(|b| b.done && b.items.is_empty() && b.error.is_some());
+    let batch_loading = !all_rows.is_empty() && !batch_done;
+    let hydrated_count = batch.as_ref().map_or(0, |b| b.items.len());
+    let total_requested = batch.as_ref().map_or(all_rows.len(), |b| b.total_requested.max(all_rows.len()));
+    let batch_missing = if batch_done && !batch_failed {
+        all_rows.len().saturating_sub(hydrated_count)
+    } else {
+        0
     };
     if !all_rows.is_empty() {
         let mut summary = t!("{n} games · {sale} on sale now", n = all_rows.len(), sale = on_sale_count);
         if batch_loading {
-            summary = format!("{summary}  ·  {}", t!("Loading…"));
+            if hydrated_count > 0 {
+                summary = format!("{summary}  ·  {} ({hydrated_count} / {total_requested})", t!("Loading…"));
+            } else {
+                summary = format!("{summary}  ·  {}", t!("Loading…"));
+            }
         } else if batch_failed {
             summary = format!("{summary}  ·  {}", t!("Couldn't load the games on your wishlist."));
         } else if batch_missing > 0 {
@@ -5719,18 +5749,22 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
     {
         with_store(f.app, f.actions, |st, _| st.bp_retry_wishlist_items());
         f.app.client.send(retry);
-    } else if (batch_failed || batch_missing > 0)
+    } else if batch_done
+        && (batch_failed || batch_missing > 0)
         && place_chip(bp, ui, f, Id::unique("bp-wish-retry-items"), Some(icons::REFRESH), t!("Try again"), false, &mut x, &mut y)
     {
         with_store(f.app, f.actions, |st, _| st.bp_retry_wishlist_items());
         ui.ctx().request_repaint();
     }
 
-    ui.ctx().data_mut(|d| d.insert_temp(state_key, (filter, sort)));
+    if filter != prev_filter || sort != prev_sort {
+        page = 0;
+    }
     y += 86.0 * s;
 
     let visible = filter_and_sort_wishlist_rows(&all_rows, filter, sort);
     if visible.is_empty() {
+        ui.ctx().data_mut(|d| d.insert_temp(state_key, (filter, sort, 0usize)));
         let (title, body) = if all_rows.is_empty() {
             (
                 t!("Your wishlist is empty"),
@@ -5745,6 +5779,12 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         return y - top + 380.0 * s;
     }
 
+    let (clamped_page, total_pages, start, end) =
+        wishlist_page_window(visible.len(), page, BP_WISHLIST_PAGE_SIZE);
+    page = clamped_page;
+    let page_rows = &visible[start..end];
+    let first_row_id = page_rows.first().map(|r| Id::unique(("bp-wish-row", r.app_id)));
+
     let is_demo = f.app.demo;
     let editable = !bp.in_game()
         && with_store(f.app, f.actions, |st, cx| {
@@ -5758,7 +5798,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         0.0
     };
     let main_w = if editable { (width - remove_w - 14.0 * s).max(160.0) } else { width };
-    for (idx, row) in visible.iter().enumerate() {
+    for (idx, row) in page_rows.iter().enumerate() {
         let value = if row.discount > 0 && !row.price_label.is_empty() {
             format!("-{}%  ·  {}", row.discount, row.price_label)
         } else if row.discount > 0 {
@@ -5795,6 +5835,72 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         y = rect.bottom() + 10.0 * s;
     }
 
+    if total_pages > 1 {
+        y += 8.0 * s;
+        let mut px = left;
+        let mut page_changed = false;
+        if page > 0 {
+            let (r_prev, hit_prev) = button(
+                bp,
+                ui,
+                f,
+                Id::unique("bp-wish-page-prev"),
+                pos2(px, y),
+                0.0,
+                Some(icons::ARROW_LEFT),
+                t!("Previous"),
+                Kind::Secondary,
+                None,
+            );
+            if hit_prev.activated {
+                page = page.saturating_sub(1);
+                page_changed = true;
+            }
+            px = r_prev.right() + 14.0 * s;
+        }
+        if page + 1 < total_pages {
+            let (r_next, hit_next) = button(
+                bp,
+                ui,
+                f,
+                Id::unique("bp-wish-page-next"),
+                pos2(px, y),
+                0.0,
+                Some(icons::ARROW_RIGHT),
+                t!("Next"),
+                Kind::Secondary,
+                None,
+            );
+            if hit_next.activated {
+                page = (page + 1).min(total_pages - 1);
+                page_changed = true;
+            }
+            px = r_next.right() + 16.0 * s;
+        }
+        if page_changed {
+            bp.focus.current = None;
+            if let Some(first_id) = first_row_id {
+                bp.preferred = Some(first_id);
+            }
+            let sc = bp.scroller("page");
+            sc.pos = 0.0;
+            sc.target = 0.0;
+            ui.ctx().request_repaint();
+        }
+        let page_summary = format!("{} / {}  ·  {}", page + 1, total_pages, visible.len());
+        paint::line(
+            ui.painter(),
+            pos2(px, y + 30.0 * s),
+            Align2::LEFT_CENTER,
+            &page_summary,
+            w::font_medium(16.0 * s),
+            if steam_skin { super::steam_skin_library::STEAM_TEXT_SECONDARY } else { f.t.text_dim },
+            (right - px).max(80.0),
+        );
+        y += 76.0 * s;
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(state_key, (filter, sort, page)));
     y - top + 60.0 * s
 }
 
@@ -6347,11 +6453,22 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     if hit.activated {
         bp.open(Page::Market(MarketTab::BuyOrders), f.now);
     }
+    let wishlist_label = t!("Wishlist");
+    let mut x = market.right() + 20.0 * s;
+    if x + paint::pill_width(ui, true, wishlist_label, s) > f.view.right() - f.pad {
+        x = f.view.left() + f.pad;
+        y += 88.0 * s;
+    }
+    let (wishlist, hit) = button(bp, ui, f, Id::unique("bp-store-wishlist"), pos2(x, y), 0.0,
+        Some(icons::HEART), wishlist_label, Kind::Secondary, None);
+    if hit.activated {
+        bp.open(Page::Wishlist, f.now);
+    }
     if !f.app.demo {
         if let Some(load) = f.app.state.wishlist_load(false) {
             f.app.client.send(load);
         } else if let Some(retry) = f.app.state.wishlist_load(true) {
-            let mut x = market.right() + 20.0 * s;
+            let mut x = wishlist.right() + 20.0 * s;
             if x + paint::pill_width(ui, true, t!("Reload wishlist"), s) > f.view.right() - f.pad {
                 x = f.view.left() + f.pad;
                 y += 88.0 * s;
@@ -10193,5 +10310,28 @@ mod steam_skin_screens_tests {
 
         let no_sale = vec![rows[0].clone()];
         assert!(filter_and_sort_wishlist_rows(&no_sale, WishlistFilter::OnSale, WishlistSort::Rank).is_empty());
+    }
+
+    #[test]
+    fn wishlist_page_window_bounds_rows_and_clamps_out_of_range_pages() {
+        // Empty list always resolves to page 0 of 1 with empty slice.
+        assert_eq!(wishlist_page_window(0, 0, BP_WISHLIST_PAGE_SIZE), (0, 1, 0, 0));
+        assert_eq!(wishlist_page_window(0, 5, BP_WISHLIST_PAGE_SIZE), (0, 1, 0, 0));
+
+        // Exact single page.
+        assert_eq!(wishlist_page_window(30, 0, BP_WISHLIST_PAGE_SIZE), (0, 1, 0, 30));
+        assert_eq!(wishlist_page_window(30, 3, BP_WISHLIST_PAGE_SIZE), (0, 1, 0, 30));
+
+        // 6,548-item real wishlist: bounded to <= 30 rows per frame across 219 pages.
+        let (p0, total_pages, s0, e0) = wishlist_page_window(6_548, 0, BP_WISHLIST_PAGE_SIZE);
+        assert_eq!((p0, total_pages, s0, e0), (0, 219, 0, 30));
+        assert!(e0 - s0 <= BP_WISHLIST_PAGE_SIZE);
+
+        let (p_last, tp2, sl, el) = wishlist_page_window(6_548, 999, BP_WISHLIST_PAGE_SIZE);
+        assert_eq!((p_last, tp2, sl, el), (218, 219, 6_540, 6_548));
+        assert!(el - sl <= BP_WISHLIST_PAGE_SIZE);
+
+        // Zero page size guards against division by zero.
+        assert_eq!(wishlist_page_window(5, 2, 0), (2, 5, 2, 3));
     }
 }

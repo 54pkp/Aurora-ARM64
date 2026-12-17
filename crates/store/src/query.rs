@@ -204,9 +204,29 @@ impl StoreClient {
 
     /// Cards (price, art, reviews) for specific apps, e.g. a wishlist.
     pub async fn items(&self, ids: &[AppId]) -> Result<Vec<QueryItem>> {
-        fetch_items_chunked(ids, ITEMS_CHUNK_SIZE, MISSING_RETRY_CHUNK_SIZE, |batch| async move {
-            self.items_batch(&batch).await
-        })
+        self.items_progressive(ids, || false, |_| {}).await
+    }
+
+    /// Progressively hydrate cards in caller input order, invoking `on_chunk`
+    /// after each batch succeeds and stopping early if `should_cancel` returns `true`.
+    pub async fn items_progressive<C, S>(
+        &self,
+        ids: &[AppId],
+        should_cancel: C,
+        on_chunk: S,
+    ) -> Result<Vec<QueryItem>>
+    where
+        C: Fn() -> bool + Send,
+        S: FnMut(Vec<QueryItem>) + Send,
+    {
+        fetch_items_chunked_progressive(
+            ids,
+            ITEMS_CHUNK_SIZE,
+            MISSING_RETRY_CHUNK_SIZE,
+            |batch| async move { self.items_batch(&batch).await },
+            should_cancel,
+            on_chunk,
+        )
         .await
     }
 
@@ -285,15 +305,19 @@ fn decode_store_items(raw: Vec<RawItem>) -> Vec<QueryItem> {
         .collect()
 }
 
-async fn fetch_items_chunked<F, Fut>(
+async fn fetch_items_chunked_progressive<F, Fut, C, S>(
     ids: &[AppId],
     chunk_size: usize,
     retry_chunk_size: usize,
     mut fetch_batch: F,
+    should_cancel: C,
+    mut on_chunk: S,
 ) -> Result<Vec<QueryItem>>
 where
     F: FnMut(Vec<AppId>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<QueryItem>>>,
+    C: Fn() -> bool,
+    S: FnMut(Vec<QueryItem>),
 {
     let mut unique = Vec::with_capacity(ids.len());
     let mut seen_req = std::collections::HashSet::with_capacity(ids.len());
@@ -302,7 +326,7 @@ where
             unique.push(id);
         }
     }
-    if unique.is_empty() {
+    if unique.is_empty() || should_cancel() {
         return Ok(Vec::new());
     }
 
@@ -312,10 +336,19 @@ where
     let mut failed_ids: std::collections::HashSet<AppId> = std::collections::HashSet::new();
     let mut queue: std::collections::VecDeque<Vec<AppId>> = unique.chunks(chunk_size).map(|c| c.to_vec()).collect();
     let mut last_err: Option<crate::Error> = None;
+    let mut cancelled = false;
 
     while let Some(batch) = queue.pop_front() {
+        if should_cancel() {
+            cancelled = true;
+            break;
+        }
         let mut attempt_res = None;
         for _ in 0..MAX_CHUNK_ATTEMPTS {
+            if should_cancel() {
+                cancelled = true;
+                break;
+            }
             match fetch_batch(batch.clone()).await {
                 Ok(items) => {
                     attempt_res = Some(Ok(items));
@@ -326,12 +359,24 @@ where
                 }
             }
         }
-        match attempt_res.unwrap() {
+        if cancelled || should_cancel() {
+            cancelled = true;
+            break;
+        }
+        let Some(res) = attempt_res else {
+            break;
+        };
+        match res {
             Ok(items) => {
+                let mut fresh = Vec::new();
                 for item in items {
-                    if item.app_id != 0 {
-                        by_id.entry(item.app_id).or_insert(item);
+                    if item.app_id != 0 && !by_id.contains_key(&item.app_id) {
+                        fresh.push(item.clone());
+                        by_id.insert(item.app_id, item);
                     }
+                }
+                if !fresh.is_empty() {
+                    on_chunk(fresh);
                 }
             }
             Err(e) => {
@@ -352,24 +397,39 @@ where
 
     // If the server silently omitted some IDs from larger batches, retry the missing IDs once
     // in smaller chunks so truncated responses don't leave entries unhydrated.
-    let missing: Vec<AppId> = unique
-        .iter()
-        .copied()
-        .filter(|id| !by_id.contains_key(id) && !failed_ids.contains(id))
-        .collect();
-    if !missing.is_empty() && (!by_id.is_empty() || last_err.is_none()) {
-        for chunk in missing.chunks(retry_chunk_size) {
-            if let Ok(items) = fetch_batch(chunk.to_vec()).await {
-                for item in items {
-                    if item.app_id != 0 {
-                        by_id.entry(item.app_id).or_insert(item);
+    if !cancelled && !should_cancel() {
+        let missing: Vec<AppId> = unique
+            .iter()
+            .copied()
+            .filter(|id| !by_id.contains_key(id) && !failed_ids.contains(id))
+            .collect();
+        if !missing.is_empty() && (!by_id.is_empty() || last_err.is_none()) {
+            for chunk in missing.chunks(retry_chunk_size) {
+                if should_cancel() {
+                    cancelled = true;
+                    break;
+                }
+                if let Ok(items) = fetch_batch(chunk.to_vec()).await {
+                    if should_cancel() {
+                        cancelled = true;
+                        break;
+                    }
+                    let mut fresh = Vec::new();
+                    for item in items {
+                        if item.app_id != 0 && !by_id.contains_key(&item.app_id) {
+                            fresh.push(item.clone());
+                            by_id.insert(item.app_id, item);
+                        }
+                    }
+                    if !fresh.is_empty() {
+                        on_chunk(fresh);
                     }
                 }
             }
         }
     }
 
-    if by_id.is_empty() {
+    if !cancelled && by_id.is_empty() {
         if let Some(err) = last_err {
             return Err(err);
         }
@@ -679,28 +739,35 @@ mod package_tests {
         let transient_fail_once = Arc::new(Mutex::new(true));
         let calls = Arc::new(Mutex::new(Vec::<usize>::new()));
 
-        let res = fetch_items_chunked(&ids, ITEMS_CHUNK_SIZE, MISSING_RETRY_CHUNK_SIZE, |batch| {
-            let transient_fail_once = transient_fail_once.clone();
-            let calls = calls.clone();
-            async move {
-                calls.lock().unwrap().push(batch.len());
-                // Simulate a transient error on the first batch.
-                if batch.first() == Some(&1) {
-                    let mut fail = transient_fail_once.lock().unwrap();
-                    if *fail {
-                        *fail = false;
-                        return Err(crate::Error::NotFound(1));
+        let res = fetch_items_chunked_progressive(
+            &ids,
+            ITEMS_CHUNK_SIZE,
+            MISSING_RETRY_CHUNK_SIZE,
+            |batch| {
+                let transient_fail_once = transient_fail_once.clone();
+                let calls = calls.clone();
+                async move {
+                    calls.lock().unwrap().push(batch.len());
+                    // Simulate a transient error on the first batch.
+                    if batch.first() == Some(&1) {
+                        let mut fail = transient_fail_once.lock().unwrap();
+                        if *fail {
+                            *fail = false;
+                            return Err(crate::Error::NotFound(1));
+                        }
                     }
+                    // Simulate a poison item failing any batch that contains it.
+                    if batch.contains(&poison_id) {
+                        return Err(crate::Error::NotFound(poison_id));
+                    }
+                    // Simulate Steam silently truncating batches larger than 30 items.
+                    let limit = if batch.len() > 30 { 30 } else { batch.len() };
+                    Ok(batch.into_iter().take(limit).map(fake_item).collect())
                 }
-                // Simulate a poison item failing any batch that contains it.
-                if batch.contains(&poison_id) {
-                    return Err(crate::Error::NotFound(poison_id));
-                }
-                // Simulate Steam silently truncating batches larger than 30 items.
-                let limit = if batch.len() > 30 { 30 } else { batch.len() };
-                Ok(batch.into_iter().take(limit).map(fake_item).collect())
-            }
-        })
+            },
+            || false,
+            |_| {},
+        )
         .await
         .unwrap();
 
@@ -711,5 +778,79 @@ mod package_tests {
         assert_eq!(res.last().unwrap().app_id, 412);
         // Every requested batch respected ITEMS_CHUNK_SIZE.
         assert!(calls.lock().unwrap().iter().all(|&n| n <= ITEMS_CHUNK_SIZE));
+    }
+
+    #[tokio::test]
+    async fn progressive_fetch_preserves_rank_order_emits_chunk1_first_and_cancels_early() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        // Non-sorted rank order with duplicates and zero: chunk 1 must be [900, 42, 777].
+        let ids: Vec<AppId> = vec![0, 900, 42, 900, 777, 10, 20, 30, 40, 50, 60];
+        let requested_batches = Arc::new(Mutex::new(Vec::<Vec<AppId>>::new()));
+        let emitted_chunks = Arc::new(Mutex::new(Vec::<Vec<AppId>>::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let req_ref = requested_batches.clone();
+        let emit_ref = emitted_chunks.clone();
+        let cancel_ref = cancel.clone();
+        let cancel_flip = cancel.clone();
+
+        let res = fetch_items_chunked_progressive(
+            &ids,
+            3,
+            2,
+            move |batch| {
+                let req_ref = req_ref.clone();
+                async move {
+                    req_ref.lock().unwrap().push(batch.clone());
+                    Ok(batch.into_iter().map(fake_item).collect())
+                }
+            },
+            move || cancel_ref.load(Ordering::Acquire),
+            move |chunk| {
+                let chunk_ids: Vec<AppId> = chunk.iter().map(|i| i.app_id).collect();
+                emit_ref.lock().unwrap().push(chunk_ids);
+                // Cancel immediately after chunk 1 arrives so chunk 2+ never run.
+                cancel_flip.store(true, Ordering::Release);
+            },
+        )
+        .await
+        .unwrap();
+
+        let batches = requested_batches.lock().unwrap();
+        assert_eq!(batches.len(), 1, "cancellation after chunk 1 must stop further batches");
+        assert_eq!(batches[0], vec![900, 42, 777], "chunk 1 must preserve caller rank order");
+
+        let chunks = emitted_chunks.lock().unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0], vec![900, 42, 777]);
+        assert_eq!(res.iter().map(|i| i.app_id).collect::<Vec<_>>(), vec![900, 42, 777]);
+    }
+
+    #[tokio::test]
+    async fn progressive_fetch_emits_chunks_incrementally_in_order() {
+        use std::sync::{Arc, Mutex};
+
+        let ids: Vec<AppId> = vec![500, 100, 300, 200, 400];
+        let emitted = Arc::new(Mutex::new(Vec::<Vec<AppId>>::new()));
+        let emit_ref = emitted.clone();
+
+        let res = fetch_items_chunked_progressive(
+            &ids,
+            2,
+            2,
+            |batch| async move { Ok(batch.into_iter().map(fake_item).collect()) },
+            || false,
+            move |chunk| {
+                emit_ref.lock().unwrap().push(chunk.iter().map(|i| i.app_id).collect());
+            },
+        )
+        .await
+        .unwrap();
+
+        let chunks = emitted.lock().unwrap();
+        assert_eq!(chunks.as_slice(), &[vec![500, 100], vec![300, 200], vec![400]]);
+        assert_eq!(res.iter().map(|i| i.app_id).collect::<Vec<_>>(), vec![500, 100, 300, 200, 400]);
     }
 }
