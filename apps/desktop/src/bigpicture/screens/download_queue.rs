@@ -97,7 +97,53 @@ enum QueueVisualState {
     Queued,
     Active,
     Paused,
+    PausedFailure,
     Error,
+}
+
+const MIN_HIT_TARGET_PX: f32 = 44.0;
+
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    }
+}
+
+fn min_button_height(scale: f32) -> f32 {
+    (56.0 * sanitize_scale(scale)).max(MIN_HIT_TARGET_PX)
+}
+
+fn min_row_height(scale: f32) -> f32 {
+    (68.0 * sanitize_scale(scale)).max(MIN_HIT_TARGET_PX)
+}
+
+fn has_paused_failure(state: &client::State, id: AppId) -> bool {
+    state.held.rows.iter().any(|row| {
+        row.request.app_id == id
+            && matches!(row.reason, client::download::held::Reason::PausedFailure(_))
+    })
+}
+
+fn transfer_state_with_held(
+    paused_failure: bool,
+    target: Target,
+    status: Option<&DownloadStatus>,
+) -> QueueVisualState {
+    if paused_failure {
+        return QueueVisualState::PausedFailure;
+    }
+    transfer_state(target, status)
+}
+
+fn transfer_state_for_app(
+    state: &client::State,
+    id: AppId,
+    target: Target,
+    status: Option<&DownloadStatus>,
+) -> QueueVisualState {
+    transfer_state_with_held(has_paused_failure(state, id), target, status)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -176,7 +222,11 @@ fn transfer_metrics(status: &DownloadStatus) -> TransferMetrics {
 // Fixed card heights and reserved single-line metric slots prevent layout
 // jitter under the user's thumb/focus while transfer speed or ETA fluctuates.
 fn confirm_layout(left: f32, top: f32, width: f32, s: f32, state: QueueVisualState) -> ConfirmLayout {
-    let show_bar = matches!(state, QueueVisualState::Active | QueueVisualState::Paused);
+    let s = sanitize_scale(s);
+    let show_bar = matches!(
+        state,
+        QueueVisualState::Active | QueueVisualState::Paused | QueueVisualState::PausedFailure
+    );
     let pad = 20.0 * s;
     let text_w = (width - 2.0 * pad).max(120.0 * s);
     let card_h = if show_bar { 148.0 * s } else { 96.0 * s };
@@ -191,7 +241,7 @@ fn confirm_layout(left: f32, top: f32, width: f32, s: f32, state: QueueVisualSta
         text_w,
         warning_top: card.bottom() + 22.0 * s,
         button_min_w: (260.0 * s).min(width),
-        button_step: 96.0 * s,
+        button_step: (96.0 * s).max(min_button_height(s) + 16.0),
     }
 }
 
@@ -213,7 +263,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     heading(ui, f, &mut y, label);
 
     let status = f.app.state.downloads.get(&review.id);
-    let state = transfer_state(review.target, status);
+    let state = transfer_state_for_app(&f.app.state, review.id, review.target, status);
     let layout = confirm_layout(left, y, width, s, state);
     let title = display_title(review.id, f.app.state.app_name(review.id));
     let steam_skin = super::is_steam_skin(ui.ctx());
@@ -238,6 +288,10 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
             if steam_skin { super::super::steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim },
         ),
         QueueVisualState::Paused => (t!("Paused").to_owned(), f.t.away),
+        QueueVisualState::PausedFailure => (
+            t!("Download failed while paused. Review before resuming.").to_owned(),
+            if steam_skin { egui::Color32::from_rgb(0xff, 0xc5, 0x3d) } else { f.t.away },
+        ),
         QueueVisualState::Active => (
             status.map(|d| i18n::tr_dyn(held_ui::activity(d))).unwrap_or_default(),
             if steam_skin { super::super::steam_skin_views::STEAM_DOWNLOAD_NET_BLUE } else { f.t.accent },
@@ -302,7 +356,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         .max(layout.button_min_w)
         .min(width);
     let keep = if steam_skin {
-        let btn_h = (56.0 * s).max(44.0);
+        let btn_h = min_button_height(s);
         let rect = egui::Rect::from_min_size(pos2(left, y), egui::vec2(btn_w, btn_h));
         let hit = bp.focus.item(ui, back, rect, ui.clip_rect(), super::Place::Page);
         let rad = paint::radius(4.0 * s);
@@ -328,7 +382,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     y += layout.button_step;
     let focused = bp.focus.current == Some(accept);
     let cancel = if steam_skin {
-        let btn_h = (56.0 * s).max(44.0);
+        let btn_h = min_button_height(s);
         let rect = egui::Rect::from_min_size(pos2(left, y), egui::vec2(btn_w, btn_h));
         let hit = bp.focus.item(ui, accept, rect, ui.clip_rect(), super::Place::Page);
         let rad = paint::radius(4.0 * s);
@@ -418,7 +472,7 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let steam_skin = super::is_steam_skin(ui.ctx());
-    let row_h = if steam_skin { (68.0 * f.s).max(44.0) } else { 68.0 * f.s };
+    let row_h = min_row_height(f.s);
     let rect = egui::Rect::from_min_size(pos2(left, *y), egui::vec2(width, row_h));
     let key = Id::unique(("bp-dl-done", state.steam_id, id, manage));
     if super::compact_row(bp, ui, f, key, rect, icon, &name, label).activated {
@@ -602,5 +656,28 @@ mod tests {
         // Narrow viewports clamp button minimum width so hit targets never overflow.
         let narrow = confirm_layout(10.0, 50.0, 200.0, 1.0, QueueVisualState::Active);
         assert_eq!(narrow.button_min_w, 200.0);
+    }
+
+    #[test]
+    fn hit_targets_enforce_44px_floor_and_paused_failure_badge_is_distinct() {
+        for scale in [0.5_f32, 0.67, 1.0, 1.5, f32::NAN, -1.0, f32::INFINITY] {
+            assert!(min_button_height(scale) >= MIN_HIT_TARGET_PX);
+            assert!(min_row_height(scale) >= MIN_HIT_TARGET_PX);
+            let layout = confirm_layout(0.0, 0.0, 800.0, scale, QueueVisualState::PausedFailure);
+            assert!(layout.card.height().is_finite() && layout.card.height() > 0.0);
+            assert!(layout.button_step >= min_button_height(scale));
+        }
+
+        let state = client::State::default();
+        let target = Target::Active { job: 3, paused: true };
+        assert!(!has_paused_failure(&state, 42));
+        assert_eq!(transfer_state_for_app(&state, 42, target, None), QueueVisualState::Empty);
+        assert_eq!(transfer_state_with_held(true, target, None), QueueVisualState::PausedFailure);
+        assert_eq!(transfer_state_with_held(false, target, None), QueueVisualState::Empty);
+
+        // Non-destructive Back default focus: when focus is not on accept (`focused == false`),
+        // gamepad activation never confirms cancellation.
+        assert!(!deliberate(false, false, true, false, false));
+        assert!(!deliberate(true, false, true, true, false));
     }
 }

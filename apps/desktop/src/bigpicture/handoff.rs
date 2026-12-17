@@ -100,6 +100,7 @@ pub(crate) struct Consent {
     last_frame: Option<u64>,
     selected: Option<Instant>,
     held: Option<(Button, f64)>,
+    resolved_request: Option<u64>,
 }
 
 pub(crate) fn focused(ctx: &Context) -> bool {
@@ -110,6 +111,31 @@ pub(crate) fn focused(ctx: &Context) -> bool {
 }
 
 impl Consent {
+    /// Single-use per-`request_id` wrapper around [`Self::decide`]. Once a
+    /// `request_id` has been resolved (approved or cancelled), duplicate `A` /
+    /// `Enter` releases in rapid frames or extra UI passes can never emit a
+    /// second `ResolveSteamHandoff`.
+    pub(crate) fn decide_for_request(
+        &mut self,
+        request_id: u64,
+        input: Input,
+        modal: &ModalResponse<(Response, Response)>,
+        accent: Color32,
+    ) -> Option<bool> {
+        if self.resolved_request == Some(request_id) {
+            self.held = None;
+            self.selected = None;
+            return None;
+        }
+        let decision = self.decide(input, modal, accent);
+        if decision.is_some() {
+            self.resolved_request = Some(request_id);
+            self.held = None;
+            self.selected = None;
+        }
+        decision
+    }
+
     pub(crate) fn decide(
         &mut self,
         mut input: Input,
@@ -272,5 +298,43 @@ mod tests {
         assert_eq!(frame(&ctx, &mut gate, tap(), raw), None);
         assert!(gate.selected.is_none());
         assert_eq!(frame(&ctx, &mut gate, Input { back: true, ..tap() }, Default::default()), Some(false));
+    }
+
+    #[test]
+    fn single_use_request_id_rejects_duplicate_releases_in_rapid_frames() {
+        let (ctx, mut gate) = shown();
+        let mut bp = BigPicture::default();
+        bp.active = true;
+
+        // Move focus to "Open Steam" and press A.
+        bp.queued.push(Press::Move(Dir::Right));
+        let mut run = |request_id: u64, input: Input| {
+            let mut decision = None;
+            let mut input = input;
+            ctx.run_ui(Default::default(), |_| {
+                let modal = egui::Modal::new(egui::Id::unique(("switch-req", request_id)))
+                    .show(&ctx, |ui| (ui.button("cancel"), ui.button("open")));
+                decision = decision.or_else(|| {
+                    gate.decide_for_request(request_id, std::mem::take(&mut input), &modal, Color32::WHITE)
+                });
+            })
+            .textures_delta
+            .clear();
+            decision
+        };
+
+        assert_eq!(run(77, Input::take(&mut bp)), None);
+        let start = Instant::now();
+        bp.queued.push(Press::A);
+        assert_eq!(run(77, Input::take(&mut bp)), None);
+        bp.handoff_tap = Some(start);
+        assert_eq!(run(77, Input::take(&mut bp)), Some(true));
+
+        // Rapid duplicate A release or B press for the same request_id must be ignored.
+        bp.queued.push(Press::A);
+        bp.handoff_tap = Some(Instant::now());
+        assert_eq!(run(77, Input::take(&mut bp)), None);
+        bp.queued.push(Press::B);
+        assert_eq!(run(77, Input::take(&mut bp)), None);
     }
 }
