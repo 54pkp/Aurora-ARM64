@@ -204,6 +204,167 @@ pub fn notify_armada_session_unix(
     NotifyOutcome::UnsupportedPlatform
 }
 
+/// Pre-built Armada `game_launched` notification safe to execute inside
+/// `CommandExt::pre_exec` (between `fork()` and `execve()`).
+///
+/// All path validation, `sockaddr_un` packing, and JSON serialization happen
+/// in the parent process before `fork()` so [`Self::send_pre_exec`] invokes
+/// only async-signal-safe POSIX syscalls (`socket`, `setsockopt`, `connect`,
+/// `write`, `read`, `close`).
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct PreparedGameLaunchNotify {
+    sockaddr: libc::sockaddr_un,
+    socklen: libc::socklen_t,
+    payload: Vec<u8>,
+    timeout: libc::timeval,
+}
+
+#[cfg(unix)]
+impl PreparedGameLaunchNotify {
+    /// Prepare a `game_launched` notification targeting `socket_path` with
+    /// [`DEFAULT_NOTIFY_TIMEOUT`]. Returns `None` if `app_id == 0` or the
+    /// socket path is empty, contains interior NUL bytes, or exceeds
+    /// `sockaddr_un::sun_path`.
+    pub fn new(socket_path: &Path, app_id: u32) -> Option<Self> {
+        Self::with_timeout(socket_path, app_id, DEFAULT_NOTIFY_TIMEOUT)
+    }
+
+    /// Prepare a `game_launched` notification targeting
+    /// [`DEFAULT_SESSION_SOCKET_PATH`] (`/run/armada/session.sock`).
+    pub fn for_default_socket(app_id: u32) -> Option<Self> {
+        Self::new(Path::new(DEFAULT_SESSION_SOCKET_PATH), app_id)
+    }
+
+    /// Prepare a `game_launched` notification targeting `socket_path` with a
+    /// bounded timeout (`<= MAX_NOTIFY_TIMEOUT`).
+    pub fn with_timeout(socket_path: &Path, app_id: u32, timeout: Duration) -> Option<Self> {
+        use std::os::unix::ffi::OsStrExt;
+
+        if app_id == 0 {
+            return None;
+        }
+        let path_bytes = socket_path.as_os_str().as_bytes();
+        // SAFETY: `libc::sockaddr_un` is a C POD struct where all-zero is valid.
+        let mut sockaddr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        if path_bytes.is_empty()
+            || path_bytes.contains(&0)
+            || path_bytes.len() >= sockaddr.sun_path.len()
+        {
+            return None;
+        }
+        sockaddr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (dst, &src) in sockaddr.sun_path.iter_mut().zip(path_bytes.iter()) {
+            *dst = src as libc::c_char;
+        }
+        let socklen = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+            as libc::socklen_t;
+
+        let limit = bounded_timeout(timeout);
+        let timeout = libc::timeval {
+            tv_sec: limit.as_secs() as libc::time_t,
+            tv_usec: limit.subsec_micros() as libc::suseconds_t,
+        };
+        let payload = SessionSocketMessage::GameLaunched { app_id }.to_wire_bytes();
+
+        Some(Self {
+            sockaddr,
+            socklen,
+            payload,
+            timeout,
+        })
+    }
+
+    /// Deliver the pre-serialized `game_launched` payload using strictly
+    /// async-signal-safe `libc` syscalls so Armada's `SO_PEERCRED` records
+    /// the spawned child PID rather than Aurora's PID.
+    ///
+    /// Never allocates, never locks, never logs, and never fails game launch
+    /// when the socket is absent, busy, or unreachable.
+    ///
+    /// # Safety
+    /// Intended for `CommandExt::pre_exec` (post-`fork`, pre-`exec`) or direct
+    /// Unix process invocation on a valid `PreparedGameLaunchNotify`.
+    pub unsafe fn send_pre_exec(&self) {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+        ))]
+        let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+        )))]
+        let sock_type = libc::SOCK_STREAM;
+
+        // SAFETY: All calls below are async-signal-safe POSIX syscalls operating
+        // exclusively on stack buffers and immutable pre-fork fields of `self`.
+        unsafe {
+            let fd = libc::socket(libc::AF_UNIX, sock_type, 0);
+            if fd < 0 {
+                return;
+            }
+            let tv_ptr = (&self.timeout as *const libc::timeval).cast::<libc::c_void>();
+            let tv_len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+            let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDTIMEO, tv_ptr, tv_len);
+            let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, tv_ptr, tv_len);
+
+            let addr_ptr = (&self.sockaddr as *const libc::sockaddr_un).cast::<libc::sockaddr>();
+            let mut rc = libc::connect(fd, addr_ptr, self.socklen);
+            while rc < 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+            {
+                rc = libc::connect(fd, addr_ptr, self.socklen);
+            }
+            if rc < 0 {
+                libc::close(fd);
+                return;
+            }
+
+            let mut written = 0usize;
+            let total = self.payload.len();
+            while written < total {
+                let ptr = self.payload.as_ptr().add(written).cast::<libc::c_void>();
+                let n = libc::write(fd, ptr, total - written);
+                if n > 0 {
+                    written += n as usize;
+                } else if n < 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                {
+                    continue;
+                } else {
+                    libc::close(fd);
+                    return;
+                }
+            }
+
+            // Bounded single read ack (up to 64 B) so `armada-control` completes
+            // `SO_PEERCRED` + `pidfd_open(child_pid)` before `execve` replaces
+            // the child image, strictly bounded by `SO_RCVTIMEO`.
+            let mut ack = [0u8; 64];
+            loop {
+                let n = libc::read(fd, ack.as_mut_ptr().cast::<libc::c_void>(), ack.len());
+                if n < 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                {
+                    continue;
+                }
+                break;
+            }
+
+            libc::close(fd);
+        }
+    }
+}
+
 /// HDR setting value in Armada's `game-tweaks.json` or `perf-state.json`.
 ///
 /// Armada uses string modes (`"game"`, `"auto"`, `"off"`), while older or
@@ -662,17 +823,42 @@ pub struct ArmadaPerfState {
     #[serde(default, rename = "turnipDriver", alias = "turnip_driver")]
     pub turnip_driver: Option<String>,
     /// Applied HDR setting.
-    #[serde(default)]
+    #[serde(default, alias = "autoHdr", alias = "auto_hdr")]
     pub hdr: Option<ArmadaHdrSetting>,
     /// Applied power profile name (e.g. `"Eco"`, `"Balanced"`, `"Performance"`).
     #[serde(default, rename = "powerProfile", alias = "power_profile")]
     pub power_profile: Option<String>,
+    /// Active per-game override state in real Odin 3 nested `/run/armada/perf-state.json`.
+    #[serde(default, rename = "override")]
+    pub override_state: Option<Box<ArmadaPerfState>>,
+    /// Global baseline state in real Odin 3 nested `/run/armada/perf-state.json`.
+    #[serde(default)]
+    pub global: Option<Box<ArmadaPerfState>>,
 }
 
 impl ArmadaPerfState {
-    /// Parse `self.appid` as a numeric Steam AppID if present and valid.
+    /// Return the active per-game override state from nested Odin 3 JSON
+    /// (`"override"`), or `self` when legacy flat top-level per-game fields
+    /// (`appid` or `pid`) are populated.
+    pub fn effective_override(&self) -> Option<&ArmadaPerfState> {
+        if let Some(ov) = self.override_state.as_deref() {
+            Some(ov)
+        } else if self.appid.is_some() || self.pid.is_some() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
+    /// Parse the active game's numeric Steam AppID if present and valid,
+    /// supporting both nested Odin 3 `override.appid` and legacy flat `appid`.
     pub fn app_id_u32(&self) -> Option<u32> {
-        self.appid.as_deref()?.trim().parse::<u32>().ok()
+        let raw = self
+            .override_state
+            .as_deref()
+            .and_then(|ov| ov.appid.as_deref())
+            .or(self.appid.as_deref())?;
+        raw.trim().parse::<u32>().ok()
     }
 }
 
@@ -949,5 +1135,148 @@ mod tests {
         };
         assert_eq!(disabled.format_tweak_badge(true), "Armada 调优已禁用");
         assert_eq!(disabled.format_tweak_badge(false), "Armada tweaks disabled");
+    }
+
+    #[test]
+    fn parse_perf_state_real_odin3_nested_json_and_cleared_override() {
+        let active_json = r#"{"global":{"gamescopeCores":[0],"gamescopeNice":-20},"override":{"appid":"70300","autoHdr":true,"gamescopeCores":[0],"gamescopeNice":-20,"pid":385305}}"#;
+        let state = parse_perf_state_str(active_json).unwrap();
+        assert_eq!(state.app_id_u32(), Some(70300));
+        let global = state.global.as_deref().expect("global block");
+        assert_eq!(global.gamescope_cores.as_deref(), Some("0"));
+        assert_eq!(global.gamescope_nice, Some(-20));
+        let ov = state.effective_override().expect("active override block");
+        assert_eq!(ov.appid.as_deref(), Some("70300"));
+        assert_eq!(ov.app_id_u32(), Some(70300));
+        assert_eq!(ov.pid, Some(385305));
+        assert_eq!(ov.hdr, Some(ArmadaHdrSetting::Bool(true)));
+        assert_eq!(ov.gamescope_cores.as_deref(), Some("0"));
+        assert_eq!(ov.gamescope_nice, Some(-20));
+
+        // After game exit, Armada drops `"override"` while keeping `"global"`.
+        let cleared_json = r#"{"global":{"gamescopeCores":[0],"gamescopeNice":-20}}"#;
+        let cleared = parse_perf_state_str(cleared_json).unwrap();
+        assert!(cleared.override_state.is_none());
+        assert!(cleared.effective_override().is_none());
+        assert_eq!(cleared.app_id_u32(), None);
+        assert_eq!(
+            cleared.global.as_deref().and_then(|g| g.gamescope_nice),
+            Some(-20)
+        );
+
+        // Legacy flat JSON still resolves through `effective_override()`.
+        let flat = parse_perf_state_str(r#"{"appid":"553420","pid":9001}"#).unwrap();
+        assert_eq!(flat.app_id_u32(), Some(553420));
+        assert_eq!(flat.effective_override().and_then(|s| s.pid), Some(9001));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_exec_notify_rejects_zero_appid_and_overlong_path() {
+        assert!(PreparedGameLaunchNotify::new(Path::new("/tmp/a.sock"), 0).is_none());
+        assert!(PreparedGameLaunchNotify::new(Path::new(""), 70300).is_none());
+        let overlong = format!("/tmp/{}.sock", "a".repeat(200));
+        assert!(PreparedGameLaunchNotify::new(Path::new(&overlong), 70300).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_exec_notify_missing_socket_fails_silently_under_5ms() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        use std::time::Instant;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing-armada-session.sock");
+        let prepared = PreparedGameLaunchNotify::new(&missing, 70300).unwrap();
+
+        let started = Instant::now();
+        // SAFETY: async-signal-safe syscalls on a valid pre-built struct.
+        unsafe {
+            prepared.send_pre_exec();
+        }
+        let direct_elapsed = started.elapsed();
+        assert!(
+            direct_elapsed < Duration::from_millis(5),
+            "missing socket should fail immediately with ENOENT, took {direct_elapsed:?}"
+        );
+
+        let true_bin = if Path::new("/bin/true").exists() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        };
+        let mut cmd = Command::new(true_bin);
+        // SAFETY: `send_pre_exec` invokes only async-signal-safe libc syscalls.
+        unsafe {
+            cmd.pre_exec(move || {
+                prepared.send_pre_exec();
+                Ok(())
+            });
+        }
+        assert!(cmd.status().unwrap().success());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pre_exec_notify_delivers_child_pid_via_so_peercred() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::net::UnixListener;
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("session.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut cred = libc::ucred {
+                pid: 0,
+                uid: 0,
+                gid: 0,
+            };
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            // SAFETY: valid socket fd and properly sized `libc::ucred` buffer.
+            let rc = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt(SO_PEERCRED) failed");
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let _ = stream.write_all(b"{\"ok\":true}\n");
+            (cred.pid as u32, line)
+        });
+
+        let prepared = PreparedGameLaunchNotify::new(&sock_path, 70300).unwrap();
+        let true_bin = if Path::new("/bin/true").exists() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        };
+        let mut cmd = Command::new(true_bin);
+        // SAFETY: `send_pre_exec` invokes only async-signal-safe libc syscalls.
+        unsafe {
+            cmd.pre_exec(move || {
+                prepared.send_pre_exec();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let child_pid = child.id();
+        assert!(child.wait().unwrap().success());
+
+        let (peer_pid, line) = server.join().unwrap();
+        assert_eq!(peer_pid, child_pid);
+        assert_ne!(peer_pid, std::process::id());
+        assert_eq!(line, "{\"action\":\"game_launched\",\"appid\":\"70300\"}\n");
     }
 }

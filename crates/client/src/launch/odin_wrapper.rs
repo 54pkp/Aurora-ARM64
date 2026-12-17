@@ -223,6 +223,9 @@ fn known_wrapper(word: &str) -> Option<(WrapperKind, &'static str)> {
         "lsfg-vk" | "/usr/bin/lsfg-vk" | "/bin/lsfg-vk" => Some((WrapperKind::LsfgVk, "/usr/bin/lsfg-vk")),
         "vela" | "/usr/bin/vela" | "/bin/vela" => Some((WrapperKind::Vela, "/usr/bin/vela")),
         "vela-run" | "/usr/bin/vela-run" | "/bin/vela-run" => Some((WrapperKind::Vela, "/usr/bin/vela-run")),
+        "vela-launch" | "/usr/bin/vela-launch" | "/bin/vela-launch" => {
+            Some((WrapperKind::Vela, "/usr/bin/vela-launch"))
+        }
         "mangohud" | "/usr/bin/mangohud" | "/bin/mangohud" => {
             Some((WrapperKind::MangoHud, "/usr/bin/mangohud"))
         }
@@ -374,7 +377,7 @@ fn check_internal_signals(sig: FrameGenSignals) -> Result<(), WrapperConflict> {
     Ok(())
 }
 
-fn detect_user_conflict(env: &[(String, String)], wrapper: &[String]) -> Result<(), WrapperConflict> {
+pub(super) fn detect_user_conflict(env: &[(String, String)], wrapper: &[String]) -> Result<(), WrapperConflict> {
     let pairs = env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1467,5 +1470,41 @@ mod tests {
         assert!(state.active_wrappers().is_empty());
         assert_eq!(state.active_game(), None);
         assert_eq!(state.current_env(), &baseline);
+    }
+
+    #[test]
+    fn vela_launch_wrapper_is_recognized_and_surfaces_conflicts() {
+        for word in ["vela-launch", "/usr/bin/vela-launch", "/bin/vela-launch"] {
+            let prepared = checked(&format!("{word} %command% -novid")).unwrap();
+            assert_eq!(prepared.wrapper, ["/usr/bin/vela-launch"]);
+            assert_eq!(prepared.args, ["-novid"]);
+        }
+
+        let composed = compose_steam_launch(
+            "vela-launch %command% -fullscreen",
+            &PluginLaunchSpec::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(composed.wrapper, ["/usr/bin/vela-launch"]);
+
+        // Dual framegen: lsfg-vk + vela-launch must be flagged cleanly.
+        assert_eq!(checked("lsfg-vk vela-launch %command%"), Err(CONFLICT));
+        let dual = UserOptions::parse("lsfg-vk vela-launch %command%");
+        assert_eq!(
+            detect_user_conflict(&dual.env, &dual.wrapper),
+            Err(WrapperConflict::ConflictingFrameGen)
+        );
+
+        // Contradictory explicit Vela opt-out + vela-launch wrapper.
+        let contradict = UserOptions::parse("ENABLE_VELA=0 /usr/bin/vela-launch %command%");
+        assert_eq!(
+            detect_user_conflict(&contradict.env, &contradict.wrapper),
+            Err(WrapperConflict::ContradictsUserOverride("ENABLE_VELA"))
+        );
+
+        // Standalone vela-launch without conflicting env/wrappers is conflict-free.
+        let clean = UserOptions::parse("vela-launch %command%");
+        assert_eq!(detect_user_conflict(&clean.env, &clean.wrapper), Ok(()));
     }
 }

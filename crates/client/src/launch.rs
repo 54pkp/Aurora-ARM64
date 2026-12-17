@@ -928,31 +928,40 @@ pub fn safe_connect_args(connect: &str) -> Result<Vec<String>, String> {
     model::safe_connect_tokens(connect).map_err(|why| format!("refusing launch: {why}"))
 }
 
-/// Non-blocking notification to Odin 3 Armada's session socket
-/// (`/run/armada/session.sock`, `<= 250ms` bounded timeout, graceful
-/// `SocketAbsent` fallback, zero failure impact on game launch).
+/// Returns `true` when the user's launch wrapper chain already invokes
+/// `armada-game-launch`, which performs its own pre-exec `/run/armada/session.sock`
+/// notification.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wrapper_invokes_armada_game_launch(wrapper: &[String]) -> bool {
+    wrapper.iter().any(|word| {
+        word.rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|name| name == "armada-game-launch")
+    })
+}
+
+/// Attach an async-signal-safe `pre_exec` hook so the spawned child notifies
+/// `/run/armada/session.sock` from its own PID (`SO_PEERCRED`), allowing
+/// Armada's `pidfd_open` to clear `/run/armada/perf-state.json` automatically
+/// when the game exits.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn notify_armada_game_launched_async(app_id: u32) {
-    if app_id == 0 {
+fn attach_armada_game_launch_pre_exec(cmd: &mut Command, app_id: u32, wrapper: &[String]) {
+    use std::os::unix::process::CommandExt;
+
+    if app_id == 0 || wrapper_invokes_armada_game_launch(wrapper) {
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("armada-session-notify".into())
-        .spawn(move || {
-            let msg = armada_session::SessionSocketMessage::GameLaunched { app_id };
-            match armada_session::notify_armada_session(&msg) {
-                armada_session::NotifyOutcome::Delivered
-                | armada_session::NotifyOutcome::SocketAbsent
-                | armada_session::NotifyOutcome::UnsupportedPlatform => {}
-                other => {
-                    tracing::debug!(
-                        app_id,
-                        outcome = ?other,
-                        "armada session socket notification skipped"
-                    );
-                }
-            }
-        });
+    if let Some(prepared) = armada_session::PreparedGameLaunchNotify::for_default_socket(app_id) {
+        // SAFETY: `send_pre_exec` invokes only async-signal-safe libc syscalls
+        // (`socket`, `setsockopt`, `connect`, `write`, `read`, `close`) on
+        // pre-allocated data built before `fork()`.
+        unsafe {
+            cmd.pre_exec(move || {
+                prepared.send_pre_exec();
+                Ok(())
+            });
+        }
+    }
 }
 
 pub fn spawn(
@@ -1000,16 +1009,12 @@ pub fn spawn(
     let _ = overlay;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
-    cmd.spawn()
-        .map(|child| {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            notify_armada_game_launched_async(app.app_id);
-            child
-        })
-        .map_err(|e| {
-            device_emulation::clear_after_exit(app.app_id);
-            format!("could not start {}: {e}", app.name)
-        })
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    attach_armada_game_launch_pre_exec(&mut cmd, app.app_id, &opts.wrapper);
+    cmd.spawn().map_err(|e| {
+        device_emulation::clear_after_exit(app.app_id);
+        format!("could not start {}: {e}", app.name)
+    })
 }
 
 /// Environment variables controlling Steam Input and controller bridging for
@@ -1257,16 +1262,12 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     let _ = overlay;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
-    cmd.spawn()
-        .map(|child| {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            notify_armada_game_launched_async(app.app_id);
-            child
-        })
-        .map_err(|e| {
-            device_emulation::clear_after_exit(app.app_id);
-            format!("could not start {}: {e}", app.name)
-        })
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    attach_armada_game_launch_pre_exec(&mut cmd, app.app_id, &opts.wrapper);
+    cmd.spawn().map_err(|e| {
+        device_emulation::clear_after_exit(app.app_id);
+        format!("could not start {}: {e}", app.name)
+    })
 }
 
 /// Start a non-Steam game the player added (program path, launch options).
@@ -1327,21 +1328,16 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
         if let Some(id) = steam_app_id.filter(|&id| id != 0) {
             apply_device_emulation_and_face_layout(id, args, &mut cmd);
         }
-        return cmd
-            .spawn()
-            .map(|child| {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if let Some(id) = steam_app_id.filter(|&id| id != 0) {
-                    notify_armada_game_launched_async(id);
-                }
-                Some(child)
-            })
-            .map_err(|e| {
-                if let Some(id) = steam_app_id.filter(|&id| id != 0) {
-                    device_emulation::clear_after_exit(id);
-                }
-                format!("couldn't start {}: {e}", exe.display())
-            });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(id) = steam_app_id.filter(|&id| id != 0) {
+            attach_armada_game_launch_pre_exec(&mut cmd, id, &opts.wrapper);
+        }
+        return cmd.spawn().map(Some).map_err(|e| {
+            if let Some(id) = steam_app_id.filter(|&id| id != 0) {
+                device_emulation::clear_after_exit(id);
+            }
+            format!("couldn't start {}: {e}", exe.display())
+        });
     }
     #[cfg(windows)]
     {
@@ -1408,6 +1404,14 @@ pub fn previous_shortcut_prefix(exe: &str, id: u32) -> bool {
 /// the private mount that lets it start (see `colon`), which must come last:
 /// rebuilding the command for a wrapper would drop it.
 fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_options: &str, cmd: Command) -> Command {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Err(conflict) = odin_wrapper::detect_user_conflict(&opts.env, &opts.wrapper) {
+        tracing::warn!(
+            app_id = app.app_id,
+            conflict = ?conflict,
+            "launch wrapper/env conflict detected; preserving user and plugin settings"
+        );
+    }
     let cmd = opts.wrap(cmd);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let cmd = odin_scope(cmd, Some(app.app_id));
@@ -3103,16 +3107,12 @@ fn spawn_for_host(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
-    cmd.spawn()
-        .map(|child| {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            notify_armada_game_launched_async(app.app_id);
-            child
-        })
-        .map_err(|e| {
-            device_emulation::clear_after_exit(app.app_id);
-            format!("could not start {}: {e}", app.name)
-        })
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    attach_armada_game_launch_pre_exec(&mut cmd, app.app_id, &opts.wrapper);
+    cmd.spawn().map_err(|e| {
+        device_emulation::clear_after_exit(app.app_id);
+        format!("could not start {}: {e}", app.name)
+    })
 }
 
 static OVERLAY_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -7418,6 +7418,21 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             saved_face_layout_from_path(&vc_path, 553420),
         );
         assert_eq!(merged.face_layout, Some(device_emulation::FaceButtonLayout::Xbox));
+    }
+
+    #[test]
+    fn wrapper_invokes_armada_game_launch_detects_basename_and_paths() {
+        assert!(wrapper_invokes_armada_game_launch(&["armada-game-launch".into()]));
+        assert!(wrapper_invokes_armada_game_launch(&[
+            "/usr/bin/env".into(),
+            "DXVK_HDR=1".into(),
+            "/usr/libexec/armada/armada-game-launch".into(),
+        ]));
+        assert!(!wrapper_invokes_armada_game_launch(&[]));
+        assert!(!wrapper_invokes_armada_game_launch(&[
+            "/usr/bin/armada-run".into(),
+            "/usr/bin/vela-launch".into(),
+        ]));
     }
 }
 

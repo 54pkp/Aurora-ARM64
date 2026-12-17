@@ -1098,9 +1098,14 @@ pub(crate) async fn run_tracked(
         }
     }
     let mut servers = run_pausable(&progress, || {
-        let conn = conn_rx.borrow().clone();
+        let mut rx = conn_rx.clone();
         let ids = filter_app_ids.clone();
-        async move { content_servers_for_apps(&conn, cell_id, &ids).await }
+        async move {
+            let conn = SteamCdnAuth::live_connection(&mut rx)
+                .await
+                .ok_or_else(|| depot::Error::Format("CM connection unavailable for content servers".to_string()))?;
+            content_servers_for_apps(&conn, cell_id, &ids).await
+        }
     })
     .await?;
     // A host the player picked goes first (preserving its rich Server metadata if present).
@@ -1147,10 +1152,17 @@ pub(crate) async fn run_tracked(
         let Some((gid, size)) = d.manifest(&req.branch) else { continue };
         wait_if_paused(&progress).await?;
         let key_res: Result<Result<Vec<u8>, DepotKeyError>, depot::Error> = run_pausable(&progress, || {
-            let live_conn = conn_rx.borrow().clone();
+            let mut rx = conn_rx.clone();
             let app_id = app.app_id;
             let depot_id = d.id;
-            async move { Ok(depot_key(&live_conn, app_id, depot_id).await) }
+            async move {
+                let Some(live_conn) = SteamCdnAuth::live_connection(&mut rx).await else {
+                    return Ok(Err(DepotKeyError::Failed(
+                        "CM connection unavailable for depot key".to_string(),
+                    )));
+                };
+                Ok(depot_key(&live_conn, app_id, depot_id).await)
+            }
         })
         .await;
         let key = match key_res? {
@@ -1171,11 +1183,16 @@ pub(crate) async fn run_tracked(
             }
         };
         let code = run_pausable(&progress, || {
-            let live_conn = conn_rx.borrow().clone();
+            let mut rx = conn_rx.clone();
             let app_id = app.app_id;
             let depot_id = d.id;
             let branch = req.branch.clone();
-            async move { request_code(&live_conn, app_id, depot_id, gid, &branch).await }
+            async move {
+                let live_conn = SteamCdnAuth::live_connection(&mut rx)
+                    .await
+                    .ok_or_else(|| depot::Error::Format("CM connection unavailable for manifest request code".to_string()))?;
+                request_code(&live_conn, app_id, depot_id, gid, &branch).await
+            }
         })
         .await?;
         wait_if_paused(&progress).await?;
@@ -1185,11 +1202,18 @@ pub(crate) async fn run_tracked(
                 // MRCs rotate on 5-minute buckets; refresh MRC once on 401/403 before failing.
                 wait_if_paused(&progress).await?;
                 let fresh_code = run_pausable(&progress, || {
-                    let fresh_conn = conn_rx.borrow().clone();
+                    let mut rx = conn_rx.clone();
                     let app_id = app.app_id;
                     let depot_id = d.id;
                     let branch = req.branch.clone();
-                    async move { request_code(&fresh_conn, app_id, depot_id, gid, &branch).await }
+                    async move {
+                        let fresh_conn = SteamCdnAuth::live_connection(&mut rx)
+                            .await
+                            .ok_or_else(|| {
+                                depot::Error::Format("CM connection unavailable for manifest request code".to_string())
+                            })?;
+                        request_code(&fresh_conn, app_id, depot_id, gid, &branch).await
+                    }
                 })
                 .await;
                 match fresh_code {
@@ -2496,5 +2520,80 @@ mod throttle_tests {
             .await
             .unwrap_err();
         assert!(matches!(err, depot::Error::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn run_pausable_awaits_live_connection_across_pause_and_channel_close() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (tx, conn_rx) = tokio::sync::watch::channel(Connection::closed());
+        let progress = Arc::new(depot::Progress::default());
+        progress.set_phase(depot::Phase::Preparing);
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_inner = attempts.clone();
+        let prog_task = progress.clone();
+        let rx_task = conn_rx.clone();
+
+        let handle = tokio::spawn(async move {
+            run_pausable(&prog_task, || {
+                let mut rx = rx_task.clone();
+                let attempts = attempts_inner.clone();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let _conn = SteamCdnAuth::live_connection(&mut rx)
+                        .await
+                        .ok_or_else(|| {
+                            depot::Error::Format("CM connection unavailable".to_string())
+                        })?;
+                    Ok::<u32, depot::Error>(1)
+                }
+            })
+            .await
+        });
+
+        // While CM is disconnected (reconnect window), run_pausable waits rather
+        // than immediately using the stale closed Connection.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(!handle.is_finished());
+
+        // Pausing drops the in-flight live_connection wait cleanly; resuming
+        // re-enters live_connection on a fresh watch receiver.
+        progress.paused.store(true, Ordering::Release);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!handle.is_finished());
+        progress.paused.store(false, Ordering::Release);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(!handle.is_finished());
+
+        // Closing the watch channel surfaces a clean Format error instead of hanging.
+        drop(tx);
+        let err = handle.await.unwrap().unwrap_err();
+        assert!(matches!(err, depot::Error::Format(_)));
+
+        // Cancelling while awaiting a live CM reconnect aborts immediately as Cancelled.
+        let (_tx2, rx2) = tokio::sync::watch::channel(Connection::closed());
+        let prog2 = Arc::new(depot::Progress::default());
+        let prog2_task = prog2.clone();
+        let cancel_handle = tokio::spawn(async move {
+            run_pausable(&prog2_task, || {
+                let mut rx = rx2.clone();
+                async move {
+                    let Some(_conn) = SteamCdnAuth::live_connection(&mut rx).await else {
+                        return Ok(Err(DepotKeyError::Failed(
+                            "CM connection unavailable for depot key".to_string(),
+                        )));
+                    };
+                    Ok::<Result<Vec<u8>, DepotKeyError>, depot::Error>(Ok(Vec::new()))
+                }
+            })
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        prog2.cancel.store(true, Ordering::Release);
+        let cancelled = cancel_handle.await.unwrap().unwrap_err();
+        assert!(matches!(cancelled, depot::Error::Cancelled));
     }
 }
