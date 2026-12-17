@@ -392,6 +392,71 @@ pub(super) struct FetchNoCorsResponse {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
     pub body: String,
+    pub body_base64: bool,
+}
+
+/// Self-contained RFC 4648 standard Base64 encoder (zero extra crate dependencies).
+pub(super) fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn is_binary_content_type(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| {
+            let mime = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            mime.starts_with("image/")
+                || mime.starts_with("audio/")
+                || mime.starts_with("video/")
+                || mime.starts_with("font/")
+                || matches!(
+                    mime.as_str(),
+                    "application/octet-stream"
+                        | "application/zip"
+                        | "application/gzip"
+                        | "application/pdf"
+                        | "application/wasm"
+                )
+        })
+        .unwrap_or(false)
+}
+
+pub(super) fn encode_fetch_body(headers: &BTreeMap<String, String>, bytes: &[u8]) -> (String, bool) {
+    if is_binary_content_type(headers) {
+        return (encode_base64(bytes), true);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (text.to_owned(), false),
+        Err(_) => (encode_base64(bytes), true),
+    }
 }
 
 #[allow(dead_code)]
@@ -952,10 +1017,12 @@ pub(super) async fn execute_fetch_no_cors(req: &FetchNoCorsRequest) -> Result<Fe
         }
         bytes.extend_from_slice(&chunk);
     }
+    let (body, body_base64) = encode_fetch_body(&headers, &bytes);
     Ok(FetchNoCorsResponse {
         status,
         headers,
-        body: String::from_utf8_lossy(&bytes).into_owned(),
+        body,
+        body_base64,
     })
 }
 
@@ -1596,5 +1663,36 @@ mod tests {
             parse_host_action("collection_sync_local", &json!({"name": "Big", "appids": too_many})),
             Err(ServiceError::InvalidArgs)
         );
+    }
+
+    #[test]
+    fn inline_rfc4648_base64_and_binary_fetch_no_cors_encoding() {
+        // RFC 4648 §10 test vectors.
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+
+        // Plain UTF-8 JSON/text stays unencoded with body_base64 = false.
+        let text_headers = BTreeMap::from([("content-type".into(), "application/json; charset=utf-8".into())]);
+        let (body, is_b64) = encode_fetch_body(&text_headers, br#"{"ok":true}"#);
+        assert!(!is_b64);
+        assert_eq!(body, r#"{"ok":true}"#);
+
+        // Image content-type or arbitrary binary bytes emit RFC 4648 base64 with body_base64 = true.
+        let png_headers = BTreeMap::from([("Content-Type".into(), "image/png".into())]);
+        let png_magic = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let (b64_body, is_b64_png) = encode_fetch_body(&png_headers, &png_magic);
+        assert!(is_b64_png);
+        assert_eq!(b64_body, "iVBORw0KGgo=");
+
+        // Invalid UTF-8 even with text/plain falls back to base64 safely.
+        let plain_headers = BTreeMap::from([("content-type".into(), "text/plain".into())]);
+        let (invalid_utf8, is_b64_raw) = encode_fetch_body(&plain_headers, &[0xff, 0xfe, 0x00]);
+        assert!(is_b64_raw);
+        assert_eq!(invalid_utf8, "//4A");
     }
 }

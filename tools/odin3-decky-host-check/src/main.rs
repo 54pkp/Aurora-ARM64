@@ -186,6 +186,10 @@ mod local_bridge {
         pub(crate) fn advertisement(&self) -> Value {
             Value::Null
         }
+
+        pub(crate) fn forces_read_only(&self) -> bool {
+            false
+        }
     }
 
     pub(crate) enum Prepared {
@@ -469,6 +473,8 @@ mod services {
     #[derive(Clone, Debug)]
     pub enum HostServiceAction {
         OpenFilePicker(FilePickerRequest),
+        RunGame { appid: u32 },
+        NavigateExternalUrl { url: String },
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

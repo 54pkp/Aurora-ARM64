@@ -26,7 +26,7 @@ mod wine_cellar;
 
 pub(super) use declaration::REVIEW_ID;
 pub(super) use manager::{
-    BridgeCommand, BridgeOutput, BridgeStatus, Prepared, prepare, start, verify_plugin_loopback,
+    BridgeCommand, BridgeOutput, BridgeStatus, Prepared, prepare, start,
 };
 
 use std::collections::BTreeMap;
@@ -534,6 +534,54 @@ pub(super) fn verify_loopback_listener(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (target, policy);
+        Err(LoopbackVerifyError::UnreadableProcfs)
+    }
+}
+
+/// Verify a generalized loopback WebSocket target against `proc_root` for
+/// `plugin_name`. Unconditionally blocks `Odin3 NPU Power`, port `1337`,
+/// privileged ports `< 1024`, non-loopback hosts, fragments, userinfo, and
+/// `/run/vela-npu/power/`.
+///
+/// Ownership check accepts either:
+/// 1. A Loader-owned plugin subtree matching `plugin_name`, OR
+/// 2. A same-UID user daemon or allowlisted root `mihomo`/`clash` daemon.
+pub(super) fn verify_loopback_ws_in_proc(
+    proc_root: &Path,
+    plugin_name: &str,
+    raw_url: &str,
+    expected_uid: u32,
+) -> Result<(LoopbackTarget, VerifiedLoopbackListener, bool), LoopbackVerifyError> {
+    if super::grants::is_npu_plugin(plugin_name) {
+        return Err(LoopbackVerifyError::ForbiddenPort);
+    }
+    let target = declaration::validate_loopback_ws_url(raw_url).ok_or(LoopbackVerifyError::InvalidUrl)?;
+    let plugin_policy = LoopbackPolicy::PluginOwned {
+        plugin_name: plugin_name.to_owned(),
+    };
+    if let Ok(listener) = verify_loopback_listener_in_proc(proc_root, &target, expected_uid, &plugin_policy) {
+        return Ok((target, listener, false));
+    }
+    let fallback_policy = loopback_policy_for_plugin(plugin_name, target.port);
+    let allow_root = matches!(fallback_policy, LoopbackPolicy::AllowlistedRootDaemon { .. });
+    let listener = verify_loopback_listener_in_proc(proc_root, &target, expected_uid, &fallback_policy)?;
+    Ok((target, listener, allow_root))
+}
+
+/// Live `/proc` wrapper for [`verify_loopback_ws_in_proc`].
+pub(super) fn verify_loopback_ws_for_plugin(
+    plugin_name: &str,
+    raw_url: &str,
+) -> Result<(LoopbackTarget, VerifiedLoopbackListener, bool), LoopbackVerifyError> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: geteuid has no preconditions and never fails on Linux.
+        let uid = unsafe { libc::geteuid() };
+        verify_loopback_ws_in_proc(Path::new("/proc"), plugin_name, raw_url, uid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (plugin_name, raw_url);
         Err(LoopbackVerifyError::UnreadableProcfs)
     }
 }
@@ -1437,5 +1485,56 @@ sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid 
             ),
             Err(LoopbackVerifyError::WrongOwner)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generalized_loopback_ws_validates_procfs_ownership_and_blocks_npu_and_port_1337() {
+        let root = tempfile::tempdir().unwrap();
+        let proc = root.path();
+        fs::create_dir_all(proc.join("net")).unwrap();
+        fs::create_dir_all(proc.join("94405")).unwrap();
+
+        let tcp = "\
+sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+0: 0100007F:2382 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 9101
+";
+        fs::write(proc.join("net/tcp"), tcp).unwrap();
+        fs::write(proc.join("94405/status"), "PPid:\t2095\nUid:\t0\t0\t0\t0\n").unwrap();
+        fs::write(proc.join("94405/comm"), b"mihomo\n").unwrap();
+        fs::write(
+            proc.join("94405/cmdline"),
+            b"/var/home/armada/homebrew/plugins/Decky Clash ARM64/bin/mihomo\0",
+        )
+        .unwrap();
+
+        // Allowlisted Decky Clash ARM64 mihomo WS endpoint succeeds.
+        let (target, listener, allow_root) =
+            verify_loopback_ws_in_proc(proc, "Decky Clash ARM64", "ws://127.0.0.1:9090/traffic", 1000).unwrap();
+        assert_eq!(target.port, 9090);
+        assert_eq!(target.scheme, LoopbackScheme::Ws);
+        assert_eq!(listener.pid, 94405);
+        assert!(allow_root);
+
+        // Odin3 NPU Power is unconditionally blocked.
+        assert_eq!(
+            verify_loopback_ws_in_proc(proc, "Odin3 NPU Power", "ws://127.0.0.1:9090/traffic", 1000),
+            Err(LoopbackVerifyError::ForbiddenPort)
+        );
+
+        // Port 1337, privileged ports, external hosts, http://, fragments, and NPU paths are blocked.
+        for bad in [
+            "ws://127.0.0.1:1337/ws",
+            "ws://localhost:80/ws",
+            "ws://example.com:9090/traffic",
+            "http://127.0.0.1:9090/traffic",
+            "ws://127.0.0.1:9090/traffic#frag",
+            "ws://127.0.0.1:9090/run/vela-npu/power/mode",
+        ] {
+            assert!(
+                verify_loopback_ws_in_proc(proc, "Decky Clash ARM64", bad, 1000).is_err(),
+                "must reject {bad}"
+            );
+        }
     }
 }

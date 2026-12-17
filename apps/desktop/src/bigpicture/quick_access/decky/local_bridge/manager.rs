@@ -132,8 +132,16 @@ impl BridgeGrant {
     }
 }
 
+const MAX_GENERAL_CLIENT_FRAME_BYTES: usize = 256 * 1024;
+
+#[derive(Clone)]
+enum BridgeMode {
+    Declared(&'static Declaration),
+    GeneralizedLoopback { plugin_name: String },
+}
+
 pub(in super::super) struct ManagerConfig {
-    declaration: &'static Declaration,
+    mode: BridgeMode,
     plugin_dir: PathBuf,
     backend_path: PathBuf,
     backend_sha256: Option<String>,
@@ -185,14 +193,28 @@ fn enabled(gate: Gate, env: Option<&OsStr>) -> bool {
 }
 
 impl ManagerConfig {
-    /// Non-secret capability advertisement for the isolated page. It only
-    /// tells the host-side transport which URL may use the bridge; the target,
-    /// hashes, account and authorization remain host-owned.
+    /// Non-secret capability advertisement for the isolated page. Declared
+    /// plugins advertise their single fixed URL; generalized non-NPU plugins
+    /// advertise `allowLoopbackProxy: true` so `transport.js` forwards strict
+    /// loopback WS URLs (`1024..=65535`, `!= 1337`) for procfs verification
+    /// and native user confirmation.
     pub(in super::super) fn advertisement(&self) -> Value {
-        json!({
-            "url": self.declaration.url,
-            "readOnly": self.write_policy == WritePolicy::ReadOnly,
-        })
+        match &self.mode {
+            BridgeMode::Declared(declaration) => json!({
+                "url": declaration.url,
+                "readOnly": self.write_policy == WritePolicy::ReadOnly,
+            }),
+            BridgeMode::GeneralizedLoopback { .. } => json!({
+                "allowLoopbackProxy": true,
+                "readOnly": false,
+            }),
+        }
+    }
+
+    /// Declared Wine Cellar read-only bridges keep page services read-only;
+    /// generalized loopback WS proxy does not force normal plugins read-only.
+    pub(in super::super) fn forces_read_only(&self) -> bool {
+        matches!(self.mode, BridgeMode::Declared(_))
     }
 }
 
@@ -213,11 +235,29 @@ fn prepare_for(
     info: &Value,
     grant: Option<(u64, &grants::Scope)>,
 ) -> Prepared {
-    if !enabled(gate, env) {
+    if !enabled(gate, env) || grants::is_npu_plugin(&plugin.name) {
         return Prepared::Off;
     }
     let Some(declaration) = declaration else {
-        return Prepared::Off;
+        if plugin.status != super::super::inventory::Status::Loaded {
+            return Prepared::Off;
+        }
+        return Prepared::Ready(ManagerConfig {
+            mode: BridgeMode::GeneralizedLoopback {
+                plugin_name: plugin.name.clone(),
+            },
+            plugin_dir: bundle.plugin_dir(),
+            backend_path: PathBuf::new(),
+            backend_sha256: None,
+            bundle: Some(Arc::clone(bundle)),
+            steam_root: None,
+            tools: None,
+            grant: None,
+            persistent: false,
+            root: plugin.root,
+            write_policy: WritePolicy::ReadOnly,
+            write_context: None,
+        });
     };
     let launcher = bundle.file_sha256(&["main.py"]);
     let backend = bundle.file_sha256(declaration.backend_path);
@@ -265,7 +305,7 @@ fn prepare_for(
         }
     });
     Prepared::Ready(ManagerConfig {
-        declaration,
+        mode: BridgeMode::Declared(declaration),
         plugin_dir,
         backend_path,
         backend_sha256: backend,
@@ -278,28 +318,6 @@ fn prepare_for(
         write_policy,
         write_context,
     })
-}
-
-/// Verify a loopback target URL for any Decky v3 plugin using the generalized
-/// procfs-verified `LoopbackPolicy`. Strictly rejects `Odin3 NPU Power`,
-/// Decky Loader port `1337`, privileged ports `< 1024`, non-loopback hosts,
-/// and `/run/vela-npu/power/` paths.
-pub(in super::super) fn verify_plugin_loopback(
-    plugin_name: &str,
-    raw_url: &str,
-    user_approved_port: Option<u16>,
-) -> Result<(super::LoopbackTarget, super::VerifiedLoopbackListener), super::LoopbackVerifyError> {
-    if grants::is_npu_plugin(plugin_name) {
-        return Err(super::LoopbackVerifyError::ForbiddenPort);
-    }
-    let parsed = super::parse_loopback_target(raw_url)?;
-    let policy = match user_approved_port {
-        Some(port) if port == parsed.port => super::LoopbackPolicy::UserApprovedDaemon { port },
-        _ => super::LoopbackPolicy::PluginOwned {
-            plugin_name: plugin_name.to_owned(),
-        },
-    };
-    super::verify_loopback_target(raw_url, &policy)
 }
 
 /// Decide whether this plugin gets a read-only local bridge. On real Odin 3
@@ -335,12 +353,22 @@ pub(in super::super) fn prepare(
     )
 }
 
+#[derive(Clone)]
+struct PendingWsTarget {
+    url: String,
+    port: u16,
+    expected_pid: u32,
+    verify_peer_pid: bool,
+}
+
 struct Handle {
     state: HandleState,
 }
 
 enum HandleState {
-    AwaitingReview,
+    AwaitingReview {
+        general_target: Option<PendingWsTarget>,
+    },
     Connecting,
     Open {
         role: Role,
@@ -495,7 +523,7 @@ impl Manager {
                 if let Some(handle) = self.handles.remove(&id) {
                     let status = match handle.state {
                         HandleState::Connecting => BridgeStatus::BackendUnavailable,
-                        HandleState::Open { .. } | HandleState::AwaitingReview => BridgeStatus::Disconnected,
+                        HandleState::Open { .. } | HandleState::AwaitingReview { .. } => BridgeStatus::Disconnected,
                     };
                     self.health.on_bridge_status(status, Instant::now());
                     if self.handles.is_empty() {
@@ -515,13 +543,28 @@ impl Manager {
         if id == 0 || id > MAX_ID || self.handles.contains_key(&id) {
             return;
         }
-        if !declaration::matches_url(self.config.declaration, &url)
-            || super::parse_loopback_target(&url).is_err()
-        {
-            let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
-            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ProtocolError)).await;
-            return;
-        }
+        let general_plugin = match &self.config.mode {
+            BridgeMode::Declared(declaration) => {
+                if !declaration::matches_url(declaration, &url)
+                    || super::parse_loopback_target(&url).is_err()
+                {
+                    let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ProtocolError)).await;
+                    return;
+                }
+                None
+            }
+            BridgeMode::GeneralizedLoopback { plugin_name } => {
+                if grants::is_npu_plugin(plugin_name)
+                    || declaration::validate_loopback_ws_url(&url).is_none()
+                {
+                    let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ProtocolError)).await;
+                    return;
+                }
+                Some(plugin_name.clone())
+            }
+        };
         if matches!(self.auth, Auth::Denied | Auth::Revoked)
             || matches!(
                 self.health.state(),
@@ -560,6 +603,60 @@ impl Manager {
             return;
         }
         self.opens += 1;
+        if let Some(plugin_name) = general_plugin {
+            let url_check = url.clone();
+            let verified = tokio::task::spawn_blocking(move || {
+                super::verify_loopback_ws_for_plugin(&plugin_name, &url_check)
+            })
+            .await
+            .unwrap_or(Err(super::LoopbackVerifyError::UnreadableProcfs));
+            let (target, listener, allow_root) = match verified {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
+                    return;
+                }
+            };
+            let pending_target = PendingWsTarget {
+                url,
+                port: target.port,
+                expected_pid: listener.pid,
+                verify_peer_pid: !allow_root,
+            };
+            self.handles.insert(
+                id,
+                Handle {
+                    state: HandleState::AwaitingReview {
+                        general_target: Some(pending_target.clone()),
+                    },
+                },
+            );
+            match self.auth {
+                Auth::Once | Auth::Saved => {
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::AuthorizedOnce)).await;
+                    self.spawn_general_connection(id, pending_target);
+                }
+                Auth::Unknown => {
+                    if self.review.is_none() {
+                        let until = Instant::now() + REVIEW;
+                        self.review = Some(PendingReview { until, basis: None });
+                        let review = Review::bridge(
+                            REVIEW_ID,
+                            until,
+                            false,
+                            declaration::GENERAL_LOOPBACK_WS_DISCLOSURE,
+                            self.config.root,
+                        );
+                        if self.output.send(BridgeOutput::Ask(review)).await.is_err() {
+                            self.abort_view(BridgeStatus::Denied, Auth::Denied).await;
+                        }
+                    }
+                }
+                Auth::Denied | Auth::Revoked => {}
+            }
+            return;
+        }
         let expected_identity = if self.handles.is_empty() {
             None
         } else {
@@ -595,7 +692,16 @@ impl Manager {
                 return;
             }
         };
-        self.handles.insert(id, Handle { state: HandleState::AwaitingReview });
+        self.handles.insert(
+            id,
+            Handle {
+                state: HandleState::AwaitingReview { general_target: None },
+            },
+        );
+        let disclosure = match &self.config.mode {
+            BridgeMode::Declared(declaration) => declaration.disclosure,
+            BridgeMode::GeneralizedLoopback { .. } => declaration::GENERAL_LOOPBACK_WS_DISCLOSURE,
+        };
         match self.auth {
             Auth::Once | Auth::Saved => {
                 let status = if self.auth == Auth::Saved {
@@ -623,7 +729,7 @@ impl Manager {
                         REVIEW_ID,
                         until,
                         persistent,
-                        self.config.declaration.disclosure,
+                        disclosure,
                         self.config.root,
                     );
                     if self.output.send(BridgeOutput::Ask(review)).await.is_err() {
@@ -640,6 +746,23 @@ impl Manager {
             return;
         };
         if !matches!(&handle.state, HandleState::Open { .. }) {
+            return;
+        }
+        if matches!(&self.config.mode, BridgeMode::GeneralizedLoopback { .. }) {
+            if data.len() > MAX_GENERAL_CLIENT_FRAME_BYTES
+                || data.replace('\\', "/").to_ascii_lowercase().contains("/run/vela-npu/power")
+            {
+                self.fail_handle(id, BridgeStatus::ProtocolError).await;
+                return;
+            }
+            let Some(sender) = self.senders.get(&id).cloned() else {
+                self.close_handle(id, true).await;
+                return;
+            };
+            if sender.try_send(ConnCommand::Send(data)).is_err() {
+                self.close_handle(id, true).await;
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::Disconnected)).await;
+            }
             return;
         }
         let frame = match protocol::client_frame(&data) {
@@ -775,9 +898,13 @@ impl Manager {
             }
         };
 
+        let BridgeMode::Declared(declaration) = self.config.mode else {
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            return;
+        };
         // Every Wine Cellar write requires an exact per-operation K07 grant
         // (never reusing the read-only local_bridge_read grant).
-        let (method, args) = wine_cellar::grant_key(self.config.declaration, &plan);
+        let (method, args) = wine_cellar::grant_key(declaration, &plan);
         let permitted = if self.config.persistent
             && let Some(grant) = self.config.grant.clone()
         {
@@ -911,6 +1038,19 @@ impl Manager {
         };
         let role = *role;
         let now = Instant::now();
+        if matches!(&self.config.mode, BridgeMode::GeneralizedLoopback { .. }) {
+            let allowed = match self.handles.get_mut(&id).map(|handle| &mut handle.state) {
+                Some(HandleState::Open { gate, .. }) => gate.allow(now, text.len()),
+                _ => false,
+            };
+            if allowed {
+                let _ = self.output.send(BridgeOutput::Page(page_message(id, &text))).await;
+            } else {
+                self.close_handle(id, true).await;
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ProtocolError)).await;
+            }
+            return;
+        }
         let mut page = None;
         let mut status = None;
         match protocol::backend_frame(&text) {
@@ -1071,7 +1211,7 @@ impl Manager {
         let ids: Vec<u64> = self
             .handles
             .iter()
-            .filter(|(_, handle)| matches!(&handle.state, HandleState::AwaitingReview))
+            .filter(|(_, handle)| matches!(&handle.state, HandleState::AwaitingReview { .. }))
             .map(|(&id, _)| id)
             .collect();
         for id in ids {
@@ -1080,7 +1220,38 @@ impl Manager {
     }
 
     async fn connect_after_auth(&mut self, id: u64) {
-        if !self.handles.contains_key(&id) {
+        let Some(handle) = self.handles.get(&id) else {
+            return;
+        };
+        if let HandleState::AwaitingReview {
+            general_target: Some(target),
+        } = &handle.state
+        {
+            let target = target.clone();
+            if let BridgeMode::GeneralizedLoopback { plugin_name } = &self.config.mode {
+                let plugin_name = plugin_name.clone();
+                let url_check = target.url.clone();
+                let recheck = tokio::task::spawn_blocking(move || {
+                    super::verify_loopback_ws_for_plugin(&plugin_name, &url_check)
+                })
+                .await
+                .unwrap_or(Err(super::LoopbackVerifyError::UnreadableProcfs));
+                match recheck {
+                    Ok((_, listener, allow_root)) => {
+                        let refreshed = PendingWsTarget {
+                            url: target.url,
+                            port: target.port,
+                            expected_pid: listener.pid,
+                            verify_peer_pid: !allow_root,
+                        };
+                        self.spawn_general_connection(id, refreshed);
+                    }
+                    Err(_) => {
+                        self.close_handle(id, true).await;
+                        let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
+                    }
+                }
+            }
             return;
         }
         let identity = match verify_backend(&self.config, self.last_identity.as_ref()).await {
@@ -1105,16 +1276,40 @@ impl Manager {
     }
 
     fn spawn_connection(&mut self, id: u64, expected_pid: u32) {
+        let BridgeMode::Declared(declaration) = self.config.mode else {
+            return;
+        };
         let (tx, rx) = mpsc::channel(8);
         self.senders.insert(id, tx);
         if let Some(handle) = self.handles.get_mut(&id) {
             handle.state = HandleState::Connecting;
         }
-        let target = self.config.declaration.target;
-        let url = self.config.declaration.url;
+        let target = declaration.target;
+        let url = declaration.url.to_owned();
         let events = self.conn_tx.clone();
         self.tasks.spawn(async move {
-            connection(id, target, url, expected_pid, rx, events).await;
+            connection(id, target, url, expected_pid, true, rx, events).await;
+        });
+    }
+
+    fn spawn_general_connection(&mut self, id: u64, target: PendingWsTarget) {
+        let (tx, rx) = mpsc::channel(8);
+        self.senders.insert(id, tx);
+        if let Some(handle) = self.handles.get_mut(&id) {
+            handle.state = HandleState::Connecting;
+        }
+        let events = self.conn_tx.clone();
+        self.tasks.spawn(async move {
+            connection(
+                id,
+                ("127.0.0.1", target.port),
+                target.url,
+                target.expected_pid,
+                target.verify_peer_pid,
+                rx,
+                events,
+            )
+            .await;
         });
     }
 
@@ -1122,7 +1317,7 @@ impl Manager {
         let ids: Vec<u64> = self
             .handles
             .iter()
-            .filter(|(_, handle)| matches!(&handle.state, HandleState::AwaitingReview))
+            .filter(|(_, handle)| matches!(&handle.state, HandleState::AwaitingReview { .. }))
             .map(|(&id, _)| id)
             .collect();
         for id in ids {
@@ -1138,9 +1333,9 @@ impl Manager {
         if notify_page && state.is_some() {
             let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
         }
-        if matches!(state, Some(HandleState::AwaitingReview))
+        if matches!(state, Some(HandleState::AwaitingReview { .. }))
             && self.review.is_some()
-            && !self.handles.values().any(|handle| matches!(&handle.state, HandleState::AwaitingReview))
+            && !self.handles.values().any(|handle| matches!(&handle.state, HandleState::AwaitingReview { .. }))
             && self.review.take().is_some()
         {
             let _ = self.output.send(BridgeOutput::Expired(REVIEW_ID)).await;
@@ -1183,7 +1378,9 @@ fn page_message(id: u64, data: &str) -> Value {
 // process tree and process image. Used before every connect and every
 // RequestState; a changed content hash, pid or inode fails closed.
 async fn verify_backend(config: &ManagerConfig, expected: Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError> {
-    let declaration = config.declaration;
+    let BridgeMode::Declared(declaration) = config.mode else {
+        return Err(VerifyError::Unreadable);
+    };
     let Some(bundle) = config.bundle.as_ref().map(Arc::clone) else {
         return Err(VerifyError::Unreadable);
     };
@@ -1218,8 +1415,9 @@ async fn verify_backend(config: &ManagerConfig, expected: Option<&BackendIdentit
 async fn connection(
     id: u64,
     target: (&'static str, u16),
-    url: &'static str,
+    url: String,
     expected_pid: u32,
+    verify_peer_pid: bool,
     mut commands: mpsc::Receiver<ConnCommand>,
     events: mpsc::Sender<ConnEvent>,
 ) {
@@ -1253,23 +1451,25 @@ async fn connection(
     // Prove after handshake (when the server has accept()ed the connection)
     // that the established loopback server socket still belongs to the
     // verified backend process before sending RequestState or accepting frames.
-    let target_port = target.1;
-    let peer_check = tokio::task::spawn_blocking(move || {
-        procfs::verify_connected_peer(local_port, target_port, expected_pid)
-    })
-    .await
-    .unwrap_or(Err(VerifyError::Unreadable));
-    match peer_check {
-        Ok(()) => {}
-        Err(VerifyError::WrongOwner | VerifyError::Changed | VerifyError::Ambiguous) => {
-            drop(ws);
-            let _ = events.send(ConnEvent::PeerChanged(id)).await;
-            return;
-        }
-        Err(_) => {
-            drop(ws);
-            let _ = events.send(ConnEvent::Closed(id)).await;
-            return;
+    if verify_peer_pid {
+        let target_port = target.1;
+        let peer_check = tokio::task::spawn_blocking(move || {
+            procfs::verify_connected_peer(local_port, target_port, expected_pid)
+        })
+        .await
+        .unwrap_or(Err(VerifyError::Unreadable));
+        match peer_check {
+            Ok(()) => {}
+            Err(VerifyError::WrongOwner | VerifyError::Changed | VerifyError::Ambiguous) => {
+                drop(ws);
+                let _ = events.send(ConnEvent::PeerChanged(id)).await;
+                return;
+            }
+            Err(_) => {
+                drop(ws);
+                let _ = events.send(ConnEvent::Closed(id)).await;
+                return;
+            }
         }
     }
     // We did not request a subprotocol or any extension; reject a server that
@@ -1403,7 +1603,7 @@ mod tests {
         let (out_tx, out_rx) = mpsc::channel(16);
         let (events_tx, _events_rx) = mpsc::channel(8);
         let config = ManagerConfig {
-            declaration: declaration::wine_cellar(),
+            mode: super::BridgeMode::Declared(declaration::wine_cellar()),
             plugin_dir: PathBuf::from("/tmp/wine-cellar-test"),
             backend_path: PathBuf::from("/tmp/wine-cellar-test/bin/backend"),
             backend_sha256: None,
@@ -1527,9 +1727,30 @@ mod tests {
             ));
         }
 
-        // Non-declared plugins return Off even on real Odin 3 sessions.
+        // Non-declared, non-NPU loaded plugins receive the generalized procfs-verified
+        // loopback WS proxy advertisement without forcing read-only mode.
+        let Prepared::Ready(gen_cfg) = prepare_for(
+            REAL_ODIN,
+            None,
+            declaration::candidate(&plugin),
+            &plugin,
+            &loaded,
+            &info,
+            None,
+        ) else {
+            panic!("expected Ready generalized loopback WS config for non-NPU loaded plugin");
+        };
+        assert_eq!(
+            gen_cfg.advertisement(),
+            json!({"allowLoopbackProxy": true, "readOnly": false})
+        );
+        assert!(!gen_cfg.forces_read_only());
+
+        // Odin3 NPU Power is unconditionally denied any local bridge.
+        let mut npu_plugin = plugin.clone();
+        npu_plugin.name = "Odin3 NPU Power".into();
         assert!(matches!(
-            prepare_for(REAL_ODIN, None, declaration::candidate(&plugin), &plugin, &loaded, &info, None),
+            prepare_for(REAL_ODIN, None, None, &npu_plugin, &loaded, &info, None),
             Prepared::Off
         ));
 

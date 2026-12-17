@@ -765,3 +765,77 @@ async fn p01b_08_and_p09b_10_upgrade_and_report_methods_never_become_readonly() 
     assert_eq!(session.access("update_state", &[]), Access::ReadOnly);
     session.close().await;
 }
+
+#[tokio::test]
+async fn call_legacy_plugin_method_uses_kwargs_route_and_enforces_npu_redline() {
+    run(async {
+        let (session, mut peer) = pair_with(Identity {
+            name: NAME.into(),
+            version: VERSION.into(),
+            api_version: 0,
+            root: false,
+        })
+        .await;
+
+        // Legacy API v0 call routes to loader/call_legacy_plugin_method with [plugin, method, kwargs].
+        let (out, ()) = tokio::join!(
+            session.call_legacy("set_profile", json!({"mode": "balanced", "tdp": 15}), Approval::Confirmed(1)),
+            async {
+                peer.verify(json!([])).await;
+                let msg = peer.read().await;
+                assert_eq!(msg["route"], "loader/call_legacy_plugin_method");
+                assert_eq!(msg["args"], json!([NAME, "set_profile", {"mode": "balanced", "tdp": 15}]));
+                peer.answer(msg["id"].as_u64().unwrap(), json!({"ok": true})).await;
+            }
+        );
+        assert_eq!(out, Ok(json!({"ok": true})));
+
+        // Non-object kwargs and NPU forbidden writes/paths are rejected before touching the socket.
+        assert_eq!(
+            session.call_legacy("set_profile", json!(["positional"]), Approval::Confirmed(2)).await,
+            Err(Failure::Invalid)
+        );
+        assert_eq!(
+            session
+                .call_legacy("set_npu_power_mode", json!({"mode": "turbo"}), Approval::Confirmed(3))
+                .await,
+            Err(Failure::Rejected)
+        );
+        assert_eq!(
+            session
+                .call_legacy(
+                    "write_file",
+                    json!({"path": "/run/vela-npu/power/profile"}),
+                    Approval::Confirmed(4)
+                )
+                .await,
+            Err(Failure::Rejected)
+        );
+
+        // Cross-plugin call_plugin routes properly and blocks Odin3 NPU Power unconditionally.
+        assert_eq!(
+            session
+                .call_plugin(NPU, "get_npu_status", vec![], false, Approval::Confirmed(5))
+                .await,
+            Err(Failure::Rejected)
+        );
+        assert_eq!(
+            session
+                .call_plugin("Vela", "get_state", vec![], false, Approval::Automatic)
+                .await,
+            Err(Failure::Rejected)
+        );
+        let (cross_out, ()) = tokio::join!(
+            session.call_plugin("Vela", "get_state", vec![json!(1)], false, Approval::Confirmed(6)),
+            async {
+                let msg = peer.read().await;
+                assert_eq!(msg["route"], "loader/call_plugin_method");
+                assert_eq!(msg["args"], json!(["Vela", "get_state", 1]));
+                peer.answer(msg["id"].as_u64().unwrap(), json!({"ready": true})).await;
+            }
+        );
+        assert_eq!(cross_out, Ok(json!({"ready": true})));
+        tokio::join!(session.close(), peer.closed());
+    })
+    .await;
+}
