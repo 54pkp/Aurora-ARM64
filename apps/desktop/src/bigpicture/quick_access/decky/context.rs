@@ -55,6 +55,14 @@ struct App<'a> {
     launch_options: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     global_compat_tools: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minutes_playtime_forever: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rt_last_time_played: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_on_disk: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steam_deck_compat_category: Option<u8>,
 }
 
 const MAX_LAUNCH_OPTIONS_BYTES: usize = 2048;
@@ -214,7 +222,8 @@ fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local:
                 &app.name
             };
             let Some(display_name) = title(name) else { continue };
-            let installed = match installed {
+            let installed_game = installed;
+            let installed = match installed_game {
                 Some(game) => install_state(game.state),
                 None => (!local.libraries.is_empty()).then_some(false),
             };
@@ -227,6 +236,10 @@ fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local:
                     installed,
                     launch_options: sanitize_launch_options(library.game_launch_options(id)),
                     global_compat_tools: (installed == Some(true) && windows_only(&app.launch)).then_some(true),
+                    minutes_playtime_forever: installed_game.and_then(|g| g.playtime_minutes),
+                    rt_last_time_played: installed_game.and_then(|g| g.last_played),
+                    size_on_disk: installed_game.filter(|g| g.size_on_disk > 0).map(|g| g.size_on_disk),
+                    steam_deck_compat_category: (app.deck > 0).then_some(app.deck),
                 },
             );
         }
@@ -244,6 +257,10 @@ fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local:
                     installed: install_state(game.state),
                     launch_options: sanitize_launch_options(library.game_launch_options(id)),
                     global_compat_tools: None,
+                    minutes_playtime_forever: game.playtime_minutes,
+                    rt_last_time_played: game.last_played,
+                    size_on_disk: (game.size_on_disk > 0).then_some(game.size_on_disk),
+                    steam_deck_compat_category: None,
                 },
             );
         }
@@ -261,6 +278,10 @@ fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local:
                 installed: None,
                 launch_options: None,
                 global_compat_tools: None,
+                minutes_playtime_forever: None,
+                rt_last_time_played: None,
+                size_on_disk: None,
+                steam_deck_compat_category: None,
             });
         }
     }
@@ -1380,6 +1401,10 @@ mod tests {
             installed: Some(true),
             launch_options: None,
             global_compat_tools: None,
+            minutes_playtime_forever: None,
+            rt_last_time_played: None,
+            size_on_disk: None,
+            steam_deck_compat_category: None,
         };
         let shortcut = App {
             appid: 0x9000_0123,
@@ -1388,6 +1413,10 @@ mod tests {
             installed: None,
             launch_options: None,
             global_compat_tools: None,
+            minutes_playtime_forever: None,
+            rt_last_time_played: None,
+            size_on_disk: None,
+            steam_deck_compat_category: None,
         };
         BTreeMap::from([(app.appid, app), (shortcut.appid, shortcut)])
     }
@@ -1607,6 +1636,10 @@ mod tests {
                         installed: Some(true),
                         launch_options: None,
                         global_compat_tools: None,
+                        minutes_playtime_forever: None,
+                        rt_last_time_played: None,
+                        size_on_disk: None,
+                        steam_deck_compat_category: None,
                     },
                 )
             })

@@ -296,6 +296,8 @@ struct StorePending {
 #[derive(Default)]
 struct StoreBrowser {
     open: bool,
+    updates_checked: bool,
+    updates_only_filter: bool,
     entries: Option<Vec<staging::StorePluginEntry>>,
     failed: bool,
     pending: Option<StorePending>,
@@ -305,12 +307,14 @@ impl StoreBrowser {
     fn open_fresh(&mut self) {
         self.abort();
         self.open = true;
-        self.entries = None;
+        self.updates_only_filter = false;
         self.failed = false;
     }
 
     fn close(&mut self) {
         self.open = false;
+        self.updates_checked = false;
+        self.updates_only_filter = false;
         self.entries = None;
         self.failed = false;
         self.abort();
@@ -323,7 +327,7 @@ impl StoreBrowser {
     }
 
     fn launch_fetch(&mut self, f: &Frame<'_>, ctx: egui::Context) {
-        if self.pending.is_some() || !self.open || !available() {
+        if self.pending.is_some() || (!self.open && !self.updates_checked) || !available() {
             return;
         }
         self.entries = None;
@@ -340,6 +344,14 @@ impl StoreBrowser {
             }
         });
         self.pending = Some(StorePending { task, rx });
+    }
+
+    fn launch_update_check(&mut self, f: &Frame<'_>, ctx: egui::Context) {
+        self.updates_checked = true;
+        if self.pending.is_some() || !available() {
+            return;
+        }
+        self.launch_fetch(f, ctx);
     }
 
     fn collect(&mut self) -> bool {
@@ -364,6 +376,31 @@ impl StoreBrowser {
         }
         true
     }
+}
+
+fn installed_plugin_versions(catalog: Option<&Catalog>) -> Vec<(String, String)> {
+    let Some(catalog) = catalog else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in catalog.entries() {
+        if let Some(version) = entry.version.as_deref()
+            && !version.trim().is_empty()
+        {
+            out.push((entry.name.clone(), version.to_owned()));
+        }
+    }
+    for plugin in &catalog.local.plugins {
+        if out.iter().any(|(name, _)| name.eq_ignore_ascii_case(&plugin.name)) {
+            continue;
+        }
+        if let Some(version) = plugin.version.as_deref()
+            && !version.trim().is_empty()
+        {
+            out.push((plugin.name.clone(), version.to_owned()));
+        }
+    }
+    out
 }
 
 enum Reply {
@@ -1877,13 +1914,53 @@ impl Management {
                 rows.note(t!("Could not load Decky Store catalog. Refresh to try again."));
                 return None;
             }
+            let installed_versions = installed_plugin_versions(self.catalog.as_ref());
+            let available_updates = self
+                .store
+                .entries
+                .as_deref()
+                .map(|entries| staging::compute_available_updates(&installed_versions, entries))
+                .unwrap_or_default();
+            let filter_label = if self.store.updates_only_filter {
+                t!("Updates only")
+            } else {
+                t!("All plugins")
+            };
+            if rows.button(
+                qa_id("decky-store-filter"),
+                icons::SORT,
+                t!("Filter"),
+                filter_label,
+                false,
+            ) && !blocked
+            {
+                self.store.updates_only_filter = !self.store.updates_only_filter;
+                rows.ui.ctx().request_repaint();
+            }
             let mut chosen: Option<staging::StorePluginEntry> = None;
             if let Some(entries) = &self.store.entries {
                 if entries.is_empty() {
                     rows.note(t!("No plugins available in Decky Store."));
                 } else {
+                    let mut shown = 0usize;
                     for (idx, entry) in entries.iter().enumerate() {
-                        let detail = format!("{} · {}", entry.version, entry.author);
+                        let update = available_updates
+                            .iter()
+                            .find(|u| u.plugin_name.eq_ignore_ascii_case(&entry.name));
+                        if self.store.updates_only_filter && update.is_none() {
+                            continue;
+                        }
+                        shown += 1;
+                        let detail = if let Some(u) = update {
+                            format!("{} -> {}", u.installed_version, entry.version)
+                        } else if installed_versions
+                            .iter()
+                            .any(|(n, _)| n.eq_ignore_ascii_case(&entry.name))
+                        {
+                            format!("{} · {}", entry.version, t!("Installed"))
+                        } else {
+                            format!("{} · {}", entry.version, entry.author)
+                        };
                         if rows.button(
                             qa_id("decky-store-entry").with(idx),
                             icons::DOWNLOAD,
@@ -1895,6 +1972,12 @@ impl Management {
                             chosen = Some(entry.clone());
                             break;
                         }
+                        if !entry.description.is_empty() {
+                            rows.note(&entry.description);
+                        }
+                    }
+                    if shown == 0 {
+                        rows.note(t!("All installed plugins are up to date."));
                     }
                 }
             }
@@ -2025,7 +2108,38 @@ impl Management {
                     }
                 }
             }
-            controls::list(rows, self.notice, self.refresh_error, self.catalog.as_ref(), owner.is_some())
+            let installed_versions = installed_plugin_versions(self.catalog.as_ref());
+            let computed_updates = if self.store.updates_checked {
+                self.store
+                    .entries
+                    .as_deref()
+                    .map(|entries| staging::compute_available_updates(&installed_versions, entries))
+            } else {
+                None
+            };
+            let update_view = controls::UpdateCheckView {
+                checking: self.store.updates_checked && self.store.pending.is_some(),
+                failed: self.store.updates_checked && self.store.failed,
+                candidates: computed_updates.as_deref(),
+            };
+            let list_intent = controls::list(
+                rows,
+                self.notice,
+                self.refresh_error,
+                self.catalog.as_ref(),
+                owner.is_some(),
+                update_view,
+            );
+            if let Some(controls::Intent::StageStoreUpdate(idx)) = list_intent {
+                if !blocked
+                    && let Some(candidate) = computed_updates.as_ref().and_then(|u| u.get(idx))
+                {
+                    self.launch_stage_store_entry(f, ctx, candidate.available.clone());
+                    return Some(Navigation::Focus(BACK));
+                }
+                return None;
+            }
+            list_intent
         };
         if blocked {
             return None;
@@ -2058,6 +2172,12 @@ impl Management {
                 self.suppress = true;
                 Some(Navigation::Focus(BACK))
             }
+            controls::Intent::CheckUpdates => {
+                self.store.launch_update_check(f, ctx);
+                self.suppress = true;
+                Some(Navigation::Focus(BACK))
+            }
+            controls::Intent::StageStoreUpdate(_) => None,
             controls::Intent::Select(index) => {
                 self.selected = Some(index);
                 self.suppress = true;

@@ -427,6 +427,405 @@ pub(super) fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+/// Self-contained RFC 4648 standard Base64 decoder (zero extra crate dependencies)
+/// with strict alphabet/padding validation and bounded decoded byte cap.
+pub(super) fn decode_base64(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, ServiceError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return Err(ServiceError::InvalidArgs);
+    }
+    let padding = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let expected_len = (bytes.len() / 4) * 3 - padding;
+    if expected_len > max_decoded_bytes {
+        return Err(ServiceError::InvalidArgs);
+    }
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(expected_len);
+    let total_chunks = bytes.len() / 4;
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let a = val(chunk[0]).ok_or(ServiceError::InvalidArgs)?;
+        let b = val(chunk[1]).ok_or(ServiceError::InvalidArgs)?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' || (b & 0x0f) != 0 {
+                return Err(ServiceError::InvalidArgs);
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err(ServiceError::InvalidArgs);
+            }
+            let c = val(chunk[2]).ok_or(ServiceError::InvalidArgs)?;
+            if (c & 0x03) != 0 {
+                return Err(ServiceError::InvalidArgs);
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2]).ok_or(ServiceError::InvalidArgs)?;
+            let d = val(chunk[3]).ok_or(ServiceError::InvalidArgs)?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+/// Maximum decoded custom artwork payload size (8 MiB).
+pub(super) const MAX_CUSTOM_ARTWORK_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CustomArtworkRequest {
+    pub appid: u32,
+    pub asset_type: u8,
+    pub slot: &'static str,
+    pub ext: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+pub(super) fn artwork_slot_name(asset_type: u8) -> Option<&'static str> {
+    match asset_type {
+        0 => Some("capsule"),
+        1 => Some("hero"),
+        2 => Some("logo"),
+        3 => Some("icon"),
+        4 => Some("wide"),
+        _ => None,
+    }
+}
+
+pub(super) fn detect_artwork_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xff, 0xd8, 0xff] {
+        return Some("jpg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    None
+}
+
+pub(super) fn parse_set_custom_artwork_args(args: &Value) -> Result<CustomArtworkRequest, ServiceError> {
+    let obj = args.as_object().ok_or(ServiceError::InvalidArgs)?;
+    let appid = obj
+        .get("appid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&id| id > 0)
+        .ok_or(ServiceError::InvalidArgs)?;
+    let asset_type = obj
+        .get("asset_type")
+        .or_else(|| obj.get("assetType"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
+        .unwrap_or(0);
+    let slot = artwork_slot_name(asset_type).ok_or(ServiceError::InvalidArgs)?;
+    let raw_data = obj
+        .get("data")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ServiceError::InvalidArgs)?;
+    let b64_payload = if let Some(rest) = raw_data.strip_prefix("data:") {
+        let (meta, payload) = rest.split_once(',').ok_or(ServiceError::InvalidArgs)?;
+        if !meta.to_ascii_lowercase().ends_with(";base64") {
+            return Err(ServiceError::InvalidArgs);
+        }
+        payload
+    } else {
+        raw_data
+    };
+    let bytes = decode_base64(b64_payload, MAX_CUSTOM_ARTWORK_BYTES)?;
+    let ext = detect_artwork_ext(&bytes).ok_or(ServiceError::InvalidArgs)?;
+    Ok(CustomArtworkRequest {
+        appid,
+        asset_type,
+        slot,
+        ext,
+        bytes,
+    })
+}
+
+pub(super) fn parse_clear_custom_artwork_args(args: &Value) -> Result<(u32, u8, &'static str), ServiceError> {
+    let obj = args.as_object().ok_or(ServiceError::InvalidArgs)?;
+    let appid = obj
+        .get("appid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&id| id > 0)
+        .ok_or(ServiceError::InvalidArgs)?;
+    let asset_type = obj
+        .get("asset_type")
+        .or_else(|| obj.get("assetType"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
+        .unwrap_or(0);
+    let slot = artwork_slot_name(asset_type).ok_or(ServiceError::InvalidArgs)?;
+    Ok((appid, asset_type, slot))
+}
+
+/// Strictly Aurora-local custom artwork root (`$XDG_DATA_HOME/aurora/custom-art`).
+/// NEVER writes to Steam `userdata/*/config/grid/` or any Steam VDF.
+pub(super) fn custom_artwork_root() -> Option<std::path::PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(xdg).join("aurora").join("custom-art"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(
+            std::path::PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("aurora")
+                .join("custom-art"),
+        );
+    }
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(local_app).join("aurora").join("custom-art"));
+    }
+    None
+}
+
+fn ensure_non_symlink_dir(path: &std::path::Path) -> Result<(), ServiceError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(ServiceError::ForbiddenTarget);
+        }
+        return Ok(());
+    }
+    std::fs::create_dir_all(path).map_err(|_| ServiceError::Unsupported)?;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| ServiceError::Unsupported)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(ServiceError::ForbiddenTarget);
+    }
+    Ok(())
+}
+
+pub(super) fn save_custom_artwork_at(
+    base_dir: &std::path::Path,
+    req: &CustomArtworkRequest,
+) -> Result<std::path::PathBuf, ServiceError> {
+    if req.appid == 0 || req.bytes.is_empty() || req.bytes.len() > MAX_CUSTOM_ARTWORK_BYTES {
+        return Err(ServiceError::InvalidArgs);
+    }
+    let detected = detect_artwork_ext(&req.bytes).ok_or(ServiceError::InvalidArgs)?;
+    let slot = artwork_slot_name(req.asset_type).ok_or(ServiceError::InvalidArgs)?;
+    ensure_non_symlink_dir(base_dir)?;
+    let app_dir = base_dir.join(req.appid.to_string());
+    ensure_non_symlink_dir(&app_dir)?;
+    let target = app_dir.join(format!("{slot}.{detected}"));
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ServiceError::ForbiddenTarget);
+    }
+    let tmp = app_dir.join(format!(".{slot}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    #[cfg(target_os = "linux")]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|_| ServiceError::Unsupported)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|_| ServiceError::Unsupported)?;
+    use std::io::Write;
+    if file.write_all(&req.bytes).is_err() || file.sync_all().is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ServiceError::Unsupported);
+    }
+    drop(file);
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ServiceError::Unsupported);
+    }
+    for old_ext in ["png", "jpg", "webp"] {
+        if old_ext != detected {
+            let stale = app_dir.join(format!("{slot}.{old_ext}"));
+            if let Ok(meta) = std::fs::symlink_metadata(&stale)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let _ = std::fs::remove_file(&stale);
+            }
+        }
+    }
+    Ok(target)
+}
+
+pub(super) fn save_custom_artwork(req: &CustomArtworkRequest) -> Result<String, ServiceError> {
+    let root = custom_artwork_root().ok_or(ServiceError::Unsupported)?;
+    let path = save_custom_artwork_at(&root, req)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+pub(super) fn clear_custom_artwork_at(
+    base_dir: &std::path::Path,
+    appid: u32,
+    asset_type: u8,
+) -> Result<bool, ServiceError> {
+    if appid == 0 {
+        return Err(ServiceError::InvalidArgs);
+    }
+    let slot = artwork_slot_name(asset_type).ok_or(ServiceError::InvalidArgs)?;
+    let app_dir = base_dir.join(appid.to_string());
+    let Ok(dir_meta) = std::fs::symlink_metadata(&app_dir) else {
+        return Ok(false);
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(ServiceError::ForbiddenTarget);
+    }
+    let mut removed = false;
+    for ext in ["png", "jpg", "webp"] {
+        let path = app_dir.join(format!("{slot}.{ext}"));
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err(ServiceError::ForbiddenTarget);
+            }
+            if meta.is_file() && std::fs::remove_file(&path).is_ok() {
+                removed = true;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+pub(super) fn clear_custom_artwork(appid: u32, asset_type: u8) -> Result<bool, ServiceError> {
+    let root = custom_artwork_root().ok_or(ServiceError::Unsupported)?;
+    clear_custom_artwork_at(&root, appid, asset_type)
+}
+
+/// Prune stale members from an Aurora-local collection so `Save()` after
+/// `RemoveApps()` persists exact membership in `collections.json` (NEVER `sharedconfig.vdf`).
+pub(super) fn prune_local_collection_members(
+    owner: u64,
+    name: &str,
+    keep_appids: &[u32],
+) -> Result<usize, ServiceError> {
+    use client::collections::local::{Edit, Shelf};
+    if owner == 0 || name.trim().is_empty() {
+        return Err(ServiceError::InvalidArgs);
+    }
+    let mut shelf = Shelf::load(owner).map_err(|_| ServiceError::Unsupported)?;
+    let wanted = name.trim().to_lowercase();
+    let Some(idx) = shelf
+        .groups()
+        .iter()
+        .position(|g| g.name.to_lowercase() == wanted)
+    else {
+        return Ok(0);
+    };
+    let key = shelf.id(idx);
+    let to_remove: Vec<u32> = shelf.groups()[idx]
+        .games
+        .iter()
+        .copied()
+        .filter(|id| !keep_appids.contains(id))
+        .collect();
+    for appid in to_remove {
+        shelf
+            .apply(owner, Edit::Set(key, appid, false))
+            .map_err(|_| ServiceError::Unsupported)?;
+    }
+    let remaining = shelf
+        .groups()
+        .iter()
+        .enumerate()
+        .find(|(i, _)| shelf.id(*i) == key)
+        .map_or(0, |(_, g)| g.games.len());
+    Ok(remaining)
+}
+
+/// Remove explicit `appids` from an Aurora-local collection (`collections.json` only,
+/// NEVER `sharedconfig.vdf`).
+pub(super) fn remove_apps_from_local_collection(
+    owner: u64,
+    name: &str,
+    remove_appids: &[u32],
+) -> Result<(String, usize), ServiceError> {
+    use client::collections::local::{Edit, Shelf};
+    if owner == 0 || name.trim().is_empty() {
+        return Err(ServiceError::InvalidArgs);
+    }
+    let mut shelf = Shelf::load(owner).map_err(|_| ServiceError::Unsupported)?;
+    let wanted = name.trim().to_lowercase();
+    let Some(idx) = shelf
+        .groups()
+        .iter()
+        .position(|g| g.name.to_lowercase() == wanted)
+    else {
+        return Err(ServiceError::InvalidArgs);
+    };
+    let key = shelf.id(idx);
+    for &appid in remove_appids {
+        if appid > 0 {
+            shelf
+                .apply(owner, Edit::Set(key, appid, false))
+                .map_err(|_| ServiceError::Unsupported)?;
+        }
+    }
+    let remaining = shelf
+        .groups()
+        .iter()
+        .enumerate()
+        .find(|(i, _)| shelf.id(*i) == key)
+        .map_or(0, |(_, g)| g.games.len());
+    Ok((key.to_string(), remaining))
+}
+
+/// Delete an Aurora-local collection (`collections.json` only, NEVER `sharedconfig.vdf`).
+pub(super) fn delete_local_collection(owner: u64, name: &str) -> Result<bool, ServiceError> {
+    use client::collections::local::{Edit, Shelf};
+    if owner == 0 || name.trim().is_empty() {
+        return Err(ServiceError::InvalidArgs);
+    }
+    let mut shelf = Shelf::load(owner).map_err(|_| ServiceError::Unsupported)?;
+    let wanted = name.trim().to_lowercase();
+    let Some(idx) = shelf
+        .groups()
+        .iter()
+        .position(|g| g.name.to_lowercase() == wanted)
+    else {
+        return Ok(false);
+    };
+    let key = shelf.id(idx);
+    shelf
+        .apply(owner, Edit::Delete(key))
+        .map_err(|_| ServiceError::Unsupported)?;
+    Ok(true)
+}
+
 fn is_binary_content_type(headers: &BTreeMap<String, String>) -> bool {
     headers
         .iter()
@@ -593,6 +992,11 @@ fn validate_picker_path(raw: &str) -> Result<String, ServiceError> {
         return Err(ServiceError::ForbiddenTarget);
     }
     let normalized_lower = trimmed.replace('\\', "/").to_ascii_lowercase();
+    for blocked in ["/run/vela-npu/power", "/proc", "/sys", "/dev", "/etc"] {
+        if path_within_prefix(&normalized_lower, blocked) {
+            return Err(ServiceError::ForbiddenTarget);
+        }
+    }
     if contains_forbidden_steam_config_segment(&normalized_lower) {
         return Err(ServiceError::ForbiddenTarget);
     }
@@ -601,7 +1005,9 @@ fn validate_picker_path(raw: &str) -> Result<String, ServiceError> {
         let h = home.trim().replace('\\', "/").to_ascii_lowercase();
         h.starts_with('/') && path_within_prefix(&normalized_lower, &h)
     });
-    if !within_home_root && !within_env_home {
+    let within_removable_media = path_within_prefix(&normalized_lower, "/run/media")
+        || path_within_prefix(&normalized_lower, "/mnt");
+    if !within_home_root && !within_env_home && !within_removable_media {
         return Err(ServiceError::ForbiddenTarget);
     }
     Ok(trimmed.to_owned())
@@ -1694,5 +2100,75 @@ mod tests {
         let (invalid_utf8, is_b64_raw) = encode_fetch_body(&plain_headers, &[0xff, 0xfe, 0x00]);
         assert!(is_b64_raw);
         assert_eq!(invalid_utf8, "//4A");
+
+        // Inline RFC 4648 decoder round-trip & §10 vectors.
+        for (plain, encoded) in [
+            (b"".as_slice(), ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(decode_base64(encoded, 64).unwrap(), plain);
+        }
+        assert_eq!(decode_base64("iVBORw0KGgo=", 64).unwrap(), png_magic);
+        assert!(decode_base64("not!base64==", 64).is_err());
+        assert!(decode_base64("Zm9v", 2).is_err());
+    }
+
+    #[test]
+    fn steamgriddb_custom_artwork_validates_magic_bytes_size_and_writes_aurora_local_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let png = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01];
+        let req = parse_set_custom_artwork_args(&json!({
+            "appid": 70300,
+            "asset_type": 0,
+            "data": format!("data:image/png;base64,{}", encode_base64(&png)),
+        }))
+        .unwrap();
+        assert_eq!(req.appid, 70300);
+        assert_eq!(req.slot, "capsule");
+        assert_eq!(req.ext, "png");
+        let saved = save_custom_artwork_at(tmp.path(), &req).unwrap();
+        assert_eq!(saved, tmp.path().join("70300").join("capsule.png"));
+        assert_eq!(std::fs::read(&saved).unwrap(), png);
+
+        // Replacing with WEBP removes stale PNG in the same slot.
+        let webp = *b"RIFF\x10\x00\x00\x00WEBP";
+        let req_webp = parse_set_custom_artwork_args(&json!({
+            "appid": 70300,
+            "asset_type": 0,
+            "data": encode_base64(&webp),
+        }))
+        .unwrap();
+        let saved_webp = save_custom_artwork_at(tmp.path(), &req_webp).unwrap();
+        assert_eq!(saved_webp, tmp.path().join("70300").join("capsule.webp"));
+        assert!(!saved.exists());
+
+        // Clear removes the slot cleanly.
+        assert!(clear_custom_artwork_at(tmp.path(), 70300, 0).unwrap());
+        assert!(!saved_webp.exists());
+
+        // Invalid appid, non-image magic bytes, and unknown asset_type are rejected.
+        assert!(parse_set_custom_artwork_args(&json!({
+            "appid": 0,
+            "asset_type": 0,
+            "data": encode_base64(&png),
+        }))
+        .is_err());
+        assert!(parse_set_custom_artwork_args(&json!({
+            "appid": 70300,
+            "asset_type": 0,
+            "data": encode_base64(b"<html>not an image</html>"),
+        }))
+        .is_err());
+        assert!(parse_set_custom_artwork_args(&json!({
+            "appid": 70300,
+            "asset_type": 9,
+            "data": encode_base64(&png),
+        }))
+        .is_err());
     }
 }

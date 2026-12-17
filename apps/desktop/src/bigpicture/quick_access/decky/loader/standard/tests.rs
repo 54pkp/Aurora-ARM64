@@ -419,13 +419,13 @@ async fn timed_out_write_disconnects_and_does_not_replay() {
 #[tokio::test]
 async fn a_waiting_view_never_drains_an_event_after_revocation() {
     let (commands, _calls) = mpsc::channel(1);
-    let (tx, events) = mpsc::channel(1);
+    let events = EventRing::new();
     let session = Session {
         identity: Arc::new(identity()),
         reads: &[],
         last_confirmation: AtomicU64::new(0),
         commands,
-        events: Mutex::new(events),
+        events: events.clone(),
         worker: tokio::spawn(async {}),
     };
     let waiting = session.next_event();
@@ -436,13 +436,14 @@ async fn a_waiting_view_never_drains_an_event_after_revocation() {
         _ = std::future::ready(()) => {}
     }
     // The worker queues progress then observes an unload before the view
-    // can be scheduled again. A closed sender invalidates the whole backlog.
-    tx.try_send(Event {
-        name: "progress".into(),
-        args: vec![json!(42)],
-    })
-    .unwrap();
-    drop(tx);
+    // can be scheduled again. Closing the ring invalidates the whole backlog.
+    events
+        .push(Event {
+            name: "progress".into(),
+            args: vec![json!(42)],
+        })
+        .unwrap();
+    events.close();
     assert!(matches!(waiting.await, Err(Failure::Interrupted)));
 }
 
@@ -450,14 +451,32 @@ async fn a_waiting_view_never_drains_an_event_after_revocation() {
 async fn event_backlog_is_bounded_and_does_not_leak_after_disconnect() {
     run(async {
         let (session, mut peer) = pair().await;
-        let count = session.events.lock().await.max_capacity();
-        for n in 0..=count {
+        let total = EVENT_RING_CAPACITY + 64;
+        for n in 0..total {
             peer.send(json!({"type":5,"event":"loader/plugin_event","args":[{"plugin":NAME,"event":"progress","args":[n]}]}))
                 .await;
         }
+        // Session MUST stay alive after >64 rapid decky.emit bursts (drop-oldest, no disconnect).
+        let (reply, ()) = tokio::join!(
+            session.call("ping", vec![], Approval::Confirmed(1)),
+            async {
+                peer.verify(json!([])).await;
+                let req = peer.read().await;
+                let id = req["id"].as_u64().unwrap();
+                peer.answer(id, json!("pong")).await;
+            }
+        );
+        assert_eq!(reply, Ok(json!("pong")));
+        assert_eq!(session.events.dropped_count(), 64);
+
+        // Newest 64 events (64..128) are preserved in FIFO order.
+        let first = session.next_event().await.unwrap();
+        assert_eq!(first.name, "progress");
+        assert_eq!(first.args, vec![json!(64)]);
+
+        // Closing the session still discards all remaining buffered events without leaking.
+        session.close().await;
         peer.closed().await;
-        session.commands.closed().await;
-        assert!(matches!(session.next_event().await, Err(Failure::Interrupted)));
     })
     .await;
 }

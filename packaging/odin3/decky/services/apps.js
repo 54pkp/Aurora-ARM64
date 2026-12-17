@@ -16,10 +16,23 @@ function validResolution(value) {
 function overview(row) {
   const local = typeof row.installed === "boolean" ? Object.freeze({installed: row.installed}) : undefined;
   const name = typeof row.display_name === "string" ? row.display_name : undefined;
+  const minutesPlaytime = Number.isInteger(row.minutes_playtime_forever) && row.minutes_playtime_forever >= 0
+    ? row.minutes_playtime_forever : 0;
+  const lastPlayed = Number.isInteger(row.rt_last_time_played) && row.rt_last_time_played >= 0
+    ? row.rt_last_time_played : 0;
+  const sizeOnDisk = typeof row.size_on_disk === "string" && /^\d+$/.test(row.size_on_disk)
+    ? row.size_on_disk
+    : (Number.isInteger(row.size_on_disk) && row.size_on_disk >= 0 ? String(row.size_on_disk) : "0");
+  const deckCompat = Number.isInteger(row.steam_deck_compat_category) && row.steam_deck_compat_category >= 0
+    ? row.steam_deck_compat_category : 0;
   return Object.freeze({
     appid: appId(row.appid), app_type: row.app_type,
     display_name: name, displayName: name,
     icon_data: row.icon_url === null ? null : undefined,
+    minutes_playtime_forever: minutesPlaytime,
+    rt_last_time_played: lastPlayed,
+    size_on_disk: sizeOnDisk,
+    steam_deck_compat_category: deckCompat,
     GetPerClientData: client => client === "local" ? local : undefined,
   });
 }
@@ -264,6 +277,28 @@ export function createApps(bridge) {
       ).then(list => Object.freeze(list.map(freezePluginShortcut)));
     },
     RunGame: runGame,
+    SetCustomArtworkForApp(id, base64Data, ext = "png", assetType = 0) {
+      const appid = requireId(id);
+      if (typeof base64Data !== "string" || !base64Data.trim()) {
+        throw new TypeError("Invalid artwork payload");
+      }
+      const typeNum = Number.isInteger(assetType) && assetType >= 0 && assetType <= 4 ? assetType : 0;
+      const cleanExt = typeof ext === "string" ? ext.trim().toLowerCase() : "png";
+      return bridge.write("set_custom_artwork", {
+        appid,
+        data: base64Data.trim(),
+        ext: cleanExt,
+        asset_type: typeNum,
+      }, writeOk);
+    },
+    ClearCustomArtworkForApp(id, assetType = 0) {
+      const appid = requireId(id);
+      const typeNum = Number.isInteger(assetType) && assetType >= 0 && assetType <= 4 ? assetType : 0;
+      return bridge.write("clear_custom_artwork", {
+        appid,
+        asset_type: typeNum,
+      }, writeOk);
+    },
     RegisterForGameActionStart: cb => gameActionStart.subscribe(cb),
     RegisterForGameActionEnd: cb => gameActionEnd.subscribe(cb),
   });

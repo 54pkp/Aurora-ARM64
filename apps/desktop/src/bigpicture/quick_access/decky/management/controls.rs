@@ -26,10 +26,18 @@ pub(super) enum Intent {
     Grants,
     InstallLocalZip,
     InstallStore,
+    CheckUpdates,
+    StageStoreUpdate(usize),
     Review(Choice),
     Update,
     Rollback,
     Uninstall,
+}
+
+pub(super) struct UpdateCheckView<'a> {
+    pub checking: bool,
+    pub failed: bool,
+    pub candidates: Option<&'a [staging::StoreUpdateCandidate]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +199,7 @@ pub(super) fn list(
     refresh_error: Option<Failure>,
     catalog: Option<&Catalog>,
     show_grants: bool,
+    updates: UpdateCheckView<'_>,
 ) -> Option<Intent> {
     rows.heading(t!("Manage plugins"));
     if let Some(text) = message(notice) {
@@ -229,6 +238,51 @@ pub(super) fn list(
         false,
     ) {
         return Some(Intent::InstallStore);
+    }
+    let update_badge = if updates.checking {
+        t!("Checking…").to_owned()
+    } else if let Some(list) = updates.candidates {
+        if list.is_empty() {
+            t!("Up to date").to_owned()
+        } else {
+            format!("{}", list.len())
+        }
+    } else {
+        String::new()
+    };
+    if rows.button(
+        qa_id("decky-manage-check-updates"),
+        icons::DOWNLOAD,
+        t!("Check updates"),
+        &update_badge,
+        false,
+    ) {
+        return Some(Intent::CheckUpdates);
+    }
+    if updates.checking {
+        rows.note(t!("Checking Decky Store for plugin updates…"));
+    } else if updates.failed {
+        rows.note(t!("Could not check Decky Store for updates."));
+    } else if let Some(candidates) = updates.candidates {
+        if candidates.is_empty() {
+            rows.note(t!("All installed plugins are up to date."));
+        } else {
+            for (idx, candidate) in candidates.iter().enumerate() {
+                let transition = format!(
+                    "{} -> {}",
+                    candidate.installed_version, candidate.available.version
+                );
+                if rows.button(
+                    qa_id("decky-manage-store-update").with(idx),
+                    icons::DOWNLOAD,
+                    &candidate.plugin_name,
+                    &transition,
+                    false,
+                ) {
+                    return Some(Intent::StageStoreUpdate(idx));
+                }
+            }
+        }
     }
     let catalog = catalog?;
     if let Some(record) = catalog.local.version.as_deref().filter(|v| displayable(v)) {

@@ -729,3 +729,76 @@ test("B2 Router, appStore, collectionStore RemoveApps and read-only system shims
   assert.equal(window.SystemAudioStore, undefined);
   assert.equal(window.NotificationStore, undefined);
 });
+
+test("W26 SteamGridDB artwork, ProtonDB/HLTB metadata, TabMaster local removal/delete and OpenFileDialog", async t => {
+  const {services, SteamClient, appStore, collectionStore, calls} = setup(t, {
+    accountScope: "acct_w26",
+    apps: [
+      {
+        appid: 70300,
+        display_name: "VVVVVV",
+        installed: true,
+        minutes_playtime_forever: 245,
+        rt_last_time_played: 1700000100,
+        size_on_disk: 134217728,
+        steam_deck_compat_category: 3,
+      },
+      {appid: 620, display_name: "Portal 2", installed: false},
+    ],
+    collections: [{id: "col_tab", name: "TabMaster Shelf", appids: [70300, 620]}],
+  }, async (method, args) => {
+    if (method === "set_custom_artwork") return {ok: true, path: "/data/aurora/custom-art/70300/capsule.png"};
+    if (method === "clear_custom_artwork") return {ok: true, removed: true};
+    if (method === "collection_remove_apps") return {ok: true, id: "col_tab", count: 1};
+    if (method === "collection_delete_local") return {ok: true, deleted: true};
+    if (method === "open_file_picker") return {path: "/run/media/odin/sd", realpath: "/run/media/odin/sd"};
+    return true;
+  });
+
+  // ProtonDB / HLTB / PlayTime fields on AppOverview
+  const vvv = appStore.GetAppOverviewByAppID(70300);
+  assert.equal(vvv.minutes_playtime_forever, 245);
+  assert.equal(vvv.rt_last_time_played, 1700000100);
+  assert.equal(vvv.size_on_disk, "134217728");
+  assert.equal(vvv.steam_deck_compat_category, 3);
+  const p2 = appStore.GetAppOverviewByAppID(620);
+  assert.equal(p2.minutes_playtime_forever, 0);
+  assert.equal(p2.size_on_disk, "0");
+  assert.equal(p2.steam_deck_compat_category, 0);
+
+  // SteamGridDB SetCustomArtworkForApp / ClearCustomArtworkForApp
+  const artRes = await SteamClient.Apps.SetCustomArtworkForApp(70300, "iVBORw0KGgo=", "png", 0);
+  assert.equal(artRes.ok, true);
+  assert.deepEqual(calls.at(-1), ["set_custom_artwork", {appid: 70300, data: "iVBORw0KGgo=", ext: "png", asset_type: 0}]);
+  const clrRes = await SteamClient.Apps.ClearCustomArtworkForApp(70300, 0);
+  assert.equal(clrRes.ok, true);
+  assert.deepEqual(calls.at(-1), ["clear_custom_artwork", {appid: 70300, asset_type: 0}]);
+  assert.throws(() => SteamClient.Apps.SetCustomArtworkForApp(0, "iVBORw0KGgo="));
+  assert.throws(() => SteamClient.Apps.SetCustomArtworkForApp(70300, ""));
+
+  // TabMaster RemoveAppsFromCollection & DeleteCollection
+  await collectionStore.RemoveAppsFromCollection("TabMaster Shelf", [620]);
+  assert.deepEqual(calls.at(-1), ["collection_remove_apps", {name: "TabMaster Shelf", appids: [620]}]);
+  assert.equal(collectionStore.GetCollection("col_tab").apps.has(620), false);
+  await collectionStore.DeleteCollection("col_tab");
+  assert.deepEqual(calls.at(-1), ["collection_delete_local", {name: "TabMaster Shelf"}]);
+  assert.equal(collectionStore.GetCollection("col_tab"), undefined);
+
+  // SteamClient.System.OpenFileDialog
+  const picked = await SteamClient.System.OpenFileDialog({
+    bSelectFolder: true,
+    strInitialFile: "/run/media/odin/sd",
+  });
+  assert.equal(picked.path, "/run/media/odin/sd");
+  assert.deepEqual(calls.at(-1), ["open_file_picker", {
+    selectionType: 1,
+    startPath: "/run/media/odin/sd",
+    includeFiles: false,
+    includeFolders: true,
+    validFileExtensions: [],
+    defaultHidden: false,
+    allowAllFiles: true,
+  }]);
+
+  services.dispose();
+});
