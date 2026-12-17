@@ -266,6 +266,7 @@ pub(super) fn decode(code: u8, swap: bool) -> Option<Press> {
         k if k == Key::Start as u8 => Press::Start,
         k if k == Key::Select as u8 => Press::B,
         k if k == Key::Keyboard as u8 => Press::ToggleOsk,
+        k if k == Key::Screenshot as u8 => Press::Screenshot,
         _ => return None,
     };
     Some(button)
@@ -301,6 +302,7 @@ mod tests {
             assert_eq!(decode(Key::Quick as u8, swap), Some(Press::QuickAccess));
             assert_eq!(decode(Key::R1 as u8, swap), Some(Press::Rb));
             assert_eq!(decode(Key::Keyboard as u8, swap), Some(Press::ToggleOsk));
+            assert_eq!(decode(Key::Screenshot as u8, swap), Some(Press::Screenshot));
             assert_eq!(decode(Key::Select as u8, swap), Some(Press::B));
             assert_eq!(decode(Key::South as u8, swap), Some(if swap { Press::B } else { Press::A }));
             assert_eq!(decode(Key::East as u8, swap), Some(if swap { Press::A } else { Press::B }));
