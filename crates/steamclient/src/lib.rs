@@ -225,10 +225,13 @@ fn normalize_module_name(m: &str) -> String {
     m.rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase()
 }
 
-fn is_steamworks_module(name: &str) -> bool {
+fn is_steam_api_module(name: &str) -> bool {
+    name.ends_with(".dll") && name.starts_with("steam_api")
+}
+
+fn is_auxiliary_steam_module(name: &str) -> bool {
     name.ends_with(".dll")
-        && (name.starts_with("steam_api")
-            || name.starts_with("gameoverlayrenderer")
+        && (name.starts_with("gameoverlayrenderer")
             || name.starts_with("steamclient")
             || name.starts_with("lsteamclient"))
 }
@@ -247,18 +250,95 @@ fn is_os_or_bridge_module(name: &str) -> bool {
         || name.starts_with("xtajit")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DrmCheckOutcome {
+    /// `steam_api*.dll` is directly on the call stack (normal post-OEP Steamworks call).
+    SteamworksVerified,
+    /// Auxiliary Steam/Wine/32-bit/unmapped frame: never trigger DRM and never latch.
+    Ambiguous,
+    /// Non-Steamworks PE module (or unmapped native 64-bit Windows code) calling `CreateInterface`.
+    DrmOffender(String),
+}
+
+/// Process-lifetime atomic state machine for `steam_drm_check`.
+///
+/// Real SteamStub DRM runs before the game's original entry point (OEP), before
+/// `steam_api*.dll` ever calls `CreateInterface`. Once a verified `steam_api*.dll`
+/// call has been observed, subsequent tail-calls (e.g. Unity IL2CPP
+/// `GameAssembly.dll` -> `steam_api64.dll!SteamInternal_CreateInterface` JMP ->
+/// `steamclient64.dll!CreateInterface`) are permanently disarmed.
+struct DrmCheckState(std::sync::atomic::AtomicU8);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DrmCheckDecision {
+    AlreadyDone,
+    LatchedSteamApi,
+    IgnoreAmbiguous,
+    SendSteamDrm(String),
+}
+
+impl DrmCheckState {
+    const UNCHECKED: u8 = 0;
+    const STEAM_API_SEEN: u8 = 1;
+    const DRM_SENT: u8 = 2;
+
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(Self::UNCHECKED))
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) != Self::UNCHECKED
+    }
+
+    fn observe(&self, outcome: DrmCheckOutcome) -> DrmCheckDecision {
+        use std::sync::atomic::Ordering;
+        match outcome {
+            DrmCheckOutcome::SteamworksVerified => {
+                match self.0.compare_exchange(
+                    Self::UNCHECKED,
+                    Self::STEAM_API_SEEN,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => DrmCheckDecision::LatchedSteamApi,
+                    Err(_) => DrmCheckDecision::AlreadyDone,
+                }
+            }
+            DrmCheckOutcome::Ambiguous => {
+                if self.is_terminal() {
+                    DrmCheckDecision::AlreadyDone
+                } else {
+                    DrmCheckDecision::IgnoreAmbiguous
+                }
+            }
+            DrmCheckOutcome::DrmOffender(offender) => {
+                match self.0.compare_exchange(
+                    Self::UNCHECKED,
+                    Self::DRM_SENT,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => DrmCheckDecision::SendSteamDrm(offender),
+                    Err(_) => DrmCheckDecision::AlreadyDone,
+                }
+            }
+        }
+    }
+}
+
 /// Classify a captured stack trace for SteamStub / packer DRM.
 ///
-/// Returns `Some(offending_caller)` when the call looks like a Steam DRM
-/// wrapper (a PE module calling `CreateInterface` without any Steamworks DLL
-/// on the stack, or unmapped code on native 64-bit Windows), and `None` for
-/// normal Steamworks calls or ambiguous Wine/Proton/FEX/32-bit unwinds.
-fn classify_steam_drm_caller(
+/// Returns `DrmCheckOutcome::SteamworksVerified` strictly when `steam_api*.dll`
+/// is on the stack, `DrmCheckOutcome::Ambiguous` for auxiliary Steam DLLs or
+/// ambiguous Wine/Proton/FEX/32-bit unwinds, and `DrmCheckOutcome::DrmOffender`
+/// when a non-Steamworks PE module (or unmapped native 64-bit Windows code)
+/// calls `CreateInterface` directly.
+fn classify_steam_drm_stack(
     ours: Option<&str>,
     frames: &[Option<String>],
     is_wine: bool,
     is_64bit: bool,
-) -> Option<String> {
+) -> DrmCheckOutcome {
     let ours_norm = ours.map(normalize_module_name);
     let non_ours: Vec<Option<String>> = frames
         .iter()
@@ -275,9 +355,14 @@ fn classify_steam_drm_caller(
         })
         .collect();
 
-    // Any Steamworks DLL anywhere on the stack indicates a normal Steam API call.
-    if non_ours.iter().any(|f| f.as_deref().is_some_and(is_steamworks_module)) {
-        return None;
+    // `steam_api*.dll` on the stack verifies normal post-OEP Steamworks init.
+    if non_ours.iter().any(|f| f.as_deref().is_some_and(is_steam_api_module)) {
+        return DrmCheckOutcome::SteamworksVerified;
+    }
+
+    // Auxiliary Steam/overlay/bridge DLLs are non-DRM but must NOT latch.
+    if non_ours.iter().any(|f| f.as_deref().is_some_and(is_auxiliary_steam_module)) {
+        return DrmCheckOutcome::Ambiguous;
     }
 
     // Skip OS / Wine / FEX-EMU bridge DLLs to locate the first real caller frame.
@@ -292,15 +377,15 @@ fn classify_steam_drm_caller(
         // stack walks can land outside any PE module, so never restart on a guess.
         Some(None) => {
             if is_64bit && !is_wine {
-                Some("code outside any module".to_owned())
+                DrmCheckOutcome::DrmOffender("code outside any module".to_owned())
             } else {
-                None
+                DrmCheckOutcome::Ambiguous
             }
         }
         // A real PE module (e.g. game.exe or packer.dll) with no Steamworks DLL on stack.
-        Some(Some(real_pe)) => Some(real_pe.clone()),
+        Some(Some(real_pe)) => DrmCheckOutcome::DrmOffender(real_pe.clone()),
         // Couldn't tell: never restart a game on a guess.
-        None => None,
+        None => DrmCheckOutcome::Ambiguous,
     }
 }
 
@@ -331,19 +416,21 @@ fn format_stack_frames(ours: Option<&str>, frames: &[Option<String>]) -> String 
 /// restarts the game on Valve's engine. (Where the version string lives says
 /// nothing: Unity games' steam_api passes one from the game.)
 fn steam_drm_check(version: usize) {
-    use std::sync::atomic::{AtomicBool, Ordering};
     static LOADED: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
-    static SENT: AtomicBool = AtomicBool::new(false);
+    static STATE: DrmCheckState = DrmCheckState::new();
     let since_load = LOADED.elapsed();
-    if !cfg!(windows) || since_load > std::time::Duration::from_secs(60) || SENT.load(Ordering::Relaxed) {
+    if !cfg!(windows) || since_load > std::time::Duration::from_secs(60) || STATE.is_terminal() {
         return;
     }
     let (ours, frames) = crate::win::caller_modules();
     let is_wine = crate::win::running_under_wine();
     let is_64bit = cfg!(target_pointer_width = "64");
-    let offender = classify_steam_drm_caller(ours.as_deref(), &frames, is_wine, is_64bit);
+    let outcome = classify_steam_drm_stack(ours.as_deref(), &frames, is_wine, is_64bit);
+    // Apply the atomic latch/transition unconditionally BEFORE any debug-log early return.
+    let decision = STATE.observe(outcome);
     let debug_ipc = debug_ipc_enabled();
-    if !debug_ipc && offender.is_none() {
+    let sending = matches!(&decision, DrmCheckDecision::SendSteamDrm(_));
+    if !debug_ipc && !sending {
         return;
     }
     let name = if version == 0 {
@@ -353,20 +440,19 @@ fn steam_drm_check(version: usize) {
     };
     let stack = format_stack_frames(ours.as_deref(), &frames);
     if debug_ipc {
+        let (drm, latched, offender) = match &decision {
+            DrmCheckDecision::SendSteamDrm(from) => (true, false, from.as_str()),
+            DrmCheckDecision::LatchedSteamApi => (false, true, "<none>"),
+            DrmCheckDecision::IgnoreAmbiguous | DrmCheckDecision::AlreadyDone => (false, false, "<none>"),
+        };
         logfile::debug_ipc(format_args!(
-            "steam_drm_check({name}): drm={} offender={} wine={is_wine} 64bit={is_64bit} stack=[{stack}]",
-            offender.is_some(),
-            offender.as_deref().unwrap_or("<none>"),
+            "steam_drm_check({name}): drm={drm} latched={latched} offender={offender} wine={is_wine} 64bit={is_64bit} stack=[{stack}]",
         ));
     }
-    let Some(from) = offender else {
-        return;
-    };
-    if SENT.swap(true, Ordering::Relaxed) {
-        return;
+    if let DrmCheckDecision::SendSteamDrm(from) = decision {
+        log!("Steam DRM: {name} asked for from {from} (wine={is_wine}, stack=[{stack}])");
+        std::thread::spawn(|| crate::ipc::request(crate::protocol::Request::SteamDrm));
     }
-    log!("Steam DRM: {name} asked for from {from} (wine={is_wine}, stack=[{stack}])");
-    std::thread::spawn(|| crate::ipc::request(crate::protocol::Request::SteamDrm));
 }
 
 fn get_callback(_pipe: usize, msg: usize) -> usize {
@@ -482,12 +568,12 @@ mod tests {
             s("game.exe"),
         ];
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, false, true),
-            None
+            classify_steam_drm_stack(Some("steamclient64.dll"), &frames, false, true),
+            DrmCheckOutcome::SteamworksVerified
         );
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, true, true),
-            None
+            classify_steam_drm_stack(Some("steamclient64.dll"), &frames, true, true),
+            DrmCheckOutcome::SteamworksVerified
         );
     }
 
@@ -503,12 +589,12 @@ mod tests {
             s("tunic.exe"),
         ];
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, true, true),
-            None
+            classify_steam_drm_stack(Some("steamclient64.dll"), &frames, true, true),
+            DrmCheckOutcome::SteamworksVerified
         );
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, false, true),
-            None
+            classify_steam_drm_stack(Some("steamclient64.dll"), &frames, false, true),
+            DrmCheckOutcome::SteamworksVerified
         );
     }
 
@@ -522,8 +608,8 @@ mod tests {
             None,
         ];
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, true, true),
-            None
+            classify_steam_drm_stack(Some("steamclient64.dll"), &frames, true, true),
+            DrmCheckOutcome::Ambiguous
         );
     }
 
@@ -531,8 +617,8 @@ mod tests {
     fn steam_drm_native_64bit_unmapped_caller_is_drm() {
         let frames = [s("steamclient64.dll"), None];
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, false, true),
-            Some("code outside any module".to_owned())
+            classify_steam_drm_stack(Some("steamclient64.dll"), &frames, false, true),
+            DrmCheckOutcome::DrmOffender("code outside any module".to_owned())
         );
     }
 
@@ -540,12 +626,12 @@ mod tests {
     fn steam_drm_32bit_unmapped_caller_is_not_drm() {
         let frames = [s("steamclient.dll"), None];
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient.dll"), &frames, false, false),
-            None
+            classify_steam_drm_stack(Some("steamclient.dll"), &frames, false, false),
+            DrmCheckOutcome::Ambiguous
         );
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient.dll"), &frames, true, false),
-            None
+            classify_steam_drm_stack(Some("steamclient.dll"), &frames, true, false),
+            DrmCheckOutcome::Ambiguous
         );
     }
 
@@ -553,12 +639,12 @@ mod tests {
     fn steam_drm_pe_backed_stub_or_packer_triggers_on_native_and_wine() {
         let game_frames = [s("steamclient64.dll"), s("ntdll.dll"), s("game.exe")];
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient64.dll"), &game_frames, false, true),
-            Some("game.exe".to_owned())
+            classify_steam_drm_stack(Some("steamclient64.dll"), &game_frames, false, true),
+            DrmCheckOutcome::DrmOffender("game.exe".to_owned())
         );
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient64.dll"), &game_frames, true, true),
-            Some("game.exe".to_owned())
+            classify_steam_drm_stack(Some("steamclient64.dll"), &game_frames, true, true),
+            DrmCheckOutcome::DrmOffender("game.exe".to_owned())
         );
 
         let packer_frames = [
@@ -569,12 +655,12 @@ mod tests {
             s("game.exe"),
         ];
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient64.dll"), &packer_frames, false, true),
-            Some("packer.dll".to_owned())
+            classify_steam_drm_stack(Some("steamclient64.dll"), &packer_frames, false, true),
+            DrmCheckOutcome::DrmOffender("packer.dll".to_owned())
         );
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient64.dll"), &packer_frames, true, true),
-            Some("packer.dll".to_owned())
+            classify_steam_drm_stack(Some("steamclient64.dll"), &packer_frames, true, true),
+            DrmCheckOutcome::DrmOffender("packer.dll".to_owned())
         );
     }
 
@@ -582,12 +668,115 @@ mod tests {
     fn steam_drm_fexgame_exe_is_not_skipped_as_fex_bridge_dll() {
         let frames = [s("steamclient64.dll"), s("fexgame.exe")];
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, false, true),
-            Some("fexgame.exe".to_owned())
+            classify_steam_drm_stack(Some("steamclient64.dll"), &frames, false, true),
+            DrmCheckOutcome::DrmOffender("fexgame.exe".to_owned())
         );
         assert_eq!(
-            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, true, true),
-            Some("fexgame.exe".to_owned())
+            classify_steam_drm_stack(Some("steamclient64.dll"), &frames, true, true),
+            DrmCheckOutcome::DrmOffender("fexgame.exe".to_owned())
         );
+    }
+
+    #[test]
+    fn steam_drm_state_triggers_immediately_on_call_1_steamstub() {
+        let state = DrmCheckState::new();
+        assert!(!state.is_terminal());
+        let call1 = classify_steam_drm_stack(
+            Some("steamclient64.dll"),
+            &[s("steamclient64.dll"), s("ntdll.dll"), s("game.exe")],
+            true,
+            true,
+        );
+        assert_eq!(state.observe(call1), DrmCheckDecision::SendSteamDrm("game.exe".to_owned()));
+        assert!(state.is_terminal());
+        // Duplicate DRM calls do not emit a second Request::SteamDrm.
+        let call2 = classify_steam_drm_stack(
+            Some("steamclient64.dll"),
+            &[s("steamclient64.dll"), s("game.exe")],
+            true,
+            true,
+        );
+        assert_eq!(state.observe(call2), DrmCheckDecision::AlreadyDone);
+    }
+
+    #[test]
+    fn steam_drm_state_latches_on_steam_api_and_allows_unity_il2cpp_tail_call() {
+        // Exact Round 30 Odin 3 TUNIC (#553420) sequence:
+        // Call 1/2: steam_api64.dll on stack -> latches STEAM_API_SEEN.
+        // Call 3 (51 ms later): GameAssembly.dll tail-call removes steam_api64.dll from unwind.
+        let state = DrmCheckState::new();
+        let call1 = classify_steam_drm_stack(
+            Some("steamclient64.dll"),
+            &[
+                s("steamclient64.dll"),
+                s("ntdll.dll"),
+                s("steam_api64.dll"),
+                s("gameassembly.dll"),
+            ],
+            true,
+            true,
+        );
+        assert_eq!(state.observe(call1), DrmCheckDecision::LatchedSteamApi);
+        assert!(state.is_terminal());
+
+        let call3_tail = classify_steam_drm_stack(
+            Some("steamclient64.dll"),
+            &[
+                s("steamclient64.dll"),
+                s("ntdll.dll"),
+                s("gameassembly.dll"),
+                s("unityplayer.dll"),
+            ],
+            true,
+            true,
+        );
+        assert_eq!(state.observe(call3_tail), DrmCheckDecision::AlreadyDone);
+    }
+
+    #[test]
+    fn steam_drm_state_ambiguous_wine_unmapped_does_not_latch_before_packer() {
+        let state = DrmCheckState::new();
+        let call1 = classify_steam_drm_stack(
+            Some("steamclient64.dll"),
+            &[s("steamclient64.dll"), s("ntdll.dll"), s("libwow64fex.dll"), None],
+            true,
+            true,
+        );
+        assert_eq!(call1, DrmCheckOutcome::Ambiguous);
+        assert_eq!(state.observe(call1), DrmCheckDecision::IgnoreAmbiguous);
+        assert!(!state.is_terminal());
+
+        let call2 = classify_steam_drm_stack(
+            Some("steamclient64.dll"),
+            &[s("steamclient64.dll"), s("ntdll.dll"), s("packer.dll")],
+            true,
+            true,
+        );
+        assert_eq!(state.observe(call2), DrmCheckDecision::SendSteamDrm("packer.dll".to_owned()));
+        assert!(state.is_terminal());
+    }
+
+    #[test]
+    fn steam_drm_state_auxiliary_steam_dlls_do_not_latch_before_packer() {
+        for aux in ["lsteamclient.dll", "gameoverlayrenderer64.dll", "steamclient.dll"] {
+            let state = DrmCheckState::new();
+            let call1 = classify_steam_drm_stack(
+                Some("steamclient64.dll"),
+                &[s("steamclient64.dll"), s(aux), s("game.exe")],
+                true,
+                true,
+            );
+            assert_eq!(call1, DrmCheckOutcome::Ambiguous, "{aux} must stay Ambiguous");
+            assert_eq!(state.observe(call1), DrmCheckDecision::IgnoreAmbiguous);
+            assert!(!state.is_terminal(), "{aux} must never latch STEAM_API_SEEN");
+
+            let call2 = classify_steam_drm_stack(
+                Some("steamclient64.dll"),
+                &[s("steamclient64.dll"), s("packer.dll")],
+                true,
+                true,
+            );
+            assert_eq!(state.observe(call2), DrmCheckDecision::SendSteamDrm("packer.dll".to_owned()));
+        }
     }
 }
