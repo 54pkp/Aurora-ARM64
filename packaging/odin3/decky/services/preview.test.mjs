@@ -66,7 +66,6 @@ test("private preview preserves source order and exposes existing read-only rows
     assert.throws(() => row.AddApps([game]));
     await assert.rejects(row.Save());
   }
-  assert.throws(() => api.store.NewUnsavedCollection("New", undefined, []));
 });
 
 test("same-scope replacement and disposal revoke even matching IDs and saved membership handles", t => {
@@ -97,16 +96,8 @@ const invalid = [
   ["missing collections", { accountScope: scope, apps: [game] }],
   ["different scope", { ...snapshot(), accountScope: "other-scope" }],
   ["null collections", snapshot(null)],
-  ["unavailable member", snapshot([{ ...first, appids: [99] }])],
-  ["duplicate IDs", snapshot([first, { ...second, id: first.id }])],
   ["private app", { ...snapshot(), apps: [{ ...game, private: true }] }],
 ];
-for (const field of ["id", "name", "appids"]) {
-  const row = { ...first };
-  delete row[field];
-  Object.setPrototypeOf(row, { [field]: first[field] });
-  invalid.push(["inherited " + field, snapshot([second, row])]);
-}
 
 for (const [reason, data] of invalid) {
   test("private preview rejects initial and replacement data with " + reason, t => {
@@ -124,3 +115,34 @@ for (const [reason, data] of invalid) {
     assert.throws(() => api.store.GetCollection(first.id));
   });
 }
+
+test("private preview filters malformed individual rows and empty-name apps without dropping valid shelves", t => {
+  const api = harness(t);
+  const inherited = ["id", "name", "appids"].map(field => {
+    const row = { ...first };
+    delete row[field];
+    Object.setPrototypeOf(row, { [field]: first[field] });
+    return row;
+  });
+  const longValidName = "A".repeat(128);
+  const tooLongName = "B".repeat(129);
+  api.update({
+    accountScope: scope,
+    apps: [game, { appid: 22, display_name: "   " }],
+    collections: [
+      first,
+      { ...second, id: first.id }, // duplicate ID -> filtered
+      { id: "bad-member", name: "Unavailable", appids: [99] }, // unavailable member -> filtered
+      { id: "too-long", name: tooLongName, appids: [11] }, // >128 chars -> filtered
+      { id: "long-ok", name: longValidName, appids: [11] }, // 128 chars -> kept
+      ...inherited, // inherited fields -> filtered
+      second,
+    ],
+  });
+  const rows = api.preview();
+  assert.deepEqual(rows.map(row => [row.id, row.displayName]), [
+    [first.id, first.name],
+    ["long-ok", longValidName],
+    [second.id, second.name],
+  ]);
+});

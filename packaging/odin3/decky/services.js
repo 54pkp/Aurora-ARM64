@@ -23,6 +23,7 @@ export function installServices({context, router, send, on, off, toasts, changed
   const scope = Object.hasOwn(context, "accountScope") ? context.accountScope : undefined;
   const initialAccount = Object.hasOwn(context, "account") ? parseAccount(context.account) : undefined;
   let login = initialAccount;
+  let lockScreenActive = Boolean(context.lockScreenActive);
   const collections = createCollections(bridge, apps, scope, () => Boolean(login));
   let disposed = false, viewed, closePending = false;
   const undo = [];
@@ -129,7 +130,14 @@ export function installServices({context, router, send, on, off, toasts, changed
       async WaitForServicesInitialized() {
         if (!bridge.live) throw new Error("SteamUI unavailable");
       },
+      BFinishedInitBeforeLogin: () => true,
+      BFinishedInitStageOne: () => true,
     }),
+    securitystore: bridge.api("securitystore", Object.freeze({
+      IsLockScreenActive: () => lockScreenActive,
+      BIsLockScreenActive: () => lockScreenActive,
+      IsScreenLocked: () => lockScreenActive,
+    })),
     SteamUIStore: bridge.api("SteamUIStore", {
       ActiveWindowInstance: main, GetFocusedWindowInstance: () => main,
     }),
@@ -192,6 +200,7 @@ export function installServices({context, router, send, on, off, toasts, changed
     }
     bridge.localize(data);
     if (data.readOnly === true) bridge.restrict();
+    if ("lockScreenActive" in data) lockScreenActive = Boolean(data.lockScreenActive);
     if ("viewedAppId" in data) viewed = appId(data.viewedAppId);
     collections.update(data);
     apps.update(data);
@@ -227,6 +236,7 @@ export function installServices({context, router, send, on, off, toasts, changed
       if (disposed) return;
       disposed = true;
       login = undefined;
+      lockScreenActive = false;
       bridge.dispose();
       collections.dispose();
       apps.reset();
