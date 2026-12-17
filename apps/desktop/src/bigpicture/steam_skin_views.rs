@@ -1022,17 +1022,26 @@ pub(crate) fn paint_friend_section(
 ) {
     let s = clamp_scale(scale);
     let accent = layout.status.accent_color();
-    let chevron = if layout.collapsed { "▸" } else { "▾" };
-    let header_label = format!("{} {} ({})", chevron, layout.status.section_label(), entries.len());
+    let chevron_size = 9.0 * s;
+    let chevron_center = pos2(
+        layout.header_rect.left() + chevron_size * 0.5,
+        layout.header_rect.center().y,
+    );
+    paint::chevron_triangle(p, chevron_center, chevron_size, !layout.collapsed, accent);
+    let text_offset = chevron_size + 8.0 * s;
+    let header_label = format!("{} ({})", layout.status.section_label(), entries.len());
 
     paint::line(
         p,
-        layout.header_rect.left_center(),
+        pos2(
+            layout.header_rect.left() + text_offset,
+            layout.header_rect.center().y,
+        ),
         Align2::LEFT_CENTER,
         &header_label,
         w::font_bold(15.0 * s),
         accent,
-        layout.header_rect.width(),
+        (layout.header_rect.width() - text_offset).max(1.0),
     );
 
     if layout.collapsed {
@@ -1391,11 +1400,14 @@ pub(crate) fn paint_filter_dropdown_pill(
         paint_focus_glow_ring(p, rect, rect.height() * 0.5, s);
     }
 
-    let arrow = if filter.dropdown_open { "▴" } else { "▾" };
     let label = match &filter.selected_game {
-        Some(game) => format!("{game} ({})  {arrow}", filter.total_matching),
-        None => format!("全部游戏 ({})  {arrow}", filter.total_matching),
+        Some(game) => format!("{game} ({})", filter.total_matching),
+        None => format!("全部游戏 ({})", filter.total_matching),
     };
+    let arrow_size = 8.5 * s;
+    let arrow_right_pad = 14.0 * s;
+    let arrow_center = pos2(rect.right() - arrow_right_pad - arrow_size * 0.5, rect.center().y);
+    let text_max_w = (rect.width() - 28.0 * s - arrow_size - 8.0 * s).max(1.0);
     paint::line(
         p,
         pos2(rect.left() + 14.0 * s, rect.center().y),
@@ -1403,8 +1415,13 @@ pub(crate) fn paint_filter_dropdown_pill(
         &label,
         w::font_semibold(14.5 * s),
         STEAM_TEXT_PRIMARY,
-        (rect.width() - 28.0 * s).max(1.0),
+        text_max_w,
     );
+    if filter.dropdown_open {
+        paint::chevron_triangle_up(p, arrow_center, arrow_size, STEAM_TEXT_PRIMARY);
+    } else {
+        paint::chevron_triangle(p, arrow_center, arrow_size, true, STEAM_TEXT_PRIMARY);
+    }
 }
 
 /// Paint one 16:9 media thumbnail tile with white focus glow ring and local-only badge.
@@ -1976,5 +1993,58 @@ mod tests {
         assert_eq!(STEAM_DOWNLOAD_DISK_GREEN, Color32::from_rgb(0x59, 0xbf, 0x40));
         assert_eq!(STEAM_FOCUS_RING, Color32::from_rgb(0xff, 0xff, 0xff));
         assert_eq!(LOCAL_ONLY_BADGE_TEXT, "仅本地");
+    }
+
+    #[test]
+    fn friend_section_and_filter_pill_paint_vector_chevrons_without_tofu_glyphs() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 400.0));
+        let collapsed_sec = FriendSectionLayout {
+            status: FriendStatus::Online,
+            collapsed: true,
+            header_rect: Rect::from_min_size(pos2(20.0, 20.0), vec2(320.0, 36.0)),
+            rows: Vec::new(),
+        };
+        let expanded_sec = FriendSectionLayout {
+            status: FriendStatus::InGame,
+            collapsed: false,
+            header_rect: Rect::from_min_size(pos2(20.0, 70.0), vec2(320.0, 36.0)),
+            rows: Vec::new(),
+        };
+        let pill_rect = Rect::from_min_size(pos2(20.0, 130.0), vec2(260.0, 38.0));
+        let closed_filter = MediaFilterState {
+            selected_game: None,
+            dropdown_open: false,
+            total_matching: 4,
+        };
+        let open_filter = MediaFilterState {
+            selected_game: Some("TUNIC".into()),
+            dropdown_open: true,
+            total_matching: 2,
+        };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_friend_section(ui.painter(), &collapsed_sec, &[], false, None, 1.0);
+            paint_friend_section(ui.painter(), &expanded_sec, &[], false, None, 1.0);
+            paint_filter_dropdown_pill(ui.painter(), pill_rect, &closed_filter, false, 1.0);
+            paint_filter_dropdown_pill(ui.painter(), pill_rect, &open_filter, true, 1.0);
+        });
+        out.textures_delta.clear();
+
+        let triangles = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.points.len() == 3))
+            .count();
+        assert_eq!(triangles, 4, "all 4 chevron/dropdown indicators must be vector triangles");
+
+        for shape in &out.shapes {
+            if let egui::Shape::Text(t) = &shape.shape {
+                let txt = t.galley.job.text.as_str();
+                assert!(
+                    !txt.contains('▸') && !txt.contains('▾') && !txt.contains('▴'),
+                    "painted text must not contain missing-glyph triangle characters: {txt:?}"
+                );
+            }
+        }
     }
 }

@@ -151,14 +151,14 @@ pub fn paint_vertical_gradient(painter: &Painter, rect: Rect, top: Color32, bott
     painter.add(mesh);
 }
 
-/// Paint the SteamOS / Steam Deck Game Mode focus ring: a crisp `2.5px` white
-/// border paired with a subtle outer halo glow.
+/// Paint the SteamOS / Steam Deck Game Mode focus ring: a single crisp `2.5px`
+/// white border paired with a subtle outer drop-glow shadow.
 pub fn paint_steam_focus_ring(painter: &Painter, rect: Rect, rounding: f32, strength: f32) {
     let s = strength.clamp(0.0, 1.0);
     if s <= 0.01 || !rect.is_positive() {
         return;
     }
-    // Subtle outer halo (soft drop-glow + translucent outer ring).
+    // Subtle outer drop-glow shadow (no second rect_stroke that could look like a double border).
     let halo_shadow = Shadow {
         offset: [0, 0],
         blur: 18,
@@ -167,22 +167,12 @@ pub fn paint_steam_focus_ring(painter: &Painter, rect: Rect, rounding: f32, stre
     };
     painter.add(halo_shadow.as_shape(rect, radius(rounding)));
 
-    let halo_expand = 3.0;
-    painter.rect_stroke(
-        rect.expand(halo_expand),
-        radius(rounding + halo_expand),
-        Stroke::new(
-            2.0,
-            Color32::from_rgba_unmultiplied(255, 255, 255, (64.0 * s) as u8),
-        ),
-        StrokeKind::Outside,
-    );
-
-    // Primary crisp 2.5px white SteamOS focus ring.
+    // Single primary crisp 2.5px white SteamOS focus frame.
+    let ring_width = FOCUS_RING_WIDTH + 0.5;
     painter.rect_stroke(
         rect.expand(1.0),
         radius(rounding + 1.0),
-        Stroke::new(FOCUS_RING_WIDTH, STEAM_TEXT_PRIMARY.gamma_multiply(s)),
+        Stroke::new(ring_width, STEAM_TEXT_PRIMARY.gamma_multiply(s)),
         StrokeKind::Outside,
     );
 }
@@ -708,8 +698,14 @@ pub struct LibraryGridItemState<'a> {
 /// and `20px` column gaps (`~220.8px` card width).
 pub fn responsive_library_columns(content_width: f32, col_gap: f32, ui_scale: f32) -> usize {
     let s = ui_scale.max(0.5);
-    let target_card_w = 220.0 * s;
     let gap = col_gap.max(4.0);
+    let mut target_card_w = 220.0 * s;
+    // On wide high-PPI surfaces (e.g. 1920x1080 with Big Picture scale s ~= 2.07),
+    // cap target_card_w so >= 5 columns fit cleanly instead of collapsing to 4.
+    if content_width >= 960.0 {
+        let max_five_col_card = ((content_width - gap * 4.0) / 5.0).max(120.0);
+        target_card_w = target_card_w.min(max_five_col_card);
+    }
     let raw = ((content_width.max(target_card_w) + gap) / (target_card_w + gap)).round() as usize;
     raw.clamp(2, 8)
 }
@@ -1617,5 +1613,56 @@ mod tests {
         assert_eq!(single_grid.cells.len(), 1);
         assert!(is_positive_rect(single_grid.cells[0].base_rect));
         assert!(is_positive_rect(single_grid.cells[0].focused_rect));
+    }
+
+    #[test]
+    fn odin3_1080p_high_ppi_scale_produces_five_library_columns() {
+        // Odin 3 1920x1080 with Big Picture effective scale s ~= 2.07 and tighter 3.5% side pad.
+        let view_w = 1920.0_f32;
+        let lib_pad = (99.4_f32).min(view_w * 0.035).max(24.0);
+        let content_w = view_w - 2.0 * lib_pad;
+        let grid_scale = (view_w / 1280.0).max(0.5);
+        assert_eq!(
+            responsive_library_columns(content_w, 18.0 * grid_scale, grid_scale),
+            5,
+            "1920x1080 normalized grid_scale must yield 5 columns"
+        );
+        // Even if called directly with Odin 3 raw s = 2.07, wide content_w >= 960 still yields 5 columns.
+        assert_eq!(
+            responsive_library_columns(content_w, 18.0 * 2.07, 2.07),
+            5,
+            "1920x1080 at raw s=2.07 must not collapse to 4 columns"
+        );
+        // Standard 1280x720 at s = 1.0 stays 5 columns.
+        let pad_720 = (48.0_f32).min(1280.0 * 0.035).max(24.0);
+        assert_eq!(
+            responsive_library_columns(1280.0 - 2.0 * pad_720, 18.0, 1.0),
+            5,
+            "1280x720 at s=1.0 must yield 5 columns"
+        );
+        // Narrow viewport (< 960px) still adapts below 5 columns.
+        assert_eq!(responsive_library_columns(640.0, 16.0, 1.0), 3);
+    }
+
+    #[test]
+    fn paint_steam_focus_ring_emits_single_white_frame_stroke() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 300.0));
+        let card = Rect::from_min_size(pos2(60.0, 60.0), vec2(180.0, 220.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_steam_focus_ring(ui.painter(), card, 2.0, 1.0);
+        });
+        out.textures_delta.clear();
+        let strokes: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some((r.stroke.width, r.stroke.color)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strokes.len(), 1, "must draw exactly one crisp white focus stroke");
+        assert!((strokes[0].0 - (FOCUS_RING_WIDTH + 0.5)).abs() < 1e-4);
+        assert_eq!(strokes[0].1, STEAM_TEXT_PRIMARY);
     }
 }

@@ -858,6 +858,9 @@ fn home_steam_skin(
             bp.preferred = Some(focus_id);
         }
         let hit = bp.focus.item(ui, focus_id, card.base_rect, clip, Place::Page);
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
         if card.base_rect.right() > clip.left() - 60.0 * s && card.base_rect.left() < clip.right() + 60.0 * s {
             let hero_u = art::hero(id);
             let header_u = art::header(id);
@@ -1831,8 +1834,14 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
     use super::LibraryFilter;
 
     let s = f.s;
-    let left = f.view.left() + f.pad;
-    let right = f.view.right() - f.pad;
+    let steam_skin = is_steam_skin(ui.ctx());
+    let lib_pad = if steam_skin {
+        f.pad.min(f.view.width() * 0.035).max(24.0)
+    } else {
+        f.pad
+    };
+    let left = f.view.left() + lib_pad;
+    let right = f.view.right() - lib_pad;
     let mut y = top + 16.0 * s;
 
     // Reset filter from preference when Settings → Library changed it.
@@ -1902,7 +1911,6 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
         bp.library_filter = Some(LibraryFilter::All);
         LibraryFilter::All
     };
-    let steam_skin = is_steam_skin(ui.ctx());
     if steam_skin {
         let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * s)));
         ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, super::steam_skin_library::STEAM_VIEWPORT_BG);
@@ -2009,6 +2017,7 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
             let rect = Rect::from_min_size(pos2(tx, y), vec2(tab_w, bar_h));
             let hit = bp.focus.item(ui, tab_id, rect, clip, Place::Page);
             if hit.focused {
+                bp.focus.hide_ring();
                 p.rect_filled(rect, paint::radius(2.0), ssl::STEAM_ELEVATED_FOCUSED);
                 ssl::paint_steam_focus_ring(&p, rect, 2.0, 1.0);
             } else if active {
@@ -2281,9 +2290,10 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
     }
     let width = right - left;
     let (tile, gap, row_h, cols) = if steam_skin {
-        let col_gap = 18.0 * s;
-        let row_gap = 20.0 * s;
-        let cols = super::steam_skin_library::responsive_library_columns(width, col_gap, s);
+        let grid_scale = (f.view.width() / 1280.0).max(0.5);
+        let col_gap = 18.0 * grid_scale;
+        let row_gap = 20.0 * grid_scale;
+        let cols = super::steam_skin_library::responsive_library_columns(width, col_gap, grid_scale);
         let card_w = ((width - col_gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(40.0);
         let card_h = card_w / super::steam_skin_library::CAPSULE_PORTRAIT_RATIO;
         (vec2(card_w, card_h), col_gap, card_h + row_gap, cols)
@@ -2426,6 +2436,7 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                 );
                 ssl::paint_library_grid_cell(ui, &cell, &item, cell_focus_t, 2.0);
                 if hit.focused {
+                    bp.focus.hide_ring();
                     bp.bg_want = Some(id);
                 }
             } else {
@@ -4433,7 +4444,14 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
     let mut y = top + 16.0 * s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
     if steam_skin {
+        use super::steam_skin_library as ssl;
         use super::steam_skin_store_extra as ssse;
+        enum SteamMarketStatus<'a> {
+            Ready,
+            Loading(&'a str),
+            Error(&'a str, &'a str),
+            Empty(&'a str),
+        }
         // Build read-only price-history sparkline points & listing rows for the active tab.
         let mut price_points: Vec<ssse::MarketPricePoint> = Vec::new();
         let mut currency_symbol = "$".to_string();
@@ -4452,25 +4470,41 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
             }
         }
         let mut row_owned: Vec<(String, String, String, bool)> = Vec::new();
-        match tab {
-            MarketTab::BuyOrders => {
-                if let Some(Ok(data)) = &f.app.state.my_listings {
+        let status = match tab {
+            MarketTab::BuyOrders => match &f.app.state.my_listings {
+                None => SteamMarketStatus::Loading(t!("Loading your listings…")),
+                Some(Err(err)) => SteamMarketStatus::Error(t!("Couldn't load your listings"), err.as_str()),
+                Some(Ok(data)) => {
                     for order in data.buy_orders.iter().take(8) {
                         let (title, price) = market_buy_order_summary(order);
                         row_owned.push((title, price, t!("Buy orders").to_string(), true));
                     }
+                    if row_owned.is_empty() {
+                        SteamMarketStatus::Empty(t!("No buy orders right now"))
+                    } else {
+                        SteamMarketStatus::Ready
+                    }
                 }
-            }
-            MarketTab::History => {
-                if let Some(Ok(history)) = &f.app.state.market_history {
+            },
+            MarketTab::History => match &f.app.state.market_history {
+                None => SteamMarketStatus::Loading(t!("Loading…")),
+                Some(Err(err)) => SteamMarketStatus::Error(t!("Couldn't load your market history"), err.as_str()),
+                Some(Ok(history)) => {
                     for entry in history.entries.iter().take(8) {
                         let (title, price) = market_history_summary(entry);
                         row_owned.push((title, price, market_history_kind_label(entry.kind).to_string(), false));
                     }
+                    if row_owned.is_empty() {
+                        SteamMarketStatus::Empty(t!("No market history yet"))
+                    } else {
+                        SteamMarketStatus::Ready
+                    }
                 }
-            }
-            MarketTab::Listings => {
-                if let Some(Ok(data)) = &f.app.state.my_listings {
+            },
+            MarketTab::Listings => match &f.app.state.my_listings {
+                None => SteamMarketStatus::Loading(t!("Loading your listings…")),
+                Some(Err(err)) => SteamMarketStatus::Error(t!("Couldn't load your listings"), err.as_str()),
+                Some(Ok(data)) => {
                     for l in data.listings.iter().take(8) {
                         let price = if l.amount > 1 && l.buyer_pays > 0 {
                             format!("{} × {}", l.amount, market_money(l.buyer_pays, l.currency))
@@ -4479,9 +4513,14 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                         };
                         row_owned.push((l.name.clone(), price, t!("On sale").to_string(), true));
                     }
+                    if row_owned.is_empty() {
+                        SteamMarketStatus::Empty(t!("Nothing on the market"))
+                    } else {
+                        SteamMarketStatus::Ready
+                    }
                 }
-            }
-        }
+            },
+        };
         let vp = Rect::from_min_size(pos2(f.view.left(), y), vec2(f.view.width(), f.view.height().max(540.0 * s)));
         let layout = ssse::compute_market_layout(vp, s, row_owned.len());
         let active_ssse_tab = match tab {
@@ -4532,14 +4571,93 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
             rows: &row_specs,
         };
         let _ = ssse::paint_market_view(ui.painter(), &layout, &view_spec, s);
-        let _ = ssse::paint_market_sparkline(
-            ui.painter(),
-            layout.sparkline_card_rect,
-            layout.sparkline_plot_rect,
-            &price_points,
-            &currency_symbol,
-            s,
-        );
+
+        // Right-aligned Refresh trigger in the Steam Market tab strip.
+        if !f.app.demo && f.app.state.online() {
+            let refresh_label = format!("{}  {}", icons::REFRESH, t!("Refresh"));
+            let refresh_font = w::font_semibold(14.5 * s);
+            let avail_w = (layout.tab_strip_rect.right() - layout.tab_rects[1].right() - 12.0 * s).max(0.0);
+            let desired_w = (paint::text_width(ui.painter(), &refresh_label, refresh_font.clone()) + 28.0 * s).min(avail_w);
+            if desired_w >= 80.0 * s && layout.tab_strip_rect.height() > 1.0 {
+                let refresh_rect = Rect::from_min_max(
+                    pos2(layout.tab_strip_rect.right() - desired_w, layout.tab_strip_rect.top()),
+                    layout.tab_strip_rect.max,
+                );
+                let hit_ref = bp.focus.item(ui, Id::unique("bp-market-refresh"), refresh_rect, clip, Place::Page);
+                let rr = paint::radius(6.0 * s);
+                let fill = if hit_ref.focused { ssl::STEAM_ELEVATED_FOCUSED } else { ssl::STEAM_ELEVATED };
+                ui.painter().rect_filled(refresh_rect, rr, fill);
+                ui.painter().rect_stroke(
+                    refresh_rect,
+                    rr,
+                    egui::Stroke::new(1.0 * s, ssl::STEAM_BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                if hit_ref.focused {
+                    bp.focus.hide_ring();
+                    ssl::paint_steam_focus_ring(ui.painter(), refresh_rect, 6.0 * s, 1.0);
+                }
+                paint::line(
+                    ui.painter(),
+                    refresh_rect.center(),
+                    Align2::CENTER_CENTER,
+                    &refresh_label,
+                    refresh_font,
+                    ssl::STEAM_TEXT_PRIMARY,
+                    (refresh_rect.width() - 12.0 * s).max(1.0),
+                );
+                if hit_ref.activated {
+                    f.app.client.send(Command::LoadMyListings);
+                    f.app.client.send(Command::LoadMarketHistory);
+                }
+            }
+        }
+
+        // Surface loading, error, or empty feedback inside the rows container.
+        if layout.rows_container_rect.is_positive() {
+            let box_rect = layout.rows_container_rect;
+            let text_left = box_rect.left() + 12.0 * s;
+            let text_w = (box_rect.width() - 24.0 * s).max(40.0);
+            let text_top = box_rect.top() + 14.0 * s;
+            match status {
+                SteamMarketStatus::Ready => {}
+                SteamMarketStatus::Loading(msg) | SteamMarketStatus::Empty(msg) => {
+                    let _ = paint::wrapped(
+                        ui.painter(),
+                        pos2(text_left, text_top),
+                        msg,
+                        w::font(17.0 * s),
+                        ssl::STEAM_TEXT_SECONDARY,
+                        text_w,
+                        3,
+                    );
+                }
+                SteamMarketStatus::Error(heading_text, err) => {
+                    let err_head = paint::wrapped(
+                        ui.painter(),
+                        pos2(text_left, text_top),
+                        heading_text,
+                        w::font_semibold(18.0 * s),
+                        ssl::STEAM_TEXT_PRIMARY,
+                        text_w,
+                        2,
+                    );
+                    let detail = i18n::tr_dyn(err);
+                    if !detail.is_empty() {
+                        let _ = paint::wrapped(
+                            ui.painter(),
+                            pos2(text_left, err_head.bottom() + 8.0 * s),
+                            &detail,
+                            w::font(15.0 * s),
+                            ssl::STEAM_TEXT_MUTED,
+                            text_w,
+                            4,
+                        );
+                    }
+                }
+            }
+        }
+
         return layout.panel.bottom() - top + 24.0 * s;
     }
     heading(ui, f, &mut y, t!("Community Market"));
@@ -5935,6 +6053,9 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 }
                 cancel_activated = cancel_hit.activated;
             }
+            if focused_btn.is_some() {
+                bp.focus.hide_ring();
+            }
             ssv::paint_active_download_hero(&p, &hero_layout, &active_view, focused_btn, s);
             let _ = w::paint_cover(ui, hero_layout.art_rect, &art::header(id), paint::radius(6.0 * s));
             if pause_activated {
@@ -6516,6 +6637,9 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let header_h = (48.0 * s).max(44.0);
             let header_rect = Rect::from_min_size(pos2(left, y), vec2(width, header_h));
             let header_hit = bp.focus.item(ui, header_id, header_rect, clip, Place::Page);
+            if header_hit.focused {
+                bp.focus.hide_ring();
+            }
             if header_hit.activated {
                 toggle_friend_group(bp, section.group);
                 ui.ctx().request_repaint();
@@ -6554,6 +6678,7 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                         bp.open(Page::Friend(fr.steam_id), f.now);
                     }
                     if hit.focused {
+                        bp.focus.hide_ring();
                         focused_row = Some(k);
                         if let Some(g) = fr.game_app_id {
                             bp.bg_want = Some(g);
@@ -6621,8 +6746,7 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
             continue;
         }
-        let chevron = if collapsed { "▸" } else { "▾" };
-        let header_label = format!("{chevron}  {} ({})", section.group.label(), section.members.len());
+        let header_label = format!("{} ({})", section.group.label(), section.members.len());
         let header_rect = Rect::from_min_size(pos2(left, y), vec2(width, 52.0 * s));
         let header_hit = bp.focus.item(ui, header_id, header_rect, clip, Place::Page);
         if header_hit.activated {
@@ -6637,14 +6761,18 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             };
             let bg = w::mix(Color32::from_black_alpha(64), Color32::from_white_alpha(22), header_hit.glow);
             ui.painter().rect_filled(header_rect, paint::radius(10.0 * s), bg);
+            let chevron_size = 11.0 * s;
+            let chevron_center = pos2(header_rect.left() + 18.0 * s + chevron_size * 0.5, header_rect.center().y);
+            paint::chevron_triangle(ui.painter(), chevron_center, chevron_size, !collapsed, accent);
+            let text_left = header_rect.left() + 18.0 * s + chevron_size + 10.0 * s;
             paint::line(
                 ui.painter(),
-                pos2(header_rect.left() + 18.0 * s, header_rect.center().y),
+                pos2(text_left, header_rect.center().y),
                 Align2::LEFT_CENTER,
                 &header_label,
                 w::font_semibold(21.0 * s),
                 accent,
-                (header_rect.width() - 36.0 * s).max(1.0),
+                (header_rect.right() - text_left - 18.0 * s).max(1.0),
             );
             if header_hit.focused {
                 bp.focus.ring_around(header_rect, 10.0 * s);

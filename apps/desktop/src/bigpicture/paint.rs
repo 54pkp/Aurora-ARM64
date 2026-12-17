@@ -560,6 +560,57 @@ pub fn glyph(p: &Painter, t: &Theme, left_center: Pos2, label: &str, round: bool
     rect
 }
 
+/// Vertices for a crisp vector chevron triangle centered at `center`.
+///
+/// When `expanded` is `true`, points downward (`▾`); when `false`, points right (`▸`).
+pub fn chevron_triangle_points(center: Pos2, size: f32, expanded: bool) -> [Pos2; 3] {
+    let half = size * 0.5;
+    let depth = size * 0.36;
+    if expanded {
+        [
+            pos2(center.x - half, center.y - depth),
+            pos2(center.x + half, center.y - depth),
+            pos2(center.x, center.y + half),
+        ]
+    } else {
+        [
+            pos2(center.x - depth, center.y - half),
+            pos2(center.x + half, center.y),
+            pos2(center.x - depth, center.y + half),
+        ]
+    }
+}
+
+/// Vertices for an upward-pointing vector chevron triangle (`▴`) centered at `center`.
+pub fn chevron_triangle_up_points(center: Pos2, size: f32) -> [Pos2; 3] {
+    let half = size * 0.5;
+    let depth = size * 0.36;
+    [
+        pos2(center.x, center.y - half),
+        pos2(center.x + half, center.y + depth),
+        pos2(center.x - half, center.y + depth),
+    ]
+}
+
+/// Paint a crisp vector chevron triangle using `egui::Shape::convex_polygon`,
+/// avoiding missing-glyph tofu boxes (`☒`) for Unicode `▸`/`▾` on handheld fonts.
+pub fn chevron_triangle(p: &Painter, center: Pos2, size: f32, expanded: bool, color: Color32) {
+    if !size.is_finite() || size <= 0.0 || color.a() == 0 {
+        return;
+    }
+    let pts = chevron_triangle_points(center, size, expanded);
+    p.add(egui::Shape::convex_polygon(pts.to_vec(), color, Stroke::NONE));
+}
+
+/// Paint an upward-pointing vector chevron triangle (`▴`) for open dropdown triggers.
+pub fn chevron_triangle_up(p: &Painter, center: Pos2, size: f32, color: Color32) {
+    if !size.is_finite() || size <= 0.0 || color.a() == 0 {
+        return;
+    }
+    let pts = chevron_triangle_up_points(center, size);
+    p.add(egui::Shape::convex_polygon(pts.to_vec(), color, Stroke::NONE));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,5 +727,46 @@ mod tests {
         out.textures_delta.clear();
         let meshes = out.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
         assert_eq!(meshes, 0);
+    }
+
+    #[test]
+    fn chevron_triangle_points_oriented_and_renders_convex_polygon() {
+        let center = pos2(100.0, 50.0);
+        let collapsed = chevron_triangle_points(center, 12.0, false);
+        // Right-pointing: tip is strictly to the right of the vertical base.
+        assert!(collapsed[1].x > collapsed[0].x);
+        assert!((collapsed[0].x - collapsed[2].x).abs() < 1e-4);
+        assert!(collapsed[0].y < collapsed[1].y && collapsed[1].y < collapsed[2].y);
+
+        let expanded = chevron_triangle_points(center, 12.0, true);
+        // Down-pointing: tip is strictly below the horizontal base.
+        assert!(expanded[2].y > expanded[0].y);
+        assert!((expanded[0].y - expanded[1].y).abs() < 1e-4);
+        assert!(expanded[0].x < expanded[2].x && expanded[2].x < expanded[1].x);
+
+        let up = chevron_triangle_up_points(center, 12.0);
+        // Up-pointing: tip is strictly above the horizontal base.
+        assert!(up[0].y < up[1].y);
+        assert!((up[1].y - up[2].y).abs() < 1e-4);
+        assert!(up[2].x < up[0].x && up[0].x < up[1].x);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            chevron_triangle(ui.painter(), center, 12.0, false, Color32::WHITE);
+            chevron_triangle(ui.painter(), center, 12.0, true, Color32::WHITE);
+            chevron_triangle_up(ui.painter(), center, 12.0, Color32::WHITE);
+            // Degenerate / transparent calls must be ignored.
+            chevron_triangle(ui.painter(), center, 0.0, false, Color32::WHITE);
+            chevron_triangle(ui.painter(), center, f32::NAN, true, Color32::WHITE);
+            chevron_triangle_up(ui.painter(), center, 12.0, Color32::TRANSPARENT);
+        });
+        out.textures_delta.clear();
+        let triangles = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.points.len() == 3))
+            .count();
+        assert_eq!(triangles, 3);
     }
 }
