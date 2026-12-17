@@ -88,6 +88,21 @@ impl PanelCalibrationStatus {
     pub(crate) const fn has_saved_overrides(&self) -> bool {
         self.saved_120.is_some() || self.saved_60.is_some()
     }
+
+    /// Format effective 120Hz/60Hz frame-length calibration values for UI display.
+    ///
+    /// Resolves `saved` overrides ahead of `live` values and never emits raw Rust
+    /// `Debug` strings (`Some(...)` / `None`).
+    pub(crate) fn format_timing_summary(&self) -> Option<String> {
+        let v120 = self.saved_120.or(self.live_120);
+        let v60 = self.saved_60.or(self.live_60);
+        match (v120, v60) {
+            (Some(a), Some(b)) => Some(format!("120Hz {a} / 60Hz {b}")),
+            (Some(a), None) => Some(format!("120Hz {a}")),
+            (None, Some(b)) => Some(format!("60Hz {b}")),
+            (None, None) => None,
+        }
+    }
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -717,6 +732,73 @@ mod tests {
         assert!(PanelCalibrationStatus::parse_json("").is_err());
         assert!(PanelCalibrationStatus::parse_json("[]").is_err());
         assert!(PanelCalibrationStatus::parse_json("{not json").is_err());
+    }
+
+    #[test]
+    fn format_timing_summary_handles_factory_saved_partial_and_empty_states() {
+        let factory = PanelCalibrationStatus {
+            supported: true,
+            saved_120: None,
+            saved_60: None,
+            live_120: Some(56),
+            live_60: Some(2006),
+        };
+        let factory_summary = factory
+            .format_timing_summary()
+            .expect("factory timing summary");
+        assert_eq!(factory_summary, "120Hz 56 / 60Hz 2006");
+        assert!(!factory_summary.contains("Some(") && !factory_summary.contains("None"));
+
+        let saved_override = PanelCalibrationStatus {
+            supported: true,
+            saved_120: Some(60),
+            saved_60: Some(2012),
+            live_120: Some(56),
+            live_60: Some(2006),
+        };
+        assert_eq!(
+            saved_override.format_timing_summary().as_deref(),
+            Some("120Hz 60 / 60Hz 2012")
+        );
+
+        let mixed_override = PanelCalibrationStatus {
+            supported: true,
+            saved_120: Some(58),
+            saved_60: None,
+            live_120: Some(56),
+            live_60: Some(2006),
+        };
+        assert_eq!(
+            mixed_override.format_timing_summary().as_deref(),
+            Some("120Hz 58 / 60Hz 2006")
+        );
+
+        let only_120 = PanelCalibrationStatus {
+            supported: true,
+            saved_120: None,
+            saved_60: None,
+            live_120: Some(56),
+            live_60: None,
+        };
+        assert_eq!(only_120.format_timing_summary().as_deref(), Some("120Hz 56"));
+
+        let only_60 = PanelCalibrationStatus {
+            supported: true,
+            saved_120: None,
+            saved_60: Some(2006),
+            live_120: None,
+            live_60: None,
+        };
+        assert_eq!(only_60.format_timing_summary().as_deref(), Some("60Hz 2006"));
+
+        let all_none = PanelCalibrationStatus {
+            supported: true,
+            saved_120: None,
+            saved_60: None,
+            live_120: None,
+            live_60: None,
+        };
+        assert_eq!(all_none.format_timing_summary(), None);
     }
 
     #[test]

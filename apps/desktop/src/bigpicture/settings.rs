@@ -1130,6 +1130,17 @@ fn recording_quality_label(quality: recording::RecordingQuality) -> &'static str
     }
 }
 
+fn dock_scaling_label(scaling: dock_profile::ScalingMode) -> &'static str {
+    match scaling {
+        dock_profile::ScalingMode::Auto => bi("Auto", "自动"),
+        dock_profile::ScalingMode::Integer => bi("Integer", "整数缩放"),
+        dock_profile::ScalingMode::Fit => bi("Fit", "适应屏幕"),
+        dock_profile::ScalingMode::Fill => bi("Fill", "填充屏幕"),
+        dock_profile::ScalingMode::Stretch => bi("Stretch", "拉伸"),
+        dock_profile::ScalingMode::Native => bi("Native", "原生"),
+    }
+}
+
 /// Step through a list by `delta`: `-1` clamps at 0, `+1` wraps on A (or steps forward).
 pub(crate) fn step_index(len: usize, current: usize, delta: i32, wrap_forward: bool) -> usize {
     if len == 0 {
@@ -3867,23 +3878,23 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 .unwrap_or(0);
             let dock_summary = match &plan.mode_state {
                 dock_profile::DockMode::Handheld => format!(
-                    "{} · {} ({}×{}@{}Hz) · {:?} · {}",
+                    "{} · {} ({}×{}@{}Hz) · {} · {}",
                     bi("Handheld", "掌机模式"),
                     plan.connector_id,
                     plan.display_mode.width,
                     plan.display_mode.height,
                     plan.display_mode.refresh_hz,
-                    plan.scaling,
+                    dock_scaling_label(plan.scaling),
                     if plan.auto_hdr_preserved { "Auto-HDR" } else { "SDR" },
                 ),
                 dock_profile::DockMode::Docked { connector_id, .. } => format!(
-                    "{} · {} ({}×{}@{}Hz) · {:?} · {}",
+                    "{} · {} ({}×{}@{}Hz) · {} · {}",
                     bi("Docked External", "底座外接显示"),
                     connector_id,
                     plan.display_mode.width,
                     plan.display_mode.height,
                     plan.display_mode.refresh_hz,
-                    plan.scaling,
+                    dock_scaling_label(plan.scaling),
                     plan.audio_sink,
                 ),
             };
@@ -3896,16 +3907,17 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             bp.settings.panel_refresh_rate = Some(refresh_rate);
             let is_120hz = refresh_rate == panel_refresh::OdinRefreshRate::Hz120;
             let cal_status_text = match bp.settings.panel_cal_cache.as_ref().and_then(|(_, c)| c.as_ref()) {
-                Some(st) if st.supported => format!(
-                    "{} · 120Hz={:?} / 60Hz={:?}",
-                    if st.has_saved_overrides() {
+                Some(st) if st.supported => {
+                    let prefix = if st.has_saved_overrides() {
                         bi("Calibrated", "已校准")
                     } else {
                         bi("Factory default", "出厂默认")
-                    },
-                    st.live_120,
-                    st.live_60
-                ),
+                    };
+                    match st.format_timing_summary() {
+                        Some(timing) => format!("{prefix} · {timing}"),
+                        None => prefix.to_string(),
+                    }
+                }
                 _ => bi("Read-only · Standard panel timing", "只读 · 标准面板时序").to_string(),
             };
             let acc_labels = accessibility::AccessibilityLabels::for_lang(i18n::language());
@@ -4224,7 +4236,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         "Saved per display profile in dock-profiles.json (DSI-1 DPMS is never toggled).",
                         "按显示器配置保存到 dock-profiles.json（永不切换 DSI-1 DPMS）。",
                     ),
-                    format!("{:?}", plan.scaling),
+                    dock_scaling_label(plan.scaling).to_string(),
                     dock_scale_idx == 0,
                     dock_scale_idx + 1 >= dock_profile::ScalingMode::ALL.len(),
                     step_act(|bp, _, _, delta| {
@@ -5487,14 +5499,15 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             out
         }
         GAME_RECORDING => {
-            let (cfg, unavailable) = {
+            let (cfg, unavailable_reason) = {
                 let mgr = recording::RecordingManager::global()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                (
-                    mgr.config().clone(),
-                    matches!(mgr.state(), recording::RecordingState::Unavailable { .. }),
-                )
+                let unavailable_reason = match mgr.state() {
+                    recording::RecordingState::Unavailable { reason } => Some(reason),
+                    _ => None,
+                };
+                (mgr.config().clone(), unavailable_reason)
             };
             let mode_idx = RECORDING_MODES
                 .iter()
@@ -5510,10 +5523,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             let storage_frac = f32::from(storage_gb.saturating_sub(1)) / 63.0;
 
             let mut out = Vec::new();
-            if unavailable {
+            if let Some(reason) = unavailable_reason {
                 out.push(Row::Info {
                     label: t!("Game Recording").into(),
-                    value: t!("Recording backend unavailable on this device").into(),
+                    value: reason.into(),
                 });
             }
             out.extend([
@@ -7690,5 +7703,16 @@ mod tests {
             settings.active_color_pass_plan(&ctx, "12:00"),
             color_pass::ColorPassPlan::BypassedForHdr
         );
+    }
+
+    #[test]
+    fn dock_scaling_label_covers_all_variants() {
+        let mut seen = std::collections::HashSet::new();
+        for mode in dock_profile::ScalingMode::ALL {
+            let label = dock_scaling_label(mode);
+            assert!(!label.is_empty());
+            assert!(seen.insert(label), "duplicate scaling label: {label}");
+        }
+        assert_eq!(seen.len(), dock_profile::ScalingMode::ALL.len());
     }
 }
