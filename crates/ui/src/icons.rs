@@ -108,6 +108,126 @@ pub const QUESTION: &str = "\u{E3E8}";
 pub const SPEAKER_HIGH: &str = "\u{E44A}";
 pub const SPEAKER_X: &str = "\u{E45C}";
 
+/// Every exported Phosphor icon constant with its symbolic name.
+pub const ALL: &[(&str, &str)] = &[
+    ("HOUSE", HOUSE),
+    ("BOOKS", BOOKS),
+    ("LIGHTNING", LIGHTNING),
+    ("CHART_BAR", CHART_BAR),
+    ("GEAR", GEAR),
+    ("SEARCH", SEARCH),
+    ("PLAY", PLAY),
+    ("USERS", USERS),
+    ("USER", USER),
+    ("SHIELD", SHIELD),
+    ("FOLDER", FOLDER),
+    ("POWER", POWER),
+    ("DOWNLOAD", DOWNLOAD),
+    ("LIST", LIST),
+    ("GRID", GRID),
+    ("X", X),
+    ("PLUS", PLUS),
+    ("BACK", BACK),
+    ("COPY", COPY),
+    ("KEYBOARD", KEYBOARD),
+    ("CONTROLLER", CONTROLLER),
+    ("CLOCK", CLOCK),
+    ("DRIVES", DRIVES),
+    ("PUZZLE", PUZZLE),
+    ("PALETTE", PALETTE),
+    ("INFO", INFO),
+    ("SIGN_OUT", SIGN_OUT),
+    ("BELL", BELL),
+    ("DICE", DICE),
+    ("CHAT", CHAT),
+    ("CHATS", CHATS),
+    ("STORE", STORE),
+    ("USER_CIRCLE", USER_CIRCLE),
+    ("SEND", SEND),
+    ("CARET_DOWN", CARET_DOWN),
+    ("CARET_RIGHT", CARET_RIGHT),
+    ("CARET_LEFT", CARET_LEFT),
+    ("STAR", STAR),
+    ("WINDOWS", WINDOWS),
+    ("APPLE", APPLE),
+    ("LINUX", LINUX),
+    ("CHECK", CHECK),
+    ("TROPHY", TROPHY),
+    ("PUSH_PIN", PUSH_PIN),
+    ("PUSH_PIN_SLASH", PUSH_PIN_SLASH),
+    ("ARROW_LEFT", ARROW_LEFT),
+    ("ARROW_RIGHT", ARROW_RIGHT),
+    ("TAG", TAG),
+    ("FIRE", FIRE),
+    ("SPARKLE", SPARKLE),
+    ("CALENDAR", CALENDAR),
+    ("THUMBS_UP", THUMBS_UP),
+    ("THUMBS_DOWN", THUMBS_DOWN),
+    ("DOTS", DOTS),
+    ("EXTERNAL", EXTERNAL),
+    ("CART", CART),
+    ("QR", QR),
+    ("KEY", KEY),
+    ("LOCK", LOCK),
+    ("WARNING", WARNING),
+    ("REFRESH", REFRESH),
+    ("TRASH", TRASH),
+    ("NOTE", NOTE),
+    ("GLOBE", GLOBE),
+    ("MONITOR", MONITOR),
+    ("CROWN", CROWN),
+    ("PLUGS", PLUGS),
+    ("SLIDERS", SLIDERS),
+    ("EYE", EYE),
+    ("CIRCLE", CIRCLE),
+    ("STOP", STOP),
+    ("CARET_UP", CARET_UP),
+    ("CLOUD_CHECK", CLOUD_CHECK),
+    ("CUBE", CUBE),
+    ("DESKTOP", DESKTOP),
+    ("BRANCH", BRANCH),
+    ("HEART", HEART),
+    ("IMAGE", IMAGE),
+    ("PAPERCLIP", PAPERCLIP),
+    ("LINK", LINK),
+    ("PAINT", PAINT),
+    ("STACK", STACK),
+    ("BACKPACK", BACKPACK),
+    ("SWAP", SWAP),
+    ("MEDAL", MEDAL),
+    ("CAMERA", CAMERA),
+    ("USERS_THREE", USERS_THREE),
+    ("PACKAGE", PACKAGE),
+    ("STOREFRONT", STOREFRONT),
+    ("GIFT", GIFT),
+    ("FUNNEL", FUNNEL),
+    ("LOCK_SIMPLE", LOCK_SIMPLE),
+    ("SCROLL", SCROLL),
+    ("SORT", SORT),
+    ("USER_PLUS", USER_PLUS),
+    ("EYE_SLASH", EYE_SLASH),
+    ("COINS", COINS),
+    ("MINUS", MINUS),
+    ("SQUARE", SQUARE),
+    ("RESTORE", RESTORE),
+    ("USER_SWITCH", USER_SWITCH),
+    ("QUESTION", QUESTION),
+    ("SPEAKER_HIGH", SPEAKER_HIGH),
+    ("SPEAKER_X", SPEAKER_X),
+];
+
+// Compile-time guard: every exported icon constant must be a non-empty 3-byte
+// UTF-8 Private Use Area scalar (U+E000..=U+F8FF), never empty or ASCII/control.
+const _: () = {
+    let mut i = 0;
+    while i < ALL.len() {
+        let bytes = ALL[i].1.as_bytes();
+        assert!(bytes.len() == 3, "Phosphor icon must be a single 3-byte PUA scalar");
+        assert!(bytes[0] == 0xEE || bytes[0] == 0xEF, "Phosphor icon must reside in the PUA block");
+        i += 1;
+    }
+};
+
 /// Map a short icon name (used in plugin manifests) to a glyph.
 pub fn by_name(name: &str) -> &'static str {
     match name {
@@ -126,5 +246,52 @@ pub fn by_name(name: &str) -> &'static str {
         "lightning" => LIGHTNING,
         "gear" => GEAR,
         _ => PUZZLE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_icon_constants_are_non_empty_pua_codepoints_in_bundled_phosphor_font() {
+        use skrifa::MetadataProvider as _;
+
+        let font = skrifa::FontRef::from_index(include_bytes!("../assets/Phosphor.ttf"), 0)
+            .expect("bundled Phosphor.ttf must parse cleanly");
+        let charmap = font.charmap();
+
+        assert_eq!(ALL.len(), 104);
+        for &(name, glyph) in ALL {
+            assert!(!glyph.is_empty(), "icon {name} must not be empty");
+            let mut chars = glyph.chars();
+            let ch = chars.next().expect("icon must contain a char");
+            assert!(chars.next().is_none(), "icon {name} must be a single scalar");
+            assert!(!ch.is_control() && !ch.is_whitespace(), "icon {name} must not be control/whitespace");
+            assert!(
+                ('\u{E000}'..='\u{F8FF}').contains(&ch),
+                "icon {name} (U+{:04X}) must be in Unicode PUA",
+                ch as u32
+            );
+            assert!(
+                charmap.map(ch as u32).is_some(),
+                "icon {name} (U+{:04X}) missing from bundled Phosphor.ttf (tofu risk)",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn by_name_resolves_known_names_and_falls_back_to_puzzle() {
+        for name in [
+            "bell", "dice", "chat", "star", "chart", "trophy", "fire",
+            "clock", "users", "note", "globe", "controller", "lightning", "gear",
+        ] {
+            let glyph = by_name(name);
+            assert!(!glyph.is_empty());
+            assert_ne!(glyph, PUZZLE);
+        }
+        assert_eq!(by_name("unknown-plugin-icon"), PUZZLE);
+        assert_eq!(by_name(""), PUZZLE);
     }
 }

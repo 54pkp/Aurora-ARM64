@@ -3,11 +3,30 @@
 
 use crate::{Theme, WidgetStyle};
 use crate::theme::{bold, medium, semibold};
+use std::borrow::Cow;
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use egui::{
     Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Rect, Response, RichText, Sense,
     Stroke, StrokeKind, Ui, Vec2, load::{Bytes, BytesPoll, LoadError, TextureLoadResult, TexturePoll}, pos2, vec2,
 };
+
+#[inline]
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Clamp a progress/blend fraction to `0.0..=1.0`, mapping `NaN`/non-finite to `0.0`.
+#[inline]
+fn finite_fraction(value: f32) -> f32 {
+    if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Clamp a UI dimension to `>= 0.0`, mapping `NaN`/`Inf` to `0.0`.
+#[inline]
+fn finite_non_neg(value: f32) -> f32 {
+    if value.is_finite() { value.max(0.0) } else { 0.0 }
+}
 
 // ---------- focus ----------
 
@@ -65,7 +84,7 @@ pub fn font_bold(size: f32) -> FontId {
 
 /// Blend premultiplied color channels, preserving translucent endpoints.
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
+    let t = finite_fraction(t);
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
@@ -87,6 +106,7 @@ pub fn gradient(painter: &egui::Painter, rect: Rect, a: Color32, b: Color32, hor
 
 /// Fade `rect` from transparent (top) to `color` (bottom), starting at `from` (0..1).
 pub fn fade_down(ui: &Ui, rect: Rect, color: Color32, from: f32) {
+    let from = finite_fraction(from);
     let top = rect.top() + rect.height() * from;
     let r = Rect::from_min_max(pos2(rect.left(), top), rect.max);
     gradient(&ui.painter_at(rect), r, Color32::TRANSPARENT, color, false);
@@ -94,6 +114,7 @@ pub fn fade_down(ui: &Ui, rect: Rect, color: Color32, from: f32) {
 
 /// Fade from `color` (left) to transparent at `to` (0..1).
 pub fn fade_right(ui: &Ui, rect: Rect, color: Color32, to: f32) {
+    let to = finite_fraction(to);
     let r = Rect::from_min_max(rect.min, pos2(rect.left() + rect.width() * to, rect.bottom()));
     gradient(&ui.painter_at(rect), r, color, Color32::TRANSPARENT, true);
 }
@@ -117,7 +138,8 @@ fn ramp(ctx: &egui::Context, vertical: bool) -> egui::TextureId {
 /// [`fade_right`] that keeps `rect`'s rounded corners.
 pub fn fade_right_rounded(ui: &Ui, rect: Rect, color: Color32, to: f32, radius: CornerRadius) {
     // u = 0 at the left edge, 1 at `to`; beyond that the ramp stays clear.
-    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0 / to.max(0.01), 1.0));
+    let to = finite_fraction(to).max(0.01);
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0 / to, 1.0));
     let shape = egui::epaint::RectShape::filled(rect, radius, color).with_texture(ramp(ui.ctx(), false), uv);
     ui.painter().add(shape);
 }
@@ -126,7 +148,7 @@ pub fn fade_right_rounded(ui: &Ui, rect: Rect, color: Color32, to: f32, radius: 
 pub fn fade_down_rounded(ui: &Ui, rect: Rect, color: Color32, from: f32, radius: CornerRadius) {
     // The ramp runs opaque -> clear, so it is read bottom-up: v = 0 at the
     // bottom edge, 1 at `from`, clear above.
-    let span = (1.0 - from).max(0.01);
+    let span = (1.0 - finite_fraction(from)).max(0.01);
     let uv = Rect::from_min_max(pos2(0.0, 1.0 / span), pos2(1.0, 0.0));
     let shape = egui::epaint::RectShape::filled(rect, radius, color).with_texture(ramp(ui.ctx(), true), uv);
     ui.painter().add(shape);
@@ -182,7 +204,7 @@ pub fn parse_sized(uri: &str) -> Option<(&str, bool, u32, u32)> {
 static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, ImageState>>> = std::sync::Mutex::new(None);
 
 fn note_state(url: &str, state: ImageState) {
-    let mut guard = SEEN.lock().unwrap();
+    let mut guard = lock_unpoisoned(&SEEN);
     let map = guard.get_or_insert_with(Default::default);
     if map.get(url) != Some(&state) {
         if map.len() >= IMAGE_HISTORY_LIMIT && !map.contains_key(url) {
@@ -237,7 +259,7 @@ fn load_uri(ui: &Ui, url: &str, uri: &str, size: Vec2) -> (ImageState, Option<eg
         Err(egui::load::LoadError::Loading(e)) if e.starts_with("HTTP 4") => (ImageState::Missing, None),
         Err(_) => {
             let now = ui.input(|i| i.time);
-            let mut guard = FAILED.lock().unwrap();
+            let mut guard = lock_unpoisoned(&FAILED);
             let map = guard.get_or_insert_with(Default::default);
             if map.len() >= IMAGE_HISTORY_LIMIT && !map.contains_key(url) {
                 map.clear();
@@ -264,7 +286,7 @@ fn load_uri(ui: &Ui, url: &str, uri: &str, size: Vec2) -> (ImageState, Option<eg
 /// Whether an image loaded, is loading, or is missing. For a picture drawn
 /// before, what that draw found (no extra texture at another size).
 pub fn image_state(ui: &Ui, url: &str) -> ImageState {
-    if let Some(state) = SEEN.lock().unwrap().as_ref().and_then(|m| m.get(url).copied()) {
+    if let Some(state) = lock_unpoisoned(&SEEN).as_ref().and_then(|m| m.get(url).copied()) {
         return state;
     }
     load(ui, url, Vec2::splat(64.0), false).0
@@ -285,6 +307,9 @@ fn paint_cover_state(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius) -> Im
 
 fn paint_cover_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, radius: CornerRadius) {
     let tex = texture.size;
+    if !rect.is_positive() || !tex.x.is_finite() || !tex.y.is_finite() || tex.x <= 0.0 || tex.y <= 0.0 {
+        return;
+    }
     let (ta, ra) = (tex.x / tex.y, rect.width() / rect.height());
     let uv = if ta > ra {
         let w = ra / ta;
@@ -394,6 +419,9 @@ pub fn paint_contain(ui: &Ui, rect: Rect, url: &str, align: Align2) -> bool {
 }
 
 fn paint_contain_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, align: Align2) {
+    if !rect.is_positive() || !texture.size.x.is_finite() || !texture.size.y.is_finite() || texture.size.x <= 0.0 || texture.size.y <= 0.0 {
+        return;
+    }
     let scale = (rect.width() / texture.size.x).min(rect.height() / texture.size.y);
     let target = align.align_size_within_rect(texture.size * scale, rect);
     egui::Image::from_texture(texture).paint_at(ui, target);
@@ -590,7 +618,7 @@ fn frame_at(delays: &[u32], time: f64) -> (usize, u64) {
 
 /// The current frame of an animation, decoding it in the background.
 fn animation_texture(ctx: &egui::Context, url: &str, bytes: Bytes, animate: bool, max_fps: f32) -> TextureLoadResult {
-    let mut guard = APNGS.lock().unwrap();
+    let mut guard = lock_unpoisoned(&APNGS);
     let map = guard.get_or_insert_with(Default::default);
     if !map.contains_key(url) {
         let Some(slot) = AnimationDecodeSlot::acquire() else {
@@ -605,12 +633,12 @@ fn animation_texture(ctx: &egui::Context, url: &str, bytes: Bytes, animate: bool
         let worker_url = url.to_string();
         std::thread::Builder::new().spawn(move || {
             let result = decode_animation(&bytes, |images, delays| {
-                if let Some(map) = APNGS.lock().unwrap().as_mut() {
+                if let Some(map) = lock_unpoisoned(&APNGS).as_mut() {
                     map.insert(worker_url.clone(), Apng::Decoded(images.to_vec(), delays.to_vec(), false));
                 }
                 worker_ctx.request_repaint();
             });
-            if let Some(map) = APNGS.lock().unwrap().as_mut() {
+            if let Some(map) = lock_unpoisoned(&APNGS).as_mut() {
                 map.insert(worker_url, match result {
                     Some((images, delays)) => Apng::Decoded(images, delays, true),
                     None => Apng::Failed,
@@ -622,7 +650,9 @@ fn animation_texture(ctx: &egui::Context, url: &str, bytes: Bytes, animate: bool
         map.insert(url.to_string(), Apng::Decoding);
         return Ok(TexturePoll::Pending { size: None });
     }
-    let entry = map.get_mut(url).unwrap();
+    let Some(entry) = map.get_mut(url) else {
+        return Ok(TexturePoll::Pending { size: None });
+    };
     if matches!(entry, Apng::Failed) {
         return Err(LoadError::Loading("Could not decode animation".into()));
     }
@@ -823,7 +853,13 @@ pub fn button(ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str, kind: Kin
     let h = control_height(t, h);
     let pad = t.native_metrics.map(|m| m.padding[1].max(m.padding[3])).unwrap_or(pad);
     let text = match icon {
-        Some(i) if !label.is_empty() => format!("{i}  {label}"),
+        Some(i) if !label.is_empty() => {
+            let mut combined = String::with_capacity(i.len() + 2 + label.len());
+            combined.push_str(i);
+            combined.push_str("  ");
+            combined.push_str(label);
+            combined
+        }
         Some(i) => i.to_string(),
         None => label.to_string(),
     };
@@ -877,7 +913,7 @@ pub fn heart_button(ui: &mut Ui, t: &Theme, on: bool, tooltip: &str) -> Response
 
 /// [`icon_button`] at another size (the header uses larger controls).
 pub fn icon_button_sized(ui: &mut Ui, t: &Theme, icon: &str, tooltip: &str, active: bool, badge: usize, size: f32) -> Response {
-    let size = control_height(t, size);
+    let size = control_height(t, finite_non_neg(size));
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let enabled = ui.is_enabled();
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() && enabled, 0.12);
@@ -1072,7 +1108,15 @@ fn chip_impl(ui: &mut Ui, t: &Theme, label: &str, tint: Option<Color32>, selecte
 
 /// An on/off chip with a checkmark, for quick filters.
 pub fn toggle_chip(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) -> Response {
-    let text = if *on { format!("{}  {label}", crate::icons::CHECK) } else { label.to_string() };
+    let text: Cow<'_, str> = if *on {
+        let mut s = String::with_capacity(crate::icons::CHECK.len() + 2 + label.len());
+        s.push_str(crate::icons::CHECK);
+        s.push_str("  ");
+        s.push_str(label);
+        Cow::Owned(s)
+    } else {
+        Cow::Borrowed(label)
+    };
     let mut r = chip(ui, t, &text, *on);
     if r.clicked() {
         *on = !*on;
@@ -1124,7 +1168,8 @@ pub fn search(ui: &mut Ui, t: &Theme, value: &mut String, hint: &str, width: f32
 
 /// [`search`] at another height.
 pub fn search_sized(ui: &mut Ui, t: &Theme, value: &mut String, hint: &str, width: f32, height: f32) -> Response {
-    let height = control_height(t, height);
+    let width = finite_non_neg(width);
+    let height = control_height(t, finite_non_neg(height));
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let r = t.corner_small();
     let fill = if t.widget_style == WidgetStyle::Adwaita { ui.visuals().extreme_bg_color } else { t.raised };
@@ -1180,12 +1225,14 @@ pub fn field(ui: &mut Ui, t: &Theme, label: &str, value: &mut String, password: 
 
 /// Round avatar with an optional presence dot.
 pub fn avatar(ui: &mut Ui, t: &Theme, url: &str, size: f32, status: Option<Color32>) -> Response {
+    let size = finite_non_neg(size);
     avatar_rounded(ui, t, url, size, status, CornerRadius::same((size / 2.0) as u8))
 }
 
 /// Like [`avatar`], with its own corner rounding (e.g. the theme's, to sit
 /// inside a button).
 pub fn avatar_rounded(ui: &mut Ui, t: &Theme, url: &str, size: f32, status: Option<Color32>, radius: CornerRadius) -> Response {
+    let size = finite_non_neg(size);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     if !ui.is_rect_visible(rect) {
         return resp;
@@ -1285,7 +1332,9 @@ pub fn price_tag(ui: &mut Ui, t: &Theme, label: &str, original: Option<&str>, di
 
 /// A centered column at most `max` wide with at least `pad` on each side.
 pub fn centered<R>(ui: &mut Ui, max: f32, pad: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let avail = ui.available_width();
+    let avail = finite_non_neg(ui.available_width());
+    let max = finite_non_neg(max);
+    let pad = finite_non_neg(pad);
     let width = (avail - pad * 2.0).min(max).max(100.0);
     let left = ((avail - width) / 2.0).max(0.0);
     ui.horizontal_top(|ui| {
@@ -1335,7 +1384,12 @@ pub fn caption(ui: &mut Ui, t: &Theme, s: &str) {
 }
 
 pub fn caption_text(t: &Theme, s: &str) -> RichText {
-    text_semibold(sentence_case(&s.replace(" — ", " · ")), 12.5, t.text_dim)
+    let replaced: Cow<'_, str> = if s.contains(" — ") {
+        Cow::Owned(s.replace(" — ", " · "))
+    } else {
+        Cow::Borrowed(s)
+    };
+    text_semibold(sentence_case(&replaced), 12.5, t.text_dim)
 }
 
 /// "YOUR FRIEND CODE" -> "Your friend code". Text with any lowercase letter
@@ -1386,16 +1440,18 @@ pub fn empty(ui: &mut Ui, t: &Theme, icon: &str, title: &str, body: &str) {
 
 /// Thin progress bar.
 pub fn progress(ui: &mut Ui, t: &Theme, value: f32, width: f32) {
-    // Never negative: egui aborts the whole app on a negative size.
-    let width = width.max(0.0);
+    // Never negative or non-finite: egui aborts on negative/NaN sizes.
+    let width = finite_non_neg(width);
+    let fraction = finite_fraction(value);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(3), t.raised);
-    let fill = Rect::from_min_size(rect.min, vec2(rect.width() * value.clamp(0.0, 1.0), rect.height()));
+    let fill = Rect::from_min_size(rect.min, vec2(rect.width() * fraction, rect.height()));
     ui.painter().rect_filled(fill, CornerRadius::same(3), t.accent);
 }
 
 /// The Aurora mark, tinted with the theme's text color.
 pub fn logo(ui: &mut Ui, t: &Theme, size: f32) -> Response {
+    let size = finite_non_neg(size);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     egui::Image::from_bytes(crate::brand::LOGO_URI, crate::brand::LOGO_SVG).tint(t.text).paint_at(ui, rect);
     resp
@@ -1567,8 +1623,19 @@ pub fn markup(text: &str, size: f32, color: Color32, wrap_width: f32) -> egui::t
     job
 }
 
-fn decode_entities(s: &str) -> String {
-    s.replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ").replace("&amp;", "&")
+fn decode_entities(s: &str) -> Cow<'_, str> {
+    if !s.contains('&') {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(
+        s.replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&"),
+    )
 }
 
 /// Show Steam markup as a wrapped label.
@@ -1756,6 +1823,50 @@ mod markup_tests {
         // Brackets that aren't tags stay.
         assert_eq!(super::markup("[x] and [y]", 12.0, egui::Color32::WHITE, 100.0).text, "[x] and [y]");
     }
+
+    #[test]
+    fn finite_fraction_and_dimension_guards_clamp_non_finite_values() {
+        assert_eq!(super::finite_fraction(f32::NAN), 0.0);
+        assert_eq!(super::finite_fraction(f32::INFINITY), 0.0);
+        assert_eq!(super::finite_fraction(f32::NEG_INFINITY), 0.0);
+        assert_eq!(super::finite_fraction(-0.5), 0.0);
+        assert_eq!(super::finite_fraction(0.42), 0.42);
+        assert_eq!(super::finite_fraction(1.8), 1.0);
+
+        assert_eq!(super::finite_non_neg(f32::NAN), 0.0);
+        assert_eq!(super::finite_non_neg(f32::INFINITY), 0.0);
+        assert_eq!(super::finite_non_neg(f32::NEG_INFINITY), 0.0);
+        assert_eq!(super::finite_non_neg(-12.0), 0.0);
+        assert_eq!(super::finite_non_neg(44.0), 44.0);
+
+        let a = egui::Color32::from_rgb(10, 20, 30);
+        let b = egui::Color32::from_rgb(100, 120, 140);
+        assert_eq!(super::mix(a, b, f32::NAN), a);
+        assert_eq!(super::mix(a, b, f32::INFINITY), a);
+
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let theme = crate::Theme::default();
+        theme.apply(&ctx);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            super::progress(ui, &theme, f32::NAN, 120.0);
+            super::progress(ui, &theme, f32::INFINITY, f32::NAN);
+            super::progress(ui, &theme, 0.5, f32::INFINITY);
+        });
+        output.textures_delta.clear();
+        for shape in &output.shapes {
+            if let egui::Shape::Rect(rect) = &shape.shape {
+                assert!(rect.rect.width().is_finite() && rect.rect.width() >= 0.0);
+                assert!(rect.rect.height().is_finite() && rect.rect.height() >= 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn decode_entities_borrows_plain_text_without_allocating() {
+        assert!(matches!(super::decode_entities("plain text"), std::borrow::Cow::Borrowed("plain text")));
+        assert_eq!(super::decode_entities("A &amp; B &lt;3"), "A & B <3");
+    }
 }
 
 /// Right-click menu for text fields, like Steam's: Cut, Copy, Paste.
@@ -1796,6 +1907,7 @@ impl EditMenu for Response {
 /// Reserve space for a fixed-height row outside the viewport and its
 /// one-screen prefetch margin.
 pub fn skip_offscreen_row(ui: &mut Ui, height: f32) -> bool {
+    let height = finite_non_neg(height);
     let clip = ui.clip_rect();
     let y = ui.next_widget_position().y;
     if y > clip.bottom() + clip.height() || y + height < clip.top() - clip.height() {

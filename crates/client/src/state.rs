@@ -697,11 +697,11 @@ impl State {
                 self.chat_groups = next;
             }
             Event::ChatGroupUpdated(g) => {
-                let entry = self.chat_groups.entry(g.id).or_default();
-                let prev = entry.clone();
                 let mut merged = g.clone();
-                merge_group(&mut merged, &prev, false);
-                *entry = merged;
+                if let Some(prev) = self.chat_groups.get(&g.id) {
+                    merge_group(&mut merged, prev, false);
+                }
+                self.chat_groups.insert(g.id, merged);
             }
             Event::GroupHeaderUpdated(g) => {
                 let entry = self.chat_groups.entry(g.id).or_insert_with(|| ChatGroup { id: g.id, ..Default::default() });
@@ -1418,7 +1418,7 @@ impl State {
     /// Joined group chats, unread first, then saved groups, then most recently active.
     pub fn group_list(&self) -> Vec<&ChatGroup> {
         let mut out: Vec<&ChatGroup> = self.chat_groups.values().collect();
-        out.sort_by_key(|g| {
+        out.sort_by_cached_key(|g| {
             let latest = g.rooms.iter().map(|r| r.time_last_message).max().unwrap_or(0);
             (g.unread_count() == 0, !g.is_saved(), std::cmp::Reverse(latest), self.group_display_name(g).to_lowercase())
         });
@@ -1838,8 +1838,20 @@ fn dedup_notifications(notifications: &mut model::Notifications) {
     let mut dropped_unread = 0u32;
 
     for item in notifications.items.drain(..) {
-        let existing_idx = if item.id != 0 {
-            seen_ids.get(&item.id).copied()
+        if item.id != 0 {
+            if let Some(&idx) = seen_ids.get(&item.id) {
+                let kept = &mut deduped[idx];
+                if !kept.read && item.read {
+                    kept.read = true;
+                    dropped_unread = dropped_unread.saturating_add(1);
+                } else if !item.read {
+                    dropped_unread = dropped_unread.saturating_add(1);
+                }
+            } else {
+                let idx = deduped.len();
+                seen_ids.insert(item.id, idx);
+                deduped.push(item);
+            }
         } else {
             let key = (
                 item.kind,
@@ -1849,33 +1861,22 @@ fn dedup_notifications(notifications: &mut model::Notifications) {
                 item.text.clone(),
                 item.data.clone(),
             );
-            seen_zero.get(&key).copied()
-        };
-
-        if let Some(idx) = existing_idx {
-            let kept = &mut deduped[idx];
-            if !kept.read && item.read {
-                kept.read = true;
-                dropped_unread = dropped_unread.saturating_add(1);
-            } else if !item.read {
-                dropped_unread = dropped_unread.saturating_add(1);
+            match seen_zero.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let kept = &mut deduped[*e.get()];
+                    if !kept.read && item.read {
+                        kept.read = true;
+                        dropped_unread = dropped_unread.saturating_add(1);
+                    } else if !item.read {
+                        dropped_unread = dropped_unread.saturating_add(1);
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let idx = deduped.len();
+                    e.insert(idx);
+                    deduped.push(item);
+                }
             }
-        } else {
-            let idx = deduped.len();
-            if item.id != 0 {
-                seen_ids.insert(item.id, idx);
-            } else {
-                let key = (
-                    item.kind,
-                    item.time,
-                    item.app_id,
-                    item.from,
-                    item.text.clone(),
-                    item.data.clone(),
-                );
-                seen_zero.insert(key, idx);
-            }
-            deduped.push(item);
         }
     }
 
