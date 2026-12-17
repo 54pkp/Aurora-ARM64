@@ -14,8 +14,6 @@
 //! - `SystemWakeFromSleep` clears transient modals/OSK and releases any in-game
 //!   intercept safely so `InterceptMode=2` can never be trapped across suspend.
 
-#![allow(dead_code)]
-
 /// Ordered foreground layer stack entry.
 ///
 /// `LauncherBase` is always pinned at index 0 of [`FocusArbitratorState`].
@@ -46,6 +44,14 @@ impl ForegroundLayer {
                 | Self::OnScreenKeyboard
                 | Self::InGameOverlay { .. }
         )
+    }
+
+    /// Returns the associated game `app_id` for in-game layers.
+    pub(crate) const fn game_app_id(self) -> Option<u32> {
+        match self {
+            Self::InGameActive { app_id } | Self::InGameOverlay { app_id } => Some(app_id),
+            _ => None,
+        }
     }
 
     /// Returns `true` for transient overlays cleared unconditionally on wake.
@@ -93,6 +99,7 @@ pub(crate) enum FocusEvent {
     CloseTopOverlay,
     GameStarted { app_id: u32 },
     GameExited { app_id: u32 },
+    #[cfg(test)]
     GameCrashedSigkill { app_id: u32 },
     SystemWakeFromSleep,
     /// Non-interactive notification toast. MUST NEVER alter active layer or steal focus (N05.09).
@@ -141,6 +148,7 @@ impl FocusArbitratorState {
     }
 
     /// Returns the full bottom-to-top layer stack (`stack[0]` is always `LauncherBase`).
+    #[cfg(test)]
     pub(crate) fn layer_stack(&self) -> &[ForegroundLayer] {
         &self.stack
     }
@@ -153,6 +161,7 @@ impl FocusArbitratorState {
     }
 
     /// Returns the running game's `app_id`, if an `InGameActive` layer is present.
+    #[cfg(test)]
     pub(crate) fn active_game_app_id(&self) -> Option<u32> {
         self.stack.iter().rev().find_map(|layer| match *layer {
             ForegroundLayer::InGameActive { app_id } => Some(app_id),
@@ -161,12 +170,14 @@ impl FocusArbitratorState {
     }
 
     /// Returns `true` if any overlay layer is currently on top of the base/game layer.
+    #[cfg(test)]
     pub(crate) fn is_overlay_open(&self) -> bool {
         self.active_layer().is_overlay()
     }
 
     /// Returns `true` when Aurora UI or OSK currently owns controller focus and
     /// therefore must maintain a visible non-empty default focus target.
+    #[cfg(test)]
     pub(crate) fn requires_default_focus(&self) -> bool {
         matches!(
             self.routing_target(),
@@ -284,10 +295,21 @@ impl FocusArbitratorState {
                 self.stack.push(ForegroundLayer::LauncherBase);
                 self.stack.push(ForegroundLayer::InGameActive { app_id });
             }
-            FocusEvent::GameExited { app_id: _ } | FocusEvent::GameCrashedSigkill { app_id: _ } => {
+            FocusEvent::GameExited { app_id } => {
+                let _ = app_id;
                 // W14.03 / G06.03 invariant: unconditionally strip any stale InGame*
                 // layers and any overlays stacked on top of them, force Passthrough0,
                 // and request refocusing the launcher window.
+                if let Some(first_game_idx) = self.stack.iter().position(|l| l.is_in_game()) {
+                    self.stack.truncate(first_game_idx);
+                }
+                self.stack.retain(|l| !l.is_in_game());
+                self.ensure_base();
+                refocus_launcher_window = true;
+            }
+            #[cfg(test)]
+            FocusEvent::GameCrashedSigkill { app_id } => {
+                let _ = app_id;
                 if let Some(first_game_idx) = self.stack.iter().position(|l| l.is_in_game()) {
                     self.stack.truncate(first_game_idx);
                 }

@@ -1260,22 +1260,32 @@ mod tests {
         let rb = Rect::from_min_size(egui::pos2(20.0, 120.0), egui::vec2(120.0, 48.0));
         let mut focus = Focus { current: Some(a), ..Default::default() };
 
-        // Frame 1: warm up egui context and establish item layout.
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
-            focus.begin(ui, None, false);
-            focus.item(ui, a, ra, screen, Place::Page);
-            focus.item(ui, b, rb, screen, Place::Page);
-            focus.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
-        });
-        out.textures_delta.clear();
+        // Warm up egui context (first two frames always schedule settling repaints)
+        // and establish item layout before asserting zero idle repaint tails.
+        for step in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.0 + step as f64 * 0.1),
+                    ..Default::default()
+                },
+                |ui| {
+                    focus.begin(ui, None, false);
+                    focus.item(ui, a, ra, screen, Place::Page);
+                    focus.item(ui, b, rb, screen, Place::Page);
+                    focus.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
+                },
+            );
+            out.textures_delta.clear();
+        }
 
-        // Frame 2: move focus under reduced motion -> snaps immediately with zero idle repaint tail.
+        // Move focus under reduced motion -> snaps immediately with zero idle repaint tail.
         let mut since_val = 0.0;
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.1), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.4), ..Default::default() }, |ui| {
             focus.begin(ui, Some(Dir::Down), false);
             focus.item(ui, a, ra, screen, Place::Page);
             focus.item(ui, b, rb, screen, Place::Page);
-            since_val = since(ui, 1.1, 0.3);
+            since_val = since(ui, 1.4, 0.3);
             focus.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
         });
         out.textures_delta.clear();
@@ -1339,14 +1349,23 @@ mod tests {
         });
         super::super::paint::set_reduced_motion_ctx(&ctx_rm, true);
         let mut focus_rm = Focus { current: Some(a), ..Default::default() };
-        let mut out = ctx_rm.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
-            focus_rm.begin(ui, None, false);
-            focus_rm.item(ui, a, ra, screen, Place::Page);
-            focus_rm.item(ui, b, rb, screen, Place::Page);
-            focus_rm.paint_ring(ui, &Theme::default(), 1.0, 4.0, screen);
-        });
-        out.textures_delta.clear();
-        let mut out = ctx_rm.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.1), ..Default::default() }, |ui| {
+        for step in 0..3 {
+            let mut out = ctx_rm.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.0 + step as f64 * 0.1),
+                    ..Default::default()
+                },
+                |ui| {
+                    focus_rm.begin(ui, None, false);
+                    focus_rm.item(ui, a, ra, screen, Place::Page);
+                    focus_rm.item(ui, b, rb, screen, Place::Page);
+                    focus_rm.paint_ring(ui, &Theme::default(), 1.0, 4.0, screen);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let mut out = ctx_rm.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.4), ..Default::default() }, |ui| {
             focus_rm.begin(ui, Some(Dir::Down), false);
             focus_rm.item(ui, a, ra, screen, Place::Page);
             focus_rm.item(ui, b, rb, screen, Place::Page);

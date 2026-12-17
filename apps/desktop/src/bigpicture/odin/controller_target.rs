@@ -7,17 +7,12 @@
 //! - Face-button label style (`Xbox` vs `Nintendo`) is orthogonal and controlled
 //!   via `SDL_GAMECONTROLLER_USE_BUTTON_LABELS` without sending an invalid target.
 //! - Only `deck-uhid` and `ds5` expose native HID gyro/motion; `xb360` and
-//!   `xbox-series` do not and must surface a clear warning.
-//! - Per-game target overrides are persisted as standalone Aurora JSON, strictly
-//!   isolated from Steam VDF files.
-
-#![allow(dead_code)]
+//!   `xbox-series` do not.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// InputPlumber system D-Bus service name.
 pub const INPUTPLUMBER_BUS: &str = "org.shadowblip.InputPlumber";
@@ -30,11 +25,9 @@ pub const COMPOSITE_DEVICE_INTERFACE: &str = "org.shadowblip.Input.CompositeDevi
 pub const SET_TARGET_DEVICES_METHOD: &str = "SetTargetDevices";
 /// Read-only Armada controller configuration file on Odin 3.
 pub const ARMADA_CONTROLLER_CONF_PATH: &str = "/etc/armada/controller.conf";
-/// SDL environment variable for orthogonal face-button label swapping.
-pub const SDL_GAMECONTROLLER_USE_BUTTON_LABELS_ENV: &str =
-    "SDL_GAMECONTROLLER_USE_BUTTON_LABELS";
 
 /// Exhaustive allowlist of InputPlumber v0.83.0 Armada target IDs.
+#[cfg(test)]
 pub const ARMADA_IP_TARGETS: [&str; 4] = ["deck-uhid", "xbox-series", "xb360", "ds5"];
 
 const TARGET_ARRAY_DECK_UHID: &[&str] = &["deck-uhid", "keyboard", "mouse"];
@@ -61,6 +54,7 @@ pub enum ArmadaControllerTarget {
 
 impl ArmadaControllerTarget {
     /// All supported InputPlumber v0.83.0 Armada targets in canonical order.
+    #[cfg(test)]
     pub const ALL: [Self; 4] = [Self::DeckUhid, Self::XboxSeries, Self::Xb360, Self::Ds5];
 
     /// Canonical InputPlumber v0.83.0 / Armada target identifier.
@@ -104,11 +98,13 @@ impl ArmadaControllerTarget {
     }
 
     /// Whether this virtual target exposes native HID gyro/motion sensors.
+    #[cfg(test)]
     pub const fn is_motion_capable(self) -> bool {
         matches!(self, Self::DeckUhid | Self::Ds5)
     }
 
     /// Localized display name in Simplified Chinese (`zh-CN`).
+    #[cfg(test)]
     pub const fn display_name_zh_cn(self) -> &'static str {
         match self {
             Self::DeckUhid => "Steam Deck 手柄 (deck-uhid)",
@@ -119,6 +115,7 @@ impl ArmadaControllerTarget {
     }
 
     /// Localized display name in English (`en`).
+    #[cfg(test)]
     pub const fn display_name_en(self) -> &'static str {
         match self {
             Self::DeckUhid => "Steam Deck Controller (deck-uhid)",
@@ -129,6 +126,7 @@ impl ArmadaControllerTarget {
     }
 
     /// Display name for the given UI language (`zh-CN` or English fallback).
+    #[cfg(test)]
     pub fn display_name(self, lang: i18n::Lang) -> &'static str {
         match lang {
             i18n::Lang::SimplifiedChinese => self.display_name_zh_cn(),
@@ -138,6 +136,7 @@ impl ArmadaControllerTarget {
 
     /// Gyro/motion warning in Simplified Chinese (`zh-CN`) when the target
     /// cannot expose native motion sensors.
+    #[cfg(test)]
     pub const fn gyro_warning_zh_cn(self) -> Option<&'static str> {
         match self {
             Self::DeckUhid | Self::Ds5 => None,
@@ -152,6 +151,7 @@ impl ArmadaControllerTarget {
 
     /// Gyro/motion warning in English (`en`) when the target cannot expose
     /// native motion sensors.
+    #[cfg(test)]
     pub const fn gyro_warning_en(self) -> Option<&'static str> {
         match self {
             Self::DeckUhid | Self::Ds5 => None,
@@ -165,6 +165,7 @@ impl ArmadaControllerTarget {
     }
 
     /// Gyro/motion warning for the given UI language (`zh-CN` or English fallback).
+    #[cfg(test)]
     pub fn gyro_warning(self, lang: i18n::Lang) -> Option<&'static str> {
         match lang {
             i18n::Lang::SimplifiedChinese => self.gyro_warning_zh_cn(),
@@ -176,62 +177,6 @@ impl ArmadaControllerTarget {
 impl fmt::Display for ArmadaControllerTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.id_str())
-    }
-}
-
-/// Orthogonal face-button label swap style.
-///
-/// Applied via `SDL_GAMECONTROLLER_USE_BUTTON_LABELS` without sending an invalid
-/// InputPlumber target ID (such as `"switch-pro"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum FaceLabelStyle {
-    /// Positional Xbox A/B/X/Y mapping (`SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0`).
-    #[default]
-    Xbox,
-    /// Physical Nintendo B/A/Y/X label mapping (`SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1`).
-    Nintendo,
-}
-
-impl FaceLabelStyle {
-    /// Value assigned to `SDL_GAMECONTROLLER_USE_BUTTON_LABELS`.
-    pub const fn sdl_use_button_labels_value(self) -> &'static str {
-        match self {
-            Self::Xbox => "0",
-            Self::Nintendo => "1",
-        }
-    }
-
-    /// Key-value environment pair for game launch.
-    pub const fn sdl_env_pair(self) -> (&'static str, &'static str) {
-        (
-            SDL_GAMECONTROLLER_USE_BUTTON_LABELS_ENV,
-            self.sdl_use_button_labels_value(),
-        )
-    }
-
-    /// Localized display name in Simplified Chinese (`zh-CN`).
-    pub const fn display_name_zh_cn(self) -> &'static str {
-        match self {
-            Self::Xbox => "Xbox 布局 (位置优先)",
-            Self::Nintendo => "任天堂布局 (按键标签)",
-        }
-    }
-
-    /// Localized display name in English (`en`).
-    pub const fn display_name_en(self) -> &'static str {
-        match self {
-            Self::Xbox => "Xbox Layout (Positional)",
-            Self::Nintendo => "Nintendo Layout (Button Labels)",
-        }
-    }
-
-    /// Display name for the given UI language (`zh-CN` or English fallback).
-    pub fn display_name(self, lang: i18n::Lang) -> &'static str {
-        match lang {
-            i18n::Lang::SimplifiedChinese => self.display_name_zh_cn(),
-            _ => self.display_name_en(),
-        }
     }
 }
 
@@ -279,6 +224,7 @@ pub struct ArmadaControllerConfig {
     /// Validated `controller_type=` entry.
     pub controller_type: ArmadaControllerTarget,
     /// Raw value recorded for `controller_type=` before canonicalization.
+    #[cfg(test)]
     pub raw_controller_type: String,
 }
 
@@ -366,6 +312,7 @@ pub fn parse_armada_controller_conf(
     };
     Ok(ArmadaControllerConfig {
         controller_type,
+        #[cfg(test)]
         raw_controller_type,
     })
 }
@@ -410,6 +357,7 @@ type RestoreHook = Box<dyn FnOnce(&str, &[String]) + Send>;
 pub struct TargetSwitchGuard {
     composite_path: String,
     previous_targets: Vec<String>,
+    #[cfg(test)]
     game_target: ArmadaControllerTarget,
     state: TargetSwitchState,
     on_restore: Option<RestoreHook>,
@@ -417,11 +365,12 @@ pub struct TargetSwitchGuard {
 
 impl fmt::Debug for TargetSwitchGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TargetSwitchGuard")
-            .field("composite_path", &self.composite_path)
-            .field("previous_targets", &self.previous_targets)
-            .field("game_target", &self.game_target)
-            .field("state", &self.state)
+        let mut s = f.debug_struct("TargetSwitchGuard");
+        s.field("composite_path", &self.composite_path)
+            .field("previous_targets", &self.previous_targets);
+        #[cfg(test)]
+        s.field("game_target", &self.game_target);
+        s.field("state", &self.state)
             .field("has_restore_hook", &self.on_restore.is_some())
             .finish()
     }
@@ -429,6 +378,7 @@ impl fmt::Debug for TargetSwitchGuard {
 
 impl TargetSwitchGuard {
     /// Create a guard recording `previous_targets` before switching to `game_target`.
+    #[cfg(test)]
     pub fn new<S: Into<String>>(
         composite_path: impl Into<String>,
         previous_targets: impl IntoIterator<Item = S>,
@@ -493,10 +443,12 @@ impl TargetSwitchGuard {
         } else {
             raw_path.trim().to_owned()
         };
+        let _ = game_target;
         let previous_targets: Vec<String> = previous_targets.into_iter().map(Into::into).collect();
         Self {
             composite_path,
             previous_targets,
+            #[cfg(test)]
             game_target,
             state: TargetSwitchState::Active,
             on_restore,
@@ -504,36 +456,43 @@ impl TargetSwitchGuard {
     }
 
     /// Composite device object path guarded by this instance.
+    #[cfg(test)]
     pub fn composite_path(&self) -> &str {
         &self.composite_path
     }
 
     /// Exact target array recorded prior to switching for the game.
+    #[cfg(test)]
     pub fn previous_targets(&self) -> &[String] {
         &self.previous_targets
     }
 
     /// Target switched to for the active game session.
+    #[cfg(test)]
     pub fn game_target(&self) -> ArmadaControllerTarget {
         self.game_target
     }
 
     /// Exact target array for the active game session.
+    #[cfg(test)]
     pub const fn game_targets(&self) -> &'static [&'static str] {
         self.game_target.dbus_target_array()
     }
 
     /// Current guard lifecycle state.
+    #[cfg(test)]
     pub const fn state(&self) -> TargetSwitchState {
         self.state
     }
 
     /// Build the `busctl` argv to apply the game target.
+    #[cfg(test)]
     pub fn switch_argv(&self) -> Vec<String> {
         build_set_target_devices_argv(&self.composite_path, self.game_target)
     }
 
     /// Build the `busctl` argv to restore the recorded previous target array.
+    #[cfg(test)]
     pub fn restore_argv(&self) -> Vec<String> {
         build_set_target_devices_argv_from_slice(&self.composite_path, &self.previous_targets)
     }
@@ -549,6 +508,7 @@ impl TargetSwitchGuard {
 
     /// Explicitly end the game session, invoke the restore hook once (if any),
     /// and return the exact previous target array to restore.
+    #[cfg(test)]
     pub fn finish(mut self) -> Vec<String> {
         self.restore_if_active();
         std::mem::take(&mut self.previous_targets)
@@ -559,200 +519,6 @@ impl Drop for TargetSwitchGuard {
     fn drop(&mut self) {
         self.restore_if_active();
     }
-}
-
-const DEFAULT_STORE_VERSION: u32 = 1;
-
-const fn default_store_version() -> u32 {
-    DEFAULT_STORE_VERSION
-}
-
-/// Per-game controller target and face-button label override.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct GameControllerOverride {
-    /// Optional InputPlumber v0.83.0 target override for this game.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<ArmadaControllerTarget>,
-    /// Optional orthogonal face-button label style (`SDL_GAMECONTROLLER_USE_BUTTON_LABELS`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub face_labels: Option<FaceLabelStyle>,
-}
-
-impl GameControllerOverride {
-    /// Returns `true` if neither target nor face-button label style is overridden.
-    pub const fn is_empty(&self) -> bool {
-        self.target.is_none() && self.face_labels.is_none()
-    }
-
-    /// Returns the SDL environment variable pair if a face-button label style is set.
-    pub const fn sdl_env(&self) -> Option<(&'static str, &'static str)> {
-        match self.face_labels {
-            Some(style) => Some(style.sdl_env_pair()),
-            None => None,
-        }
-    }
-
-    /// Returns the localized gyro warning if the configured target lacks native gyro.
-    pub fn gyro_warning(&self, lang: i18n::Lang) -> Option<&'static str> {
-        self.target.and_then(|t| t.gyro_warning(lang))
-    }
-}
-
-/// Per-game controller target override store, serialized as standalone Aurora
-/// JSON and strictly isolated from Steam VDF files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GameControllerTargetMap {
-    /// Schema version for forward compatibility.
-    #[serde(default = "default_store_version")]
-    pub version: u32,
-    /// Map from Steam AppID (`u32`) to its controller override.
-    #[serde(default)]
-    pub games: BTreeMap<u32, GameControllerOverride>,
-}
-
-impl Default for GameControllerTargetMap {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Error returned when loading or saving [`GameControllerTargetMap`].
-#[derive(Debug)]
-pub enum TargetStoreError {
-    /// Filesystem I/O error.
-    Io(io::Error),
-    /// JSON serialization or deserialization error.
-    Json(serde_json::Error),
-}
-
-impl fmt::Display for TargetStoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(err) => write!(f, "controller target store I/O error: {err}"),
-            Self::Json(err) => write!(f, "controller target store JSON error: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for TargetStoreError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(err) => Some(err),
-            Self::Json(err) => Some(err),
-        }
-    }
-}
-
-impl From<io::Error> for TargetStoreError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
-impl From<serde_json::Error> for TargetStoreError {
-    fn from(err: serde_json::Error) -> Self {
-        Self::Json(err)
-    }
-}
-
-impl GameControllerTargetMap {
-    /// Create an empty per-game controller target override map.
-    pub fn new() -> Self {
-        Self {
-            version: DEFAULT_STORE_VERSION,
-            games: BTreeMap::new(),
-        }
-    }
-
-    /// Number of games with active overrides.
-    pub fn len(&self) -> usize {
-        self.games.len()
-    }
-
-    /// Whether no per-game overrides are stored.
-    pub fn is_empty(&self) -> bool {
-        self.games.is_empty()
-    }
-
-    /// Look up the full override for `app_id`.
-    pub fn get(&self, app_id: u32) -> Option<&GameControllerOverride> {
-        self.games.get(&app_id)
-    }
-
-    /// Look up the InputPlumber target override for `app_id`.
-    pub fn target_for(&self, app_id: u32) -> Option<ArmadaControllerTarget> {
-        self.games.get(&app_id).and_then(|entry| entry.target)
-    }
-
-    /// Look up the face-button label style override for `app_id`.
-    pub fn face_labels_for(&self, app_id: u32) -> Option<FaceLabelStyle> {
-        self.games.get(&app_id).and_then(|entry| entry.face_labels)
-    }
-
-    /// Insert or update an override for `app_id`; removes the entry if empty.
-    pub fn set_override(&mut self, app_id: u32, entry: GameControllerOverride) {
-        if entry.is_empty() {
-            self.games.remove(&app_id);
-        } else {
-            self.games.insert(app_id, entry);
-        }
-    }
-
-    /// Update only the InputPlumber target override for `app_id`.
-    pub fn set_target(&mut self, app_id: u32, target: Option<ArmadaControllerTarget>) {
-        let mut entry = self.games.get(&app_id).cloned().unwrap_or_default();
-        entry.target = target;
-        self.set_override(app_id, entry);
-    }
-
-    /// Update only the orthogonal face-button label style for `app_id`.
-    pub fn set_face_labels(&mut self, app_id: u32, face_labels: Option<FaceLabelStyle>) {
-        let mut entry = self.games.get(&app_id).cloned().unwrap_or_default();
-        entry.face_labels = face_labels;
-        self.set_override(app_id, entry);
-    }
-
-    /// Remove all overrides for `app_id`.
-    pub fn remove(&mut self, app_id: u32) -> Option<GameControllerOverride> {
-        self.games.remove(&app_id)
-    }
-
-    /// Serialize to pretty-printed JSON.
-    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(self)
-    }
-
-    /// Deserialize from JSON, rejecting invalid InputPlumber targets such as `"switch-pro"`.
-    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
-    }
-
-    /// Load from a standalone JSON file. Returns an empty map if the file does not exist.
-    pub fn load_from_path(path: &Path) -> Result<Self, TargetStoreError> {
-        match std::fs::read_to_string(path) {
-            Ok(contents) => Ok(Self::from_json(&contents)?),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::new()),
-            Err(err) => Err(TargetStoreError::Io(err)),
-        }
-    }
-
-    /// Atomically persist to a standalone JSON file (never touches Steam VDFs).
-    pub fn save_to_path(&self, path: &Path) -> Result<(), TargetStoreError> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = self.to_json_pretty()?;
-        let tmp_path = temp_sibling_path(path);
-        std::fs::write(&tmp_path, json)?;
-        std::fs::rename(&tmp_path, path)?;
-        Ok(())
-    }
-}
-
-fn temp_sibling_path(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".tmp");
-    PathBuf::from(os)
 }
 
 #[cfg(test)]
@@ -852,20 +618,6 @@ mod tests {
             assert!(!target.display_name(i18n::Lang::SimplifiedChinese).is_empty());
             assert!(!target.display_name(i18n::Lang::English).is_empty());
         }
-    }
-
-    #[test]
-    fn face_label_style_is_orthogonal_sdl_env() {
-        assert_eq!(
-            FaceLabelStyle::Xbox.sdl_env_pair(),
-            ("SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "0")
-        );
-        assert_eq!(
-            FaceLabelStyle::Nintendo.sdl_env_pair(),
-            ("SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "1")
-        );
-        assert!(!FaceLabelStyle::Xbox.display_name(i18n::Lang::SimplifiedChinese).is_empty());
-        assert!(!FaceLabelStyle::Nintendo.display_name(i18n::Lang::English).is_empty());
     }
 
     #[test]
@@ -1015,55 +767,6 @@ controller_type=deck-uhid
     }
 
     #[test]
-    fn game_controller_target_map_json_round_trip_and_validation() {
-        let mut map = GameControllerTargetMap::new();
-        map.set_target(1091500, Some(ArmadaControllerTarget::Ds5));
-        map.set_face_labels(1091500, Some(FaceLabelStyle::Nintendo));
-        map.set_target(1245620, Some(ArmadaControllerTarget::XboxSeries));
-        map.set_face_labels(730, Some(FaceLabelStyle::Xbox));
-
-        let json = map.to_json_pretty().expect("serialize");
-        let parsed = GameControllerTargetMap::from_json(&json).expect("deserialize");
-        assert_eq!(parsed, map);
-        assert_eq!(parsed.target_for(1091500), Some(ArmadaControllerTarget::Ds5));
-        assert_eq!(parsed.face_labels_for(1091500), Some(FaceLabelStyle::Nintendo));
-        assert_eq!(parsed.target_for(1245620), Some(ArmadaControllerTarget::XboxSeries));
-        assert!(
-            parsed
-                .get(1245620)
-                .and_then(|o| o.gyro_warning(i18n::Lang::English))
-                .is_some()
-        );
-
-        // Clearing both fields removes the entry cleanly.
-        let mut pruned = parsed;
-        pruned.set_face_labels(730, None);
-        assert!(pruned.get(730).is_none());
-
-        // Reject invalid "switch-pro" in persisted JSON.
-        let bad_json = r#"{"version":1,"games":{"440":{"target":"switch-pro"}}}"#;
-        assert!(GameControllerTargetMap::from_json(bad_json).is_err());
-    }
-
-    #[test]
-    fn game_controller_target_map_disk_round_trip() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("odin").join("controller_targets.json");
-
-        // Missing file loads cleanly as empty map.
-        let empty = GameControllerTargetMap::load_from_path(&path).expect("load missing");
-        assert!(empty.is_empty());
-
-        let mut map = GameControllerTargetMap::new();
-        map.set_target(570, Some(ArmadaControllerTarget::DeckUhid));
-        map.set_face_labels(570, Some(FaceLabelStyle::Nintendo));
-        map.save_to_path(&path).expect("save");
-
-        let loaded = GameControllerTargetMap::load_from_path(&path).expect("reload");
-        assert_eq!(loaded, map);
-    }
-
-    #[test]
     fn armada_ip_targets_strictly_forbid_switch_pro_and_round_trip_every_allowlisted_target() {
         assert_eq!(ARMADA_IP_TARGETS.len(), ArmadaControllerTarget::ALL.len());
         assert!(
@@ -1188,26 +891,5 @@ controller_type=deck-uhid
         );
         let restored = guard.finish();
         assert_eq!(restored, vec!["deck-uhid", "keyboard", "mouse"]);
-
-        // Override helpers and map removal invariants.
-        let empty_override = GameControllerOverride::default();
-        assert!(empty_override.is_empty());
-        assert_eq!(empty_override.sdl_env(), None);
-        assert_eq!(empty_override.gyro_warning(i18n::Lang::English), None);
-
-        let mut map = GameControllerTargetMap::new();
-        map.set_override(42, empty_override);
-        assert!(map.is_empty());
-        assert_eq!(map.len(), 0);
-
-        map.set_target(42, Some(ArmadaControllerTarget::Xb360));
-        map.set_face_labels(42, Some(FaceLabelStyle::Nintendo));
-        assert_eq!(map.len(), 1);
-        assert_eq!(
-            map.get(42).and_then(GameControllerOverride::sdl_env),
-            Some((SDL_GAMECONTROLLER_USE_BUTTON_LABELS_ENV, "1"))
-        );
-        assert!(map.remove(42).is_some());
-        assert!(map.is_empty());
     }
 }

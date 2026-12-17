@@ -7,7 +7,6 @@
 //! LB/RB (Q/E, PageUp/PageDown, Tab) switch tabs, Start (M/F1) opens the
 //! menu, Guide opens the menu and, pressed again there, leaves Big Picture.
 
-pub(crate) mod action_feedback;
 pub(crate) mod activate_product;
 mod chat_drafts;
 pub(crate) mod cloud_conflict;
@@ -37,7 +36,6 @@ pub(crate) mod remote_play;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod odin;
 mod osk;
-pub(crate) mod osk_layouts;
 pub(crate) mod osk_prefs;
 #[cfg(target_os = "linux")]
 pub(crate) mod web_input;
@@ -47,7 +45,6 @@ pub(crate) mod perf_hud_layout;
 pub(crate) mod pin_modal;
 mod pinyin;
 mod profile;
-pub(crate) mod qol_ergonomics;
 pub(crate) mod quick_access;
 mod screens;
 pub(crate) use screens::library_search::Query as LibraryQuery;
@@ -71,8 +68,6 @@ pub(crate) mod steam_skin_controller;
 pub(crate) mod steam_skin_store_extra;
 pub(crate) mod startup_scheduler;
 pub(crate) mod system;
-pub(crate) mod theme_tokens;
-pub(crate) mod ui_feedback;
 pub(crate) mod ui_motion;
 
 use crate::app::SteamApp;
@@ -385,6 +380,8 @@ pub struct BigPicture {
     clock_sync_rx: Option<mpsc::Receiver<Result<i64, String>>>,
     /// Smart idle repaint coalescer & 120 Hz frame pacer (`frame_pacer.rs`).
     frame_pacer: frame_pacer::FramePacerState,
+    /// Unified foreground layer stack & InputPlumber intercept arbitrator (Hard-6 Topic 4A).
+    pub(crate) focus_arbitrator: focus_arbitrator::FocusArbitratorState,
     /// Guide + LB screen magnifier toggle state.
     magnifier_active: bool,
     /// Live Big Picture visual skin switcher (`AuroraDefault` <-> `SteamGameMode`).
@@ -622,6 +619,7 @@ impl BigPicture {
         self.quick_access = None;
         self.activate_product.close();
         self.close_pin_modal();
+        let _ = self.focus_arbitrator.close_all_overlays();
         self.header_bg_opacity = DEFAULT_HEADER_BG_OPACITY;
         self.enforce_pin_on_login(pin_modal::current_unix_secs());
         self.focus.current = None;
@@ -631,6 +629,25 @@ impl BigPicture {
         self.search_osk_open = false;
         self.osk.reset_focus();
         ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    pub(crate) fn apply_focus_event(
+        &mut self,
+        ev: focus_arbitrator::FocusEvent,
+    ) -> focus_arbitrator::FocusTransitionEffect {
+        let eff = self.focus_arbitrator.apply_event(ev);
+        if eff.layer_changed || eff.routing_changed || eff.intercept_changed || eff.refocus_launcher_window {
+            tracing::debug!(
+                ?ev,
+                layer = ?eff.active_layer,
+                game_app_id = ?eff.active_layer.game_app_id(),
+                routing = ?eff.routing_target,
+                intercept = eff.intercept_desired.as_mode_u32(),
+                refocus_launcher = eff.refocus_launcher_window,
+                "focus_arbitrator transition"
+            );
+        }
+        eff
     }
 
     pub fn open_quick_access(&mut self, ctx: &egui::Context, section: quick_access::Section, now: f64) {
@@ -643,6 +660,7 @@ impl BigPicture {
         } else {
             self.quick_access = Some(quick_access::QuickAccess::new(now, section));
         }
+        self.apply_focus_event(focus_arbitrator::FocusEvent::OpenRightQam);
         ctx.request_repaint();
     }
 
@@ -651,6 +669,7 @@ impl BigPicture {
         self.store_handoff = None;
         self.quick_access = None;
         self.menu = Some(menu::Menu::new(now));
+        self.apply_focus_event(focus_arbitrator::FocusEvent::OpenLeftMenu);
     }
 
     pub(super) fn open_activate_product(&mut self, owner: SteamId, frame: u64) {
@@ -661,6 +680,7 @@ impl BigPicture {
         self.chat_emoticon_picker = false;
         self.osk.reset_focus();
         self.activate_product.open(owner, frame);
+        self.apply_focus_event(focus_arbitrator::FocusEvent::OpenModal);
     }
 
     /// Request an application exit from Big Picture; if an active download is
@@ -682,6 +702,7 @@ impl BigPicture {
         self.chat_emoticon_picker = false;
         self.osk.reset_focus();
         self.pin_modal = Some(pin_modal::PinLockModal::open(purpose, now_secs));
+        self.apply_focus_event(focus_arbitrator::FocusEvent::OpenModal);
     }
 
     /// Returns `true` when `surface` is currently restricted by Family View PIN.
@@ -743,6 +764,7 @@ impl BigPicture {
     /// Enforce `lock_on_wake` Family View PIN policy when the device resumes from sleep.
     /// Returns `true` if the PIN lock screen was engaged.
     pub(crate) fn on_wake_from_sleep(&mut self, now_secs: u64) -> bool {
+        self.apply_focus_event(focus_arbitrator::FocusEvent::SystemWakeFromSleep);
         let should_lock = if let Some(ctrl) = &mut self.pin_controller {
             ctrl.tick(now_secs);
             if ctrl.is_configured() && ctrl.policy().lock_on_wake {
@@ -805,6 +827,7 @@ impl BigPicture {
     pub(crate) fn close_pin_modal(&mut self) {
         if let Some(mut modal) = self.pin_modal.take() {
             modal.wipe_draft();
+            self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
         }
     }
 
@@ -984,6 +1007,7 @@ impl BigPicture {
         self.cloud_conflict.close();
         self.activate_product.close();
         self.close_pin_modal();
+        let _ = self.focus_arbitrator.close_all_overlays();
         self.pin_pending_toast = None;
         self.focus = Default::default();
         self.memory.clear();
@@ -1114,6 +1138,7 @@ impl BigPicture {
         self.cloud_conflict.close();
         self.activate_product.close();
         self.close_pin_modal();
+        let _ = self.focus_arbitrator.close_all_overlays();
         self.chat_emoticon_picker = false;
         self.queued.clear();
         self.pointer_hint = None;
@@ -1188,27 +1213,30 @@ impl BigPicture {
         if self.osk_open() {
             self.osk.reset_focus();
         }
-        if self.activate_product.is_open() {
-            return self.activate_product.close_osk();
+        let closed = if self.activate_product.is_open() {
+            self.activate_product.close_osk()
+        } else {
+            let page = self.page();
+            if page == Page::Search && self.search_osk_open {
+                self.search_osk_open = false;
+                true
+            } else if matches!(page, Page::Chat(_)) && self.chat_keys {
+                self.chat_keys = false;
+                self.focus.current = Some(screens::chat_input_id());
+                true
+            } else if page.library_field() && self.library_search_open {
+                self.library_search_open = false;
+                true
+            } else if matches!(page, Page::GameManage(_)) && self.manage.launch.take().is_some() {
+                true
+            } else {
+                self.profile.close_osk(&page)
+            }
+        };
+        if closed {
+            self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
         }
-        let page = self.page();
-        if page == Page::Search && self.search_osk_open {
-            self.search_osk_open = false;
-            return true;
-        }
-        if matches!(page, Page::Chat(_)) && self.chat_keys {
-            self.chat_keys = false;
-            self.focus.current = Some(screens::chat_input_id());
-            return true;
-        }
-        if page.library_field() && self.library_search_open {
-            self.library_search_open = false;
-            return true;
-        }
-        if matches!(page, Page::GameManage(_)) && self.manage.launch.take().is_some() {
-            return true;
-        }
-        self.profile.close_osk(&page)
+        closed
     }
 
     pub(crate) fn toggle_osk(&mut self) -> bool {
@@ -1216,34 +1244,40 @@ impl BigPicture {
         if self.close_osk() {
             return true;
         }
-        if self.activate_product.is_open() {
+        let opened = if self.activate_product.is_open() {
             if self.activate_product.open_osk() {
                 self.osk.reset_focus();
-                return true;
+                true
+            } else {
+                false
             }
-            return false;
+        } else {
+            let page = self.page();
+            match page {
+                Page::Search => {
+                    self.search_osk_open = true;
+                    self.osk.reset_focus();
+                    true
+                }
+                Page::Chat(_) => {
+                    self.chat_keys = true;
+                    self.osk.reset_focus();
+                    true
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Page::LocalCollections(..) if self.local_groups.deleting() => false,
+                p if p.library_field() => {
+                    self.library_search_open = true;
+                    self.osk.reset_focus();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if opened {
+            self.apply_focus_event(focus_arbitrator::FocusEvent::OpenOsk);
         }
-        let page = self.page();
-        match page {
-            Page::Search => {
-                self.search_osk_open = true;
-                self.osk.reset_focus();
-                true
-            }
-            Page::Chat(_) => {
-                self.chat_keys = true;
-                self.osk.reset_focus();
-                true
-            }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Page::LocalCollections(..) if self.local_groups.deleting() => false,
-            p if p.library_field() => {
-                self.library_search_open = true;
-                self.osk.reset_focus();
-                true
-            }
-            _ => false,
-        }
+        opened
     }
 
     fn remember(&mut self) {
@@ -2178,6 +2212,7 @@ impl BigPicture {
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
         if let Some(msg) = self.pin_pending_toast.take() {
+            self.apply_focus_event(focus_arbitrator::FocusEvent::ToastArrived);
             actions.push(Action::Toast(msg));
         }
         let conflict_open = self.cloud_conflict.is_open();
@@ -2857,10 +2892,6 @@ impl BigPicture {
         self.intro(ui, &t, screen, s, now, f.app.demo, f.app.prefs.bigpicture_instant_menus);
 
         // Event-driven repaint scheduling via `FramePacerState` (zero unconditional 33ms idle loop):
-        let dt_us = u64::try_from((ui.input(|i| i.stable_dt).max(0.0) * 1_000_000.0) as u128).unwrap_or(0);
-        if dt_us > 0 {
-            self.frame_pacer.record_frame_time_us(dt_us);
-        }
         self.frame_pacer.begin_frame();
         if had_user_input {
             self.frame_pacer.mark_reason(frame_pacer::RepaintReason::UserInput);
@@ -2898,8 +2929,7 @@ impl BigPicture {
     pub(crate) fn paint_backdrop(&self, ui: &mut Ui, t: &Theme, screen: Rect) {
         let p = ui.painter();
         if self.is_steam_skin() {
-            let tokens = steam_skin::SteamSkinTokens::steam_game_mode();
-            p.rect_filled(screen, 0.0, tokens.surfaces.canvas);
+            p.rect_filled(screen, 0.0, steam_skin::SpPalette::GREYNEUTRAL_3);
             return;
         }
         p.rect_filled(screen, 0.0, t.bg);

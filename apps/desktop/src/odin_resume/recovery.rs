@@ -7,8 +7,6 @@
 //! a strict zero-DPMS-toggle guarantee for Qualcomm SM8750 DSI
 //! (`panel-chipone-icna35xx` wedges with `-110` if userland toggles DPMS).
 
-#![allow(dead_code)]
-
 type AppId = u32;
 use std::time::{Duration, Instant};
 
@@ -59,29 +57,8 @@ pub(crate) const GAME_RECONCILE_WINDOW: Duration = Duration::from_secs(2);
 
 /// Post-wake input settle window during which destructive actions are suppressed
 /// so rapid sleep-wake cycles or held buttons never falsely trigger destructive UI.
+#[cfg(test)]
 pub(crate) const POST_WAKE_INPUT_SETTLE: Duration = Duration::from_millis(300);
-
-/// Bounded read-only display/compositor verification budget after wake.
-pub(crate) const DISPLAY_VERIFY_BUDGET: Duration = Duration::from_secs(5);
-
-/// Non-blocking display/compositor verification cadence (never busy-loops).
-pub(crate) const DISPLAY_VERIFY_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Cap on read-only display/compositor wake verification probes per cycle.
-pub(crate) const MAX_DISPLAY_VERIFY_PROBES: usize = 12;
-
-/// Bounded PipeWire sink re-enumeration settle budget after wake.
-pub(crate) const AUDIO_SETTLE_BUDGET: Duration = Duration::from_secs(6);
-
-/// Brief grace window for a pre-sleep external sink (BT/USB/HDMI) to re-appear
-/// before falling back cleanly to the best available real hardware sink.
-pub(crate) const AUDIO_EXTERNAL_RECONNECT_GRACE: Duration = Duration::from_secs(2);
-
-/// Non-blocking PipeWire audio wake poll cadence.
-pub(crate) const AUDIO_POLL_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Cap on automatic PipeWire default-sink recovery switches per wake cycle.
-pub(crate) const MAX_AUDIO_RECOVERY_ATTEMPTS: usize = 4;
 
 /// Bounded InputPlumber / USB / Bluetooth pad re-bind budget after wake.
 pub(crate) const PAD_REBIND_BUDGET: Duration = Duration::from_secs(8);
@@ -94,17 +71,29 @@ pub(crate) const MAX_PAD_RESCAN_ATTEMPTS: usize = 4;
 
 /// Logical controller button bitmask constants used by the sleep-boundary
 /// release barrier to guarantee zero stuck buttons and zero phantom chords.
+#[cfg(test)]
 pub(crate) const BTN_A: u32 = 1 << 0;
+#[cfg(test)]
 pub(crate) const BTN_B: u32 = 1 << 1;
+#[cfg(test)]
 pub(crate) const BTN_X: u32 = 1 << 2;
+#[cfg(test)]
 pub(crate) const BTN_Y: u32 = 1 << 3;
+#[cfg(test)]
 pub(crate) const BTN_LB: u32 = 1 << 4;
+#[cfg(test)]
 pub(crate) const BTN_RB: u32 = 1 << 5;
+#[cfg(test)]
 pub(crate) const BTN_DPAD_UP: u32 = 1 << 6;
+#[cfg(test)]
 pub(crate) const BTN_DPAD_DOWN: u32 = 1 << 7;
+#[cfg(test)]
 pub(crate) const BTN_DPAD_LEFT: u32 = 1 << 8;
+#[cfg(test)]
 pub(crate) const BTN_DPAD_RIGHT: u32 = 1 << 9;
+#[cfg(test)]
 pub(crate) const BTN_GUIDE: u32 = 1 << 10;
+#[cfg(test)]
 pub(crate) const BTN_QUICK_ACCESS: u32 = 1 << 11;
 
 /// Structural invariant: Aurora never toggles DPMS or output power on Odin 3 DSI.
@@ -122,7 +111,7 @@ pub(crate) enum PreSleepActivity {
 }
 
 impl PreSleepActivity {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn game_running(self) -> bool {
         matches!(self, Self::GameRunning { .. })
     }
@@ -298,143 +287,6 @@ pub(crate) fn command_toggles_dpms(text: &str) -> bool {
     false
 }
 
-/// Rejects any display/compositor command that would mutate DPMS or output
-/// power state on Qualcomm SM8750 DSI.
-pub(crate) fn validate_zero_dpms_command(cmd: &str) -> Result<(), &'static str> {
-    if command_toggles_dpms(cmd) {
-        Err("blocked userland DPMS/output-power mutation on SM8750 DSI")
-    } else {
-        Ok(())
-    }
-}
-
-/// High-level handheld activity mode across suspend/wake cycles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SuspendActivityKind {
-    Home,
-    InGame { app_id: Option<AppId> },
-    Downloading { active_app: AppId },
-}
-
-/// Expected fullscreen / display ownership after wake.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum DisplayOwnership {
-    GameFullscreen {
-        app_id: Option<AppId>,
-        preserve_direct_scanout: bool,
-    },
-    AuroraBigPicture {
-        preserve_fullscreen: bool,
-    },
-    #[default]
-    AuroraDesktop,
-}
-
-/// Strictly read-only compositor / DRM health sample taken during wake recovery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CompositorWakeProbe {
-    pub compositor_connected: bool,
-    pub drm_connector_ready: bool,
-    pub active_output_powered: bool,
-    pub direct_scanout_eligible: bool,
-    pub aurora_focused: bool,
-    pub aurora_fullscreen: bool,
-    pub duplicate_fullscreen_windows: bool,
-}
-
-/// Bounded post-wake display reconciliation step (strictly zero-DPMS).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DisplayWakeStep {
-    Wait(Duration),
-    RestoreAuroraFocus {
-        restore_fullscreen: bool,
-        deduplicate_fullscreen: bool,
-    },
-    PreserveGameFocus {
-        app_id: Option<AppId>,
-        direct_scanout_eligible: bool,
-    },
-    Settled {
-        ownership: DisplayOwnership,
-        direct_scanout_eligible: bool,
-    },
-    ExhaustedAdvisoryOnly,
-}
-
-/// Classification of a PipeWire output sink for deterministic post-wake recovery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AudioSinkClass {
-    InternalSpeaker,
-    HeadphoneJack,
-    UsbOrDock,
-    HdmiOrDp,
-    Bluetooth,
-    NullOrDummy,
-}
-
-impl AudioSinkClass {
-    pub(crate) const fn is_real_output(self) -> bool {
-        !matches!(self, Self::NullOrDummy)
-    }
-
-    pub(crate) const fn is_external(self) -> bool {
-        matches!(self, Self::UsbOrDock | Self::HdmiOrDp | Self::Bluetooth)
-    }
-
-    const fn fallback_priority(self) -> u8 {
-        match self {
-            Self::HeadphoneJack => 5,
-            Self::UsbOrDock => 4,
-            Self::HdmiOrDp => 3,
-            Self::Bluetooth => 2,
-            Self::InternalSpeaker => 1,
-            Self::NullOrDummy => 0,
-        }
-    }
-}
-
-/// Snapshot of a single PipeWire audio sink.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AudioSinkInfo {
-    pub node_id: u32,
-    pub name: String,
-    pub class: AudioSinkClass,
-    pub available: bool,
-}
-
-/// Read-only PipeWire sink inventory observed during post-wake audio recovery.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AudioWakeProbe {
-    pub pipewire_connected: bool,
-    pub enumeration_epoch: u64,
-    pub default_sink: Option<AudioSinkInfo>,
-    pub available_sinks: Vec<AudioSinkInfo>,
-}
-
-/// Why post-wake PipeWire recovery requested a default-sink switch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AudioSwitchReason {
-    PreferredSinkReenumerated,
-    FallbackFromNullOrMissingSink,
-}
-
-/// Bounded post-wake PipeWire reconciliation step (never stalls wake).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum AudioWakeStep {
-    Wait(Duration),
-    SelectDefaultSink {
-        node_id: u32,
-        name: String,
-        reason: AudioSwitchReason,
-        next_wait: Duration,
-    },
-    Settled {
-        node_id: u32,
-        name: String,
-    },
-    ExhaustedNoStall,
-}
-
 /// Summary of held buttons and chord latches cleared at a sleep/wake boundary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ControllerSleepReset {
@@ -445,6 +297,7 @@ pub(crate) struct ControllerSleepReset {
 
 /// Post-sleep filtered controller state guaranteeing zero stuck keys and zero
 /// phantom Guide chords across suspend/wake boundaries.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FilteredControllerInput {
     pub effective_held_mask: u32,
@@ -457,8 +310,10 @@ pub(crate) struct FilteredControllerInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PadTransport {
     BuiltIn,
+    #[cfg(test)]
     InputPlumber,
     Usb,
+    #[cfg(test)]
     Bluetooth,
 }
 
@@ -493,82 +348,6 @@ pub(crate) enum PadRebindStep {
     Exhausted {
         bindings: Vec<PadSlotBinding>,
     },
-}
-
-/// Lifecycle state of a tracked download across suspend/wake.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DownloadTransferState {
-    Active,
-    PausedByUser,
-    SuspendedForSleep,
-    Queued,
-    Done,
-    Failed,
-}
-
-/// Download checkpoint tracked across sleep/wake so verified chunks and queue
-/// order are never corrupted or duplicated.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DownloadEntry {
-    pub app_id: AppId,
-    pub state: DownloadTransferState,
-    pub verified_chunks: u64,
-    pub verified_bytes: u64,
-    pub total_bytes: u64,
-    pub in_flight_unverified_chunks: u64,
-}
-
-/// Deterministic download recovery action after post-wake Wi-Fi/Steam reconnect.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DownloadWakeAction {
-    WaitForNetwork,
-    ResumeDownload {
-        app_id: AppId,
-        verified_chunks: u64,
-        verified_bytes: u64,
-        queue_order: Vec<AppId>,
-    },
-    DeferredOffline {
-        interrupted_apps: Vec<AppId>,
-        queue_order: Vec<AppId>,
-    },
-    NoOp,
-}
-
-/// Why a game launch request is blocked by the running-game guard.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LaunchBlockReason {
-    SystemSleeping,
-    ReconciliationPending,
-    GameSurvivedSuspend,
-    AlreadyRunning,
-}
-
-/// Guard decision preventing duplicate game launches across wake.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GameLaunchDecision {
-    Allow,
-    Block {
-        active_app: Option<AppId>,
-        reason: LaunchBlockReason,
-    },
-}
-
-/// Save/Cloud sync eligibility guard preventing active save corruption across wake.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SaveSyncEligibility {
-    BlockedWhileSleeping,
-    BlockedWhileGameActive { app_id: Option<AppId> },
-    SafeToSync,
-}
-
-/// Target Aurora view/focus after reconciling a pre-sleep game on wake.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RestoreDestination {
-    KeepGameFocused { app_id: Option<AppId> },
-    AuroraGameDetail { app_id: AppId },
-    AuroraHome,
-    AuroraDesktop,
 }
 
 /// How to refresh InputPlumber / SDL gamepad enumeration after wake.
@@ -912,326 +691,6 @@ enum ReconnectStep {
     Exhausted,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct DisplayWakeReconciler {
-    ownership: DisplayOwnership,
-    deadline: Instant,
-    next_probe_at: Instant,
-    probes: usize,
-    focus_restore_emitted: bool,
-}
-
-impl DisplayWakeReconciler {
-    fn new(now: Instant, ownership: DisplayOwnership) -> Self {
-        Self {
-            ownership,
-            deadline: now + DISPLAY_VERIFY_BUDGET,
-            next_probe_at: now,
-            probes: 0,
-            focus_restore_emitted: false,
-        }
-    }
-
-    fn step(
-        &mut self,
-        now: Instant,
-        probe: impl FnOnce() -> CompositorWakeProbe,
-    ) -> DisplayWakeStep {
-        if now >= self.deadline || self.probes >= MAX_DISPLAY_VERIFY_PROBES {
-            return DisplayWakeStep::ExhaustedAdvisoryOnly;
-        }
-        if now < self.next_probe_at {
-            return DisplayWakeStep::Wait(
-                self.next_probe_at
-                    .min(self.deadline)
-                    .saturating_duration_since(now),
-            );
-        }
-
-        let sample = probe();
-        self.probes += 1;
-        self.next_probe_at =
-            now + fast_then_steady_interval(self.probes, DISPLAY_VERIFY_INTERVAL);
-
-        if !sample.compositor_connected
-            || !sample.drm_connector_ready
-            || !sample.active_output_powered
-        {
-            if self.probes >= MAX_DISPLAY_VERIFY_PROBES || now >= self.deadline {
-                return DisplayWakeStep::ExhaustedAdvisoryOnly;
-            }
-            return DisplayWakeStep::Wait(
-                self.next_probe_at
-                    .min(self.deadline)
-                    .saturating_duration_since(now),
-            );
-        }
-
-        match self.ownership {
-            DisplayOwnership::GameFullscreen { app_id, .. } => {
-                DisplayWakeStep::PreserveGameFocus {
-                    app_id,
-                    direct_scanout_eligible: sample.direct_scanout_eligible,
-                }
-            }
-            DisplayOwnership::AuroraBigPicture {
-                preserve_fullscreen,
-            } => {
-                let need_fullscreen = preserve_fullscreen && !sample.aurora_fullscreen;
-                let need_restore =
-                    !sample.aurora_focused || need_fullscreen || sample.duplicate_fullscreen_windows;
-                if need_restore && !self.focus_restore_emitted {
-                    self.focus_restore_emitted = true;
-                    DisplayWakeStep::RestoreAuroraFocus {
-                        restore_fullscreen: need_fullscreen,
-                        deduplicate_fullscreen: sample.duplicate_fullscreen_windows,
-                    }
-                } else if need_restore {
-                    if self.probes >= MAX_DISPLAY_VERIFY_PROBES || now >= self.deadline {
-                        DisplayWakeStep::ExhaustedAdvisoryOnly
-                    } else {
-                        DisplayWakeStep::Wait(
-                            self.next_probe_at
-                                .min(self.deadline)
-                                .saturating_duration_since(now),
-                        )
-                    }
-                } else {
-                    DisplayWakeStep::Settled {
-                        ownership: self.ownership,
-                        direct_scanout_eligible: sample.direct_scanout_eligible,
-                    }
-                }
-            }
-            DisplayOwnership::AuroraDesktop => {
-                let need_restore = !sample.aurora_focused || sample.duplicate_fullscreen_windows;
-                if need_restore && !self.focus_restore_emitted {
-                    self.focus_restore_emitted = true;
-                    DisplayWakeStep::RestoreAuroraFocus {
-                        restore_fullscreen: false,
-                        deduplicate_fullscreen: sample.duplicate_fullscreen_windows,
-                    }
-                } else if need_restore {
-                    if self.probes >= MAX_DISPLAY_VERIFY_PROBES || now >= self.deadline {
-                        DisplayWakeStep::ExhaustedAdvisoryOnly
-                    } else {
-                        DisplayWakeStep::Wait(
-                            self.next_probe_at
-                                .min(self.deadline)
-                                .saturating_duration_since(now),
-                        )
-                    }
-                } else {
-                    DisplayWakeStep::Settled {
-                        ownership: self.ownership,
-                        direct_scanout_eligible: sample.direct_scanout_eligible,
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct AudioWakeReconciler {
-    preferred_sink: Option<AudioSinkInfo>,
-    pre_sleep_epoch: u64,
-    reenumeration_detected: bool,
-    external_grace_until: Instant,
-    deadline: Instant,
-    next_probe_at: Instant,
-    probes: usize,
-    attempts: usize,
-}
-
-impl AudioWakeReconciler {
-    fn new(now: Instant, preferred_sink: Option<AudioSinkInfo>, pre_sleep_epoch: u64) -> Self {
-        Self {
-            preferred_sink,
-            pre_sleep_epoch,
-            reenumeration_detected: false,
-            external_grace_until: now + AUDIO_EXTERNAL_RECONNECT_GRACE.min(AUDIO_SETTLE_BUDGET),
-            deadline: now + AUDIO_SETTLE_BUDGET,
-            next_probe_at: now,
-            probes: 0,
-            attempts: 0,
-        }
-    }
-
-    fn best_real_sink(sinks: &[AudioSinkInfo]) -> Option<&AudioSinkInfo> {
-        sinks
-            .iter()
-            .filter(|s| s.available && s.class.is_real_output())
-            .max_by(|a, b| {
-                a.class
-                    .fallback_priority()
-                    .cmp(&b.class.fallback_priority())
-                    .then_with(|| b.node_id.cmp(&a.node_id))
-            })
-    }
-
-    fn step(&mut self, now: Instant, probe: impl FnOnce() -> AudioWakeProbe) -> (AudioWakeStep, Option<u64>) {
-        if now >= self.deadline {
-            return (AudioWakeStep::ExhaustedNoStall, None);
-        }
-        if now < self.next_probe_at {
-            return (
-                AudioWakeStep::Wait(
-                    self.next_probe_at
-                        .min(self.deadline)
-                        .saturating_duration_since(now),
-                ),
-                None,
-            );
-        }
-
-        let sample = probe();
-        let observed_epoch = sample.enumeration_epoch;
-        if observed_epoch != self.pre_sleep_epoch {
-            self.reenumeration_detected = true;
-        }
-        self.probes += 1;
-        self.next_probe_at = now + fast_then_steady_interval(self.probes, AUDIO_POLL_INTERVAL);
-        if !sample.pipewire_connected {
-            return (
-                AudioWakeStep::Wait(
-                    self.next_probe_at
-                        .min(self.deadline)
-                        .saturating_duration_since(now),
-                ),
-                Some(observed_epoch),
-            );
-        }
-
-        if let Some(pref) = self
-            .preferred_sink
-            .as_ref()
-            .filter(|s| s.class.is_real_output())
-        {
-            if let Some(live_pref) = sample
-                .available_sinks
-                .iter()
-                .find(|s| s.available && s.class.is_real_output() && s.name == pref.name)
-            {
-                if live_pref.node_id != pref.node_id {
-                    self.reenumeration_detected = true;
-                }
-                let already_default = sample.default_sink.as_ref().is_some_and(|d| {
-                    d.available
-                        && d.class.is_real_output()
-                        && d.name == live_pref.name
-                        && d.node_id == live_pref.node_id
-                });
-                if already_default {
-                    return (
-                        AudioWakeStep::Settled {
-                            node_id: live_pref.node_id,
-                            name: live_pref.name.clone(),
-                        },
-                        Some(observed_epoch),
-                    );
-                }
-                if self.attempts >= MAX_AUDIO_RECOVERY_ATTEMPTS {
-                    return (AudioWakeStep::ExhaustedNoStall, Some(observed_epoch));
-                }
-                self.attempts += 1;
-                let next_wait = self
-                    .next_probe_at
-                    .min(self.deadline)
-                    .saturating_duration_since(now);
-                return (
-                    AudioWakeStep::SelectDefaultSink {
-                        node_id: live_pref.node_id,
-                        name: live_pref.name.clone(),
-                        reason: AudioSwitchReason::PreferredSinkReenumerated,
-                        next_wait,
-                    },
-                    Some(observed_epoch),
-                );
-            }
-            if pref.class.is_external() && now < self.external_grace_until {
-                return (
-                    AudioWakeStep::Wait(
-                        self.next_probe_at
-                            .min(self.external_grace_until)
-                            .min(self.deadline)
-                            .saturating_duration_since(now),
-                    ),
-                    Some(observed_epoch),
-                );
-            }
-        }
-
-        if let Some(default) = sample
-            .default_sink
-            .as_ref()
-            .filter(|d| d.available && d.class.is_real_output())
-        {
-            if let Some(reenumerated) = sample.available_sinks.iter().find(|s| {
-                s.available
-                    && s.class.is_real_output()
-                    && s.name == default.name
-                    && s.node_id != default.node_id
-            }) {
-                self.reenumeration_detected = true;
-                if self.attempts >= MAX_AUDIO_RECOVERY_ATTEMPTS {
-                    return (AudioWakeStep::ExhaustedNoStall, Some(observed_epoch));
-                }
-                self.attempts += 1;
-                let next_wait = self
-                    .next_probe_at
-                    .min(self.deadline)
-                    .saturating_duration_since(now);
-                return (
-                    AudioWakeStep::SelectDefaultSink {
-                        node_id: reenumerated.node_id,
-                        name: reenumerated.name.clone(),
-                        reason: AudioSwitchReason::PreferredSinkReenumerated,
-                        next_wait,
-                    },
-                    Some(observed_epoch),
-                );
-            }
-            return (
-                AudioWakeStep::Settled {
-                    node_id: default.node_id,
-                    name: default.name.clone(),
-                },
-                Some(observed_epoch),
-            );
-        }
-
-        if let Some(best) = Self::best_real_sink(&sample.available_sinks) {
-            if self.attempts >= MAX_AUDIO_RECOVERY_ATTEMPTS {
-                return (AudioWakeStep::ExhaustedNoStall, Some(observed_epoch));
-            }
-            self.attempts += 1;
-            let next_wait = self
-                .next_probe_at
-                .min(self.deadline)
-                .saturating_duration_since(now);
-            return (
-                AudioWakeStep::SelectDefaultSink {
-                    node_id: best.node_id,
-                    name: best.name.clone(),
-                    reason: AudioSwitchReason::FallbackFromNullOrMissingSink,
-                    next_wait,
-                },
-                Some(observed_epoch),
-            );
-        }
-
-        (
-            AudioWakeStep::Wait(
-                self.next_probe_at
-                    .min(self.deadline)
-                    .saturating_duration_since(now),
-            ),
-            Some(observed_epoch),
-        )
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 struct ControllerGuard {
     effective_held_mask: u32,
@@ -1279,6 +738,7 @@ impl ControllerGuard {
         reset
     }
 
+    #[cfg(test)]
     fn observe(&mut self, raw_held_mask: u32, sleeping: bool) -> FilteredControllerInput {
         if sleeping {
             self.awaiting_release_mask |= raw_held_mask | self.effective_held_mask;
@@ -1449,21 +909,11 @@ pub(crate) struct Recovery {
     deferred_connection_error: Option<DeferredConnectionError>,
     suppressed_network_popups: usize,
     dpms_toggles: usize,
-    blocked_dpms_attempts: usize,
-    display_ownership: DisplayOwnership,
-    display_wake: Option<DisplayWakeReconciler>,
-    preferred_audio_sink: Option<AudioSinkInfo>,
-    last_audio_epoch: u64,
-    audio_reenumeration_detected: bool,
-    audio_wake: Option<AudioWakeReconciler>,
     controller: ControllerGuard,
     pad_bindings: Vec<PadSlotBinding>,
     pad_rebind: Option<PadRebindReconciler>,
-    downloads: Vec<DownloadEntry>,
-    downloads_resume_dispatched: bool,
-    game_survived_suspend: bool,
-    survived_app_id: Option<AppId>,
     wake_epoch: u64,
+    #[cfg(test)]
     last_wake_at: Option<Instant>,
 }
 
@@ -1474,20 +924,6 @@ impl Recovery {
     pub(crate) fn observe_awake(&mut self, snapshot: PreSleepSnapshot) {
         if self.phase != Phase::Sleeping && self.pending_reconcile.is_none() {
             self.last_awake = Some(snapshot);
-            if !snapshot.activity.game_running() {
-                self.game_survived_suspend = false;
-                self.survived_app_id = None;
-            }
-        }
-    }
-
-    /// Record the current preferred PipeWire default sink while awake.
-    pub(crate) fn observe_audio_sink(&mut self, sink: AudioSinkInfo, enumeration_epoch: u64) {
-        if self.phase != Phase::Sleeping {
-            if sink.available && sink.class.is_real_output() {
-                self.preferred_audio_sink = Some(sink);
-            }
-            self.last_audio_epoch = enumeration_epoch;
         }
     }
 
@@ -1501,43 +937,13 @@ impl Recovery {
 
     /// Filter controller button state across sleep boundaries to guarantee zero
     /// stuck held buttons and zero phantom Guide chords on wake.
+    #[cfg(test)]
     pub(crate) fn observe_controller_input(
         &mut self,
         raw_held_mask: u32,
     ) -> FilteredControllerInput {
         self.controller
             .observe(raw_held_mask, self.phase == Phase::Sleeping)
-    }
-
-    /// Track active/queued downloads while awake, deduplicating by `app_id`,
-    /// preserving queue order, and never regressing verified chunk progress.
-    pub(crate) fn observe_downloads(&mut self, entries: Vec<DownloadEntry>) {
-        if self.phase == Phase::Sleeping {
-            return;
-        }
-        let mut next: Vec<DownloadEntry> = Vec::with_capacity(entries.len());
-        for mut entry in entries {
-            if next.iter().any(|existing| existing.app_id == entry.app_id) {
-                continue;
-            }
-            if let Some(prev) = self.downloads.iter().find(|d| d.app_id == entry.app_id) {
-                entry.verified_chunks = entry.verified_chunks.max(prev.verified_chunks);
-                entry.verified_bytes = entry.verified_bytes.max(prev.verified_bytes);
-            }
-            next.push(entry);
-        }
-        self.downloads = next;
-        self.downloads_resume_dispatched = false;
-    }
-
-    fn suspend_active_downloads(&mut self) {
-        for entry in &mut self.downloads {
-            entry.in_flight_unverified_chunks = 0;
-            if entry.state == DownloadTransferState::Active {
-                entry.state = DownloadTransferState::SuspendedForSleep;
-            }
-        }
-        self.downloads_resume_dispatched = false;
     }
 
     /// Handle `logind` `PrepareForSleep(true)`.
@@ -1548,15 +954,12 @@ impl Recovery {
         self.pending_reconcile = None;
         self.reconnect = None;
         self.deferred_connection_error = None;
-        self.display_wake = None;
-        self.audio_wake = None;
         self.pad_rebind = None;
-        self.last_wake_at = None;
-        self.game_survived_suspend = false;
-        self.survived_app_id = None;
-        self.audio_reenumeration_detected = false;
+        #[cfg(test)]
+        {
+            self.last_wake_at = None;
+        }
         self.controller.clear_for_sleep_entry();
-        self.suspend_active_downloads();
         SleepEffects {
             snapshot: current,
             pause_network_popups: true,
@@ -1596,10 +999,12 @@ impl Recovery {
     ) -> WakeEffects {
         let had_prepare = self.pre_sleep.is_some();
         self.wake_epoch = self.wake_epoch.saturating_add(1);
-        self.last_wake_at = Some(now);
+        #[cfg(test)]
+        {
+            self.last_wake_at = Some(now);
+        }
         self.controller
             .clear_for_wake_boundary(overtook_prepare || !had_prepare);
-        self.suspend_active_downloads();
 
         let snapshot = self
             .pre_sleep
@@ -1609,14 +1014,13 @@ impl Recovery {
         let game_running_now = current.game_running();
 
         let (reconciliation, pad_refresh, restore_bigpicture_focus) = match snapshot.activity {
-            PreSleepActivity::GameRunning { app_id, .. } => {
+            PreSleepActivity::GameRunning { app_id, shortcut } => {
+                let _ = shortcut;
                 if game_running_now {
                     self.pending_reconcile = Some(PendingReconcile {
                         snapshot,
                         deadline: now + GAME_RECONCILE_WINDOW,
                     });
-                    self.game_survived_suspend = true;
-                    self.survived_app_id = app_id;
                     (
                         GameReconciliation::GameSurvived { app_id },
                         PadRefreshAction::LiveResyncOnly,
@@ -1624,8 +1028,6 @@ impl Recovery {
                     )
                 } else {
                     self.pending_reconcile = None;
-                    self.game_survived_suspend = false;
-                    self.survived_app_id = None;
                     let rec = if snapshot.bigpicture_active {
                         GameReconciliation::GameExitedRestoreBigPicture { app_id }
                     } else {
@@ -1644,8 +1046,6 @@ impl Recovery {
             }
             PreSleepActivity::BigPictureUi => {
                 self.pending_reconcile = None;
-                self.game_survived_suspend = false;
-                self.survived_app_id = None;
                 let pad_refresh = if current.demo {
                     PadRefreshAction::None
                 } else if game_running_now {
@@ -1661,8 +1061,6 @@ impl Recovery {
             }
             PreSleepActivity::DesktopUi => {
                 self.pending_reconcile = None;
-                self.game_survived_suspend = false;
-                self.survived_app_id = None;
                 let pad_refresh = if current.demo {
                     PadRefreshAction::None
                 } else if game_running_now {
@@ -1674,55 +1072,13 @@ impl Recovery {
             }
         };
 
-        self.display_ownership = match reconciliation {
-            GameReconciliation::GameSurvived { app_id } => DisplayOwnership::GameFullscreen {
-                app_id,
-                preserve_direct_scanout: true,
-            },
-            GameReconciliation::BigPictureActive
-            | GameReconciliation::GameExitedRestoreBigPicture { .. } => {
-                if game_running_now {
-                    DisplayOwnership::GameFullscreen {
-                        app_id: current.playing_app.filter(|&id| id != 0),
-                        preserve_direct_scanout: true,
-                    }
-                } else {
-                    DisplayOwnership::AuroraBigPicture {
-                        preserve_fullscreen: true,
-                    }
-                }
-            }
-            GameReconciliation::DesktopActive
-            | GameReconciliation::GameExitedRestoreDesktop { .. } => {
-                if game_running_now {
-                    DisplayOwnership::GameFullscreen {
-                        app_id: current.playing_app.filter(|&id| id != 0),
-                        preserve_direct_scanout: true,
-                    }
-                } else {
-                    DisplayOwnership::AuroraDesktop
-                }
-            }
-        };
-        self.display_wake = Some(DisplayWakeReconciler::new(now, self.display_ownership));
-        self.audio_reenumeration_detected = false;
-        self.audio_wake = Some(AudioWakeReconciler::new(
-            now,
-            self.preferred_audio_sink.clone(),
-            self.last_audio_epoch,
-        ));
         self.pad_rebind = Some(PadRebindReconciler::new(now, self.pad_bindings.clone()));
 
-        let has_interrupted_download = self
-            .downloads
-            .iter()
-            .any(|d| d.state == DownloadTransferState::SuspendedForSleep);
         let want_reconnect_grace = !current.demo
             && !current.wants_offline
             && !snapshot.wants_offline
             && (snapshot.was_online
                 || current.is_reconnecting
-                || has_interrupted_download
                 || self.deferred_connection_error.is_some());
         if want_reconnect_grace {
             let already_disconnected = current.is_reconnecting
@@ -1763,16 +1119,6 @@ impl Recovery {
         let pending = self.pending_reconcile?;
         if !current_game_running {
             self.pending_reconcile = None;
-            self.game_survived_suspend = false;
-            self.survived_app_id = None;
-            self.display_ownership = if pending.snapshot.bigpicture_active {
-                DisplayOwnership::AuroraBigPicture {
-                    preserve_fullscreen: true,
-                }
-            } else {
-                DisplayOwnership::AuroraDesktop
-            };
-            self.display_wake = Some(DisplayWakeReconciler::new(now, self.display_ownership));
             return Some(DelayedGameExit {
                 app_id: pending.snapshot.activity.app_id(),
                 restore_bigpicture_focus: pending.snapshot.bigpicture_active,
@@ -1787,52 +1133,6 @@ impl Recovery {
             self.pending_reconcile = None;
         }
         None
-    }
-
-    /// Drive bounded read-only display/compositor wake verification (strictly zero-DPMS).
-    pub(crate) fn tick_display_reconciliation(
-        &mut self,
-        now: Instant,
-        probe: impl FnOnce() -> CompositorWakeProbe,
-    ) -> Option<DisplayWakeStep> {
-        let reconciler = self.display_wake.as_mut()?;
-        let step = reconciler.step(now, probe);
-        if matches!(
-            step,
-            DisplayWakeStep::PreserveGameFocus { .. }
-                | DisplayWakeStep::Settled { .. }
-                | DisplayWakeStep::ExhaustedAdvisoryOnly
-        ) {
-            self.display_wake = None;
-        }
-        Some(step)
-    }
-
-    /// Drive bounded post-wake PipeWire sink re-enumeration & default output recovery.
-    pub(crate) fn tick_audio_reconciliation(
-        &mut self,
-        now: Instant,
-        probe: impl FnOnce() -> AudioWakeProbe,
-    ) -> Option<AudioWakeStep> {
-        let reconciler = self.audio_wake.as_mut()?;
-        let (step, observed_epoch) = reconciler.step(now, probe);
-        if reconciler.reenumeration_detected {
-            self.audio_reenumeration_detected = true;
-        }
-        if let Some(epoch) = observed_epoch {
-            self.last_audio_epoch = epoch;
-        }
-        match &step {
-            AudioWakeStep::Settled { .. } | AudioWakeStep::ExhaustedNoStall => {
-                self.audio_wake = None;
-            }
-            AudioWakeStep::Wait(_) | AudioWakeStep::SelectDefaultSink { .. } => {}
-        }
-        Some(step)
-    }
-
-    pub(crate) fn audio_reenumeration_detected(&self) -> bool {
-        self.audio_reenumeration_detected
     }
 
     /// Drive bounded post-wake InputPlumber / USB / Bluetooth controller re-bind.
@@ -1855,214 +1155,13 @@ impl Recovery {
         Some(step)
     }
 
-    /// Reconcile downloads that were interrupted by suspend/network-drop once
-    /// Wi-Fi/Steam connectivity settles or bounded reconnect grace expires.
-    pub(crate) fn reconcile_downloads_after_reconnect(
-        &mut self,
-        is_online: bool,
-        wants_offline: bool,
-        grace_exhausted: bool,
-    ) -> DownloadWakeAction {
-        let queue_order: Vec<AppId> = self.downloads.iter().map(|d| d.app_id).collect();
-        let interrupted: Vec<AppId> = self
-            .downloads
-            .iter()
-            .filter(|d| d.state == DownloadTransferState::SuspendedForSleep)
-            .map(|d| d.app_id)
-            .collect();
-        if interrupted.is_empty() {
-            return DownloadWakeAction::NoOp;
-        }
-        if wants_offline || (!is_online && grace_exhausted) {
-            if self.downloads_resume_dispatched {
-                return DownloadWakeAction::NoOp;
-            }
-            self.downloads_resume_dispatched = true;
-            return DownloadWakeAction::DeferredOffline {
-                interrupted_apps: interrupted,
-                queue_order,
-            };
-        }
-        if !is_online {
-            return DownloadWakeAction::WaitForNetwork;
-        }
-        // Never spawn a duplicate transfer when one is already active.
-        if self
-            .downloads
-            .iter()
-            .any(|d| d.state == DownloadTransferState::Active)
-        {
-            return DownloadWakeAction::NoOp;
-        }
-        if let Some(entry) = self
-            .downloads
-            .iter_mut()
-            .find(|d| d.state == DownloadTransferState::SuspendedForSleep)
-        {
-            entry.state = DownloadTransferState::Active;
-            entry.in_flight_unverified_chunks = 0;
-            self.downloads_resume_dispatched = true;
-            return DownloadWakeAction::ResumeDownload {
-                app_id: entry.app_id,
-                verified_chunks: entry.verified_chunks,
-                verified_bytes: entry.verified_bytes,
-                queue_order,
-            };
-        }
-        DownloadWakeAction::NoOp
-    }
-
-    /// Running-game guard: NEVER double-launch a game on wake or during sleep/reconciliation.
-    pub(crate) fn guard_game_launch(
-        &self,
-        _requested_app: AppId,
-        current: CurrentState,
-    ) -> GameLaunchDecision {
-        if self.phase == Phase::Sleeping {
-            return GameLaunchDecision::Block {
-                active_app: self
-                    .pre_sleep
-                    .and_then(|s| s.activity.app_id())
-                    .or(current.playing_app.filter(|&id| id != 0)),
-                reason: LaunchBlockReason::SystemSleeping,
-            };
-        }
-        if let Some(pending) = self.pending_reconcile {
-            return GameLaunchDecision::Block {
-                active_app: pending
-                    .snapshot
-                    .activity
-                    .app_id()
-                    .or(current.playing_app.filter(|&id| id != 0)),
-                reason: LaunchBlockReason::ReconciliationPending,
-            };
-        }
-        if current.game_running() {
-            return GameLaunchDecision::Block {
-                active_app: current
-                    .playing_app
-                    .filter(|&id| id != 0)
-                    .or(current.shortcut_profile.filter(|&id| id != 0))
-                    .or(self.survived_app_id),
-                reason: if self.game_survived_suspend {
-                    LaunchBlockReason::GameSurvivedSuspend
-                } else {
-                    LaunchBlockReason::AlreadyRunning
-                },
-            };
-        }
-        GameLaunchDecision::Allow
-    }
-
-    /// Save integrity guard: cloud save writes/syncs are blocked while sleeping,
-    /// while a pre-sleep game is still running, or while post-wake exit
-    /// reconciliation is pending.
-    pub(crate) fn save_sync_eligibility(&self, current: CurrentState) -> SaveSyncEligibility {
-        if self.phase == Phase::Sleeping {
-            return SaveSyncEligibility::BlockedWhileSleeping;
-        }
-        if let Some(pending) = self.pending_reconcile {
-            return SaveSyncEligibility::BlockedWhileGameActive {
-                app_id: pending
-                    .snapshot
-                    .activity
-                    .app_id()
-                    .or(current.playing_app.filter(|&id| id != 0)),
-            };
-        }
-        if current.game_running() {
-            return SaveSyncEligibility::BlockedWhileGameActive {
-                app_id: current
-                    .playing_app
-                    .filter(|&id| id != 0)
-                    .or(current.shortcut_profile.filter(|&id| id != 0)),
-            };
-        }
-        SaveSyncEligibility::SafeToSync
-    }
-
-    /// Determine which Aurora view should hold focus after game reconciliation.
-    pub(crate) fn restore_destination(
-        &self,
-        reconciliation: GameReconciliation,
-    ) -> RestoreDestination {
-        let _ = self;
-        match reconciliation {
-            GameReconciliation::GameSurvived { app_id } => {
-                RestoreDestination::KeepGameFocused { app_id }
-            }
-            GameReconciliation::GameExitedRestoreBigPicture { app_id: Some(id) } => {
-                RestoreDestination::AuroraGameDetail { app_id: id }
-            }
-            GameReconciliation::GameExitedRestoreBigPicture { app_id: None }
-            | GameReconciliation::BigPictureActive => RestoreDestination::AuroraHome,
-            GameReconciliation::GameExitedRestoreDesktop { .. }
-            | GameReconciliation::DesktopActive => RestoreDestination::AuroraDesktop,
-        }
-    }
-
-    /// Classify current handheld activity (`Home`, `InGame`, or `Downloading`).
-    pub(crate) fn activity_kind(&self, current: CurrentState) -> SuspendActivityKind {
-        if current.game_running() {
-            return SuspendActivityKind::InGame {
-                app_id: current
-                    .playing_app
-                    .filter(|&id| id != 0)
-                    .or(current.shortcut_profile.filter(|&id| id != 0)),
-            };
-        }
-        if let Some(active) = self.downloads.iter().find(|d| {
-            matches!(
-                d.state,
-                DownloadTransferState::Active | DownloadTransferState::SuspendedForSleep
-            )
-        }) {
-            return SuspendActivityKind::Downloading {
-                active_app: active.app_id,
-            };
-        }
-        SuspendActivityKind::Home
-    }
-
-    /// Guard a proposed display/compositor command against the Odin 3 zero-DPMS
-    /// rule, counting blocked attempts while keeping `dpms_toggles == 0`.
-    pub(crate) fn guard_display_command(&mut self, cmd: &str) -> Result<(), &'static str> {
-        if let Err(err) = validate_zero_dpms_command(cmd) {
-            self.blocked_dpms_attempts = self.blocked_dpms_attempts.saturating_add(1);
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn blocked_dpms_attempts(&self) -> usize {
-        self.blocked_dpms_attempts
-    }
-
-    pub(crate) fn display_ownership(&self) -> DisplayOwnership {
-        self.display_ownership
-    }
-
     pub(crate) fn last_controller_reset(&self) -> ControllerSleepReset {
         self.controller.last_reset
     }
 
+    #[cfg(test)]
     pub(crate) fn held_buttons_mask(&self) -> u32 {
         self.controller.effective_held_mask
-    }
-
-    pub(crate) fn download_queue(&self) -> &[DownloadEntry] {
-        &self.downloads
-    }
-
-    pub(crate) fn is_downloading(&self) -> bool {
-        self.downloads.iter().any(|d| {
-            matches!(
-                d.state,
-                DownloadTransferState::Active
-                    | DownloadTransferState::SuspendedForSleep
-                    | DownloadTransferState::Queued
-            )
-        })
     }
 
     pub(crate) fn next_reconcile_wait(&self, now: Instant) -> Option<Duration> {
@@ -2194,6 +1293,7 @@ impl Recovery {
     /// is still awaiting physical release, or during the bounded post-wake input
     /// settle window (`POST_WAKE_INPUT_SETTLE`), preventing rapid sleep-wake cycles
     /// from falsely triggering destructive actions.
+    #[cfg(test)]
     pub(crate) fn is_destructive_input_suppressed(&self, now: Instant) -> bool {
         if self.phase == Phase::Sleeping || self.controller.awaiting_release_mask != 0 {
             return true;
@@ -2691,170 +1791,6 @@ mod tests {
     }
 
     #[test]
-    fn repeated_suspend_wake_cycles_across_home_ingame_and_downloading_emit_zero_dpms() {
-        let start = Instant::now();
-        let mut recovery = Recovery::default();
-
-        // Extended zero-DPMS command guard coverage (quoted swaymsg, wlr-randr, sysfs dpms).
-        for forbidden in [
-            r#"swaymsg "output * power off""#,
-            "swaymsg 'output DSI-1 dpms on'",
-            "wlr-randr --output DSI-1 --off",
-            "wlr-randr --output DSI-1 --on",
-            "echo off > /sys/class/drm/card1-DSI-1/dpms",
-            "output DSI-1 power=off",
-            "drm_dpms off",
-        ] {
-            assert!(
-                recovery.guard_display_command(forbidden).is_err(),
-                "expected DPMS mutation to be blocked: {forbidden:?}"
-            );
-        }
-        assert_eq!(recovery.blocked_dpms_attempts(), 7);
-        assert_eq!(recovery.dpms_toggles(), 0);
-        assert!(
-            recovery
-                .guard_display_command("[con_id=7 pid=99 tiling] fullscreen enable")
-                .is_ok()
-        );
-
-        let ready_aurora = CompositorWakeProbe {
-            compositor_connected: true,
-            drm_connector_ready: true,
-            active_output_powered: true,
-            direct_scanout_eligible: true,
-            aurora_focused: true,
-            aurora_fullscreen: true,
-            duplicate_fullscreen_windows: false,
-        };
-
-        // Cycle 1: Home (compositor briefly settling, then loses focus & has duplicate fullscreen).
-        let home = big_picture_state(None, true);
-        assert_eq!(recovery.activity_kind(home), SuspendActivityKind::Home);
-        let sleep1 = recovery.on_prepare_for_sleep(home.as_snapshot());
-        assert!(!sleep1.display.allow_dpms_toggle);
-
-        let t1 = start + Duration::from_secs(1);
-        let wake1 = recovery.on_wake(t1, home, false);
-        assert_eq!(wake1.reconciliation, GameReconciliation::BigPictureActive);
-        assert!(!wake1.display.allow_dpms_toggle);
-        assert_eq!(
-            recovery.display_ownership(),
-            DisplayOwnership::AuroraBigPicture {
-                preserve_fullscreen: true
-            }
-        );
-
-        // Compositor still reconnecting at t1 -> immediate t=0 probe + 100ms fast wait, no busy loop, no DPMS.
-        assert_eq!(
-            recovery.tick_display_reconciliation(t1, || CompositorWakeProbe {
-                compositor_connected: false,
-                ..ready_aurora
-            }),
-            Some(DisplayWakeStep::Wait(FAST_PROBE_INTERVAL))
-        );
-        // Too-early tick before 100ms must not probe again.
-        assert_eq!(
-            recovery.tick_display_reconciliation(
-                t1 + Duration::from_millis(50),
-                || panic!("display probe must not busy-loop"),
-            ),
-            Some(DisplayWakeStep::Wait(Duration::from_millis(50)))
-        );
-        // At +100ms compositor is up, but Aurora lost fullscreen and has a duplicate -> single restore.
-        assert_eq!(
-            recovery.tick_display_reconciliation(t1 + FAST_PROBE_INTERVAL, || CompositorWakeProbe {
-                aurora_focused: false,
-                aurora_fullscreen: false,
-                duplicate_fullscreen_windows: true,
-                ..ready_aurora
-            }),
-            Some(DisplayWakeStep::RestoreAuroraFocus {
-                restore_fullscreen: true,
-                deduplicate_fullscreen: true,
-            })
-        );
-        // At +200ms Aurora is focused & fullscreen cleanly -> settled.
-        assert_eq!(
-            recovery.tick_display_reconciliation(t1 + FAST_PROBE_INTERVAL * 2, || ready_aurora),
-            Some(DisplayWakeStep::Settled {
-                ownership: DisplayOwnership::AuroraBigPicture {
-                    preserve_fullscreen: true,
-                },
-                direct_scanout_eligible: true,
-            })
-        );
-        assert!(recovery.tick_display_reconciliation(t1 + Duration::from_secs(1), || ready_aurora).is_none());
-
-        // Cycle 2: InGame (game 1145360 survives suspend with direct scanout intact).
-        let ingame = big_picture_state(Some(1145360), true);
-        assert_eq!(
-            recovery.activity_kind(ingame),
-            SuspendActivityKind::InGame {
-                app_id: Some(1145360)
-            }
-        );
-        let sleep2 = recovery.on_prepare_for_sleep(ingame.as_snapshot());
-        assert!(!sleep2.display.allow_dpms_toggle);
-
-        let t2 = start + Duration::from_secs(10);
-        let wake2 = recovery.on_wake(t2, ingame, false);
-        assert_eq!(
-            wake2.reconciliation,
-            GameReconciliation::GameSurvived {
-                app_id: Some(1145360)
-            }
-        );
-        assert!(!wake2.restore_bigpicture_focus);
-        assert!(!wake2.display.allow_dpms_toggle);
-        assert_eq!(
-            recovery.tick_display_reconciliation(t2, || CompositorWakeProbe {
-                aurora_focused: false,
-                aurora_fullscreen: false,
-                ..ready_aurora
-            }),
-            Some(DisplayWakeStep::PreserveGameFocus {
-                app_id: Some(1145360),
-                direct_scanout_eligible: true,
-            })
-        );
-
-        // Cycle 3: Downloading (no game running, active download in progress).
-        recovery.observe_awake(home.as_snapshot());
-        recovery.observe_downloads(vec![DownloadEntry {
-            app_id: 1091500,
-            state: DownloadTransferState::Active,
-            verified_chunks: 64,
-            verified_bytes: 64_000_000,
-            total_bytes: 500_000_000,
-            in_flight_unverified_chunks: 2,
-        }]);
-        assert_eq!(
-            recovery.activity_kind(home),
-            SuspendActivityKind::Downloading {
-                active_app: 1091500
-            }
-        );
-        let sleep3 = recovery.on_prepare_for_sleep(home.as_snapshot());
-        assert!(!sleep3.display.allow_dpms_toggle);
-
-        let t3 = start + Duration::from_secs(20);
-        let wake3 = recovery.on_wake(t3, home, false);
-        assert_eq!(wake3.reconciliation, GameReconciliation::BigPictureActive);
-        assert!(!wake3.display.allow_dpms_toggle);
-        assert_eq!(
-            recovery.tick_display_reconciliation(t3, || ready_aurora),
-            Some(DisplayWakeStep::Settled {
-                ownership: DisplayOwnership::AuroraBigPicture {
-                    preserve_fullscreen: true,
-                },
-                direct_scanout_eligible: true,
-            })
-        );
-        assert_eq!(recovery.dpms_toggles(), 0);
-    }
-
-    #[test]
     fn held_controller_buttons_and_guide_chords_are_cleared_across_sleep_and_pads_rebind_cleanly() {
         let start = Instant::now();
         let mut recovery = Recovery::default();
@@ -3021,397 +1957,6 @@ mod tests {
     }
 
     #[test]
-    fn pipewire_audio_reenumeration_recovers_preferred_sink_or_falls_back_without_stalling() {
-        let start = Instant::now();
-        let speaker = |id| AudioSinkInfo {
-            node_id: id,
-            name: "alsa_output.sm8750.speaker".into(),
-            class: AudioSinkClass::InternalSpeaker,
-            available: true,
-        };
-        let bt = |id| AudioSinkInfo {
-            node_id: id,
-            name: "bluez_output.AA_BB_CC".into(),
-            class: AudioSinkClass::Bluetooth,
-            available: true,
-        };
-        let dummy = AudioSinkInfo {
-            node_id: 999,
-            name: "auto_null".into(),
-            class: AudioSinkClass::NullOrDummy,
-            available: true,
-        };
-
-        // Case 1: Pre-sleep Bluetooth sink re-enumerates with a new PipeWire node_id after wake.
-        let mut recovery = Recovery::default();
-        let home = big_picture_state(None, true);
-        recovery.observe_audio_sink(bt(42), 10);
-        recovery.on_prepare_for_sleep(home.as_snapshot());
-        let _ = recovery.on_wake(start, home, false);
-
-        // Right on wake: PipeWire briefly shows only auto_null + internal speaker while BT reconnects.
-        assert_eq!(
-            recovery.tick_audio_reconciliation(start, || AudioWakeProbe {
-                pipewire_connected: true,
-                enumeration_epoch: 11,
-                default_sink: Some(dummy.clone()),
-                available_sinks: vec![dummy.clone(), speaker(12)],
-            }),
-            Some(AudioWakeStep::Wait(FAST_PROBE_INTERVAL))
-        );
-        assert!(recovery.audio_reenumeration_detected());
-
-        // At +100ms BT sink re-appears with new node_id 77 while default is still internal speaker.
-        assert_eq!(
-            recovery.tick_audio_reconciliation(start + FAST_PROBE_INTERVAL, || AudioWakeProbe {
-                pipewire_connected: true,
-                enumeration_epoch: 12,
-                default_sink: Some(speaker(12)),
-                available_sinks: vec![speaker(12), bt(77)],
-            }),
-            Some(AudioWakeStep::SelectDefaultSink {
-                node_id: 77,
-                name: "bluez_output.AA_BB_CC".into(),
-                reason: AudioSwitchReason::PreferredSinkReenumerated,
-                next_wait: FAST_PROBE_INTERVAL,
-            })
-        );
-
-        // At +200ms default sink is confirmed on node 77 -> settled cleanly.
-        assert_eq!(
-            recovery.tick_audio_reconciliation(start + FAST_PROBE_INTERVAL * 2, || AudioWakeProbe {
-                pipewire_connected: true,
-                enumeration_epoch: 12,
-                default_sink: Some(bt(77)),
-                available_sinks: vec![speaker(12), bt(77)],
-            }),
-            Some(AudioWakeStep::Settled {
-                node_id: 77,
-                name: "bluez_output.AA_BB_CC".into(),
-            })
-        );
-        assert!(recovery.tick_audio_reconciliation(start + Duration::from_secs(1), || panic!("already settled")).is_none());
-
-        // Case 2: BT headset powered off during sleep -> falls back cleanly to real speaker after external grace.
-        let mut fallback = Recovery::default();
-        fallback.observe_audio_sink(bt(42), 10);
-        fallback.on_prepare_for_sleep(home.as_snapshot());
-        let _ = fallback.on_wake(start, home, false);
-        assert_eq!(
-            fallback.tick_audio_reconciliation(start + AUDIO_EXTERNAL_RECONNECT_GRACE, || AudioWakeProbe {
-                pipewire_connected: true,
-                enumeration_epoch: 15,
-                default_sink: Some(dummy.clone()),
-                available_sinks: vec![dummy.clone(), speaker(14)],
-            }),
-            Some(AudioWakeStep::SelectDefaultSink {
-                node_id: 14,
-                name: "alsa_output.sm8750.speaker".into(),
-                reason: AudioSwitchReason::FallbackFromNullOrMissingSink,
-                next_wait: FAST_PROBE_INTERVAL,
-            })
-        );
-
-        // Case 3: PipeWire unavailable across entire settle budget -> exhausts without stalling.
-        let mut stalled = Recovery::default();
-        stalled.on_prepare_for_sleep(home.as_snapshot());
-        let _ = stalled.on_wake(start, home, false);
-        let mut t = start;
-        let mut ended = false;
-        for _ in 0..40 {
-            match stalled.tick_audio_reconciliation(t, || AudioWakeProbe {
-                pipewire_connected: false,
-                enumeration_epoch: 0,
-                default_sink: None,
-                available_sinks: Vec::new(),
-            }) {
-                Some(AudioWakeStep::Wait(d)) => t += d.max(Duration::from_millis(1)),
-                Some(AudioWakeStep::ExhaustedNoStall) => {
-                    ended = true;
-                    break;
-                }
-                other => panic!("unexpected audio step: {other:?}"),
-            }
-        }
-        assert!(ended);
-        assert_eq!(t.saturating_duration_since(start), AUDIO_SETTLE_BUDGET);
-    }
-
-    #[test]
-    fn running_game_guard_prevents_double_launch_protects_saves_and_restores_aurora_on_exit() {
-        let start = Instant::now();
-        let mut recovery = Recovery::default();
-        let ingame = big_picture_state(Some(1145360), true);
-        let home = big_picture_state(None, true);
-
-        // Sleep while game 1145360 is running: launch and cloud save writes are blocked.
-        recovery.on_prepare_for_sleep(ingame.as_snapshot());
-        assert_eq!(
-            recovery.guard_game_launch(1145360, ingame),
-            GameLaunchDecision::Block {
-                active_app: Some(1145360),
-                reason: LaunchBlockReason::SystemSleeping,
-            }
-        );
-        assert_eq!(
-            recovery.save_sync_eligibility(ingame),
-            SaveSyncEligibility::BlockedWhileSleeping
-        );
-
-        // Wake while game survived: NEVER double-launch and NEVER touch active saves.
-        let wake = recovery.on_wake(start, ingame, false);
-        assert_eq!(
-            wake.reconciliation,
-            GameReconciliation::GameSurvived {
-                app_id: Some(1145360)
-            }
-        );
-        assert_eq!(
-            recovery.restore_destination(wake.reconciliation),
-            RestoreDestination::KeepGameFocused {
-                app_id: Some(1145360)
-            }
-        );
-        assert_eq!(
-            recovery.guard_game_launch(1145360, ingame),
-            GameLaunchDecision::Block {
-                active_app: Some(1145360),
-                reason: LaunchBlockReason::ReconciliationPending,
-            }
-        );
-        assert_eq!(
-            recovery.save_sync_eligibility(ingame),
-            SaveSyncEligibility::BlockedWhileGameActive {
-                app_id: Some(1145360),
-            }
-        );
-
-        // Past the 2s reconciliation window with game still alive -> still blocked as GameSurvivedSuspend.
-        assert!(
-            recovery
-                .tick_game_reconciliation(start + GAME_RECONCILE_WINDOW, true, false)
-                .is_none()
-        );
-        assert_eq!(
-            recovery.guard_game_launch(1145360, ingame),
-            GameLaunchDecision::Block {
-                active_app: Some(1145360),
-                reason: LaunchBlockReason::GameSurvivedSuspend,
-            }
-        );
-        assert_eq!(
-            recovery.save_sync_eligibility(ingame),
-            SaveSyncEligibility::BlockedWhileGameActive {
-                app_id: Some(1145360),
-            }
-        );
-
-        // Next sleep: game dies during suspend -> wake restores Aurora Game Detail cleanly and unlocks saves.
-        recovery.on_prepare_for_sleep(ingame.as_snapshot());
-        let wake_dead = recovery.on_wake(start + Duration::from_secs(10), home, false);
-        assert_eq!(
-            wake_dead.reconciliation,
-            GameReconciliation::GameExitedRestoreBigPicture {
-                app_id: Some(1145360),
-            }
-        );
-        assert!(wake_dead.restore_bigpicture_focus);
-        assert_eq!(wake_dead.pad_refresh, PadRefreshAction::FullRescan);
-        assert_eq!(
-            recovery.restore_destination(wake_dead.reconciliation),
-            RestoreDestination::AuroraGameDetail { app_id: 1145360 }
-        );
-        assert_eq!(recovery.guard_game_launch(1145360, home), GameLaunchDecision::Allow);
-        assert_eq!(
-            recovery.save_sync_eligibility(home),
-            SaveSyncEligibility::SafeToSync
-        );
-        assert_eq!(
-            recovery.display_ownership(),
-            DisplayOwnership::AuroraBigPicture {
-                preserve_fullscreen: true,
-            }
-        );
-
-        // Delayed game death 400ms after wake also transitions ownership and unlocks saves cleanly.
-        let mut delayed = Recovery::default();
-        delayed.on_prepare_for_sleep(ingame.as_snapshot());
-        let _ = delayed.on_wake(start, ingame, false);
-        assert_eq!(
-            delayed.save_sync_eligibility(home),
-            SaveSyncEligibility::BlockedWhileGameActive {
-                app_id: Some(1145360),
-            }
-        );
-        let exit = delayed
-            .tick_game_reconciliation(start + Duration::from_millis(400), false, false)
-            .expect("expected delayed exit");
-        assert_eq!(exit.app_id, Some(1145360));
-        assert!(exit.restore_bigpicture_focus);
-        assert_eq!(
-            delayed.display_ownership(),
-            DisplayOwnership::AuroraBigPicture {
-                preserve_fullscreen: true,
-            }
-        );
-        assert_eq!(delayed.guard_game_launch(1145360, home), GameLaunchDecision::Allow);
-        assert_eq!(
-            delayed.save_sync_eligibility(home),
-            SaveSyncEligibility::SafeToSync
-        );
-        assert_eq!(delayed.dpms_toggles(), 0);
-    }
-
-    #[test]
-    fn interrupted_download_resumes_cleanly_after_bounded_wifi_recovery_without_duplicates_or_corruption() {
-        let start = Instant::now();
-        let mut recovery = Recovery::default();
-        let home_online = big_picture_state(None, true);
-
-        // Queue with an active download, a queued item, a user-paused item, and an accidental duplicate.
-        recovery.observe_downloads(vec![
-            DownloadEntry {
-                app_id: 1091500,
-                state: DownloadTransferState::Active,
-                verified_chunks: 420,
-                verified_bytes: 420_000_000,
-                total_bytes: 1_000_000_000,
-                in_flight_unverified_chunks: 4,
-            },
-            DownloadEntry {
-                app_id: 1091500,
-                state: DownloadTransferState::Queued,
-                verified_chunks: 10,
-                verified_bytes: 10_000_000,
-                total_bytes: 1_000_000_000,
-                in_flight_unverified_chunks: 0,
-            },
-            DownloadEntry {
-                app_id: 620,
-                state: DownloadTransferState::Queued,
-                verified_chunks: 0,
-                verified_bytes: 0,
-                total_bytes: 250_000_000,
-                in_flight_unverified_chunks: 0,
-            },
-            DownloadEntry {
-                app_id: 440,
-                state: DownloadTransferState::PausedByUser,
-                verified_chunks: 12,
-                verified_bytes: 12_000_000,
-                total_bytes: 300_000_000,
-                in_flight_unverified_chunks: 0,
-            },
-        ]);
-        assert_eq!(recovery.download_queue().len(), 3);
-        assert!(recovery.is_downloading());
-
-        // Enter sleep: active download suspends cleanly, dropping only unverified in-flight chunks.
-        recovery.on_prepare_for_sleep(home_online.as_snapshot());
-        assert_eq!(recovery.download_queue()[0].state, DownloadTransferState::SuspendedForSleep);
-        assert_eq!(recovery.download_queue()[0].verified_chunks, 420);
-        assert_eq!(recovery.download_queue()[0].verified_bytes, 420_000_000);
-        assert_eq!(recovery.download_queue()[0].in_flight_unverified_chunks, 0);
-        assert_eq!(recovery.download_queue()[1].state, DownloadTransferState::Queued);
-        assert_eq!(recovery.download_queue()[2].state, DownloadTransferState::PausedByUser);
-
-        // Wake with Wi-Fi dropped -> bounded reconnect grace starts; download waits for Wi-Fi.
-        let mut wake_offline = home_online;
-        wake_offline.is_online = false;
-        wake_offline.is_reconnecting = true;
-        let wake = recovery.on_wake(start, wake_offline, false);
-        assert!(wake.reconnect_grace_started);
-        assert_eq!(
-            recovery.reconcile_downloads_after_reconnect(false, false, false),
-            DownloadWakeAction::WaitForNetwork
-        );
-
-        // Route comes up after immediate t=0 probe + 2 consecutive 100ms polls -> triggers reconnect -> resolves online.
-        assert_eq!(
-            recovery.tick_reconnect(start, || false, false, true, false),
-            Some(ReconnectTick::Wait(FAST_PROBE_INTERVAL))
-        );
-        assert_eq!(
-            recovery.tick_reconnect(start + FAST_PROBE_INTERVAL, || true, false, true, false),
-            Some(ReconnectTick::Wait(FAST_PROBE_INTERVAL))
-        );
-        assert!(matches!(
-            recovery.tick_reconnect(start + FAST_PROBE_INTERVAL * 2, || true, false, true, false),
-            Some(ReconnectTick::TriggerReconnect { attempt: 1, .. })
-        ));
-        assert_eq!(
-            recovery.tick_reconnect(
-                start + Duration::from_secs(1),
-                || true,
-                true,
-                false,
-                false,
-            ),
-            Some(ReconnectTick::Resolved)
-        );
-
-        // Once online, download resumes strictly from verified chunk 420 with exact queue order.
-        assert_eq!(
-            recovery.reconcile_downloads_after_reconnect(true, false, false),
-            DownloadWakeAction::ResumeDownload {
-                app_id: 1091500,
-                verified_chunks: 420,
-                verified_bytes: 420_000_000,
-                queue_order: vec![1091500, 620, 440],
-            }
-        );
-        // Repeated reconciliation tick must NEVER spawn a duplicate transfer.
-        assert_eq!(
-            recovery.reconcile_downloads_after_reconnect(true, false, false),
-            DownloadWakeAction::NoOp
-        );
-        assert_eq!(recovery.download_queue()[2].state, DownloadTransferState::PausedByUser);
-
-        // Advance verified progress and run a second sleep/wake where Wi-Fi never returns:
-        // verified high-water mark and queue order remain intact cleanly.
-        recovery.observe_downloads(vec![
-            DownloadEntry {
-                app_id: 1091500,
-                state: DownloadTransferState::Active,
-                verified_chunks: 610,
-                verified_bytes: 610_000_000,
-                total_bytes: 1_000_000_000,
-                in_flight_unverified_chunks: 3,
-            },
-            DownloadEntry {
-                app_id: 620,
-                state: DownloadTransferState::Queued,
-                verified_chunks: 0,
-                verified_bytes: 0,
-                total_bytes: 250_000_000,
-                in_flight_unverified_chunks: 0,
-            },
-            DownloadEntry {
-                app_id: 440,
-                state: DownloadTransferState::PausedByUser,
-                verified_chunks: 12,
-                verified_bytes: 12_000_000,
-                total_bytes: 300_000_000,
-                in_flight_unverified_chunks: 0,
-            },
-        ]);
-        let t2 = start + Duration::from_secs(20);
-        recovery.on_prepare_for_sleep(home_online.as_snapshot());
-        let _ = recovery.on_wake(t2, wake_offline, false);
-        assert_eq!(
-            recovery.reconcile_downloads_after_reconnect(false, false, true),
-            DownloadWakeAction::DeferredOffline {
-                interrupted_apps: vec![1091500],
-                queue_order: vec![1091500, 620, 440],
-            }
-        );
-        assert_eq!(recovery.download_queue()[0].verified_chunks, 610);
-        assert_eq!(recovery.download_queue()[0].verified_bytes, 610_000_000);
-        assert_eq!(recovery.download_queue()[0].in_flight_unverified_chunks, 0);
-        assert_eq!(recovery.dpms_toggles(), 0);
-    }
-
-    #[test]
     fn resume_probes_run_immediately_at_t0_then_100ms_x3_before_stepping_to_250ms() {
         let start = Instant::now();
         let mut recovery = Recovery::default();
@@ -3451,45 +1996,6 @@ mod tests {
             t_route += d;
         }
         assert_eq!(route_waits, expected);
-
-        let mut t_disp = start;
-        let mut disp_waits = Vec::new();
-        for _ in 0..expected.len() {
-            let Some(DisplayWakeStep::Wait(d)) =
-                recovery.tick_display_reconciliation(t_disp, || CompositorWakeProbe {
-                    compositor_connected: false,
-                    drm_connector_ready: false,
-                    active_output_powered: false,
-                    direct_scanout_eligible: false,
-                    aurora_focused: false,
-                    aurora_fullscreen: false,
-                    duplicate_fullscreen_windows: false,
-                })
-            else {
-                panic!("expected display Wait");
-            };
-            disp_waits.push(d);
-            t_disp += d;
-        }
-        assert_eq!(disp_waits, expected);
-
-        let mut t_audio = start;
-        let mut audio_waits = Vec::new();
-        for _ in 0..expected.len() {
-            let Some(AudioWakeStep::Wait(d)) =
-                recovery.tick_audio_reconciliation(t_audio, || AudioWakeProbe {
-                    pipewire_connected: false,
-                    enumeration_epoch: 0,
-                    default_sink: None,
-                    available_sinks: Vec::new(),
-                })
-            else {
-                panic!("expected audio Wait");
-            };
-            audio_waits.push(d);
-            t_audio += d;
-        }
-        assert_eq!(audio_waits, expected);
 
         let mut t_pad = start;
         let mut pad_waits = Vec::new();
@@ -3556,26 +2062,6 @@ mod tests {
         let w3 = recovery.on_wake(t2, after_exit, true);
         assert_eq!(recovery.wake_epoch(), 3);
         assert_eq!(w3.reconciliation, GameReconciliation::BigPictureActive);
-
-        // Display wake reconciler on cycle 3 must emit RestoreAuroraFocus when launcher is unfocused.
-        let disp_step = recovery
-            .tick_display_reconciliation(t2, || CompositorWakeProbe {
-                compositor_connected: true,
-                drm_connector_ready: true,
-                active_output_powered: true,
-                direct_scanout_eligible: true,
-                aurora_focused: false,
-                aurora_fullscreen: false,
-                duplicate_fullscreen_windows: false,
-            })
-            .expect("display step on cycle 3");
-        assert_eq!(
-            disp_step,
-            DisplayWakeStep::RestoreAuroraFocus {
-                restore_fullscreen: true,
-                deduplicate_fullscreen: false,
-            }
-        );
 
         // Physical button release + passing POST_WAKE_INPUT_SETTLE lifts destructive-input suppression.
         let released = recovery.observe_controller_input(0);

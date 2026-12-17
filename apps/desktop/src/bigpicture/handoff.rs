@@ -136,6 +136,13 @@ impl Consent {
         decision
     }
 
+    fn reset_interaction(&mut self) {
+        self.shown = None;
+        self.last_frame = None;
+        self.selected = None;
+        self.held = None;
+    }
+
     pub(crate) fn decide(
         &mut self,
         mut input: Input,
@@ -149,7 +156,7 @@ impl Consent {
         // A missed modal frame invalidates both the choice and the press
         // that preceded it. Back remains available even on the first frame.
         if first_pass && self.last_frame.is_some_and(|last| frame > last.saturating_add(1)) {
-            *self = Self::default();
+            self.reset_interaction();
         }
         input.keys(open, self.selected.is_some());
         let close = modal.should_close();
@@ -157,7 +164,7 @@ impl Consent {
             return Some(false);
         }
         if !focused(ctx) || !modal.is_top_modal || modal.any_popup_open {
-            *self = Self::default();
+            self.reset_interaction();
             return None;
         }
         if first_pass {
@@ -302,12 +309,11 @@ mod tests {
 
     #[test]
     fn single_use_request_id_rejects_duplicate_releases_in_rapid_frames() {
-        let (ctx, mut gate) = shown();
+        let ctx = Context::default();
+        let mut gate = Consent::default();
         let mut bp = BigPicture::default();
         bp.active = true;
 
-        // Move focus to "Open Steam" and press A.
-        bp.queued.push(Press::Move(Dir::Right));
         let mut run = |request_id: u64, input: Input| {
             let mut decision = None;
             let mut input = input;
@@ -323,6 +329,14 @@ mod tests {
             decision
         };
 
+        // Warm up the exact request modal ID so egui promotes it to top modal
+        // and the Consent gate passes its initial shown-frame guard.
+        for _ in 0..3 {
+            assert_eq!(run(77, Input::default()), None);
+        }
+
+        // Move focus to "Open Steam" and press A.
+        bp.queued.push(Press::Move(Dir::Right));
         assert_eq!(run(77, Input::take(&mut bp)), None);
         let start = Instant::now();
         bp.queued.push(Press::A);
