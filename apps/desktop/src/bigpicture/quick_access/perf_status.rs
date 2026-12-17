@@ -12,11 +12,13 @@
 //! Zero polling, background work, or repaints when Quick Access is closed or another
 //! tab is active, preserving full game direct scanout.
 
+use super::super::perf_hud_layout::{HudLocale, PerfHudSnapshot, PerfOverlayLevel};
+use super::super::steam_skin_panels::SteamSkinPalette;
 use super::framegen_status::{
     FrameGenSnapshot, detect_framegen_live, format_framegen_fallback_notice,
     format_framegen_summary_for_output, framegen_row_label,
 };
-use super::{BigPicture, DrawerRows, Frame, paint, qa_id};
+use super::{BigPicture, DrawerRows, Frame, paint, qa_id, qa_tile};
 use egui::{Align2, pos2, vec2};
 use i18n::t;
 use std::time::{Duration, Instant};
@@ -1381,6 +1383,46 @@ pub(super) fn format_decky_summary(decky: DeckyPluginsStatus) -> String {
     }
 }
 
+/// Converts a live read-only `TelemetrySnapshot` plus optional native/framegen FPS
+/// readings into a `PerfHudSnapshot` for the 5-level SteamOS Performance HUD.
+/// `native_fps` and `framegen_output_fps` are strictly preserved as separate fields.
+#[allow(dead_code)]
+pub(super) fn build_perf_hud_snapshot(
+    telemetry: &TelemetrySnapshot,
+    native_fps: Option<f32>,
+    framegen_output_fps: Option<f32>,
+    frametime_ms: Option<f32>,
+) -> PerfHudSnapshot {
+    let mut snap = PerfHudSnapshot {
+        native_fps,
+        framegen_output_fps,
+        frametime_ms,
+        cpu_temp_c: telemetry.thermals.cpu_tenths_c.map(|t| f32::from(t) / 10.0),
+        gpu_temp_c: telemetry.thermals.gpu_tenths_c.map(|t| f32::from(t) / 10.0),
+        battery_percent: telemetry.battery.percent.map(f32::from),
+        battery_watts: telemetry.battery.power_mw.map(|mw| mw as f32 / 1000.0),
+        battery_eta_mins: telemetry.battery.remaining_secs.map(|s| s / 60),
+        scanout_mode: Some(format_scanout_summary(telemetry.scanout)),
+        ..Default::default()
+    };
+    if let Some(ms) = frametime_ms {
+        snap.push_frametime(ms);
+    }
+    snap
+}
+
+pub(super) fn format_frame_pacing_summary(level: PerfOverlayLevel, telemetry: &TelemetrySnapshot) -> String {
+    let hud_label = level.label(HudLocale::current());
+    let mut parts: Vec<String> = vec![hud_label.to_owned()];
+    if let Some(mw) = telemetry.battery.power_mw {
+        parts.push(format_watts(mw));
+    }
+    if telemetry.scanout.is_hardware_direct() {
+        parts.push(t!("Direct scanout").to_owned());
+    }
+    parts.join(" · ")
+}
+
 // ---- Strictly read-only Linux sysfs collectors ----
 
 #[cfg(target_os = "linux")]
@@ -1919,6 +1961,12 @@ impl Panel {
             i18n::language(),
         );
         let decky_text = format_decky_summary(view.decky);
+        let hud_level = rows
+            .ui
+            .ctx()
+            .data(|d| d.get_temp::<PerfOverlayLevel>(egui::Id::unique("aurora_perf_overlay_level")))
+            .unwrap_or(PerfOverlayLevel::Off);
+        let pacing_text = format_frame_pacing_summary(hud_level, &view);
 
         let battery_warn = view.battery.fault || view.battery.percent.is_some_and(|p| p <= 15);
         status_row(rows, "perf-battery", icons::LIGHTNING, t!("Battery"), &battery_text, battery_warn);
@@ -1926,6 +1974,7 @@ impl Panel {
         status_row(rows, "perf-display", icons::MONITOR, t!("Display mode"), &display_text, false);
         status_row(rows, "perf-compositor", icons::STACK, t!("Compositor"), compositor_text, false);
         status_row(rows, "perf-scanout", icons::EYE, t!("Direct scanout"), &scanout_text, false);
+        status_row(rows, "perf-pacing", icons::CHART_BAR, t!("Frame pacing & telemetry"), &pacing_text, false);
         status_row(rows, "perf-framegen", icons::SPARKLE, framegen_row_label(), &framegen_text, false);
         status_row(rows, "perf-decky", icons::PUZZLE, t!("Decky plugins"), &decky_text, false);
         let auto_hdr_active = matches!(view.display.hdr, HdrStatus::Active | HdrStatus::CapableUnknown);
@@ -1964,13 +2013,32 @@ impl Panel {
 /// into view on the in-game layer with zero focus traps and zero write actions.
 fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, value: &str, alert: bool) {
     let rect = rows.next_rect(66.0);
-    let _ = rows.tile(qa_id(key), rect);
+    let (hit, steam_skin) = qa_tile(rows, qa_id(key), rect);
     if !rect.intersects(rows.clip) {
         return;
     }
     let s = rows.s;
     let p = rows.ui.painter();
-    let icon_color = if alert { rows.theme.danger } else { rows.theme.accent };
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let icon_color = if steam_skin && hit.focused {
+        palette.focus_text
+    } else if alert {
+        rows.theme.danger
+    } else {
+        rows.theme.accent
+    };
+    let label_color = if steam_skin && hit.focused {
+        palette.focus_subtext
+    } else {
+        rows.theme.text_dim
+    };
+    let value_color = if steam_skin && hit.focused {
+        palette.focus_text
+    } else if alert {
+        rows.theme.danger
+    } else {
+        rows.theme.text
+    };
     p.text(
         rect.left_center() + vec2(26.0 * s, 0.0),
         Align2::CENTER_CENTER,
@@ -1986,7 +2054,7 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
         Align2::LEFT_TOP,
         label,
         w::font_semibold(15.5 * s),
-        rows.theme.text_dim,
+        label_color,
         max_w,
     );
     paint::line(
@@ -1995,7 +2063,7 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
         Align2::LEFT_BOTTOM,
         value,
         w::font_semibold(18.5 * s),
-        if alert { rows.theme.danger } else { rows.theme.text },
+        value_color,
         max_w,
     );
 }
@@ -3200,5 +3268,51 @@ POWER_SUPPLY_POWER_NOW=72433729";
         assert!(should_probe_planes(false, Some(&internal), &docked));
         // Explicit user refresh button forces a probe even when topology is unchanged.
         assert!(should_probe_planes(true, Some(&internal), &internal));
+    }
+
+    #[test]
+    fn build_perf_hud_snapshot_bridges_live_telemetry_and_keeps_native_vs_framegen_separate() {
+        let telemetry = TelemetrySnapshot {
+            battery: BatteryTelemetry {
+                percent: Some(82),
+                state: ChargeState::Discharging,
+                power_mw: Some(12_400),
+                remaining_secs: Some(5_400),
+                temp_tenths_c: Some(350),
+                fault: false,
+            },
+            thermals: ThermalTelemetry {
+                cpu_tenths_c: Some(645),
+                gpu_tenths_c: Some(612),
+            },
+            scanout: DirectScanoutStatus::Active {
+                confirmed: 120,
+                frames: 120,
+            },
+            ..Default::default()
+        };
+        let snap = build_perf_hud_snapshot(&telemetry, Some(59.8), Some(119.6), Some(16.7));
+        assert_eq!(snap.sanitized_native_fps(), Some(59.8));
+        assert_eq!(snap.sanitized_framegen_fps(), Some(119.6));
+        assert_eq!(snap.sanitized_frametime_ms(), Some(16.7));
+        assert_eq!(snap.frametime_history.len(), 1);
+        assert_eq!(snap.cpu_temp_c, Some(64.5));
+        assert_eq!(snap.gpu_temp_c, Some(61.2));
+        assert_eq!(snap.battery_percent, Some(82.0));
+        assert_eq!(snap.battery_watts, Some(12.4));
+        assert_eq!(snap.battery_eta_mins, Some(90));
+        assert!(snap.scanout_mode.as_deref().is_some_and(|s| s.contains("120/120")));
+
+        // NaN/Inf inputs never panic and never substitute framegen for native FPS.
+        let bad_snap = build_perf_hud_snapshot(&telemetry, Some(f32::NAN), Some(120.0), Some(f32::INFINITY));
+        assert_eq!(bad_snap.sanitized_native_fps(), None);
+        assert_eq!(bad_snap.sanitized_framegen_fps(), Some(120.0));
+        assert!(bad_snap.frametime_history.is_empty());
+
+        for level in PerfOverlayLevel::ALL {
+            let line = format_frame_pacing_summary(level, &telemetry);
+            assert!(line.contains("12.4 W"), "level={level:?}, line={line}");
+            assert!(line.contains(t!("Direct scanout")), "level={level:?}, line={line}");
+        }
     }
 }

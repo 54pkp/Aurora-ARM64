@@ -81,6 +81,15 @@ pub const PROTECTED_PLUGIN_VARS: &[&str] = &[
 /// Prefixes reserved for plugins and Odin 3 NPU/TDP power control (read-only invariant).
 const PROTECTED_KEY_PREFIXES: &[&str] = &["ARMADA_", "LSFG_", "VELA_", "ODIN_NPU_", "NPU_", "TDP_", "POWER_LIMIT"];
 
+const MANGOHUD_HORIZONTAL_TOKENS: &[&str] = &[
+    "horizontal",
+    "frame_timing",
+    "cpu_stats",
+    "gpu_stats",
+    "battery",
+    "battery_watt",
+];
+
 const MANGOHUD_DETAILED_TOKENS: &[&str] = &[
     "cpu_stats",
     "gpu_stats",
@@ -91,6 +100,13 @@ const MANGOHUD_DETAILED_TOKENS: &[&str] = &[
     "frame_timing",
     "battery",
     "battery_watt",
+];
+
+const MANGOHUD_FULL_EXTRA_TOKENS: &[&str] = &[
+    "cpu_mhz",
+    "gpu_core_clock",
+    "swap",
+    "vulkan_driver",
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,23 +175,58 @@ impl RefreshTarget {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlayLevel {
     #[default]
+    #[serde(alias = "0")]
     Off,
+    #[serde(alias = "1", alias = "fps_only")]
     Fps,
+    #[serde(alias = "2", alias = "bar")]
+    HorizontalBar,
+    #[serde(alias = "3", alias = "detail_vertical")]
     Detailed,
+    #[serde(alias = "4", alias = "full_vertical")]
+    Full,
 }
 
 impl OverlayLevel {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Fps, Self::Detailed];
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Fps,
+        Self::HorizontalBar,
+        Self::Detailed,
+        Self::Full,
+    ];
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Fps => 1,
+            Self::HorizontalBar => 2,
+            Self::Detailed => 3,
+            Self::Full => 4,
+        }
+    }
+
+    pub const fn from_u8(level: u8) -> Self {
+        match level {
+            0 => Self::Off,
+            1 => Self::Fps,
+            2 => Self::HorizontalBar,
+            3 => Self::Detailed,
+            _ => Self::Full,
+        }
+    }
 
     pub const fn as_env_value(self) -> Option<&'static str> {
         match self {
             Self::Off => None,
             Self::Fps => Some("fps"),
+            Self::HorizontalBar => Some("horizontal_bar"),
             Self::Detailed => Some("detailed"),
+            Self::Full => Some("full"),
         }
     }
 }
@@ -554,7 +605,7 @@ fn merge_mangohud_config(existing: Option<&str>, overlay: OverlayLevel, fps_limi
     let mut tokens: Vec<String> = Vec::new();
     if let Some(raw) = existing {
         for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            let drop_display = part == "no_display" || part == "fps_only";
+            let drop_display = part == "no_display" || part == "fps_only" || part == "horizontal";
             let drop_fps = fps_limit.as_u32().is_some() && part.starts_with("fps_limit=");
             if !drop_display && !drop_fps {
                 tokens.push(part.to_owned());
@@ -569,8 +620,21 @@ fn merge_mangohud_config(existing: Option<&str>, overlay: OverlayLevel, fps_limi
     match overlay {
         OverlayLevel::Off => push_unique(&mut tokens, "no_display"),
         OverlayLevel::Fps => push_unique(&mut tokens, "fps_only"),
+        OverlayLevel::HorizontalBar => {
+            for token in MANGOHUD_HORIZONTAL_TOKENS {
+                push_unique(&mut tokens, token);
+            }
+        }
         OverlayLevel::Detailed => {
             for token in MANGOHUD_DETAILED_TOKENS {
+                push_unique(&mut tokens, token);
+            }
+        }
+        OverlayLevel::Full => {
+            for token in MANGOHUD_DETAILED_TOKENS {
+                push_unique(&mut tokens, token);
+            }
+            for token in MANGOHUD_FULL_EXTRA_TOKENS {
                 push_unique(&mut tokens, token);
             }
         }
@@ -591,10 +655,15 @@ pub fn build_runtime_env(
     let mut overrides = BTreeMap::new();
     let framegen_active = has_active_framegen(existing_env);
 
-    // 1. FPS limit + Performance overlay via MangoHud (unless user explicitly forced MANGOHUD=0).
+    // 1. FPS limit + Performance overlay via MangoHud (unless user explicitly forced MANGOHUD=0)
+    //    and DXVK_FRAME_RATE for Proton/DXVK launches (unless user already set DXVK_FRAME_RATE).
     let needs_mangohud = profile.fps_limit.as_u32().is_some() || profile.overlay_level != OverlayLevel::Off;
     if let Some(fps) = profile.fps_limit.as_u32() {
-        overrides.insert("AURORA_PERF_FPS_LIMIT".to_owned(), fps.to_string());
+        let fps_str = fps.to_string();
+        overrides.insert("AURORA_PERF_FPS_LIMIT".to_owned(), fps_str.clone());
+        if !existing_env.contains_key("DXVK_FRAME_RATE") {
+            overrides.insert("DXVK_FRAME_RATE".to_owned(), fps_str);
+        }
     }
     if let Some(overlay) = profile.overlay_level.as_env_value() {
         overrides.insert("AURORA_PERF_OVERLAY".to_owned(), overlay.to_owned());
@@ -677,7 +746,17 @@ pub fn build_runtime_env(
     overrides
 }
 
+/// Convenience alias for [`build_runtime_env`] returning the safe environment
+/// overrides for a native Linux or Proton game launch.
+pub fn export_env(
+    profile: &PerformanceProfile,
+    existing_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    build_runtime_env(profile, existing_env)
+}
+
 const RUNTIME_OVERRIDE_KEYS: &[&str] = &[
+    "DXVK_FRAME_RATE",
     "WINE_FULLSCREEN_FSR",
     "WINE_FULLSCREEN_FSR_STRENGTH",
     "WINE_FULLSCREEN_INTEGER_SCALING",
@@ -1074,6 +1153,95 @@ mod tests {
         assert!(!envs.contains_key("MANGOHUD_CONFIG"));
         assert!(!envs.contains_key("LD_PRELOAD"));
         assert_eq!(envs.get("AURORA_PERF_FPS_LIMIT").and_then(|v| v.as_deref()), Some("30"));
+        assert_eq!(envs.get("DXVK_FRAME_RATE").and_then(|v| v.as_deref()), Some("30"));
         assert_eq!(envs.get("AURORA_PERF_OVERLAY").and_then(|v| v.as_deref()), Some("fps"));
+    }
+
+    #[test]
+    fn s04_03_native_and_proton_export_env_all_five_overlay_levels_and_dxvk_fps() {
+        // Verify 5-level OverlayLevel u8 round-trip and env markers.
+        for (idx, level) in OverlayLevel::ALL.iter().copied().enumerate() {
+            assert_eq!(level.as_u8(), idx as u8);
+            assert_eq!(OverlayLevel::from_u8(idx as u8), level);
+        }
+        assert_eq!(OverlayLevel::from_u8(99), OverlayLevel::Full);
+
+        // Native Linux launch: FPS cap + Level 2 HorizontalBar merges user MangoHud tokens cleanly.
+        let native_profile = PerformanceProfile {
+            fps_limit: FpsLimit::Fps60,
+            overlay_level: OverlayLevel::HorizontalBar,
+            ..Default::default()
+        };
+        let mut native_base = BTreeMap::new();
+        native_base.insert("MANGOHUD_CONFIG".into(), "position=top-left,fps_only,font_size=22".into());
+        let native_overrides = export_env(&native_profile, &native_base);
+        assert_eq!(native_overrides.get("AURORA_PERF_FPS_LIMIT").map(String::as_str), Some("60"));
+        assert_eq!(native_overrides.get("AURORA_PERF_OVERLAY").map(String::as_str), Some("horizontal_bar"));
+        assert_eq!(native_overrides.get("DXVK_FRAME_RATE").map(String::as_str), Some("60"));
+        assert_eq!(native_overrides.get("MANGOHUD").map(String::as_str), Some("1"));
+        let mh_cfg = native_overrides.get("MANGOHUD_CONFIG").unwrap();
+        assert!(mh_cfg.contains("position=top-left"), "{mh_cfg}");
+        assert!(mh_cfg.contains("font_size=22"), "{mh_cfg}");
+        assert!(mh_cfg.contains("horizontal"), "{mh_cfg}");
+        assert!(mh_cfg.contains("fps_limit=60"), "{mh_cfg}");
+        assert!(!mh_cfg.contains("fps_only"), "{mh_cfg}");
+        assert!(!mh_cfg.contains("no_display"), "{mh_cfg}");
+
+        // Proton launch: explicit user DXVK_FRAME_RATE is preserved, Level 4 Full exports full tokens,
+        // and Auto-HDR / LSFG-VK / Vela / NPU keys stay strictly untouched.
+        let proton_profile = PerformanceProfile {
+            fps_limit: FpsLimit::Fps40,
+            refresh_target: RefreshTarget::Hz120,
+            allow_tearing: true,
+            overlay_level: OverlayLevel::Full,
+            scaling_filter: ScalingFilter::Fsr,
+            sharpness: 3,
+        };
+        let mut proton_base = BTreeMap::new();
+        proton_base.insert("DXVK_FRAME_RATE".into(), "45".into());
+        proton_base.insert("DXVK_HDR".into(), "1".into());
+        proton_base.insert("PROTON_ENABLE_HDR".into(), "1".into());
+        proton_base.insert("ENABLE_LSFG_VK".into(), "1".into());
+        proton_base.insert("VELA_MODE".into(), "balanced".into());
+        proton_base.insert("ARMADA_PROFILE".into(), "performance".into());
+        proton_base.insert("VELA_NPU_POWER".into(), "readonly".into());
+
+        let mut proton_cmd = Command::new("proton");
+        apply_profile_to_command_with(&mut proton_cmd, &proton_profile, &proton_base, &[], None);
+        let proton_envs = cmd_env_map(&proton_cmd);
+        assert_eq!(proton_envs.get("AURORA_PERF_FPS_LIMIT").and_then(|v| v.as_deref()), Some("40"));
+        assert_eq!(proton_envs.get("AURORA_PERF_OVERLAY").and_then(|v| v.as_deref()), Some("full"));
+        // User's explicit DXVK_FRAME_RATE=45 was not overwritten.
+        assert!(!proton_envs.contains_key("DXVK_FRAME_RATE"));
+        // Framegen active suppresses conflicting tearing/FSR env keys.
+        assert!(!proton_envs.contains_key("MESA_VK_WSI_PRESENT_MODE"));
+        assert!(!proton_envs.contains_key("WINE_FULLSCREEN_FSR"));
+        assert!(!proton_envs.contains_key("WINE_FULLSCREEN_FSR_STRENGTH"));
+        // Protected keys never mutated.
+        for key in ["DXVK_HDR", "PROTON_ENABLE_HDR", "ENABLE_LSFG_VK", "VELA_MODE", "ARMADA_PROFILE", "VELA_NPU_POWER"] {
+            assert!(!proton_envs.contains_key(key), "must not mutate protected key {key}");
+        }
+        let full_mh = proton_envs.get("MANGOHUD_CONFIG").and_then(|v| v.as_deref()).unwrap();
+        assert!(full_mh.contains("cpu_stats") && full_mh.contains("vulkan_driver") && full_mh.contains("fps_limit=40"), "{full_mh}");
+    }
+
+    #[test]
+    fn overlay_level_serde_backward_compat_and_all_five_levels() {
+        for (json, expected) in [
+            ("\"off\"", OverlayLevel::Off),
+            ("\"0\"", OverlayLevel::Off),
+            ("\"fps\"", OverlayLevel::Fps),
+            ("\"1\"", OverlayLevel::Fps),
+            ("\"fps_only\"", OverlayLevel::Fps),
+            ("\"horizontal_bar\"", OverlayLevel::HorizontalBar),
+            ("\"2\"", OverlayLevel::HorizontalBar),
+            ("\"detailed\"", OverlayLevel::Detailed),
+            ("\"3\"", OverlayLevel::Detailed),
+            ("\"full\"", OverlayLevel::Full),
+            ("\"4\"", OverlayLevel::Full),
+        ] {
+            let parsed: OverlayLevel = serde_json::from_str(json).expect(json);
+            assert_eq!(parsed, expected, "json={json}");
+        }
     }
 }
