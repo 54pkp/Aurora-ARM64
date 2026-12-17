@@ -99,6 +99,9 @@ pub enum Tab {
 
 const TABS: [Tab; 5] = [Tab::Home, Tab::Library, Tab::Store, Tab::Downloads, Tab::Friends];
 
+/// Default Steam Game Mode top header background opacity on non-hero pages (`sp.css` 90%).
+pub(crate) const DEFAULT_HEADER_BG_OPACITY: f32 = 0.90;
+
 impl Tab {
     fn label(self) -> &'static str {
         match self {
@@ -158,6 +161,7 @@ pub(crate) enum Page {
     StoreApp(AppId),
     DiscoveryQueue(usize),
     Cart,
+    Wishlist,
     Market(MarketTab),
     Review(AppId, String),
     News(AppId, usize),
@@ -461,6 +465,14 @@ pub struct BigPicture {
     tab_pill: Option<Rect>,
     /// How hidden the top bar is when scrolled down (0.0 = shown, 1.0 = tucked away).
     pub(crate) bar_hide: f32,
+    /// Dynamic Steam Game Mode top header background opacity (`0.0..=0.90` on hero pages, `0.90` elsewhere).
+    header_bg_opacity: f32,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    resume_input: Option<crate::odin_resume::Input>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    last_resume_stamp: Option<crate::odin_resume::InputStamp>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    saw_prepare_for_sleep: bool,
     /// When the screenshot viewer last changed picture, and which way.
     shot_since: (f64, f32),
     #[cfg(target_os = "linux")]
@@ -497,6 +509,7 @@ impl BigPicture {
             deck_preview: true,
             device: Device::Pad,
             entered_at: f64::NEG_INFINITY,
+            header_bg_opacity: DEFAULT_HEADER_BG_OPACITY,
             ..Default::default()
         }
     }
@@ -530,6 +543,10 @@ impl BigPicture {
             },
             slide: 0.0,
             skin: steam_skin_switch::SteamSkinSwitcher::load_default(),
+            pin_controller: Some(system::family_pin::PinLockController::load_from_disk(
+                pin_modal::current_unix_secs(),
+            )),
+            header_bg_opacity: DEFAULT_HEADER_BG_OPACITY,
             ..Default::default()
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -537,7 +554,9 @@ impl BigPicture {
             bp.system.bind_resume(input.clone());
             // Power requests queued before sleep are dropped by the same
             // monitor generation that invalidates launcher input.
-            bp.power.bind_resume(input);
+            bp.power.bind_resume(input.clone());
+            bp.last_resume_stamp = Some(input.stamp());
+            bp.resume_input = Some(input);
         }
         if bp.deck_mode() {
             bp.device = Device::Pad;
@@ -558,6 +577,7 @@ impl BigPicture {
                     bp.stack.push(Page::Settings);
                 }
                 "store" => bp.stack.push(Page::StoreApp(id)),
+                "wishlist" => bp.stack.push(Page::Wishlist),
                 "shots" => bp.stack.extend([Page::StoreApp(id), Page::Shots(id, 0)]),
                 "search" => {
                     bp.tab = Tab::Store;
@@ -602,6 +622,8 @@ impl BigPicture {
         self.quick_access = None;
         self.activate_product.close();
         self.close_pin_modal();
+        self.header_bg_opacity = DEFAULT_HEADER_BG_OPACITY;
+        self.enforce_pin_on_login(pin_modal::current_unix_secs());
         self.focus.current = None;
         self.chat_keys = false;
         self.chat_emoticon_picker = false;
@@ -670,6 +692,107 @@ impl BigPicture {
         self.pin_controller
             .as_ref()
             .is_some_and(|ctrl| !ctrl.can_access_surface(surface))
+    }
+
+    /// Returns `true` when Family View / Lock Screen PIN is configured and
+    /// currently locked or in cooldown (consumed by Decky `window.securitystore`).
+    pub(crate) fn is_lock_screen_active(&self) -> bool {
+        self.pin_controller.as_ref().is_some_and(|ctrl| {
+            ctrl.is_configured()
+                && matches!(
+                    ctrl.state(),
+                    system::family_pin::PinLockState::Locked
+                        | system::family_pin::PinLockState::CooldownUntil(_)
+                )
+        })
+    }
+
+    /// Persist the current Family View PIN record and policy to disk (atomic, `0600` on Linux).
+    pub(crate) fn persist_pin_controller(&self) {
+        if let Some(ctrl) = &self.pin_controller
+            && let Err(err) = ctrl.save_to_disk()
+        {
+            tracing::warn!(%err, "failed to persist Family View PIN state");
+        }
+    }
+
+    /// Enforce `lock_on_login` Family View PIN policy when entering Big Picture or signing in.
+    /// Returns `true` if the PIN lock screen was engaged.
+    pub(crate) fn enforce_pin_on_login(&mut self, now_secs: u64) -> bool {
+        let should_lock = if let Some(ctrl) = &mut self.pin_controller {
+            ctrl.tick(now_secs);
+            if ctrl.is_configured() && ctrl.policy().lock_on_login {
+                ctrl.on_login();
+                matches!(
+                    ctrl.effective_state(now_secs),
+                    system::family_pin::PinLockState::Locked
+                        | system::family_pin::PinLockState::CooldownUntil(_)
+                )
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_lock && !self.pin_modal_open() {
+            self.open_pin_modal(pin_modal::PinModalPurpose::Unlock, now_secs);
+        }
+        should_lock
+    }
+
+    /// Enforce `lock_on_wake` Family View PIN policy when the device resumes from sleep.
+    /// Returns `true` if the PIN lock screen was engaged.
+    pub(crate) fn on_wake_from_sleep(&mut self, now_secs: u64) -> bool {
+        let should_lock = if let Some(ctrl) = &mut self.pin_controller {
+            ctrl.tick(now_secs);
+            if ctrl.is_configured() && ctrl.policy().lock_on_wake {
+                ctrl.on_wake();
+                matches!(
+                    ctrl.effective_state(now_secs),
+                    system::family_pin::PinLockState::Locked
+                        | system::family_pin::PinLockState::CooldownUntil(_)
+                )
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_lock {
+            self.pin_pending_toast = Some(t!("Lock on wake from sleep").to_owned());
+            if !self.pin_modal_open() {
+                self.open_pin_modal(pin_modal::PinModalPurpose::Unlock, now_secs);
+            }
+        }
+        should_lock
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn poll_resume_pin_lock(&mut self) {
+        let Some(input) = &self.resume_input else {
+            return;
+        };
+        let stamp = input.stamp();
+        if self.last_resume_stamp == Some(stamp) {
+            return;
+        }
+        self.last_resume_stamp = Some(stamp);
+        if !input.accepts(stamp) {
+            self.saw_prepare_for_sleep = true;
+        } else if self.saw_prepare_for_sleep {
+            self.saw_prepare_for_sleep = false;
+            self.on_wake_from_sleep(pin_modal::current_unix_secs());
+        }
+    }
+
+    /// Set the Steam Game Mode top header background opacity (`0.0..=0.90`),
+    /// falling back to `0.90` on non-finite (`NaN`/`inf`) inputs.
+    pub(crate) fn set_header_bg_opacity(&mut self, opacity: f32) {
+        self.header_bg_opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, DEFAULT_HEADER_BG_OPACITY)
+        } else {
+            DEFAULT_HEADER_BG_OPACITY
+        };
     }
 
     /// Mutable access to the single shared Family View / Lock Screen PIN controller.
@@ -766,6 +889,17 @@ impl BigPicture {
             self.market_requested = None;
             self.cloud_conflict.close();
             self.close_pin_modal();
+            if matches!(event, client::Event::LoggedIn { .. }) {
+                let now_secs = pin_modal::current_unix_secs();
+                if self.active {
+                    self.enforce_pin_on_login(now_secs);
+                } else if let Some(ctrl) = &mut self.pin_controller {
+                    ctrl.tick(now_secs);
+                    if ctrl.is_configured() && ctrl.policy().lock_on_login {
+                        ctrl.on_login();
+                    }
+                }
+            }
             self.activate_product.on_disconnect_or_account_change(matches!(
                 event,
                 client::Event::LoggedIn { .. }
@@ -885,6 +1019,7 @@ impl BigPicture {
         let id_after = |prefix: &str| arg?.strip_prefix(prefix)?.parse().ok();
         match (page, arg) {
             ("store", Some("cart")) => self.open(Page::Cart, now),
+            ("store", Some("wishlist")) | ("wishlist", _) => self.open(Page::Wishlist, now),
             ("store", Some("discovery")) => self.open(Page::DiscoveryQueue(0), now),
             ("store", Some(value)) if let Some(pos) = value.strip_prefix("discovery/").and_then(|s| s.parse::<usize>().ok()) => {
                 self.open(Page::DiscoveryQueue(pos), now);
@@ -1230,6 +1365,7 @@ impl BigPicture {
         }
         self.page_since = now;
         self.slide = slide;
+        self.header_bg_opacity = DEFAULT_HEADER_BG_OPACITY;
     }
 
     /// A stale manual choice must never fall back to the first game row.
@@ -1245,7 +1381,11 @@ impl BigPicture {
     pub(crate) fn open(&mut self, page: Page, now: f64) {
         let gated_surface = match &page {
             Page::Settings => Some(system::family_pin::RestrictedSurface::Settings),
-            Page::StoreApp(_) | Page::Cart | Page::DiscoveryQueue(_) | Page::Market(_) => {
+            Page::StoreApp(_)
+            | Page::Cart
+            | Page::Wishlist
+            | Page::DiscoveryQueue(_)
+            | Page::Market(_) => {
                 Some(system::family_pin::RestrictedSurface::Store)
             }
             _ => None,
@@ -1327,7 +1467,9 @@ impl BigPicture {
         if self.support_pending.take().is_some() && matches!(self.page(), Page::Support(..)) {
             return;
         }
-        if self.store_handoff.take().is_some() && matches!(self.page(), Page::Cart | Page::StoreApp(_)) {
+        if self.store_handoff.take().is_some()
+            && matches!(self.page(), Page::Cart | Page::StoreApp(_) | Page::Wishlist)
+        {
             self.focus.current = None;
             self.focus.moved = true;
             return;
@@ -1779,6 +1921,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let mut bp = std::mem::take(&mut app.bigpicture);
     let _skin_frame_guard = SteamSkinFrameGuard::enter(false);
     bp.check_clock_jump();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    bp.poll_resume_pin_lock();
     bp.sync_skin_with_ctx(ui.ctx());
     // The launcher drains account events again between App::logic and App::ui.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2524,7 +2668,12 @@ impl BigPicture {
 
         self.background(ui, &f);
         self.osk.field_rect = None;
+        self.header_bg_opacity = DEFAULT_HEADER_BG_OPACITY;
+        let pin_policy_before = self.pin_controller.as_ref().map(|c| c.policy());
         let height = screens::draw(self, &mut content, &mut f, pos);
+        if self.pin_controller.as_ref().map(|c| c.policy()) != pin_policy_before {
+            self.persist_pin_controller();
+        }
         // If Settings toggled the visual skin live during this frame, sync `self.skin`,
         // `ctx` temp data, global `egui::Style`, and frame flag immediately.
         self.sync_skin_with_ctx(&ctx);
@@ -2629,18 +2778,22 @@ impl BigPicture {
                 }
                 pin_modal::PinModalOutcome::Unlocked => {
                     modal.wipe_draft();
+                    self.persist_pin_controller();
                     f.actions.push(Action::Toast(t!("Unlock Family View").to_owned()));
                 }
                 pin_modal::PinModalOutcome::Configured => {
                     modal.wipe_draft();
-                    f.actions.push(Action::Toast(t!("Set Family View PIN").to_owned()));
+                    self.persist_pin_controller();
+                    f.actions.push(Action::Toast(t!("PIN saved securely on this device").to_owned()));
                 }
                 pin_modal::PinModalOutcome::Disabled => {
                     modal.wipe_draft();
+                    self.persist_pin_controller();
                     f.actions.push(Action::Toast(t!("Family View PIN").to_owned()));
                 }
                 pin_modal::PinModalOutcome::Cancelled => {
                     modal.wipe_draft();
+                    self.persist_pin_controller();
                 }
             }
         }
@@ -2989,7 +3142,13 @@ impl BigPicture {
             avatar_focused: av_hit.focused,
             skip_avatar_paint: true,
         };
-        steam_skin_chrome::paint_top_header(&p, &layout.header, &header_state, s);
+        steam_skin_chrome::paint_top_header_with_opacity(
+            &p,
+            &layout.header,
+            &header_state,
+            s,
+            self.header_bg_opacity,
+        );
 
         // Paint actual Steam user avatar image without fallback monogram bleed-through;
         // fall back to `paint_user_avatar` only when the texture is not yet loaded.
@@ -3375,6 +3534,7 @@ impl BigPicture {
                 Page::Settings | Page::ProfileEdit => format!("{arrows}  {}", t!("Adjust value")),
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Page::CommunityNews(_, screens::community_news::View::Article { .. }) => format!("↑ ↓  {}", t!("Scroll")),
+                Page::Wishlist => format!("{arrows}  {}", t!("Wishlist")),
                 _ => String::new(),
             }
         };
@@ -4808,5 +4968,155 @@ mod layout_tests {
             },
         );
         assert!(BigPicture::has_active_downloads(&state));
+    }
+
+    #[test]
+    fn is_lock_screen_active_reflects_locked_and_cooldown_pin_state() {
+        use system::family_pin::{
+            LockScreenPolicy, PinCode, PinLockController, PinLockRecord, PinLockState,
+            PinVerifyOutcome,
+        };
+
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+
+        // None or unconfigured controller is never active as a lock screen.
+        assert!(!bp.is_lock_screen_active());
+        bp.pin_controller = Some(PinLockController::unconfigured());
+        assert!(!bp.is_lock_screen_active());
+
+        // Configured & Locked -> active.
+        let pin = PinCode::from_digits("1234").expect("valid pin");
+        let wrong = PinCode::from_digits("9999").expect("valid pin");
+        let rec = PinLockRecord::with_salt(&pin, "abcdef0123456789", LockScreenPolicy::default());
+        bp.pin_controller = Some(PinLockController::from_record(rec));
+        assert!(bp.is_lock_screen_active());
+
+        // Unlock -> inactive.
+        let outcome = bp.pin_controller_mut().verify_pin(&pin, 100);
+        assert_eq!(outcome, PinVerifyOutcome::Unlocked);
+        assert!(!bp.is_lock_screen_active());
+
+        // Wake from sleep enforces lock_on_wake and opens PIN modal.
+        assert!(bp.on_wake_from_sleep(110));
+        assert!(bp.is_lock_screen_active());
+        assert!(bp.pin_modal_open());
+        assert!(bp.pin_pending_toast.is_some());
+        bp.close_pin_modal();
+        bp.pin_pending_toast = None;
+
+        // Trigger exponential cooldown via 3 wrong attempts -> still active.
+        let _ = bp.pin_controller_mut().verify_pin(&wrong, 120);
+        let _ = bp.pin_controller_mut().verify_pin(&wrong, 121);
+        let cooldown = bp.pin_controller_mut().verify_pin(&wrong, 122);
+        assert!(matches!(cooldown, PinVerifyOutcome::WrongPinCooldown { .. }));
+        assert!(matches!(
+            bp.pin_controller_mut().state(),
+            PinLockState::CooldownUntil(_)
+        ));
+        assert!(bp.is_lock_screen_active());
+
+        // Unlock after cooldown expires, then test enter() with lock_on_login enabled vs disabled.
+        let _ = bp.pin_controller_mut().verify_pin(&pin, 10_000);
+        assert!(!bp.is_lock_screen_active());
+        bp.active = false;
+        bp.enter(&ctx);
+        assert!(bp.is_lock_screen_active());
+        assert!(bp.pin_modal_open());
+
+        // Disabling lock_on_login and lock_on_wake prevents automatic re-lock.
+        let _ = bp.pin_controller_mut().verify_pin(&pin, 10_010);
+        bp.close_pin_modal();
+        let mut pol = bp.pin_controller_mut().policy();
+        pol.lock_on_login = false;
+        pol.lock_on_wake = false;
+        bp.pin_controller_mut().set_policy(pol);
+        assert!(!bp.on_wake_from_sleep(10_020));
+        assert!(!bp.is_lock_screen_active());
+        assert!(!bp.pin_modal_open());
+        bp.active = false;
+        bp.enter(&ctx);
+        assert!(!bp.is_lock_screen_active());
+        assert!(!bp.pin_modal_open());
+    }
+
+    #[test]
+    fn header_bg_opacity_clamps_range_and_handles_nan() {
+        let mut bp = BigPicture { active: true, ..Default::default() };
+
+        bp.set_header_bg_opacity(0.0);
+        assert!((bp.header_bg_opacity - 0.0).abs() < 1e-6);
+
+        bp.set_header_bg_opacity(0.45);
+        assert!((bp.header_bg_opacity - 0.45).abs() < 1e-6);
+
+        bp.set_header_bg_opacity(0.90);
+        assert!((bp.header_bg_opacity - DEFAULT_HEADER_BG_OPACITY).abs() < 1e-6);
+
+        // Out-of-range values clamp to 0.0..=0.90.
+        bp.set_header_bg_opacity(1.75);
+        assert!((bp.header_bg_opacity - DEFAULT_HEADER_BG_OPACITY).abs() < 1e-6);
+        bp.set_header_bg_opacity(-0.5);
+        assert!((bp.header_bg_opacity - 0.0).abs() < 1e-6);
+
+        // Non-finite values fall back safely to 0.90.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            bp.set_header_bg_opacity(bad);
+            assert!(bp.header_bg_opacity.is_finite());
+            assert!((bp.header_bg_opacity - DEFAULT_HEADER_BG_OPACITY).abs() < 1e-6);
+        }
+
+        // Navigating to a non-hero page resets header_bg_opacity to 0.90.
+        bp.set_header_bg_opacity(0.15);
+        assert!((bp.header_bg_opacity - 0.15).abs() < 1e-6);
+        bp.open(Page::Settings, 1.0);
+        assert!((bp.header_bg_opacity - DEFAULT_HEADER_BG_OPACITY).abs() < 1e-6);
+    }
+
+    #[test]
+    fn page_wishlist_routing_and_family_pin_restriction() {
+        use system::family_pin::{
+            LockScreenPolicy, PinCode, PinLockController, PinLockRecord, RestrictedSurface,
+        };
+
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+
+        // Unlocked navigation routes both ("store", Some("wishlist")) and ("wishlist", None) to Page::Wishlist.
+        assert!(bp.navigate(&ctx, "store", Some("wishlist")));
+        assert_eq!(bp.page(), Page::Wishlist);
+
+        // Pressing B cancels an active store browser handoff before popping Page::Wishlist.
+        bp.store_handoff = Some((StoreHandoff::StoreAppPurchase(440), 10));
+        bp.back(1.0);
+        assert!(bp.store_handoff.is_none());
+        assert_eq!(bp.page(), Page::Wishlist);
+
+        bp.back(2.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Home));
+
+        assert!(bp.navigate(&ctx, "wishlist", None));
+        assert_eq!(bp.page(), Page::Wishlist);
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Home));
+
+        // Family View PIN restricts Page::Wishlist via RestrictedSurface::Store.
+        let code = PinCode::from_digits("1234").expect("valid pin");
+        let rec = PinLockRecord::with_salt(&code, "abcdef0123456789", LockScreenPolicy::default());
+        bp.pin_controller = Some(PinLockController::from_record(rec));
+        assert!(bp.is_surface_pin_restricted(RestrictedSurface::Store));
+
+        bp.open(Page::Wishlist, 4.0);
+        assert_ne!(bp.page(), Page::Wishlist);
+        assert!(bp.pin_modal_open());
+        assert!(bp.pin_pending_toast.is_some());
+
+        bp.close_pin_modal();
+        bp.pin_pending_toast = None;
+
+        assert!(bp.navigate(&ctx, "store", Some("wishlist")));
+        assert_ne!(bp.page(), Page::Wishlist);
+        assert!(bp.pin_modal_open());
+        assert!(bp.pin_pending_toast.is_some());
     }
 }
