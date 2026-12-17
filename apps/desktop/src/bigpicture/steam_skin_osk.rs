@@ -55,6 +55,8 @@ pub const OSK_MIN_HEIGHT: f32 = 240.0;
 pub const OSK_MAX_HEIGHT: f32 = 380.0;
 /// Nominal Pinyin / IME candidate strip height in logical px (`>= 44px` touch floor).
 pub const CANDIDATE_BAR_HEIGHT: f32 = 44.0;
+/// Minimum interactive keycap height floor on standard handheld viewports (`>= 44px`).
+pub const MIN_KEYCAP_HEIGHT: f32 = 44.0;
 /// Nominal bottom controller hint bar height in logical px.
 pub const FOOTER_BAR_HEIGHT: f32 = 40.0;
 /// Nominal horizontal & vertical gap between keycaps in logical px.
@@ -199,12 +201,28 @@ fn sanitized_weight(cell: &OskKeyCell) -> f32 {
     }
 }
 
+#[inline]
+fn rect_is_finite(r: Rect) -> bool {
+    r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
+}
+
+#[inline]
+fn sanitize_viewport(viewport: Rect) -> Rect {
+    let x0 = if viewport.min.x.is_finite() { viewport.min.x } else { 0.0 };
+    let y0 = if viewport.min.y.is_finite() { viewport.min.y } else { 0.0 };
+    let x1 = if viewport.max.x.is_finite() { viewport.max.x } else { x0 };
+    let y1 = if viewport.max.y.is_finite() { viewport.max.y } else { y0 };
+    Rect::from_min_max(pos2(x0.min(x1), y0.min(y1)), pos2(x0.max(x1), y0.max(y1)))
+}
+
 /// Compute exact, non-overlapping SteamOS OSK layout rects for `viewport`.
 ///
 /// Guarantees:
 /// - `panel` spans full viewport width, top- or bottom-docked, with height
-///   `(viewport.height() * 0.42).clamp(240.0, 380.0)` capped to `viewport.height()`.
-/// - Every returned rect has non-negative width and height and stays within `panel`.
+///   `(viewport.height() * 0.42).clamp(240.0, 380.0)` expanded up to `OSK_MAX_HEIGHT`
+///   when needed on standard handheld viewports (`>= 600px` tall) so keycaps stay `>= 44px`,
+///   and capped to `viewport.height()`.
+/// - Every returned rect has finite, non-negative width and height and stays within `panel`.
 /// - `candidate_bar` (if present), `grid_area`, and `footer` never overlap.
 /// - Keys within each row have proportional widths matching `cell.weight`,
 ///   separated by `KEY_GAP` (5px, gracefully compressed only on tiny viewports),
@@ -215,15 +233,26 @@ pub fn compute_osk_layout(
     has_candidates: bool,
     rows: &[Vec<OskKeyCell>],
 ) -> OskLayout {
-    // Sanitize degenerate or inverted viewports so all downstream math is non-negative.
-    let vp_left = viewport.min.x.min(viewport.max.x);
-    let vp_top = viewport.min.y.min(viewport.max.y);
-    let vp_w = (viewport.max.x - viewport.min.x).max(0.0);
-    let vp_h = (viewport.max.y - viewport.min.y).max(0.0);
+    // Sanitize degenerate, non-finite, or inverted viewports so all downstream math is finite and non-negative.
+    let safe_vp = sanitize_viewport(viewport);
+    let vp_left = safe_vp.min.x;
+    let vp_top = safe_vp.min.y;
+    let vp_w = safe_vp.width().max(0.0);
+    let vp_h = safe_vp.height().max(0.0);
     let vp_right = vp_left + vp_w;
     let vp_bottom = vp_top + vp_h;
 
-    let panel_h = (vp_h * OSK_HEIGHT_RATIO)
+    let base_panel_h = (vp_h * OSK_HEIGHT_RATIO).clamp(OSK_MIN_HEIGHT, OSK_MAX_HEIGHT);
+    let fixed_bars = FOOTER_BAR_HEIGHT + if has_candidates { CANDIDATE_BAR_HEIGHT } else { 0.0 };
+    let min_for_keys = if !rows.is_empty() && vp_h >= 600.0 {
+        let rc = rows.len() as f32;
+        let gaps = KEY_GAP * rows.len().saturating_sub(1) as f32;
+        fixed_bars + GRID_PAD_Y * 2.0 + rc * MIN_KEYCAP_HEIGHT + gaps
+    } else {
+        0.0
+    };
+    let panel_h = base_panel_h
+        .max(min_for_keys)
         .clamp(OSK_MIN_HEIGHT, OSK_MAX_HEIGHT)
         .min(vp_h);
 
@@ -368,7 +397,7 @@ pub fn compute_osk_layout(
 /// Paint the SteamOS OSK outer panel backdrop, directional drop shadow,
 /// exposed edge highlight, and footer divider.
 pub fn paint_osk_backdrop(painter: &Painter, layout: &OskLayout) {
-    if !layout.panel.is_positive() {
+    if !rect_is_finite(layout.panel) || !layout.panel.is_positive() {
         return;
     }
 
@@ -414,7 +443,7 @@ pub fn paint_osk_candidate_strip(
     rect: Rect,
     spec: &OskCandidateStripSpec,
 ) -> Vec<Rect> {
-    if !rect.is_positive() {
+    if !rect_is_finite(rect) || !rect.is_positive() {
         return Vec::new();
     }
 
@@ -567,7 +596,7 @@ pub fn paint_osk_keycap(
     active: bool,
     pressed: bool,
 ) {
-    if !rect.is_positive() {
+    if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
 
@@ -623,23 +652,17 @@ pub fn paint_osk_keycap(
 
     painter.rect_filled(drawn, corner, fill);
 
-    if focused {
-        painter.rect_stroke(drawn, corner, Stroke::new(2.0, KEY_ACCENT), StrokeKind::Inside);
+    // Single crisp border stroke per keycap state (zero double borders).
+    let border_stroke = if focused {
+        Stroke::new(if pressed { 1.5 } else { 2.0 }, KEY_ACCENT)
     } else if active {
-        painter.rect_stroke(
-            drawn,
-            corner,
-            Stroke::new(1.25, KEY_ACCENT.gamma_multiply(0.85)),
-            StrokeKind::Inside,
-        );
+        Stroke::new(1.25, KEY_ACCENT.gamma_multiply(0.85))
+    } else if pressed {
+        Stroke::new(1.0, KEY_ACCENT.gamma_multiply(0.70))
     } else {
-        painter.rect_stroke(
-            drawn,
-            corner,
-            Stroke::new(1.0, BORDER_SUBTLE.gamma_multiply(0.6)),
-            StrokeKind::Inside,
-        );
-    }
+        Stroke::new(1.0, BORDER_SUBTLE.gamma_multiply(0.6))
+    };
+    painter.rect_stroke(drawn, corner, border_stroke, StrokeKind::Inside);
 
     // Active latch indicator pip along the bottom edge for non-focused latched modifiers.
     if active && !focused && drawn.width() >= 18.0 && drawn.height() >= 18.0 {
@@ -692,7 +715,7 @@ pub fn paint_osk_keycap(
 /// Paint the 34px bottom controller hint bar (e.g. `DEFAULT_OSK_FOOTER_HINTS`:
 /// `A 输入 · X 退格 · Y 空格 · LB/RB 候选翻页 · Start 确认`).
 pub fn paint_osk_footer_hints(painter: &Painter, rect: Rect, hints: &[(&str, &str)]) {
-    if !rect.is_positive() {
+    if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
 
@@ -884,12 +907,22 @@ mod tests {
         assert_layout_invariants(vp, &layout);
 
         assert!((layout.panel.width() - 1280.0).abs() < EPS);
-        assert!((layout.panel.height() - 302.4).abs() < EPS);
+        assert!(layout.panel.height() >= 340.0 - EPS && layout.panel.height() <= OSK_MAX_HEIGHT + EPS);
         assert!((layout.panel.bottom() - 720.0).abs() < EPS);
         assert!((layout.candidate_bar.unwrap().height() - CANDIDATE_BAR_HEIGHT).abs() < EPS);
+        assert!(layout.candidate_bar.unwrap().height() >= MIN_KEYCAP_HEIGHT);
         assert!((layout.footer.height() - FOOTER_BAR_HEIGHT).abs() < EPS);
         assert!((layout.key_gap - KEY_GAP).abs() < EPS);
         assert_eq!(layout.key_rects.len(), rows.len());
+        for (ri, row) in layout.key_rects.iter().enumerate() {
+            for (ci, key) in row.iter().enumerate() {
+                assert!(
+                    key.height() >= MIN_KEYCAP_HEIGHT - EPS,
+                    "1280x720 key[{ri}][{ci}] height {} < 44px",
+                    key.height()
+                );
+            }
+        }
     }
 
     #[test]
@@ -959,9 +992,21 @@ mod tests {
 
         assert!(with_cand.candidate_bar.is_some());
         assert!(without_cand.candidate_bar.is_none());
-        assert!((with_cand.panel.height() - without_cand.panel.height()).abs() < EPS);
+        assert!(with_cand.panel.height() >= without_cand.panel.height());
+        // Both modes keep every keycap >= 44px on 1280x720.
+        for row in with_cand.key_rects.iter().chain(without_cand.key_rects.iter()) {
+            for key in row {
+                assert!(key.height() >= MIN_KEYCAP_HEIGHT - EPS);
+            }
+        }
+        // On tall viewports where panel height is fixed at OSK_MAX_HEIGHT, toggling candidates
+        // directly shifts grid_area height by CANDIDATE_BAR_HEIGHT.
+        let tall = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let tall_with = compute_osk_layout(tall, false, true, &rows);
+        let tall_without = compute_osk_layout(tall, false, false, &rows);
+        assert!((tall_with.panel.height() - tall_without.panel.height()).abs() < EPS);
         assert!(
-            ((without_cand.grid_area.height() - with_cand.grid_area.height()) - CANDIDATE_BAR_HEIGHT)
+            ((tall_without.grid_area.height() - tall_with.grid_area.height()) - CANDIDATE_BAR_HEIGHT)
                 .abs()
                 < EPS
         );
@@ -1110,6 +1155,24 @@ mod tests {
             assert_contained(*pill, cand_rect, &format!("pill[{idx}]"));
             if idx > 0 {
                 assert_no_overlap(pill_rects[idx - 1], *pill, "candidate pills");
+            }
+        }
+    }
+
+    #[test]
+    fn osk_layout_resilient_to_nan_and_infinite_viewports() {
+        let rows = default_qwerty_rows();
+        let bad_vp = Rect::from_min_max(pos2(f32::NAN, f32::INFINITY), pos2(f32::NEG_INFINITY, f32::NAN));
+        let layout = compute_osk_layout(bad_vp, false, true, &rows);
+        assert_non_negative(layout.panel, "nan panel");
+        assert_non_negative(layout.grid_area, "nan grid");
+        assert_non_negative(layout.footer, "nan footer");
+        if let Some(cand) = layout.candidate_bar {
+            assert_non_negative(cand, "nan candidate_bar");
+        }
+        for (ri, row) in layout.key_rects.iter().enumerate() {
+            for (ci, key) in row.iter().enumerate() {
+                assert_non_negative(*key, &format!("nan key[{ri}][{ci}]"));
             }
         }
     }

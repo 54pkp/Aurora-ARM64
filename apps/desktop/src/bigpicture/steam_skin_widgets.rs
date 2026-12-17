@@ -53,11 +53,28 @@ pub const FOOTER_HEIGHT_BASE: f32 = 48.0;
 /// Minimum accessible touch/controller interactive target height in logical px.
 pub const MIN_INTERACTIVE_HEIGHT: f32 = 44.0;
 
-/// Enforce the `>= 44px` minimum interactive button/row height at any UI scale.
+/// Enforce the `>= 44px` minimum interactive button/row/toggle/slider/pill height at any UI scale.
 pub fn min_interactive_height(base: f32, scale: f32) -> f32 {
     let s = sanitize_scale(scale);
     let b = if base.is_finite() && base > 0.0 { base } else { MIN_INTERACTIVE_HEIGHT };
     (b * s).max(MIN_INTERACTIVE_HEIGHT)
+}
+
+/// Enforce the `>= 44px` minimum interactive height on a widget hit rect centered vertically around `rect`.
+pub fn interactive_hit_rect(rect: Rect, scale: f32) -> Rect {
+    let rect = sanitize_rect(rect);
+    let min_h = min_interactive_height(MIN_INTERACTIVE_HEIGHT, scale);
+    if rect.height() >= min_h {
+        rect
+    } else {
+        let cy = rect.center().y;
+        safe_rect(pos2(rect.left(), cy - min_h * 0.5), vec2(rect.width(), min_h))
+    }
+}
+
+/// Standard segmented tab strip height enforcing the `>= 44px` interactive floor at any scale.
+pub fn segmented_tab_strip_height(scale: f32) -> f32 {
+    min_interactive_height(MIN_INTERACTIVE_HEIGHT, scale)
 }
 
 // ---------- Pure geometry & color helpers ----------
@@ -985,7 +1002,7 @@ pub fn steam_button_glyph(
 
     if !label.is_empty() {
         p.text(
-            pos2(geom.badge.right() + 8.0 * s, left_center.y),
+            pos2(geom.badge.right() + 8.0 * s, geom.badge.center().y),
             Align2::LEFT_CENTER,
             label,
             label_font,
@@ -1195,6 +1212,31 @@ mod tests {
                 assert_non_negative(t, "degenerate tab");
                 assert_non_negative(tab_underline_rect(t, 1.5), "degenerate underline");
             }
+        }
+    }
+
+    #[test]
+    fn widgets_hit_target_floor_and_nan_scale_resilience() {
+        let base_row = Rect::from_min_size(pos2(16.0, 24.0), vec2(400.0, 32.0));
+        for scale in [0.67_f32, 1.0, 1.5, 0.0, -2.0, f32::NAN, f32::INFINITY] {
+            assert!(min_interactive_height(32.0, scale) >= MIN_INTERACTIVE_HEIGHT);
+            assert!(min_interactive_height(f32::NAN, scale) >= MIN_INTERACTIVE_HEIGHT);
+            assert!(segmented_tab_strip_height(scale) >= MIN_INTERACTIVE_HEIGHT);
+
+            let hit = interactive_hit_rect(base_row, scale);
+            assert_non_negative(hit, "interactive_hit_rect");
+            assert!(hit.height() >= MIN_INTERACTIVE_HEIGHT);
+
+            let track = toggle_track_rect(hit, scale);
+            assert_non_negative(track, "toggle_track_rect");
+            let sg = slider_geometry(hit, f32::NAN, scale);
+            assert_non_negative(sg.track, "nan slider track");
+            assert_non_negative(sg.value_pill, "nan slider pill");
+            let rg = selector_row_geometry(hit, scale);
+            assert_non_negative(rg.row, "nan selector row");
+            let gg = button_glyph_geometry(pos2(f32::NAN, f32::INFINITY), GamepadGlyph::A, f32::NAN, scale);
+            assert_non_negative(gg.badge, "nan glyph badge");
+            assert_non_negative(gg.total, "nan glyph total");
         }
     }
 }
