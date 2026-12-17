@@ -524,6 +524,20 @@ fn valid_font_header(bytes: &[u8], index: u32) -> bool {
     }
 }
 
+/// Whether the face at `index` contains vector outline glyphs (`glyf`/`CFF`/`CFF2`).
+///
+/// Bitmap-only color emoji fonts (such as `NotoColorEmoji.ttf` on Linux) have a
+/// populated `cmap` but no outline tables. When `epaint`'s `color_fonts` feature
+/// is disabled, loading such a font causes `epaint` to match the codepoint in its
+/// charmap and then rasterize an empty glyph, shadowing outline emoji fallbacks.
+#[cfg(any(target_os = "linux", test))]
+fn has_outline_glyphs(bytes: &[u8], index: u32) -> bool {
+    use skrifa::MetadataProvider as _;
+    skrifa::FontRef::from_index(bytes, index)
+        .ok()
+        .is_some_and(|f| f.outline_glyphs().format().is_some())
+}
+
 #[cfg(target_os = "linux")]
 mod linux_fonts {
     use std::collections::HashSet;
@@ -748,6 +762,23 @@ mod linux_fonts {
                 false,
                 false,
             ),
+            // Outline emoji fonts (preferred ahead of bitmap-only color emoji)
+            (
+                &[
+                    "noto/NotoEmoji-Regular.ttf",
+                    "truetype/noto/NotoEmoji-Regular.ttf",
+                    "google-noto-emoji-fonts/NotoEmoji-Regular.ttf",
+                    "google-noto-fonts/NotoEmoji-Regular.ttf",
+                    "gdouros-symbola/Symbola.ttf",
+                    "symbola/Symbola.ttf",
+                    "truetype/ancient-scripts/Symbola_hint.ttf",
+                    "truetype/ancient-scripts/Symbola.ttf",
+                    "Symbola.ttf",
+                    "Symbola_hint.ttf",
+                ],
+                true,
+                false,
+            ),
             // Noto Color Emoji
             (
                 &[
@@ -846,6 +877,8 @@ mod linux_fonts {
             ("DejaVu Sans", &["dejavu sans"], false),
             ("Noto Sans Symbols", &["noto sans symbols"], false),
             ("Noto Sans Symbols 2", &["noto sans symbols 2"], false),
+            ("Noto Emoji", &["noto emoji"], true),
+            ("Symbola", &["symbola"], true),
             ("Noto Color Emoji", &["noto color emoji", "emoji"], true),
         ];
 
@@ -928,6 +961,44 @@ mod linux_fonts {
         )
     }
 
+    // Order determines slot priority; one best weight is kept per slot.
+    const DISCOVERY_SLOTS: &[(&str, bool)] = &[
+        ("notosanscjksc", false),
+        ("notosanscjktc", false),
+        ("notosanscjkjp", false),
+        ("notosanscjkkr", false),
+        ("notosanscjk", false),
+        ("notosanssc", false),
+        ("notosanstc", false),
+        ("notosansjp", false),
+        ("notosanskr", false),
+        ("sourcehansanssc", false),
+        ("sourcehansanscn", false),
+        ("sourcehansanstc", false),
+        ("sourcehansanstw", false),
+        ("sourcehansansjp", false),
+        ("sourcehansanskr", false),
+        ("sourcehansans", false),
+        ("wqymicrohei", false),
+        ("wqyzenhei", false),
+        ("wenquanyi", false),
+        ("ipaexg", false),
+        ("ipag", false),
+        ("undotum", false),
+        ("notosansarabic", false),
+        ("notosansthai", false),
+        ("notosansdevanagari", false),
+        ("notosanshebrew", false),
+        ("notosansbengali", false),
+        ("notosanstamil", false),
+        ("notosanssymbols2", false),
+        ("notosanssymbols", false),
+        ("dejavusans", false),
+        ("notoemoji", true),
+        ("symbola", true),
+        ("notocoloremoji", true),
+    ];
+
     /// Assign (group_slot, priority_order, weight_rank, is_emoji). Lower weight_rank is preferred.
     fn classify_candidate(norm_stem: &str) -> Option<(usize, u8, bool)> {
         if norm_stem.contains("italic")
@@ -953,44 +1024,7 @@ mod linux_fonts {
             return None;
         };
 
-        // Order determines slot priority; one best weight is kept per slot.
-        const SLOTS: &[(&str, bool)] = &[
-            ("notosanscjksc", false),
-            ("notosanscjktc", false),
-            ("notosanscjkjp", false),
-            ("notosanscjkkr", false),
-            ("notosanscjk", false),
-            ("notosanssc", false),
-            ("notosanstc", false),
-            ("notosansjp", false),
-            ("notosanskr", false),
-            ("sourcehansanssc", false),
-            ("sourcehansanscn", false),
-            ("sourcehansanstc", false),
-            ("sourcehansanstw", false),
-            ("sourcehansansjp", false),
-            ("sourcehansanskr", false),
-            ("sourcehansans", false),
-            ("wqymicrohei", false),
-            ("wqyzenhei", false),
-            ("wenquanyi", false),
-            ("ipaexg", false),
-            ("ipag", false),
-            ("undotum", false),
-            ("notosansarabic", false),
-            ("notosansthai", false),
-            ("notosansdevanagari", false),
-            ("notosanshebrew", false),
-            ("notosansbengali", false),
-            ("notosanstamil", false),
-            ("notosanssymbols2", false),
-            ("notosanssymbols", false),
-            ("dejavusans", false),
-            ("notocoloremoji", true),
-            ("notoemoji", true),
-        ];
-
-        for (slot, &(pat, is_emoji)) in SLOTS.iter().enumerate() {
+        for (slot, &(pat, is_emoji)) in DISCOVERY_SLOTS.iter().enumerate() {
             if norm_stem.starts_with(pat) || norm_stem.contains(pat) {
                 return Some((slot, weight_rank, is_emoji));
             }
@@ -999,7 +1033,7 @@ mod linux_fonts {
     }
 
     pub fn discover_fonts_in_dirs(dirs: &[PathBuf], cap: usize) -> Vec<DiscoveredFont> {
-        let mut best: Vec<Option<(u8, DiscoveredFont)>> = vec![None; 33];
+        let mut best: Vec<Option<(u8, DiscoveredFont)>> = vec![None; DISCOVERY_SLOTS.len()];
         let mut visited_dirs = HashSet::new();
         for dir in dirs {
             scan_dir(dir, 0, &mut visited_dirs, &mut best);
@@ -1187,6 +1221,11 @@ pub fn install_fonts_for_theme(
     for (i, f) in linux_fonts::discover().iter().enumerate() {
         if let Some(bytes) = map_font(&f.path) {
             if !valid_font_header(bytes, f.index) {
+                continue;
+            }
+            // Skip bitmap-only emoji fonts (e.g. NotoColorEmoji.ttf) when outline
+            // rasterization is used, so they never shadow outline emoji fallbacks.
+            if f.is_emoji && !has_outline_glyphs(bytes, f.index) {
                 continue;
             }
             let file_name = f.path.file_name().and_then(|n| n.to_str()).unwrap_or("font");
@@ -1570,5 +1609,80 @@ mod tests {
         assert_eq!(out.radius, 4);
         assert_eq!(out.weight_preset, WeightPreset::Balanced);
         assert_eq!(out.font_scale, 0.95);
+    }
+
+    #[test]
+    fn has_outline_glyphs_accepts_outline_and_rejects_bitmap_only_sfnt() {
+        assert!(has_outline_glyphs(INTER_REGULAR, 0));
+        assert!(!has_outline_glyphs(INTER_REGULAR, 1));
+        assert!(!has_outline_glyphs(&[], 0));
+        assert!(!has_outline_glyphs(b"not a font", 0));
+
+        // Minimal valid TrueType SFNT with a single CBDT table and no glyf/CFF/CFF2 outlines.
+        let mut bitmap_only = Vec::with_capacity(32);
+        bitmap_only.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]); // sfntVersion
+        bitmap_only.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        bitmap_only.extend_from_slice(&16u16.to_be_bytes()); // searchRange
+        bitmap_only.extend_from_slice(&0u16.to_be_bytes()); // entrySelector
+        bitmap_only.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+        bitmap_only.extend_from_slice(b"CBDT"); // tag
+        bitmap_only.extend_from_slice(&0u32.to_be_bytes()); // checksum
+        bitmap_only.extend_from_slice(&28u32.to_be_bytes()); // offset
+        bitmap_only.extend_from_slice(&4u32.to_be_bytes()); // length
+        bitmap_only.extend_from_slice(&[0x00, 0x02, 0x00, 0x00]); // table payload
+
+        assert!(skrifa::FontRef::from_index(&bitmap_only, 0).is_ok());
+        assert!(!has_outline_glyphs(&bitmap_only, 0));
+    }
+
+    #[test]
+    fn install_fonts_enables_monochrome_emoji_fallbacks() {
+        let ctx = egui::Context::default();
+        install_fonts_for_theme(&ctx, false, WeightPreset::Balanced, None);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.fonts(|f| {
+                let defs = f.definitions();
+                for fam in [FontFamily::Proportional, medium(), semibold(), bold(), FontFamily::Monospace] {
+                    assert!(
+                        defs.families[&fam].iter().any(|n| n == "NotoEmoji-Regular"),
+                        "missing bundled NotoEmoji-Regular in {fam:?}"
+                    );
+                    assert!(
+                        defs.families[&fam].iter().any(|n| n == "emoji-icon-font"),
+                        "missing bundled emoji-icon-font in {fam:?}"
+                    );
+                }
+            });
+            let galley = ui.painter().layout_no_wrap(
+                "🎮😊".into(),
+                egui::FontId::proportional(16.0),
+                Color32::WHITE,
+            );
+            assert!(galley.size().x > 0.0);
+            assert_eq!(galley.rows.len(), 1);
+            assert!(galley.rows[0].glyphs.iter().all(|g| g.advance_width > 0.0));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_known_font_paths_prefers_outline_emoji_ahead_of_color_emoji() {
+        let tmp = std::env::temp_dir().join(format!("aurora-outline-emoji-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("noto")).unwrap();
+
+        let dummy_ttf = b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00";
+        std::fs::write(tmp.join("noto/NotoEmoji-Regular.ttf"), dummy_ttf).unwrap();
+        std::fs::write(tmp.join("noto/NotoColorEmoji.ttf"), dummy_ttf).unwrap();
+
+        let (probed, _) = linux_fonts::probe_known_font_paths_in(&[tmp.clone()]);
+        assert_eq!(probed.len(), 2);
+        assert!(probed[0].is_emoji);
+        assert!(probed[0].path.ends_with("NotoEmoji-Regular.ttf"));
+        assert!(probed[1].is_emoji);
+        assert!(probed[1].path.ends_with("NotoColorEmoji.ttf"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
