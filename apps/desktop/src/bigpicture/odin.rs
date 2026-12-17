@@ -329,6 +329,22 @@ fn steamworks_keyboard_owner(
     }
 }
 
+fn resolve_game_keyboard_owner(probe: bool, playing: Playback, osk_enabled: bool) -> Option<Owner> {
+    if probe {
+        return Some(Owner::Demo);
+    }
+    if !osk_enabled {
+        return None;
+    }
+    if let Some(id) = playing.profile() {
+        Some(Owner::Game(id))
+    } else if matches!(playing, Playback::Shortcut { profile: None, .. }) {
+        Some(Owner::Shortcut)
+    } else {
+        None
+    }
+}
+
 impl Drawer {
     fn take_warm(&mut self) -> Option<WarmLayer> {
         self.runtime.take()
@@ -723,7 +739,8 @@ impl Drawer {
             let _skin_frame_guard = super::SteamSkinFrameGuard::enter(bp.is_steam_skin());
             if let Some(editor) = &mut self.editor {
                 let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
-                editor.frame(ui, screen, s, &app.prefs.theme, now, &mut self.keys);
+                let editor_theme = super::steam_skin_switch::resolved_frame_theme(&app.prefs.theme, skin_before);
+                editor.frame(ui, screen, s, &editor_theme, now, &mut self.keys);
                 return;
             }
             if bp.surface == PictureSurface::Pages {
@@ -1808,15 +1825,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             }
         } else if can_open_overlay && matches!(key, Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
             let keyboard = if key == Press::ToggleOsk {
-                if probe {
-                    Some(Owner::Demo)
-                } else if let Some(id) = playing.profile()
-                    && std::env::var("AURORA_GAME_KEYBOARD").as_deref() != Ok("0")
-                {
-                    Some(Owner::Game(id))
-                } else {
+                let osk_enabled = std::env::var("AURORA_GAME_KEYBOARD").as_deref() != Ok("0");
+                let Some(owner) = resolve_game_keyboard_owner(probe, playing, osk_enabled) else {
                     continue;
-                }
+                };
+                Some(owner)
             } else {
                 None
             };
@@ -2696,5 +2709,53 @@ mod tests {
         drawer.skin.set_skin(ActiveSkin::AuroraDefault);
         propagate_drawer_skin_back(&mut root.skin, drawer.skin.active_skin(), skin_before_next);
         assert_eq!(root.skin.active_skin(), ActiveSkin::AuroraDefault);
+    }
+
+    #[test]
+    fn resolve_game_keyboard_owner_supports_steam_and_non_steam_shortcuts() {
+        assert_eq!(
+            resolve_game_keyboard_owner(true, Playback::Idle, false),
+            Some(Owner::Demo)
+        );
+        assert_eq!(
+            resolve_game_keyboard_owner(false, Playback::Steam(553420), false),
+            None
+        );
+        assert_eq!(
+            resolve_game_keyboard_owner(
+                false,
+                Playback::Shortcut { serial: 7, profile: None },
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_game_keyboard_owner(false, Playback::Steam(553420), true),
+            Some(Owner::Game(553420))
+        );
+        assert_eq!(
+            resolve_game_keyboard_owner(
+                false,
+                Playback::Shortcut { serial: 7, profile: Some(999) },
+                true,
+            ),
+            Some(Owner::Game(999))
+        );
+        assert_eq!(
+            resolve_game_keyboard_owner(
+                false,
+                Playback::Shortcut { serial: 7, profile: None },
+                true,
+            ),
+            Some(Owner::Shortcut)
+        );
+        assert_eq!(
+            resolve_game_keyboard_owner(false, Playback::Idle, true),
+            None
+        );
+        assert_eq!(
+            resolve_game_keyboard_owner(false, Playback::Multiple, true),
+            None
+        );
     }
 }

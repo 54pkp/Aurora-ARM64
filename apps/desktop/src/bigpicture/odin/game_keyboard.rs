@@ -6,15 +6,16 @@
 //! - an atomic `odin_layer` `zwp_virtual_keyboard_v1` / `zwlr_data_control_v1` fallback commit
 //!   (never InputPlumber `SendEvent`, never `/usr/bin/xdotool`).
 use super::super::{
-    Press,
+    Press, is_steam_skin_ctx,
     osk::{self, OskInput, OskState},
-    osk_prefs::{OskInputLanguage, OskPreferences},
+    osk_prefs::{OskInputLanguage, OskPreferences, OskThemePreset},
     paint,
+    steam_skin_osk::OskSkinColors,
 };
 use super::pinyin_probe;
 use crate::odin_layer::text::Status;
 use client::ingame::{TextInputRequest, TextInputSession};
-use egui::{Align2, Id, Rect, Stroke, Ui, pos2, vec2};
+use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -132,6 +133,78 @@ impl OskPrefsCache {
             self.cached = Some(loaded.clone());
             loaded
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GameKeyboardSkin {
+    steam_skin: bool,
+    toast_bg: Color32,
+    toast_border: Option<Color32>,
+    toast_radius: f32,
+    toast_text: Color32,
+    bar_bg: Color32,
+    bar_seam: Option<Color32>,
+    header_text: Color32,
+    hint_text: Color32,
+    field_bg: Color32,
+    field_radius: f32,
+    field_border: Option<Color32>,
+    field_text: Color32,
+    field_placeholder: Color32,
+    field_accent: Color32,
+}
+
+impl GameKeyboardSkin {
+    fn resolve(steam_skin: bool, preset: OskThemePreset, t: &Theme) -> Self {
+        if steam_skin {
+            let colors = OskSkinColors::for_preset(preset);
+            Self {
+                steam_skin: true,
+                toast_bg: colors.shell_bg,
+                toast_border: Some(colors.border_subtle),
+                toast_radius: 4.0,
+                toast_text: colors.key_text,
+                bar_bg: colors.shell_bg,
+                bar_seam: Some(colors.border_subtle),
+                header_text: colors.key_text,
+                hint_text: colors.key_secondary_text,
+                field_bg: colors.key_idle,
+                field_radius: 4.0,
+                field_border: Some(colors.key_accent),
+                field_text: colors.key_text,
+                field_placeholder: colors.key_secondary_text,
+                field_accent: colors.key_accent,
+            }
+        } else {
+            Self {
+                steam_skin: false,
+                toast_bg: t.surface,
+                toast_border: None,
+                toast_radius: 16.0,
+                toast_text: t.text,
+                bar_bg: t.bg,
+                bar_seam: None,
+                header_text: t.text,
+                hint_text: t.text_dim,
+                field_bg: t.surface,
+                field_radius: 12.0,
+                field_border: None,
+                field_text: t.text,
+                field_placeholder: t.text_faint,
+                field_accent: t.accent,
+            }
+        }
+    }
+
+    fn field_theme(&self, base: &Theme) -> Theme {
+        let mut themed = base.clone();
+        if self.steam_skin {
+            themed.text = self.field_text;
+            themed.text_faint = self.field_placeholder;
+            themed.accent = self.field_accent;
+        }
+        themed
     }
 }
 
@@ -634,6 +707,9 @@ impl Editor {
         if self.closed {
             return;
         }
+        self.sync_osk_preferences(ui.ctx());
+        let steam_skin = is_steam_skin_ctx(ui.ctx());
+        let skin = GameKeyboardSkin::resolve(steam_skin, self.osk.theme_preset, t);
         let p = ui.painter();
         if !self.can_edit() {
             let elapsed = now - *self.since.get_or_insert(now);
@@ -656,14 +732,18 @@ impl Editor {
                 };
                 let size = vec2((840.0 * s).min(screen.width() * 0.94), 78.0 * s);
                 let box_ = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 94.0 * s), size);
-                p.rect_filled(box_, paint::radius(16.0 * s), t.surface);
+                let toast_r = paint::radius(skin.toast_radius * s);
+                p.rect_filled(box_, toast_r, skin.toast_bg);
+                if let Some(border) = skin.toast_border {
+                    p.rect_stroke(box_, toast_r, Stroke::new(1.0, border), StrokeKind::Inside);
+                }
                 paint::line(
                     p,
                     box_.center(),
                     Align2::CENTER_CENTER,
                     msg,
                     w::font_semibold(22.0 * s),
-                    t.text,
+                    skin.toast_text,
                     box_.width() - 30.0 * s,
                 );
                 let next_wait = if self.status == Status::Waiting && xwayland_fallback_allowed() {
@@ -676,7 +756,6 @@ impl Editor {
                 return;
             }
         }
-        self.sync_osk_preferences(ui.ctx());
         self.osk.sync_target(Id::unique("odin-native-draft"), &self.draft);
         if self.exercise.is_some()
             && keys.is_empty()
@@ -720,7 +799,12 @@ impl Editor {
                 pos2(screen.right(), top),
             )
         };
-        p.rect_filled(box_, 0.0, t.bg);
+        p.rect_filled(box_, 0.0, skin.bar_bg);
+        if let Some(seam) = skin.bar_seam {
+            let stroke = Stroke::new(1.0, seam);
+            p.hline(box_.x_range(), box_.top(), stroke);
+            p.hline(box_.x_range(), box_.bottom(), stroke);
+        }
         let custom_desc = self
             .steamworks
             .as_ref()
@@ -740,7 +824,7 @@ impl Editor {
             Align2::LEFT_CENTER,
             header,
             w::font_semibold(24.0 * s),
-            t.text,
+            skin.header_text,
             box_.width() * 0.30,
         );
         if multiline {
@@ -750,7 +834,7 @@ impl Editor {
                 Align2::LEFT_CENTER,
                 t!("Shift + Enter: new line"),
                 w::font(16.0 * s),
-                t.text_dim,
+                skin.hint_text,
                 box_.width() * 0.30,
             );
         }
@@ -763,7 +847,12 @@ impl Editor {
             pos2(field_left, box_.top() + 14.0 * s),
             pos2(box_.right() - 28.0 * s, box_.bottom() - 14.0 * s),
         );
-        p.rect_filled(field, paint::radius(12.0 * s), t.surface);
+        let field_r = paint::radius(skin.field_radius * s);
+        p.rect_filled(field, field_r, skin.field_bg);
+        if let Some(border) = skin.field_border {
+            p.rect_stroke(field, field_r, Stroke::new(1.5, border), StrokeKind::Inside);
+        }
+        let field_theme = skin.field_theme(t);
         let masked_draft: String;
         let visible_draft = if self.is_password() {
             masked_draft = self
@@ -782,7 +871,7 @@ impl Editor {
                 visible_draft,
                 t!("Enter text to insert into the game"),
                 w::font(22.0 * s),
-                t,
+                &field_theme,
                 now,
                 true,
                 self.osk.caret,
@@ -795,7 +884,7 @@ impl Editor {
                 visible_draft,
                 t!("Enter text to insert into the game"),
                 w::font(23.0 * s),
-                t,
+                &field_theme,
                 now,
                 true,
                 self.osk.caret,
@@ -1353,5 +1442,81 @@ mod tests {
         isolated_ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), en_only));
         editor.sync_osk_preferences(&isolated_ctx);
         assert!(editor.osk.demo_composition().is_none());
+    }
+
+    #[test]
+    fn steam_skin_tokens_match_osk_presets_and_preserve_aurora_default() {
+        let theme = Theme::default();
+
+        for preset in [
+            OskThemePreset::SteamDeckDefault,
+            OskThemePreset::NightShift,
+            OskThemePreset::HighContrast,
+            OskThemePreset::OdinDark,
+        ] {
+            let expected = OskSkinColors::for_preset(preset);
+            let skin = GameKeyboardSkin::resolve(true, preset, &theme);
+            assert!(skin.steam_skin);
+            assert_eq!(skin.toast_bg, expected.shell_bg);
+            assert_eq!(skin.toast_border, Some(expected.border_subtle));
+            assert_eq!(skin.toast_radius, 4.0);
+            assert_eq!(skin.toast_text, expected.key_text);
+            assert_eq!(skin.bar_bg, expected.shell_bg);
+            assert_eq!(skin.bar_seam, Some(expected.border_subtle));
+            assert_eq!(skin.header_text, expected.key_text);
+            assert_eq!(skin.hint_text, expected.key_secondary_text);
+            assert_eq!(skin.field_bg, expected.key_idle);
+            assert_eq!(skin.field_radius, 4.0);
+            assert_eq!(skin.field_border, Some(expected.key_accent));
+
+            let field_theme = skin.field_theme(&theme);
+            assert_eq!(field_theme.text, expected.key_text);
+            assert_eq!(field_theme.text_faint, expected.key_secondary_text);
+            assert_eq!(field_theme.accent, expected.key_accent);
+        }
+
+        let aurora = GameKeyboardSkin::resolve(false, OskThemePreset::HighContrast, &theme);
+        assert!(!aurora.steam_skin);
+        assert_eq!(aurora.toast_bg, theme.surface);
+        assert_eq!(aurora.toast_border, None);
+        assert_eq!(aurora.toast_radius, 16.0);
+        assert_eq!(aurora.toast_text, theme.text);
+        assert_eq!(aurora.bar_bg, theme.bg);
+        assert_eq!(aurora.bar_seam, None);
+        assert_eq!(aurora.header_text, theme.text);
+        assert_eq!(aurora.hint_text, theme.text_dim);
+        assert_eq!(aurora.field_bg, theme.surface);
+        assert_eq!(aurora.field_radius, 12.0);
+        assert_eq!(aurora.field_border, None);
+
+        let aurora_field_theme = aurora.field_theme(&theme);
+        assert_eq!(aurora_field_theme.text, theme.text);
+        assert_eq!(aurora_field_theme.text_faint, theme.text_faint);
+        assert_eq!(aurora_field_theme.accent, theme.accent);
+    }
+
+    #[test]
+    fn waiting_toast_syncs_osk_theme_preset_under_steam_game_mode() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+            let mut prefs = OskPreferences::default();
+            prefs.theme = OskThemePreset::HighContrast;
+            d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs);
+        });
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+
+        let mut e = Editor::new();
+        e.change(Status::Protected);
+        let mut keys = Vec::new();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            e.frame(ui, screen, 0.72, &theme, 1.0, &mut keys);
+        }).textures_delta.clear();
+
+        assert!(!e.closed);
+        assert_eq!(e.osk.theme_preset, OskThemePreset::HighContrast);
     }
 }
