@@ -345,6 +345,14 @@ pub(crate) fn locations(
     y: &mut f32, picker: &mut Picker, chosen: &Path,
 ) -> Location {
     let s = f.s;
+    let (c_dim, c_away) = if f.is_steam_skin() {
+        (
+            crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12,
+            crate::bigpicture::steam_skin::SpPalette::AMBER,
+        )
+    } else {
+        (f.t.text_dim, f.t.away)
+    };
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(960.0 * s);
     if is_soundtrack_app(&f.app.state, &f.app.local, id) {
@@ -353,7 +361,7 @@ pub(crate) fn locations(
             pos2(left, *y),
             t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
             w::font(18.0 * s),
-            f.t.text_dim,
+            c_dim,
             width,
             usize::MAX,
         )
@@ -367,7 +375,7 @@ pub(crate) fn locations(
             pos2(left, *y),
             t!("Close the game first."),
             w::font(18.0 * s),
-            f.t.away,
+            c_away,
             width,
             usize::MAX,
         )
@@ -446,7 +454,7 @@ pub(crate) fn locations(
                 pos2(left, *y),
                 t!("Selected location is missing. Reinsert the drive, recheck storage, or choose another location."),
                 w::font(18.0 * s),
-                f.t.text_dim,
+                c_dim,
                 width,
                 usize::MAX,
             )
@@ -455,14 +463,14 @@ pub(crate) fn locations(
         }
         if let Some(detail) = details.resolve(had_choice) {
             *y = paint::wrapped(ui.painter(), pos2(left, *y), &detail.title, w::font(18.0 * s),
-                f.t.text_dim, width, usize::MAX).bottom() + 4.0 * s;
+                c_dim, width, usize::MAX).bottom() + 4.0 * s;
             if let Some(note) = status_detail(detail.usable, &detail.status) {
                 *y = paint::wrapped(ui.painter(), pos2(left, *y), &note, w::font(18.0 * s),
-                    f.t.text_dim, width, usize::MAX).bottom() + 6.0 * s;
+                    c_dim, width, usize::MAX).bottom() + 6.0 * s;
             }
             if let Some(media) = detail.media {
                 *y = paint::wrapped(ui.painter(), pos2(left, *y), &media, w::font(17.0 * s),
-                    f.t.text_dim, width, usize::MAX).bottom() + 10.0 * s;
+                    c_dim, width, usize::MAX).bottom() + 10.0 * s;
             } else {
                 *y += 8.0 * s;
             }
@@ -475,7 +483,7 @@ pub(crate) fn locations(
         }
     } else {
         *y = paint::wrapped(ui.painter(), pos2(left, *y), t!("Checking storage…"), w::font(18.0 * s),
-            f.t.text_dim, width, usize::MAX).bottom() + 14.0 * s;
+            c_dim, width, usize::MAX).bottom() + 14.0 * s;
     }
     let recheck = button(bp, ui, f, refresh, pos2(left, *y), 0.0, Some(icons::DRIVES),
         t!("Recheck storage"), Kind::Secondary, None).1;

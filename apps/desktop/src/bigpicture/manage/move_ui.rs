@@ -480,6 +480,14 @@ pub(super) fn show(
             && Selection::capture(&g.library, &r.destination).as_ref() == Ok(&r.selection)
     });
     if let Some(mut r) = review.take() {
+        let (c_text, c_dim) = if f.is_steam_skin() {
+            (
+                crate::bigpicture::steam_skin::SpPalette::HIGH_EMPHASIS,
+                crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12,
+            )
+        } else {
+            (f.t.text, f.t.text_dim)
+        };
         let Some(folder) = g.install_dir.file_name() else {
             return;
         };
@@ -493,7 +501,7 @@ pub(super) fn show(
                 pos2(left, *y),
                 &label,
                 w::font(18.0 * s),
-                f.t.text,
+                c_text,
                 width,
                 usize::MAX,
             )
@@ -506,7 +514,7 @@ pub(super) fn show(
                 pos2(left, *y),
                 &req,
                 w::font(18.0 * s),
-                f.t.text_dim,
+                c_dim,
                 width,
                 usize::MAX,
             )
@@ -521,7 +529,7 @@ pub(super) fn show(
                 pos2(left, *y),
                 &shader_line,
                 w::font(17.0 * s),
-                f.t.text_dim,
+                c_dim,
                 width,
                 usize::MAX,
             )
@@ -764,12 +772,17 @@ pub(super) fn show(
         }
     }
     if let Some(note) = focused_note {
+        let c_dim = if f.is_steam_skin() {
+            crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12
+        } else {
+            f.t.text_dim
+        };
         *y = paint::wrapped(
             ui.painter(),
             pos2(left, *y),
             &note,
             w::font(17.0 * s),
-            f.t.text_dim,
+            c_dim,
             width,
             usize::MAX,
         )

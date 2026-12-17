@@ -280,31 +280,31 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     } else {
         p.rect_filled(layout.card, paint::radius(16.0 * s), egui::Color32::from_black_alpha(110));
     }
+    let steam_t = steam_skin.then(|| super::super::steam_skin_modals::steam_surface_theme(&f.t));
+    let away_color = if steam_skin { super::super::steam_skin::SpPalette::AMBER } else { f.t.away };
+    let dim_color = if steam_skin { super::super::steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
     let title_color = if steam_skin { super::super::steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
     paint::line(p, layout.title_pos, egui::Align2::LEFT_TOP, &title, w::font_bold(26.0 * s), title_color, layout.text_w);
     let (badge, badge_color) = match state {
-        QueueVisualState::Queued => (
-            t!("Queued").to_owned(),
-            if steam_skin { super::super::steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim },
-        ),
-        QueueVisualState::Paused => (t!("Paused").to_owned(), f.t.away),
+        QueueVisualState::Queued => (t!("Queued").to_owned(), dim_color),
+        QueueVisualState::Paused => (t!("Paused").to_owned(), away_color),
         QueueVisualState::PausedFailure => (
             t!("Download failed while paused. Review before resuming.").to_owned(),
-            if steam_skin { egui::Color32::from_rgb(0xff, 0xc5, 0x3d) } else { f.t.away },
+            away_color,
         ),
         QueueVisualState::Active => (
             status.map(|d| i18n::tr_dyn(held_ui::activity(d))).unwrap_or_default(),
             if steam_skin { super::super::steam_skin_views::STEAM_DOWNLOAD_NET_BLUE } else { f.t.accent },
         ),
-        QueueVisualState::Error => (t!("Failed").to_owned(), f.t.away),
-        QueueVisualState::Empty => (String::new(), f.t.text_dim),
+        QueueVisualState::Error => (t!("Failed").to_owned(), away_color),
+        QueueVisualState::Empty => (String::new(), dim_color),
     };
     if !badge.is_empty() {
         paint::line(p, layout.badge_pos, egui::Align2::LEFT_TOP, &badge, w::font_medium(20.0 * s), badge_color, layout.text_w);
     }
     if let (Some(bar), Some(d)) = (layout.bar, status) {
         let metrics = transfer_metrics(d);
-        paint::bar(ui, &f.t, bar, metrics.fraction, state == QueueVisualState::Active);
+        paint::bar(ui, steam_t.as_ref().unwrap_or(&f.t), bar, metrics.fraction, state == QueueVisualState::Active);
         if !metrics.bytes_line.is_empty() {
             paint::line(
                 p,
@@ -312,7 +312,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
                 egui::Align2::LEFT_TOP,
                 &metrics.bytes_line,
                 w::font(18.0 * s),
-                if steam_skin { super::super::steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim },
+                dim_color,
                 layout.text_w * 0.56,
             );
         }
@@ -323,18 +323,12 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
                 egui::Align2::RIGHT_TOP,
                 &metrics.rate_eta_line,
                 w::font_medium(18.0 * s),
-                if state == QueueVisualState::Paused {
-                    f.t.away
-                } else if steam_skin {
-                    super::super::steam_skin_views::STEAM_TEXT_SECONDARY
-                } else {
-                    f.t.text_dim
-                },
+                if state == QueueVisualState::Paused { away_color } else { dim_color },
                 layout.text_w * 0.42,
             );
         }
     }
-    y = paint::wrapped(ui.painter(), pos2(left, layout.warning_top), warning, w::font(23.0 * s), f.t.away, width, 6).bottom() + 34.0 * s;
+    y = paint::wrapped(ui.painter(), pos2(left, layout.warning_top), warning, w::font(23.0 * s), away_color, width, 6).bottom() + 34.0 * s;
 
     let key = Id::unique(("bp-download-review", review.owner, review.id, bp.page_since.to_bits()));
     let back = key.with("back");
@@ -487,7 +481,7 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
     *y = rect.bottom() + 10.0 * f.s;
     if result == Outcome::Failed {
         let reason = detail(d.error.as_deref().unwrap_or_default());
-        let warn_col = if steam_skin { egui::Color32::from_rgb(0xff, 0xc5, 0x3d) } else { f.t.away };
+        let warn_col = if steam_skin { super::super::steam_skin::SpPalette::AMBER } else { f.t.away };
         let text_rect = paint::wrapped(
             ui.painter(),
             pos2(left + 20.0 * f.s, *y),

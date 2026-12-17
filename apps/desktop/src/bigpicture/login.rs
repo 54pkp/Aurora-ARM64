@@ -156,18 +156,15 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     bp.sync_skin_with_ctx(&ctx);
     let steam_skin = bp.is_steam_skin();
-    let mut t = app.prefs.theme.clone();
-    if steam_skin {
-        t.bg = Color32::from_rgb(0x0e, 0x14, 0x1b);
-        t.surface = Color32::from_rgb(0x14, 0x1a, 0x21);
-        t.surface_hover = Color32::from_rgb(0x2d, 0x32, 0x3d);
-        t.raised = Color32::from_rgb(0x23, 0x26, 0x2e);
-        t.border = Color32::from_rgb(0x3d, 0x44, 0x50);
-        t.accent = Color32::from_rgb(0x1a, 0x9f, 0xff);
-        t.text = Color32::WHITE;
-        t.text_dim = Color32::from_rgb(0xb8, 0xbc, 0xbf);
-        t.text_faint = Color32::from_rgb(0x8b, 0x92, 0x9a);
-    }
+    let t = if steam_skin {
+        let mut st = super::steam_skin_modals::steam_surface_theme(&app.prefs.theme);
+        st.bg = super::steam_skin::SpPalette::GREYNEUTRAL_2;
+        st.surface = super::steam_skin::SpPalette::GREYNEUTRAL_3;
+        st.raised = super::steam_skin::SpPalette::GREYNEUTRAL_6;
+        st
+    } else {
+        app.prefs.theme.clone()
+    };
     let screen = ui.max_rect();
     let now = ctx.input(|i| i.time);
 

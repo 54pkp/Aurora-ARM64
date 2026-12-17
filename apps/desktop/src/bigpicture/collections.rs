@@ -532,19 +532,27 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         bp.preferred = Some(id);
     }
     let s = f.s;
+    let steam_skin = f.is_steam_skin();
+    let (c_text, c_dim) = if steam_skin {
+        (
+            super::steam_skin::SpPalette::HIGH_EMPHASIS,
+            super::steam_skin::SpPalette::GREYNEUTRAL_12,
+        )
+    } else {
+        (f.t.text, f.t.text_dim)
+    };
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let mut y = top + 20.0 * s;
     heading(ui, f, &mut y, t!("Collections on this device"));
     if let Some(who) = super::identity::current(&f.app.state) {
         y = super::paint::wrapped(ui.painter(), pos2(left, y), &who, ui::widgets::font(20.0 * s),
-            f.t.text_dim, width, usize::MAX).bottom() + 8.0 * s;
+            c_dim, width, usize::MAX).bottom() + 8.0 * s;
     }
     let note = t!("Recovered from this device. Read only, visible across accounts and never synced to Steam.");
-    y = super::paint::wrapped(ui.painter(), pos2(left, y), note, ui::widgets::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 20.0 * s;
+    y = super::paint::wrapped(ui.painter(), pos2(left, y), note, ui::widgets::font(20.0 * s), c_dim, width, usize::MAX).bottom() + 20.0 * s;
     y = super::paint::wrapped(ui.painter(), pos2(left, y), &summary, ui::widgets::font(19.0 * s),
-        f.t.text_dim, width, usize::MAX).bottom() + 12.0 * s;
-    let steam_skin = f.is_steam_skin();
+        c_dim, width, usize::MAX).bottom() + 12.0 * s;
     let row_h = if steam_skin { (70.0 * s).max(44.0) } else { 70.0 * s };
     let row_step = if steam_skin { row_h + (10.0 * s).max(6.0) } else { 80.0 * s };
     let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
@@ -556,7 +564,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     if let Some(index) = group {
         let row = &groups[index];
         let title = numbered_title(index, &row.title());
-        y = super::paint::wrapped(ui.painter(), pos2(left, y), &format!("{title} ({})", row.games.len()), ui::widgets::font_semibold(24.0 * s), f.t.text, width, 3).bottom() + 16.0 * s;
+        y = super::paint::wrapped(ui.painter(), pos2(left, y), &format!("{title} ({})", row.games.len()), ui::widgets::font_semibold(24.0 * s), c_text, width, 3).bottom() + 16.0 * s;
         if row.games.is_empty() { heading(ui, f, &mut y, t!("No games in this collection.")); }
         let title_for = collection_titles(f.app);
         let mut clicked_readonly = false;
@@ -604,10 +612,10 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             let inner_w = (width - 2.0 * pad_x).max(1.0);
             let (title_color, body_color, banner_fill, banner_stroke, banner_r) = if steam_skin {
                 (
-                    Color32::from_rgb(0x1a, 0x9f, 0xff),
-                    Color32::from_rgb(0xb8, 0xbc, 0xbf),
-                    Color32::from_rgb(0x1b, 0x22, 0x2c),
-                    Color32::from_rgb(0x3d, 0x44, 0x50),
+                    super::steam_skin::SpPalette::BLUE_8,
+                    super::steam_skin::SpPalette::GREYNEUTRAL_12,
+                    super::steam_skin::SpPalette::GREYNEUTRAL_6,
+                    super::steam_skin::SpPalette::GREYNEUTRAL_8,
                     super::paint::radius(4.0 * s),
                 )
             } else {

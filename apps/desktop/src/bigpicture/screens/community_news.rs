@@ -292,6 +292,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     session.sync_active_app(owner, active_app);
 
     let s = f.s;
+    let steam_skin = super::is_steam_skin(ui.ctx());
+    let (c_text, c_dim) = if steam_skin {
+        (
+            super::super::steam_skin::SpPalette::HIGH_EMPHASIS,
+            super::super::steam_skin::SpPalette::GREYNEUTRAL_12,
+        )
+    } else {
+        (f.t.text, f.t.text_dim)
+    };
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let height = f.view.height();
@@ -310,11 +319,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         bp.focus.hide_ring();
         let width = width.min(1100.0 * s);
         let title = if title.is_empty() { t!("News") } else { title.as_ref() };
-        y = paint::wrapped(ui.painter(), pos2(left, y), title, w::font_bold(32.0 * s), f.t.text, width, usize::MAX)
+        y = paint::wrapped(ui.painter(), pos2(left, y), title, w::font_bold(32.0 * s), c_text, width, usize::MAX)
             .bottom()
             + 24.0 * s;
         let text = if text.is_empty() { t!("Article unavailable") } else { text.as_ref() };
-        y = paint::wrapped(ui.painter(), pos2(left, y), text, w::font(22.0 * s), f.t.text_dim, width, usize::MAX)
+        y = paint::wrapped(ui.painter(), pos2(left, y), text, w::font(22.0 * s), c_dim, width, usize::MAX)
             .bottom();
         return y - top + 36.0 * s;
     }
@@ -337,7 +346,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         } else {
             format!("{} · {game}  #{id}", t!("News"))
         };
-        paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, &heading, w::font_bold(30.0 * s), f.t.text, width);
+        paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, &heading, w::font_bold(30.0 * s), c_text, width);
         y += 54.0 * s;
     } else {
         heading(ui, f, &mut y, t!("News"));
@@ -351,7 +360,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             _ => "",
         };
         if !banner.is_empty() {
-            let r = paint::wrapped(ui.painter(), pos2(left, y), banner, w::font(19.0 * s), f.t.text_dim, width, 2);
+            let r = paint::wrapped(ui.painter(), pos2(left, y), banner, w::font(19.0 * s), c_dim, width, 2);
             y = r.bottom() + 14.0 * s;
         }
     }

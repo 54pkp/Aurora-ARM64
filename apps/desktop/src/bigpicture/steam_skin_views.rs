@@ -1386,7 +1386,6 @@ pub(crate) fn layout_media_gallery(
 }
 
 /// Compute non-overlapping dropdown option rows directly beneath `filter_pill`.
-#[cfg(test)]
 pub(crate) fn layout_media_filter_dropdown(
     filter_pill: Rect,
     option_count: usize,

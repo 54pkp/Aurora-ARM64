@@ -11,6 +11,8 @@ use super::focus::{Focus, Place};
 use super::nav_sound::{self, Cue};
 use super::paint::{self, Kind};
 use super::screens::{button, compact_row, heading, with_library};
+use super::steam_skin::SpPalette;
+use super::steam_skin_modals::{self, SteamModalPalette};
 use super::{BigPicture, Frame, Page};
 use client::Command;
 use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -20,10 +22,6 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use ui::{icons, widgets as w};
-
-fn zh_or_en(zh: &'static str, en: &'static str) -> &'static str {
-    if i18n::language() == i18n::Lang::SimplifiedChinese { zh } else { en }
-}
 
 /// Tabs in the Steam Game Mode Game -> Properties sheet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -47,23 +45,13 @@ impl GamePropertyTab {
         }
     }
 
-    const fn title(self, zh_cn: bool) -> &'static str {
-        if zh_cn {
-            match self {
-                Self::General => "通用",
-                Self::Compatibility => "兼容性",
-                Self::Updates => "更新",
-                Self::InstalledFiles => "已安装文件",
-                Self::Betas => "测试版",
-            }
-        } else {
-            match self {
-                Self::General => "General",
-                Self::Compatibility => "Compatibility",
-                Self::Updates => "Updates",
-                Self::InstalledFiles => "Installed Files",
-                Self::Betas => "Betas",
-            }
+    fn title(self) -> &'static str {
+        match self {
+            Self::General => t!("General"),
+            Self::Compatibility => t!("Compatibility"),
+            Self::Updates => t!("Updates"),
+            Self::InstalledFiles => t!("Installed files"),
+            Self::Betas => t!("Betas"),
         }
     }
 }
@@ -461,10 +449,7 @@ fn notify_locked(bp: &BigPicture, f: &mut Frame, message: &str) {
 }
 
 fn busy_message() -> &'static str {
-    zh_or_en(
-        "当前有操作正在进行，请稍后再试。",
-        "Another operation is in progress. Please wait.",
-    )
+    t!("Another operation is in progress. Please wait.")
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -497,6 +482,19 @@ fn background_dl_label(mode: u8) -> &'static str {
 
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
+    let steam_skin = f.is_steam_skin();
+    let (c_text, c_dim, c_faint, c_play, c_away) = if steam_skin {
+        (
+            SpPalette::HIGH_EMPHASIS,
+            SpPalette::GREYNEUTRAL_12,
+            SpPalette::GREYNEUTRAL_11,
+            SpPalette::PLAY_GREEN,
+            SpPalette::AMBER,
+        )
+    } else {
+        (f.t.text, f.t.text_dim, f.t.text_faint, f.t.play, f.t.away)
+    };
+    let modal_palette = SteamModalPalette::steam_deck();
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(1040.0 * s);
     let mut y = top + 20.0 * s;
@@ -518,7 +516,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             y = paint::wrapped(
                 ui.painter(), pos2(left, y),
                 &format!("{}  ·  {}", ui::bytes(g.size_on_disk), g.install_dir.display()),
-                w::font(18.0 * s), f.t.text_dim, width, usize::MAX,
+                w::font(18.0 * s), c_dim, width, usize::MAX,
             ).bottom() + 18.0 * s;
             let browse_id = Id::unique(("bp-manage-browse", id));
             bp.preferred = Some(browse_id);
@@ -531,7 +529,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         y = paint::wrapped(
             ui.painter(), pos2(left, y),
             t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
-            w::font(18.0 * s), f.t.text_dim, width, usize::MAX,
+            w::font(18.0 * s), c_dim, width, usize::MAX,
         ).bottom() + 18.0 * s;
         return y - top + 40.0 * s;
     }
@@ -584,7 +582,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             ui::bytes(g.size_on_disk),
             g.install_dir.display()
         );
-        y = paint::wrapped(ui.painter(), pos2(left, y), &subtitle, w::font(18.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 18.0 * s;
+        y = paint::wrapped(ui.painter(), pos2(left, y), &subtitle, w::font(18.0 * s), c_dim, width, usize::MAX).bottom() + 18.0 * s;
     }
 
     let row_h = (58.0 * s).max(44.0);
@@ -595,7 +593,6 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         return y - top;
     }
 
-    let steam_skin = f.is_steam_skin();
     const STEAM_MANAGE_TABS: [GamePropertyTab; 5] = [
         GamePropertyTab::General,
         GamePropertyTab::Compatibility,
@@ -634,11 +631,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         let bar_rect = Rect::from_min_size(pos2(left, y), vec2(width, bar_h));
         let bar_r = paint::radius(4.0 * s);
         ui.painter()
-            .rect_filled(bar_rect, bar_r, Color32::from_rgb(0x17, 0x1d, 0x25));
+            .rect_filled(bar_rect, bar_r, SpPalette::GREYNEUTRAL_4);
         ui.painter().rect_stroke(
             bar_rect,
             bar_r,
-            Stroke::new(1.0, Color32::from_rgb(0x3d, 0x44, 0x50)),
+            Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
             StrokeKind::Inside,
         );
         let tab_gap = 6.0 * s;
@@ -646,7 +643,6 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         let pad_y = 4.0 * s;
         let count = STEAM_MANAGE_TABS.len() as f32;
         let tab_w = ((bar_rect.width() - 2.0 * pad_x - tab_gap * (count - 1.0)) / count).max(44.0);
-        let is_zh = i18n::language() == i18n::Lang::SimplifiedChinese;
         for (idx, tab) in STEAM_MANAGE_TABS.into_iter().enumerate() {
             let tx = bar_rect.left() + pad_x + idx as f32 * (tab_w + tab_gap);
             let trect = Rect::from_min_size(
@@ -658,11 +654,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             let active = bp.manage.property_tab == tab;
             let tr = paint::radius(4.0 * s);
             let (fill, ink) = if hit.focused {
-                (Color32::WHITE, Color32::from_rgb(0x0e, 0x14, 0x1b))
+                (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
             } else if active {
-                (Color32::from_rgb(0x23, 0x26, 0x2e), Color32::WHITE)
+                (SpPalette::GREYNEUTRAL_6, SpPalette::HIGH_EMPHASIS)
             } else {
-                (Color32::TRANSPARENT, Color32::from_rgb(0x8b, 0x92, 0x9a))
+                (Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_11)
             };
             if fill != Color32::TRANSPARENT {
                 ui.painter().rect_filled(trect, tr, fill);
@@ -674,14 +670,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 );
                 if ul.is_positive() {
                     ui.painter()
-                        .rect_filled(ul, paint::radius(1.5), Color32::from_rgb(0x1a, 0x9f, 0xff));
+                        .rect_filled(ul, paint::radius(1.5), SpPalette::BLUE_8);
                 }
             }
             paint::line(
                 ui.painter(),
                 trect.center(),
                 Align2::CENTER_CENTER,
-                tab.title(is_zh),
+                tab.title(),
                 if active || hit.focused {
                     w::font_semibold(14.5 * s)
                 } else {
@@ -840,7 +836,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let note = super::identity::family_note(&f.app.state, id);
             y = paint::wrapped(ui.painter(), pos2(left, y), &note, w::font(19.0 * s),
-                f.t.text_dim, width, usize::MAX).bottom() + 16.0 * s;
+                c_dim, width, usize::MAX).bottom() + 16.0 * s;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             family_copy::show(bp, ui, f, key, &mut y, left, width);
         }
@@ -978,7 +974,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             pos2(left, y),
             notice,
             w::font(18.0 * s),
-            f.t.text_dim,
+            c_dim,
             width,
             usize::MAX,
         )
@@ -989,7 +985,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     // ---- Steam Cloud ----
     if secondary {
         y = paint::wrapped(ui.painter(), pos2(left, y), t!("Cloud management, moving and uninstalling use the default copy."),
-            w::font(19.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 16.0 * s;
+            w::font(19.0 * s), c_dim, width, usize::MAX).bottom() + 16.0 * s;
     } else if let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
         y += 14.0 * s;
         heading(ui, f, &mut y, t!("Steam Cloud"));
@@ -1059,7 +1055,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             Align2::LEFT_TOP,
             &summary,
             w::font(18.0 * s),
-            if attention { f.t.away } else { f.t.text_dim },
+            if attention { c_away } else { c_dim },
             width,
         );
         y += 34.0 * s;
@@ -1073,7 +1069,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 } else if syncing || checking {
                     t!("Syncing…")
                 } else if !live {
-                    zh_or_en("离线状态下无法同步云存档，请先联网。", "Go online to sync Steam Cloud saves.")
+                    t!("Go online to sync Steam Cloud saves.")
                 } else {
                     busy_message()
                 }
@@ -1215,7 +1211,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     Align2::LEFT_TOP,
                     &conflict_line,
                     w::font(17.5 * s),
-                    f.t.away,
+                    c_away,
                     width,
                 );
                 y += 30.0 * s;
@@ -1333,20 +1329,24 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     let stack_btns = cancel_w + 18.0 * s + confirm_w > inner_w;
                     let panel_h = if stack_btns { 328.0 * s } else { 244.0 * s };
                     let panel = Rect::from_min_size(pos2(left, y + 6.0 * s), vec2(width, panel_h));
-                    ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.surface);
-                    ui.painter().rect_stroke(
-                        panel,
-                        paint::radius(14.0 * s),
-                        egui::Stroke::new(1.5 * s, f.t.accent.gamma_multiply(0.65)),
-                        egui::StrokeKind::Inside,
-                    );
+                    if steam_skin {
+                        steam_skin_modals::paint_inline_confirm_card(ui.painter(), panel, s, false, &modal_palette);
+                    } else {
+                        ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.surface);
+                        ui.painter().rect_stroke(
+                            panel,
+                            paint::radius(14.0 * s),
+                            egui::Stroke::new(1.5 * s, f.t.accent.gamma_multiply(0.65)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     let inner = panel.shrink(20.0 * s);
                     ui.painter().text(
                         inner.left_top(),
                         Align2::LEFT_TOP,
-                        zh_or_en("确认切换测试分支（预览）", "Confirm branch switch (preview)"),
+                        t!("Confirm branch switch (preview)"),
                         w::font_bold(22.0 * s),
-                        f.t.text,
+                        c_text,
                     );
                     let transition = format!(
                         "{} (#{}) → {} (#{})",
@@ -1358,12 +1358,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                         Align2::LEFT_TOP,
                         &transition,
                         w::font_semibold(18.0 * s),
-                        f.t.text,
+                        c_text,
                         inner.width(),
                     );
                     let path_line = format!(
                         "{}: {}",
-                        zh_or_en("目标路径", "Target path"),
+                        t!("Target path"),
                         preview.target_path.display()
                     );
                     paint::line(
@@ -1372,14 +1372,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                         Align2::LEFT_TOP,
                         &path_line,
                         w::font(17.0 * s),
-                        f.t.text_dim,
+                        c_dim,
                         inner.width(),
                     );
                     let size_line = format!(
                         "{}: {} · {}: {}",
-                        zh_or_en("当前占用", "Current size"),
+                        t!("Current size"),
                         ui::bytes(preview.current_bytes),
-                        zh_or_en("目标分支预计大小", "Estimated target size"),
+                        t!("Estimated target size"),
                         if preview.estimated_target_bytes > 0 {
                             ui::bytes(preview.estimated_target_bytes)
                         } else {
@@ -1392,19 +1392,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                         Align2::LEFT_TOP,
                         &size_line,
                         w::font(17.0 * s),
-                        f.t.text_dim,
+                        c_dim,
                         inner.width(),
                     );
                     paint::line(
                         ui.painter(),
                         inner.left_top() + vec2(0.0, 110.0 * s),
                         Align2::LEFT_TOP,
-                        zh_or_en(
-                            "默认取消不修改任何文件；切换分支不会触碰游戏存档、共享运行时或其他游戏。",
-                            "Cancel touches zero files. Switching branches never touches saves, shared runtimes, or other games.",
-                        ),
+                        t!("Cancel touches zero files. Switching branches never touches saves, shared runtimes, or other games."),
                         w::font(16.0 * s),
-                        f.t.text_faint,
+                        c_faint,
                         inner.width(),
                     );
                     let cancel_y = if stack_btns {
@@ -1585,38 +1582,42 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 let stack_btns = cancel_w + 18.0 * s + confirm_w > inner_w;
                 let panel_h = (224.0 + item_lines as f32 * 24.0 + if stack_btns { 84.0 } else { 0.0 }) * s;
                 let panel = Rect::from_min_size(pos2(left, y + 6.0 * s), vec2(width, panel_h));
-                ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.surface);
-                ui.painter().rect_stroke(
-                    panel,
-                    paint::radius(14.0 * s),
-                    egui::Stroke::new(1.5 * s, f.t.accent.gamma_multiply(0.65)),
-                    egui::StrokeKind::Inside,
-                );
+                if steam_skin {
+                    steam_skin_modals::paint_inline_confirm_card(ui.painter(), panel, s, false, &modal_palette);
+                } else {
+                    ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.surface);
+                    ui.painter().rect_stroke(
+                        panel,
+                        paint::radius(14.0 * s),
+                        egui::Stroke::new(1.5 * s, f.t.accent.gamma_multiply(0.65)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 let inner = panel.shrink(20.0 * s);
                 ui.painter().text(
                     inner.left_top(),
                     Align2::LEFT_TOP,
-                    zh_or_en("确认 DLC 变更计划", "Confirm DLC change plan"),
+                    t!("Confirm DLC change plan"),
                     w::font_bold(22.0 * s),
-                    f.t.text,
+                    c_text,
                 );
                 let mut py = inner.top() + 32.0 * s;
                 paint::line(
                     ui.painter(),
                     pos2(inner.left(), py),
                     Align2::LEFT_TOP,
-                    &format!("{}: {}", zh_or_en("目标路径", "Target path"), plan.target_path.display()),
+                    &format!("{}: {}", t!("Target path"), plan.target_path.display()),
                     w::font(17.0 * s),
-                    f.t.text_dim,
+                    c_dim,
                     inner.width(),
                 );
                 py += 26.0 * s;
                 let summary = format!(
                     "{} {} ({}) · {} {} ({})",
-                    zh_or_en("新增安装", "Install"),
+                    t!("Install"),
                     plan.to_install.len(),
                     ui::bytes(plan.add_bytes),
-                    zh_or_en("移除", "Remove"),
+                    t!("Remove"),
                     plan.to_remove.len(),
                     ui::bytes(plan.remove_bytes),
                 );
@@ -1626,7 +1627,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     Align2::LEFT_TOP,
                     &summary,
                     w::font_semibold(17.5 * s),
-                    f.t.text,
+                    c_text,
                     inner.width(),
                 );
                 py += 26.0 * s;
@@ -1639,7 +1640,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                         Align2::LEFT_TOP,
                         &format!("+ {} ({})", item.name, ui::bytes(item.bytes)),
                         w::font(16.5 * s),
-                        f.t.play,
+                        c_play,
                         inner.width(),
                     );
                     py += 24.0 * s;
@@ -1653,7 +1654,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                         Align2::LEFT_TOP,
                         &format!("- {} ({})", item.name, ui::bytes(item.bytes)),
                         w::font(16.5 * s),
-                        f.t.away,
+                        c_away,
                         inner.width(),
                     );
                     py += 24.0 * s;
@@ -1663,12 +1664,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     ui.painter(),
                     pos2(inner.left(), py + 4.0 * s),
                     Align2::LEFT_TOP,
-                    zh_or_en(
-                        "默认取消不修改任何文件；仅变更所选 DLC，不会触碰存档、共享运行时或其他游戏。",
-                        "Cancel touches zero files. Only selected DLC changes; saves, shared runtimes, and other games are untouched.",
-                    ),
+                    t!("Cancel touches zero files. Only selected DLC changes; saves, shared runtimes, and other games are untouched."),
                     w::font(16.0 * s),
-                    f.t.text_faint,
+                    c_faint,
                     inner.width(),
                 );
                 let cancel_y = if stack_btns {
@@ -1715,7 +1713,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     } else if offline_apply {
                         notify_locked(bp, f, t!("Go online to apply changes"));
                     } else if !plan.has_changes() {
-                        notify_locked(bp, f, zh_or_en("当前没有待应用的 DLC 变更。", "No DLC changes to apply."));
+                        notify_locked(bp, f, t!("No DLC changes to apply."));
                     } else {
                         bp.manage.dlc_plan = None;
                         let lib_path = g.library.clone();
@@ -1776,7 +1774,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 Align2::LEFT_TOP,
                 &msg,
                 w::font_semibold(18.0 * s),
-                if healthy { f.t.play } else { f.t.away },
+                if healthy { c_play } else { c_away },
                 width,
             );
             y += 32.0 * s;
@@ -1877,7 +1875,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 shader_id,
                 Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                 icons::TRASH,
-                zh_or_en("清理着色器缓存（仅本游戏）", "Clear shader cache (this game only)"),
+                t!("Clear shader cache (this game only)"),
                 if cleanup_locked { t!("Busy") } else { "" },
             )
             .activated
@@ -1904,7 +1902,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 compat_id,
                 Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                 icons::TRASH,
-                zh_or_en("清理兼容层前缀（保留用户存档）", "Clean compatibility prefix (preserves saves)"),
+                t!("Clean compatibility prefix (preserves saves)"),
                 if cleanup_locked { t!("Busy") } else { "" },
             )
             .activated
@@ -1926,52 +1924,56 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             if let Some(plan) = bp.manage.cleanup_plan.clone().filter(|p| p.app_id == id) {
                 let shown_targets = plan.targets.len().min(6);
                 let extra_lines = shown_targets + usize::from(!plan.preserved_paths.is_empty());
-                let confirm_label = zh_or_en("确认清理", "Confirm cleanup");
+                let confirm_label = t!("Confirm cleanup");
                 let inner_w = width - 40.0 * s;
                 let cancel_w = paint::pill_width(ui, true, t!("Cancel"), s);
                 let confirm_w = paint::pill_width(ui, true, confirm_label, s);
                 let stack_btns = cancel_w + 18.0 * s + confirm_w > inner_w;
                 let panel_h = (236.0 + extra_lines as f32 * 24.0 + if stack_btns { 84.0 } else { 0.0 }) * s;
                 let panel = Rect::from_min_size(pos2(left, y + 6.0 * s), vec2(width, panel_h));
-                ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.danger.gamma_multiply(0.10));
-                ui.painter().rect_stroke(
-                    panel,
-                    paint::radius(14.0 * s),
-                    egui::Stroke::new(1.5 * s, f.t.danger.gamma_multiply(0.55)),
-                    egui::StrokeKind::Inside,
-                );
+                if steam_skin {
+                    steam_skin_modals::paint_inline_confirm_card(ui.painter(), panel, s, true, &modal_palette);
+                } else {
+                    ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.danger.gamma_multiply(0.10));
+                    ui.painter().rect_stroke(
+                        panel,
+                        paint::radius(14.0 * s),
+                        egui::Stroke::new(1.5 * s, f.t.danger.gamma_multiply(0.55)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 let inner = panel.shrink(20.0 * s);
                 let title = match plan.scope {
-                    local::manage::CleanupScope::ShaderCache => zh_or_en("确认清理着色器缓存", "Confirm shader cache cleanup"),
-                    local::manage::CleanupScope::CompatPrefix => zh_or_en("确认清理兼容层前缀", "Confirm compatibility prefix cleanup"),
+                    local::manage::CleanupScope::ShaderCache => t!("Confirm shader cache cleanup"),
+                    local::manage::CleanupScope::CompatPrefix => t!("Confirm compatibility prefix cleanup"),
                 };
                 ui.painter().text(
                     inner.left_top(),
                     Align2::LEFT_TOP,
                     title,
                     w::font_bold(22.0 * s),
-                    f.t.text,
+                    c_text,
                 );
                 let mut py = inner.top() + 32.0 * s;
                 paint::line(
                     ui.painter(),
                     pos2(inner.left(), py),
                     Align2::LEFT_TOP,
-                    &format!("{}: {}", zh_or_en("作用域目录", "Scoped root"), plan.root.display()),
+                    &format!("{}: {}", t!("Scoped root"), plan.root.display()),
                     w::font(17.0 * s),
-                    f.t.text_dim,
+                    c_dim,
                     inner.width(),
                 );
                 py += 26.0 * s;
                 let totals = if plan.targets.is_empty() {
-                    zh_or_en("未发现可清理的目标文件。", "No cleanable files found in this scope.").to_owned()
+                    t!("No cleanable files found in this scope.").to_owned()
                 } else {
                     format!(
                         "{}: {} ({} {})",
-                        zh_or_en("预计释放", "Will free"),
+                        t!("Will free"),
                         ui::bytes(plan.total_bytes),
                         plan.total_files,
-                        zh_or_en("个文件", "files"),
+                        t!("files"),
                     )
                 };
                 paint::line(
@@ -1980,7 +1982,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     Align2::LEFT_TOP,
                     &totals,
                     w::font_semibold(17.5 * s),
-                    f.t.text,
+                    c_text,
                     inner.width(),
                 );
                 py += 26.0 * s;
@@ -1991,7 +1993,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                         Align2::LEFT_TOP,
                         &format!("• {} ({})", target.path.display(), ui::bytes(target.bytes)),
                         w::font(16.0 * s),
-                        f.t.text_dim,
+                        c_dim,
                         inner.width(),
                     );
                     py += 24.0 * s;
@@ -2003,11 +2005,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                         Align2::LEFT_TOP,
                         &format!(
                             "{}: {}",
-                            zh_or_en("已保护存档目录", "Preserved save path"),
+                            t!("Preserved save path"),
                             plan.preserved_paths[0].display()
                         ),
                         w::font(16.0 * s),
-                        f.t.play,
+                        c_play,
                         inner.width(),
                     );
                     py += 24.0 * s;
@@ -2016,12 +2018,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     ui.painter(),
                     pos2(inner.left(), py + 4.0 * s),
                     Align2::LEFT_TOP,
-                    zh_or_en(
-                        "默认取消不修改任何文件；绝不触碰存档、共享运行时或其他游戏目录。",
-                        "Cancel touches zero files. Never touches saves, shared runtimes, or other games.",
-                    ),
+                    t!("Cancel touches zero files. Never touches saves, shared runtimes, or other games."),
                     w::font(16.0 * s),
-                    f.t.text_faint,
+                    c_faint,
                     inner.width(),
                 );
                 let cancel_y = if stack_btns {
@@ -2069,14 +2068,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                         notify_locked(
                             bp,
                             f,
-                            zh_or_en("未发现可清理的目标文件。", "No cleanable files found in this scope."),
+                            t!("No cleanable files found in this scope."),
                         );
                     } else {
                         match local::manage::execute_cleanup(&plan, true) {
                             Ok(report) => {
                                 let msg = format!(
                                     "{}: {}",
-                                    zh_or_en("清理完成，已释放", "Cleanup complete, freed"),
+                                    t!("Cleanup complete, freed"),
                                     ui::bytes(report.freed_bytes)
                                 );
                                 f.actions.push(extensions::Action::Toast(msg));
@@ -2104,20 +2103,24 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             let stack_btns = cancel_w + 18.0 * s + confirm_w > inner_w;
             let panel_h = if stack_btns { 288.0 * s } else { 204.0 * s };
             let panel = Rect::from_min_size(pos2(left, y), vec2(width, panel_h));
-            ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.danger.gamma_multiply(0.14));
-            ui.painter().rect_stroke(
-                panel,
-                paint::radius(14.0 * s),
-                egui::Stroke::new(1.5 * s, f.t.danger.gamma_multiply(0.6)),
-                egui::StrokeKind::Inside,
-            );
+            if steam_skin {
+                steam_skin_modals::paint_inline_confirm_card(ui.painter(), panel, s, true, &modal_palette);
+            } else {
+                ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.danger.gamma_multiply(0.14));
+                ui.painter().rect_stroke(
+                    panel,
+                    paint::radius(14.0 * s),
+                    egui::Stroke::new(1.5 * s, f.t.danger.gamma_multiply(0.6)),
+                    egui::StrokeKind::Inside,
+                );
+            }
             let inner = panel.shrink(22.0 * s);
             ui.painter().text(
                 inner.left_top(),
                 Align2::LEFT_TOP,
                 t!("Uninstall {name}?", name = name),
                 w::font_bold(24.0 * s),
-                f.t.text,
+                c_text,
             );
             paint::line(
                 ui.painter(),
@@ -2125,7 +2128,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 Align2::LEFT_TOP,
                 &t!("This deletes {size} from:", size = ui::bytes(g.size_on_disk)),
                 w::font(18.0 * s),
-                f.t.text_dim,
+                c_dim,
                 inner.width(),
             );
             paint::line(
@@ -2134,7 +2137,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 Align2::LEFT_TOP,
                 t!("Saves kept inside the game folder are deleted too. Steam Cloud saves aren't affected."),
                 w::font(17.0 * s),
-                f.t.text_faint,
+                c_faint,
                 inner.width(),
             );
             let cancel_y = if stack_btns {
@@ -2493,5 +2496,20 @@ mod dlc_tests {
         assert!(state.beta_preview.is_none());
         assert_eq!(focus.current, Some(trigger));
         assert!(!state.cancel_inline_confirm(&mut focus));
+    }
+
+    #[test]
+    fn property_tabs_and_busy_message_use_non_empty_i18n_labels() {
+        let tabs = [
+            super::GamePropertyTab::General,
+            super::GamePropertyTab::Compatibility,
+            super::GamePropertyTab::Updates,
+            super::GamePropertyTab::InstalledFiles,
+            super::GamePropertyTab::Betas,
+        ];
+        for tab in tabs {
+            assert!(!tab.title().trim().is_empty());
+        }
+        assert!(!super::busy_message().trim().is_empty());
     }
 }
