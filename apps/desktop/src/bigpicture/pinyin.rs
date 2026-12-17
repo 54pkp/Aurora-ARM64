@@ -1140,8 +1140,10 @@ mod tests {
         assert!(lookup("a").is_some());
         assert!(lookup("e").is_some());
         assert!(lookup("ai").is_some());
-        assert!(lookup("zh").is_some());
+        assert!(lookup("zhi").is_some());
+        assert!(lookup("~zh").is_some());
         assert!(lookup("~yx").is_some());
+        assert_eq!(lookup("zh"), None);
         assert_eq!(lookup("qz"), None);
         assert_eq!(lookup("vx"), None);
         assert_eq!(lookup("~~"), None);
