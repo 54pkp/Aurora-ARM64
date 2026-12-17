@@ -473,6 +473,17 @@ pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32
     data
 }
 
+/// Strictly read-only lookup of sanitized Aurora-local launch options for
+/// `app_id` (used by the P10.08/A5 cross-plugin conflict detector). Never
+/// mutates library state or Steam VDF files.
+pub(super) fn read_launch_options(f: &mut Frame<'_>, app_id: Option<AppId>) -> Option<String> {
+    let id = app_id.filter(|&id| id != 0)?;
+    screens::with_library(f.app, &mut Vec::new(), |lib, _| {
+        sanitize_launch_options(lib.game_launch_options(id)).map(str::to_owned)
+    })
+    .flatten()
+}
+
 /// Read-only runtime classification of the currently running game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // Consumed by D03 runtime context projections and unit tests.

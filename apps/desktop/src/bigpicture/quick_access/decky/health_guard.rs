@@ -340,7 +340,6 @@ impl HealthGuard {
     }
 
     /// Returns `true` if `plugin` is currently quarantined.
-    #[cfg(test)]
     pub(crate) fn is_quarantined(&self, plugin: &str) -> bool {
         self.plugins
             .get(plugin)
@@ -348,13 +347,11 @@ impl HealthGuard {
     }
 
     /// Returns `true` if `plugin` is permitted to load.
-    #[cfg(test)]
     pub(crate) fn can_load(&self, plugin: &str) -> bool {
         !self.is_quarantined(plugin)
     }
 
     /// Returns the actionable zh-CN notice if `plugin` is quarantined.
-    #[cfg(test)]
     pub(crate) fn quarantine_notice(&self, plugin: &str) -> Option<&'static str> {
         self.is_quarantined(plugin).then_some(QUARANTINE_NOTICE_ZH)
     }

@@ -22,10 +22,66 @@ use health_guard::{DisconnectRecovery, RecoveryDecision};
 use i18n::t;
 use inventory::{Inventory, Plugin, Status};
 use loader::Failure;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use ui::{icons, widgets as w};
+
+fn active_plugin_names_cache() -> &'static Mutex<Vec<String>> {
+    static CACHE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn collect_active_plugin_names(local: &Inventory, runtime_ok: bool) -> Vec<String> {
+    if local.unavailable {
+        return Vec::new();
+    }
+    if runtime_ok {
+        local
+            .plugins
+            .iter()
+            .filter(|p| p.status == Status::Loaded)
+            .map(|p| p.name.clone())
+            .collect()
+    } else {
+        local.plugins.iter().map(|p| p.name.clone()).collect()
+    }
+}
+
+fn update_cached_plugin_names(local: &Inventory, runtime_ok: bool) {
+    let names = collect_active_plugin_names(local, runtime_ok);
+    if let Ok(mut guard) = active_plugin_names_cache().lock() {
+        *guard = names;
+    }
+}
+
+/// Strictly read-only snapshot of cached active Decky plugin names for
+/// `quick_access/perf_profile.rs` (`P10.08` / `A5`).
+pub(super) fn cached_active_plugin_names() -> Vec<String> {
+    active_plugin_names_cache()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Strictly read-only local plugin directory scan used on a blocking worker
+/// thread when `QAM -> Performance` opens before `QAM -> Decky`.
+pub(super) fn scan_local_plugin_names() -> Vec<String> {
+    let inv = Inventory::scan();
+    if inv.unavailable {
+        return Vec::new();
+    }
+    let names: Vec<String> = inv.plugins.into_iter().map(|p| p.name).collect();
+    if !names.is_empty()
+        && let Ok(mut guard) = active_plugin_names_cache().lock()
+        && guard.is_empty()
+    {
+        *guard = names.clone();
+    }
+    names
+}
 
 pub(super) fn scan_local_plugin_count() -> super::perf_status::DeckyPluginsStatus {
     let inv = Inventory::scan();
@@ -53,11 +109,19 @@ enum CollectionDisclosure {
 }
 
 #[derive(Default)]
+struct PanelAux {
+    perf_store: client::perf_profile::ProfileStore,
+    armada_tweaks_active: bool,
+    rollback_versions: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
 pub(super) struct Panel {
     snapshot: Option<Snapshot>,
+    aux: PanelAux,
     management: management::Management,
     recovery: DisconnectRecovery,
-    pending: Option<(Receiver<Snapshot>, JoinHandle<()>)>,
+    pending: Option<(Receiver<(Snapshot, PanelAux)>, JoinHandle<()>)>,
     detail: Option<(usize, Option<Id>, SectionState)>,
     collection_disclosure: Option<CollectionDisclosure>,
     host: Option<host::Host>,
@@ -239,12 +303,31 @@ impl Panel {
         let (tx, rx) = mpsc::channel();
         let isolated = std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
         let task = f.app._rt.spawn(async move {
-            let mut local = tokio::task::spawn_blocking(Inventory::scan)
-                .await
-                .unwrap_or_else(|_| Inventory {
-                    unavailable: true,
-                    ..Default::default()
-                });
+            let (mut local, aux) = tokio::task::spawn_blocking(|| {
+                let inv = Inventory::scan();
+                let (perf_store, _) =
+                    client::perf_profile::load_from_path(&client::perf_profile::default_profiles_path());
+                let armada_tweaks_active = client::perf_profile::read_armada_tweaks_active(None);
+                let rollback_versions = management::scan_rollback_versions();
+                (
+                    inv,
+                    PanelAux {
+                        perf_store,
+                        armada_tweaks_active,
+                        rollback_versions,
+                    },
+                )
+            })
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    Inventory {
+                        unavailable: true,
+                        ..Default::default()
+                    },
+                    PanelAux::default(),
+                )
+            });
             let runtime = if isolated {
                 Err(Failure::NoLoader)
             } else {
@@ -255,7 +338,7 @@ impl Panel {
             if runtime.is_err() && !saved_order.is_empty() {
                 local.apply_order(&saved_order);
             }
-            if tx.send(Snapshot { local, runtime }).is_ok() {
+            if tx.send((Snapshot { local, runtime }, aux)).is_ok() {
                 ctx.request_repaint();
             }
         });
@@ -273,8 +356,8 @@ impl Panel {
         let Some((rx, _)) = &self.pending else {
             return;
         };
-        let snapshot = match rx.try_recv() {
-            Ok(snapshot) => snapshot,
+        let (snapshot, aux) = match rx.try_recv() {
+            Ok(pair) => pair,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 let local = match self.snapshot.take() {
@@ -290,10 +373,13 @@ impl Panel {
                         ..Default::default()
                     },
                 };
-                Snapshot {
-                    local,
-                    runtime: Err(Failure::Interrupted),
-                }
+                (
+                    Snapshot {
+                        local,
+                        runtime: Err(Failure::Interrupted),
+                    },
+                    PanelAux::default(),
+                )
             }
         };
         match snapshot.runtime {
@@ -302,6 +388,8 @@ impl Panel {
                 let _ = self.recovery.record_failure(failure, Instant::now());
             }
         }
+        update_cached_plugin_names(&snapshot.local, snapshot.runtime.is_ok());
+        self.aux = aux;
         self.snapshot = Some(snapshot);
         self.pending = None;
     }
@@ -366,6 +454,9 @@ impl Panel {
         }
         let returning = self.management.sync_picker(&mut self.snapshot, &f.app.prefs.decky_plugin_order);
         if returning {
+            if let Some(snapshot) = &self.snapshot {
+                update_cached_plugin_names(&snapshot.local, snapshot.runtime.is_ok());
+            }
             rows.ui.ctx().request_repaint();
         }
         self.collect();
@@ -385,6 +476,22 @@ impl Panel {
             if self.fixture || (snapshot.runtime.is_ok() && ready(plugin)) {
                 if self.bound.is_some_and(|scope| scope != current) {
                     return Some(Navigation::Back);
+                }
+                if !self.fixture && !management::plugin_can_load(&plugin.name) {
+                    if self.host.take().is_some() {
+                        return Some(Navigation::Focus("decky-back"));
+                    }
+                    let health = management::plugin_health(&plugin.name);
+                    let rollback_ver = self.aux.rollback_versions.get(&plugin.name).map(String::as_str);
+                    return quarantine_view(
+                        rows,
+                        plugin,
+                        health,
+                        rollback_ver,
+                        dedicated_session()
+                            && !self.steam_reserved()
+                            && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1"),
+                    );
                 }
                 if self.host.is_none() && rows.active {
                     let logged_in = f.app.state.phase == client::state::Phase::LoggedIn;
@@ -481,6 +588,18 @@ impl Panel {
             }
             return None;
         }
+        let active_app = match target {
+            crate::bigpicture::Playback::Steam(id) if id != 0 => Some(id),
+            crate::bigpicture::Playback::Shortcut { profile: Some(id), .. } if id != 0 => Some(id),
+            _ => detail_game.filter(|&id| id != 0),
+        };
+        let launch_options = context::read_launch_options(f, active_app);
+        rows.ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                Id::unique(super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY),
+                (active_app, launch_options.clone()),
+            );
+        });
         let snapshot = self.snapshot.as_ref()?;
         let installed = &snapshot.local;
         let recoverable_failure = snapshot.runtime.err().filter(|&err| is_recoverable_failure(err));
@@ -491,6 +610,26 @@ impl Panel {
         }
         if let Some(notice) = self.status_notice() {
             rows.note(notice);
+        }
+        if !installed.unavailable && !self.fixture {
+            let active_plugins = collect_active_plugin_names(installed, snapshot.runtime.is_ok());
+            let active_profile = rows
+                .ui
+                .ctx()
+                .data(|d| {
+                    d.get_temp::<client::perf_profile::PerformanceProfile>(Id::unique(
+                        super::perf_profile::ACTIVE_PERF_PROFILE_CTX_KEY,
+                    ))
+                })
+                .unwrap_or_else(|| self.aux.perf_store.active_profile(active_app));
+            let notices = client::perf_profile::evaluate_plugin_overlaps(&client::perf_profile::PluginOverlapInput {
+                active_plugins: &active_plugins,
+                launch_options: launch_options.as_deref(),
+                env: None,
+                profile: active_profile,
+                armada_tweaks_active: self.aux.armada_tweaks_active,
+            });
+            super::perf_profile::render_conflict_banners(rows, &notices);
         }
         if recoverable_failure.is_some()
             && !self.steam_reserved()
@@ -636,14 +775,18 @@ impl Panel {
     pub(super) fn navigate(&mut self, action: Navigation, section: &mut SectionState) {
         match action {
             Navigation::Manage => {
-                if self.detail.is_none()
-                    && self.host.is_none()
+                if self.host.is_none()
                     && self.pending.is_none()
                     && !self.fixture
                     && !self.steam_reserved()
                     && dedicated_session()
                     && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
                 {
+                    if let Some((_, _, list)) = self.detail.take() {
+                        *section = list;
+                        self.collection_disclosure = None;
+                        self.bound = None;
+                    }
                     self.management.open(section);
                 }
             }
@@ -781,8 +924,15 @@ fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin) -> bool {
     if r.intersects(rows.clip) {
         let s = rows.s;
         let p = rows.ui.painter();
-        let label = status_label(plugin.status);
-        let color = if plugin.status == Status::Loaded {
+        let quarantined = management::plugin_is_quarantined(&plugin.name);
+        let label = if quarantined {
+            t!("Quarantined")
+        } else {
+            status_label(plugin.status)
+        };
+        let color = if quarantined {
+            rows.theme.danger
+        } else if plugin.status == Status::Loaded {
             rows.theme.accent
         } else {
             rows.theme.text_dim
@@ -867,6 +1017,58 @@ fn collection_disclosure_sheet(
             rows.ui.ctx().request_repaint();
         }
         return None;
+    }
+    None
+}
+
+fn quarantine_view(
+    rows: &mut DrawerRows<'_>,
+    plugin: &Plugin,
+    health: health_guard::PluginHealth,
+    rollback_version: Option<&str>,
+    can_manage: bool,
+) -> Option<Navigation> {
+    if rows.button(qa_id("decky-back"), icons::BACK, t!("Back to plugins"), "", false) {
+        return Some(Navigation::Back);
+    }
+    rows.heading(&plugin.name);
+    if let Some(notice) = management::plugin_quarantine_notice(&plugin.name)
+        && i18n::language() == i18n::Lang::SimplifiedChinese
+    {
+        rows.note(notice);
+    }
+    rows.note(&t!(
+        "This plugin exited abnormally {crashes} times recently ({timeouts} RPC timeouts) and was quarantined to protect the handheld UI.",
+        crashes = health.crashes_in_window,
+        timeouts = health.rpc_timeouts_in_window
+    ));
+    if rows.button(
+        qa_id("decky-quarantine-retry"),
+        icons::REFRESH,
+        t!("Retry (un-quarantine)"),
+        "",
+        false,
+    ) {
+        let _ = management::clear_plugin_quarantine(&plugin.name);
+        rows.ui.ctx().request_repaint();
+        return None;
+    }
+    if let Some(ver) = rollback_version {
+        rows.note(&t!(
+            "Verified rollback backup {version} is available in Manage plugins.",
+            version = ver
+        ));
+        if can_manage
+            && rows.button(
+                qa_id("decky-quarantine-rollback"),
+                icons::RESTORE,
+                t!("Roll back plugin"),
+                ver,
+                false,
+            )
+        {
+            return Some(Navigation::Manage);
+        }
     }
     None
 }
@@ -1696,5 +1898,30 @@ mod tests {
             assert!(panel.status_notice().is_some());
             assert_eq!(panel.snapshot.as_ref().unwrap().local.plugins.len(), 2);
         }
+    }
+
+    #[test]
+    fn b1_health_guard_quarantine_gate_and_clear_roundtrip() {
+        let plugin_name = "B1QuarantineTestPlugin";
+        let _ = management::clear_plugin_quarantine(plugin_name);
+        assert!(management::plugin_can_load(plugin_name));
+        assert!(!management::plugin_is_quarantined(plugin_name));
+        assert_eq!(management::plugin_quarantine_notice(plugin_name), None);
+
+        for _ in 0..health_guard::MAX_CRASHES {
+            let _ = management::record_runtime_crash(plugin_name);
+        }
+        assert!(!management::plugin_can_load(plugin_name));
+        assert!(management::plugin_is_quarantined(plugin_name));
+        assert!(management::plugin_quarantine_notice(plugin_name).is_some());
+        let health = management::plugin_health(plugin_name);
+        assert!(!health.can_load());
+        assert_eq!(health.crashes_in_window, health_guard::MAX_CRASHES);
+
+        // Manual retry clears quarantine and restores load eligibility.
+        assert!(management::clear_plugin_quarantine(plugin_name));
+        assert!(management::plugin_can_load(plugin_name));
+        assert!(!management::plugin_is_quarantined(plugin_name));
+        assert_eq!(management::plugin_quarantine_notice(plugin_name), None);
     }
 }

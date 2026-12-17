@@ -134,6 +134,54 @@ fn lock_health_guard() -> MutexGuard<'static, HealthGuard> {
     shared_health_guard().lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Query the current sliding-window health snapshot for `plugin`.
+pub(super) fn plugin_health(plugin: &str) -> PluginHealth {
+    lock_health_guard().health(plugin)
+}
+
+/// Returns `true` when `plugin` is currently quarantined by `HealthGuard`.
+pub(super) fn plugin_is_quarantined(plugin: &str) -> bool {
+    lock_health_guard().is_quarantined(plugin)
+}
+
+/// Returns `true` when `plugin` is permitted to load/spawn a WebView host.
+pub(super) fn plugin_can_load(plugin: &str) -> bool {
+    lock_health_guard().can_load(plugin)
+}
+
+/// Returns the actionable quarantine notice for `plugin`, if quarantined.
+pub(super) fn plugin_quarantine_notice(plugin: &str) -> Option<&'static str> {
+    lock_health_guard().quarantine_notice(plugin)
+}
+
+/// Clear quarantine and fault history for `plugin` after an explicit manual
+/// user retry (`Retry (un-quarantine)`).
+pub(super) fn clear_plugin_quarantine(plugin: &str) -> bool {
+    lock_health_guard().on_user_retry(plugin)
+}
+
+/// Read-only scan of verified staged rollback backup versions keyed by plugin
+/// name (strictly excluding `Odin3 NPU Power`). Called only on a blocking
+/// worker thread, never on the UI thread.
+pub(super) fn scan_rollback_versions() -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(state) = staging::PluginLifecycle::default_local().and_then(|l| l.load_state().ok()) else {
+        return out;
+    };
+    for (name, record) in state.plugins {
+        if is_npu_protected(&name) {
+            continue;
+        }
+        if let Some(backup) = record.backup
+            && !is_npu_protected(&backup.identity.name)
+            && !is_npu_protected(&backup.dir_name)
+        {
+            out.insert(name, backup.identity.version);
+        }
+    }
+    out
+}
+
 /// Record a WebKit/renderer crash reported by `host/runtime.rs` into the
 /// process-wide `HealthGuard`, strictly skipping `Odin3 NPU Power` write-lock.
 pub(super) fn record_runtime_crash(plugin: &str) -> PluginHealth {
@@ -1139,6 +1187,7 @@ impl Management {
                 self.list = None;
                 match result {
                     Ok(outcome) => {
+                        lock_health_guard().on_plugin_reload(&outcome.active.name);
                         self.notice = Notice::StageApplied {
                             operation,
                             grants: outcome.grants,
@@ -2191,11 +2240,19 @@ mod hardening_tests {
             plugins: vec![local_plugin("Alpha", "1.0.0")],
             ..Default::default()
         };
-        assert!(controls::plugin_controls("v3.4.0", false, &entries, &matching, None, 0).is_none());
+        // Loader v3.4.0 (>= 3.3.1 && < 4.0.0) is supported; v3.3.0 and v4.0.0 are rejected.
+        assert!(controls::plugin_controls("v3.4.0", false, &entries, &matching, None, 0).is_some());
         assert_eq!(
             controls::validate_plugin_action("v3.4.0", false, &entries, &matching, 0, manage::Action::Hide),
-            Err(Failure::Version)
+            Ok(())
         );
+        for unsupported in ["v3.3.0", "v4.0.0"] {
+            assert!(controls::plugin_controls(unsupported, false, &entries, &matching, None, 0).is_none());
+            assert_eq!(
+                controls::validate_plugin_action(unsupported, false, &entries, &matching, 0, manage::Action::Hide),
+                Err(Failure::Version)
+            );
+        }
     }
 
     #[tokio::test]

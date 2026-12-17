@@ -36,6 +36,7 @@ pub(crate) mod manage {
 
 type Socket = WebSocketStream<tokio::io::DuplexStream>;
 static GATES: AtomicU64 = AtomicU64::new(0);
+static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 static SERVER: std::sync::Mutex<Option<JoinHandle<crate::Result<Report>>>> =
     std::sync::Mutex::new(None);
 
@@ -63,6 +64,7 @@ async fn connect() -> Result<Socket, Failure> {
     if runner.is_some() {
         return Err(Failure::Busy);
     }
+    CONNECTIONS.fetch_add(1, Ordering::SeqCst);
     *runner = Some(tokio::spawn(serve(peer)));
     Ok(client)
 }
@@ -143,28 +145,50 @@ async fn serve(mut socket: Socket) -> crate::Result<Report> {
 
 pub(super) fn reset() {
     GATES.store(0, Ordering::SeqCst);
+    CONNECTIONS.store(0, Ordering::SeqCst);
     if let Some(prev) = SERVER.lock().unwrap().take() {
         prev.abort();
     }
 }
 
-pub(super) async fn finish(approved: bool) -> crate::Result<Value> {
-    let server = SERVER
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or("missing mock connection")?;
+pub(super) async fn finish(case: &str, approved: bool) -> crate::Result<Value> {
+    let connections = CONNECTIONS.load(Ordering::SeqCst);
+    let Some(server) = SERVER.lock().unwrap().take() else {
+        eprintln!(
+            "loader-finish-missing-server: case={case}, approved={approved}, connections={connections}, gates={}",
+            GATES.load(Ordering::SeqCst)
+        );
+        return Err("missing mock connection");
+    };
     let r = server.await.map_err(|_| "mock stopped")??;
     let n = u64::from(approved);
-    if r.inventories != 1 + n
+    let gates = GATES.swap(0, Ordering::SeqCst);
+    let service_ok = case != crate::SERVICE
+        || (connections == 1
+            && r.inventories == 1
+            && r.disabled_checks == 1
+            && r.calls == 0
+            && r.acknowledgements == 2
+            && r.emitted == 0
+            && r.closed
+            && gates == 0);
+    if connections != 1
+        || !service_ok
+        || r.inventories != 1 + n
         || r.disabled_checks != 1 + n
         || r.calls != n
         || r.acknowledgements != 2 + 3 * n
         || r.emitted != 2 * n
         || !r.closed
-        || GATES.swap(0, Ordering::SeqCst) != n
+        || gates != n
     {
+        eprintln!(
+            "loader-finish-accounting-mismatch: case={case}, connections={connections}, inventories={}, disabled_checks={}, calls={}, acks={}, emitted={}, closed={}, gates={gates}",
+            r.inventories, r.disabled_checks, r.calls, r.acknowledgements, r.emitted, r.closed
+        );
         return Err("failed wire accounting");
     }
-    Ok(json!(r))
+    let mut report = json!(r);
+    report["connections"] = json!(connections);
+    Ok(report)
 }

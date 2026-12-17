@@ -569,32 +569,301 @@ pub fn is_protected_env_key(key: &str) -> bool {
         || upper.ends_with("_NPU")
 }
 
+/// Classifies a single `KEY=VALUE` pair for LSFG-VK/SGSR or Vela frame generation.
+fn detect_framegen_env_pair(key: &str, value: &str) -> (bool, bool) {
+    let value = value.trim();
+    match key {
+        "DISABLE_LSFG_SGSR" | "DISABLE_LSFG_VK" if value == "0" => (true, false),
+        "DISABLE_VELA" if value == "0" => (false, true),
+        "ENABLE_LSFG_VK" | "ENABLE_LSFG" if is_truthy(value) => (true, false),
+        "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN" if is_truthy(value) => (false, true),
+        "LSFG_PROCESS" if !value.is_empty() => (true, false),
+        "LSFG_MULTIPLIER" if !value.is_empty() && value != "0" && value != "1" => (true, false),
+        "VELA_MODE"
+            if !value.is_empty()
+                && !is_falsy(value)
+                && !value.eq_ignore_ascii_case("none")
+                && !value.eq_ignore_ascii_case("disabled") =>
+        {
+            (false, true)
+        }
+        _ => (false, false),
+    }
+}
+
+fn token_basename(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+}
+
+/// Inspects a single command/launch-option token for frame-generation wrapper
+/// binaries (`lsfg-vk`, `lsfg`, `vela`, `vela-run`, `vela-launch`) or inline
+/// `KEY=VALUE` env assignments (e.g. `env ENABLE_LSFG_VK=1`, `ENABLE_VELA=1`).
+fn detect_framegen_token(token: &str) -> (bool, bool) {
+    let trimmed = token.trim().trim_matches(|c| c == '"' || c == '\'');
+    if trimmed.is_empty() {
+        return (false, false);
+    }
+    if let Some((key, val)) = trimmed.split_once('=') {
+        let val = val.trim().trim_matches(|c| c == '"' || c == '\'');
+        return detect_framegen_env_pair(key.trim(), val);
+    }
+    let base = token_basename(trimmed).to_ascii_lowercase();
+    match base.as_str() {
+        "lsfg-vk" | "lsfg" => (true, false),
+        "vela" | "vela-run" | "vela-launch" => (false, true),
+        _ => (false, false),
+    }
+}
+
+fn detect_framegen_env(existing_env: &BTreeMap<String, String>) -> (bool, bool) {
+    let mut lsfg = false;
+    let mut vela = false;
+    for (key, value) in existing_env {
+        let (l, v) = detect_framegen_env_pair(key.as_str(), value.as_str());
+        lsfg |= l;
+        vela |= v;
+    }
+    (lsfg, vela)
+}
+
 /// Detects whether LSFG-VK/SGSR or Vela frame generation is active in `existing_env`,
 /// matching Aurora's Odin wrapper conflict detection rules.
 fn has_active_framegen(existing_env: &BTreeMap<String, String>) -> bool {
-    for (key, value) in existing_env {
-        let value = value.trim();
-        match key.as_str() {
-            "DISABLE_LSFG_SGSR" | "DISABLE_LSFG_VK" | "DISABLE_VELA" if value == "0" => return true,
-            "ENABLE_LSFG_VK" | "ENABLE_LSFG" | "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN"
-                if is_truthy(value) =>
-            {
-                return true;
-            }
-            "LSFG_PROCESS" if !value.is_empty() => return true,
-            "LSFG_MULTIPLIER" if !value.is_empty() && value != "0" && value != "1" => return true,
-            "VELA_MODE"
-                if !value.is_empty()
-                    && !is_falsy(value)
-                    && !value.eq_ignore_ascii_case("none")
-                    && !value.eq_ignore_ascii_case("disabled") =>
-            {
-                return true;
-            }
-            _ => {}
+    let (lsfg, vela) = detect_framegen_env(existing_env);
+    lsfg || vela
+}
+
+/// Detects whether a launch `Command`'s program or arguments invoke a known
+/// frame-generation wrapper (`lsfg-vk`, `vela`, `vela-run`, `vela-launch`) or
+/// inline `env ENABLE_LSFG_VK=1` / `ENABLE_VELA=1` assignment.
+pub fn command_has_framegen_wrapper(cmd: &Command) -> bool {
+    let prog = cmd.get_program().to_string_lossy();
+    let (l0, v0) = detect_framegen_token(&prog);
+    if l0 || v0 {
+        return true;
+    }
+    for arg in cmd.get_args() {
+        let s = arg.to_string_lossy();
+        let (l, v) = detect_framegen_token(&s);
+        if l || v {
+            return true;
         }
     }
     false
+}
+
+/// Detects `(lsfg_active, vela_active, mangohud_disabled)` from a shell-style
+/// launch options string (e.g. `vela-launch %command%`, `MANGOHUD=0 %command%`).
+fn inspect_launch_options(raw: &str) -> (bool, bool, bool) {
+    let mut lsfg = false;
+    let mut vela = false;
+    let mut mangohud_disabled = false;
+    for token in raw.split_whitespace() {
+        let (l, v) = detect_framegen_token(token);
+        lsfg |= l;
+        vela |= v;
+        let trimmed = token.trim_matches(|c| c == '"' || c == '\'');
+        if let Some((key, val)) = trimmed.split_once('=')
+            && key.trim() == "MANGOHUD"
+        {
+            let val = val.trim().trim_matches(|c| c == '"' || c == '\'');
+            if is_falsy(val) {
+                mangohud_disabled = true;
+            }
+        }
+    }
+    (lsfg, vela, mangohud_disabled)
+}
+
+// ---- Cross-platform strictly read-only plugin overlap & coexistence detector (P10.08 / A5) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PluginConflictSeverity {
+    Info,
+    Warning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PluginConflictKind {
+    DualFrameGen,
+    FrameGenVsAuroraPerf,
+    PowerProfileOverlap,
+    MangoHudContradiction,
+    NpuReadOnlyInvariant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginConflictNotice {
+    pub kind: PluginConflictKind,
+    pub severity: PluginConflictSeverity,
+    pub plugins: Vec<String>,
+    pub armada_tweaks_active: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginOverlapInput<'a> {
+    pub active_plugins: &'a [String],
+    pub launch_options: Option<&'a str>,
+    pub env: Option<&'a BTreeMap<String, String>>,
+    pub profile: PerformanceProfile,
+    pub armada_tweaks_active: bool,
+}
+
+fn match_lsfg_plugin_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("lsfg")
+}
+
+fn match_vela_plugin_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.contains("npu") {
+        return false;
+    }
+    lower == "vela"
+        || lower.starts_with("vela ")
+        || lower.starts_with("vela-")
+        || lower.starts_with("vela_")
+}
+
+fn match_armada_control_plugin_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "armada control" || (lower.contains("armada") && lower.contains("control"))
+}
+
+fn match_npu_power_plugin_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("odin3 npu power")
+        || lower.contains("odin3-npu-power")
+        || (lower.contains("npu") && lower.contains("power"))
+}
+
+/// Strictly read-only probe of `/etc/armada/game-tweaks.json` via
+/// `armada_session::read_default_game_tweaks`. Never writes to disk or sysfs.
+pub fn read_armada_tweaks_active(app_id: Option<AppId>) -> bool {
+    let Ok(Some(tweaks)) = crate::launch::armada_session::read_default_game_tweaks() else {
+        return false;
+    };
+    match app_id.filter(|&id| id != 0) {
+        Some(id) => tweaks.effective_for_app(id).is_some_and(|t| t.has_any_tweak()),
+        None => {
+            tweaks.global.as_ref().is_some_and(|g| g.has_any_tweak())
+                || tweaks.games.values().any(|g| g.is_enabled() && g.has_any_tweak())
+        }
+    }
+}
+
+/// Pure, strictly read-only cross-platform evaluator for Decky plugin & Aurora
+/// performance profile overlaps (`P10.08` / `A5`). Performs zero disk, sysfs,
+/// or `/run/vela-npu/power/` I/O.
+pub fn evaluate_plugin_overlaps(input: &PluginOverlapInput<'_>) -> Vec<PluginConflictNotice> {
+    let mut lsfg_plugin: Option<String> = None;
+    let mut vela_plugin: Option<String> = None;
+    let mut armada_plugin: Option<String> = None;
+    let mut npu_plugin: Option<String> = None;
+
+    for name in input.active_plugins {
+        if lsfg_plugin.is_none() && match_lsfg_plugin_name(name) {
+            lsfg_plugin = Some(name.clone());
+        }
+        if vela_plugin.is_none() && match_vela_plugin_name(name) {
+            vela_plugin = Some(name.clone());
+        }
+        if armada_plugin.is_none() && match_armada_control_plugin_name(name) {
+            armada_plugin = Some(name.clone());
+        }
+        if npu_plugin.is_none() && match_npu_power_plugin_name(name) {
+            npu_plugin = Some(name.clone());
+        }
+    }
+
+    let (opt_lsfg, opt_vela, opt_no_mh) = input
+        .launch_options
+        .map(inspect_launch_options)
+        .unwrap_or((false, false, false));
+    let (env_lsfg, env_vela) = input.env.map(detect_framegen_env).unwrap_or((false, false));
+    let env_no_mh = input.env.is_some_and(mangohud_explicitly_disabled);
+
+    let lsfg_active = lsfg_plugin.is_some() || opt_lsfg || env_lsfg;
+    let vela_active = vela_plugin.is_some() || opt_vela || env_vela;
+    let mangohud_disabled = opt_no_mh || env_no_mh;
+
+    let lsfg_label = lsfg_plugin.unwrap_or_else(|| "LSFG-VK + SGSR".to_owned());
+    let vela_label = vela_plugin.unwrap_or_else(|| "Vela".to_owned());
+
+    let mut notices = Vec::new();
+
+    // 1. DualFrameGen: LSFG-VK + SGSR and Vela simultaneously loaded/configured.
+    if lsfg_active && vela_active {
+        notices.push(PluginConflictNotice {
+            kind: PluginConflictKind::DualFrameGen,
+            severity: PluginConflictSeverity::Warning,
+            plugins: vec![lsfg_label.clone(), vela_label.clone()],
+            armada_tweaks_active: false,
+        });
+    }
+
+    // 2. FrameGenVsAuroraPerf: LSFG-VK/Vela active while Aurora sets scaling, tearing, or FPS limit.
+    let framegen_perf_overlap = input.profile.scaling_filter != ScalingFilter::Linear
+        || input.profile.allow_tearing
+        || input.profile.fps_limit != FpsLimit::Off;
+    if (lsfg_active || vela_active) && framegen_perf_overlap {
+        let mut plugins = Vec::new();
+        if lsfg_active {
+            plugins.push(lsfg_label);
+        }
+        if vela_active {
+            plugins.push(vela_label);
+        }
+        notices.push(PluginConflictNotice {
+            kind: PluginConflictKind::FrameGenVsAuroraPerf,
+            severity: PluginConflictSeverity::Warning,
+            plugins,
+            armada_tweaks_active: false,
+        });
+    }
+
+    // 3. PowerProfileOverlap: Armada Control / game-tweaks.json + Aurora perf overrides.
+    let aurora_perf_override = input.profile.fps_limit != FpsLimit::Off
+        || input.profile.refresh_target != RefreshTarget::Auto
+        || input.profile.allow_tearing
+        || input.profile.scaling_filter != ScalingFilter::Linear
+        || clamp_sharpness(input.profile.sharpness) > 0;
+    if (armada_plugin.is_some() || input.armada_tweaks_active) && aurora_perf_override {
+        let armada_label = armada_plugin.unwrap_or_else(|| "Armada Control".to_owned());
+        notices.push(PluginConflictNotice {
+            kind: PluginConflictKind::PowerProfileOverlap,
+            severity: PluginConflictSeverity::Warning,
+            plugins: vec![armada_label],
+            armada_tweaks_active: input.armada_tweaks_active,
+        });
+    }
+
+    // 4. MangoHudContradiction: MANGOHUD=0 in launch options/env while Aurora requests FPS cap or HUD.
+    if mangohud_disabled
+        && (input.profile.fps_limit != FpsLimit::Off || input.profile.overlay_level != OverlayLevel::Off)
+    {
+        notices.push(PluginConflictNotice {
+            kind: PluginConflictKind::MangoHudContradiction,
+            severity: PluginConflictSeverity::Warning,
+            plugins: Vec::new(),
+            armada_tweaks_active: false,
+        });
+    }
+
+    // 5. NpuReadOnlyInvariant: Odin3 NPU Power present -> explicit read-only coexistence badge.
+    if let Some(npu) = npu_plugin {
+        notices.push(PluginConflictNotice {
+            kind: PluginConflictKind::NpuReadOnlyInvariant,
+            severity: PluginConflictSeverity::Info,
+            plugins: vec![npu],
+            armada_tweaks_active: false,
+        });
+    }
+
+    notices
 }
 
 fn mangohud_explicitly_disabled(existing_env: &BTreeMap<String, String>) -> bool {
@@ -652,8 +921,15 @@ pub fn build_runtime_env(
     profile: &PerformanceProfile,
     existing_env: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
+    build_runtime_env_with_framegen(profile, existing_env, has_active_framegen(existing_env))
+}
+
+fn build_runtime_env_with_framegen(
+    profile: &PerformanceProfile,
+    existing_env: &BTreeMap<String, String>,
+    framegen_active: bool,
+) -> BTreeMap<String, String> {
     let mut overrides = BTreeMap::new();
-    let framegen_active = has_active_framegen(existing_env);
 
     // 1. FPS limit + Performance overlay via MangoHud (unless user explicitly forced MANGOHUD=0)
     //    and DXVK_FRAME_RATE for Proton/DXVK launches (unless user already set DXVK_FRAME_RATE).
@@ -936,7 +1212,8 @@ pub fn apply_profile_to_command_with(
     mangohud_layer_dir: Option<&Path>,
 ) {
     let existing = effective_command_env(cmd, base_env);
-    let overrides = build_runtime_env(profile, &existing);
+    let framegen_active = has_active_framegen(&existing) || command_has_framegen_wrapper(cmd);
+    let overrides = build_runtime_env_with_framegen(profile, &existing, framegen_active);
 
     // Always clear any managed AURORA_PERF_* marker that is not active for this
     // launch so resetting/disabling a setting never leaves stale vars behind.
@@ -1243,5 +1520,134 @@ mod tests {
             let parsed: OverlayLevel = serde_json::from_str(json).expect(json);
             assert_eq!(parsed, expected, "json={json}");
         }
+    }
+
+    #[test]
+    fn a5_wrapper_binaries_and_inline_env_defer_tearing_and_wine_scaling() {
+        let profile = PerformanceProfile {
+            fps_limit: FpsLimit::Fps60,
+            refresh_target: RefreshTarget::Hz120,
+            allow_tearing: true,
+            overlay_level: OverlayLevel::Fps,
+            scaling_filter: ScalingFilter::Fsr,
+            sharpness: 3,
+        };
+        let mut base = BTreeMap::new();
+        base.insert("DXVK_HDR".into(), "1".into());
+        base.insert("ODIN_NPU_POWER_MODE".into(), "readonly".into());
+
+        // 1. Direct wrapper binary as program (`vela-launch`, `/usr/bin/lsfg-vk`, `vela-run`, `vela`).
+        for prog in ["vela-launch", "/usr/bin/vela-launch", "vela-run", "vela", "lsfg-vk", "/usr/local/bin/lsfg-vk"] {
+            let mut cmd = Command::new(prog);
+            cmd.arg("/path/to/game");
+            assert!(command_has_framegen_wrapper(&cmd), "expected wrapper detection for {prog}");
+            apply_profile_to_command_with(&mut cmd, &profile, &base, &[], None);
+            let envs = cmd_env_map(&cmd);
+            assert!(!envs.contains_key("MESA_VK_WSI_PRESENT_MODE"), "{prog} must defer tearing");
+            assert!(!envs.contains_key("WINE_FULLSCREEN_FSR"), "{prog} must defer WINE_FULLSCREEN_FSR");
+            assert!(
+                !envs.contains_key("WINE_FULLSCREEN_FSR_STRENGTH"),
+                "{prog} must defer WINE_FULLSCREEN_FSR_STRENGTH"
+            );
+            assert!(
+                !envs.contains_key("WINE_FULLSCREEN_INTEGER_SCALING"),
+                "{prog} must defer WINE_FULLSCREEN_INTEGER_SCALING"
+            );
+            assert!(!envs.contains_key("DXVK_HDR"));
+            assert!(!envs.contains_key("ODIN_NPU_POWER_MODE"));
+        }
+
+        // 2. Inline `env ENABLE_LSFG_VK=1` / `env ENABLE_VELA=1` in Command args.
+        for assign in ["ENABLE_LSFG_VK=1", "ENABLE_VELA=1"] {
+            let mut cmd = Command::new("env");
+            cmd.args([assign, "/path/to/game"]);
+            assert!(command_has_framegen_wrapper(&cmd), "expected inline env detection for {assign}");
+            apply_profile_to_command_with(&mut cmd, &profile, &base, &[], None);
+            let envs = cmd_env_map(&cmd);
+            assert!(!envs.contains_key("MESA_VK_WSI_PRESENT_MODE"), "{assign} must defer tearing");
+            assert!(!envs.contains_key("WINE_FULLSCREEN_FSR"), "{assign} must defer FSR");
+        }
+
+        // 3. Ordinary game command without framegen wrapper still emits tearing + FSR.
+        let mut plain = Command::new("/usr/bin/game");
+        plain.arg("--fullscreen");
+        assert!(!command_has_framegen_wrapper(&plain));
+        apply_profile_to_command_with(&mut plain, &profile, &base, &[], None);
+        let plain_envs = cmd_env_map(&plain);
+        assert_eq!(plain_envs.get("MESA_VK_WSI_PRESENT_MODE").and_then(|v| v.as_deref()), Some("immediate"));
+        assert_eq!(plain_envs.get("WINE_FULLSCREEN_FSR").and_then(|v| v.as_deref()), Some("1"));
+        assert_eq!(plain_envs.get("WINE_FULLSCREEN_FSR_STRENGTH").and_then(|v| v.as_deref()), Some("2"));
+    }
+
+    #[test]
+    fn p10_08_conflict_detector_covers_all_five_read_only_rules() {
+        let plugins = vec![
+            "LSFG-VK + SGSR".to_owned(),
+            "Vela".to_owned(),
+            "Armada Control".to_owned(),
+            "Odin3 NPU Power".to_owned(),
+        ];
+        let profile = PerformanceProfile {
+            fps_limit: FpsLimit::Fps60,
+            refresh_target: RefreshTarget::Hz120,
+            allow_tearing: true,
+            overlay_level: OverlayLevel::Fps,
+            scaling_filter: ScalingFilter::Fsr,
+            sharpness: 2,
+        };
+        let notices = evaluate_plugin_overlaps(&PluginOverlapInput {
+            active_plugins: &plugins,
+            launch_options: Some("MANGOHUD=0 vela-launch %command%"),
+            env: None,
+            profile,
+            armada_tweaks_active: true,
+        });
+        let kinds: Vec<PluginConflictKind> = notices.iter().map(|n| n.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                PluginConflictKind::DualFrameGen,
+                PluginConflictKind::FrameGenVsAuroraPerf,
+                PluginConflictKind::PowerProfileOverlap,
+                PluginConflictKind::MangoHudContradiction,
+                PluginConflictKind::NpuReadOnlyInvariant,
+            ]
+        );
+        assert_eq!(notices[0].plugins, vec!["LSFG-VK + SGSR", "Vela"]);
+        assert_eq!(notices[1].plugins, vec!["LSFG-VK + SGSR", "Vela"]);
+        assert_eq!(notices[2].plugins, vec!["Armada Control"]);
+        assert!(notices[2].armada_tweaks_active);
+        assert_eq!(notices[4].severity, PluginConflictSeverity::Info);
+        assert_eq!(notices[4].plugins, vec!["Odin3 NPU Power"]);
+
+        // Restoring Aurora profile to default clears FrameGenVsAuroraPerf, PowerProfileOverlap,
+        // and MangoHudContradiction, while keeping DualFrameGen + NpuReadOnlyInvariant.
+        let default_notices = evaluate_plugin_overlaps(&PluginOverlapInput {
+            active_plugins: &plugins,
+            launch_options: Some("MANGOHUD=0 %command%"),
+            env: None,
+            profile: PerformanceProfile::default(),
+            armada_tweaks_active: true,
+        });
+        let default_kinds: Vec<PluginConflictKind> = default_notices.iter().map(|n| n.kind).collect();
+        assert_eq!(
+            default_kinds,
+            vec![
+                PluginConflictKind::DualFrameGen,
+                PluginConflictKind::NpuReadOnlyInvariant,
+            ]
+        );
+
+        // Odin3 NPU Power alone never false-positives as Vela.
+        let npu_only = vec!["Odin3 NPU Power".to_owned()];
+        let npu_notices = evaluate_plugin_overlaps(&PluginOverlapInput {
+            active_plugins: &npu_only,
+            launch_options: None,
+            env: None,
+            profile,
+            armada_tweaks_active: false,
+        });
+        assert_eq!(npu_notices.len(), 1);
+        assert_eq!(npu_notices[0].kind, PluginConflictKind::NpuReadOnlyInvariant);
     }
 }
