@@ -806,7 +806,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let (panel, outside, content_pane, rail_rect) = if steam_skin {
         let panel = Rect::from_min_size(pos2(screen.right() - width * e, screen.top()), vec2(width, screen.height()));
         let outside_rect = Rect::from_min_max(screen.min, pos2(panel.left(), screen.bottom()));
-        let rail_w = (steam_skin_panels::QAM_RAIL_WIDTH * s).min(width);
+        let rail_w = (steam_skin_panels::QAM_RAIL_WIDTH * s)
+            .max(paint::MIN_HIT_TARGET_PX)
+            .min(width);
         let rail = Rect::from_min_max(pos2(panel.right() - rail_w, panel.top()), panel.max);
         let pane = Rect::from_min_max(panel.min, pos2(rail.left(), panel.bottom()));
         let p = ui.painter().with_clip_rect(screen);
@@ -1315,8 +1317,8 @@ fn draw_steam_header_and_rail(
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
     let pad_x = (steam_skin_panels::QAM_CONTENT_PAD_X * s).min(content_pane.width() * 0.12);
 
-    // >= 46*s Close button in the top-right corner of the 332px content pane.
-    let close_size = 46.0 * s;
+    // >= 44px Close button in the top-right corner of the content pane.
+    let close_size = (46.0 * s).max(paint::MIN_HIT_TARGET_PX);
     let close = Rect::from_center_size(
         pos2(header_rect.right() - pad_x * 0.5 - close_size * 0.5, header_rect.center().y),
         vec2(close_size, close_size),
@@ -1366,7 +1368,15 @@ fn draw_steam_header_and_rail(
     let slots = steam_skin_panels::compute_qam_live_rail_slots(rail_rect, rail_tabs.len(), s);
     let mut clicked = None;
     for (&tab, slot) in rail_tabs.iter().zip(slots.iter()) {
-        let hit = focus.item(ui, tab.tab_id(), slot.rect, clip, Place::Bar);
+        let hit_rect = Rect::from_center_size(
+            slot.rect.center(),
+            vec2(
+                slot.rect.width().max(paint::MIN_HIT_TARGET_PX),
+                slot.rect.height().max(paint::MIN_HIT_TARGET_PX),
+            ),
+        )
+        .intersect(rail_rect);
+        let hit = focus.item(ui, tab.tab_id(), hit_rect, clip, Place::Bar);
         if let Some(response) = hit.response {
             response.on_hover_text(tab.title());
         }
@@ -2147,7 +2157,7 @@ fn performance_rows(
     display_color: &mut DisplayColorEngine,
 ) -> bool {
     let shared = f.app.shared_flags();
-    let flags = *shared.lock().unwrap();
+    let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
     section_caption(rows, steam_skin, palette, t!("In-game overlay"));
     if toggle_row(
         rows,
@@ -2158,7 +2168,7 @@ fn performance_rows(
         t!("Show the overlay in games"),
         flags.overlay_enabled,
     ) {
-        shared.lock().unwrap().overlay_enabled = !flags.overlay_enabled;
+        shared.lock().unwrap_or_else(|e| e.into_inner()).overlay_enabled = !flags.overlay_enabled;
         play_sound(bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
@@ -2168,7 +2178,7 @@ fn performance_rows(
     if delta != 0 {
         let next = stepped(&FpsCorner::ALL, flags.fps_counter, delta);
         if next != flags.fps_counter {
-            shared.lock().unwrap().fps_counter = next;
+            shared.lock().unwrap_or_else(|e| e.into_inner()).fps_counter = next;
             play_sound(bp, f, Cue::Confirm);
             rows.ui.ctx().request_repaint();
         }
@@ -2184,7 +2194,7 @@ fn performance_rows(
             flags.fps_high_contrast,
         )
     {
-        shared.lock().unwrap().fps_high_contrast = !flags.fps_high_contrast;
+        shared.lock().unwrap_or_else(|e| e.into_inner()).fps_high_contrast = !flags.fps_high_contrast;
         play_sound(bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
@@ -2361,7 +2371,7 @@ fn notification_rows(
         if let Some(cmd) = f.app.state.mark_notification_read(None) { f.app.client.send(cmd); }
     }
     let shared = f.app.shared_flags();
-    let flags = *shared.lock().unwrap();
+    let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
     if toggle_row(
         rows,
         steam_skin,
@@ -2371,7 +2381,7 @@ fn notification_rows(
         t!("Do Not Disturb"),
         flags.do_not_disturb,
     ) {
-        shared.lock().unwrap().do_not_disturb = !flags.do_not_disturb;
+        shared.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb = !flags.do_not_disturb;
         play_sound(bp, f, Cue::Confirm);
         f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
@@ -2385,7 +2395,7 @@ fn notification_rows(
         t!("New chat messages"),
         flags.toast_messages,
     ) {
-        shared.lock().unwrap().toast_messages = !flags.toast_messages;
+        shared.lock().unwrap_or_else(|e| e.into_inner()).toast_messages = !flags.toast_messages;
         play_sound(bp, f, Cue::Confirm);
         f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
@@ -2399,7 +2409,7 @@ fn notification_rows(
         t!("Hide chat previews"),
         flags.hide_chat_previews,
     ) {
-        shared.lock().unwrap().hide_chat_previews = !flags.hide_chat_previews;
+        shared.lock().unwrap_or_else(|e| e.into_inner()).hide_chat_previews = !flags.hide_chat_previews;
         play_sound(bp, f, Cue::Confirm);
         f.app.refresh_popups();
         rows.ui.ctx().request_repaint();

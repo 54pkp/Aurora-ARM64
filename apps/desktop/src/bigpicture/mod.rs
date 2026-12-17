@@ -43,6 +43,7 @@ pub(crate) mod osk_prefs;
 pub(crate) mod web_input;
 mod paint;
 pub(crate) mod perf_hud_layout;
+pub(crate) mod pin_modal;
 mod pinyin;
 mod profile;
 pub(crate) mod qol_ergonomics;
@@ -425,6 +426,9 @@ pub struct BigPicture {
     pub(crate) manage: manage::ManageState,
     pub(crate) cloud_conflict: cloud_conflict::ReviewModal,
     pub(super) activate_product: activate_product::ActivateProductModal,
+    pub(crate) pin_controller: Option<system::family_pin::PinLockController>,
+    pin_modal: Option<pin_modal::PinLockModal>,
+    pin_pending_toast: Option<String>,
     pub(super) chat_emoticon_picker: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     slot: slot::Slot,
@@ -596,6 +600,7 @@ impl BigPicture {
         self.menu = None;
         self.quick_access = None;
         self.activate_product.close();
+        self.close_pin_modal();
         self.focus.current = None;
         self.chat_keys = false;
         self.chat_emoticon_picker = false;
@@ -633,6 +638,60 @@ impl BigPicture {
         self.chat_emoticon_picker = false;
         self.osk.reset_focus();
         self.activate_product.open(owner, frame);
+    }
+
+    /// Request an application exit from Big Picture; if an active download is
+    /// running, delegates to `SteamApp::request_exit` rather than quitting immediately.
+    pub(crate) fn has_active_downloads(state: &client::State) -> bool {
+        !state.download_queue.is_empty()
+            || state
+                .downloads
+                .values()
+                .any(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+    }
+
+    /// Open the fullscreen Family View / Lock Screen PIN modal.
+    pub(crate) fn open_pin_modal(&mut self, purpose: pin_modal::PinModalPurpose, now_secs: u64) {
+        self.menu = None;
+        self.quick_access = None;
+        self.support_pending = None;
+        self.store_handoff = None;
+        self.chat_emoticon_picker = false;
+        self.osk.reset_focus();
+        self.pin_modal = Some(pin_modal::PinLockModal::open(purpose, now_secs));
+    }
+
+    /// Returns `true` when `surface` is currently restricted by Family View PIN.
+    pub(crate) fn is_surface_pin_restricted(
+        &self,
+        surface: system::family_pin::RestrictedSurface,
+    ) -> bool {
+        self.pin_controller
+            .as_ref()
+            .is_some_and(|ctrl| !ctrl.can_access_surface(surface))
+    }
+
+    /// Close the PIN modal (if open) and wipe any buffered PIN digits.
+    pub(crate) fn close_pin_modal(&mut self) {
+        if let Some(mut modal) = self.pin_modal.take() {
+            modal.wipe_draft();
+        }
+    }
+
+    pub(crate) fn pin_modal_open(&self) -> bool {
+        self.pin_modal.is_some()
+    }
+
+    fn gate_pin_surface(&mut self, surface: system::family_pin::RestrictedSurface) -> bool {
+        if !self.is_surface_pin_restricted(surface) {
+            return false;
+        }
+        self.pin_pending_toast = Some(t!("Restricted by Family View PIN").to_owned());
+        self.open_pin_modal(
+            pin_modal::PinModalPurpose::Unlock,
+            pin_modal::current_unix_secs(),
+        );
+        true
     }
 
     pub fn is_deck_preview(&self) -> bool {
@@ -699,6 +758,7 @@ impl BigPicture {
             self.store_handoff = None;
             self.market_requested = None;
             self.cloud_conflict.close();
+            self.close_pin_modal();
             self.activate_product.on_disconnect_or_account_change(matches!(
                 event,
                 client::Event::LoggedIn { .. }
@@ -782,6 +842,8 @@ impl BigPicture {
         self.menu = None;
         self.cloud_conflict.close();
         self.activate_product.close();
+        self.close_pin_modal();
+        self.pin_pending_toast = None;
         self.focus = Default::default();
         self.memory.clear();
         self.scroll.clear();
@@ -802,6 +864,7 @@ impl BigPicture {
     fn chat_visible(&self, target: ChatTarget, ctx: &egui::Context) -> bool {
         self.active && !self.chat_input_blocked && !self.launch_dialog && self.menu.is_none()
             && self.quick_access.is_none() && !self.activate_product.is_open()
+            && !self.pin_modal_open()
             && self.stack.last() == Some(&Page::Chat(target))
             && ctx.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true)
                 && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
@@ -908,6 +971,7 @@ impl BigPicture {
         self.quick_access = None;
         self.cloud_conflict.close();
         self.activate_product.close();
+        self.close_pin_modal();
         self.chat_emoticon_picker = false;
         self.queued.clear();
         self.pointer_hint = None;
@@ -1172,6 +1236,18 @@ impl BigPicture {
 
     /// Open a page on top of the current one.
     pub(crate) fn open(&mut self, page: Page, now: f64) {
+        let gated_surface = match &page {
+            Page::Settings => Some(system::family_pin::RestrictedSurface::Settings),
+            Page::StoreApp(_) | Page::Cart | Page::DiscoveryQueue(_) | Page::Market(_) => {
+                Some(system::family_pin::RestrictedSurface::Store)
+            }
+            _ => None,
+        };
+        if let Some(surface) = gated_surface
+            && self.gate_pin_surface(surface)
+        {
+            return;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(page, Page::Game(_))
             || (matches!(page, Page::GameManage(_)) && self.page() == Page::Tab(Tab::Home))
@@ -1280,6 +1356,9 @@ impl BigPicture {
     /// Show another tab. `take_focus`: move focus into it (LB/RB, B), or
     /// leave it on the tab bar (moving along the tabs).
     pub(crate) fn switch_tab(&mut self, tab: Tab, now: f64, take_focus: bool) {
+        if tab == Tab::Store && self.gate_pin_surface(system::family_pin::RestrictedSurface::Store) {
+            return;
+        }
         self.select_page();
         if tab == self.tab && self.stack.is_empty() {
             return;
@@ -1947,14 +2026,18 @@ impl BigPicture {
         self.sync_skin_with_ctx(&ctx);
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
+        if let Some(msg) = self.pin_pending_toast.take() {
+            actions.push(Action::Toast(msg));
+        }
         let conflict_open = self.cloud_conflict.is_open();
         let activate_open = self.activate_product.is_open();
+        let pin_open = self.pin_modal.is_some();
         let t = app.prefs.theme.clone();
         let screen = ui.max_rect();
         let s = self.compute_scale(&ctx, screen, app.prefs.bigpicture_scale);
         let now = ctx.input(|i| i.time);
         self.sys_status = self.system.snapshot(self.quick_access.is_some(), Some(&ctx));
-        if !self.launch_dialog && !conflict_open && !activate_open && exit_shortcut(&ctx) {
+        if !self.launch_dialog && !conflict_open && !activate_open && !pin_open && exit_shortcut(&ctx) {
             self.leave(&ctx);
             return;
         }
@@ -1990,13 +2073,13 @@ impl BigPicture {
         let prof_typing = self.profile.active_text_open(&page);
         let activate_typing = activate_open && !self.activate_product.is_busy();
         let typing = if activate_open {
-            activate_typing && !drawer_open && !conflict_open && !self.launch_dialog
+            activate_typing && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         } else {
             (page == Page::Search || chat || lib_typing || prof_typing || self.manage.launch.is_some())
-                && !drawer_open && !conflict_open && !self.launch_dialog
+                && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         };
         self.osk.allow_pinyin(!activate_open && i18n::language() == i18n::Lang::SimplifiedChinese);
-        let osk_active = self.osk_open() && !drawer_open && !conflict_open && !self.launch_dialog;
+        let osk_active = self.osk_open() && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog;
         let mut submit = false;
 
         let field_focused = if activate_open {
@@ -2065,7 +2148,12 @@ impl BigPicture {
         } else {
             Vec::new()
         };
-        let activate_presses = if activate_open && !conflict_open && !drawer_open && !osk_active {
+        let pin_presses = if pin_open && !conflict_open {
+            std::mem::take(&mut presses)
+        } else {
+            Vec::new()
+        };
+        let activate_presses = if activate_open && !conflict_open && !pin_open && !drawer_open && !osk_active {
             std::mem::take(&mut presses)
         } else {
             Vec::new()
@@ -2342,7 +2430,7 @@ impl BigPicture {
             dir = None;
         }
         let drawer_open = self.menu.is_some() || self.quick_access.is_some();
-        let overlay_blocks_bg = drawer_open || osk_active || conflict_open || activate_open;
+        let overlay_blocks_bg = drawer_open || osk_active || conflict_open || activate_open || pin_open;
         let before = self.focus.current;
         if overlay_blocks_bg {
             self.focus.pause_frame();
@@ -2515,7 +2603,44 @@ impl BigPicture {
         if !self.cloud_conflict.is_open() && self.activate_product.is_open() {
             activate_product::show(self, ui, &mut f, drawer_screen, &activate_presses);
         }
-        if !drawer_open && !self.cloud_conflict.is_open() && !self.launch_dialog && self.osk_open() {
+        if !self.cloud_conflict.is_open()
+            && !self.activate_product.is_open()
+            && let Some(mut modal) = self.pin_modal.take()
+        {
+            let frame_nr = ctx.cumulative_frame_nr();
+            modal.feed_presses(&pin_presses, frame_nr);
+            let mut ctrl = self
+                .pin_controller
+                .take()
+                .unwrap_or_else(system::family_pin::PinLockController::unconfigured);
+            let now_secs = pin_modal::current_unix_secs();
+            let outcome = modal.show(self, ui, &f, &mut ctrl, now_secs);
+            self.pin_controller = Some(ctrl);
+            match outcome {
+                pin_modal::PinModalOutcome::Pending => {
+                    self.pin_modal = Some(modal);
+                }
+                pin_modal::PinModalOutcome::Unlocked => {
+                    modal.wipe_draft();
+                    f.actions.push(Action::Toast(t!("Unlock Family View").to_owned()));
+                }
+                pin_modal::PinModalOutcome::Configured => {
+                    modal.wipe_draft();
+                    f.actions.push(Action::Toast(t!("Set Family View PIN").to_owned()));
+                }
+                pin_modal::PinModalOutcome::Disabled => {
+                    modal.wipe_draft();
+                    f.actions.push(Action::Toast(t!("Family View PIN").to_owned()));
+                }
+                pin_modal::PinModalOutcome::Cancelled => {
+                    modal.wipe_draft();
+                }
+            }
+        }
+        if let Some(msg) = self.pin_pending_toast.take() {
+            f.actions.push(Action::Toast(msg));
+        }
+        if !drawer_open && !self.cloud_conflict.is_open() && !self.pin_modal_open() && !self.launch_dialog && self.osk_open() {
             let go_label = if self.activate_product.is_open() {
                 t!("Done")
             } else {
@@ -3229,7 +3354,8 @@ impl BigPicture {
         let arrows = hint_arrows(pad_mode);
         let conflict_open = self.cloud_conflict.is_open();
         let activate_open = self.activate_product.is_open();
-        let modal_open = conflict_open || activate_open;
+        let pin_open = self.pin_modal_open();
+        let modal_open = conflict_open || activate_open || pin_open;
         let left = if modal_open {
             String::new()
         } else if self.quick_access.is_some() {
@@ -3246,7 +3372,7 @@ impl BigPicture {
             }
         };
         let osk_open = self.osk_open();
-        let back = if conflict_open {
+        let back = if conflict_open || pin_open {
             t!("Cancel")
         } else if activate_open {
             if self.activate_product.is_activated() { t!("Close") } else { t!("Cancel") }
@@ -3348,7 +3474,8 @@ impl BigPicture {
         let drawer_open = self.menu.is_some()
             || self.quick_access.is_some()
             || self.cloud_conflict.is_open()
-            || self.activate_product.is_open();
+            || self.activate_product.is_open()
+            || self.pin_modal_open();
         if drawer_open {
             p.rect_filled(bar, 0.0, t.bg);
         } else {
@@ -4587,5 +4714,92 @@ mod layout_tests {
         bp.open_activate_product(11, 30);
         bp.enter(&ctx);
         assert!(!bp.activate_product.is_open());
+    }
+
+    #[test]
+    fn family_view_pin_gating_restricts_store_and_settings_and_clears_on_switch() {
+        use system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord, RestrictedSurface};
+
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.bind_chat_account(100);
+
+        // Unconfigured PIN allows Store & Settings.
+        assert!(!bp.is_surface_pin_restricted(RestrictedSurface::Store));
+        assert!(!bp.is_surface_pin_restricted(RestrictedSurface::Settings));
+
+        // Configure and lock PIN.
+        let code = PinCode::from_digits("1234").expect("valid pin");
+        let rec = PinLockRecord::with_salt(&code, "abcdef0123456789", LockScreenPolicy::default());
+        bp.pin_controller = Some(PinLockController::from_record(rec));
+
+        assert!(bp.is_surface_pin_restricted(RestrictedSurface::Store));
+        assert!(bp.is_surface_pin_restricted(RestrictedSurface::Settings));
+        assert!(!bp.is_surface_pin_restricted(RestrictedSurface::Library));
+
+        // Attempting to switch to Store or open Settings opens the PIN modal and blocks navigation.
+        bp.switch_tab(Tab::Store, 1.0, true);
+        assert_eq!(bp.tab, Tab::Home);
+        assert!(bp.pin_modal_open());
+        assert!(bp.pin_pending_toast.is_some());
+
+        bp.close_pin_modal();
+        bp.pin_pending_toast = None;
+
+        bp.open(Page::Settings, 2.0);
+        assert_ne!(bp.page(), Page::Settings);
+        assert!(bp.pin_modal_open());
+        assert!(bp.pin_pending_toast.is_some());
+
+        // Account switch and leave() close the PIN modal cleanly.
+        bp.bind_chat_account(200);
+        assert!(!bp.pin_modal_open());
+
+        bp.open_pin_modal(pin_modal::PinModalPurpose::Unlock, 500);
+        assert!(bp.pin_modal_open());
+        bp.leave(&ctx);
+        assert!(!bp.pin_modal_open());
+    }
+
+    #[test]
+    fn has_active_downloads_detects_active_transfers_and_queue() {
+        let mut state = client::State::default();
+        assert!(!BigPicture::has_active_downloads(&state));
+
+        // Done and Failed entries alone do not count as active downloads.
+        state.downloads.insert(
+            10,
+            model::DownloadStatus {
+                app_id: 10,
+                phase: model::DownloadPhase::Done,
+                ..Default::default()
+            },
+        );
+        state.downloads.insert(
+            11,
+            model::DownloadStatus {
+                app_id: 11,
+                phase: model::DownloadPhase::Failed,
+                ..Default::default()
+            },
+        );
+        assert!(!BigPicture::has_active_downloads(&state));
+
+        // Non-empty download queue counts as active.
+        state.download_queue.push(20);
+        assert!(BigPicture::has_active_downloads(&state));
+        state.download_queue.clear();
+        assert!(!BigPicture::has_active_downloads(&state));
+
+        // In-progress download phase counts as active.
+        state.downloads.insert(
+            30,
+            model::DownloadStatus {
+                app_id: 30,
+                phase: model::DownloadPhase::Downloading,
+                ..Default::default()
+            },
+        );
+        assert!(BigPicture::has_active_downloads(&state));
     }
 }
