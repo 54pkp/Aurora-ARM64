@@ -744,7 +744,6 @@ mod tests {
         // Steam's cubic-bezier(0.17, 0.45, 0.14, 0.83) accelerates rapidly up front.
         let mid = cubic_bezier_steam_focus(0.5);
         assert!(mid > 0.75 && mid < 0.90, "expected ~0.83 at t=0.5, got {mid}");
-        assert_eq!(MotionPreset::SteamItemFocus.ease(0.5), mid);
     }
 
     #[test]

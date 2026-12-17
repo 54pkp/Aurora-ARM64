@@ -473,23 +473,18 @@ pub fn compute_recent_carousel_layout(
 
     // First pass: compute un-scrolled x positions to determine scroll offset.
     let mut x = safe_vp.left() + side_margin;
-    let mut raw_spans: Vec<(f32, f32, bool, f32)> = Vec::with_capacity(card_count);
+    let mut raw_spans: Vec<(f32, f32, bool)> = Vec::with_capacity(card_count);
     for idx in 0..card_count {
         let is_focused = idx == focused_idx;
         let w = if is_focused { hero_w } else { portrait_w };
-        let ratio = if is_focused {
-            hero_ratio
-        } else {
-            CAPSULE_PORTRAIT_RATIO
-        };
-        raw_spans.push((x, w, is_focused, ratio));
+        raw_spans.push((x, w, is_focused));
         x += w + card_gap;
     }
 
     let total_content_width = (x - card_gap - (safe_vp.left() + side_margin)).max(0.0);
 
     // Keep the focused card comfortably inside the viewport horizontal margins.
-    let (focus_x, focus_w, _, _) = raw_spans[focused_idx];
+    let (focus_x, focus_w, _) = raw_spans[focused_idx];
     let visible_left = safe_vp.left() + side_margin;
     let visible_right = safe_vp.right() - side_margin;
     let max_scroll = (total_content_width - (visible_right - visible_left)).max(0.0);
@@ -502,7 +497,7 @@ pub fn compute_recent_carousel_layout(
     };
 
     let mut cards = Vec::with_capacity(card_count);
-    for (idx, (raw_x, w, is_focused, ratio)) in raw_spans.into_iter().enumerate() {
+    for (idx, (raw_x, w, is_focused)) in raw_spans.into_iter().enumerate() {
         let card_x = raw_x - desired_scroll;
         let base_rect = Rect::from_min_size(pos2(card_x, strip_top), vec2(w, row_h));
         let title_h = (28.0 * s).min(row_h * 0.25);
@@ -685,17 +680,6 @@ impl LibraryCategory {
             Self::Soundtracks => "原声音轨",
         }
     }
-
-    pub const fn index(self) -> usize {
-        match self {
-            Self::AllGames => 0,
-            Self::Installed => 1,
-            Self::Favorites => 2,
-            Self::GreatOnDeck => 3,
-            Self::NonSteam => 4,
-            Self::Soundtracks => 5,
-        }
-    }
 }
 
 /// Steam Deck compatibility badge displayed in the capsule bottom overlay strip.
@@ -817,7 +801,7 @@ pub fn compute_library_grid_layout(
     viewport: Rect,
     active_tab: LibraryCategory,
     item_count: usize,
-    focused_index: Option<usize>,
+    _focused_index: Option<usize>,
     config: &LibraryGridConfig,
 ) -> LibraryGridLayout {
     let origin = if viewport.min.x.is_finite() && viewport.min.y.is_finite() {

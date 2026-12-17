@@ -5144,7 +5144,6 @@ fn store_handoff_meta(handoff: StoreHandoff) -> (&'static str, String) {
     match handoff {
         StoreHandoff::CartCheckout => (t!("Continue to checkout"), "https://store.steampowered.com/cart".into()),
         StoreHandoff::RedeemCode => (t!("Redeem a Steam Wallet code…"), "https://store.steampowered.com/account/redeemwalletcode".into()),
-        StoreHandoff::WalletFunds => (t!("Steam Wallet"), "https://store.steampowered.com/steamaccount/addfunds".into()),
         StoreHandoff::StoreAppPurchase(id) => (t!("Buy in the store window"), format!("https://store.steampowered.com/app/{id}/")),
     }
 }
@@ -5222,12 +5221,11 @@ fn store_handoff_confirm(
 // Read-only in game mode. No package lookup, browser or cart edits here.
 fn cart_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32) -> f32 {
     if let Some((handoff, first)) = bp.store_handoff
-        && matches!(handoff, StoreHandoff::CartCheckout | StoreHandoff::RedeemCode | StoreHandoff::WalletFunds)
+        && matches!(handoff, StoreHandoff::CartCheckout | StoreHandoff::RedeemCode)
     {
         let return_focus = match handoff {
             StoreHandoff::CartCheckout => Id::unique("bp-cart-checkout"),
             StoreHandoff::RedeemCode => Id::unique("bp-cart-redeem"),
-            StoreHandoff::WalletFunds => Id::unique("bp-cart-wallet"),
             StoreHandoff::StoreAppPurchase(_) => Id::unique("bp-cart-back"),
         };
         return store_handoff_confirm(bp, ui, f, top, handoff, first, return_focus);

@@ -834,6 +834,7 @@ impl RollbackGuard {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn record(&self) -> &RollbackRecord {
         &self.record
     }
@@ -896,6 +897,7 @@ pub(crate) enum CompositorKind {
 }
 
 impl CompositorKind {
+    #[cfg(test)]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Kwin => "kwin",

@@ -620,6 +620,7 @@ impl WebFallbackBanner {
     }
 
     /// A web failure banner is strictly non-modal and must never block the local library.
+    #[cfg(test)]
     pub(crate) const fn blocks_local_library(&self) -> bool {
         false
     }

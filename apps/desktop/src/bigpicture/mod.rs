@@ -11,7 +11,6 @@ pub(crate) mod activate_product;
 mod chat_drafts;
 pub(crate) mod cloud_conflict;
 pub(crate) mod color_pass;
-pub(crate) mod cover_prefetch;
 pub(crate) mod focus;
 pub(crate) mod frame_pacer;
 pub(crate) mod focus_arbitrator;
@@ -19,7 +18,6 @@ pub(crate) mod handoff;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod collections;
 pub(crate) mod game_language;
-pub(crate) mod game_properties;
 mod identity;
 pub(crate) mod input;
 pub mod login;
@@ -63,7 +61,6 @@ pub(crate) mod steam_skin_overlay;
 pub(crate) mod steam_skin_settings;
 pub(crate) mod steam_skin_detail;
 pub(crate) mod steam_skin_osk;
-pub(crate) mod steam_sp_tokens;
 pub(crate) mod steam_skin_controller;
 pub(crate) mod steam_skin_store_extra;
 pub(crate) mod startup_scheduler;
@@ -130,7 +127,6 @@ pub(crate) enum MarketTab {
 pub(crate) enum StoreHandoff {
     CartCheckout,
     RedeemCode,
-    WalletFunds,
     StoreAppPurchase(AppId),
 }
 

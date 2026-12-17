@@ -143,22 +143,6 @@ impl SpOskPalette {
     pub const KEY_INK: Color32 = SpPalette::HIGH_EMPHASIS;
 }
 
-/// Transitional Batch-A shim for `bigpicture/mod.rs:2901` (removed in Batch B).
-pub(crate) struct SurfacePalette {
-    pub(crate) canvas: Color32,
-}
-
-/// Transitional Batch-A shim for `bigpicture/mod.rs:2901` (removed in Batch B).
-pub(crate) struct SteamSkinTokens {
-    pub(crate) surfaces: SurfacePalette,
-}
-
-impl SteamSkinTokens {
-    pub(crate) const fn steam_game_mode() -> Self {
-        Self { surfaces: SurfacePalette { canvas: SpPalette::GREYNEUTRAL_3 } }
-    }
-}
-
 /// Desktop Steam navy (`#1b2838`), kept strictly as a test sentinel so tests
 /// can assert Game Mode visuals never regress to desktop blue.
 #[cfg(test)]
@@ -229,8 +213,6 @@ mod tests {
                 "greyneutral ramp must be strictly monotonic in luminance"
             );
         }
-
-        assert_eq!(SteamSkinTokens::steam_game_mode().surfaces.canvas, SpPalette::GREYNEUTRAL_3);
     }
 
     #[test]

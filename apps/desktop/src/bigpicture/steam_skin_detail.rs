@@ -318,7 +318,6 @@ impl GameDetailSubTab {
     }
 
     /// Localized tab label via `i18n::t!()` for the active application language.
-    #[cfg(test)]
     pub fn localized_label(self) -> &'static str {
         match self {
             Self::Activity => i18n::t!("Activity"),

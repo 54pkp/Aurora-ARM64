@@ -74,27 +74,9 @@ pub(crate) const MAX_PAD_RESCAN_ATTEMPTS: usize = 4;
 #[cfg(test)]
 pub(crate) const BTN_A: u32 = 1 << 0;
 #[cfg(test)]
-pub(crate) const BTN_B: u32 = 1 << 1;
-#[cfg(test)]
 pub(crate) const BTN_X: u32 = 1 << 2;
 #[cfg(test)]
-pub(crate) const BTN_Y: u32 = 1 << 3;
-#[cfg(test)]
-pub(crate) const BTN_LB: u32 = 1 << 4;
-#[cfg(test)]
-pub(crate) const BTN_RB: u32 = 1 << 5;
-#[cfg(test)]
-pub(crate) const BTN_DPAD_UP: u32 = 1 << 6;
-#[cfg(test)]
-pub(crate) const BTN_DPAD_DOWN: u32 = 1 << 7;
-#[cfg(test)]
-pub(crate) const BTN_DPAD_LEFT: u32 = 1 << 8;
-#[cfg(test)]
-pub(crate) const BTN_DPAD_RIGHT: u32 = 1 << 9;
-#[cfg(test)]
 pub(crate) const BTN_GUIDE: u32 = 1 << 10;
-#[cfg(test)]
-pub(crate) const BTN_QUICK_ACCESS: u32 = 1 << 11;
 
 /// Structural invariant: Aurora never toggles DPMS or output power on Odin 3 DSI.
 pub(crate) const ALLOW_USERLAND_DPMS_TOGGLE: bool = false;
@@ -111,11 +93,6 @@ pub(crate) enum PreSleepActivity {
 }
 
 impl PreSleepActivity {
-    #[cfg(test)]
-    pub(crate) fn game_running(self) -> bool {
-        matches!(self, Self::GameRunning { .. })
-    }
-
     pub(crate) fn app_id(self) -> Option<AppId> {
         match self {
             Self::GameRunning { app_id, .. } => app_id,
