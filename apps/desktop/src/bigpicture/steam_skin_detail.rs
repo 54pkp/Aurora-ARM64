@@ -22,12 +22,15 @@ pub const STEAM_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
 pub const STEAM_ICON_BTN_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
 pub const STEAM_ICON_BTN_FOCUS_BG: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
 pub const STEAM_TEXT_PRIMARY: Color32 = Color32::WHITE;
+pub const STEAM_TEXT_ON_ACCENT: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
 pub const STEAM_TEXT_MUTED: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
 pub const STEAM_TEXT_DIM: Color32 = Color32::from_rgb(0x67, 0x70, 0x7b);
 pub const STEAM_FAVORITE_GOLD: Color32 = Color32::from_rgb(0xff, 0xc5, 0x3d);
 pub const STEAM_WARNING_AMBER: Color32 = Color32::from_rgb(0xff, 0xc5, 0x3d);
 pub const STEAM_ERROR_RED: Color32 = Color32::from_rgb(0xd9, 0x41, 0x26);
+pub const STEAM_ERROR_TEXT: Color32 = Color32::from_rgb(0xf2, 0x6b, 0x52);
 pub const STEAM_PROTON_CYAN: Color32 = Color32::from_rgb(0x57, 0xcb, 0xde);
+pub const STEAM_MIN_HIT_TARGET: f32 = 44.0;
 
 /// Layout constants matching SteamOS Game Mode proportions.
 pub const HERO_HEIGHT_RATIO: f32 = 0.38;
@@ -97,8 +100,10 @@ impl PrimaryActionKind {
 
     pub fn text_color(self) -> Color32 {
         match self {
-            Self::Unavailable => Color32::from_rgb(0x9b, 0xa3, 0xb0),
-            _ => STEAM_TEXT_PRIMARY,
+            // WCAG AA+ dark ink (#0e141b) on vibrant #59bf40 / #1a9fff / #3b9eff CTAs,
+            // and #b8bcbf (--color-greyneutral-12) on #3d4450 unavailable surface.
+            Self::Unavailable => Color32::from_rgb(0xb8, 0xbc, 0xbf),
+            _ => STEAM_TEXT_ON_ACCENT,
         }
     }
 
@@ -164,7 +169,7 @@ impl CloudBadgeState {
             Self::Syncing => STEAM_ACTION_BLUE,
             Self::Conflict => STEAM_WARNING_AMBER,
             Self::OfflineLocal => STEAM_TEXT_MUTED,
-            Self::Unsupported => STEAM_TEXT_DIM,
+            Self::Unsupported => STEAM_TEXT_MUTED,
         }
     }
 
@@ -223,7 +228,7 @@ impl CompatBadgeKind {
         match self {
             Self::VerifiedOdin3 => STEAM_PLAY_GREEN,
             Self::Playable => STEAM_WARNING_AMBER,
-            Self::Unsupported => STEAM_ERROR_RED,
+            Self::Unsupported => STEAM_ERROR_TEXT,
             Self::NativeLinux => STEAM_ACTION_BLUE,
             Self::ProtonFex => STEAM_PROTON_CYAN,
         }
@@ -370,15 +375,19 @@ pub struct DetailLayout {
 /// Compute exact non-overlapping SteamOS Game Detail rects for any viewport.
 ///
 /// Guarantees:
+/// - Non-finite viewport coordinates sanitize cleanly to `Rect::ZERO`.
 /// - Hero banner is 38% of viewport height clamped to `180..=360` px when the
-///   viewport is tall enough to host the 68px action strip and 40px sub-tab bar.
-/// - On tiny viewports (`height < 288px` or narrow widths), regions gracefully
+///   viewport is tall enough to host the 68px action strip and 44px sub-tab bar.
+/// - Primary CTA, compact icon buttons, and sub-tabs target `>= 44px` hit areas
+///   on standard viewports (800p / 1080p).
+/// - On tiny viewports (`height < 292px` or narrow widths), regions gracefully
 ///   compress while preserving zero negative dimensions and zero overlap.
 pub fn compute_detail_layout(viewport: Rect) -> DetailLayout {
-    let left = viewport.left().min(viewport.right());
-    let top = viewport.top().min(viewport.bottom());
-    let width = (viewport.right() - viewport.left()).max(0.0);
-    let height = (viewport.bottom() - viewport.top()).max(0.0);
+    let safe_viewport = if rect_is_finite(viewport) { viewport } else { Rect::ZERO };
+    let left = safe_viewport.left().min(safe_viewport.right());
+    let top = safe_viewport.top().min(safe_viewport.bottom());
+    let width = (safe_viewport.right() - safe_viewport.left()).max(0.0);
+    let height = (safe_viewport.bottom() - safe_viewport.top()).max(0.0);
     let norm_viewport = Rect::from_min_size(pos2(left, top), vec2(width, height));
 
     let fixed_bars = ACTION_STRIP_HEIGHT + SUBTAB_BAR_HEIGHT;
@@ -406,7 +415,7 @@ pub fn compute_detail_layout(viewport: Rect) -> DetailLayout {
     let inner_right = (left + width - pad_x).max(inner_left);
     let inner_w = (inner_right - inner_left).max(0.0);
 
-    let btn_h = 44.0_f32.min(action_h);
+    let btn_h = STEAM_MIN_HIT_TARGET.min(action_h);
     let btn_top = action_meta_strip.center().y - btn_h * 0.5;
     let primary_w = if inner_w >= 420.0 {
         176.0_f32.min(inner_w)
@@ -415,8 +424,8 @@ pub fn compute_detail_layout(viewport: Rect) -> DetailLayout {
     };
     let primary_button = Rect::from_min_size(pos2(inner_left, btn_top), vec2(primary_w, btn_h));
 
-    // Four compact circular/pill icon buttons next to the primary button.
-    let nominal_icon = 40.0_f32.min(action_h);
+    // Four compact circular/pill icon buttons next to the primary button (>=44px hit target).
+    let nominal_icon = STEAM_MIN_HIT_TARGET.min(action_h);
     let nominal_gap = 10.0_f32.min(inner_w * 0.02);
     let rem_after_primary = (inner_right - primary_button.right()).max(0.0);
     let icons_full_need = nominal_gap + 4.0 * nominal_icon + 3.0 * nominal_gap;
@@ -495,8 +504,13 @@ pub fn compute_detail_layout(viewport: Rect) -> DetailLayout {
     }
 }
 
+fn rect_is_finite(r: Rect) -> bool {
+    r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
+}
+
 fn corner_radius(r: f32) -> CornerRadius {
-    CornerRadius::same(r.clamp(0.0, 255.0) as u8)
+    let clamped = if r.is_finite() { r.round().clamp(0.0, 255.0) as u8 } else { 0 };
+    CornerRadius::same(clamped)
 }
 
 fn paint_clipped_line(
@@ -508,7 +522,7 @@ fn paint_clipped_line(
     color: Color32,
     max_width: f32,
 ) {
-    if max_width < 4.0 || text.is_empty() {
+    if !max_width.is_finite() || max_width < 4.0 || !pos.x.is_finite() || !pos.y.is_finite() || text.is_empty() {
         return;
     }
     let mut job = LayoutJob::simple(text.to_string(), font, color, max_width);
@@ -529,7 +543,7 @@ pub fn paint_detail_action_bar(
     focused_action: Option<DetailActionFocus>,
 ) {
     let strip = layout.action_meta_strip;
-    if strip.width() <= 0.5 || strip.height() <= 0.5 {
+    if !rect_is_finite(strip) || strip.width() <= 0.5 || strip.height() <= 0.5 {
         return;
     }
 
@@ -591,10 +605,17 @@ pub fn paint_detail_action_bar(
         }
         let is_focused = focused_action == Some(focus_kind);
         let bg = if is_focused { STEAM_ICON_BTN_FOCUS_BG } else { STEAM_ICON_BTN_BG };
+        let fg = if is_focused && focus_kind == DetailActionFocus::Favorite && !spec.is_favorite {
+            STEAM_TEXT_PRIMARY
+        } else {
+            fg
+        };
         let r = corner_radius(rect.height() * 0.5);
         painter.rect_filled(rect, r, bg);
         if is_focused {
             painter.rect_stroke(rect, r, Stroke::new(2.0, STEAM_TEXT_PRIMARY), StrokeKind::Inside);
+        } else {
+            painter.rect_stroke(rect, r, Stroke::new(1.0, STEAM_BORDER), StrokeKind::Inside);
         }
         let font_size = (rect.height() * 0.45).clamp(10.0, 18.0);
         painter.text(rect.center(), Align2::CENTER_CENTER, glyph, w::font(font_size), fg);
@@ -663,7 +684,7 @@ pub fn paint_detail_metadata_strip(
     }
 }
 
-/// Paint the 40px SteamOS Game Detail sub-tab bar with active `#ffffff` underline.
+/// Paint the 44px SteamOS Game Detail sub-tab bar with active `#ffffff` underline.
 pub fn paint_detail_subtabs(
     painter: &Painter,
     layout: &DetailLayout,
@@ -672,7 +693,7 @@ pub fn paint_detail_subtabs(
     focused_tab: Option<GameDetailSubTab>,
 ) {
     let bar = layout.subtab_bar;
-    if bar.width() <= 0.5 || bar.height() <= 0.5 {
+    if !rect_is_finite(bar) || bar.width() <= 0.5 || bar.height() <= 0.5 {
         return;
     }
 
@@ -789,12 +810,13 @@ pub fn paint_achievement_progress_card(
         inner.width() * 0.40,
     );
 
-    // Progress bar track + fill.
+    // Progress bar track + fill (recessed #141a21 well inside #23262e card).
     let bar_h = 8.0_f32.min((inner.height() * 0.22).max(2.0));
     let bar_top = (header_y + 16.0).min((inner.bottom() - bar_h).max(inner.top()));
     let bar_rect = Rect::from_min_size(pos2(inner.left(), bar_top), vec2(inner.width(), bar_h));
     let bar_r = corner_radius(bar_h * 0.5);
-    painter.rect_filled(bar_rect, bar_r, STEAM_ICON_BTN_BG);
+    painter.rect_filled(bar_rect, bar_r, STEAM_STRIP_BG);
+    painter.rect_stroke(bar_rect, bar_r, Stroke::new(1.0, STEAM_BORDER), StrokeKind::Inside);
 
     let frac = progress.fraction();
     if frac > 0.0 {
@@ -1155,5 +1177,77 @@ mod tests {
         assert_eq!(STEAM_PLAY_GREEN, Color32::from_rgb(0x59, 0xbf, 0x40));
         assert_eq!(STEAM_ACTION_BLUE, Color32::from_rgb(0x1a, 0x9f, 0xff));
         assert_eq!(STEAM_TEXT_PRIMARY, Color32::WHITE);
+    }
+
+    fn wcag_contrast(a: Color32, b: Color32) -> f32 {
+        fn lum(c: Color32) -> f32 {
+            fn ch(v: u8) -> f32 {
+                let s = v as f32 / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            }
+            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+        }
+        let (la, lb) = (lum(a), lum(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn detail_primary_cta_and_badges_meet_wcag_aa_contrast() {
+        for kind in PrimaryActionKind::ALL {
+            let ratio = wcag_contrast(kind.fill_color(), kind.text_color());
+            assert!(
+                ratio >= 4.5,
+                "{kind:?} CTA contrast {ratio:.2}:1 must meet WCAG AA (>= 4.5:1)"
+            );
+        }
+        for cloud in CloudBadgeState::ALL {
+            let ratio = wcag_contrast(STEAM_STRIP_BG, cloud.color());
+            assert!(
+                ratio >= 4.5,
+                "CloudBadgeState::{cloud:?} contrast {ratio:.2}:1 on strip bg must meet WCAG AA"
+            );
+        }
+        for compat in CompatBadgeKind::ALL {
+            let ratio = wcag_contrast(STEAM_STRIP_BG, compat.color());
+            assert!(
+                ratio >= 4.5,
+                "CompatBadgeKind::{compat:?} contrast {ratio:.2}:1 on strip bg must meet WCAG AA"
+            );
+        }
+        assert!(wcag_contrast(STEAM_STRIP_BG, STEAM_TEXT_MUTED) >= 4.5);
+        assert!(wcag_contrast(STEAM_CARD_BG, STEAM_TEXT_MUTED) >= 4.5);
+    }
+
+    #[test]
+    fn detail_hit_targets_meet_44px_on_standard_viewports_and_guard_non_finite() {
+        for vp in [
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0)),
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)),
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)),
+        ] {
+            let layout = compute_detail_layout(vp);
+            assert!(layout.primary_button.height() >= STEAM_MIN_HIT_TARGET);
+            assert!(layout.subtab_bar.height() >= STEAM_MIN_HIT_TARGET);
+            for (i, icon) in layout.icon_buttons.iter().enumerate() {
+                assert!(
+                    icon.width() >= STEAM_MIN_HIT_TARGET && icon.height() >= STEAM_MIN_HIT_TARGET,
+                    "icon_buttons[{i}] ({icon:?}) must be >= 44x44px"
+                );
+            }
+        }
+
+        for bad_vp in [
+            Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(1280.0, 800.0)),
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(f32::INFINITY, 800.0)),
+            Rect::from_min_size(pos2(0.0, f32::NEG_INFINITY), vec2(1280.0, 800.0)),
+        ] {
+            let layout = compute_detail_layout(bad_vp);
+            assert!(rect_is_finite(layout.viewport));
+            assert!(rect_is_finite(layout.primary_button));
+            assert_layout_invariants(&layout);
+        }
+        assert_eq!(corner_radius(f32::NAN), CornerRadius::ZERO);
+        assert_eq!(corner_radius(f32::INFINITY), CornerRadius::ZERO);
     }
 }
