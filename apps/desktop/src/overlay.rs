@@ -1264,7 +1264,7 @@ impl Overlay {
                     Ok(false)
                 }
                 Err(err) => {
-                    self.recording_status = Some((t!("Recording backend unavailable on this device").into(), true));
+                    self.recording_status = Some((err.into(), true));
                     Err(err)
                 }
             }
@@ -1276,7 +1276,7 @@ impl Overlay {
                     Ok(true)
                 }
                 Err(err) => {
-                    self.recording_status = Some((t!("Recording backend unavailable on this device").into(), true));
+                    self.recording_status = Some((err.into(), true));
                     Err(err)
                 }
             }
@@ -1294,7 +1294,7 @@ impl Overlay {
                 Ok(path)
             }
             Err(err) => {
-                self.recording_status = Some((t!("Recording backend unavailable on this device").into(), true));
+                self.recording_status = Some((err.into(), true));
                 Err(err)
             }
         }
@@ -3906,12 +3906,14 @@ fn timer_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
 
 fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, active: bool, steam_skin: bool) {
     use crate::bigpicture::system::recording::{RecordingManager, RecordingState};
-    let (is_recording, unavailable) = {
+    let state = {
         let rec = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-        (
-            rec.is_recording(),
-            matches!(rec.state(), RecordingState::Unavailable { .. }),
-        )
+        rec.state()
+    };
+    let is_recording = matches!(state, RecordingState::Recording { .. });
+    let unavailable_reason = match state {
+        RecordingState::Unavailable { reason } => Some(reason),
+        _ => None,
     };
     if !active || (!app.overlay.recording_toolbar_open && !is_recording) {
         return;
@@ -3948,12 +3950,8 @@ fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, ac
                             w::pill(ui, &badge, t.danger, t.danger.gamma_multiply(0.18));
                         }
 
-                        if unavailable {
-                            ui.label(w::text(
-                                t!("Recording backend unavailable on this device"),
-                                12.5,
-                                t.text_dim,
-                            ));
+                        if let Some(reason) = unavailable_reason {
+                            ui.label(w::text(reason, 12.5, t.text_dim));
                         } else {
                             let rec_label = if is_recording {
                                 t!("Stop recording")
