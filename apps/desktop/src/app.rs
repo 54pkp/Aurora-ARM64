@@ -2902,6 +2902,7 @@ impl SteamApp {
     fn steam_handoff_notice(&mut self, ctx: &egui::Context, input: handoff::Input) {
         use i18n::t;
         use ui::widgets as w;
+        let steam_modal = use_steam_modal(self.bigpicture.active, ctx);
         let Some(notice) = self.steam_handoffs.front_mut() else { return };
         let SteamHandoffNotice { app_id, request_id, .. } = *notice;
         let title = self.state.app_name(app_id).filter(|s| !s.is_empty()).map(|s| s.to_string())
@@ -2918,27 +2919,54 @@ impl SteamApp {
         } else {
             t!("{game} uses {system}. Its current launch method requires the official Steam client.", game = title, system = notice.reason)
         };
-        let theme = &self.prefs.theme;
-        let modal = w::modal(ctx, egui::Id::unique(("confirm-steam-handoff", exit, request_id))).show(ctx, |ui| {
-            ui.set_width(480.0);
-            let heading = if exit { t!("Exit the official Steam client?") } else { t!("Open the official Steam client?") };
-            ui.label(w::text_bold(heading, 20.0, theme.text));
-            ui.add_space(10.0);
-            ui.add(egui::Label::new(w::text(message, 16.0, theme.text_dim)).wrap());
-            if !exit {
-                ui.add_space(8.0);
-                ui.add(egui::Label::new(w::text(t!("Steam may show its window and sync cloud saves. Approval applies only to this launch."), 14.0, theme.text_dim)).wrap());
-            }
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                let cancel = if exit { t!("Keep Steam open") } else { t!("Cancel") };
-                let action = if exit { t!("Checked, exit Steam") } else { t!("Open Steam this time") };
-                let back = w::button(ui, theme, None, cancel, w::Kind::Secondary, w::Size::Md);
-                let open = w::button(ui, theme, None, action, w::Kind::Primary, w::Size::Md);
-                (back, open)
-            }).inner
-        });
-        let Some(allow) = notice.consent.decide_for_request(request_id, input, &modal, theme.accent) else { return };
+        let modal_id = egui::Id::unique(("confirm-steam-handoff", exit, request_id));
+        let (modal, focus_accent) = if steam_modal {
+            let pal = crate::bigpicture::steam_skin_modals::SteamModalPalette::steam_deck();
+            let steam_theme = steam_modal_theme(&self.prefs.theme, &pal);
+            let modal = steam_notice_modal(modal_id, &pal).show(ctx, |ui| {
+                ui.set_width(480.0);
+                let heading = if exit { t!("Exit the official Steam client?") } else { t!("Open the official Steam client?") };
+                ui.label(w::text_bold(heading, 20.0, pal.header_text));
+                ui.add_space(10.0);
+                ui.add(egui::Label::new(w::text(message, 16.0, pal.body_text)).wrap());
+                if !exit {
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(w::text(t!("Steam may show its window and sync cloud saves. Approval applies only to this launch."), 14.0, pal.body_text)).wrap());
+                }
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let cancel = if exit { t!("Keep Steam open") } else { t!("Cancel") };
+                    let action = if exit { t!("Checked, exit Steam") } else { t!("Open Steam this time") };
+                    let back = w::button(ui, &steam_theme, None, cancel, w::Kind::Secondary, w::Size::Md);
+                    let open = w::button(ui, &steam_theme, None, action, w::Kind::Primary, w::Size::Md);
+                    (back, open)
+                }).inner
+            });
+            (modal, pal.button_focused_fill)
+        } else {
+            let theme = &self.prefs.theme;
+            let modal = w::modal(ctx, modal_id).show(ctx, |ui| {
+                ui.set_width(480.0);
+                let heading = if exit { t!("Exit the official Steam client?") } else { t!("Open the official Steam client?") };
+                ui.label(w::text_bold(heading, 20.0, theme.text));
+                ui.add_space(10.0);
+                ui.add(egui::Label::new(w::text(message, 16.0, theme.text_dim)).wrap());
+                if !exit {
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(w::text(t!("Steam may show its window and sync cloud saves. Approval applies only to this launch."), 14.0, theme.text_dim)).wrap());
+                }
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let cancel = if exit { t!("Keep Steam open") } else { t!("Cancel") };
+                    let action = if exit { t!("Checked, exit Steam") } else { t!("Open Steam this time") };
+                    let back = w::button(ui, theme, None, cancel, w::Kind::Secondary, w::Size::Md);
+                    let open = w::button(ui, theme, None, action, w::Kind::Primary, w::Size::Md);
+                    (back, open)
+                }).inner
+            });
+            (modal, theme.accent)
+        };
+        let Some(allow) = notice.consent.decide_for_request(request_id, input, &modal, focus_accent) else { return };
         let notice = self.steam_handoffs.pop_front().unwrap();
         self.resolve_steam_handoff(notice, allow);
         ctx.request_repaint();
@@ -2969,33 +2997,61 @@ impl SteamApp {
         use i18n::t;
         use ui::{icons, widgets as w};
 
+        let steam_modal = use_steam_modal(self.bigpicture.active, ctx);
         let Some(notice) = self.anti_cheat_notices.front() else { return };
         let app_id = notice.app_id;
         let name = self.state.app_name(app_id).unwrap_or_default();
-        let theme = &self.prefs.theme;
+        let modal_id = egui::Id::unique(("anti-cheat-launch", app_id));
         let mut play = false;
         let mut cancel = false;
-        let modal = w::modal(ctx, egui::Id::unique(("anti-cheat-launch", app_id))).show(ctx, |ui| {
-            ui.set_width(480.0);
-            ui.label(w::text(icons::WARNING, 28.0, theme.danger));
-            ui.label(w::text_bold(t!("Play anti-cheat games at your own risk"), 20.0, theme.text));
-            ui.add_space(6.0);
-            for text in [
-                t!("{name} uses anti-cheat. Aurora will start it through the windowless Steam host.", name = name).to_string(),
-                t!("The anti-cheat may see this as an unsupported setup. That can mean a kick, a game ban or a Steam (VAC) ban on your account, and bans are usually permanent.").to_string(),
-                t!("Some games won't start, or can't go online, without the official client.").to_string(),
-            ] {
-                ui.add(egui::Label::new(w::text(text, 14.0, theme.text_dim)).wrap());
+        let modal = if steam_modal {
+            let pal = crate::bigpicture::steam_skin_modals::SteamModalPalette::steam_deck();
+            let steam_theme = steam_modal_theme(&self.prefs.theme, &pal);
+            steam_notice_modal(modal_id, &pal).show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(w::text(icons::WARNING, 28.0, pal.destructive_accent));
+                ui.label(w::text_bold(t!("Play anti-cheat games at your own risk"), 20.0, pal.header_text));
                 ui.add_space(6.0);
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let button = w::button(ui, theme, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
-                w::autofocus(&button, true);
-                cancel = button.clicked();
-                play = w::button(ui, theme, Some(icons::PLAY), t!("Continue"), w::Kind::Danger, w::Size::Md).clicked();
-            });
-        });
+                for text in [
+                    t!("{name} uses anti-cheat. Aurora will start it through the windowless Steam host.", name = name).to_string(),
+                    t!("The anti-cheat may see this as an unsupported setup. That can mean a kick, a game ban or a Steam (VAC) ban on your account, and bans are usually permanent.").to_string(),
+                    t!("Some games won't start, or can't go online, without the official client.").to_string(),
+                ] {
+                    ui.add(egui::Label::new(w::text(text, 14.0, pal.body_text)).wrap());
+                    ui.add_space(6.0);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let button = w::button(ui, &steam_theme, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
+                    w::autofocus(&button, true);
+                    cancel = button.clicked();
+                    play = w::button(ui, &steam_theme, Some(icons::PLAY), t!("Continue"), w::Kind::Danger, w::Size::Md).clicked();
+                });
+            })
+        } else {
+            let theme = &self.prefs.theme;
+            w::modal(ctx, modal_id).show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(w::text(icons::WARNING, 28.0, theme.danger));
+                ui.label(w::text_bold(t!("Play anti-cheat games at your own risk"), 20.0, theme.text));
+                ui.add_space(6.0);
+                for text in [
+                    t!("{name} uses anti-cheat. Aurora will start it through the windowless Steam host.", name = name).to_string(),
+                    t!("The anti-cheat may see this as an unsupported setup. That can mean a kick, a game ban or a Steam (VAC) ban on your account, and bans are usually permanent.").to_string(),
+                    t!("Some games won't start, or can't go online, without the official client.").to_string(),
+                ] {
+                    ui.add(egui::Label::new(w::text(text, 14.0, theme.text_dim)).wrap());
+                    ui.add_space(6.0);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let button = w::button(ui, theme, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
+                    w::autofocus(&button, true);
+                    cancel = button.clicked();
+                    play = w::button(ui, theme, Some(icons::PLAY), t!("Continue"), w::Kind::Danger, w::Size::Md).clicked();
+                });
+            })
+        };
         if !play && !cancel && !modal.should_close() {
             return;
         }
@@ -5254,6 +5310,34 @@ mod web_fallback_tests {
     }
 }
 
+fn use_steam_modal(bigpicture_active: bool, ctx: &egui::Context) -> bool {
+    bigpicture_active && crate::bigpicture::is_steam_skin_ctx(ctx)
+}
+
+fn steam_modal_theme(
+    base: &ui::Theme,
+    pal: &crate::bigpicture::steam_skin_modals::SteamModalPalette,
+) -> ui::Theme {
+    let mut theme = crate::bigpicture::steam_skin_modals::steam_surface_theme(base);
+    theme.surface = pal.button_fill;
+    theme.raised = pal.button_fill;
+    theme.chrome = pal.button_fill;
+    theme
+}
+
+fn steam_notice_modal(
+    id: egui::Id,
+    pal: &crate::bigpicture::steam_skin_modals::SteamModalPalette,
+) -> egui::Modal {
+    egui::Modal::new(id).backdrop_color(pal.backdrop).frame(
+        egui::Frame::new()
+            .fill(pal.card_surface)
+            .stroke(egui::Stroke::new(1.0, pal.card_border))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(24)),
+    )
+}
+
 #[cfg(test)]
 mod steam_handoff_fallback_tests {
     use super::{Prefs, SteamHandoffTracker};
@@ -5476,5 +5560,65 @@ mod steam_handoff_fallback_tests {
             PendingPolicySleepStep::Clear
         );
         assert!(!super::compute_manual_sleep_releasing(&stale_dropped, false, false));
+    }
+
+    #[test]
+    fn steam_modal_gating_requires_bigpicture_and_steam_skin() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+        let ctx = egui::Context::default();
+        let skin_key = egui::Id::unique("aurora_active_skin");
+
+        // Fresh context (no active skin stored) defaults to AuroraDefault.
+        assert!(!super::use_steam_modal(true, &ctx));
+        assert!(!super::use_steam_modal(false, &ctx));
+
+        // Explicit AuroraDefault never activates SteamGameMode modal styling.
+        ctx.data_mut(|d| d.insert_temp(skin_key, ActiveSkin::AuroraDefault));
+        assert!(!super::use_steam_modal(true, &ctx));
+        assert!(!super::use_steam_modal(false, &ctx));
+
+        // SteamGameMode activates strictly while Big Picture is active; Desktop Mode
+        // (!bigpicture.active) must never render SteamOS chrome even if temp key persists.
+        ctx.data_mut(|d| d.insert_temp(skin_key, ActiveSkin::SteamGameMode));
+        assert!(super::use_steam_modal(true, &ctx));
+        assert!(!super::use_steam_modal(false, &ctx));
+    }
+
+    #[test]
+    fn steam_modal_theme_uses_steam_palette_and_preserves_aurora_default() {
+        use crate::bigpicture::steam_skin_modals::SteamModalPalette;
+
+        let base = ui::Theme::daylight();
+        let snapshot = base.clone();
+        let pal = SteamModalPalette::steam_deck();
+        let steam = super::steam_modal_theme(&base, &pal);
+
+        // Base AuroraDefault theme is never mutated.
+        assert_eq!(base, snapshot);
+        assert!(!base.dark);
+
+        // Steam modal theme uses SteamModalPalette tokens and distinguishes Secondary
+        // button fill from the `#23262e` card surface.
+        assert!(steam.dark);
+        assert_eq!(steam.surface, pal.button_fill);
+        assert_eq!(steam.raised, pal.button_fill);
+        assert_eq!(steam.chrome, pal.button_fill);
+        assert_ne!(steam.surface, pal.card_surface);
+        assert_eq!(steam.text, pal.header_text);
+        assert_eq!(steam.text_dim, pal.body_text);
+        assert_eq!(steam.accent, pal.accent_blue);
+        assert_eq!(steam.danger, pal.destructive_accent);
+
+        // SteamOS notice modal shell builds and renders cleanly.
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |_| {
+            let _ = super::steam_notice_modal(egui::Id::unique("test-steam-notice-modal"), &pal)
+                .show(&ctx, |ui| {
+                    ui.label("notice");
+                });
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
     }
 }

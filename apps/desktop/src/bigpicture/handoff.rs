@@ -110,6 +110,14 @@ pub(crate) fn focused(ctx: &Context) -> bool {
     })
 }
 
+fn focus_ring_style(steam_skin: bool) -> (f32, f32, f32) {
+    if steam_skin {
+        (3.0, 4.0, 2.5)
+    } else {
+        (3.0, 6.0, 2.0)
+    }
+}
+
 impl Consent {
     /// Single-use per-`request_id` wrapper around [`Self::decide`]. Once a
     /// `request_id` has been resolved (approved or cancelled), duplicate `A` /
@@ -181,8 +189,12 @@ impl Consent {
         if first_pass && (!ready || lost || input.next.is_some()) {
             button.request_focus();
         }
+        let (expand, radius, width) = focus_ring_style(super::is_steam_skin_ctx(ctx));
         ctx.layer_painter(button.layer_id).rect_stroke(
-            button.rect.expand(3.), 6., egui::Stroke::new(2., accent), egui::StrokeKind::Outside,
+            button.rect.expand(expand),
+            radius,
+            egui::Stroke::new(width, accent),
+            egui::StrokeKind::Outside,
         );
         if !first_pass {
             return None;
@@ -350,5 +362,69 @@ mod tests {
         assert_eq!(run(77, Input::take(&mut bp)), None);
         bp.queued.push(Press::B);
         assert_eq!(run(77, Input::take(&mut bp)), None);
+    }
+
+    #[test]
+    fn steam_game_mode_skin_preserves_default_cancel_and_single_use_consent_invariants() {
+        use super::super::steam_skin_switch::ActiveSkin;
+
+        assert_eq!(focus_ring_style(false), (3.0, 6.0, 2.0));
+        assert_eq!(focus_ring_style(true), (3.0, 4.0, 2.5));
+
+        let ctx = Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("aurora_active_skin"),
+                ActiveSkin::SteamGameMode,
+            );
+        });
+        assert!(super::super::is_steam_skin_ctx(&ctx));
+
+        let run = |gate: &mut Consent, request_id: u64, input: Input| {
+            let mut decision = None;
+            let mut input = input;
+            ctx.run_ui(Default::default(), |_| {
+                let modal = egui::Modal::new(egui::Id::unique(("switch-steam-skin", request_id)))
+                    .show(&ctx, |ui| (ui.button("cancel"), ui.button("open")));
+                decision = decision.or_else(|| {
+                    gate.decide_for_request(
+                        request_id,
+                        std::mem::take(&mut input),
+                        &modal,
+                        Color32::WHITE,
+                    )
+                });
+            })
+            .textures_delta
+            .clear();
+            decision
+        };
+
+        // First A defaults strictly to Cancel (Some(false)) under SteamGameMode.
+        let mut cancel_gate = Consent::default();
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        for _ in 0..3 {
+            assert_eq!(run(&mut cancel_gate, 91, Input::default()), None);
+        }
+        bp.queued.push(Press::A);
+        assert_eq!(run(&mut cancel_gate, 91, Input::take(&mut bp)), Some(false));
+
+        // Explicit Right + fresh A tap approves once, and duplicate tap is ignored.
+        let mut approve_gate = Consent::default();
+        for _ in 0..3 {
+            assert_eq!(run(&mut approve_gate, 92, Input::default()), None);
+        }
+        bp.queued.push(Press::Move(Dir::Right));
+        assert_eq!(run(&mut approve_gate, 92, Input::take(&mut bp)), None);
+        let start = Instant::now();
+        bp.queued.push(Press::A);
+        assert_eq!(run(&mut approve_gate, 92, Input::take(&mut bp)), None);
+        bp.handoff_tap = Some(start);
+        assert_eq!(run(&mut approve_gate, 92, Input::take(&mut bp)), Some(true));
+
+        bp.queued.push(Press::A);
+        bp.handoff_tap = Some(Instant::now());
+        assert_eq!(run(&mut approve_gate, 92, Input::take(&mut bp)), None);
     }
 }
