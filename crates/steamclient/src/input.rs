@@ -17,7 +17,9 @@ use crate::pads::{Pad, SteamInputPad};
 use crate::pads_shm::{self, PadCalibration};
 use crate::protocol::{Reply, Request};
 use vdf::controller::{Control, LayoutDocument, Output};
-use crate::state::{Bytes, lock};
+#[cfg(windows)]
+use crate::state::Bytes;
+use crate::state::lock;
 use crate::vt::Fp;
 use std::collections::HashMap;
 use std::ffi::c_char;
@@ -825,8 +827,7 @@ extern "C" fn analog_handle(_t: This, name: *const c_char) -> u64 {
     intern(&mut st().actions, &n)
 }
 
-/// InputDigitalActionData_t: bState, bActive.
-extern "C" fn digital_data(_t: This, ret: *mut u8, handle: u64, action: u64) -> *mut u8 {
+fn read_digital_data(handle: u64, action: u64) -> (bool, bool) {
     let mut s = st();
     let name = s.actions.get(action.saturating_sub(1) as usize).cloned().unwrap_or_default();
     let (mut state, mut active) = (false, false);
@@ -842,35 +843,59 @@ extern "C" fn digital_data(_t: This, ret: *mut u8, handle: u64, action: u64) -> 
             }
         }
     }
+    (state, active)
+}
+
+/// InputDigitalActionData_t: bState, bActive.
+#[cfg(windows)]
+extern "C" fn digital_data(_t: This, ret: *mut u8, handle: u64, action: u64) -> *mut u8 {
+    let (state, active) = read_digital_data(handle, action);
     if !ret.is_null() {
         unsafe { ret.copy_from_nonoverlapping([state as u8, active as u8].as_ptr(), 2) };
     }
     ret
 }
 
-/// InputAnalogActionData_t: eMode, x, y, bActive.
-extern "C" fn analog_data(_t: This, ret: *mut u8, handle: u64, action: u64) -> *mut u8 {
+/// InputDigitalActionData_t: bState, bActive.
+#[cfg(unix)]
+extern "C" fn digital_data(_t: This, handle: u64, action: u64) -> crate::vt::DigitalActionData {
+    let (state, active) = read_digital_data(handle, action);
+    crate::vt::DigitalActionData { state: state as u8, active: active as u8 }
+}
+
+fn read_analog_data(handle: u64, action: u64) -> Option<(i32, f32, f32)> {
     let mut s = st();
     let name = s.actions.get(action.saturating_sub(1) as usize).cloned().unwrap_or_default();
+    let (pad, calibrated, cal, set, layers) = context(&mut s, handle)?;
+    let bind = active_bindings(&s)?;
+    // The strongest source wins when several drive the action.
+    bind.active(&set, &layers)
+        .into_iter()
+        .filter(|(_, g)| g.analog.contains(&name))
+        .map(|(src, g)| analog_value(&pad, src, &g.mode, &cal, calibrated))
+        .max_by(|a, b| (a.1.abs() + a.2.abs()).total_cmp(&(b.1.abs() + b.2.abs())))
+}
+
+/// InputAnalogActionData_t: eMode, x, y, bActive.
+#[cfg(windows)]
+extern "C" fn analog_data(_t: This, ret: *mut u8, handle: u64, action: u64) -> *mut u8 {
     let mut b = Bytes::new(16);
-    if let Some((pad, calibrated, cal, set, layers)) = context(&mut s, handle) {
-        if let Some(bind) = active_bindings(&s) {
-            // The strongest source wins when several drive the action.
-            let best = bind
-                .active(&set, &layers)
-                .into_iter()
-                .filter(|(_, g)| g.analog.contains(&name))
-                .map(|(src, g)| analog_value(&pad, src, &g.mode, &cal, calibrated))
-                .max_by(|a, b| (a.1.abs() + a.2.abs()).total_cmp(&(b.1.abs() + b.2.abs())));
-            if let Some((mode, x, y)) = best {
-                b.i32(0, mode).u32(4, x.to_bits()).u32(8, y.to_bits()).u8(12, 1);
-            }
-        }
+    if let Some((mode, x, y)) = read_analog_data(handle, action) {
+        b.i32(0, mode).u32(4, x.to_bits()).u32(8, y.to_bits()).u8(12, 1);
     }
     if !ret.is_null() {
         unsafe { ret.copy_from_nonoverlapping(b.0.as_ptr(), 16) };
     }
     ret
+}
+
+/// InputAnalogActionData_t: eMode, x, y, bActive.
+#[cfg(unix)]
+extern "C" fn analog_data(_t: This, handle: u64, action: u64) -> crate::vt::AnalogActionData {
+    match read_analog_data(handle, action) {
+        Some((mode, x, y)) => crate::vt::AnalogActionData { mode, x, y, active: 1, _pad: [0; 3] },
+        None => crate::vt::AnalogActionData::default(),
+    }
 }
 
 /// Origins bound to an action in a set (at most 8, like k_unMaxOrigins).
@@ -925,26 +950,42 @@ extern "C" fn vibrate(_t: This, handle: u64, left: u16, right: u16) {
     }
 }
 
+fn read_motion_data(handle: u64) -> [f32; 10] {
+    // Identity orientation quaternion (0, 0, 0, 1).
+    let mut out = [0.0f32; 10];
+    out[3] = 1.0;
+    if let Some(slot) = current_slot(handle)
+        && let Some((accel, gyro)) = crate::pads::motion(slot)
+    {
+        const G: f32 = 9.80665;
+        out[4] = accel[0] / G;
+        out[5] = accel[1] / G;
+        out[6] = accel[2] / G;
+        out[7] = gyro[0].to_degrees();
+        out[8] = gyro[1].to_degrees();
+        out[9] = gyro[2].to_degrees();
+    }
+    out
+}
+
 /// InputMotionData_t (40 bytes): rotQuat (xyzw), posAccel (xyz in G), rotVel (xyz in deg/s).
+#[cfg(windows)]
 extern "C" fn motion_data(_t: This, ret: *mut u8, handle: u64) -> *mut u8 {
     if !ret.is_null() {
+        let vals = read_motion_data(handle);
         let mut b = Bytes::new(40);
-        // Identity orientation quaternion (0, 0, 0, 1).
-        b.u32(12, 1.0f32.to_bits());
-        if let Some(slot) = current_slot(handle)
-            && let Some((accel, gyro)) = crate::pads::motion(slot)
-        {
-            const G: f32 = 9.80665;
-            b.u32(16, (accel[0] / G).to_bits());
-            b.u32(20, (accel[1] / G).to_bits());
-            b.u32(24, (accel[2] / G).to_bits());
-            b.u32(28, gyro[0].to_degrees().to_bits());
-            b.u32(32, gyro[1].to_degrees().to_bits());
-            b.u32(36, gyro[2].to_degrees().to_bits());
+        for (i, v) in vals.into_iter().enumerate() {
+            b.u32(i * 4, v.to_bits());
         }
         unsafe { std::ptr::copy_nonoverlapping(b.0.as_ptr(), ret, 40) };
     }
     ret
+}
+
+/// InputMotionData_t (40 bytes): rotQuat (xyzw), posAccel (xyz in G), rotVel (xyz in deg/s).
+#[cfg(unix)]
+extern "C" fn motion_data(_t: This, handle: u64) -> crate::vt::MotionData {
+    crate::vt::MotionData(read_motion_data(handle))
 }
 
 fn family_input_type(family: u8) -> i32 {

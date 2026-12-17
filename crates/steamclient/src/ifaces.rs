@@ -290,9 +290,15 @@ pub fn interface(version: *const c_char) -> *mut c_void {
 
 // ------------------------------------------------------------- ISteamUser
 
+#[cfg(windows)]
 extern "C" fn u_steam_id(_t: This, ret: *mut u64) -> *mut u64 {
     put(ret, lock().me());
     ret
+}
+
+#[cfg(unix)]
+extern "C" fn u_steam_id(_t: This) -> crate::vt::CSteamID {
+    crate::vt::CSteamID(lock().me())
 }
 /// Translate a Linux POSIX `/...` path to a Wine `Z:\...` path and normalize
 /// `/` separators on Windows drive-letter paths.
@@ -1344,10 +1350,17 @@ fn friends_matching(g: &Global, flags: i32) -> Vec<u64> {
 extern "C" fn fr_count(_t: This, flags: i32) -> i32 {
     friends_matching(&lock(), flags).len() as i32
 }
+#[cfg(windows)]
 extern "C" fn fr_by_index(_t: This, ret: *mut u64, i: i32, flags: i32) -> *mut u64 {
     let id = friends_matching(&lock(), flags).get(i.max(0) as usize).copied().unwrap_or(0);
     put(ret, id);
     ret
+}
+
+#[cfg(unix)]
+extern "C" fn fr_by_index(_t: This, i: i32, flags: i32) -> crate::vt::CSteamID {
+    let id = friends_matching(&lock(), flags).get(i.max(0) as usize).copied().unwrap_or(0);
+    crate::vt::CSteamID(id)
 }
 extern "C" fn fr_relationship(_t: This, id: u64) -> i32 {
     with_session(|s| s.friends.iter().find(|f| f.steam_id == id).map(|f| f.relationship as i32).unwrap_or(0)).unwrap_or(0)
@@ -2150,6 +2163,7 @@ mod tests {
     #[test]
     fn gamepad_text_input_submit_cancel_utf8_and_floating_callbacks() {
         use std::ffi::CString;
+        let _guard = state::TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let this = std::ptr::null_mut();
 
         // 1. Resolve all SteamUtils capability gates and gamepad text input entry points.
@@ -2324,6 +2338,7 @@ mod tests {
     #[test]
     fn offline_and_failed_store_stats_never_report_synced_to_steam() {
         use crate::protocol::{Achievement, Stat, Stats};
+        let _guard = state::TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let mut g = lock();
         g.queue.clear();

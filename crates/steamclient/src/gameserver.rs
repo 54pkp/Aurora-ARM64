@@ -406,16 +406,23 @@ extern "C" fn b_secure(_t: This) -> bool {
     false
 }
 
+fn current_gs_steam_id() -> u64 {
+    let mut s = gs();
+    if s.steam_id == 0 {
+        s.steam_id = make_anon_gs_id(std::process::id());
+    }
+    s.steam_id
+}
+
+#[cfg(windows)]
 extern "C" fn get_steam_id(_t: This, ret: *mut u64) -> *mut u64 {
-    let id = {
-        let mut s = gs();
-        if s.steam_id == 0 {
-            s.steam_id = make_anon_gs_id(std::process::id());
-        }
-        s.steam_id
-    };
-    put(ret, id);
+    put(ret, current_gs_steam_id());
     ret
+}
+
+#[cfg(unix)]
+extern "C" fn get_steam_id(_t: This) -> crate::vt::CSteamID {
+    crate::vt::CSteamID(current_gs_steam_id())
 }
 
 extern "C" fn was_restart_requested(_t: This) -> bool {
@@ -469,14 +476,26 @@ extern "C" fn set_advertise(_t: This, active: bool) {
     gs().advertise = active;
 }
 
+fn public_ip_bytes() -> [u8; 20] {
+    let mut out = [0u8; 20];
+    out[..4].copy_from_slice(&gs().ip.to_le_bytes());
+    out
+}
+
 /// SteamIPAddress_t (20 bytes): 16-byte union (IPv4 u32 at offset 0) + 4-byte ESteamIPType (0 = IPv4).
+#[cfg(windows)]
 extern "C" fn get_public_ip(_t: This, ret: *mut u8) -> *mut u8 {
     if !ret.is_null() {
-        let mut b = Bytes::new(20);
-        b.u32(0, gs().ip).i32(16, 0);
-        unsafe { std::ptr::copy_nonoverlapping(b.0.as_ptr(), ret, 20) };
+        let bytes = public_ip_bytes();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ret, 20) };
     }
     ret
+}
+
+/// SteamIPAddress_t (20 bytes): 16-byte union (IPv4 u32 at offset 0) + 4-byte ESteamIPType (0 = IPv4).
+#[cfg(unix)]
+extern "C" fn get_public_ip(_t: This) -> crate::vt::SteamIpAddress {
+    crate::vt::SteamIpAddress(public_ip_bytes())
 }
 
 extern "C" fn handle_incoming_packet(_t: This, data: *const u8, len: i32, src_ip: u32, src_port: u16) -> bool {
@@ -507,15 +526,22 @@ extern "C" fn get_next_outgoing_packet(_t: This, out: *mut u8, max_out: i32, net
     n as i32
 }
 
+fn alloc_unauth_user_id() -> u64 {
+    let mut s = gs();
+    let n = s.next_unauth;
+    s.next_unauth = s.next_unauth.wrapping_add(1).max(1);
+    make_unauth_user_id(n)
+}
+
+#[cfg(windows)]
 extern "C" fn create_unauth_user(_t: This, ret: *mut u64) -> *mut u64 {
-    let id = {
-        let mut s = gs();
-        let n = s.next_unauth;
-        s.next_unauth = s.next_unauth.wrapping_add(1).max(1);
-        make_unauth_user_id(n)
-    };
-    put(ret, id);
+    put(ret, alloc_unauth_user_id());
     ret
+}
+
+#[cfg(unix)]
+extern "C" fn create_unauth_user(_t: This) -> crate::vt::CSteamID {
+    crate::vt::CSteamID(alloc_unauth_user_id())
 }
 
 extern "C" fn update_user_data(_t: This, user: u64, name: *const c_char, score: u32) -> bool {

@@ -1,14 +1,17 @@
 //! C++ interface objects: a pointer to a vtable of function pointers, laid
-//! out exactly like the MSVC-compiled Steamworks headers of each version.
+//! out to match the Steamworks headers of each version (MSVC ABI on Windows;
+//! Itanium C++ ABI with header-order overloads and dual D1/D0 destructors on
+//! Unix).
 //!
-//! Layouts come from [`crate::tables`] (method names per slot). Each slot
-//! gets our implementation when there is one, otherwise a stub that returns
-//! zero (false / null / invalid handle), or for methods that return a struct
-//! (CSteamID…) a stub that zeroes the caller's return buffer.
+//! Layouts come from [`crate::tables`] (method names per slot in MSVC order).
+//! On Unix, [`itanium_methods`] transforms each layout to Itanium C++ ABI slot
+//! order. Each slot gets our implementation when there is one, otherwise a stub
+//! that returns zero (false / null / invalid handle), or for methods that
+//! return a struct (CSteamID…) a zeroed struct matching the target ABI.
 //!
-//! 32-bit games call methods with `thiscall`: `this` in ECX, arguments on
-//! the stack, and the method pops them. Our methods are plain C functions
-//! taking `this` first, so on x86 each slot gets a small generated
+//! 32-bit Windows games call methods with `thiscall`: `this` in ECX, arguments
+//! on the stack, and the method pops them. Our methods are plain C functions
+//! taking `this` first, so on 32-bit Windows each slot gets a small generated
 //! trampoline that copies the arguments, calls ours, and pops the exact
 //! number of bytes recorded in [`crate::tables32`].
 
@@ -18,6 +21,48 @@ use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex};
 
 pub type Fp = *const c_void;
+
+/// `CSteamID` (8 bytes) returned by value under SysV AMD64 (`RAX`) and AAPCS64 (`X0`).
+#[cfg(any(unix, test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct CSteamID(pub u64);
+
+/// `InputDigitalActionData_t` (2 bytes) returned by value on Unix.
+#[cfg(any(unix, test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct DigitalActionData {
+    pub state: u8,
+    pub active: u8,
+}
+
+/// `InputAnalogActionData_t` (16 bytes) returned by value on Unix
+/// (`RAX`+`RDX` on SysV AMD64, `X0`+`X1` on AAPCS64).
+#[cfg(any(unix, test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct AnalogActionData {
+    pub mode: i32,
+    pub x: f32,
+    pub y: f32,
+    pub active: u8,
+    pub _pad: [u8; 3],
+}
+
+/// `SteamIPAddress_t` (20 bytes) returned by value on Unix
+/// (hidden return pointer in `RDI` on SysV AMD64, `X8` on AAPCS64).
+#[cfg(any(unix, test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct SteamIpAddress(pub [u8; 20]);
+
+/// `InputMotionData_t` (40 bytes) returned by value on Unix
+/// (hidden return pointer in `RDI` on SysV AMD64, `X8` on AAPCS64).
+#[cfg(any(unix, test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct MotionData(pub [f32; 10]);
 
 /// ISteamClient017 (SDK 1.37–1.41), from the SDK headers, used for the even
 /// older SteamClient014–016 the tables don't have. Only slot positions
@@ -51,13 +96,72 @@ pub fn layout(version: &str) -> Option<(&'static str, &'static [&'static str])> 
     pick.map(|(_, k, m)| (*k, *m))
 }
 
+/// Interface name and slot list ordered for the current target's C++ ABI
+/// (MSVC on Windows, Itanium C++ ABI on Unix).
+pub fn target_layout(version: &str) -> Option<(&'static str, Vec<&'static str>)> {
+    let (kind, methods) = layout(version)?;
+    #[cfg(unix)]
+    let methods = itanium_methods(methods);
+    #[cfg(not(unix))]
+    let methods = methods.to_vec();
+    Some((kind, methods))
+}
+
+/// Transform an MSVC-ordered vtable slot list into Itanium C++ ABI order:
+/// 1. Reverse contiguous MSVC overload runs back to C++ header declaration order.
+/// 2. Expand virtual destructors (`DestructISteamHTMLSurface` and `destructor`)
+///    into two consecutive slots: complete-object (D1) and deleting (D0).
+#[cfg(any(unix, test))]
+pub(crate) fn itanium_methods(methods: &[&'static str]) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(methods.len() + 2);
+    let mut i = 0;
+    while i < methods.len() {
+        let rest = &methods[i..];
+        if rest.starts_with(&["SetPropertyFloat", "SetPropertyInt64", "SetPropertyBool", "SetPropertyString"]) {
+            out.extend_from_slice(&["SetPropertyString", "SetPropertyBool", "SetPropertyInt64", "SetPropertyFloat"]);
+            i += 4;
+        } else if let Some(pair) = match_msvc_overload_pair(rest) {
+            out.push(pair[1]);
+            out.push(pair[0]);
+            i += 2;
+        } else if matches!(methods[i], "DestructISteamHTMLSurface" | "destructor") {
+            out.push(methods[i]);
+            out.push(methods[i]);
+            i += 1;
+        } else {
+            out.push(methods[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(any(unix, test))]
+fn match_msvc_overload_pair(rest: &[&'static str]) -> Option<[&'static str; 2]> {
+    if rest.len() < 2 {
+        return None;
+    }
+    match (rest[0], rest[1]) {
+        ("GetStatFloat", "GetStatInt32")
+        | ("SetStatFloat", "SetStatInt32")
+        | ("GetUserStatFloat", "GetUserStatInt32")
+        | ("SetUserStatFloat", "SetUserStatInt32")
+        | ("GetGlobalStatDouble", "GetGlobalStatInt64")
+        | ("GetGlobalStatHistoryDouble", "GetGlobalStatHistoryInt64")
+        | ("GetAchievementProgressLimitsFloat", "GetAchievementProgressLimitsInt32")
+        | ("CreateQueryAllUGCRequestCursor", "CreateQueryAllUGCRequestPage")
+        | ("CreateQueryAllUGCRequestCursor", "CreateQueryAllUGCRequest") => Some([rest[0], rest[1]]),
+        _ => None,
+    }
+}
+
 /// Stack size not known for a slot.
 pub const UNKNOWN: u16 = 0xFFFF;
 
 /// 32-bit layout: interface name and (method, bytes the method pops) per
 /// slot. Versions the 32-bit tables don't have use the 64-bit slot names
 /// with sizes looked up by method name.
-#[cfg_attr(not(target_arch = "x86"), allow(dead_code))]
+#[cfg_attr(not(all(windows, target_arch = "x86")), allow(dead_code))]
 pub fn layout32(version: &str) -> Option<(&'static str, Vec<(&'static str, u16)>)> {
     use crate::tables32::LAYOUTS32;
     if let Some(&(_, kind, methods)) = LAYOUTS32.iter().chain(crate::tables_old::OLD_LAYOUTS32).find(|(v, _, _)| *v == version) {
@@ -88,7 +192,7 @@ fn client_bytes(kind: &str, name: &str) -> Option<u16> {
     })
 }
 
-#[cfg(target_arch = "x86")]
+#[cfg(all(windows, target_arch = "x86"))]
 mod x86 {
     use super::Fp;
     use std::ffi::c_void;
@@ -236,8 +340,8 @@ pub fn get(version: &str) -> *mut c_void {
     if let Some(&p) = objects.get(version) {
         return p as *mut c_void;
     }
-    #[cfg(not(target_arch = "x86"))]
-    let slots: Vec<Fp> = match layout(version) {
+    #[cfg(not(all(windows, target_arch = "x86")))]
+    let slots: Vec<Fp> = match target_layout(version) {
         Some((kind, methods)) => {
             crate::log!("interface {version} ({kind}, {} methods)", methods.len());
             methods.iter().map(|m| versioned(version, kind, m)).map(|m| crate::ifaces::imp(kind, m).unwrap_or_else(|| stub(kind, m))).collect()
@@ -247,7 +351,7 @@ pub fn get(version: &str) -> *mut c_void {
             return std::ptr::null_mut();
         }
     };
-    #[cfg(target_arch = "x86")]
+    #[cfg(all(windows, target_arch = "x86"))]
     let slots: Vec<Fp> = match layout32(version) {
         Some((kind, methods)) => {
             crate::log!("interface {version} ({kind}, {} methods, 32-bit)", methods.len());
@@ -271,9 +375,9 @@ pub fn get(version: &str) -> *mut c_void {
     };
     // Spare zero slots after the known ones, for methods a newer SDK appended.
     let mut slots = slots;
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(not(all(windows, target_arch = "x86")))]
     slots.extend(std::iter::repeat_n(zero as Fp, 64));
-    #[cfg(target_arch = "x86")]
+    #[cfg(all(windows, target_arch = "x86"))]
     slots.extend(x86::trampolines(&[(zero as Fp, 0, None); 64]));
     let vtable = Box::leak(slots.into_boxed_slice()).as_ptr();
     let obj = Box::leak(Box::new(Object { vtable })) as *mut Object as usize;
@@ -281,13 +385,15 @@ pub fn get(version: &str) -> *mut c_void {
     obj as *mut c_void
 }
 
-/// Methods returning a struct by value get a hidden return pointer (MSVC
-/// does that for every member function returning a class). Size in bytes.
+/// Methods returning a struct by value. On MSVC (Windows) every class return
+/// uses a hidden return pointer right after `this`; on Unix (SysV AMD64 /
+/// AAPCS64) small structs return in registers and large structs (> 16B) use
+/// the platform ABI's indirect return register (`RDI` / `X8`). Size in bytes.
 fn struct_return(kind: &str, name: &str) -> Option<usize> {
     Some(match (kind, name) {
         (_, "GetSteamID" | "GetAppOwner" | "GetFriendByIndex" | "GetClanByIndex" | "GetFriendFromSourceByIndex" | "GetClanOwner"
         | "GetClanOfficerByIndex" | "GetCoplayFriend" | "GetChatMemberByIndex" | "GetLobbyByIndex" | "GetLobbyMemberByIndex"
-        | "GetLobbyOwner" | "GetSessionSteamID") => 8,
+        | "GetLobbyOwner" | "GetSessionSteamID" | "CreateUnauthenticatedUserConnection") => 8,
         ("ISteamGameServer", "GetPublicIP") => 20,
         ("ISteamInput" | "ISteamController", "GetDigitalActionData") => 2,
         ("ISteamInput" | "ISteamController", "GetAnalogActionData") => 16,
@@ -297,15 +403,26 @@ fn struct_return(kind: &str, name: &str) -> Option<usize> {
 }
 
 fn stub(kind: &str, name: &str) -> Fp {
+    #[cfg(windows)]
     match struct_return(kind, name) {
-        Some(2) => sret::<2> as Fp,
-        Some(8) => sret::<8> as Fp,
-        Some(16) => sret::<16> as Fp,
-        Some(20) => sret::<20> as Fp,
-        Some(40) => sret::<40> as Fp,
-        // Plain zero, traced by name when the log is on.
-        _ => crate::trace::stub(kind, name).unwrap_or(zero as Fp),
+        Some(2) => return sret::<2> as Fp,
+        Some(8) => return sret::<8> as Fp,
+        Some(16) => return sret::<16> as Fp,
+        Some(20) => return sret::<20> as Fp,
+        Some(40) => return sret::<40> as Fp,
+        _ => {}
     }
+    #[cfg(unix)]
+    match struct_return(kind, name) {
+        Some(2) => return sret_digital as Fp,
+        Some(8) => return sret_steam_id as Fp,
+        Some(16) => return sret_analog as Fp,
+        Some(20) => return sret_ip as Fp,
+        Some(40) => return sret_motion as Fp,
+        _ => {}
+    }
+    // Plain zero, traced by name when the log is on.
+    crate::trace::stub(kind, name).unwrap_or(zero as Fp)
 }
 
 /// Returns 0 in every register a caller could read the result from.
@@ -313,11 +430,37 @@ pub extern "C" fn zero() -> usize {
     0
 }
 
+#[cfg(windows)]
 extern "C" fn sret<const N: usize>(_this: *mut c_void, ret: *mut u8) -> *mut u8 {
     if !ret.is_null() {
         unsafe { std::ptr::write_bytes(ret, 0, N) };
     }
     ret
+}
+
+#[cfg(unix)]
+extern "C" fn sret_digital(_this: *mut c_void) -> DigitalActionData {
+    DigitalActionData::default()
+}
+
+#[cfg(unix)]
+extern "C" fn sret_steam_id(_this: *mut c_void) -> CSteamID {
+    CSteamID(0)
+}
+
+#[cfg(unix)]
+extern "C" fn sret_analog(_this: *mut c_void) -> AnalogActionData {
+    AnalogActionData::default()
+}
+
+#[cfg(unix)]
+extern "C" fn sret_ip(_this: *mut c_void) -> SteamIpAddress {
+    SteamIpAddress([0; 20])
+}
+
+#[cfg(unix)]
+extern "C" fn sret_motion(_this: *mut c_void) -> MotionData {
+    MotionData([0.0; 10])
 }
 
 #[cfg(test)]
@@ -407,6 +550,185 @@ mod tests {
             for m in *methods {
                 let _ = crate::ifaces::imp(kind, m).unwrap_or_else(|| stub(kind, m));
             }
+        }
+    }
+
+    #[test]
+    fn itanium_transform_reverses_overloads_and_expands_destructors() {
+        // ISteamUserStats: all overload pairs reversed to header declaration order.
+        let (_, msvc_stats) = layout("STEAMUSERSTATS_INTERFACE_VERSION013").unwrap();
+        let it_stats = itanium_methods(msvc_stats);
+        assert_eq!(&it_stats[0..4], &["GetStatInt32", "GetStatFloat", "SetStatInt32", "SetStatFloat"]);
+        let idx = |name: &str| it_stats.iter().position(|&m| m == name).unwrap();
+        assert_eq!(idx("GetUserStatInt32") + 1, idx("GetUserStatFloat"));
+        assert_eq!(idx("GetGlobalStatInt64") + 1, idx("GetGlobalStatDouble"));
+        assert_eq!(idx("GetGlobalStatHistoryInt64") + 1, idx("GetGlobalStatHistoryDouble"));
+        assert_eq!(idx("GetAchievementProgressLimitsInt32") + 1, idx("GetAchievementProgressLimitsFloat"));
+
+        // ISteamGameServerStats: GetUserStat + SetUserStat reversed.
+        let (_, msvc_gs_stats) = layout("SteamGameServerStats001").unwrap();
+        let it_gs_stats = itanium_methods(msvc_gs_stats);
+        let gs_idx = |name: &str| it_gs_stats.iter().position(|&m| m == name).unwrap();
+        assert_eq!(gs_idx("GetUserStatInt32") + 1, gs_idx("GetUserStatFloat"));
+        assert_eq!(gs_idx("SetUserStatInt32") + 1, gs_idx("SetUserStatFloat"));
+
+        // ISteamInventory: 4-way SetProperty overload run reversed to String, Bool, Int64, Float.
+        for ver in ["STEAMINVENTORY_INTERFACE_V002", "STEAMINVENTORY_INTERFACE_V003"] {
+            let (_, msvc_inv) = layout(ver).unwrap();
+            let it_inv = itanium_methods(msvc_inv);
+            let pos = it_inv.iter().position(|&m| m == "SetPropertyString").unwrap();
+            assert_eq!(
+                &it_inv[pos..pos + 4],
+                &["SetPropertyString", "SetPropertyBool", "SetPropertyInt64", "SetPropertyFloat"],
+                "{ver}"
+            );
+        }
+
+        // ISteamUGC: CreateQueryAllUGCRequestPage before CreateQueryAllUGCRequestCursor.
+        let (_, msvc_ugc) = layout("STEAMUGC_INTERFACE_VERSION021").unwrap();
+        let it_ugc = itanium_methods(msvc_ugc);
+        assert_eq!(&it_ugc[1..3], &["CreateQueryAllUGCRequestPage", "CreateQueryAllUGCRequestCursor"]);
+
+        // ISteamHTMLSurface: DestructISteamHTMLSurface expanded to D1 + D0 so Init is at slot 2.
+        for ver in [
+            "STEAMHTMLSURFACE_INTERFACE_VERSION_002",
+            "STEAMHTMLSURFACE_INTERFACE_VERSION_003",
+            "STEAMHTMLSURFACE_INTERFACE_VERSION_004",
+            "STEAMHTMLSURFACE_INTERFACE_VERSION_005",
+        ] {
+            let (_, msvc_html) = layout(ver).unwrap();
+            let it_html = itanium_methods(msvc_html);
+            assert_eq!(it_html.len(), msvc_html.len() + 1, "{ver}");
+            assert_eq!(
+                &it_html[0..3],
+                &["DestructISteamHTMLSurface", "DestructISteamHTMLSurface", "Init"],
+                "{ver}"
+            );
+        }
+
+        // Old layouts with "destructor" slot (tables_old.rs) also expand to D1 + D0.
+        let (_, msvc_html1) = layout("STEAMHTMLSURFACE_INTERFACE_VERSION_001").unwrap();
+        let it_html1 = itanium_methods(msvc_html1);
+        assert_eq!(&it_html1[0..3], &["destructor", "destructor", "Init"]);
+        let (_, msvc_sns6) = layout("SteamNetworkingSockets006").unwrap();
+        let it_sns6 = itanium_methods(msvc_sns6);
+        assert_eq!(it_sns6.len(), msvc_sns6.len() + 1);
+        assert_eq!(&it_sns6[it_sns6.len() - 2..], &["destructor", "destructor"]);
+    }
+
+    #[test]
+    fn target_layout_matches_platform_abi() {
+        let (_, stats) = target_layout("STEAMUSERSTATS_INTERFACE_VERSION013").unwrap();
+        let (_, inv) = target_layout("STEAMINVENTORY_INTERFACE_V003").unwrap();
+        #[cfg(unix)]
+        {
+            assert_eq!(&stats[0..2], &["GetStatInt32", "GetStatFloat"]);
+            assert_eq!(crate::slot_of("STEAMUSERSTATS_INTERFACE_VERSION013", "GetStatInt32"), Some(0));
+            assert_eq!(crate::slot_of("STEAMUSERSTATS_INTERFACE_VERSION013", "GetStatFloat"), Some(1));
+            assert_eq!(crate::slot_of("STEAMHTMLSURFACE_INTERFACE_VERSION_005", "Init"), Some(2));
+            assert_eq!(crate::slot_of("STEAMHTMLSURFACE_INTERFACE_VERSION_001", "Init"), Some(2));
+            let pos = inv.iter().position(|&m| m == "SetPropertyString").unwrap();
+            assert_eq!(
+                &inv[pos..pos + 4],
+                &["SetPropertyString", "SetPropertyBool", "SetPropertyInt64", "SetPropertyFloat"]
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(&stats[0..2], &["GetStatFloat", "GetStatInt32"]);
+            assert_eq!(crate::slot_of("STEAMUSERSTATS_INTERFACE_VERSION013", "GetStatFloat"), Some(0));
+            assert_eq!(crate::slot_of("STEAMUSERSTATS_INTERFACE_VERSION013", "GetStatInt32"), Some(1));
+            assert_eq!(crate::slot_of("STEAMHTMLSURFACE_INTERFACE_VERSION_005", "Init"), Some(1));
+            assert_eq!(crate::slot_of("STEAMHTMLSURFACE_INTERFACE_VERSION_001", "Init"), Some(1));
+            let pos = inv.iter().position(|&m| m == "SetPropertyFloat").unwrap();
+            assert_eq!(
+                &inv[pos..pos + 4],
+                &["SetPropertyFloat", "SetPropertyInt64", "SetPropertyBool", "SetPropertyString"]
+            );
+        }
+    }
+
+    #[test]
+    fn unix_by_value_return_struct_layouts() {
+        use std::mem::{align_of, offset_of, size_of};
+
+        assert_eq!(size_of::<DigitalActionData>(), 2);
+        assert_eq!(align_of::<DigitalActionData>(), 1);
+        assert_eq!(offset_of!(DigitalActionData, state), 0);
+        assert_eq!(offset_of!(DigitalActionData, active), 1);
+        let d = DigitalActionData { state: 1, active: 1 };
+        assert_eq!((d.state, d.active), (1, 1));
+
+        assert_eq!(size_of::<CSteamID>(), 8);
+        assert_eq!(align_of::<CSteamID>(), 8);
+        assert_eq!(CSteamID(76561198012345678).0, 76561198012345678);
+
+        assert_eq!(size_of::<AnalogActionData>(), 16);
+        assert_eq!(align_of::<AnalogActionData>(), 4);
+        assert_eq!(offset_of!(AnalogActionData, mode), 0);
+        assert_eq!(offset_of!(AnalogActionData, x), 4);
+        assert_eq!(offset_of!(AnalogActionData, y), 8);
+        assert_eq!(offset_of!(AnalogActionData, active), 12);
+        assert_eq!(offset_of!(AnalogActionData, _pad), 13);
+        let a = AnalogActionData { mode: 2, x: 0.5, y: -0.25, active: 1, _pad: [0; 3] };
+        assert_eq!((a.mode, a.x, a.y, a.active, a._pad), (2, 0.5, -0.25, 1, [0; 3]));
+
+        assert_eq!(size_of::<SteamIpAddress>(), 20);
+        assert_eq!(align_of::<SteamIpAddress>(), 1);
+        assert_eq!(SteamIpAddress([7; 20]).0[0], 7);
+
+        assert_eq!(size_of::<MotionData>(), 40);
+        assert_eq!(align_of::<MotionData>(), 4);
+        assert_eq!(MotionData([1.0; 10]).0[3], 1.0);
+    }
+
+    #[test]
+    fn steam_user_023_get_steam_id_round_trip() {
+        let _guard = crate::state::TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const EXPECTED_ID: u64 = 76561198012345678;
+
+        struct RestoreSession(Option<crate::protocol::Session>);
+        impl Drop for RestoreSession {
+            fn drop(&mut self) {
+                crate::state::lock().session = self.0.take();
+            }
+        }
+        let prev = crate::state::lock().session.replace(crate::protocol::Session {
+            steam_id: EXPECTED_ID,
+            ..Default::default()
+        });
+        let _restore = RestoreSession(prev);
+
+        let obj = get("SteamUser023");
+        assert!(!obj.is_null());
+        let slot = crate::slot_of("SteamUser023", "GetSteamID").unwrap();
+        assert_eq!(slot, 2);
+        let vtable = unsafe { (*(obj as *const Object)).vtable };
+        let fp = unsafe { *vtable.add(slot) };
+
+        #[cfg(unix)]
+        {
+            type GetSteamIdFn = unsafe extern "C" fn(*mut c_void) -> CSteamID;
+            let f: GetSteamIdFn = unsafe { std::mem::transmute(fp) };
+            assert_eq!(unsafe { f(obj) }, CSteamID(EXPECTED_ID));
+        }
+        #[cfg(all(windows, not(target_arch = "x86")))]
+        {
+            type GetSteamIdFn = unsafe extern "C" fn(*mut c_void, *mut u64) -> *mut u64;
+            let f: GetSteamIdFn = unsafe { std::mem::transmute(fp) };
+            let mut out = 0u64;
+            let ret = unsafe { f(obj, &mut out) };
+            assert_eq!(ret, &mut out as *mut u64);
+            assert_eq!(out, EXPECTED_ID);
+        }
+        #[cfg(all(windows, target_arch = "x86"))]
+        {
+            type GetSteamIdFn = unsafe extern "thiscall" fn(*mut c_void, *mut u64) -> *mut u64;
+            let f: GetSteamIdFn = unsafe { std::mem::transmute(fp) };
+            let mut out = 0u64;
+            let ret = unsafe { f(obj, &mut out) };
+            assert_eq!(ret, &mut out as *mut u64);
+            assert_eq!(out, EXPECTED_ID);
         }
     }
 }

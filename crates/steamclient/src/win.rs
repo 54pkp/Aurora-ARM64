@@ -2,8 +2,10 @@
 
 #![allow(clippy::upper_case_acronyms)]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::ffi::c_void;
+#[cfg(target_os = "linux")]
+use std::ffi::{c_char, c_int};
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -86,7 +88,7 @@ pub fn load_real_steamclient() -> usize {
     0
 }
 
-/// Keep this DLL loaded for good. Old steam_api versions FreeLibrary it when
+/// Keep this DLL/SO loaded for good. Old steam_api versions unload it when
 /// their init fails (or at shutdown) while our threads still run in it, which
 /// crashed the game instead of letting it show its own message.
 #[cfg(windows)]
@@ -97,7 +99,40 @@ pub fn pin_self() {
     unsafe { GetModuleHandleExW(FROM_ADDRESS | PIN, pin_self as *const u16, &mut module) };
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn pin_self() {
+    #[repr(C)]
+    struct DlInfo {
+        dli_fname: *const c_char,
+        _dli_fbase: *mut c_void,
+        _dli_sname: *const c_char,
+        _dli_saddr: *mut c_void,
+    }
+
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    }
+
+    // Linux glibc <bits/dlfcn.h> constants.
+    const RTLD_LAZY: c_int = 1;
+    const RTLD_NOLOAD: c_int = 4;
+    const RTLD_NODELETE: c_int = 0x1000;
+
+    let mut info = DlInfo {
+        dli_fname: std::ptr::null(),
+        _dli_fbase: std::ptr::null_mut(),
+        _dli_sname: std::ptr::null(),
+        _dli_saddr: std::ptr::null_mut(),
+    };
+    let ok = unsafe { dladdr(pin_self as *const () as *const c_void, &mut info) };
+    if ok != 0 && !info.dli_fname.is_null() {
+        let _ = unsafe { dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE) };
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn pin_self() {}
 
 /// File name (no folder, lower case) of the loaded module holding `addr`;
