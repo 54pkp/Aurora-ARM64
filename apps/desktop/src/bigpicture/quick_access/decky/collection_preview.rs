@@ -10,6 +10,10 @@ use std::sync::OnceLock;
 #[allow(dead_code)]
 const MAX_PREVIEW_CANDIDATES: usize = 64;
 #[allow(dead_code)]
+const MAX_PROJECTED_COLLECTIONS: usize = 256;
+#[allow(dead_code)]
+const MAX_COLLECTION_NAME_CHARS: usize = 128;
+#[allow(dead_code)]
 const MAX_CANDIDATE_APPS: usize = 4096;
 #[allow(dead_code)]
 const MAX_CATEGORY_LEN: usize = 64;
@@ -126,15 +130,17 @@ impl Preview {
         }
         let mut visible = BTreeSet::new();
         for app in info.get("apps")?.as_array()? {
-            let id = u32::try_from(app.get("appid")?.as_u64()?).ok()?;
+            let Some(id) = app.get("appid").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()) else {
+                continue;
+            };
             if id == 0
-                || !visible.insert(id)
                 || app.get("hidden").is_some_and(|v| v != false)
                 || app.get("private").is_some_and(|v| v != false)
-                || title(app.get("display_name")?.as_str()?).is_none()
+                || app.get("display_name").and_then(Value::as_str).and_then(title).is_none()
             {
-                return None;
+                continue;
             }
+            visible.insert(id);
         }
         let mut rows = Vec::new();
         let mut seen_ids = BTreeSet::new();
@@ -145,19 +151,28 @@ impl Preview {
             .checked_sub(serde_json::to_vec(&*info).ok()?.len())?;
         remaining = remaining.checked_sub(br#","accountScope":"","collections":[]"#.len() + self.scope.len())?;
         for (id, name, games) in groups {
-            // Shelf::load validates uniqueness, IDs and lengths. Refuse a
-            // partial or duplicate snapshot rather than publish an incomplete group.
-            if title(name)? != name
+            if rows.len() >= MAX_PROJECTED_COLLECTIONS {
+                break;
+            }
+            // Skip invalid, private, oversized, or duplicate single rows rather
+            // than dropping the entire collection projection.
+            if name.chars().count() > MAX_COLLECTION_NAME_CHARS
+                || title(name) != Some(name)
                 || name.split(|c: char| !c.is_ascii_digit()).any(|s| s == owner)
-                || !seen_ids.insert(id)
-                || !seen_names.insert(normalize_collection_name(name))
+                || seen_ids.contains(&id)
                 || games.len() > remaining
                 || !games.is_subset(&visible)
             {
-                return None;
+                continue;
+            }
+            let normalized = normalize_collection_name(name);
+            if normalized.is_empty() || seen_names.contains(&normalized) {
+                continue;
             }
             let row = json!({"id":id.to_string(),"name":name,"appids":games});
             remaining = remaining.checked_sub(serde_json::to_vec(&row).ok()?.len() + usize::from(!rows.is_empty()))?;
+            seen_ids.insert(id);
+            seen_names.insert(normalized);
             rows.push(row);
         }
         info["accountScope"] = Value::String(self.scope);
@@ -344,6 +359,10 @@ impl ManualPreview {
                 skipped_invalid += 1;
                 continue;
             };
+            if clean_name.chars().count() > MAX_COLLECTION_NAME_CHARS {
+                skipped_invalid += 1;
+                continue;
+            }
             if clean_name
                 .split(|c: char| !c.is_ascii_digit())
                 .any(|part| part == owner_str)
@@ -667,46 +686,65 @@ mod tests {
     }
 
     #[test]
-    fn reject_partial_private_or_conflicting_data() {
+    fn skips_invalid_single_entries_while_preserving_valid_collections_and_rejecting_bad_envelopes() {
         let public = BTreeSet::from([1]);
         let hidden = BTreeSet::from([2]);
-        for (name, members) in [("Private", &hidden), ("user@example", &public), ("Shelf 718", &public)] {
-            let mut info = json!({"apps":[{"appid":1,"display_name":"Example"}]});
-            let base = info.clone();
-            let rows = [(0, "OK", &public), (1, name, members)];
-            assert!(view().project(&mut info, rows.into_iter(), MAX_BYTES).is_none());
-            assert_eq!(info, base);
+        let name_128 = "C".repeat(128);
+        let name_129 = "X".repeat(129);
+
+        // Single malformed, private, owner-leaking, or >128-char rows are skipped
+        // without failing the entire projection.
+        for (bad_name, members) in [
+            ("Private", &hidden),
+            ("user@example", &public),
+            ("Shelf 718", &public),
+            (name_129.as_str(), &public),
+        ] {
+            let mut info = json!({
+                "apps": [
+                    {"appid": 1, "display_name": "Example"},
+                    {"appid": 2, "display_name": "Secret", "hidden": true},
+                    {"appid": 3, "display_name": ""}
+                ]
+            });
+            let rows = [(0, "OK", &public), (1, bad_name, members), (2, name_128.as_str(), &public)];
+            assert!(view().project(&mut info, rows.into_iter(), MAX_BYTES).is_some());
+            let projected = info["collections"].as_array().unwrap();
+            assert_eq!(projected.len(), 2);
+            assert_eq!(projected[0]["name"], "OK");
+            assert_eq!(projected[1]["name"], name_128);
         }
+
+        // Invalid envelopes still fail closed without mutating `info`.
         for mut info in [
             json!({}),
             json!({"apps":[],"syntheticOnly":true}),
             json!({"apps":[],"accountScope":"old"}),
-            json!({"apps":[{"appid":1,"display_name":"Hidden","hidden":true}]}),
-            json!({"apps":[{"appid":1,"display_name":"Private","private":true}]}),
+            json!({"apps":[],"collections":[]}),
         ] {
             let before = info.clone();
             assert!(view().project(&mut info, std::iter::empty(), MAX_BYTES).is_none());
             assert_eq!(info, before);
         }
 
-        // Duplicate collection IDs or duplicate normalized names fail closed.
+        // Duplicate collection IDs or duplicate normalized names skip only the duplicate entry.
         let mut dup_id = json!({"apps":[{"appid":1,"display_name":"Example"}]});
-        let dup_id_base = dup_id.clone();
         assert!(
             view()
                 .project(&mut dup_id, [(7, "Alpha", &public), (7, "Beta", &public)].into_iter(), MAX_BYTES)
-                .is_none()
+                .is_some()
         );
-        assert_eq!(dup_id, dup_id_base);
+        assert_eq!(dup_id["collections"].as_array().unwrap().len(), 1);
+        assert_eq!(dup_id["collections"][0]["name"], "Alpha");
 
         let mut dup_name = json!({"apps":[{"appid":1,"display_name":"Example"}]});
-        let dup_name_base = dup_name.clone();
         assert!(
             view()
                 .project(&mut dup_name, [(1, "Vulkan", &public), (2, "vulkan", &public)].into_iter(), MAX_BYTES)
-                .is_none()
+                .is_some()
         );
-        assert_eq!(dup_name, dup_name_base);
+        assert_eq!(dup_name["collections"].as_array().unwrap().len(), 1);
+        assert_eq!(dup_name["collections"][0]["name"], "Vulkan");
     }
 
     #[test]

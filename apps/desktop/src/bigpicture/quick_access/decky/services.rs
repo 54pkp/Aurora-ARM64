@@ -3,8 +3,9 @@
 //! of inventory or settings, and NO handler ever mutates Steam VDF files.
 use super::context::{DEMO, GAME, MAX_BYTES, SHORTCUT, title};
 use super::loader::standard::HostSafetyPolicy;
+use super::local_bridge::{LoopbackScheme, LoopbackVerifyError, parse_loopback_target};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -24,6 +25,22 @@ const MAX_FETCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_URL_BYTES: usize = 4096;
 #[allow(dead_code)]
 const MAX_PATH_BYTES: usize = 1024;
+#[allow(dead_code)]
+const MAX_PICKER_EXTENSIONS: usize = 64;
+#[allow(dead_code)]
+const MAX_PICKER_EXTENSION_LEN: usize = 32;
+#[allow(dead_code)]
+const MAX_BACKEND_ARGS: usize = 16;
+#[allow(dead_code)]
+const MAX_BACKEND_ARGS_BYTES: usize = 64 * 1024;
+#[allow(dead_code)]
+const MAX_COLLECTION_NAME_CHARS: usize = 128;
+#[allow(dead_code)]
+const MAX_COLLECTION_SYNC_APPS: usize = 4096;
+#[allow(dead_code)]
+const MAX_COLLECTION_SYNC_RAW_APPS: usize = 8192;
+#[allow(dead_code)]
+const MAX_STREAM_ID: u64 = (1u64 << 53) - 1;
 
 /// Shared `reqwest::Client` reused across Decky host `fetchNoCors` requests so
 /// TLS sessions and connection pools are not rebuilt per call.
@@ -388,18 +405,49 @@ pub(super) struct FetchNoCorsResponse {
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FilePickerRequest {
+    pub selection_type: u8, // 0 = File, 1 = Folder
     pub start_path: String,
     pub include_files: bool,
+    pub include_folders: bool,
+    pub valid_file_extensions: Vec<String>,
     pub file_regex: Option<String>,
+    pub default_hidden: bool,
+    pub allow_all_files: bool,
     pub max_depth: Option<u8>,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LoopbackFetchRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DeckyBackendRequest {
+    pub route: String,
+    pub args: Vec<serde_json::Value>,
+    pub requires_confirmation: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CollectionSyncRequest {
+    pub name: String,
+    pub appids: Vec<u32>,
+}
+
 /// Validated, Aurora-local host service actions for `SteamClient.Apps.*`,
-/// `Router.Navigate`, `fetchNoCors`, and `openFilePicker`.
+/// `Router.Navigate`, `fetchNoCors`, `openFilePicker`, loopback HTTP/streams,
+/// allowlisted `DeckyBackend.call`, and Aurora-local collection sync.
 ///
-/// Safety invariant: `SetCompatTool`, `SetResolutionOverride`, and
-/// `SetLaunchOptions` target ONLY Aurora-local overrides and NEVER mutate
-/// Steam VDF files (`localconfig.vdf`, `config.vdf`, `shortcuts.vdf`).
+/// Safety invariant: `SetCompatTool`, `SetResolutionOverride`,
+/// `SetLaunchOptions`, and `CollectionSyncLocal` target ONLY Aurora-local
+/// storage and NEVER mutate Steam VDF files (`localconfig.vdf`, `config.vdf`,
+/// `shortcuts.vdf`, `sharedconfig.vdf`).
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum HostServiceAction {
@@ -411,6 +459,11 @@ pub(super) enum HostServiceAction {
     NavigateExternalUrl { url: String },
     OpenFilePicker(FilePickerRequest),
     FetchNoCors(FetchNoCorsRequest),
+    LoopbackFetch(LoopbackFetchRequest),
+    LoopbackStreamOpen { stream_id: u64, request: LoopbackFetchRequest },
+    LoopbackStreamClose { stream_id: u64 },
+    DeckyBackendCall(DeckyBackendRequest),
+    CollectionSyncLocal(CollectionSyncRequest),
 }
 
 #[allow(dead_code)]
@@ -440,6 +493,42 @@ fn validate_http_url(raw: &str, block_loader_port: bool) -> Result<String, Servi
 }
 
 #[allow(dead_code)]
+fn path_within_prefix(path: &str, prefix: &str) -> bool {
+    let base = prefix.trim_end_matches('/');
+    !base.is_empty()
+        && (path == base
+            || (path.starts_with(base) && path.as_bytes().get(base.len()) == Some(&b'/')))
+}
+
+#[allow(dead_code)]
+fn contains_forbidden_steam_config_segment(normalized_lower: &str) -> bool {
+    for segment in ["/.local/share/steam/config", "/.steam/steam/config"] {
+        if let Some(idx) = normalized_lower.find(segment) {
+            let after = idx + segment.len();
+            if after == normalized_lower.len() || normalized_lower.as_bytes().get(after) == Some(&b'/') {
+                return true;
+            }
+        }
+    }
+    normalized_lower.ends_with(".vdf")
+}
+
+#[allow(dead_code)]
+fn default_picker_home() -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if trimmed.starts_with('/')
+            && trimmed.len() <= MAX_PATH_BYTES
+            && !trimmed.chars().any(char::is_control)
+            && !trimmed.contains("..")
+        {
+            return trimmed.to_owned();
+        }
+    }
+    "/home".to_owned()
+}
+
+#[allow(dead_code)]
 fn validate_picker_path(raw: &str) -> Result<String, ServiceError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -452,7 +541,219 @@ fn validate_picker_path(raw: &str) -> Result<String, ServiceError> {
     if HostSafetyPolicy::is_forbidden_write_path(trimmed) {
         return Err(ServiceError::ForbiddenTarget);
     }
+    let normalized_lower = trimmed.replace('\\', "/").to_ascii_lowercase();
+    if contains_forbidden_steam_config_segment(&normalized_lower) {
+        return Err(ServiceError::ForbiddenTarget);
+    }
+    let within_home_root = path_within_prefix(&normalized_lower, "/home");
+    let within_env_home = std::env::var("HOME").ok().is_some_and(|home| {
+        let h = home.trim().replace('\\', "/").to_ascii_lowercase();
+        h.starts_with('/') && path_within_prefix(&normalized_lower, &h)
+    });
+    if !within_home_root && !within_env_home {
+        return Err(ServiceError::ForbiddenTarget);
+    }
     Ok(trimmed.to_owned())
+}
+
+#[allow(dead_code)]
+fn parse_optional_bool(
+    obj: &serde_json::Map<String, Value>,
+    snake: &str,
+    camel: &str,
+    default: bool,
+) -> Result<bool, ServiceError> {
+    match obj.get(snake).or_else(|| obj.get(camel)) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => Err(ServiceError::InvalidArgs),
+    }
+}
+
+#[allow(dead_code)]
+fn parse_http_method_headers_body(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(String, Vec<(String, String)>, Option<String>), ServiceError> {
+    let method = match obj.get("method") {
+        None | Some(Value::Null) => "GET".to_owned(),
+        Some(Value::String(s)) => s.trim().to_ascii_uppercase(),
+        _ => return Err(ServiceError::InvalidArgs),
+    };
+    if !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") {
+        return Err(ServiceError::InvalidArgs);
+    }
+    let mut headers = Vec::new();
+    let mut header_bytes = 0usize;
+    let mut push_header = |k: &str, v: &str| -> Result<(), ServiceError> {
+        if headers.len() >= MAX_FETCH_HEADERS
+            || k.is_empty()
+            || k.chars().any(|c| c.is_control() || c == ':')
+            || v.chars().any(char::is_control)
+        {
+            return Err(ServiceError::InvalidArgs);
+        }
+        header_bytes = header_bytes.saturating_add(k.len()).saturating_add(v.len());
+        if header_bytes > MAX_FETCH_HEADER_BYTES {
+            return Err(ServiceError::InvalidArgs);
+        }
+        headers.push((k.to_owned(), v.to_owned()));
+        Ok(())
+    };
+    match obj.get("headers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(hdrs)) => {
+            if hdrs.len() > MAX_FETCH_HEADERS {
+                return Err(ServiceError::InvalidArgs);
+            }
+            for (k, v) in hdrs {
+                let val = v.as_str().ok_or(ServiceError::InvalidArgs)?;
+                push_header(k, val)?;
+            }
+        }
+        Some(Value::Array(pairs)) => {
+            if pairs.len() > MAX_FETCH_HEADERS {
+                return Err(ServiceError::InvalidArgs);
+            }
+            for pair in pairs {
+                let arr = pair.as_array().ok_or(ServiceError::InvalidArgs)?;
+                if arr.len() != 2 {
+                    return Err(ServiceError::InvalidArgs);
+                }
+                let k = arr[0].as_str().ok_or(ServiceError::InvalidArgs)?;
+                let v = arr[1].as_str().ok_or(ServiceError::InvalidArgs)?;
+                push_header(k, v)?;
+            }
+        }
+        _ => return Err(ServiceError::InvalidArgs),
+    }
+    let body = match obj.get("body") {
+        Some(Value::String(s)) if s.len() <= MAX_FETCH_BODY_BYTES => Some(s.clone()),
+        Some(Value::Null) | None => None,
+        _ => return Err(ServiceError::InvalidArgs),
+    };
+    Ok((method, headers, body))
+}
+
+#[allow(dead_code)]
+fn parse_stream_id(obj: &serde_json::Map<String, Value>) -> Result<u64, ServiceError> {
+    let id = obj
+        .get("stream_id")
+        .or_else(|| obj.get("streamId"))
+        .and_then(Value::as_u64)
+        .ok_or(ServiceError::InvalidArgs)?;
+    if id == 0 || id > MAX_STREAM_ID {
+        return Err(ServiceError::InvalidArgs);
+    }
+    Ok(id)
+}
+
+#[allow(dead_code)]
+fn parse_loopback_request(obj: &serde_json::Map<String, Value>) -> Result<LoopbackFetchRequest, ServiceError> {
+    let raw_url = obj.get("url").and_then(Value::as_str).ok_or(ServiceError::InvalidArgs)?;
+    let target = parse_loopback_target(raw_url).map_err(|err| match err {
+        LoopbackVerifyError::ForbiddenPort | LoopbackVerifyError::NonLoopbackHost => ServiceError::ForbiddenTarget,
+        _ => ServiceError::InvalidArgs,
+    })?;
+    if target.scheme != LoopbackScheme::Http {
+        return Err(ServiceError::ForbiddenTarget);
+    }
+    let (method, headers, body) = parse_http_method_headers_body(obj)?;
+    Ok(LoopbackFetchRequest {
+        url: raw_url.trim().to_owned(),
+        method,
+        headers,
+        body,
+    })
+}
+
+#[allow(dead_code)]
+fn parse_decky_backend_call(obj: &serde_json::Map<String, Value>) -> Result<DeckyBackendRequest, ServiceError> {
+    let route = obj
+        .get("route")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or(ServiceError::InvalidArgs)?;
+    let requires_confirmation = match route {
+        "loader/get_plugins" | "utilities/get_user_info" => false,
+        "utilities/install_plugin" | "loader/reload_plugin" => true,
+        _ => return Err(ServiceError::ForbiddenTarget),
+    };
+    let args = match obj.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            if arr.len() > MAX_BACKEND_ARGS {
+                return Err(ServiceError::InvalidArgs);
+            }
+            if HostSafetyPolicy::has_forbidden_npu_path_arg(arr) {
+                return Err(ServiceError::ForbiddenTarget);
+            }
+            let mut bytes = Bytes::default();
+            if serde_json::to_writer(&mut bytes, arr).is_err() || bytes.0 > MAX_BACKEND_ARGS_BYTES {
+                return Err(ServiceError::InvalidArgs);
+            }
+            arr.clone()
+        }
+        _ => return Err(ServiceError::InvalidArgs),
+    };
+    Ok(DeckyBackendRequest {
+        route: route.to_owned(),
+        args,
+        requires_confirmation,
+    })
+}
+
+#[allow(dead_code)]
+fn has_disallowed_control_or_bidi(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}'
+            )
+    })
+}
+
+#[allow(dead_code)]
+fn parse_collection_sync_local(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<CollectionSyncRequest, ServiceError> {
+    let raw_name = obj.get("name").and_then(Value::as_str).ok_or(ServiceError::InvalidArgs)?;
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_COLLECTION_NAME_CHARS
+        || has_disallowed_control_or_bidi(trimmed)
+    {
+        return Err(ServiceError::InvalidArgs);
+    }
+    if HostSafetyPolicy::is_forbidden_write_path(trimmed) {
+        return Err(ServiceError::ForbiddenTarget);
+    }
+    let raw_appids = obj
+        .get("appids")
+        .and_then(Value::as_array)
+        .ok_or(ServiceError::InvalidArgs)?;
+    if raw_appids.len() > MAX_COLLECTION_SYNC_RAW_APPS {
+        return Err(ServiceError::InvalidArgs);
+    }
+    let mut seen = BTreeSet::new();
+    let mut appids = Vec::with_capacity(raw_appids.len().min(MAX_COLLECTION_SYNC_APPS));
+    for item in raw_appids {
+        let id = app_id(item).ok_or(ServiceError::InvalidArgs)?;
+        if seen.insert(id) {
+            if appids.len() >= MAX_COLLECTION_SYNC_APPS {
+                return Err(ServiceError::InvalidArgs);
+            }
+            appids.push(id);
+        }
+    }
+    Ok(CollectionSyncRequest {
+        name: trimmed.to_owned(),
+        appids,
+    })
 }
 
 /// Parse and validate a host service action (`SteamClient.Apps.*`,
@@ -527,73 +828,85 @@ pub(super) fn parse_host_action(method: &str, args: &Value) -> Result<HostServic
             Ok(HostServiceAction::NavigateExternalUrl { url })
         }
         "open_file_picker" => {
-            let start_path = validate_picker_path(
-                obj.get("start_path")
-                    .or_else(|| obj.get("startPath"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("/home"),
-            )?;
-            let include_files = obj
-                .get("include_files")
-                .or_else(|| obj.get("includeFiles"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let selection_type = match obj.get("selection_type").or_else(|| obj.get("selectionType")) {
+                None | Some(Value::Null) => 0u8,
+                Some(v) => match v.as_u64() {
+                    Some(0) => 0u8,
+                    Some(1) => 1u8,
+                    _ => return Err(ServiceError::InvalidArgs),
+                },
+            };
+            let raw_start = match obj.get("start_path").or_else(|| obj.get("startPath")) {
+                None | Some(Value::Null) => default_picker_home(),
+                Some(Value::String(s)) if s.trim().is_empty() => default_picker_home(),
+                Some(Value::String(s)) => s.clone(),
+                _ => return Err(ServiceError::InvalidArgs),
+            };
+            let start_path = validate_picker_path(&raw_start)?;
+            let include_files = parse_optional_bool(obj, "include_files", "includeFiles", true)?;
+            let include_folders = parse_optional_bool(obj, "include_folders", "includeFolders", true)?;
+            let valid_file_extensions = match obj
+                .get("valid_file_extensions")
+                .or_else(|| obj.get("validFileExtensions"))
+            {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    if arr.len() > MAX_PICKER_EXTENSIONS {
+                        return Err(ServiceError::InvalidArgs);
+                    }
+                    let mut exts = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item.as_str().ok_or(ServiceError::InvalidArgs)?.trim();
+                        if s.is_empty()
+                            || s.len() > MAX_PICKER_EXTENSION_LEN
+                            || s.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
+                            || s.contains("..")
+                        {
+                            return Err(ServiceError::InvalidArgs);
+                        }
+                        exts.push(s.to_owned());
+                    }
+                    exts
+                }
+                _ => return Err(ServiceError::InvalidArgs),
+            };
             let file_regex = match obj.get("file_regex").or_else(|| obj.get("fileRegex")) {
-                Some(Value::String(s)) if !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control) => {
+                Some(Value::String(s)) if s.is_empty() => None,
+                Some(Value::String(s)) if s.len() <= 256 && !s.chars().any(char::is_control) => {
                     Some(s.clone())
                 }
                 Some(Value::Null) | None => None,
                 _ => return Err(ServiceError::InvalidArgs),
             };
-            let max_depth = obj
+            let default_hidden = parse_optional_bool(obj, "default_hidden", "defaultHidden", false)?;
+            let allow_all_files = parse_optional_bool(obj, "allow_all_files", "allowAllFiles", true)?;
+            let max_depth = match obj
                 .get("max_depth")
                 .or_else(|| obj.get("maxDepth"))
-                .and_then(Value::as_u64)
-                .and_then(|n| u8::try_from(n).ok());
+                .or_else(|| obj.get("max"))
+            {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let n = v.as_u64().ok_or(ServiceError::InvalidArgs)?;
+                    Some(u8::try_from(n).map_err(|_| ServiceError::InvalidArgs)?)
+                }
+            };
             Ok(HostServiceAction::OpenFilePicker(FilePickerRequest {
+                selection_type,
                 start_path,
                 include_files,
+                include_folders,
+                valid_file_extensions,
                 file_regex,
+                default_hidden,
+                allow_all_files,
                 max_depth,
             }))
         }
         "fetch_no_cors" => {
             let raw_url = obj.get("url").and_then(Value::as_str).ok_or(ServiceError::InvalidArgs)?;
             let url = validate_http_url(raw_url, true)?;
-            let method = obj
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("GET")
-                .to_ascii_uppercase();
-            if !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") {
-                return Err(ServiceError::InvalidArgs);
-            }
-            let mut headers = Vec::new();
-            let mut header_bytes = 0usize;
-            if let Some(hdrs) = obj.get("headers").and_then(Value::as_object) {
-                if hdrs.len() > MAX_FETCH_HEADERS {
-                    return Err(ServiceError::InvalidArgs);
-                }
-                for (k, v) in hdrs {
-                    let val = v.as_str().ok_or(ServiceError::InvalidArgs)?;
-                    if k.is_empty()
-                        || k.chars().any(|c| c.is_control() || c == ':')
-                        || val.chars().any(char::is_control)
-                    {
-                        return Err(ServiceError::InvalidArgs);
-                    }
-                    header_bytes = header_bytes.saturating_add(k.len()).saturating_add(val.len());
-                    if header_bytes > MAX_FETCH_HEADER_BYTES {
-                        return Err(ServiceError::InvalidArgs);
-                    }
-                    headers.push((k.clone(), val.to_owned()));
-                }
-            }
-            let body = match obj.get("body") {
-                Some(Value::String(s)) if s.len() <= MAX_FETCH_BODY_BYTES => Some(s.clone()),
-                Some(Value::Null) | None => None,
-                _ => return Err(ServiceError::InvalidArgs),
-            };
+            let (method, headers, body) = parse_http_method_headers_body(obj)?;
             Ok(HostServiceAction::FetchNoCors(FetchNoCorsRequest {
                 url,
                 method,
@@ -601,6 +914,20 @@ pub(super) fn parse_host_action(method: &str, args: &Value) -> Result<HostServic
                 body,
             }))
         }
+        "loopback_fetch" => Ok(HostServiceAction::LoopbackFetch(parse_loopback_request(obj)?)),
+        "loopback_stream_open" => {
+            let stream_id = parse_stream_id(obj)?;
+            let request = parse_loopback_request(obj)?;
+            Ok(HostServiceAction::LoopbackStreamOpen { stream_id, request })
+        }
+        "loopback_stream_close" => {
+            let stream_id = parse_stream_id(obj)?;
+            Ok(HostServiceAction::LoopbackStreamClose { stream_id })
+        }
+        "decky_backend_call" => Ok(HostServiceAction::DeckyBackendCall(parse_decky_backend_call(obj)?)),
+        "collection_sync_local" => Ok(HostServiceAction::CollectionSyncLocal(
+            parse_collection_sync_local(obj)?,
+        )),
         _ => Err(ServiceError::Unavailable),
     }
 }
@@ -1021,5 +1348,242 @@ mod tests {
             Err(ServiceError::InvalidArgs)
         );
         assert!(parse_host_action("open_file_picker", &json!({"start_path": "/home/deck/Downloads"})).is_ok());
+    }
+
+    #[test]
+    fn open_file_picker_parses_nine_arg_contract_and_blocks_sensitive_paths() {
+        let parsed = parse_host_action(
+            "open_file_picker",
+            &json!({
+                "selectionType": 1,
+                "startPath": "/home/deck/Downloads",
+                "includeFiles": false,
+                "includeFolders": true,
+                "fileRegex": "^.*\\.yaml$",
+                "validFileExtensions": ["yaml", "yml", "json"],
+                "defaultHidden": true,
+                "allowAllFiles": false,
+                "max": 4
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            HostServiceAction::OpenFilePicker(FilePickerRequest {
+                selection_type: 1,
+                start_path: "/home/deck/Downloads".into(),
+                include_files: false,
+                include_folders: true,
+                valid_file_extensions: vec!["yaml".into(), "yml".into(), "json".into()],
+                file_regex: Some("^.*\\.yaml$".into()),
+                default_hidden: true,
+                allow_all_files: false,
+                max_depth: Some(4),
+            })
+        );
+
+        // Strictly deny /run/vela-npu/power/, Steam config dirs, VDFs, and non-$HOME roots.
+        for forbidden in [
+            "/run/vela-npu/power",
+            "/run/vela-npu/power/profile",
+            "/home/deck/.local/share/Steam/config",
+            "/home/deck/.local/share/Steam/config/loginusers.vdf",
+            "/home/deck/.steam/steam/config/localconfig.vdf",
+            "/etc/passwd",
+        ] {
+            assert_eq!(
+                parse_host_action("open_file_picker", &json!({"startPath": forbidden})),
+                Err(ServiceError::ForbiddenTarget),
+                "path must be rejected: {forbidden}"
+            );
+        }
+
+        // Invalid selectionType or extension traversal fails closed.
+        assert_eq!(
+            parse_host_action("open_file_picker", &json!({"selectionType": 2, "startPath": "/home/deck"})),
+            Err(ServiceError::InvalidArgs)
+        );
+        assert_eq!(
+            parse_host_action(
+                "open_file_picker",
+                &json!({"startPath": "/home/deck", "validFileExtensions": ["../sh"]})
+            ),
+            Err(ServiceError::InvalidArgs)
+        );
+    }
+
+    #[test]
+    fn loopback_fetch_and_stream_actions_enforce_loopback_and_port_1337_redline() {
+        let fetched = parse_host_action(
+            "loopback_fetch",
+            &json!({
+                "url": "http://127.0.0.1:9090/proxies",
+                "method": "PATCH",
+                "headers": {"Content-Type": "application/json"},
+                "body": "{\"name\":\"DIRECT\"}"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            fetched,
+            HostServiceAction::LoopbackFetch(LoopbackFetchRequest {
+                url: "http://127.0.0.1:9090/proxies".into(),
+                method: "PATCH".into(),
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: Some("{\"name\":\"DIRECT\"}".into()),
+            })
+        );
+
+        let opened = parse_host_action(
+            "loopback_stream_open",
+            &json!({
+                "streamId": 42,
+                "url": "http://localhost:9090/traffic",
+                "method": "GET"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            opened,
+            HostServiceAction::LoopbackStreamOpen {
+                stream_id: 42,
+                request: LoopbackFetchRequest {
+                    url: "http://localhost:9090/traffic".into(),
+                    method: "GET".into(),
+                    headers: vec![],
+                    body: None,
+                },
+            }
+        );
+
+        assert_eq!(
+            parse_host_action("loopback_stream_close", &json!({"streamId": 42})),
+            Ok(HostServiceAction::LoopbackStreamClose { stream_id: 42 })
+        );
+
+        // Hard blocks: port 1337, privileged ports, external hosts, ws:// scheme, zero streamId.
+        for blocked in [
+            "http://127.0.0.1:1337/auth/token",
+            "http://localhost:1337/plugins",
+            "http://[::1]:1337/ws",
+            "http://127.0.0.1:80/status",
+            "http://example.com:9090/status",
+            "ws://127.0.0.1:9090/traffic",
+        ] {
+            assert_eq!(
+                parse_host_action("loopback_fetch", &json!({"url": blocked})),
+                Err(ServiceError::ForbiddenTarget),
+                "loopback URL must be blocked: {blocked}"
+            );
+        }
+        assert_eq!(
+            parse_host_action("loopback_stream_close", &json!({"streamId": 0})),
+            Err(ServiceError::InvalidArgs)
+        );
+    }
+
+    #[test]
+    fn decky_backend_call_enforces_strict_route_allowlist_and_npu_arg_redline() {
+        assert_eq!(
+            parse_host_action("decky_backend_call", &json!({"route": "loader/get_plugins", "args": []})),
+            Ok(HostServiceAction::DeckyBackendCall(DeckyBackendRequest {
+                route: "loader/get_plugins".into(),
+                args: vec![],
+                requires_confirmation: false,
+            }))
+        );
+        assert_eq!(
+            parse_host_action("decky_backend_call", &json!({"route": "utilities/get_user_info"})),
+            Ok(HostServiceAction::DeckyBackendCall(DeckyBackendRequest {
+                route: "utilities/get_user_info".into(),
+                args: vec![],
+                requires_confirmation: false,
+            }))
+        );
+        assert_eq!(
+            parse_host_action(
+                "decky_backend_call",
+                &json!({"route": "utilities/install_plugin", "args": ["https://example.invalid/p.zip"]})
+            ),
+            Ok(HostServiceAction::DeckyBackendCall(DeckyBackendRequest {
+                route: "utilities/install_plugin".into(),
+                args: vec![json!("https://example.invalid/p.zip")],
+                requires_confirmation: true,
+            }))
+        );
+        assert_eq!(
+            parse_host_action(
+                "decky_backend_call",
+                &json!({"route": "loader/reload_plugin", "args": ["Demo"]})
+            ),
+            Ok(HostServiceAction::DeckyBackendCall(DeckyBackendRequest {
+                route: "loader/reload_plugin".into(),
+                args: vec![json!("Demo")],
+                requires_confirmation: true,
+            }))
+        );
+
+        for forbidden_route in [
+            "loader/uninstall_plugin",
+            "utilities/exec",
+            "settings/set",
+            "npu/set_npu_profile",
+            "../loader/get_plugins",
+        ] {
+            assert_eq!(
+                parse_host_action("decky_backend_call", &json!({"route": forbidden_route})),
+                Err(ServiceError::ForbiddenTarget),
+                "arbitrary route must be rejected: {forbidden_route}"
+            );
+        }
+
+        // NPU power path in args is forbidden even on allowlisted routes.
+        assert_eq!(
+            parse_host_action(
+                "decky_backend_call",
+                &json!({"route": "loader/reload_plugin", "args": ["/run/vela-npu/power/mode"]})
+            ),
+            Err(ServiceError::ForbiddenTarget)
+        );
+    }
+
+    #[test]
+    fn collection_sync_local_validates_name_caps_and_deduplicates_appids() {
+        let name_128 = "A".repeat(128);
+        let parsed = parse_host_action(
+            "collection_sync_local",
+            &json!({"name": format!("  {name_128}  "), "appids": [400, 10, 400, 20]}),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            HostServiceAction::CollectionSyncLocal(CollectionSyncRequest {
+                name: name_128,
+                appids: vec![400, 10, 20],
+            })
+        );
+
+        // Reject > 128 chars, empty, control chars, zero appid, and > 4096 unique appids.
+        assert_eq!(
+            parse_host_action("collection_sync_local", &json!({"name": "A".repeat(129), "appids": [10]})),
+            Err(ServiceError::InvalidArgs)
+        );
+        assert_eq!(
+            parse_host_action("collection_sync_local", &json!({"name": "   ", "appids": [10]})),
+            Err(ServiceError::InvalidArgs)
+        );
+        assert_eq!(
+            parse_host_action("collection_sync_local", &json!({"name": "Bad\nName", "appids": [10]})),
+            Err(ServiceError::InvalidArgs)
+        );
+        assert_eq!(
+            parse_host_action("collection_sync_local", &json!({"name": "Zero", "appids": [10, 0]})),
+            Err(ServiceError::InvalidArgs)
+        );
+        let too_many: Vec<u32> = (1..=4097).collect();
+        assert_eq!(
+            parse_host_action("collection_sync_local", &json!({"name": "Big", "appids": too_many})),
+            Err(ServiceError::InvalidArgs)
+        );
     }
 }
