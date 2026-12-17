@@ -756,6 +756,189 @@ fn is_safe_device_path(path: &Path) -> bool {
     path.is_absolute() || normalized.starts_with('/')
 }
 
+// ---------------------------------------------------------------------------
+// Safe removable microSD / external USB unmount & eject guard (A4)
+// ---------------------------------------------------------------------------
+
+/// Validation errors returned by [`plan_removable_drive_eject`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum RemovableEjectError {
+    #[error("drive '{drive_id}' ({kind:?}) is not removable media")]
+    NotRemovable {
+        drive_id: String,
+        kind: StorageDriveKind,
+    },
+    #[error("mount path '{path}' is outside allowed removable mount roots (/run/media/<user>/* or /mnt/*)")]
+    UnsafeMountPath { path: String },
+    #[error("mount path '{path}' is a symlink and cannot be safely unmounted")]
+    SymlinkMountPath { path: String },
+    #[error("mount path '{path}' is not an active mount in /proc/mounts")]
+    NotVerifiedInProcMounts { path: String },
+    #[error("cannot eject drive while game {app_id} on this drive is running")]
+    ActiveGameRunning { app_id: u32 },
+    #[error("cannot eject drive while download for app {app_id} is active")]
+    ActiveDownloadInProgress { app_id: u32 },
+    #[error("explicit user confirmation is required before ejecting removable storage")]
+    ConfirmationRequired,
+}
+
+/// Validated, argv-only removable media unmount plan (zero shell, zero Steam VDF mutation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovableEjectPlan {
+    pub drive_id: String,
+    pub mount_point: PathBuf,
+    pub kind: StorageDriveKind,
+    pub argv: Vec<String>,
+    pub steam_vdf_untouched: bool,
+}
+
+/// Returns `true` ONLY for verified removable mount paths directly under
+/// `/run/media/<user>/<mount>` or `/mnt/<mount>` (no traversal, no control chars,
+/// never `/`, `/home`, `/etc`, `/run/vela-npu/*`, etc.).
+pub fn is_verified_removable_mount_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty()
+        || raw.contains('\0')
+        || raw.chars().any(|c| c.is_control())
+        || raw.contains('\\')
+    {
+        return false;
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    if !raw.starts_with('/') {
+        return false;
+    }
+    let segs: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.iter().any(|s| *s == "." || *s == "..") {
+        return false;
+    }
+    match segs.as_slice() {
+        ["run", "media", user, mount, ..]
+            if !user.is_empty() && !mount.is_empty() && !mount.starts_with('-') =>
+        {
+            true
+        }
+        ["mnt", mount, ..] if !mount.is_empty() && !mount.starts_with('-') => true,
+        _ => false,
+    }
+}
+
+/// Decode octal escape sequences used in Linux `/proc/mounts` (e.g. `\040` for space).
+fn decode_proc_mounts_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
+        {
+            let oct = &raw[i + 1..i + 4];
+            if let Ok(val) = u8::from_str_radix(oct, 8) {
+                out.push(val as char);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// Check whether `mount_point` (or a Steam library path hosted on that mount point)
+/// matches an exact verified removable mount entry in `/proc/mounts`.
+/// Returns the matching mount point path if present.
+pub fn find_verified_removable_mount_in_proc_mounts(
+    proc_mounts: &str,
+    path: &Path,
+) -> Option<PathBuf> {
+    let target = normalize_mount_key(path);
+    if target.is_empty() {
+        return None;
+    }
+    let mut best: Option<String> = None;
+    for line in proc_mounts.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(_dev) = cols.next() else { continue };
+        let Some(raw_mp) = cols.next() else { continue };
+        let decoded = decode_proc_mounts_escape(raw_mp);
+        let mp = normalize_mount_key(Path::new(&decoded));
+        if !is_verified_removable_mount_path(Path::new(&mp)) {
+            continue;
+        }
+        let matches_exact = target == mp;
+        let matches_child = target.starts_with(&format!("{mp}/"));
+        if matches_exact || matches_child {
+            if best.as_ref().is_none_or(|prev| mp.len() > prev.len()) {
+                best = Some(mp);
+            }
+        }
+    }
+    best.map(PathBuf::from)
+}
+
+/// Validate all preconditions before unmounting/ejecting a removable microSD or
+/// external USB drive (`A4`):
+/// - `drive.kind` must be `MicroSd` or `ExternalUsb`
+/// - Mount path must be under `/run/media/<user>/*` or `/mnt/*`
+/// - Mount path must not be a symlink
+/// - Mount path must be verified as an active mount in `/proc/mounts`
+/// - No running game or active download may be using the drive
+/// - `explicit_confirmed` must be `true` (UI modal defaults to Cancel)
+/// - Never touches Steam VDF files
+pub fn plan_removable_drive_eject(
+    drive: &StorageDriveInfo,
+    proc_mounts: &str,
+    running_apps_on_drive: &[u32],
+    active_download_on_drive: Option<u32>,
+    explicit_confirmed: bool,
+    is_symlink: bool,
+) -> Result<RemovableEjectPlan, RemovableEjectError> {
+    if !drive.kind.is_removable() {
+        return Err(RemovableEjectError::NotRemovable {
+            drive_id: drive.id.clone(),
+            kind: drive.kind,
+        });
+    }
+    if !is_verified_removable_mount_path(&drive.mount_point) {
+        return Err(RemovableEjectError::UnsafeMountPath {
+            path: drive.mount_point.to_string_lossy().into_owned(),
+        });
+    }
+    if is_symlink {
+        return Err(RemovableEjectError::SymlinkMountPath {
+            path: drive.mount_point.to_string_lossy().into_owned(),
+        });
+    }
+    let Some(verified_mount) =
+        find_verified_removable_mount_in_proc_mounts(proc_mounts, &drive.mount_point)
+    else {
+        return Err(RemovableEjectError::NotVerifiedInProcMounts {
+            path: drive.mount_point.to_string_lossy().into_owned(),
+        });
+    };
+    if let Some(&app_id) = running_apps_on_drive.first() {
+        return Err(RemovableEjectError::ActiveGameRunning { app_id });
+    }
+    if let Some(app_id) = active_download_on_drive {
+        return Err(RemovableEjectError::ActiveDownloadInProgress { app_id });
+    }
+    if !explicit_confirmed {
+        return Err(RemovableEjectError::ConfirmationRequired);
+    }
+    let mount_str = verified_mount.to_string_lossy().into_owned();
+    Ok(RemovableEjectPlan {
+        drive_id: drive.id.clone(),
+        mount_point: verified_mount,
+        kind: drive.kind,
+        argv: vec!["umount".into(), "--".into(), mount_str],
+        steam_vdf_untouched: true,
+    })
+}
+
 /// Format a byte count into a human-readable string for `en` or `zh-CN`.
 pub fn format_bytes(bytes: u64, locale: StorageLocale) -> String {
     if bytes < KIB {
@@ -1270,5 +1453,92 @@ mod tests {
                 "expected {protected:?} to be protected from cleanup"
             );
         }
+    }
+
+    #[test]
+    fn removable_mount_path_and_proc_mounts_validation_enforces_a4_redlines() {
+        assert!(is_verified_removable_mount_path(Path::new("/run/media/odin/SDCARD")));
+        assert!(is_verified_removable_mount_path(Path::new("/run/media/odin/SDCARD/SteamLibrary")));
+        assert!(is_verified_removable_mount_path(Path::new("/mnt/usb0")));
+
+        for rejected in [
+            "/",
+            "/home/odin",
+            "/etc",
+            "/run/media",
+            "/run/media/odin",
+            "/run/media/odin/-evil",
+            "/run/media/odin/../etc",
+            "/run/vela-npu/power",
+            "/mnt",
+            "/mnt/-bad",
+            "relative/path",
+        ] {
+            assert!(
+                !is_verified_removable_mount_path(Path::new(rejected)),
+                "expected {rejected:?} to be rejected"
+            );
+        }
+
+        let proc_mounts = "\
+/dev/sda2 / ext4 rw,relatime 0 0
+/dev/mmcblk0p1 /run/media/odin/My\\040SD ext4 rw,nosuid,nodev 0 0
+/dev/sdb1 /mnt/usb0 exfat rw,nosuid,nodev 0 0
+";
+        assert_eq!(
+            find_verified_removable_mount_in_proc_mounts(
+                proc_mounts,
+                Path::new("/run/media/odin/My SD/SteamLibrary"),
+            ),
+            Some(PathBuf::from("/run/media/odin/My SD"))
+        );
+        assert_eq!(
+            find_verified_removable_mount_in_proc_mounts(proc_mounts, Path::new("/")),
+            None
+        );
+
+        let sd_drive = StorageDriveInfo {
+            id: "sd0".into(),
+            label: "SD".into(),
+            mount_point: PathBuf::from("/run/media/odin/My SD/SteamLibrary"),
+            kind: StorageDriveKind::MicroSd,
+            total_bytes: 512 * GIB,
+            available_bytes: 200 * GIB,
+            writable: true,
+            mounted: true,
+            filesystem: "ext4".into(),
+        };
+
+        // Requires explicit confirmation (modal defaults to Cancel).
+        assert_eq!(
+            plan_removable_drive_eject(&sd_drive, proc_mounts, &[], None, false, false),
+            Err(RemovableEjectError::ConfirmationRequired)
+        );
+        // Rejects symlinks, running games, and active downloads.
+        assert!(matches!(
+            plan_removable_drive_eject(&sd_drive, proc_mounts, &[], None, true, true),
+            Err(RemovableEjectError::SymlinkMountPath { .. })
+        ));
+        assert_eq!(
+            plan_removable_drive_eject(&sd_drive, proc_mounts, &[730], None, true, false),
+            Err(RemovableEjectError::ActiveGameRunning { app_id: 730 })
+        );
+        assert_eq!(
+            plan_removable_drive_eject(&sd_drive, proc_mounts, &[], Some(570), true, false),
+            Err(RemovableEjectError::ActiveDownloadInProgress { app_id: 570 })
+        );
+        // Rejects internal drives.
+        let mut internal = sd_drive.clone();
+        internal.kind = StorageDriveKind::InternalUfsNvme;
+        assert!(matches!(
+            plan_removable_drive_eject(&internal, proc_mounts, &[], None, true, false),
+            Err(RemovableEjectError::NotRemovable { .. })
+        ));
+        // Valid confirmed eject produces argv-only umount plan with zero VDF mutation.
+        let plan = plan_removable_drive_eject(&sd_drive, proc_mounts, &[], None, true, false)
+            .expect("expected valid eject plan");
+        assert_eq!(plan.mount_point, PathBuf::from("/run/media/odin/My SD"));
+        assert_eq!(plan.argv, vec!["umount", "--", "/run/media/odin/My SD"]);
+        assert!(plan.steam_vdf_untouched);
     }
 }

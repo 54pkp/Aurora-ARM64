@@ -276,6 +276,604 @@ pub(crate) fn parse_chronyc_tracking(output: &str) -> ChronyTrackingInfo {
     info
 }
 
+// ---------------------------------------------------------------------------
+// Portable Wi-Fi Network Manager structs, parsers, validators & nmcli builders
+// ---------------------------------------------------------------------------
+
+/// Maximum IEEE 802.11 SSID length in bytes.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) const MAX_WIFI_SSID_BYTES: usize = 32;
+/// Minimum WPA2/WPA3 PSK passphrase length in bytes.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) const MIN_WIFI_PSK_BYTES: usize = 8;
+/// Maximum WPA2/WPA3 PSK length in bytes (63 ASCII passphrase or 64 hex key).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) const MAX_WIFI_PSK_BYTES: usize = 64;
+
+/// Security mode advertised by a scanned Wi-Fi access point.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum WifiSecurity {
+    Open,
+    Wep,
+    Wpa2,
+    Wpa3,
+    Enterprise,
+    #[default]
+    Unknown,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl WifiSecurity {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "--" {
+            return Self::Open;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.contains("802.1X") || upper.contains("EAP") {
+            Self::Enterprise
+        } else if upper.contains("WPA3") || upper.contains("SAE") {
+            Self::Wpa3
+        } else if upper.contains("WPA2") || upper.contains("WPA1") || upper.contains("WPA") {
+            Self::Wpa2
+        } else if upper.contains("WEP") {
+            Self::Wep
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Wep => "WEP",
+            Self::Wpa2 => "WPA2",
+            Self::Wpa3 => "WPA3",
+            Self::Enterprise => "Enterprise",
+            Self::Unknown => "Secured",
+        }
+    }
+
+    pub(crate) const fn requires_password(self) -> bool {
+        !matches!(self, Self::Open)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) const fn nmcli_key_mgmt(self) -> &'static str {
+        match self {
+            Self::Wpa3 => "sae",
+            _ => "wpa-psk",
+        }
+    }
+}
+
+/// RF frequency band of a scanned Wi-Fi access point.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum WifiBand {
+    Ghz24,
+    Ghz5,
+    Ghz6,
+    #[default]
+    Unknown,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl WifiBand {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn from_freq_str(raw: &str) -> Self {
+        let mhz = raw
+            .split_whitespace()
+            .next()
+            .and_then(|tok| tok.parse::<u32>().ok())
+            .unwrap_or(0);
+        match mhz {
+            2400..=2500 => Self::Ghz24,
+            4900..=5900 => Self::Ghz5,
+            5925..=7125 => Self::Ghz6,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Ghz24 => "2.4 GHz",
+            Self::Ghz5 => "5 GHz",
+            Self::Ghz6 => "6 GHz",
+            Self::Unknown => "",
+        }
+    }
+}
+
+/// Nearby Wi-Fi network discovered by `nmcli dev wifi list`.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WifiNetwork {
+    pub(crate) ssid: String,
+    pub(crate) bssid: String,
+    pub(crate) signal: u8,
+    pub(crate) band: WifiBand,
+    pub(crate) security: WifiSecurity,
+    pub(crate) in_use: bool,
+    pub(crate) saved: bool,
+    pub(crate) saved_uuid: Option<String>,
+}
+
+/// Saved Wi-Fi connection profile from `nmcli connection show`.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SavedWifiNetwork {
+    pub(crate) name: String,
+    pub(crate) uuid: String,
+    pub(crate) active: bool,
+}
+
+/// Active Wi-Fi interface IP/gateway/DNS details from `nmcli device show`.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WifiConnectionDetail {
+    pub(crate) device: String,
+    pub(crate) ssid: String,
+    pub(crate) ip4_address: String,
+    pub(crate) gateway: String,
+    pub(crate) dns: Vec<String>,
+}
+
+/// Validate a NetworkManager connection UUID (`[0-9a-fA-F-]+`, non-empty, no leading `-`).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn is_valid_nmcli_uuid(uuid: &str) -> bool {
+    !uuid.is_empty()
+        && uuid.len() <= 64
+        && !uuid.starts_with('-')
+        && !uuid.ends_with('-')
+        && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && uuid.contains('-')
+}
+
+/// Validate a Wi-Fi SSID (non-empty, `<= 32` bytes, zero NUL/CR/LF/control chars).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn validate_wifi_ssid(ssid: &str) -> Result<&str, &'static str> {
+    if ssid.is_empty() {
+        return Err("SSID must not be empty");
+    }
+    if ssid.len() > MAX_WIFI_SSID_BYTES {
+        return Err("SSID exceeds 32 bytes");
+    }
+    if ssid.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("SSID contains control characters");
+    }
+    Ok(ssid)
+}
+
+/// Validate a WPA2/WPA3 passphrase or PSK (8..=64 bytes, zero NUL/CR/LF/control chars).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn validate_wifi_psk(psk: &str) -> Result<&str, &'static str> {
+    if psk.len() < MIN_WIFI_PSK_BYTES || psk.len() > MAX_WIFI_PSK_BYTES {
+        return Err("Password must be 8 to 64 characters");
+    }
+    if psk.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("Password contains disallowed control characters");
+    }
+    Ok(psk)
+}
+
+/// Validate a Linux network interface name for `nmcli device disconnect`.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn is_valid_net_device(device: &str) -> bool {
+    !device.is_empty()
+        && device.len() <= 32
+        && !device.starts_with('-')
+        && device
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Format an ephemeral `nmcli` `passwd-file` payload (`802-11-wireless-security.psk:<psk>\n`).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn format_nmcli_passwd_file(psk: &str) -> Result<String, &'static str> {
+    let clean = validate_wifi_psk(psk)?;
+    Ok(format!("802-11-wireless-security.psk:{clean}\n"))
+}
+
+/// Redact any occurrence of a Wi-Fi secret before logging or surfacing diagnostics.
+#[cfg(test)]
+pub(crate) fn redact_wifi_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(secret, "[REDACTED]")
+}
+
+/// Split a single `nmcli -t` colon-delimited line while unescaping `\:` and `\\`.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn unescape_nmcli_terse_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            } else {
+                cur.push('\\');
+            }
+        } else if ch == ':' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+/// Parse `nmcli -t -f NAME,UUID,TYPE,ACTIVE connection show` for saved Wi-Fi profiles.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn parse_nmcli_saved_wifi(raw: &str) -> Vec<SavedWifiNetwork> {
+    let mut saved = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            continue;
+        }
+        let fields = unescape_nmcli_terse_fields(line);
+        if fields.len() < 4 {
+            continue;
+        }
+        let name = fields[0].as_str();
+        let uuid = fields[1].trim();
+        let conn_type = fields[2].trim();
+        let active = fields[3].trim().eq_ignore_ascii_case("yes");
+        if !matches!(conn_type, "802-11-wireless" | "wifi") {
+            continue;
+        }
+        if name.is_empty()
+            || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || !is_valid_nmcli_uuid(uuid)
+        {
+            continue;
+        }
+        saved.push(SavedWifiNetwork {
+            name: name.to_owned(),
+            uuid: uuid.to_owned(),
+            active,
+        });
+    }
+    saved.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
+    saved
+}
+
+/// Parse `nmcli -t -f IN-USE,SSID,BSSID,SIGNAL,FREQ,SECURITY dev wifi list`.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn parse_nmcli_wifi_scan(raw: &str, saved: &[SavedWifiNetwork]) -> Vec<WifiNetwork> {
+    let mut by_ssid: std::collections::BTreeMap<String, WifiNetwork> =
+        std::collections::BTreeMap::new();
+    for line in raw.lines() {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            continue;
+        }
+        let fields = unescape_nmcli_terse_fields(line);
+        if fields.len() < 6 {
+            continue;
+        }
+        let in_use = fields[0].trim() == "*";
+        let ssid = fields[1].as_str();
+        if validate_wifi_ssid(ssid).is_err() {
+            continue;
+        }
+        let bssid = fields[2].trim().to_owned();
+        let signal = fields[3]
+            .trim()
+            .parse::<u8>()
+            .map(|s| s.min(100))
+            .unwrap_or(0);
+        let band = WifiBand::from_freq_str(&fields[4]);
+        let security = WifiSecurity::parse(&fields[5]);
+        let saved_entry = saved.iter().find(|s| s.name == ssid);
+        let candidate = WifiNetwork {
+            ssid: ssid.to_owned(),
+            bssid,
+            signal,
+            band,
+            security,
+            in_use,
+            saved: saved_entry.is_some(),
+            saved_uuid: saved_entry.map(|s| s.uuid.clone()),
+        };
+        match by_ssid.get(ssid) {
+            Some(prev) if prev.in_use && !candidate.in_use => {}
+            Some(prev) if prev.in_use == candidate.in_use && prev.signal >= candidate.signal => {}
+            _ => {
+                by_ssid.insert(ssid.to_owned(), candidate);
+            }
+        }
+    }
+    let mut out: Vec<WifiNetwork> = by_ssid.into_values().collect();
+    out.sort_by(|a, b| {
+        b.in_use
+            .cmp(&a.in_use)
+            .then_with(|| b.saved.cmp(&a.saved))
+            .then_with(|| b.signal.cmp(&a.signal))
+            .then_with(|| a.ssid.cmp(&b.ssid))
+    });
+    out
+}
+
+/// Parse `nmcli -t -f GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS device show`
+/// for the active Wi-Fi interface.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn parse_nmcli_device_detail(raw: &str) -> Option<WifiConnectionDetail> {
+    let mut current_dev = String::new();
+    let mut current_type = String::new();
+    let mut current_state = String::new();
+    let mut current_conn = String::new();
+    let mut current_ip = String::new();
+    let mut current_gw = String::new();
+    let mut current_dns: Vec<String> = Vec::new();
+
+    let flush = |dev: &str,
+                 ty: &str,
+                 state: &str,
+                 conn: &str,
+                 ip: &str,
+                 gw: &str,
+                 dns: &[String]|
+     -> Option<WifiConnectionDetail> {
+        if ty == "wifi" && state.starts_with("100") && is_valid_net_device(dev) {
+            Some(WifiConnectionDetail {
+                device: dev.to_owned(),
+                ssid: conn.to_owned(),
+                ip4_address: ip.to_owned(),
+                gateway: gw.to_owned(),
+                dns: dns.to_vec(),
+            })
+        } else {
+            None
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if let Some(found) = flush(
+                &current_dev,
+                &current_type,
+                &current_state,
+                &current_conn,
+                &current_ip,
+                &current_gw,
+                &current_dns,
+            ) {
+                return Some(found);
+            }
+            current_dev.clear();
+            current_type.clear();
+            current_state.clear();
+            current_conn.clear();
+            current_ip.clear();
+            current_gw.clear();
+            current_dns.clear();
+            continue;
+        }
+        let fields = unescape_nmcli_terse_fields(trimmed);
+        if fields.len() < 2 {
+            continue;
+        }
+        let key = fields[0].trim();
+        let val = fields[1..].join(":");
+        let val = val.trim();
+        if key == "GENERAL.DEVICE" {
+            if !current_dev.is_empty()
+                && let Some(found) = flush(
+                    &current_dev,
+                    &current_type,
+                    &current_state,
+                    &current_conn,
+                    &current_ip,
+                    &current_gw,
+                    &current_dns,
+                )
+            {
+                return Some(found);
+            }
+            current_dev = val.to_owned();
+            current_type.clear();
+            current_state.clear();
+            current_conn.clear();
+            current_ip.clear();
+            current_gw.clear();
+            current_dns.clear();
+        } else if key == "GENERAL.TYPE" {
+            current_type = val.to_ascii_lowercase();
+        } else if key == "GENERAL.STATE" {
+            current_state = val.to_owned();
+        } else if key == "GENERAL.CONNECTION" {
+            if val != "--" {
+                current_conn = val.to_owned();
+            }
+        } else if key.starts_with("IP4.ADDRESS") && current_ip.is_empty() {
+            if val != "--" {
+                current_ip = val.to_owned();
+            }
+        } else if key == "IP4.GATEWAY" {
+            if val != "--" {
+                current_gw = val.to_owned();
+            }
+        } else if key.starts_with("IP4.DNS") && !val.is_empty() && val != "--" {
+            current_dns.push(val.to_owned());
+        }
+    }
+
+    flush(
+        &current_dev,
+        &current_type,
+        &current_state,
+        &current_conn,
+        &current_ip,
+        &current_gw,
+        &current_dns,
+    )
+}
+
+/// Build safe argv for `nmcli dev wifi list` (no shell interpolation).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn build_nmcli_wifi_scan_args(rescan: bool) -> Vec<String> {
+    vec![
+        "--wait".into(),
+        if rescan { "10" } else { "2" }.into(),
+        "--colors".into(),
+        "no".into(),
+        "-t".into(),
+        "-f".into(),
+        "IN-USE,SSID,BSSID,SIGNAL,FREQ,SECURITY".into(),
+        "dev".into(),
+        "wifi".into(),
+        "list".into(),
+        "--rescan".into(),
+        if rescan { "yes" } else { "no" }.into(),
+    ]
+}
+
+/// Build safe argv for `nmcli connection show` (saved Wi-Fi profiles).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn build_nmcli_saved_wifi_args() -> Vec<String> {
+    vec![
+        "--wait".into(),
+        "2".into(),
+        "--colors".into(),
+        "no".into(),
+        "-t".into(),
+        "-f".into(),
+        "NAME,UUID,TYPE,ACTIVE".into(),
+        "connection".into(),
+        "show".into(),
+    ]
+}
+
+/// Build safe argv to connect to a visible open Wi-Fi network (uses `--` against `-` SSIDs).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn build_nmcli_connect_open_args(ssid: &str) -> Result<Vec<String>, &'static str> {
+    let clean = validate_wifi_ssid(ssid)?;
+    Ok(vec![
+        "--wait".into(),
+        "15".into(),
+        "--colors".into(),
+        "no".into(),
+        "device".into(),
+        "wifi".into(),
+        "connect".into(),
+        "--".into(),
+        clean.into(),
+    ])
+}
+
+/// Build safe argv to create a Wi-Fi connection profile using explicit property keywords
+/// after `--` so SSIDs starting with `-` can never inject flags, and zero PSK appears in argv.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn build_nmcli_add_profile_args(
+    ssid: &str,
+    security: WifiSecurity,
+    hidden: bool,
+) -> Result<Vec<String>, &'static str> {
+    let clean = validate_wifi_ssid(ssid)?;
+    let mut args = vec![
+        "--wait".into(),
+        "5".into(),
+        "--colors".into(),
+        "no".into(),
+        "-g".into(),
+        "uuid".into(),
+        "connection".into(),
+        "add".into(),
+        "type".into(),
+        "wifi".into(),
+        "ifname".into(),
+        "*".into(),
+        "--".into(),
+        "connection.id".into(),
+        clean.into(),
+        "wifi.ssid".into(),
+        clean.into(),
+    ];
+    if hidden {
+        args.push("wifi.hidden".into());
+        args.push("yes".into());
+    }
+    if security.requires_password() {
+        args.push("wifi-sec.key-mgmt".into());
+        args.push(security.nmcli_key_mgmt().into());
+    }
+    Ok(args)
+}
+
+/// Build safe argv to activate a saved Wi-Fi profile by validated UUID, optionally reading
+/// the PSK from an ephemeral `0o600` `passwd-file` (zero PSK in argv).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn build_nmcli_up_uuid_args(
+    uuid: &str,
+    passwd_file: Option<&str>,
+) -> Result<Vec<String>, &'static str> {
+    if !is_valid_nmcli_uuid(uuid) {
+        return Err("Invalid NetworkManager connection UUID");
+    }
+    let mut args = vec![
+        "--wait".into(),
+        "15".into(),
+        "--colors".into(),
+        "no".into(),
+        "connection".into(),
+        "up".into(),
+        "uuid".into(),
+        uuid.into(),
+    ];
+    if let Some(pf) = passwd_file {
+        if pf.is_empty() || pf.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("Invalid passwd-file path");
+        }
+        args.push("passwd-file".into());
+        args.push(pf.into());
+    }
+    Ok(args)
+}
+
+/// Build safe argv to delete/forget a saved Wi-Fi profile strictly by validated UUID.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn build_nmcli_delete_uuid_args(uuid: &str) -> Result<Vec<String>, &'static str> {
+    if !is_valid_nmcli_uuid(uuid) {
+        return Err("Invalid NetworkManager connection UUID");
+    }
+    Ok(vec![
+        "--wait".into(),
+        "5".into(),
+        "--colors".into(),
+        "no".into(),
+        "connection".into(),
+        "delete".into(),
+        "uuid".into(),
+        uuid.into(),
+    ])
+}
+
+/// Build safe argv to disconnect an active Wi-Fi interface.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn build_nmcli_disconnect_device_args(device: &str) -> Result<Vec<String>, &'static str> {
+    if !is_valid_net_device(device) {
+        return Err("Invalid network device name");
+    }
+    Ok(vec![
+        "--wait".into(),
+        "5".into(),
+        "--colors".into(),
+        "no".into(),
+        "device".into(),
+        "disconnect".into(),
+        device.into(),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +980,123 @@ Leap status     : Normal
 
         let report = ClockSyncReport::evaluate(None, Some(&info), Some(1_792_281_608));
         assert!(report.is_waiting_for_ntp());
+    }
+
+    #[test]
+    fn nmcli_wifi_scan_parser_handles_escaped_colons_bands_and_wpa3() {
+        let saved_raw = "\
+Home\\:5G:550e8400-e29b-41d4-a716-446655440000:802-11-wireless:yes
+CafeNet:6ba7b810-9dad-11d1-80b4-00c04fd430c8:802-11-wireless:no
+Wired:7ca7b810-9dad-11d1-80b4-00c04fd430c8:802-3-ethernet:yes
+BadUuid:../evil:802-11-wireless:no
+";
+        let saved = parse_nmcli_saved_wifi(saved_raw);
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].name, "Home:5G");
+        assert!(saved[0].active);
+        assert_eq!(saved[1].name, "CafeNet");
+        assert!(!saved[1].active);
+
+        let scan_raw = "\
+*:Home\\:5G:AA\\:BB\\:CC\\:DD\\:EE\\:FF:82:5180 MHz:WPA2 WPA3
+ :Home\\:5G:11\\:22\\:33\\:44\\:55\\:66:95:2437 MHz:WPA2
+ :CafeNet:22\\:33\\:44\\:55\\:66\\:77:64:6115 MHz:--
+ :--help:33\\:44\\:55\\:66\\:77\\:88:50:2412 MHz:WPA2
+ : :44\\:55\\:66\\:77\\:88\\:99:70:5200 MHz:WPA2
+";
+        let nets = parse_nmcli_wifi_scan(scan_raw, &saved);
+        assert_eq!(nets.len(), 3);
+        assert_eq!(nets[0].ssid, "Home:5G");
+        assert!(nets[0].in_use);
+        assert!(nets[0].saved);
+        assert_eq!(nets[0].band, WifiBand::Ghz5);
+        assert_eq!(nets[0].security, WifiSecurity::Wpa3);
+        assert_eq!(
+            nets[0].saved_uuid.as_deref(),
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        );
+
+        assert_eq!(nets[1].ssid, "CafeNet");
+        assert!(nets[1].saved);
+        assert_eq!(nets[1].band, WifiBand::Ghz6);
+        assert_eq!(nets[1].security, WifiSecurity::Open);
+
+        assert_eq!(nets[2].ssid, "--help");
+        assert_eq!(nets[2].band, WifiBand::Ghz24);
+        assert_eq!(nets[2].security, WifiSecurity::Wpa2);
+    }
+
+    #[test]
+    fn wifi_validators_and_nmcli_builders_prevent_injection_and_secret_leaks() {
+        assert!(is_valid_nmcli_uuid("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_valid_nmcli_uuid(""));
+        assert!(!is_valid_nmcli_uuid("-550e8400-e29b"));
+        assert!(!is_valid_nmcli_uuid("550e8400;rm -rf /"));
+        assert!(!is_valid_nmcli_uuid("not-a-hex-uuid"));
+
+        assert!(validate_wifi_ssid("ValidSSID").is_ok());
+        assert!(validate_wifi_ssid("--help").is_ok());
+        assert!(validate_wifi_ssid("").is_err());
+        assert!(validate_wifi_ssid("bad\nssid").is_err());
+        assert!(validate_wifi_ssid("bad\0ssid").is_err());
+        assert!(validate_wifi_ssid(&"a".repeat(33)).is_err());
+
+        assert!(validate_wifi_psk("short").is_err());
+        assert!(validate_wifi_psk("super\nsecret12").is_err());
+        assert!(validate_wifi_psk("super\rsecret12").is_err());
+        assert!(validate_wifi_psk("super\0secret12").is_err());
+        let pf = format_nmcli_passwd_file("CorrectHorseBatteryStaple").unwrap();
+        assert_eq!(pf, "802-11-wireless-security.psk:CorrectHorseBatteryStaple\n");
+
+        // Dash-prefixed SSIDs are strictly placed after `--` and explicit keywords.
+        let open_args = build_nmcli_connect_open_args("--help").unwrap();
+        let sep_idx = open_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(open_args[sep_idx + 1], "--help");
+
+        let add_args = build_nmcli_add_profile_args("--evil", WifiSecurity::Wpa3, true).unwrap();
+        let add_sep = add_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(add_args[add_sep + 1], "connection.id");
+        assert_eq!(add_args[add_sep + 2], "--evil");
+        assert!(add_args.windows(2).any(|w| w == ["wifi.hidden", "yes"]));
+        assert!(add_args.windows(2).any(|w| w == ["wifi-sec.key-mgmt", "sae"]));
+
+        let up_args = build_nmcli_up_uuid_args(
+            "550e8400-e29b-41d4-a716-446655440000",
+            Some("/run/user/1000/aurora-nm-psk.tmp"),
+        )
+        .unwrap();
+        assert!(up_args.windows(2).any(|w| w == ["passwd-file", "/run/user/1000/aurora-nm-psk.tmp"]));
+        assert!(!up_args.iter().any(|a| a.contains("CorrectHorseBatteryStaple")));
+
+        assert!(build_nmcli_delete_uuid_args("--all").is_err());
+        assert_eq!(
+            redact_wifi_secret("auth failed for MySecret123!", "MySecret123!"),
+            "auth failed for [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn parse_nmcli_device_detail_extracts_ip_gateway_and_dns() {
+        let raw = "\
+GENERAL.DEVICE:lo
+GENERAL.TYPE:loopback
+GENERAL.STATE:10 (unmanaged)
+GENERAL.CONNECTION:--
+
+GENERAL.DEVICE:wlan0
+GENERAL.TYPE:wifi
+GENERAL.STATE:100 (connected)
+GENERAL.CONNECTION:Home\\:5G
+IP4.ADDRESS[1]:192.168.1.42/24
+IP4.GATEWAY:192.168.1.1
+IP4.DNS[1]:1.1.1.1
+IP4.DNS[2]:8.8.8.8
+";
+        let detail = parse_nmcli_device_detail(raw).expect("expected active wifi detail");
+        assert_eq!(detail.device, "wlan0");
+        assert_eq!(detail.ssid, "Home:5G");
+        assert_eq!(detail.ip4_address, "192.168.1.42/24");
+        assert_eq!(detail.gateway, "192.168.1.1");
+        assert_eq!(detail.dns, vec!["1.1.1.1", "8.8.8.8"]);
     }
 }

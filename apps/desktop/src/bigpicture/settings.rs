@@ -40,7 +40,119 @@ struct StorageEntry {
     free_bytes: Option<u64>,
     summary: local::ContentSummary,
     breakdown: local::storage_breakdown::LibraryStorageBreakdown,
+    per_game: std::collections::BTreeMap<model::AppId, local::storage_breakdown::PerGameStorageBreakdown>,
+    orphaned: local::storage_breakdown::OrphanedStorageSummary,
     mount_summary: hardware_info::StorageMountSummary,
+    verified_removable_mount: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AudioProbeSnapshot {
+    wpctl: audio_mixer::WpctlStatusSnapshot,
+    bt_cards: Vec<audio_mixer::BluetoothAudioCardInfo>,
+}
+
+/// Aurora-local preferred default install drive (never mutates Steam VDFs).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct StorageUiPrefs {
+    default_library_path: Option<String>,
+}
+
+/// Frozen Contract 1 (`A1`) schema at `client::store::config_dir().join("power_sleep_policy.json")`.
+pub(crate) const POWER_SLEEP_POLICY_FILENAME: &str = "power_sleep_policy.json";
+pub(crate) const POWER_SLEEP_PRESETS_MINS: [u16; 6] = [0, 5, 10, 15, 30, 60];
+pub(crate) const POWER_SLEEP_MAX_MINS: u16 = 240;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct PowerSleepPolicy {
+    pub version: u32,
+    pub ac_sleep_mins: u16,
+    pub battery_sleep_mins: u16,
+    pub ac_dim_mins: u16,
+    pub battery_dim_mins: u16,
+    pub inhibit_during_activity: bool,
+    pub inhibit_what: String,
+}
+
+impl Default for PowerSleepPolicy {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            ac_sleep_mins: 0,
+            battery_sleep_mins: 15,
+            ac_dim_mins: 0,
+            battery_dim_mins: 5,
+            inhibit_during_activity: true,
+            inhibit_what: "idle:sleep".to_owned(),
+        }
+    }
+}
+
+impl PowerSleepPolicy {
+    pub(crate) fn sanitized(mut self) -> Self {
+        self.version = 1;
+        self.ac_sleep_mins = self.ac_sleep_mins.min(POWER_SLEEP_MAX_MINS);
+        self.battery_sleep_mins = self.battery_sleep_mins.min(POWER_SLEEP_MAX_MINS);
+        self.ac_dim_mins = self.ac_dim_mins.min(POWER_SLEEP_MAX_MINS);
+        self.battery_dim_mins = self.battery_dim_mins.min(POWER_SLEEP_MAX_MINS);
+        if self.inhibit_what != "idle" {
+            self.inhibit_what = "idle:sleep".to_owned();
+        }
+        self
+    }
+
+    pub(crate) fn default_path() -> PathBuf {
+        client::store::config_dir().join(POWER_SLEEP_POLICY_FILENAME)
+    }
+
+    pub(crate) fn load_from_path(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .map(Self::sanitized)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let clean = self.clone().sanitized();
+        let json = serde_json::to_string_pretty(&clean)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        save_json_atomic_private(path, &json)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Debug)]
+enum WifiModalState {
+    Connect {
+        ssid: String,
+        security: net_diag::WifiSecurity,
+        hidden: bool,
+        psk: String,
+        /// `0` = SSID field (for hidden networks), `1` = Password field.
+        active_field: u8,
+        show_psk: bool,
+        error: Option<String>,
+    },
+    ForgetConfirm {
+        name: String,
+        uuid: String,
+        /// Default `false` (Cancel-default safety).
+        focus_confirm: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct EjectConfirmState {
+    drive_id: String,
+    drive_label: String,
+    mount_point: PathBuf,
+    kind: local::storage_ops::StorageDriveKind,
+    /// Default `false` (Cancel-default safety).
+    focus_confirm: bool,
+    error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -79,6 +191,7 @@ const DISPLAY_COLOR_FILENAME: &str = "display-color.json";
 const ACCESSIBILITY_FILENAME: &str = "accessibility.json";
 const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
 const CHARGE_LIMIT_FILENAME: &str = "charge_limit.json";
+const STORAGE_PREFS_FILENAME: &str = "storage_prefs.json";
 
 fn load_display_color_from_path(path: &std::path::Path) -> DisplayColorPersist {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -129,6 +242,79 @@ fn save_json_atomic(path: &std::path::Path, json: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, path)
+}
+
+fn save_json_atomic_private(path: &std::path::Path, json: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, json)?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+fn load_storage_prefs_from_disk() -> StorageUiPrefs {
+    let path = client::store::config_dir().join(STORAGE_PREFS_FILENAME);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<StorageUiPrefs>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_storage_prefs_to_disk(prefs: &StorageUiPrefs) {
+    let path = client::store::config_dir().join(STORAGE_PREFS_FILENAME);
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = save_json_atomic(&path, &json);
+    }
+}
+
+fn save_power_sleep_policy_and_signal(policy: &PowerSleepPolicy, ctx: &egui::Context) {
+    let clean = policy.clone().sanitized();
+    let _ = clean.save_to_path(&PowerSleepPolicy::default_path());
+    ctx.data_mut(|d| {
+        let key = Id::unique("aurora_power_sleep_policy_rev");
+        let next = d.get_temp::<u64>(key).unwrap_or(0).wrapping_add(1);
+        d.insert_temp(key, next);
+    });
+}
+
+fn step_power_sleep_preset(current: u16, delta: i32) -> u16 {
+    let idx = POWER_SLEEP_PRESETS_MINS
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &v)| v.abs_diff(current))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let next_idx = step_index(POWER_SLEEP_PRESETS_MINS.len(), idx, delta, delta > 1);
+    POWER_SLEEP_PRESETS_MINS[next_idx]
+}
+
+fn format_power_sleep_mins(mins: u16, is_dim: bool) -> String {
+    if mins == 0 {
+        if is_dim {
+            t!("Never dim").to_string()
+        } else {
+            t!("Never sleep").to_string()
+        }
+    } else {
+        t!("{mins} min", mins = mins)
+    }
 }
 
 fn load_audio_prefs_from_disk() -> audio_mixer::AudioUiPrefs {
@@ -337,11 +523,11 @@ pub struct SettingsState {
     /// Stage 2: Strictly read-only Hardware / NPU / Battery async telemetry probe.
     hw_probe: Option<(Instant, HardwareProbeSnapshot)>,
     hw_rx: Option<std::sync::mpsc::Receiver<HardwareProbeSnapshot>>,
-    /// Stage 2: Audio mixer UI preferences, live wpctl snapshot & device selection state.
+    /// Stage 2: Audio mixer UI preferences, live wpctl/pactl snapshot & device selection state.
     audio_prefs: audio_mixer::AudioUiPrefs,
     audio_prefs_loaded: bool,
-    audio_snapshot: Option<(Instant, audio_mixer::WpctlStatusSnapshot)>,
-    audio_rx: Option<std::sync::mpsc::Receiver<audio_mixer::WpctlStatusSnapshot>>,
+    audio_snapshot: Option<(Instant, AudioProbeSnapshot)>,
+    audio_rx: Option<std::sync::mpsc::Receiver<AudioProbeSnapshot>>,
     audio_output_idx: usize,
     audio_input_idx: usize,
     audio_input_muted: bool,
@@ -356,6 +542,18 @@ pub struct SettingsState {
     /// Wave 23: Battery charge-limit policy (`60..=100%`, default `80%`).
     charge_limit_policy: armada_power::ChargeLimitPolicy,
     charge_limit_loaded: bool,
+    /// Wave 26 Contract 1 (`A1`): AC/Battery auto-sleep & idle-dim policy (`power_sleep_policy.json`).
+    power_sleep_policy: PowerSleepPolicy,
+    power_sleep_loaded: bool,
+    /// Wave 26: Aurora-local preferred default install drive & removable microSD eject confirmation.
+    storage_prefs: StorageUiPrefs,
+    storage_prefs_loaded: bool,
+    eject_confirm: Option<EjectConfirmState>,
+    /// Wave 26 (`A4`): Native Big Picture Wi-Fi password / hidden-SSID / forget modal state.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    wifi_modal: Option<WifiModalState>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    wifi_scanned_once: bool,
     /// P-P1-4: Async picture cache clear in flight.
     cache_clearing: bool,
     /// W06.07: Last observed process-wide wake epoch for immediate Night Mode re-evaluation.
@@ -387,6 +585,14 @@ impl SettingsState {
         }
         self.confirm_until = 0.0;
         self.signout_guard = None;
+        self.eject_confirm = None;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            self.wifi_modal = None;
+            if self.section == INTERNET {
+                self.wifi_scanned_once = false;
+            }
+        }
         self.last_row_index = None;
         self.storage_cache = None;
         self.storage_rx = None;
@@ -1265,6 +1471,23 @@ fn start_storage_probe(
     summaries: Vec<(PathBuf, local::ContentSummary)>,
 ) -> std::sync::mpsc::Receiver<(Vec<StorageEntry>, u64)> {
     let (tx, rx) = std::sync::mpsc::channel();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let installed_by_lib: Vec<(PathBuf, model::AppId)> = f
+        .app
+        .local
+        .installations
+        .iter()
+        .map(|g| (g.library.clone(), g.app_id))
+        .collect();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let installed_by_lib: Vec<(PathBuf, model::AppId)> = f
+        .app
+        .local
+        .games
+        .iter()
+        .map(|g| (g.library.clone(), g.app_id))
+        .collect();
+
     f.app._rt.spawn_blocking(move || {
         #[cfg(target_os = "linux")]
         let proc_mounts = std::fs::read_to_string("/proc/mounts").ok();
@@ -1274,7 +1497,14 @@ fn start_storage_probe(
         let entries = summaries
             .into_iter()
             .map(|(path, summary)| {
-                let breakdown = local::storage_breakdown::library_storage_breakdown(&path);
+                let app_ids: Vec<model::AppId> = installed_by_lib
+                    .iter()
+                    .filter(|(lib, _)| *lib == path)
+                    .map(|(_, id)| *id)
+                    .collect();
+                let detailed =
+                    local::storage_breakdown::library_detailed_storage(&path, &app_ids);
+                let breakdown = detailed.breakdown;
                 let free_bytes = breakdown
                     .free_space_bytes
                     .or_else(|| local::manage::available_space(&path));
@@ -1287,6 +1517,17 @@ fn start_storage_probe(
                     .as_deref()
                     .and_then(|mounts| hardware_info::parse_proc_mounts_fs(mounts, &path))
                     .unwrap_or_default();
+                let verified_removable_mount = proc_mounts
+                    .as_deref()
+                    .and_then(|mounts| {
+                        local::storage_ops::find_verified_removable_mount_in_proc_mounts(
+                            mounts, &path,
+                        )
+                    })
+                    .filter(|mp| {
+                        std::fs::symlink_metadata(mp)
+                            .is_ok_and(|m| !m.file_type().is_symlink())
+                    });
                 let mount_summary = hardware_info::StorageMountSummary {
                     label: path.display().to_string(),
                     mount_point: path.display().to_string(),
@@ -1300,7 +1541,10 @@ fn start_storage_probe(
                     path,
                     summary,
                     breakdown,
+                    per_game: detailed.per_game,
+                    orphaned: detailed.orphaned,
                     mount_summary,
+                    verified_removable_mount,
                 }
             })
             .collect();
@@ -1343,11 +1587,11 @@ fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRate) {
 fn start_audio_probe(
     f: &Frame,
     ctx: egui::Context,
-) -> std::sync::mpsc::Receiver<audio_mixer::WpctlStatusSnapshot> {
+) -> std::sync::mpsc::Receiver<AudioProbeSnapshot> {
     let (tx, rx) = std::sync::mpsc::channel();
     f.app._rt.spawn_blocking(move || {
         #[cfg(target_os = "linux")]
-        let snap = std::process::Command::new("wpctl")
+        let wpctl = std::process::Command::new("wpctl")
             .arg("status")
             .output()
             .ok()
@@ -1356,8 +1600,22 @@ fn start_audio_probe(
             .map(|raw| audio_mixer::parse_wpctl_status(&raw))
             .unwrap_or_default();
         #[cfg(not(target_os = "linux"))]
-        let snap = audio_mixer::WpctlStatusSnapshot::default();
-        let _ = tx.send(snap);
+        let wpctl = audio_mixer::WpctlStatusSnapshot::default();
+
+        #[cfg(target_os = "linux")]
+        let bt_cards = std::process::Command::new("pactl")
+            .args(["list", "cards"])
+            .env("LC_ALL", "C")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|raw| audio_mixer::parse_pactl_list_cards_bluetooth(&raw))
+            .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let bt_cards = Vec::new();
+
+        let _ = tx.send(AudioProbeSnapshot { wpctl, bt_cards });
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     rx
@@ -2203,6 +2461,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             out
         }
         STORAGE => {
+            if !bp.settings.storage_prefs_loaded {
+                bp.settings.storage_prefs_loaded = true;
+                bp.settings.storage_prefs = load_storage_prefs_from_disk();
+            }
             if let Some(rx) = &bp.settings.storage_rx {
                 match rx.try_recv() {
                     Ok((entries, cache_size)) => {
@@ -2248,22 +2510,74 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 let installed_games = &f.app.local.games;
 
                 let locale = hardware_info::DisplayLocale::current();
+                if entries.len() > 1 {
+                    let lib_paths: Vec<String> = entries
+                        .iter()
+                        .map(|e| e.path.display().to_string())
+                        .collect();
+                    let cur_def = bp
+                        .settings
+                        .storage_prefs
+                        .default_library_path
+                        .as_deref()
+                        .and_then(|p| lib_paths.iter().position(|x| x == p))
+                        .unwrap_or(0);
+                    let cur_label = lib_paths[cur_def].clone();
+                    let count = lib_paths.len();
+                    out.push(choice(
+                        "storage-default-drive",
+                        t!("Default install drive"),
+                        t!("Preferred Aurora library folder for new game installations."),
+                        cur_label,
+                        cur_def == 0,
+                        cur_def + 1 >= count,
+                        step_act(move |bp, _, _, delta| {
+                            let next = step_index(lib_paths.len(), cur_def, delta, delta > 1);
+                            bp.settings.storage_prefs.default_library_path =
+                                Some(lib_paths[next].clone());
+                            save_storage_prefs_to_disk(&bp.settings.storage_prefs);
+                        }),
+                    ));
+                }
+
+                let mut per_game_map: std::collections::BTreeMap<
+                    model::AppId,
+                    local::storage_breakdown::PerGameStorageBreakdown,
+                > = std::collections::BTreeMap::new();
+
                 for (drive_idx, entry) in entries.iter().enumerate() {
                     let bd = &entry.breakdown;
+                    for (&app_id, pg) in &entry.per_game {
+                        let acc = per_game_map.entry(app_id).or_insert(
+                            local::storage_breakdown::PerGameStorageBreakdown {
+                                app_id,
+                                ..Default::default()
+                            },
+                        );
+                        acc.shader_cache_bytes =
+                            acc.shader_cache_bytes.saturating_add(pg.shader_cache_bytes);
+                        acc.compatdata_bytes =
+                            acc.compatdata_bytes.saturating_add(pg.compatdata_bytes);
+                        acc.workshop_bytes =
+                            acc.workshop_bytes.saturating_add(pg.workshop_bytes);
+                    }
                     let drive_id = format!("drive-{drive_idx}");
                     let drive_label = entry.mount_summary.kind.label(locale);
                     let drive_games: Vec<local::storage_ops::GameStorageEntry> = installed_games
                         .iter()
                         .filter(|g| g.library == entry.path)
-                        .map(|g| local::storage_ops::GameStorageEntry {
-                            app_id: g.app_id,
-                            name: g.name.clone(),
-                            drive_id: drive_id.clone(),
-                            base_bytes: g.size_on_disk,
-                            shader_cache_bytes: 0,
-                            compatdata_bytes: 0,
-                            workshop_bytes: 0,
-                            dlc_bytes: 0,
+                        .map(|g| {
+                            let pg = entry.per_game.get(&g.app_id).copied().unwrap_or_default();
+                            local::storage_ops::GameStorageEntry {
+                                app_id: g.app_id,
+                                name: g.name.clone(),
+                                drive_id: drive_id.clone(),
+                                base_bytes: g.size_on_disk,
+                                shader_cache_bytes: pg.shader_cache_bytes,
+                                compatdata_bytes: pg.compatdata_bytes,
+                                workshop_bytes: pg.workshop_bytes,
+                                dlc_bytes: 0,
+                            }
                         })
                         .collect();
                     let drive_kind = match entry.mount_summary.kind {
@@ -2278,7 +2592,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         }
                     };
                     let drive_info = local::storage_ops::StorageDriveInfo {
-                        id: drive_id,
+                        id: drive_id.clone(),
                         label: entry.path.display().to_string(),
                         mount_point: entry.path.clone(),
                         kind: drive_kind,
@@ -2320,20 +2634,76 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         label: format!("{} · {drive_label}", t!("Drive health")),
                         value: entry.mount_summary.format_drive_health_badge(locale),
                     });
+                    if entry.orphaned.total_bytes() > 0 {
+                        out.push(Row::Info {
+                            label: format!("{} · {drive_label}", t!("Orphaned shader & compatdata")),
+                            value: format!(
+                                "{} ({})",
+                                ui::bytes(entry.orphaned.total_bytes()),
+                                entry.orphaned.total_dirs(),
+                            ),
+                        });
+                    }
+                    if drive_kind.is_removable()
+                        && let Some(mount_point) = entry.verified_removable_mount.clone()
+                    {
+                        let eject_drive_id = drive_id.clone();
+                        let eject_label = format!("{drive_label} ({})", mount_point.display());
+                        out.push(Row::Button {
+                            key: format!("storage-eject-{drive_idx}"),
+                            icon: icons::DRIVES,
+                            label: format!("{} · {drive_label}", t!("Eject removable drive")),
+                            danger: true,
+                            checked: false,
+                            act: act(move |bp, _, _| {
+                                bp.settings.eject_confirm = Some(EjectConfirmState {
+                                    drive_id: eject_drive_id.clone(),
+                                    drive_label: eject_label.clone(),
+                                    mount_point: mount_point.clone(),
+                                    kind: drive_kind,
+                                    focus_confirm: false,
+                                    error: None,
+                                });
+                            }),
+                        });
+                    }
                 }
 
-                // Top installed games across libraries with direct Manage / Verify / Move access.
-                let mut top_games: Vec<&model::InstalledGame> = installed_games.iter().collect();
-                top_games.sort_by(|a, b| b.size_on_disk.cmp(&a.size_on_disk));
-                for game in top_games.into_iter().take(6) {
+                // Installed games across libraries with real per-game shader/compatdata breakdown.
+                let mut top_games: Vec<(&model::InstalledGame, u64, u64, u64)> = installed_games
+                    .iter()
+                    .map(|g| {
+                        let pg = per_game_map.get(&g.app_id).copied().unwrap_or_default();
+                        let total = g
+                            .size_on_disk
+                            .saturating_add(pg.shader_cache_bytes)
+                            .saturating_add(pg.compatdata_bytes)
+                            .saturating_add(pg.workshop_bytes);
+                        (g, total, pg.shader_cache_bytes, pg.compatdata_bytes)
+                    })
+                    .collect();
+                top_games.sort_by(|a, b| b.1.cmp(&a.1));
+                for (game, total_bytes, shader_b, compat_b) in top_games.into_iter().take(24) {
                     let app_id = game.app_id;
+                    let extra = match (shader_b > 0, compat_b > 0) {
+                        (true, true) => format!(
+                            " · {} {} / {} {}",
+                            t!("Shader cache"),
+                            ui::bytes(shader_b),
+                            bi("Compatdata", "兼容层"),
+                            ui::bytes(compat_b),
+                        ),
+                        (true, false) => format!(" · {} {}", t!("Shader cache"), ui::bytes(shader_b)),
+                        (false, true) => format!(" · {} {}", bi("Compatdata", "兼容层"), ui::bytes(compat_b)),
+                        (false, false) => String::new(),
+                    };
                     out.push(Row::Button {
                         key: format!("storage-game-{app_id}"),
                         icon: icons::DRIVES,
                         label: format!(
-                            "{} · {} ({} / {})",
+                            "{} · {}{extra} ({} / {})",
                             game.name,
-                            ui::bytes(game.size_on_disk),
+                            ui::bytes(total_bytes),
                             t!("Manage"),
                             t!("Move"),
                         ),
@@ -3871,7 +4241,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             if let Some(rx) = &bp.settings.audio_rx {
                 match rx.try_recv() {
                     Ok(snap) => {
-                        if let Some(def_src) = snap.sources.iter().find(|s| s.is_default) {
+                        if let Some(def_src) = snap.wpctl.sources.iter().find(|s| s.is_default) {
                             bp.settings.audio_input_muted = def_src.muted;
                             if let Some(vol) = def_src.volume_pct {
                                 bp.settings.audio_input_gain_pct = Some(vol);
@@ -3891,12 +4261,21 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             {
                 bp.settings.audio_rx = Some(start_audio_probe(f, ctx.clone()));
             }
-            let live_snap = bp
+            let probe_snap = bp
                 .settings
                 .audio_snapshot
                 .as_ref()
                 .map(|(_, s)| s.clone())
                 .unwrap_or_default();
+            let live_snap = probe_snap.wpctl;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let bt_cards = if !probe_snap.bt_cards.is_empty() {
+                probe_snap.bt_cards
+            } else {
+                bp.sys_status.controls.bt_audio_cards.clone()
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let bt_cards = probe_snap.bt_cards;
             let zh = is_zh_cn();
             let safe_ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
             let safe_ceil_idx = SAFE_VOLUME_STEPS_PCT
@@ -3986,6 +4365,72 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             step_index(AUDIO_OUTPUT_KINDS.len(), cur, delta, delta > 1);
                     }),
                 ));
+            }
+
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if bp.sys_status.controls.outputs.len() > 1 {
+                out.push(Row::Button {
+                    key: "audio-fallback-output".into(),
+                    icon: icons::REFRESH,
+                    label: t!("Switch to fallback audio output").into(),
+                    danger: false,
+                    checked: false,
+                    act: act(|bp, f, ctx| {
+                        if bp.system.select_fallback_output(ctx) {
+                            bp.settings.audio_snapshot = None;
+                        } else {
+                            f.actions.push(Action::Toast(t!("No fallback audio output available").into()));
+                        }
+                    }),
+                });
+            }
+
+            for (card_idx, card) in bt_cards.iter().enumerate() {
+                out.push(Row::Info {
+                    label: format!("{} · {}", t!("Bluetooth audio codec"), card.device_name),
+                    value: format!(
+                        "{} · {}",
+                        card.active_codec.label(),
+                        card.active_mode_label(zh),
+                    ),
+                });
+                if card.profiles.len() > 1 {
+                    let profiles = card.profiles.clone();
+                    let cur_prof_idx = profiles
+                        .iter()
+                        .position(|p| p.name == card.active_profile)
+                        .unwrap_or(0);
+                    let cur_prof = &profiles[cur_prof_idx];
+                    let card_name = card.card_name.clone();
+                    let val_label = if cur_prof.description.is_empty() {
+                        cur_prof.name.clone()
+                    } else {
+                        cur_prof.description.clone()
+                    };
+                    out.push(choice(
+                        format!("audio-bt-profile-{card_idx}"),
+                        &format!("{} · {}", t!("Bluetooth audio profile"), card.device_name),
+                        t!("Switch between High Fidelity (A2DP) and Handsfree (HFP/HSP) modes."),
+                        val_label,
+                        cur_prof_idx == 0,
+                        cur_prof_idx + 1 >= profiles.len(),
+                        step_act(move |bp, f, ctx, delta| {
+                            let next_idx =
+                                step_index(profiles.len(), cur_prof_idx, delta, delta > 1);
+                            let next_prof = profiles[next_idx].name.clone();
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            bp.system.set_bt_audio_profile(&card_name, &next_prof, ctx);
+                            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                            let _ = ctx;
+                            spawn_wpctl_or_pactl(
+                                f,
+                                audio_mixer::set_card_profile(&card_name, &next_prof),
+                                None,
+                            );
+                            bp.settings.audio_snapshot = None;
+                        }),
+                    ));
+                }
             }
 
             let default_source_id = live_snap
@@ -4372,12 +4817,178 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
             let clock_status_val = format_clock_diag_status(bp);
             let online = f.app.state.online();
-            let mut out = vec![
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Row::Info {
+            let mut out = Vec::new();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                if !bp.settings.wifi_scanned_once {
+                    bp.settings.wifi_scanned_once = true;
+                    bp.system.scan_wifi(ctx);
+                }
+                let ctrl = &bp.sys_status.controls;
+                out.push(Row::Info {
                     label: t!("Wi-Fi").into(),
                     value: bp.sys_status.wifi_detail().into(),
-                },
+                });
+                if let Some(detail) = &ctrl.wifi_detail {
+                    let mut parts = Vec::new();
+                    if !detail.ssid.is_empty() {
+                        parts.push(detail.ssid.clone());
+                    }
+                    if !detail.ip4_address.is_empty() {
+                        parts.push(format!("IP {}", detail.ip4_address));
+                    }
+                    if !detail.gateway.is_empty() {
+                        parts.push(format!("GW {}", detail.gateway));
+                    }
+                    if !detail.dns.is_empty() {
+                        parts.push(format!("DNS {}", detail.dns.join(", ")));
+                    }
+                    if !parts.is_empty() {
+                        out.push(Row::Info {
+                            label: t!("Network details").into(),
+                            value: parts.join(" · "),
+                        });
+                    }
+                }
+                if ctrl.radio_error == super::system::RadioError::SshSessionActive {
+                    out.push(Row::Info {
+                        label: t!("SSH safety guard").into(),
+                        value: t!("Wi-Fi changes blocked while SSH is active").into(),
+                    });
+                } else if let Some(msg) = &ctrl.wifi_status {
+                    out.push(Row::Info {
+                        label: t!("Wi-Fi status").into(),
+                        value: msg.clone(),
+                    });
+                }
+                out.push(Row::Button {
+                    key: "net-wifi-scan".into(),
+                    icon: icons::SEARCH,
+                    label: if ctrl.wifi_busy {
+                        t!("Scanning Wi-Fi…").into()
+                    } else {
+                        t!("Scan Wi-Fi").into()
+                    },
+                    danger: false,
+                    checked: ctrl.wifi_busy,
+                    act: act(|bp, _, ctx| {
+                        bp.system.scan_wifi(ctx);
+                    }),
+                });
+                out.push(Row::Button {
+                    key: "net-wifi-hidden".into(),
+                    icon: icons::LINK,
+                    label: t!("Connect to hidden network").into(),
+                    danger: false,
+                    checked: false,
+                    act: act(|bp, _, _| {
+                        bp.settings.wifi_modal = Some(WifiModalState::Connect {
+                            ssid: String::new(),
+                            security: net_diag::WifiSecurity::Wpa2,
+                            hidden: true,
+                            psk: String::new(),
+                            active_field: 0,
+                            show_psk: false,
+                            error: None,
+                        });
+                    }),
+                });
+                if ctrl.wifi_detail.is_some() {
+                    out.push(Row::Button {
+                        key: "net-wifi-disconnect".into(),
+                        icon: icons::SIGN_OUT,
+                        label: t!("Disconnect Wi-Fi").into(),
+                        danger: true,
+                        checked: false,
+                        act: act(|bp, _, ctx| {
+                            bp.system.disconnect_wifi(ctx);
+                        }),
+                    });
+                }
+                for (idx, net) in ctrl.wifi_networks.iter().take(16).enumerate() {
+                    let band = net.band.label();
+                    let band_part = if band.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {band}")
+                    };
+                    let state_badge = if net.in_use {
+                        format!(" · {}", t!("Connected"))
+                    } else if net.saved {
+                        format!(" · {}", t!("Saved"))
+                    } else {
+                        String::new()
+                    };
+                    let ssid = net.ssid.clone();
+                    let sec = net.security;
+                    let saved_uuid = net.saved_uuid.clone();
+                    let in_use = net.in_use;
+                    out.push(Row::Button {
+                        key: format!("net-wifi-ap-{idx}-{}", net.bssid),
+                        icon: icons::LINK,
+                        label: format!(
+                            "{} ({}%{band_part} · {}{state_badge})",
+                            net.ssid,
+                            net.signal,
+                            net.security.label(),
+                        ),
+                        danger: false,
+                        checked: in_use,
+                        act: act(move |bp, _, ctx| {
+                            if in_use {
+                                return;
+                            }
+                            if let Some(uuid) = saved_uuid.clone() {
+                                bp.system.reconnect_saved_wifi(uuid, ctx);
+                            } else if !sec.requires_password() {
+                                bp.system.connect_wifi(ssid.clone(), None, sec, false, ctx);
+                            } else {
+                                bp.settings.wifi_modal = Some(WifiModalState::Connect {
+                                    ssid: ssid.clone(),
+                                    security: sec,
+                                    hidden: false,
+                                    psk: String::new(),
+                                    active_field: 1,
+                                    show_psk: false,
+                                    error: None,
+                                });
+                            }
+                        }),
+                    });
+                }
+                for (idx, saved) in ctrl.saved_wifi.iter().take(12).enumerate() {
+                    let uuid_conn = saved.uuid.clone();
+                    let uuid_forget = saved.uuid.clone();
+                    let name_forget = saved.name.clone();
+                    if !saved.active {
+                        out.push(Row::Button {
+                            key: format!("net-wifi-saved-conn-{idx}"),
+                            icon: icons::LINK,
+                            label: format!("{} · {}", t!("Connect"), saved.name),
+                            danger: false,
+                            checked: false,
+                            act: act(move |bp, _, ctx| {
+                                bp.system.reconnect_saved_wifi(uuid_conn.clone(), ctx);
+                            }),
+                        });
+                    }
+                    out.push(Row::Button {
+                        key: format!("net-wifi-saved-forget-{idx}"),
+                        icon: icons::TRASH,
+                        label: format!("{} · {}", t!("Forget"), saved.name),
+                        danger: true,
+                        checked: false,
+                        act: act(move |bp, _, _| {
+                            bp.settings.wifi_modal = Some(WifiModalState::ForgetConfirm {
+                                name: name_forget.clone(),
+                                uuid: uuid_forget.clone(),
+                                focus_confirm: false,
+                            });
+                        }),
+                    });
+                }
+            }
+            out.extend([
                 Row::Info {
                     label: t!("Internet").into(),
                     value: if online {
@@ -4413,7 +5024,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         bp.trigger_clock_sync(ctx);
                     }),
                 },
-            ];
+            ]);
             if !f.app.demo {
                 out.push(toggle(
                     "net-offline-mode",
@@ -4434,6 +5045,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             if !bp.settings.charge_limit_loaded {
                 bp.settings.charge_limit_loaded = true;
                 bp.settings.charge_limit_policy = load_charge_limit_policy_from_disk();
+            }
+            if !bp.settings.power_sleep_loaded {
+                bp.settings.power_sleep_loaded = true;
+                bp.settings.power_sleep_policy =
+                    PowerSleepPolicy::load_from_path(&PowerSleepPolicy::default_path());
             }
             if let Some(rx) = &bp.settings.hw_rx {
                 match rx.try_recv() {
@@ -4464,6 +5080,107 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 out.push(Row::Info {
                     label: t!("Battery").into(),
                     value: format!("{pct}%"),
+                });
+            }
+            // Wave 26 Contract 1 (A1): AC/Battery Auto-Sleep & Idle-Dim policy UI.
+            {
+                let sp = bp.settings.power_sleep_policy.clone().sanitized();
+                out.push(choice(
+                    "power-ac-sleep",
+                    t!("Auto-sleep on AC"),
+                    t!("Automatically sleep after inactivity while plugged in."),
+                    format_power_sleep_mins(sp.ac_sleep_mins, false),
+                    sp.ac_sleep_mins == 0,
+                    sp.ac_sleep_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
+                    step_act(|bp, _, ctx, delta| {
+                        let next =
+                            step_power_sleep_preset(bp.settings.power_sleep_policy.ac_sleep_mins, delta);
+                        bp.settings.power_sleep_policy.ac_sleep_mins = next;
+                        bp.settings.power_sleep_policy =
+                            bp.settings.power_sleep_policy.clone().sanitized();
+                        save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
+                    }),
+                ));
+                out.push(choice(
+                    "power-battery-sleep",
+                    t!("Auto-sleep on battery"),
+                    t!("Automatically sleep after inactivity while on battery."),
+                    format_power_sleep_mins(sp.battery_sleep_mins, false),
+                    sp.battery_sleep_mins == 0,
+                    sp.battery_sleep_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
+                    step_act(|bp, _, ctx, delta| {
+                        let next = step_power_sleep_preset(
+                            bp.settings.power_sleep_policy.battery_sleep_mins,
+                            delta,
+                        );
+                        bp.settings.power_sleep_policy.battery_sleep_mins = next;
+                        bp.settings.power_sleep_policy =
+                            bp.settings.power_sleep_policy.clone().sanitized();
+                        save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
+                    }),
+                ));
+                out.push(choice(
+                    "power-ac-dim",
+                    t!("Dim screen on AC"),
+                    t!("Dim display brightness after inactivity while plugged in."),
+                    format_power_sleep_mins(sp.ac_dim_mins, true),
+                    sp.ac_dim_mins == 0,
+                    sp.ac_dim_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
+                    step_act(|bp, _, ctx, delta| {
+                        let next =
+                            step_power_sleep_preset(bp.settings.power_sleep_policy.ac_dim_mins, delta);
+                        bp.settings.power_sleep_policy.ac_dim_mins = next;
+                        bp.settings.power_sleep_policy =
+                            bp.settings.power_sleep_policy.clone().sanitized();
+                        save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
+                    }),
+                ));
+                out.push(choice(
+                    "power-battery-dim",
+                    t!("Dim screen on battery"),
+                    t!("Dim display brightness after inactivity while on battery."),
+                    format_power_sleep_mins(sp.battery_dim_mins, true),
+                    sp.battery_dim_mins == 0,
+                    sp.battery_dim_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
+                    step_act(|bp, _, ctx, delta| {
+                        let next = step_power_sleep_preset(
+                            bp.settings.power_sleep_policy.battery_dim_mins,
+                            delta,
+                        );
+                        bp.settings.power_sleep_policy.battery_dim_mins = next;
+                        bp.settings.power_sleep_policy =
+                            bp.settings.power_sleep_policy.clone().sanitized();
+                        save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
+                    }),
+                ));
+                out.push(toggle(
+                    "power-inhibit-activity",
+                    t!("Keep awake during downloads & games"),
+                    t!("Prevent automatic sleep while downloads or games are active."),
+                    sp.inhibit_during_activity,
+                    act(|bp, _, ctx| {
+                        bp.settings.power_sleep_policy.inhibit_during_activity =
+                            !bp.settings.power_sleep_policy.inhibit_during_activity;
+                        bp.settings.power_sleep_policy =
+                            bp.settings.power_sleep_policy.clone().sanitized();
+                        save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
+                    }),
+                ));
+                let live_inhibit = ctx
+                    .data(|d| d.get_temp::<String>(Id::unique("aurora_sleep_inhibit_status")))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if sp.ac_sleep_mins == 0 && sp.inhibit_during_activity {
+                            t!("Policy active (AC never sleep + activity keep-awake)").to_string()
+                        } else if sp.inhibit_during_activity {
+                            t!("Policy active (keep-awake during downloads & games)").to_string()
+                        } else {
+                            t!("Idle timer policy active").to_string()
+                        }
+                    });
+                out.push(Row::Info {
+                    label: t!("Sleep inhibition").into(),
+                    value: live_inhibit,
                 });
             }
             let charge_limit_supported = bp
@@ -5000,6 +5717,448 @@ fn follow_row(
     paused.is_none().then_some((top, bottom))
 }
 
+fn show_eject_confirm_modal(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    steam_skin: bool,
+) -> bool {
+    let Some(mut modal) = bp.settings.eject_confirm.take() else {
+        return false;
+    };
+    let s = f.s;
+    let screen = ui.ctx().content_rect();
+    let p = ui.painter().clone();
+    p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(175));
+
+    let card_w = (540.0 * s).min(screen.width() - 48.0 * s);
+    let card_h = (250.0 * s).min(screen.height() - 48.0 * s);
+    let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+    let bg = if steam_skin { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
+    let text_col = if steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
+    let dim_col = if steam_skin { steam_skin_settings::COLOR_TEXT_SECONDARY } else { f.t.text_dim };
+    let radius = if steam_skin { CornerRadius::same(4) } else { paint::radius(14.0 * s) };
+    p.rect_filled(card, radius, bg);
+    p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
+
+    let title_pos = pos2(card.left() + 28.0 * s, card.top() + 24.0 * s);
+    paint::line(
+        &p,
+        title_pos,
+        Align2::LEFT_TOP,
+        t!("Eject removable drive"),
+        w::font_bold(24.0 * s),
+        text_col,
+        card.width() - 56.0 * s,
+    );
+    let body = modal.error.as_deref().unwrap_or(modal.drive_label.as_str());
+    let body_col = if modal.error.is_some() { f.t.danger } else { dim_col };
+    paint::line(
+        &p,
+        pos2(card.left() + 28.0 * s, card.top() + 72.0 * s),
+        Align2::LEFT_TOP,
+        body,
+        w::font(19.0 * s),
+        body_col,
+        card.width() - 56.0 * s,
+    );
+
+    let btn_w = (card.width() - 72.0 * s) * 0.5;
+    let btn_h = 54.0 * s;
+    let btn_y = card.bottom() - btn_h - 24.0 * s;
+    let cancel_rect = Rect::from_min_size(pos2(card.left() + 28.0 * s, btn_y), vec2(btn_w, btn_h));
+    let confirm_rect = Rect::from_min_size(pos2(cancel_rect.right() + 16.0 * s, btn_y), vec2(btn_w, btn_h));
+
+    let cancel_id = Id::unique("bp-set-eject-cancel");
+    let confirm_id = Id::unique("bp-set-eject-confirm");
+    if bp.focus.current != Some(cancel_id) && bp.focus.current != Some(confirm_id) {
+        bp.focus.current = Some(if modal.focus_confirm { confirm_id } else { cancel_id });
+    }
+    bp.preferred = Some(cancel_id);
+
+    let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, screen, Place::Bar);
+    let confirm_hit = bp.focus.item(ui, confirm_id, confirm_rect, screen, Place::Bar);
+    modal.focus_confirm = confirm_hit.focused;
+
+    let cancel_fill = if cancel_hit.focused { f.t.accent } else { f.t.surface_hover };
+    let confirm_fill = if confirm_hit.focused { f.t.danger } else { f.t.surface_hover };
+    p.rect_filled(cancel_rect, radius, cancel_fill);
+    p.rect_filled(confirm_rect, radius, confirm_fill);
+    p.text(
+        cancel_rect.center(),
+        Align2::CENTER_CENTER,
+        t!("Cancel"),
+        w::font_semibold(20.0 * s),
+        if cancel_hit.focused { f.t.on_accent } else { text_col },
+    );
+    p.text(
+        confirm_rect.center(),
+        Align2::CENTER_CENTER,
+        t!("Eject"),
+        w::font_semibold(20.0 * s),
+        if confirm_hit.focused { Color32::WHITE } else { f.t.danger },
+    );
+
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if esc || cancel_hit.activated {
+        return true;
+    }
+    if confirm_hit.activated {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let installed_games = &f.app.local.installations;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let installed_games = &f.app.local.games;
+
+        let running_on_drive: Vec<u32> = f
+            .app
+            .state
+            .playing
+            .into_iter()
+            .filter(|&app_id| {
+                installed_games
+                    .iter()
+                    .any(|g| g.app_id == app_id && g.library.starts_with(&modal.mount_point))
+            })
+            .collect();
+        let active_dl = active_download_id(&f.app.state);
+        #[cfg(target_os = "linux")]
+        let proc_mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let proc_mounts = String::new();
+        let is_symlink = std::fs::symlink_metadata(&modal.mount_point)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true);
+        let drive_info = local::storage_ops::StorageDriveInfo {
+            id: modal.drive_id.clone(),
+            label: modal.drive_label.clone(),
+            mount_point: modal.mount_point.clone(),
+            kind: modal.kind,
+            total_bytes: 0,
+            available_bytes: 0,
+            writable: true,
+            mounted: true,
+            filesystem: String::new(),
+        };
+        match local::storage_ops::plan_removable_drive_eject(
+            &drive_info,
+            &proc_mounts,
+            &running_on_drive,
+            active_dl,
+            true,
+            is_symlink,
+        ) {
+            Ok(plan) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let ctx_wake = ui.ctx().clone();
+                    let argv = plan.argv;
+                    f.app._rt.spawn_blocking(move || {
+                        if let Some((prog, args)) = argv.split_first() {
+                            let _ = std::process::Command::new(prog).args(args).status();
+                        }
+                        ctx_wake.request_repaint_of(egui::ViewportId::ROOT);
+                    });
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = plan;
+                bp.settings.storage_cache = None;
+                f.actions.push(Action::ReloadLocal);
+                f.actions.push(Action::Toast(t!("Removable drive ejected").into()));
+                return true;
+            }
+            Err(err) => {
+                modal.error = Some(err.to_string());
+                modal.focus_confirm = false;
+                bp.focus.current = Some(cancel_id);
+            }
+        }
+    }
+    bp.settings.eject_confirm = Some(modal);
+    true
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn show_wifi_modal(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    steam_skin: bool,
+) -> bool {
+    let Some(mut modal) = bp.settings.wifi_modal.take() else {
+        return false;
+    };
+    let s = f.s;
+    let screen = ui.ctx().content_rect();
+    let p = ui.painter().clone();
+    p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(180));
+    let bg = if steam_skin { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
+    let text_col = if steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
+    let dim_col = if steam_skin { steam_skin_settings::COLOR_TEXT_SECONDARY } else { f.t.text_dim };
+    let radius = if steam_skin { CornerRadius::same(4) } else { paint::radius(14.0 * s) };
+
+    match &mut modal {
+        WifiModalState::ForgetConfirm { name, uuid, focus_confirm } => {
+            let card_w = (520.0 * s).min(screen.width() - 48.0 * s);
+            let card_h = (220.0 * s).min(screen.height() - 48.0 * s);
+            let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+            p.rect_filled(card, radius, bg);
+            p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
+            paint::line(
+                &p,
+                pos2(card.left() + 28.0 * s, card.top() + 24.0 * s),
+                Align2::LEFT_TOP,
+                t!("Forget Wi-Fi network"),
+                w::font_bold(24.0 * s),
+                text_col,
+                card.width() - 56.0 * s,
+            );
+            paint::line(
+                &p,
+                pos2(card.left() + 28.0 * s, card.top() + 70.0 * s),
+                Align2::LEFT_TOP,
+                name.as_str(),
+                w::font(19.0 * s),
+                dim_col,
+                card.width() - 56.0 * s,
+            );
+            let btn_w = (card.width() - 72.0 * s) * 0.5;
+            let btn_h = 52.0 * s;
+            let btn_y = card.bottom() - btn_h - 22.0 * s;
+            let cancel_rect = Rect::from_min_size(pos2(card.left() + 28.0 * s, btn_y), vec2(btn_w, btn_h));
+            let forget_rect = Rect::from_min_size(pos2(cancel_rect.right() + 16.0 * s, btn_y), vec2(btn_w, btn_h));
+            let cancel_id = Id::unique("bp-set-wifi-forget-cancel");
+            let forget_id = Id::unique("bp-set-wifi-forget-confirm");
+            if bp.focus.current != Some(cancel_id) && bp.focus.current != Some(forget_id) {
+                bp.focus.current = Some(if *focus_confirm { forget_id } else { cancel_id });
+            }
+            bp.preferred = Some(cancel_id);
+            let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, screen, Place::Bar);
+            let forget_hit = bp.focus.item(ui, forget_id, forget_rect, screen, Place::Bar);
+            *focus_confirm = forget_hit.focused;
+            p.rect_filled(cancel_rect, radius, if cancel_hit.focused { f.t.accent } else { f.t.surface_hover });
+            p.rect_filled(forget_rect, radius, if forget_hit.focused { f.t.danger } else { f.t.surface_hover });
+            p.text(
+                cancel_rect.center(),
+                Align2::CENTER_CENTER,
+                t!("Cancel"),
+                w::font_semibold(20.0 * s),
+                if cancel_hit.focused { f.t.on_accent } else { text_col },
+            );
+            p.text(
+                forget_rect.center(),
+                Align2::CENTER_CENTER,
+                t!("Forget"),
+                w::font_semibold(20.0 * s),
+                if forget_hit.focused { Color32::WHITE } else { f.t.danger },
+            );
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc || cancel_hit.activated {
+                return true;
+            }
+            if forget_hit.activated {
+                bp.system.forget_saved_wifi(uuid.clone(), ui.ctx());
+                return true;
+            }
+        }
+        WifiModalState::Connect {
+            ssid,
+            security,
+            hidden,
+            psk,
+            active_field,
+            show_psk,
+            error,
+        } => {
+            let osk_h = super::osk::overlay_height(screen, s, &bp.osk);
+            let card_w = (620.0 * s).min(screen.width() - 48.0 * s);
+            let card_h = if *hidden { 280.0 * s } else { 220.0 * s };
+            let card_top = ((screen.height() - osk_h - card_h) * 0.5).max(screen.top() + 20.0 * s);
+            let card = Rect::from_min_size(
+                pos2(screen.center().x - card_w * 0.5, card_top),
+                vec2(card_w, card_h),
+            );
+            p.rect_filled(card, radius, bg);
+            p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
+
+            let title = if *hidden {
+                t!("Connect to hidden network").to_string()
+            } else {
+                format!("{} · {}", t!("Wi-Fi"), ssid)
+            };
+            paint::line(
+                &p,
+                pos2(card.left() + 24.0 * s, card.top() + 18.0 * s),
+                Align2::LEFT_TOP,
+                &title,
+                w::font_bold(22.0 * s),
+                text_col,
+                card.width() - 48.0 * s,
+            );
+
+            let mut field_y = card.top() + 62.0 * s;
+            let field_w = card.width() - 48.0 * s;
+            let field_h = 46.0 * s;
+            if *hidden {
+                let ssid_rect = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
+                p.rect_filled(ssid_rect, radius, f.t.surface_hover);
+                let active = *active_field == 0;
+                if active {
+                    p.rect_stroke(ssid_rect, radius, egui::Stroke::new(2.0, f.t.accent), egui::StrokeKind::Inside);
+                }
+                super::osk::paint_single_line_field(
+                    &p,
+                    ssid_rect.shrink2(vec2(12.0 * s, 6.0 * s)),
+                    ssid,
+                    t!("Network name (SSID)"),
+                    w::font_semibold(19.0 * s),
+                    &f.t,
+                    f.now,
+                    active,
+                    if active { bp.osk.caret } else { ssid.chars().count() },
+                    active && bp.osk.selected_all,
+                );
+                field_y += field_h + 14.0 * s;
+            }
+
+            let psk_rect = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
+            p.rect_filled(psk_rect, radius, f.t.surface_hover);
+            let psk_active = !*hidden || *active_field == 1;
+            if psk_active {
+                p.rect_stroke(psk_rect, radius, egui::Stroke::new(2.0, f.t.accent), egui::StrokeKind::Inside);
+            }
+            let masked_psk: String = if *show_psk {
+                psk.clone()
+            } else {
+                "•".repeat(psk.chars().count())
+            };
+            super::osk::paint_single_line_field(
+                &p,
+                psk_rect.shrink2(vec2(12.0 * s, 6.0 * s)),
+                &masked_psk,
+                t!("Password"),
+                w::font_semibold(19.0 * s),
+                &f.t,
+                f.now,
+                psk_active,
+                if psk_active { bp.osk.caret } else { psk.chars().count() },
+                psk_active && bp.osk.selected_all,
+            );
+
+            if let Some(err) = error.as_deref() {
+                paint::line(
+                    &p,
+                    pos2(card.left() + 24.0 * s, psk_rect.bottom() + 10.0 * s),
+                    Align2::LEFT_TOP,
+                    err,
+                    w::font(16.0 * s),
+                    f.t.danger,
+                    field_w,
+                );
+            }
+
+            let mut osk_input = super::osk::OskInput::default();
+            osk_input.dir = bp.focus.last_dir;
+            osk_input.x = f.x;
+            osk_input.y = f.y;
+            osk_input.lt = f.lt;
+            osk_input.rt = f.rt;
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                return true;
+            }
+            if f.y {
+                *show_psk = !*show_psk;
+            }
+
+            let mut submit = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let is_psk_field = !*hidden || *active_field == 1;
+            let target_field = if is_psk_field {
+                &mut *psk
+            } else {
+                &mut *ssid
+            };
+            let max_len = if is_psk_field {
+                Some(net_diag::MAX_WIFI_PSK_BYTES)
+            } else {
+                Some(net_diag::MAX_WIFI_SSID_BYTES)
+            };
+            let (_, tab_dir) = super::osk::edit_physical_segment(
+                &mut bp.osk,
+                target_field,
+                ui.ctx(),
+                false,
+                false,
+                !is_psk_field || *show_psk,
+                *hidden,
+            );
+            if tab_dir != 0 && *hidden {
+                *active_field = if *active_field == 0 { 1 } else { 0 };
+            }
+
+            bp.osk.hover_haptics = f.app.prefs.osk_touchpad_haptics;
+            for action in super::osk::draw_overlay(
+                &mut bp.osk,
+                ui,
+                &f.t,
+                s,
+                screen,
+                f.now,
+                t!("Connect"),
+                osk_input,
+            ) {
+                ui.ctx().request_repaint();
+                let tgt = if *hidden && *active_field == 0 {
+                    &mut *ssid
+                } else {
+                    &mut *psk
+                };
+                let out = super::osk::apply_overlay_action(&mut bp.osk, tgt, action, max_len, false);
+                if out.hide {
+                    return true;
+                }
+                if out.tab_dir != 0 && *hidden {
+                    *active_field = if *active_field == 0 { 1 } else { 0 };
+                }
+                if out.submitted {
+                    if *hidden && *active_field == 0 {
+                        *active_field = 1;
+                    } else {
+                        submit = true;
+                    }
+                }
+            }
+
+            if submit {
+                if let Err(e) = net_diag::validate_wifi_ssid(ssid) {
+                    *error = Some(e.to_owned());
+                } else if psk.is_empty() && !security.requires_password() {
+                    bp.system
+                        .connect_wifi(ssid.clone(), None, *security, *hidden, ui.ctx());
+                    return true;
+                } else if psk.is_empty() && *hidden {
+                    bp.system.connect_wifi(
+                        ssid.clone(),
+                        None,
+                        net_diag::WifiSecurity::Open,
+                        true,
+                        ui.ctx(),
+                    );
+                    return true;
+                } else if let Err(e) = net_diag::validate_wifi_psk(psk) {
+                    *error = Some(e.to_owned());
+                } else {
+                    let secret = std::mem::take(psk);
+                    bp.system
+                        .connect_wifi(ssid.clone(), Some(secret), *security, *hidden, ui.ctx());
+                    return true;
+                }
+            }
+        }
+    }
+
+    bp.settings.wifi_modal = Some(modal);
+    true
+}
+
 /// The settings page: scrollable sections on the left, scrollable rows on the right.
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5011,6 +6170,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     }
     let s = f.s;
     let steam_skin = current_active_skin(ui.ctx(), &mut bp.settings).is_steam_game_mode();
+    if show_eject_confirm_modal(bp, ui, f, steam_skin) {
+        return f.view.height();
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if show_wifi_modal(bp, ui, f, steam_skin) {
+        return f.view.height();
+    }
     if bp.settings.section != BLUETOOTH && bp.settings.bt_scan.is_some() {
         bp.settings.bt_scan = None;
     }
@@ -5157,6 +6323,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             bp.settings.section = i;
             bp.settings.confirm_until = 0.0;
             bp.settings.signout_guard = None;
+            bp.settings.eject_confirm = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                bp.settings.wifi_modal = None;
+            }
             bp.settings.last_row_index = None;
             let sc = bp.scroller("rows");
             sc.pos = 0.0;
@@ -6348,5 +7519,72 @@ mod tests {
         bp.pin_controller_mut().lock();
         let rows_locked = family_pin_rows(&mut bp, "test-pin");
         assert!(!rows_locked.iter().any(|r| matches!(r, Row::Button { key, .. } if key == "test-pin-remove")));
+    }
+
+    #[test]
+    fn power_sleep_policy_contract_round_trip_clamping_and_atomic_save() {
+        let def = PowerSleepPolicy::default();
+        assert_eq!(def.version, 1);
+        assert_eq!(def.ac_sleep_mins, 0);
+        assert_eq!(def.battery_sleep_mins, 15);
+        assert_eq!(def.ac_dim_mins, 0);
+        assert_eq!(def.battery_dim_mins, 5);
+        assert!(def.inhibit_during_activity);
+        assert_eq!(def.inhibit_what, "idle:sleep");
+
+        let raw = r#"{
+            "version": 99,
+            "ac_sleep_mins": 999,
+            "battery_sleep_mins": 30,
+            "ac_dim_mins": 500,
+            "battery_dim_mins": 10,
+            "inhibit_during_activity": false,
+            "inhibit_what": "bogus",
+            "unknown_future_field": true
+        }"#;
+        let parsed: PowerSleepPolicy = serde_json::from_str::<PowerSleepPolicy>(raw)
+            .expect("parse power_sleep_policy.json")
+            .sanitized();
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.ac_sleep_mins, POWER_SLEEP_MAX_MINS);
+        assert_eq!(parsed.battery_sleep_mins, 30);
+        assert_eq!(parsed.ac_dim_mins, POWER_SLEEP_MAX_MINS);
+        assert_eq!(parsed.battery_dim_mins, 10);
+        assert!(!parsed.inhibit_during_activity);
+        assert_eq!(parsed.inhibit_what, "idle:sleep");
+
+        let idle_only = PowerSleepPolicy {
+            inhibit_what: "idle".into(),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(idle_only.inhibit_what, "idle");
+
+        // Atomic write + read round-trip to temp path.
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-power-sleep-policy-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join(POWER_SLEEP_POLICY_FILENAME);
+        let custom = PowerSleepPolicy {
+            version: 1,
+            ac_sleep_mins: 0,
+            battery_sleep_mins: 30,
+            ac_dim_mins: 15,
+            battery_dim_mins: 5,
+            inhibit_during_activity: true,
+            inhibit_what: "idle:sleep".into(),
+        };
+        custom.save_to_path(&path).expect("save power_sleep_policy.json");
+        let loaded = PowerSleepPolicy::load_from_path(&path);
+        assert_eq!(loaded, custom);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Preset stepping and label formatting.
+        assert_eq!(step_power_sleep_preset(0, 1), 5);
+        assert_eq!(step_power_sleep_preset(5, -1), 0);
+        assert_eq!(step_power_sleep_preset(60, 1), 60);
+        assert_eq!(format_power_sleep_mins(0, false), t!("Never sleep"));
+        assert_eq!(format_power_sleep_mins(0, true), t!("Never dim"));
     }
 }

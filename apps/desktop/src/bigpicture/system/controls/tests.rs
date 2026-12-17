@@ -1498,3 +1498,153 @@ fn bluetooth_write_timeout_ansi_strip_and_complete_job_health_mirror() {
     assert!(!off_status.bluetooth_active());
     assert_eq!(off_status.bluetooth_toggle_target(), Some(true));
 }
+
+#[test]
+fn wifi_ssh_guard_blocks_switching_disconnecting_or_forgetting_active_wifi() {
+    struct MockWifiBackend {
+        ssh_active: bool,
+        connects: usize,
+        disconnects: usize,
+        forgets: usize,
+        scans: usize,
+    }
+    impl Backend for MockWifiBackend {
+        fn audio(&mut self) -> Option<Audio> {
+            None
+        }
+        fn set_volume(&mut self, _: &Target, _: u8) -> bool {
+            false
+        }
+        fn set_mute(&mut self, _: &Target, _: bool) -> bool {
+            false
+        }
+        fn select(&mut self, _: &Target) -> bool {
+            false
+        }
+        fn light(&mut self) -> Option<Light> {
+            None
+        }
+        fn set_light(&mut self, _: &Backlight, _: u32) -> bool {
+            false
+        }
+        fn telemetry(&mut self) -> Health {
+            Health::default()
+        }
+        fn radios(&mut self) -> Radios {
+            Radios {
+                wifi: RadioState::On,
+                bluetooth: RadioState::On,
+                airplane_mode: RadioState::Off,
+                ssh_active: self.ssh_active,
+            }
+        }
+        fn wifi_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
+            if rescan {
+                self.scans += 1;
+            }
+            WifiSnapshot {
+                networks: vec![],
+                saved: vec![
+                    super::super::net_diag::SavedWifiNetwork {
+                        name: "ActiveNet".into(),
+                        uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+                        active: true,
+                    },
+                    super::super::net_diag::SavedWifiNetwork {
+                        name: "InactiveNet".into(),
+                        uuid: "6ba7b810-9dad-11d1-80b4-00c04fd430c8".into(),
+                        active: false,
+                    },
+                ],
+                detail: Some(super::super::net_diag::WifiConnectionDetail {
+                    device: "wlan0".into(),
+                    ssid: "ActiveNet".into(),
+                    ip4_address: "192.168.1.50/24".into(),
+                    gateway: "192.168.1.1".into(),
+                    dns: vec!["1.1.1.1".into()],
+                }),
+            }
+        }
+        fn wifi_connect(
+            &mut self,
+            _: &str,
+            _: Option<&str>,
+            _: super::super::net_diag::WifiSecurity,
+            _: bool,
+        ) -> Result<(), &'static str> {
+            self.connects += 1;
+            Ok(())
+        }
+        fn wifi_reconnect_saved(&mut self, _: &str) -> Result<(), &'static str> {
+            self.connects += 1;
+            Ok(())
+        }
+        fn wifi_forget_saved(&mut self, _: &str) -> Result<(), &'static str> {
+            self.forgets += 1;
+            Ok(())
+        }
+        fn wifi_disconnect(&mut self, _: &str) -> Result<(), &'static str> {
+            self.disconnects += 1;
+            Ok(())
+        }
+    }
+
+    let mut host = MockWifiBackend {
+        ssh_active: true,
+        connects: 0,
+        disconnects: 0,
+        forgets: 0,
+        scans: 0,
+    };
+
+    // Read-only scan is allowed under active SSH.
+    let (_, _, err, _) = execute_wifi(&mut host, &WifiRequest::Scan, &|| true);
+    assert_eq!(err, RadioError::None);
+    assert_eq!(host.scans, 1);
+
+    // Switching away, disconnecting, or forgetting the active profile is blocked.
+    let (_, _, err, _) = execute_wifi(
+        &mut host,
+        &WifiRequest::Connect {
+            ssid: "OtherNet".into(),
+            psk: Some("Password123".into()),
+            security: super::super::net_diag::WifiSecurity::Wpa2,
+            hidden: false,
+        },
+        &|| true,
+    );
+    assert_eq!(err, RadioError::SshSessionActive);
+
+    let (_, _, err, _) = execute_wifi(
+        &mut host,
+        &WifiRequest::ReconnectSaved {
+            uuid: "6ba7b810-9dad-11d1-80b4-00c04fd430c8".into(),
+        },
+        &|| true,
+    );
+    assert_eq!(err, RadioError::SshSessionActive);
+
+    let (_, _, err, _) = execute_wifi(&mut host, &WifiRequest::DisconnectActive, &|| true);
+    assert_eq!(err, RadioError::SshSessionActive);
+
+    let (_, _, err, _) = execute_wifi(
+        &mut host,
+        &WifiRequest::ForgetSaved {
+            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+        },
+        &|| true,
+    );
+    assert_eq!(err, RadioError::SshSessionActive);
+    assert_eq!((host.connects, host.disconnects, host.forgets), (0, 0, 0));
+
+    // Forgetting an inactive saved profile is safe even with SSH active.
+    let (_, _, err, _) = execute_wifi(
+        &mut host,
+        &WifiRequest::ForgetSaved {
+            uuid: "6ba7b810-9dad-11d1-80b4-00c04fd430c8".into(),
+        },
+        &|| true,
+    );
+    assert_eq!(err, RadioError::None);
+    assert_eq!(host.forgets, 1);
+}

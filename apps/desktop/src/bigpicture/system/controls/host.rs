@@ -1,11 +1,23 @@
-use super::{Audio, Backend, Backlight, Light, MixerSnapshot, Output, RadioRequest, RadioState, Radios, Target};
+use super::{
+    Audio, Backend, Backlight, Light, MixerSnapshot, Output, RadioRequest, RadioState, Radios,
+    Target, WifiSnapshot,
+};
 use super::super::audio_mixer::{
-    self, AppAudioStream, parse_pactl_list_sink_inputs, parse_wpctl_status, set_default_source,
-    set_stream_mute, set_stream_volume_clamped,
+    self, AppAudioStream, parse_pactl_list_cards_bluetooth, parse_pactl_list_sink_inputs,
+    parse_wpctl_status, set_card_profile, set_default_source, set_stream_mute,
+    set_stream_volume_clamped,
+};
+use super::super::net_diag::{
+    self, WifiSecurity, build_nmcli_add_profile_args, build_nmcli_connect_open_args,
+    build_nmcli_delete_uuid_args, build_nmcli_disconnect_device_args, build_nmcli_saved_wifi_args,
+    build_nmcli_up_uuid_args, build_nmcli_wifi_scan_args, format_nmcli_passwd_file,
+    is_valid_nmcli_uuid, parse_nmcli_device_detail, parse_nmcli_saved_wifi, parse_nmcli_wifi_scan,
+    validate_wifi_ssid,
 };
 use super::super::telemetry::{self, Health};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const DEFAULT: &str = "@DEFAULT_AUDIO_SINK@";
@@ -15,6 +27,7 @@ const PROC_NET_LIMIT: usize = 512 * 1024;
 const PROBE_CACHE_TTL: Duration = Duration::from_millis(1500);
 const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_millis(900);
 const BT_WRITE_CMD_TIMEOUT: Duration = Duration::from_millis(2500);
+const NMCLI_WIFI_CMD_TIMEOUT: Duration = Duration::from_secs(16);
 const ODIN3_BACKLIGHT_PATH: &str = "/sys/class/backlight/ae94000.dsi.0";
 
 pub(super) fn command_timeout(tool: &str, args: &[&str]) -> Duration {
@@ -22,10 +35,81 @@ pub(super) fn command_timeout(tool: &str, args: &[&str]) -> Duration {
         || (tool == "rfkill"
             && args.first().is_some_and(|a| matches!(*a, "unblock" | "block"))
             && args.get(1) == Some(&"bluetooth"));
-    if is_bt_write {
+    let is_nmcli_wifi_op = matches!(tool, "/usr/bin/nmcli" | "nmcli")
+        && (args.contains(&"connect")
+            || args.contains(&"up")
+            || args.contains(&"delete")
+            || args.contains(&"disconnect")
+            || args.windows(2).any(|w| w == ["--rescan", "yes"]));
+    if is_nmcli_wifi_op {
+        NMCLI_WIFI_CMD_TIMEOUT
+    } else if is_bt_write {
         BT_WRITE_CMD_TIMEOUT
     } else {
         DEFAULT_CMD_TIMEOUT
+    }
+}
+
+/// Ephemeral `0o600` tmpfs file under `$XDG_RUNTIME_DIR` for `nmcli ... passwd-file <path>`.
+/// Zeroed and unlinked immediately on [`Drop`] so Wi-Fi PSKs never appear in argv or persist on disk.
+struct EphemeralPasswdFile {
+    path: PathBuf,
+    len: usize,
+}
+
+impl EphemeralPasswdFile {
+    fn create(psk: &str) -> Result<Self, &'static str> {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let payload = format_nmcli_passwd_file(psk)?;
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let uid = unsafe { libc::geteuid() };
+                PathBuf::from(format!("/run/user/{uid}"))
+            });
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = runtime_dir.join(format!("aurora-nm-psk-{}-{seq}.tmp", std::process::id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|_| "Failed to create secure temporary credential file")?;
+        if file.write_all(payload.as_bytes()).is_err() || file.sync_all().is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err("Failed to write secure temporary credential file");
+        }
+        Ok(Self { path, len: payload.len() })
+    }
+
+    fn path_str(&self) -> Option<&str> {
+        self.path.to_str()
+    }
+}
+
+impl Drop for EphemeralPasswdFile {
+    fn drop(&mut self) {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if let Ok(mut file) = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.path)
+        {
+            let zeros = vec![0u8; self.len.max(64)];
+            let _ = file.write_all(&zeros);
+            let _ = file.flush();
+        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -692,7 +776,148 @@ impl<E: Executor> Host<E> {
                 })
                 .collect();
         }
-        MixerSnapshot { streams, mic_source_id, mic_muted }
+        let bt_audio_cards = self
+            .exec
+            .command("pactl", &["list", "cards"])
+            .as_deref()
+            .map(parse_pactl_list_cards_bluetooth)
+            .unwrap_or_default();
+        MixerSnapshot { streams, mic_source_id, mic_muted, bt_audio_cards }
+    }
+
+    fn write_bt_card_profile(&mut self, card_name: &str, profile_name: &str) -> bool {
+        let Ok(cmd) = set_card_profile(card_name, profile_name) else {
+            return false;
+        };
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        self.exec.command(&cmd.program, &args).is_some()
+    }
+
+    fn read_wifi_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
+        let saved_args = build_nmcli_saved_wifi_args();
+        let saved_refs: Vec<&str> = saved_args.iter().map(String::as_str).collect();
+        let saved = self
+            .exec
+            .command("/usr/bin/nmcli", &saved_refs)
+            .as_deref()
+            .map(parse_nmcli_saved_wifi)
+            .unwrap_or_default();
+
+        let scan_args = build_nmcli_wifi_scan_args(rescan);
+        let scan_refs: Vec<&str> = scan_args.iter().map(String::as_str).collect();
+        let networks = self
+            .exec
+            .command("/usr/bin/nmcli", &scan_refs)
+            .as_deref()
+            .map(|raw| parse_nmcli_wifi_scan(raw, &saved))
+            .unwrap_or_default();
+
+        let detail = self
+            .exec
+            .command(
+                "/usr/bin/nmcli",
+                &[
+                    "--wait",
+                    "2",
+                    "--colors",
+                    "no",
+                    "-t",
+                    "-f",
+                    "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS",
+                    "device",
+                    "show",
+                ],
+            )
+            .as_deref()
+            .and_then(parse_nmcli_device_detail);
+
+        WifiSnapshot { networks, saved, detail }
+    }
+
+    fn write_wifi_connect(
+        &mut self,
+        ssid: &str,
+        psk: Option<&str>,
+        security: WifiSecurity,
+        hidden: bool,
+    ) -> Result<(), &'static str> {
+        let clean_ssid = validate_wifi_ssid(ssid)?;
+        if psk.is_none() && !security.requires_password() && !hidden {
+            let args = build_nmcli_connect_open_args(clean_ssid)?;
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            return self
+                .exec
+                .command("/usr/bin/nmcli", &refs)
+                .map(|_| ())
+                .ok_or("Failed to connect to Wi-Fi network");
+        }
+
+        let passwd_file = match psk {
+            Some(secret) => Some(EphemeralPasswdFile::create(secret)?),
+            None if security.requires_password() => return Err("Password is required for this network"),
+            None => None,
+        };
+
+        let add_args = build_nmcli_add_profile_args(clean_ssid, security, hidden)?;
+        let add_refs: Vec<&str> = add_args.iter().map(String::as_str).collect();
+        let added = self
+            .exec
+            .command("/usr/bin/nmcli", &add_refs)
+            .ok_or("Failed to create Wi-Fi profile")?;
+        let uuid = added
+            .lines()
+            .map(str::trim)
+            .find(|line| is_valid_nmcli_uuid(line))
+            .ok_or("NetworkManager did not return a valid profile UUID")?
+            .to_owned();
+
+        let pf_path = match &passwd_file {
+            Some(pf) => Some(pf.path_str().ok_or("Invalid passwd-file path")?),
+            None => None,
+        };
+        let up_args = build_nmcli_up_uuid_args(&uuid, pf_path)?;
+        let up_refs: Vec<&str> = up_args.iter().map(String::as_str).collect();
+        let connected = self.exec.command("/usr/bin/nmcli", &up_refs).is_some();
+        drop(passwd_file);
+
+        if !connected {
+            if let Ok(del_args) = build_nmcli_delete_uuid_args(&uuid) {
+                let del_refs: Vec<&str> = del_args.iter().map(String::as_str).collect();
+                let _ = self.exec.command("/usr/bin/nmcli", &del_refs);
+            }
+            return Err("Failed to connect to Wi-Fi network");
+        }
+        Ok(())
+    }
+
+    fn write_wifi_reconnect_saved(&mut self, uuid: &str) -> Result<(), &'static str> {
+        let args = build_nmcli_up_uuid_args(uuid, None)?;
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.exec
+            .command("/usr/bin/nmcli", &refs)
+            .map(|_| ())
+            .ok_or("Failed to connect to saved Wi-Fi network")
+    }
+
+    fn write_wifi_forget_saved(&mut self, uuid: &str) -> Result<(), &'static str> {
+        let args = build_nmcli_delete_uuid_args(uuid)?;
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.exec
+            .command("/usr/bin/nmcli", &refs)
+            .map(|_| ())
+            .ok_or("Failed to forget saved Wi-Fi network")
+    }
+
+    fn write_wifi_disconnect(&mut self, device: &str) -> Result<(), &'static str> {
+        if !net_diag::is_valid_net_device(device) {
+            return Err("Invalid Wi-Fi interface name");
+        }
+        let args = build_nmcli_disconnect_device_args(device)?;
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.exec
+            .command("/usr/bin/nmcli", &refs)
+            .map(|_| ())
+            .ok_or("Failed to disconnect Wi-Fi")
     }
 
     fn write_stream_volume(
@@ -1036,6 +1261,30 @@ impl<E: Executor> Backend for Host<E> {
     }
     fn set_default_source(&mut self, source_id: &str) -> bool {
         self.write_default_source(source_id)
+    }
+    fn set_bt_card_profile(&mut self, card_name: &str, profile_name: &str) -> bool {
+        self.write_bt_card_profile(card_name, profile_name)
+    }
+    fn wifi_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
+        self.read_wifi_snapshot(rescan)
+    }
+    fn wifi_connect(
+        &mut self,
+        ssid: &str,
+        psk: Option<&str>,
+        security: WifiSecurity,
+        hidden: bool,
+    ) -> Result<(), &'static str> {
+        self.write_wifi_connect(ssid, psk, security, hidden)
+    }
+    fn wifi_reconnect_saved(&mut self, uuid: &str) -> Result<(), &'static str> {
+        self.write_wifi_reconnect_saved(uuid)
+    }
+    fn wifi_forget_saved(&mut self, uuid: &str) -> Result<(), &'static str> {
+        self.write_wifi_forget_saved(uuid)
+    }
+    fn wifi_disconnect(&mut self, device: &str) -> Result<(), &'static str> {
+        self.write_wifi_disconnect(device)
     }
 }
 
