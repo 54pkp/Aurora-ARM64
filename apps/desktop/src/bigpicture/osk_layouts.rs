@@ -22,16 +22,19 @@ pub(crate) enum OskPlane {
     NumPad,
     /// Master-keyboard function (`F1`–`F12`) and navigation keys plane.
     FunctionKeys,
+    /// Curated tofu-safe emoticon and symbol picker plane.
+    Emoji,
 }
 
 impl OskPlane {
-    /// All five supported Steam Deck OSK layout planes in canonical order.
-    pub(crate) const ALL: [OskPlane; 5] = [
+    /// All six supported Steam Deck OSK layout planes in canonical order.
+    pub(crate) const ALL: [OskPlane; 6] = [
         OskPlane::Alpha,
         OskPlane::Shift,
         OskPlane::Symbols,
         OskPlane::NumPad,
         OskPlane::FunctionKeys,
+        OskPlane::Emoji,
     ];
 
     /// Short caption used on plane-toggle keys and status badges.
@@ -42,6 +45,7 @@ impl OskPlane {
             OskPlane::Symbols => "#+=",
             OskPlane::NumPad => "123",
             OskPlane::FunctionKeys => "Fn",
+            OskPlane::Emoji => ":)",
         }
     }
 }
@@ -193,6 +197,7 @@ impl Default for NavPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum KeyAction {
     Char(char),
+    Text(&'static str),
     Space,
     Backspace,
     Delete,
@@ -471,6 +476,77 @@ const FN_R4: &[OskKey] = &[
     key("ENTER", KeyAction::Enter, 2),
 ];
 
+const fn text_key(label: &'static str) -> OskKey {
+    OskKey {
+        label,
+        action: KeyAction::Text(label),
+        span: 1,
+    }
+}
+
+/// Curated 4x8 tofu-safe emoticon & BMP symbol grid for the OSK Emoji tab.
+/// Every entry uses strictly ASCII or standard BMP symbols (codepoint <= U+FFFF)
+/// so standard handheld fonts render zero tofu boxes.
+pub(crate) const EMOJI_GRID: [[&str; 8]; 4] = [
+    [":)", ":D", ";)", ":P", ":(", ":O", "<3", "XD"],
+    ["^_^", ">_<", "T_T", "-_-", "o_O", "GG", "GL", "WP"],
+    ["★", "☆", "♥", "♦", "♣", "♠", "♪", "♫"],
+    ["✓", "✗", "→", "←", "↑", "↓", "•", "…"],
+];
+
+/// Extended accented character strip (`s_rgExtendedKeys` parity from SteamOS `virtualkeyboard.js`)
+/// for long-pressing accented Latin base keys (`a`, `e`, `i`, `o`, `u`, `c`, `n`, `s`, `y`, `z`).
+pub(crate) const fn extended_keys_for(base: char) -> Option<&'static [char]> {
+    match base {
+        'a' => Some(&['à', 'á', 'â', 'ã', 'ä', 'å', 'æ', 'ā']),
+        'A' => Some(&['À', 'Á', 'Â', 'Ã', 'Ä', 'Å', 'Æ', 'Ā']),
+        'e' => Some(&['è', 'é', 'ê', 'ë', 'ē', 'ę']),
+        'E' => Some(&['È', 'É', 'Ê', 'Ë', 'Ē', 'Ę']),
+        'i' => Some(&['ì', 'í', 'î', 'ï', 'ī', 'į']),
+        'I' => Some(&['Ì', 'Í', 'Î', 'Ï', 'Ī', 'Į']),
+        'o' => Some(&['ò', 'ó', 'ô', 'õ', 'ö', 'ø', 'œ', 'ō']),
+        'O' => Some(&['Ò', 'Ó', 'Ô', 'Õ', 'Ö', 'Ø', 'Œ', 'Ō']),
+        'u' => Some(&['ù', 'ú', 'û', 'ü', 'ū']),
+        'U' => Some(&['Ù', 'Ú', 'Û', 'Ü', 'Ū']),
+        'c' => Some(&['ç', 'ć', 'č']),
+        'C' => Some(&['Ç', 'Ć', 'Č']),
+        'n' => Some(&['ñ', 'ń']),
+        'N' => Some(&['Ñ', 'Ń']),
+        's' => Some(&['ß', 'ś', 'š']),
+        'S' => Some(&['Ś', 'Š']),
+        'y' => Some(&['ý', 'ÿ']),
+        'Y' => Some(&['Ý', 'Ÿ']),
+        'z' => Some(&['ź', 'ż', 'ž']),
+        'Z' => Some(&['Ź', 'Ż', 'Ž']),
+        _ => None,
+    }
+}
+
+const EMOJI_R0: &[OskKey] = &[
+    text_key(":)"), text_key(":D"), text_key(";)"), text_key(":P"),
+    text_key(":("), text_key(":O"), text_key("<3"), text_key("XD"),
+];
+const EMOJI_R1: &[OskKey] = &[
+    text_key("^_^"), text_key(">_<"), text_key("T_T"), text_key("-_-"),
+    text_key("o_O"), text_key("GG"), text_key("GL"), text_key("WP"),
+];
+const EMOJI_R2: &[OskKey] = &[
+    text_key("★"), text_key("☆"), text_key("♥"), text_key("♦"),
+    text_key("♣"), text_key("♠"), text_key("♪"), text_key("♫"),
+];
+const EMOJI_R3: &[OskKey] = &[
+    text_key("✓"), text_key("✗"), text_key("→"), text_key("←"),
+    text_key("↑"), text_key("↓"), text_key("•"), text_key("…"),
+];
+const EMOJI_R4: &[OskKey] = &[
+    key("ABC", KeyAction::SwitchPlane(OskPlane::Alpha), 2),
+    key("SPACE", KeyAction::Space, 3),
+    key("BKSP", KeyAction::Backspace, 1),
+    key("ENTER", KeyAction::Enter, 2),
+];
+
+const GRID_EMOJI: &[&[OskKey]] = &[EMOJI_R0, EMOJI_R1, EMOJI_R2, EMOJI_R3, EMOJI_R4];
+
 const GRID_FUNCTION_KEYS: &[&[OskKey]] = &[FN_R0, FN_R1, FN_R2, FN_R3, FN_R4];
 
 /// Resolved static key grid for an `(OskPlane, OskLangMode)` pair.
@@ -490,6 +566,7 @@ impl LayoutGrid {
             (OskPlane::Symbols, _) => GRID_SYMBOLS,
             (OskPlane::NumPad, _) => GRID_NUMPAD,
             (OskPlane::FunctionKeys, _) => GRID_FUNCTION_KEYS,
+            (OskPlane::Emoji, _) => GRID_EMOJI,
         };
         Self { rows }
     }
@@ -1116,6 +1193,7 @@ mod tests {
             OskPlane::Symbols,
             OskPlane::NumPad,
             OskPlane::FunctionKeys,
+            OskPlane::Emoji,
         ] {
             assert!(should_clear_preedit_on_switch(
                 OskPlane::Alpha,
@@ -1135,5 +1213,64 @@ mod tests {
         assert_eq!(state.plane(), OskPlane::NumPad);
         assert!(state.cycle_lang().clear_preedit);
         assert_eq!(state.lang(), OskLangMode::EnQwerty);
+    }
+
+    #[test]
+    fn extended_keys_lookup_covers_all_accented_bases_and_rejects_others() {
+        let bases = [
+            'a', 'A', 'e', 'E', 'i', 'I', 'o', 'O', 'u', 'U',
+            'c', 'C', 'n', 'N', 's', 'S', 'y', 'Y', 'z', 'Z',
+        ];
+        for base in bases {
+            let variants = extended_keys_for(base)
+                .unwrap_or_else(|| panic!("missing extended keys for '{base}'"));
+            assert!(!variants.is_empty(), "empty variants for '{base}'");
+            for (idx, &ch) in variants.iter().enumerate() {
+                assert!(!ch.is_control());
+                assert!(
+                    !variants[..idx].contains(&ch),
+                    "duplicate extended key '{ch}' for '{base}'"
+                );
+            }
+        }
+        // Sample expected accented characters.
+        assert!(extended_keys_for('a').unwrap().contains(&'á'));
+        assert!(extended_keys_for('E').unwrap().contains(&'É'));
+        assert!(extended_keys_for('n').unwrap().contains(&'ñ'));
+        assert!(extended_keys_for('c').unwrap().contains(&'ç'));
+        assert!(extended_keys_for('s').unwrap().contains(&'ß'));
+        assert!(extended_keys_for('u').unwrap().contains(&'ü'));
+
+        // Digits and non-accented consonants have no extended-key strip.
+        for non_accented in ['1', '0', 'q', 'w', 'r', 't', 'p', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'x', 'v', 'b', 'm'] {
+            assert_eq!(extended_keys_for(non_accented), None);
+        }
+    }
+
+    #[test]
+    fn emoji_grid_bounds_and_tofu_safety() {
+        assert_eq!(EMOJI_GRID.len(), 4);
+        for row in &EMOJI_GRID {
+            assert_eq!(row.len(), 8);
+            for item in row {
+                assert!(!item.is_empty());
+                for ch in item.chars() {
+                    assert!(!ch.is_control());
+                    assert!(
+                        (ch as u32) <= 0xFFFF,
+                        "Emoji grid entry {item:?} contains non-BMP codepoint U+{:X}",
+                        ch as u32
+                    );
+                }
+            }
+        }
+        let emoji_plane = LayoutGrid::for_layout(OskPlane::Emoji, OskLangMode::EnQwerty);
+        assert_eq!(emoji_plane.row_count(), 5);
+        assert_eq!(emoji_plane.key_at(0, 0).map(|k| k.action), Some(KeyAction::Text(":)")));
+        assert_eq!(emoji_plane.key_at(2, 0).map(|k| k.action), Some(KeyAction::Text("★")));
+        assert_eq!(
+            emoji_plane.key_at(4, 0).map(|k| k.action),
+            Some(KeyAction::SwitchPlane(OskPlane::Alpha))
+        );
     }
 }

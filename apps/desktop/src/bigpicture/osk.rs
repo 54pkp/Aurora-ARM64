@@ -6,19 +6,11 @@
 //!   caret/clipboard editing, and dual-trackpad reticle projection.
 
 use super::focus::{Dir, Focus, Place};
+use super::osk_layouts;
+use super::osk_prefs::OskThemePreset;
 use super::paint;
+use super::steam_skin_osk::{self, OskSkinColors};
 use egui::{Align2, Color32, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
-
-/// Exact Odin 3 Steam Game Mode `virtualkeyboard.css` palette tokens.
-const STEAM_OSK_SHELL: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
-const STEAM_OSK_KEY: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-const STEAM_OSK_MODIFIER: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
-const STEAM_OSK_FOCUS_BG: Color32 = Color32::WHITE;
-const STEAM_OSK_FOCUS_FG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-const STEAM_OSK_ACTIVE_TOGGLE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-const STEAM_OSK_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
-const STEAM_OSK_TEXT: Color32 = Color32::WHITE;
-const STEAM_OSK_TEXT_DIM: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
 
 #[inline]
 fn is_steam_skin(ctx: &egui::Context) -> bool {
@@ -26,6 +18,17 @@ fn is_steam_skin(ctx: &egui::Context) -> bool {
         d.get_temp::<super::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
             .is_some_and(|skin| skin.is_steam_game_mode())
     })
+}
+
+#[inline]
+fn active_osk_theme(ctx: &egui::Context, state: &OskState) -> OskThemePreset {
+    ctx.data(|d| d.get_temp::<OskThemePreset>(Id::unique("aurora_osk_theme")))
+        .unwrap_or(state.theme_preset)
+}
+
+#[inline]
+fn active_osk_colors(ctx: &egui::Context, state: &OskState) -> OskSkinColors {
+    OskSkinColors::for_preset(active_osk_theme(ctx, state))
 }
 
 #[inline]
@@ -46,14 +49,26 @@ const KEYS_RU_SHIFT: [&str; 4] = ["!\"№;%:?*()_", "ЙЦУКЕНГШЩЗХ", "�
 const KEYS_SYM: [&str; 4] = ["!@#$%^&*()", "-_=+[]{};:", "/?,.<>'\"~`", "|\\€£¥°•·+*"];
 
 const LONG_PRESS_SECS: f64 = 0.38;
+const EXTENDED_KEY_LONG_PRESS_SECS: f64 = 0.42;
 
 #[derive(Clone, Copy)]
 struct HoldState {
     id: Id,
     primary: KeyOp,
     secondary: KeyOp,
+    extended_base: Option<char>,
     started_at: f64,
     long_fired: bool,
+}
+
+/// Active inline `s_rgExtendedKeys` accented-character strip opened by holding `A` (`>= 420ms`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExtendedKeysPopup {
+    pub(crate) anchor_id: Id,
+    pub(crate) anchor_rect: Rect,
+    pub(crate) base_char: char,
+    pub(crate) variants: &'static [char],
+    pub(crate) selected: usize,
 }
 
 /// Keyboard mode, caret, focus, and touchpad state shared across Big Picture screens.
@@ -69,6 +84,8 @@ pub struct OskState {
     pub shift: bool,
     pub caps: bool,
     pub symbols: bool,
+    pub emoji_mode: bool,
+    pub theme_preset: OskThemePreset,
     pub ctrl: bool,
     pub alt: bool,
     pub master_bar: bool,
@@ -91,6 +108,7 @@ pub struct OskState {
     ignore_pointer_release: bool,
     confirm_hold: Option<HoldState>,
     confirm_down: bool,
+    extended_popup: Option<ExtendedKeysPopup>,
     opened_at: Option<f64>,
     reveal_pending: bool,
     pub field_rect: Option<Rect>,
@@ -111,6 +129,8 @@ impl Default for OskState {
             shift: false,
             caps: false,
             symbols: false,
+            emoji_mode: false,
+            theme_preset: OskThemePreset::default(),
             ctrl: false,
             alt: false,
             master_bar: false,
@@ -130,6 +150,7 @@ impl Default for OskState {
             ignore_pointer_release: false,
             confirm_hold: None,
             confirm_down: false,
+            extended_popup: None,
             opened_at: None,
             reveal_pending: false,
             field_rect: None,
@@ -160,9 +181,68 @@ impl OskState {
         self.pad_holds = [None; 2];
         self.pointer_hold = None;
         self.confirm_hold = None;
+        self.extended_popup = None;
         self.key_pop = None;
         // egui can still report a click when an old pointer press ends.
         self.ignore_pointer_release = true;
+    }
+
+    /// Return the currently open extended accented-character popup, if any.
+    pub(crate) fn extended_popup(&self) -> Option<&ExtendedKeysPopup> {
+        self.extended_popup.as_ref()
+    }
+
+    /// Open the inline extended accented-character strip for `base_char`, if supported.
+    pub(crate) fn open_extended_popup(
+        &mut self,
+        anchor_id: Id,
+        anchor_rect: Rect,
+        base_char: char,
+    ) -> bool {
+        let Some(variants) = osk_layouts::extended_keys_for(base_char) else {
+            return false;
+        };
+        self.extended_popup = Some(ExtendedKeysPopup {
+            anchor_id,
+            anchor_rect,
+            base_char,
+            variants,
+            selected: 0,
+        });
+        true
+    }
+
+    /// Step selection horizontally within an open extended accented-character popup.
+    pub(crate) fn extended_popup_step(&mut self, dir: Dir) -> bool {
+        let Some(popup) = self.extended_popup.as_mut() else {
+            return false;
+        };
+        let len = popup.variants.len();
+        if len == 0 {
+            return false;
+        }
+        match dir {
+            Dir::Left => {
+                popup.selected = if popup.selected == 0 { len - 1 } else { popup.selected - 1 };
+                true
+            }
+            Dir::Right => {
+                popup.selected = (popup.selected + 1) % len;
+                true
+            }
+            Dir::Up | Dir::Down => false,
+        }
+    }
+
+    /// Confirm and commit the selected accented character, closing the popup.
+    pub(crate) fn extended_popup_confirm(&mut self) -> Option<char> {
+        let popup = self.extended_popup.take()?;
+        popup.variants.get(popup.selected).copied()
+    }
+
+    /// Dismiss any active extended accented-character popup without emitting a character.
+    pub(crate) fn extended_popup_cancel(&mut self) -> bool {
+        self.extended_popup.take().is_some()
     }
 
     // Release transient keyboard modifiers when an edit takes over the
@@ -258,6 +338,7 @@ impl OskState {
     }
 
     fn switch_layout(&mut self) {
+        self.emoji_mode = false;
         if self.composing() {
             self.cancel_preedit();
         } else {
@@ -366,6 +447,8 @@ impl OskState {
     /// Clear transient focus so opening the overlay starts at the center home key.
     pub fn reset_focus(&mut self) {
         self.reset_edit_state();
+        self.emoji_mode = false;
+        self.extended_popup = None;
         self.focus.current = None;
         self.opened_at = None;
         self.reveal_pending = true;
@@ -937,6 +1020,7 @@ pub fn apply_overlay_action(
 pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str) -> Option<Key> {
     let mut out = None;
     let steam_skin = is_steam_skin(ui.ctx());
+    let osk_colors = active_osk_colors(ui.ctx(), state);
     let row_w = ui.available_width();
     let gap = 6.0;
     let top_pad = 8.0;
@@ -944,10 +1028,10 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
     let total_h = top_pad + 5.0 * key_h + 4.0 * gap;
     let (panel_rect, _) = ui.allocate_exact_size(vec2(row_w, total_h), egui::Sense::hover());
     if steam_skin {
-        ui.painter().rect_filled(panel_rect, paint::radius(4.0), STEAM_OSK_SHELL);
+        ui.painter().rect_filled(panel_rect, paint::radius(4.0), osk_colors.shell_bg);
         ui.painter().line_segment(
             [panel_rect.left_top(), panel_rect.right_top()],
-            Stroke::new(1.0, STEAM_OSK_BORDER),
+            Stroke::new(1.0, osk_colors.border_subtle),
         );
     } else {
         ui.painter().line_segment(
@@ -965,7 +1049,7 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
             let right = if ci + 1 == cols { panel_rect.right() } else { x + key_w };
             let r = Rect::from_min_max(pos2(x, y), pos2(right, y + key_h));
             let label = ch.to_string();
-            if desktop_key_cap(ui, t, Id::unique(("desk-osk-key", ri, ci)), r, &label, false, false, false) {
+            if desktop_key_cap(ui, t, &osk_colors, Id::unique(("desk-osk-key", ri, ci)), r, &label, false, false, false) {
                 super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
                 out = Some(Key::Char(ch));
             }
@@ -992,7 +1076,7 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
         let right = if i + 1 == specials.len() { panel_rect.right() } else { x + avail * weight / weight_sum };
         let r = Rect::from_min_max(pos2(x, y), pos2(right, y + key_h));
         let is_modifier = *what != " ";
-        if desktop_key_cap(ui, t, Id::unique(("desk-osk-special", i)), r, label, *accent, *active, is_modifier) {
+        if desktop_key_cap(ui, t, &osk_colors, Id::unique(("desk-osk-special", i)), r, label, *accent, *active, is_modifier) {
             super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
             match *what {
                 " " => out = Some(Key::Char(' ')),
@@ -1019,6 +1103,7 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
 fn desktop_key_cap(
     ui: &Ui,
     t: &Theme,
+    osk_colors: &OskSkinColors,
     id: Id,
     r: Rect,
     label: &str,
@@ -1033,25 +1118,25 @@ fn desktop_key_cap(
         let pressed = resp.is_pointer_button_down_on();
         let (fill, border, text_color, radius) = if steam_skin {
             let base = if accent || active {
-                STEAM_OSK_ACTIVE_TOGGLE
+                osk_colors.key_accent
             } else if modifier {
-                STEAM_OSK_MODIFIER
+                osk_colors.key_modifier
             } else {
-                STEAM_OSK_KEY
+                osk_colors.key_idle
             };
             let fill = if pressed {
-                STEAM_OSK_FOCUS_BG
+                osk_colors.key_focused
             } else if hover > 0.01 {
-                w::mix(base, STEAM_OSK_FOCUS_BG, 0.14 * hover)
+                w::mix(base, osk_colors.key_focused, 0.14 * hover)
             } else {
                 base
             };
             let border = if accent || active {
                 Color32::TRANSPARENT
             } else {
-                STEAM_OSK_BORDER
+                osk_colors.border_subtle
             };
-            let tc = if pressed { STEAM_OSK_FOCUS_FG } else { STEAM_OSK_TEXT };
+            let tc = if pressed { osk_colors.key_focus_text } else { osk_colors.key_text };
             (fill, border, tc, paint::radius(4.0))
         } else {
             let base = if accent {
@@ -1182,10 +1267,12 @@ pub fn project_trackpad_pos(grid_rect: Rect, pad_idx: usize, x: f32, y: f32) -> 
 #[derive(Clone, Copy)]
 enum KeyOp {
     Action(OverlayAction),
+    InsertText(&'static str),
     Candidate(usize),
     ToggleShift,
     ToggleCaps,
     ToggleLang,
+    ToggleEmoji,
     ToggleMasterBar,
     ToggleCtrl,
     ToggleAlt,
@@ -1203,6 +1290,7 @@ impl KeyOp {
 enum CapStyle {
     Char,
     Modifier,
+    OneShotShift,
     ActiveModifier,
     Accent,
     Utility,
@@ -1214,6 +1302,7 @@ struct RenderedCap {
     op: KeyOp,
     secondary_op: Option<KeyOp>,
     secondary_label: Option<String>,
+    extended_base: Option<char>,
 }
 
 
@@ -1462,8 +1551,18 @@ pub fn draw_overlay(
     }
     if input.back {
         super::nav_sound::play(super::nav_sound::Cue::Back, state.nav_sounds);
+        if state.extended_popup_cancel() {
+            ui.ctx().request_repaint();
+            return Vec::new();
+        }
         if !state.pinyin.is_empty() {
             state.cancel_preedit();
+            ui.ctx().request_repaint();
+            return Vec::new();
+        }
+        if state.emoji_mode {
+            state.emoji_mode = false;
+            state.focus.current = None;
             ui.ctx().request_repaint();
             return Vec::new();
         }
@@ -1575,22 +1674,35 @@ fn draw_panel(
 
     let p = ui.painter().with_clip_rect(screen);
     let steam_skin = is_steam_skin(ui.ctx());
-    let fade_top = Rect::from_min_max(pos2(screen.left(), (panel.top() - 28.0 * s).max(screen.top())), pos2(screen.right(), panel.top()));
-    let edge = Rect::from_min_size(panel.min, vec2(panel.width(), (2.0 * s).max(1.5)));
+    let osk_colors = active_osk_colors(ui.ctx(), state);
     if steam_skin {
-        w::gradient(
-            &p,
-            fade_top,
-            Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 0),
-            Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 170),
-            false,
-        );
-        p.rect_filled(panel, 0.0, STEAM_OSK_SHELL);
-        p.rect_filled(edge, 0.0, STEAM_OSK_BORDER);
+        steam_skin_osk::paint_osk_overlay_backdrop(&p, screen, panel, s, &osk_colors);
     } else {
+        let fade_top = Rect::from_min_max(pos2(screen.left(), (panel.top() - 28.0 * s).max(screen.top())), pos2(screen.right(), panel.top()));
+        let edge = Rect::from_min_size(panel.min, vec2(panel.width(), (2.0 * s).max(1.5)));
         w::gradient(&p, fade_top, t.bg.gamma_multiply(0.0), Color32::from_rgba_unmultiplied(10, 14, 20, 140), false);
         p.rect_filled(panel, 0.0, w::mix(t.bg, Color32::from_rgb(12, 16, 22), 0.75).gamma_multiply(0.92));
         w::gradient(&p, edge, t.accent.gamma_multiply(0.25), t.accent.gamma_multiply(0.75), true);
+    }
+
+    let mut input = input;
+    let mut extended_chosen: Option<char> = None;
+    if state.extended_popup.is_some() {
+        if let Some(dir) = input.dir {
+            if matches!(dir, Dir::Left | Dir::Right) {
+                state.extended_popup_step(dir);
+                input.dir = None;
+                ui.ctx().request_repaint();
+            }
+        }
+        if input.confirm {
+            if let Some(ch) = state.extended_popup_confirm() {
+                super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
+                extended_chosen = Some(ch);
+                input.confirm = false;
+                ui.ctx().request_repaint();
+            }
+        }
     }
 
     let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
@@ -1635,15 +1747,15 @@ fn draw_panel(
         if !raw.is_empty() {
             let pill_r = paint::radius((8.0 * s).clamp(5.0, 12.0));
             if steam_skin {
-                p.rect_filled(cells[0], pill_r, STEAM_OSK_KEY);
-                p.rect_stroke(cells[0], pill_r, Stroke::new(1.0, STEAM_OSK_ACTIVE_TOGGLE), StrokeKind::Inside);
+                p.rect_filled(cells[0], pill_r, osk_colors.key_idle);
+                p.rect_stroke(cells[0], pill_r, Stroke::new(1.0, osk_colors.key_accent), StrokeKind::Inside);
             } else {
                 p.rect_filled(cells[0], pill_r, w::mix(t.surface, Color32::from_rgb(18, 24, 34), 0.7).gamma_multiply(0.92));
                 p.rect_stroke(cells[0], pill_r, Stroke::new(1.0, t.accent.gamma_multiply(0.45)), StrokeKind::Inside);
             }
         }
         let color = if steam_skin {
-            if state.pinyin.at_capacity() { STEAM_OSK_ACTIVE_TOGGLE } else { STEAM_OSK_TEXT }
+            if state.pinyin.at_capacity() { osk_colors.key_accent } else { osk_colors.key_text }
         } else if state.pinyin.at_capacity() {
             t.accent
         } else {
@@ -1662,7 +1774,7 @@ fn draw_panel(
             } else {
                 "Y 空格    LB / RB 移动光标    X 退格    B 隐藏键盘"
             };
-            let hint_col = if steam_skin { STEAM_OSK_TEXT_DIM } else { t.text_dim };
+            let hint_col = if steam_skin { osk_colors.key_secondary_text } else { t.text_dim };
             p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint, w::font((17.0 * s).clamp(11.0, 22.0)), hint_col);
         } else {
             const SLOT_NUMS: [&str; 5] = ["1", "2", "3", "4", "5"];
@@ -1679,10 +1791,10 @@ fn draw_panel(
                 };
                 let id = Id::unique(("bp-osk-pinyin", i));
                 let rect = cells[i];
-                let (hit, down) = paint_key_cap(state, &panel_ui, t, s, panel, id, rect, label, sec, None, style, now);
+                let (hit, down) = paint_key_cap(state, &panel_ui, t, &osk_colors, s, panel, id, rect, label, sec, None, style, now);
                 if hit { op_triggered = Some((id, op)); }
                 if down { pointer_down_cap = Some(id); }
-                caps.push(RenderedCap { id, rect, op, secondary_op: None, secondary_label: None });
+                caps.push(RenderedCap { id, rect, op, secondary_op: None, secondary_label: None, extended_base: None });
             }
         }
         y += master_h + gap * 1.2;
@@ -1694,6 +1806,7 @@ fn draw_panel(
             state,
             &panel_ui,
             t,
+            &osk_colors,
             s,
             panel,
             grid_left,
@@ -1708,7 +1821,7 @@ fn draw_panel(
         y += master_h + gap * 1.2;
     }
 
-    let OskState { cyrillic, caps: caps_lock, shift, master_bar, .. } = *state;
+    let OskState { cyrillic, caps: caps_lock, shift, master_bar, emoji_mode, .. } = *state;
     let pinyin_enabled = state.pinyin_enabled;
     let chinese_layout = state.chinese_layout;
     let draft = state.local_draft;
@@ -1717,131 +1830,166 @@ fn draw_panel(
 
     // Helper closure-style state via method for crisp 5-row layout.
     let mut push_cap = |id: Id, rect: Rect, primary: &str, secondary: Option<&str>, badge: Option<&str>, style: CapStyle, op: KeyOp, secondary_op: Option<KeyOp>, secondary_label: Option<&str>| {
-        let (activated, ptr_down) = paint_key_cap(state, &panel_ui, t, s, panel, id, rect, primary, secondary, badge, style, now);
+        let (activated, ptr_down) = paint_key_cap(state, &panel_ui, t, &osk_colors, s, panel, id, rect, primary, secondary, badge, style, now);
         if activated {
             op_triggered = Some((id, op));
         }
         if ptr_down {
             pointer_down_cap = Some(id);
         }
+        let extended_base = match op {
+            KeyOp::Action(OverlayAction::Char(ch)) if osk_layouts::extended_keys_for(ch).is_some() => Some(ch),
+            _ => None,
+        };
         caps.push(RenderedCap {
             id,
             rect,
             op,
             secondary_op,
             secondary_label: secondary_label.map(str::to_string),
+            extended_base,
         });
     };
 
-    // Row 0: 13 dual-legend number/symbol keys + X Backspace (weight 2.2)
-    let r0 = if cyrillic { &RU_ROW0 } else { &EN_ROW0 };
-    let w0: Vec<f32> = std::iter::repeat_n(1.0, 13).chain(std::iter::once(2.2)).collect();
-    let x0 = row_rects(grid_left, y, grid_w, key_h, gap, &w0);
-    for (ci, (lo, hi)) in r0.iter().enumerate() {
-        let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
-        let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
-        let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
-        push_cap(Id::unique(("bp-osk-k", 0usize, ci)), x0[ci], prim, Some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
-    }
-    push_cap(
-        Id::unique(("bp-osk-k", 0usize, 13usize)),
-        x0[13],
-        t!("Delete"),
-        None,
-        Some("X"),
-        CapStyle::Modifier,
-        KeyOp::Action(OverlayAction::Backspace),
-        None,
-        None,
-    );
-    y += key_h + gap;
+    let home_id = if emoji_mode {
+        // Curated 4x8 tofu-safe Emoji / Emoticon grid (>= 44px cells).
+        let weights = [1.0_f32; 8];
+        for (ri, row) in osk_layouts::EMOJI_GRID.iter().enumerate() {
+            let rects = row_rects(grid_left, y, grid_w, key_h, gap, &weights);
+            for (ci, &item) in row.iter().enumerate() {
+                push_cap(
+                    Id::unique(("bp-osk-emoji", ri, ci)),
+                    rects[ci],
+                    item,
+                    None,
+                    None,
+                    CapStyle::Char,
+                    KeyOp::InsertText(item),
+                    None,
+                    None,
+                );
+            }
+            y += key_h + gap;
+        }
+        Id::unique(("bp-osk-emoji", 1usize, 3usize))
+    } else {
+        // Row 0: 13 dual-legend number/symbol keys + X Backspace (weight 2.2)
+        let r0 = if cyrillic { &RU_ROW0 } else { &EN_ROW0 };
+        let w0: Vec<f32> = std::iter::repeat_n(1.0, 13).chain(std::iter::once(2.2)).collect();
+        let x0 = row_rects(grid_left, y, grid_w, key_h, gap, &w0);
+        for (ci, (lo, hi)) in r0.iter().enumerate() {
+            let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
+            let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
+            let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
+            push_cap(Id::unique(("bp-osk-k", 0usize, ci)), x0[ci], prim, Some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
+        }
+        push_cap(
+            Id::unique(("bp-osk-k", 0usize, 13usize)),
+            x0[13],
+            t!("Delete"),
+            None,
+            Some("X"),
+            CapStyle::Modifier,
+            KeyOp::Action(OverlayAction::Backspace),
+            None,
+            None,
+        );
+        y += key_h + gap;
 
-    // Row 1: Tab (1.5) + 12 keys (1.0) + backslash (1.7)
-    let r1 = if cyrillic { &RU_ROW1 } else { &EN_ROW1 };
-    let mut w1 = Vec::with_capacity(14);
-    w1.push(1.5);
-    w1.extend(r1.iter().map(|k| k.2));
-    let x1 = row_rects(grid_left, y, grid_w, key_h, gap, &w1);
-    push_cap(
-        Id::unique(("bp-osk-k", 1usize, 0usize)),
-        x1[0],
-        if draft && chinese_layout { "行尾" } else if draft { "End" } else if shift { "⇧ Tab" } else { "Tab" },
-        None,
-        None,
-        if shift { CapStyle::ActiveModifier } else { CapStyle::Modifier },
-        KeyOp::Action(if draft { OverlayAction::End } else { OverlayAction::Tab }),
-        (!draft).then_some(KeyOp::Action(OverlayAction::BackTab)),
-        (!draft).then_some("⇧ Tab"),
-    );
-    for (ci, (lo, hi, _)) in r1.iter().enumerate() {
-        let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
-        let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
-        let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
-        let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
-        push_cap(Id::unique(("bp-osk-k", 1usize, ci + 1)), x1[ci + 1], prim, show_sec.then_some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
-    }
-    y += key_h + gap;
+        // Row 1: Tab (1.5) + 12 keys (1.0) + backslash (1.7)
+        let r1 = if cyrillic { &RU_ROW1 } else { &EN_ROW1 };
+        let mut w1 = Vec::with_capacity(14);
+        w1.push(1.5);
+        w1.extend(r1.iter().map(|k| k.2));
+        let x1 = row_rects(grid_left, y, grid_w, key_h, gap, &w1);
+        push_cap(
+            Id::unique(("bp-osk-k", 1usize, 0usize)),
+            x1[0],
+            if draft && chinese_layout { "行尾" } else if draft { "End" } else if shift { "⇧ Tab" } else { "Tab" },
+            None,
+            None,
+            if shift { CapStyle::ActiveModifier } else { CapStyle::Modifier },
+            KeyOp::Action(if draft { OverlayAction::End } else { OverlayAction::Tab }),
+            (!draft).then_some(KeyOp::Action(OverlayAction::BackTab)),
+            (!draft).then_some("⇧ Tab"),
+        );
+        for (ci, (lo, hi, _)) in r1.iter().enumerate() {
+            let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
+            let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
+            let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
+            let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
+            push_cap(Id::unique(("bp-osk-k", 1usize, ci + 1)), x1[ci + 1], prim, show_sec.then_some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
+        }
+        y += key_h + gap;
 
-    // Row 2: Caps (1.8, L3) + 11 keys (a..l ; ') + Go/Submit (2.4, R2) -> home key ('g'/'п') is col 5
-    let r2 = if cyrillic { &RU_ROW2 } else { &EN_ROW2 };
-    let mut w2 = Vec::with_capacity(13);
-    w2.push(1.8);
-    w2.extend(std::iter::repeat_n(1.0, 11));
-    w2.push(2.4);
-    let x2 = row_rects(grid_left, y, grid_w, key_h, gap, &w2);
-    let home_id = Id::unique(("bp-osk-k", 2usize, 5usize));
-    push_cap(
-        Id::unique(("bp-osk-k", 2usize, 0usize)),
-        x2[0],
-        if chinese_layout { "大写锁定" } else { "Caps" },
-        None,
-        Some("L3"),
-        if caps_lock { CapStyle::ActiveModifier } else { CapStyle::Modifier },
-        KeyOp::ToggleCaps,
-        None,
-        None,
-    );
-    for (ci, (lo, hi)) in r2.iter().enumerate() {
-        let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
-        let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
-        let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
-        let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
-        push_cap(Id::unique(("bp-osk-k", 2usize, ci + 1)), x2[ci + 1], prim, show_sec.then_some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
-    }
-    push_cap(
-        submit_key_id(),
-        x2[12],
-        commit_label.unwrap_or(go_label),
-        None,
-        Some("R2"),
-        CapStyle::Accent,
-        KeyOp::Action(OverlayAction::Submit),
-        None,
-        None,
-    );
-    y += key_h + gap;
+        // Row 2: Caps (1.8, L3) + 11 keys (a..l ; ') + Go/Submit (2.4, R2) -> home key ('g'/'п') is col 5
+        let r2 = if cyrillic { &RU_ROW2 } else { &EN_ROW2 };
+        let mut w2 = Vec::with_capacity(13);
+        w2.push(1.8);
+        w2.extend(std::iter::repeat_n(1.0, 11));
+        w2.push(2.4);
+        let x2 = row_rects(grid_left, y, grid_w, key_h, gap, &w2);
+        push_cap(
+            Id::unique(("bp-osk-k", 2usize, 0usize)),
+            x2[0],
+            if chinese_layout { "大写锁定" } else { "Caps" },
+            None,
+            Some("L3"),
+            if caps_lock { CapStyle::ActiveModifier } else { CapStyle::Modifier },
+            KeyOp::ToggleCaps,
+            None,
+            None,
+        );
+        for (ci, (lo, hi)) in r2.iter().enumerate() {
+            let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
+            let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
+            let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
+            let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
+            push_cap(Id::unique(("bp-osk-k", 2usize, ci + 1)), x2[ci + 1], prim, show_sec.then_some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
+        }
+        push_cap(
+            submit_key_id(),
+            x2[12],
+            commit_label.unwrap_or(go_label),
+            None,
+            Some("R2"),
+            CapStyle::Accent,
+            KeyOp::Action(OverlayAction::Submit),
+            None,
+            None,
+        );
+        y += key_h + gap;
 
-    // Row 3: Shift (2.6, L2) + 10 keys + Shift (2.6, L2)
-    let r3 = if cyrillic { &RU_ROW3 } else { &EN_ROW3 };
-    let mut w3 = Vec::with_capacity(12);
-    w3.push(2.6);
-    w3.extend(std::iter::repeat_n(1.0, 10));
-    w3.push(2.6);
-    let x3 = row_rects(grid_left, y, grid_w, key_h, gap, &w3);
-    let shift_style = if shift { CapStyle::ActiveModifier } else { CapStyle::Modifier };
-    push_cap(Id::unique(("bp-osk-k", 3usize, 0usize)), x3[0], "Shift", None, Some("L2"), shift_style, KeyOp::ToggleShift, None, None);
-    for (ci, (lo, hi)) in r3.iter().enumerate() {
-        let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
-        let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
-        let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
-        let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
-        push_cap(Id::unique(("bp-osk-k", 3usize, ci + 1)), x3[ci + 1], prim, show_sec.then_some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
-    }
-    push_cap(Id::unique(("bp-osk-k", 3usize, 11usize)), x3[11], "Shift", None, Some("L2"), shift_style, KeyOp::ToggleShift, None, None);
-    y += key_h + gap;
+        // Row 3: Shift (2.6, L2) + 10 keys + Shift (2.6, L2)
+        let r3 = if cyrillic { &RU_ROW3 } else { &EN_ROW3 };
+        let mut w3 = Vec::with_capacity(12);
+        w3.push(2.6);
+        w3.extend(std::iter::repeat_n(1.0, 10));
+        w3.push(2.6);
+        let x3 = row_rects(grid_left, y, grid_w, key_h, gap, &w3);
+        let shift_style = if shift && !caps_lock {
+            CapStyle::OneShotShift
+        } else if shift {
+            CapStyle::ActiveModifier
+        } else {
+            CapStyle::Modifier
+        };
+        push_cap(Id::unique(("bp-osk-k", 3usize, 0usize)), x3[0], "Shift", None, Some("L2"), shift_style, KeyOp::ToggleShift, None, None);
+        for (ci, (lo, hi)) in r3.iter().enumerate() {
+            let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
+            let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
+            let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
+            let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
+            push_cap(Id::unique(("bp-osk-k", 3usize, ci + 1)), x3[ci + 1], prim, show_sec.then_some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
+        }
+        push_cap(Id::unique(("bp-osk-k", 3usize, 11usize)), x3[11], "Shift", None, Some("L2"), shift_style, KeyOp::ToggleShift, None, None);
+        y += key_h + gap;
 
-    // Row 4: Fn (1.2) + EN/RU (1.2) + Space (6.0, Y) + Left (1.1, LB) + Right (1.1, RB) + Paste (2.2) + Hide (2.4, B)
-    let w4 = [1.2, 1.2, 6.0, 1.1, 1.1, 2.2, 2.4];
+        Id::unique(("bp-osk-k", 2usize, 5usize))
+    };
+
+    // Row 4: Fn (1.2) + EN/RU (1.2) + Emoji (1.3) + Space (4.9, Y) + Left (1.1, LB) + Right (1.1, RB) + Paste (2.1) + Hide (2.3, B)
+    let w4 = [1.2, 1.2, 1.3, 4.9, 1.1, 1.1, 2.1, 2.3];
     let x4 = row_rects(grid_left, y, grid_w, key_h, gap, &w4);
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 0usize)),
@@ -1860,14 +2008,25 @@ fn draw_panel(
         if pinyin_enabled { "拼音" } else if cyrillic { "RU" } else { "EN" },
         Some(if cyrillic && chinese_layout { "中" } else if cyrillic || pinyin_enabled { "EN" } else { "RU" }),
         None,
-        if cyrillic || pinyin_enabled { CapStyle::ActiveModifier } else { CapStyle::Modifier },
+        if (cyrillic || pinyin_enabled) && !emoji_mode { CapStyle::ActiveModifier } else { CapStyle::Modifier },
         KeyOp::ToggleLang,
         None,
         None,
     );
     push_cap(
-        Id::unique(("bp-osk-k", 4usize, 2usize)),
+        Id::unique("bp-osk-emoji-tab"),
         x4[2],
+        t!("Emoji"),
+        None,
+        None,
+        if emoji_mode { CapStyle::ActiveModifier } else { CapStyle::Modifier },
+        KeyOp::ToggleEmoji,
+        None,
+        None,
+    );
+    push_cap(
+        Id::unique(("bp-osk-k", 4usize, 2usize)),
+        x4[3],
         commit_label.unwrap_or_else(|| t!("Space")),
         None,
         Some("Y"),
@@ -1878,7 +2037,7 @@ fn draw_panel(
     );
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 3usize)),
-        x4[3],
+        x4[4],
         if composing { "上页" } else { "◀" },
         None,
         Some("LB"),
@@ -1889,7 +2048,7 @@ fn draw_panel(
     );
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 4usize)),
-        x4[4],
+        x4[5],
         if composing { "下页" } else { "▶" },
         None,
         Some("RB"),
@@ -1900,7 +2059,7 @@ fn draw_panel(
     );
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 5usize)),
-        x4[5],
+        x4[6],
         if draft { t!("Select all") } else { t!("Paste") },
         None,
         None,
@@ -1911,7 +2070,7 @@ fn draw_panel(
     );
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 6usize)),
-        x4[6],
+        x4[7],
         if composing { "取消拼音" } else if draft { t!("Cancel") } else { t!("Hide") },
         None,
         Some(super::glyph_for(super::input::Press::B, true, super::input::swapped_ab()).0),
@@ -1940,7 +2099,7 @@ fn draw_panel(
                 }
                 state.last_hovered_key[idx] = hovered_id;
             }
-            let reticle_accent = if steam_skin { STEAM_OSK_ACTIVE_TOGGLE } else { t.accent };
+            let reticle_accent = if steam_skin { osk_colors.key_accent } else { t.accent };
             if let Some(cap) = hovered {
                 tp_paint.rect_stroke(
                     cap.rect.expand(1.5),
@@ -1988,23 +2147,43 @@ fn draw_panel(
             state.pointer_hold = caps
                 .iter()
                 .find(|c| c.id == down_id)
-                .and_then(|c| c.secondary_op.map(|sec| HoldState {
-                    id: c.id,
-                    primary: c.op,
-                    secondary: sec,
-                    started_at: now,
-                    long_fired: false,
-                }));
+                .and_then(|c| {
+                    let sec = c.secondary_op.or_else(|| c.extended_base.map(|_| c.op))?;
+                    Some(HoldState {
+                        id: c.id,
+                        primary: c.op,
+                        secondary: sec,
+                        extended_base: c.extended_base,
+                        started_at: now,
+                        long_fired: false,
+                    })
+                });
         }
+        let mut open_ext_from_pointer: Option<(Id, Rect, char)> = None;
         if let Some(hold) = state.pointer_hold.as_mut() {
+            let threshold = if hold.extended_base.is_some() {
+                EXTENDED_KEY_LONG_PRESS_SECS
+            } else {
+                LONG_PRESS_SECS
+            };
             let elapsed = now - hold.started_at;
-            if !hold.long_fired && elapsed >= LONG_PRESS_SECS {
+            if !hold.long_fired && elapsed >= threshold {
                 hold.long_fired = true;
-                operations.push((hold.id, hold.secondary));
+                if let Some(base_ch) = hold.extended_base
+                    && let Some(cap) = caps.iter().find(|c| c.id == hold.id)
+                {
+                    open_ext_from_pointer = Some((hold.id, cap.rect, base_ch));
+                } else {
+                    operations.push((hold.id, hold.secondary));
+                }
                 client::trigger_touchpad_haptic(client::HapticSide::Both, client::TouchpadHaptic::LongPress);
             } else if !hold.long_fired {
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((LONG_PRESS_SECS - elapsed).max(0.016)));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((threshold - elapsed).max(0.016)));
             }
+        }
+        if let Some((anchor_id, anchor_rect, base_ch)) = open_ext_from_pointer {
+            state.open_extended_popup(anchor_id, anchor_rect, base_ch);
+            ui.ctx().request_repaint();
         }
     } else if let Some(hold) = state.pointer_hold.take() {
         if hold.long_fired {
@@ -2015,15 +2194,23 @@ fn draw_panel(
     // Controller A / pointer click activation.
     if let Some((id, op)) = op_triggered {
         if input.confirm && state.confirm_down {
-            if let Some(sec) = caps.iter().find(|c| c.id == id).and_then(|c| c.secondary_op) {
+            if let Some(cap) = caps.iter().find(|c| c.id == id)
+                && let Some(sec) = cap.secondary_op.or_else(|| cap.extended_base.map(|_| op))
+            {
+                let threshold = if cap.extended_base.is_some() {
+                    EXTENDED_KEY_LONG_PRESS_SECS
+                } else {
+                    LONG_PRESS_SECS
+                };
                 state.confirm_hold = Some(HoldState {
                     id,
                     primary: op,
                     secondary: sec,
+                    extended_base: cap.extended_base,
                     started_at: now,
                     long_fired: false,
                 });
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(LONG_PRESS_SECS));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(threshold));
             } else {
                 operations.push((id, op));
             }
@@ -2035,13 +2222,25 @@ fn draw_panel(
     // Controller A long-press progression / release.
     if let Some(mut hold) = state.confirm_hold {
         if state.confirm_down {
+            let threshold = if hold.extended_base.is_some() {
+                EXTENDED_KEY_LONG_PRESS_SECS
+            } else {
+                LONG_PRESS_SECS
+            };
             let elapsed = now - hold.started_at;
-            if !hold.long_fired && elapsed >= LONG_PRESS_SECS {
+            if !hold.long_fired && elapsed >= threshold {
                 hold.long_fired = true;
-                operations.push((hold.id, hold.secondary));
+                if let Some(base_ch) = hold.extended_base
+                    && let Some(cap) = caps.iter().find(|c| c.id == hold.id)
+                {
+                    state.open_extended_popup(hold.id, cap.rect, base_ch);
+                    ui.ctx().request_repaint();
+                } else {
+                    operations.push((hold.id, hold.secondary));
+                }
                 client::trigger_touchpad_haptic(client::HapticSide::Both, client::TouchpadHaptic::LongPress);
             } else if !hold.long_fired {
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((LONG_PRESS_SECS - elapsed).max(0.016)));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((threshold - elapsed).max(0.016)));
             }
             state.confirm_hold = Some(hold);
         } else {
@@ -2066,6 +2265,7 @@ fn draw_panel(
                     id: cap.id,
                     primary: cap.op,
                     secondary: sec,
+                    extended_base: None,
                     started_at: now,
                     long_fired: false,
                 });
@@ -2121,28 +2321,37 @@ fn draw_panel(
         });
     }
 
-    // Paint floating secondary-symbol preview pill above any key currently being long-pressed.
+    // Paint floating secondary-symbol preview pill above any key currently being long-pressed
+    // (when the extended accented-character popup is not already open for that key).
     let active_holds = [state.pad_holds[0], state.pad_holds[1], state.pointer_hold, state.confirm_hold];
     for hold in active_holds.into_iter().flatten() {
+        if state.extended_popup.as_ref().is_some_and(|ep| ep.anchor_id == hold.id) {
+            continue;
+        }
         if let Some(cap) = caps.iter().find(|c| c.id == hold.id)
             && let Some(sec_label) = cap.secondary_label.as_deref()
         {
-            let progress = ((now - hold.started_at) / LONG_PRESS_SECS).clamp(0.0, 1.0) as f32;
+            let threshold = if hold.extended_base.is_some() {
+                EXTENDED_KEY_LONG_PRESS_SECS
+            } else {
+                LONG_PRESS_SECS
+            };
+            let progress = ((now - hold.started_at) / threshold).clamp(0.0, 1.0) as f32;
             let pill_w = (cap.rect.width().max(38.0 * s)).min(74.0 * s);
             let pill_h = (34.0 * s).clamp(24.0, 44.0);
             let pill = Rect::from_center_size(
                 pos2(cap.rect.center().x, (cap.rect.top() - pill_h * 0.65).max(screen.top() + pill_h * 0.55)),
                 vec2(pill_w, pill_h),
             );
-            let pill_accent = if steam_skin { STEAM_OSK_ACTIVE_TOGGLE } else { t.accent };
-            let pill_base = if steam_skin { STEAM_OSK_KEY } else { t.raised };
+            let pill_accent = if steam_skin { osk_colors.key_accent } else { t.accent };
+            let pill_base = if steam_skin { osk_colors.key_idle } else { t.raised };
             let pill_fill = if hold.long_fired {
                 pill_accent
             } else {
                 w::mix(pill_base, pill_accent, 0.22 + 0.35 * progress)
             };
             let pill_text = if hold.long_fired {
-                if steam_skin { STEAM_OSK_TEXT } else { t.on_accent }
+                if steam_skin { osk_colors.key_text } else { t.on_accent }
             } else {
                 Color32::WHITE
             };
@@ -2162,6 +2371,55 @@ fn draw_panel(
                 w::font_bold((18.0 * s).clamp(13.0, 24.0)),
                 pill_text,
             );
+        }
+    }
+
+    // Paint inline extended accented-character popup (`s_rgExtendedKeys`) if open, and handle pointer clicks.
+    if let Some(popup) = state.extended_popup.clone() {
+        let popup_colors = if steam_skin {
+            osk_colors
+        } else {
+            OskSkinColors {
+                shell_bg: t.surface,
+                key_idle: t.raised,
+                key_focused: Color32::WHITE,
+                key_focus_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
+                key_accent: t.accent,
+                key_text: t.text,
+                key_secondary_text: t.text_dim,
+                border_subtle: t.border,
+                ..osk_colors
+            }
+        };
+        let (popup_rect, pill_rects) = steam_skin_osk::paint_extended_keys_popup(
+            &p,
+            screen,
+            popup.anchor_rect,
+            popup.variants,
+            popup.selected,
+            s,
+            &popup_colors,
+            t!("Hold A for accented characters"),
+        );
+        let clicked_pos = ui.input(|i| {
+            if i.pointer.primary_clicked() {
+                i.pointer.interact_pos()
+            } else {
+                None
+            }
+        });
+        if let Some(pos) = clicked_pos {
+            if let Some(idx) = pill_rects.iter().position(|r| r.contains(pos)) {
+                if let Some(&ch) = popup.variants.get(idx) {
+                    super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
+                    extended_chosen = Some(ch);
+                    state.extended_popup = None;
+                    ui.ctx().request_repaint();
+                }
+            } else if !popup_rect.contains(pos) {
+                state.extended_popup = None;
+                ui.ctx().request_repaint();
+            }
         }
     }
 
@@ -2195,6 +2453,12 @@ fn draw_panel(
     }
 
     let mut actions = Vec::new();
+    if let Some(ch) = extended_chosen {
+        compose(state, OverlayAction::Char(ch), &mut actions);
+        state.discard_presses();
+        ui.ctx().request_repaint();
+        return actions;
+    }
     // A visible cancel key takes priority just like controller Back. Never
     // commit text (or send a draft) before handling that cancellation.
     if let Some((_, KeyOp::Action(cancel))) = operations.iter().find(|(_, op)| {
@@ -2241,10 +2505,21 @@ fn draw_panel(
         state.key_pop = Some((id, now));
         match op {
             KeyOp::Action(action) => compose(state, action, &mut actions),
+            KeyOp::InsertText(text) => {
+                state.cancel_preedit();
+                for ch in text.chars() {
+                    actions.push(OverlayAction::Char(ch));
+                }
+            }
             KeyOp::Candidate(index) => commit_candidate(state, index, &mut actions),
             KeyOp::ToggleShift => state.shift = !state.shift,
             KeyOp::ToggleCaps => state.caps = !state.caps,
             KeyOp::ToggleLang => state.switch_layout(),
+            KeyOp::ToggleEmoji => {
+                state.emoji_mode = !state.emoji_mode;
+                state.cancel_preedit();
+                state.focus.current = None;
+            }
             KeyOp::ToggleMasterBar => {
                 state.master_bar = !state.master_bar;
                 state.reveal_pending = true;
@@ -2275,6 +2550,7 @@ fn paint_master_row(
     state: &mut OskState,
     ui: &Ui,
     t: &Theme,
+    osk_colors: &OskSkinColors,
     s: f32,
     panel: Rect,
     left: f32,
@@ -2304,10 +2580,10 @@ fn paint_master_row(
         let rects = row_rects(left, y, width, h, gap, &weights);
         for (i, (label, style, op)) in items.into_iter().enumerate() {
             let id = Id::unique(("bp-osk-m", 0usize, i));
-            if paint_key_cap(state, ui, t, s, panel, id, rects[i], label, None, None, style, now).0 {
+            if paint_key_cap(state, ui, t, osk_colors, s, panel, id, rects[i], label, None, None, style, now).0 {
                 *op_triggered = Some((id, op));
             }
-            caps.push(RenderedCap { id, rect: rects[i], op, secondary_op: None, secondary_label: None });
+            caps.push(RenderedCap { id, rect: rects[i], op, secondary_op: None, secondary_label: None, extended_base: None });
         }
     } else {
         let weights = [1.0; 14];
@@ -2318,10 +2594,10 @@ fn paint_master_row(
             .collect();
         for (i, (label, style, op)) in items.into_iter().enumerate() {
             let id = Id::unique(("bp-osk-m", 1usize, i));
-            if paint_key_cap(state, ui, t, s, panel, id, rects[i], &label, None, None, style, now).0 {
+            if paint_key_cap(state, ui, t, osk_colors, s, panel, id, rects[i], &label, None, None, style, now).0 {
                 *op_triggered = Some((id, op));
             }
-            caps.push(RenderedCap { id, rect: rects[i], op, secondary_op: None, secondary_label: None });
+            caps.push(RenderedCap { id, rect: rects[i], op, secondary_op: None, secondary_label: None, extended_base: None });
         }
     }
 }
@@ -2353,6 +2629,7 @@ fn paint_key_cap(
     state: &mut OskState,
     ui: &Ui,
     t: &Theme,
+    osk_colors: &OskSkinColors,
     s: f32,
     clip: Rect,
     id: Id,
@@ -2398,26 +2675,36 @@ fn paint_key_cap(
     };
     let (fill, border_width, border_col, text_col, sec_col, badge_bg, badge_fg) = if steam_skin {
         let fill = if hit.focused {
-            STEAM_OSK_FOCUS_BG
+            osk_colors.key_focused
         } else {
             match style {
-                CapStyle::Char => STEAM_OSK_KEY,
-                CapStyle::Modifier | CapStyle::Utility => STEAM_OSK_MODIFIER,
-                CapStyle::ActiveModifier | CapStyle::Accent => STEAM_OSK_ACTIVE_TOGGLE,
+                CapStyle::Char => osk_colors.key_idle,
+                CapStyle::Modifier | CapStyle::Utility => osk_colors.key_modifier,
+                CapStyle::OneShotShift => osk_colors.key_oneshot_shift,
+                CapStyle::ActiveModifier | CapStyle::Accent => osk_colors.key_accent,
             }
         };
         let (bw, bc) = if hit.focused {
-            ((2.0 * s).max(1.5), STEAM_OSK_ACTIVE_TOGGLE)
+            ((2.0 * s).max(1.5), osk_colors.key_accent)
         } else {
             match style {
                 CapStyle::ActiveModifier | CapStyle::Accent => (1.0, Color32::TRANSPARENT),
-                _ => (1.0, STEAM_OSK_BORDER),
+                CapStyle::OneShotShift => (1.0, osk_colors.key_accent),
+                _ => (1.0, osk_colors.border_subtle),
             }
         };
-        let tc = if hit.focused { STEAM_OSK_FOCUS_FG } else { STEAM_OSK_TEXT };
-        let sc = if hit.focused { STEAM_OSK_BORDER } else { STEAM_OSK_TEXT_DIM };
+        let tc = if hit.focused { osk_colors.key_focus_text } else { osk_colors.key_text };
+        let sc = if hit.focused { osk_colors.border_subtle } else { osk_colors.key_secondary_text };
         let (bbg, bfg) = if hit.focused {
-            (Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 32), STEAM_OSK_FOCUS_FG)
+            (
+                Color32::from_rgba_unmultiplied(
+                    osk_colors.key_focus_text.r(),
+                    osk_colors.key_focus_text.g(),
+                    osk_colors.key_focus_text.b(),
+                    32,
+                ),
+                osk_colors.key_focus_text,
+            )
         } else {
             (Color32::from_white_alpha(28), Color32::from_white_alpha(230))
         };
@@ -2427,7 +2714,7 @@ fn paint_key_cap(
             CapStyle::Char => w::mix(t.raised, Color32::from_rgb(36, 44, 58), 0.55),
             CapStyle::Modifier => w::mix(t.surface, Color32::from_rgb(24, 30, 42), 0.65),
             CapStyle::Utility => w::mix(t.surface, Color32::from_rgb(20, 26, 36), 0.72),
-            CapStyle::ActiveModifier => w::mix(t.raised, t.accent, 0.36),
+            CapStyle::OneShotShift | CapStyle::ActiveModifier => w::mix(t.raised, t.accent, 0.36),
             CapStyle::Accent => t.accent,
         };
         let fill = if matches!(style, CapStyle::Accent) {
@@ -2444,14 +2731,14 @@ fn paint_key_cap(
         };
         let (bw, bc) = if hit.focused {
             let col = match style {
-                CapStyle::Accent | CapStyle::ActiveModifier => Color32::from_white_alpha(235),
+                CapStyle::Accent | CapStyle::ActiveModifier | CapStyle::OneShotShift => Color32::from_white_alpha(235),
                 _ => w::mix(t.accent, Color32::WHITE, 0.55),
             };
             ((2.0 * s).max(1.5), col)
         } else {
             let col = match style {
                 CapStyle::Accent => Color32::TRANSPARENT,
-                CapStyle::ActiveModifier => t.accent,
+                CapStyle::ActiveModifier | CapStyle::OneShotShift => t.accent,
                 _ => Color32::from_white_alpha(24),
             };
             (1.0, col)
@@ -2539,6 +2826,7 @@ mod tests {
             id: Id::unique("previous-key"),
             primary: KeyOp::Action(OverlayAction::Char('a')),
             secondary: KeyOp::Action(OverlayAction::Char('A')),
+            extended_base: Some('a'),
             started_at: 1.0,
             long_fired: false,
         };
@@ -4466,5 +4754,220 @@ mod tests {
             assert!(!state.pinyin_enabled && !state.composing());
         }
         assert_eq!(account, "hehehe");
+    }
+
+    #[test]
+    fn extended_keys_long_press_popup_open_step_select_and_cancel_state_machine() {
+        let mut state = OskState::default();
+        let anchor_id = Id::unique(("bp-osk-k", 2usize, 1usize)); // 'a'
+        let anchor_rect = Rect::from_min_size(pos2(120.0, 560.0), vec2(60.0, 50.0));
+
+        // Non-accented base key never opens the popup.
+        assert!(!state.open_extended_popup(anchor_id, anchor_rect, 'q'));
+        assert!(state.extended_popup().is_none());
+
+        // Accented base key 'a' opens the popup with selection at index 0 ('à').
+        assert!(state.open_extended_popup(anchor_id, anchor_rect, 'a'));
+        let popup = state.extended_popup().expect("popup should be open");
+        assert_eq!(popup.base_char, 'a');
+        assert_eq!(popup.selected, 0);
+        assert_eq!(popup.variants[0], 'à');
+
+        // Step Right -> index 1 ('á'), Step Left -> wraps back to 0 -> Step Left wraps to last.
+        assert!(state.extended_popup_step(Dir::Right));
+        assert_eq!(state.extended_popup().unwrap().selected, 1);
+        assert!(state.extended_popup_step(Dir::Left));
+        assert_eq!(state.extended_popup().unwrap().selected, 0);
+        assert!(state.extended_popup_step(Dir::Left));
+        let last_idx = state.extended_popup().unwrap().variants.len() - 1;
+        assert_eq!(state.extended_popup().unwrap().selected, last_idx);
+
+        // Confirm emits the selected accented char and closes the popup.
+        let expected_last = state.extended_popup().unwrap().variants[last_idx];
+        assert_eq!(state.extended_popup_confirm(), Some(expected_last));
+        assert!(state.extended_popup().is_none());
+
+        // Cancel dismisses without emitting any character.
+        assert!(state.open_extended_popup(anchor_id, anchor_rect, 'E'));
+        assert!(state.extended_popup_cancel());
+        assert!(state.extended_popup().is_none());
+        assert!(!state.extended_popup_cancel());
+    }
+
+    #[test]
+    fn hold_a_over_420ms_opens_extended_strip_and_b_dismisses_without_hiding_osk() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        let key_a = Id::unique(("bp-osk-k", 2usize, 1usize)); // 'a'
+
+        // Prime layout geometry and focus 'a'.
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let _ = draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.0, "Search", OskInput::default());
+        }).textures_delta.clear();
+        state.focus.current = Some(key_a);
+
+        // Press and hold A on 'a' at t=1.2.
+        state.set_confirm_down(true);
+        let mut initial = Vec::new();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            initial = draw_overlay(
+                &mut state,
+                ui,
+                &theme,
+                0.85,
+                screen,
+                1.2,
+                "Search",
+                OskInput { confirm: true, ..Default::default() },
+            );
+        }).textures_delta.clear();
+        assert!(initial.is_empty());
+        assert!(state.extended_popup().is_none());
+
+        // Advance past 420ms while still holding A -> popup opens.
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let actions = draw_overlay(
+                &mut state,
+                ui,
+                &theme,
+                0.85,
+                screen,
+                1.2 + EXTENDED_KEY_LONG_PRESS_SECS + 0.02,
+                "Search",
+                OskInput::default(),
+            );
+            assert!(actions.is_empty());
+        }).textures_delta.clear();
+        assert!(state.extended_popup().is_some());
+        assert_eq!(state.extended_popup().unwrap().base_char, 'a');
+
+        // Release A (long_fired was true, so base 'a' is not emitted) and step Right + confirm A -> 'á'.
+        state.set_confirm_down(false);
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let actions = draw_overlay(
+                &mut state,
+                ui,
+                &theme,
+                0.85,
+                screen,
+                1.7,
+                "Search",
+                OskInput { dir: Some(Dir::Right), ..Default::default() },
+            );
+            assert!(actions.is_empty());
+        }).textures_delta.clear();
+        assert_eq!(state.extended_popup().unwrap().selected, 1);
+
+        let mut selected_actions = Vec::new();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            selected_actions = draw_overlay(
+                &mut state,
+                ui,
+                &theme,
+                0.85,
+                screen,
+                1.8,
+                "Search",
+                OskInput { confirm: true, ..Default::default() },
+            );
+        }).textures_delta.clear();
+        assert_eq!(selected_actions, [OverlayAction::Char('á')]);
+        assert!(state.extended_popup().is_none());
+
+        // Re-open popup and press B -> dismisses popup cleanly without emitting Hide.
+        assert!(state.open_extended_popup(key_a, Rect::from_min_size(pos2(100.0, 560.0), vec2(50.0, 48.0)), 'e'));
+        let mut cancel_actions = Vec::new();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            cancel_actions = draw_overlay(
+                &mut state,
+                ui,
+                &theme,
+                0.85,
+                screen,
+                1.9,
+                "Search",
+                OskInput { back: true, ..Default::default() },
+            );
+        }).textures_delta.clear();
+        assert!(cancel_actions.is_empty());
+        assert!(state.extended_popup().is_none());
+    }
+
+    #[test]
+    fn emoji_tab_toggle_inserts_emoticon_and_exits_cleanly_on_back() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        state.theme_preset = OskThemePreset::OdinDark;
+
+        // Prime layout, focus Emoji tab button, press A to enter Emoji mode.
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let _ = draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.0, "Search", OskInput::default());
+        }).textures_delta.clear();
+        state.focus.current = Some(Id::unique("bp-osk-emoji-tab"));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let actions = draw_overlay(
+                &mut state,
+                ui,
+                &theme,
+                0.85,
+                screen,
+                1.1,
+                "Search",
+                OskInput { confirm: true, ..Default::default() },
+            );
+            assert!(actions.is_empty());
+        }).textures_delta.clear();
+        assert!(state.emoji_mode);
+
+        // Render Emoji grid frame and verify cell height >= 44px on 1280x800.
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let _ = draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.2, "Search", OskInput::default());
+        }).textures_delta.clear();
+        let first_emoji_id = Id::unique(("bp-osk-emoji", 0usize, 0usize));
+        let first_rect = state
+            .last_caps
+            .iter()
+            .find(|(id, _)| *id == first_emoji_id)
+            .map(|(_, r)| *r)
+            .expect("emoji cell (0, 0) must be rendered");
+        assert!(first_rect.height() >= 44.0, "emoji cell height {} < 44px", first_rect.height());
+
+        // Confirm first emoji cell ":)" -> emits ':' and ')'.
+        state.focus.current = Some(first_emoji_id);
+        let mut emitted = Vec::new();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            emitted = draw_overlay(
+                &mut state,
+                ui,
+                &theme,
+                0.85,
+                screen,
+                1.3,
+                "Search",
+                OskInput { confirm: true, ..Default::default() },
+            );
+        }).textures_delta.clear();
+        assert_eq!(emitted, [OverlayAction::Char(':'), OverlayAction::Char(')')]);
+
+        // Pressing B in emoji mode returns to alpha keyboard instead of hiding OSK.
+        let mut back_actions = Vec::new();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            back_actions = draw_overlay(
+                &mut state,
+                ui,
+                &theme,
+                0.85,
+                screen,
+                1.4,
+                "Search",
+                OskInput { back: true, ..Default::default() },
+            );
+        }).textures_delta.clear();
+        assert!(back_actions.is_empty());
+        assert!(!state.emoji_mode);
     }
 }
