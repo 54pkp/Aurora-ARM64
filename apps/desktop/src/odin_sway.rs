@@ -116,6 +116,12 @@ pub(super) fn entrypoint() -> Option<Result<()>> {
         })()),
         "--odin-display-plan" => Some(plan::report(&args[1..])),
         "--odin-ab-report" => Some(ab_report::cli(&args[1..])),
+        "--odin-scanout-diag" => Some((|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(scanout_diag_cli(&args[1..]))
+        })()),
         "--odin-color-check" if args.len() == 1 => Some(color::replay()),
         "--odin-color-model" if args.len() == 1 => Some(color::model()),
         "--odin-color-tables" if args.len() == 2 => Some(color::stream(&args[1])),
@@ -324,7 +330,7 @@ async fn stop(child: &mut Child) -> io::Result<()> {
     if let Some(pid) = child.id() {
         // SAFETY: an unreaped direct child's PID cannot be recycled.
         unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-        match timeout(Duration::from_secs(4), child.wait()).await {
+        match timeout(Duration::from_secs(6), child.wait()).await {
             Ok(result) => {
                 result?;
             }
@@ -346,6 +352,78 @@ fn check_prelaunch_kms(settings: Settings, probe: impl FnOnce(bool)) {
     if !settings.headless {
         probe(settings.lab.is_some());
     }
+}
+
+const STARTUP_RETRY_BACKOFFS: [Duration; 2] = [
+    Duration::from_millis(350),
+    Duration::from_millis(700),
+];
+
+async fn sleep_abortable_on_signal(delay: Duration) -> bool {
+    let Ok(mut term) = signal(SignalKind::terminate()) else {
+        tokio::time::sleep(delay).await;
+        return true;
+    };
+    let Ok(mut intr) = signal(SignalKind::interrupt()) else {
+        tokio::time::sleep(delay).await;
+        return true;
+    };
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => true,
+        _ = term.recv() => false,
+        _ = intr.recv() => false,
+    }
+}
+
+/// Retry a retryable DRM startup failure (e.g. transient `seatd`/DRM master
+/// handoff race on immediate SDDM re-login) up to `backoffs.len()` times with
+/// bounded backoff before falling back once to stock Sway when `plan != request`.
+///
+/// Never retries when `request.headless` is true or when `retryable == false`.
+/// Aborts immediately if a termination signal interrupts the backoff sleep.
+async fn supervise_plan_retry_sequence<RunFn, RunFut, SleepFn, SleepFut>(
+    request: Settings,
+    plan: Settings,
+    backoffs: &[Duration],
+    mut run_attempt: RunFn,
+    mut sleep_or_signal: SleepFn,
+) -> (Result<()>, Option<Instant>)
+where
+    RunFn: FnMut(Settings) -> RunFut,
+    RunFut: std::future::Future<Output = (Result<()>, bool, Option<Instant>)>,
+    SleepFn: FnMut(Duration) -> SleepFut,
+    SleepFut: std::future::Future<Output = bool>,
+{
+    let (mut outcome, mut retryable, mut started_at) = run_attempt(plan).await;
+    if outcome.is_err() && !request.headless && retryable {
+        for (idx, &delay) in backoffs.iter().enumerate() {
+            eprintln!(
+                "aurora-sway: transient startup failure; retrying planned session ({}/{}) after {}ms",
+                idx + 1,
+                backoffs.len(),
+                delay.as_millis()
+            );
+            if !sleep_or_signal(delay).await {
+                return (Ok(()), None);
+            }
+            let (next_outcome, next_retryable, next_started) = run_attempt(plan).await;
+            outcome = next_outcome;
+            retryable = next_retryable;
+            started_at = next_started;
+            if outcome.is_ok() || !retryable {
+                break;
+            }
+        }
+    }
+    if outcome.is_err() && request != plan && retryable {
+        // No client was launched. The previous child has exited or could
+        // not be spawned. Never replace an active session or restart a game.
+        eprintln!("aurora-sway: private display startup failed, trying stock Sway once");
+        let (fallback_outcome, _fallback_retryable, fallback_started) = run_attempt(request).await;
+        outcome = fallback_outcome;
+        started_at = fallback_started;
+    }
+    (outcome, started_at)
 }
 
 async fn supervise(request: Settings) -> Result<()> {
@@ -375,16 +453,19 @@ async fn supervise(request: Settings) -> Result<()> {
         }
     }
     check_prelaunch_kms(plan, drm_probe::warn_if_stale_kms_state);
-    let mut retryable = false;
-    let mut started_at = None;
-    let mut outcome = run_once(plan, &mut retryable, &mut started_at).await;
-    if outcome.is_err() && request != plan && retryable {
-        // No client was launched. The previous child has exited or could
-        // not be spawned. Never replace an active session or restart a game.
-        eprintln!("aurora-sway: private display startup failed, trying stock Sway once");
-        started_at = None;
-        outcome = run_once(request, &mut retryable, &mut started_at).await;
-    }
+    let (outcome, started_at) = supervise_plan_retry_sequence(
+        request,
+        plan,
+        &STARTUP_RETRY_BACKOFFS,
+        |settings| async move {
+            let mut retryable = false;
+            let mut started_at = None;
+            let outcome = run_once(settings, &mut retryable, &mut started_at).await;
+            (outcome, retryable, started_at)
+        },
+        sleep_abortable_on_signal,
+    )
+    .await;
     if !request.headless {
         let uptime = started_at.map(|t| t.elapsed()).unwrap_or_default();
         if boot_guard::is_healthy_session(outcome.is_ok(), uptime) {
@@ -555,6 +636,199 @@ async fn run_once(
     stop(&mut sway).await?;
     *retryable = !started;
     result
+}
+
+fn find_focused_window<'a>(node: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
+    if node.get("focused").and_then(serde_json::Value::as_bool) == Some(true)
+        && node.get("pid").and_then(serde_json::Value::as_u64).is_some()
+    {
+        return Some(node);
+    }
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(arr) = node.get(key).and_then(serde_json::Value::as_array) {
+            for child in arr {
+                if let Some(found) = find_focused_window(child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Pure, read-only scanout diagnostic classifier joining Sway `GET_TREE`,
+/// Sway `GET_OUTPUTS`, and `odin3-planes` NDJSON to identify `xdg_shell` vs
+/// `xwayland` scanout status and deterministic fallback reasons.
+fn classify_scanout_diag(
+    tree: &serde_json::Value,
+    outputs: &serde_json::Value,
+    planes_ndjson: &str,
+) -> serde_json::Value {
+    let focused = find_focused_window(tree);
+    let shell = focused
+        .and_then(|w| w.get("shell"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let fullscreen_mode = focused
+        .and_then(|w| w.get("fullscreen_mode"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let win_rect = focused.and_then(|w| {
+        Some([
+            w["rect"]["width"].as_u64()?,
+            w["rect"]["height"].as_u64()?,
+        ])
+    });
+    let win_geom = focused.and_then(|w| {
+        Some([
+            w["geometry"]["width"].as_u64()?,
+            w["geometry"]["height"].as_u64()?,
+        ])
+    });
+
+    let active_output = outputs.as_array().and_then(|arr| {
+        arr.iter()
+            .find(|o| o["name"] == "DSI-1" && o["active"] == true)
+            .or_else(|| arr.iter().find(|o| o["active"] == true))
+    });
+
+    let mut plane_rows: Vec<serde_json::Value> = Vec::new();
+    for line in planes_ndjson.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            plane_rows.push(val);
+        }
+    }
+
+    let panel_crtc = plane_rows
+        .iter()
+        .find_map(|p| p["panel_crtc"].as_u64().filter(|&c| c != 0));
+    let on_panel: Vec<&serde_json::Value> = plane_rows
+        .iter()
+        .filter(|p| {
+            let crtc = p["crtc"].as_u64().unwrap_or(0);
+            let fb = p["fb"].as_u64().or_else(|| p["fb_id"].as_u64()).unwrap_or(0);
+            crtc != 0 && fb != 0 && panel_crtc.is_none_or(|pc| crtc == pc)
+        })
+        .collect();
+
+    let has_overlay = on_panel.iter().any(|p| p["type"] == "overlay");
+    let primary = on_panel.iter().copied().find(|p| p["type"] == "primary");
+
+    let primary_stable = primary
+        .and_then(|p| p["stable"].as_bool())
+        .unwrap_or(false);
+    let rotation_mask = primary
+        .and_then(|p| p["rotation_mask"].as_u64())
+        .unwrap_or(0);
+    let primary_buffer = primary.and_then(|p| {
+        let arr = p["buffer"].as_array()?;
+        Some([arr.first()?.as_u64()?, arr.get(1)?.as_u64()?])
+    });
+    let primary_dest = primary.and_then(|p| {
+        let arr = p["destination"].as_array()?;
+        Some([arr.first()?.as_u64()?, arr.get(1)?.as_u64()?])
+    });
+    let fourcc = primary.and_then(|p| p["fourcc"].as_str());
+    let modifier = primary.and_then(|p| p["modifier"].as_str());
+    let qcom_compressed = primary.and_then(|p| p["qcom_compressed"].as_bool());
+    let alpha = primary.and_then(|p| p["alpha"].as_u64());
+
+    let rotated_quarter_turn = matches!(rotation_mask, 2 | 8);
+    let scanout_active = !has_overlay
+        && primary_stable
+        && rotated_quarter_turn
+        && primary_buffer.is_some_and(|[bw, bh]| bw > 0 && bh > 0 && bw <= 1920 && bh <= 1088)
+        && alpha.is_none_or(|a| a == 65535);
+
+    let mut fallback_reasons: Vec<&'static str> = Vec::new();
+    if !scanout_active {
+        if shell == "xwayland" && fullscreen_mode != 1 {
+            fallback_reasons.push("xwayland_non_fullscreen");
+        }
+        let geom_height_gt_1088 = win_geom
+            .or(win_rect)
+            .is_some_and(|[w, h]| w >= h && h > 1088);
+        let buf_height_gt_1088 = primary_buffer
+            .is_some_and(|[bw, bh]| bw >= bh && bh > 1088);
+        if geom_height_gt_1088 || buf_height_gt_1088 {
+            fallback_reasons.push("height_gt_1088");
+        }
+        if qcom_compressed == Some(false)
+            || modifier.is_some_and(|m| !m.eq_ignore_ascii_case("0x0500000000000001"))
+        {
+            fallback_reasons.push("non_ubwc_modifier");
+        }
+        if has_overlay {
+            fallback_reasons.push("overlay_surface_mapped");
+        }
+        if alpha.is_some_and(|a| a != 65535)
+            || (rotation_mask == 1
+                && fourcc.is_some_and(|f| f.starts_with('A')))
+        {
+            fallback_reasons.push("alpha_unpromoted");
+        }
+    }
+
+    serde_json::json!({
+        "schema": "odin3-scanout-diag-v1",
+        "scanout_active": scanout_active,
+        "shell": shell,
+        "fullscreen_mode": fullscreen_mode,
+        "window": {
+            "pid": focused.and_then(|w| w["pid"].as_u64()),
+            "app_id": focused.and_then(|w| w["app_id"].as_str()),
+            "class": focused.and_then(|w| w["window_properties"]["class"].as_str()),
+            "rect": win_rect,
+            "geometry": win_geom,
+        },
+        "output": {
+            "name": active_output.and_then(|o| o["name"].as_str()),
+            "refresh_mhz": active_output.and_then(|o| o["current_mode"]["refresh"].as_u64()),
+            "transform": active_output.and_then(|o| o["transform"].as_str()),
+        },
+        "primary_plane": {
+            "plane": primary.and_then(|p| p["plane"].as_u64()),
+            "fb": primary.and_then(|p| p["fb"].as_u64().or_else(|| p["fb_id"].as_u64())),
+            "rotation_mask": rotation_mask,
+            "buffer": primary_buffer,
+            "destination": primary_dest,
+            "fourcc": fourcc,
+            "modifier": modifier,
+            "qcom_compressed": qcom_compressed,
+            "alpha": alpha,
+            "stable": primary_stable,
+        },
+        "has_overlay": has_overlay,
+        "fallback_reasons": fallback_reasons,
+    })
+}
+
+async fn scanout_diag_cli(args: &[impl AsRef<OsStr>]) -> Result<()> {
+    if !args.is_empty() {
+        return Err("--odin-scanout-diag takes no extra arguments".into());
+    }
+    let sock = env::var("SWAYSOCK")
+        .map_err(|_| "SWAYSOCK is not set; run --odin-scanout-diag inside a Sway session")?;
+    let mut stream = timeout(Duration::from_secs(2), UnixStream::connect(&sock)).await??;
+    let tree = timeout(Duration::from_secs(2), ipc::window_tree(&mut stream)).await??;
+    let outputs = timeout(Duration::from_secs(2), ipc::outputs(&mut stream)).await??;
+
+    let planes_ndjson = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.join("libexec/odin3-planes")))
+        .filter(|bin| bin.is_file())
+        .and_then(|bin| std::process::Command::new(bin).output().ok())
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .unwrap_or_default();
+
+    let diag = classify_scanout_diag(&tree, &outputs, &planes_ndjson);
+    println!("{}", serde_json::to_string(&diag)?);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -752,5 +1026,157 @@ mod tests {
         assert_eq!(env_entry(false, Some(OsStr::new("300"))), Some(Some(OsStr::new("300").to_os_string())));
         assert_eq!(env_entry(true, None), Some(None));
         assert_eq!(env_entry(true, Some(OsStr::new("367"))), Some(None));
+    }
+
+    #[tokio::test]
+    async fn supervise_plan_retry_retries_plan_twice_before_stock_fallback() {
+        use std::sync::{Arc, Mutex};
+
+        let request = Settings::parse(&["--drm"]).unwrap();
+        let mut plan = request;
+        plan.vulkan = true;
+        plan.lab = Some(true);
+
+        let attempts = Arc::new(Mutex::new(Vec::<Settings>::new()));
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+
+        let attempts_c = Arc::clone(&attempts);
+        let sleeps_c = Arc::clone(&sleeps);
+        let (outcome, _started) = supervise_plan_retry_sequence(
+            request,
+            plan,
+            &STARTUP_RETRY_BACKOFFS,
+            move |s| {
+                let attempts_c = Arc::clone(&attempts_c);
+                async move {
+                    attempts_c.lock().unwrap().push(s);
+                    if s == request {
+                        (Ok(()), false, Some(Instant::now()))
+                    } else {
+                        (Err("transient seatd busy".into()), true, None)
+                    }
+                }
+            },
+            move |d| {
+                let sleeps_c = Arc::clone(&sleeps_c);
+                async move {
+                    sleeps_c.lock().unwrap().push(d);
+                    true
+                }
+            },
+        )
+        .await;
+
+        assert!(outcome.is_ok());
+        assert_eq!(*attempts.lock().unwrap(), vec![plan, plan, plan, request]);
+        assert_eq!(
+            *sleeps.lock().unwrap(),
+            vec![Duration::from_millis(350), Duration::from_millis(700)]
+        );
+    }
+
+    #[tokio::test]
+    async fn supervise_plan_retry_never_retries_non_retryable_and_aborts_on_signal() {
+        use std::sync::{Arc, Mutex};
+
+        let request = Settings::parse(&["--drm"]).unwrap();
+        let mut plan = request;
+        plan.vulkan = true;
+        plan.lab = Some(true);
+
+        // 1. retryable == false -> single attempt, zero sleeps, zero fallback.
+        let attempts = Arc::new(Mutex::new(Vec::<Settings>::new()));
+        let attempts_c = Arc::clone(&attempts);
+        let (outcome, _) = supervise_plan_retry_sequence(
+            request,
+            plan,
+            &STARTUP_RETRY_BACKOFFS,
+            move |s| {
+                let attempts_c = Arc::clone(&attempts_c);
+                async move {
+                    attempts_c.lock().unwrap().push(s);
+                    (Err("post-launch crash".into()), false, Some(Instant::now()))
+                }
+            },
+            |_| async { panic!("sleep must not run when retryable == false") },
+        )
+        .await;
+        assert!(outcome.is_err());
+        assert_eq!(*attempts.lock().unwrap(), vec![plan]);
+
+        // 2. SIGTERM/SIGINT during backoff aborts immediately without retrying.
+        let sig_attempts = Arc::new(Mutex::new(Vec::<Settings>::new()));
+        let sig_attempts_c = Arc::clone(&sig_attempts);
+        let (sig_outcome, _) = supervise_plan_retry_sequence(
+            request,
+            plan,
+            &STARTUP_RETRY_BACKOFFS,
+            move |s| {
+                let sig_attempts_c = Arc::clone(&sig_attempts_c);
+                async move {
+                    sig_attempts_c.lock().unwrap().push(s);
+                    (Err("transient".into()), true, None)
+                }
+            },
+            |_| async { false },
+        )
+        .await;
+        assert!(sig_outcome.is_ok());
+        assert_eq!(*sig_attempts.lock().unwrap(), vec![plan]);
+    }
+
+    #[test]
+    fn classify_scanout_diag_detects_direct_scanout_and_exact_fallback_reasons() {
+        let outputs = serde_json::json!([
+            {"name": "DSI-1", "active": true, "transform": "90", "current_mode": {"refresh": 120000}}
+        ]);
+        let direct_tree = serde_json::json!({
+            "type": "root",
+            "nodes": [{
+                "type": "workspace",
+                "nodes": [{
+                    "pid": 4242, "focused": true, "shell": "xwayland", "fullscreen_mode": 1,
+                    "window_properties": {"class": "steam_app_70300"},
+                    "rect": {"width": 1920, "height": 1080},
+                    "geometry": {"width": 1280, "height": 720}
+                }]
+            }]
+        });
+        let direct_planes = r#"{"t_ns":1000,"plane":47,"type":"primary","crtc":118,"panel_crtc":118,"fb":201,"stable":true,"rotation_mask":8,"buffer":[1280,720],"destination":[1080,1920],"fourcc":"XR24","modifier":"0x0500000000000001","qcom_compressed":true,"alpha":65535}"#;
+        let ok = classify_scanout_diag(&direct_tree, &outputs, direct_planes);
+        assert_eq!(ok["scanout_active"], true);
+        assert_eq!(ok["shell"], "xwayland");
+        assert_eq!(ok["fallback_reasons"], serde_json::json!([]));
+
+        let fallback_tree = serde_json::json!({
+            "type": "root",
+            "nodes": [{
+                "type": "workspace",
+                "nodes": [{
+                    "pid": 4242, "focused": true, "shell": "xwayland", "fullscreen_mode": 0,
+                    "window_properties": {"class": "steam_app_70300"},
+                    "rect": {"width": 1920, "height": 1200},
+                    "geometry": {"width": 1920, "height": 1200}
+                }]
+            }]
+        });
+        let fallback_planes = concat!(
+            r#"{"t_ns":1000,"plane":47,"type":"primary","crtc":118,"panel_crtc":118,"fb":201,"stable":true,"rotation_mask":1,"buffer":[1080,1920],"destination":[1080,1920],"fourcc":"AR24","modifier":"0x0000000000000000","qcom_compressed":false,"alpha":65535}"#,
+            "\n",
+            r#"{"t_ns":1001,"plane":53,"type":"overlay","crtc":118,"panel_crtc":118,"fb":202,"stable":true,"rotation_mask":1,"buffer":[400,200],"destination":[400,200]}"#,
+        );
+        let diag = classify_scanout_diag(&fallback_tree, &outputs, fallback_planes);
+        assert_eq!(diag["scanout_active"], false);
+        let reasons: Vec<&str> = diag["fallback_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(reasons.contains(&"xwayland_non_fullscreen"), "{reasons:?}");
+        assert!(reasons.contains(&"height_gt_1088"), "{reasons:?}");
+        assert!(reasons.contains(&"non_ubwc_modifier"), "{reasons:?}");
+        assert!(reasons.contains(&"overlay_surface_mapped"), "{reasons:?}");
+        assert!(reasons.contains(&"alpha_unpromoted"), "{reasons:?}");
     }
 }

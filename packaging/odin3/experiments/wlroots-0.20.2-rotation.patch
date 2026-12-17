@@ -1,6 +1,6 @@
 --- a/backend/drm/atomic.c
 +++ b/backend/drm/atomic.c
-@@ -518,6 +518,17 @@
+@@ -518,6 +518,22 @@
  	}
  	atomic_add(atom, crtc->id, crtc->props.mode_id, state->mode_id);
  	atomic_add(atom, crtc->id, crtc->props.active, active);
@@ -14,6 +14,11 @@
 +			(active || crtc->primary->viewport.odin_rotation)) {
 +		atomic_add(atom, crtc->primary->id, crtc->primary->props.rotation,
 +			rotation ? rotation : DRM_MODE_ROTATE_0);
++	}
++	// Reset any stale KMS COLOR_PIPELINE (e.g. left active by KWin/Plasma
++	// on SM8750 msm_dpu) to bypass (0) so Sway re-login never shows a blank panel.
++	if (active && crtc->primary->props.color_pipeline != 0) {
++		atomic_add(atom, crtc->primary->id, crtc->primary->props.color_pipeline, 0);
 +	}
  	if (active) {
  		if (crtc->props.gamma_lut != 0) {
@@ -241,6 +246,16 @@
  	wlr_output_send_present(&conn->output, &present_event);
  
  	if (drm->session->active) {
+--- a/backend/drm/properties.c
++++ b/backend/drm/properties.c
+@@ -50,6 +50,7 @@
+ 
+ static const struct prop_info plane_info[] = {
+ #define INDEX(name) (offsetof(struct wlr_drm_plane_props, name) / sizeof(uint32_t))
++	{ "COLOR_PIPELINE", INDEX(color_pipeline) },
+ 	{ "CRTC_H", INDEX(crtc_h) },
+ 	{ "CRTC_ID", INDEX(crtc_id) },
+ 	{ "CRTC_W", INDEX(crtc_w) },
 --- a/include/backend/drm/drm.h
 +++ b/include/backend/drm/drm.h
 @@ -16,11 +16,16 @@
@@ -259,6 +274,16 @@
 +	unsigned odin_trace_left; // Per-plane cap, only in the private probe
  	uint32_t type;
  	uint32_t id;
+ 
+--- a/include/backend/drm/properties.h
++++ b/include/backend/drm/properties.h
+@@ -46,6 +46,7 @@
+ struct wlr_drm_plane_props {
+ 	uint32_t type;
+ 	uint32_t rotation; // Not guaranteed to exist
++	uint32_t color_pipeline; // Not guaranteed to exist
+ 	uint32_t in_formats; // Not guaranteed to exist
+ 	uint32_t size_hints; // Not guaranteed to exist
  
 --- a/include/types/wlr_output.h
 +++ b/include/types/wlr_output.h

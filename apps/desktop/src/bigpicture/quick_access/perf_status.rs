@@ -960,7 +960,11 @@ fn parse_drm_scanout_json(raw: &[u8]) -> DirectScanoutStatus {
     }
 
     let rotated_quarter_turn = matches!(primary.rotation_mask, DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270);
-    if !has_overlay && rotated_quarter_turn && bw == dh && bh == dw && bw != bh {
+    // Accept both native 1:1 (1920x1080 -> 1080x1920) and hardware-scaled quarter-turn
+    // primary-plane scanout within SM8750 msm_dpu inline-rotation limits (bw <= dh && bh <= 1088).
+    let rotated_geometry_valid = (bw == dh && bh == dw && bw != bh)
+        || (bw <= dh && bh <= 1088 && dw < dh);
+    if !has_overlay && rotated_quarter_turn && rotated_geometry_valid {
         return DirectScanoutStatus::HardwareDirect {
             rotation_mask: primary.rotation_mask,
             buffer,
@@ -3372,5 +3376,27 @@ POWER_SUPPLY_POWER_NOW=72433729";
 
         let full = BatteryTelemetry { state: ChargeState::Full, ..charging };
         assert_eq!(format_battery_eta_note(&full), None);
+    }
+
+    #[test]
+    fn drm_scanout_json_classifies_hardware_scaled_rotated_primary_as_hardware_direct() {
+        for (rot, bw, bh) in [(8u64, 1280u32, 720u32), (2, 1280, 720), (8, 1600, 900)] {
+            let line = format!(
+                r#"{{"plane":42,"type":"primary","crtc":118,"fb":205,"stable":true,"rotation_mask":{rot},"destination":[1080,1920],"panel_crtc":118,"buffer":[{bw},{bh}]}}"#
+            );
+            assert_eq!(
+                parse_drm_scanout_json(line.as_bytes()),
+                DirectScanoutStatus::HardwareDirect {
+                    rotation_mask: rot,
+                    buffer: [bw, bh],
+                    destination: [1080, 1920],
+                },
+                "rot={rot} buf={bw}x{bh}"
+            );
+        }
+
+        // Height > 1088 exceeds SM8750 msm_dpu inline-rotation limit -> Unconfirmed.
+        let too_tall = br#"{"plane":42,"type":"primary","crtc":118,"fb":206,"stable":true,"rotation_mask":8,"destination":[1080,1920],"panel_crtc":118,"buffer":[1920,1200]}"#;
+        assert_eq!(parse_drm_scanout_json(too_tall), DirectScanoutStatus::Unconfirmed);
     }
 }

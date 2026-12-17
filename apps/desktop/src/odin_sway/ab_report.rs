@@ -495,6 +495,17 @@ pub(crate) fn parse_and_summarize(
 /// Offline CLI entrypoint wired to `aurora --odin-ab-report`.
 pub(crate) fn cli(args: &[impl AsRef<OsStr>]) -> Result<(), Box<dyn Error>> {
     let opts = CliOptions::parse(args)?;
+    if let Some(align) = opts.align_flips {
+        let flips_raw = read_bounded_file(&align.flips_log)?;
+        let planes_raw = read_bounded_file(&align.planes_ndjson)?;
+        let feedback_raw = read_bounded_file(&align.feedback_json)?;
+        let flips = parse_flips(&flips_raw);
+        let records = parse_plane_observations_ndjson(&planes_raw)?;
+        let feedback = parse_feedback_pairs(&feedback_raw)?;
+        let summary = join_flips(&records, &feedback, &flips, align.hz);
+        println!("{}", format_flip_alignment_json(&summary));
+        return Ok(());
+    }
     let mut raw_docs = Vec::new();
     if opts.files.is_empty() {
         let mut buf = Vec::new();
@@ -507,17 +518,7 @@ pub(crate) fn cli(args: &[impl AsRef<OsStr>]) -> Result<(), Box<dyn Error>> {
         raw_docs.push(String::from_utf8(buf)?);
     } else {
         for path in &opts.files {
-            let file = File::open(path)?;
-            let mut buf = Vec::new();
-            file.take((MAX_INPUT_BYTES + 1) as u64)
-                .read_to_end(&mut buf)?;
-            if buf.len() > MAX_INPUT_BYTES {
-                return Err(Box::new(ReportError::new(format!(
-                    "file exceeds 16 MiB limit: {}",
-                    path.display()
-                ))));
-            }
-            raw_docs.push(String::from_utf8(buf)?);
+            raw_docs.push(read_bounded_file(path)?);
         }
     }
     let refs: Vec<&str> = raw_docs.iter().map(String::as_str).collect();
@@ -526,11 +527,34 @@ pub(crate) fn cli(args: &[impl AsRef<OsStr>]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn read_bounded_file(path: &PathBuf) -> Result<String, Box<dyn Error>> {
+    let file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.take((MAX_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_INPUT_BYTES {
+        return Err(Box::new(ReportError::new(format!(
+            "file exceeds 16 MiB limit: {}",
+            path.display()
+        ))));
+    }
+    Ok(String::from_utf8(buf)?)
+}
+
+#[derive(Debug, PartialEq)]
+struct AlignFlipsCli {
+    flips_log: PathBuf,
+    planes_ndjson: PathBuf,
+    feedback_json: PathBuf,
+    hz: u32,
+}
+
 #[derive(Debug, PartialEq)]
 struct CliOptions {
     lang: ReportLanguage,
     config: RankConfig,
     files: Vec<PathBuf>,
+    align_flips: Option<AlignFlipsCli>,
 }
 
 impl CliOptions {
@@ -538,6 +562,8 @@ impl CliOptions {
         let mut lang = ReportLanguage::Bilingual;
         let mut config = RankConfig::default();
         let mut files = Vec::new();
+        let mut align_flips: Option<AlignFlipsCli> = None;
+        let mut hz: u32 = 120;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             match arg.as_ref().to_str() {
@@ -545,6 +571,39 @@ impl CliOptions {
                 Some("--en") => lang = ReportLanguage::En,
                 Some("--bilingual") => lang = ReportLanguage::Bilingual,
                 Some("--strict-power") => config.require_verified_power = true,
+                Some("--hz") => {
+                    let raw = iter
+                        .next()
+                        .and_then(|v| v.as_ref().to_str())
+                        .ok_or_else(|| ReportError::new("--hz requires a positive integer"))?;
+                    let parsed: u32 = raw
+                        .parse()
+                        .map_err(|_| ReportError::new("invalid --hz value"))?;
+                    if parsed == 0 || parsed > 480 {
+                        return Err(ReportError::new("--hz must be between 1 and 480"));
+                    }
+                    hz = parsed;
+                    if let Some(a) = align_flips.as_mut() {
+                        a.hz = hz;
+                    }
+                }
+                Some("--align-flips") => {
+                    let flips_log = iter
+                        .next()
+                        .ok_or_else(|| ReportError::new("--align-flips requires <flips.log> <planes.ndjson> <feedback.json>"))?;
+                    let planes_ndjson = iter
+                        .next()
+                        .ok_or_else(|| ReportError::new("--align-flips requires <flips.log> <planes.ndjson> <feedback.json>"))?;
+                    let feedback_json = iter
+                        .next()
+                        .ok_or_else(|| ReportError::new("--align-flips requires <flips.log> <planes.ndjson> <feedback.json>"))?;
+                    align_flips = Some(AlignFlipsCli {
+                        flips_log: PathBuf::from(flips_log.as_ref()),
+                        planes_ndjson: PathBuf::from(planes_ndjson.as_ref()),
+                        feedback_json: PathBuf::from(feedback_json.as_ref()),
+                        hz,
+                    });
+                }
                 Some("--margin-ms") => {
                     let raw = iter
                         .next()
@@ -568,6 +627,7 @@ impl CliOptions {
             lang,
             config,
             files,
+            align_flips,
         })
     }
 }
@@ -3951,6 +4011,406 @@ mod json {
 }
 
 // ============================================================================
+// Frame-by-Frame wp_presentation <-> WLR_ODIN_TRACE_FLIPS <-> odin3-planes Aligner
+// ============================================================================
+
+/// Key uniquely identifying a DRM page-flip completion on a specific CRTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct FlipKey {
+    pub crtc: u32,
+    pub seq: u32,
+    pub at_ns: u64,
+}
+
+/// Kernel page-flip completion metadata logged by `WLR_ODIN_TRACE_FLIPS=1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FlipRecord {
+    pub plane: u32,
+    pub fb: u32,
+    pub requested_rotation: u32,
+}
+
+/// Single multi-sample `odin3-planes` observation row used for flip alignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlaneObservation {
+    pub t_ns: u64,
+    pub crtc: u32,
+    pub panel_crtc: u32,
+    pub plane: u32,
+    pub plane_type: String,
+    pub fb: u32,
+    pub stable: bool,
+    pub rotation_mask: u64,
+}
+
+/// Alignment verdict between `wp_presentation` feedback, `WLR_ODIN_TRACE_FLIPS=1`
+/// kernel flip completions, and multi-sample `odin3-planes` snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlipAlignmentState {
+    Aligned,
+    Unconfirmed,
+    Incomplete,
+    Conflicting,
+}
+
+impl FlipAlignmentState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Aligned => "aligned",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Incomplete => "incomplete",
+            Self::Conflicting => "conflicting",
+        }
+    }
+}
+
+/// Summary returned by [`join_flips`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FlipAlignmentSummary {
+    pub state: FlipAlignmentState,
+    pub matched: usize,
+    pub expected: usize,
+    pub duplicate: usize,
+    pub snapshots: usize,
+    pub planes: Vec<u32>,
+    pub framebuffers: usize,
+    pub requested_rotation: Vec<u32>,
+}
+
+/// Parse `WLR_ODIN_TRACE_FLIPS=1` compositor log lines (`Odin flip <seq> <ns> <crtc> <plane> <fb> <rot>`).
+///
+/// Mirrors `tools/odin3-scanout-test.py:parse_flips`: indexes only valid physical
+/// completion events and marks duplicate `(crtc, seq, at_ns)` keys as `None`.
+pub(crate) fn parse_flips(raw: &str) -> BTreeMap<FlipKey, Option<FlipRecord>> {
+    let mut flips = BTreeMap::new();
+    for line in raw.lines() {
+        let Some(pos) = line.rfind("Odin flip ") else {
+            continue;
+        };
+        if pos > 0 {
+            let prev = line.as_bytes()[pos - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                continue;
+            }
+        }
+        let tail = &line[pos + "Odin flip ".len()..];
+        let parts: Vec<&str> = tail.split_ascii_whitespace().collect();
+        if parts.len() != 6 {
+            continue;
+        }
+        let (Ok(seq), Ok(at_ns), Ok(crtc), Ok(plane), Ok(fb), Ok(request)) = (
+            parts[0].parse::<u32>(),
+            parts[1].parse::<u64>(),
+            parts[2].parse::<u32>(),
+            parts[3].parse::<u32>(),
+            parts[4].parse::<u32>(),
+            parts[5].parse::<u32>(),
+        ) else {
+            continue;
+        };
+        if seq == 0
+            || at_ns == 0
+            || at_ns >= (1u64 << 63)
+            || at_ns % 1000 != 0
+            || crtc == 0
+            || plane == 0
+            || fb == 0
+            || !matches!(request, 0 | 2 | 8)
+        {
+            continue;
+        }
+        let key = FlipKey { crtc, seq, at_ns };
+        if flips.contains_key(&key) {
+            flips.insert(key, None);
+        } else {
+            flips.insert(
+                key,
+                Some(FlipRecord {
+                    plane,
+                    fb,
+                    requested_rotation: request,
+                }),
+            );
+        }
+    }
+    flips
+}
+
+/// Align `wp_presentation` `(seq, present_ns)` feedback pairs against
+/// `WLR_ODIN_TRACE_FLIPS=1` completions and multi-sample `odin3-planes` records.
+///
+/// Mirrors `tools/odin3-scanout-test.py:join_flips`.
+pub(crate) fn join_flips(
+    records: &[Vec<PlaneObservation>],
+    feedback: &[(u32, u64)],
+    flips: &BTreeMap<FlipKey, Option<FlipRecord>>,
+    hz: u32,
+) -> FlipAlignmentSummary {
+    let mut controllers = BTreeSet::new();
+    for rec in records {
+        for p in rec {
+            controllers.insert(p.panel_crtc);
+        }
+    }
+    if controllers.len() != 1 || controllers.contains(&0) || feedback.is_empty() || hz == 0 {
+        return FlipAlignmentSummary {
+            state: FlipAlignmentState::Incomplete,
+            matched: 0,
+            expected: feedback.len(),
+            duplicate: 0,
+            snapshots: 0,
+            planes: Vec::new(),
+            framebuffers: 0,
+            requested_rotation: Vec::new(),
+        };
+    }
+    let crtc = *controllers.iter().next().unwrap();
+    let mut timeline: Vec<(u64, u32)> = flips
+        .keys()
+        .filter(|k| k.crtc == crtc)
+        .map(|k| (k.at_ns, k.seq))
+        .collect();
+    timeline.sort_unstable();
+    let times: Vec<u64> = timeline.iter().map(|(at, _)| *at).collect();
+    let mut by_time: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut by_seq: BTreeMap<u32, usize> = BTreeMap::new();
+    for &(at, seq) in &timeline {
+        *by_time.entry(at).or_insert(0) += 1;
+        *by_seq.entry(seq).or_insert(0) += 1;
+    }
+
+    let mut frames: Vec<(u64, FlipRecord)> = Vec::new();
+    let mut duplicate = 0usize;
+    let mut seen_seq = BTreeSet::new();
+    let mut seen_time = BTreeSet::new();
+    for &(seq, at_ns) in feedback {
+        let key = FlipKey { crtc, seq, at_ns };
+        let dup_flip = matches!(flips.get(&key), Some(None));
+        if seen_seq.contains(&seq)
+            || seen_time.contains(&at_ns)
+            || by_seq.get(&seq).copied().unwrap_or(0) > 1
+            || by_time.get(&at_ns).copied().unwrap_or(0) > 1
+            || dup_flip
+        {
+            duplicate += 1;
+        } else if let Some(Some(rec)) = flips.get(&key) {
+            frames.push((at_ns, *rec));
+        }
+        seen_seq.insert(seq);
+        seen_time.insert(at_ns);
+    }
+
+    let ids: BTreeSet<u32> = frames.iter().map(|(_, r)| r.plane).collect();
+    let buffers: BTreeSet<u32> = frames.iter().map(|(_, r)| r.fb).collect();
+    let rotations: BTreeSet<u32> = frames.iter().map(|(_, r)| r.requested_rotation).collect();
+
+    let mut snapshots = 0usize;
+    let mut last_stamp = 0u64;
+    if ids.len() == 1 && !frames.is_empty() {
+        let plane = *ids.iter().next().unwrap();
+        let matched: BTreeMap<u64, (u64, FlipRecord)> =
+            frames.iter().map(|&(at, r)| (at, (at, r))).collect();
+        let first_at = frames[0].0;
+        let last_at = frames[frames.len() - 1].0;
+        for rec in records {
+            let selected: Vec<&PlaneObservation> = rec
+                .iter()
+                .filter(|p| p.crtc == crtc && p.plane == plane && p.plane_type == "primary")
+                .collect();
+            if selected.len() != 1 || !selected[0].stable {
+                continue;
+            }
+            let p = selected[0];
+            let stamp = p.t_ns;
+            if stamp <= last_stamp {
+                continue;
+            }
+            last_stamp = stamp;
+            let pos = times.partition_point(|&t| t <= stamp);
+            let prev = if pos > 0 {
+                matched.get(&times[pos - 1]).copied()
+            } else {
+                None
+            };
+            let nxt = times.get(pos).and_then(|t| matched.get(t).copied());
+            let matches_neighbor = [prev, nxt].into_iter().flatten().any(|(at, rec)| {
+                let expected_rot = if rec.requested_rotation == 0 {
+                    1u64
+                } else {
+                    u64::from(rec.requested_rotation)
+                };
+                stamp.abs_diff(at).saturating_mul(u64::from(hz)) <= 1_500_000_000
+                    && rec.fb == p.fb
+                    && expected_rot == p.rotation_mask
+            });
+            if first_at <= stamp && stamp <= last_at && matches_neighbor {
+                snapshots += 1;
+            }
+        }
+    }
+
+    let backwards = feedback.windows(2).any(|w| {
+        let diff = w[1].0.wrapping_sub(w[0].0);
+        !(diff > 0 && diff < (1u32 << 31))
+    });
+    let non_increasing = frames.windows(2).any(|w| w[1].0 <= w[0].0);
+
+    let state = if duplicate > 0
+        || backwards
+        || ids.len() > 1
+        || rotations.len() > 1
+        || non_increasing
+    {
+        FlipAlignmentState::Conflicting
+    } else if frames.len() != feedback.len() || records.len() < 3 || buffers.len() < 2 {
+        FlipAlignmentState::Incomplete
+    } else if snapshots != records.len() {
+        FlipAlignmentState::Unconfirmed
+    } else {
+        FlipAlignmentState::Aligned
+    };
+
+    FlipAlignmentSummary {
+        state,
+        matched: frames.len(),
+        expected: feedback.len(),
+        duplicate,
+        snapshots,
+        planes: ids.into_iter().collect(),
+        framebuffers: buffers.len(),
+        requested_rotation: rotations.into_iter().collect(),
+    }
+}
+
+/// Parse multi-sample `odin3-planes` NDJSON into per-snapshot `PlaneObservation` batches.
+pub(crate) fn parse_plane_observations_ndjson(
+    raw: &str,
+) -> Result<Vec<Vec<PlaneObservation>>, ReportError> {
+    let rows = parse_ndjson_rows(raw)?;
+    let mut batches: Vec<Vec<PlaneObservation>> = Vec::new();
+    let mut current: Vec<PlaneObservation> = Vec::new();
+    let mut current_sample_ts: Option<u64> = None;
+    let mut seen_planes = BTreeSet::new();
+    let mut last_t_ns: u64 = 0;
+
+    for row in rows {
+        let obj = row
+            .as_object()
+            .ok_or_else(|| ReportError::new("plane NDJSON row must be a JSON object"))?;
+        let t_ns = obj
+            .get("t_ns")
+            .and_then(json::Json::as_u64)
+            .ok_or_else(|| ReportError::new("plane row missing t_ns"))?;
+        let sample_ts = obj.get("sample_ts_ns").and_then(json::Json::as_u64);
+        let plane = obj
+            .get("plane")
+            .and_then(json::Json::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| ReportError::new("plane row missing plane"))?;
+        let crtc = obj
+            .get("crtc")
+            .and_then(json::Json::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| ReportError::new("plane row missing crtc"))?;
+        let panel_crtc = obj
+            .get("panel_crtc")
+            .and_then(json::Json::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let fb = obj
+            .get("fb")
+            .or_else(|| obj.get("fb_id"))
+            .and_then(json::Json::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let plane_type = obj
+            .get("type")
+            .and_then(json::Json::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let stable = obj
+            .get("stable")
+            .and_then(json::Json::as_bool)
+            .unwrap_or(false);
+        let rotation_mask = obj
+            .get("rotation_mask")
+            .and_then(json::Json::as_u64)
+            .unwrap_or(0);
+
+        let start_new = if let Some(sts) = sample_ts {
+            current_sample_ts.is_some_and(|prev| prev != sts)
+        } else {
+            !current.is_empty()
+                && (seen_planes.contains(&plane) || t_ns.abs_diff(last_t_ns) > 2_000_000)
+        };
+        if start_new && !current.is_empty() {
+            batches.push(std::mem::take(&mut current));
+            seen_planes.clear();
+        }
+        current_sample_ts = sample_ts;
+        seen_planes.insert(plane);
+        last_t_ns = t_ns;
+        current.push(PlaneObservation {
+            t_ns,
+            crtc,
+            panel_crtc,
+            plane,
+            plane_type,
+            fb,
+            stable,
+            rotation_mask,
+        });
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    Ok(batches)
+}
+
+fn parse_feedback_pairs(raw: &str) -> Result<Vec<(u32, u64)>, ReportError> {
+    let doc = json::parse(raw)?;
+    let arr = doc
+        .as_array()
+        .ok_or_else(|| ReportError::new("feedback JSON must be an array of [seq, ns] pairs"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let pair = item
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| ReportError::new("each feedback entry must be [seq, ns]"))?;
+        let seq = pair[0]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| ReportError::new("invalid feedback sequence"))?;
+        let at_ns = pair[1]
+            .as_u64()
+            .ok_or_else(|| ReportError::new("invalid feedback timestamp"))?;
+        out.push((seq, at_ns));
+    }
+    Ok(out)
+}
+
+fn format_flip_alignment_json(summary: &FlipAlignmentSummary) -> String {
+    let planes: Vec<String> = summary.planes.iter().map(u32::to_string).collect();
+    let rots: Vec<String> = summary
+        .requested_rotation
+        .iter()
+        .map(u32::to_string)
+        .collect();
+    format!(
+        "{{\"state\":\"{}\",\"matched\":{},\"expected\":{},\"duplicate\":{},\"snapshots\":{},\"planes\":[{}],\"framebuffers\":{},\"requested_rotation\":[{}]}}",
+        summary.state.as_str(),
+        summary.matched,
+        summary.expected,
+        summary.duplicate,
+        summary.snapshots,
+        planes.join(","),
+        summary.framebuffers,
+        rots.join(","),
+    )
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -4877,5 +5337,55 @@ mod tests {
         let md = render_markdown(&summary, ReportLanguage::En);
         assert!(!md.contains("NaN"));
         assert!(!md.contains("inf"));
+    }
+
+    #[test]
+    fn parse_flips_and_join_flips_align_presentation_with_planes() {
+        let log = "\
+            [DRM] Odin flip 100 10000000000 118 47 201 8\n\
+            [DRM] Odin flip 101 10008333000 118 47 202 8\n\
+            [DRM] Odin flip 102 10016666000 118 47 201 8\n\
+            [DRM] Odin flip 103 10025000000 118 47 202 8\n";
+        let flips = parse_flips(log);
+        assert_eq!(flips.len(), 4);
+
+        let planes_ndjson = "\
+            {\"t_ns\":10001000000,\"sample_ts_ns\":10001000000,\"plane\":47,\"type\":\"primary\",\"crtc\":118,\"panel_crtc\":118,\"fb_id\":201,\"stable\":true,\"rotation_mask\":8}\n\
+            {\"t_ns\":10009000000,\"sample_ts_ns\":10009000000,\"plane\":47,\"type\":\"primary\",\"crtc\":118,\"panel_crtc\":118,\"fb_id\":202,\"stable\":true,\"rotation_mask\":8}\n\
+            {\"t_ns\":10017000000,\"sample_ts_ns\":10017000000,\"plane\":47,\"type\":\"primary\",\"crtc\":118,\"panel_crtc\":118,\"fb_id\":201,\"stable\":true,\"rotation_mask\":8}\n";
+        let records = parse_plane_observations_ndjson(planes_ndjson).unwrap();
+        assert_eq!(records.len(), 3);
+
+        let feedback = vec![
+            (100, 10_000_000_000),
+            (101, 10_008_333_000),
+            (102, 10_016_666_000),
+            (103, 10_025_000_000),
+        ];
+        let aligned = join_flips(&records, &feedback, &flips, 120);
+        assert_eq!(aligned.state, FlipAlignmentState::Aligned);
+        assert_eq!(aligned.matched, 4);
+        assert_eq!(aligned.expected, 4);
+        assert_eq!(aligned.snapshots, 3);
+        assert_eq!(aligned.framebuffers, 2);
+        assert_eq!(aligned.planes, vec![47]);
+        assert_eq!(aligned.requested_rotation, vec![8]);
+
+        // Duplicate flip record -> Conflicting.
+        let dup_log = format!("{log}[DRM] Odin flip 101 10008333000 118 47 202 8\n");
+        let dup_flips = parse_flips(&dup_log);
+        let conflict = join_flips(&records, &feedback, &dup_flips, 120);
+        assert_eq!(conflict.state, FlipAlignmentState::Conflicting);
+        assert_eq!(conflict.duplicate, 1);
+
+        // Fewer than 3 plane samples -> Incomplete.
+        let incomplete = join_flips(&records[..2], &feedback, &flips, 120);
+        assert_eq!(incomplete.state, FlipAlignmentState::Incomplete);
+
+        // Wrong rotation mask in plane sample -> Unconfirmed.
+        let mut wrong_rot = records.clone();
+        wrong_rot[1][0].rotation_mask = 1;
+        let unconfirmed = join_flips(&wrong_rot, &feedback, &flips, 120);
+        assert_eq!(unconfirmed.state, FlipAlignmentState::Unconfirmed);
     }
 }
