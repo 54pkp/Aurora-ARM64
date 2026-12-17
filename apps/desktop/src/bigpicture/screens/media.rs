@@ -104,11 +104,18 @@ impl SortOrder {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntrySource {
+    Primary,
+    Recordings,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MediaEntry {
     modified: SystemTime,
     name: std::ffi::OsString,
     size_bytes: u64,
+    source: EntrySource,
 }
 
 fn cmp_os_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> std::cmp::Ordering {
@@ -171,10 +178,13 @@ enum ShotError {
 }
 
 struct Album {
-    dir: File,
+    dir: Option<File>,
     path: PathBuf,
+    recordings_dir: Option<File>,
+    recordings_path: Option<PathBuf>,
     names: Vec<std::ffi::OsString>,
     sizes: Vec<u64>,
+    sources: Vec<EntrySource>,
     at: usize,
     label: String,
     inspected: Option<FileStamp>,
@@ -317,7 +327,35 @@ fn source(root: &Path, owner: u64, game: AppId, shared: bool, config: impl FnOnc
 // when a directory or the selected file is replaced between listing and decoding.
 #[cfg(test)]
 fn scan(root: &Path, owner: u64, game: AppId, shared: bool, order: SortOrder) -> std::io::Result<Option<Album>> {
-    scan_filtered(root, owner, game, shared, order, MediaTab::All)
+    scan_filtered_with_recordings(root, owner, game, shared, order, MediaTab::All, None)
+}
+
+fn open_dir_no_symlinks(target: &Path) -> std::io::Result<Option<File>> {
+    if !target.is_absolute() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open("/")?;
+    for part in target.components() {
+        match part {
+            Component::RootDir => continue,
+            Component::Normal(name) => {
+                match OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(fd(&dir).join(name))
+                {
+                    Ok(next) => dir = next,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            }
+            _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+        }
+    }
+    Ok(Some(dir))
 }
 
 fn scan_filtered(
@@ -328,43 +366,156 @@ fn scan_filtered(
     order: SortOrder,
     tab: MediaTab,
 ) -> std::io::Result<Option<Album>> {
+    let rec_dir = recording::default_recordings_dir();
+    scan_filtered_with_recordings(root, owner, game, shared, order, tab, rec_dir.as_deref())
+}
+
+fn scan_filtered_with_recordings(
+    root: &Path,
+    owner: u64,
+    game: AppId,
+    shared: bool,
+    order: SortOrder,
+    tab: MediaTab,
+    recordings_root: Option<&Path>,
+) -> std::io::Result<Option<Album>> {
     let (base, path) = source(root, owner, game, shared, || {
         directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
             .map(|dirs| dirs.config_dir().to_owned()).unwrap_or_else(client::store::config_dir)
     }).ok_or(std::io::ErrorKind::InvalidInput)?;
     let root = base.as_path();
-    let mut dir = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(root)?;
-    for part in path.strip_prefix(root).map_err(|_| std::io::ErrorKind::InvalidInput)?.components() {
-        let Component::Normal(name) = part else { return Err(std::io::ErrorKind::InvalidInput.into()) };
-        match OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(fd(&dir).join(name))
-        {
-            Ok(next) => dir = next,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
+
+    let mut primary_dir = match OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(root) {
+        Ok(d) => Some(d),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(mut dir) = primary_dir.take() {
+        let mut found = true;
+        for part in path.strip_prefix(root).map_err(|_| std::io::ErrorKind::InvalidInput)?.components() {
+            let Component::Normal(name) = part else { return Err(std::io::ErrorKind::InvalidInput.into()) };
+            match OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(fd(&dir).join(name))
+            {
+                Ok(next) => dir = next,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    found = false;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if found {
+            primary_dir = Some(dir);
         }
     }
+
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(fd(&dir))? {
-        let Ok(entry) = entry else { continue };
-        if !matches_media_tab(&entry.path(), tab) {
-            continue;
-        }
-        let meta = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => continue,
-            Err(e) => return Err(e),
-        };
-        if meta.is_file() {
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            files.push(MediaEntry { modified, name: entry.file_name(), size_bytes: meta.len() });
+    if let Some(ref dir) = primary_dir {
+        for entry in std::fs::read_dir(fd(dir))? {
+            let Ok(entry) = entry else { continue };
+            if !matches_media_tab(&entry.path(), tab) {
+                continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => continue,
+                Err(e) => return Err(e),
+            };
+            if meta.is_file() {
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                files.push(MediaEntry {
+                    modified,
+                    name: entry.file_name(),
+                    size_bytes: meta.len(),
+                    source: EntrySource::Primary,
+                });
+            }
         }
     }
+
+    // Merge Aurora local recordings (`$XDG_DATA_HOME/aurora/recordings/`) under
+    // `All` and `Clips` tabs with strict `O_NOFOLLOW` checks (Steam VDFs stay 100% read-only).
+    let mut recordings_dir = None;
+    let mut recordings_path = None;
+    if !shared
+        && tab != MediaTab::Screenshots
+        && let Some(rec_root) = recordings_root
+        && rec_root.is_absolute()
+        && let Ok(Some(rec_fd)) = open_dir_no_symlinks(rec_root)
+    {
+        if let Ok(entries) = std::fs::read_dir(fd(&rec_fd)) {
+            for entry in entries {
+                let Ok(entry) = entry else { continue };
+                let name = entry.file_name();
+                let name_path = Path::new(&name);
+                if !is_clip_file(name_path) {
+                    continue;
+                }
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                let Some((parsed_app, parsed_ts)) =
+                    local::media_manager::parse_aurora_recording_filename(name_str)
+                else {
+                    continue;
+                };
+                if parsed_app != Some(game) {
+                    continue;
+                }
+                let Ok(file) = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(fd(&rec_fd).join(&name))
+                else {
+                    continue;
+                };
+                let Ok(meta) = file.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() == 0 {
+                    continue;
+                }
+                let modified = if parsed_ts > 0 {
+                    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(parsed_ts)
+                } else {
+                    meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)
+                };
+                files.push(MediaEntry {
+                    modified,
+                    name,
+                    size_bytes: meta.len(),
+                    source: EntrySource::Recordings,
+                });
+            }
+        }
+        recordings_dir = Some(rec_fd);
+        recordings_path = Some(rec_root.to_path_buf());
+    }
+
+    if primary_dir.is_none() && files.is_empty() {
+        return Ok(None);
+    }
+
     sort_entries(&mut files, order);
     let sizes = files.iter().map(|entry| entry.size_bytes).collect();
+    let sources = files.iter().map(|entry| entry.source).collect();
     let names = files.into_iter().map(|entry| entry.name).collect();
-    Ok(Some(Album { dir, path, names, sizes, at: 0, label: String::new(), inspected: None, selected_id: None }))
+    Ok(Some(Album {
+        dir: primary_dir,
+        path,
+        recordings_dir,
+        recordings_path,
+        names,
+        sizes,
+        sources,
+        at: 0,
+        label: String::new(),
+        inspected: None,
+        selected_id: None,
+    }))
 }
 
+#[cfg(test)]
 fn load_with_missing_fallback<T>(
     names: &mut Vec<std::ffi::OsString>,
     at: &mut usize,
@@ -388,6 +539,216 @@ fn load_with_missing_fallback<T>(
     (!names.is_empty()).then_some(Err(ShotError::Missing))
 }
 
+const CLIP_THUMB_DIR_NAME: &str = "clip-thumbs";
+
+/// Resolve `$XDG_CACHE_HOME/aurora/clip-thumbs` for local clip first-frame thumbnails.
+fn default_clip_thumb_cache_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        let base = PathBuf::from(xdg);
+        if base.is_absolute() {
+            return Some(base.join("aurora").join(CLIP_THUMB_DIR_NAME));
+        }
+    }
+    directories::BaseDirs::new()
+        .map(|d| d.cache_dir().join("aurora").join(CLIP_THUMB_DIR_NAME))
+}
+
+/// Deterministic, path-safe cache filename keyed by `(dev, ino, len, mtime, mtime_nsec)`.
+fn clip_thumbnail_cache_key(stamp: FileStamp) -> String {
+    format!(
+        "thumb_{}_{}_{}_{}_{}.jpg",
+        stamp.0, stamp.1, stamp.2, stamp.3, stamp.4
+    )
+}
+
+/// Validate `cache_dir` (no `..`, no symlinks) and return the safe thumbnail file path.
+fn clip_thumbnail_cache_path(cache_dir: &Path, stamp: FileStamp) -> Option<PathBuf> {
+    if !cache_dir.is_absolute()
+        || cache_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(cache_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    } else if std::fs::create_dir_all(cache_dir).is_err() {
+        return None;
+    }
+    let thumb_path = cache_dir.join(clip_thumbnail_cache_key(stamp));
+    if let Ok(meta) = std::fs::symlink_metadata(&thumb_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return None;
+    }
+    Some(thumb_path)
+}
+
+fn run_ffmpeg_thumb_once(
+    ffmpeg: &Path,
+    clip_path: &Path,
+    tmp_path: &Path,
+    seek_arg: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    let Ok(mut child) = std::process::Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", seek_arg, "-i"])
+        .arg(clip_path)
+        .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"])
+        .arg(tmp_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return status.success()
+                    && std::fs::symlink_metadata(tmp_path)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn extract_or_load_clip_thumbnail(
+    clip_fd_path: &Path,
+    clip_stamp: FileStamp,
+) -> Option<egui::ColorImage> {
+    let cache_dir = default_clip_thumb_cache_dir()?;
+    let thumb_path = clip_thumbnail_cache_path(&cache_dir, clip_stamp)?;
+    if !std::fs::symlink_metadata(&thumb_path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+    {
+        let ffmpeg = recording::ffmpeg_binary()?;
+        let tmp_path = cache_dir.join(format!(
+            ".thumb_tmp_{}_{}.jpg",
+            std::process::id(),
+            clip_stamp.1
+        ));
+        let ok = run_ffmpeg_thumb_once(
+            &ffmpeg,
+            clip_fd_path,
+            &tmp_path,
+            "0.5",
+            std::time::Duration::from_secs(3),
+        ) || run_ffmpeg_thumb_once(
+            &ffmpeg,
+            clip_fd_path,
+            &tmp_path,
+            "0",
+            std::time::Duration::from_secs(2),
+        );
+        if ok {
+            if std::fs::rename(&tmp_path, &thumb_path).is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+                return None;
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+    }
+    let thumb_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&thumb_path)
+        .ok()?;
+    Screenshots::decode_file(thumb_file, Some((640, 360))).ok()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClipPlayer {
+    Mpv(PathBuf),
+    GstPlay(PathBuf),
+}
+
+fn find_executable(binary: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut candidates = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path_var));
+    }
+    for fallback in ["/usr/bin", "/usr/local/bin"] {
+        let p = PathBuf::from(fallback);
+        if !candidates.iter().any(|existing| existing == &p) {
+            candidates.push(p);
+        }
+    }
+    for dir in candidates {
+        let full = dir.join(binary);
+        if let Ok(meta) = std::fs::metadata(&full)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111) != 0
+        {
+            return Some(full);
+        }
+    }
+    None
+}
+
+fn find_clip_player() -> Option<ClipPlayer> {
+    find_executable("mpv")
+        .map(ClipPlayer::Mpv)
+        .or_else(|| find_executable("gst-play-1.0").map(ClipPlayer::GstPlay))
+}
+
+fn build_clip_player_command(player: &ClipPlayer, clip_path: &Path) -> std::process::Command {
+    match player {
+        ClipPlayer::Mpv(bin) => {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(["--fs", "--keep-open=no", "--osc=yes", "--"])
+                .arg(clip_path);
+            cmd
+        }
+        ClipPlayer::GstPlay(bin) => {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.arg("--interactive").arg(clip_path);
+            cmd
+        }
+    }
+}
+
+fn launch_clip_playback_blocking(clip_path: &Path) -> Result<(), &'static str> {
+    let validated = recording::validate_clip_source_no_symlinks(clip_path)
+        .map_err(|_| t!("This video can't be played"))?;
+    let Some(player) = find_clip_player() else {
+        return Err(t!("This video can't be played"));
+    };
+    let status = build_clip_player_command(&player, &validated)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|_| t!("This video can't be played"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(t!("This video can't be played"))
+    }
+}
+
 fn decode_entry(dir: &File, name: &std::ffi::OsStr) -> (Option<FileIdentity>, Result<(Option<egui::ColorImage>, FileStamp), ShotError>) {
     let path = fd(dir).join(name);
     let mut id = std::fs::symlink_metadata(&path).ok().and_then(|meta| identity(&meta));
@@ -406,7 +767,8 @@ fn decode_entry(dir: &File, name: &std::ffi::OsStr) -> (Option<FileIdentity>, Re
             return (id, Err(ShotError::Corrupt));
         }
         let clip_stamp = FileStamp(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
-        return (id, Ok((None, clip_stamp)));
+        let thumb = extract_or_load_clip_thumbnail(&path, clip_stamp);
+        return (id, Ok((thumb, clip_stamp)));
     }
     let Some(file_stamp) = stamp(&meta) else {
         return (id, Err(ShotError::Corrupt));
@@ -428,49 +790,80 @@ fn entry_stamp(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> Option<FileS
 }
 
 impl Album {
+    fn entry_dir(&self, idx: usize) -> Option<(&File, &Path)> {
+        match self.sources.get(idx).copied().unwrap_or(EntrySource::Primary) {
+            EntrySource::Primary => self.dir.as_ref().map(|f| (f, self.path.as_path())),
+            EntrySource::Recordings => self
+                .recordings_dir
+                .as_ref()
+                .zip(self.recordings_path.as_deref()),
+        }
+    }
+
+    fn entry_path(&self, idx: usize) -> Option<PathBuf> {
+        let name = self.names.get(idx)?;
+        let (_, root_path) = self.entry_dir(idx)?;
+        Some(root_path.join(name))
+    }
+
+    fn current_root_path(&self) -> Option<&Path> {
+        self.entry_dir(self.at).map(|(_, p)| p)
+    }
+
     // Copy the original path only while it still names the open album.
     fn backup_path(&self) -> Option<PathBuf> {
         use std::os::unix::fs::MetadataExt;
-        let opened = self.dir.metadata().ok()?;
-        let current = std::fs::symlink_metadata(&self.path).ok()?;
+        let (dir_fd, dir_path) = self.entry_dir(self.at)?;
+        let opened = dir_fd.metadata().ok()?;
+        let current = std::fs::symlink_metadata(dir_path).ok()?;
         if !current.is_dir() || (current.dev(), current.ino()) != (opened.dev(), opened.ino()) {
             return None;
         }
         let name = self.names.get(self.at)?;
-        let meta = std::fs::symlink_metadata(fd(&self.dir).join(name)).ok()?;
-        (self.inspected? == entry_stamp(name.as_os_str(), &meta)?).then(|| self.path.join(name))
+        let meta = std::fs::symlink_metadata(fd(dir_fd).join(name)).ok()?;
+        (self.inspected? == entry_stamp(name.as_os_str(), &meta)?).then(|| dir_path.join(name))
     }
 
-    // Delete only a verified regular file anchored to this account's open album,
-    // along with its companion thumbnail (if present as a real file).
+    // Delete only a verified regular file anchored to this account's open album
+    // (or Aurora's local recordings directory), along with its companion thumbnail.
     fn delete_verified(&self, expected_name: &std::ffi::OsStr, expected_id: FileIdentity) -> bool {
         use std::os::unix::fs::MetadataExt;
-        let Ok(opened) = self.dir.metadata() else { return false };
-        let Ok(current) = std::fs::symlink_metadata(&self.path) else { return false };
+        let Some((dir_fd, dir_path)) = self.entry_dir(self.at) else {
+            return false;
+        };
+        let Ok(opened) = dir_fd.metadata() else { return false };
+        let Ok(current) = std::fs::symlink_metadata(dir_path) else { return false };
         if !current.is_dir() || (current.dev(), current.ino()) != (opened.dev(), opened.ino()) {
             return false;
         }
         if self.names.get(self.at).map(std::ffi::OsString::as_os_str) != Some(expected_name) {
             return false;
         }
-        let target = self.path.join(expected_name);
+        let target = dir_path.join(expected_name);
         let Ok(meta) = std::fs::symlink_metadata(&target) else { return false };
         if identity(&meta) != Some(expected_id) {
             return false;
         }
-        if local::media_manager::delete_media_item(std::slice::from_ref(&self.path), &target).is_ok() {
-            let _ = remove_thumbnail_in(&self.path, expected_name);
+        let clip_stamp = entry_stamp(expected_name, &meta);
+        if local::media_manager::delete_media_item(std::slice::from_ref(&dir_path.to_path_buf()), &target).is_ok() {
+            let _ = remove_thumbnail_in(dir_path, expected_name);
+            if is_clip_file(Path::new(expected_name))
+                && let Some(st) = clip_stamp
+                && let Some(cache_dir) = default_clip_thumb_cache_dir()
+                && let Some(thumb) = clip_thumbnail_cache_path(&cache_dir, st)
+            {
+                let _ = std::fs::remove_file(thumb);
+            }
             true
         } else {
             false
         }
     }
 
-    /// Exact local path of the currently selected screenshot when still anchored
-    /// to this open album, for display and locate/copy actions.
+    /// Exact local path of the currently selected media item when still anchored
+    /// to this open album, for display, playback, trimming, and locate/copy actions.
     fn current_local_path(&self) -> Option<PathBuf> {
-        let name = self.names.get(self.at)?;
-        Some(self.path.join(name))
+        self.entry_path(self.at)
     }
 
     fn current_kind(&self) -> Option<MediaKind> {
@@ -487,13 +880,42 @@ impl Album {
     fn load_current(&mut self) -> Option<Result<Option<egui::ColorImage>, ShotError>> {
         self.inspected = None;
         self.selected_id = None;
-        let dir = &self.dir;
         let mut last_id = None;
-        let outcome = load_with_missing_fallback(&mut self.names, &mut self.at, |name| {
-            let (id, result) = decode_entry(dir, name);
-            last_id = id;
-            result
-        });
+        let mut attempts = 0usize;
+        let outcome = loop {
+            if self.names.is_empty() {
+                break None;
+            }
+            if attempts >= 16 {
+                break Some(Err(ShotError::Missing));
+            }
+            self.at = self.at.min(self.names.len() - 1);
+            let res = match self.entry_dir(self.at) {
+                Some((dir_fd, _)) => {
+                    let (id, result) = decode_entry(dir_fd, self.names[self.at].as_os_str());
+                    last_id = id;
+                    result
+                }
+                None => Err(ShotError::Missing),
+            };
+            match res {
+                Ok(value) => break Some(Ok(value)),
+                Err(ShotError::Corrupt) => break Some(Err(ShotError::Corrupt)),
+                Err(ShotError::Missing) => {
+                    self.names.remove(self.at);
+                    if self.at < self.sizes.len() {
+                        self.sizes.remove(self.at);
+                    }
+                    if self.at < self.sources.len() {
+                        self.sources.remove(self.at);
+                    }
+                    if !self.names.is_empty() && self.at >= self.names.len() {
+                        self.at = 0;
+                    }
+                    attempts += 1;
+                }
+            }
+        };
         self.selected_id = last_id;
         self.label = display_name(&self.names, self.at);
         match outcome {
@@ -533,8 +955,9 @@ fn display_local_path(path: &Path) -> String {
 /// copying the local path to the clipboard (G17.06, zero auto-upload).
 fn validated_share_copy_path(album: &Album) -> Option<String> {
     let backup = album.backup_path()?;
+    let root = album.current_root_path()?.to_path_buf();
     match local::media_manager::prepare_share_media(
-        std::slice::from_ref(&album.path),
+        std::slice::from_ref(&root),
         &backup,
         ShareMediaAction::CopyFilePath,
     ) {
@@ -559,7 +982,7 @@ fn build_steam_media_items(
             continue;
         };
         let label = display_name(&album.names, idx);
-        let file_path = album.path.join(name);
+        let file_path = album.entry_path(idx).unwrap_or_else(|| album.path.join(name));
         let kind = media_kind_for_path(&file_path).unwrap_or(MediaKind::Screenshot);
         items_only.push(LocalMediaItem::new(
             format!("{idx:06}:{label}"),
@@ -801,6 +1224,7 @@ pub(in crate::bigpicture) struct Gallery {
     confirm: Option<ConfirmState>,
     trim: Option<TrimModalState>,
     pending_clip_op: Option<oneshot::Receiver<Result<Option<PathBuf>, &'static str>>>,
+    pending_playback: Option<(Id, oneshot::Receiver<Result<(), &'static str>>)>,
     pub(in crate::bigpicture) step: i8,
 }
 
@@ -858,6 +1282,10 @@ fn trim_end_inc_id() -> Id {
 
 fn clip_trim_action_id() -> Id {
     control_id(5)
+}
+
+fn clip_play_action_id() -> Id {
+    control_id(8)
 }
 
 fn advance(i: usize, len: usize, step: i8) -> usize {
@@ -1083,6 +1511,7 @@ impl Gallery {
         self.confirm = None;
         self.trim = None;
         self.pending_clip_op = None;
+        self.pending_playback = None;
         self.select_index = None;
         if was_modal
             || focus.current.is_some_and(|id| {
@@ -1099,6 +1528,7 @@ impl Gallery {
                     || id == control_id(2)
                     || id == control_id(3)
                     || id == clip_trim_action_id()
+                    || id == clip_play_action_id()
             })
         {
             restore_focus(focus, shot_focus_id());
@@ -1296,6 +1726,51 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             }
             Err(oneshot::error::TryRecvError::Closed) => {
                 bp.media.pending_clip_op = None;
+            }
+        }
+    }
+
+    // Poll async RecordingManager background save completions (triggered from QAM,
+    // overlay, or Media Gallery) so newly finalized clips appear immediately.
+    let (completed_save, rec_is_saving) = {
+        let mut mgr = RecordingManager::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (mgr.take_completed_save(), mgr.is_saving())
+    };
+    if let Some(outcome) = completed_save {
+        match outcome {
+            Ok(_path) => {
+                bp.media.refresh = true;
+                f.app.toast(f.now, t!("Clip saved locally"), "");
+            }
+            Err(err_msg) => {
+                f.app.toast(f.now, err_msg, "");
+            }
+        }
+        ui.ctx().request_repaint();
+    } else if rec_is_saving {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+    }
+
+    // Poll local clip playback worker and restore focus cleanly on exit.
+    if let Some((_, rx)) = &mut bp.media.pending_playback {
+        match rx.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => {}
+            Ok(Ok(())) | Err(oneshot::error::TryRecvError::Closed) => {
+                if let Some((return_focus, _)) = bp.media.pending_playback.take() {
+                    bp.media.pending_focus = Some(return_focus);
+                    restore_focus(&mut bp.focus, return_focus);
+                }
+                ui.ctx().request_repaint();
+            }
+            Ok(Err(err_msg)) => {
+                if let Some((return_focus, _)) = bp.media.pending_playback.take() {
+                    bp.media.pending_focus = Some(return_focus);
+                    restore_focus(&mut bp.focus, return_focus);
+                }
+                f.app.toast(f.now, err_msg, "");
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -1712,10 +2187,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_inspected);
     let show_trim = has_inspected
         && bp.media.album.as_ref().is_some_and(|a| a.current_kind() == Some(MediaKind::Clip));
+    let show_play = show_trim;
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
-    let action_count = 3 + usize::from(show_share) + usize::from(show_trim) + usize::from(show_delete);
+    let action_count = 3
+        + usize::from(show_share)
+        + usize::from(show_play)
+        + usize::from(show_trim)
+        + usize::from(show_delete);
     stage_area.max.y = (stage_area.max.y - action_count as f32 * row_pitch).max(stage_area.top() + 120.0 * scale);
 
     let control = |bp: &mut BigPicture, slot: usize, id_idx: usize, icon: Option<&str>, label: &str, kind: Kind| {
@@ -1750,6 +2230,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         slot += 1;
         pressed
     };
+    let mut play_req = show_play && {
+        let pressed = control(bp, slot, 8, Some(icons::PLAY), t!("Play video"), Kind::Primary);
+        slot += 1;
+        pressed
+    };
     let trim_req = show_trim && {
         let pressed = control(bp, slot, 5, Some(icons::SLIDERS), t!("Trim clip"), Kind::Secondary);
         slot += 1;
@@ -1777,11 +2262,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 bp.media.step = -1;
             } else if pos.x > stage_area.right() - stage_area.width() * 0.25 {
                 bp.media.step = 1;
+            } else if show_play {
+                play_req = true;
             } else if has_decoded {
                 bp.media.open_fullscreen(&mut bp.focus, shot_id);
                 ui.ctx().request_repaint();
                 return f.view.height();
             }
+        } else if show_play {
+            play_req = true;
         } else if has_decoded {
             bp.media.open_fullscreen(&mut bp.focus, shot_id);
             ui.ctx().request_repaint();
@@ -1789,6 +2278,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         } else if bp.media.failed || bp.media.shot_error.is_some() {
             bp.media.refresh = true;
         }
+    }
+
+    if play_req
+        && bp.media.pending_playback.is_none()
+        && !toggle
+        && !cycle_sort
+        && next_tab.is_none()
+        && bp.media.step == 0
+        && bp.media.page_step == 0
+        && let Some(source_path) = bp.media.album.as_ref().and_then(Album::current_local_path)
+    {
+        let (tx, rx) = oneshot::channel();
+        bp.media.pending_playback = Some((clip_play_action_id(), rx));
+        let ctx_bg = ui.ctx().clone();
+        f.app._rt.spawn_blocking(move || {
+            let res = launch_clip_playback_blocking(&source_path);
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
+        ui.ctx().request_repaint();
     }
 
     if trim_req && !toggle && !cycle_sort && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0 {
@@ -1947,6 +2456,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_inspected);
     let show_trim = has_inspected
         && bp.media.album.as_ref().is_some_and(|a| a.current_kind() == Some(MediaKind::Clip));
+    let show_play = show_trim;
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
@@ -2194,6 +2704,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     }
 
     // 3-column 16:9 thumbnail grid.
+    let mut tile_play_origin: Option<Id> = None;
     if !page_items.is_empty() {
         for (tile, (offset, item)) in grid_layout.tiles.iter().zip(page_items.iter().enumerate()) {
             let abs_idx = win.start + offset;
@@ -2218,7 +2729,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 scale,
             );
             if same && tile_hit.activated && !bp.focus.moved {
-                if abs_idx == active_idx && has_decoded {
+                if abs_idx == active_idx && show_play {
+                    tile_play_origin = Some(tile_id);
+                } else if abs_idx == active_idx && has_decoded {
                     bp.media.open_fullscreen(&mut bp.focus, tile_id);
                     ui.ctx().request_repaint();
                     return f.view.height();
@@ -2270,16 +2783,18 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         );
     }
 
-    // Bottom action pills (>= 44 px tall): Game Recording controls, Trim clip, Share path, Delete.
+    // Bottom action pills (>= 44 px tall): Game Recording controls, Play video, Trim clip, Share path, Delete.
     let mut share_req = false;
+    let mut play_req = tile_play_origin.is_some();
     let mut trim_req = false;
     let mut delete_req = false;
     let mut rec_toggle_req = false;
     let mut rec_save_clip_req = false;
     let show_save_clip = show_rec_controls && rec_active;
-    if show_share || show_trim || show_delete || show_rec_controls {
+    if show_share || show_play || show_trim || show_delete || show_rec_controls {
         let count = usize::from(show_rec_controls)
             + usize::from(show_save_clip)
+            + usize::from(show_play)
             + usize::from(show_trim)
             + usize::from(show_share)
             + usize::from(show_delete);
@@ -2336,6 +2851,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         if show_save_clip {
             rec_save_clip_req = steam_action(bp, 7, t!("Save 30s clip"), steam_skin_views::STEAM_SURFACE_ELEVATED);
         }
+        if show_play && steam_action(bp, 8, t!("Play video"), steam_skin_views::STEAM_DOWNLOAD_NET_BLUE) {
+            play_req = true;
+            tile_play_origin = Some(clip_play_action_id());
+        }
         if show_trim {
             trim_req = steam_action(bp, 5, t!("Trim clip"), steam_skin_views::STEAM_SURFACE_ELEVATED);
         }
@@ -2347,38 +2866,49 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         }
     }
 
-    if rec_toggle_req && bp.media.pending_clip_op.is_none() {
-        let (tx, rx) = oneshot::channel();
-        bp.media.pending_clip_op = Some(rx);
-        let ctx_bg = ui.ctx().clone();
-        f.app._rt.spawn_blocking(move || {
-            let res = {
-                let mut mgr = RecordingManager::global()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if mgr.is_recording() {
-                    mgr.stop_and_save()
-                } else {
-                    mgr.start_manual(Some(id), recording::now_unix_secs())
-                        .map(|()| None)
-                }
-            };
-            let _ = tx.send(res);
-            ctx_bg.request_repaint();
-        });
+    if rec_toggle_req {
+        let res = {
+            let mut mgr = RecordingManager::global()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if mgr.is_recording() {
+                mgr.stop_and_save().map(|_| ())
+            } else {
+                mgr.start_manual(Some(id), recording::now_unix_secs())
+            }
+        };
+        if let Err(err_msg) = res {
+            f.app.toast(f.now, err_msg, "");
+        }
         ui.ctx().request_repaint();
-    } else if rec_save_clip_req && bp.media.pending_clip_op.is_none() {
+    } else if rec_save_clip_req {
+        let res = {
+            let mut mgr = RecordingManager::global()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            mgr.save_recent_clip(recording::DEFAULT_CLIP_DURATION_SECS, Some(id))
+        };
+        if let Err(err_msg) = res {
+            f.app.toast(f.now, err_msg, "");
+        }
+        ui.ctx().request_repaint();
+    }
+
+    if play_req
+        && bp.media.pending_playback.is_none()
+        && !toggle
+        && !cycle_sort
+        && next_tab.is_none()
+        && bp.media.step == 0
+        && bp.media.page_step == 0
+        && let Some(source_path) = bp.media.album.as_ref().and_then(Album::current_local_path)
+    {
+        let return_focus = tile_play_origin.unwrap_or_else(clip_play_action_id);
         let (tx, rx) = oneshot::channel();
-        bp.media.pending_clip_op = Some(rx);
+        bp.media.pending_playback = Some((return_focus, rx));
         let ctx_bg = ui.ctx().clone();
         f.app._rt.spawn_blocking(move || {
-            let res = {
-                let mut mgr = RecordingManager::global()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                mgr.save_recent_clip(recording::DEFAULT_CLIP_DURATION_SECS, Some(id))
-                    .map(Some)
-            };
+            let res = launch_clip_playback_blocking(&source_path);
             let _ = tx.send(res);
             ctx_bg.request_repaint();
         });
@@ -2618,6 +3148,7 @@ mod tests {
             modified: secs,
             name: name.into(),
             size_bytes: 0,
+            source: EntrySource::Primary,
         };
         let mut forward = vec![
             entry(t1, "b.png"),
@@ -2944,7 +3475,7 @@ mod tests {
         std::fs::write(&clip_path, b"fake-mp4-data").unwrap();
         std::fs::write(&hidden_clip, b"hidden-mp4-data").unwrap();
 
-        let all_album = scan_filtered(&root, 42, 730, false, SortOrder::Name, MediaTab::All)
+        let all_album = scan_filtered_with_recordings(&root, 42, 730, false, SortOrder::Name, MediaTab::All, None)
             .unwrap()
             .unwrap();
         assert_eq!(all_album.names.len(), 2);
@@ -2958,7 +3489,7 @@ mod tests {
         assert_eq!(all_views.len(), 2);
         assert!(all_views.iter().all(|v| v.local_only));
 
-        let shots_only = scan_filtered(&root, 42, 730, false, SortOrder::Name, MediaTab::Screenshots)
+        let shots_only = scan_filtered_with_recordings(&root, 42, 730, false, SortOrder::Name, MediaTab::Screenshots, None)
             .unwrap()
             .unwrap();
         assert_eq!(shots_only.names, [std::ffi::OsString::from("20261217120000_1.png")]);
@@ -2972,7 +3503,7 @@ mod tests {
         assert_eq!(shot_views.len(), 1);
         assert_eq!(shot_views[0].title, "20261217120000_1.png");
 
-        let clips_only = scan_filtered(&root, 42, 730, false, SortOrder::Name, MediaTab::Clips)
+        let clips_only = scan_filtered_with_recordings(&root, 42, 730, false, SortOrder::Name, MediaTab::Clips, None)
             .unwrap()
             .unwrap();
         assert_eq!(clips_only.names, [std::ffi::OsString::from("20261217120100_clip.mp4")]);
@@ -3131,5 +3662,152 @@ mod tests {
         assert_eq!(gallery.pending_focus, Some(clip_trim_action_id()));
         gallery.apply_pending_focus(&mut bp.focus);
         assert_eq!(bp.focus.current, Some(clip_trim_action_id()));
+    }
+
+    #[test]
+    fn scan_filtered_merges_aurora_recordings_dir_and_rejects_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_root = tmp.path().join("steam");
+        let rec_dir = tmp.path().join("recordings");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let clip_a = rec_dir.join("aurora_clip_70300_1700000100.mp4");
+        let replay_a = rec_dir.join("aurora_replay_70300_1700000200.mkv");
+        let other_game = rec_dir.join("aurora_clip_553420_1700000300.mp4");
+        let outside_clip = outside_dir.join("escape.mp4");
+        std::fs::write(&clip_a, b"fake-mp4-clip").unwrap();
+        std::fs::write(&replay_a, b"fake-mkv-replay").unwrap();
+        std::fs::write(&other_game, b"other-game-clip").unwrap();
+        std::fs::write(&outside_clip, b"outside-secret").unwrap();
+        std::os::unix::fs::symlink(&outside_clip, rec_dir.join("aurora_clip_70300_1700000400.mp4"))
+            .unwrap();
+
+        // Works even before the Steam screenshots directory exists!
+        let clips_only = scan_filtered_with_recordings(
+            &steam_root,
+            42,
+            70300,
+            false,
+            SortOrder::Newest,
+            MediaTab::Clips,
+            Some(&rec_dir),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            clips_only.names,
+            [
+                std::ffi::OsString::from("aurora_replay_70300_1700000200.mkv"),
+                std::ffi::OsString::from("aurora_clip_70300_1700000100.mp4"),
+            ]
+        );
+        assert_eq!(clips_only.current_local_path(), Some(replay_a.clone()));
+        assert_eq!(clips_only.current_root_path(), Some(rec_dir.as_path()));
+        assert_eq!(clips_only.current_kind(), Some(MediaKind::Clip));
+
+        // Now add a real screenshot and verify `All` merges both while `Screenshots` excludes recordings.
+        let shots_dir = location(&steam_root, 42, 70300).unwrap();
+        std::fs::create_dir_all(&shots_dir).unwrap();
+        std::fs::write(shots_dir.join("20261217120000_1.png"), b"fake-png").unwrap();
+
+        let all_album = scan_filtered_with_recordings(
+            &steam_root,
+            42,
+            70300,
+            false,
+            SortOrder::Name,
+            MediaTab::All,
+            Some(&rec_dir),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(all_album.names.len(), 3);
+
+        let shots_only = scan_filtered_with_recordings(
+            &steam_root,
+            42,
+            70300,
+            false,
+            SortOrder::Name,
+            MediaTab::Screenshots,
+            Some(&rec_dir),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(shots_only.names, [std::ffi::OsString::from("20261217120000_1.png")]);
+
+        // Symlinked recordings root is safely ignored (never escapes).
+        let link_rec = tmp.path().join("link_recordings");
+        std::os::unix::fs::symlink(&rec_dir, &link_rec).unwrap();
+        let via_link = scan_filtered_with_recordings(
+            &steam_root,
+            42,
+            70300,
+            false,
+            SortOrder::Name,
+            MediaTab::Clips,
+            Some(&link_rec),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(via_link.names.is_empty());
+    }
+
+    #[test]
+    fn clip_thumbnail_cache_key_and_path_safety() {
+        let s1 = FileStamp(10, 200, 4096, 1_700_000_000, 123);
+        let s2 = FileStamp(10, 200, 4096, 1_700_000_001, 123);
+        assert_ne!(clip_thumbnail_cache_key(s1), clip_thumbnail_cache_key(s2));
+        assert_eq!(
+            clip_thumbnail_cache_key(s1),
+            "thumb_10_200_4096_1700000000_123.jpg"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("clip-thumbs");
+        let p = clip_thumbnail_cache_path(&cache_dir, s1).unwrap();
+        assert_eq!(p, cache_dir.join("thumb_10_200_4096_1700000000_123.jpg"));
+
+        // Relative and traversal paths rejected.
+        assert!(clip_thumbnail_cache_path(Path::new("relative/cache"), s1).is_none());
+        assert!(clip_thumbnail_cache_path(&tmp.path().join("a/../b"), s1).is_none());
+
+        // Symlinked cache directory rejected.
+        let link_cache = tmp.path().join("link-cache");
+        std::os::unix::fs::symlink(&cache_dir, &link_cache).unwrap();
+        assert!(clip_thumbnail_cache_path(&link_cache, s1).is_none());
+
+        // Symlinked thumbnail file inside valid cache dir rejected.
+        let outside = tmp.path().join("outside.jpg");
+        std::fs::write(&outside, b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, &p).unwrap();
+        assert!(clip_thumbnail_cache_path(&cache_dir, s1).is_none());
+    }
+
+    #[test]
+    fn clip_player_command_builds_expected_mpv_and_gst_play_args() {
+        let clip = Path::new("/tmp/aurora_clip_70300_1700000100.mp4");
+        let mpv_cmd = build_clip_player_command(&ClipPlayer::Mpv(PathBuf::from("/usr/bin/mpv")), clip);
+        let mpv_args: Vec<_> = mpv_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            mpv_args,
+            vec!["--fs", "--keep-open=no", "--osc=yes", "--", "/tmp/aurora_clip_70300_1700000100.mp4"]
+        );
+
+        let gst_cmd =
+            build_clip_player_command(&ClipPlayer::GstPlay(PathBuf::from("/usr/bin/gst-play-1.0")), clip);
+        let gst_args: Vec<_> = gst_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            gst_args,
+            vec!["--interactive", "/tmp/aurora_clip_70300_1700000100.mp4"]
+        );
     }
 }

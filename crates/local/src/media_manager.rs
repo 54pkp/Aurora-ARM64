@@ -306,6 +306,48 @@ pub fn is_screenshot_path(path: &Path) -> bool {
     extension_matches(path, SCREENSHOT_EXTENSIONS)
 }
 
+/// True when `path` is a non-hidden file with a supported video clip extension
+/// (`.mp4`, `.webm`, `.mkv`).
+pub fn is_clip_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.is_empty() || name.starts_with('.') {
+        return false;
+    }
+    extension_matches(path, CLIP_EXTENSIONS)
+}
+
+/// Parse `(app_id, unix_secs)` from an Aurora recording filename:
+/// - `aurora_clip_<app_id>_<unix_secs>[_...].{mp4,mkv,webm}`
+/// - `aurora_replay_<app_id>_<unix_secs>[_...].{mp4,mkv,webm}`
+///
+/// Returns `app_id = None` when `<app_id>` is `0` (desktop/untagged capture).
+pub fn parse_aurora_recording_filename(file_name: &str) -> Option<(Option<u32>, u64)> {
+    let path = Path::new(file_name);
+    if !is_clip_path(path) {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let rest = stem
+        .strip_prefix("aurora_clip_")
+        .or_else(|| stem.strip_prefix("aurora_replay_"))?;
+    let mut parts = rest.split('_');
+    let app_str = parts.next()?;
+    let ts_str = parts.next()?;
+    if app_str.is_empty()
+        || !app_str.bytes().all(|b| b.is_ascii_digit())
+        || ts_str.is_empty()
+        || !ts_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let raw_app_id = app_str.parse::<u32>().ok()?;
+    let ts_secs = ts_str.parse::<u64>().ok()?;
+    let app_id = (raw_app_id > 0).then_some(raw_app_id);
+    Some((app_id, ts_secs))
+}
+
 /// True when `path` has any supported media extension (screenshot or clip).
 pub fn is_supported_media_path(path: &Path) -> bool {
     extension_matches(path, SCREENSHOT_EXTENSIONS) || extension_matches(path, CLIP_EXTENSIONS)
@@ -548,6 +590,148 @@ pub fn scan_screenshot_dir(root: &Path) -> Result<Vec<LocalMediaItem>, MediaErro
             .then_with(|| a.file_path.cmp(&b.file_path))
     });
     Ok(items)
+}
+
+/// Safely enumerate local Aurora game recording clips (`aurora_clip_<app_id>_*.{mp4,mkv}`,
+/// `aurora_replay_<app_id>_*.{mp4,mkv}`) under `root` (e.g. `$XDG_DATA_HOME/aurora/recordings/`).
+///
+/// Strictly read-only, ignores hidden files / `.ring` / symlinks (verifying
+/// `O_NOFOLLOW` on Unix), and never mutates Steam directories or `screenshots.vdf`.
+pub fn scan_recordings_dir(
+    root: &Path,
+    filter_app_id: Option<u32>,
+) -> Result<Vec<LocalMediaItem>, MediaError> {
+    if contains_traversal_or_invalid_component(root) {
+        return Err(MediaError::PathTraversal(root.to_path_buf()));
+    }
+    let root_meta = fs::symlink_metadata(root).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            MediaError::NotFound(root.to_path_buf())
+        } else {
+            MediaError::Io {
+                path: root.to_path_buf(),
+                source,
+            }
+        }
+    })?;
+    if crate::is_symlink_or_reparse(&root_meta) {
+        return Err(MediaError::SymlinkEscape(root.to_path_buf()));
+    }
+    if !root_meta.is_dir() {
+        return Err(MediaError::NotADirectory(root.to_path_buf()));
+    }
+
+    let canonical_root = fs::canonicalize(root).map_err(|source| MediaError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+
+    let entries = fs::read_dir(&canonical_root).map_err(|source| MediaError::Io {
+        path: canonical_root.clone(),
+        source,
+    })?;
+
+    let mut items = Vec::new();
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        if !is_clip_path(&path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use rustix::fs::{Mode, OFlags, open};
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let Ok(fd) = open(&path, flags, Mode::empty()) else {
+                continue;
+            };
+            let file = fs::File::from(fd);
+            let Ok(fmeta) = file.metadata() else {
+                continue;
+            };
+            if !fmeta.is_file() || fmeta.len() == 0 {
+                continue;
+            }
+        }
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let parsed = parse_aurora_recording_filename(file_name);
+        let app_id = parsed.and_then(|(id, _)| id);
+        if let Some(wanted) = filter_app_id {
+            if app_id != Some(wanted) {
+                continue;
+            }
+        }
+        let captured_epoch_secs = parsed
+            .map(|(_, ts)| ts)
+            .unwrap_or_else(|| mtime_epoch_secs(&meta));
+        let game_name = match app_id {
+            Some(id_num) => format!("App {id_num}"),
+            None => "Recordings".to_string(),
+        };
+        let rel = path.strip_prefix(&canonical_root).unwrap_or(&path);
+        let id = format!("recordings/{}", rel.to_string_lossy().replace('\\', "/"));
+
+        items.push(LocalMediaItem::new(
+            id,
+            app_id,
+            game_name,
+            MediaKind::Clip,
+            path,
+            captured_epoch_secs,
+            meta.len(),
+        ));
+    }
+
+    items.sort_by(|a, b| {
+        b.captured_epoch_secs
+            .cmp(&a.captured_epoch_secs)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.file_path.cmp(&b.file_path))
+    });
+    Ok(items)
+}
+
+/// Merge read-only screenshot discovery and Aurora local recordings discovery
+/// into one unified deterministic list (`local_only = true` everywhere).
+pub fn scan_media_roots(
+    screenshot_root: Option<&Path>,
+    recordings_root: Option<&Path>,
+    filter_app_id: Option<u32>,
+) -> Vec<LocalMediaItem> {
+    let mut items = Vec::new();
+    if let Some(root) = screenshot_root {
+        if let Ok(shots) = scan_screenshot_dir(root) {
+            for item in shots {
+                if filter_app_id.is_none_or(|wanted| item.app_id == Some(wanted)) {
+                    items.push(item);
+                }
+            }
+        }
+    }
+    if let Some(root) = recordings_root {
+        if let Ok(clips) = scan_recordings_dir(root, filter_app_id) {
+            items.extend(clips);
+        }
+    }
+    items.sort_by(|a, b| {
+        b.captured_epoch_secs
+            .cmp(&a.captured_epoch_secs)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.file_path.cmp(&b.file_path))
+    });
+    items
 }
 
 fn scan_dir_recursive(
@@ -1410,5 +1594,94 @@ mod tests {
             };
             assert_eq!(query_media(&base, &filter), query_media(&reversed, &filter));
         }
+    }
+
+    #[test]
+    fn parse_aurora_recording_filename_extracts_app_id_and_timestamp() {
+        assert_eq!(
+            parse_aurora_recording_filename("aurora_clip_70300_1700000100.mp4"),
+            Some((Some(70300), 1_700_000_100))
+        );
+        assert_eq!(
+            parse_aurora_recording_filename("aurora_replay_553420_1700000200_1.mkv"),
+            Some((Some(553420), 1_700_000_200))
+        );
+        assert_eq!(
+            parse_aurora_recording_filename("aurora_clip_70300_1700000100_trim_5_25.mp4"),
+            Some((Some(70300), 1_700_000_100))
+        );
+        assert_eq!(
+            parse_aurora_recording_filename("aurora_clip_0_1700000300.mp4"),
+            Some((None, 1_700_000_300))
+        );
+        assert_eq!(
+            parse_aurora_recording_filename(".aurora_clip_70300_1700000100.part.mkv"),
+            None
+        );
+        assert_eq!(
+            parse_aurora_recording_filename("aurora_clip_70300_1700000100.txt"),
+            None
+        );
+    }
+
+    #[test]
+    fn scan_recordings_dir_indexes_clips_skips_ring_and_rejects_symlinks() {
+        let tmp = TempMediaDir::new("scan-recordings");
+        let rec_root = tmp.path().join("recordings");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&rec_root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let clip_a = tmp.write_file("recordings/aurora_clip_70300_1700000100.mp4", b"mp4-a");
+        let replay_a = tmp.write_file("recordings/aurora_replay_70300_1700000200.mkv", b"mkv-a");
+        let _clip_b = tmp.write_file("recordings/aurora_clip_553420_1700000300.mp4", b"mp4-b");
+        let _hidden_part = tmp.write_file("recordings/.aurora_clip_70300_1700000400.part.mkv", b"part");
+        let _ring_seg = tmp.write_file("recordings/.ring/ring_1000_000001.ts", b"ts-seg");
+        let outside_clip = tmp.write_file("outside/escape.mp4", b"outside-mp4");
+
+        let link_clip = rec_root.join("aurora_clip_70300_1700000500.mp4");
+        let link_root = tmp.path().join("link_recordings");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_clip, &link_clip).expect("symlink clip");
+            std::os::unix::fs::symlink(&rec_root, &link_root).expect("symlink root");
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::os::windows::fs::symlink_file(&outside_clip, &link_clip);
+            let _ = std::os::windows::fs::symlink_dir(&rec_root, &link_root);
+        }
+
+        if link_root.exists() {
+            assert!(matches!(
+                scan_recordings_dir(&link_root, None),
+                Err(MediaError::SymlinkEscape(_))
+            ));
+        }
+
+        let all_clips = scan_recordings_dir(&rec_root, None).expect("scan all recordings");
+        assert_eq!(all_clips.len(), 3);
+        assert!(all_clips.iter().all(|c| c.local_only && c.kind == MediaKind::Clip));
+
+        let vvvvvv_clips = scan_recordings_dir(&rec_root, Some(70300)).expect("scan app 70300");
+        assert_eq!(vvvvvv_clips.len(), 2);
+        assert_eq!(vvvvvv_clips[0].file_path, fs::canonicalize(&replay_a).unwrap());
+        assert_eq!(vvvvvv_clips[1].file_path, fs::canonicalize(&clip_a).unwrap());
+        assert_eq!(vvvvvv_clips[0].captured_epoch_secs, 1_700_000_200);
+
+        // Merge screenshots + recordings cleanly via scan_media_roots.
+        let shots_root = tmp.path().join("shots");
+        let _shot = tmp.write_file("shots/70300/20260415183045_1.png", b"png");
+        let merged = scan_media_roots(Some(&shots_root), Some(&rec_root), Some(70300));
+        assert_eq!(merged.len(), 3);
+        assert_eq!(
+            merged.iter().filter(|i| i.kind == MediaKind::Screenshot).count(),
+            1
+        );
+        assert_eq!(
+            merged.iter().filter(|i| i.kind == MediaKind::Clip).count(),
+            2
+        );
     }
 }
