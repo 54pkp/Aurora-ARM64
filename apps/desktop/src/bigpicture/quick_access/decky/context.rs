@@ -1456,13 +1456,13 @@ mod tests {
             data,
             json!({
                 "readOnly":true,"language":i18n::language().steam_name(),"runtime":{"running":true},
-                "viewedAppId":40,"game":{"appid":10,"display_name":"本体","app_type":GAME,"launch_options":"","installed":true},
+                "viewedAppId":40,"game":{"appid":10,"display_name":"本体","app_type":GAME,"launch_options":"","installed":true,"minutes_playtime_forever":654321,"rt_last_time_played":11111111,"size_on_disk":12345},
                 "apps":[
-                    {"appid":10,"display_name":"本体","app_type":GAME,"launch_options":"","installed":true},
+                    {"appid":10,"display_name":"本体","app_type":GAME,"launch_options":"","installed":true,"minutes_playtime_forever":654321,"rt_last_time_played":11111111,"size_on_disk":12345},
                     {"appid":20,"display_name":"A demo","app_type":DEMO,"launch_options":"","installed":false},
-                    {"appid":40,"display_name":"Only local","app_type":GAME,"launch_options":""},
+                    {"appid":40,"display_name":"Only local","app_type":GAME,"launch_options":"","minutes_playtime_forever":654321,"rt_last_time_played":11111111,"size_on_disk":12345},
                     {"appid":60,"display_name":"Not installed","app_type":GAME,"launch_options":"","installed":false},
-                    {"appid":70,"display_name":"Fallback","app_type":GAME,"launch_options":"","installed":true},
+                    {"appid":70,"display_name":"Fallback","app_type":GAME,"launch_options":"","installed":true,"minutes_playtime_forever":654321,"rt_last_time_played":11111111,"size_on_disk":12345},
                 ]
             })
         );

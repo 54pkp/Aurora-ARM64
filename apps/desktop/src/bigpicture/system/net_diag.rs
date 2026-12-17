@@ -561,7 +561,7 @@ pub(crate) fn parse_nmcli_wifi_scan(raw: &str, saved: &[SavedWifiNetwork]) -> Ve
         }
         let in_use = fields[0].trim() == "*";
         let ssid = fields[1].as_str();
-        if validate_wifi_ssid(ssid).is_err() {
+        if ssid.trim().is_empty() || validate_wifi_ssid(ssid).is_err() {
             continue;
         }
         let bssid = fields[2].trim().to_owned();

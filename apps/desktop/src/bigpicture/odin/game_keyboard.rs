@@ -524,6 +524,32 @@ impl Editor {
                 }
                 checked_until = i + count;
             }
+            if multiline && effective_action == Char('\n') && !self.osk.ctrl {
+                let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
+                if used + 1 > max_chars {
+                    self.too_long = true;
+                    return true;
+                }
+                if self.osk.selected_all {
+                    self.draft.clear();
+                    self.osk.caret = 0;
+                    self.osk.selected_all = false;
+                }
+                let char_idx = self.osk.caret.min(self.draft.chars().count());
+                let byte_idx = self
+                    .draft
+                    .char_indices()
+                    .nth(char_idx)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(self.draft.len());
+                self.draft.insert(byte_idx, '\n');
+                self.osk.caret = char_idx + 1;
+                self.osk.shift = false;
+                self.osk.alt = false;
+                self.too_long = false;
+                repaint = true;
+                continue;
+            }
             let result = osk::apply_overlay_action(&mut self.osk, &mut self.draft, effective_action, Some(max_chars), false);
             if result.hide {
                 self.cancel();
