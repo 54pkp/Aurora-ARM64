@@ -20,7 +20,8 @@ fn is_zh() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(in crate::bigpicture) struct VirtualControllerPref {
-    pub(in crate::bigpicture) target: EmulatedDevice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::bigpicture) target: Option<EmulatedDevice>,
     pub(in crate::bigpicture) face_layout: FaceButtonLayout,
 }
 
@@ -28,6 +29,8 @@ pub(in crate::bigpicture) struct VirtualControllerPref {
 #[serde(default)]
 pub(in crate::bigpicture) struct GameVirtualControllerStore {
     pub(in crate::bigpicture) schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::bigpicture) global_target: Option<EmulatedDevice>,
     pub(in crate::bigpicture) global_face_layout: FaceButtonLayout,
     pub(in crate::bigpicture) games: BTreeMap<model::AppId, VirtualControllerPref>,
 }
@@ -36,6 +39,7 @@ impl Default for GameVirtualControllerStore {
     fn default() -> Self {
         Self {
             schema_version: VIRTUAL_TARGETS_SCHEMA_VERSION,
+            global_target: None,
             global_face_layout: FaceButtonLayout::default(),
             games: BTreeMap::new(),
         }
@@ -50,13 +54,51 @@ impl GameVirtualControllerStore {
         self.games.get(&app_id).copied().unwrap_or_default()
     }
 
-    pub(in crate::bigpicture) fn set_target(&mut self, app_id: model::AppId, target: EmulatedDevice) -> bool {
+    pub(in crate::bigpicture) fn effective_global_target(
+        &self,
+        system_default: EmulatedDevice,
+    ) -> EmulatedDevice {
+        self.global_target.unwrap_or(system_default)
+    }
+
+    pub(in crate::bigpicture) fn per_game_target_override(
+        &self,
+        app_id: model::AppId,
+    ) -> Option<EmulatedDevice> {
+        if app_id == 0 {
+            return None;
+        }
+        self.games.get(&app_id).and_then(|pref| pref.target)
+    }
+
+    pub(in crate::bigpicture) fn resolved_target(
+        &self,
+        app_id: model::AppId,
+        system_default: EmulatedDevice,
+    ) -> EmulatedDevice {
+        self.per_game_target_override(app_id)
+            .unwrap_or_else(|| self.effective_global_target(system_default))
+    }
+
+    pub(in crate::bigpicture) fn set_target_override(
+        &mut self,
+        app_id: model::AppId,
+        target: Option<EmulatedDevice>,
+    ) -> bool {
         if app_id == 0 {
             return false;
         }
         let entry = self.games.entry(app_id).or_default();
         entry.target = target;
         true
+    }
+
+    pub(in crate::bigpicture) fn set_target(
+        &mut self,
+        app_id: model::AppId,
+        target: EmulatedDevice,
+    ) -> bool {
+        self.set_target_override(app_id, Some(target))
     }
 
     pub(in crate::bigpicture) fn set_face_layout(
@@ -114,12 +156,95 @@ fn virtual_store() -> &'static Mutex<GameVirtualControllerStore> {
     STORE.get_or_init(|| Mutex::new(load_virtual_store_from_path(&virtual_targets_path())))
 }
 
-pub(in crate::bigpicture) fn virtual_target(app_id: model::AppId) -> EmulatedDevice {
+/// Strictly read-only default target read once from `/etc/armada/controller.conf`.
+fn armada_default_target() -> EmulatedDevice {
+    static DEFAULT_TARGET: OnceLock<EmulatedDevice> = OnceLock::new();
+    *DEFAULT_TARGET.get_or_init(|| {
+        crate::bigpicture::odin::controller_target::read_default_armada_controller_conf()
+            .ok()
+            .and_then(|cfg| EmulatedDevice::from_target_id(cfg.controller_type.id_str()))
+            .unwrap_or(EmulatedDevice::DeckUhid)
+    })
+}
+
+fn step_wrapped(len: usize, idx: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let step = delta.rem_euclid(len as isize) as usize;
+    (idx + step) % len
+}
+
+fn cycle_optional_target(
+    current: Option<EmulatedDevice>,
+    delta: isize,
+) -> Option<EmulatedDevice> {
+    let options: [Option<EmulatedDevice>; 5] = [
+        None,
+        Some(EmulatedDevice::ARMADA_IP_TARGETS[0]),
+        Some(EmulatedDevice::ARMADA_IP_TARGETS[1]),
+        Some(EmulatedDevice::ARMADA_IP_TARGETS[2]),
+        Some(EmulatedDevice::ARMADA_IP_TARGETS[3]),
+    ];
+    let idx = options.iter().position(|opt| *opt == current).unwrap_or(0);
+    options[step_wrapped(options.len(), idx, delta)]
+}
+
+fn format_target_row_value(
+    override_target: Option<EmulatedDevice>,
+    global_target: EmulatedDevice,
+) -> String {
+    match override_target {
+        Some(target) => target.label_localized(is_zh()).to_owned(),
+        None => t!(
+            "Follow global ({target})",
+            target = global_target.label_localized(is_zh())
+        ),
+    }
+}
+
+pub(in crate::bigpicture) fn effective_global_target() -> EmulatedDevice {
+    let system_default = armada_default_target();
     virtual_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(app_id)
-        .target
+        .effective_global_target(system_default)
+}
+
+pub(in crate::bigpicture) fn set_global_target(target: EmulatedDevice) {
+    let mut guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    guard.global_target = Some(target);
+    let snapshot = guard.clone();
+    drop(guard);
+    let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
+}
+
+#[allow(dead_code)]
+pub(in crate::bigpicture) fn per_game_virtual_target_override(
+    app_id: model::AppId,
+) -> Option<EmulatedDevice> {
+    virtual_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .per_game_target_override(app_id)
+}
+
+pub(in crate::bigpicture) fn virtual_target(app_id: model::AppId) -> EmulatedDevice {
+    let system_default = armada_default_target();
+    virtual_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .resolved_target(app_id, system_default)
+}
+
+#[allow(dead_code)]
+pub(in crate::bigpicture) fn virtual_target_row_value(app_id: model::AppId) -> String {
+    let system_default = armada_default_target();
+    let guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    let override_target = guard.per_game_target_override(app_id);
+    let global_target = guard.effective_global_target(system_default);
+    drop(guard);
+    format_target_row_value(override_target, global_target)
 }
 
 pub(in crate::bigpicture) fn set_virtual_target(
@@ -136,19 +261,32 @@ pub(in crate::bigpicture) fn set_virtual_target(
     true
 }
 
+#[allow(dead_code)]
+pub(in crate::bigpicture) fn cycle_virtual_target_with_global(
+    app_id: model::AppId,
+    delta: isize,
+) -> Option<EmulatedDevice> {
+    if app_id == 0 {
+        return None;
+    }
+    let mut guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    let current = guard.per_game_target_override(app_id);
+    let next = cycle_optional_target(current, delta);
+    let _ = guard.set_target_override(app_id, next);
+    let snapshot = guard.clone();
+    drop(guard);
+    let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
+    next
+}
+
 pub(in crate::bigpicture) fn cycle_virtual_target(
     app_id: model::AppId,
-    delta: i32,
+    delta: isize,
 ) -> EmulatedDevice {
     let current = virtual_target(app_id);
     let list = EmulatedDevice::ARMADA_IP_TARGETS;
     let idx = list.iter().position(|d| *d == current).unwrap_or(0);
-    let next_idx = if delta < 0 {
-        if idx == 0 { list.len() - 1 } else { idx - 1 }
-    } else {
-        (idx + 1) % list.len()
-    };
-    let next = list[next_idx];
+    let next = list[step_wrapped(list.len(), idx, delta)];
     let _ = set_virtual_target(app_id, next);
     next
 }
@@ -200,17 +338,12 @@ pub(in crate::bigpicture) fn face_layout_label(layout: FaceButtonLayout) -> &'st
 pub(in crate::bigpicture) fn virtual_target_summary(app_id: model::AppId) -> String {
     let target = virtual_target(app_id);
     let motion = if target.is_motion_capable() {
-        if is_zh() { "支持原生陀螺仪" } else { "Native gyro supported" }
-    } else if is_zh() {
-        "无原生陀螺仪"
+        t!("Native gyro supported")
     } else {
-        "No native gyro"
+        t!("No native gyro on this target")
     };
-    if is_zh() {
-        format!("虚拟控制器目标 · {} · {motion}", target.label_localized(true))
-    } else {
-        format!("Virtual controller target · {} · {motion}", target.label_localized(false))
-    }
+    let value = virtual_target_row_value(app_id);
+    format!("{} · {value} · {motion}", t!("Virtual controller target"))
 }
 
 fn source(binding: &BindingChoice) -> &'static str {
@@ -705,11 +838,13 @@ mod tests {
     #[test]
     fn per_game_virtual_controller_store_persists_in_aurora_json_and_isolates_games() {
         let mut store = GameVirtualControllerStore::default();
-        assert_eq!(store.get(730).target, EmulatedDevice::DeckUhid);
+        assert_eq!(store.per_game_target_override(730), None);
+        assert_eq!(store.resolved_target(730, EmulatedDevice::DeckUhid), EmulatedDevice::DeckUhid);
         assert!(!store.set_target(0, EmulatedDevice::XboxSeries));
         assert!(store.set_target(730, EmulatedDevice::XboxSeries));
         assert!(store.set_target(440, EmulatedDevice::DualSense));
         assert!(store.set_face_layout(440, FaceButtonLayout::NintendoABXY));
+        store.global_target = Some(EmulatedDevice::Xbox360);
         store.global_face_layout = FaceButtonLayout::NintendoABXY;
 
         let unique = std::time::SystemTime::now()
@@ -720,14 +855,53 @@ mod tests {
         let path = dir.join(VIRTUAL_TARGETS_FILENAME);
         save_virtual_store_to_path(&path, &store).expect("save aurora json");
         let loaded = load_virtual_store_from_path(&path);
+        assert_eq!(loaded.global_target, Some(EmulatedDevice::Xbox360));
+        assert_eq!(
+            loaded.effective_global_target(EmulatedDevice::DeckUhid),
+            EmulatedDevice::Xbox360
+        );
         assert_eq!(loaded.global_face_layout, FaceButtonLayout::NintendoABXY);
-        assert_eq!(loaded.get(730).target, EmulatedDevice::XboxSeries);
-        assert_eq!(loaded.get(730).target.armada_target_devices(), &["xbox-series", "keyboard", "mouse", "touchpad"]);
-        assert!(!loaded.get(730).target.is_motion_capable());
-        assert_eq!(loaded.get(440).target, EmulatedDevice::DualSense);
-        assert!(loaded.get(440).target.is_motion_capable());
+        assert_eq!(loaded.per_game_target_override(730), Some(EmulatedDevice::XboxSeries));
+        let target_730 = loaded.resolved_target(730, EmulatedDevice::DeckUhid);
+        assert_eq!(target_730, EmulatedDevice::XboxSeries);
+        assert_eq!(target_730.armada_target_devices(), &["xbox-series", "keyboard", "mouse", "touchpad"]);
+        assert!(!target_730.is_motion_capable());
+        let target_440 = loaded.resolved_target(440, EmulatedDevice::DeckUhid);
+        assert_eq!(target_440, EmulatedDevice::DualSense);
+        assert!(target_440.is_motion_capable());
         assert_eq!(loaded.get(440).face_layout, FaceButtonLayout::NintendoABXY);
-        assert_eq!(loaded.get(999).target, EmulatedDevice::DeckUhid);
+        // Unconfigured game follows global_target (Xbox360), not hardcoded DeckUhid.
+        assert_eq!(loaded.per_game_target_override(999), None);
+        assert_eq!(loaded.resolved_target(999, EmulatedDevice::DeckUhid), EmulatedDevice::Xbox360);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cycle_optional_target_wraps_follow_global_and_four_armada_targets_without_switch_pro() {
+        let mut cur = None;
+        let expected_forward = [
+            Some(EmulatedDevice::DeckUhid),
+            Some(EmulatedDevice::XboxSeries),
+            Some(EmulatedDevice::Xbox360),
+            Some(EmulatedDevice::DualSense),
+            None,
+        ];
+        for expected in expected_forward {
+            cur = cycle_optional_target(cur, 1);
+            assert_eq!(cur, expected);
+            if let Some(dev) = cur {
+                assert_ne!(dev.inputplumber_target_id(), "switch-pro");
+            }
+        }
+        assert_eq!(cycle_optional_target(None, -1), Some(EmulatedDevice::DualSense));
+        assert_eq!(cycle_optional_target(Some(EmulatedDevice::DeckUhid), -1), None);
+        assert_eq!(
+            format_target_row_value(None, EmulatedDevice::DeckUhid),
+            t!("Follow global ({target})", target = EmulatedDevice::DeckUhid.label_localized(is_zh()))
+        );
+        assert_eq!(
+            format_target_row_value(Some(EmulatedDevice::DualSense), EmulatedDevice::DeckUhid),
+            EmulatedDevice::DualSense.label_localized(is_zh())
+        );
     }
 }
