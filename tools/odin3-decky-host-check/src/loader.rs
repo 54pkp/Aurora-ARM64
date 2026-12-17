@@ -15,6 +15,25 @@ use tokio_tungstenite::{
 include!(concat!(env!("OUT_DIR"), "/protocol.rs"));
 include!(concat!(env!("OUT_DIR"), "/standard_module.rs"));
 
+pub(crate) mod manage {
+    use super::Failure;
+    use serde_json::Value;
+
+    pub(crate) fn validate_backend_call(
+        _route: &str,
+        _args: &[Value],
+    ) -> std::result::Result<(), &'static str> {
+        Err("backend routes disabled in offline host check")
+    }
+
+    pub(crate) async fn call_allowlisted_backend_route(
+        _route: &str,
+        _args: Vec<Value>,
+    ) -> std::result::Result<Value, Failure> {
+        Err(Failure::Rejected)
+    }
+}
+
 type Socket = WebSocketStream<tokio::io::DuplexStream>;
 static GATES: AtomicU64 = AtomicU64::new(0);
 static SERVER: std::sync::Mutex<Option<JoinHandle<crate::Result<Report>>>> =

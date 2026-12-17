@@ -1482,6 +1482,9 @@ mod tests {
         assert_eq!(focus.current, Some(qa_id("decky-allow").with(1_u64)));
 
         draw(&mut h, &mut focus, &mut scroll, Some(Dir::Down), false, vec![]);
+        assert_eq!(focus.current, Some(qa_id("decky-trust-session").with(1_u64)));
+
+        draw(&mut h, &mut focus, &mut scroll, Some(Dir::Down), false, vec![]);
         assert_eq!(focus.current, Some(qa_id("decky-remember").with(1_u64)));
         assert!(scroll.pos > 0.0);
 
@@ -1589,7 +1592,9 @@ mod tests {
         step(&mut h, &mut focus, Some(Dir::Down));
         assert_eq!(focus.current, Some(qa_id("decky-allow").with(1_u64)));
         step(&mut h, &mut focus, Some(Dir::Down));
-        assert_eq!(focus.current, Some(qa_id("decky-allow").with(1_u64)));
+        assert_eq!(focus.current, Some(qa_id("decky-trust-session").with(1_u64)));
+        step(&mut h, &mut focus, Some(Dir::Down));
+        assert_eq!(focus.current, Some(qa_id("decky-trust-session").with(1_u64)));
 
         // Notice::SaveFailed(id) marks that request failed without failing the host
         // and renders a visible note for it.

@@ -29,6 +29,116 @@ mod bigpicture {
     pub(crate) mod system {
         include!(concat!(env!("OUT_DIR"), "/process_guard_module.rs"));
     }
+
+    pub(crate) mod steam_skin_switch {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub(crate) enum ActiveSkin {
+            #[default]
+            AuroraDefault,
+        }
+    }
+
+    pub(crate) mod collections {
+        pub(crate) fn upsert_local_shelf_collection(
+            _owner: u64,
+            _name: &str,
+            _appids: &[u32],
+        ) -> std::result::Result<usize, &'static str> {
+            Err("collections unavailable in offline host check")
+        }
+    }
+}
+
+mod theme_bridge {
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+    pub(crate) struct DeckyVisualPrefs;
+
+    impl DeckyVisualPrefs {
+        pub(crate) fn from_active_skin(
+            _skin: ActiveSkin,
+            _reduced_motion: bool,
+            _high_contrast: bool,
+            _scale_pct: u16,
+        ) -> Self {
+            Self
+        }
+
+        pub(crate) fn render_css_variables(&self) -> String {
+            String::new()
+        }
+    }
+}
+
+mod native_modal {
+    use super::services::FilePickerRequest;
+    use std::path::{Path, PathBuf};
+    use tokio::sync::oneshot;
+
+    pub(crate) const LIVE_THEME_CTX_KEY: &str = "aurora_decky_live_theme_css";
+    pub(crate) const LIVE_LOCK_CTX_KEY: &str = "aurora_decky_live_lock_screen";
+    pub(crate) const LOCK_SCREEN_CTX_KEY: &str = "aurora_lock_screen_active";
+    pub(crate) const HUB_CTX_KEY: &str = "aurora_decky_native_modal_hub";
+
+    pub(crate) enum NativeModalKind {
+        FilePicker {
+            plugin_name: String,
+            req: FilePickerRequest,
+            current_dir: PathBuf,
+            home_root: PathBuf,
+            entries: Vec<String>,
+        },
+        CollectionSync {
+            plugin_name: String,
+            name: String,
+            appid_count: usize,
+        },
+        DeckyBackendCall {
+            plugin_name: String,
+            route: String,
+            args_preview: String,
+        },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum NativeModalOutcome {
+        FilePicked { path: String, realpath: String },
+        Confirmed,
+        Cancelled,
+    }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct NativeModalHub;
+
+    impl NativeModalHub {
+        pub(crate) fn request(
+            &self,
+            _view_token: u64,
+            _kind: NativeModalKind,
+        ) -> Option<oneshot::Receiver<NativeModalOutcome>> {
+            None
+        }
+
+        pub(crate) fn cancel_for_view(&self, _view_token: u64) {}
+
+        pub(crate) fn set_status_toast(&self, _msg: &'static str) {}
+    }
+
+    pub(crate) fn resolve_home_root() -> Option<PathBuf> {
+        None
+    }
+
+    pub(crate) fn validate_scoped_dir(_home: &Path, _path: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    pub(crate) fn list_scoped_entries(
+        _home: &Path,
+        _dir: &Path,
+        _req: &FilePickerRequest,
+    ) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 // The offline runner has no library provider, account, or path to consent.
@@ -103,6 +213,87 @@ mod local_bridge {
         _output: mpsc::Sender<BridgeOutput>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async {})
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum LoopbackScheme {
+        Http,
+        Ws,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct LoopbackTarget {
+        pub(crate) scheme: LoopbackScheme,
+        pub(crate) host: String,
+        pub(crate) port: u16,
+        pub(crate) path: String,
+    }
+
+    pub(crate) fn parse_loopback_target(
+        _raw_url: &str,
+    ) -> std::result::Result<LoopbackTarget, &'static str> {
+        Err("loopback disabled in offline host check")
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct LoopbackHttpRequest {
+        pub(crate) url: String,
+        pub(crate) method: String,
+        pub(crate) headers: Vec<(String, String)>,
+        pub(crate) body: Option<String>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct LoopbackHttpResponse {
+        pub(crate) status: u16,
+        pub(crate) status_text: String,
+        pub(crate) headers: Vec<(String, String)>,
+        pub(crate) body: String,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct LoopbackHttpError;
+
+    impl LoopbackHttpError {
+        pub(crate) fn redacted_code(self) -> &'static str {
+            "blocked"
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) enum LoopbackStreamEvent {
+        Chunk { stream_id: u64, data: String },
+        Closed { stream_id: u64, error: Option<String> },
+    }
+
+    #[derive(Default)]
+    pub(crate) struct LoopbackHttpStreams;
+
+    impl LoopbackHttpStreams {
+        pub(crate) fn new() -> Self {
+            Self
+        }
+
+        pub(crate) async fn execute_oneshot(
+            _req: &LoopbackHttpRequest,
+        ) -> std::result::Result<LoopbackHttpResponse, LoopbackHttpError> {
+            Err(LoopbackHttpError)
+        }
+
+        pub(crate) async fn open_stream(
+            &mut self,
+            _stream_id: u64,
+            _req: LoopbackHttpRequest,
+            _tx: mpsc::Sender<LoopbackStreamEvent>,
+        ) -> std::result::Result<LoopbackHttpResponse, LoopbackHttpError> {
+            Err(LoopbackHttpError)
+        }
+
+        pub(crate) fn close_stream(&mut self, _stream_id: u64) -> bool {
+            false
+        }
+
+        pub(crate) fn close_all(&mut self) {}
     }
 }
 
@@ -264,6 +455,30 @@ mod bundle {
 mod services {
     use super::*;
     pub static CALLS: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone, Debug, Default)]
+    pub struct FilePickerRequest {
+        pub start_path: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum HostServiceAction {
+        OpenFilePicker(FilePickerRequest),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ServiceError {
+        ForbiddenTarget,
+        Unsupported,
+    }
+
+    pub fn parse_host_action(
+        _method: &str,
+        _args: &Value,
+    ) -> std::result::Result<HostServiceAction, ServiceError> {
+        Err(ServiceError::Unsupported)
+    }
+
     pub fn extend(info: &mut Value) {
         info["apps"] = json!([]);
     }
@@ -273,9 +488,11 @@ mod services {
     }
 }
 mod renderer {
-    // Preserve both real channels. Observe the join result that runtime::run
+    // Preserve both real channels. Observe the join result that runtime::run_with_hooks
     // otherwise discards to check the bridge really completed its lifecycle.
-    pub(super) use super::real_renderer::Event;
+    pub(super) use super::real_renderer::{
+        Event, http_stream_chunk_command, http_stream_close_command, live_state_update_command,
+    };
     use super::{Value, real_renderer};
     use tokio::sync::mpsc::{Receiver, Sender};
     pub(super) fn mount_timeout() -> std::time::Duration {
