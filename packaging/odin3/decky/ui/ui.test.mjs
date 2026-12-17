@@ -2,6 +2,7 @@
 // Exercise the bundled UI and React's real client renderer with synthetic content.
 // The small DOM below supplies only the selectors, events and geometry used here.
 // It does not try to reproduce browser layout or native WebKit input.
+import {readFileSync} from "node:fs";
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {fileURLToPath} from "node:url";
@@ -2313,4 +2314,126 @@ test("host keyboard: masked password TextField sends empty secret request and co
   bridge.input({id: second.id, value: "other", caret: 5});
   assert.deepEqual(edits, ["s3cr3t!"]);
   assert.equal(input.value, "s3cr3t!");
+});
+
+test("QuickAccessTab exposes @decky/ui 4.16.4 Soundtrack, Soundtracks alias and VRBatteries", t => {
+  const {api} = setup(t);
+  assert.equal(Object.isFrozen(api.QuickAccessTab), true);
+  assert.equal(api.QuickAccessTab.Notifications, 0);
+  assert.equal(api.QuickAccessTab.Help, 6);
+  assert.equal(api.QuickAccessTab.Soundtrack, 7);
+  assert.equal(api.QuickAccessTab.Soundtracks, 7);
+  assert.equal(api.QuickAccessTab.VRBatteries, 8);
+  assert.equal(api.QuickAccessTab.Decky, 999);
+});
+
+test("SidebarNavigation filters hidden/separator pages and syncs router.Navigate without remount", t => {
+  const {api, h, router, mount, document, key, flushSync, useState} = setup(t);
+  const navigated = [];
+  const origNavigate = router.Navigate.bind(router);
+  router.Navigate = next => { navigated.push(next); origNavigate(next); };
+  let mounts = 0;
+  function TrackedSidebar({pages}) {
+    // Runs only on initial mount; switching tabs must not remount the sidebar shell.
+    useState(() => ++mounts);
+    return h(api.SidebarNavigation, {title: "Decky Clash", showTitle: true, pages});
+  }
+  const pages = [
+    "separator",
+    null,
+    {route: "/pages/hidden", title: "Hidden", content: "Hidden body", visible: false},
+    {route: "/pages/one", title: "One", content: "Page one"},
+    {route: "/pages/two", title: "Two", content: "Page two"},
+    {id: "local-only", title: "Local", content: "Local body"},
+  ];
+  mount(h(TrackedSidebar, {pages}));
+  const tabs = document.querySelectorAll("[role=tab]");
+  assert.deepEqual(tabs.map(n => n.textContent), ["One", "Two", "Local"]);
+  assert.equal(document.querySelector("[role=tabpanel]").textContent, "Page two");
+  assert.deepEqual(navigated, []);
+
+  // Clicking a slash-prefixed route tab updates local state and syncs router.Navigate.
+  flushSync(() => tabs[0].click());
+  assert.equal(document.querySelector("[role=tabpanel]").textContent, "Page one");
+  assert.equal(router.currentPath, "/pages/one");
+  assert.deepEqual(navigated, ["/pages/one"]);
+
+  // Re-clicking the same active route does not redundantly call router.Navigate.
+  flushSync(() => tabs[0].click());
+  assert.deepEqual(navigated, ["/pages/one"]);
+
+  // Stepping via shoulder bumper syncs router.Navigate for slash routes.
+  key("rb");
+  assert.equal(document.querySelector("[role=tabpanel]").textContent, "Page two");
+  assert.equal(router.currentPath, "/pages/two");
+  assert.deepEqual(navigated, ["/pages/one", "/pages/two"]);
+
+  // Stepping to a non-slash tab id updates local state without calling router.Navigate.
+  key("rb");
+  assert.equal(document.querySelector("[role=tabpanel]").textContent, "Local body");
+  assert.equal(router.currentPath, "/pages/two");
+  assert.deepEqual(navigated, ["/pages/one", "/pages/two"]);
+  assert.equal(mounts, 1);
+});
+
+test("Field forwards object and callback refs to its outer container and preserves FullWidthFieldScope", t => {
+  const {api, h, mount, document} = setup(t);
+  const objRef = {current: null};
+  const cbCalls = [];
+  mount(h("div", {className: "FullWidthFieldScope"},
+    h(api.Field, {
+      ref: objRef,
+      label: "Mode",
+      description: "Full width test",
+      childrenContainerWidth: "max",
+      className: "custom-field",
+    }, h(api.DialogButton, null, "Switch")),
+    h(api.Field, {
+      ref: el => cbCalls.push(el),
+      label: "Callback",
+      className: "FullWidthFieldScope",
+    }, h(api.DialogButton, null, "Action")),
+  ));
+
+  assert.ok(objRef.current, "object ref must attach to Field outer container");
+  assert.equal(objRef.current.tagName, "DIV");
+  assert.equal(objRef.current.matches(".dfl-field"), true);
+  assert.equal(objRef.current.matches(".dfl-full-width"), true);
+  assert.equal(objRef.current.matches(".custom-field"), true);
+  assert.ok(objRef.current.closest(".FullWidthFieldScope"));
+  assert.equal(objRef.current.querySelector(".dfl-control").getAttribute("data-width"), "max");
+
+  const cbNode = cbCalls.at(-1);
+  assert.ok(cbNode, "callback ref must attach to Field outer container");
+  assert.equal(cbNode.tagName, "DIV");
+  assert.equal(cbNode.matches(".dfl-field"), true);
+  assert.equal(cbNode.matches(".FullWidthFieldScope"), true);
+
+  // Unmounting clears both refs cleanly.
+  mount(null);
+  assert.equal(objRef.current, null);
+  assert.equal(cbCalls.at(-1), null);
+  assert.equal(document.querySelector(".dfl-field"), null);
+});
+
+test("style.css binds theme tokens on zero-specificity :where(:root) and styles accessible toasts", () => {
+  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
+  let depth = 0;
+  for (const ch of css) {
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    assert.ok(depth >= 0, "unbalanced closing brace in style.css");
+  }
+  assert.equal(depth, 0, "unbalanced braces in style.css");
+  assert.match(css, /:where\(:root\)\s*\{/);
+  for (const token of [
+    "--gpSystemDarkestGrey", "--gpSystemDarkerGrey", "--gpColor-Blue",
+    "--gpFocus-Ring", "--decky-bg", "--decky-surface", "--decky-accent",
+    "--dfl-base", "--dfl-raised", "--dfl-accent", "--dfl-line", "--dfl-focus",
+  ]) {
+    assert.ok(css.includes(token), "style.css missing token " + token);
+  }
+  assert.match(css, /\.aurora-toast\b/);
+  assert.match(css, /\.aurora-toast-clickable\b[\s\S]*min-height:\s*44px/);
+  assert.match(css, /\.FullWidthFieldScope[\s\S]*max-width:\s*none/);
 });
