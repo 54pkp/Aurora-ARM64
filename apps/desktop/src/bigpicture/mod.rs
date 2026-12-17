@@ -50,13 +50,12 @@ pub(crate) mod search_rank;
 mod settings;
 mod shortcuts;
 pub(crate) mod steam_skin;
-pub(crate) mod steam_skin_chrome;
 pub(crate) mod steam_skin_library;
 pub(crate) mod steam_skin_modals;
 pub(crate) mod steam_skin_panels;
 pub(crate) mod steam_skin_switch;
 pub(crate) mod steam_skin_views;
-pub(crate) mod steam_skin_widgets;
+pub(crate) mod steam_ui;
 pub(crate) mod steam_skin_overlay;
 pub(crate) mod steam_skin_settings;
 pub(crate) mod steam_skin_detail;
@@ -77,6 +76,7 @@ use input::{Device, PadEvent, Press};
 use model::{AppId, ChatRoomId, GroupChatId, SteamId};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
+use steam_ui::chrome::{top_avatar_id, top_bell_id, top_download_id, top_search_id};
 use ui::{Theme, icons, widgets as w};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1231,10 +1231,7 @@ impl BigPicture {
     pub(crate) fn toast_metrics(&self, ctx: &egui::Context, screen: Rect, user_scale: f32) -> (f32, f32) {
         let s = self.compute_scale(ctx, screen, user_scale);
         let hint_bar_h = if self.is_steam_skin() {
-            (steam_skin_chrome::FOOTER_BASE_HEIGHT * s)
-                .max(paint::MIN_HIT_TARGET_PX)
-                .min(screen.height() * 0.25)
-                .max(0.0)
+            steam_ui::chrome::footer_height(screen, s)
         } else {
             hint_bar_height(screen, s)
         };
@@ -2261,11 +2258,30 @@ impl BigPicture {
     }
 
     pub(crate) fn effective_pad_mode(&self, pref: ButtonHintMode) -> bool {
+        if self.is_steam_skin() {
+            return steam_ui::glyphs::effective_steam_pad_mode(
+                pref,
+                self.deck_mode(),
+                self.pads,
+                self.device,
+                is_odin_session_env(std::env::var_os("AURORA_ODIN_SESSION").as_deref()),
+            );
+        }
         match pref {
             ButtonHintMode::Controller => true,
             ButtonHintMode::Keyboard => false,
             ButtonHintMode::Auto => self.deck_mode() || self.device == Device::Pad,
         }
+    }
+
+    fn handle_shoulder_tab_switch(&mut self, delta: isize, now: f64) -> bool {
+        if self.is_steam_skin() {
+            return false;
+        }
+        let len = TABS.len() as isize;
+        let next = (self.tab.index() as isize + delta).rem_euclid(len) as usize;
+        self.switch_tab(TABS[next], now, true);
+        true
     }
 
     pub(crate) fn ensure_fullscreen(&mut self, ctx: &egui::Context, now: f64) {
@@ -2655,12 +2671,14 @@ impl BigPicture {
                     }
                     Press::Scroll(delta) => stick_scroll += delta as f32 * 110.0 * s,
                     Press::Lb => {
-                        self.switch_tab(TABS[(self.tab.index() + TABS.len() - 1) % TABS.len()], now, true);
-                        nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, nav_sounds);
+                        if self.handle_shoulder_tab_switch(-1, now) {
+                            nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, nav_sounds);
+                        }
                     }
                     Press::Rb => {
-                        self.switch_tab(TABS[(self.tab.index() + 1) % TABS.len()], now, true);
-                        nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, nav_sounds);
+                        if self.handle_shoulder_tab_switch(1, now) {
+                            nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, nav_sounds);
+                        }
                     }
                     Press::Start | Press::Guide => {
                         self.open_menu(now);
@@ -2790,7 +2808,11 @@ impl BigPicture {
             // Up from a page into the tab bar lands on this page's tab (the
             // nearest one could be another tab, which would switch pages).
             // Moving sideways while already in the top bar moves freely to Bell, Quick Access, Avatar, Logo.
-            if self.focus.moved && before.is_some_and(|b| !is_bar_id(b)) && self.focus.current.is_some_and(is_bar_id) {
+            if !self.is_steam_skin()
+                && self.focus.moved
+                && before.is_some_and(|b| !is_bar_id(b))
+                && self.focus.current.is_some_and(is_bar_id)
+            {
                 self.focus.current = Some(tab_id(self.tab));
             }
             if self.focus.moved && self.focus.current != before {
@@ -2804,18 +2826,12 @@ impl BigPicture {
         // ---- draw ----
         let steam_skin = self.is_steam_skin();
         let top_h = if steam_skin {
-            (steam_skin_chrome::HEADER_BASE_HEIGHT * s)
-                .max(paint::MIN_HIT_TARGET_PX + 8.0 * s)
-                .min(screen.height() * 0.25)
-                .max(0.0)
+            steam_ui::chrome::header_height(screen, s)
         } else {
             (98.0 * s).min(screen.height() * 0.32).max(0.0)
         };
         let hint_h = if steam_skin {
-            (steam_skin_chrome::FOOTER_BASE_HEIGHT * s)
-                .max(paint::MIN_HIT_TARGET_PX)
-                .min(screen.height() * 0.25)
-                .max(0.0)
+            steam_ui::chrome::footer_height(screen, s)
         } else {
             hint_bar_height(screen, s)
         };
@@ -2832,7 +2848,7 @@ impl BigPicture {
         let focus_in_bar = self.focus.current.is_some_and(is_bar_id);
         let pointer_at_top = !overlay_blocks_bg
             && ui.input(|i| i.pointer.latest_pos().is_some_and(|p| p.y <= screen.top() + 32.0 * s));
-        let target_hide = if focus_in_bar || pointer_at_top {
+        let target_hide = if steam_skin || focus_in_bar || pointer_at_top {
             0.0
         } else {
             ((scroll_pos - 12.0 * s) / (top_h * 0.85).max(1.0)).clamp(0.0, 1.0)
@@ -2858,7 +2874,11 @@ impl BigPicture {
         if overlay_blocks_bg {
             content.disable();
         }
-        let clip_top = screen.top() + (top_h - 28.0 * s).max(0.0) * (1.0 - self.bar_hide);
+        let clip_top = if steam_skin {
+            screen.top()
+        } else {
+            screen.top() + (top_h - 28.0 * s).max(0.0) * (1.0 - self.bar_hide)
+        };
         let mut page_view = view.translate(vec2(dx, 0.0));
         if osk_active && (page.library_field() || matches!(page, Page::GameManage(_) | Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileEdit)) {
             let visible_bottom = screen.bottom() - osk::overlay_height(screen, s, &self.osk);
@@ -2936,7 +2956,12 @@ impl BigPicture {
         }
         if !overlay_blocks_bg {
             let first: Vec<Id> = self.preferred.into_iter().collect();
-            let assigned = self.focus.end(&first, tab_id(self.tab));
+            let bar_fallback = if self.is_steam_skin() {
+                top_search_id()
+            } else {
+                tab_id(self.tab)
+            };
+            let assigned = self.focus.end(&first, bar_fallback);
             if assigned
                 && let Some((r, Place::Page)) = self.focus.focused()
             {
@@ -3215,210 +3240,6 @@ impl BigPicture {
         w::fade_right(ui, screen, scrim_base.gamma_multiply(0.75), 0.6);
     }
 
-    fn steam_top_bar(&mut self, ui: &mut Ui, f: &mut Frame, screen: Rect, _h: f32, y_off: f32) {
-        let s = f.s;
-        let shifted = screen.translate(vec2(0.0, y_off));
-        let layout = steam_skin_chrome::compute_chrome_layout(shifted, s);
-        let p = ui.painter().clone();
-
-        let use_zh = i18n::language() == i18n::Lang::SimplifiedChinese;
-        let mut focused_tab = None;
-        for (htab, rect) in steam_skin_chrome::HeaderTab::ALL.iter().zip(layout.header.tab_rects.iter()) {
-            if !rect.is_positive() {
-                continue;
-            }
-            let mapped_tab = match *htab {
-                steam_skin_chrome::HeaderTab::Home => Some(Tab::Home),
-                steam_skin_chrome::HeaderTab::Library => Some(Tab::Library),
-                steam_skin_chrome::HeaderTab::Store => Some(Tab::Store),
-                steam_skin_chrome::HeaderTab::Downloads => Some(Tab::Downloads),
-                steam_skin_chrome::HeaderTab::Friends => Some(Tab::Friends),
-                steam_skin_chrome::HeaderTab::Media => None,
-            };
-            let id = mapped_tab.map(tab_id).unwrap_or_else(top_media_id);
-            let hit = self.focus.item(ui, id, *rect, screen, Place::Bar);
-            if hit.focused {
-                focused_tab = Some(*htab);
-                self.focus.hide_ring();
-            }
-            if let Some(tab) = mapped_tab {
-                let selected = tab == self.tab && self.stack.is_empty();
-                if hit.focused && tab != self.tab && !self.focus.by_pointer {
-                    self.switch_tab(tab, f.now, false);
-                    nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, self.nav_sound_policy(f.app));
-                }
-                if hit.activated {
-                    if !selected {
-                        self.switch_tab(tab, f.now, true);
-                        nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, self.nav_sound_policy(f.app));
-                    } else {
-                        self.focus.current = self.memory.get(&Page::Tab(tab).key()).copied().or(self.preferred);
-                        self.focus.moved = true;
-                    }
-                }
-            } else if hit.activated {
-                #[cfg(target_os = "linux")]
-                self.open(Page::Media(0), f.now);
-                #[cfg(not(target_os = "linux"))]
-                self.switch_tab(Tab::Library, f.now, true);
-                nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, self.nav_sound_policy(f.app));
-            }
-        }
-
-        let search_hit = self.focus.item(ui, top_search_id(), layout.header.search_pill_rect, screen, Place::Bar);
-        if search_hit.focused {
-            self.focus.hide_ring();
-        }
-        if search_hit.activated {
-            self.open(Page::Search, f.now);
-        }
-
-        let bell_hit = self.focus.item(ui, top_bell_id(), layout.header.bell_rect, screen, Place::Bar);
-        if bell_hit.focused {
-            self.focus.hide_ring();
-        }
-        if bell_hit.activated {
-            self.open_quick_access(&ui.ctx().clone(), quick_access::Section::Notifications, f.now);
-        }
-
-        let av_hit = self.focus.item(ui, top_avatar_id(), layout.header.avatar_rect, screen, Place::Bar);
-        if av_hit.focused {
-            self.focus.hide_ring();
-        }
-        if av_hit.activated && f.app.state.steam_id != 0 {
-            self.open(Page::Profile(f.app.state.steam_id), f.now);
-        }
-
-        let active_tab = {
-            #[cfg(target_os = "linux")]
-            let on_media = matches!(self.page(), Page::Media(_));
-            #[cfg(not(target_os = "linux"))]
-            let on_media = false;
-            if on_media {
-                steam_skin_chrome::HeaderTab::Media
-            } else {
-                match self.tab {
-                    Tab::Home => steam_skin_chrome::HeaderTab::Home,
-                    Tab::Library => steam_skin_chrome::HeaderTab::Library,
-                    Tab::Store => steam_skin_chrome::HeaderTab::Store,
-                    Tab::Downloads => steam_skin_chrome::HeaderTab::Downloads,
-                    Tab::Friends => steam_skin_chrome::HeaderTab::Friends,
-                }
-            }
-        };
-
-        let unread = f.app.state.notifications.as_ref().map_or(0usize, |d| d.unread as usize)
-            + f.app.state.total_unread();
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let wifi_strength: u8 = if let Some(sig) = self.sys_status.health.wifi_details.signal {
-            if sig == 0 { 0 } else { ((u16::from(sig) + 24) / 25).min(4) as u8 }
-        } else if f.app.state.online() {
-            4
-        } else {
-            0
-        };
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let wifi_strength: u8 = if f.app.state.online() { 4 } else { 0 };
-
-        let me = f.app.state.me();
-        let initials: String = me
-            .and_then(|m| m.name.chars().find(|c| !c.is_whitespace()))
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_else(|| "U".to_string());
-        let presence = if f.app.state.playing.is_some() || me.is_some_and(|m| m.in_game()) {
-            steam_skin_chrome::UserPresence::InGame
-        } else if let Some(m) = me {
-            match m.state {
-                model::PersonaState::Offline | model::PersonaState::Invisible => {
-                    steam_skin_chrome::UserPresence::Offline
-                }
-                model::PersonaState::Away | model::PersonaState::Snooze => {
-                    steam_skin_chrome::UserPresence::Away
-                }
-                _ => steam_skin_chrome::UserPresence::Online,
-            }
-        } else if f.app.state.online() {
-            steam_skin_chrome::UserPresence::Online
-        } else {
-            steam_skin_chrome::UserPresence::Offline
-        };
-
-        let clock_text = if self.sys_status.clock.is_empty() {
-            "12:00"
-        } else {
-            &self.sys_status.clock
-        };
-
-        let header_state = steam_skin_chrome::HeaderState {
-            active_tab,
-            focused_tab,
-            use_zh_labels: use_zh,
-            search_focused: search_hit.focused,
-            search_placeholder: t!("Search"),
-            unread_notifications: unread,
-            bell_focused: bell_hit.focused,
-            wifi_strength,
-            battery_percent: self.sys_status.battery_percent.unwrap_or(100),
-            battery_charging: self.sys_status.battery_charging,
-            clock_text,
-            avatar_initials: &initials,
-            presence,
-            avatar_focused: av_hit.focused,
-            skip_avatar_paint: true,
-        };
-        steam_skin_chrome::paint_top_header_with_opacity(
-            &p,
-            &layout.header,
-            &header_state,
-            s,
-            self.header_bg_opacity,
-        );
-
-        // Paint actual Steam user avatar image without fallback monogram bleed-through;
-        // fall back to `paint_user_avatar` only when the texture is not yet loaded.
-        let avatar_url = model::art::avatar_full(me.and_then(|m| m.avatar_hash.as_deref()));
-        let av_rect = layout.header.avatar_rect;
-        if av_rect.is_positive() {
-            let av_radius = av_rect.width().min(av_rect.height()) * 0.5;
-            p.circle_filled(av_rect.center(), av_radius, steam_skin_chrome::palette::PILL_BG_ACTIVE);
-            if w::paint_cover(ui, av_rect, &avatar_url, paint::radius(av_radius)) {
-                steam_skin_chrome::paint_avatar_ring_overlay(&p, av_rect, presence, av_hit.focused, s);
-            } else {
-                steam_skin_chrome::paint_user_avatar(&p, av_rect, &initials, presence, av_hit.focused, s);
-            }
-        }
-
-        // Paint active Bluetooth indicator next to Wi-Fi when Bluetooth is active.
-        let bt_active = self.sys_status.bluetooth_active();
-        if bt_active && layout.header.bt_rect.is_positive() {
-            steam_skin_chrome::paint_bluetooth_icon(&p, layout.header.bt_rect, true, s);
-        }
-
-        // Paint active download progress pill when a download is in flight.
-        if let Some((dl_progress, dl_label)) = active_download_summary(&f.app.state.downloads) {
-            let pill_h = (28.0 * s).min(layout.header.bar_rect.height() - 8.0 * s);
-            let pill_w = (76.0 * s).min((layout.header.search_pill_rect.left() - layout.header.tab_rects[5].right() - 12.0 * s).max(0.0));
-            if pill_w >= 48.0 * s {
-                let pill_rect = Rect::from_min_size(
-                    pos2(
-                        layout.header.search_pill_rect.left() - pill_w - 8.0 * s,
-                        layout.header.bar_rect.center().y - pill_h * 0.5,
-                    ),
-                    vec2(pill_w, pill_h),
-                );
-                let dl_hit = self.focus.item(ui, top_download_id(), pill_rect, screen, Place::Bar);
-                if dl_hit.focused {
-                    self.focus.hide_ring();
-                }
-                steam_skin_chrome::paint_download_pill(&p, pill_rect, &dl_label, dl_progress, dl_hit.focused, s);
-                if dl_hit.activated {
-                    self.switch_tab(Tab::Downloads, f.now, true);
-                    nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, self.nav_sound_policy(f.app));
-                }
-            }
-        }
-    }
-
     fn paint_clock_recovery_banner(&mut self, ui: &mut Ui, f: &Frame, screen: Rect, top_h: f32) {
         let s = f.s;
         let banner_h = paint::row_height(52.0, s);
@@ -3473,7 +3294,7 @@ impl BigPicture {
 
     fn top_bar(&mut self, ui: &mut Ui, f: &mut Frame, screen: Rect, h: f32, y_off: f32) {
         if self.is_steam_skin() {
-            self.steam_top_bar(ui, f, screen, h, y_off);
+            steam_ui::chrome::draw_top_bar(self, ui, f, screen);
             return;
         }
         let (t, s) = (f.t.clone(), f.s);
@@ -3718,6 +3539,10 @@ impl BigPicture {
     }
 
     fn hint_bar(&mut self, ui: &mut Ui, f: &Frame, screen: Rect) {
+        if self.is_steam_skin() {
+            steam_ui::chrome::draw_footer_bar(self, ui, f, screen);
+            return;
+        }
         let (t, s) = (&f.t, f.s);
         let pad_mode = self.effective_pad_mode(f.app.prefs.bigpicture_hints);
         let drawer_open = self.menu.is_some() || self.quick_access.is_some();
@@ -3794,69 +3619,7 @@ impl BigPicture {
         hints: &[(Press, String)],
     ) {
         if self.is_steam_skin() {
-            let layout = steam_skin_chrome::compute_chrome_layout(screen, s);
-            let family = self.active_glyph_family(pad_mode);
-            let page = self.page();
-            let keyboard_delete = matches!(page, Page::Search | Page::Chat(_))
-                || (page.library_field() && self.library_search_open)
-                || self.profile.active_text_mut(&page).is_some();
-            let prompts: Vec<steam_skin_chrome::ContextualPrompt<'_>> = hints
-                .iter()
-                .enumerate()
-                .map(|(idx, (press, label))| {
-                    let (glyph, round) = if !pad_mode && *press == Press::X && keyboard_delete {
-                        ("Backspace", false)
-                    } else if pad_mode && *press == Press::Start {
-                        (icons::LIST, false)
-                    } else if pad_mode && *press == Press::QuickAccess {
-                        ("···", false)
-                    } else {
-                        glyph_for_family(*press, family)
-                    };
-                    steam_skin_chrome::ContextualPrompt {
-                        glyph,
-                        label: label.as_str(),
-                        shape: if round {
-                            steam_skin_chrome::GlyphShape::Circle
-                        } else {
-                            steam_skin_chrome::GlyphShape::Pill
-                        },
-                        align_left: matches!(press, Press::Start | Press::Guide),
-                        hint_index: idx,
-                    }
-                })
-                .collect();
-            let p = ui.painter().with_clip_rect(screen);
-            let in_qam = self.quick_access.is_some();
-            let high_contrast = ui
-                .ctx()
-                .data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")))
-                .unwrap_or(false);
-            let hit_rects = steam_skin_chrome::paint_contextual_footer_bar_styled(
-                &p,
-                &layout.footer,
-                &prompts,
-                left,
-                s,
-                in_qam,
-                high_contrast,
-            );
-            let min_target = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
-            for (hint_index, item_rect) in hit_rects {
-                let Some((press, label)) = hints.get(hint_index) else {
-                    continue;
-                };
-                let hit = Rect::from_center_size(
-                    item_rect.center(),
-                    vec2(item_rect.width().max(min_target), item_rect.height().max(min_target)),
-                )
-                .intersect(layout.footer.bar_rect);
-                let resp = ui.interact(hit, Id::unique(("bp-steam-footer", hint_index, label)), egui::Sense::click());
-                if resp.clicked() {
-                    self.pointer_hint = Some(*press);
-                    ui.ctx().request_repaint();
-                }
-            }
+            steam_ui::chrome::draw_footer_items(self, ui, s, screen, pad_mode, now, hints);
             return;
         }
         let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - hint_bar_height(screen, s)), screen.max);
@@ -4220,32 +3983,12 @@ fn top_playing_id() -> Id {
     Id::unique("bp-top-playing")
 }
 
-fn top_bell_id() -> Id {
-    Id::unique("bp-top-bell")
-}
-
 fn top_exit_id() -> Id {
     Id::unique("bp-top-exit")
 }
 
 fn top_qa_id() -> Id {
     Id::unique("bp-top-qa")
-}
-
-fn top_avatar_id() -> Id {
-    Id::unique("bp-top-avatar")
-}
-
-fn top_search_id() -> Id {
-    Id::unique("bp-top-search")
-}
-
-fn top_media_id() -> Id {
-    Id::unique("bp-top-media")
-}
-
-fn top_download_id() -> Id {
-    Id::unique("bp-top-download")
 }
 
 fn clock_sync_now_id() -> Id {
@@ -4349,7 +4092,6 @@ fn is_bar_id(id: Id) -> bool {
         || id == top_exit_id()
         || id == top_avatar_id()
         || id == top_search_id()
-        || id == top_media_id()
         || id == top_download_id()
         || id == clock_sync_now_id()
 }
@@ -4362,37 +4104,6 @@ pub(crate) fn tab_label(f: &Frame, tab: Tab) -> String {
             if n > 0 { format!("{} · {n}", tab.label()) } else { tab.label().to_string() }
         }
         _ => tab.label().to_string(),
-    }
-}
-
-/// The glyph for a press in a specific [`paint::GlyphFamily`].
-pub(crate) fn glyph_for_family(p: Press, family: paint::GlyphFamily) -> (&'static str, bool) {
-    let (lb, rb) = family.shoulder_glyphs();
-    let (lt, rt) = family.trigger_glyphs();
-    match p {
-        Press::A => family.face_glyph(paint::FaceAction::Confirm),
-        Press::B => family.face_glyph(paint::FaceAction::Back),
-        Press::X => family.face_glyph(paint::FaceAction::Search),
-        Press::Y => family.face_glyph(paint::FaceAction::Filter),
-        Press::Lb => (lb, false),
-        Press::Rb => (rb, false),
-        Press::Lt => (lt, false),
-        Press::Rt => (rt, false),
-        Press::Start => {
-            if matches!(family, paint::GlyphFamily::Keyboard) {
-                ("M", false)
-            } else {
-                (icons::LIST, true)
-            }
-        }
-        Press::QuickAccess => {
-            if matches!(family, paint::GlyphFamily::Keyboard) {
-                ("F2", false)
-            } else {
-                (icons::DOTS, true)
-            }
-        }
-        _ => (lb, false),
     }
 }
 
@@ -4907,7 +4618,9 @@ mod layout_tests {
         assert_eq!(ctx.global_style().visuals.panel_fill, baseline_panel_fill);
 
         assert!(is_bar_id(top_search_id()));
-        assert!(is_bar_id(top_media_id()));
+        assert!(is_bar_id(top_download_id()));
+        assert!(is_bar_id(top_bell_id()));
+        assert!(is_bar_id(top_avatar_id()));
 
         // Thread-local frame guard restores cleanly on drop.
         assert!(!FRAME_STEAM_SKIN.with(std::cell::Cell::get));
@@ -5092,10 +4805,36 @@ mod layout_tests {
         bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
         let (ts_steam, inset_steam) = bp.toast_metrics(&ctx, screen, 1.0);
         assert!((1.0..=2.2).contains(&ts_steam));
-        let steam_footer_h = (steam_skin_chrome::FOOTER_BASE_HEIGHT * s)
-            .max(paint::MIN_HIT_TARGET_PX)
-            .min(screen.height() * 0.25);
+        let steam_footer_h = steam_ui::chrome::footer_height(screen, s);
         assert!(inset_steam > steam_footer_h);
+    }
+
+    #[test]
+    fn steam_skin_effective_pad_mode_stays_gamepad_first_and_suppresses_shoulder_tab_switch() {
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.pads = 1;
+        bp.device = Device::Keyboard;
+        assert!(
+            bp.effective_pad_mode(ButtonHintMode::Auto),
+            "SteamGameMode must stay gamepad-first in Auto mode when a pad is connected even after keyboard events"
+        );
+        assert!(bp.effective_pad_mode(ButtonHintMode::Controller));
+        assert!(!bp.effective_pad_mode(ButtonHintMode::Keyboard));
+
+        // LB/RB must NOT switch global Aurora tabs in SteamGameMode.
+        bp.tab = Tab::Home;
+        assert!(!bp.handle_shoulder_tab_switch(1, 1.0));
+        assert_eq!(bp.tab, Tab::Home);
+        assert!(!bp.handle_shoulder_tab_switch(-1, 2.0));
+        assert_eq!(bp.tab, Tab::Home);
+
+        // AuroraDefault continues to switch global tabs via LB/RB.
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
+        assert!(bp.handle_shoulder_tab_switch(1, 3.0));
+        assert_eq!(bp.tab, Tab::Library);
+        assert!(bp.handle_shoulder_tab_switch(-1, 4.0));
+        assert_eq!(bp.tab, Tab::Home);
     }
 
     #[test]

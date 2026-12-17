@@ -8,7 +8,7 @@ use super::menu::{
 };
 use super::nav_sound::{self, Cue};
 use super::steam_skin_panels::{self, SteamSkinPalette};
-use super::steam_skin_widgets;
+use super::steam_ui::primitives;
 use super::color_pass::{
     ColorPreset, DISPLAY_TEMP_STEPS_K, DisplayColorEngine, VIBRANCY_MAX, VIBRANCY_MIN,
 };
@@ -1908,7 +1908,7 @@ fn paint_steam_sp_toggle_row(
     p.rect_filled(rect, paint::radius(4.0 * s), bg);
     let pad = 12.0 * s;
     let inner = Rect::from_min_max(pos2(rect.left() + pad, rect.top()), pos2(rect.right() - pad, rect.bottom()));
-    let pill = steam_skin_widgets::toggle_track_rect(inner, s);
+    let pill = primitives::toggle_track_rect(inner, s);
     let label_max_w = (pill.left() - inner.left() - 10.0 * s).max(20.0);
     paint::line(
         p,
@@ -1919,7 +1919,7 @@ fn paint_steam_sp_toggle_row(
         fg,
         label_max_w,
     );
-    steam_skin_widgets::paint_sp_toggle_pill(p, pill, on, focused, s);
+    primitives::sp_toggle(p, pill, on, focused, if on { 1.0 } else { 0.0 }, s);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1960,7 +1960,7 @@ fn paint_steam_sp_slider_row(
         pos2(rect.left() + pad, rect.bottom() - 18.0 * s - track_h * 0.5),
         vec2((rect.width() - pad * 2.0).max(1.0), track_h),
     );
-    steam_skin_widgets::paint_sp_slider_track(p, bar, fraction.clamp(0.0, 1.0), focused, s);
+    primitives::paint_sp_slider_track(p, bar, fraction.clamp(0.0, 1.0), None, focused, focused, s);
     bar
 }
 

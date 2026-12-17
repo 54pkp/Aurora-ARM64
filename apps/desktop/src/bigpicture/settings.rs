@@ -12,9 +12,10 @@ pub(super) use pad_test::input_test;
 use super::color_pass;
 use super::focus::{Dir, Place};
 use super::osk_prefs::{self, OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
+use super::steam_skin::SpMotion;
 use super::steam_skin_settings;
 use super::steam_skin_switch::{ActiveSkin, SkinPreferenceStore};
-use super::steam_skin_widgets;
+use super::steam_ui::primitives;
 use super::system::{
     accessibility, armada_power, audio_mixer, bluez_manager, clock_recovery,
     display_ergonomics, dock_profile, family_pin, hardware_info, net_diag, notif_rules,
@@ -6507,7 +6508,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             *reveal = Some(bounds);
         }
         if steam_skin {
-            steam_skin_widgets::paint_sp_settings_row_bg(&q, r, hit.focused, s);
+            primitives::paint_sp_legacy_row_bg(&q, r, hit.focused, s);
             (id, hit, r)
         } else {
             let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + 0.01 * hit.glow) };
@@ -6556,7 +6557,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     first_row.get_or_insert(bounds);
                     let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
                     if steam_skin {
-                        steam_skin_widgets::paint_sp_settings_row_bg(&q, r, hit.focused, s);
+                        primitives::paint_sp_legacy_row_bg(&q, r, hit.focused, s);
                         if hit.focused != predicted_focus {
                             text_col = if hit.focused {
                                 steam_skin_settings::COLOR_FOCUS_TEXT
@@ -6769,7 +6770,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let right = shown.right() - 24.0 * s;
                 let track = Rect::from_center_size(pos2(right - 34.0 * s, shown.center().y), vec2(68.0 * s, 36.0 * s));
                 if steam_skin {
-                    steam_skin_widgets::paint_sp_toggle_pill(&q, track, on && enabled, hit.focused, s);
+                    let switch_secs = if reduced_motion { 0.0 } else { SpMotion::TOGGLE_SECS };
+                    let anim_t = child
+                        .ctx()
+                        .animate_bool_with_time(id.with("sp-switch"), on && enabled, switch_secs);
+                    primitives::sp_toggle(&q, track, on && enabled, hit.focused, anim_t, s);
                 } else {
                     let switch_secs = if reduced_motion { 0.0 } else { 0.14 };
                     let k = child.ctx().animate_bool_with_time(id.with("switch"), on, switch_secs);
@@ -6877,7 +6882,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                             pos2((slider_left + slider_right) * 0.5, shown.center().y),
                             vec2(slider_w, 28.0 * s),
                         );
-                        steam_skin_widgets::paint_sp_slider_track(&q, slider_rect, frac, hit.focused, s);
+                        primitives::paint_sp_slider_track(&q, slider_rect, frac, None, hit.focused, hit.focused, s);
                     }
                 }
 

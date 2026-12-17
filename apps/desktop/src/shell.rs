@@ -1668,13 +1668,13 @@ impl ToastVisuals {
             bottom: (12.0 * ts).round().clamp(1.0, 120.0) as i8,
         };
         let (fill, border, text, text_dim, accent, corner_radius) = if steam_skin {
-            use crate::bigpicture::steam_skin_chrome::palette;
+            use crate::bigpicture::steam_skin::SpPalette;
             (
-                palette::PILL_BG,
-                palette::HAIRLINE,
-                palette::TEXT_PRIMARY,
-                palette::TEXT_IDLE,
-                palette::ACCENT_BLUE,
+                SpPalette::GREYNEUTRAL_6,
+                SpPalette::GREYNEUTRAL_8,
+                SpPalette::HIGH_EMPHASIS,
+                SpPalette::GREYNEUTRAL_12,
+                SpPalette::BLUE_8,
                 egui::CornerRadius::same((4.0 * ts).round().clamp(1.0, 32.0) as u8),
             )
         } else {
@@ -2301,11 +2301,11 @@ mod tests {
         assert!((steam.body_size - 14.0 * 2.07).abs() < 1e-2);
         assert!(steam.margin.left > desktop.margin.left);
         assert!(steam.bar_width > desktop.bar_width);
-        assert_eq!(steam.fill, crate::bigpicture::steam_skin_chrome::palette::PILL_BG);
-        assert_eq!(steam.border, crate::bigpicture::steam_skin_chrome::palette::HAIRLINE);
-        assert_eq!(steam.text, crate::bigpicture::steam_skin_chrome::palette::TEXT_PRIMARY);
-        assert_eq!(steam.text_dim, crate::bigpicture::steam_skin_chrome::palette::TEXT_IDLE);
-        assert_eq!(steam.accent, crate::bigpicture::steam_skin_chrome::palette::ACCENT_BLUE);
+        assert_eq!(steam.fill, crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_6);
+        assert_eq!(steam.border, crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_8);
+        assert_eq!(steam.text, crate::bigpicture::steam_skin::SpPalette::HIGH_EMPHASIS);
+        assert_eq!(steam.text_dim, crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12);
+        assert_eq!(steam.accent, crate::bigpicture::steam_skin::SpPalette::BLUE_8);
 
         // Clamping checks: scale clamped to [1.0, 2.2] and width fits narrow viewports.
         let clamped_low = ToastVisuals::compute(&theme, 1280.0, 20.0, 0.5, false, ToastCorner::BottomRight);

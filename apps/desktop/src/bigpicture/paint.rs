@@ -160,45 +160,7 @@ pub(crate) fn steam_focus_ring_animated(
     s: f32,
     sample: super::ui_motion::SteamFocusRingSample,
 ) {
-    if !rect.is_positive()
-        || !rect.min.x.is_finite()
-        || !rect.min.y.is_finite()
-        || !rect.max.x.is_finite()
-        || !rect.max.y.is_finite()
-    {
-        return;
-    }
-    let safe_s = if s.is_finite() && s > 0.0 { s.clamp(0.1, 4.0) } else { 1.0 };
-    let safe_r = if r.is_finite() { r } else { 2.0 * safe_s };
-    let steam_r = radius(safe_r.clamp(2.0 * safe_s, 4.0 * safe_s));
-
-    let flash_alpha = if sample.flash_alpha.is_finite() {
-        sample.flash_alpha.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    if flash_alpha > 0.001 {
-        p.rect_filled(rect, steam_r, SpPalette::FOCUS_BG.gamma_multiply(flash_alpha));
-    }
-
-    let outline_alpha = if sample.outline_alpha.is_finite() {
-        sample.outline_alpha.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let outline_w = if sample.outline_width_px.is_finite() && sample.outline_width_px > 0.0 {
-        (sample.outline_width_px * safe_s).clamp(1.0, 24.0 * safe_s)
-    } else {
-        0.0
-    };
-    if outline_alpha > 0.001 && outline_w > 0.0 {
-        p.rect_stroke(
-            rect,
-            steam_r,
-            Stroke::new(outline_w, SpPalette::FOCUS_BG.gamma_multiply(outline_alpha)),
-            StrokeKind::Outside,
-        );
-    }
+    super::steam_ui::primitives::sp_focus_frame(p, rect, r, s, sample);
 }
 
 fn track_bg(t: &Theme) -> Color32 {
@@ -676,18 +638,22 @@ impl GlyphFamily {
             (Self::Xbox | Self::SteamDeck, FaceAction::Confirm) => ("A", true),
             (Self::Xbox | Self::SteamDeck, FaceAction::Back) => ("B", true),
             (Self::Xbox | Self::SteamDeck, FaceAction::Search) => ("X", true),
+            #[cfg(test)]
             (Self::Xbox | Self::SteamDeck, FaceAction::Filter) => ("Y", true),
             (Self::Nintendo, FaceAction::Confirm) => ("B", true),
             (Self::Nintendo, FaceAction::Back) => ("A", true),
             (Self::Nintendo, FaceAction::Search) => ("Y", true),
+            #[cfg(test)]
             (Self::Nintendo, FaceAction::Filter) => ("X", true),
             (Self::PlayStation, FaceAction::Confirm) => ("×", true),
             (Self::PlayStation, FaceAction::Back) => ("○", true),
             (Self::PlayStation, FaceAction::Search) => ("□", true),
+            #[cfg(test)]
             (Self::PlayStation, FaceAction::Filter) => ("△", true),
             (Self::Keyboard, FaceAction::Confirm) => ("Enter", false),
             (Self::Keyboard, FaceAction::Back) => ("Esc", false),
             (Self::Keyboard, FaceAction::Search) => ("/", false),
+            #[cfg(test)]
             (Self::Keyboard, FaceAction::Filter) => ("F", false),
         }
     }
@@ -703,6 +669,7 @@ impl GlyphFamily {
     }
 
     /// Returns `(left_trigger, right_trigger)` glyph labels for this family.
+    #[cfg(test)]
     pub const fn trigger_glyphs(self) -> (&'static str, &'static str) {
         match self {
             Self::PlayStation => ("L2", "R2"),
@@ -752,26 +719,17 @@ pub enum FaceAction {
     Confirm,
     Back,
     Search,
+    #[cfg(test)]
     Filter,
 }
 
 /// A button glyph for the hints: a round "A", a pill "LB", or a key cap.
 pub fn glyph(p: &Painter, t: &Theme, left_center: Pos2, label: &str, round: bool, s: f32, flash: f32) -> Rect {
-    let steam = is_steam_skin_ctx(p.ctx());
     let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
     let flash = if flash.is_finite() { flash.clamp(0.0, 1.0) } else { 0.0 };
     let h = 34.0 * s;
-    let (fill, fg) = if steam {
-        (
-            w::mix(SpPalette::GREYNEUTRAL_6, SpPalette::BLUE_8, flash),
-            w::mix(SpPalette::HIGH_EMPHASIS, SpPalette::FOCUS_INK, flash),
-        )
-    } else {
-        (
-            w::mix(Color32::from_gray(32), t.accent, flash),
-            w::mix(Color32::WHITE, t.on_accent, flash),
-        )
-    };
+    let fill = w::mix(Color32::from_gray(32), t.accent, flash);
+    let fg = w::mix(Color32::WHITE, t.on_accent, flash);
     let galley = (!label.is_empty()).then(|| p.layout_no_wrap(label.to_string(), w::font_bold(18.0 * s), fg));
     let wdt = if round {
         h
@@ -779,17 +737,12 @@ pub fn glyph(p: &Painter, t: &Theme, left_center: Pos2, label: &str, round: bool
         (galley.as_ref().map_or(0.0, |g| g.size().x) + 18.0 * s).max(h)
     };
     let rect = Rect::from_min_size(pos2(left_center.x, left_center.y - h / 2.0), vec2(wdt, h));
-    let stroke_color = if steam {
-        SpPalette::GREYNEUTRAL_9
-    } else {
-        Color32::from_white_alpha(145)
-    };
-    let stroke = Stroke::new(s.max(1.0), stroke_color);
+    let stroke = Stroke::new(s.max(1.0), Color32::from_white_alpha(145));
     if round {
         p.circle_filled(rect.center(), h / 2.0, fill);
         p.circle_stroke(rect.center(), (h / 2.0 - stroke.width * 0.5).max(0.0), stroke);
     } else {
-        let r_corner = radius(if steam { 4.0 * s } else { 8.0 * s });
+        let r_corner = radius(8.0 * s);
         p.rect_filled(rect, r_corner, fill);
         p.rect_stroke(rect, r_corner, stroke, StrokeKind::Inside);
     }
@@ -1104,7 +1057,6 @@ mod tests {
         let mut steam_out = steam_ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             skeleton(ui, &theme, skel_rect, CornerRadius::same(4));
             level_bar(ui.painter(), &theme, bar_rect, 0.5, true);
-            let _ = glyph(ui.painter(), &theme, pos2(10.0, 130.0), "LB", false, 1.0, 0.0);
         });
         steam_out.textures_delta.clear();
         let has_steam_skel = steam_out.shapes.iter().any(|s| match &s.shape {
@@ -1115,13 +1067,8 @@ mod tests {
             egui::Shape::Rect(r) => r.rect == bar_rect && r.fill == SpPalette::SLIDER_TRACK_UNFILLED,
             _ => false,
         });
-        let has_steam_glyph = steam_out.shapes.iter().any(|s| match &s.shape {
-            egui::Shape::Rect(r) => r.fill == SpPalette::GREYNEUTRAL_6 && r.corner_radius == CornerRadius::same(4),
-            _ => false,
-        });
         assert!(has_steam_skel, "SteamGameMode skeleton must use SpPalette::GREYNEUTRAL_5");
         assert!(has_steam_bar, "SteamGameMode level_bar track must use SpPalette::SLIDER_TRACK_UNFILLED");
-        assert!(has_steam_glyph, "SteamGameMode glyph pill must use SpPalette::GREYNEUTRAL_6 and 4px radius");
 
         // AuroraDefault remains untouched (uses Theme::nevko surface & 8px glyph radius).
         let aurora_ctx = egui::Context::default();

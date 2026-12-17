@@ -94,6 +94,7 @@ impl SpPalette {
     pub const GLASS_RADIAL_EDGE: Color32 = Color32::from_rgb(21, 22, 22);
 
     /// Translucent `.BasicFooter` fill (`rgba(0, 0, 0, 0.55)`).
+    #[cfg(test)]
     pub const FOOTER_TRANSLUCENT_BG: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 140);
     /// Opaque `.QuickAccessFooter` / high-contrast footer fill (`#000000`).
     pub const FOOTER_QAM_BG: Color32 = Color32::BLACK;
