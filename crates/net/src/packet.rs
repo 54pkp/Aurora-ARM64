@@ -25,6 +25,14 @@ pub struct Packet {
     pub body: Vec<u8>,
 }
 
+/// Decoded WebSocket CM frame without allocating a `Vec` for single-packet frames.
+#[derive(Debug)]
+pub(crate) enum DecodedFrame {
+    Empty,
+    Single(Packet),
+    Multi(Vec<Packet>),
+}
+
 impl Packet {
     /// Decode one message. Returns `Ok(None)` for legacy non-protobuf
     /// messages, which the WebSocket transport doesn't use for anything we need.
@@ -32,12 +40,12 @@ impl Packet {
         if data.len() < 8 {
             return Err(Error::Truncated);
         }
-        let raw = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        let raw = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
         if raw & PROTO_MASK == 0 {
             tracing::trace!("skipping non-protobuf message {}", emsg::name(raw));
             return Ok(None);
         }
-        let header_len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        let header_len = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
         let body_start = 8usize.checked_add(header_len).ok_or(Error::Truncated)?;
         if data.len() < body_start {
             return Err(Error::Truncated);
@@ -47,6 +55,22 @@ impl Packet {
             header: CMsgProtoBufHeader::decode(&data[8..body_start])?,
             body: data[body_start..].to_vec(),
         }))
+    }
+
+    /// Decode a full WebSocket frame, expanding `CMsgMulti` when needed while
+    /// avoiding a `Vec<Packet>` allocation for single-packet frames.
+    pub(crate) fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
+        if data.len() > MAX_MULTI_UNZIPPED {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "websocket frame exceeds 64 MiB limit",
+            )));
+        }
+        match Self::decode(data)? {
+            Some(p) if p.emsg == emsg::MULTI => Ok(DecodedFrame::Multi(p.unpack_multi()?)),
+            Some(p) => Ok(DecodedFrame::Single(p)),
+            None => Ok(DecodedFrame::Empty),
+        }
     }
 
     pub fn encode(emsg: u32, header: &CMsgProtoBufHeader, body: &impl Message) -> Vec<u8> {
@@ -107,7 +131,7 @@ impl Packet {
         let mut packets = Vec::new();
         let mut rest = data.as_slice();
         while rest.len() >= 4 {
-            let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
             let end = 4usize.checked_add(len).ok_or(Error::Truncated)?;
             let chunk = rest.get(4..end).ok_or(Error::Truncated)?;
             if let Some(p) = Packet::decode(chunk)? {
@@ -195,5 +219,44 @@ mod tests {
             &proto::CMsgMulti { size_unzipped: Some(65 * 1024 * 1024), message_body: Some(gz.finish().unwrap()) },
         );
         assert!(Packet::decode(&bomb).unwrap().unwrap().unpack_multi().is_err(), "oversized MULTI gzip must be rejected");
+    }
+
+    #[test]
+    fn decode_frame_routes_single_empty_and_multi_without_extra_wrapping() {
+        // Non-protobuf frame -> Empty.
+        let non_proto = [0u8; 8];
+        assert!(matches!(Packet::decode_frame(&non_proto).unwrap(), DecodedFrame::Empty));
+
+        // Truncated frame -> Error::Truncated.
+        assert!(matches!(Packet::decode_frame(&[1, 2, 3]), Err(Error::Truncated)));
+
+        // Single protobuf packet -> Single (no Vec allocation).
+        let header = CMsgProtoBufHeader {
+            steamid: Some(77),
+            eresult: Some(crate::eresult::OK),
+            ..Default::default()
+        };
+        let body = proto::CMsgClientHello { protocol_version: Some(65580) };
+        let bytes = Packet::encode(emsg::CLIENT_HELLO, &header, &body);
+        match Packet::decode_frame(&bytes).unwrap() {
+            DecodedFrame::Single(p) => {
+                assert_eq!(p.emsg, emsg::CLIENT_HELLO);
+                assert_eq!(p.header.steamid, Some(77));
+                assert!(p.check().is_ok());
+                let decoded: proto::CMsgClientHello = p.body().unwrap();
+                assert_eq!(decoded.protocol_version, Some(65580));
+            }
+            other => panic!("expected DecodedFrame::Single, got {other:?}"),
+        }
+
+        // Non-OK eresult surfaces Error::EResult from check().
+        let err_header = CMsgProtoBufHeader {
+            eresult: Some(2),
+            error_message: Some("fail".into()),
+            ..Default::default()
+        };
+        let err_bytes = Packet::encode(emsg::CLIENT_HELLO, &err_header, &body);
+        let err_pkt = Packet::decode(&err_bytes).unwrap().unwrap();
+        assert!(matches!(err_pkt.check(), Err(Error::EResult(2, ref msg)) if msg == "fail"));
     }
 }

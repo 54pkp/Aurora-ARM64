@@ -6,7 +6,7 @@ use prost::Message;
 use proto::{CMsgProtoBufHeader, NO_JOB};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage, client::IntoClientRequest};
@@ -103,7 +103,9 @@ impl Connection {
                 };
                 let Some(inner) = reader.upgrade() else { break };
                 match decode_ws_frame(&data) {
-                    Ok(packets) => {
+                    Ok(crate::packet::DecodedFrame::Empty) => {}
+                    Ok(crate::packet::DecodedFrame::Single(p)) => inner.route(p, &event_tx),
+                    Ok(crate::packet::DecodedFrame::Multi(packets)) => {
                         for p in packets {
                             inner.route(p, &event_tx);
                         }
@@ -113,7 +115,7 @@ impl Connection {
             }
             // Dropping senders wakes every pending request with Disconnected.
             if let Some(inner) = reader.upgrade() {
-                inner.jobs.lock().unwrap().clear();
+                lock_unpoisoned(&inner.jobs).clear();
             }
         });
 
@@ -184,7 +186,7 @@ impl Connection {
     fn start_job(&self) -> (u64, mpsc::UnboundedReceiver<Packet>, JobGuard) {
         let id = self.inner.next_job.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
-        self.inner.jobs.lock().unwrap().insert(id, tx);
+        lock_unpoisoned(&self.inner.jobs).insert(id, tx);
         (id, rx, JobGuard { inner: self.inner.clone(), id })
     }
 
@@ -417,12 +419,16 @@ async fn tunnel(mut tcp: tokio::net::TcpStream, endpoint: &str) -> Result<tokio:
     Ok(tcp)
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Inner {
     fn route(&self, p: Packet, events: &mpsc::UnboundedSender<Packet>) {
         tracing::debug!("<- {}", emsg::name(p.emsg));
         let target = p.header.jobid_target.unwrap_or(NO_JOB);
         if target != NO_JOB {
-            if let Some(tx) = self.jobs.lock().unwrap().get(&target) {
+            if let Some(tx) = lock_unpoisoned(&self.jobs).get(&target) {
                 let _ = tx.send(p);
                 return;
             }
@@ -439,22 +445,12 @@ struct JobGuard {
 
 impl Drop for JobGuard {
     fn drop(&mut self) {
-        self.inner.jobs.lock().unwrap().remove(&self.id);
+        lock_unpoisoned(&self.inner.jobs).remove(&self.id);
     }
 }
 
-fn decode_ws_frame(data: &[u8]) -> Result<Vec<Packet>> {
-    if data.len() > crate::packet::MAX_MULTI_UNZIPPED {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "websocket frame exceeds 64 MiB limit",
-        )));
-    }
-    match Packet::decode(data)? {
-        Some(p) if p.emsg == emsg::MULTI => p.unpack_multi(),
-        Some(p) => Ok(vec![p]),
-        None => Ok(Vec::new()),
-    }
+fn decode_ws_frame(data: &[u8]) -> Result<crate::packet::DecodedFrame> {
+    Packet::decode_frame(data)
 }
 
 #[cfg(test)]
@@ -515,5 +511,20 @@ mod tests {
     fn rejects_oversized_ws_frame_before_decode() {
         let huge = vec![0u8; crate::packet::MAX_MULTI_UNZIPPED + 1];
         assert!(decode_ws_frame(&huge).is_err());
+    }
+
+    #[test]
+    fn lock_unpoisoned_recovers_after_panic() {
+        let mutex = Arc::new(Mutex::new(HashMap::<u64, u32>::new()));
+        let clone = Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let mut guard = clone.lock().unwrap();
+            guard.insert(1, 42);
+            panic!("poison job map");
+        })
+        .join();
+        assert!(mutex.is_poisoned());
+        let guard = lock_unpoisoned(&mutex);
+        assert_eq!(guard.get(&1), Some(&42));
     }
 }
