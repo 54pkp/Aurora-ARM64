@@ -784,8 +784,6 @@ pub(crate) fn build_nmcli_add_profile_args(
         "5".into(),
         "--colors".into(),
         "no".into(),
-        "-g".into(),
-        "uuid".into(),
         "connection".into(),
         "add".into(),
         "type".into(),
@@ -807,6 +805,37 @@ pub(crate) fn build_nmcli_add_profile_args(
         args.push(security.nmcli_key_mgmt().into());
     }
     Ok(args)
+}
+
+/// Extract the newly created connection UUID from `nmcli connection add` stdout.
+/// Accepts either real NetworkManager output (`Connection '<name>' (<uuid>) successfully added.`)
+/// or a bare trimmed UUID line, scanning parenthesized tokens right-to-left (after the final
+/// closing quote when present) so SSIDs containing parentheses such as `Cafe (Guest)` or
+/// `MyWiFi (a-b)` can never hijack UUID extraction.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn extract_nmcli_added_uuid(raw: &str) -> Option<String> {
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if is_valid_nmcli_uuid(line) {
+            return Some(line.to_owned());
+        }
+        let tail = match line.rfind('\'') {
+            Some(quote_idx) => &line[quote_idx + 1..],
+            None => line,
+        };
+        let mut end = tail.len();
+        while let Some(close_idx) = tail[..end].rfind(')') {
+            if let Some(open_idx) = tail[..close_idx].rfind('(') {
+                let candidate = tail[open_idx + 1..close_idx].trim();
+                if is_valid_nmcli_uuid(candidate) {
+                    return Some(candidate.to_owned());
+                }
+                end = open_idx;
+            } else {
+                break;
+            }
+        }
+    }
+    None
 }
 
 /// Build safe argv to activate a saved Wi-Fi profile by validated UUID, optionally reading
@@ -1054,6 +1083,7 @@ BadUuid:../evil:802-11-wireless:no
         assert_eq!(open_args[sep_idx + 1], "--help");
 
         let add_args = build_nmcli_add_profile_args("--evil", WifiSecurity::Wpa3, true).unwrap();
+        assert!(!add_args.iter().any(|a| a == "-g" || a == "--get-values"));
         let add_sep = add_args.iter().position(|a| a == "--").unwrap();
         assert_eq!(add_args[add_sep + 1], "connection.id");
         assert_eq!(add_args[add_sep + 2], "--evil");
@@ -1098,5 +1128,56 @@ IP4.DNS[2]:8.8.8.8
         assert_eq!(detail.ip4_address, "192.168.1.42/24");
         assert_eq!(detail.gateway, "192.168.1.1");
         assert_eq!(detail.dns, vec!["1.1.1.1", "8.8.8.8"]);
+    }
+
+    #[test]
+    fn extract_nmcli_added_uuid_handles_real_stdout_parenthesized_ssids_and_bare_uuids() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+
+        // Real NetworkManager `nmcli connection add` output.
+        assert_eq!(
+            extract_nmcli_added_uuid(&format!(
+                "Connection 'HomeWiFi' ({uuid}) successfully added.\n"
+            )),
+            Some(uuid.to_owned())
+        );
+
+        // Parenthesized SSIDs, including hex-hyphen lookalikes like `Cafe (a-b)`, must never hijack extraction.
+        assert_eq!(
+            extract_nmcli_added_uuid(&format!(
+                "Connection 'Cafe (Guest)' ({uuid}) successfully added."
+            )),
+            Some(uuid.to_owned())
+        );
+        assert_eq!(
+            extract_nmcli_added_uuid(&format!(
+                "Connection 'Cafe (a-b)' ({uuid}) successfully added."
+            )),
+            Some(uuid.to_owned())
+        );
+        assert_eq!(
+            extract_nmcli_added_uuid(&format!(
+                "Connection 'O'Brien (a-b)' ({uuid}) successfully added."
+            )),
+            Some(uuid.to_owned())
+        );
+
+        // Bare trimmed UUID line (minimal fixture compatibility).
+        assert_eq!(
+            extract_nmcli_added_uuid(&format!("  {uuid}  \n")),
+            Some(uuid.to_owned())
+        );
+
+        // Malformed, error-only, or empty outputs must return None (never match SSID parens).
+        assert_eq!(extract_nmcli_added_uuid(""), None);
+        assert_eq!(extract_nmcli_added_uuid("   \n  "), None);
+        assert_eq!(
+            extract_nmcli_added_uuid("Error: Connection 'Cafe (a-b)' could not be added."),
+            None
+        );
+        assert_eq!(
+            extract_nmcli_added_uuid("Connection 'HomeWiFi' (not-a-uuid!) successfully added."),
+            None
+        );
     }
 }

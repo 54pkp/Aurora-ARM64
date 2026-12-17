@@ -786,6 +786,26 @@ fn resolve_qam_horizontal_nav(
     }
 }
 
+fn qam_drawer_skip(
+    id: Id,
+    decky_subpage: bool,
+    steam_skin: bool,
+    prev_focus: Option<Id>,
+    available_tab: Id,
+) -> bool {
+    if decky_subpage {
+        is_qa_tab(id) || id == qa_id("close")
+    } else if steam_skin {
+        if prev_focus.is_some_and(is_qa_tab) {
+            !is_qa_tab(id)
+        } else {
+            is_qa_tab(id)
+        }
+    } else {
+        is_qa_tab(id) && id != available_tab
+    }
+}
+
 fn initial_focus_candidates(section: Section, help_active: bool, playing: Option<AppId>) -> Vec<Id> {
     let mut ids = Vec::with_capacity(7);
     if let Some(id) = playing {
@@ -970,15 +990,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         ui,
         nav,
         active && input.press,
-        |id| {
-            if decky_subpage {
-                is_qa_tab(id) || id == qa_id("close")
-            } else if steam_skin {
-                is_qa_tab(id)
-            } else {
-                is_qa_tab(id) && id != available_tab
-            }
-        },
+        |id| qam_drawer_skip(id, decky_subpage, steam_skin, prev_focus, available_tab),
         false,
     );
     if let Some(target) = direct_rail_target {
@@ -3617,4 +3629,137 @@ fn steam_drawer_theme_overrides_light_theme_tokens_without_mutating_base() {
     assert_eq!(themed.text, palette.text_primary);
     assert_eq!(themed.text_dim, palette.text_secondary);
     assert_eq!(themed.text_faint, palette.text_section);
+}
+
+#[cfg(test)]
+#[test]
+fn p1_04_steam_qam_right_rail_vertical_nav_and_content_return() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(440.0, 720.0));
+    let close_id = qa_id("close");
+    let content_top = qa_id("row-wifi");
+    let content_bottom = qa_id("row-bluetooth");
+    let rail_tabs = [
+        SteamRailTab::Notifications.tab_id(),
+        SteamRailTab::Friends.tab_id(),
+        SteamRailTab::Settings.tab_id(),
+        SteamRailTab::Performance.tab_id(),
+        SteamRailTab::Help.tab_id(),
+    ];
+    let active_tab = SteamRailTab::Settings.tab_id();
+
+    let mut focus = Focus::default();
+    let step_frame = |focus: &mut Focus, dir: Option<Dir>, include_content: bool| -> Option<Id> {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                let prev_focus = focus.current;
+                let prev_is_steppable = prev_focus.is_some_and(|id| focus.was_steppable(id));
+                let available_tab = prev_focus
+                    .filter(|id| is_qa_tab(*id))
+                    .unwrap_or(active_tab);
+                let (nav, _horizontal, direct_rail_target) = resolve_qam_horizontal_nav(
+                    true,
+                    dir,
+                    prev_focus,
+                    prev_is_steppable,
+                    active_tab,
+                );
+                focus.begin_drawer(
+                    ui,
+                    nav,
+                    false,
+                    |id| qam_drawer_skip(id, false, true, prev_focus, available_tab),
+                    false,
+                );
+                if let Some(target) = direct_rail_target {
+                    focus.current = Some(target);
+                    focus.by_pointer = false;
+                    focus.moved = true;
+                } else if nav == Some(Dir::Left)
+                    && prev_focus.is_some_and(is_qa_tab)
+                    && focus.current == prev_focus
+                {
+                    focus.current = Some(close_id);
+                    focus.by_pointer = false;
+                    focus.moved = true;
+                }
+
+                // Register right-rail tabs first (matching draw_steam_header_and_rail order)
+                // followed by content pane controls.
+                for (idx, tab_id) in rail_tabs.iter().enumerate() {
+                    focus.item(
+                        ui,
+                        *tab_id,
+                        Rect::from_min_size(pos2(380.0, 64.0 + idx as f32 * 56.0), vec2(48.0, 48.0)),
+                        screen,
+                        Place::Bar,
+                    );
+                }
+                if include_content {
+                    focus.item(
+                        ui,
+                        content_top,
+                        Rect::from_min_size(pos2(16.0, 80.0), vec2(320.0, 48.0)),
+                        screen,
+                        Place::Page,
+                    );
+                    focus.item(
+                        ui,
+                        content_bottom,
+                        Rect::from_min_size(pos2(16.0, 144.0), vec2(320.0, 48.0)),
+                        screen,
+                        Place::Page,
+                    );
+                }
+            },
+        );
+        out.textures_delta.clear();
+        focus.current
+    };
+
+    // Prime frame 0 to populate `focus.last`, then frame 1 selects initial content focus (never rail).
+    step_frame(&mut focus, None, true);
+    assert_eq!(
+        step_frame(&mut focus, None, true),
+        Some(content_top),
+        "initial Steam QAM focus must select content pane, never right rail"
+    );
+
+    // D-pad Right on non-steppable content row moves to active right-rail tab.
+    assert_eq!(step_frame(&mut focus, Some(Dir::Right), true), Some(active_tab));
+
+    // D-pad Down/Up on right rail must step strictly between rail icons without ejecting to content.
+    assert_eq!(
+        step_frame(&mut focus, Some(Dir::Down), true),
+        Some(SteamRailTab::Performance.tab_id())
+    );
+    assert_eq!(
+        step_frame(&mut focus, Some(Dir::Down), true),
+        Some(SteamRailTab::Help.tab_id())
+    );
+    assert_eq!(
+        step_frame(&mut focus, Some(Dir::Up), true),
+        Some(SteamRailTab::Performance.tab_id())
+    );
+    assert_eq!(
+        step_frame(&mut focus, Some(Dir::Up), true),
+        Some(SteamRailTab::Settings.tab_id())
+    );
+
+    // D-pad Left from right rail returns cleanly to content pane.
+    let returned = step_frame(&mut focus, Some(Dir::Left), true);
+    assert!(
+        returned == Some(content_top) || returned == Some(content_bottom),
+        "D-pad Left from rail must return to content pane, got {returned:?}"
+    );
+
+    // On an empty tab (no content items), D-pad Left from rail falls back to qa_id("close").
+    focus.current = Some(active_tab);
+    step_frame(&mut focus, None, false);
+    assert_eq!(step_frame(&mut focus, Some(Dir::Left), false), Some(close_id));
 }

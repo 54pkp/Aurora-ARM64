@@ -10,9 +10,9 @@ use super::super::audio_mixer::{
 use super::super::net_diag::{
     self, WifiSecurity, build_nmcli_add_profile_args, build_nmcli_connect_open_args,
     build_nmcli_delete_uuid_args, build_nmcli_disconnect_device_args, build_nmcli_saved_wifi_args,
-    build_nmcli_up_uuid_args, build_nmcli_wifi_scan_args, format_nmcli_passwd_file,
-    is_valid_nmcli_uuid, parse_nmcli_device_detail, parse_nmcli_saved_wifi, parse_nmcli_wifi_scan,
-    validate_wifi_ssid,
+    build_nmcli_up_uuid_args, build_nmcli_wifi_scan_args, extract_nmcli_added_uuid,
+    format_nmcli_passwd_file, parse_nmcli_device_detail, parse_nmcli_saved_wifi,
+    parse_nmcli_wifi_scan, validate_wifi_ssid,
 };
 use super::super::telemetry::{self, Health};
 use std::path::{Path, PathBuf};
@@ -864,12 +864,8 @@ impl<E: Executor> Host<E> {
             .exec
             .command("/usr/bin/nmcli", &add_refs)
             .ok_or("Failed to create Wi-Fi profile")?;
-        let uuid = added
-            .lines()
-            .map(str::trim)
-            .find(|line| is_valid_nmcli_uuid(line))
-            .ok_or("NetworkManager did not return a valid profile UUID")?
-            .to_owned();
+        let uuid = extract_nmcli_added_uuid(&added)
+            .ok_or("NetworkManager did not return a valid profile UUID")?;
 
         let pf_path = match &passwd_file {
             Some(pf) => Some(pf.path_str().ok_or("Invalid passwd-file path")?),
