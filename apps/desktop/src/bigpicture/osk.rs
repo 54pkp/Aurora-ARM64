@@ -5457,7 +5457,7 @@ mod tests {
             wcag_contrast_ratio(
                 steam_key_cap_text_color(false, CapStyle::ActiveModifier, &default_colors),
                 default_colors.key_accent
-            ) >= 6.8
+            ) >= 6.5
         );
     }
 

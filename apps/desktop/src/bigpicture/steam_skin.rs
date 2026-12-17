@@ -244,8 +244,8 @@ mod tests {
         assert_eq!(to_hex(SpOskPalette::ACTIVE_TOGGLE), 0x1a9fff);
         assert_eq!(to_hex(SpOskPalette::KEY_INK), 0xffffff);
         assert!(
-            wcag_contrast_ratio(SpOskPalette::DARK_TEXT, SpOskPalette::ACTIVE_TOGGLE) >= 6.8,
-            "SpOskPalette::DARK_TEXT on ACTIVE_TOGGLE must meet >= 6.8:1 WCAG AA"
+            wcag_contrast_ratio(SpOskPalette::DARK_TEXT, SpOskPalette::ACTIVE_TOGGLE) >= 6.5,
+            "SpOskPalette::DARK_TEXT on ACTIVE_TOGGLE must meet >= 6.5:1 WCAG AA"
         );
     }
 

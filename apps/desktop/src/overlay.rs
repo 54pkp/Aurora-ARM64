@@ -4517,8 +4517,8 @@ fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
     })
 }
 
-fn is_steam_skin(app: &SteamApp, ctx: &egui::Context) -> bool {
-    app.bigpicture.is_steam_skin() || is_steam_skin_ctx(ctx)
+fn is_steam_skin(app: &SteamApp, _ctx: &egui::Context) -> bool {
+    app.bigpicture.is_steam_skin()
 }
 
 fn sync_overlay_active_skin_ctx(ctx: &egui::Context, steam_skin: bool) {

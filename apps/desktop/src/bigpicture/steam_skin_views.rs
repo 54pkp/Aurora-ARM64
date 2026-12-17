@@ -1743,10 +1743,10 @@ mod tests {
         }
         assert_pairwise_non_overlapping(&top_level);
 
-        // Verify bucket labels match required Chinese headings.
-        assert_eq!(DownloadQueueBucket::UpNext.label(), "接下来");
-        assert_eq!(DownloadQueueBucket::Scheduled.label(), "计划中");
-        assert_eq!(DownloadQueueBucket::Completed.label(), "已完成");
+        // Verify bucket labels match localized headings.
+        assert_eq!(DownloadQueueBucket::UpNext.label(), i18n::t!("Up next"));
+        assert_eq!(DownloadQueueBucket::Scheduled.label(), i18n::t!("Scheduled"));
+        assert_eq!(DownloadQueueBucket::Completed.label(), i18n::t!("Completed"));
     }
 
     #[test]
