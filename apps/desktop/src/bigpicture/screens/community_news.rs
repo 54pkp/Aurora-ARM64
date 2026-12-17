@@ -1,6 +1,7 @@
 //! Controller reader for Steam Community game news. The library's What's
 //! New shelf uses a different data source and its indices are not news IDs.
 use super::*;
+use super::super::steam_skin::SpPalette;
 use crate::builtin::hub::rich::{self, Block};
 use client::hub::News;
 use egui::{Stroke, StrokeKind};
@@ -268,6 +269,32 @@ fn items(list: &[News]) -> impl Iterator<Item = (u64, &News)> {
     })
 }
 
+fn steam_row_colors(focused: bool) -> (Color32, Color32, Color32, Color32, Color32) {
+    if focused {
+        (
+            SpPalette::FOCUS_BG,
+            SpPalette::FOCUS_INK,
+            SpPalette::GREYNEUTRAL_6,
+            SpPalette::FOCUS_BG,
+            SpPalette::FOCUS_INK,
+        )
+    } else {
+        (
+            SpPalette::GREYNEUTRAL_6,
+            SpPalette::HIGH_EMPHASIS,
+            SpPalette::GREYNEUTRAL_11,
+            SpPalette::GREYNEUTRAL_8,
+            SpPalette::BLUE_8,
+        )
+    }
+}
+
+fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: bool) {
+    if steam_skin && focused {
+        bp.focus.hide_ring();
+    }
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, view: View) -> f32 {
     if f.app.demo || f.app.exiting || bp.in_game() || f.app.state.playing.is_some()
         || super::super::identity::viewer(&f.app.state) != Some(owner)
@@ -292,12 +319,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     session.sync_active_app(owner, active_app);
 
     let s = f.s;
+    super::paint_steam_viewport_bg(ui, f, top);
     let steam_skin = super::is_steam_skin(ui.ctx());
     let (c_text, c_dim) = if steam_skin {
-        (
-            super::super::steam_skin::SpPalette::HIGH_EMPHASIS,
-            super::super::steam_skin::SpPalette::GREYNEUTRAL_12,
-        )
+        (SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_12)
     } else {
         (f.t.text, f.t.text_dim)
     };
@@ -419,23 +444,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let hit = if f.is_steam_skin() {
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+            suppress_outer_ring_if_steam(bp, true, hit.focused);
             let p = ui.painter();
             let r = paint::radius(4.0 * s);
-            let (fill, ink, sub_ink, border) = if hit.focused {
-                (
-                    Color32::WHITE,
-                    Color32::from_rgb(0x0e, 0x14, 0x1b),
-                    Color32::from_rgb(0x23, 0x26, 0x2e),
-                    Color32::WHITE,
-                )
-            } else {
-                (
-                    Color32::from_rgb(0x23, 0x26, 0x2e),
-                    Color32::from_rgb(0xdc, 0xde, 0xdf),
-                    Color32::from_rgb(0x8b, 0x92, 0x9a),
-                    Color32::from_rgb(0x3d, 0x44, 0x50),
-                )
-            };
+            let (fill, ink, sub_ink, border, icon_color) = steam_row_colors(hit.focused);
             p.rect_filled(rect, r, fill);
             p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
             let cy = rect.center().y;
@@ -445,7 +457,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 Align2::LEFT_CENTER,
                 icons::NOTE,
                 w::font(19.0 * s),
-                if hit.focused { ink } else { Color32::from_rgb(0x1a, 0x9f, 0xff) },
+                icon_color,
             );
             let val_w = if value.is_empty() {
                 0.0
@@ -767,5 +779,62 @@ mod tests {
         assert_eq!(resolve_post_focus(7, 15, &[], anchor), None);
         assert_eq!(resolve_post_focus(8, 15, &[10, 30], anchor), None);
         assert_eq!(sanitize_title(" \u{202e}Game\n\t "), "Game");
+    }
+
+    #[test]
+    fn steam_skin_community_news_row_uses_sp_palette_and_suppresses_outer_ring_only_in_steam_skin() {
+        assert_eq!(
+            steam_row_colors(true),
+            (
+                SpPalette::FOCUS_BG,
+                SpPalette::FOCUS_INK,
+                SpPalette::GREYNEUTRAL_6,
+                SpPalette::FOCUS_BG,
+                SpPalette::FOCUS_INK,
+            )
+        );
+        assert_eq!(
+            steam_row_colors(false),
+            (
+                SpPalette::GREYNEUTRAL_6,
+                SpPalette::HIGH_EMPHASIS,
+                SpPalette::GREYNEUTRAL_11,
+                SpPalette::GREYNEUTRAL_8,
+                SpPalette::BLUE_8,
+            )
+        );
+
+        let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
+            let ctx = egui::Context::default();
+            if steam_skin {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        Id::unique("aurora_active_skin"),
+                        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+                    );
+                });
+            }
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(320.0, 200.0));
+            let id = Id::unique("community-news-row-ring-test");
+            let bounds = Rect::from_min_size(pos2(16.0, 40.0), vec2(280.0, 56.0));
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(id);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let hit = bp.focus.item(ui, id, bounds, screen, Place::Page);
+                suppress_outer_ring_if_steam(&mut bp, steam_skin, hit.focused && focused_target);
+                bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 8.0, screen);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+                .count()
+        };
+
+        assert_eq!(count_ring_shapes(true, true), 0);
+        assert!(count_ring_shapes(false, true) > 0);
+        assert!(count_ring_shapes(true, false) > 0);
     }
 }

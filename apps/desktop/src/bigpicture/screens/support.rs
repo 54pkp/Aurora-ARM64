@@ -1,5 +1,6 @@
 //! Read-only game and account help. Never load tickets or enter the profile editor.
 use super::*;
+use super::super::steam_skin::SpPalette;
 use egui::{Stroke, StrokeKind};
 use model::{InstallState, SteamId, Visibility};
 
@@ -94,6 +95,32 @@ fn restore_focus_after_consent(bp: &mut BigPicture, scope: (SteamId, Option<AppI
     bp.focus.by_pointer = false;
 }
 
+fn steam_row_colors(focused: bool) -> (Color32, Color32, Color32, Color32, Color32) {
+    if focused {
+        (
+            SpPalette::FOCUS_BG,
+            SpPalette::FOCUS_INK,
+            SpPalette::GREYNEUTRAL_6,
+            SpPalette::FOCUS_BG,
+            SpPalette::FOCUS_INK,
+        )
+    } else {
+        (
+            SpPalette::GREYNEUTRAL_6,
+            SpPalette::HIGH_EMPHASIS,
+            SpPalette::GREYNEUTRAL_11,
+            SpPalette::GREYNEUTRAL_8,
+            SpPalette::BLUE_8,
+        )
+    }
+}
+
+fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: bool) {
+    if steam_skin && focused {
+        bp.focus.hide_ring();
+    }
+}
+
 fn support_row(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -109,23 +136,10 @@ fn support_row(
     }
     let s = f.s;
     let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+    suppress_outer_ring_if_steam(bp, true, hit.focused);
     let p = ui.painter();
     let r = paint::radius(4.0 * s);
-    let (fill, ink, sub_ink, border) = if hit.focused {
-        (
-            Color32::WHITE,
-            Color32::from_rgb(0x0e, 0x14, 0x1b),
-            Color32::from_rgb(0x23, 0x26, 0x2e),
-            Color32::WHITE,
-        )
-    } else {
-        (
-            Color32::from_rgb(0x23, 0x26, 0x2e),
-            Color32::from_rgb(0xdc, 0xde, 0xdf),
-            Color32::from_rgb(0x8b, 0x92, 0x9a),
-            Color32::from_rgb(0x3d, 0x44, 0x50),
-        )
-    };
+    let (fill, ink, sub_ink, border, icon_color) = steam_row_colors(hit.focused);
     p.rect_filled(rect, r, fill);
     p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
     let cy = rect.center().y;
@@ -135,7 +149,7 @@ fn support_row(
         Align2::LEFT_CENTER,
         icon,
         w::font(19.0 * s),
-        if hit.focused { ink } else { Color32::from_rgb(0x1a, 0x9f, 0xff) },
+        icon_color,
     );
     let badge_w = if badge.is_empty() {
         0.0
@@ -181,6 +195,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         bp.back(f.now);
         return 0.0;
     }
+    super::paint_steam_viewport_bg(ui, f, top);
     let online = state.online();
     let page_active = !f.app.exiting
         && bp.active
@@ -206,7 +221,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
     let line = |y: &mut f32, text: &str| {
         let color = if f.is_steam_skin() {
-            Color32::from_rgb(0xdc, 0xde, 0xdf)
+            SpPalette::GREYNEUTRAL_12
         } else {
             f.t.text
         };
@@ -494,5 +509,62 @@ mod tests {
         restore_focus_after_consent(&mut bp, (7, Some(42)));
         assert_eq!(bp.focus.current, Some(support_key((7, Some(42)), "request")));
         assert!(!bp.focus.by_pointer);
+    }
+
+    #[test]
+    fn steam_skin_support_row_uses_sp_palette_and_suppresses_outer_ring_only_in_steam_skin() {
+        assert_eq!(
+            steam_row_colors(true),
+            (
+                SpPalette::FOCUS_BG,
+                SpPalette::FOCUS_INK,
+                SpPalette::GREYNEUTRAL_6,
+                SpPalette::FOCUS_BG,
+                SpPalette::FOCUS_INK,
+            )
+        );
+        assert_eq!(
+            steam_row_colors(false),
+            (
+                SpPalette::GREYNEUTRAL_6,
+                SpPalette::HIGH_EMPHASIS,
+                SpPalette::GREYNEUTRAL_11,
+                SpPalette::GREYNEUTRAL_8,
+                SpPalette::BLUE_8,
+            )
+        );
+
+        let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
+            let ctx = egui::Context::default();
+            if steam_skin {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        Id::unique("aurora_active_skin"),
+                        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+                    );
+                });
+            }
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(320.0, 200.0));
+            let id = Id::unique("support-row-ring-test");
+            let bounds = Rect::from_min_size(pos2(16.0, 40.0), vec2(280.0, 56.0));
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(id);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let hit = bp.focus.item(ui, id, bounds, screen, Place::Page);
+                suppress_outer_ring_if_steam(&mut bp, steam_skin, hit.focused && focused_target);
+                bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 8.0, screen);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+                .count()
+        };
+
+        assert_eq!(count_ring_shapes(true, true), 0);
+        assert!(count_ring_shapes(false, true) > 0);
+        assert!(count_ring_shapes(true, false) > 0);
     }
 }

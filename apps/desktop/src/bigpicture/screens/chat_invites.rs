@@ -1,6 +1,7 @@
 //! Render structured game invites, including invitations without a text body.
 //! Only navigate locally. The existing friend page owns explicit join actions.
 use super::{AppId, BigPicture, ChatTarget, Frame, Id, Page, Ui, compact_row, icons};
+use crate::bigpicture::steam_skin::SpPalette;
 use egui::{Rect, pos2, vec2};
 use i18n::t;
 use model::{GameInvite, InstallState, PersonaState, Relationship, SteamId};
@@ -360,6 +361,40 @@ pub(super) fn returned_to_history(bp: &mut BigPicture, ui: &Ui) {
     }
 }
 
+fn steam_invite_row_colors(
+    focused: bool,
+    glow: f32,
+    accent: egui::Color32,
+) -> (egui::Color32, egui::Color32, egui::Color32, egui::Color32, egui::Color32) {
+    if focused {
+        (
+            SpPalette::FOCUS_BG,
+            SpPalette::FOCUS_INK,
+            SpPalette::FOCUS_INK,
+            SpPalette::FOCUS_INK,
+            SpPalette::FOCUS_BG,
+        )
+    } else {
+        (
+            super::w::mix(
+                super::chat_history::STEAM_ROSTER_BG,
+                super::chat_history::STEAM_BUBBLE_INCOMING,
+                glow,
+            ),
+            SpPalette::HIGH_EMPHASIS,
+            accent,
+            accent,
+            SpPalette::GREYNEUTRAL_8,
+        )
+    }
+}
+
+fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: bool) {
+    if steam_skin && focused {
+        bp.focus.hide_ring();
+    }
+}
+
 // Between the input and history so a single Up reaches the row even in a long chat.
 pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarget, area: &mut Rect) -> bool {
     let s = f.s;
@@ -435,34 +470,18 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
                                value: &str,
                                accent_bar: Option<egui::Color32>| {
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::Place::Page);
+            suppress_outer_ring_if_steam(bp, true, hit.focused);
             let p = ui.painter();
             let rad = super::paint::radius(4.0 * s);
-            let (fill, text_col, val_col, icon_col) = if hit.focused {
-                (
-                    egui::Color32::WHITE,
-                    egui::Color32::from_rgb(0x0E, 0x14, 0x1B),
-                    egui::Color32::from_rgb(0x0E, 0x14, 0x1B),
-                    egui::Color32::from_rgb(0x0E, 0x14, 0x1B),
-                )
-            } else {
-                (
-                    super::w::mix(
-                        super::chat_history::STEAM_ROSTER_BG,
-                        super::chat_history::STEAM_BUBBLE_INCOMING,
-                        hit.glow,
-                    ),
-                    egui::Color32::from_rgb(0xF3, 0xF6, 0xFA),
-                    accent,
-                    accent,
-                )
-            };
+            let (fill, text_col, val_col, icon_col, border_col) =
+                steam_invite_row_colors(hit.focused, hit.glow, accent);
             p.rect_filled(rect, rad, fill);
             p.rect_stroke(
                 rect,
                 rad,
                 egui::Stroke::new(
                     if hit.focused { 2.0 * s } else { 1.0 },
-                    if hit.focused { egui::Color32::WHITE } else { super::chat_history::STEAM_BORDER_SUBTLE },
+                    border_col,
                 ),
                 egui::StrokeKind::Inside,
             );
@@ -481,9 +500,6 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             super::paint::line(p, pos2(text_x, rect.center().y), egui::Align2::LEFT_CENTER, label, super::w::font_semibold(20.0 * s), text_col, label_w);
             if !value.is_empty() {
                 super::paint::line(p, pos2(rect.right() - 18.0 * s, rect.center().y), egui::Align2::RIGHT_CENTER, value, super::w::font_semibold(19.0 * s), val_col, val_w);
-            }
-            if hit.focused {
-                bp.focus.ring_around(rect, 4.0 * s);
             }
             hit
         };
@@ -979,5 +995,62 @@ mod tests {
         assert!(!hidden.contains("Join me now!"));
         assert!(!hidden.contains("+connect_lobby"));
         assert!(!hidden.is_empty());
+    }
+
+    #[test]
+    fn steam_skin_chat_invite_row_uses_sp_palette_and_suppresses_outer_ring_only_in_steam_skin() {
+        assert_eq!(
+            steam_invite_row_colors(true, 0.0, SpPalette::BLUE_8),
+            (
+                SpPalette::FOCUS_BG,
+                SpPalette::FOCUS_INK,
+                SpPalette::FOCUS_INK,
+                SpPalette::FOCUS_INK,
+                SpPalette::FOCUS_BG,
+            )
+        );
+        assert_eq!(
+            steam_invite_row_colors(false, 0.0, SpPalette::BLUE_8),
+            (
+                super::super::chat_history::STEAM_ROSTER_BG,
+                SpPalette::HIGH_EMPHASIS,
+                SpPalette::BLUE_8,
+                SpPalette::BLUE_8,
+                SpPalette::GREYNEUTRAL_8,
+            )
+        );
+
+        let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
+            let ctx = egui::Context::default();
+            if steam_skin {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        Id::unique("aurora_active_skin"),
+                        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+                    );
+                });
+            }
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(320.0, 200.0));
+            let id = Id::unique("chat-invite-row-ring-test");
+            let bounds = Rect::from_min_size(pos2(16.0, 40.0), vec2(280.0, 62.0));
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(id);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let hit = bp.focus.item(ui, id, bounds, screen, super::super::Place::Page);
+                suppress_outer_ring_if_steam(&mut bp, steam_skin, hit.focused && focused_target);
+                bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 8.0, screen);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+                .count()
+        };
+
+        assert_eq!(count_ring_shapes(true, true), 0);
+        assert!(count_ring_shapes(false, true) > 0);
+        assert!(count_ring_shapes(true, false) > 0);
     }
 }
