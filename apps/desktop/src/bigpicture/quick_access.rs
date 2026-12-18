@@ -8,7 +8,7 @@ use super::menu::{
 };
 use super::nav_sound::{self, Cue};
 use super::steam_skin_panels::{self, SteamSkinPalette};
-use super::steam_ui::primitives;
+use super::steam_ui::{primitives, qam::rail};
 use super::color_pass::{
     ColorPreset, DISPLAY_TEMP_STEPS_K, DisplayColorEngine, VIBRANCY_MAX, VIBRANCY_MIN,
 };
@@ -746,64 +746,37 @@ fn steam_drawer_theme(base: &Theme, palette: &SteamSkinPalette) -> Theme {
     t
 }
 
-/// Resolve horizontal D-pad routing for Quick Access:
-/// - In `AuroraDefault`: preserves legacy slider/choice stepping (`(None, ±1, None)`).
-/// - In `SteamGameMode`:
-///   - On a right-rail tab (`is_qa_tab`): `Dir::Left` navigates back to the content pane; `Dir::Right` stays on rail.
-///   - On a steppable control (slider / stepped choice): `Dir::Left`/`Dir::Right` steps the value (`(None, ±1, None)`).
-///   - On any non-steppable row (button, toggle, header, close): `Dir::Right` moves directly to `active_steam_tab_id`.
-fn resolve_qam_horizontal_nav(
+/// Begin the production QAM focus frame. The legacy horizontal drawer keeps
+/// its previous step semantics; only Steam uses the inner-left rail.
+fn begin_quick_access_focus(
+    ui: &Ui,
+    focus: &mut Focus,
     steam_skin: bool,
-    dir: Option<Dir>,
-    prev_focus: Option<Id>,
-    prev_is_steppable: bool,
-    active_steam_tab_id: Id,
-) -> (Option<Dir>, i32, Option<Id>) {
-    if !steam_skin {
-        return match dir {
-            Some(Dir::Left) => (None, -1, None),
-            Some(Dir::Right) => (None, 1, None),
-            other => (other, 0, None),
-        };
+    input: rail::RailInput<'_>,
+) -> (Option<Id>, Step) {
+    if steam_skin {
+        let frame = rail::begin_focus(ui, focus, input);
+        return (frame.previous_focus, Step { item: frame.step.0, delta: frame.step.1 });
     }
-    if prev_focus.is_some_and(is_qa_tab) {
-        return match dir {
-            Some(Dir::Left) => (Some(Dir::Left), 0, None),
-            Some(Dir::Right) => (None, 0, None),
-            other => (other, 0, None),
-        };
-    }
-    if prev_is_steppable {
-        return match dir {
-            Some(Dir::Left) => (None, -1, None),
-            Some(Dir::Right) => (None, 1, None),
-            other => (other, 0, None),
-        };
-    }
-    match dir {
-        Some(Dir::Right) => (None, 0, Some(active_steam_tab_id)),
-        other => (other, 0, None),
-    }
-}
-
-fn qam_drawer_skip(
-    id: Id,
-    decky_subpage: bool,
-    steam_skin: bool,
-    prev_focus: Option<Id>,
-    available_tab: Id,
-) -> bool {
-    if decky_subpage {
-        is_qa_tab(id) || id == qa_id("close")
-    } else if steam_skin {
-        if prev_focus.is_some_and(is_qa_tab) {
-            !is_qa_tab(id)
+    let previous = focus.current;
+    let available = previous.filter(|id| is_qa_tab(*id)).unwrap_or(input.active_tab);
+    let (nav, delta) = match input.dir.filter(|_| input.active) {
+        Some(Dir::Left) => (None, -1),
+        Some(Dir::Right) => (None, 1),
+        other => (other, 0),
+    };
+    let step = Step {
+        item: previous.filter(|_| focus.current_place() == Some(Place::Page)),
+        delta,
+    };
+    focus.begin_drawer(ui, nav, input.active && input.pressed, |id| {
+        if input.decky_subpage {
+            is_qa_tab(id) || id == qa_id("close")
         } else {
-            is_qa_tab(id)
+            is_qa_tab(id) && id != available
         }
-    } else {
-        is_qa_tab(id) && id != available_tab
-    }
+    }, false);
+    (previous, step)
 }
 
 fn initial_focus_candidates(section: Section, help_active: bool, playing: Option<AppId>) -> Vec<Id> {
@@ -874,44 +847,36 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     let palette = SteamSkinPalette::steam_deck_dark();
     let theme = if steam_skin { steam_drawer_theme(&base_theme, &palette) } else { base_theme };
-    let width = if steam_skin {
-        (steam_skin_panels::QAM_TOTAL_WIDTH * s).min(screen.width() * 0.90)
-    } else {
-        (660.0 * s).min(screen.width() * 0.90)
-    };
-    if bp.surface == super::PictureSurface::Drawer
+    let drawer_surface = bp.surface == super::PictureSurface::Drawer;
+    let steam_layout = steam_skin.then(|| rail::compute_qam_layout(screen, s, e, drawer_surface));
+    let width = steam_layout.map_or_else(|| (660.0 * s).min(screen.width() * 0.90), |l| l.panel_rect.width());
+    if drawer_surface
         && super::menu::retracted(drawer.closing.is_some(), e, width, ui.ctx().pixels_per_point())
     {
         return;
     }
-    let reserve_ingame_footer_clearance = steam_skin && bp.surface == super::PictureSurface::Drawer;
-    let (panel, outside, content_pane, rail_rect) = if steam_skin {
-        let panel = Rect::from_min_size(pos2(screen.right() - width * e, screen.top()), vec2(width, screen.height()));
-        let outside_rect = Rect::from_min_max(screen.min, pos2(panel.left(), screen.bottom()));
-        let rail_w = (steam_skin_panels::QAM_RAIL_WIDTH * s)
-            .max(paint::MIN_HIT_TARGET_PX)
-            .min(width);
-        let rail_bg = Rect::from_min_max(pos2(panel.right() - rail_w, panel.top()), panel.max);
-        let rail = qam_rail_slots_rect(panel, s, reserve_ingame_footer_clearance);
-        let pane = Rect::from_min_max(panel.min, pos2(rail_bg.left(), panel.bottom()));
-        let p = ui.painter().with_clip_rect(screen);
-        p.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(6, 10, 14, (184.0 * e) as u8));
-        paint::shadow(&p, panel, 0.0, s, e, Color32::from_black_alpha(200));
-        p.rect_filled(pane, 0.0, palette.qam_panel_bg);
-        p.rect_filled(rail_bg, 0.0, palette.qam_rail_bg);
+    let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
+        let p = ui.painter().with_clip_rect(layout.bounds);
+        p.rect_filled(layout.bounds, 0.0, Color32::from_rgba_unmultiplied(6, 10, 14, (184.0 * e) as u8));
+        paint::shadow(&p, layout.panel_rect, 0.0, s, e, Color32::from_black_alpha(200));
+        p.rect_filled(layout.content_pane, 0.0, palette.qam_panel_bg);
+        p.rect_filled(layout.rail_rect, 0.0, palette.qam_rail_bg);
         p.line_segment(
-            [pos2(rail_bg.left(), panel.top()), pos2(rail_bg.left(), rail.bottom())],
+            [pos2(layout.divider_x, layout.panel_rect.top()), pos2(layout.divider_x, layout.panel_rect.bottom())],
             Stroke::new(1.0 * s, palette.qam_rail_divider),
         );
-        let visible = panel.intersect(screen);
+        let visible = layout.panel_rect.intersect(layout.bounds);
         if visible.is_positive() {
             ui.interact(visible, Id::unique(("bp-qa", "panel")), Sense::click());
         }
-        let clicked = ui.interact(outside_rect, Id::unique(("bp-qa", "outside")), Sense::click()).clicked();
-        (panel, clicked, pane, Some(rail))
+        let outside_rect = Rect::from_min_max(layout.bounds.min, pos2(layout.panel_rect.left(), layout.bounds.bottom()))
+            .intersect(layout.bounds);
+        let clicked = outside_rect.is_positive()
+            && ui.interact(outside_rect, Id::unique(("bp-qa", "outside")), Sense::click()).clicked();
+        (layout.panel_rect, clicked, layout.content_pane)
     } else {
         let (panel, clicked) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
-        (panel, clicked, panel, None)
+        (panel, clicked, panel)
     };
     #[cfg(target_os="linux")]
     let editing = !drawer.help_active && drawer.decky.editing();
@@ -944,12 +909,12 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         (32.0 * s).min(width * 0.1)
     };
     let span = Rangef::new(content_pane.left() + pad, content_pane.right() - pad);
-    let tabs = if steam_skin {
-        Rect::from_min_size(content_pane.min, vec2(content_pane.width(), steam_skin_panels::QAM_HEADER_HEIGHT * s))
-    } else {
-        Rect::from_min_size(pos2(span.min, panel.top() + 68.0 * s), vec2(span.span(), 66.0 * s))
-    };
+    let tabs = steam_layout.map_or_else(
+        || Rect::from_min_size(pos2(span.min, panel.top() + 68.0 * s), vec2(span.span(), 66.0 * s)),
+        |layout| layout.header_rect,
+    );
     let active_rail_tabs = drawer.steam_rail_tabs();
+    let active_rail_ids: Vec<Id> = active_rail_tabs.iter().map(|tab| tab.tab_id()).collect();
     let active_steam_tab = drawer.active_steam_tab();
     let help_active = drawer.help_active;
     let active_section = drawer.section;
@@ -971,60 +936,35 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         section.focus.current = Some(target);
         section.focus.by_pointer = false;
     }
-    let prev_focus = section.focus.current;
-    let prev_is_steppable = prev_focus.is_some_and(|id| section.focus.was_steppable(id));
-    let available_tab = prev_focus
-        .filter(|id| is_qa_tab(*id))
-        .unwrap_or_else(|| if steam_skin { active_steam_tab.tab_id() } else { qa_tab_id(active_section) });
-    let (nav, horizontal, direct_rail_target) = resolve_qam_horizontal_nav(
-        steam_skin && !decky_subpage,
-        input.dir.filter(|_| active),
-        prev_focus,
-        prev_is_steppable,
-        active_steam_tab.tab_id(),
-    );
-    let step = Step {
-        item: prev_focus.filter(|_| section.focus.current_place() == Some(Place::Page)),
-        delta: horizontal,
-    };
-    section.focus.begin_drawer(
+    let (prev_focus, step) = begin_quick_access_focus(
         ui,
-        nav,
-        active && input.press,
-        |id| qam_drawer_skip(id, decky_subpage, steam_skin, prev_focus, available_tab),
-        false,
+        &mut section.focus,
+        steam_skin,
+        rail::RailInput {
+            visible_tabs: &active_rail_ids,
+            active_tab: if steam_skin { active_steam_tab.tab_id() } else { qa_tab_id(active_section) },
+            decky_subpage,
+            dir: input.dir,
+            pressed: input.press,
+            active,
+        },
     );
-    if let Some(target) = direct_rail_target {
-        section.focus.current = Some(target);
-        section.focus.by_pointer = false;
-        section.focus.moved = true;
-    } else if steam_skin
-        && !decky_subpage
-        && nav == Some(Dir::Left)
-        && prev_focus.is_some_and(is_qa_tab)
-        && section.focus.current.is_some_and(is_qa_tab)
-    {
-        // Empty tab fallback: move focus into the content header's Close button
-        // so D-pad Left from any right-rail tab never traps the user on the rail
-        // (including when compact chip-strip wrap lands on an adjacent rail icon).
-        section.focus.current = Some(qa_id("close"));
-        section.focus.by_pointer = false;
-        section.focus.moved = true;
-    }
-    let mut header_ui = clipped_child(ui, panel, panel.intersect(screen));
+    let outer_clip = steam_layout.map_or(screen, |l| l.bounds);
+    let mut header_ui = clipped_child(ui, panel, panel.intersect(outer_clip));
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
-    let (header_close, tab_clicked, steam_tab_clicked) = if let Some(rail) = rail_rect {
+    let (header_close, tab_clicked, steam_tab_clicked) = if let Some(layout) = steam_layout {
         let (closed, rail_click) = draw_steam_header_and_rail(
             active_rail_tabs,
             active_steam_tab,
             &mut section.focus,
             &mut header_ui,
-            f,
+            s,
             content_pane,
             tabs,
-            rail,
+            layout.rail_rect,
             active,
             &palette,
+            steam_rail_badges(&f.app.state),
         );
         (closed, None, rail_click)
     } else {
@@ -1067,22 +1007,29 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.stop.0 = None;
     }
 
-    let banner_top = qam_banner_top(tabs.bottom(), content_pane.bottom(), s, steam_skin);
+    let pane_bottom = steam_layout.map_or(content_pane.bottom(), |layout| layout.viewport.bottom());
+    let viewport_top = steam_layout.map_or(tabs.bottom(), |layout| layout.viewport.top());
+    let banner_top = qam_banner_top(viewport_top, pane_bottom, s, steam_skin);
     let banner_height = if playing.is_some() {
         208.0 * s
     } else {
         download.as_ref().map_or(0.0, |d| if d.verifying() { 82.0 * s } else { 146.0 * s })
     };
-    let pinned = banner_height > 0.0 && content_pane.bottom() - banner_top - banner_height >= 140.0 * s;
-    let footer = qam_footer_height(content_pane.bottom() - banner_top, s, reserve_ingame_footer_clearance);
+    let pinned = banner_height > 0.0 && pane_bottom - banner_top - banner_height >= 140.0 * s;
+    // Steam layout already excludes global chrome. Never subtract another
+    // footer from its body. AuroraDefault retains its 16px breathing margin.
+    let footer = if steam_skin { 0.0 } else { default_qam_footer(pane_bottom - banner_top, s) };
     let body_top = banner_top + if pinned { banner_height } else { 0.0 };
-    let viewport = Rect::from_min_max(pos2(content_pane.left(), body_top), pos2(content_pane.right(), content_pane.bottom() - footer));
-    let body_clip = viewport.intersect(screen);
+    let viewport = Rect::from_min_max(
+        pos2(content_pane.left(), body_top),
+        pos2(content_pane.right(), if steam_skin { pane_bottom.max(body_top) } else { pane_bottom - footer }),
+    );
+    let body_clip = viewport.intersect(outer_clip);
     let body_ui = clipped_child(ui, viewport, body_clip);
     let mut close = header_close;
     if pinned {
         let bounds = Rect::from_min_max(pos2(content_pane.left(), banner_top), pos2(content_pane.right(), body_top));
-        let clip = bounds.intersect(screen);
+        let clip = bounds.intersect(outer_clip);
         let banner_ui = clipped_child(ui, bounds, clip);
         let mut rows = DrawerRows {
             ui: &banner_ui,
@@ -1419,20 +1366,28 @@ fn draw_header(
     (close_hit.activated, clicked)
 }
 
+fn steam_rail_badges(state: &client::State) -> (usize, usize) {
+    let notifications = state.notifications.as_ref().map_or(0, |n| n.unread) as usize;
+    let friend_messages = state.unread.iter()
+        .filter(|(id, _)| state.friends.get(id) == Some(&model::Relationship::Friend))
+        .map(|(_, n)| n).sum::<usize>();
+    (notifications, friend_messages)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_steam_header_and_rail(
     rail_tabs: &[SteamRailTab],
     active_tab: SteamRailTab,
     focus: &mut Focus,
     ui: &mut Ui,
-    f: &Frame<'_>,
+    s: f32,
     content_pane: Rect,
     header_rect: Rect,
     rail_rect: Rect,
     active: bool,
     palette: &SteamSkinPalette,
+    badges: (usize, usize),
 ) -> (bool, Option<SteamRailTab>) {
-    let s = f.s;
     let p = ui.painter().with_clip_rect(content_pane.union(rail_rect));
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
     let pad_x = (steam_skin_panels::QAM_CONTENT_PAD_X * s).min(content_pane.width() * 0.12);
@@ -1475,28 +1430,24 @@ fn draw_steam_header_and_rail(
         Stroke::new(1.0 * s, palette.divider_hairline),
     );
 
-    let notifications = f.app.state.notifications.as_ref().map_or(0, |n| n.unread) as usize;
-    let friend_messages = f
-        .app
-        .state
-        .unread
-        .iter()
-        .filter(|(id, _)| f.app.state.friends.get(id) == Some(&model::Relationship::Friend))
-        .map(|(_, n)| n)
-        .sum::<usize>();
-
-    let slots = steam_skin_panels::compute_qam_live_rail_slots(rail_rect, rail_tabs.len(), s);
+    let (notifications, friend_messages) = badges;
+    let slots = rail::compute_qam_rail_slots(rail_rect, rail_tabs, s);
     let mut clicked = None;
-    for (&tab, slot) in rail_tabs.iter().zip(slots.iter()) {
-        let hit_rect = Rect::from_center_size(
-            slot.rect.center(),
-            vec2(
-                slot.rect.width().max(paint::MIN_HIT_TARGET_PX),
-                slot.rect.height().max(paint::MIN_HIT_TARGET_PX),
+    for rail::QamRailSlot { tab, rect } in slots {
+        // Keep the existing palette, badges and icon painter; there is one
+        // source of slot geometry. The accent faces the content pane.
+        let indicator_w = (steam_skin_panels::QAM_RAIL_INDICATOR_WIDTH * s).min(rect.width() * 0.25);
+        let inset = (rect.height() * 0.16).min(10.0 * s);
+        let slot = steam_skin_panels::QamLiveRailSlot {
+            rect,
+            indicator_rect: Rect::from_min_max(
+                pos2(rect.right() - indicator_w, rect.top() + inset),
+                pos2(rect.right(), rect.bottom() - inset),
             ),
-        )
-        .intersect(rail_rect);
-        let hit = focus.item(ui, tab.tab_id(), hit_rect, clip, Place::Bar);
+        };
+        // Short viewports shrink slots. Keep the hit rects disjoint rather
+        // than acquiring the adjacent tab's pixels to force a larger target.
+        let hit = focus.item(ui, tab.tab_id(), slot.rect, clip, Place::Bar);
         if let Some(response) = hit.response {
             response.on_hover_text(tab.title());
         }
@@ -1505,7 +1456,7 @@ fn draw_steam_header_and_rail(
         }
         steam_skin_panels::paint_qam_rail_slot(
             &p,
-            slot,
+            &slot,
             tab.icon(),
             tab == active_tab,
             hit.focused,
@@ -1964,30 +1915,8 @@ fn paint_steam_sp_slider_row(
     bar
 }
 
-fn qam_rail_slots_rect(panel: Rect, s: f32, reserve_ingame_footer_clearance: bool) -> Rect {
-    let rail_w = (steam_skin_panels::QAM_RAIL_WIDTH * s)
-        .max(paint::MIN_HIT_TARGET_PX)
-        .min(panel.width());
-    let header_h = steam_skin_panels::QAM_HEADER_HEIGHT * s;
-    let footer_h = if reserve_ingame_footer_clearance {
-        qam_footer_height((panel.height() - header_h).max(0.0), s, true)
-    } else {
-        0.0
-    };
-    Rect::from_min_max(
-        pos2(panel.right() - rail_w, panel.top()),
-        pos2(panel.right(), (panel.bottom() - footer_h).max(panel.top())),
-    )
-}
-
-fn qam_footer_height(avail_h: f32, s: f32, reserve_ingame_footer_clearance: bool) -> f32 {
-    if reserve_ingame_footer_clearance {
-        (steam_skin_panels::QAM_FOOTER_HEIGHT * s)
-            .max(40.0)
-            .min((avail_h * 0.25).max(0.0))
-    } else {
-        (16.0 * s).min((avail_h * 0.1).max(0.0))
-    }
+fn default_qam_footer(avail_h: f32, s: f32) -> f32 {
+    (16.0 * s).min((avail_h * 0.1).max(0.0))
 }
 
 fn section_caption(rows: &mut DrawerRows<'_>, steam_skin: bool, palette: &SteamSkinPalette, title: &str) {
@@ -3497,107 +3426,132 @@ fn steam_qam_banner_top_gives_12s_clearance_below_header() {
     assert_eq!(qam_banner_top(1070.0, 1080.0, s, true), 1080.0);
 }
 
+
 #[cfg(test)]
 #[test]
-fn steam_qam_footer_reserves_40px_floor_only_for_ingame_drawer_while_launcher_and_aurora_use_16px() {
-    // SteamGameMode in-game Drawer reserves >= 40px clearance above the in-game footer strip.
-    let drawer_h = qam_footer_height(600.0, 1.0, true);
-    assert!(drawer_h >= 40.0, "SteamGameMode Drawer QAM footer clearance must be >= 40px, got {drawer_h}");
-
-    // SteamGameMode Launcher (drawer_screen already stops above global footer) and AuroraDefault
-    // both use only the clean 16.0 * s scroll-breathing margin.
-    let launcher_h = qam_footer_height(600.0, 1.0, false);
-    assert!((launcher_h - 16.0).abs() < 1e-3, "Launcher / AuroraDefault QAM footer inset must stay at 16px");
-    let launcher_scaled_h = qam_footer_height(900.0, 1.5, false);
-    assert!((launcher_scaled_h - 24.0).abs() < 1e-3, "Launcher / AuroraDefault QAM footer inset must scale at 16 * s");
+fn m4_second_slice_host_right_enters_first_real_row_and_scrolls_then_left_returns() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let layout = rail::compute_qam_layout(screen, 1.0, 1.0, true);
+    let ctx = egui::Context::default();
+    let mut drawer = QuickAccess::new(1.0, Section::System);
+    drawer.steam_mode = true;
+    let active = drawer.active_steam_tab();
+    let tabs = drawer.steam_rail_tabs();
+    let ids: Vec<_> = tabs.iter().map(|tab| tab.tab_id()).collect();
+    let active_id = active.tab_id();
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let first = qa_id("quick-dnd");
+    let second = qa_id("reorder-controllers");
+    let banner_button = qa_id("test-pinned-banner");
+    let mut time = 0.0;
+    drawer.sections[Section::System.index()].focus.current = Some(active_id);
+    drawer.sections[Section::System.index()].scroll.pos = 160.0;
+    drawer.sections[Section::System.index()].scroll.target = 160.0;
+    let mut frame = |drawer: &mut QuickAccess, move_dir: Option<Dir>, with_page: bool| {
+        time += 1.0;
+        if let Some(dir) = move_dir {
+            drawer.input(&[(Press::Move(dir), false), (Press::A, false)], time);
+        }
+        let pending = std::mem::take(&mut drawer.pending);
+        let section = &mut drawer.sections[Section::System.index()];
+        let mut unexpected = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() },
+            |ui| {
+                let mut clip = clipped_child(ui, layout.panel_rect, layout.bounds);
+                begin_quick_access_focus(
+                    &clip, &mut section.focus, true,
+                    rail::RailInput { visible_tabs: &ids, active_tab: active_id, decky_subpage: false, dir: pending.dir, pressed: pending.press, active: true },
+                );
+                let (close, tab) = draw_steam_header_and_rail(
+                    tabs, active, &mut section.focus, &mut clip, 1.0,
+                    layout.content_pane, layout.header_rect, layout.rail_rect, true, &palette, (0, 0),
+                );
+                unexpected |= close || tab.is_some();
+                section.focus.item(&clip, banner_button, layout.header_rect.translate(vec2(2.0, 30.0)), layout.bounds, Place::Bar);
+                let viewport = layout.viewport;
+                if with_page {
+                    let left = viewport.left() + 16.0;
+                    let y = viewport.top() + 6.0 - section.scroll.pos;
+                    let first_row = Rect::from_min_size(pos2(left, y), vec2(255.0, 48.0));
+                    let second_row = first_row.translate(vec2(0.0, 52.0));
+                    unexpected |= section.focus.item(&clip, first, first_row, viewport, Place::Page).activated;
+                    unexpected |= section.focus.item(&clip, second, second_row, viewport, Place::Page).activated;
+                }
+                section.focus.end(&[first], active_id);
+                scroll_body(&clip, &section.focus, &mut section.scroll, viewport, 1200.0, pending.stick, true);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!unexpected, "a simultaneous A may not activate the new focus");
+    };
+    frame(&mut drawer, None, true);
+    frame(&mut drawer, Some(Dir::Right), true);
+    assert_eq!(drawer.active_focus().current, Some(first));
+    assert!(drawer.sections[Section::System.index()].scroll.target < 160.0, "scrolled-off first row is revealed");
+    frame(&mut drawer, Some(Dir::Left), true);
+    assert_eq!(drawer.active_focus().current, Some(active_id));
+    frame(&mut drawer, None, false);
+    frame(&mut drawer, Some(Dir::Right), false);
+    assert_eq!(drawer.active_focus().current, Some(active_id), "empty page cannot jump into Close or a banner");
 }
 
 #[cfg(test)]
 #[test]
-fn steam_qam_rail_clamps_above_ingame_drawer_footer_and_reaches_panel_bottom_on_launcher() {
-    for (screen_size, s) in [
-        (vec2(1280.0, 720.0), 0.67_f32),
-        (vec2(1280.0, 720.0), 1.0_f32),
-        (vec2(1920.0, 1080.0), 1.5_f32),
-    ] {
-        let panel_w = (steam_skin_panels::QAM_TOTAL_WIDTH * s).min(screen_size.x * 0.90);
-        let panel = Rect::from_min_size(pos2(screen_size.x - panel_w, 0.0), vec2(panel_w, screen_size.y));
-        let header_h = steam_skin_panels::QAM_HEADER_HEIGHT * s;
-
-        // Launcher (`reserve_ingame_footer_clearance = false`): rail reaches panel.bottom() flush
-        // above the global contextual footer, while content viewport keeps only 16.0 * s inset.
-        let launcher_footer_h = qam_footer_height((panel.height() - header_h).max(0.0), s, false);
-        assert!(
-            (launcher_footer_h - (16.0 * s).min(((panel.height() - header_h).max(0.0) * 0.1).max(0.0))).abs() < 1e-3
+fn m4_second_slice_real_rail_hover_does_not_switch_but_click_still_selects_friends() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let layout = rail::compute_qam_layout(screen, 1.0, 1.0, true);
+    let ctx = egui::Context::default();
+    let mut drawer = QuickAccess::new(1.0, Section::System);
+    drawer.steam_mode = true;
+    let current = drawer.active_steam_tab();
+    let tabs = drawer.steam_rail_tabs();
+    let selection = SteamRailTab::Friends;
+    let ids: Vec<_> = tabs.iter().map(|tab| tab.tab_id()).collect();
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let slot = rail::compute_qam_rail_slots(layout.rail_rect, tabs, 1.0)
+        .into_iter().find(|slot| slot.tab == selection).unwrap();
+    let pos = slot.rect.center();
+    let draw = |focus: &mut Focus, time: f64, events: Vec<egui::Event>| {
+        let mut chosen = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+            |ui| {
+                let mut clip = clipped_child(ui, layout.panel_rect, layout.bounds);
+                begin_quick_access_focus(&clip, focus, true, rail::RailInput {
+                    visible_tabs: &ids, active_tab: current.tab_id(), decky_subpage: false, dir: None, pressed: false, active: true,
+                });
+                (_, chosen) = draw_steam_header_and_rail(
+                    tabs, current, focus, &mut clip, 1.0, layout.content_pane, layout.header_rect, layout.rail_rect, true, &palette, (2, 3),
+                );
+                focus.end(&[current.tab_id()], current.tab_id());
+            },
         );
-        let launcher_rail = qam_rail_slots_rect(panel, s, false);
-        assert!(
-            (launcher_rail.bottom() - panel.bottom()).abs() < 1e-3,
-            "Launcher rail must reach panel.bottom() flush above global footer"
-        );
-        let launcher_slots = steam_skin_panels::compute_qam_live_rail_slots(launcher_rail, 6, s);
-        assert_eq!(launcher_slots.len(), 6);
-        for slot in &launcher_slots {
-            assert!(slot.rect.bottom() <= panel.bottom() + 1e-3);
-        }
-
-        // In-game Drawer (`reserve_ingame_footer_clearance = true`): reserves >= 40px clearance
-        // and keeps all 6 right-rail slots strictly above the in-game footer hint strip.
-        let drawer_footer_h = qam_footer_height((panel.height() - header_h).max(0.0), s, true);
-        assert!(drawer_footer_h >= 40.0);
-        let footer_top = panel.bottom() - drawer_footer_h;
-        let drawer_rail = qam_rail_slots_rect(panel, s, true);
-        assert!(drawer_rail.bottom() <= footer_top + 1e-3);
-        let drawer_slots = steam_skin_panels::compute_qam_live_rail_slots(drawer_rail, 6, s);
-        assert_eq!(drawer_slots.len(), 6);
-        for slot in &drawer_slots {
-            assert!(slot.rect.bottom() <= footer_top + 1e-3);
-        }
-    }
+        out.textures_delta.clear();
+        (chosen, ctx.read_response(selection.tab_id()))
+    };
+    assert!(draw(drawer.active_focus_mut(), 1.0, vec![egui::Event::PointerMoved(pos2(100.0, 100.0))]).0.is_none());
+    let (hover, _) = draw(drawer.active_focus_mut(), 1.8, vec![egui::Event::PointerMoved(pos)]);
+    assert!(hover.is_none());
+    assert_eq!(drawer.active_steam_tab(), current);
+    let pointer = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let (pressed, pred) = draw(drawer.active_focus_mut(), 1.84, vec![egui::Event::PointerMoved(pos), pointer(true)]);
+    assert!(pressed.is_none());
+    assert!(pred.is_some_and(|response| response.is_pointer_button_down_on()), "press is inside the real Friends slot");
+    let (clicked, released) = draw(drawer.active_focus_mut(), 1.90, vec![egui::Event::PointerMoved(pos), pointer(false)]);
+    assert!(released.is_some_and(|response| response.clicked()), "short release is a real egui click");
+    let clicked = clicked.expect("Friends activates on release");
+    assert!(clicked == selection);
+    drawer.select_steam_tab(clicked);
+    assert_eq!(drawer.section, Section::Friends);
 }
 
 #[cfg(test)]
 #[test]
-fn steam_qam_horizontal_nav_routes_non_sliders_to_rail_and_preserves_sliders() {
-    let slider_id = qa_id("volume");
-    let button_id = qa_id("settings");
-    let rail_tab = SteamRailTab::Performance.tab_id();
-
-    // SteamGameMode on steppable slider: Left/Right steps value, never leaves row.
-    assert_eq!(
-        resolve_qam_horizontal_nav(true, Some(Dir::Left), Some(slider_id), true, rail_tab),
-        (None, -1, None)
-    );
-    assert_eq!(
-        resolve_qam_horizontal_nav(true, Some(Dir::Right), Some(slider_id), true, rail_tab),
-        (None, 1, None)
-    );
-
-    // SteamGameMode on non-slider row (button/toggle/header): Right moves to active right-rail tab.
-    assert_eq!(
-        resolve_qam_horizontal_nav(true, Some(Dir::Right), Some(button_id), false, rail_tab),
-        (None, 0, Some(rail_tab))
-    );
-
-    // SteamGameMode on right-rail tab: Left navigates back into content pane, Right stays put.
-    assert_eq!(
-        resolve_qam_horizontal_nav(true, Some(Dir::Left), Some(rail_tab), false, rail_tab),
-        (Some(Dir::Left), 0, None)
-    );
-    assert_eq!(
-        resolve_qam_horizontal_nav(true, Some(Dir::Right), Some(rail_tab), false, rail_tab),
-        (None, 0, None)
-    );
-
-    // AuroraDefault preserves legacy horizontal step routing verbatim.
-    assert_eq!(
-        resolve_qam_horizontal_nav(false, Some(Dir::Left), Some(button_id), false, rail_tab),
-        (None, -1, None)
-    );
-    assert_eq!(
-        resolve_qam_horizontal_nav(false, Some(Dir::Right), Some(button_id), false, rail_tab),
-        (None, 1, None)
-    );
+fn m4_second_slice_aurora_default_retains_legacy_footer_spacing() {
+    assert_eq!(default_qam_footer(600.0, 1.0), 16.0);
+    assert_eq!(default_qam_footer(900.0, 1.5), 24.0);
+    assert_eq!(default_qam_footer(50.0, 1.0), 5.0);
 }
 
 #[cfg(test)]
@@ -3613,137 +3567,4 @@ fn steam_drawer_theme_overrides_light_theme_tokens_without_mutating_base() {
     assert_eq!(themed.text, palette.text_primary);
     assert_eq!(themed.text_dim, palette.text_secondary);
     assert_eq!(themed.text_faint, palette.text_section);
-}
-
-#[cfg(test)]
-#[test]
-fn p1_04_steam_qam_right_rail_vertical_nav_and_content_return() {
-    let ctx = egui::Context::default();
-    let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(440.0, 720.0));
-    let close_id = qa_id("close");
-    let content_top = qa_id("row-wifi");
-    let content_bottom = qa_id("row-bluetooth");
-    let rail_tabs = [
-        SteamRailTab::Notifications.tab_id(),
-        SteamRailTab::Friends.tab_id(),
-        SteamRailTab::Settings.tab_id(),
-        SteamRailTab::Performance.tab_id(),
-        SteamRailTab::Help.tab_id(),
-    ];
-    let active_tab = SteamRailTab::Settings.tab_id();
-
-    let mut focus = Focus::default();
-    let step_frame = |focus: &mut Focus, dir: Option<Dir>, include_content: bool| -> Option<Id> {
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(1.0),
-                ..Default::default()
-            },
-            |ui| {
-                let prev_focus = focus.current;
-                let prev_is_steppable = prev_focus.is_some_and(|id| focus.was_steppable(id));
-                let available_tab = prev_focus
-                    .filter(|id| is_qa_tab(*id))
-                    .unwrap_or(active_tab);
-                let (nav, _horizontal, direct_rail_target) = resolve_qam_horizontal_nav(
-                    true,
-                    dir,
-                    prev_focus,
-                    prev_is_steppable,
-                    active_tab,
-                );
-                focus.begin_drawer(
-                    ui,
-                    nav,
-                    false,
-                    |id| qam_drawer_skip(id, false, true, prev_focus, available_tab),
-                    false,
-                );
-                if let Some(target) = direct_rail_target {
-                    focus.current = Some(target);
-                    focus.by_pointer = false;
-                    focus.moved = true;
-                } else if nav == Some(Dir::Left)
-                    && prev_focus.is_some_and(is_qa_tab)
-                    && focus.current.is_some_and(is_qa_tab)
-                {
-                    focus.current = Some(close_id);
-                    focus.by_pointer = false;
-                    focus.moved = true;
-                }
-
-                // Register right-rail tabs first (matching draw_steam_header_and_rail order)
-                // followed by content pane controls.
-                for (idx, tab_id) in rail_tabs.iter().enumerate() {
-                    focus.item(
-                        ui,
-                        *tab_id,
-                        Rect::from_min_size(pos2(380.0, 64.0 + idx as f32 * 56.0), vec2(48.0, 48.0)),
-                        screen,
-                        Place::Bar,
-                    );
-                }
-                if include_content {
-                    focus.item(
-                        ui,
-                        content_top,
-                        Rect::from_min_size(pos2(16.0, 80.0), vec2(320.0, 48.0)),
-                        screen,
-                        Place::Page,
-                    );
-                    focus.item(
-                        ui,
-                        content_bottom,
-                        Rect::from_min_size(pos2(16.0, 144.0), vec2(320.0, 48.0)),
-                        screen,
-                        Place::Page,
-                    );
-                }
-            },
-        );
-        out.textures_delta.clear();
-        focus.current
-    };
-
-    // Prime frame 0 to populate `focus.last`, then frame 1 selects initial content focus (never rail).
-    step_frame(&mut focus, None, true);
-    assert_eq!(
-        step_frame(&mut focus, None, true),
-        Some(content_top),
-        "initial Steam QAM focus must select content pane, never right rail"
-    );
-
-    // D-pad Right on non-steppable content row moves to active right-rail tab.
-    assert_eq!(step_frame(&mut focus, Some(Dir::Right), true), Some(active_tab));
-
-    // D-pad Down/Up on right rail must step strictly between rail icons without ejecting to content.
-    assert_eq!(
-        step_frame(&mut focus, Some(Dir::Down), true),
-        Some(SteamRailTab::Performance.tab_id())
-    );
-    assert_eq!(
-        step_frame(&mut focus, Some(Dir::Down), true),
-        Some(SteamRailTab::Help.tab_id())
-    );
-    assert_eq!(
-        step_frame(&mut focus, Some(Dir::Up), true),
-        Some(SteamRailTab::Performance.tab_id())
-    );
-    assert_eq!(
-        step_frame(&mut focus, Some(Dir::Up), true),
-        Some(SteamRailTab::Settings.tab_id())
-    );
-
-    // D-pad Left from right rail returns cleanly to content pane.
-    let returned = step_frame(&mut focus, Some(Dir::Left), true);
-    assert!(
-        returned == Some(content_top) || returned == Some(content_bottom),
-        "D-pad Left from rail must return to content pane, got {returned:?}"
-    );
-
-    // On an empty tab (no content items), D-pad Left from rail falls back to qa_id("close").
-    focus.current = Some(active_tab);
-    step_frame(&mut focus, None, false);
-    assert_eq!(step_frame(&mut focus, Some(Dir::Left), false), Some(close_id));
 }

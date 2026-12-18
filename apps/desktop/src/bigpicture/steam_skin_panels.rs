@@ -1,24 +1,22 @@
 //! SteamOS / Steam Deck Game Mode visual geometry and `egui` painting helpers
-//! for the Right QAM Sidebar (`380px` wide = `332px` pane + `48px` icon rail).
+//! for the right-docked Quick Access Menu.
 
 use super::paint;
 use super::steam_skin::SpPalette;
-use egui::{Align2, Color32, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Color32, Painter, Rect, Stroke, StrokeKind, pos2};
+#[cfg(test)]
+use egui::vec2;
 use ui::widgets as w;
 
 // ── Reference logical dimensions (at 100% / 1.0x scale) ───────────────────────
 
-/// Total width of the right-docked Steam Deck QAM drawer (`332 + 48 = 380`).
-pub const QAM_TOTAL_WIDTH: f32 = 380.0;
 /// Width of the right-edge vertical icon tab rail.
+#[cfg(test)]
 pub const QAM_RAIL_WIDTH: f32 = 48.0;
-/// Height of the QAM header strip at the top of the control pane.
-pub const QAM_HEADER_HEIGHT: f32 = 52.0;
-/// Height of the QAM footer hint strip at the bottom of the control pane.
-pub const QAM_FOOTER_HEIGHT: f32 = 40.0;
 /// Horizontal inner padding for controls inside the QAM scrollable pane.
 pub const QAM_CONTENT_PAD_X: f32 = 16.0;
 /// Live Steam Game Mode (`sp.css` `--tab-height: 64px`) height of each vertical icon rail tab.
+#[cfg(test)]
 pub const QAM_LIVE_TAB_HEIGHT: f32 = 64.0;
 /// Width of the active-tab vertical accent indicator bar on the QAM rail.
 pub const QAM_RAIL_INDICATOR_WIDTH: f32 = 3.0;
@@ -128,6 +126,7 @@ pub struct QamLiveRailSlot {
 /// Computes `tab_count` non-overlapping `64px`-tall vertical icon rail slots
 /// inside `rail_rect`, clamping gracefully on compact viewports and guarding
 /// non-finite rects or scales.
+#[cfg(test)]
 pub fn compute_qam_live_rail_slots(rail_rect: Rect, tab_count: usize, scale: f32) -> Vec<QamLiveRailSlot> {
     if tab_count == 0 || !rect_is_finite(rail_rect) {
         return Vec::new();

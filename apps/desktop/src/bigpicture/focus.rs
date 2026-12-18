@@ -330,6 +330,13 @@ impl Focus {
         }
     }
 
+    /// First real scrollable row in the preceding drawer frame, in reading
+    /// order. Fixed rail/header/banner buttons are not page entry targets.
+    pub(super) fn first_drawer_page_item(&self) -> Option<Id> {
+        let previous = if self.paused { &self.last } else { &self.items };
+        previous.iter().find(|item| item.place == Place::Page).map(|item| item.id)
+    }
+
     pub fn exists(&self, id: Id) -> bool {
         self.items.iter().any(|i| i.id == id)
     }

@@ -283,6 +283,11 @@ impl SpMetrics {
     pub const PROPERTIES_NAV_WIDTH: f32 = 240.0;
     /// Standard `Field.Classic` flat row height (`48px`, floored at `MIN_HIT_TARGET_PX = 44px`).
     pub const FIELD_ROW_HEIGHT: f32 = 48.0;
+    /// M4 official 348px right sidebar: 48px left icon rail and 300px content.
+    pub const QAM_TOTAL_WIDTH: f32 = 348.0;
+    pub const QAM_RAIL_WIDTH: f32 = 48.0;
+    pub const QAM_HEADER_HEIGHT: f32 = 44.0;
+    pub const QAM_RAIL_TAB_HEIGHT: f32 = 64.0;
 }
 
 /// Empirical SteamOS Game Mode typography scale (logical `px` at 1.0x).
