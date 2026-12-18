@@ -33,6 +33,8 @@ use std::hash::{Hash, Hasher};
 use std::time::Duration;
 use ui::{Theme, icons, widgets as w};
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) mod app_volume_target;
 pub(crate) mod chord_bridge;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod color;
@@ -435,7 +437,10 @@ impl QuickAccess {
         #[cfg(target_os = "linux")]
         self.decky.pause_or_cancel();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        self.controls.cancel();
+        {
+            self.controls.cancel();
+            self.controls.reset_app_volume();
+        }
         self.perf_status.leave();
         if self.closing.is_none() {
             self.pending_sound = Some(Cue::Back);
@@ -560,7 +565,12 @@ impl QuickAccess {
         if self.section != section || self.help_active {
             self.leave_current_section();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if section == Section::System { self.controls.enter(); } else { self.controls.cancel(); }
+            if section == Section::System {
+                self.controls.enter();
+            } else {
+                self.controls.cancel();
+                self.controls.reset_app_volume();
+            }
             self.help_active = false;
             self.section = section;
             self.protect_decky = false;
@@ -579,7 +589,10 @@ impl QuickAccess {
         } else {
             self.leave_current_section();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            self.controls.cancel();
+            {
+                self.controls.cancel();
+                self.controls.reset_app_volume();
+            }
             self.help_active = true;
             self.protect_decky = false;
             self.pending = PendingInput::default();
@@ -985,6 +998,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     };
     let active = active && !header_close && tab_clicked.is_none() && steam_tab_clicked.is_none();
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !active || drawer.help_active || drawer.section != Section::System {
+        drawer.controls.reset_app_volume();
+    }
     let playing = f.app.state.playing;
     #[cfg(target_os = "linux")]
     super::system::panel_refresh::reconcile_active_game_refresh_background(playing);
@@ -993,6 +1010,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.last_wake_epoch = wake_epoch;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
+            drawer.controls.reset_app_volume();
             drawer.color.reset_for_wake(wake_epoch);
             if let Ok(store) = panel_refresh::PanelRefreshStore::global().lock() {
                 drawer.selected_refresh = store.effective_rate(playing);

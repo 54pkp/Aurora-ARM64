@@ -1,0 +1,957 @@
+//! QAM per-application volume. A readback is an observation, not a CAS.
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use egui::Id;
+use model::AppId;
+
+use super::super::system::audio_mixer::{
+    AppAudioStream, PulseStreamReceipt, clamp_safe_volume_ceiling, parse_pactl_list_sink_inputs,
+    set_stream_volume_clamped,
+};
+use super::{DrawerRows, Step, level, qa_id};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::bigpicture) enum StreamBackend {
+    PulseSinkInput,
+    WirePlumberNode,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture) struct Publication<'a> {
+    pub(in crate::bigpicture) backend: StreamBackend,
+    pub(in crate::bigpicture) streams: &'a [AppAudioStream],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Binding {
+    scope: Option<AppId>,
+    numeric_id: u32,
+    receipt: PulseStreamReceipt,
+    app_id: Option<AppId>,
+    app_name: String,
+    binary_name: String,
+}
+
+fn numeric_id(value: &str) -> Option<u32> {
+    (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
+}
+
+fn has_label(stream: &AppAudioStream) -> bool {
+    let label = stream.app_name.trim();
+    !label.is_empty() && label != "Unknown App" && !stream.app_name.chars().any(char::is_control)
+}
+
+// Preserve the old explicitly-labelled first app when idle. While a game is
+// running, its structured AppId is required; no fallback to another app.
+fn display(playing: Option<AppId>, latest: Publication<'_>) -> Option<&AppAudioStream> {
+    match playing {
+        Some(0) => None,
+        Some(id) => {
+            let mut matches = latest.streams.iter().filter(|s| s.app_id == Some(id));
+            matches.next().filter(|_| matches.next().is_none())
+        }
+        None => latest.streams.first().filter(|s| has_label(s)),
+    }
+}
+
+impl Binding {
+    fn row_key(&self) -> String {
+        format!(
+            "app-volume:{:?}:{}:{}:{}:{:?}:{}:{}:{}:{}",
+            self.scope,
+            self.numeric_id,
+            self.receipt.serial,
+            self.receipt.sink,
+            self.app_id,
+            self.app_name.len(),
+            self.app_name,
+            self.binary_name.len(),
+            self.binary_name,
+        )
+    }
+
+    fn row_id(&self) -> Id {
+        qa_id(&self.row_key())
+    }
+
+    fn same_owner(&self, stream: &AppAudioStream) -> bool {
+        match self.app_id {
+            Some(id) => stream.app_id == Some(id),
+            None => {
+                stream.app_id.is_none()
+                    && stream.app_name == self.app_name
+                    && stream.binary_name == self.binary_name
+            }
+        }
+    }
+
+    fn verified_stream<'a>(&self, latest: Publication<'a>) -> Option<&'a AppAudioStream> {
+        if latest.backend != StreamBackend::PulseSinkInput {
+            return None;
+        }
+        let stream = display(self.scope, latest)?;
+        if stream.stream_id != self.numeric_id.to_string()
+            || stream.pulse_receipt != Some(self.receipt)
+            || stream.app_id != self.app_id
+            || stream.app_name != self.app_name
+            || stream.binary_name != self.binary_name
+            || latest.streams.iter().filter(|s| self.same_owner(s)).count() != 1
+            || latest
+                .streams
+                .iter()
+                .filter(|s| numeric_id(&s.stream_id) == Some(self.numeric_id))
+                .count()
+                != 1
+            || latest
+                .streams
+                .iter()
+                .filter(|s| {
+                    s.pulse_receipt
+                        .is_some_and(|r| r.serial == self.receipt.serial)
+                })
+                .count()
+                != 1
+        {
+            return None;
+        }
+        Some(stream)
+    }
+}
+
+fn select(playing: Option<AppId>, latest: Publication<'_>) -> Option<Binding> {
+    let stream = display(playing, latest)?;
+    let receipt = stream.pulse_receipt?;
+    if !has_label(stream) || playing.is_some_and(|id| receipt.game != Some(id)) {
+        return None;
+    }
+    let binding = Binding {
+        scope: playing,
+        numeric_id: numeric_id(&stream.stream_id)?,
+        receipt,
+        app_id: stream.app_id,
+        app_name: stream.app_name.clone(),
+        binary_name: stream.binary_name.clone(),
+    };
+    binding.verified_stream(latest)?;
+    Some(binding)
+}
+
+#[derive(Clone, Copy)]
+enum Gesture {
+    Pad {
+        previous: Option<Id>,
+        current: Option<Id>,
+    },
+    Pointer {
+        pressed: bool,
+        down: bool,
+        released: bool,
+        captured: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::bigpicture) struct Intent {
+    binding: Binding,
+    visit: Arc<AtomicBool>,
+    volume_pct: u8,
+}
+
+impl Intent {
+    pub(in crate::bigpicture) fn authorize<'a>(
+        &self,
+        latest: Publication<'a>,
+    ) -> Option<(&'a str, u8)> {
+        if !self.visit.load(Ordering::Acquire) {
+            return None;
+        }
+        let stream = self.binding.verified_stream(latest)?;
+        Some((stream.stream_id.as_str(), self.volume_pct))
+    }
+}
+
+/// The same runner used by the live worker and by the no-I/O command sink.
+/// If Pulse is missing, changed, or fails the write, do not try wpctl with
+/// the same number. The CLI cannot make the read and write atomic.
+pub(in crate::bigpicture) fn execute_pulse(
+    intent: &Intent,
+    ceiling: u8,
+    fresh: impl Fn() -> bool,
+    mut command: impl FnMut(&str, &[&str]) -> Option<String>,
+) -> bool {
+    if !fresh() || !intent.visit.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(raw) = command("pactl", &["list", "sink-inputs"]) else {
+        return false;
+    };
+    let streams = parse_pactl_list_sink_inputs(&raw);
+    let Some((id, requested)) = intent.authorize(Publication {
+        backend: StreamBackend::PulseSinkInput,
+        streams: &streams,
+    }) else {
+        return false;
+    };
+    let Ok(cmd) =
+        set_stream_volume_clamped(id, requested.into(), clamp_safe_volume_ceiling(ceiling))
+    else {
+        return false;
+    };
+    let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
+    fresh() && intent.visit.load(Ordering::Acquire) && command(&cmd.program, &args).is_some()
+}
+
+#[derive(Default)]
+pub(super) struct Gate {
+    displayed: Option<Binding>,
+    pointer_owner: bool,
+    last_frame: Option<u64>,
+    visit: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+impl Gate {
+    pub(super) fn reset(&mut self) {
+        if let Some(visit) = self.visit.take() {
+            visit.store(false, Ordering::Release);
+        }
+        self.displayed = None;
+        self.pointer_owner = false;
+    }
+
+    fn reduce(
+        &mut self,
+        frame: u64,
+        shown: Option<&Binding>,
+        gesture: Gesture,
+        pending: bool,
+        proposed: Option<u8>,
+    ) -> Option<Intent> {
+        if self.last_frame == Some(frame) {
+            if self.displayed.as_ref() != shown {
+                self.reset();
+            }
+            return None;
+        }
+        let consecutive = self.last_frame.and_then(|p| p.checked_add(1)) == Some(frame)
+            && self.displayed.as_ref() == shown;
+        self.last_frame = Some(frame);
+        if !consecutive || shown.is_none() {
+            self.reset();
+        }
+        let shown = shown?;
+        self.displayed = Some(shown.clone());
+        let visit = self
+            .visit
+            .get_or_insert_with(|| Arc::new(AtomicBool::new(true)));
+        let directed = match gesture {
+            Gesture::Pad { previous, current } => {
+                self.pointer_owner = false;
+                let id = shown.row_id();
+                consecutive && previous == Some(id) && current == Some(id)
+            }
+            Gesture::Pointer {
+                pressed,
+                down,
+                released,
+                captured,
+            } => {
+                if pressed {
+                    self.pointer_owner = consecutive && captured;
+                }
+                let owns = self.pointer_owner && (down || released);
+                if released || !down {
+                    self.pointer_owner = false;
+                }
+                owns
+            }
+        };
+        if !directed || pending {
+            return None;
+        }
+        Some(Intent {
+            binding: shown.clone(),
+            visit: Arc::clone(visit),
+            volume_pct: proposed?.min(100),
+        })
+    }
+
+    /// Reuse exactly the existing `level` widget (not a second focus/slider
+    /// implementation). Its permissive drag calculation is only a proposal.
+    pub(super) fn draw(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        step: Step,
+        playing: Option<AppId>,
+        latest: Option<Publication<'_>>,
+        usable: bool,
+        pending: bool,
+    ) -> Option<Intent> {
+        let ctx = rows.ui.ctx().clone();
+        let frame = ctx.cumulative_frame_nr();
+        let Some(latest) = latest else {
+            self.reset();
+            return None;
+        };
+        let Some(stream) = display(playing, latest) else {
+            self.reset();
+            return None;
+        };
+        let binding = (usable && rows.active)
+            .then(|| select(playing, latest))
+            .flatten();
+        let key = binding
+            .as_ref()
+            .map_or_else(|| "app-volume-readonly".to_owned(), Binding::row_key);
+        let name = if has_label(stream) {
+            format!(
+                "{} \u{00b7} {}",
+                super::t!("Per-app volume"),
+                stream.app_name
+            )
+        } else {
+            super::t!("Per-app volume").to_owned()
+        };
+        let (pressed, down, released) = ctx.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Primary),
+                i.pointer.primary_down(),
+                i.pointer.button_released(egui::PointerButton::Primary),
+            )
+        });
+        // Pointer ownership and controller direction must not be combined.
+        // Keep capture possible while this same stream has pending readback.
+        let level_step = if pressed || down || released {
+            Step {
+                item: None,
+                delta: 0,
+            }
+        } else {
+            step
+        };
+        let proposed = level(
+            rows,
+            level_step,
+            &key,
+            super::icons::SPEAKER_HIGH,
+            &name,
+            Some(stream.volume_pct.min(100)),
+            0,
+            binding.is_some(),
+        );
+        let gesture = if pressed || down || released {
+            let captured = binding
+                .as_ref()
+                .and_then(|b| ctx.read_response(b.row_id()))
+                .is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
+            Gesture::Pointer {
+                pressed,
+                down,
+                released,
+                captured,
+            }
+        } else {
+            Gesture::Pad {
+                previous: step.item,
+                current: rows.focus.current,
+            }
+        };
+        self.reduce(frame, binding.as_ref(), gesture, pending, proposed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rangef, Rect, vec2};
+    use ui::{Theme, icons};
+
+    use super::super::super::focus::{Focus, Place};
+    use super::super::{DrawerRows, Step, level};
+    use super::*;
+
+    fn stream(id: &str, name: &str, app_id: Option<AppId>, volume: u8) -> AppAudioStream {
+        AppAudioStream {
+            stream_id: id.to_owned(),
+            app_name: name.to_owned(),
+            binary_name: format!("{name}-bin"),
+            app_id,
+            pulse_receipt: Some(PulseStreamReceipt {
+                sink: 7,
+                serial: 300 + id.parse::<u64>().unwrap(),
+                game: app_id,
+            }),
+            volume_pct: volume,
+            muted: false,
+        }
+    }
+
+    fn pulse(streams: &[AppAudioStream]) -> Publication<'_> {
+        Publication {
+            backend: StreamBackend::PulseSinkInput,
+            streams,
+        }
+    }
+
+    fn old_selector(playing: AppId, streams: &[AppAudioStream]) -> Option<&AppAudioStream> {
+        streams
+            .iter()
+            .find(|s| s.app_id == Some(playing))
+            .or_else(|| streams.first())
+    }
+
+    fn slider(
+        ctx: &egui::Context,
+        focus: &mut Focus,
+        key: &str,
+        current: u8,
+        delta: i32,
+        events: Vec<Event>,
+    ) -> (Option<u8>, bool) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let theme = Theme::default();
+        let mut result = None;
+        let _ = ctx
+            .run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if result.is_some() {
+                        return;
+                    }
+                    let previous = focus.current;
+                    focus.begin(ui, None, false);
+                    let mut rows = DrawerRows {
+                        ui,
+                        theme: &theme,
+                        focus,
+                        clip: screen,
+                        span: Rangef::new(160.0, 620.0),
+                        y: 90.0,
+                        s: 1.0,
+                        active: true,
+                        place: Place::Page,
+                        open_style: true,
+                    };
+                    let result_level = level(
+                        &mut rows,
+                        Step {
+                            item: previous,
+                            delta,
+                        },
+                        key,
+                        icons::SPEAKER_HIGH,
+                        "Per-app volume fixture",
+                        Some(current),
+                        0,
+                        true,
+                    );
+                    let captures = ctx.read_response(qa_id(key)).is_some_and(|response| {
+                        response.clicked() || response.is_pointer_button_down_on()
+                    });
+                    result = Some((result_level, captures));
+                },
+            )
+            .textures_delta
+            .clear();
+        result.expect("real QAM slider")
+    }
+
+    fn pointer(pressed: bool) -> Vec<Event> {
+        let pos = Pos2::new(538.0, 135.0);
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn draw(
+        ctx: &egui::Context,
+        focus: &mut Focus,
+        gate: &mut Gate,
+        playing: Option<AppId>,
+        latest: Publication<'_>,
+        delta: i32,
+        events: Vec<Event>,
+    ) -> Option<Intent> {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let theme = Theme::default();
+        let mut result = None;
+        let _ = ctx
+            .run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let previous = focus.current;
+                    focus.begin(ui, None, false);
+                    let mut rows = DrawerRows {
+                        ui,
+                        theme: &theme,
+                        focus,
+                        clip: screen,
+                        span: Rangef::new(160.0, 620.0),
+                        y: 90.0,
+                        s: 1.0,
+                        active: true,
+                        place: Place::Page,
+                        open_style: true,
+                    };
+                    let candidate = gate.draw(
+                        &mut rows,
+                        Step {
+                            item: previous,
+                            delta,
+                        },
+                        playing,
+                        Some(latest),
+                        true,
+                        false,
+                    );
+                    if candidate.is_some() {
+                        assert!(result.is_none(), "more than one intent in a real frame");
+                        result = candidate;
+                    }
+                },
+            )
+            .textures_delta
+            .clear();
+        result
+    }
+
+    #[test]
+    fn qam_per_app_volume_old_level_sends_game_pad_or_release_to_the_other_stream() {
+        let playing = [stream("41", "Synthetic game", Some(42), 26)];
+        let replacement = [stream("88", "Synthetic chat", None, 47)];
+        let key = "app-volume";
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        focus.current = Some(qa_id(key));
+        let original = old_selector(42, &playing).unwrap();
+        assert_eq!(original.stream_id, "41");
+        slider(&ctx, &mut focus, key, original.volume_pct, 0, vec![]);
+        let chosen = old_selector(42, &replacement).unwrap();
+        let pad = slider(&ctx, &mut focus, key, chosen.volume_pct, 1, vec![]).0;
+        assert_eq!(
+            pad.map(|pct| (chosen.stream_id.as_str(), pct)),
+            Some(("88", 52))
+        );
+
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        slider(&ctx, &mut focus, key, original.volume_pct, 0, vec![]);
+        let (_, held) = slider(&ctx, &mut focus, key, original.volume_pct, 0, pointer(true));
+        assert!(held, "real original row owns the press");
+        let (pct, clicked) = slider(&ctx, &mut focus, key, chosen.volume_pct, 0, pointer(false));
+        assert!(clicked, "same old widget ID treats release as its click");
+        assert_eq!(pct.map(|_| chosen.stream_id.as_str()), Some("88"));
+
+        focus.current = Some(qa_id("volume"));
+        assert_eq!(
+            slider(&ctx, &mut focus, "volume", 33, 1, vec![]).0,
+            Some(38)
+        );
+    }
+
+    #[test]
+    fn qam_per_app_volume_real_draw_does_not_retarget_old_pad_or_pointer() {
+        let playing = [stream("41", "Game A", Some(42), 26)];
+        let game_b = [stream("41", "Game B", Some(77), 47)];
+        let chat = [stream("88", "Synthetic Chat", None, 47)];
+        let a = select(Some(42), pulse(&playing)).unwrap();
+        let b = select(Some(77), pulse(&game_b)).unwrap();
+        assert_ne!(a.row_id(), b.row_id());
+        let mut gate = Gate::default();
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        focus.current = Some(a.row_id());
+        assert!(
+            draw(
+                &ctx,
+                &mut focus,
+                &mut gate,
+                Some(42),
+                pulse(&playing),
+                0,
+                vec![]
+            )
+            .is_none()
+        );
+        let own = draw(
+            &ctx,
+            &mut focus,
+            &mut gate,
+            Some(42),
+            pulse(&playing),
+            1,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(own.authorize(pulse(&playing)), Some(("41", 31)));
+        assert!(
+            draw(
+                &ctx,
+                &mut focus,
+                &mut gate,
+                Some(77),
+                pulse(&game_b),
+                1,
+                vec![]
+            )
+            .is_none()
+        );
+        assert!(
+            own.authorize(pulse(&playing)).is_none(),
+            "old token revoked even with original stream unchanged"
+        );
+        focus.current = Some(b.row_id());
+        assert_eq!(
+            draw(
+                &ctx,
+                &mut focus,
+                &mut gate,
+                Some(77),
+                pulse(&game_b),
+                1,
+                vec![]
+            )
+            .unwrap()
+            .authorize(pulse(&game_b)),
+            Some(("41", 52))
+        );
+
+        let mut gate = Gate::default();
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        assert!(
+            draw(
+                &ctx,
+                &mut focus,
+                &mut gate,
+                Some(42),
+                pulse(&playing),
+                0,
+                vec![]
+            )
+            .is_none()
+        );
+        let press = draw(
+            &ctx,
+            &mut focus,
+            &mut gate,
+            Some(42),
+            pulse(&playing),
+            0,
+            pointer(true),
+        )
+        .unwrap();
+        assert_eq!(
+            press.authorize(pulse(&playing)).map(|(id, _)| id),
+            Some("41")
+        );
+        assert!(
+            draw(
+                &ctx,
+                &mut focus,
+                &mut gate,
+                Some(42),
+                pulse(&chat),
+                0,
+                vec![]
+            )
+            .is_none()
+        );
+        assert!(
+            draw(
+                &ctx,
+                &mut focus,
+                &mut gate,
+                None,
+                pulse(&chat),
+                1,
+                pointer(false)
+            )
+            .is_none()
+        );
+        assert!(press.authorize(pulse(&playing)).is_none());
+        // Once explicitly shown and independently chosen, the still-named
+        // desktop app is actionable even beside an unrelated named stream.
+        let desktop = [chat[0].clone(), stream("14", "Other named app", None, 20)];
+        let target = select(None, pulse(&desktop)).unwrap();
+        focus.current = Some(target.row_id());
+        let new = draw(
+            &ctx,
+            &mut focus,
+            &mut gate,
+            None,
+            pulse(&desktop),
+            1,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(new.authorize(pulse(&desktop)), Some(("88", 52)));
+        assert!(
+            new.authorize(pulse(&[desktop[1].clone(), desktop[0].clone()]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn qam_per_app_volume_real_draw_rejects_drag_that_started_off_the_row() {
+        let desktop = [stream("88", "Synthetic app", None, 33)];
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut gate = Gate::default();
+        let outside = Pos2::new(100.0, 30.0);
+        let inside = Pos2::new(538.0, 135.0);
+        assert!(
+            draw(
+                &ctx,
+                &mut focus,
+                &mut gate,
+                None,
+                pulse(&desktop),
+                0,
+                vec![]
+            )
+            .is_none()
+        );
+        let events = vec![
+            Event::PointerMoved(outside),
+            Event::PointerButton {
+                pos: outside,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        assert!(
+            draw(
+                &ctx,
+                &mut focus,
+                &mut gate,
+                None,
+                pulse(&desktop),
+                0,
+                events
+            )
+            .is_none()
+        );
+        assert!(
+            draw(
+                &ctx,
+                &mut focus,
+                &mut gate,
+                None,
+                pulse(&desktop),
+                1,
+                vec![Event::PointerMoved(inside)]
+            )
+            .is_none()
+        );
+        assert!(
+            draw(
+                &ctx,
+                &mut focus,
+                &mut gate,
+                None,
+                pulse(&desktop),
+                1,
+                pointer(false)
+            )
+            .is_none()
+        );
+    }
+
+    fn raw(id: &str, sink: u32, serial: u64, game: Option<u32>, name: &str) -> String {
+        let game_prop = game.map_or(String::new(), |id| format!("\t\tsteam.app_id = \"{id}\"\n"));
+        format!(
+            "Sink Input #{id}\n\tSink: {sink}\n\tVolume: front-left: 17039 / 26% / 0.00 dB\n\tProperties:\n\t\tapplication.name = \"{name}\"\n\t\tapplication.process.binary = \"binary\"\n\t\tobject.serial = \"{serial}\"\n{game_prop}\n"
+        )
+    }
+
+    #[test]
+    fn qam_per_app_volume_authorization_distinguishes_real_pulse_receipts_and_ambiguous_names() {
+        let first = raw("41", 7, 341, Some(42), "Game");
+        let stable = parse_pactl_list_sink_inputs(&first);
+        let target = select(Some(42), pulse(&stable)).unwrap();
+        let keyboard = Gesture::Pad {
+            previous: Some(target.row_id()),
+            current: Some(target.row_id()),
+        };
+        let mut gate = Gate::default();
+        assert!(
+            gate.reduce(1, Some(&target), keyboard, false, Some(32))
+                .is_none()
+        );
+        assert!(
+            gate.reduce(2, Some(&target), keyboard, true, Some(32))
+                .is_none()
+        );
+        let intent = gate
+            .reduce(3, Some(&target), keyboard, false, Some(32))
+            .unwrap();
+        assert!(
+            gate.reduce(3, Some(&target), keyboard, false, Some(32))
+                .is_none()
+        );
+        assert_eq!(intent.authorize(pulse(&stable)), Some(("41", 32)));
+        assert!(
+            intent
+                .authorize(Publication {
+                    backend: StreamBackend::WirePlumberNode,
+                    streams: &stable
+                })
+                .is_none()
+        );
+        let name_hint_only = raw("41", 7, 341, None, "steam_app_42");
+        assert_eq!(
+            parse_pactl_list_sink_inputs(&name_hint_only)[0].app_id,
+            Some(42)
+        );
+        for changed in [
+            String::new(),
+            raw("41", 8, 341, Some(42), "Game"),
+            raw("41", 7, 444, Some(42), "Game"),
+            raw("41", 7, 341, Some(77), "Another app"),
+            first.replace("\t\tobject.serial = \"341\"\n", ""),
+            first.replace(
+                "object.serial = \"341\"",
+                "object.serial = \"341\"\n\t\tobject.serial = \"342\"",
+            ),
+            first.replace(
+                "steam.app_id = \"42\"",
+                "steam.app_id = \"42\"\n\t\tSteamAppId = \"77\"",
+            ),
+            format!(
+                "{first}{}",
+                raw("44", 7, 444, Some(42), "Second game stream")
+            ),
+            format!(
+                "{first}{}",
+                raw("041", 7, 444, Some(77), "Duplicate number")
+            ),
+            format!("{first}{}", raw("44", 7, 341, Some(77), "Duplicate serial")),
+            name_hint_only,
+        ] {
+            let latest = parse_pactl_list_sink_inputs(&changed);
+            assert!(intent.authorize(pulse(&latest)).is_none(), "{changed}");
+        }
+        // A changed publication in a second egui pass of this very frame
+        // revokes the accepted intent rather than retargeting the old step.
+        let moved = parse_pactl_list_sink_inputs(&raw("41", 8, 341, Some(42), "Game"));
+        let replacement = select(Some(42), pulse(&moved)).unwrap();
+        assert!(
+            gate.reduce(3, Some(&replacement), keyboard, false, Some(36))
+                .is_none()
+        );
+        assert!(intent.authorize(pulse(&stable)).is_none());
+    }
+
+    #[test]
+    fn qam_per_app_volume_worker_checks_current_identity_and_never_crosses_backends() {
+        use std::cell::Cell;
+        let first = raw("41", 7, 341, Some(42), "Game");
+        let streams = parse_pactl_list_sink_inputs(&first);
+        let binding = select(Some(42), pulse(&streams)).unwrap();
+        let status = Gesture::Pad {
+            previous: Some(binding.row_id()),
+            current: Some(binding.row_id()),
+        };
+        let mut gate = Gate::default();
+        gate.reduce(1, Some(&binding), status, false, None);
+        let intent = gate
+            .reduce(2, Some(&binding), status, false, Some(80))
+            .unwrap();
+        for (read, live_after_read, respond, expected_writes, expected_success) in [
+            (Some(first.clone()), true, true, 1, true),
+            (Some(first.clone()), true, false, 1, false),
+            (Some(first.clone()), false, true, 0, false),
+            (
+                Some(raw("41", 8, 341, Some(42), "Game")),
+                true,
+                true,
+                0,
+                false,
+            ),
+            (
+                Some(raw("41", 7, 443, Some(42), "Game")),
+                true,
+                true,
+                0,
+                false,
+            ),
+            (
+                Some(raw("41", 7, 341, Some(77), "Other app")),
+                true,
+                true,
+                0,
+                false,
+            ),
+            (None, true, true, 0, false),
+        ] {
+            let live = Cell::new(true);
+            let mut calls = Vec::new();
+            let good = execute_pulse(
+                &intent,
+                60,
+                || live.get(),
+                |command, args| {
+                    calls.push(format!("{command} {}", args.join(" ")));
+                    if args == ["list", "sink-inputs"] {
+                        live.set(live_after_read);
+                        read.clone()
+                    } else {
+                        assert_eq!(command, "pactl");
+                        assert_eq!(args, ["set-sink-input-volume", "41", "60%"]);
+                        respond.then(String::new)
+                    }
+                },
+            );
+            assert_eq!(good, expected_success);
+            assert_eq!(calls[0], "pactl list sink-inputs");
+            assert_eq!(calls.len(), 1 + expected_writes, "{calls:?}");
+        }
+
+        // The queue was valid, but the drawer changed/closed while the worker
+        // was obtaining its authoritative snapshot.
+        let live = Cell::new(0);
+        assert!(!execute_pulse(
+            &intent,
+            60,
+            || true,
+            |tool, args| {
+                assert_eq!((tool, args), ("pactl", ["list", "sink-inputs"].as_slice()));
+                live.set(live.get() + 1);
+                gate.reset();
+                Some(first.clone())
+            }
+        ));
+        assert_eq!(live.get(), 1);
+        assert!(!execute_pulse(
+            &intent,
+            60,
+            || true,
+            |_, _| panic!("revoked jobs never access the provider")
+        ));
+    }
+}

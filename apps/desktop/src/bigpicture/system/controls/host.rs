@@ -3,9 +3,8 @@ use super::{
     Target, WifiSnapshot,
 };
 use super::super::audio_mixer::{
-    self, AppAudioStream, parse_pactl_list_cards_bluetooth, parse_pactl_list_sink_inputs,
+    AppAudioStream, parse_pactl_list_cards_bluetooth, parse_pactl_list_sink_inputs,
     parse_wpctl_status, set_card_profile, set_default_source, set_stream_mute,
-    set_stream_volume_clamped,
 };
 use super::super::net_diag::{
     self, WifiSecurity, build_nmcli_add_profile_args, build_nmcli_connect_open_args,
@@ -15,6 +14,7 @@ use super::super::net_diag::{
     parse_nmcli_wifi_scan, validate_wifi_ssid,
 };
 use super::super::telemetry::{self, Health};
+use crate::bigpicture::quick_access::app_volume_target::{Intent, StreamBackend, execute_pulse};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -760,9 +760,11 @@ impl<E: Executor> Host<E> {
             .map(parse_pactl_list_sink_inputs)
             .unwrap_or_default();
 
+        let mut stream_backend = (!streams.is_empty()).then_some(StreamBackend::PulseSinkInput);
         if streams.is_empty()
             && let Some(snap) = wpctl_snap
         {
+            stream_backend = Some(StreamBackend::WirePlumberNode);
             streams = snap
                 .streams
                 .into_iter()
@@ -771,6 +773,7 @@ impl<E: Executor> Host<E> {
                     app_name: st.friendly_name,
                     binary_name: String::new(),
                     app_id: None,
+                    pulse_receipt: None,
                     volume_pct: st.volume_pct.unwrap_or(100),
                     muted: st.muted,
                 })
@@ -782,7 +785,7 @@ impl<E: Executor> Host<E> {
             .as_deref()
             .map(parse_pactl_list_cards_bluetooth)
             .unwrap_or_default();
-        MixerSnapshot { streams, mic_source_id, mic_muted, bt_audio_cards }
+        MixerSnapshot { streams, stream_backend, mic_source_id, mic_muted, bt_audio_cards }
     }
 
     fn write_bt_card_profile(&mut self, card_name: &str, profile_name: &str) -> bool {
@@ -914,28 +917,6 @@ impl<E: Executor> Host<E> {
             .command("/usr/bin/nmcli", &refs)
             .map(|_| ())
             .ok_or("Failed to disconnect Wi-Fi")
-    }
-
-    fn write_stream_volume(
-        &mut self,
-        stream_id: &str,
-        volume_pct: u8,
-        max_safe_volume_pct: u8,
-    ) -> bool {
-        let ceil = audio_mixer::clamp_safe_volume_ceiling(max_safe_volume_pct);
-        let Ok(cmd) = set_stream_volume_clamped(stream_id, u16::from(volume_pct), ceil) else {
-            return false;
-        };
-        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
-        if self.exec.command(&cmd.program, &args).is_some() {
-            return true;
-        }
-        if stream_id.bytes().all(|b| b.is_ascii_digit()) {
-            let clamped = audio_mixer::clamp_volume_to_ceiling(u16::from(volume_pct), ceil);
-            let frac = format!("{:.2}", f32::from(clamped) / 100.0_f32);
-            return self.exec.command("wpctl", &["set-volume", stream_id, &frac]).is_some();
-        }
-        false
     }
 
     fn write_stream_mute(&mut self, stream_id: &str, muted: bool) -> bool {
@@ -1241,13 +1222,13 @@ impl<E: Executor> Backend for Host<E> {
     fn mixer_snapshot(&mut self) -> MixerSnapshot {
         self.read_mixer_snapshot()
     }
-    fn set_stream_volume(
+    fn set_qam_stream_volume(
         &mut self,
-        stream_id: &str,
-        volume_pct: u8,
+        intent: &Intent,
         max_safe_volume_pct: u8,
+        fresh: &dyn Fn() -> bool,
     ) -> bool {
-        self.write_stream_volume(stream_id, volume_pct, max_safe_volume_pct)
+        execute_pulse(intent, max_safe_volume_pct, fresh, |tool, args| self.exec.command(tool, args))
     }
     fn set_stream_mute(&mut self, stream_id: &str, muted: bool) -> bool {
         self.write_stream_mute(stream_id, muted)

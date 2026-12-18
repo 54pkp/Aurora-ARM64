@@ -1,5 +1,6 @@
 //! Odin system controls. Only the worker is allowed to touch an audio or
 //! backlight backend. Cached requests are explicitly marked as unconfirmed.
+use super::super::quick_access::app_volume_target::{Intent, Publication, StreamBackend};
 use super::audio_mixer::{
     self, AppAudioStream, AudioDeviceKind, AudioOutputDevice, AudioPrefsCache, AudioUiPrefs,
     BluetoothAudioCardInfo, HeadphoneUnplugGuard,
@@ -209,6 +210,7 @@ pub struct Controls {
     #[allow(dead_code)]
     pub radio_error: RadioError,
     pub app_streams: Vec<AppAudioStream>,
+    pub(in crate::bigpicture) app_stream_backend: Option<StreamBackend>,
     pub mic_source_id: Option<String>,
     pub mic_muted: Option<bool>,
     pub pending_mixer: bool,
@@ -223,6 +225,7 @@ pub struct Controls {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct MixerSnapshot {
     pub streams: Vec<AppAudioStream>,
+    pub stream_backend: Option<StreamBackend>,
     pub mic_source_id: Option<String>,
     pub mic_muted: Option<bool>,
     pub bt_audio_cards: Vec<BluetoothAudioCardInfo>,
@@ -255,9 +258,8 @@ pub(crate) enum WifiRequest {
 
 #[derive(Clone, Debug)]
 enum MixerRequest {
-    StreamVolume {
-        stream_id: String,
-        volume_pct: u8,
+    QamStreamVolume {
+        intent: Intent,
         max_safe_volume_pct: u8,
     },
     StreamMute {
@@ -356,11 +358,11 @@ trait Backend {
     fn mixer_snapshot(&mut self) -> MixerSnapshot {
         MixerSnapshot::default()
     }
-    fn set_stream_volume(
+    fn set_qam_stream_volume(
         &mut self,
-        _stream_id: &str,
-        _volume_pct: u8,
+        _intent: &Intent,
         _max_safe_volume_pct: u8,
+        _fresh: &dyn Fn() -> bool,
     ) -> bool {
         false
     }
@@ -893,14 +895,14 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
     }
     if let Some(req) = &job.mixer {
         let queued = job.mixer_queued_at.or(job.queued_at).unwrap_or(started);
-        let fresh = running() && queued.elapsed() < Duration::from_secs(2);
-        if fresh {
+        let deadline = queued + Duration::from_secs(2);
+        let fresh = || running() && Instant::now() < deadline;
+        if fresh() {
             let _ = match req {
-                MixerRequest::StreamVolume {
-                    stream_id,
-                    volume_pct,
-                    max_safe_volume_pct,
-                } => backend.set_stream_volume(stream_id, *volume_pct, *max_safe_volume_pct),
+                MixerRequest::QamStreamVolume { intent, max_safe_volume_pct } => {
+                    backend.begin(deadline.min(Instant::now() + Duration::from_millis(900)));
+                    backend.set_qam_stream_volume(intent, *max_safe_volume_pct, &fresh)
+                }
                 MixerRequest::StreamMute { stream_id, muted } => {
                     backend.set_stream_mute(stream_id, *muted)
                 }
@@ -916,6 +918,12 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
                 } => backend.set_bt_card_profile(card_name, profile_name),
             };
             if running() {
+                if matches!(req, MixerRequest::QamStreamVolume { .. }) {
+                    // Give the already-existing published refresh its own budget.
+                    // A timed-out identity read must not clear Mic/cards by
+                    // reusing its exhausted deadline.
+                    backend.begin(Instant::now() + Duration::from_millis(900));
+                }
                 report.mixer = Some(backend.mixer_snapshot());
             }
         }
@@ -1290,6 +1298,7 @@ impl State {
         }
         if let Some(m) = &self.report.mixer {
             state.app_streams = m.streams.clone();
+            state.app_stream_backend = m.stream_backend;
             state.mic_source_id = m.mic_source_id.clone();
             state.mic_muted = m.mic_muted;
             state.bt_audio_cards = m.bt_audio_cards.clone();
@@ -1708,22 +1717,24 @@ impl SystemMonitor {
         });
     }
 
-    pub fn set_stream_volume(&mut self, stream_id: &str, volume_pct: u8, ctx: &egui::Context) {
-        let stream_id = stream_id.to_owned();
+    pub(in crate::bigpicture) fn set_qam_stream_volume(&mut self, intent: Intent, ctx: &egui::Context) -> bool {
+        let mut accepted = false;
         self.update(Some(ctx), |s| {
-            let ceil = s.live_audio_prefs().max_safe_volume_pct;
-            let clamped = audio_mixer::clamp_volume_to_ceiling(u16::from(volume_pct), ceil);
-            if let Some(mixer) = s.report.mixer.as_mut()
-                && let Some(stream) = mixer.streams.iter_mut().find(|st| st.stream_id == stream_id)
+            if s.unavailable || s.switching() || s.active_fast.mixer.is_some() || s.queued.mixer.is_some()
+                || s.mixer_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(6))
             {
-                stream.volume_pct = clamped;
+                return;
             }
-            s.queued.mixer = Some(MixerRequest::StreamVolume {
-                stream_id,
-                volume_pct: clamped,
-                max_safe_volume_pct: ceil,
-            });
+            let Some(mixer) = s.report.mixer.as_ref() else { return };
+            let Some(backend) = mixer.stream_backend else { return };
+            if intent.authorize(Publication { backend, streams: &mixer.streams }).is_none() {
+                return;
+            }
+            let max_safe_volume_pct = s.live_audio_prefs().max_safe_volume_pct;
+            s.queued.mixer = Some(MixerRequest::QamStreamVolume { intent, max_safe_volume_pct });
+            accepted = true;
         });
+        accepted
     }
 
     pub fn set_stream_mute(&mut self, stream_id: &str, muted: bool, ctx: &egui::Context) {

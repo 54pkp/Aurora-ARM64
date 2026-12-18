@@ -142,6 +142,7 @@ fn draw_steam_status_card(
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
+    app_volume: super::app_volume_target::Gate,
     last_output: Option<Output>,
     last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
@@ -156,6 +157,7 @@ pub(super) struct Panel {
 impl Panel {
     pub(super) fn enter(&mut self) {
         self.cancel();
+        self.reset_app_volume();
         self.settle = true;
     }
 
@@ -181,6 +183,10 @@ impl Panel {
             return false;
         }
         true
+    }
+
+    pub(super) fn reset_app_volume(&mut self) {
+        self.app_volume.reset();
     }
 
     pub(super) fn cancel(&mut self) -> bool {
@@ -296,6 +302,7 @@ impl Panel {
         if !same_output || !same_light || !same_mute || !same_bluetooth {
             if !same_output {
                 self.cancel();
+                self.reset_app_volume();
             }
             ctx.request_repaint();
         }
@@ -547,33 +554,17 @@ impl Panel {
                 }
                 ctx.request_repaint();
             }
-            // Active game / app per-stream volume slider (live PipeWire/PulseAudio mixer).
-            let active_stream = f
-                .app
-                .state
-                .playing
-                .and_then(|playing_id| controls.app_streams.iter().find(|st| st.app_id == Some(playing_id)))
-                .or_else(|| controls.app_streams.first());
-            if let Some(stream) = active_stream {
-                let label = if stream.app_name.is_empty() {
-                    t!("Per-app volume").to_owned()
-                } else {
-                    format!("{} · {}", t!("Per-app volume"), stream.app_name)
-                };
-                if let Some(value) = level(
-                    rows,
-                    step,
-                    "app-volume",
-                    icons::SPEAKER_HIGH,
-                    &label,
-                    Some(clamp_percent(stream.volume_pct)),
-                    0,
-                    !controls.pending_mixer,
-                ) {
-                    play_sound(bp, f, Cue::FocusMove);
-                    bp.system.set_stream_volume(&stream.stream_id, value, &ctx);
-                    ctx.request_repaint();
-                }
+            let publication = controls.app_stream_backend.map(|backend| super::app_volume_target::Publication {
+                backend,
+                streams: &controls.app_streams,
+            });
+            if let Some(intent) = self.app_volume.draw(
+                rows, step, f.app.state.playing, publication,
+                !f.app.demo && !f.app.exiting && !controls.unavailable && !controls.switching,
+                controls.pending_mixer,
+            ) && bp.system.set_qam_stream_volume(intent, &ctx) {
+                play_sound(bp, f, Cue::FocusMove);
+                ctx.request_repaint();
             }
             if let Some(source_id) = controls.mic_source_id.clone() {
                 let mic_muted = controls.mic_muted.unwrap_or(false);
@@ -594,6 +585,7 @@ impl Panel {
             }
         } else {
             self.cancel();
+            self.reset_app_volume();
             if !controls.loading {
                 rows.note(t!("Cannot read audio output."));
             }

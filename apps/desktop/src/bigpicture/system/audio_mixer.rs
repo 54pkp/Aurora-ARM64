@@ -179,6 +179,16 @@ pub struct AudioOutputDevice {
     pub bluetooth_codec: Option<BluetoothAudioCodec>,
 }
 
+/// A playback stream observed through Pulse, not a WirePlumber node ID.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PulseStreamReceipt {
+    pub sink: u32,
+    pub serial: u64,
+    /// Structured Steam property, never inferred from a display label.
+    pub game: Option<u32>,
+}
+
 /// Per-application playback stream (`pactl list sink-inputs`).
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +197,8 @@ pub struct AppAudioStream {
     pub app_name: String,
     pub binary_name: String,
     pub app_id: Option<u32>,
+    #[serde(default)]
+    pub(crate) pulse_receipt: Option<PulseStreamReceipt>,
     /// Per-stream volume percentage, clamped to `0..=150`.
     pub volume_pct: u8,
     pub muted: bool,
@@ -532,6 +544,14 @@ fn parse_wpctl_vol_block(inner: &str) -> (Option<u8>, bool) {
 /// Parse `pactl list sink-inputs` output into per-app [`AppAudioStream`] entries.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
+    // A repeated or malformed routing field does not constitute a receipt.
+    fn observe<T: Copy + PartialEq>(field: &mut Option<Option<T>>, value: Option<T>) {
+        *field = match *field {
+            None => Some(value),
+            Some(previous) if previous == value => Some(previous),
+            Some(_) => Some(None),
+        };
+    }
     let mut streams = Vec::new();
 
     for block in split_pactl_blocks(raw, "Sink Input #") {
@@ -548,6 +568,9 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
         let mut media_name = String::new();
         let mut binary_name = String::new();
         let mut app_id: Option<u32> = None;
+        let mut sink = None;
+        let mut serial = None;
+        let mut explicit_game = None;
         let mut in_properties = false;
 
         for line in block.body.lines() {
@@ -574,11 +597,12 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
                         "application.name" => app_name = v.to_string(),
                         "media.name" => media_name = v.to_string(),
                         "application.process.binary" => binary_name = v.to_string(),
+                        "object.serial" => observe(&mut serial, v.parse::<u64>().ok().filter(|id| *id != 0)),
                         "steam.app_id" | "SteamAppId" | "application.steam_app_id" => {
-                            if let Ok(id) = v.trim().parse::<u32>()
-                                && id > 0
-                            {
-                                app_id = Some(id);
+                            let game = v.trim().parse::<u32>().ok().filter(|id| *id != 0);
+                            observe(&mut explicit_game, game);
+                            if game.is_some() {
+                                app_id = game;
                             }
                         }
                         "pipewire.access.portal.app_id"
@@ -597,7 +621,9 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
                 }
             }
 
-            if let Some(val) = trimmed.strip_prefix("Mute:") {
+            if let Some(val) = trimmed.strip_prefix("Sink:") {
+                observe(&mut sink, val.trim().parse::<u32>().ok().filter(|id| *id != u32::MAX));
+            } else if let Some(val) = trimmed.strip_prefix("Mute:") {
                 muted = parse_pactl_bool(val);
             } else if let Some(val) = trimmed.strip_prefix("Volume:") {
                 volume_buf.clear();
@@ -622,6 +648,11 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
             app_name: resolved_name.to_string(),
             binary_name,
             app_id,
+            pulse_receipt: sink.flatten().zip(serial.flatten()).map(|(sink, serial)| PulseStreamReceipt {
+                sink,
+                serial,
+                game: explicit_game.flatten(),
+            }),
             volume_pct,
             muted,
         });
