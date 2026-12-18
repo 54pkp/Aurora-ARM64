@@ -965,6 +965,7 @@ impl BigPicture {
             | client::Event::ConnectionError { .. } | client::Event::LoginCancelled)
         {
             screens::controller_view::invalidate(self);
+            screens::controller_templates_preview::invalidate(self);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(Page::CancelDownload(review)) = self.stack.last_mut() {
@@ -1205,7 +1206,10 @@ impl BigPicture {
 
     pub fn leave(&mut self, ctx: &egui::Context) {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        self.settings.layout_view.reset();
+        {
+            self.settings.layout_view.reset();
+            self.settings.controller_templates = Default::default();
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.manage.dismiss_family();
@@ -1465,7 +1469,10 @@ impl BigPicture {
 
     fn arrive(&mut self, now: f64, slide: f32) {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        self.settings.layout_view.reset();
+        {
+            self.settings.layout_view.reset();
+            self.settings.controller_templates = Default::default();
+        }
         self.close_m3_overlays();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
@@ -1592,7 +1599,9 @@ impl BigPicture {
 
     pub(crate) fn back(&mut self, now: f64) {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        if screens::controller_view::handle_direct_back(self) {
+        if screens::controller_view::handle_direct_back(self)
+            || screens::controller_templates_preview::handle_direct_back(self)
+        {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2665,10 +2674,11 @@ impl BigPicture {
             handoff::focused(&ctx),
         );
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        let view_layout_frame = screens::controller_view::capture(
-            self, &ctx, &mut presses,
-            !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog,
-        );
+        let view_layout_frame = {
+            let foreground = !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog;
+            screens::controller_view::capture(self, &ctx, &mut presses, foreground)
+                || screens::controller_templates_preview::capture(self, &ctx, &mut presses, foreground)
+        };
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_frame = false;
         let mut dir = None;
@@ -3161,7 +3171,8 @@ impl BigPicture {
         // A same-page read-only transition may return a zero-height retired
         // surface. Never clamp the restored parent scroll against that frame.
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        let view_layout_transition = screens::controller_view::transition_frame(self, &ctx);
+        let view_layout_transition = screens::controller_view::transition_frame(self, &ctx)
+            || screens::controller_templates_preview::transition_frame(self, &ctx);
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_transition = false;
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
@@ -3194,7 +3205,8 @@ impl BigPicture {
         }
 
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        let view_layout_live = screens::controller_view::is_open(self);
+        let view_layout_live = screens::controller_view::is_open(self)
+            || screens::controller_templates_preview::is_open(self);
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_live = false;
         if self.bar_hide < 0.99 && !view_layout_frame && !view_layout_live {

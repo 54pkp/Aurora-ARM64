@@ -446,6 +446,8 @@ pub struct SettingsState {
     pub(super) layout: super::screens::controller_layout::Picker,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(super) layout_view: super::screens::controller_view::ViewState,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) controller_templates: super::screens::controller_templates_preview::State,
     section: usize,
     steam_theme_nav: steam_theme_nav::Navigation,
     skin_dropdown: skin_dropdown::SkinDropdown,

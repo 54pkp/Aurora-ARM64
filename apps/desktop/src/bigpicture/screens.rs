@@ -10,6 +10,8 @@ pub(super) mod library_search;
 pub(super) mod controller_layout;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) mod controller_view;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) mod controller_templates_preview;
 #[cfg(target_os = "linux")]
 pub(super) mod media;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4984,6 +4986,10 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     if let Some(height) = controller_layout::page(bp, ui, f, top, id) {
         return height;
     }
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if let Some(height) = controller_templates_preview::page(bp, ui, f, top, id) {
+        return height;
+    }
     let s = f.s;
     let left = f.view.left() + f.pad;
     let mut y = top + 12.0 * s;
@@ -5074,6 +5080,8 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         if steam_skin {
             y += step;
             controller_view::entry(bp, ui, f, id, Rect::from_min_size(pos2(left, y), size));
+            y += step;
+            controller_templates_preview::entry(bp, ui, f, id, Rect::from_min_size(pos2(left, y), size));
         }
     }
     y - top + 96.0 * s

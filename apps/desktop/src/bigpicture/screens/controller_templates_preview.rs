@@ -1,0 +1,444 @@
+//! The built-in template catalog is safe to preview without reading a store.
+//! This surface intentionally has no Apply or Undo intent. The separate
+//! Local layouts editor retains its existing behavior and storage ownership.
+use super::{BigPicture, Frame, Page, paint};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use super::compact_row;
+use crate::bigpicture::{Dir, Press, focus::Place, handoff, steam_ui::primitives};
+use crate::odin_resume::{Input, InputStamp};
+use client::pads::templates::ControllerTemplateId;
+use egui::{Context, Id, Rect, Ui, pos2, vec2};
+use i18n::t;
+use model::{AppId, SteamId};
+use std::path::PathBuf;
+use ui::{icons, widgets as w};
+
+fn bi(en: &'static str, zh: &'static str) -> &'static str {
+    if i18n::language() == i18n::Lang::SimplifiedChinese { zh } else { en }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Origin {
+    owner: SteamId,
+    game: AppId,
+    opened: u64,
+    root: PathBuf,
+    wake: Option<InputStamp>,
+    online: bool,
+}
+
+fn live_origin(bp: &BigPicture, ui: &Ui, f: &Frame, game: AppId) -> Option<Origin> {
+    let owner = f.app.state.steam_id;
+    if !bp.is_steam_skin() || bp.page() != Page::Controller(game)
+        || f.app.demo || f.app.exiting || f.app.state.account == "demo"
+        || owner == 0 || model::account_id(owner) == 0 || game == 0
+        || f.app.state.phase != client::state::Phase::LoggedIn
+    {
+        return None;
+    }
+    let source = ui.ctx().data(|data| data.get_temp::<Input>(Id::NULL));
+    let wake = source.as_ref().map(Input::stamp);
+    if source.as_ref().zip(wake).is_some_and(|(source, current)| !source.accepts(current)) {
+        return None;
+    }
+    Some(Origin {
+        owner, game, opened: bp.page_since.to_bits(), root: f.app.local.steam_root.clone(),
+        wake, online: f.app.state.online(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Screen { List, Preview(ControllerTemplateId) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Intent { Preview(ControllerTemplateId), Back }
+
+struct Active {
+    origin: Origin,
+    screen: Screen,
+    phase_frame: u64,
+    context: Context,
+    old_scroll: (f32, f32),
+    list_scroll: (f32, f32),
+    preferred: Id,
+}
+
+#[derive(Default)]
+pub(in crate::bigpicture) struct State {
+    active: Option<Active>,
+    closed_frame: Option<u64>,
+    return_to: Option<AppId>,
+}
+
+fn opener_id(game: AppId) -> Id {
+    Id::unique(("bp-controller-template-overview", game))
+}
+
+fn back_id(game: AppId, screen: Screen) -> Id {
+    let phase = match screen {
+        Screen::List => "list",
+        Screen::Preview(template) => template.as_str(),
+    };
+    Id::unique(("bp-controller-template-back", game, phase))
+}
+
+fn template_id(game: AppId, template: ControllerTemplateId) -> Id {
+    Id::unique(("bp-controller-template-choice", game, template.as_str()))
+}
+
+fn owner_in_front(bp: &BigPicture) -> bool {
+    bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog && !bp.osk_open()
+        && !bp.pin_modal_open() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+}
+
+pub(in crate::bigpicture) fn is_open(bp: &BigPicture) -> bool {
+    bp.settings.controller_templates.active.is_some()
+}
+
+pub(in crate::bigpicture) fn transition_frame(bp: &BigPicture, ctx: &Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    bp.settings.controller_templates.closed_frame == Some(frame)
+        || bp.settings.controller_templates.active.as_ref().is_some_and(|state| state.phase_frame == frame)
+}
+
+fn focus_row(bp: &mut BigPicture, id: Id) {
+    bp.focus.current = Some(id);
+    bp.focus.by_pointer = false;
+    bp.preferred = Some(id);
+}
+
+fn set_scroll(bp: &mut BigPicture, positions: (f32, f32)) {
+    let scroll = bp.scroller("page");
+    scroll.pos = positions.0;
+    scroll.target = positions.1;
+}
+
+fn get_scroll(bp: &mut BigPicture) -> (f32, f32) {
+    let scroll = bp.scroller("page");
+    (scroll.pos, scroll.target)
+}
+
+fn open_from_hit(bp: &mut BigPicture, ui: &Ui, origin: Origin, rect: Rect, activated: bool) -> bool {
+    let ctx = ui.ctx();
+    let game = origin.game;
+    if !activated || !ui.is_enabled() || !handoff::focused(ctx) || bp.focus.moved
+        || !rect.intersect(ui.clip_rect()).is_positive() || ctx.current_pass_index() != 0
+        || !bp.is_steam_skin() || bp.page() != Page::Controller(game) || !owner_in_front(bp)
+        || is_open(bp) || super::controller_view::is_open(bp)
+        || transition_frame(bp, ctx) || super::controller_view::transition_frame(bp, ctx)
+    {
+        return false;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.settings.layout.is_open() {
+        return false;
+    }
+    let back = back_id(game, Screen::List);
+    let old_scroll = get_scroll(bp);
+    bp.settings.controller_templates = State {
+        active: Some(Active {
+            origin, screen: Screen::List, phase_frame: ctx.cumulative_frame_nr(), context: ctx.clone(),
+            old_scroll, list_scroll: (0.0, 0.0), preferred: back,
+        }),
+        ..State::default()
+    };
+    set_scroll(bp, (0.0, 0.0));
+    focus_row(bp, back);
+    ctx.request_repaint();
+    true
+}
+
+fn update(bp: &mut BigPicture, intent: Intent) -> bool {
+    let mut state = match bp.settings.controller_templates.active.take() {
+        Some(value) => value,
+        None => return false,
+    };
+    let game = state.origin.game;
+    let now = state.context.cumulative_frame_nr();
+    match (state.screen, intent) {
+        (Screen::List, Intent::Preview(template)) if ControllerTemplateId::ALL.contains(&template) => {
+            state.list_scroll = get_scroll(bp);
+            state.screen = Screen::Preview(template);
+            state.phase_frame = now;
+            state.preferred = back_id(game, state.screen);
+            set_scroll(bp, (0.0, 0.0));
+            focus_row(bp, state.preferred);
+        }
+        (Screen::Preview(template), Intent::Back) => {
+            state.screen = Screen::List;
+            state.phase_frame = now;
+            state.preferred = template_id(game, template);
+            set_scroll(bp, state.list_scroll);
+            focus_row(bp, state.preferred);
+        }
+        (Screen::List, Intent::Back) => {
+            bp.settings.controller_templates.active = Some(state);
+            return invalidate(bp);
+        }
+        _ => {
+            bp.settings.controller_templates.active = Some(state);
+            return false;
+        }
+    }
+    state.context.request_repaint();
+    bp.settings.controller_templates.active = Some(state);
+    true
+}
+
+pub(in crate::bigpicture) fn invalidate(bp: &mut BigPicture) -> bool {
+    let Some(state) = bp.settings.controller_templates.active.take() else { return false };
+    bp.settings.controller_templates.closed_frame = Some(state.context.cumulative_frame_nr());
+    let game = state.origin.game;
+    if bp.page() == Page::Controller(game) {
+        set_scroll(bp, state.old_scroll);
+        bp.settings.controller_templates.return_to = Some(game);
+        focus_row(bp, opener_id(game));
+    }
+    state.context.request_repaint();
+    true
+}
+
+pub(in crate::bigpicture) fn handle_direct_back(bp: &mut BigPicture) -> bool {
+    matches!(bp.page(), Page::Controller(_)) && owner_in_front(bp) && update(bp, Intent::Back)
+}
+
+pub(in crate::bigpicture) fn capture(
+    bp: &mut BigPicture, ctx: &Context, presses: &mut Vec<(Press, bool)>, foreground: bool,
+) -> bool {
+    if !matches!(bp.page(), Page::Controller(_)) {
+        return false;
+    }
+    if !foreground || !owner_in_front(bp) || !handoff::focused(ctx) {
+        invalidate(bp);
+        return false; // the current overlay, not this retired pane, owns input
+    }
+    if transition_frame(bp, ctx) {
+        presses.clear();
+        return true;
+    }
+    if !is_open(bp) { return false }
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        || presses.iter().any(|&(press, _)| press == Press::B)
+    {
+        update(bp, Intent::Back);
+        presses.clear();
+    } else {
+        presses.retain(|(press, _)| matches!(press, Press::A | Press::Move(Dir::Up | Dir::Down) | Press::Scroll(_)));
+    }
+    true
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: AppId, rect: Rect) {
+    let Some(origin) = live_origin(bp, ui, f, game) else { return };
+    if bp.settings.controller_templates.return_to == Some(game) {
+        bp.settings.controller_templates.return_to = None;
+        focus_row(bp, opener_id(game));
+    }
+    let hit = compact_row(bp, ui, f, opener_id(game), rect, icons::CONTROLLER,
+        bi("Templates", "模板"), t!("Read-only"));
+    open_from_hit(bp, ui, origin, rect, hit.activated);
+}
+
+fn draw(
+    bp: &mut BigPicture, ui: &Ui, origin: Option<&Origin>, view: Rect,
+    left: f32, top: f32, width: f32, scale: f32, text_color: egui::Color32,
+) -> Option<f32> {
+    let frame = ui.ctx().cumulative_frame_nr();
+    if bp.settings.controller_templates.closed_frame == Some(frame) { return Some(0.0) }
+    let active = bp.settings.controller_templates.active.as_ref()?;
+    if origin != Some(&active.origin) || !bp.is_steam_skin() || !owner_in_front(bp)
+        || !ui.is_enabled() || !handoff::focused(ui.ctx()) || bp.page() != Page::Controller(active.origin.game)
+    {
+        invalidate(bp);
+        return Some(0.0);
+    }
+    let (screen, game) = (active.screen, active.origin.game);
+    bp.preferred = Some(active.preferred);
+    let armed = frame > active.phase_frame && ui.ctx().current_pass_index() == 0;
+    let s = primitives::sanitize_scale(scale);
+    let clip = view.intersect(ui.clip_rect());
+    let hit_clip = if armed && clip.is_positive() { clip } else { Rect::NOTHING };
+    let p = ui.painter().with_clip_rect(clip);
+    let left = left.max(view.left());
+    let width = width.min(view.right() - left).max(1.0);
+    let mut y = top + 12.0 * s;
+    let mut put = |label: &str, font| {
+        let drawn = paint::wrapped(&p, pos2(left, y), label, font, text_color, width, usize::MAX);
+        y = drawn.bottom() + 10.0 * s;
+    };
+    put(bi("Templates", "模板"), w::font_bold(34.0 * s));
+    put(bi("Preview only. No layout is read or changed.", "仅预览，不读取或更改已保存的布局。"), w::font(18.0 * s));
+    let stepped = 59.0 * s;
+    let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, stepped - 6.0 * s));
+    let back = primitives::sp_row_action(ui, &mut bp.focus, back_id(game, screen), row(y),
+        hit_clip, t!("Back"), None, Some(icons::CARET_LEFT), false, s);
+    y += stepped;
+    let mut picked = (armed && back.activated).then_some(Intent::Back);
+    let locale = i18n::language().code();
+    match screen {
+        Screen::List => for option in ControllerTemplateId::ALL {
+            let hit = primitives::sp_row_action(ui, &mut bp.focus, template_id(game, option), row(y),
+                hit_clip, option.name(locale), None, Some(icons::CONTROLLER), false, s);
+            y += stepped;
+            if armed && hit.activated && hit_clip.intersect(row(y - stepped)).is_positive() && picked.is_none() {
+                picked = Some(Intent::Preview(option));
+            }
+        },
+        Screen::Preview(template) => {
+            let data = template.template();
+            let title = format!("{} · #{}", data.name(locale), game);
+            let flags = format!("{}: {}  ·  {}: {}",
+                bi("Gyro", "陀螺仪"), if data.gyro_enabled { t!("On") } else { t!("Off") },
+                bi("Nintendo ABXY", "任天堂 ABXY"), if data.nintendo_face_swap { t!("On") } else { t!("Off") },
+            );
+            let mut lines = vec![title, data.description(locale).to_string(), flags];
+            for binding in &data.bindings {
+                // Show the exact published built-in mapping, not this game's actual or effective layout.
+                lines.push(format!("{} · {:?}", binding.source.label(locale), binding.mode));
+            }
+            for (index, line) in lines.iter().enumerate() {
+                let rect = paint::wrapped(&p, pos2(left, y), line,
+                    if index == 0 { w::font_bold(24.0 * s) } else { w::font(18.0 * s) },
+                    text_color, width, usize::MAX);
+                let info = Rect::from_min_max(pos2(left, y), pos2(left + width, rect.bottom() + 8.0 * s));
+                bp.focus.item(ui, Id::unique(("bp-controller-template-detail", game, template.as_str(), index)),
+                    info, hit_clip, Place::Page);
+                y = info.bottom();
+            }
+        }
+    }
+    if let Some(intent) = picked { update(bp, intent); }
+    Some((y - top).max(0.0) + 24.0 * s)
+}
+
+pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, game: AppId) -> Option<f32> {
+    if !is_open(bp) && !transition_frame(bp, ui.ctx()) { return None }
+    let origin = live_origin(bp, ui, f, game);
+    draw(bp, ui, origin.as_ref(), f.view, f.view.left() + f.pad, top,
+        f.view.width() - 2.0 * f.pad, f.s, f.t.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bigpicture::settings::apply_live_skin_with_path;
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use egui::{Pos2, RawInput, Shape};
+
+    fn origin(game: AppId) -> Origin {
+        Origin { owner: 76561197960265789, game, opened: 11, root: "fixture-library".into(),
+            wake: None, online: true }
+    }
+
+    fn virtual_controller(ctx: &Context, game: AppId) -> BigPicture {
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::Game(game));
+        bp.open(Page::Controller(game), 0.1);
+        apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(ctx);
+        set_scroll(&mut bp, (29.0, 51.0));
+        bp
+    }
+
+    fn view() -> Rect { Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.)) }
+
+    fn frame(ctx: &Context, run: impl FnMut(&mut Ui)) -> Vec<egui::epaint::ClippedShape> {
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(view()), ..Default::default() }, run);
+        out.textures_delta.clear();
+        out.shapes
+    }
+
+    fn has_text(shapes: &[egui::epaint::ClippedShape], wanted: &str) -> bool {
+        fn scan(shape: &Shape, wanted: &str) -> bool {
+            match shape {
+                Shape::Text(text) => text.galley.job.text.contains(wanted),
+                Shape::Vec(shapes) => shapes.iter().any(|shape| scan(shape, wanted)),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|shape| scan(&shape.shape, wanted))
+    }
+
+    #[test]
+    fn m5_templates_readonly_real_builtin_preview_back_preserves_exact_return_focus() {
+        let ctx = Context::default();
+        let mut bp = virtual_controller(&ctx, 54321);
+        let current = origin(54321);
+        frame(&ctx, |ui| {
+            let rect = Rect::from_min_size(pos2(200., 100.), vec2(450., 54.));
+            bp.focus.current = Some(opener_id(current.game));
+            bp.focus.begin(ui, None, true);
+            let hit = bp.focus.item(ui, opener_id(current.game), rect, view(), Place::Page);
+            assert!(open_from_hit(&mut bp, ui, current.clone(), rect, hit.activated));
+        });
+        assert_eq!(bp.focus.current, Some(back_id(current.game, Screen::List)));
+        let option = ControllerTemplateId::NintendoFaceLayout;
+        set_scroll(&mut bp, (13., 37.));
+        let shapes = frame(&ctx, |ui| {
+            bp.focus.current = Some(template_id(current.game, option));
+            bp.focus.begin(ui, None, true);
+            assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE).is_some());
+        });
+        assert!(ControllerTemplateId::ALL.iter().all(|template| has_text(&shapes, template.name("en"))));
+        assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::Preview(option));
+        assert_eq!(get_scroll(&mut bp), (0.0, 0.0));
+        let shapes = frame(&ctx, |ui| {
+            bp.focus.begin(ui, None, false);
+            assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE).is_some());
+        });
+        assert!(has_text(&shapes, option.name("en")) && has_text(&shapes, "#54321"));
+        assert!(has_text(&shapes, "Preview only"));
+        assert!(!has_text(&shapes, "Apply template") && !has_text(&shapes, "Undo"));
+
+        frame(&ctx, |ui| {
+            let mut input = vec![(Press::A, false), (Press::B, false), (Press::A, false)];
+            assert!(capture(&mut bp, ui.ctx(), &mut input, true));
+            assert!(input.is_empty());
+            assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
+            assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE).is_some());
+        });
+        assert_eq!(bp.focus.current, Some(template_id(current.game, option)));
+        assert_eq!(get_scroll(&mut bp), (13., 37.));
+
+        frame(&ctx, |ui| {
+            bp.back(1.0);
+            assert_eq!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE), Some(0.0));
+        });
+        assert_eq!(bp.focus.current, Some(opener_id(current.game)));
+        assert_eq!(get_scroll(&mut bp), (29., 51.));
+        bp.back(2.0);
+        assert_eq!(bp.page(), Page::Game(current.game));
+    }
+
+    #[test]
+    fn m5_templates_readonly_retires_wrong_owner_game_or_wake_without_opening_editor() {
+        let ctx = Context::default();
+        let first = origin(54321);
+        let (source, wake) = Input::test_pair();
+        for changed in [
+            Origin { owner: first.owner + 1, ..first.clone() },
+            Origin { game: first.game + 1, ..first.clone() },
+            { wake(crate::odin_resume::Action::Resume); Origin { wake: Some(source.stamp()), ..first.clone() } },
+        ] {
+            let mut bp = virtual_controller(&ctx, first.game);
+            frame(&ctx, |ui| {
+                let rect = Rect::from_min_size(pos2(200., 100.), vec2(450., 54.));
+                assert!(open_from_hit(&mut bp, ui, first.clone(), rect, true));
+            });
+            frame(&ctx, |ui| {
+                assert_eq!(draw(&mut bp, ui, Some(&changed), view(), 40., 0., 900., 1., egui::Color32::WHITE), Some(0.0));
+                assert!(transition_frame(&bp, ui.ctx()));
+            });
+            assert!(!is_open(&bp));
+            assert!(!super::super::controller_view::is_open(&bp));
+            assert_eq!(bp.focus.current, Some(opener_id(first.game)));
+        }
+        let mut bp = virtual_controller(&ctx, first.game);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+        bp.sync_skin_with_ctx(&ctx);
+        frame(&ctx, |ui| {
+            assert!(!open_from_hit(&mut bp, ui, first.clone(), view(), true));
+        });
+    }
+}

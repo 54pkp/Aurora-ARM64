@@ -830,6 +830,10 @@ pub(in crate::bigpicture) struct Picker {
 }
 
 impl Picker {
+    pub(super) fn is_open(&self) -> bool {
+        self.view != View::Closed
+    }
+
     fn continuous(&mut self, root: &Path, frame: u64, wake: Option<InputStamp>) -> bool {
         if self.root.as_path() != root || wake != self.wake || frame < self.seen || frame > self.seen.saturating_add(1) {
             return false;
