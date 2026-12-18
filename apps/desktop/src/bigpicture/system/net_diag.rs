@@ -3,6 +3,9 @@
 //! Strictly read-only and observational: never disconnects, toggles, or mutates
 //! network interfaces or the system clock.
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) mod default_network_details;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Minimum plausible calendar year for this build (used to spot an uninitialized

@@ -37,6 +37,8 @@ use super::system::{
     power::{ConfirmContext, ConfirmFocus, ConfirmModal, DestructiveAction, active_download_id},
     recording,
 };
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use net_diag::default_network_details;
 use super::{BigPicture, ButtonHintMode, Frame, Page, paint};
 use crate::builtin::downloads::{DownloadSettings, Downloads};
 use crate::builtin::settings::{AppFlags, FpsCorner};
@@ -4879,41 +4881,28 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     bp.system.scan_wifi(ctx);
                 }
                 let ctrl = &bp.sys_status.controls;
-                out.push(Row::Info {
-                    label: t!("Wi-Fi").into(),
-                    value: bp.sys_status.wifi_detail().into(),
-                });
-                if !bp.is_steam_skin() && let Some(detail) = &ctrl.wifi_detail {
-                    let mut parts = Vec::new();
-                    if !detail.ssid.is_empty() {
-                        parts.push(detail.ssid.clone());
-                    }
-                    if !detail.ip4_address.is_empty() {
-                        parts.push(format!("IP {}", detail.ip4_address));
-                    }
-                    if !detail.gateway.is_empty() {
-                        parts.push(format!("GW {}", detail.gateway));
-                    }
-                    if !detail.dns.is_empty() {
-                        parts.push(format!("DNS {}", detail.dns.join(", ")));
-                    }
-                    if !parts.is_empty() {
-                        out.push(Row::Info {
-                            label: t!("Network details").into(),
-                            value: parts.join(" · "),
-                        });
-                    }
+                if bp.is_steam_skin() {
+                    out.push(Row::Info {
+                        label: t!("Wi-Fi").into(),
+                        value: bp.sys_status.wifi_detail().into(),
+                    });
+                } else {
+                    let health = &bp.sys_status.health;
+                    let unsettled = ctrl.wifi_busy || ctrl.pending_radio
+                        || health.wifi_details.rfkill_blocked || health.wifi_details.airplane_mode;
+                    // The existing Controls address worker has no attested
+                    // same-interface association/lease generation. Its
+                    // NetworkManager profile name is not a broadcast SSID.
+                    out.extend(aurora_default_wifi_rows(
+                        health.wifi, health.wifi_details.ssid.as_deref(),
+                        health.wifi_details.signal, unsettled, None, None,
+                    ));
                 }
-                if ctrl.radio_error == super::system::RadioError::SshSessionActive {
-                    out.push(Row::Info {
-                        label: t!("SSH safety guard").into(),
-                        value: t!("Wi-Fi changes blocked while SSH is active").into(),
-                    });
-                } else if let Some(msg) = &ctrl.wifi_status {
-                    out.push(Row::Info {
-                        label: t!("Wi-Fi status").into(),
-                        value: msg.clone(),
-                    });
+                if let Some(notice) = internet_wifi_notice(
+                    ctrl.radio_error == super::system::RadioError::SshSessionActive,
+                    ctrl.wifi_status.as_deref(),
+                ) {
+                    out.push(notice);
                 }
                 out.push(Row::Button {
                     key: "net-wifi-scan".into(),
@@ -5043,14 +5032,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 }
             }
             out.extend([
-                Row::Info {
-                    label: t!("Internet").into(),
-                    value: if online {
-                        bi("Connected to Steam", "已连接至 Steam").into()
-                    } else {
-                        t!("Offline mode").into()
-                    },
-                },
+                internet_account_row(online),
                 Row::Info {
                     label: t!("Cold-Boot Clock Sync").into(),
                     value: clock_status_val,
@@ -6827,6 +6809,55 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
         || close_controller_calibration(bp) || consume_themes_back(bp)
 }
 
+fn internet_account_row(online: bool) -> Row {
+    Row::Info {
+        label: t!("Internet").into(),
+        value: if online { bi("Connected to Steam", "已连接至 Steam").into() } else { t!("Offline mode").into() },
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn internet_wifi_notice(ssh_session_active: bool, message: Option<&str>) -> Option<Row> {
+    if ssh_session_active {
+        Some(Row::Info {
+            label: t!("SSH safety guard").into(),
+            value: t!("Wi-Fi changes blocked while SSH is active").into(),
+        })
+    } else {
+        message.map(|msg| Row::Info { label: t!("Wi-Fi status").into(), value: msg.into() })
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn aurora_default_wifi_rows<'a>(
+    published: default_network_details::Wifi, broadcast_ssid: Option<&'a str>, signal: Option<u8>,
+    unsettled: bool, current: Option<default_network_details::Association<'a>>,
+    cached: Option<default_network_details::CachedRoutes<'a>>,
+) -> [Row; 2] {
+    use default_network_details::Wifi;
+    // A pending operation can make the earlier Connected observation stale;
+    // preserve definite disconnected/connecting/disabled states otherwise.
+    let link = if published == Wifi::Connected && unsettled { Wifi::Unknown } else { published };
+    let projection = default_network_details::project(link, broadcast_ssid, unsettled, current, cached);
+    let status: String = match projection.link {
+        Wifi::Connected => match (projection.ssid, signal.filter(|s| *s <= 100)) {
+            (Some(ssid), Some(signal)) => format!("{} · {ssid} ({signal}%)", t!("Connected")),
+            (Some(ssid), None) => format!("{} · {ssid}", t!("Connected")),
+            // A strength alone is not useful evidence of a specifically named network.
+            (None, _) => t!("Connected").into(),
+        },
+        Wifi::Disconnected => t!("Disconnected").into(),
+        Wifi::Connecting => t!("Connecting…").into(),
+        Wifi::Blocked => t!("Off").into(),
+        Wifi::Unavailable => t!("Adapter unavailable").into(),
+        Wifi::Unknown => t!("Unknown").into(),
+    };
+    [
+        Row::Info { label: t!("Wi-Fi").into(), value: status },
+        Row::Info { label: t!("Network details").into(), value: projection.detail_value() },
+    ]
+}
+
 fn cached_network_clock_status(bp: &BigPicture) -> Option<&'static str> {
     use clock_recovery::ClockRecoveryStatus as Status;
     let (_, probe) = bp.settings.clock_probe.as_ref()?;
@@ -8566,6 +8597,153 @@ mod tests {
         apply_bluetooth_transition_focus(&mut bp);
         assert_eq!(bp.focus.current, Some(bluetooth_overview::entry_id()));
         assert_eq!(bp.page(), Page::Settings);
+    }
+
+    fn legacy_default_details_value_for_test(detail: &net_diag::WifiConnectionDetail) -> String {
+
+                    let mut parts = Vec::new();
+                    if !detail.ssid.is_empty() {
+                        parts.push(detail.ssid.clone());
+                    }
+                    if !detail.ip4_address.is_empty() {
+                        parts.push(format!("IP {}", detail.ip4_address));
+                    }
+                    if !detail.gateway.is_empty() {
+                        parts.push(format!("GW {}", detail.gateway));
+                    }
+                    if !detail.dns.is_empty() {
+                        parts.push(format!("DNS {}", detail.dns.join(", ")));
+                    }
+
+        parts.join(" · ")
+    }
+
+
+
+    fn virtual_default_legacy_wifi() -> net_diag::WifiConnectionDetail {
+        net_diag::parse_nmcli_device_detail(concat!(
+            "GENERAL.DEVICE:wlan-fixture\n", "GENERAL.TYPE:wifi\n",
+            "GENERAL.STATE:100 (connected)\n", "GENERAL.CONNECTION:Old Saved Profile\n",
+            "IP4.ADDRESS[1]:192.0.2.17/24\n", "IP4.GATEWAY:192.0.2.1\n",
+            "IP4.DNS[1]:192.0.2.53\n",
+        )).expect("real legacy NetworkManager device-show parser")
+    }
+
+    fn network_info_pair(rows: [Row; 2]) -> (String, String) {
+        let [Row::Info { label: wifi, value: status }, Row::Info { label: details, value }] = rows else {
+            panic!("the real Default root emits two distinctly scoped information rows");
+        };
+        assert_eq!(wifi, t!("Wi-Fi"));
+        assert_eq!(details, t!("Network details"));
+        (status, value)
+    }
+
+    #[test]
+    fn aurora_default_network_host_legacy_false_profile_and_routes_do_not_enter_default_root() {
+        use default_network_details::{CachedRoutes, Wifi};
+        let report = virtual_default_legacy_wifi();
+        let erroneous = legacy_default_details_value_for_test(&report);
+        assert!(erroneous.contains("Old Saved Profile") && erroneous.contains("192.0.2.17/24"));
+        assert!(erroneous.contains("GW 192.0.2.1") && erroneous.contains("DNS 192.0.2.53"));
+
+        // Actual healthy published AP evidence has a different broadcast name.
+        let (status, details) = network_info_pair(aurora_default_wifi_rows(
+            Wifi::Connected, Some("Broadcast Fixture"), Some(81), false, None,
+            Some(CachedRoutes { association: None, detail: &report }),
+        ));
+        let unknown = t!("Unknown");
+        assert_eq!(status, format!("{} · Broadcast Fixture (81%)", t!("Connected")));
+        assert_eq!(details, format!("Broadcast Fixture · IP {unknown} · GW {unknown} · DNS {unknown}"));
+        assert!(!details.contains("Old Saved Profile") && !details.contains("192.0.2."));
+        // These are the exact None/None operands used in today's root, without any raw worker details.
+        assert_eq!((status, details), network_info_pair(aurora_default_wifi_rows(
+            Wifi::Connected, Some("Broadcast Fixture"), Some(81), false, None, None,
+        )));
+
+        let (status, details) = network_info_pair(aurora_default_wifi_rows(
+            Wifi::Connected, None, Some(81), false, None,
+            Some(CachedRoutes { association: None, detail: &report }),
+        ));
+        assert_eq!(status, t!("Connected"));
+        assert!(details.starts_with(&format!("SSID {unknown} · ")));
+    }
+
+    #[test]
+    fn aurora_default_network_host_four_receipt_cases_fail_closed_at_the_actual_information_rows() {
+        use default_network_details::{Association, CachedRoutes, Wifi};
+        let report = virtual_default_legacy_wifi();
+        let active = Association { device: "wlan-fixture", generation: 12 };
+        let expected_unknown = t!("Unknown");
+        let observed = Some("Same Broadcast");
+        for provenance in [
+            None,
+            Some(Association { generation: 11, ..active }),
+            Some(Association { device: "different-adapter", ..active }),
+        ] {
+            let (status, detail) = network_info_pair(aurora_default_wifi_rows(
+                Wifi::Connected, observed, Some(91), false, Some(active),
+                Some(CachedRoutes { association: provenance, detail: &report }),
+            ));
+            assert!(status.contains("Same Broadcast"));
+            assert!(!detail.contains("192.0.2."));
+            assert_eq!(detail, format!("Same Broadcast · IP {expected_unknown} · GW {expected_unknown} · DNS {expected_unknown}"));
+        }
+        let from_other_device = Association { device: "different-adapter", ..active };
+        let (_, detail) = network_info_pair(aurora_default_wifi_rows(
+            Wifi::Connected, observed, Some(91), false, Some(from_other_device),
+            Some(CachedRoutes { association: Some(from_other_device), detail: &report }),
+        ));
+        assert!(!detail.contains("192.0.2."), "same receipt typed to wrong worker device still rejects");
+
+        let (_, detail) = network_info_pair(aurora_default_wifi_rows(
+            Wifi::Connected, observed, Some(91), false, Some(active),
+            Some(CachedRoutes { association: Some(active), detail: &report }),
+        ));
+        assert_eq!(detail, "Same Broadcast · IP 192.0.2.17/24 · GW 192.0.2.1 · DNS 192.0.2.53");
+
+        for (link, unsettled, expected_status) in [
+            (Wifi::Disconnected, false, t!("Disconnected")),
+            (Wifi::Connected, true, t!("Unknown")),
+            (Wifi::Connecting, false, t!("Connecting…")),
+            (Wifi::Unavailable, false, t!("Adapter unavailable")),
+            (Wifi::Blocked, false, t!("Off")),
+            (Wifi::Unknown, false, t!("Unknown")),
+        ] {
+            let (status, details) = network_info_pair(aurora_default_wifi_rows(
+                link, observed, Some(91), unsettled, Some(active),
+                Some(CachedRoutes { association: Some(active), detail: &report }),
+            ));
+            assert_eq!(status, expected_status);
+            assert_eq!(details, expected_unknown);
+            assert!(!status.contains("Same Broadcast") && !status.contains("91%"));
+        }
+    }
+
+    #[test]
+    fn aurora_default_network_host_steam_status_and_incidents_are_independent() {
+        use default_network_details::Wifi;
+        for link in [Wifi::Disconnected, Wifi::Unavailable, Wifi::Unknown] {
+            let (_, details) = network_info_pair(aurora_default_wifi_rows(link, None, None, false, None, None));
+            assert_eq!(details, t!("Unknown"));
+            let Row::Info { label, value } = internet_account_row(true) else { panic!("missing live Steam status row") };
+            assert_eq!(label, t!("Internet"));
+            assert_ne!(value, t!("Offline mode"), "wireless absence is not Steam offline");
+        }
+        let Row::Info { label, value } = internet_account_row(false) else { panic!("missing offline row") };
+        assert_eq!(label, t!("Internet"));
+        assert_eq!(value, t!("Offline mode"));
+
+        let Some(Row::Info { label, value }) = internet_wifi_notice(true, Some("Fixture error containing colon: 42")) else {
+            panic!("existing SSH guard has priority");
+        };
+        assert_eq!(label, t!("SSH safety guard"));
+        assert_eq!(value, t!("Wi-Fi changes blocked while SSH is active"));
+        let Some(Row::Info { label, value }) = internet_wifi_notice(false, Some("Fixture error containing colon: 42")) else {
+            panic!("the worker diagnostic must not be changed by display trust");
+        };
+        assert_eq!(label, t!("Wi-Fi status"));
+        assert_eq!(value, "Fixture error containing colon: 42");
+        assert!(internet_wifi_notice(false, None).is_none());
     }
 
     fn virtual_network_root(ctx: &egui::Context) -> BigPicture {
