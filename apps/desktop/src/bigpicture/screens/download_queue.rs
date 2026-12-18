@@ -175,6 +175,47 @@ fn display_title(id: AppId, name: Option<&str>) -> String {
     }
 }
 
+// Keep the reviewed AppId fully visible even when the game name must be elided.
+fn paint_review_identity(
+    p: &egui::Painter,
+    layout: &ConfirmLayout,
+    id: AppId,
+    name: Option<&str>,
+    s: f32,
+    color: egui::Color32,
+) {
+    let pos = layout.title_pos;
+    let pad = pos.x - layout.card.left();
+    let clip = p.clip_rect();
+    let left = pos.x.max(clip.left());
+    let right = (pos.x + layout.text_w).min(layout.card.right() - pad).min(clip.right());
+    let width = right - left;
+    if width <= 0.0 {
+        return;
+    }
+    let font = w::font_bold(26.0 * s);
+    let title = display_title(id, name);
+    if paint::text_width(p, &title, font.clone()) <= width {
+        paint::line(p, pos2(left, pos.y), egui::Align2::LEFT_TOP, &title, font, color, width);
+        return;
+    }
+
+    let app_id = format!("#{id}");
+    let mut id_galley = p.layout_no_wrap(app_id.clone(), font.clone(), color);
+    if id_galley.size().x > width {
+        // The digits take precedence over the name at extreme zoom or width.
+        let size = (font.size * width / id_galley.size().x * 0.9).max(1.0);
+        id_galley = p.layout_no_wrap(app_id, w::font_bold(size), color);
+    }
+    let has_name = name.map(str::trim).filter(|n| !n.is_empty());
+    let id_left = if has_name.is_some() { (right - id_galley.size().x).max(left) } else { left };
+    let name_width = id_left - left - 10.0 * s;
+    if let Some(name) = has_name.filter(|_| name_width >= font.size) {
+        paint::line(p, pos2(left, pos.y), egui::Align2::LEFT_TOP, name, font, color, name_width);
+    }
+    p.galley(pos2(id_left, pos.y), id_galley, color);
+}
+
 fn transfer_state(target: Target, status: Option<&DownloadStatus>) -> QueueVisualState {
     match target {
         Target::Queued { .. } => QueueVisualState::Queued,
@@ -285,7 +326,6 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     let status = f.app.state.downloads.get(&review.id);
     let state = transfer_state_for_app(&f.app.state, review.id, review.target, status);
     let layout = confirm_layout(left, y, width, s, state);
-    let title = display_title(review.id, f.app.state.app_name(review.id));
     let steam_skin = super::is_steam_skin(ui.ctx());
     let p = ui.painter();
     if steam_skin {
@@ -304,7 +344,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     let away_color = if steam_skin { SpPalette::AMBER } else { f.t.away };
     let dim_color = if steam_skin { super::super::steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
     let title_color = if steam_skin { super::super::steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
-    paint::line(p, layout.title_pos, egui::Align2::LEFT_TOP, &title, w::font_bold(26.0 * s), title_color, layout.text_w);
+    paint_review_identity(p, &layout, review.id, f.app.state.app_name(review.id), s, title_color);
     let (badge, badge_color) = match state {
         QueueVisualState::Queued => (t!("Queued").to_owned(), dim_color),
         QueueVisualState::Paused => (t!("Paused").to_owned(), away_color),
@@ -690,6 +730,61 @@ mod tests {
         // gamepad activation never confirms cancellation.
         assert!(!deliberate(false, false, true, false, false));
         assert!(!deliberate(true, false, true, true, false));
+    }
+
+    #[test]
+    fn review_identity_keeps_exact_app_id_visible_when_title_is_elided() {
+        let paint_title = |id: AppId, name: Option<&str>, width: f32, scale: f32| {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let default = fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(w::font_bold(26.0).family, default);
+            ctx.set_fonts(fonts);
+            let clip = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(width, 200.0));
+            let layout = confirm_layout(0.0, 0.0, width, scale, QueueVisualState::Queued);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                let painter = ui.painter().with_clip_rect(clip);
+                paint_review_identity(&painter, &layout, id, name, scale, egui::Color32::WHITE);
+            });
+            output.textures_delta.clear();
+            output.shapes.into_iter().filter_map(|shape| {
+                if let egui::Shape::Text(t) = shape.shape {
+                    let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    Some((t.galley.job.text.clone(), t.galley.elided, rect, shape.clip_rect))
+                } else {
+                    None
+                }
+            }).collect::<Vec<_>>()
+        };
+        let normal = paint_title(42, Some("Hades II"), 360.0, 1.0);
+        assert_eq!(normal.len(), 1);
+        assert_eq!(normal[0].0, "Hades II  ·  #42");
+        assert!(!normal[0].1);
+        let unnamed = paint_title(42, None, 360.0, 1.0);
+        assert_eq!(unnamed.len(), 1);
+        assert_eq!(unnamed[0].0, "#42");
+        assert!(!unnamed[0].1);
+        let first = "A very long game title with the same prefix ".repeat(8) + "One";
+        let second = "A very long game title with the same prefix ".repeat(8) + "Two";
+        for (id, name, expected) in [
+            (4_294_967_295, first.as_str(), "#4294967295"),
+            (4_294_967_294, second.as_str(), "#4294967294"),
+        ] {
+            for (width, scale) in [(300.0, 1.0), (200.0, 1.25), (122.0, 1.5)] {
+                let shapes = paint_title(id, Some(name), width, scale);
+                let id_shape = shapes.iter().find(|shape| shape.0 == expected).expect("separate AppId");
+                assert!(!id_shape.1, "AppId was elided");
+                assert!(id_shape.3.contains_rect(id_shape.2), "AppId was clipped");
+                assert!(id_shape.2.right() <= width - 20.0 * scale + 0.01);
+                if width == 300.0 {
+                    assert!(shapes.iter().any(|shape| shape.0 == name && shape.1), "keep the visible name prefix when there is room");
+                }
+                for title in shapes.iter().filter(|shape| shape.0 != expected) {
+                    assert!(title.1);
+                    assert!(title.2.right() < id_shape.2.left());
+                }
+            }
+        }
     }
 
     #[test]
