@@ -1,15 +1,71 @@
-//! Steam QAM Friends: paint the existing friend snapshot and return only local navigation intents.
-//! The account-scoped host owns the friend cache, avatar, chat routes, and B/Guide.
+//! Steam QAM Notifications/Friends: render the host's redacted snapshots and
+//! emit only typed user intents. The existing account-scoped host owns routing,
+//! notification read state, persisted flags, chat, and B/Guide navigation.
 
 use egui::{Align2, Color32, CornerRadius, Id, Rangef, Rect, Stroke, Ui, pos2, vec2};
 use i18n::t;
 use model::SteamId;
-use ui::widgets as w;
+use ui::{icons, widgets as w};
 
 use super::super::super::focus::{Focus, Place};
 use super::super::super::paint;
 use super::super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::primitives;
+
+pub(crate) const MAX_NOTIFICATIONS: usize = 15;
+
+/// Accept only the exact visible slot and ID from the current account snapshot.
+/// A refresh/reorder invalidates the old selection; do not search by ID.
+pub(crate) fn matching_notice<T>(
+    actor_matches: bool,
+    current: &[T],
+    id: u64,
+    index: usize,
+    id_of: impl FnOnce(&T) -> u64,
+) -> Option<&T> {
+    if !actor_matches || index >= MAX_NOTIFICATIONS {
+        return None;
+    }
+    current.get(index).filter(|item| id_of(item) == id)
+}
+
+/// Same account-specific permission as the legacy Mark-all receiver; use it
+/// both for affordance construction and immediately before consuming intent.
+pub(crate) const fn mark_all_allowed(
+    actor_matches: bool,
+    live: bool,
+    demo: bool,
+    unread: u32,
+) -> bool {
+    actor_matches && live && !demo && unread > 0
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NotificationRowItem {
+    pub id: u64,
+    pub index: usize,
+    /// Output of the existing privacy-aware host preview projector, never raw data.
+    pub preview_text: String,
+    /// Host-provided chat classification, identical to the existing shell projector.
+    pub is_chat: bool,
+    pub age_label: String,
+    pub read: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NotificationsModel {
+    pub unread: u32,
+    pub can_mark_all: bool,
+    pub do_not_disturb: bool,
+    pub toast_messages: bool,
+    pub hide_chat_previews: bool,
+    pub pending_gifts: u32,
+    pub pending_friends: u32,
+    pub confirmations: u32,
+    pub items: Vec<NotificationRowItem>,
+    /// Cache presence, not a substitute for the host's live authorization.
+    pub service_available: bool,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct FriendRowItem {
@@ -26,7 +82,37 @@ pub(crate) struct FriendsModel {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotificationSummaryKind {
+    Gifts,
+    FriendRequests,
+    MobileConfirmations,
+}
+
+impl NotificationSummaryKind {
+    /// Matches the legacy shell receiver's notification kinds.
+    pub(crate) const fn steam_kind(self) -> u32 {
+        match self {
+            Self::Gifts => 2,
+            Self::FriendRequests => 5,
+            Self::MobileConfirmations => 26,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActivityAction {
+    MarkAllRead,
+    ToggleDoNotDisturb,
+    ToggleChatToasts,
+    ToggleHideChatPreviews,
+    OpenNotificationsPage,
+    OpenSummary(NotificationSummaryKind),
+    /// The receiver must revalidate current account/snapshot and (index, id).
+    /// A row selection does not itself authorize a new URL or mark anything.
+    OpenNotification {
+        id: u64,
+        index: usize,
+    },
     OpenFriendsPage,
     OpenChat(SteamId),
 }
@@ -45,6 +131,7 @@ struct Preview<'a> {
     title: &'a str,
     meta: &'a str,
     status_color: Color32,
+    unread_dot: bool,
     unread_count: usize,
 }
 
@@ -85,12 +172,30 @@ impl Rows<'_> {
             && self.active
     }
 
+    fn toggle(&mut self, key: &str, title: &str, value: bool) -> bool {
+        let rect = self.next(SpMetrics::FIELD_ROW_HEIGHT);
+        primitives::sp_row_toggle(
+            self.ui,
+            self.focus,
+            qa_id(key),
+            rect,
+            self.clip,
+            title,
+            None,
+            value,
+            self.scale,
+        )
+        .activated
+            && self.active
+    }
+
     fn note(&mut self, text: &str) {
         let rect = self.next(SpMetrics::FIELD_ROW_HEIGHT);
         primitives::sp_row_info(self.ui.painter(), rect, text, "", self.scale);
     }
 
-    /// Keep registration for scrolling; use only host-projected identity and presence fields.
+    /// Registration is independent of clipping so D-pad scrolling still lands
+    /// on every real row. The caller owns trusted media lookup and painting.
     fn preview(
         &mut self,
         id: Id,
@@ -161,10 +266,176 @@ impl Rows<'_> {
                     text.status_color,
                     title_w,
                 );
+                if text.unread_dot {
+                    p.circle_filled(pos2(right, rect.center().y), 3.0 * s, SpPalette::BLUE_8);
+                }
             }
         }
         self.active && hit.activated
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_notifications(
+    ui: &Ui,
+    focus: &mut Focus,
+    clip: Rect,
+    span: Rangef,
+    start_y: f32,
+    scale: f32,
+    active: bool,
+    place: Place,
+    model: &NotificationsModel,
+    mut paint_picture: impl FnMut(&Ui, u64, usize, Rect),
+) -> (f32, Option<ActivityAction>) {
+    use ActivityAction as A;
+    use NotificationSummaryKind as K;
+
+    let mut rows = Rows {
+        ui,
+        focus,
+        clip: if active {
+            clip.intersect(ui.clip_rect())
+        } else {
+            Rect::NOTHING
+        },
+        span,
+        y: start_y,
+        scale: primitives::sanitize_scale(scale),
+        active,
+        place,
+    };
+    let head = rows.next(36.0);
+    primitives::sp_section_header(
+        ui.painter(),
+        head,
+        &t!("{n} unread", n = model.unread),
+        rows.scale,
+    );
+    let mut action = None;
+    if model.service_available && model.can_mark_all && model.unread > 0 {
+        record(
+            &mut action,
+            rows.page_button("mark-all", t!("Mark all as read")),
+            A::MarkAllRead,
+        );
+    }
+    for (key, text, on, intent) in [
+        (
+            "notification-toasts",
+            t!("Do Not Disturb"),
+            model.do_not_disturb,
+            A::ToggleDoNotDisturb,
+        ),
+        (
+            "chat-toasts",
+            t!("New chat messages"),
+            model.toast_messages,
+            A::ToggleChatToasts,
+        ),
+        (
+            "hide-chat-previews",
+            t!("Hide chat previews"),
+            model.hide_chat_previews,
+            A::ToggleHideChatPreviews,
+        ),
+    ] {
+        record(&mut action, rows.toggle(key, text, on), intent);
+    }
+    record(
+        &mut action,
+        rows.page_button("notifications-page", t!("Notifications")),
+        A::OpenNotificationsPage,
+    );
+
+    if !model.service_available {
+        rows.note(t!("Notifications unavailable"));
+        return (rows.y, action);
+    }
+    for (key, count, label, kind) in [
+        (
+            "gifts",
+            model.pending_gifts,
+            t!("{n} gifts waiting for you", n = model.pending_gifts),
+            K::Gifts,
+        ),
+        (
+            "friends",
+            model.pending_friends,
+            t!("{n} friend requests", n = model.pending_friends),
+            K::FriendRequests,
+        ),
+        (
+            "confirmations",
+            model.confirmations,
+            t!(
+                "{n} confirmations waiting in the Steam Mobile app",
+                n = model.confirmations
+            ),
+            K::MobileConfirmations,
+        ),
+    ] {
+        if count > 0 {
+            record(
+                &mut action,
+                rows.page_button(key, &label),
+                A::OpenSummary(kind),
+            );
+        }
+    }
+
+    if model.items.is_empty() {
+        rows.note(t!("You're all caught up."));
+    }
+    // Turning privacy on takes effect with the next host projection. Do not
+    // paint previously unredacted previews in the intervening frame.
+    let can_paint_previews = model.hide_chat_previews || action != Some(A::ToggleHideChatPreviews);
+    let image_scale = rows.scale;
+    for item in model.items.iter().take(MAX_NOTIFICATIONS) {
+        let masked = model.hide_chat_previews && item.is_chat;
+        let hit = rows.preview(
+            Id::unique(("bp-qa-notification", item.id, item.index)),
+            72.0,
+            can_paint_previews.then_some(Preview {
+                title: if masked {
+                    t!("New chat messages")
+                } else {
+                    &item.preview_text
+                },
+                meta: &item.age_label,
+                status_color: SpPalette::LABEL_SUBTEXT,
+                unread_dot: !item.read,
+                unread_count: 0,
+            }),
+            |ui, rect| {
+                if masked {
+                    // Do not hand private chat items to the image receiver:
+                    // legacy private=true suppresses the avatar but can still
+                    // fall back to app art if the record carries an app ID.
+                    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                    p.rect_filled(rect, CornerRadius::same(4), SpPalette::GREYNEUTRAL_7);
+                    p.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        icons::CHATS,
+                        w::font(20.0 * image_scale),
+                        SpPalette::HIGH_EMPHASIS,
+                    );
+                } else {
+                    paint_picture(ui, item.id, item.index, rect);
+                }
+            },
+        );
+        record(
+            &mut action,
+            hit,
+            A::OpenNotification {
+                id: item.id,
+                index: item.index,
+            },
+        );
+    }
+    (rows.y, action)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -208,6 +479,7 @@ pub(crate) fn draw_friends(
                 title: &friend.display_name,
                 meta: &friend.status_text,
                 status_color: friend.status_color,
+                unread_dot: false,
                 unread_count: friend.unread,
             }),
             |ui, rect| paint_avatar(ui, friend.steam_id, rect),
@@ -223,6 +495,31 @@ mod tests {
     use egui::{Pos2, Shape};
 
     const MOCK_FRIEND: SteamId = 76561198000000001;
+    const MOCK_CHAT: &str = "private fixture text";
+    const REDACTED: &str = "redacted fixture";
+
+    fn fixture() -> NotificationsModel {
+        NotificationsModel {
+            unread: 1,
+            can_mark_all: true,
+            do_not_disturb: false,
+            toast_messages: true,
+            hide_chat_previews: true,
+            pending_gifts: 1,
+            pending_friends: 1,
+            confirmations: 1,
+            items: vec![NotificationRowItem {
+                id: 42,
+                index: 0,
+                preview_text: REDACTED.into(),
+                is_chat: true,
+                age_label: "2m".into(),
+                read: false,
+            }],
+            service_available: true,
+        }
+    }
+
     fn has_text(shape: &Shape, expected: &str) -> bool {
         match shape {
             Shape::Text(text) => text.galley.job.text == expected,
@@ -254,6 +551,205 @@ mod tests {
         );
         output.textures_delta.clear();
         (action, output)
+    }
+
+    fn notices(
+        model: &NotificationsModel,
+        target: Id,
+        active: bool,
+    ) -> (Option<ActivityAction>, egui::FullOutput, usize) {
+        let pictures = std::cell::Cell::new(0);
+        let (action, output) = run(target, active, |ui, focus, clip, span, active| {
+            draw_notifications(
+                ui,
+                focus,
+                clip,
+                span,
+                0.0,
+                1.0,
+                active,
+                Place::Page,
+                model,
+                |_, id, index, rect| {
+                    assert_eq!((id, index), (42, 0));
+                    assert!(rect.is_positive());
+                    pictures.set(pictures.get() + 1);
+                },
+            )
+        });
+        (action, output, pictures.get())
+    }
+
+    #[test]
+    fn m4_activity_notifications_preserve_typed_ui_intents_without_effects() {
+        use ActivityAction as A;
+        use NotificationSummaryKind as K;
+        let mut m = fixture();
+        for (key, intent) in [
+            ("mark-all", A::MarkAllRead),
+            ("notification-toasts", A::ToggleDoNotDisturb),
+            ("chat-toasts", A::ToggleChatToasts),
+            ("hide-chat-previews", A::ToggleHideChatPreviews),
+            ("notifications-page", A::OpenNotificationsPage),
+            ("gifts", A::OpenSummary(K::Gifts)),
+            ("friends", A::OpenSummary(K::FriendRequests)),
+            ("confirmations", A::OpenSummary(K::MobileConfirmations)),
+        ] {
+            assert_eq!(notices(&m, qa_id(key), true).0, Some(intent));
+            assert_eq!(notices(&m, qa_id(key), false).0, None);
+        }
+        assert_eq!(
+            [
+                K::Gifts.steam_kind(),
+                K::FriendRequests.steam_kind(),
+                K::MobileConfirmations.steam_kind()
+            ],
+            [2, 5, 26]
+        );
+        let correct = Id::unique(("bp-qa-notification", 42u64, 0usize));
+        let wrong = Id::unique(("bp-qa-notification", 43u64, 0usize));
+        assert_eq!(
+            notices(&m, correct, true).0,
+            Some(A::OpenNotification { id: 42, index: 0 })
+        );
+        assert_eq!(
+            notices(&m, wrong, true).0,
+            None,
+            "a recycled index is not the same notice"
+        );
+        assert_eq!(notices(&m, correct, false).0, None);
+        assert!(!m.items[0].read);
+        m.can_mark_all = false;
+        assert_eq!(notices(&m, qa_id("mark-all"), true).0, None);
+        m.can_mark_all = true;
+        m.unread = 0;
+        assert_eq!(notices(&m, qa_id("mark-all"), true).0, None);
+        m.service_available = false;
+        assert_eq!(notices(&m, correct, true).0, None);
+    }
+
+    #[test]
+    fn m4_activity_notify_refuses_reordered_missing_or_other_account_rows() {
+        use ActivityAction::OpenNotification;
+        let model = fixture();
+        let target = Id::unique(("bp-qa-notification", 42u64, 0usize));
+        let Some(OpenNotification { id, index }) = notices(&model, target, true).0 else {
+            panic!("fixture intent missing");
+        };
+        #[derive(Clone, Copy)]
+        struct Row {
+            id: u64,
+            read: bool,
+        }
+        let selected = Row {
+            id: 42,
+            read: false,
+        };
+        let new_item = Row {
+            id: 43,
+            read: false,
+        };
+        let mut fake_effects = Vec::new();
+        let mut receive = |actor_matches, items: &[Row], id, index| {
+            if let Some(item) = matching_notice(actor_matches, items, id, index, |item| item.id) {
+                fake_effects.push(("open", item.id));
+                if !item.read {
+                    fake_effects.push(("mark", item.id));
+                }
+            }
+        };
+        receive(false, &[selected], id, index);
+        receive(true, &[new_item, selected], id, index);
+        receive(true, &[new_item], id, index);
+        receive(true, &[], id, index);
+        let tail = [selected; MAX_NOTIFICATIONS + 1];
+        receive(true, &tail, id, MAX_NOTIFICATIONS);
+        receive(true, &[selected, new_item], id, index);
+        assert_eq!(fake_effects, [("open", 42), ("mark", 42)]);
+        assert!(!model.items[0].read);
+    }
+
+    #[test]
+    fn m4_activity_mark_all_matrix_requires_current_actor_live_non_demo_unread() {
+        for actor in [false, true] {
+            for live in [false, true] {
+                for demo in [false, true] {
+                    for unread in [0, 2] {
+                        let allowed = actor && live && !demo && unread > 0;
+                        let mut model = fixture();
+                        model.unread = unread;
+                        model.can_mark_all = mark_all_allowed(actor, live, demo, unread);
+                        assert_eq!(model.can_mark_all, allowed);
+                        assert_eq!(
+                            notices(&model, qa_id("mark-all"), true).0,
+                            allowed.then_some(ActivityAction::MarkAllRead)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m4_activity_privacy_blocks_private_text_and_avatar_even_with_raw_fixture() {
+        let mut m = fixture();
+        let target = Id::unique(("bp-qa-notification", 42u64, 0usize));
+        m.items[0].preview_text = MOCK_CHAT.into();
+        let (_, private, pictures) = notices(&m, target, true);
+        assert_eq!(
+            pictures, 0,
+            "private chat must not call the identity/art receiver"
+        );
+        assert!(
+            private
+                .shapes
+                .iter()
+                .any(|item| has_text(&item.shape, icons::CHATS))
+        );
+        assert!(
+            !private
+                .shapes
+                .iter()
+                .any(|item| has_text(&item.shape, MOCK_CHAT))
+        );
+
+        m.hide_chat_previews = false;
+        let (_, unhidden, pictures) = notices(&m, target, true);
+        assert_eq!(pictures, 1);
+        assert!(
+            unhidden
+                .shapes
+                .iter()
+                .any(|item| has_text(&item.shape, MOCK_CHAT))
+        );
+        let (action, enabling, pictures) = notices(&m, qa_id("hide-chat-previews"), true);
+        assert_eq!(action, Some(ActivityAction::ToggleHideChatPreviews));
+        assert_eq!(
+            pictures, 0,
+            "do not paint the previous picture while turning privacy on"
+        );
+        assert!(
+            !enabling
+                .shapes
+                .iter()
+                .any(|item| has_text(&item.shape, MOCK_CHAT))
+        );
+        assert_eq!(m.items[0].preview_text, MOCK_CHAT);
+
+        m.hide_chat_previews = true;
+        m.items[0].is_chat = false;
+        m.items[0].preview_text = REDACTED.into();
+        let (_, non_chat, pictures) = notices(&m, target, true);
+        assert_eq!(
+            pictures, 1,
+            "privacy does not erase a non-chat notification picture"
+        );
+        assert!(
+            non_chat
+                .shapes
+                .iter()
+                .any(|item| has_text(&item.shape, REDACTED))
+        );
     }
 
     #[test]

@@ -2664,6 +2664,236 @@ fn performance_rows(
     false
 }
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QamNoticeEffect {
+    MarkAll,
+    ToggleDnd,
+    ToggleChatToast,
+    TogglePrivacy,
+    NotificationsPage,
+    Summary(i32),
+    OpenRow { id: u64, index: usize, mark_one: bool },
+}
+
+/// Revalidate against the account-scoped current snapshot immediately
+/// before reaching the old receiver. The view only supplies typed intent.
+fn qam_notice_effect(
+    actor: SteamId,
+    state: &client::State,
+    demo: bool,
+    action: super::steam_ui::qam::activity::ActivityAction,
+) -> Option<QamNoticeEffect> {
+    use super::steam_ui::qam::activity::{self, ActivityAction as A, NotificationSummaryKind as K};
+    if actor != state.steam_id {
+        return None;
+    }
+    Some(match action {
+        A::MarkAllRead if activity::mark_all_allowed(
+            actor == state.steam_id, state.notification_live(), demo,
+            state.notifications.as_ref().map_or(0, |inbox| inbox.unread),
+        ) =>
+        {
+            QamNoticeEffect::MarkAll
+        }
+        A::ToggleDoNotDisturb => QamNoticeEffect::ToggleDnd,
+        A::ToggleChatToasts => QamNoticeEffect::ToggleChatToast,
+        A::ToggleHideChatPreviews => QamNoticeEffect::TogglePrivacy,
+        A::OpenNotificationsPage => QamNoticeEffect::NotificationsPage,
+        A::OpenSummary(kind) => {
+            let inbox = state.notifications.as_ref()?;
+            let available = match kind {
+                K::Gifts => inbox.pending_gifts,
+                K::FriendRequests => inbox.pending_friends,
+                K::MobileConfirmations => inbox.confirmations,
+            };
+            if available == 0 {
+                return None;
+            }
+            QamNoticeEffect::Summary(kind.steam_kind() as i32)
+        }
+        A::OpenNotification { id, index } => {
+            let inbox = state.notifications.as_ref()?;
+            let notice = activity::matching_notice(actor == state.steam_id, &inbox.items, id, index, |n| n.id)?;
+            QamNoticeEffect::OpenRow {
+                id,
+                index,
+                mark_one: id != 0 && !notice.read && !demo && state.notification_live(),
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn steam_notification_rows(
+    rows: &mut DrawerRows<'_>,
+    bp: &mut BigPicture,
+    f: &mut Frame<'_>,
+) -> bool {
+    use super::steam_ui::qam::activity::{self, NotificationRowItem, NotificationsModel};
+    let shared = f.app.shared_flags();
+    let state = &f.app.state;
+    let actor = state.steam_id;
+    let data = state.notifications.as_ref();
+    let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
+    let unread = data.map_or(0, |inbox| inbox.unread);
+    let model = NotificationsModel {
+        unread,
+        can_mark_all: activity::mark_all_allowed(actor == state.steam_id, state.notification_live(), f.app.demo, unread),
+        do_not_disturb: flags.do_not_disturb,
+        toast_messages: flags.toast_messages,
+        hide_chat_previews: flags.hide_chat_previews,
+        pending_gifts: data.map_or(0, |inbox| inbox.pending_gifts),
+        pending_friends: data.map_or(0, |inbox| inbox.pending_friends),
+        confirmations: data.map_or(0, |inbox| inbox.confirmations),
+        items: data.into_iter().flat_map(|inbox| &inbox.items).take(activity::MAX_NOTIFICATIONS).enumerate()
+            .map(|(index, notice)| {
+                let preview_text = if flags.hide_chat_previews && notice.kind == 13 {
+                    t!("New chat messages").to_owned()
+                } else {
+                    crate::shell::notification_preview_text(state, notice, flags.hide_chat_previews).1
+                };
+                NotificationRowItem {
+                    id: notice.id,
+                    index,
+                    is_chat: notice.kind == 13,
+                    preview_text,
+                    age_label: ui::ago(notice.time),
+                    read: notice.read,
+                }
+            })
+            .collect(),
+        service_available: data.is_some(),
+    };
+    let theme = rows.theme;
+    let scale = rows.s;
+    let (next_y, action) = activity::draw_notifications(
+        rows.ui, rows.focus, rows.clip, rows.span, rows.y, scale, rows.active, rows.place,
+        &model,
+        |ui, id, index, rect| {
+            if let Some(notice) = data.and_then(|inbox| activity::matching_notice(
+                actor == state.steam_id, &inbox.items, id, index, |n| n.id,
+            )).filter(|notice| !(flags.hide_chat_previews && notice.kind == 13))
+            {
+                let (icon, _) = crate::shell::notification_preview_text(state, notice, flags.hide_chat_previews);
+                crate::shell::notification_picture_scaled(
+                    ui, theme, state, notice, icon, rect, scale, flags.hide_chat_previews,
+                );
+            }
+        },
+    );
+    rows.y = next_y;
+    let Some(effect) = action.and_then(|action| qam_notice_effect(actor, &f.app.state, f.app.demo, action)) else {
+        return false;
+    };
+    match effect {
+        QamNoticeEffect::MarkAll => {
+            play_sound(bp, f, Cue::Confirm);
+            if let Some(cmd) = f.app.state.mark_notification_read(None) {
+                f.app.client.send(cmd);
+            }
+            false
+        }
+        QamNoticeEffect::ToggleDnd | QamNoticeEffect::ToggleChatToast | QamNoticeEffect::TogglePrivacy => {
+            {
+                let mut current = shared.lock().unwrap_or_else(|e| e.into_inner());
+                match effect {
+                    QamNoticeEffect::ToggleDnd => current.do_not_disturb = !flags.do_not_disturb,
+                    QamNoticeEffect::ToggleChatToast => current.toast_messages = !flags.toast_messages,
+                    QamNoticeEffect::TogglePrivacy => current.hide_chat_previews = !flags.hide_chat_previews,
+                    _ => unreachable!(),
+                }
+            }
+            play_sound(bp, f, Cue::Confirm);
+            f.app.refresh_popups();
+            rows.ui.ctx().request_repaint();
+            false
+        }
+        QamNoticeEffect::NotificationsPage => {
+            play_sound(bp, f, Cue::Confirm);
+            bp.open(Page::Notifications, f.now);
+            true
+        }
+        QamNoticeEffect::Summary(kind) => {
+            let summary = model::Notification { kind, ..Default::default() };
+            crate::shell::open_notification(rows.ui.ctx(), &f.app.state, &summary, f.actions)
+        }
+        QamNoticeEffect::OpenRow { id, index, mark_one } => {
+            let data = f.app.state.notifications.as_ref();
+            let Some(notice) = data.and_then(|inbox| activity::matching_notice(
+                actor == f.app.state.steam_id, &inbox.items, id, index, |n| n.id,
+            )) else {
+                return false;
+            };
+            let queued = f.actions.len();
+            let navigated = crate::shell::open_notification(rows.ui.ctx(), &f.app.state, notice, f.actions);
+            if let Some(&Action::OpenChat(id)) = f.actions.get(queued) {
+                f.actions.remove(queued);
+                bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+            }
+            if mark_one && let Some(cmd) = f.app.state.mark_notification_read(Some(id)) {
+                f.app.client.send(cmd);
+            }
+            navigated
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m4_notifications_host_resolves_current_actor_index_permissions_and_summary() {
+    use super::steam_ui::qam::activity::{ActivityAction as A, NotificationSummaryKind as K};
+    use client::state::Phase;
+    let actor = 76561197965010010;
+    let mut state = client::State::default();
+    state.steam_id = actor;
+    state.phase = Phase::LoggedIn;
+    state.account = "synthetic-notification-fixture".to_owned();
+    state.link = client::Link::Online;
+    let ticket = std::sync::Arc::new(());
+    state.notification_access = Some(std::sync::Arc::downgrade(&ticket));
+    state.notifications = Some(model::Notifications {
+        unread: 1, pending_gifts: 1, pending_friends: 2, confirmations: 3,
+        items: vec![model::Notification { id: 7, kind: 13, ..Default::default() },
+                    model::Notification { id: 8, read: true, ..Default::default() }],
+    });
+    assert!(state.notification_live());
+    let row = A::OpenNotification { id: 7, index: 0 };
+    let real = |id, index, mark_one| Some(QamNoticeEffect::OpenRow { id, index, mark_one });
+    assert_eq!(qam_notice_effect(actor, &state, false, row), real(7, 0, true));
+    assert_eq!(qam_notice_effect(actor, &state, true, row), real(7, 0, false));
+    assert_eq!(qam_notice_effect(actor, &state, false, A::OpenNotification { id: 8, index: 1 }), real(8, 1, false));
+    assert_eq!(qam_notice_effect(actor, &state, false, A::OpenNotification { id: 7, index: 15 }), None);
+    assert_eq!(qam_notice_effect(actor+1, &state, false, row), None);
+    assert_eq!(qam_notice_effect(actor, &state, false, A::MarkAllRead), Some(QamNoticeEffect::MarkAll));
+    assert_eq!(qam_notice_effect(actor, &state, true, A::MarkAllRead), None);
+    for (kind, expected) in [(K::Gifts, 2), (K::FriendRequests, 5), (K::MobileConfirmations, 26)] {
+        assert_eq!(qam_notice_effect(actor, &state, false, A::OpenSummary(kind)), Some(QamNoticeEffect::Summary(expected)));
+    }
+    for (action, effect) in [
+        (A::ToggleDoNotDisturb, QamNoticeEffect::ToggleDnd),
+        (A::ToggleChatToasts, QamNoticeEffect::ToggleChatToast),
+        (A::ToggleHideChatPreviews, QamNoticeEffect::TogglePrivacy),
+        (A::OpenNotificationsPage, QamNoticeEffect::NotificationsPage),
+    ] {
+        assert_eq!(qam_notice_effect(actor, &state, false, action), Some(effect));
+        assert_eq!(qam_notice_effect(actor+1, &state, false, action), None);
+    }
+    {
+        let data = state.notifications.as_mut().unwrap();
+        data.items.swap(0, 1);
+        data.pending_friends = 0;
+    }
+    assert_eq!(qam_notice_effect(actor, &state, false, row), None);
+    assert_eq!(qam_notice_effect(actor, &state, false, A::OpenSummary(K::FriendRequests)), None);
+    let swapped = A::OpenNotification { id: 7, index: 1 };
+    drop(ticket);
+    assert_eq!(qam_notice_effect(actor, &state, false, swapped), real(7, 1, false));
+    assert_eq!(qam_notice_effect(actor, &state, false, A::MarkAllRead), None);
+    assert_eq!(state.notifications.as_ref().unwrap().unread, 1);
+    assert!(!state.notifications.as_ref().unwrap().items[1].read, "the fixture never sends or marks anything");
+}
+
 fn notification_rows(
     rows: &mut DrawerRows<'_>,
     bp: &mut BigPicture,
@@ -2671,6 +2901,9 @@ fn notification_rows(
     steam_skin: bool,
     palette: &SteamSkinPalette,
 ) -> bool {
+    if steam_skin {
+        return steam_notification_rows(rows, bp, f);
+    }
     let unread = f.app.state.notifications.as_ref().map_or(0, |n| n.unread);
     rows.heading(&t!("{n} unread", n = unread));
     rows.gap(4.0);
