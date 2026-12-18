@@ -78,6 +78,15 @@ impl Key {
 /// open overlay to reject microswitch bounce without delaying intentional taps.
 const BACK_BOUNCE_GUARD: Duration = Duration::from_millis(80);
 
+/// G10.04 chord window: a simultaneous Guide+X press can lose X to the game
+/// before InterceptMode=3 takes effect, and the profile's `ui_osk` (or a late
+/// `ui_action`) then arrives just after Guide is released. Defer a short Guide
+/// tap's menu emission by this window so a late chord partner wins instead of
+/// opening the plain menu. A deliberate hold (>= GUIDE_CHORD_HOLD) has already
+/// given the chord time to register, so it emits immediately on release.
+const GUIDE_CHORD_WINDOW: Duration = Duration::from_millis(120);
+const GUIDE_CHORD_HOLD: Duration = Duration::from_millis(300);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     Ignore,
@@ -103,6 +112,8 @@ pub(super) struct Gate {
     awaiting: Option<Instant>,
     repeat: Option<(Key, Instant)>,
     last_back: Option<Instant>,
+    guide_down_at: Option<Instant>,
+    pending_guide: Option<Instant>,
 }
 
 impl Gate {
@@ -134,6 +145,16 @@ impl Gate {
         // once capture is active. Never accept it while idle (no Guide hold),
         // so play inputs or stray D-Bus signals cannot acquire capture.
         if action == "ui_osk" {
+            if self.captured
+                && !self.draining
+                && self.pending_guide.is_some()
+                && value >= 0.5
+                && !self.guide_chord
+            {
+                self.pending_guide = None;
+                self.guide_chord = true;
+                return self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now);
+            }
             if self.captured
                 && !self.draining
                 && self.held & Key::Guide.mask() != 0
@@ -181,6 +202,7 @@ impl Gate {
             self.opening = Some(now + Duration::from_secs(4));
             if key == Key::Guide {
                 self.escape = Some(now + Duration::from_secs(3));
+                self.guide_down_at = Some(now);
             }
             return Step::Acquire;
         }
@@ -204,11 +226,24 @@ impl Gate {
         if key == Key::Guide {
             if down {
                 self.escape = Some(now + Duration::from_secs(3));
+                self.guide_down_at = Some(now);
+                self.pending_guide = None;
                 self.guide_chord = self.held & Key::Quick.mask() != 0;
                 return Step::Ignore;
             }
             self.escape = None;
+            let held_for = self
+                .guide_down_at
+                .take()
+                .map(|at| now.saturating_duration_since(at));
             if std::mem::take(&mut self.guide_chord) || self.held & Key::Quick.mask() != 0 {
+                return Step::Ignore;
+            }
+            if !self.visible
+                && !self.open_sent
+                && held_for.is_some_and(|held| held < GUIDE_CHORD_HOLD)
+            {
+                self.pending_guide = Some(now + GUIDE_CHORD_WINDOW);
                 return Step::Ignore;
             }
             return self.send_chord(ChordTrigger::Guide, Key::Guide, now);
@@ -219,6 +254,11 @@ impl Gate {
             }
             self.guide_chord = self.held & Key::Guide.mask() != 0;
             return self.send_chord(ChordTrigger::QuickAccess, Key::Quick, now);
+        }
+        if down && key == Key::West && self.pending_guide.is_some() && !self.guide_chord {
+            self.pending_guide = None;
+            self.guide_chord = true;
+            return self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now);
         }
         if !down || self.held & Key::Quick.mask() != 0 {
             return Step::Ignore;
@@ -266,6 +306,9 @@ impl Gate {
     }
 
     fn send_chord(&mut self, trigger: ChordTrigger, key: Key, now: Instant) -> Step {
+        if trigger != ChordTrigger::Guide {
+            self.pending_guide = None;
+        }
         // Before the first frame maps, never let a duplicate chord bounce
         // queue a close right behind the initial open trigger. Update the
         // debounce window so a bounce right after map cannot slip through.
@@ -363,6 +406,9 @@ impl Gate {
         self.visible = false;
         self.opening = Some(now + Duration::from_secs(4));
         self.escape = None;
+        // A host-opened overlay starts a new input generation.
+        self.pending_guide = None;
+        self.guide_down_at = None;
         self.awaiting = None;
         self.repeat = None;
         if was_captured {
@@ -390,6 +436,8 @@ impl Gate {
         self.repeat = None;
         self.opening = None;
         self.escape = None;
+        self.pending_guide = None;
+        self.guide_down_at = None;
         self.open_sent = false;
         self.visible = false;
         self.draining = true;
@@ -466,13 +514,26 @@ impl Gate {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        [self.opening, self.escape, self.awaiting, self.repeat.map(|(_, t)| t)]
+        [
+            self.opening,
+            self.escape,
+            self.awaiting,
+            self.pending_guide,
+            self.repeat.map(|(_, t)| t),
+        ]
             .into_iter()
             .flatten()
             .min()
     }
 
     pub fn due(&mut self, now: Instant) -> Step {
+        if self.pending_guide.is_some_and(|t| t <= now) {
+            self.pending_guide = None;
+            if self.captured && !self.draining && !self.guide_chord {
+                return self.send_chord(ChordTrigger::Guide, Key::Guide, now);
+            }
+            return Step::Ignore;
+        }
         if self.escape.is_some_and(|t| t <= now)
             || self.opening.is_some_and(|t| t <= now)
             || self.awaiting.is_some_and(|t| t <= now)
@@ -755,7 +816,8 @@ mod tests {
         gate.invalidate();
         assert_eq!(gate.event("ui_quick", 0.0, now), Step::Ignore);
         assert_eq!(gate.event("ui_guide", 1.0, now), Step::Acquire);
-        assert_eq!(gate.event("ui_guide", 0.0, now), Step::Key(Key::Guide));
+        assert_eq!(gate.event("ui_guide", 0.0, now), Step::Ignore);
+        assert_eq!(gate.due(now + GUIDE_CHORD_WINDOW), Step::Key(Key::Guide));
         gate.mapped();
         assert_eq!(gate.event("ui_down", 1.0, now), Step::Key(Key::Down));
         gate.invalidate();
@@ -777,7 +839,9 @@ mod tests {
     fn open(g: &mut Gate, t: Instant) {
         assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
         assert_eq!(g.event("ui_guide", 1.0, t), Step::Ignore);
-        assert_eq!(g.event("ui_guide", 0.0, t), Step::Key(Key::Guide));
+        // Short tap: menu emission waits out the G10.04 chord window.
+        assert_eq!(g.event("ui_guide", 0.0, t), Step::Ignore);
+        assert_eq!(g.due(t + GUIDE_CHORD_WINDOW), Step::Key(Key::Guide));
         g.mapped();
         assert_eq!(g.deadline(), None);
     }
@@ -1006,10 +1070,15 @@ mod tests {
         // Bouncing Guide immediately after closing Guide releases pad capture cleanly (no focus trap).
         let t_guide = t_reopen + CHORD_DEBOUNCE;
         assert_eq!(g.event("ui_guide", 1.0, t_guide), Step::Acquire);
-        assert_eq!(g.event("ui_guide", 0.0, t_guide), Step::Key(Key::Guide));
-        assert_eq!(g.closed(t_guide), Step::Release);
+        assert_eq!(g.event("ui_guide", 0.0, t_guide), Step::Ignore);
+        assert_eq!(g.due(t_guide + GUIDE_CHORD_WINDOW), Step::Key(Key::Guide));
+        assert_eq!(g.closed(t_guide + GUIDE_CHORD_WINDOW), Step::Release);
         assert_eq!(g.event("ui_guide", 1.0, t_guide + Duration::from_millis(40)), Step::Acquire);
-        assert_eq!(g.event("ui_guide", 0.0, t_guide + Duration::from_millis(45)), Step::Release);
+        assert_eq!(g.event("ui_guide", 0.0, t_guide + Duration::from_millis(45)), Step::Ignore);
+        assert_eq!(
+            g.due(t_guide + Duration::from_millis(45) + GUIDE_CHORD_WINDOW),
+            Step::Release
+        );
         assert_eq!(g.deadline(), None);
     }
 
@@ -1104,7 +1173,11 @@ mod tests {
         // After debounce, a fresh Guide tap works cleanly again.
         let t_next = t + CHORD_DEBOUNCE + Duration::from_millis(10);
         assert_eq!(g.event("ui_guide", 1.0, t_next), Step::Acquire);
-        assert_eq!(g.event("ui_guide", 0.0, t_next + Duration::from_millis(5)), Step::Key(Key::Guide));
+        assert_eq!(g.event("ui_guide", 0.0, t_next + Duration::from_millis(5)), Step::Ignore);
+        assert_eq!(
+            g.due(t_next + Duration::from_millis(5) + GUIDE_CHORD_WINDOW),
+            Step::Key(Key::Guide)
+        );
         g.mapped();
         assert_eq!(g.closed(t_next + Duration::from_millis(10)), Step::Release);
     }
@@ -1210,7 +1283,8 @@ mod tests {
 
         // Open overlay from Odin pad, then hold Down on USB pad and yank USB mid-hold.
         assert_eq!(router.event("odin-deck", "ui_guide", 1.0, t), Step::Acquire);
-        assert_eq!(router.event("odin-deck", "ui_guide", 0.0, t), Step::Key(Key::Guide));
+        assert_eq!(router.event("odin-deck", "ui_guide", 0.0, t), Step::Ignore);
+        assert_eq!(router.gate_mut().due(t + GUIDE_CHORD_WINDOW), Step::Key(Key::Guide));
         router.gate_mut().mapped();
         assert_eq!(router.event("usb-ds5", "ui_down", 1.0, t), Step::Key(Key::Down));
         router.gate_mut().ack();
@@ -1334,6 +1408,72 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_guide_x_late_chord_partner_wins_over_plain_menu() {
+        // G10.04: Guide+X pressed together, X lost to the game before capture
+        // took effect, profile emits ui_osk / late ui_action just after Guide
+        // release. The chord partner inside the window must open the OSK and
+        // the plain Guide menu must never fire.
+        for late in ["ui_osk", "ui_action"] {
+            let mut g = Gate::default();
+            let t = Instant::now();
+            assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
+            let release = t + Duration::from_millis(60);
+            assert_eq!(g.event("ui_guide", 0.0, release), Step::Ignore);
+            assert_eq!(g.deadline(), Some(release + GUIDE_CHORD_WINDOW));
+            assert_eq!(
+                g.event(late, 1.0, release + Duration::from_millis(40)),
+                Step::Key(Key::Keyboard)
+            );
+            // Window expiry after the chord won emits nothing.
+            assert_eq!(g.due(release + GUIDE_CHORD_WINDOW), Step::Ignore);
+            g.mapped();
+            assert_eq!(g.event(late, 0.0, release + Duration::from_millis(80)), Step::Ignore);
+            assert_eq!(g.closed(release + Duration::from_millis(90)), Step::Release);
+        }
+        // No late partner: plain menu opens once the window expires.
+        let mut g = Gate::default();
+        let t = Instant::now();
+        assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
+        let release = t + Duration::from_millis(60);
+        assert_eq!(g.event("ui_guide", 0.0, release), Step::Ignore);
+        assert_eq!(g.due(release + Duration::from_millis(119)), Step::Ignore);
+        assert_eq!(g.due(release + GUIDE_CHORD_WINDOW), Step::Key(Key::Guide));
+    }
+
+    #[test]
+    fn host_acquire_discards_a_previous_guide_tap_before_mapping() {
+        let mut g = Gate::default();
+        let t = Instant::now();
+        assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
+        let release = t + Duration::from_millis(60);
+        assert_eq!(g.event("ui_guide", 0.0, release), Step::Ignore);
+        let old_deadline = release + GUIDE_CHORD_WINDOW;
+        assert_eq!(g.deadline(), Some(old_deadline));
+
+        let host = release + Duration::from_millis(10);
+        assert_eq!(g.acquire(host), Step::Ignore);
+        g.mapped();
+
+        assert_eq!(g.due(old_deadline), Step::Ignore);
+        assert_eq!(g.deadline(), None);
+        assert_eq!(g.event("ui_action", 1.0, old_deadline), Step::Key(Key::West));
+    }
+
+    #[test]
+    fn guide_hold_300ms_opens_menu_immediately_on_release() {
+        // A deliberate 300ms hold gave any chord partner time to register
+        // while Guide was down, so release emits the menu with no window.
+        let mut g = Gate::default();
+        let t = Instant::now();
+        assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
+        assert_eq!(
+            g.event("ui_guide", 0.0, t + GUIDE_CHORD_HOLD),
+            Step::Key(Key::Guide)
+        );
+        assert!(g.pending_guide.is_none());
+    }
+
+    #[test]
     fn interrupted_guide_chord_cancels_cleanly_and_restores_ungrabbed_state() {
         let mut g = Gate::default();
         let t0 = Instant::now();
@@ -1354,7 +1494,11 @@ mod tests {
         // Next Guide tap works normally after recovery.
         let t1 = t0 + Duration::from_millis(400);
         assert_eq!(g.event("ui_guide", 1.0, t1), Step::Acquire);
-        assert_eq!(g.event("ui_guide", 0.0, t1 + Duration::from_millis(20)), Step::Key(Key::Guide));
+        assert_eq!(g.event("ui_guide", 0.0, t1 + Duration::from_millis(20)), Step::Ignore);
+        assert_eq!(
+            g.due(t1 + Duration::from_millis(20) + GUIDE_CHORD_WINDOW),
+            Step::Key(Key::Guide)
+        );
         assert_eq!(g.closed(t1 + Duration::from_millis(30)), Step::Release);
         assert!(!g.is_captured());
     }
@@ -1366,7 +1510,11 @@ mod tests {
 
         // Menu opens and maps, user holds Down + Guide when the menu process crashes.
         assert_eq!(g.event("ui_guide", 1.0, t0), Step::Acquire);
-        assert_eq!(g.event("ui_guide", 0.0, t0 + Duration::from_millis(10)), Step::Key(Key::Guide));
+        assert_eq!(g.event("ui_guide", 0.0, t0 + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(
+            g.due(t0 + Duration::from_millis(10) + GUIDE_CHORD_WINDOW),
+            Step::Key(Key::Guide)
+        );
         g.mapped();
         assert_eq!(g.event("ui_down", 1.0, t0 + Duration::from_millis(20)), Step::Key(Key::Down));
         assert_eq!(g.event("ui_guide", 1.0, t0 + Duration::from_millis(30)), Step::Ignore);
