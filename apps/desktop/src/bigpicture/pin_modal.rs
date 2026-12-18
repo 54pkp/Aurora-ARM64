@@ -645,6 +645,63 @@ impl PinLockModal {
         }
     }
 
+    /// Existing status copy shared by both skins; never contains PIN tokens.
+    fn display_feedback(&self, danger: Color32, accent: Color32, body_fg: Color32) -> Option<(String, Color32)> {
+        match self.feedback {
+            Some(PinFeedback::WrongAttempts { remaining }) => Some((
+                t!("Incorrect PIN. {n} attempts remaining.", n = remaining),
+                danger,
+            )),
+            Some(PinFeedback::Cooldown { remaining_secs }) => Some((
+                t!(
+                    "Too many incorrect attempts. Try again in {secs}s.",
+                    secs = remaining_secs.max(1)
+                ),
+                danger,
+            )),
+            Some(PinFeedback::ConfirmMismatch) => {
+                Some((t!("Incorrect PIN. {n} attempts remaining.", n = 0), danger))
+            }
+            Some(PinFeedback::ConfirmStepPrompt) => {
+                Some((t!("Enter your 4-6 digit PIN to unlock").to_owned(), accent))
+            }
+            None if matches!(self.purpose, PinModalPurpose::ConfigureNew) => {
+                Some((t!("PIN saved securely on this device").to_owned(), body_fg))
+            }
+            None => None,
+        }
+    }
+
+    /// Only pointer intentions from the view are accepted here. The real
+    /// controller queue, B semantics, cooldown and persistence stay in their
+    /// original receiver. Discard the rest of a dismissed pointer frame.
+    fn apply_steam_pin_pointer(
+        &mut self,
+        events: super::steam_ui::modals::PinModalDrawEvents,
+        armed: bool,
+        ctrl: &mut PinLockController,
+        now_secs: u64,
+    ) -> (PinModalOutcome, Option<Cue>) {
+        if !armed {
+            return (PinModalOutcome::Pending, None);
+        }
+        if events.dismissed_outside {
+            self.wipe_draft();
+            return (PinModalOutcome::Cancelled, Some(Cue::Back));
+        }
+        if let Some(cell) = events.hovered_cell {
+            self.focus = cell;
+        }
+        if let Some(key) = events.clicked_quick_key {
+            let ok = self.push_key(key, ctrl, now_secs);
+            return (PinModalOutcome::Pending, Some(if ok { Cue::Confirm } else { Cue::Back }));
+        }
+        if let Some(cell) = events.clicked_cell {
+            return self.activate_cell(cell, ctrl, now_secs);
+        }
+        (PinModalOutcome::Pending, None)
+    }
+
     /// Render the fullscreen PIN modal, handle gamepad/keyboard/pointer input,
     /// and return the current [`PinModalOutcome`].
     pub(crate) fn show(
@@ -778,6 +835,33 @@ impl PinLockModal {
         let steam = bp.is_steam_skin();
         let palette = SteamModalPalette::steam_deck();
         let t_theme = &f.t;
+        if steam {
+            use super::steam_ui::modals::{PinModalViewSpec, draw_pin_modal};
+            let feedback = self.display_feedback(
+                palette.destructive_accent, palette.accent_blue, palette.body_text,
+            );
+            let pointer_armed = armed && !bp.chat_input_blocked && super::handoff::focused(&ctx);
+            let spec = PinModalViewSpec {
+                purpose: self.purpose,
+                confirm_second_stage: matches!(&self.stage, ConfigureStage::ConfirmSecond { .. }),
+                input_mode: self.input_mode,
+                entered_len: self.digits.len(),
+                focused_cell: self.focus,
+                locked_out: cooldown_secs > 0,
+                feedback: feedback.as_ref().map(|(text, color)| (text.as_str(), *color)),
+                // The original host carries no elapsed animation timestamp;
+                // painting this slice must not start a new timing path.
+                error_shake_elapsed_secs: None,
+                family: bp.active_glyph_family(bp.effective_pad_mode(f.app.prefs.bigpicture_hints)),
+            };
+            let events = draw_pin_modal(ui, screen, s, pointer_armed, &spec);
+            let (outcome, cue) = self.apply_steam_pin_pointer(events, pointer_armed, ctrl, now_secs);
+            if let Some(cue) = cue {
+                nav_sound::play_with_policy(cue, nav_policy);
+                ctx.request_repaint();
+            }
+            return outcome;
+        }
 
         let backdrop_col = if steam {
             palette.backdrop
@@ -884,29 +968,7 @@ impl PinLockModal {
         y = dots_y + dot_r + 12.0 * s;
 
         // Feedback line (wrong attempts remaining / cooldown countdown / confirm mismatch / saved notice).
-        let feedback_text: Option<(String, Color32)> = match self.feedback {
-            Some(PinFeedback::WrongAttempts { remaining }) => Some((
-                t!("Incorrect PIN. {n} attempts remaining.", n = remaining),
-                danger,
-            )),
-            Some(PinFeedback::Cooldown { remaining_secs }) => Some((
-                t!(
-                    "Too many incorrect attempts. Try again in {secs}s.",
-                    secs = remaining_secs.max(1)
-                ),
-                danger,
-            )),
-            Some(PinFeedback::ConfirmMismatch) => {
-                Some((t!("Incorrect PIN. {n} attempts remaining.", n = 0), danger))
-            }
-            Some(PinFeedback::ConfirmStepPrompt) => {
-                Some((t!("Enter your 4-6 digit PIN to unlock").to_owned(), accent))
-            }
-            None if matches!(self.purpose, PinModalPurpose::ConfigureNew) => {
-                Some((t!("PIN saved securely on this device").to_owned(), body_fg))
-            }
-            None => None,
-        };
+        let feedback_text = self.display_feedback(danger, accent, body_fg);
         if let Some((msg, col)) = feedback_text {
             paint::line(
                 &p,
@@ -1502,4 +1564,67 @@ mod tests {
         assert!(!after_disable.is_configured());
         assert_eq!(after_disable.state(), PinLockState::Unlocked);
     }
+    // Gate-only fixture: append inside pin_modal.rs::tests in the isolated candidate.
+    // Does not call submit, persistence, real device input, or a credential store.
+
+    #[test]
+    fn steam_pin_host_numeric_b_erases_before_cancelling_without_verification() {
+        let now = 100_u64;
+        let mut controller = PinLockController::unconfigured();
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, now);
+        assert!(modal.push_digit(1, &controller, now));
+        assert!(modal.push_digit(2, &controller, now));
+
+        for expected in [1, 0] {
+            let (outcome, _) = modal.apply_press(Press::B, &mut controller, now);
+            assert_eq!(outcome, PinModalOutcome::Pending);
+            assert_eq!(modal.entered_len(), expected);
+        }
+        let (outcome, _) = modal.apply_press(Press::B, &mut controller, now);
+        assert_eq!(outcome, PinModalOutcome::Cancelled);
+        assert_eq!(modal.entered_len(), 0);
+        assert!(!controller.is_configured());
+    }
+
+    #[test]
+    fn steam_pin_host_quick_b_is_a_token_until_explicit_cancel() {
+        let now = 100_u64;
+        let mut controller = PinLockController::unconfigured();
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, now);
+        modal.set_input_mode(PinInputMode::QuickPin);
+
+        let (outcome, _) = modal.apply_press(Press::B, &mut controller, now);
+        assert_eq!(outcome, PinModalOutcome::Pending);
+        assert_eq!(modal.digits.as_slice(), &[PinInputKey::B]);
+        let (outcome, _) = modal.apply_press(Press::R3, &mut controller, now);
+        assert_eq!(outcome, PinModalOutcome::Cancelled);
+        assert_eq!(modal.entered_len(), 0);
+        assert!(!controller.is_configured());
+    }
+
+    #[test]
+    fn steam_pin_host_outside_cancellation_takes_priority_and_unarmed_does_nothing() {
+        use super::super::steam_ui::modals::PinModalDrawEvents;
+        let mut ctrl = PinLockController::unconfigured();
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, 100);
+        assert!(modal.push_digit(1, &ctrl, 100));
+        let combined = PinModalDrawEvents {
+            dismissed_outside: true,
+            hovered_cell: Some(KeypadCell::Confirm),
+            clicked_cell: Some(KeypadCell::Confirm),
+            clicked_quick_key: Some(PinInputKey::B),
+        };
+        let (outcome, cue) = modal.apply_steam_pin_pointer(combined, false, &mut ctrl, 100);
+        assert_eq!(outcome, PinModalOutcome::Pending);
+        assert!(cue.is_none());
+        assert_eq!(modal.entered_len(), 1);
+        assert_ne!(modal.focus, KeypadCell::Confirm);
+
+        let (outcome, cue) = modal.apply_steam_pin_pointer(combined, true, &mut ctrl, 100);
+        assert_eq!(outcome, PinModalOutcome::Cancelled);
+        assert!(matches!(cue, Some(Cue::Back)));
+        assert_eq!(modal.entered_len(), 0);
+        assert!(!ctrl.is_configured());
+    }
+
 }
