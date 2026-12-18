@@ -89,6 +89,7 @@ pub(super) struct CachedCopy {
     pub app_id: model::AppId,
     pub name: String,
     pub base_bytes: u64,
+    pub install_dir: PathBuf,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

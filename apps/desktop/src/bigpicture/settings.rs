@@ -21,6 +21,8 @@ mod osk_position_dropdown;
 mod network_details;
 #[path = "steam_ui/settings_storage_details.rs"]
 mod storage_details;
+#[path = "steam_ui/settings_storage_top_apps.rs"]
+mod storage_top_apps;
 #[path = "steam_ui/settings_bluetooth_overview.rs"]
 mod bluetooth_overview;
 use super::osk_prefs::{self, OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
@@ -983,6 +985,7 @@ enum Act {
     BackControllerCalibration,
     TestController(pad_test::TestRequest),
     EnterStorageDetails(storage_details::ReadOnlyLibrarySelection),
+    ManageStorageApp(model::AppId),
 }
 type StepAct = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context, i32)>;
 
@@ -1602,6 +1605,7 @@ fn start_storage_probe(
             app_id: g.app_id,
             name: g.name.clone(),
             base_bytes: g.size_on_disk,
+            install_dir: g.install_dir.clone(),
         })
     }).collect();
 
@@ -2658,30 +2662,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     ));
                 }
 
-                let mut per_game_map: std::collections::BTreeMap<
-                    model::AppId,
-                    local::storage_breakdown::PerGameStorageBreakdown,
-                > = std::collections::BTreeMap::new();
-
+                let usable_cache = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now());
                 let details_receipt = if bp.is_steam_skin() {
-                    usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now()).map(|(receipt, _)| receipt)
+                    usable_cache.map(|(receipt, _)| receipt)
                 } else { None };
                 for (drive_idx, entry) in entries.iter().enumerate() {
                     let bd = &entry.breakdown;
-                    for (&app_id, pg) in &entry.per_game {
-                        let acc = per_game_map.entry(app_id).or_insert(
-                            local::storage_breakdown::PerGameStorageBreakdown {
-                                app_id,
-                                ..Default::default()
-                            },
-                        );
-                        acc.shader_cache_bytes =
-                            acc.shader_cache_bytes.saturating_add(pg.shader_cache_bytes);
-                        acc.compatdata_bytes =
-                            acc.compatdata_bytes.saturating_add(pg.compatdata_bytes);
-                        acc.workshop_bytes =
-                            acc.workshop_bytes.saturating_add(pg.workshop_bytes);
-                    }
                     let drive_id = format!("drive-{drive_idx}");
                     let drive_label = entry.mount_summary.kind.label(locale);
                     let drive_games: Vec<local::storage_ops::GameStorageEntry> = installed_games
@@ -2793,47 +2779,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     }
                 }
 
-                // Installed games across libraries with real per-game shader/compatdata breakdown.
-                let mut top_games: Vec<(&model::InstalledGame, u64, u64, u64)> = installed_games
-                    .iter()
-                    .map(|g| {
-                        let pg = per_game_map.get(&g.app_id).copied().unwrap_or_default();
-                        let total = g
-                            .size_on_disk
-                            .saturating_add(pg.shader_cache_bytes)
-                            .saturating_add(pg.compatdata_bytes)
-                            .saturating_add(pg.workshop_bytes);
-                        (g, total, pg.shader_cache_bytes, pg.compatdata_bytes)
-                    })
-                    .collect();
-                top_games.sort_by(|a, b| b.1.cmp(&a.1));
-                for (game, total_bytes, shader_b, compat_b) in top_games.into_iter().take(24) {
-                    let app_id = game.app_id;
-                    let extra = match (shader_b > 0, compat_b > 0) {
-                        (true, true) => format!(
-                            " · {} {} / {} {}",
-                            t!("Shader cache"),
-                            ui::bytes(shader_b),
-                            bi("Compatdata", "兼容层"),
-                            ui::bytes(compat_b),
-                        ),
-                        (true, false) => format!(" · {} {}", t!("Shader cache"), ui::bytes(shader_b)),
-                        (false, true) => format!(" · {} {}", bi("Compatdata", "兼容层"), ui::bytes(compat_b)),
-                        (false, false) => String::new(),
-                    };
-                    out.push(Row::Button {
-                        key: format!("storage-game-{app_id}"),
-                        icon: icons::DRIVES,
-                        label: format!(
-                            "{} · {}{extra} ({} / {})",
-                            game.name,
-                            ui::bytes(total_bytes),
-                            t!("Manage"),
-                            t!("Move"),
-                        ),
-                        danger: false,
-                        checked: false,
-                        act: act(move |bp, f, _| bp.open(Page::GameManage(app_id), f.now)),
+                // Use one published snapshot for the entire app-level rank.
+                // Never join newer live installations to an older drive measurement.
+                if let Some((_, observed_entries)) = usable_cache {
+                    out.extend(storage_top_app_rows(observed_entries));
+                } else {
+                    out.push(Row::Info {
+                        label: bi("Installed games by storage", "按存储用量排行的已安装游戏").into(),
+                        value: bi("Waiting for current library totals", "等待当前库用量结果").into(),
                     });
                 }
             }
@@ -6398,6 +6351,69 @@ fn storage_entry_root(entry: &StorageEntry) -> &std::path::Path {
     entry.path.as_path()
 }
 
+fn storage_top_app_rows(entries: &[StorageEntry]) -> Vec<Row> {
+    storage_top_apps::project(entries).into_iter().map(|app| {
+        let legacy_name = app.name;
+        let mut aux = Vec::new();
+        for (label, bytes) in [
+            (t!("Shader cache"), app.shader_cache_bytes),
+            (bi("Compatdata", "兼容层"), app.compatdata_bytes),
+            (bi("Workshop", "创意工坊"), app.workshop_bytes),
+        ] {
+            if bytes > 0 {
+                aux.push(format!("{label} {}", ui::bytes(bytes)));
+            }
+        }
+        let aux = if aux.is_empty() { String::new() } else { format!(" · {}", aux.join(" / ")) };
+        Row::Button {
+            key: storage_top_apps::row_key(app.app_id),
+            icon: icons::DRIVES,
+            label: format!(
+                "{} · {} {} · {}: {}{} ({} / {})",
+                legacy_name,
+                bi("Recorded across libraries", "跨库已记录合计"),
+                ui::bytes(app.measured_bytes()),
+                bi("Copies", "副本数"),
+                app.copy_count,
+                aux,
+                t!("Manage"),
+                t!("Move"),
+            ),
+            danger: false,
+            checked: false,
+            act: Act::ManageStorageApp(app.app_id),
+        }
+    }).collect()
+}
+
+fn open_storage_top_app_with(
+    bp: &mut BigPicture, id: model::AppId, now: f64, clear_old_visit: impl FnOnce(&mut BigPicture),
+) -> bool {
+    if id == 0 || bp.page() != Page::Settings || bp.settings.section != STORAGE
+        || bp.settings.storage_detail_parent.is_some()
+    {
+        return false;
+    }
+    bp.open(Page::GameManage(id), now);
+    // The aggregate supplied only an AppID; it does not inherit an SD/internal
+    // mount picked on another Launcher visit. The real Manage page still owns
+    // its existing explicit Slot picker and all operation authorization.
+    let opened = bp.page() == Page::GameManage(id);
+    if opened {
+        clear_old_visit(bp);
+    }
+    opened
+}
+
+fn open_storage_top_app(bp: &mut BigPicture, id: model::AppId, now: f64) -> bool {
+    open_storage_top_app_with(bp, id, now, |_bp| {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            _bp.slot = Default::default();
+        }
+    })
+}
+
 fn storage_details_entry_row(receipt: Instant, entry: &StorageEntry, drive_label: &str) -> Row {
     Row::Button {
         key: storage_details::entry_key(&entry.path),
@@ -8116,6 +8132,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         (Some(Act::TestController(request)), _) => {
             pad_test::activate(bp, request, &ctx, f.app.prefs.bigpicture_swap_ab, f.app._rt.handle());
         }
+        (Some(Act::ManageStorageApp(id)), _) => {
+            open_storage_top_app(bp, id, f.now);
+        }
         (Some(Act::EnterStorageDetails(selected)), _) => {
             if enter_storage_details(bp, &f.app.local.libraries, Instant::now(), selected) {
                 ctx.request_repaint();
@@ -8142,8 +8161,10 @@ mod tests {
     fn virtual_storage_entry(path: &str, unique: u32, bytes: u64, shader: u64) -> StorageEntry {
         let path = PathBuf::from(path);
         let copies = vec![
-            storage_details::CachedCopy { app_id: 42, name: "Same game title".into(), base_bytes: bytes },
-            storage_details::CachedCopy { app_id: unique, name: format!("Only {unique}"), base_bytes: 7 },
+            storage_details::CachedCopy { app_id: 42, name: "Same game title".into(), base_bytes: bytes,
+                install_dir: path.join("steamapps/common/shared") },
+            storage_details::CachedCopy { app_id: unique, name: format!("Only {unique}"), base_bytes: 7,
+                install_dir: path.join("steamapps/common").join(unique.to_string()) },
         ];
         StorageEntry {
             path: path.clone(), free_bytes: Some(80), summary: local::ContentSummary {
@@ -8179,6 +8200,82 @@ mod tests {
         scroll.pos = 32.0;
         scroll.target = 50.0;
         (bp, roots)
+    }
+
+    #[test]
+    fn m5_storage_top_apps_host_both_skins_keep_one_app_global_manage_and_return() {
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+            let ctx = egui::Context::default();
+            let now = Instant::now();
+            let (mut bp, mut roots) = virtual_storage_root(&ctx, now);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, skin, None);
+            bp.sync_skin_with_ctx(&ctx);
+            // Settings-row scroll is separate from the app-global Manage page's own scroll.
+            bp.scroller("rows").pos = 27.0;
+            bp.scroller("rows").target = 66.0;
+            let cached = &mut bp.settings.storage_cache.as_mut().unwrap().1;
+            let duplicate = cached[0].cached_copies[0].clone();
+            cached[0].cached_copies.push(duplicate);
+            roots.reverse(); // presentation order is not a library or game selector
+            let (_, entries) = usable_storage_cache(&bp.settings, &roots, now).unwrap();
+            let models = storage_top_apps::project(entries);
+            let app = models.iter().find(|app| app.app_id == 42).unwrap();
+            assert_eq!(app.copy_count, 2);
+            assert_eq!(app.base_bytes, 40);
+            assert_eq!(app.shader_cache_bytes, 7);
+            assert_eq!(app.measured_bytes(), 47); // old 17+37 gives 54, before exact duplicate
+            let rows = settings_rows_for_skin(&bp, storage_top_app_rows(entries), skin.is_steam_game_mode());
+            let mut matches = rows.into_iter().filter(|row| matches!(row,
+                Row::Button { key, .. } if key == "storage-game-42"));
+            let Some(Row::Button { key, label, act: Act::ManageStorageApp(target), .. }) = matches.next() else {
+                panic!("missing actual, app-global Manage row");
+            };
+            assert!(matches.next().is_none(), "duplicate AppID must not share a Focus/Manage ID");
+            assert_eq!(target, 42);
+            assert!(label.contains(&ui::bytes(47)) && label.contains(t!("Manage")));
+            assert!(!label.contains("/synthetic"), "rankings never pass a guessed disk to Manage");
+            let id = Id::unique(("bp-set-row", STORAGE, key.as_str()));
+            // Only the old Slot state is substituted in this Windows fixture.
+            // The production row, event, Page stack and post-open boundary are shared.
+            let previous_slot = std::cell::Cell::new(Some("previous SD copy"));
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 640.0));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.current = Some(id);
+                bp.focus.begin(ui, None, true);
+                let row = Rect::from_min_size(pos2(220.0, 100.0), vec2(430.0, 64.0));
+                assert!(bp.focus.item(ui, id, row, screen, Place::Bar).activated);
+                assert!(open_storage_top_app_with(&mut bp, target, 1.0, |opened| {
+                    assert_eq!(opened.page(), Page::GameManage(42));
+                    assert_eq!(previous_slot.take(), Some("previous SD copy"));
+                }));
+            });
+            output.textures_delta.clear();
+            assert!(previous_slot.get().is_none());
+            assert_eq!(bp.page(), Page::GameManage(42));
+            assert!(bp.settings.storage_detail_parent.is_none());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            assert!(!bp.slot.active(42), "don't enter with a preselected installation");
+            bp.back(2.0);
+            assert_eq!(bp.page(), Page::Settings);
+            assert_eq!(bp.focus.current, Some(id));
+            assert_eq!(bp.scroller("rows").pos, 27.0);
+            assert_eq!(bp.scroller("rows").target, 66.0);
+
+            if skin.is_steam_game_mode() {
+                // The unrelated explicit per-library path is still its own
+                // typed route. A lost/mismatched receipt must not redirect it.
+                roots.reverse(); // Restore the example's visible drive order for this independent route.
+                virtual_storage_pick_second(&ctx, &mut bp, &roots, now);
+                assert!(storage_details_open(&bp));
+                let picked = bp.settings.storage_detail_parent.as_ref().unwrap().selected.clone();
+                assert!(storage_details_view(&bp.settings, &roots, now, &picked).is_some());
+                assert!(storage_details_view(&bp.settings, &roots, now + Duration::from_secs(16), &picked).is_none());
+                assert!(!open_storage_top_app(&mut bp, 42, 2.5), "a stale background row cannot replace library details");
+                // No hidden app-global fallback on a stale library-details B.
+                bp.back(3.0);
+                assert_eq!(bp.page(), Page::Settings);
+            }
+        }
     }
 
     fn virtual_storage_rows(bp: &BigPicture, roots: &[PathBuf], now: Instant) -> Vec<Row> {

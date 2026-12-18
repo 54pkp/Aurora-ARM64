@@ -1,0 +1,304 @@
+//! Top installed apps across libraries. Each physical library/AppID pair
+//! contributes once; the only receiver is still the existing app-global Manage.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use model::AppId;
+
+use super::{StorageEntry, storage_details::CachedCopy};
+
+const LIMIT: usize = 24;
+
+pub(super) fn row_key(app_id: AppId) -> String {
+    // Preserve the old app-global row identity, now emitted at most once.
+    format!("storage-game-{app_id}")
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TopApp<'a> {
+    pub app_id: AppId,
+    pub name: &'a str,
+    pub copy_count: usize,
+    pub base_bytes: u64,
+    pub shader_cache_bytes: u64,
+    pub compatdata_bytes: u64,
+    pub workshop_bytes: u64,
+}
+
+impl TopApp<'_> {
+    pub(super) fn measured_bytes(self) -> u64 {
+        self.base_bytes
+            .saturating_add(self.shader_cache_bytes)
+            .saturating_add(self.compatdata_bytes)
+            .saturating_add(self.workshop_bytes)
+    }
+}
+
+struct Aggregate<'a> {
+    app: TopApp<'a>,
+    name_root: &'a Path,
+}
+
+/// Aggregate the already-received storage snapshot, not an unrelated latest
+/// installed-list join. Physical bytes are recorded best-known totals, not a
+/// claim about unreadable directories, allocation, or shared hardlinks.
+pub(super) fn project(entries: &[StorageEntry]) -> Vec<TopApp<'_>> {
+    let mut by_app: BTreeMap<AppId, Aggregate<'_>> = BTreeMap::new();
+    let mut root_counts = BTreeMap::new();
+    for entry in entries {
+        *root_counts.entry(entry.path.as_path()).or_insert(0usize) += 1;
+    }
+    for entry in entries {
+        let root = entry.path.as_path();
+        if root_counts.get(root) != Some(&1) {
+            continue;
+        }
+        let mut by_library_app: BTreeMap<AppId, Option<&CachedCopy>> = BTreeMap::new();
+        for copy in &entry.cached_copies {
+            if copy.app_id == 0 {
+                continue;
+            }
+            by_library_app
+                .entry(copy.app_id)
+                .and_modify(|observed| {
+                    let Some(previous) = *observed else { return };
+                    // One manifest per Steam library/AppId. A different directory,
+                    // missing identity, or conflicting sizes does not authorize
+                    // attaching these auxiliary bytes to either observation.
+                    if copy.install_dir != previous.install_dir
+                        || copy.base_bytes != previous.base_bytes
+                        || copy.install_dir.as_os_str().is_empty()
+                    {
+                        *observed = None;
+                    } else if copy.name < previous.name {
+                        *observed = Some(copy);
+                    }
+                })
+                .or_insert_with(|| (!copy.install_dir.as_os_str().is_empty()).then_some(copy));
+        }
+        for copy in by_library_app.into_values().flatten() {
+            let aggregate = by_app.entry(copy.app_id).or_insert_with(|| Aggregate {
+                app: TopApp {
+                    app_id: copy.app_id,
+                    name: copy.name.as_str(),
+                    copy_count: 0,
+                    base_bytes: 0,
+                    shader_cache_bytes: 0,
+                    compatdata_bytes: 0,
+                    workshop_bytes: 0,
+                },
+                name_root: root,
+            });
+            if root.as_os_str().as_encoded_bytes()
+                < aggregate.name_root.as_os_str().as_encoded_bytes()
+            {
+                aggregate.app.name = copy.name.as_str();
+                aggregate.name_root = root;
+            }
+            let app = &mut aggregate.app;
+            app.copy_count = app.copy_count.saturating_add(1);
+            app.base_bytes = app.base_bytes.saturating_add(copy.base_bytes);
+            if let Some(aux) = entry
+                .per_game
+                .get(&app.app_id)
+                .filter(|aux| aux.app_id == app.app_id)
+            {
+                app.shader_cache_bytes = app
+                    .shader_cache_bytes
+                    .saturating_add(aux.shader_cache_bytes);
+                app.compatdata_bytes = app.compatdata_bytes.saturating_add(aux.compatdata_bytes);
+                app.workshop_bytes = app.workshop_bytes.saturating_add(aux.workshop_bytes);
+            }
+        }
+    }
+
+    let mut rows: Vec<_> = by_app.into_values().map(|entry| entry.app).collect();
+    rows.sort_unstable_by(|a, b| {
+        b.measured_bytes()
+            .cmp(&a.measured_bytes())
+            .then(a.app_id.cmp(&b.app_id))
+    });
+    rows.truncate(LIMIT);
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use local::storage_breakdown::PerGameStorageBreakdown;
+
+    use super::*;
+
+    fn copy(app_id: AppId, bytes: u64, name: &str) -> CachedCopy {
+        CachedCopy {
+            app_id,
+            name: name.to_owned(),
+            base_bytes: bytes,
+            install_dir: PathBuf::from(format!("fixtures/steamapps/common/{app_id}")),
+        }
+    }
+
+    fn aux(app_id: AppId, shader: u64, compat: u64, workshop: u64) -> PerGameStorageBreakdown {
+        PerGameStorageBreakdown {
+            app_id,
+            shader_cache_bytes: shader,
+            compatdata_bytes: compat,
+            workshop_bytes: workshop,
+        }
+    }
+
+    fn entry(
+        path: &str,
+        cached_copies: Vec<CachedCopy>,
+        measurements: impl IntoIterator<Item = (AppId, PerGameStorageBreakdown)>,
+    ) -> StorageEntry {
+        StorageEntry {
+            path: PathBuf::from(path),
+            free_bytes: None,
+            summary: Default::default(),
+            breakdown: Default::default(),
+            per_game: measurements.into_iter().collect(),
+            cached_copies,
+            orphaned: Default::default(),
+            mount_summary: Default::default(),
+            verified_removable_mount: None,
+        }
+    }
+
+    #[test]
+    fn m5_storage_top_apps_aggregates_each_app_copy_and_its_local_aux_once() {
+        let mut roots = [
+            entry(
+                "/virtual/a",
+                vec![copy(42, 100, "First"), copy(7, 200, "Independent")],
+                [(42, aux(42, 11, 13, 17))],
+            ),
+            entry(
+                "/virtual/b",
+                vec![copy(42, 180, "Second")],
+                [(42, aux(42, 19, 23, 29)), (7, aux(7, 1000, 0, 0))],
+            ),
+        ];
+        // An extra measurement for 7 on B must not be assigned to the only
+        // observed 7 installation on A.
+        let snapshot = |input: &[StorageEntry]| {
+            project(input)
+                .into_iter()
+                .map(|app| {
+                    (
+                        row_key(app.app_id),
+                        app.name.to_owned(),
+                        app.copy_count,
+                        app.base_bytes,
+                        app.shader_cache_bytes,
+                        app.compatdata_bytes,
+                        app.workshop_bytes,
+                        app.measured_bytes(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            (
+                "storage-game-42".to_owned(),
+                "First".to_owned(),
+                2,
+                280,
+                30,
+                36,
+                46,
+                392,
+            ),
+            (
+                "storage-game-7".to_owned(),
+                "Independent".to_owned(),
+                1,
+                200,
+                0,
+                0,
+                0,
+                200,
+            ),
+        ];
+        assert_eq!(snapshot(&roots), expected);
+        roots.reverse();
+        assert_eq!(snapshot(&roots), expected);
+
+        // Frozen pre-fix AppId-only map generated two identical row keys,
+        // then added 112 auxiliary bytes to both emitted physical rows.
+        let old_aux_42 = 30 + 36 + 46;
+        assert_eq!((100 + old_aux_42, 180 + old_aux_42), (212, 292));
+        assert_eq!(212 + 292 - expected[0].7, 112);
+    }
+
+    #[test]
+    fn m5_storage_top_apps_groups_before_cutoff_and_saturates_totals_and_ties() {
+        let mut left = (100..125).map(|id| copy(id, 80, "Tie")).collect::<Vec<_>>();
+        left.push(copy(42, 50, "Aggregate"));
+        left.push(copy(900, u64::MAX - 5, "Saturate by category"));
+        let roots = [
+            entry("/virtual/a", left, [(900, aux(900, u64::MAX - 8, 0, 0))]),
+            entry(
+                "/virtual/b",
+                vec![copy(42, 50, "Aggregate"), copy(900, 20, "Saturate")],
+                [(42, aux(42, 0, 1, 0)), (900, aux(900, 13, u64::MAX, 17))],
+            ),
+        ];
+        let rows = project(&roots);
+        assert_eq!(rows.len(), LIMIT);
+        assert_eq!((rows[0].app_id, rows[0].measured_bytes()), (900, u64::MAX));
+        assert_eq!(
+            (rows[0].base_bytes, rows[0].shader_cache_bytes),
+            (u64::MAX, u64::MAX)
+        );
+        assert_eq!((rows[1].app_id, rows[1].measured_bytes()), (42, 101));
+        assert_eq!(
+            rows[2..].iter().map(|row| row.app_id).collect::<Vec<_>>(),
+            (100..122).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn m5_storage_top_apps_does_not_count_duplicate_roots_or_ambiguous_copy_keys() {
+        let mut other_dir = copy(42, 50, "Other directory");
+        other_dir.install_dir = PathBuf::from("fixtures/steamapps/common/conflict");
+        let mut no_identity = copy(23, 1000, "No identity");
+        no_identity.install_dir.clear();
+        let mut roots = [
+            entry(
+                "/virtual/a",
+                vec![copy(42, 50, "First directory"), other_dir],
+                [(42, aux(42, 1, 2, 3))],
+            ),
+            entry(
+                "/virtual/b",
+                vec![
+                    copy(42, 30, "Original"),
+                    copy(42, 30, "Original"),
+                    copy(42, 30, "A label"),
+                    copy(9, 50, "Uncertain size"),
+                    copy(9, 90, "Uncertain size"),
+                    copy(9, 50, "Uncertain size"),
+                    no_identity,
+                ],
+                [(42, aux(42, 1, 2, 3)), (9, aux(9, 2000, 0, 0))],
+            ),
+            entry("/virtual/c", vec![copy(7, 30, "Duplicate root")], []),
+            entry("/virtual/c", vec![copy(7, 40, "Duplicate root")], []),
+        ];
+        for reorder in [false, true] {
+            if reorder {
+                roots[1].cached_copies.reverse();
+            }
+            let rows = project(&roots);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (rows[0].app_id, rows[0].copy_count, rows[0].measured_bytes()),
+                (42, 1, 36)
+            );
+            assert_eq!(rows[0].name, "A label");
+        }
+    }
+}
