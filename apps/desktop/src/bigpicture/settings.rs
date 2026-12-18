@@ -19,6 +19,8 @@ mod skin_dropdown;
 mod network_details;
 #[path = "steam_ui/settings_storage_details.rs"]
 mod storage_details;
+#[path = "steam_ui/settings_bluetooth_overview.rs"]
+mod bluetooth_overview;
 use super::osk_prefs::{self, OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
 use super::steam_skin::SpMotion;
 use super::steam_skin_settings;
@@ -452,6 +454,8 @@ pub struct SettingsState {
     storage_detail_parent: Option<StorageDetailParent>,
     storage_transition_focus: Option<(Id, Option<usize>)>,
     storage_return_expected: Option<Id>,
+    bluetooth_overview_parent: Option<BluetoothOverviewParent>,
+    bluetooth_transition_focus: Option<(Id, Option<usize>)>,
     /// Installed themes (cached per visit).
     themes: Option<Vec<(Option<String>, String)>>,
     /// Cached storage probe (library free space + picture cache size).
@@ -642,6 +646,8 @@ impl SettingsState {
         self.storage_detail_parent = None;
         self.storage_transition_focus = None;
         self.storage_return_expected = None;
+        self.bluetooth_overview_parent = None;
+        self.bluetooth_transition_focus = None;
     }
 
     pub(super) fn color_settings(&self) -> color_pass::DisplayColorSettings {
@@ -962,6 +968,7 @@ enum Act {
     Effect(SettingsEffect),
     Themes(steam_theme_nav::ThemeIntent),
     EnterNetworkDetails,
+    EnterBluetoothOverview,
     EnterStorageDetails(storage_details::ReadOnlyLibrarySelection),
 }
 type StepAct = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context, i32)>;
@@ -6247,6 +6254,17 @@ fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool)
     if !steam_skin {
         return rows;
     }
+    if bp.settings.section == BLUETOOTH {
+        rows.insert(0, Row::Button {
+            key: bluetooth_overview::ENTRY_KEY.into(),
+            icon: icons::INFO,
+            label: bi("Bluetooth device overview", "蓝牙设备概览").into(),
+            danger: false,
+            checked: false,
+            act: Act::EnterBluetoothOverview,
+        });
+        return rows;
+    }
     if bp.settings.section == INTERNET {
         rows.insert(0, Row::Button {
             key: network_details::ENTRY_KEY.into(),
@@ -6515,10 +6533,141 @@ fn draw_cached_storage_details(
     scroll.step(ui);
 }
 
+struct BluetoothOverviewParent {
+    row_index: Option<usize>,
+    pos: f32,
+    target: f32,
+}
+
+fn bluetooth_overview_scope(bp: &BigPicture) -> bool {
+    let available = bp.is_steam_skin()
+        && matches!(bp.page(), Page::Settings)
+        && bp.settings.section == BLUETOOTH
+        && !bp.osk_open()
+        && !bp.settings.skin_dropdown.is_open()
+        && !bp.settings.steam_theme_nav.is_open()
+        && bp.settings.eject_confirm.is_none()
+        && bp.settings.signout_guard.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let available = available && bp.settings.wifi_modal.is_none();
+    available
+}
+
+fn enter_bluetooth_overview(bp: &mut BigPicture) -> bool {
+    if !bluetooth_overview_scope(bp) || bp.settings.bluetooth_overview_parent.is_some() {
+        return false;
+    }
+    let row_index = bp.settings.last_row_index;
+    let rows = bp.scroller("rows");
+    let (pos, target) = (rows.pos, rows.target);
+    bp.settings.bluetooth_overview_parent = Some(BluetoothOverviewParent { row_index, pos, target });
+    bp.settings.bluetooth_transition_focus = Some((bluetooth_overview::back_id(), Some(0)));
+    let scroller = bp.scroller("bluetooth-overview");
+    scroller.pos = 0.0;
+    scroller.target = 0.0;
+    true
+}
+
+fn close_bluetooth_overview(bp: &mut BigPicture) -> bool {
+    if !bluetooth_overview_scope(bp) {
+        return false;
+    }
+    let Some(parent) = bp.settings.bluetooth_overview_parent.take() else { return false };
+    let row = bluetooth_overview::entry_id();
+    bp.settings.bluetooth_transition_focus = Some((row, parent.row_index));
+    bp.settings.rows_paused = Some(row);
+    let rows = bp.scroller("rows");
+    rows.pos = parent.pos;
+    rows.target = parent.target;
+    true
+}
+
+fn apply_bluetooth_transition_focus(bp: &mut BigPicture) {
+    if let Some((row, index)) = bp.settings.bluetooth_transition_focus.take() {
+        bp.focus.current = Some(row);
+        bp.focus.by_pointer = false;
+        bp.settings.last_focus = Some(row);
+        bp.settings.last_row_index = index;
+    }
+}
+
+fn bluetooth_overview_cache(
+    settings: &SettingsState, now: Instant,
+) -> Option<&(Instant, BluetoothProbeSnapshot)> {
+    // The only input is the previously published root snapshot. In particular,
+    // don't receive an in-flight worker or start discovery from this child.
+    if settings.bt_rx.is_some()
+        || settings.bt_scan.as_ref().is_some_and(|scan| scan.remaining_secs_at(now) > 0)
+    {
+        return None;
+    }
+    settings.bt_cache.as_ref()
+}
+
+fn show_bluetooth_overview(
+    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32, now: Instant,
+) -> bool {
+    if !bluetooth_overview_scope(bp) || bp.settings.bluetooth_overview_parent.is_none() {
+        return false;
+    }
+    let cache = bluetooth_overview_cache(&bp.settings, now);
+    let model = bluetooth_overview::project(cache, now);
+    if let Some((sample_time, _)) = cache {
+        let age = now.saturating_duration_since(*sample_time);
+        // The cache can expire while no inputs are arriving. Only repaint the
+        // existing view; don't enqueue a worker or touch the root scanner.
+        for ttl in [bluetooth_overview::SIGNAL_TTL, bluetooth_overview::CACHE_TTL] {
+            if age < ttl {
+                ui.ctx().request_repaint_after(ttl - age);
+            }
+        }
+    }
+    let s = primitives::sanitize_scale(scale);
+    let clip = view.intersect(ui.clip_rect());
+    if !clip.is_positive() {
+        return true;
+    }
+    let left = clip.left() + pad;
+    let top = clip.top() + 8.0 * s;
+    ui.painter().text(pos2(left, top), Align2::LEFT_TOP, t!("Bluetooth devices"),
+        w::font_bold(38.0 * s), steam_skin_settings::COLOR_TEXT_PRIMARY);
+    let body = Rect::from_min_max(
+        pos2(left, (top + 68.0 * s).min(clip.bottom())),
+        pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
+    ).intersect(clip);
+    if !body.is_positive() {
+        return true;
+    }
+    bp.preferred = Some(bluetooth_overview::back_id());
+    let origin = body.top() - bp.scroller("bluetooth-overview").pos;
+    let result = bluetooth_overview::draw(ui, &mut bp.focus, body,
+        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, &model);
+    if result.action == Some(bluetooth_overview::OverviewAction::Back) {
+        if close_bluetooth_overview(bp) {
+            ui.ctx().request_repaint();
+        }
+        return true;
+    }
+    if ui.is_enabled() {
+        let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
+            .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
+        let scroll = bp.scroller("bluetooth-overview");
+        if ui.rect_contains_pointer(body) {
+            scroll.target -= ui.input(|i| i.smooth_scroll_delta.y);
+        }
+        if let Some((start, end)) = reveal {
+            scroll.reveal(start, end, body.height(), 16.0 * s);
+        }
+        scroll.clamp(result.next_y - origin, body.height());
+        scroll.step(ui);
+    }
+    true
+}
+
 /// One active Settings layer handles Back, before the launcher pops the page.
 pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
     consume_skin_dropdown_back(bp) || close_storage_details(bp)
-        || close_network_details(bp) || consume_themes_back(bp)
+        || close_network_details(bp) || close_bluetooth_overview(bp) || consume_themes_back(bp)
 }
 
 fn cached_network_clock_status(bp: &BigPicture) -> Option<&'static str> {
@@ -6855,6 +7004,15 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         steam_theme_nav::apply_transition_focus(bp);
         apply_network_transition_focus(bp);
         apply_storage_transition_focus(bp);
+        apply_bluetooth_transition_focus(bp);
+        // The published Bluetooth overview must never enter the Bluetooth
+        // root builder, which drains its worker and schedules real probes.
+        if show_bluetooth_overview(bp, ui, f.view, f.pad, f.s, Instant::now()) {
+            return f.view.height();
+        }
+        if bp.settings.bluetooth_overview_parent.is_some() {
+            bp.settings.bluetooth_overview_parent = None;
+        }
         // Storage root owns scanner/probe, default library and eject. The
         // read-only child must never build those rows or drain that probe.
         if storage_details_open(bp) {
@@ -7703,6 +7861,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 ctx.request_repaint();
             }
         }
+        (Some(Act::EnterBluetoothOverview), _) => {
+            if enter_bluetooth_overview(bp) {
+                ctx.request_repaint();
+            }
+        }
         (Some(Act::EnterStorageDetails(selected)), _) => {
             if enter_storage_details(bp, &f.app.local.libraries, Instant::now(), selected) {
                 ctx.request_repaint();
@@ -7909,6 +8072,154 @@ mod tests {
         assert_eq!(bp.focus.current, Some(storage_details::entry_id(&roots[1])));
     }
 
+
+    fn virtual_bluetooth_overview_root(ctx: &egui::Context) -> BigPicture {
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(BLUETOOTH, 0.0);
+        apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(ctx);
+        bp.settings.last_row_index = Some(0);
+        let rows = bp.scroller("rows");
+        rows.pos = 25.0;
+        rows.target = 57.0;
+        bp
+    }
+
+    fn virtual_bluetooth_overview_enter(ctx: &egui::Context, bp: &mut BigPicture) {
+        let rows = settings_rows_for_skin(bp, vec![Row::Button {
+            key: "bt-scan".into(), icon: icons::SEARCH, label: "Synthetic legacy scan".into(),
+            danger: false, checked: false, act: act(|_, _, _| panic!("root Bluetooth action invoked")),
+        }], true);
+        let [Row::Button { key, act: Act::EnterBluetoothOverview, .. },
+             Row::Button { key: old, act: Act::Effect(_), .. }] = rows.as_slice() else {
+            panic!("missing real overview row or original root action");
+        };
+        assert_eq!(old, "bt-scan");
+        let entry = Id::unique(("bp-set-row", BLUETOOTH, key.as_str()));
+        assert_eq!(entry, bluetooth_overview::entry_id());
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 680.0));
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                bp.focus.current = Some(entry);
+                bp.focus.begin(ui, None, true);
+                let row = Rect::from_min_size(pos2(220.0, 90.0), vec2(420.0, 64.0));
+                assert!(bp.focus.item(ui, entry, row, screen, Place::Bar).activated);
+                assert!(enter_bluetooth_overview(bp));
+            },
+        );
+        output.textures_delta.clear();
+        assert!(bp.settings.bluetooth_overview_parent.is_some());
+        assert_eq!(bp.page(), Page::Settings);
+    }
+
+    #[test]
+    fn m5_bluetooth_overview_host_a_enters_and_one_b_restores_exact_root_state() {
+        let ctx = egui::Context::default();
+        let mut bp = virtual_bluetooth_overview_root(&ctx);
+        virtual_bluetooth_overview_enter(&ctx, &mut bp);
+        assert!(!enter_bluetooth_overview(&mut bp));
+        apply_bluetooth_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(bluetooth_overview::back_id()));
+        assert!(consume_active_settings_back(&mut bp));
+        assert_eq!(bp.page(), Page::Settings);
+        apply_bluetooth_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(bluetooth_overview::entry_id()));
+        assert_eq!(bp.settings.last_row_index, Some(0));
+        assert_eq!(bp.settings.rows_paused, Some(bluetooth_overview::entry_id()));
+        assert_eq!(bp.scroller("rows").pos, 25.0);
+        assert_eq!(bp.scroller("rows").target, 57.0);
+        assert!(!consume_active_settings_back(&mut bp));
+        bp.back(1.0);
+        assert_ne!(bp.page(), Page::Settings);
+
+        let mut bp = virtual_bluetooth_overview_root(&ctx);
+        virtual_bluetooth_overview_enter(&ctx, &mut bp);
+        bp.back(2.0); // direct/footer Back routes through the same layer
+        assert_eq!(bp.page(), Page::Settings);
+        assert!(bp.settings.bluetooth_overview_parent.is_none());
+        apply_bluetooth_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(bluetooth_overview::entry_id()));
+
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+        bp.sync_skin_with_ctx(&ctx);
+        assert!(settings_rows_for_skin(&bp, Vec::new(), false).is_empty());
+        assert!(!enter_bluetooth_overview(&mut bp));
+    }
+
+    #[test]
+    fn m5_bluetooth_overview_host_painter_does_not_consume_worker_or_invent_observations() {
+        let ctx = egui::Context::default();
+        let mut bp = virtual_bluetooth_overview_root(&ctx);
+        virtual_bluetooth_overview_enter(&ctx, &mut bp);
+        apply_bluetooth_transition_focus(&mut bp);
+
+        let now = Instant::now();
+        let sample = BluetoothProbeSnapshot {
+            adapter: bluez_manager::BluetoothAdapterState { powered: true, ..Default::default() },
+            available: true,
+            devices: vec![bluez_manager::BluetoothDeviceInfo {
+                mac: "02:00:00:00:00:11".into(), name: "Synthetic hidden Bluetooth identity".into(),
+                paired: true, connected: true, rssi: Some(-47), battery_pct: Some(99),
+            }],
+            ..Default::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(BluetoothProbeSnapshot::default()).unwrap();
+        bp.settings.bt_cache = Some((now, sample));
+        assert_eq!(bluetooth_overview::project(bluetooth_overview_cache(&bp.settings, now), now).paired, Some(1));
+        let aged = now + Duration::from_secs(7);
+        assert_eq!(bluetooth_overview::project(bluetooth_overview_cache(&bp.settings, aged), aged).paired, None);
+        // This session has no worker; only the inert scan-window flag is set.
+        bp.settings.bt_scan = Some(bluez_manager::BluetoothScanSession::new_default());
+        assert!(bluetooth_overview_cache(&bp.settings, now).is_none());
+        bp.settings.bt_scan = None;
+        bp.settings.bt_rx = Some(rx);
+        assert!(bluetooth_overview_cache(&bp.settings, now).is_none());
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(820.0, 680.0));
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                bp.focus.begin(ui, None, false);
+                assert!(show_bluetooth_overview(&mut bp, ui, screen, 20.0, 1.0, now));
+            },
+        );
+        fn has_text(shape: &egui::Shape, value: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text.contains(value),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, value)),
+                _ => false,
+            }
+        }
+        assert!(output.shapes.iter().any(|shape| has_text(&shape.shape, t!("Bluetooth devices"))));
+        assert!(output.shapes.iter().any(|shape| has_text(&shape.shape, t!("Unknown"))));
+        assert!(!output.shapes.iter().any(|shape| has_text(&shape.shape, "02:00:00:00:00:11")
+            || has_text(&shape.shape, "Synthetic hidden Bluetooth identity")));
+        output.textures_delta.clear();
+        assert_eq!(bp.settings.bt_cache.as_ref().unwrap().0, now);
+        assert!(bp.settings.bt_scan.is_none());
+        assert!(!bp.settings.bt_rx.as_ref().unwrap().try_recv().unwrap().available);
+
+        let back_pos = ctx.read_response(bluetooth_overview::back_id()).expect("real Back rect").rect.center();
+        for pressed in [true, false] {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(back_pos), egui::Event::PointerButton {
+                    pos: back_pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, false);
+                assert!(show_bluetooth_overview(&mut bp, ui, screen, 20.0, 1.0, now));
+            });
+            output.textures_delta.clear();
+        }
+        assert!(bp.settings.bluetooth_overview_parent.is_none());
+        apply_bluetooth_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(bluetooth_overview::entry_id()));
+        assert_eq!(bp.page(), Page::Settings);
+    }
 
     fn virtual_network_root(ctx: &egui::Context) -> BigPicture {
         let mut bp = BigPicture::default();
