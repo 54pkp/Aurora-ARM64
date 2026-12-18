@@ -15,6 +15,8 @@ use super::focus::{Dir, Place};
 mod steam_theme_nav;
 #[path = "steam_ui/settings_skin_dropdown.rs"]
 mod skin_dropdown;
+#[path = "steam_ui/settings_osk_position_dropdown.rs"]
+mod osk_position_dropdown;
 #[path = "steam_ui/settings_network_details.rs"]
 mod network_details;
 #[path = "steam_ui/settings_storage_details.rs"]
@@ -451,6 +453,7 @@ pub struct SettingsState {
     section: usize,
     steam_theme_nav: steam_theme_nav::Navigation,
     skin_dropdown: skin_dropdown::SkinDropdown,
+    osk_position_dropdown: osk_position_dropdown::PositionDropdown,
     network_details: network_details::Navigation,
     network_transition_focus: Option<(Id, Option<usize>)>,
     storage_detail_parent: Option<StorageDetailParent>,
@@ -645,6 +648,7 @@ impl SettingsState {
     pub(super) fn reset_themes_navigation(&mut self) {
         self.steam_theme_nav.clear();
         self.skin_dropdown.clear();
+        self.osk_position_dropdown.clear();
         self.network_details.clear();
         self.network_transition_focus = None;
         self.storage_detail_parent = None;
@@ -1121,6 +1125,41 @@ pub(crate) fn step_osk_theme(current: OskThemePreset, delta: i32) -> OskThemePre
 
 pub(crate) fn step_osk_position(current: OskPositionMode, delta: i32) -> OskPositionMode {
     step_in(&OskPositionMode::ALL, current, delta)
+}
+
+fn set_osk_position(
+    settings: &mut SettingsState, ctx: &egui::Context, target: OskPositionMode,
+    save: impl FnOnce(&OskPreferences),
+) {
+    // Exactly the existing choice transaction. The offscreen fixture
+    // substitutes an in-memory callback for its real persistence only.
+    settings.osk_prefs.position = target;
+    settings.osk_prefs.sanitize();
+    save(&settings.osk_prefs);
+    ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), settings.osk_prefs.clone()));
+}
+
+fn persist_osk_position(prefs: &OskPreferences) {
+    let _ = prefs.save_to_disk();
+}
+
+fn osk_position_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
+    let pos_idx = OskPositionMode::ALL.iter().position(|&mode| mode == prefs.position).unwrap_or(0);
+    choice(
+        osk_position_dropdown::ROW_KEY,
+        t!("Keyboard position"),
+        bi(
+            "Dock at bottom, top, or automatically avoid the active text field.",
+            "固定底部、顶部，或自动避让当前焦点输入框。",
+        ),
+        prefs.position.display_name(lang).to_string(),
+        pos_idx == 0,
+        pos_idx + 1 >= OskPositionMode::ALL.len(),
+        step_act(|bp, _, ctx, delta| {
+            let target = step_osk_position(bp.settings.osk_prefs.position, delta);
+            set_osk_position(&mut bp.settings, ctx, target, persist_osk_position);
+        }),
+    )
 }
 
 fn step_nearest_u8(steps: &[u8], current: u8, delta: i32) -> u8 {
@@ -5337,10 +5376,6 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 .iter()
                 .position(|&p| p == prefs.theme)
                 .unwrap_or(0);
-            let pos_idx = OskPositionMode::ALL
-                .iter()
-                .position(|&p| p == prefs.position)
-                .unwrap_or(0);
             let scale_frac = f32::from(prefs.scale_pct.saturating_sub(osk_prefs::SCALE_PCT_MIN))
                 / f32::from(osk_prefs::SCALE_PCT_MAX - osk_prefs::SCALE_PCT_MIN);
             let opacity_frac =
@@ -5380,25 +5415,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
                     }),
                 ),
-                choice(
-                    "osk-position",
-                    t!("Keyboard position"),
-                    bi(
-                        "Dock at bottom, top, or automatically avoid the active text field.",
-                        "固定底部、顶部，或自动避让当前焦点输入框。",
-                    ),
-                    prefs.position.display_name(lang).to_string(),
-                    pos_idx == 0,
-                    pos_idx + 1 >= OskPositionMode::ALL.len(),
-                    step_act(|bp, _, ctx, delta| {
-                        bp.settings.osk_prefs.position =
-                            step_osk_position(bp.settings.osk_prefs.position, delta);
-                        bp.settings.osk_prefs.sanitize();
-                        let _ = bp.settings.osk_prefs.save_to_disk();
-                        let updated = bp.settings.osk_prefs.clone();
-                        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
-                    }),
-                ),
+                osk_position_row(&prefs, lang),
                 slider_choice(
                     "osk-scale",
                     t!("Keyboard scale"),
@@ -6789,7 +6806,7 @@ fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::DetectionSnap
 
 /// One active Settings layer handles Back, before the launcher pops the page.
 pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
-    consume_skin_dropdown_back(bp) || close_storage_details(bp)
+    consume_skin_dropdown_back(bp) || consume_osk_position_back(bp) || close_storage_details(bp)
         || close_network_details(bp) || close_bluetooth_overview(bp)
         || close_controller_calibration(bp) || consume_themes_back(bp)
 }
@@ -6935,6 +6952,65 @@ pub(super) fn consume_skin_dropdown_back(bp: &mut BigPicture) -> bool {
     true
 }
 
+fn osk_position_dropdown_root(bp: &BigPicture) -> bool {
+    let root = bp.is_steam_skin()
+        && matches!(bp.page(), Page::Settings)
+        && bp.settings.section == KEYBOARD
+        && !bp.settings.skin_dropdown.is_open()
+        && !bp.osk_open()
+        && bp.menu.is_none()
+        && bp.quick_access.is_none()
+        && !bp.launch_dialog
+        && !bp.pin_modal_open()
+        && !bp.cloud_conflict.is_open()
+        && !bp.activate_product.is_open()
+        && bp.settings.eject_confirm.is_none()
+        && bp.settings.signout_guard.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let root = root && bp.settings.wifi_modal.is_none();
+    root
+}
+
+fn restore_osk_position_row_focus(bp: &mut BigPicture) {
+    if matches!(bp.page(), Page::Settings) && bp.settings.section == KEYBOARD {
+        let id = osk_position_dropdown::root_focus_id();
+        bp.focus.current = Some(id);
+        bp.settings.last_focus = Some(id);
+        bp.settings.pending_step = None;
+    }
+}
+
+fn try_open_osk_position_row(
+    bp: &mut BigPicture, ctx: &egui::Context, key: &str, visible: bool, activated: bool,
+) -> bool {
+    if key != osk_position_dropdown::ROW_KEY || !visible || !activated {
+        return false;
+    }
+    let eligible = osk_position_dropdown_root(bp) && super::handoff::focused(ctx);
+    let live = bp.settings.osk_prefs.position;
+    if !bp.settings.osk_position_dropdown.open(ctx, eligible, live) {
+        return false;
+    }
+    restore_osk_position_row_focus(bp);
+    true
+}
+
+fn consume_osk_position_back(bp: &mut BigPicture) -> bool {
+    if !osk_position_dropdown_root(bp) || !bp.settings.osk_position_dropdown.cancel_from_host() {
+        return false;
+    }
+    restore_osk_position_row_focus(bp);
+    true
+}
+
+fn settings_dropdown_open(bp: &BigPicture) -> bool {
+    bp.settings.skin_dropdown.is_open() || bp.settings.osk_position_dropdown.is_open()
+}
+
+fn settings_dropdown_closed_this_frame(bp: &BigPicture, ctx: &egui::Context) -> bool {
+    bp.settings.skin_dropdown.closed_this_frame(ctx) || bp.settings.osk_position_dropdown.closed_this_frame(ctx)
+}
+
 #[derive(Default)]
 pub(super) struct SkinDropdownFrame {
     pub(super) blocks_background: bool,
@@ -6950,10 +7026,10 @@ pub(super) fn capture_skin_dropdown(
     focused: bool,
 ) -> SkinDropdownFrame {
     use super::Press;
-    if !bp.settings.skin_dropdown.is_open() {
+    if !settings_dropdown_open(bp) {
         // Direct Back can close before the polled batch is routed this frame.
         if foreground && matches!(bp.page(), Page::Settings)
-            && bp.settings.skin_dropdown.closed_this_frame(ctx)
+            && settings_dropdown_closed_this_frame(bp, ctx)
         {
             presses.clear();
             return SkinDropdownFrame { blocks_background: true, ..SkinDropdownFrame::default() };
@@ -6963,16 +7039,24 @@ pub(super) fn capture_skin_dropdown(
     if !foreground {
         // A higher-priority existing modal keeps its entire input batch.
         bp.settings.skin_dropdown.clear();
+        bp.settings.osk_position_dropdown.clear();
         return SkinDropdownFrame::default();
     }
     let mut frame = SkinDropdownFrame { blocks_background: true, ..SkinDropdownFrame::default() };
-    if !skin_dropdown_root(bp) || !focused {
-        bp.settings.skin_dropdown.cancel(ctx);
-        restore_skin_row_focus(bp);
+    let is_position = bp.settings.osk_position_dropdown.is_open();
+    let scope_valid = if is_position { osk_position_dropdown_root(bp) } else { skin_dropdown_root(bp) };
+    if !scope_valid || !focused {
+        if is_position {
+            bp.settings.osk_position_dropdown.cancel(ctx);
+            restore_osk_position_row_focus(bp);
+        } else {
+            bp.settings.skin_dropdown.cancel(ctx);
+            restore_skin_row_focus(bp);
+        }
     } else if ctx.input(|input| input.key_pressed(egui::Key::Escape))
         || presses.iter().any(|&(press, _)| press == Press::B)
     {
-        consume_skin_dropdown_back(bp);
+        if is_position { consume_osk_position_back(bp); } else { consume_skin_dropdown_back(bp); }
     } else {
         for &(press, _) in presses.iter() {
             match press {
@@ -7012,12 +7096,34 @@ fn resolve_skin_dropdown(
     }
 }
 
+fn resolve_osk_position_dropdown(
+    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame,
+    save: impl FnOnce(&OskPreferences),
+) {
+    if !osk_position_dropdown_root(bp) || !bp.settings.osk_position_dropdown.is_open() {
+        return;
+    }
+    let live = bp.settings.osk_prefs.position;
+    match bp.settings.osk_position_dropdown.draw(ui, screen, scale, live, i18n::language(), input.dir, input.confirm) {
+        osk_position_dropdown::Outcome::Selected(choice) => {
+            restore_osk_position_row_focus(bp);
+            let current = bp.settings.osk_prefs.position;
+            if osk_position_dropdown_root(bp) && let Some(target) = choice.target_for(current) {
+                set_osk_position(&mut bp.settings, ui.ctx(), target, save);
+            }
+        }
+        osk_position_dropdown::Outcome::Cancelled => restore_osk_position_row_focus(bp),
+        _ => {}
+    }
+}
+
 pub(super) fn draw_skin_dropdown(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SkinDropdownFrame,
 ) {
     resolve_skin_dropdown(bp, ui, screen, f.s, input, |bp, ctx, delta| {
         apply_interface_skin_step(bp, f, ctx, delta);
     });
+    resolve_osk_position_dropdown(bp, ui, screen, f.s, input, persist_osk_position);
 }
 
 /// Only the visible active Themes layer consumes Back. The existing
@@ -7181,8 +7287,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let is_tab = |id: Option<Id>| super::TABS.iter().any(|tab| id == Some(super::tab_id(*tab)));
     let from_row = was.is_some() && !is_nav(was) && !is_tab(was);
     let dir = bp.focus.last_dir;
-    let skin_overlay = bp.settings.skin_dropdown.is_open()
-        || bp.settings.skin_dropdown.closed_this_frame(ui.ctx());
+    let skin_overlay = settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ui.ctx());
 
     // Intercept Left/Right on Choice rows so D-pad adjusts values directly instead of leaving rows.
     bp.settings.pending_step = None;
@@ -7786,7 +7891,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let right = shown.right() - 24.0 * s;
 
                 let skin_row = steam_skin && key == skin_dropdown::ROW_KEY && skin_dropdown_root(bp);
-                if skin_row {
+                let position_row = steam_skin && key == osk_position_dropdown::ROW_KEY && osk_position_dropdown_root(bp);
+                if skin_row || position_row {
                     let value_x = right - 26.0 * s;
                     let value = Align2::RIGHT_CENTER.anchor_size(pos2(value_x, shown.center().y), val_g.size());
                     q.galley(value.min, val_g, val_col);
@@ -7799,7 +7905,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     if let Some(note) = note_g {
                         q.galley(pos2(text_x, label_y + label_h + 6.0 * s), note, note_col);
                     }
-                    try_open_skin_row(bp, ui.ctx(), &key, r.intersect(row_clip).is_positive(), hit.activated);
+                    let visible = r.intersect(row_clip).is_positive();
+                    if position_row {
+                        try_open_osk_position_row(bp, ui.ctx(), &key, visible, hit.activated);
+                    } else {
+                        try_open_skin_row(bp, ui.ctx(), &key, visible, hit.activated);
+                    }
                     continue;
                 }
                 bp.settings.choice_ids.insert(id);
@@ -7910,7 +8021,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     }
     // Keep the existing Settings scroll endpoints and do not replay background
     // input on the picker open/dismiss frame.
-    if skin_overlay || bp.settings.skin_dropdown.is_open() {
+    if skin_overlay || settings_dropdown_open(bp) {
         return f.view.height();
     }
     let height = y - row_top;
@@ -8473,6 +8584,175 @@ mod tests {
         assert!(!enter_network_details(&mut bp));
     }
 
+
+    fn virtual_position_host(ctx: &egui::Context, mode: OskPositionMode) -> BigPicture {
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(KEYBOARD, 0.0);
+        apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(ctx);
+        bp.settings.osk_prefs_loaded = true; // Never read the user's actual preference file.
+        set_osk_position(&mut bp.settings, ctx, mode, |_| {});
+        let scroll = bp.scroller("rows");
+        scroll.pos = 27.0;
+        scroll.target = 53.0;
+        bp
+    }
+
+    fn virtual_position_open(ctx: &egui::Context, bp: &mut BigPicture) {
+        let Row::Choice { key, .. } = osk_position_row(&bp.settings.osk_prefs, i18n::language()) else {
+            panic!("real Keyboard position row missing");
+        };
+        let rect = Rect::from_min_size(pos2(260.0, 130.0), vec2(450.0, 56.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
+        let id = Id::unique(("bp-set-row", KEYBOARD, key.as_str()));
+        assert_eq!(id, osk_position_dropdown::root_focus_id());
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.current = Some(id);
+            bp.focus.begin(ui, None, true);
+            let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
+            assert!(try_open_osk_position_row(bp, ctx, &key, rect.intersect(screen).is_positive(), hit.activated));
+        });
+        out.textures_delta.clear();
+        assert!(bp.settings.osk_position_dropdown.is_open());
+    }
+
+    fn virtual_position_frame(
+        ctx: &egui::Context, bp: &mut BigPicture, mut presses: Vec<(super::super::Press, bool)>,
+        events: Vec<egui::Event>, writes: &mut Vec<OskPositionMode>,
+    ) {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
+        let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let frame = capture_skin_dropdown(bp, ctx, &mut presses, true, true);
+            assert!(presses.is_empty());
+            resolve_osk_position_dropdown(bp, ui, screen, 1.0, &frame, |prefs| writes.push(prefs.position));
+        });
+        out.textures_delta.clear();
+    }
+
+    fn virtual_position_select(
+        ctx: &egui::Context, bp: &mut BigPicture, target: OskPositionMode,
+        writes: &mut Vec<OskPositionMode>,
+    ) {
+        use super::super::Press;
+        virtual_position_open(ctx, bp);
+        virtual_position_frame(ctx, bp, vec![], vec![], writes);
+        let index = OskPositionMode::ALL.iter().position(|&mode| mode == target).unwrap();
+        let pos = ctx.read_response(Id::unique(("sp-dropdown-opt", t!("Keyboard position"), index)))
+            .expect("real option response").rect.center();
+        let pointer = |pressed| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE },
+        ];
+        let before = writes.len();
+        virtual_position_frame(ctx, bp, vec![(Press::A, false)], pointer(true), writes);
+        assert_eq!(writes.len(), before, "pointer press is not confirmation");
+        virtual_position_frame(ctx, bp, vec![(Press::A, false), (Press::A, false)], pointer(false), writes);
+        assert_eq!(writes.len(), before + 1, "one pointer release plus A writes only once");
+        assert_eq!(writes.last(), Some(&target));
+        assert_eq!(bp.settings.osk_prefs.position, target);
+        assert!(!bp.settings.osk_position_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(osk_position_dropdown::root_focus_id()));
+        assert_eq!(bp.scroller("rows").pos, 27.0);
+        assert_eq!(bp.scroller("rows").target, 53.0);
+    }
+
+    fn virtual_next_osk_caps(ctx: &egui::Context, field_y: Option<f32>, override_y: Option<f32>) -> (Rect, Rect) {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        let field = |y| Rect::from_min_size(pos2(160.0, y), vec2(320.0, 32.0));
+        let mut osk = super::super::osk::OskState::default();
+        osk.instant_menus = true;
+        osk.hover_haptics = false;
+        osk.nav_sounds = false;
+        osk.field_rect = field_y.map(field);
+        osk.avoid_rect = override_y.map(field);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let actions = super::super::osk::draw_overlay(
+                &mut osk, ui, &ui::Theme::default(), 0.85, screen, 2.0,
+                "Search", super::super::osk::OskInput::default(),
+            );
+            assert!(actions.is_empty(), "no input is delivered to the virtual field");
+        });
+        out.textures_delta.clear();
+        let caps = osk.rendered_key_bounds().expect("real OSK registered keycaps");
+        assert!(caps.is_positive() && screen.contains_rect(caps));
+        (caps, screen)
+    }
+
+    #[test]
+    fn m5_osk_position_host_direct_choice_sets_next_real_osk_top_bottom_and_auto_avoid() {
+        let ctx = egui::Context::default();
+        let mut bp = virtual_position_host(&ctx, OskPositionMode::AutoAvoidFocus);
+        let mut writes = Vec::new();
+        virtual_position_select(&ctx, &mut bp, OskPositionMode::DockTop, &mut writes);
+        // Auto to Top is two indices, unlike the one-step legacy Choice.
+        let (top, screen) = virtual_next_osk_caps(&ctx, Some(88.0), None);
+        assert!(top.bottom() < screen.center().y, "actual top keycaps: {top:?}");
+        // Explicit floating keyboard avoidance still overrides a dock preference.
+        let (forced_bottom, _) = virtual_next_osk_caps(&ctx, Some(650.0), Some(88.0));
+        assert!(forced_bottom.top() > screen.center().y);
+
+        virtual_position_select(&ctx, &mut bp, OskPositionMode::DockBottom, &mut writes);
+        let (bottom, _) = virtual_next_osk_caps(&ctx, Some(650.0), None);
+        assert!(bottom.top() > screen.center().y, "actual bottom keycaps: {bottom:?}");
+
+        virtual_position_select(&ctx, &mut bp, OskPositionMode::AutoAvoidFocus, &mut writes);
+        let (away_from_bottom, _) = virtual_next_osk_caps(&ctx, Some(650.0), None);
+        let (away_from_top, _) = virtual_next_osk_caps(&ctx, Some(88.0), None);
+        assert!(away_from_bottom.bottom() < screen.center().y);
+        assert!(away_from_top.top() > screen.center().y);
+        assert_eq!(writes, [OskPositionMode::DockTop, OskPositionMode::DockBottom, OskPositionMode::AutoAvoidFocus]);
+    }
+
+    #[test]
+    fn m5_osk_position_host_back_escape_stale_and_default_never_commit_from_dropdown() {
+        use super::super::Press;
+        let ctx = egui::Context::default();
+        let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
+        let mut writes = Vec::new();
+
+        virtual_position_open(&ctx, &mut bp);
+        virtual_position_frame(&ctx, &mut bp, vec![(Press::A, false), (Press::B, false), (Press::B, false)], vec![], &mut writes);
+        assert_eq!(bp.page(), Page::Settings);
+        assert!(!settings_dropdown_open(&bp));
+        assert_eq!(bp.focus.current, Some(osk_position_dropdown::root_focus_id()));
+
+        virtual_position_open(&ctx, &mut bp);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            bp.back(1.0);
+            assert!(!try_open_osk_position_row(&mut bp, &ctx, osk_position_dropdown::ROW_KEY, true, true));
+            let mut old_input = vec![(Press::A, false), (Press::B, false)];
+            assert!(capture_skin_dropdown(&mut bp, &ctx, &mut old_input, true, true).blocks_background);
+            assert!(old_input.is_empty());
+        });
+        out.textures_delta.clear();
+        assert_eq!(bp.page(), Page::Settings);
+        assert!(!settings_dropdown_open(&bp));
+
+        virtual_position_open(&ctx, &mut bp);
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        virtual_position_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![escape], &mut writes);
+        assert!(!settings_dropdown_open(&bp));
+        assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockBottom);
+
+        virtual_position_open(&ctx, &mut bp);
+        set_osk_position(&mut bp.settings, &ctx, OskPositionMode::DockTop, |_| {});
+        virtual_position_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], &mut writes);
+        assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockTop);
+        assert!(!settings_dropdown_open(&bp));
+        assert!(writes.is_empty(), "cancel and stale previews never reach persistence");
+        assert_eq!(bp.scroller("rows").target, 53.0);
+
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+        bp.sync_skin_with_ctx(&ctx);
+        assert!(!try_open_osk_position_row(&mut bp, &ctx, osk_position_dropdown::ROW_KEY, true, true));
+        assert!(matches!(osk_position_row(&bp.settings.osk_prefs, i18n::language()), Row::Choice { at_end: true, .. }));
+        assert_eq!(step_osk_position(OskPositionMode::AutoAvoidFocus, 2), OskPositionMode::DockBottom);
+        assert_eq!(step_osk_position(OskPositionMode::DockTop, -1), OskPositionMode::DockBottom);
+    }
 
     fn virtual_skin_host(ctx: &egui::Context) -> BigPicture {
         let mut bp = BigPicture::default();

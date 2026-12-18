@@ -183,6 +183,14 @@ pub struct OskState {
     last_caps: Vec<(Id, Rect)>,
 }
 
+#[cfg(test)]
+impl OskState {
+    /// Last real key rectangles registered by draw_overlay, not a geometry substitute.
+    pub(super) fn rendered_key_bounds(&self) -> Option<Rect> {
+        self.last_caps.iter().map(|(_, rect)| *rect).reduce(|a, b| a.union(b))
+    }
+}
+
 impl Default for OskState {
     fn default() -> Self {
         Self {

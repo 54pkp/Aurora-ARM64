@@ -1,0 +1,463 @@
+//! Steam Keyboard position chooser. Settings retains root focus, the live
+//! OskPreferences, and the single existing preference/cache write path.
+
+use egui::{Id, Key, Rect, Ui};
+use i18n::t;
+
+use super::super::focus::{Dir, Focus};
+use super::super::osk_prefs::OskPositionMode;
+use super::super::steam_ui::primitives::{self, SpDropdownOutcome};
+use super::KEYBOARD;
+
+pub(super) const ROW_KEY: &str = "osk-position";
+
+pub(super) fn root_focus_id() -> Id {
+    Id::unique(("bp-set-row", KEYBOARD, ROW_KEY))
+}
+
+fn title() -> &'static str {
+    t!("Keyboard position")
+}
+
+fn index(position: OskPositionMode) -> usize {
+    // This order is also the existing root's StepAct order.
+    OskPositionMode::ALL
+        .iter()
+        .position(|option| *option == position)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PositionSelection {
+    from: OskPositionMode,
+    to: OskPositionMode,
+}
+
+impl PositionSelection {
+    /// Map to a typed position once, not a delta: root StepAct always takes
+    /// exactly one step, so it cannot jump directly between every pair.
+    pub(super) fn target_for(self, live: OskPositionMode) -> Option<OskPositionMode> {
+        (live == self.from && live != self.to).then_some(self.to)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Closed,
+    Open,
+    Cancelled,
+    Selected(PositionSelection),
+}
+
+#[derive(Clone, Copy)]
+struct OpenState {
+    position: OskPositionMode,
+    frame: u64,
+}
+
+#[derive(Default)]
+pub(super) struct PositionDropdown {
+    opened: Option<OpenState>,
+    opening_context: Option<egui::Context>,
+    closed_in_frame: Option<u64>,
+    focus: Focus,
+}
+
+impl PositionDropdown {
+    pub(super) fn is_open(&self) -> bool {
+        self.opened.is_some()
+    }
+
+    /// eligible is true only for the real Steam Keyboard settings root,
+    /// without a higher-priority overlay. The opening gesture never selects.
+    pub(super) fn open(
+        &mut self,
+        ctx: &egui::Context,
+        eligible: bool,
+        live: OskPositionMode,
+    ) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        if !eligible || self.is_open() || self.closed_in_frame == Some(frame) {
+            return false;
+        }
+        self.focus = Focus::default();
+        self.opening_context = Some(ctx.clone());
+        self.opened = Some(OpenState {
+            position: live,
+            frame,
+        });
+        ctx.request_repaint();
+        true
+    }
+
+    /// Back is consumed before ordinary Settings navigation or a selected row.
+    pub(super) fn cancel(&mut self, ctx: &egui::Context) -> bool {
+        if self.opened.take().is_none() {
+            return false;
+        }
+        self.closed_in_frame = Some(ctx.cumulative_frame_nr());
+        self.opening_context = None;
+        self.focus = Focus::default();
+        ctx.request_repaint();
+        true
+    }
+
+    pub(super) fn cancel_from_host(&mut self) -> bool {
+        let Some(ctx) = self.opening_context.take() else {
+            return false;
+        };
+        self.cancel(&ctx)
+    }
+
+    pub(super) fn closed_this_frame(&self, ctx: &egui::Context) -> bool {
+        self.closed_in_frame == Some(ctx.cumulative_frame_nr())
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Mirrors the verified Interface Skin dropdown's isolated Focus, frame
+    /// suppression, and input ownership. The root is painted non-interactive.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw(
+        &mut self,
+        ui: &Ui,
+        screen: Rect,
+        scale: f32,
+        live: OskPositionMode,
+        lang: i18n::Lang,
+        dir: Option<Dir>,
+        confirm: bool,
+    ) -> Outcome {
+        let Some(opened) = self.opened else {
+            return Outcome::Closed;
+        };
+        let ctx = ui.ctx();
+        if ui.input(|input| input.key_pressed(Key::Escape)) || live != opened.position {
+            self.cancel(ctx);
+            return Outcome::Cancelled;
+        }
+        let screen = screen.intersect(ui.clip_rect());
+        let s = primitives::sanitize_scale(scale);
+        if !ui.is_enabled()
+            || !primitives::rect_is_finite(screen)
+            || screen.width() < 120.0 * s
+            || screen.height() < 135.0 * s
+        {
+            self.cancel(ctx);
+            return Outcome::Cancelled;
+        }
+        if opened.frame == ctx.cumulative_frame_nr() {
+            ctx.request_repaint();
+            return Outcome::Open;
+        }
+
+        let pointer = ui.input(|i| {
+            i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released()
+        });
+        let dir = dir.filter(|dir| !pointer && matches!(dir, Dir::Up | Dir::Down));
+        self.focus
+            .begin_drawer(ui, dir, confirm && !pointer, |_| false, false);
+        let options = OskPositionMode::ALL.map(|mode| mode.display_name(lang));
+        match primitives::sp_dropdown_overlay(
+            ui,
+            &mut self.focus,
+            screen,
+            title(),
+            &options,
+            index(opened.position),
+            scale,
+        ) {
+            SpDropdownOutcome::Open => Outcome::Open,
+            SpDropdownOutcome::Cancelled => {
+                self.cancel(ctx);
+                Outcome::Cancelled
+            }
+            SpDropdownOutcome::Selected(i) => {
+                self.cancel(ctx);
+                let Some(to) = OskPositionMode::ALL
+                    .get(i)
+                    .copied()
+                    .filter(|to| *to != live)
+                else {
+                    return Outcome::Cancelled;
+                };
+                Outcome::Selected(PositionSelection { from: live, to })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
+    use ui::Theme;
+
+    use super::super::super::osk::{OskInput, OskState, dock_at_top, draw_overlay};
+    use super::super::super::osk_prefs::OskPreferences;
+    use super::super::super::steam_skin_switch::ActiveSkin;
+    use super::super::super::{BigPicture, Page};
+    use super::super::{OSK_PREFS_CTX_KEY, apply_live_skin_with_path};
+    use super::*;
+
+    fn screen() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))
+    }
+
+    fn run_picker(
+        ctx: &egui::Context,
+        events: Vec<Event>,
+        mut render: impl FnMut(&Ui) -> Outcome,
+    ) -> Outcome {
+        let mut seen = None;
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(screen()),
+                ..Default::default()
+            },
+            |ui| {
+                seen.get_or_insert_with(|| render(ui));
+            },
+        )
+        .textures_delta
+        .clear();
+        seen.expect("real egui modal frame")
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        picker: &mut PositionDropdown,
+        live: OskPositionMode,
+        events: Vec<Event>,
+        confirm: bool,
+    ) -> Outcome {
+        run_picker(ctx, events, |ui| {
+            picker.draw(ui, screen(), 1.0, live, i18n::language(), None, confirm)
+        })
+    }
+
+    fn open_virtual_picker(ctx: &egui::Context, picker: &mut PositionDropdown, live: OskPositionMode) {
+        let opening = run_picker(ctx, vec![], |ui| {
+            assert!(picker.open(ctx, true, live));
+            picker.draw(ui, screen(), 1.0, live, i18n::language(), None, false)
+        });
+        assert_eq!(opening, Outcome::Open);
+    }
+
+    #[derive(Default)]
+    struct FixtureSink {
+        prefs: OskPreferences,
+        writes: usize,
+    }
+
+    impl FixtureSink {
+        fn publish(&self, ctx: &egui::Context) {
+            ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), self.prefs.clone()));
+        }
+
+        fn accept(&mut self, ctx: &egui::Context, outcome: Outcome) {
+            if let Outcome::Selected(pick) = outcome
+                && let Some(target) = pick.target_for(self.prefs.position)
+            {
+                self.prefs.position = target;
+                self.prefs.sanitize();
+                self.writes += 1;
+                self.publish(ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn m5_osk_position_back_and_escape_are_write_free_in_memory() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(KEYBOARD, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.focus.current = Some(root_focus_id());
+        bp.scroller("rows").pos = 42.0;
+        bp.scroller("rows").target = 52.0;
+        let mut picker = PositionDropdown::default();
+        let mut sink = FixtureSink::default();
+        sink.publish(&ctx);
+
+        assert!(!picker.open(&ctx, false, sink.prefs.position));
+        let opened = run_picker(&ctx, vec![], |ui| {
+            assert!(picker.open(&ctx, true, sink.prefs.position));
+            picker.draw(
+                ui,
+                screen(),
+                1.0,
+                sink.prefs.position,
+                i18n::language(),
+                None,
+                true,
+            )
+        });
+        assert_eq!(opened, Outcome::Open);
+        let cancelled = run_picker(&ctx, vec![], |ui| {
+            // The virtual host models priority, not the production B path.
+            if !picker.cancel_from_host() {
+                bp.back(1.0);
+            }
+            assert!(picker.closed_this_frame(&ctx));
+            assert!(!picker.open(&ctx, true, sink.prefs.position));
+            picker.draw(
+                ui,
+                screen(),
+                1.0,
+                sink.prefs.position,
+                i18n::language(),
+                None,
+                true,
+            )
+        });
+        assert_eq!(cancelled, Outcome::Closed);
+        sink.accept(&ctx, cancelled);
+
+        assert!(picker.open(&ctx, true, sink.prefs.position));
+        let escape = Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let cancelled = frame(&ctx, &mut picker, sink.prefs.position, vec![escape], true);
+        assert_eq!(cancelled, Outcome::Cancelled);
+        sink.accept(&ctx, cancelled);
+        assert_eq!(sink.prefs.position, OskPositionMode::AutoAvoidFocus);
+        assert_eq!(sink.writes, 0);
+        assert_eq!(bp.page(), Page::Settings);
+        assert_eq!(bp.focus.current, Some(root_focus_id()));
+        assert_eq!(bp.scroller("rows").pos, 42.0);
+        assert_eq!(bp.scroller("rows").target, 52.0);
+    }
+
+    #[test]
+    fn m5_osk_position_one_pointer_or_pad_commit_reaches_actual_overlay() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        let mut picker = PositionDropdown::default();
+        let mut sink = FixtureSink::default();
+        let mut osk = OskState::default();
+        let theme = Theme::default();
+        sink.publish(&ctx);
+
+        for (attempt, (target, y, top)) in [
+            (OskPositionMode::DockTop, 110.0, true),
+            (OskPositionMode::DockBottom, 430.0, false),
+            (OskPositionMode::AutoAvoidFocus, 430.0, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            open_virtual_picker(&ctx, &mut picker, sink.prefs.position);
+            assert_eq!(
+                frame(&ctx, &mut picker, sink.prefs.position, vec![], false),
+                Outcome::Open
+            );
+            let pos = ctx
+                .read_response(Id::unique(("sp-dropdown-opt", title(), index(target))))
+                .expect("rendered option")
+                .rect
+                .center();
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            assert_eq!(
+                frame(&ctx, &mut picker, sink.prefs.position, pointer(true), true),
+                Outcome::Open
+            );
+            let choice = frame(&ctx, &mut picker, sink.prefs.position, pointer(false), true);
+            let Outcome::Selected(selection) = choice else {
+                panic!("must select only once")
+            };
+            assert_eq!(selection.target_for(sink.prefs.position), Some(target));
+            sink.accept(&ctx, choice);
+            sink.accept(&ctx, choice);
+            assert_eq!(sink.writes, attempt + 1);
+            assert_eq!(sink.prefs.position, target);
+            assert_eq!(
+                frame(&ctx, &mut picker, target, vec![], true),
+                Outcome::Closed
+            );
+
+            osk.field_rect = Some(Rect::from_min_size(Pos2::new(40.0, y), vec2(200.0, 32.0)));
+            ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(screen()),
+                    ..Default::default()
+                },
+                |ui| {
+                    let actions = draw_overlay(
+                        &mut osk,
+                        ui,
+                        &theme,
+                        0.85,
+                        screen(),
+                        2.0 + attempt as f64,
+                        "Search",
+                        OskInput::default(),
+                    );
+                    assert!(actions.is_empty());
+                },
+            )
+            .textures_delta
+            .clear();
+            assert_eq!(dock_at_top(&osk, screen()), top);
+        }
+
+        osk.field_rect = Some(Rect::from_min_size(
+            Pos2::new(40.0, 110.0),
+            vec2(200.0, 32.0),
+        ));
+        assert!(
+            !dock_at_top(&osk, screen()),
+            "Auto must avoid a top-half field"
+        );
+        assert!(picker.open(&ctx, true, sink.prefs.position));
+        assert_eq!(
+            frame(&ctx, &mut picker, OskPositionMode::DockTop, vec![], true),
+            Outcome::Cancelled
+        );
+        assert_eq!(sink.writes, 3);
+
+        open_virtual_picker(&ctx, &mut picker, sink.prefs.position);
+        assert_eq!(
+            frame(&ctx, &mut picker, sink.prefs.position, vec![], false),
+            Outcome::Open,
+        );
+        let outcome = run_picker(&ctx, vec![], |ui| {
+            picker.draw(
+                ui,
+                screen(),
+                1.0,
+                sink.prefs.position,
+                i18n::language(),
+                Some(Dir::Down),
+                false,
+            )
+        });
+        assert_eq!(outcome, Outcome::Open);
+        let choice = frame(&ctx, &mut picker, sink.prefs.position, vec![], true);
+        sink.accept(&ctx, choice);
+        assert_eq!(sink.prefs.position, OskPositionMode::DockBottom);
+        assert_eq!(sink.writes, 4, "one pad confirmation");
+        assert_eq!(
+            frame(&ctx, &mut picker, sink.prefs.position, vec![], true),
+            Outcome::Closed
+        );
+    }
+}
