@@ -3,8 +3,10 @@
 
 use egui::{Id, Rect, Ui};
 use i18n::t;
+use ui::icons;
 
-use super::super::super::focus::Focus;
+use super::super::super::focus::{Focus, Place};
+use super::super::super::steam_skin_panels::{self, SteamSkinPalette};
 use super::super::primitives;
 
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +52,59 @@ pub(crate) fn draw(
     (active && hit.activated).then_some(QuickSettingsAction::ToggleDoNotDisturb)
 }
 
+/// Render typed, local page navigation only. Settings remains the sole owner
+/// of page history and the controller configuration workflow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuickSettingsNavigation {
+    OpenControllerSettings,
+    OpenGeneralSettings,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_navigation(
+    ui: &Ui,
+    focus: &mut Focus,
+    rect: Rect,
+    clip: Rect,
+    scale: f32,
+    active: bool,
+    place: Place,
+    target: QuickSettingsNavigation,
+) -> Option<QuickSettingsNavigation> {
+    use QuickSettingsNavigation as N;
+    let (key, icon, label) = match target {
+        N::OpenControllerSettings => (
+            "reorder-controllers",
+            icons::CONTROLLER,
+            t!("Reorder controllers"),
+        ),
+        N::OpenGeneralSettings => ("settings", icons::GEAR, t!("Settings")),
+    };
+    let clip = clip.intersect(ui.clip_rect());
+    let hit = focus.item(
+        ui,
+        Id::unique(("bp-qa", key)),
+        rect,
+        if active { clip } else { Rect::NOTHING },
+        place,
+    );
+    let visible = clip.intersect(rect);
+    if visible.is_positive() {
+        steam_skin_panels::paint_qam_action_row(
+            &ui.painter().with_clip_rect(visible),
+            rect,
+            icon,
+            label,
+            icons::CARET_RIGHT,
+            hit.focused,
+            false,
+            primitives::sanitize_scale(scale),
+            &SteamSkinPalette::steam_deck_dark(),
+        );
+    }
+    (active && hit.activated).then_some(target)
+}
+
 #[cfg(test)]
 mod tests {
     use egui::{Pos2, vec2};
@@ -91,6 +146,53 @@ mod tests {
                     expect_action.then_some(QuickSettingsAction::ToggleDoNotDisturb),
                     "enabled={enabled}, active={active}, focused={focused}, pressed={pressed}",
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn m4_quick_settings_navigation_only_confirms_the_original_local_page_ids() {
+        use QuickSettingsNavigation as N;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let rect = Rect::from_min_size(Pos2::new(380.0, 100.0), vec2(252.0, 48.0));
+        for (key, target) in [
+            ("reorder-controllers", N::OpenControllerSettings),
+            ("settings", N::OpenGeneralSettings),
+        ] {
+            let id = Id::unique(("bp-qa", key));
+            for (active, press, initial, expect) in [
+                (true, true, id, Some(target)),
+                (true, false, id, None),
+                (false, true, id, None),
+                (true, true, Id::unique(("bp-qa", "offline")), None),
+            ] {
+                let ctx = egui::Context::default();
+                let mut focus = Focus::default();
+                let mut action = None;
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        focus.current = Some(initial);
+                        focus.begin(ui, None, press);
+                        action = draw_navigation(
+                            ui,
+                            &mut focus,
+                            rect,
+                            screen,
+                            1.0,
+                            active,
+                            Place::Page,
+                            target,
+                        );
+                    },
+                )
+                .textures_delta
+                .clear();
+                assert!(focus.exists(id));
+                assert_eq!(action, expect);
             }
         }
     }

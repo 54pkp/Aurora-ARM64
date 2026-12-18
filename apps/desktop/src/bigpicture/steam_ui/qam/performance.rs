@@ -2,11 +2,12 @@
 
 use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, Ui, pos2};
 use i18n::t;
-use ui::widgets as w;
+use ui::{icons, widgets as w};
 
 use super::super::super::{
     paint,
     steam_skin::{SpPalette, SpTypography},
+    steam_skin_panels::SteamSkinPalette,
 };
 use super::super::primitives;
 
@@ -70,6 +71,104 @@ fn paint_value(p: &Painter, pos: Pos2, value: &str, size: f32, width: f32, color
     let height = line.size().y;
     p.galley(pos, line, color);
     height
+}
+
+/// Read-only row kinds, using existing resolved host values and stable host IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadoutKind {
+    GlobalProfile,
+    PerGameProfile,
+    Battery,
+    Compositor,
+    DirectScanout,
+}
+
+pub(crate) struct PerformanceReadout<'a> {
+    pub kind: ReadoutKind,
+    pub value: &'a str,
+    pub alert: bool,
+}
+
+/// Paint one already-present row. The caller still owns Focus registration,
+/// the sampled/unknown state, battery ETA notes and every refresh/action.
+pub(crate) fn draw_readout(
+    ui: &Ui,
+    rect: Rect,
+    clip: Rect,
+    scale: f32,
+    focused: bool,
+    model: &PerformanceReadout<'_>,
+) {
+    use ReadoutKind as K;
+    let visible = rect.intersect(clip).intersect(ui.clip_rect());
+    if !visible.is_positive() {
+        return;
+    }
+    let (icon, label) = match model.kind {
+        K::GlobalProfile => (icons::GLOBE, t!("Active profile")),
+        K::PerGameProfile => (icons::SLIDERS, t!("Active profile")),
+        K::Battery => (icons::LIGHTNING, t!("Battery")),
+        K::Compositor => (icons::STACK, t!("Compositor")),
+        K::DirectScanout => (icons::EYE, t!("Direct scanout")),
+    };
+    let s = primitives::sanitize_scale(scale);
+    let p = ui.painter().with_clip_rect(visible);
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let (bg, title_fg, value_fg, icon_fg) = if focused {
+        (
+            palette.focus_fill,
+            palette.focus_subtext,
+            palette.focus_text,
+            palette.focus_text,
+        )
+    } else {
+        let value_fg = if model.alert {
+            SpPalette::DESTRUCTIVE_RED
+        } else {
+            SpPalette::HIGH_EMPHASIS
+        };
+        let icon_fg = if model.alert {
+            SpPalette::DESTRUCTIVE_RED
+        } else if model.kind == K::PerGameProfile {
+            SpPalette::FRIEND_IN_GAME
+        } else {
+            SpPalette::BLUE_8
+        };
+        (
+            palette.value_pill_bg,
+            SpPalette::FIELD_LABEL,
+            value_fg,
+            icon_fg,
+        )
+    };
+    p.rect_filled(rect, primitives::corner_radius(4.0 * s), bg);
+    p.text(
+        rect.left_center() + egui::vec2(22.0 * s, 0.0),
+        Align2::CENTER_CENTER,
+        icon,
+        w::font(20.0 * s),
+        icon_fg,
+    );
+    let left = rect.left() + (42.0 * s).min(rect.width() * 0.25);
+    let width = (rect.right() - 10.0 * s - left).max(1.0);
+    paint::line(
+        &p,
+        pos2(left, rect.top() + 7.0 * s),
+        Align2::LEFT_TOP,
+        label,
+        w::font_semibold(SpTypography::ACTIVITY_META * s),
+        title_fg,
+        width,
+    );
+    paint::wrapped(
+        &p,
+        pos2(left, rect.top() + 28.0 * s),
+        model.value,
+        w::font_medium(SpTypography::ACTIVITY_META * s),
+        value_fg,
+        width,
+        2,
+    );
 }
 
 #[cfg(test)]
@@ -160,5 +259,80 @@ mod tests {
             );
         }
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn m4_performance_readouts_keep_profile_values_and_capability_truth_without_actions() {
+        use ReadoutKind as K;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let status_rect = Rect::from_min_size(Pos2::new(320.0, 100.0), vec2(252.0, 66.0));
+        let scope_rect = Rect::from_min_size(status_rect.min, vec2(252.0, 64.0));
+        for (row, rect, kind, value, alert) in [
+            (
+                "perf-profile-scope",
+                scope_rect,
+                K::GlobalProfile,
+                "Global profile",
+                false,
+            ),
+            (
+                "perf-profile-scope",
+                scope_rect,
+                K::PerGameProfile,
+                "Per-game · Fixture (\x2342)",
+                false,
+            ),
+            (
+                "perf-battery",
+                status_rect,
+                K::Battery,
+                "4% · Discharging",
+                true,
+            ),
+            (
+                "perf-battery",
+                status_rect,
+                K::Battery,
+                "Unavailable",
+                false,
+            ),
+            ("perf-compositor", status_rect, K::Compositor, "Sway", false),
+            (
+                "perf-scanout",
+                status_rect,
+                K::DirectScanout,
+                "Virtual output",
+                false,
+            ),
+            (
+                "perf-scanout",
+                status_rect,
+                K::DirectScanout,
+                "No presentation feedback",
+                false,
+            ),
+        ] {
+            for focused in [false, true] {
+                let ctx = egui::Context::default();
+                let model = PerformanceReadout { kind, value, alert };
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| draw_readout(ui, rect, screen, 1.0, focused, &model),
+                );
+                assert!(
+                    output.shapes.iter().any(|item| has_full_visible_text(
+                        &item.shape,
+                        item.clip_rect,
+                        value
+                    )),
+                    "{row} dropped host value {value:?}"
+                );
+                assert!(ctx.read_response(Id::unique(("bp-qa", row))).is_none());
+                output.textures_delta.clear();
+            }
+        }
     }
 }

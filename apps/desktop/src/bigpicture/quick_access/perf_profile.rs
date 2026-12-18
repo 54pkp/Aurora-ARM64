@@ -1033,6 +1033,24 @@ impl Panel {
 }
 
 fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::State) {
+    let (kind, icon, color, value) = match scope {
+        ProfileScope::PerGame(id) => {
+            let name = game_name(state, id);
+            let label = if name == id.to_string() {
+                t!("Per-game · App {id}", id = id)
+            } else {
+                t!("Per-game · {name} (#{id})", name = name, id = id)
+            };
+            (super::ReadoutKind::PerGameProfile, icons::SLIDERS, rows.theme.in_game, label)
+        }
+        ProfileScope::Global => {
+            (super::ReadoutKind::GlobalProfile, icons::GLOBE, rows.theme.accent, t!("Global profile").to_owned())
+        }
+    };
+    if super::is_steam_skin(rows.ui.ctx()) {
+        super::draw_steam_performance_readout(rows, "perf-profile-scope", 64.0, kind, &value, false);
+        return;
+    }
     let rect = rows.next_rect(64.0);
     let (hit, steam_skin) = qa_tile(rows, qa_id("perf-profile-scope"), rect);
     if !rect.intersects(rows.clip) {
@@ -1041,22 +1059,7 @@ fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::Sta
     let s = rows.s;
     let p = rows.ui.painter();
     let palette = SteamSkinPalette::steam_deck_dark();
-    let (icon, icon_color, value) = match scope {
-        ProfileScope::PerGame(id) => {
-            let name = game_name(state, id);
-            let label = if name == id.to_string() {
-                t!("Per-game · App {id}", id = id)
-            } else {
-                t!("Per-game · {name} (#{id})", name = name, id = id)
-            };
-            let color = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.in_game };
-            (icons::SLIDERS, color, label)
-        }
-        ProfileScope::Global => {
-            let color = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.accent };
-            (icons::GLOBE, color, t!("Global profile").to_owned())
-        }
-    };
+    let icon_color = if steam_skin && hit.focused { palette.focus_text } else { color };
     let label_fg = if steam_skin && hit.focused { palette.focus_subtext } else { rows.theme.text_dim };
     let value_fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
     p.text(

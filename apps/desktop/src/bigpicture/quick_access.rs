@@ -9,6 +9,8 @@ use super::menu::{
 use super::nav_sound::{self, Cue};
 use super::steam_skin_panels::{self, SteamSkinPalette};
 use super::steam_ui::{primitives, qam::rail};
+use super::steam_ui::qam::quick_settings::{self, QuickSettingsNavigation};
+use super::steam_ui::qam::performance::{PerformanceReadout, ReadoutKind, draw_readout};
 use super::color_pass::{
     ColorPreset, DISPLAY_TEMP_STEPS_K, DisplayColorEngine, VIBRANCY_MAX, VIBRANCY_MIN,
 };
@@ -1625,6 +1627,69 @@ pub(super) fn qa_tile(rows: &mut DrawerRows<'_>, id: Id, rect: Rect) -> (Hit, bo
     }
 }
 
+fn quick_settings_navigation(rows: &mut DrawerRows<'_>, target: QuickSettingsNavigation) -> Option<usize> {
+    let (key, icon, label, destination) = match target {
+        QuickSettingsNavigation::OpenControllerSettings => ("reorder-controllers", icons::CONTROLLER, t!("Reorder controllers"), settings::CONTROLLER),
+        QuickSettingsNavigation::OpenGeneralSettings => ("settings", icons::GEAR, t!("Settings"), settings::GENERAL),
+    };
+    let confirmed = if is_steam_skin(rows.ui.ctx()) {
+        let rect = rows.next_rect(48.0);
+        quick_settings::draw_navigation(
+            rows.ui, rows.focus, rect, rows.clip, rows.s, rows.active, rows.place, target,
+        ) == Some(target)
+    } else {
+        qa_button(rows, qa_id(key), icon, label, icons::CARET_RIGHT, false)
+    };
+    confirmed.then_some(destination)
+}
+
+#[test]
+fn m4_safe_console_navigation_keeps_both_original_destinations_and_ids() {
+    use super::steam_skin_switch::ActiveSkin;
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+    for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+        for (key, target, expected) in [
+            ("reorder-controllers", QuickSettingsNavigation::OpenControllerSettings, settings::CONTROLLER),
+            ("settings", QuickSettingsNavigation::OpenGeneralSettings, settings::GENERAL),
+        ] {
+            for (active, confirm, selected) in [(true, true, true), (true, false, true), (false, true, true), (true, true, false)] {
+                let ctx = egui::Context::default();
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+                let theme = Theme::daylight();
+                let mut focus = Focus::default();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.current = Some(if selected { qa_id(key) } else { qa_id("other-control") });
+                    // DrawerRows::tile follows the host's active clip contract.
+                    focus.begin(ui, None, confirm && active);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus: &mut focus, clip: screen,
+                        span: Rangef::new(390.0, 642.0), y: 90.0, s: 1.0, active,
+                        place: Place::Page, open_style: true,
+                    };
+                    let route = quick_settings_navigation(&mut rows, target);
+                    assert_eq!(route, (active && confirm && selected).then_some(expected));
+                });
+                out.textures_delta.clear();
+                assert!(focus.exists(qa_id(key)));
+            }
+        }
+    }
+}
+
+/// Keep the host's stable focus and scroll item; only render the supplied
+/// truth. Confirm and pointer activation have no write consumer here.
+fn draw_steam_performance_readout(
+    rows: &mut DrawerRows<'_>, key: &str, height: f32, kind: ReadoutKind, value: &str, alert: bool,
+) {
+    let rect = rows.next_rect(height);
+    let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, qa_id(key), rect, clip, rows.place);
+    if let Some(response) = hit.response {
+        let _ = response.on_hover_text(value);
+    }
+    draw_readout(rows.ui, rect, rows.clip, rows.s, hit.focused, &PerformanceReadout { kind, value, alert });
+}
+
 pub(super) fn qa_button(
     rows: &mut DrawerRows<'_>,
     id: Id,
@@ -2017,16 +2082,9 @@ fn system_rows(
         f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
     }
-    if qa_button(
-        rows,
-        qa_id("reorder-controllers"),
-        icons::CONTROLLER,
-        t!("Reorder controllers"),
-        icons::CARET_RIGHT,
-        false,
-    ) {
+    if let Some(destination) = quick_settings_navigation(rows, QuickSettingsNavigation::OpenControllerSettings) {
         play_sound(bp, f, Cue::Confirm);
-        bp.open_settings_at(settings::CONTROLLER, f.now);
+        bp.open_settings_at(destination, f.now);
         return true;
     }
     rows.separator();
@@ -2223,9 +2281,9 @@ fn system_rows(
         bp.open(Page::Profile(f.app.state.steam_id), f.now);
         return true;
     }
-    if qa_button(rows, qa_id("settings"), icons::GEAR, t!("Settings"), icons::CARET_RIGHT, false) {
+    if let Some(destination) = quick_settings_navigation(rows, QuickSettingsNavigation::OpenGeneralSettings) {
         play_sound(bp, f, Cue::Confirm);
-        bp.open_settings_at(settings::GENERAL, f.now);
+        bp.open_settings_at(destination, f.now);
         return true;
     }
     false

@@ -2115,9 +2115,61 @@ fn m4_performance_host_preserves_full_dual_thermal_values_and_focus() {
     }
 }
 
+
+#[test]
+fn m4_safe_console_status_host_keeps_read_only_focus_and_exact_values() {
+    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use egui::{Id, Rangef, Rect, Shape};
+    fn has_line(shape: &Shape, text: &str) -> bool {
+        match shape {
+            Shape::Text(text_shape) => text_shape.galley.job.text == text,
+            Shape::Vec(children) => children.iter().any(|child| has_line(child,text)),
+            _ => false,
+        }
+    }
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+    for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+        for (key, icon, label, value, alert) in [
+            ("perf-battery", icons::LIGHTNING, t!("Battery"), "12%", true),
+            ("perf-compositor", icons::STACK, t!("Compositor"), "Virtual display", false),
+            ("perf-scanout", icons::EYE, t!("Direct scanout"), "No feedback", false),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(qa_id(key));
+                focus.begin(ui, None, true);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: Rangef::new(390.0, 642.0), y: 90.0, s: 1.0, active: true,
+                    place: Place::Page, open_style: true,
+                };
+                status_row(&mut rows, key, icon, label, value, alert);
+                assert_eq!(rows.y, 90.0 + 66.0 + 10.0);
+            });
+            out.textures_delta.clear();
+            assert!(focus.exists(qa_id(key)));
+            assert!(out.shapes.iter().any(|s| has_line(&s.shape, value)), "{skin:?}: {value}");
+        }
+    }
+}
+
 /// Focusable read-only status row so D-pad Up/Down scrolls every metric cleanly
 /// into view on the in-game layer with zero focus traps and zero write actions.
 fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, value: &str, alert: bool) {
+    let new_kind = match key {
+        "perf-battery" => Some(super::ReadoutKind::Battery),
+        "perf-compositor" => Some(super::ReadoutKind::Compositor),
+        "perf-scanout" => Some(super::ReadoutKind::DirectScanout),
+        _ => None,
+    };
+    if super::is_steam_skin(rows.ui.ctx()) && let Some(kind) = new_kind {
+        super::draw_steam_performance_readout(rows, key, 66.0, kind, value, alert);
+        return;
+    }
     let rect = rows.next_rect(66.0);
     let (hit, steam_skin) = qa_tile(rows, qa_id(key), rect);
     if !rect.intersects(rows.clip) {
