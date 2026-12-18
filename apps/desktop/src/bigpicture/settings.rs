@@ -17,6 +17,8 @@ mod steam_theme_nav;
 mod skin_dropdown;
 #[path = "steam_ui/settings_network_details.rs"]
 mod network_details;
+#[path = "steam_ui/settings_storage_details.rs"]
+mod storage_details;
 use super::osk_prefs::{self, OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
 use super::steam_skin::SpMotion;
 use super::steam_skin_settings;
@@ -48,6 +50,7 @@ struct StorageEntry {
     summary: local::ContentSummary,
     breakdown: local::storage_breakdown::LibraryStorageBreakdown,
     per_game: std::collections::BTreeMap<model::AppId, local::storage_breakdown::PerGameStorageBreakdown>,
+    cached_copies: Vec<storage_details::CachedCopy>,
     orphaned: local::storage_breakdown::OrphanedStorageSummary,
     mount_summary: hardware_info::StorageMountSummary,
     verified_removable_mount: Option<PathBuf>,
@@ -444,6 +447,9 @@ pub struct SettingsState {
     skin_dropdown: skin_dropdown::SkinDropdown,
     network_details: network_details::Navigation,
     network_transition_focus: Option<(Id, Option<usize>)>,
+    storage_detail_parent: Option<StorageDetailParent>,
+    storage_transition_focus: Option<(Id, Option<usize>)>,
+    storage_return_expected: Option<Id>,
     /// Installed themes (cached per visit).
     themes: Option<Vec<(Option<String>, String)>>,
     /// Cached storage probe (library free space + picture cache size).
@@ -631,6 +637,9 @@ impl SettingsState {
         self.skin_dropdown.clear();
         self.network_details.clear();
         self.network_transition_focus = None;
+        self.storage_detail_parent = None;
+        self.storage_transition_focus = None;
+        self.storage_return_expected = None;
     }
 
     pub(super) fn color_settings(&self) -> color_pass::DisplayColorSettings {
@@ -951,6 +960,7 @@ enum Act {
     Effect(SettingsEffect),
     Themes(steam_theme_nav::ThemeIntent),
     EnterNetworkDetails,
+    EnterStorageDetails(storage_details::ReadOnlyLibrarySelection),
 }
 type StepAct = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context, i32)>;
 
@@ -1527,21 +1537,16 @@ fn start_storage_probe(
 ) -> std::sync::mpsc::Receiver<(Vec<StorageEntry>, u64)> {
     let (tx, rx) = std::sync::mpsc::channel();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let installed_by_lib: Vec<(PathBuf, model::AppId)> = f
-        .app
-        .local
-        .installations
-        .iter()
-        .map(|g| (g.library.clone(), g.app_id))
-        .collect();
+    let installed = &f.app.local.installations;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let installed_by_lib: Vec<(PathBuf, model::AppId)> = f
-        .app
-        .local
-        .games
-        .iter()
-        .map(|g| (g.library.clone(), g.app_id))
-        .collect();
+    let installed = &f.app.local.games;
+    let installed_by_lib: Vec<_> = installed.iter().map(|g| {
+        (g.library.clone(), storage_details::CachedCopy {
+            app_id: g.app_id,
+            name: g.name.clone(),
+            base_bytes: g.size_on_disk,
+        })
+    }).collect();
 
     f.app._rt.spawn_blocking(move || {
         #[cfg(target_os = "linux")]
@@ -1552,11 +1557,11 @@ fn start_storage_probe(
         let entries = summaries
             .into_iter()
             .map(|(path, summary)| {
-                let app_ids: Vec<model::AppId> = installed_by_lib
-                    .iter()
+                let cached_copies: Vec<_> = installed_by_lib.iter()
                     .filter(|(lib, _)| *lib == path)
-                    .map(|(_, id)| *id)
+                    .map(|(_, copy)| copy.clone())
                     .collect();
+                let app_ids: Vec<_> = cached_copies.iter().map(|copy| copy.app_id).collect();
                 let detailed =
                     local::storage_breakdown::library_detailed_storage(&path, &app_ids);
                 let breakdown = detailed.breakdown;
@@ -1597,6 +1602,7 @@ fn start_storage_probe(
                     summary,
                     breakdown,
                     per_game: detailed.per_game,
+                    cached_copies,
                     orphaned: detailed.orphaned,
                     mount_summary,
                     verified_removable_mount,
@@ -2600,6 +2606,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     local::storage_breakdown::PerGameStorageBreakdown,
                 > = std::collections::BTreeMap::new();
 
+                let details_receipt = if bp.is_steam_skin() {
+                    usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now()).map(|(receipt, _)| receipt)
+                } else { None };
                 for (drive_idx, entry) in entries.iter().enumerate() {
                     let bd = &entry.breakdown;
                     for (&app_id, pg) in &entry.per_game {
@@ -2681,6 +2690,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         detail: breakdown_detail,
                         segments,
                     });
+                    if let Some(receipt) = details_receipt {
+                        out.push(storage_details_entry_row(receipt, entry, drive_label));
+                    }
                     out.push(Row::Info {
                         label: format!("{} · {drive_label}", t!("Shader cache")),
                         value: ui::bytes(bd.shader_cache_bytes),
@@ -6302,9 +6314,209 @@ fn apply_network_transition_focus(bp: &mut BigPicture) {
     }
 }
 
+#[derive(Clone)]
+struct StorageDetailParent {
+    selected: storage_details::ReadOnlyLibrarySelection,
+    row_index: Option<usize>,
+    pos: f32,
+    target: f32,
+}
+
+const STORAGE_DETAILS_MAX_AGE: Duration = Duration::from_secs(15);
+
+fn usable_storage_cache<'a>(
+    settings: &'a SettingsState, current_roots: &[PathBuf], now: Instant,
+) -> Option<(Instant, &'a [StorageEntry])> {
+    if settings.storage_rx.is_some() || settings.cache_clearing {
+        return None;
+    }
+    let (receipt, entries, _) = settings.storage_cache.as_ref()?;
+    if now.saturating_duration_since(*receipt) > STORAGE_DETAILS_MAX_AGE
+        || entries.len() != current_roots.len()
+        || !entries.iter().all(|entry| current_roots.iter().filter(|root| **root == entry.path).count() == 1)
+        || !current_roots.iter().all(|root| entries.iter().filter(|entry| entry.path == *root).count() == 1)
+    {
+        return None;
+    }
+    Some((*receipt, entries))
+}
+
+fn storage_entry_root(entry: &StorageEntry) -> &std::path::Path {
+    entry.path.as_path()
+}
+
+fn storage_details_entry_row(receipt: Instant, entry: &StorageEntry, drive_label: &str) -> Row {
+    Row::Button {
+        key: storage_details::entry_key(&entry.path),
+        icon: icons::DRIVES,
+        label: format!("{} · {drive_label} · {}", bi("Library details", "库详情"), entry.path.display()),
+        danger: false,
+        checked: false,
+        act: Act::EnterStorageDetails(storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path)),
+    }
+}
+
+fn storage_details_scope(bp: &BigPicture) -> bool {
+    let usable = bp.is_steam_skin() && matches!(bp.page(), Page::Settings) && bp.settings.section == STORAGE
+        && !bp.osk_open() && !bp.settings.skin_dropdown.is_open() && !bp.settings.network_details.is_open()
+        && !bp.settings.steam_theme_nav.is_open() && bp.settings.eject_confirm.is_none()
+        && bp.settings.signout_guard.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let usable = usable && bp.settings.wifi_modal.is_none();
+    usable
+}
+
+fn storage_details_open(bp: &BigPicture) -> bool {
+    storage_details_scope(bp) && bp.settings.storage_detail_parent.is_some()
+}
+
+fn enter_storage_details(
+    bp: &mut BigPicture, current_roots: &[PathBuf], now: Instant,
+    selected: storage_details::ReadOnlyLibrarySelection,
+) -> bool {
+    if !storage_details_scope(bp) || bp.settings.storage_detail_parent.is_some() {
+        return false;
+    }
+    let Some((receipt, entries)) = usable_storage_cache(&bp.settings, current_roots, now) else { return false };
+    if selected.resolve(Some(receipt), entries, storage_entry_root).is_err() {
+        return false;
+    }
+    let old_index = bp.settings.last_row_index;
+    let scroll = bp.scroller("rows");
+    let finite = |value: f32| if value.is_finite() { value.max(0.0) } else { 0.0 };
+    let parent = StorageDetailParent {
+        selected,
+        row_index: old_index,
+        pos: finite(scroll.pos),
+        target: finite(scroll.target),
+    };
+    bp.settings.storage_detail_parent = Some(parent);
+    bp.settings.storage_transition_focus = Some((storage_details::back_id(), Some(0)));
+    let scroll = bp.scroller("storage-details");
+    scroll.pos = 0.0;
+    scroll.target = 0.0;
+    true
+}
+
+fn close_storage_details(bp: &mut BigPicture) -> bool {
+    if !storage_details_open(bp) {
+        return false;
+    }
+    let Some(parent) = bp.settings.storage_detail_parent.take() else { return false };
+    let row = storage_details::entry_id(parent.selected.root());
+    bp.settings.storage_transition_focus = Some((row, parent.row_index));
+    bp.settings.storage_return_expected = Some(row);
+    bp.settings.rows_paused = Some(row);
+    let scroll = bp.scroller("rows");
+    scroll.pos = parent.pos;
+    scroll.target = parent.target;
+    true
+}
+
+fn apply_storage_transition_focus(bp: &mut BigPicture) {
+    if let Some((id, index)) = bp.settings.storage_transition_focus.take() {
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        bp.settings.last_focus = Some(id);
+        bp.settings.last_row_index = index;
+    }
+}
+
+fn check_storage_return_row(bp: &mut BigPicture, rows: &[Row]) {
+    let Some(expected) = bp.settings.storage_return_expected.take() else { return };
+    let exists = rows.iter().any(|row| match row {
+        Row::Button { act: Act::EnterStorageDetails(selected), .. } =>
+            storage_details::entry_id(selected.root()) == expected,
+        _ => false,
+    });
+    if !exists {
+        // If the root vanished, select the neutral Storage category, never
+        // another library's actionable row.
+        let neutral = nav_id(STORAGE);
+        bp.focus.current = Some(neutral);
+        bp.settings.last_focus = Some(neutral);
+        bp.settings.last_row_index = None;
+        bp.settings.rows_paused = None;
+    }
+}
+
+fn storage_details_view(
+    settings: &SettingsState, current_roots: &[PathBuf], now: Instant,
+    selected: &storage_details::ReadOnlyLibrarySelection,
+) -> Option<(Instant, storage_details::DetailView)> {
+    let (receipt, entries) = usable_storage_cache(settings, current_roots, now)?;
+    let entry = selected.resolve(Some(receipt), entries, storage_entry_root).ok()?;
+    let mut games: Vec<_> = entry.cached_copies.iter().map(|copy| {
+        let extra = entry.per_game.get(&copy.app_id).copied().unwrap_or_default();
+        storage_details::GameLine {
+            app_id: copy.app_id,
+            name: copy.name.clone(),
+            bytes: copy.base_bytes.saturating_add(extra.shader_cache_bytes)
+                .saturating_add(extra.compatdata_bytes).saturating_add(extra.workshop_bytes),
+        }
+    }).collect();
+    games.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.app_id.cmp(&b.app_id)));
+    Some((receipt, storage_details::DetailView {
+        library: entry.path.display().to_string(),
+        summary: format_storage_detail(entry.summary, entry.free_bytes),
+        games,
+    }))
+}
+
+fn draw_cached_storage_details(
+    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
+    current_roots: &[PathBuf], now: Instant,
+) {
+    let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return };
+    let selection = parent.selected.clone();
+    let detail = storage_details_view(&bp.settings, current_roots, now, &selection);
+    if let Some((receipt, _)) = detail.as_ref() {
+        let next = STORAGE_DETAILS_MAX_AGE.saturating_sub(now.saturating_duration_since(*receipt));
+        ui.ctx().request_repaint_after(next.max(Duration::from_millis(5)));
+    }
+    let s = primitives::sanitize_scale(scale);
+    let clip = view.intersect(ui.clip_rect());
+    if !clip.is_positive() { return; }
+    let left = clip.left() + pad;
+    let top = clip.top() + 8.0 * s;
+    ui.painter().text(pos2(left, top), Align2::LEFT_TOP, bi("Library details", "库详情"),
+        w::font_bold(38.0 * s), steam_skin_settings::COLOR_TEXT_PRIMARY);
+    let body = Rect::from_min_max(
+        pos2(left, (top + 68.0 * s).min(clip.bottom())),
+        pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
+    ).intersect(clip);
+    if !body.is_positive() { return; }
+    bp.preferred = Some(storage_details::back_id());
+    let pos = bp.scroller("storage-details").pos;
+    let origin = body.top() - pos;
+    let result = storage_details::draw(ui, &mut bp.focus, body, origin, s, ui.is_enabled(),
+        selection.root(), detail.as_ref().map(|(_, view)| view));
+    if result.back {
+        if close_storage_details(bp) {
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+    if !ui.is_enabled() {
+        return;
+    }
+    let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
+        .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
+    let scroll = bp.scroller("storage-details");
+    if ui.rect_contains_pointer(body) {
+        scroll.target -= ui.input(|input| input.smooth_scroll_delta.y);
+    }
+    if let Some((start, end)) = reveal {
+        scroll.reveal(start, end, body.height(), 16.0 * s);
+    }
+    scroll.clamp(result.next_y - origin, body.height());
+    scroll.step(ui);
+}
+
 /// One active Settings layer handles Back, before the launcher pops the page.
 pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
-    consume_skin_dropdown_back(bp) || close_network_details(bp) || consume_themes_back(bp)
+    consume_skin_dropdown_back(bp) || close_storage_details(bp)
+        || close_network_details(bp) || consume_themes_back(bp)
 }
 
 fn cached_network_clock_status(bp: &BigPicture) -> Option<&'static str> {
@@ -6640,6 +6852,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     if steam_skin {
         steam_theme_nav::apply_transition_focus(bp);
         apply_network_transition_focus(bp);
+        apply_storage_transition_focus(bp);
+        // Storage root owns scanner/probe, default library and eject. The
+        // read-only child must never build those rows or drain that probe.
+        if storage_details_open(bp) {
+            draw_cached_storage_details(bp, ui, f.view, f.pad, f.s, &f.app.local.libraries, Instant::now());
+            return f.view.height();
+        }
+        if bp.settings.storage_detail_parent.is_some() {
+            bp.settings.storage_detail_parent = None;
+        }
         // Never build the live Internet root while displaying this child:
         // rows(INTERNET) may poll RTC diagnostics and queue a Wi-Fi scan.
         if network_details_open(bp) {
@@ -6888,6 +7110,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
     }
     let list_rows = settings_rows_for_skin(bp, list_rows, steam_skin);
+    check_storage_return_row(bp, &list_rows);
     let section = bp.settings.section;
     let pos = bp.scroller("rows").pos;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -7478,6 +7701,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 ctx.request_repaint();
             }
         }
+        (Some(Act::EnterStorageDetails(selected)), _) => {
+            if enter_storage_details(bp, &f.app.local.libraries, Instant::now(), selected) {
+                ctx.request_repaint();
+            }
+        }
         (_, Some((s_act, delta))) => s_act(bp, f, &ctx, delta),
         (Some(Act::Effect(effect)), None) => effect(bp, f, &ctx),
         (None, None) => {}
@@ -7495,6 +7723,190 @@ mod tests {
     const THEME_DEFAULT: &str = "theme-default";
     const THEME_REFRESH: &str = "theme-reload";
     const INTERFACE_SKIN: &str = "appearance-interface-skin";
+
+    fn virtual_storage_entry(path: &str, unique: u32, bytes: u64, shader: u64) -> StorageEntry {
+        let path = PathBuf::from(path);
+        let copies = vec![
+            storage_details::CachedCopy { app_id: 42, name: "Same game title".into(), base_bytes: bytes },
+            storage_details::CachedCopy { app_id: unique, name: format!("Only {unique}"), base_bytes: 7 },
+        ];
+        StorageEntry {
+            path: path.clone(), free_bytes: Some(80), summary: local::ContentSummary {
+                games: 2, game_bytes: bytes + 7, ..Default::default()
+            },
+            breakdown: Default::default(),
+            per_game: std::collections::BTreeMap::from([(
+                42, local::storage_breakdown::PerGameStorageBreakdown {
+                    app_id: 42, shader_cache_bytes: shader, ..Default::default()
+                },
+            )]),
+            cached_copies: copies, orphaned: Default::default(),
+            mount_summary: hardware_info::StorageMountSummary {
+                label: "Steam Library".into(), mount_point: path.display().to_string(),
+                ..Default::default()
+            },
+            verified_removable_mount: None,
+        }
+    }
+
+    fn virtual_storage_root(ctx: &egui::Context, receipt: Instant) -> (BigPicture, Vec<PathBuf>) {
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(STORAGE, 0.0);
+        apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(ctx);
+        let entries = vec![
+            virtual_storage_entry("/synthetic/internal/Steam", 100, 10, 2),
+            virtual_storage_entry("/synthetic/sd/Steam", 200, 30, 5),
+        ];
+        let roots = entries.iter().map(|e| e.path.clone()).collect();
+        bp.settings.storage_cache = Some((receipt, entries, 0));
+        let scroll = bp.scroller("rows");
+        scroll.pos = 32.0;
+        scroll.target = 50.0;
+        (bp, roots)
+    }
+
+    fn virtual_storage_rows(bp: &BigPicture, roots: &[PathBuf], now: Instant) -> Vec<Row> {
+        usable_storage_cache(&bp.settings, roots, now).map(|(receipt, entries)| entries.iter()
+            .map(|entry| storage_details_entry_row(receipt, entry, "Steam Library")).collect()).unwrap_or_default()
+    }
+
+    fn virtual_storage_pick_second(ctx: &egui::Context, bp: &mut BigPicture, roots: &[PathBuf], now: Instant) {
+        let mut rows = virtual_storage_rows(bp, roots, now);
+        assert_eq!(rows.len(), 2);
+        let second = rows.pop().unwrap();
+        let Row::Button { key, act: Act::EnterStorageDetails(token), .. } = second else {
+            panic!("no actual per-library typed row");
+        };
+        assert_eq!(token.root(), roots[1].as_path());
+        let root_id = Id::unique(("bp-set-row", STORAGE, key.as_str()));
+        assert_eq!(root_id, storage_details::entry_id(&roots[1]));
+        assert_ne!(root_id, storage_details::entry_id(&roots[0]));
+        let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
+        let mut token = Some(token);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            bp.focus.current = Some(root_id);
+            bp.focus.begin(ui, None, true);
+            let first = Rect::from_min_size(pos2(180.0, 100.0), egui::vec2(400.0, 50.0));
+            let second = first.translate(egui::vec2(0.0, 85.0));
+            assert!(!bp.focus.item(ui, storage_details::entry_id(&roots[0]), first, view, Place::Bar).activated);
+            assert!(bp.focus.item(ui, root_id, second, view, Place::Bar).activated);
+            bp.settings.last_row_index = Some(5);
+            assert!(enter_storage_details(bp, roots, now, token.take().unwrap()));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn m5_storage_details_host_selects_actual_second_row_and_restores_b_focus_scroll() {
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let (mut bp, roots) = virtual_storage_root(&ctx, now);
+        virtual_storage_pick_second(&ctx, &mut bp, &roots, now);
+        let picked = bp.settings.storage_detail_parent.as_ref().unwrap().selected.clone();
+        for reorder in [false, true] {
+            let presented = if reorder { vec![roots[1].clone(), roots[0].clone()] } else { roots.clone() };
+            if reorder { bp.settings.storage_cache.as_mut().unwrap().1.reverse(); }
+            let (_, view) = storage_details_view(&bp.settings, &presented, now, &picked).unwrap();
+            assert_eq!(view.library, roots[1].display().to_string());
+            assert_eq!(view.games.iter().map(|g| (g.app_id, g.bytes)).collect::<Vec<_>>(), [(42, 35), (200, 7)]);
+        }
+        apply_storage_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(storage_details::back_id()));
+        assert!(consume_active_settings_back(&mut bp));
+        apply_storage_transition_focus(&mut bp);
+        let real_rows = virtual_storage_rows(&bp, &roots, now);
+        check_storage_return_row(&mut bp, &real_rows);
+        assert_eq!(bp.focus.current, Some(storage_details::entry_id(&roots[1])));
+        assert_eq!(bp.settings.last_row_index, Some(5));
+        assert_eq!(bp.scroller("rows").pos, 32.0);
+        assert_eq!(bp.scroller("rows").target, 50.0);
+        assert_eq!(bp.page(), Page::Settings);
+        bp.back(1.0);
+        assert_ne!(bp.page(), Page::Settings);
+    }
+
+    #[test]
+    fn m5_storage_details_host_replacement_removal_ambiguity_and_pending_do_not_retarget() {
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let (mut bp, roots) = virtual_storage_root(&ctx, now);
+        virtual_storage_pick_second(&ctx, &mut bp, &roots, now);
+        let selected = bp.settings.storage_detail_parent.as_ref().unwrap().selected.clone();
+        assert!(storage_details_view(&bp.settings, &roots[..1], now, &selected).is_none());
+        let duplicate = vec![roots[1].clone(), roots[1].clone()];
+        assert!(storage_details_view(&bp.settings, &duplicate, now, &selected).is_none());
+        assert!(storage_details_view(&bp.settings, &roots, now + Duration::from_secs(16), &selected).is_none());
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        bp.settings.storage_rx = Some(rx);
+        assert!(storage_details_view(&bp.settings, &roots, now, &selected).is_none());
+        bp.settings.storage_rx = None;
+        let changed = now + Duration::from_secs(1);
+        bp.settings.storage_cache.as_mut().unwrap().0 = changed;
+        assert!(storage_details_view(&bp.settings, &roots, changed, &selected).is_none());
+
+        // Paint the actual unavailable body with synthetic paths, not the
+        // old/first game's data, and retain its real Back button.
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
+        apply_storage_transition_focus(&mut bp);
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                bp.focus.begin(ui, None, false);
+                draw_cached_storage_details(&mut bp, ui, screen, 20.0, 1.0, &roots, changed);
+            },
+        );
+        fn contains(shape: &egui::Shape, value: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text.contains(value),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains(shape, value)),
+                _ => false,
+            }
+        }
+        assert!(output.shapes.iter().any(|shape| contains(&shape.shape, t!("Unavailable"))));
+        assert!(!output.shapes.iter().any(|shape| contains(&shape.shape, "Same game title")));
+        output.textures_delta.clear();
+        bp.back(2.0);
+        apply_storage_transition_focus(&mut bp);
+        check_storage_return_row(&mut bp, &[]);
+        assert_eq!(bp.focus.current, Some(nav_id(STORAGE)));
+        assert_eq!(bp.page(), Page::Settings);
+    }
+
+    #[test]
+    fn m5_storage_details_host_real_breadcrumb_pointer_does_not_write_or_leave_storage() {
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let (mut bp, roots) = virtual_storage_root(&ctx, now);
+        virtual_storage_pick_second(&ctx, &mut bp, &roots, now);
+        apply_storage_transition_focus(&mut bp);
+        let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
+        let mut draw = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(view), events, ..Default::default() },
+                |ui| {
+                    bp.focus.begin(ui, None, false);
+                    draw_cached_storage_details(&mut bp, ui, view, 20.0, 1.0, &roots, now);
+                },
+            );
+            out.textures_delta.clear();
+        };
+        draw(vec![]);
+        let pos = ctx.read_response(storage_details::back_id()).expect("actual breadcrumb rect").rect.center();
+        let event = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE };
+        draw(vec![egui::Event::PointerMoved(pos), event(true)]);
+        draw(vec![event(false)]);
+        assert!(!storage_details_open(&bp));
+        assert_eq!(bp.page(), Page::Settings);
+        assert!(bp.settings.storage_rx.is_none() && bp.settings.eject_confirm.is_none());
+        assert!(!bp.settings.storage_prefs_loaded);
+        assert!(bp.settings.storage_prefs.default_library_path.is_none());
+        apply_storage_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(storage_details::entry_id(&roots[1])));
+    }
+
 
     fn virtual_network_root(ctx: &egui::Context) -> BigPicture {
         let mut bp = BigPicture::default();
