@@ -4949,6 +4949,30 @@ fn display_preference(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, y: &mu
     *y = paint::wrapped(ui.painter(), pos2(left, *y), tip, w::font(18.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 8.0 * s;
 }
 
+fn controller_overview_from_snapshot(
+    ui: &Ui,
+    focus: &mut super::focus::Focus,
+    view: Rect,
+    y: f32,
+    scale: f32,
+    id: AppId,
+    name: &str,
+    override_mode: u8,
+    virtual_target_label: Option<&str>,
+    observed: Option<&client::DetectionSnapshot>,
+) -> (f32, Option<super::steam_ui::controller::ControllerOverviewAction>) {
+    use super::steam_ui::controller::{ControllerInputPreference, ControllerOverviewModel, draw_controller_overview};
+    draw_controller_overview(ui, focus, view, y, scale, &ControllerOverviewModel {
+        app_id: id, game_title: name,
+        steam_input_preference: ControllerInputPreference::from_override(override_mode),
+        virtual_target_label, observed,
+    })
+}
+
+fn controller_settings_navigation(bp: &mut BigPicture, now: f64) {
+    bp.open_settings_at(super::settings::CONTROLLER, now);
+}
+
 fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(height) = controller_layout::page(bp, ui, f, top, id) {
@@ -4957,7 +4981,7 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let s = f.s;
     let left = f.view.left() + f.pad;
     let mut y = top + 12.0 * s;
-    let _steam_skin = paint_steam_viewport_bg(ui, f, top);
+    let steam_skin = paint_steam_viewport_bg(ui, f, top);
     heading(ui, f, &mut y, t!("Steam Input"));
     bp.bg_want = Some(id);
     let current = client::app_controller(id);
@@ -4990,8 +5014,9 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         y += step;
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let target_value = super::settings::game_input::virtual_target_row_value(id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        let target_value = super::settings::game_input::virtual_target_row_value(id);
         let target_hit = compact_row(
             bp,
             ui,
@@ -5008,11 +5033,33 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         }
         y += step;
     }
-    let hit = compact_row(bp, ui, f, Id::unique(("bp-game-controller-settings", id)),
-        Rect::from_min_size(pos2(left, y), size), icons::GEAR, t!("Controller settings"), "");
-    if hit.activated {
-        bp.settings.open_at(super::settings::CONTROLLER);
-        bp.open(Page::Settings, f.now);
+    if steam_skin {
+        // With the layout editor open the earlier guard returns. Demo has no
+        // verified device observation; never try to probe it for this view.
+        let observed = if f.app.demo {
+            None
+        } else {
+            let (seen, stable) = bp.settings.observe_controllers(bp.pads, ui.ctx());
+            stable.then_some(seen)
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let target = Some(target_value.as_str());
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let target = None;
+        let label = f.app.state.app_name(id).unwrap_or(t!("Controller"));
+        let (height, action) = controller_overview_from_snapshot(
+            ui, &mut bp.focus, f.view, y, s, id, label, current, target, observed,
+        );
+        y += height;
+        if action == Some(super::steam_ui::controller::ControllerOverviewAction::OpenControllerSettings) {
+            controller_settings_navigation(bp, f.now);
+        }
+    } else {
+        let hit = compact_row(bp, ui, f, super::steam_ui::controller::settings_id(id),
+            Rect::from_min_size(pos2(left, y), size), icons::GEAR, t!("Controller settings"), "");
+        if hit.activated {
+            controller_settings_navigation(bp, f.now);
+        }
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -5021,6 +5068,43 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     }
     y - top + 96.0 * s
 }
+
+
+#[test]
+fn m5_controller_host_only_navigates_to_the_original_controller_section_when_visible() {
+    use super::steam_ui::controller::{ControllerOverviewAction, settings_id};
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+    let mut bp = BigPicture::default();
+    let id = 42;
+    bp.stack.push(Page::Controller(id));
+    let unknown_and_then_empty = client::DetectionSnapshot { backend: "SDL3", ..Default::default() };
+    for (y, confirm, sample, expected) in [
+        (540.0, true, None, false),
+        (0.0, false, Some(&unknown_and_then_empty), false),
+        (0.0, true, Some(&unknown_and_then_empty), true),
+    ] {
+        let mut action = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.current = Some(settings_id(id));
+            bp.focus.begin(ui, None, confirm);
+            let (_, intent) = controller_overview_from_snapshot(ui, &mut bp.focus, screen, y, 1.0,
+                id, "Inert game", 0, Some("Virtual preference only"), sample);
+            action = intent;
+        });
+        out.textures_delta.clear();
+        assert!(bp.focus.exists(settings_id(id)), "offscreen CTA must register for target reveal");
+        assert_eq!(action, expected.then_some(ControllerOverviewAction::OpenControllerSettings));
+        if expected {
+            controller_settings_navigation(&mut bp, 1.0);
+            assert_eq!(bp.page(), Page::Settings);
+            assert_eq!(bp.settings.opened_section_for_test(), super::settings::CONTROLLER);
+            bp.back(2.0);
+        }
+        assert_eq!(bp.page(), Page::Controller(id));
+    }
+}
+
 
 fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;

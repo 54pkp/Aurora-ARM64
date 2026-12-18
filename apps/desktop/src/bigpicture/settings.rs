@@ -585,6 +585,40 @@ impl SettingsState {
         }
     }
 
+    /// Single UI inspection cache for the original Controller settings and
+    /// the Steam per-game overview. The launcher count only invalidates the
+    /// sample; it is never proof of observed hardware on the overview.
+    pub(super) fn observe_controllers(
+        &mut self, count: usize, ctx: &egui::Context,
+    ) -> (&client::DetectionSnapshot, bool) {
+        self.observe_controllers_with(count, ctx, Instant::now(), client::poll_controllers)
+    }
+
+    fn observe_controllers_with(
+        &mut self, count: usize, ctx: &egui::Context, now: Instant,
+        read: impl FnOnce() -> client::DetectionSnapshot,
+    ) -> (&client::DetectionSnapshot, bool) {
+        let due = self.controller_follow_up.is_some_and(|when| now >= when);
+        let cold = self.controller_cache.is_none() || self.controller_count != Some(count);
+        self.controller_count = Some(count);
+        let stale = self.controller_cache.as_ref().is_some_and(|(at, _)|
+            now.saturating_duration_since(*at) > Duration::from_secs(3));
+        if cold || due || stale {
+            self.controller_cache = Some((now, read()));
+            self.controller_follow_up = cold.then_some(now + Duration::from_millis(160));
+        }
+        if let Some(at) = self.controller_follow_up {
+            ctx.request_repaint_after(at.saturating_duration_since(now));
+        }
+        (&self.controller_cache.as_ref().expect("inspection cache populated").1,
+            self.controller_follow_up.is_none())
+    }
+
+    #[cfg(test)]
+    pub(super) fn opened_section_for_test(&self) -> usize {
+        self.section
+    }
+
     pub(super) fn reset_themes_navigation(&mut self) {
         self.steam_theme_nav.clear();
     }
@@ -2978,19 +3012,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             let hints = p.bigpicture_hints;
             let cfg = client::controller_settings();
             let cal = cfg.calibration;
-            let now = Instant::now();
-            let due = bp.settings.controller_follow_up.is_some_and(|when| now >= when);
-            let cold = bp.settings.controller_cache.is_none() || bp.settings.controller_count != Some(bp.pads);
-            bp.settings.controller_count = Some(bp.pads);
-            let need_poll = cold || due || bp.settings.controller_cache.as_ref().is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(3));
-            if need_poll {
-                bp.settings.controller_cache = Some((now, client::poll_controllers()));
-                bp.settings.controller_follow_up = cold.then_some(now + Duration::from_millis(160));
-            }
-            if let Some(at) = bp.settings.controller_follow_up {
-                ctx.request_repaint_after(at.saturating_duration_since(now));
-            }
-            let devices = bp.settings.controller_cache.as_ref().unwrap().1.clone();
+            let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
             let mut out = vec![
                 Row::Info {
                     label: t!("Controllers connected").to_string(),
@@ -7252,6 +7274,34 @@ mod tests {
         order.sort_unstable();
         assert_eq!(order, (0..sections().len()).collect::<Vec<_>>());
         assert!(!consume_themes_back(&mut bp));
+    }
+
+
+    #[test]
+    fn m5_controller_shared_inspection_uses_only_the_previous_visit_cadence() {
+        let mut settings = SettingsState::default();
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        let (snapshot, settled) = settings.observe_controllers_with(0, &ctx, start, client::DetectionSnapshot::default);
+        assert!(snapshot.backend.is_empty() && !settled);
+        let (_, settled) = settings.observe_controllers_with(0, &ctx, start + Duration::from_millis(159),
+            || panic!("overview must not create a second reader or poll before the 160 ms follow-up"));
+        assert!(!settled);
+        let (snapshot, settled) = settings.observe_controllers_with(0, &ctx, start + Duration::from_millis(160),
+            || client::DetectionSnapshot { backend: "SDL3", ..Default::default() });
+        assert!(settled);
+        assert_eq!(snapshot.backend, "SDL3");
+        assert!(snapshot.controllers.is_empty());
+        let (_, settled) = settings.observe_controllers_with(0, &ctx, start + Duration::from_secs(1),
+            || panic!("cached visit should not reread an already attested snapshot"));
+        assert!(settled);
+        let (_, settled) = settings.observe_controllers_with(2, &ctx, start + Duration::from_secs(1),
+            || client::DetectionSnapshot { backend: "SDL3", ..Default::default() });
+        assert!(!settled, "connection-count changes invalidate confidence, not invent two devices");
+        let (snapshot, settled) = settings.observe_controllers_with(2, &ctx, start + Duration::from_secs(4),
+            || client::DetectionSnapshot { backend: "Linux evdev/js", ..Default::default() });
+        assert_eq!(snapshot.backend, "Linux evdev/js");
+        assert!(settled && snapshot.controllers.is_empty());
     }
 
     #[test]

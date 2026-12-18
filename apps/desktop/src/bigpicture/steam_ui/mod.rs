@@ -19,6 +19,7 @@
 //!   Game Properties Modal (`PagedSettingsDialog`).
 
 pub(crate) mod chrome;
+pub(crate) mod controller;
 pub(crate) mod detail;
 pub(crate) mod game_menus;
 pub(crate) mod glyphs;
