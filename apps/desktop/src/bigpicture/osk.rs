@@ -1987,6 +1987,16 @@ fn prioritize_draft_edit(shortcut: &mut Option<OverlayAction>, operations: &mut 
     }
 }
 
+/// Legacy AuroraDefault text guide uses the same mapping as its Back cap.
+fn aurora_default_pinyin_hint(local_draft: bool, go_label: &str, swap_ab: bool) -> String {
+    let back = super::glyph_for(super::input::Press::B, true, swap_ab).0;
+    if local_draft {
+        t!("Y Space    LB / RB Move cursor    X Backspace    {back} Cancel    R2 {action}", back = back, action = go_label)
+    } else {
+        t!("Y Space    LB / RB Move cursor    X Backspace    {back} Hide keyboard", back = back)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_panel(
     state: &mut OskState,
@@ -2140,16 +2150,7 @@ fn draw_panel(
                         w::font((15.0 * s).clamp(10.0, 20.0)), osk_colors.key_secondary_text);
                 }
             } else {
-                let draft_hint;
-                let hint = if state.local_draft {
-                    draft_hint = t!(
-                        "Y Space    LB / RB Move cursor    X Backspace    B Cancel    R2 {action}",
-                        action = go_label
-                    );
-                    &draft_hint
-                } else {
-                    t!("Y Space    LB / RB Move cursor    X Backspace    B Hide keyboard")
-                };
+                let hint = aurora_default_pinyin_hint(state.local_draft, go_label, super::input::swapped_ab());
                 let hint_col = if steam_skin { osk_colors.key_secondary_text } else { t.text_dim };
                 p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint, w::font((17.0 * s).clamp(11.0, 22.0)), hint_col);
             }
@@ -3220,6 +3221,44 @@ fn paint_key_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aurora_default_pinyin_hint_maps_back_in_all_locales_without_replacing_action() {
+        // The actual formatter is exercised without mutating the process-wide
+        // locale: these placeholder and spacing invariants hold in every locale.
+        let action = "Synthetic action: B {back}";
+        for (swapped, back, other) in [(false, "B", "A"), (true, "A", "B")] {
+            let hide = aurora_default_pinyin_hint(false, action, swapped);
+            let cancel = aurora_default_pinyin_hint(true, action, swapped);
+            let (guide, tail) = cancel.rsplit_once("    R2 ").unwrap();
+            assert_eq!(tail, action, "format substitution must not rescan the caller's action");
+            for hint in [&hide, guide] {
+                assert!(hint.contains(&format!("    {back} ")), "{hint}");
+                assert!(!hint.contains(&format!("    {other} ")), "{hint}");
+                assert!(!hint.contains("{back}"), "{hint}");
+            }
+            assert!(!hide.contains(action));
+        }
+
+        // Check every committed translation independently, without a racy
+        // i18n::set_language call. For a normal B layout only the tokenized
+        // label changes internally, not the old text or order.
+        for (locale, prefix, cancel, hide) in [
+            (include_str!("../../../../crates/i18n/locales/es.toml"), "Y Espacio    LB / RB Mover cursor    X Retroceso", "Cancelar", "Ocultar teclado"),
+            (include_str!("../../../../crates/i18n/locales/fr.toml"), "Y Espace    LB / RB Déplacer le curseur    X Retour arrière", "Annuler", "Masquer le clavier"),
+            (include_str!("../../../../crates/i18n/locales/ru.toml"), "Y Пробел    LB / RB Курсор    X Стереть", "Отмена", "Скрыть клавиатуру"),
+            (include_str!("../../../../crates/i18n/locales/zh-CN.toml"), "Y 空格    LB / RB 移动光标    X 退格", "取消", "隐藏键盘"),
+        ] {
+            let cancel_line = format!(
+                "\"Y Space    LB / RB Move cursor    X Backspace    {{back}} Cancel    R2 {{action}}\" = \"{prefix}    {{back}} {cancel}    R2 {{action}}\""
+            );
+            let hide_line = format!(
+                "\"Y Space    LB / RB Move cursor    X Backspace    {{back}} Hide keyboard\" = \"{prefix}    {{back}} {hide}\""
+            );
+            assert_eq!(locale.lines().filter(|line| *line == cancel_line).count(), 1);
+            assert_eq!(locale.lines().filter(|line| *line == hide_line).count(), 1);
+        }
+    }
 
 
     fn m5_run_real_overlay(
