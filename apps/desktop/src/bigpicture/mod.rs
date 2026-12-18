@@ -1629,7 +1629,7 @@ impl BigPicture {
             self.focus.current = Some(screens::chat_input_id());
             return;
         }
-        if settings::consume_themes_back(self) {
+        if settings::consume_skin_dropdown_back(self) || settings::consume_themes_back(self) {
             return;
         }
         if !self.stack.is_empty() {
@@ -2644,6 +2644,11 @@ impl BigPicture {
         let nav_sounds = self.nav_sound_policy(app);
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_nav_sound_policy"), nav_sounds));
         let had_user_input = !presses.is_empty();
+        let skin_dropdown_frame = settings::capture_skin_dropdown(
+            self, &ctx, &mut presses,
+            !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog,
+            handoff::focused(&ctx),
+        );
         let mut dir = None;
         let mut press = false;
         let (mut x, mut y, mut lt, mut rt, mut lb, mut rb, mut start) =
@@ -3014,7 +3019,8 @@ impl BigPicture {
             || self.quick_access.is_some()
             || self.game_gear_menu.is_some()
             || self.library_filter_drawer.is_some();
-        let overlay_blocks_bg = drawer_open || osk_active || conflict_open || activate_open || pin_open;
+        let mut overlay_blocks_bg = drawer_open || osk_active || conflict_open || activate_open || pin_open
+            || skin_dropdown_frame.blocks_background;
         let before = self.focus.current;
         if overlay_blocks_bg {
             self.focus.pause_frame();
@@ -3112,6 +3118,7 @@ impl BigPicture {
         self.header_bg_opacity = DEFAULT_HEADER_BG_OPACITY;
         let pin_policy_before = self.pin_controller.as_ref().map(|c| c.policy());
         let height = screens::draw(self, &mut content, &mut f, pos);
+        overlay_blocks_bg |= settings::skin_dropdown_open(self);
         if self.pin_controller.as_ref().map(|c| c.policy()) != pin_policy_before {
             self.persist_pin_controller();
         }
@@ -3330,7 +3337,19 @@ impl BigPicture {
             }
         } else {
             let mut hint_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
-            self.hint_bar(&mut hint_ui, &mut f, screen);
+            if settings::skin_dropdown_open(self) {
+                let pad_mode = self.effective_pad_mode(f.app.prefs.bigpicture_hints);
+                steam_ui::chrome::draw_footer_items(
+                    self, &mut hint_ui, s, screen, pad_mode, now, &[(Press::B, t!("Cancel").into())],
+                );
+                settings::draw_skin_dropdown(self, ui, &mut f, drawer_screen, &skin_dropdown_frame);
+                self.sync_skin_with_ctx(&ctx);
+            } else {
+                if skin_dropdown_frame.blocks_background {
+                    hint_ui.disable();
+                }
+                self.hint_bar(&mut hint_ui, &mut f, screen);
+            }
         }
         if !self.active {
             return;

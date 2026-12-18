@@ -13,6 +13,8 @@ use super::color_pass;
 use super::focus::{Dir, Place};
 #[path = "steam_ui/settings.rs"]
 mod steam_theme_nav;
+#[path = "steam_ui/settings_skin_dropdown.rs"]
+mod skin_dropdown;
 use super::osk_prefs::{self, OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
 use super::steam_skin::SpMotion;
 use super::steam_skin_settings;
@@ -437,6 +439,7 @@ pub struct SettingsState {
     pub(super) layout: super::screens::controller_layout::Picker,
     section: usize,
     steam_theme_nav: steam_theme_nav::Navigation,
+    skin_dropdown: skin_dropdown::SkinDropdown,
     /// Installed themes (cached per visit).
     themes: Option<Vec<(Option<String>, String)>>,
     /// Cached storage probe (library free space + picture cache size).
@@ -621,6 +624,7 @@ impl SettingsState {
 
     pub(super) fn reset_themes_navigation(&mut self) {
         self.steam_theme_nav.clear();
+        self.skin_dropdown.clear();
     }
 
     pub(super) fn color_settings(&self) -> color_pass::DisplayColorSettings {
@@ -6226,6 +6230,142 @@ fn settings_rows_for_skin(bp: &BigPicture, rows: Vec<Row>, steam_skin: bool) -> 
     }
 }
 
+fn skin_dropdown_root(bp: &BigPicture) -> bool {
+    let root = bp.is_steam_skin()
+        && matches!(bp.page(), Page::Settings)
+        && bp.settings.section == APPEARANCE
+        && !bp.settings.steam_theme_nav.is_open()
+        && !bp.osk_open()
+        && bp.settings.eject_confirm.is_none()
+        && bp.settings.signout_guard.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let root = root && bp.settings.wifi_modal.is_none();
+    root
+}
+
+pub(super) fn skin_dropdown_open(bp: &BigPicture) -> bool {
+    skin_dropdown_root(bp) && bp.settings.skin_dropdown.is_open()
+}
+
+fn restore_skin_row_focus(bp: &mut BigPicture) {
+    if matches!(bp.page(), Page::Settings)
+        && bp.settings.section == APPEARANCE
+        && !bp.settings.steam_theme_nav.is_open()
+    {
+        let id = skin_dropdown::root_focus_id();
+        bp.focus.current = Some(id);
+        bp.settings.last_focus = Some(id);
+        bp.settings.pending_step = None;
+    }
+}
+
+fn try_open_skin_row(
+    bp: &mut BigPicture, ctx: &egui::Context, key: &str, visible: bool, activated: bool,
+) -> bool {
+    if key != skin_dropdown::ROW_KEY || !visible || !activated || !skin_dropdown_root(bp) {
+        return false;
+    }
+    let live = current_active_skin(ctx, &mut bp.settings);
+    let open = bp.settings.skin_dropdown.open(ctx, live);
+    if open {
+        restore_skin_row_focus(bp);
+    }
+    open
+}
+
+pub(super) fn consume_skin_dropdown_back(bp: &mut BigPicture) -> bool {
+    if !skin_dropdown_open(bp) || !bp.settings.skin_dropdown.cancel_from_host() {
+        return false;
+    }
+    restore_skin_row_focus(bp);
+    true
+}
+
+#[derive(Default)]
+pub(super) struct SkinDropdownFrame {
+    pub(super) blocks_background: bool,
+    dir: Option<Dir>,
+    confirm: bool,
+}
+
+pub(super) fn capture_skin_dropdown(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    presses: &mut Vec<(super::Press, bool)>,
+    foreground: bool,
+    focused: bool,
+) -> SkinDropdownFrame {
+    use super::Press;
+    if !bp.settings.skin_dropdown.is_open() {
+        // Direct Back can close before the polled batch is routed this frame.
+        if foreground && matches!(bp.page(), Page::Settings)
+            && bp.settings.skin_dropdown.closed_this_frame(ctx)
+        {
+            presses.clear();
+            return SkinDropdownFrame { blocks_background: true, ..SkinDropdownFrame::default() };
+        }
+        return SkinDropdownFrame::default();
+    }
+    if !foreground {
+        // A higher-priority existing modal keeps its entire input batch.
+        bp.settings.skin_dropdown.clear();
+        return SkinDropdownFrame::default();
+    }
+    let mut frame = SkinDropdownFrame { blocks_background: true, ..SkinDropdownFrame::default() };
+    if !skin_dropdown_root(bp) || !focused {
+        bp.settings.skin_dropdown.cancel(ctx);
+        restore_skin_row_focus(bp);
+    } else if ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        || presses.iter().any(|&(press, _)| press == Press::B)
+    {
+        consume_skin_dropdown_back(bp);
+    } else {
+        for &(press, _) in presses.iter() {
+            match press {
+                Press::Move(dir @ (Dir::Up | Dir::Down)) => frame.dir = Some(dir),
+                Press::A => frame.confirm = true,
+                _ => {}
+            }
+        }
+    }
+    presses.clear();
+    frame
+}
+
+fn resolve_skin_dropdown(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    screen: Rect,
+    scale: f32,
+    input: &SkinDropdownFrame,
+    apply: impl FnOnce(&mut BigPicture, &egui::Context, i32),
+) {
+    if !skin_dropdown_open(bp) {
+        return;
+    }
+    let ctx = ui.ctx();
+    let live = current_active_skin(ctx, &mut bp.settings);
+    match bp.settings.skin_dropdown.draw(ui, screen, scale, live, input.dir, input.confirm) {
+        skin_dropdown::Outcome::Selected(selection) => {
+            restore_skin_row_focus(bp);
+            let current = current_active_skin(ctx, &mut bp.settings);
+            if skin_dropdown_root(bp) && let Some(delta) = selection.delta_for(current) {
+                apply(bp, ctx, delta);
+            }
+        }
+        skin_dropdown::Outcome::Cancelled => restore_skin_row_focus(bp),
+        _ => {}
+    }
+}
+
+pub(super) fn draw_skin_dropdown(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SkinDropdownFrame,
+) {
+    resolve_skin_dropdown(bp, ui, screen, f.s, input, |bp, ctx, delta| {
+        apply_interface_skin_step(bp, f, ctx, delta);
+    });
+}
+
 /// Only the visible active Themes layer consumes Back. The existing
 /// Settings modal owners retain their handling and priority.
 pub(super) fn consume_themes_back(bp: &mut BigPicture) -> bool {
@@ -6239,6 +6379,30 @@ pub(super) fn consume_themes_back(bp: &mut BigPicture) -> bool {
         return false;
     }
     steam_theme_nav::close_themes(bp)
+}
+
+// Both the old Choice row and the Steam dropdown invoke this live step. The
+// callback gives offline tests the same transaction without persisting preferences.
+fn step_interface_skin(
+    ctx: &egui::Context,
+    settings: &mut SettingsState,
+    delta: i32,
+    apply: impl FnOnce(&egui::Context, &mut SettingsState, ActiveSkin),
+) -> ActiveSkin {
+    let cur = current_active_skin(ctx, settings);
+    let index = ActiveSkin::ALL.iter().position(|s| *s == cur).unwrap_or(0);
+    let next = ActiveSkin::ALL[step_index(ActiveSkin::ALL.len(), index, delta, delta > 1)];
+    apply(ctx, settings, next);
+    next
+}
+
+fn apply_interface_skin_step(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, delta: i32) {
+    let next = step_interface_skin(ctx, &mut bp.settings, delta, apply_live_skin);
+    let label = match next {
+        ActiveSkin::AuroraDefault => t!("Aurora Default"),
+        ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
+    };
+    f.actions.push(Action::Toast(format!("{}: {}", bi("Interface Skin", "界面皮肤"), label)));
 }
 
 fn appearance_identity_and_theme_rows(active_skin: ActiveSkin, themes_list: &[(Option<String>, String)], active_theme_id: Option<&str>) -> Vec<Row> {
@@ -6257,22 +6421,7 @@ fn appearance_identity_and_theme_rows(active_skin: ActiveSkin, themes_list: &[(O
         skin_label.to_string(),
         skin_idx == 0,
         skin_idx + 1 >= ActiveSkin::ALL.len(),
-        step_act(move |bp, f, ctx, delta| {
-            let cur = current_active_skin(ctx, &mut bp.settings);
-            let cur_idx = ActiveSkin::ALL.iter().position(|s| *s == cur).unwrap_or(0);
-            let next_idx = step_index(ActiveSkin::ALL.len(), cur_idx, delta, delta > 1);
-            let next_skin = ActiveSkin::ALL[next_idx];
-            apply_live_skin(ctx, &mut bp.settings, next_skin);
-            let next_label = match next_skin {
-                ActiveSkin::AuroraDefault => t!("Aurora Default"),
-                ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
-            };
-            f.actions.push(Action::Toast(format!(
-                "{}: {}",
-                bi("Interface Skin", "界面皮肤"),
-                next_label
-            )));
-        }),
+        step_act(apply_interface_skin_step),
     )];
     out.extend(themes_list.iter().map(|(id, name)| {
         let selected = id.clone();
@@ -6348,6 +6497,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let is_tab = |id: Option<Id>| super::TABS.iter().any(|tab| id == Some(super::tab_id(*tab)));
     let from_row = was.is_some() && !is_nav(was) && !is_tab(was);
     let dir = bp.focus.last_dir;
+    let skin_overlay = bp.settings.skin_dropdown.is_open()
+        || bp.settings.skin_dropdown.closed_this_frame(ui.ctx());
 
     // Intercept Left/Right on Choice rows so D-pad adjusts values directly instead of leaving rows.
     bp.settings.pending_step = None;
@@ -6441,7 +6592,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         (0..list.len()).find(|&i| bp.focus.current == Some(nav_id(i)))
     };
     let nav_index = followed_section.and_then(|section| order.iter().position(|&i| i == section));
-    let nav_wheel = if ui.rect_contains_pointer(nav_area) {
+    let nav_wheel = if !skin_overlay && ui.rect_contains_pointer(nav_area) {
         ui.input(|i| i.smooth_scroll_delta.y)
     } else {
         0.0
@@ -6457,15 +6608,17 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     );
     let nav_view = nav_area.height() - 8.0 * s;
     let nsc = bp.scroller("nav");
-    nsc.target -= nav_wheel;
-    if let Some((a, b)) = nav_reveal {
-        nsc.reveal(a, b, nav_view, 16.0 * s);
+    if !skin_overlay {
+        nsc.target -= nav_wheel;
+        if let Some((a, b)) = nav_reveal {
+            nsc.reveal(a, b, nav_view, 16.0 * s);
+        }
+        nsc.clamp(order.len() as f32 * (nav_h + nav_gap), nav_view);
+        if opening || reduced_motion {
+            nsc.pos = nsc.target;
+        }
+        nsc.step(ui);
     }
-    nsc.clamp(order.len() as f32 * (nav_h + nav_gap), nav_view);
-    if opening || reduced_motion {
-        nsc.pos = nsc.target;
-    }
-    nsc.step(ui);
     let nav_pos = nsc.pos;
     let mut nav_child = ui.new_child(egui::UiBuilder::new().max_rect(nav_area));
     let nav_clip = nav_area.intersect(ui.clip_rect());
@@ -6946,6 +7099,23 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let text_x = shown.left() + 24.0 * s;
                 let right = shown.right() - 24.0 * s;
 
+                let skin_row = steam_skin && key == skin_dropdown::ROW_KEY && skin_dropdown_root(bp);
+                if skin_row {
+                    let value_x = right - 26.0 * s;
+                    let value = Align2::RIGHT_CENTER.anchor_size(pos2(value_x, shown.center().y), val_g.size());
+                    q.galley(value.min, val_g, val_col);
+                    q.text(pos2(right - 8.0 * s, shown.center().y), Align2::CENTER_CENTER,
+                        icons::CARET_DOWN, w::font(20.0 * s), val_col);
+                    let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
+                    let label_y = shown.center().y - total_h * 0.5;
+                    let label_h = label_g.size().y;
+                    q.galley(pos2(text_x, label_y), label_g, label_col);
+                    if let Some(note) = note_g {
+                        q.galley(pos2(text_x, label_y + label_h + 6.0 * s), note, note_col);
+                    }
+                    try_open_skin_row(bp, ui.ctx(), &key, r.intersect(row_clip).is_positive(), hit.activated);
+                    continue;
+                }
                 bp.settings.choice_ids.insert(id);
                 if !at_start {
                     bp.settings.choice_can_step_left.insert(id);
@@ -7052,6 +7222,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             }
         }
     }
+    // Keep the existing Settings scroll endpoints and do not replay background
+    // input on the picker open/dismiss frame.
+    if skin_overlay || bp.settings.skin_dropdown.is_open() {
+        return f.view.height();
+    }
     let height = y - row_top;
     let view = area.height() - 8.0 * s;
     let wheel = if ui.rect_contains_pointer(area) {
@@ -7138,6 +7313,134 @@ mod tests {
     const THEME_DEFAULT: &str = "theme-default";
     const THEME_REFRESH: &str = "theme-reload";
     const INTERFACE_SKIN: &str = "appearance-interface-skin";
+
+    fn virtual_skin_host(ctx: &egui::Context) -> BigPicture {
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(APPEARANCE, 0.0);
+        apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(ctx);
+        bp.scroller("rows").pos = 22.0;
+        bp.scroller("rows").target = 22.0;
+        bp
+    }
+
+    fn virtual_skin_open(ctx: &egui::Context, bp: &mut BigPicture) {
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert!(try_open_skin_row(bp, ctx, INTERFACE_SKIN, true, true));
+        });
+        frame.textures_delta.clear();
+    }
+
+    fn virtual_skin_frame(
+        ctx: &egui::Context,
+        bp: &mut BigPicture,
+        mut presses: Vec<(super::super::Press, bool)>,
+        events: Vec<egui::Event>,
+        observed_writes: &mut Vec<ActiveSkin>,
+    ) {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut frame = ctx.run_ui(
+            egui::RawInput { events, screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                let input = capture_skin_dropdown(bp, ctx, &mut presses, true, true);
+                assert!(presses.is_empty());
+                resolve_skin_dropdown(bp, ui, screen, 1.0, &input, |bp, ctx, delta| {
+                    step_interface_skin(ctx, &mut bp.settings, delta, |ctx, settings, skin| {
+                        observed_writes.push(skin);
+                        apply_live_skin_with_path(ctx, settings, skin, None);
+                    });
+                });
+            },
+        );
+        frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn m5_interface_skin_host_real_back_and_escape_preserve_the_parent_and_scroll() {
+        use super::super::Press;
+        let ctx = egui::Context::default();
+        let mut bp = virtual_skin_host(&ctx);
+        let mut writes = Vec::new();
+        assert!(skin_dropdown_root(&bp));
+        virtual_skin_open(&ctx, &mut bp);
+        // Actual polled A/B batch, including a duplicate B, may not reach either layer.
+        virtual_skin_frame(&ctx, &mut bp, vec![(Press::A, false), (Press::B, false), (Press::B, false)], vec![], &mut writes);
+        assert!(!skin_dropdown_open(&bp));
+        assert_eq!(bp.page(), Page::Settings);
+        assert_eq!(bp.focus.current, Some(skin_dropdown::root_focus_id()));
+
+        virtual_skin_open(&ctx, &mut bp);
+        let mut direct_back = ctx.run_ui(egui::RawInput::default(), |_| {
+            bp.back(1.0); // The other real Back path, outside the batch dispatcher.
+            assert!(!try_open_skin_row(&mut bp, &ctx, INTERFACE_SKIN, true, true));
+            let mut old_burst = vec![(Press::A, false), (Press::B, false)];
+            assert!(capture_skin_dropdown(&mut bp, &ctx, &mut old_burst, true, true).blocks_background);
+            assert!(old_burst.is_empty());
+        });
+        direct_back.textures_delta.clear();
+        assert!(!skin_dropdown_open(&bp));
+        assert_eq!(bp.page(), Page::Settings);
+
+        virtual_skin_open(&ctx, &mut bp);
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        virtual_skin_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![escape], &mut writes);
+        assert!(!skin_dropdown_open(&bp));
+        assert!(writes.is_empty());
+        assert_eq!(bp.page(), Page::Settings);
+        assert_eq!(bp.scroller("rows").pos, 22.0);
+        assert_eq!(bp.scroller("rows").target, 22.0);
+        assert_eq!(current_active_skin(&ctx, &mut bp.settings), ActiveSkin::SteamGameMode);
+        bp.back(2.0);
+        assert_ne!(bp.page(), Page::Settings);
+    }
+
+    #[test]
+    fn m5_interface_skin_host_pointer_and_a_select_once_through_the_real_in_memory_transaction() {
+        use super::super::Press;
+        let ctx = egui::Context::default();
+        let mut bp = virtual_skin_host(&ctx);
+        let mut writes = Vec::new();
+        virtual_skin_open(&ctx, &mut bp);
+        virtual_skin_frame(&ctx, &mut bp, vec![], vec![], &mut writes);
+        let i = ActiveSkin::ALL.iter().position(|&skin| skin == ActiveSkin::AuroraDefault).unwrap();
+        let id = Id::unique(("sp-dropdown-opt", bi("Interface Skin", "界面皮肤"), i));
+        let pos = ctx.read_response(id).expect("real option response").rect.center();
+        let pointer = |pressed| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE },
+        ];
+        virtual_skin_frame(&ctx, &mut bp, vec![(Press::A, false)], pointer(true), &mut writes);
+        assert!(writes.is_empty());
+        virtual_skin_frame(&ctx, &mut bp, vec![(Press::A, false), (Press::A, false)], pointer(false), &mut writes);
+        assert_eq!(writes, [ActiveSkin::AuroraDefault]);
+        assert_eq!(current_active_skin(&ctx, &mut bp.settings), ActiveSkin::AuroraDefault);
+        assert!(!skin_dropdown_open(&bp));
+        assert_eq!(bp.page(), Page::Settings);
+        assert_eq!(bp.focus.current, Some(skin_dropdown::root_focus_id()));
+        bp.sync_skin_with_ctx(&ctx);
+        assert!(!try_open_skin_row(&mut bp, &ctx, INTERFACE_SKIN, true, true));
+    }
+
+    #[test]
+    fn m5_interface_skin_host_invalidated_selection_cannot_apply_or_escape() {
+        use super::super::Press;
+        let ctx = egui::Context::default();
+        let mut bp = virtual_skin_host(&ctx);
+        let mut writes = Vec::new();
+        virtual_skin_open(&ctx, &mut bp);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+        // The stored live skin can change before the frame skin is synchronized.
+        virtual_skin_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], &mut writes);
+        assert!(writes.is_empty());
+        assert_eq!(bp.page(), Page::Settings);
+        assert!(!skin_dropdown_open(&bp));
+        assert_eq!(bp.focus.current, Some(skin_dropdown::root_focus_id()));
+    }
+
 
     fn theme_id(key: &str) -> Id { Id::unique(("bp-set-row", APPEARANCE, key)) }
 
