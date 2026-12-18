@@ -1,0 +1,479 @@
+//! Read-only controller-layout page. The separate Local layouts editor owns
+//! all workers and settings mutations; this page only sees snapshots.
+#[path = "controller_layout/view_only.rs"]
+mod view_only;
+
+use super::{BigPicture, Frame, Page, paint};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use super::compact_row;
+use crate::bigpicture::{Dir, Press, handoff};
+use crate::odin_resume::{Input, InputStamp};
+use client::{BindingChoice, LayoutDocument, pads::templates::GameControllerLayout};
+use egui::{Context, Id, Rect, Ui};
+use model::{AppId, SteamId};
+use std::path::PathBuf;
+use ui::widgets as w;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use ui::icons;
+use view_only::{ReadOnlyVisit, ViewLayoutIntent, ViewLayoutSnapshot};
+
+fn label(en: &'static str, zh: &'static str) -> &'static str {
+    if i18n::language() == i18n::Lang::SimplifiedChinese { zh } else { en }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewVisit {
+    owner: SteamId,
+    game: AppId,
+    opened: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ViewOrigin {
+    visit: ViewVisit,
+    wake: Option<InputStamp>,
+    preference_revision: u64,
+    online: bool,
+    root: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ViewMenu {
+    pub(super) enabled: bool,
+    pub(super) slots: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ViewConfig {
+    pub(super) radial_menu: ViewMenu,
+    pub(super) touch_menu: ViewMenu,
+}
+
+struct Assets {
+    origin: ViewOrigin,
+    choice: BindingChoice,
+    document: Option<LayoutDocument>,
+    template: Option<GameControllerLayout>,
+    cfg: Option<ViewConfig>,
+}
+
+struct ActiveView {
+    origin: ViewOrigin,
+    scope: ReadOnlyVisit,
+    choice: BindingChoice,
+    snapshot: ViewLayoutSnapshot,
+    opened_frame: u64,
+    context: Context,
+    old_scroll: (f32, f32),
+}
+
+#[derive(Default)]
+pub(in crate::bigpicture) struct ViewState {
+    generation: u64,
+    active: Option<ActiveView>,
+    assets: Option<Assets>,
+    closed_in_frame: Option<u64>,
+    return_to: Option<AppId>,
+}
+
+impl ViewState {
+    pub(in crate::bigpicture) fn reset(&mut self) {
+        let generation = self.generation.wrapping_add(1);
+        *self = Self { generation, ..Self::default() };
+    }
+
+    fn evidence(&mut self, origin: &ViewOrigin, choice: &BindingChoice) -> &mut Assets {
+        if self.assets.as_ref().is_none_or(|prior| &prior.origin != origin || &prior.choice != choice) {
+            self.assets = Some(Assets {
+                origin: origin.clone(), choice: choice.clone(), document: None, template: None, cfg: None,
+            });
+        }
+        self.assets.as_mut().expect("initialized view evidence")
+    }
+}
+
+pub(super) fn live_origin(bp: &BigPicture, ui: &Ui, f: &Frame, game: AppId) -> Option<ViewOrigin> {
+    let owner = f.app.state.steam_id;
+    if !bp.is_steam_skin() || bp.page() != Page::Controller(game)
+        || f.app.demo || f.app.exiting || f.app.state.account == "demo"
+        || owner == 0 || model::account_id(owner) == 0 || game == 0
+        || f.app.state.phase != client::state::Phase::LoggedIn
+    {
+        return None;
+    }
+    let source = ui.ctx().data(|data| data.get_temp::<Input>(Id::NULL));
+    let wake = source.as_ref().map(Input::stamp);
+    if source.as_ref().zip(wake).is_some_and(|(source, wake)| !source.accepts(wake)) {
+        return None;
+    }
+    Some(ViewOrigin {
+        visit: ViewVisit { owner, game, opened: bp.page_since.to_bits() },
+        wake, preference_revision: client::preferences_revision(),
+        online: f.app.state.online(), root: f.app.local.steam_root.clone(),
+    })
+}
+
+pub(super) fn remember_saved_configuration(
+    bp: &mut BigPicture, origin: &ViewOrigin, choice: &BindingChoice,
+    template: Option<GameControllerLayout>, cfg: Option<ViewConfig>,
+) {
+    let cache = bp.settings.layout_view.evidence(origin, choice);
+    cache.template = template;
+    cache.cfg = cfg;
+}
+
+pub(super) fn remember_parsed_document(
+    bp: &mut BigPicture, origin: &ViewOrigin, choice: &BindingChoice, doc: &LayoutDocument,
+) {
+    use client::{BindingChoice::*, TemplateChoice};
+    if matches!(choice, Custom(_) | Community(_) | LocalFile(_) | Template(TemplateChoice::Installed(_))) {
+        bp.settings.layout_view.evidence(origin, choice).document = Some(doc.clone());
+    }
+}
+
+fn layout_unresolved() -> &'static str {
+    label("Layout not resolved from the available cache.", "现有缓存中未解析此布局。")
+}
+
+fn opener_id(game: AppId) -> Id {
+    Id::unique(("bp-open-view-layout-only", game))
+}
+
+pub(in crate::bigpicture) fn is_open(bp: &BigPicture) -> bool {
+    bp.settings.layout_view.active.is_some()
+}
+
+pub(in crate::bigpicture) fn transition_frame(bp: &BigPicture, ctx: &Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    bp.settings.layout_view.closed_in_frame == Some(frame)
+        || bp.settings.layout_view.active.as_ref().is_some_and(|view| view.opened_frame == frame)
+}
+
+fn owner_is_foreground(bp: &BigPicture) -> bool {
+    bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog && !bp.osk_open()
+        && !bp.pin_modal_open() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+}
+
+fn begin(
+    bp: &mut BigPicture, ctx: &Context, origin: ViewOrigin, choice: &BindingChoice, title: &str,
+) -> bool {
+    let game = origin.visit.game;
+    if !bp.is_steam_skin() || bp.page() != Page::Controller(game) || !owner_is_foreground(bp)
+        || is_open(bp) || bp.settings.layout_view.closed_in_frame == Some(ctx.cumulative_frame_nr())
+    {
+        return false;
+    }
+    // Only in-memory inputs. No default is promoted to evidence of a stored or
+    // running configuration, and no editor/cache loader is called from here.
+    let scroll = bp.scroller("page");
+    let old_scroll = (scroll.pos, scroll.target);
+    let state = &mut bp.settings.layout_view;
+    let generation = state.generation.wrapping_add(1);
+    let scope = ReadOnlyVisit { visit: origin.visit, wake: origin.wake, generation };
+    let evidence = state.assets.as_ref().filter(|asset| asset.origin == origin && &asset.choice == choice);
+    let Some(snapshot) = ViewLayoutSnapshot::from_snapshot(
+        scope, title, choice,
+        evidence.and_then(|asset| asset.document.as_ref()),
+        evidence.and_then(|asset| asset.template.as_ref()),
+        evidence.and_then(|asset| asset.cfg.as_ref()),
+        i18n::language().code(),
+    ) else { return false };
+    state.active = Some(ActiveView {
+        origin, scope, choice: choice.clone(), snapshot,
+        opened_frame: ctx.cumulative_frame_nr(), context: ctx.clone(), old_scroll,
+    });
+    state.generation = generation;
+    state.return_to = None;
+    let scroll = bp.scroller("page");
+    scroll.pos = 0.0;
+    scroll.target = 0.0;
+    bp.focus.current = Some(scope.back_id());
+    bp.focus.by_pointer = false;
+    bp.preferred = Some(scope.back_id());
+    ctx.request_repaint();
+    true
+}
+
+fn close(bp: &mut BigPicture) -> bool {
+    let state = &mut bp.settings.layout_view;
+    let Some(view) = state.active.take() else { return false };
+    state.generation = state.generation.wrapping_add(1);
+    state.closed_in_frame = Some(view.context.cumulative_frame_nr());
+    if bp.page() == Page::Controller(view.origin.visit.game) {
+        let game = view.origin.visit.game;
+        bp.settings.layout_view.return_to = Some(game);
+        let scroll = bp.scroller("page");
+        scroll.pos = view.old_scroll.0;
+        scroll.target = view.old_scroll.1;
+        bp.focus.current = Some(opener_id(game));
+        bp.focus.by_pointer = false;
+        bp.preferred = Some(opener_id(game));
+    }
+    view.context.request_repaint();
+    true
+}
+
+pub(in crate::bigpicture) fn invalidate(bp: &mut BigPicture) {
+    close(bp);
+    bp.settings.layout_view.assets = None;
+}
+
+pub(in crate::bigpicture) fn handle_direct_back(bp: &mut BigPicture) -> bool {
+    if !matches!(bp.page(), Page::Controller(_)) || !owner_is_foreground(bp) {
+        return false;
+    }
+    close(bp)
+}
+
+/// Isolate the entire normalized input batch before ordinary Controller page
+/// routing or any editor activity. Only direction / scroll and a single A for
+/// the focused read-only item remain; B/Escape always wins that frame.
+pub(in crate::bigpicture) fn capture(
+    bp: &mut BigPicture, ctx: &Context, presses: &mut Vec<(Press, bool)>, foreground: bool,
+) -> bool {
+    if !foreground || !matches!(bp.page(), Page::Controller(_)) {
+        return false;
+    }
+    if bp.settings.layout_view.closed_in_frame == Some(ctx.cumulative_frame_nr()) {
+        presses.clear();
+        return true;
+    }
+    if !is_open(bp) {
+        return false;
+    }
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        || presses.iter().any(|&(press, _)| press == Press::B)
+    {
+        close(bp);
+        presses.clear();
+    } else {
+        presses.retain(|(press, _)| matches!(press, Press::A | Press::Move(Dir::Up | Dir::Down) | Press::Scroll(_)));
+    }
+    true
+}
+
+fn apply_return(bp: &mut BigPicture, game: AppId) {
+    if bp.settings.layout_view.return_to == Some(game) {
+        bp.settings.layout_view.return_to = None;
+        bp.focus.current = Some(opener_id(game));
+        bp.focus.by_pointer = false;
+        bp.preferred = Some(opener_id(game));
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: AppId, rect: Rect) {
+    let Some(origin) = live_origin(bp, ui, f, game) else { return };
+    apply_return(bp, game);
+    let title = label("View Layout", "查看布局");
+    let hit = compact_row(bp, ui, f, opener_id(game), rect, icons::CONTROLLER, title, i18n::t!("Read-only"));
+    // app_binding is an in-memory preference only; no config path or file.
+    open_from_hit(bp, ui, origin, rect, hit.activated, || (
+        client::app_binding(game), f.app.state.app_name(game).unwrap_or("").to_owned(),
+    ));
+}
+
+fn open_from_hit(
+    bp: &mut BigPicture, ui: &Ui, origin: ViewOrigin, rect: Rect, activated: bool,
+    saved: impl FnOnce() -> (BindingChoice, String),
+) -> bool {
+    if !activated || bp.focus.moved || !ui.is_enabled()
+        || !handoff::focused(ui.ctx()) || !rect.intersect(ui.clip_rect()).is_positive()
+        || ui.ctx().current_pass_index() != 0
+    { return false; }
+    let (choice, name) = saved();
+    begin(bp, ui.ctx(), origin, &choice, &name)
+}
+
+fn draw_active(
+    bp: &mut BigPicture, ui: &Ui, origin: Option<&ViewOrigin>, choice: &BindingChoice,
+    left: f32, top: f32, width: f32, scale: f32,
+) -> Option<f32> {
+    if bp.settings.layout_view.closed_in_frame == Some(ui.ctx().cumulative_frame_nr()) {
+        return Some(0.0);
+    }
+    let view = bp.settings.layout_view.active.as_ref()?;
+    if origin != Some(&view.origin) || choice != &view.choice || !bp.is_steam_skin()
+        || bp.page() != Page::Controller(view.origin.visit.game)
+    {
+        invalidate(bp);
+        return Some(0.0); // Never expose or activate the editor on a retiring frame.
+    }
+    let scope = view.scope;
+    let id = scope.back_id();
+    if bp.focus.current == Some(opener_id(view.origin.visit.game)) {
+        bp.focus.current = Some(id);
+    }
+    bp.preferred = Some(id);
+    let armed = ui.ctx().cumulative_frame_nr() > view.opened_frame && owner_is_foreground(bp)
+        && handoff::focused(ui.ctx());
+    let (height, intent) = view_only::draw(
+        ui, &mut bp.focus, left, top, width, scale, scope, &view.snapshot, choice, false, armed,
+    );
+    if intent == Some(ViewLayoutIntent::Back) {
+        close(bp);
+    }
+    Some(height + 24.0 * scale)
+}
+
+pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppId) -> Option<f32> {
+    if !is_open(bp) && bp.settings.layout_view.closed_in_frame != Some(ui.ctx().cumulative_frame_nr()) {
+        return None;
+    }
+    let origin = live_origin(bp, ui, f, game);
+    let saved = client::app_binding(game);
+    draw_active(bp, ui, origin.as_ref(), &saved, f.view.left() + f.pad, top, f.view.width() - 2.0 * f.pad, f.s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bigpicture::focus::Place;
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use egui::{Event, Modifiers, Pos2, RawInput, Shape, pos2, vec2};
+
+    fn virtual_host(ctx: &Context, skin: ActiveSkin) -> (BigPicture, ViewOrigin) {
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::Game(42));
+        bp.open(Page::Controller(42), 1.0);
+        crate::bigpicture::settings::apply_live_skin_with_path(ctx, &mut bp.settings, skin, None);
+        bp.sync_skin_with_ctx(ctx);
+        let opened = bp.page_since.to_bits();
+        let scroll = bp.scroller("page");
+        scroll.pos = 28.0;
+        scroll.target = 40.0;
+        (bp, ViewOrigin { visit: ViewVisit { owner: 5, game: 42, opened },
+            wake: None, preference_revision: 11, online: true, root: PathBuf::from("synthetic-no-files") })
+    }
+
+    fn screen() -> Rect { Rect::from_min_size(Pos2::ZERO, vec2(900.0, 640.0)) }
+
+    fn virtual_open(ctx: &Context, bp: &mut BigPicture, origin: &ViewOrigin, choice: &BindingChoice) {
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+            let row = Rect::from_min_size(pos2(120.0, 140.0), vec2(350.0, 48.0));
+            bp.focus.current = Some(opener_id(42));
+            bp.focus.begin(ui, None, true);
+            let hit = bp.focus.item(ui, opener_id(42), row, screen(), Place::Page);
+            assert!(open_from_hit(bp, ui, origin.clone(), row, hit.activated, || (choice.clone(), "Virtual game".into())));
+        });
+        out.textures_delta.clear();
+        assert!(is_open(bp));
+    }
+
+    fn contains(shape: &Shape, value: &str) -> bool {
+        match shape {
+            Shape::Text(text) => text.galley.job.text.contains(value),
+            Shape::Vec(shapes) => shapes.iter().any(|shape| contains(shape, value)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn m5_view_layout_host_only_keeps_real_scoped_memory_and_no_editor_intents() {
+        let ctx = Context::default();
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let choice = BindingChoice::LocalFile(PathBuf::from("synthetic-never-opened.vdf"));
+        let mut doc = LayoutDocument::automatic();
+        doc.set_title("Decoded fixture mapping");
+        doc.set_binding(client::Control::A, &client::Output::Key(0x20));
+        let original_doc = doc.write();
+        let live_config = ViewConfig {
+            radial_menu: ViewMenu { enabled: true, slots: vec!["Known radial fixture".into()] },
+            touch_menu: ViewMenu { enabled: false, slots: vec!["Must not display disabled slot".into()] },
+        };
+        remember_saved_configuration(&mut bp, &origin, &choice, None, Some(live_config.clone()));
+        remember_parsed_document(&mut bp, &origin, &choice, &doc);
+        virtual_open(&ctx, &mut bp, &origin, &choice);
+
+        let read = bp.settings.layout_view.active.as_ref().unwrap().snapshot.clone();
+        let visit = bp.settings.layout_view.active.as_ref().unwrap().scope.visit;
+        let generation = bp.settings.layout_view.active.as_ref().unwrap().scope.generation;
+        let descriptor = Id::unique(("bp-view-layout-only", visit.owner, visit.game, visit.opened, generation, 2usize));
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+            let mut batch = vec![(Press::A, false), (Press::Lb, false), (Press::Rb, false),
+                (Press::Lt, false), (Press::Rt, false), (Press::Start, false), (Press::X, false)];
+            assert!(capture(&mut bp, &ctx, &mut batch, true));
+            assert_eq!(batch, [(Press::A, false)]);
+            bp.focus.current = Some(descriptor);
+            bp.focus.begin(ui, None, true);
+            assert!(draw_active(&mut bp, ui, Some(&origin), &choice, 20.0, 14.0, 860.0, 1.0).is_some());
+        });
+        assert!(out.shapes.iter().any(|shape| contains(&shape.shape, "Decoded fixture mapping")));
+        assert!(out.shapes.iter().any(|shape| contains(&shape.shape, "Known radial fixture")));
+        assert!(!out.shapes.iter().any(|shape| contains(&shape.shape, "Must not display disabled slot")));
+        out.textures_delta.clear();
+        let state = &bp.settings.layout_view;
+        assert_eq!(state.active.as_ref().unwrap().snapshot, read);
+        assert_eq!(state.assets.as_ref().unwrap().document.as_ref().unwrap().write(), original_doc);
+        assert_eq!(state.assets.as_ref().unwrap().cfg.as_ref(), Some(&live_config));
+        assert_eq!(bp.page(), Page::Controller(42));
+    }
+
+    #[test]
+    fn m5_view_layout_host_b_discards_same_frame_inputs_and_next_back_restores_game() {
+        let ctx = Context::default();
+        for reverse in [false, true] {
+            let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+            virtual_open(&ctx, &mut bp, &origin, &BindingChoice::Auto);
+            let mut results = ctx.run_ui(
+                RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+                    let mut batch = if reverse {
+                        vec![(Press::B, false), (Press::A, false), (Press::B, false)]
+                    } else { vec![(Press::A, false), (Press::B, false), (Press::Rb, false)] };
+                    assert!(capture(&mut bp, &ctx, &mut batch, true));
+                    assert!(batch.is_empty());
+                    assert!(!is_open(&bp));
+                    assert!(transition_frame(&bp, &ctx));
+                    assert_eq!(bp.page(), Page::Controller(42));
+                    assert_eq!(draw_active(&mut bp, ui, Some(&origin), &BindingChoice::Auto, 20.0, 14.0, 860.0, 1.0), Some(0.0));
+                },
+            );
+            results.textures_delta.clear();
+            apply_return(&mut bp, 42);
+            assert_eq!(bp.focus.current, Some(opener_id(42)));
+            assert_eq!(bp.scroller("page").pos, 28.0);
+            assert_eq!(bp.scroller("page").target, 40.0);
+            bp.back(3.0);
+            assert_eq!(bp.page(), Page::Game(42));
+        }
+
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        virtual_open(&ctx, &mut bp, &origin, &BindingChoice::Auto);
+        bp.back(3.0); // Existing launcher Back route, independent of the batch.
+        assert!(!is_open(&bp));
+        assert_eq!(bp.page(), Page::Controller(42));
+    }
+
+    #[test]
+    fn m5_view_layout_host_rejects_changed_origin_and_auto_does_not_invent_a_mapping() {
+        let ctx = Context::default();
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let mut old = origin.clone();
+        old.preference_revision -= 1;
+        let saved = BindingChoice::LocalFile(PathBuf::from("not-read.vdf"));
+        let mut doc = LayoutDocument::automatic();
+        doc.set_title("Private stale synthetic VDF");
+        remember_parsed_document(&mut bp, &old, &saved, &doc);
+        virtual_open(&ctx, &mut bp, &origin, &saved);
+        let mut first = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+            assert!(draw_active(&mut bp, ui, Some(&origin), &saved, 20.0, 14.0, 860.0, 1.0).is_some());
+        });
+        assert!(!first.shapes.iter().any(|shape| contains(&shape.shape, "Private stale synthetic VDF")));
+        assert!(first.shapes.iter().any(|shape| contains(&shape.shape, layout_unresolved())));
+        first.textures_delta.clear();
+
+        let mut replaced = origin.clone();
+        replaced.visit.owner += 1;
+        let mut retired = ctx.run_ui(
+            RawInput { screen_rect: Some(screen()), events: vec![Event::Key { key: egui::Key::Enter,
+                physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }], ..Default::default() },
+            |ui| assert_eq!(draw_active(&mut bp, ui, Some(&replaced), &saved, 20.0, 14.0, 860.0, 1.0), Some(0.0)),
+        );
+        retired.textures_delta.clear();
+        assert!(!is_open(&bp));
+        assert!(bp.settings.layout_view.assets.is_none());
+
+        let (mut default_bp, default_origin) = virtual_host(&ctx, ActiveSkin::AuroraDefault);
+        assert!(!begin(&mut default_bp, &ctx, default_origin, &BindingChoice::Auto, "Default fixture"));
+    }
+}

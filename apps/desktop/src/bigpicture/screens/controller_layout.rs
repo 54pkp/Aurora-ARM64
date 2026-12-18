@@ -1280,6 +1280,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         return Some(0.0);
     }
     let before = picker.epoch;
+    let read_only_scope = super::controller_view::live_origin(bp, ui, f, id);
     let devices_changed = picker.sync_devices(bp.pads);
     if matches!(picker.view, View::Keep(_)) {
         let pending = with_settings(f, scope, |settings| settings.pending_auto_apply(scope.owner, id)).flatten();
@@ -1371,6 +1372,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let (tpl_store, _) = templates::load_store();
                 let active_tpl_layout = tpl_store.layout_for(id);
                 let cfg = controller_config(id);
+                if let Some(origin) = read_only_scope.as_ref() {
+                    // The preceding editor read already initialized its store.
+                    // get(id) on the loaded records never manufactures defaults.
+                    let cfg = controller_config_store().lock().unwrap_or_else(|e| e.into_inner())
+                        .games.get(&id).map(|cfg| super::controller_view::ViewConfig {
+                            radial_menu: super::controller_view::ViewMenu {
+                                enabled: cfg.radial_menu.enabled, slots: cfg.radial_menu.slots.clone(),
+                            },
+                            touch_menu: super::controller_view::ViewMenu {
+                                enabled: cfg.touch_menu.enabled, slots: cfg.touch_menu.slots.clone(),
+                            },
+                        });
+                    super::controller_view::remember_saved_configuration(
+                        bp, origin, &saved, tpl_store.get(id).cloned(), cfg,
+                    );
+                }
 
                 if f.is_steam_skin() {
                     if ready && f.lt {
@@ -2166,6 +2183,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     // The visible Back row, like B, must retire a queued verification before
     // polling it. Only the explicit second action can arm View::Verified.
     picker.poll();
+    if picker.view == View::Preview && is_file_layout(&saved)
+        && picker.selection.preview.as_ref().is_some_and(|entry| entry.choice == saved)
+        && let (Some(origin), Some(doc)) = (read_only_scope.as_ref(), picker.document.as_ref())
+    {
+        super::controller_view::remember_parsed_document(bp, origin, &saved, &doc.document);
+    }
     if picker.view == View::Verified {
         let mut commit = || picker.selection.commit(scope, &saved, |choice| {
             with_settings(f, scope, |settings| settings.save_controller_layout(scope.owner, id, &saved, choice))

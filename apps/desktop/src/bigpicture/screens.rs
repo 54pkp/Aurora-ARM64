@@ -8,6 +8,8 @@ pub(crate) mod community_news;
 pub(super) mod library_search;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod controller_layout;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) mod controller_view;
 #[cfg(target_os = "linux")]
 pub(super) mod media;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4974,6 +4976,10 @@ fn controller_settings_navigation(bp: &mut BigPicture, now: f64) {
 }
 
 fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if let Some(height) = controller_view::page(bp, ui, f, top, id) {
+        return height;
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(height) = controller_layout::page(bp, ui, f, top, id) {
         return height;
@@ -5065,6 +5071,10 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     {
         y += step;
         controller_layout::entry(bp, ui, f, id, Rect::from_min_size(pos2(left, y), size));
+        if steam_skin {
+            y += step;
+            controller_view::entry(bp, ui, f, id, Rect::from_min_size(pos2(left, y), size));
+        }
     }
     y - top + 96.0 * s
 }

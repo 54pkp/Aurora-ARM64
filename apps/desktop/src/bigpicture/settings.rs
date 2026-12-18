@@ -442,6 +442,8 @@ fn persist_display_color(settings: &SettingsState) {
 pub struct SettingsState {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) layout: super::screens::controller_layout::Picker,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) layout_view: super::screens::controller_view::ViewState,
     section: usize,
     steam_theme_nav: steam_theme_nav::Navigation,
     skin_dropdown: skin_dropdown::SkinDropdown,

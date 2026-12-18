@@ -959,6 +959,13 @@ impl BigPicture {
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
         self.bind_chat_account(my_id);
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        if matches!(event, client::Event::Link(_) | client::Event::LoggedOut { .. }
+            | client::Event::LoggedIn { .. } | client::Event::LoginFailed(_)
+            | client::Event::ConnectionError { .. } | client::Event::LoginCancelled)
+        {
+            screens::controller_view::invalidate(self);
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(Page::CancelDownload(review)) = self.stack.last_mut() {
             review.observe(event);
@@ -1197,6 +1204,8 @@ impl BigPicture {
     }
 
     pub fn leave(&mut self, ctx: &egui::Context) {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        self.settings.layout_view.reset();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.manage.dismiss_family();
@@ -1455,6 +1464,8 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        self.settings.layout_view.reset();
         self.close_m3_overlays();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
@@ -1580,6 +1591,10 @@ impl BigPicture {
     }
 
     pub(crate) fn back(&mut self, now: f64) {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        if screens::controller_view::handle_direct_back(self) {
+            return;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.cancel_layout_review() {
             return;
@@ -2649,6 +2664,13 @@ impl BigPicture {
             !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog,
             handoff::focused(&ctx),
         );
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        let view_layout_frame = screens::controller_view::capture(
+            self, &ctx, &mut presses,
+            !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog,
+        );
+        #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+        let view_layout_frame = false;
         let mut dir = None;
         let mut press = false;
         let (mut x, mut y, mut lt, mut rt, mut lb, mut rb, mut start) =
@@ -3136,8 +3158,14 @@ impl BigPicture {
         ) {
             ctx.request_repaint();
         }
+        // A same-page read-only transition may return a zero-height retired
+        // surface. Never clamp the restored parent scroll against that frame.
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        let view_layout_transition = screens::controller_view::transition_frame(self, &ctx);
+        #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+        let view_layout_transition = false;
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
-        if !drawer_open {
+        if !drawer_open && !view_layout_transition {
             let page_has_own_scroll = matches!(self.page(), Page::Settings | Page::ProfileEdit);
             let wheel = ui.input(|i| i.smooth_scroll_delta.y);
             let moved = self.focus.moved;
@@ -3165,20 +3193,24 @@ impl BigPicture {
             sc.step(ui);
         }
 
-        if self.bar_hide < 0.99 {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        let view_layout_live = screens::controller_view::is_open(self);
+        #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+        let view_layout_live = false;
+        if self.bar_hide < 0.99 && !view_layout_frame && !view_layout_live {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));
             if overlay_blocks_bg {
                 bar_ui.disable();
             }
             self.top_bar(&mut bar_ui, &mut f, screen, top_h, -top_h * self.bar_hide);
         }
-        if self.clock_recovery_banner_visible() && !overlay_blocks_bg {
+        if self.clock_recovery_banner_visible() && !overlay_blocks_bg && !view_layout_live && !view_layout_frame {
             self.paint_clock_recovery_banner(ui, &f, screen, top_h);
         }
         if !self.active {
             return;
         }
-        if !overlay_blocks_bg {
+        if !overlay_blocks_bg && !view_layout_transition {
             let first: Vec<Id> = self.preferred.into_iter().collect();
             let bar_fallback = if self.is_steam_skin() {
                 top_search_id()
@@ -3346,7 +3378,12 @@ impl BigPicture {
                 );
                 settings::draw_skin_dropdown(self, ui, &mut f, drawer_screen, &skin_dropdown_frame);
                 self.sync_skin_with_ctx(&ctx);
-            } else {
+            } else if view_layout_live && !drawer_open && !conflict_open && !activate_open && !pin_open {
+                let pad_mode = self.effective_pad_mode(f.app.prefs.bigpicture_hints);
+                steam_ui::chrome::draw_footer_items(
+                    self, &mut hint_ui, s, screen, pad_mode, now, &[(Press::B, t!("Back").into())],
+                );
+            } else if !view_layout_frame {
                 if skin_dropdown_frame.blocks_background {
                     hint_ui.disable();
                 }
