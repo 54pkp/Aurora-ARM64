@@ -1716,6 +1716,108 @@ pub(crate) fn sp_row_info(p: &Painter, rect: Rect, title: &str, value: &str, sca
     }
 }
 
+/// Verbatim `mod 2053 .ModalPosition > .GamepadDialogContent` modal shell:
+/// `MODAL_SCRIM_40` dimmed scrim (`× extent`), `#0e141b` (`GREYNEUTRAL_2`) surface,
+/// `2px solid #23262e` (`GREYNEUTRAL_6`) border, `2px` sharp radius (`RADIUS_SM`),
+/// and outside-click dismissal detection. Non-finite/`Rect::ZERO` input paints nothing
+/// and returns a zero-size content rect with `dismissed_outside == false`.
+/// Live caller: `steam_ui::modals`.
+pub(crate) fn sp_modal_dialog_shell(
+    ui: &Ui,
+    screen: Rect,
+    card_rect: Rect,
+    extent: f32,
+    scale: f32,
+) -> SpModalChrome {
+    if !rect_is_finite(screen) || !rect_is_finite(card_rect) {
+        return SpModalChrome {
+            content_rect: Rect::from_min_size(sanitize_rect(card_rect).min, Vec2::ZERO),
+            dismissed_outside: false,
+        };
+    }
+    let s = sanitize_scale(scale);
+    let e = if extent.is_finite() {
+        extent.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let p = ui.painter().with_clip_rect(screen);
+
+    if e > 0.001 {
+        let scrim_a = (f32::from(SpPalette::MODAL_SCRIM_40.a()) * e)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        if scrim_a > 0 {
+            p.rect_filled(
+                screen,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(
+                    SpPalette::MODAL_SCRIM_40.r(),
+                    SpPalette::MODAL_SCRIM_40.g(),
+                    SpPalette::MODAL_SCRIM_40.b(),
+                    scrim_a,
+                ),
+            );
+        }
+    }
+
+    let clamped_card = card_rect.intersect(screen);
+    let outside_strips = [
+        Rect::from_min_max(screen.min, pos2(screen.right(), clamped_card.top())),
+        Rect::from_min_max(pos2(screen.left(), clamped_card.bottom()), screen.max),
+        Rect::from_min_max(
+            pos2(screen.left(), clamped_card.top()),
+            pos2(clamped_card.left(), clamped_card.bottom()),
+        ),
+        Rect::from_min_max(
+            pos2(clamped_card.right(), clamped_card.top()),
+            pos2(screen.right(), clamped_card.bottom()),
+        ),
+    ];
+    let mut dismissed_outside = false;
+    for (idx, strip) in outside_strips.into_iter().enumerate() {
+        if strip.is_positive()
+            && ui
+                .interact(
+                    strip,
+                    Id::unique((
+                        "sp-modal-dialog-outside",
+                        card_rect.min.x.to_bits(),
+                        card_rect.min.y.to_bits(),
+                        card_rect.max.x.to_bits(),
+                        card_rect.max.y.to_bits(),
+                        idx,
+                    )),
+                    Sense::click(),
+                )
+                .clicked()
+        {
+            dismissed_outside = true;
+        }
+    }
+
+    let cr = corner_radius(SpMetrics::RADIUS_SM * s);
+    let drop = Shadow {
+        offset: [0, (6.0 * s).clamp(0.0, 127.0) as i8],
+        blur: (24.0 * s).clamp(1.0, 255.0) as u8,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+    };
+    p.add(drop.as_shape(card_rect, cr));
+    p.rect_filled(card_rect, cr, SpPalette::GREYNEUTRAL_2);
+    p.rect_stroke(
+        card_rect,
+        cr,
+        Stroke::new((2.0 * s).max(1.0), SpPalette::GREYNEUTRAL_6),
+        StrokeKind::Inside,
+    );
+
+    SpModalChrome {
+        content_rect: card_rect,
+        dismissed_outside,
+    }
+}
+
 /// Returned layout & outside-click dismissal flag from [`sp_modal_shell`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SpModalChrome {
@@ -3917,5 +4019,122 @@ mod tests {
         );
         out_dd_empty.textures_delta.clear();
         assert!(out_dd_empty.shapes.is_empty());
+    }
+
+    #[test]
+    fn m4_modal_dialog_shell_paints_and_dismisses_outside() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let card = Rect::from_center_size(screen.center(), vec2(660.0, 300.0));
+
+        let mut chrome = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                chrome = Some(sp_modal_dialog_shell(ui, screen, card, 1.0, 1.0));
+            },
+        );
+        out.textures_delta.clear();
+        assert_all_shapes_finite(&out.shapes);
+        let chrome = chrome.expect("modal chrome");
+        assert_eq!(chrome.content_rect, card);
+        assert!(!chrome.dismissed_outside);
+
+        let flat = flatten_clipped_shapes(&out.shapes);
+        assert!(
+            flat.iter().any(|shape| matches!(
+                shape,
+                egui::Shape::Rect(r)
+                    if r.fill == SpPalette::GREYNEUTRAL_2
+                        && r.rect == card
+                        && r.corner_radius == corner_radius(SpMetrics::RADIUS_SM)
+            )),
+            "modal dialog shell must paint #0e141b surface with 2px radius"
+        );
+        assert!(
+            flat.iter().any(|shape| matches!(
+                shape,
+                egui::Shape::Rect(r)
+                    if r.rect == card
+                        && r.stroke.color == SpPalette::GREYNEUTRAL_6
+                        && (r.stroke.width - 2.0).abs() < 1e-4
+                        && r.corner_radius == corner_radius(SpMetrics::RADIUS_SM)
+            )),
+            "modal dialog shell must paint 2px #23262e border"
+        );
+
+        // Outside click dismisses.
+        let outside = pos2(8.0, 8.0);
+        let mut out_down = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                events: vec![
+                    egui::Event::PointerMoved(outside),
+                    egui::Event::PointerButton {
+                        pos: outside,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                sp_modal_dialog_shell(ui, screen, card, 1.0, 1.0);
+            },
+        );
+        out_down.textures_delta.clear();
+        let mut dismissed = false;
+        let mut out_up = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.05),
+                events: vec![egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                dismissed = sp_modal_dialog_shell(ui, screen, card, 1.0, 1.0).dismissed_outside;
+            },
+        );
+        out_up.textures_delta.clear();
+        assert!(dismissed, "outside click must set dismissed_outside");
+
+        // NaN / Rect::ZERO inputs guard cleanly without painting.
+        let mut nan_chrome = None;
+        let mut zero_chrome = None;
+        let mut out_nan = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.0),
+                ..Default::default()
+            },
+            |ui| {
+                nan_chrome = Some(sp_modal_dialog_shell(
+                    ui,
+                    Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(400.0, 400.0)),
+                    card,
+                    f32::NAN,
+                    f32::NAN,
+                ));
+                zero_chrome = Some(sp_modal_dialog_shell(ui, screen, Rect::ZERO, 1.0, 1.0));
+            },
+        );
+        out_nan.textures_delta.clear();
+        assert!(out_nan.shapes.is_empty(), "NaN/ZERO modal shell must emit zero shapes");
+        let nan_chrome = nan_chrome.expect("nan chrome");
+        assert!(!nan_chrome.dismissed_outside);
+        assert_eq!(nan_chrome.content_rect.size(), Vec2::ZERO);
+        let zero_chrome = zero_chrome.expect("zero chrome");
+        assert!(!zero_chrome.dismissed_outside);
+        assert_eq!(zero_chrome.content_rect.size(), Vec2::ZERO);
     }
 }

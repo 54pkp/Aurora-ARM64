@@ -1,0 +1,1119 @@
+//! SteamOS Game Mode Power, System Power, and confirmation dialog painters.
+//!
+//! First isolated M4 slice, extracted from M4-W5 (a7393ac8, integrated in
+//! 10e5ecb6). Painters return intentions only. The menu owns B/Back routing,
+//! focus stack restoration, explicit review, and dispatch of system actions.
+
+use egui::text::LayoutJob;
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Id, Painter, Pos2, Rect, Stroke, Ui,
+    Vec2, pos2, vec2,
+};
+use i18n::t;
+use ui::{icons, widgets as w};
+
+use super::super::focus::{Focus, Place, Scroller};
+use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
+use super::super::system::power::PowerAction;
+use super::primitives::{self, SpButtonKind};
+
+
+/// Modal row button height (`46px * s`, floored at `44px`).
+pub(crate) fn modal_button_height(scale: f32) -> f32 {
+    (46.0 * primitives::sanitize_scale(scale)).max(44.0)
+}
+
+// ---------------------------------------------------------------------------
+// Shared paint helpers
+// ---------------------------------------------------------------------------
+
+fn menu_id(key: &str) -> Id {
+    Id::unique(("bp-menu", key))
+}
+
+fn power_row_id(action: PowerAction) -> Id {
+    menu_id(match action {
+        PowerAction::Lock => "sys-lock",
+        PowerAction::Sleep => "sys-sleep",
+        PowerAction::Restart => "sys-restart",
+        PowerAction::ShutDown => "sys-shut-down",
+    })
+}
+
+/// Centered card rect of `width`x`height` logical px inside `screen`,
+/// clamped to a `16px * s` safe margin on every side.
+fn centered_card(screen: Rect, width: f32, height: f32, s: f32) -> Rect {
+    let max_w = (screen.width() - 32.0 * s).max(1.0);
+    let max_h = (screen.height() - 32.0 * s).max(1.0);
+    Rect::from_center_size(
+        screen.center(),
+        vec2(width.min(max_w).max(1.0), height.min(max_h).max(1.0)),
+    )
+}
+
+/// Paint wrapped text bounded to `max_rows` lines; returns occupied rect.
+fn paint_wrapped(
+    p: &Painter,
+    pos: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+    max_rows: usize,
+) -> Rect {
+    if text.is_empty() {
+        return Rect::from_min_size(pos, Vec2::ZERO);
+    }
+    let mut job = LayoutJob::simple(text.to_owned(), font, color, max_width.max(1.0));
+    job.wrap.max_rows = max_rows.max(1);
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    let rect = Rect::from_min_size(pos, galley.size());
+    p.galley(pos, galley, color);
+    rect
+}
+
+/// Measure wrapped text height without painting (layout estimation).
+fn wrapped_height(p: &Painter, text: &str, font: FontId, max_width: f32, max_rows: usize) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let mut job = LayoutJob::simple(text.to_owned(), font, Color32::WHITE, max_width.max(1.0));
+    job.wrap.max_rows = max_rows.max(1);
+    job.wrap.overflow_character = Some('…');
+    p.layout_job(job).size().y
+}
+
+/// Single-line text vertically centered at `cy`, left-aligned at `x`.
+fn paint_line(p: &Painter, x: f32, cy: f32, text: &str, font: FontId, color: Color32, max_w: f32) {
+    if text.is_empty() {
+        return;
+    }
+    let mut job = LayoutJob::simple(text.to_owned(), font, color, max_w.max(1.0));
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    let pos = Align2::LEFT_CENTER
+        .anchor_size(pos2(x, cy), galley.size())
+        .min;
+    p.galley(pos, galley, color);
+}
+
+/// Apply stick scrolling to `scroll` and return the clamped paint offset.
+fn scroll_offset(scroll: &mut Scroller, stick_delta: f32, content_h: f32, viewport_h: f32) -> f32 {
+    let max_scroll = (content_h - viewport_h).max(0.0);
+    if stick_delta.is_finite() {
+        scroll.target = (scroll.target + stick_delta).clamp(0.0, max_scroll);
+    }
+    if !scroll.pos.is_finite() {
+        scroll.pos = 0.0;
+    }
+    if !scroll.target.is_finite() {
+        scroll.target = scroll.pos;
+    }
+    scroll.pos = scroll.target.clamp(0.0, max_scroll);
+    scroll.pos
+}
+
+// ---------------------------------------------------------------------------
+// 2. SteamOS Power & SystemPower modals (`mod 6276 BasicContextMenuModal`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PowerModalItemAction {
+    ConfirmSystem(PowerAction),
+    SwitchToDesktop,
+    ToggleFullscreen,
+    ChangeAccount,
+    QuitAurora,
+    OpenSystemPower,
+    ReturnToGame,
+    Back,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PowerModalRowSpec {
+    pub id: Id,
+    pub icon: &'static str,
+    pub label: String,
+    pub trailing_value: Option<&'static str>,
+    pub danger: bool,
+    pub divider_after: bool,
+    pub action: PowerModalItemAction,
+}
+
+/// Read-only view-model for the 1:1 SteamOS `Power` modal (`menu.rs`).
+#[derive(Clone, Debug)]
+pub(crate) struct PowerModalModel {
+    pub in_game: bool,
+    pub fullscreen: bool,
+    pub power_supported: bool,
+    pub sleep_available: bool,
+    pub shutdown_available: bool,
+    pub restart_available: bool,
+    pub show_system_power_entry: bool,
+    pub status_notes: Vec<String>,
+}
+
+/// Build the official SteamOS `Power` modal rows in exact empirical order:
+/// `[Sleep, Shut Down, Restart | Switch to Desktop, Change Account,
+/// Quit Aurora, System power*, Back]`. `Back` is always last and is the
+/// safe default focus, so an accidental confirm press can never trigger a
+/// destructive action. In-game the session group collapses to
+/// `[Return to game, Back]`.
+pub(crate) fn build_power_modal_rows(model: &PowerModalModel) -> Vec<PowerModalRowSpec> {
+    let mut rows = Vec::new();
+    if model.in_game {
+        rows.push(PowerModalRowSpec {
+            id: menu_id("leave"),
+            icon: icons::PLAY,
+            label: t!("Return to game").to_owned(),
+            trailing_value: None,
+            danger: false,
+            divider_after: false,
+            action: PowerModalItemAction::ReturnToGame,
+        });
+        rows.push(PowerModalRowSpec {
+            id: menu_id("back"),
+            icon: icons::BACK,
+            label: t!("Back").to_owned(),
+            trailing_value: None,
+            danger: false,
+            divider_after: false,
+            action: PowerModalItemAction::Back,
+        });
+        return rows;
+    }
+
+    if model.power_supported {
+        let host: [(bool, PowerAction, &'static str, String, bool); 3] = [
+            (
+                model.sleep_available,
+                PowerAction::Sleep,
+                icons::CLOCK,
+                t!("Sleep").to_owned(),
+                false,
+            ),
+            (
+                model.shutdown_available,
+                PowerAction::ShutDown,
+                icons::POWER,
+                t!("Shut down").to_owned(),
+                true,
+            ),
+            (
+                model.restart_available,
+                PowerAction::Restart,
+                icons::REFRESH,
+                t!("Restart").to_owned(),
+                true,
+            ),
+        ];
+        let host_start = rows.len();
+        for (available, action, icon, label, danger) in host {
+            if available {
+                rows.push(PowerModalRowSpec {
+                    id: power_row_id(action),
+                    icon,
+                    label,
+                    trailing_value: None,
+                    danger,
+                    divider_after: false,
+                    action: PowerModalItemAction::ConfirmSystem(action),
+                });
+            }
+        }
+        if rows.len() > host_start {
+            if let Some(last) = rows.last_mut() {
+                last.divider_after = true;
+            }
+        }
+    }
+
+    rows.push(PowerModalRowSpec {
+        id: menu_id("leave"),
+        icon: icons::DESKTOP,
+        label: t!("Switch to Desktop").to_owned(),
+        trailing_value: None,
+        danger: false,
+        divider_after: false,
+        action: PowerModalItemAction::SwitchToDesktop,
+    });
+    rows.push(PowerModalRowSpec {
+        id: menu_id("fullscreen"),
+        icon: icons::MONITOR,
+        label: t!("Fullscreen").to_owned(),
+        trailing_value: Some(if model.fullscreen { t!("On") } else { t!("Off") }),
+        danger: false,
+        divider_after: false,
+        action: PowerModalItemAction::ToggleFullscreen,
+    });
+    rows.push(PowerModalRowSpec {
+        id: menu_id("signout"),
+        icon: icons::SIGN_OUT,
+        label: t!("Change Account").to_owned(),
+        trailing_value: None,
+        danger: false,
+        divider_after: false,
+        action: PowerModalItemAction::ChangeAccount,
+    });
+    rows.push(PowerModalRowSpec {
+        id: menu_id("quit"),
+        icon: icons::POWER,
+        label: t!("Quit Aurora").to_owned(),
+        trailing_value: None,
+        danger: true,
+        divider_after: false,
+        action: PowerModalItemAction::QuitAurora,
+    });
+    if model.power_supported && model.show_system_power_entry {
+        rows.push(PowerModalRowSpec {
+            id: menu_id("system"),
+            icon: icons::POWER,
+            label: t!("System power").to_owned(),
+            trailing_value: None,
+            danger: false,
+            divider_after: false,
+            action: PowerModalItemAction::OpenSystemPower,
+        });
+    }
+    rows.push(PowerModalRowSpec {
+        id: menu_id("back"),
+        icon: icons::BACK,
+        label: t!("Back").to_owned(),
+        trailing_value: None,
+        danger: false,
+        divider_after: false,
+        action: PowerModalItemAction::Back,
+    });
+    rows
+}
+
+/// Paint one flat `BasicContextMenuModal` row; returns `true` when activated.
+#[allow(clippy::too_many_arguments)]
+fn paint_power_row(
+    ui: &Ui,
+    focus: &mut Focus,
+    clip: Rect,
+    rect: Rect,
+    row: &PowerModalRowSpec,
+    trailing_caret: bool,
+    active: bool,
+    s: f32,
+) -> bool {
+    let hit = focus.item(ui, row.id, rect, clip, Place::Page);
+    if hit.focused {
+        focus.hide_ring();
+    }
+    if let Some(resp) = &hit.response {
+        resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter().with_clip_rect(clip);
+    if hit.focused {
+        let bg = if row.danger {
+            SpPalette::DESTRUCTIVE_RED
+        } else {
+            SpPalette::FOCUS_BG
+        };
+        p.rect_filled(rect, CornerRadius::ZERO, bg);
+    } else if hit.glow > 0.01 {
+        p.rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            SpPalette::GREYNEUTRAL_7.gamma_multiply(hit.glow.clamp(0.0, 1.0)),
+        );
+    }
+    let ink = if hit.focused {
+        if row.danger {
+            SpPalette::HIGH_EMPHASIS
+        } else {
+            SpPalette::FOCUS_INK
+        }
+    } else if row.danger {
+        SpPalette::DESTRUCTIVE_RED
+    } else {
+        SpPalette::FIELD_LABEL
+    };
+    let pad_x = 16.0 * s;
+    let cy = rect.center().y;
+    p.text(
+        pos2(rect.left() + pad_x + 8.0 * s, cy),
+        Align2::CENTER_CENTER,
+        row.icon,
+        w::font(16.0 * s),
+        ink,
+    );
+    let trailing_w = if let Some(value) = row.trailing_value {
+        let font = w::font(SpTypography::ACTIVITY_META * s);
+        let width = p.layout_no_wrap(value.to_owned(), font.clone(), ink).size().x;
+        p.text(
+            pos2(rect.right() - pad_x, cy), Align2::RIGHT_CENTER, value, font, ink,
+        );
+        width + 10.0 * s
+    } else if trailing_caret {
+        p.text(
+            pos2(rect.right() - pad_x, cy), Align2::RIGHT_CENTER, icons::CARET_RIGHT,
+            w::font(14.0 * s), ink,
+        );
+        22.0 * s
+    } else {
+        0.0
+    };
+    paint_line(
+        &p,
+        rect.left() + pad_x + 26.0 * s,
+        cy,
+        &row.label,
+        w::font(SpTypography::FIELD_LABEL * s),
+        ink,
+        (rect.width() - pad_x * 2.0 - 26.0 * s - trailing_w).max(1.0),
+    );
+    if row.divider_after {
+        primitives::sp_gradient_divider(
+            &p,
+            Rect::from_min_size(
+                pos2(rect.left() + pad_x, rect.bottom() - 1.0 * s),
+                vec2((rect.width() - pad_x * 2.0).max(1.0), 1.0 * s),
+            ),
+            SpPalette::FIELD_SEPARATOR,
+        );
+    }
+    active && hit.activated
+}
+
+/// Shared centered context-menu card painter for Power / SystemPower:
+/// `280px..=440px` wide, `#23262e` card via `sp_modal_shell`, `18px`
+/// medium `#dcdedf` header, status notes, then flat rows. The caller has
+/// already begun `focus` for this frame; `default_id` is guaranteed as the
+/// safe default focus before returning.
+#[allow(clippy::too_many_arguments)]
+fn draw_context_menu_modal(
+    ui: &mut Ui,
+    focus: &mut Focus,
+    scroll: &mut Scroller,
+    screen: Rect,
+    scale: f32,
+    extent: f32,
+    stick_delta: f32,
+    active: bool,
+    title: &str,
+    notes: &[String],
+    rows: &[PowerModalRowSpec],
+    default_id: Id,
+) -> (Option<PowerModalItemAction>, bool) {
+    let s = primitives::sanitize_scale(scale);
+    if !primitives::rect_is_finite(screen) || rows.is_empty() {
+        return (None, false);
+    }
+    let row_h = modal_button_height(s);
+    let header_h = 52.0 * s;
+    let pad_y = 8.0 * s;
+    let note_font = w::font(SpTypography::ACTIVITY_META * s);
+    let card_w = (400.0 * s).clamp(
+        (SpMetrics::CONTEXT_MENU_MIN_WIDTH * s).min(screen.width()),
+        (440.0 * s).min(screen.width()),
+    );
+    let note_w = (card_w - 32.0 * s).max(1.0);
+    let notes_h: f32 = notes
+        .iter()
+        .map(|n| wrapped_height(ui.painter(), n, note_font.clone(), note_w, 4) + 8.0 * s)
+        .sum();
+    let content_h = pad_y * 2.0 + notes_h + rows.len() as f32 * row_h;
+    let card_h = header_h + content_h;
+    let card = centered_card(screen, card_w, card_h, s);
+
+    let chrome = primitives::sp_modal_shell(ui, screen, card, extent, None, s);
+    let p = ui.painter().with_clip_rect(screen);
+    paint_line(
+        &p,
+        card.left() + 16.0 * s,
+        card.top() + header_h * 0.5,
+        title,
+        w::font_medium(18.0 * s),
+        SpPalette::FIELD_LABEL,
+        (card.width() - 32.0 * s).max(1.0),
+    );
+    p.line_segment(
+        [
+            pos2(card.left(), card.top() + header_h),
+            pos2(card.right(), card.top() + header_h),
+        ],
+        Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+    );
+
+    let viewport = Rect::from_min_max(pos2(card.left(), card.top() + header_h), card.max);
+    let clip = viewport.intersect(screen);
+    let offset = scroll_offset(scroll, stick_delta, content_h, viewport.height());
+    let mut y = viewport.top() - offset + pad_y;
+    for note in notes {
+        let rect = paint_wrapped(
+            &p,
+            pos2(card.left() + 16.0 * s, y),
+            note,
+            note_font.clone(),
+            SpPalette::GREYNEUTRAL_12,
+            note_w,
+            4,
+        );
+        y += rect.height() + 8.0 * s;
+    }
+    let mut action = None;
+    for row in rows {
+        let rect = Rect::from_min_size(pos2(card.left(), y), vec2(card.width(), row_h));
+        let caret = row.action == PowerModalItemAction::OpenSystemPower;
+        if paint_power_row(ui, focus, clip, rect, row, caret, active, s) {
+            action = Some(row.action.clone());
+        }
+        y += row_h;
+    }
+    focus.end(&[default_id], default_id);
+    let dismissed = active && chrome.dismissed_outside;
+    (if dismissed { None } else { action }, dismissed)
+}
+
+/// Render the centered SteamOS `Power` modal (`BasicContextMenuModal`).
+/// Returns `(Option<PowerModalItemAction>, dismissed_outside)`. Default
+/// focus is strictly `Back` (`menu_id("back")`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_power_modal(
+    ui: &mut Ui,
+    focus: &mut Focus,
+    scroll: &mut Scroller,
+    screen: Rect,
+    scale: f32,
+    extent: f32,
+    stick_delta: f32,
+    active: bool,
+    model: &PowerModalModel,
+) -> (Option<PowerModalItemAction>, bool) {
+    let rows = build_power_modal_rows(model);
+    draw_context_menu_modal(
+        ui,
+        focus,
+        scroll,
+        screen,
+        scale,
+        extent,
+        stick_delta,
+        active,
+        t!("Power"),
+        &model.status_notes,
+        &rows,
+        menu_id("back"),
+    )
+}
+
+/// Read-only model for `View::SystemPower` diagnostic/action modal.
+#[derive(Clone, Debug)]
+pub(crate) struct SystemPowerModalModel {
+    pub available_actions: Vec<(Id, &'static str, String, bool, PowerAction)>,
+    pub pending_focus_id: Option<Id>,
+    pub notes: Vec<String>,
+}
+
+/// Render `View::SystemPower` modal. Returns
+/// `(Option<PowerModalItemAction>, dismissed_outside)`. `Back` is listed
+/// first and default-focused; available host actions follow in caller order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_system_power_modal(
+    ui: &mut Ui,
+    focus: &mut Focus,
+    scroll: &mut Scroller,
+    screen: Rect,
+    scale: f32,
+    extent: f32,
+    stick_delta: f32,
+    active: bool,
+    model: &SystemPowerModalModel,
+) -> (Option<PowerModalItemAction>, bool) {
+    let mut rows = vec![PowerModalRowSpec {
+        id: menu_id("back"),
+        icon: icons::BACK,
+        label: t!("Back").to_owned(),
+        trailing_value: None,
+        danger: false,
+        divider_after: false,
+        action: PowerModalItemAction::Back,
+    }];
+    for (id, icon, label, danger, action) in &model.available_actions {
+        rows.push(PowerModalRowSpec {
+            id: *id,
+            icon,
+            label: label.clone(),
+            trailing_value: None,
+            danger: *danger,
+            divider_after: false,
+            action: PowerModalItemAction::ConfirmSystem(*action),
+        });
+    }
+    let default_id = model.pending_focus_id.unwrap_or_else(|| menu_id("back"));
+    draw_context_menu_modal(
+        ui,
+        focus,
+        scroll,
+        screen,
+        scale,
+        extent,
+        stick_delta,
+        active,
+        t!("System power"),
+        &model.notes,
+        &rows,
+        default_id,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 3. Standard SteamOS confirmation modal (`mod 2053`, 660px, default-Cancel)
+// ---------------------------------------------------------------------------
+
+/// Specification for any standard SteamOS confirmation dialog
+/// (`ConfirmStop`, `ConfirmLeave`, `ConfirmQuit`, `ConfirmSignOut`,
+/// `ConfirmSystem`, `ConfirmUninstall`, `StoreHandoff`, `SdEject`,
+/// `WifiForget`).
+#[derive(Clone, Debug)]
+pub(crate) struct SpConfirmModalSpec {
+    pub title: String,
+    pub body_lines: Vec<String>,
+    pub warning_callout: Option<String>,
+    pub cancel_id: Id,
+    pub cancel_label: String,
+    pub confirm_id: Id,
+    pub confirm_icon: Option<&'static str>,
+    pub confirm_label: String,
+    pub destructive: bool,
+}
+
+/// Outcome returned by [`draw_confirm_modal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpConfirmOutcome {
+    pub cancel_activated: bool,
+    pub confirm_activated: bool,
+    pub confirm_clicked_primary: bool,
+    pub confirm_focused: bool,
+    pub dismissed_outside: bool,
+}
+
+impl SpConfirmOutcome {
+    fn dismissed(dismissed_outside: bool) -> Self {
+        Self {
+            cancel_activated: false,
+            confirm_activated: false,
+            confirm_clicked_primary: false,
+            confirm_focused: false,
+            dismissed_outside,
+        }
+    }
+}
+
+/// Bottom Cancel/Confirm button pair shared by the `mod 2053` dialogs.
+/// Cancel is registered first and guaranteed as the default focus;
+/// destructive confirms use `SpButtonKind::Danger` (`#de3618` on focus).
+#[allow(clippy::too_many_arguments)]
+fn paint_cancel_confirm_pair(
+    ui: &Ui,
+    focus: &mut Focus,
+    clip: Rect,
+    area: Rect,
+    cancel_id: Id,
+    cancel_label: &str,
+    confirm_id: Id,
+    confirm_icon: Option<&'static str>,
+    confirm_label: &str,
+    destructive: bool,
+    active: bool,
+    s: f32,
+) -> SpConfirmOutcome {
+    let gap = 12.0 * s;
+    let btn_w = ((area.width() - gap) * 0.5).max(1.0);
+    let cancel_rect = Rect::from_min_size(area.min, vec2(btn_w, area.height()));
+    let confirm_rect = Rect::from_min_size(
+        pos2(area.left() + btn_w + gap, area.top()),
+        vec2(btn_w, area.height()),
+    );
+    let cancel_hit = primitives::sp_button(
+        ui,
+        focus,
+        cancel_id,
+        cancel_rect,
+        clip,
+        None,
+        cancel_label,
+        SpButtonKind::Neutral,
+        None,
+        s,
+    );
+    let confirm_kind = if destructive {
+        SpButtonKind::Danger
+    } else {
+        SpButtonKind::Neutral
+    };
+    let confirm_hit = primitives::sp_button(
+        ui,
+        focus,
+        confirm_id,
+        confirm_rect,
+        clip,
+        confirm_icon,
+        confirm_label,
+        confirm_kind,
+        None,
+        s,
+    );
+    focus.end(&[cancel_id], cancel_id);
+    let cancelled = active && cancel_hit.activated;
+    let confirm_activated = active && !cancelled && confirm_hit.activated;
+    SpConfirmOutcome {
+        cancel_activated: cancelled,
+        confirm_activated,
+        confirm_clicked_primary: confirm_activated
+            && confirm_hit.response.as_ref().is_some_and(|r| r.clicked()),
+        confirm_focused: confirm_hit.focused,
+        dismissed_outside: false,
+    }
+}
+
+/// Render a 1:1 `mod 2053` `660px` `#0e141b` + `2px #23262e` confirmation
+/// modal with `sp_warning_callout` and `sp_button` (`Cancel` strictly
+/// first & default-focused). The caller has already begun `focus`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_confirm_modal(
+    ui: &mut Ui,
+    focus: &mut Focus,
+    scroll: &mut Scroller,
+    screen: Rect,
+    scale: f32,
+    extent: f32,
+    stick_delta: f32,
+    active: bool,
+    spec: &SpConfirmModalSpec,
+) -> SpConfirmOutcome {
+    let s = primitives::sanitize_scale(scale);
+    if !primitives::rect_is_finite(screen) {
+        return SpConfirmOutcome::dismissed(false);
+    }
+    let pad = 24.0 * s;
+    let card_w = (660.0 * s).min((screen.width() - 32.0 * s).max(1.0));
+    let inner_w = (card_w - pad * 2.0).max(1.0);
+    let title_h = 30.0 * s;
+    let body_font = w::font(SpTypography::FIELD_LABEL * s);
+    let body_h: f32 = spec
+        .body_lines
+        .iter()
+        .map(|line| wrapped_height(ui.painter(), line, body_font.clone(), inner_w, 4) + 6.0 * s)
+        .sum();
+    let warning_h = if spec.warning_callout.is_some() {
+        64.0 * s
+    } else {
+        0.0
+    };
+    let btn_h = modal_button_height(s).max(48.0 * s);
+    let content_h = pad + title_h + 12.0 * s + body_h + warning_h + 20.0 * s + btn_h + pad;
+    let card = centered_card(screen, card_w, content_h, s);
+
+    let chrome = primitives::sp_modal_dialog_shell(ui, screen, card, extent, s);
+    let clip = card.intersect(screen);
+    let offset = scroll_offset(scroll, stick_delta, content_h, card.height());
+    let p = ui.painter().with_clip_rect(clip);
+    let mut y = card.top() - offset + pad;
+
+    // Uppercase 1px-tracked `.DialogHeader` title (`#ffffff`).
+    let upper = spec.title.to_uppercase();
+    let mut job = LayoutJob::default();
+    job.append(
+        &upper,
+        0.0,
+        egui::text::TextFormat {
+            font_id: w::font_bold(SpTypography::PAGE_TITLE * s),
+            extra_letter_spacing: 1.0 * s,
+            color: SpPalette::HIGH_EMPHASIS,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = inner_w;
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    p.galley(pos2(card.left() + pad, y), galley, SpPalette::HIGH_EMPHASIS);
+    y += title_h + 12.0 * s;
+
+    for line in &spec.body_lines {
+        let rect = paint_wrapped(
+            &p,
+            pos2(card.left() + pad, y),
+            line,
+            body_font.clone(),
+            SpPalette::FIELD_LABEL,
+            inner_w,
+            4,
+        );
+        y += rect.height() + 6.0 * s;
+    }
+    if let Some(warning) = &spec.warning_callout {
+        let rect = Rect::from_min_size(
+            pos2(card.left() + pad, y + 4.0 * s),
+            vec2(inner_w, 56.0 * s),
+        );
+        primitives::sp_warning_callout(&p, rect, warning, spec.destructive, s);
+        y += warning_h;
+    }
+    y += 20.0 * s;
+    let buttons = Rect::from_min_size(pos2(card.left() + pad, y), vec2(inner_w, btn_h));
+    let outcome = paint_cancel_confirm_pair(
+        ui,
+        focus,
+        clip,
+        buttons,
+        spec.cancel_id,
+        &spec.cancel_label,
+        spec.confirm_id,
+        spec.confirm_icon,
+        &spec.confirm_label,
+        spec.destructive,
+        active,
+        s,
+    );
+    if active && chrome.dismissed_outside {
+        // Dismissal is not an approval, even if the controller activated
+        // a focused confirm button in the same frame.
+        SpConfirmOutcome::dismissed(true)
+    } else {
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen() -> Rect {
+        Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))
+    }
+
+    fn flatten<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        if let egui::Shape::Vec(children) = shape {
+            for child in children {
+                flatten(child, out);
+            }
+        } else {
+            out.push(shape);
+        }
+    }
+
+    fn flat_shapes(out: &egui::FullOutput) -> Vec<&egui::Shape> {
+        let mut flat = Vec::new();
+        for clipped in &out.shapes {
+            flatten(&clipped.shape, &mut flat);
+        }
+        flat
+    }
+
+    fn assert_finite(shapes: &[&egui::Shape]) {
+        for shape in shapes {
+            match shape {
+                egui::Shape::Rect(r) => assert!(primitives::rect_is_finite(r.rect)),
+                egui::Shape::Circle(c) => {
+                    assert!(c.center.x.is_finite() && c.center.y.is_finite() && c.radius >= 0.0)
+                }
+                egui::Shape::Text(t) => assert!(t.pos.x.is_finite() && t.pos.y.is_finite()),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn power_modal_follows_official_steamos_order_and_defaults_to_safe_back() {
+        let model = PowerModalModel {
+            in_game: false,
+            fullscreen: true,
+            power_supported: true,
+            sleep_available: true,
+            shutdown_available: true,
+            restart_available: true,
+            show_system_power_entry: true,
+            status_notes: Vec::new(),
+        };
+        let rows = build_power_modal_rows(&model);
+        let actions: Vec<&PowerModalItemAction> = rows.iter().map(|r| &r.action).collect();
+        assert_eq!(
+            actions,
+            vec![
+                &PowerModalItemAction::ConfirmSystem(PowerAction::Sleep),
+                &PowerModalItemAction::ConfirmSystem(PowerAction::ShutDown),
+                &PowerModalItemAction::ConfirmSystem(PowerAction::Restart),
+                &PowerModalItemAction::SwitchToDesktop,
+                &PowerModalItemAction::ToggleFullscreen,
+                &PowerModalItemAction::ChangeAccount,
+                &PowerModalItemAction::QuitAurora,
+                &PowerModalItemAction::OpenSystemPower,
+                &PowerModalItemAction::Back,
+            ]
+        );
+        assert!(rows[2].divider_after, "divider after host power group");
+        assert!(rows[1].danger && rows[2].danger && rows[6].danger);
+        assert_eq!(rows.last().unwrap().id, menu_id("back"));
+
+        for fullscreen in [false, true] {
+            let rows = build_power_modal_rows(&PowerModalModel { fullscreen, ..model.clone() });
+            let toggles: Vec<_> = rows.iter()
+                .filter(|row| row.action == PowerModalItemAction::ToggleFullscreen)
+                .collect();
+            assert_eq!(toggles.len(), 1);
+            assert_eq!(toggles[0].id, menu_id("fullscreen"));
+            assert_eq!(toggles[0].label, t!("Fullscreen"));
+            assert_eq!(toggles[0].trailing_value, Some(if fullscreen { t!("On") } else { t!("Off") }));
+            assert!(!toggles[0].danger);
+        }
+
+        // Unavailable host actions are omitted; Back stays last/safe.
+        let sparse = PowerModalModel {
+            sleep_available: false,
+            shutdown_available: false,
+            restart_available: true,
+            show_system_power_entry: false,
+            ..model.clone()
+        };
+        let rows = build_power_modal_rows(&sparse);
+        assert_eq!(
+            rows.first().unwrap().action,
+            PowerModalItemAction::ConfirmSystem(PowerAction::Restart)
+        );
+        assert_eq!(rows.last().unwrap().action, PowerModalItemAction::Back);
+
+        // In-game collapses to Return to game + Back.
+        let in_game = PowerModalModel {
+            in_game: true,
+            ..model
+        };
+        let rows = build_power_modal_rows(&in_game);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].action, PowerModalItemAction::ReturnToGame);
+        assert_eq!(rows[1].action, PowerModalItemAction::Back);
+
+        // Headless render defaults focus to Back.
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen()),
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, false);
+                let (action, dismissed) = draw_power_modal(
+                    ui,
+                    &mut focus,
+                    &mut scroll,
+                    screen(),
+                    1.0,
+                    1.0,
+                    0.0,
+                    true,
+                    &in_game,
+                );
+                assert!(action.is_none() && !dismissed);
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(focus.current, Some(menu_id("back")));
+        assert_finite(&flat_shapes(&out));
+    }
+
+    #[test]
+    fn confirm_modal_defaults_cancel_and_renders_660px_shell_with_download_warning() {
+        let spec = SpConfirmModalSpec {
+            title: "Quit Aurora?".to_owned(),
+            body_lines: vec!["A game is still running.".to_owned()],
+            warning_callout: Some("Download in progress".to_owned()),
+            cancel_id: Id::unique("test-cancel"),
+            cancel_label: "Cancel".to_owned(),
+            confirm_id: Id::unique("test-confirm"),
+            confirm_icon: Some(icons::POWER),
+            confirm_label: "Quit Aurora".to_owned(),
+            destructive: true,
+        };
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut outcome = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen()),
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, false);
+                outcome = Some(draw_confirm_modal(
+                    ui,
+                    &mut focus,
+                    &mut scroll,
+                    screen(),
+                    1.0,
+                    1.0,
+                    0.0,
+                    true,
+                    &spec,
+                ));
+            },
+        );
+        out.textures_delta.clear();
+        let outcome = outcome.unwrap();
+        assert!(!outcome.cancel_activated && !outcome.confirm_activated);
+        assert_eq!(
+            focus.current,
+            Some(spec.cancel_id),
+            "Cancel default-focused"
+        );
+
+        let shapes = flat_shapes(&out);
+        assert_finite(&shapes);
+        let shell = shapes.iter().find_map(|shape| match shape {
+            egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_2 => Some(r.clone()),
+            _ => None,
+        });
+        let shell = shell.expect("660px #0e141b dialog shell painted");
+        assert!((shell.rect.width() - 660.0).abs() < 0.5);
+        // The canonical M4 shell emits its dark fill and the inside border
+        // as two primitives. Check the border at the same geometry.
+        assert!(shapes.iter().any(|shape| matches!(shape,
+            egui::Shape::Rect(r) if r.rect == shell.rect
+                && r.stroke.color == SpPalette::GREYNEUTRAL_6
+                && (r.stroke.width - 2.0).abs() < 0.01
+        )), "660px shell uses its separate 2px inside border");
+        assert!(
+            shapes.iter().any(|shape| matches!(
+                shape,
+                egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_5
+            )),
+            "warning callout painted"
+        );
+
+        // Destructive confirm paints #de3618 when focused.
+        focus.current = Some(spec.confirm_id);
+        let mut outcome2 = None;
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen()),
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, false);
+                outcome2 = Some(draw_confirm_modal(
+                    ui,
+                    &mut focus,
+                    &mut scroll,
+                    screen(),
+                    1.0,
+                    1.0,
+                    0.0,
+                    true,
+                    &spec,
+                ));
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(outcome2.unwrap().confirm_focused);
+        assert!(
+            flat_shapes(&out2).iter().any(|shape| matches!(
+                shape,
+                egui::Shape::Rect(r) if r.fill == SpPalette::DESTRUCTIVE_RED
+            )),
+            "destructive #de3618 focus fill"
+        );
+    }
+
+
+    fn restart_confirm_spec() -> SpConfirmModalSpec {
+        SpConfirmModalSpec {
+            title: "Restart?".into(),
+            body_lines: Vec::new(),
+            warning_callout: None,
+            cancel_id: Id::unique("safe-test-cancel"),
+            cancel_label: "Cancel".into(),
+            confirm_id: Id::unique("safe-test-restart"),
+            confirm_icon: None,
+            confirm_label: "Restart".into(),
+            destructive: true,
+        }
+    }
+
+    #[test]
+    fn focused_cancel_and_power_back_emit_only_safe_actions() {
+        let spec = restart_confirm_spec();
+        let model = SystemPowerModalModel {
+            available_actions: vec![(
+                power_row_id(PowerAction::Restart), icons::REFRESH, "Restart".into(),
+                true, PowerAction::Restart,
+            )],
+            pending_focus_id: None,
+            notes: Vec::new(),
+        };
+        for is_power in [false, true] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            for (press, active) in [(false, true), (true, false), (true, true)] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen()), ..Default::default() },
+                    |ui| {
+                        focus.begin(ui, None, press);
+                        if is_power {
+                            let (action, outside) = draw_system_power_modal(
+                                ui, &mut focus, &mut scroll, screen(), 1.0, 1.0, 0.0,
+                                active, &model,
+                            );
+                            assert_eq!(focus.current, Some(menu_id("back")));
+                            assert_eq!(action, (active && press).then_some(PowerModalItemAction::Back));
+                            assert!(!outside);
+                        } else {
+                            let outcome = draw_confirm_modal(
+                                ui, &mut focus, &mut scroll, screen(), 1.0, 1.0, 0.0,
+                                active, &spec,
+                            );
+                            assert_eq!(focus.current, Some(spec.cancel_id));
+                            assert_eq!(outcome.cancel_activated, active && press);
+                            assert!(!outcome.confirm_activated && !outcome.confirm_clicked_primary);
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn outside_release_beats_a_same_frame_destructive_confirm() {
+        let spec = restart_confirm_spec();
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let pos = pos2(40.0, 40.0);
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (events, outside) in [
+            (vec![], false),
+            (vec![egui::Event::PointerMoved(pos), pointer(true)], false),
+            (vec![pointer(false)], true),
+        ] {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen()), events, ..Default::default() },
+                |ui| {
+                    focus.current = Some(spec.confirm_id);
+                    focus.begin(ui, None, outside);
+                    let outcome = draw_confirm_modal(
+                        ui, &mut focus, &mut scroll, screen(), 1.0, 1.0, 0.0, true, &spec,
+                    );
+                    assert_eq!(outcome.dismissed_outside, outside);
+                    assert!(!outcome.cancel_activated && !outcome.confirm_activated);
+                    assert!(!outcome.confirm_clicked_primary);
+                },
+            );
+            out.textures_delta.clear();
+        }
+    }
+}

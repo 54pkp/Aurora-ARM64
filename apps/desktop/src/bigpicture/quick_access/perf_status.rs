@@ -1976,7 +1976,6 @@ impl Panel {
 
         let battery_text = format_battery_summary(&view.battery);
         let battery_eta_note = format_battery_eta_note(&view.battery);
-        let thermal_text = format_thermals_summary(&view.thermals);
         let display_text = format_display_summary(&view.display);
         let compositor_text = compositor_label(view.compositor);
         let scanout_text = format_scanout_summary(view.scanout);
@@ -1999,7 +1998,7 @@ impl Panel {
         if let Some(eta_note) = battery_eta_note {
             rows.note(&eta_note);
         }
-        status_row(rows, "perf-thermals", icons::FIRE, t!("Thermals"), &thermal_text, false);
+        render_thermals(rows, &view.thermals);
         status_row(rows, "perf-display", icons::MONITOR, t!("Display mode"), &display_text, false);
         status_row(rows, "perf-compositor", icons::STACK, t!("Compositor"), compositor_text, false);
         status_row(rows, "perf-scanout", icons::EYE, t!("Direct scanout"), &scanout_text, false);
@@ -2035,6 +2034,83 @@ impl Panel {
 
         if let Some(delay) = self.next_repaint_delay(now, demo, isolated, rows.active) {
             rows.ui.ctx().request_repaint_after(delay);
+        }
+    }
+}
+
+fn render_thermals(rows: &mut DrawerRows<'_>, thermals: &ThermalTelemetry) {
+    let thermal_status = format_thermals_summary(thermals);
+    if super::is_steam_skin(rows.ui.ctx()) {
+        // Keep the legacy focus identity and scrolling contract; a status row
+        // still never consumes activation to change telemetry or settings.
+        let rect = rows.next_rect(66.0);
+        let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
+        let hit = rows.focus.item(rows.ui, qa_id("perf-thermals"), rect, clip, rows.place);
+        if let Some(response) = hit.response {
+            let _ = response.on_hover_text(&thermal_status);
+        }
+        super::super::steam_ui::qam::performance::draw(
+            rows.ui,
+            rect,
+            rows.clip,
+            rows.s,
+            &super::super::steam_ui::qam::performance::PerformanceModel { thermal_status },
+        );
+    } else {
+        status_row(rows, "perf-thermals", icons::FIRE, t!("Thermals"), &thermal_status, false);
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn m4_performance_host_preserves_full_dual_thermal_values_and_focus() {
+    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use egui::{Id, Rangef, Rect, Shape};
+
+    fn painted(shape: &Shape, text: &str) -> bool {
+        match shape {
+            Shape::Text(glyphs) => !glyphs.galley.elided && glyphs.galley.job.text.contains(text),
+            Shape::Vec(shapes) => shapes.iter().any(|s| painted(s, text)),
+            _ => false,
+        }
+    }
+
+    for active_skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), active_skin));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let theme = ui::Theme::daylight();
+        let mut focus = Focus::default();
+        let id = qa_id("perf-thermals");
+        let status = ThermalTelemetry { cpu_tenths_c: Some(483), gpu_tenths_c: Some(524) };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.current = Some(id);
+            focus.begin(ui, None, true);
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: screen,
+                // The Steam rail reserves space while AuroraDefault uses a
+                // wider full drawer. Use their respective real row widths.
+                span: if active_skin == ActiveSkin::SteamGameMode {
+                    Rangef::new(390.0, 642.0)
+                } else {
+                    Rangef::new(130.0, 610.0)
+                },
+                y: 90.0, s: 1.0, active: true,
+                place: Place::Page, open_style: true,
+            };
+            render_thermals(&mut rows, &status);
+        });
+        // Consume textures before assertion so a useful diagnostic is not
+        // obscured by the vendor double-panic on an unconsumed frame.
+        out.textures_delta.clear();
+        assert!(ctx.read_response(id).is_some(), "read-only row remains navigable");
+        for value in [format_temp_tenths(483), format_temp_tenths(524)] {
+            assert!(
+                out.shapes.iter().any(|s| painted(&s.shape, &value)),
+                "thermal value must remain visible for {active_skin:?}: {value}"
+            );
         }
     }
 }

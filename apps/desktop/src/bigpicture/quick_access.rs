@@ -2042,6 +2042,32 @@ fn legacy_device_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &Frame<
     }
 }
 
+fn render_do_not_disturb(
+    rows: &mut DrawerRows<'_>,
+    palette: &SteamSkinPalette,
+    shared: &crate::builtin::settings::SharedFlags,
+) -> bool {
+    if is_steam_skin(rows.ui.ctx()) {
+        return super::steam_ui::qam::render_do_not_disturb(rows, shared);
+    }
+
+    // Preserve the AuroraDefault renderer, control ID and shared preference.
+    let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
+    if toggle_row(
+        rows,
+        false,
+        palette,
+        qa_id("quick-dnd"),
+        icons::BELL,
+        t!("Do Not Disturb"),
+        flags.do_not_disturb,
+    ) {
+        shared.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb = !flags.do_not_disturb;
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn system_rows(
     rows: &mut DrawerRows<'_>,
@@ -2056,17 +2082,7 @@ fn system_rows(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     legacy_device_rows(rows, bp, f, step);
     let shared = f.app.shared_flags();
-    let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
-    if toggle_row(
-        rows,
-        steam_skin,
-        palette,
-        qa_id("quick-dnd"),
-        icons::BELL,
-        t!("Do Not Disturb"),
-        flags.do_not_disturb,
-    ) {
-        shared.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb = !flags.do_not_disturb;
+    if render_do_not_disturb(rows, palette, &shared) {
         play_sound(bp, f, Cue::Confirm);
         f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
@@ -3278,6 +3294,52 @@ fn reduced_motion_qam_collapses_animation_without_skipping_focus_restoration() {
     assert_eq!(drawer.position(5.0, true), None);
     assert_eq!(drawer.sections[Section::System.index()].focus.current, Some(vol_id));
     assert_eq!(drawer.sections[Section::Performance.index()].focus.current, Some(perf_id));
+}
+
+
+#[cfg(test)]
+#[test]
+fn m4_qam_dnd_live_path_toggles_only_shared_flag_in_both_skins() {
+    use super::steam_skin_switch::ActiveSkin;
+    use crate::builtin::settings::{AppFlags, SharedFlags};
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+    for (skin, active, confirm, focused, old, toggled) in [
+        (ActiveSkin::SteamGameMode, true, true, true, false, true),
+        (ActiveSkin::SteamGameMode, true, true, true, true, true),
+        (ActiveSkin::SteamGameMode, false, true, true, false, false),
+        (ActiveSkin::SteamGameMode, true, false, true, false, false),
+        (ActiveSkin::SteamGameMode, true, true, false, false, false),
+        (ActiveSkin::AuroraDefault, true, true, true, false, true),
+        (ActiveSkin::AuroraDefault, true, true, true, true, true),
+    ] {
+        let shared: SharedFlags = std::sync::Arc::new(std::sync::Mutex::new(AppFlags {
+            close_to_tray: true,
+            toast_notifications: true,
+            do_not_disturb: old,
+            ..Default::default()
+        }));
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let theme = Theme::daylight();
+        let mut focus = Focus::default();
+        let mut changed = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.current = focused.then(|| qa_id("quick-dnd"));
+            focus.begin(ui, None, confirm);
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: screen,
+                span: Rangef::new(390.0, 745.0), y: 90.0, s: 1.0, active,
+                place: Place::Page, open_style: true,
+            };
+            changed = render_do_not_disturb(&mut rows, &palette, &shared);
+        });
+        out.textures_delta.clear();
+        let actual = shared.lock().unwrap();
+        assert_eq!(changed, toggled);
+        assert_eq!(actual.do_not_disturb, old ^ toggled);
+        assert!(actual.toast_notifications && actual.close_to_tray);
+    }
 }
 
 #[cfg(test)]

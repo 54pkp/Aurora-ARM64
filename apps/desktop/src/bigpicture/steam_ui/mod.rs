@@ -25,4 +25,6 @@ pub(crate) mod glyphs;
 pub(crate) mod home;
 pub(crate) mod library;
 pub(crate) mod main_menu;
+pub(crate) mod modals;
 pub(crate) mod primitives;
+pub(crate) mod qam;

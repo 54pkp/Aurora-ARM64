@@ -2,8 +2,7 @@
 
 use super::focus::{Dir, Focus, Hit, Place, Scroller, ease};
 use super::input::Press;
-use super::steam_skin::{SpMotion, SpPalette};
-use super::steam_skin_modals::{self, SteamModalPalette};
+use super::steam_skin::SpMotion;
 use super::steam_skin_switch::ActiveSkin;
 use super::steam_ui;
 use super::system::power::{
@@ -42,11 +41,13 @@ pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
     })
 }
 
+#[cfg(test)]
 fn steam_modal_button_height(s: f32) -> f32 {
     paint::row_height(46.0, s)
 }
 
-pub(super) fn steam_modal_card_rect(screen: Rect, s: f32, content_height: f32) -> Rect {
+#[cfg(test)]
+fn steam_modal_card_rect(screen: Rect, s: f32, content_height: f32) -> Rect {
     let margin = 24.0 * s;
     let max_w = (screen.width() - margin * 2.0).max(240.0);
     let card_w = (460.0 * s).min(max_w);
@@ -1382,158 +1383,11 @@ fn map_main_menu_target(
     }
 }
 
-struct SteamModalRows<'a> {
-    ui: &'a Ui,
-    focus: &'a mut Focus,
-    palette: &'a SteamModalPalette,
-    clip: Rect,
-    span: Rangef,
-    y: f32,
-    s: f32,
-    active: bool,
-}
-
-impl SteamModalRows<'_> {
-    fn next_rect(&mut self, height: f32) -> Rect {
-        self.next_rect_px(height * self.s)
-    }
-
-    fn next_rect_px(&mut self, height_px: f32) -> Rect {
-        let rect = Rect::from_min_size(pos2(self.span.min, self.y), vec2(self.span.span(), height_px));
-        self.y = rect.bottom() + 8.0 * self.s;
-        rect
-    }
-
-    fn heading(&mut self, label: &str) {
-        let rect = self.next_rect(32.0);
-        paint::line(
-            self.ui.painter(),
-            pos2(rect.left(), rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            w::font_bold(22.0 * self.s),
-            self.palette.header_text,
-            rect.width(),
-        );
-    }
-
-    fn note(&mut self, text: &str) {
-        let r = paint::wrapped(
-            self.ui.painter(),
-            pos2(self.span.min, self.y),
-            text,
-            w::font(15.0 * self.s),
-            self.palette.body_text,
-            self.span.span().max(40.0),
-            4,
-        );
-        self.y = r.bottom() + 12.0 * self.s;
-    }
-
-    fn warning_banner(&mut self, text: &str) {
-        let s = self.s;
-        let est_h = (52.0 * s).max(40.0);
-        let rect = Rect::from_min_size(pos2(self.span.min, self.y), vec2(self.span.span(), est_h));
-        steam_skin_modals::paint_download_warning_banner(self.ui.painter(), rect, text, s, self.palette);
-        self.y = rect.bottom() + 12.0 * s;
-    }
-
-    fn separator(&mut self) {
-        let rect = self.next_rect(12.0);
-        let inset_x = rect.width() * 0.12;
-        let h = (2.0 * self.s).max(1.0);
-        let div_rect = Rect::from_min_max(
-            pos2(rect.left() + inset_x, rect.center().y - h * 0.5),
-            pos2(rect.right() - inset_x, rect.center().y + h * 0.5),
-        );
-        steam_ui::primitives::sp_gradient_divider(
-            self.ui.painter(),
-            div_rect,
-            SpPalette::GREYNEUTRAL_8,
-        );
-    }
-
-    fn tile(&mut self, id: Id, rect: Rect, danger: bool) -> Hit {
-        let clip = if self.active { self.clip } else { Rect::NOTHING };
-        let hit = self.focus.item(self.ui, id, rect, clip, Place::Page);
-        let p = self.ui.painter();
-        let bg = if hit.focused {
-            self.palette.button_focused_fill
-        } else if hit.glow > 0.0 {
-            w::mix(self.palette.button_fill, SpPalette::GREYNEUTRAL_8, hit.glow)
-        } else {
-            self.palette.button_fill
-        };
-        let r = paint::radius(4.0 * self.s);
-        p.rect_filled(rect, r, bg);
-        if danger && !hit.focused {
-            let dot_r = 3.5 * self.s;
-            p.circle_filled(pos2(rect.left() + 14.0 * self.s, rect.center().y), dot_r, self.palette.destructive_accent);
-        }
-        hit
-    }
-
-    fn button_label(&self, rect: Rect, icon: &str, label: &str, value: &str, focused: bool, danger: bool) {
-        let s = self.s;
-        let p = self.ui.painter();
-        let fg = if focused {
-            self.palette.button_focused_text
-        } else if danger {
-            self.palette.destructive_accent
-        } else {
-            self.palette.button_text
-        };
-        let value_fg = if focused { self.palette.button_focused_text } else { self.palette.body_text };
-        let pad_x = if danger && !focused { 26.0 * s } else { 16.0 * s };
-        p.text(pos2(rect.left() + pad_x, rect.center().y), Align2::LEFT_CENTER, icon, w::font(18.0 * s), fg);
-        let value_w = if value.is_empty() {
-            0.0
-        } else {
-            paint::text_width(p, value, w::font_medium(15.0 * s)).min(rect.width() * 0.34)
-        };
-        let x = rect.left() + pad_x + 28.0 * s;
-        let max_w = (rect.right() - 16.0 * s - value_w - x).max(0.0);
-        paint::line(p, pos2(x, rect.center().y), Align2::LEFT_CENTER, label, w::font_semibold(16.5 * s), fg, max_w);
-        if !value.is_empty() {
-            paint::line(
-                p,
-                pos2(rect.right() - 16.0 * s, rect.center().y),
-                Align2::RIGHT_CENTER,
-                value,
-                w::font_medium(15.0 * s),
-                value_fg,
-                value_w,
-            );
-        }
-    }
-
-    fn button(&mut self, id: Id, icon: &str, label: &str, value: &str, danger: bool) -> bool {
-        let rect = self.next_rect_px(steam_modal_button_height(self.s));
-        let hit = self.tile(id, rect, danger);
-        self.button_label(rect, icon, label, value, hit.focused, danger);
-        hit.activated
-    }
-}
-
-fn estimated_steam_modal_height(view: View, s: f32, power: &PowerStatus, has_download: bool, in_game: bool) -> f32 {
-    match view {
-        View::Power => {
-            if in_game {
-                270.0 * s
-            } else if power.supported {
-                470.0 * s
-            } else {
-                400.0 * s
-            }
-        }
-        View::SystemPower => 440.0 * s,
-        _ => {
-            let base = 260.0 * s;
-            if has_download { base + 84.0 * s } else { base + 36.0 * s }
-        }
-    }
-}
-
+/// SteamGameMode modal wiring (M4-W6): painting lives in
+/// `steam_ui::modals`; this caller keeps the safety state machine
+/// (`Review`/`ready`, `capture_pad`, `gate_desktop_switch`, PowerMonitor)
+/// and maps painter outcomes back onto `MenuAction`. AuroraDefault never
+/// reaches this function.
 #[allow(clippy::too_many_arguments)]
 fn show_steam_modal(
     bp: &BigPicture,
@@ -1548,251 +1402,351 @@ fn show_steam_modal(
     ready: bool,
     power: &PowerStatus,
 ) -> Option<MenuAction> {
+    use steam_ui::modals::{
+        PowerModalItemAction, PowerModalModel, SpConfirmModalSpec, SystemPowerModalModel,
+    };
+
     let (s, now) = (f.s, f.now);
-    let palette = SteamModalPalette::steam_deck();
-    let est_h = estimated_steam_modal_height(menu.view, s, power, download.is_some(), bp.in_game());
-    let card_rect = steam_modal_card_rect(screen, s, est_h);
-
-    let p = ui.painter().with_clip_rect(screen);
-    steam_skin_modals::paint_modal_shell(&p, screen, card_rect, s, e, &palette);
-
-    // Backdrop sits behind the card; clicking outside the card steps back one layer.
-    let backdrop_resp = ui.interact(screen, Id::unique("bp-steam-modal-backdrop"), Sense::click());
-    let card_resp = ui.interact(card_rect, Id::unique("bp-steam-modal-card"), Sense::click());
-    let outside = backdrop_resp.clicked() && !card_resp.clicked() && !ui.rect_contains_pointer(card_rect);
-    if focused && outside && menu.dismiss_outside(now) {
-        ui.ctx().request_repaint();
-    }
-
-    let pad = 24.0 * s;
-    let viewport = card_rect.shrink2(vec2(pad, pad));
-    let body_clip = viewport.intersect(screen);
-    let body_ui = clipped_child(ui, viewport, body_clip);
-    let top = viewport.top() - menu.scroll.pos;
-
     ui.input(|i| menu.keyboard(now, &i.raw.events));
     let (dir, press) = menu.take_navigation(active);
     let previous = menu.focus.current;
     menu.focus.begin_drawer(ui, dir, press, |_| false, false);
-
-    let mut rows = SteamModalRows {
-        ui: &body_ui,
-        focus: &mut menu.focus,
-        palette: &palette,
-        clip: body_clip,
-        span: viewport.x_range(),
-        y: top,
-        s,
-        active,
-    };
-
-    let action = match menu.view {
-        View::Power => steam_power_modal_rows(&mut rows, bp.is_windowed(), bp.in_game(), power),
-        View::SystemPower => steam_system_power_modal_rows(&mut rows, power),
-        view => steam_confirm_modal_rows(
-            &mut rows,
-            f,
-            view,
-            download,
-            ready && dir.is_none(),
-            press.then_some(previous).flatten(),
-            power,
-        ),
-    };
-
-    let height = rows.y - top + 6.0 * s;
-    let default = menu.view.default_item();
-    menu.focus.end(&[default], default);
-    scroll_body(
-        &body_ui,
-        &menu.focus,
-        &mut menu.scroll,
-        viewport,
-        height,
-        std::mem::take(&mut menu.stick) * 44.0 * s,
-        active,
-    );
-    action
-}
-
-fn steam_power_modal_rows(rows: &mut SteamModalRows<'_>, windowed: bool, in_game: bool, power: &PowerStatus) -> Option<MenuAction> {
-    rows.heading(t!("Power"));
-    if in_game {
-        rows.note(t!("Session and desktop controls are available from the launcher after the game closes."));
-        if rows.button(menu_id("leave"), icons::PLAY, t!("Return to game"), "", false) {
-            return Some(MenuAction::Leave);
-        }
-        return rows.button(menu_id("back"), icons::BACK, t!("Back"), "", false).then_some(MenuAction::View(View::Main));
-    }
-    let mut action = None;
-    let fullscreen = if windowed { t!("Off") } else { t!("On") };
-    for (key, icon, label, danger, result) in [
-        ("leave", icons::DESKTOP, t!("Exit Big Picture"), false, MenuAction::View(View::ConfirmLeave { from_power: true })),
-        ("fullscreen", icons::MONITOR, t!("Fullscreen"), false, MenuAction::Fullscreen),
-        ("signout", icons::SIGN_OUT, t!("Sign out of account"), true, MenuAction::View(View::ConfirmSignOut)),
-    ] {
-        let value = if key == "fullscreen" { fullscreen } else { "" };
-        if rows.button(menu_id(key), icon, label, value, danger) {
-            action = Some(result);
-        }
-    }
-    if power.supported {
-        rows.separator();
-        if power.indeterminate.is_some() {
-            rows.note(t!(
-                "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
-            ));
-        } else if power.in_flight.is_some() {
-            rows.note(t!("The request may still be sent and complete even if you leave this page; do not send it again."));
-        }
-        if rows.button(menu_id("system"), icons::POWER, t!("System power"), icons::CARET_RIGHT, false) {
-            action = Some(MenuAction::View(View::SystemPower));
-        }
-    }
-    for (key, icon, label, danger, result) in [
-        ("quit", icons::POWER, t!("Quit Aurora"), true, MenuAction::View(View::ConfirmQuit)),
-        ("back", icons::BACK, t!("Back"), false, MenuAction::View(View::Main)),
-    ] {
-        if rows.button(menu_id(key), icon, label, "", danger) {
-            action = Some(result);
-        }
-    }
-    action
-}
-
-fn steam_system_power_modal_rows(rows: &mut SteamModalRows<'_>, power: &PowerStatus) -> Option<MenuAction> {
-    rows.heading(t!("System power"));
-    let mut action = None;
-    if rows.button(menu_id("back"), icons::BACK, t!("Back"), "", false) {
-        action = Some(MenuAction::Cancel);
-    }
-    if power.indeterminate.is_some() {
-        rows.note(t!(
-            "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
-        ));
-        return action;
-    }
-    if power.in_flight.is_some() {
-        rows.note(t!("Waiting for the system…"));
-        rows.note(t!("The request may still be sent and complete even if you leave this page; do not send it again."));
-        for kind in POWER_ACTIONS {
-            if rows.focus.current == Some(power_row_id(kind)) {
-                let rect = rows.next_rect(46.0);
-                let _ = rows.tile(power_row_id(kind), rect, false);
-            }
-        }
-        return action;
-    } else if power.loading || power.capabilities.is_none() {
-        rows.note(t!("Checking what system power actions are available…"));
+    let wheel = if active && ui.rect_contains_pointer(screen) {
+        ui.input(|i| i.smooth_scroll_delta.y)
     } else {
-        match power.outcome {
-            Some(PowerOutcome::Accepted(_)) => rows.note(t!("Request sent.")),
-            Some(PowerOutcome::Failed(_, failure)) => {
-                rows.note(&t!("The request was not completed: {reason}", reason = failure_reason(failure)));
-            }
-            Some(PowerOutcome::Unknown(_)) => rows.note(t!(
+        0.0
+    };
+    let stick_delta = std::mem::take(&mut menu.stick) * 44.0 * s - wheel;
+
+    // Host actions are only offered inline when the PowerMonitor snapshot
+    // is settled: never while loading, in flight, or indeterminate (a sent
+    // request whose outcome is unknown must not be repeatable).
+    let host_available = |action: PowerAction| {
+        power.supported
+            && !power.loading
+            && power.in_flight.is_none()
+            && power.indeterminate.is_none()
+            && power.capabilities.as_ref().is_some_and(|caps| {
+                effective_availability(action, caps.actions[action.index()]).is_available()
+            })
+    };
+    let power_notes = |in_game: bool| {
+        let mut notes = Vec::new();
+        if in_game {
+            notes.push(
+                t!("Session and desktop controls are available from the launcher after the game closes.")
+                    .to_owned(),
+            );
+        } else if power.indeterminate.is_some() {
+            notes.push(t!(
                 "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
-            )),
-            None => {}
+            ).to_owned());
+        } else if power.in_flight.is_some() {
+            notes.push(
+                t!("The request may still be sent and complete even if you leave this page; do not send it again.")
+                    .to_owned(),
+            );
+        } else if power.supported && (power.loading || power.capabilities.is_none()) {
+            notes.push(t!("Checking what system power actions are available…").to_owned());
         }
-    }
-    if power.loading {
-        return action;
-    }
-    let Some(capabilities) = &power.capabilities else { return action };
-    let values = POWER_ACTIONS.map(|kind| effective_availability(kind, capabilities.actions[kind.index()]));
-    let all_blocked_alike = values.first().copied().filter(|first| {
-        matches!(first, Availability::Blocked(_)) && values.iter().all(|value| value == first)
-    });
-    if let Some(Availability::Blocked(blocked)) = all_blocked_alike {
-        rows.note(blocked_reason(blocked));
-        return action;
-    }
-    for kind in POWER_ACTIONS {
-        if effective_availability(kind, capabilities.actions[kind.index()]).is_available()
-            && rows.button(power_row_id(kind), power_action_icon(kind), power_action_label(kind), "", matches!(kind, PowerAction::Restart | PowerAction::ShutDown))
-        {
-            action = Some(MenuAction::View(View::ConfirmSystem(kind)));
+        notes
+    };
+
+    let (action, dismissed_outside) = match menu.view {
+        View::Power => {
+            let model = PowerModalModel {
+                in_game: bp.in_game(),
+                fullscreen: !bp.is_windowed(),
+                power_supported: power.supported,
+                sleep_available: host_available(PowerAction::Sleep),
+                shutdown_available: host_available(PowerAction::ShutDown),
+                restart_available: host_available(PowerAction::Restart),
+                show_system_power_entry: power.supported,
+                status_notes: power_notes(bp.in_game()),
+            };
+            let (item, dismissed) = steam_ui::modals::draw_power_modal(
+                ui,
+                &mut menu.focus,
+                &mut menu.scroll,
+                screen,
+                s,
+                e,
+                stick_delta,
+                active,
+                &model,
+            );
+            let action = item.map(|item| match item {
+                // Direct host rows still pass through the ConfirmSystem
+                // review page; nothing executes from the Power modal.
+                PowerModalItemAction::ConfirmSystem(action) => {
+                    MenuAction::View(View::ConfirmSystem(action))
+                }
+                PowerModalItemAction::SwitchToDesktop => {
+                    MenuAction::View(View::ConfirmLeave { from_power: true })
+                }
+                PowerModalItemAction::ToggleFullscreen => MenuAction::Fullscreen,
+                PowerModalItemAction::ChangeAccount => MenuAction::View(View::ConfirmSignOut),
+                PowerModalItemAction::QuitAurora => MenuAction::View(View::ConfirmQuit),
+                PowerModalItemAction::OpenSystemPower => MenuAction::View(View::SystemPower),
+                PowerModalItemAction::ReturnToGame => MenuAction::Leave,
+                PowerModalItemAction::Back => MenuAction::View(View::Main),
+            });
+            (action, dismissed)
         }
-    }
-    for kind in POWER_ACTIONS {
-        if let Availability::Blocked(blocked) = effective_availability(kind, capabilities.actions[kind.index()]) {
-            rows.note(&t!("{action} isn't available: {reason}", action = power_action_label(kind), reason = blocked_reason(blocked)));
+        View::SystemPower => {
+            let mut notes = Vec::new();
+            let mut available_actions = Vec::new();
+            let mut pending_focus_id = None;
+            if power.indeterminate.is_some() {
+                notes.push(t!(
+                    "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
+                ).to_owned());
+            } else if let Some(in_flight) = power.in_flight {
+                notes.push(t!("Waiting for the system…").to_owned());
+                notes.push(
+                    t!("The request may still be sent and complete even if you leave this page; do not send it again.")
+                        .to_owned(),
+                );
+                // Keep focus parked on the pending row without offering it.
+                if menu.focus.current == Some(power_row_id(in_flight)) {
+                    pending_focus_id = Some(power_row_id(in_flight));
+                }
+            } else if power.loading || power.capabilities.is_none() {
+                notes.push(t!("Checking what system power actions are available…").to_owned());
+            } else {
+                match power.outcome {
+                    Some(PowerOutcome::Accepted(_)) => notes.push(t!("Request sent.").to_owned()),
+                    Some(PowerOutcome::Failed(_, failure)) => {
+                        notes.push(t!(
+                            "The request was not completed: {reason}",
+                            reason = failure_reason(failure)
+                        ));
+                    }
+                    Some(PowerOutcome::Unknown(_)) => notes.push(t!(
+                        "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
+                    ).to_owned()),
+                    None => {}
+                }
+                if let Some(capabilities) = &power.capabilities {
+                    let values = POWER_ACTIONS
+                        .map(|kind| effective_availability(kind, capabilities.actions[kind.index()]));
+                    let all_blocked_alike = values.first().copied().filter(|first| {
+                        matches!(first, Availability::Blocked(_))
+                            && values.iter().all(|value| value == first)
+                    });
+                    if let Some(Availability::Blocked(blocked)) = all_blocked_alike {
+                        notes.push(blocked_reason(blocked).to_owned());
+                    } else {
+                        for kind in POWER_ACTIONS {
+                            if effective_availability(kind, capabilities.actions[kind.index()])
+                                .is_available()
+                            {
+                                available_actions.push((
+                                    power_row_id(kind),
+                                    power_action_icon(kind),
+                                    power_action_label(kind).to_owned(),
+                                    matches!(kind, PowerAction::Restart | PowerAction::ShutDown),
+                                    kind,
+                                ));
+                            }
+                        }
+                        for kind in POWER_ACTIONS {
+                            if let Availability::Blocked(blocked) =
+                                effective_availability(kind, capabilities.actions[kind.index()])
+                            {
+                                notes.push(t!(
+                                    "{action} isn't available: {reason}",
+                                    action = power_action_label(kind),
+                                    reason = blocked_reason(blocked)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let model = SystemPowerModalModel {
+                available_actions,
+                pending_focus_id,
+                notes,
+            };
+            let (item, dismissed) = steam_ui::modals::draw_system_power_modal(
+                ui,
+                &mut menu.focus,
+                &mut menu.scroll,
+                screen,
+                s,
+                e,
+                stick_delta,
+                active,
+                &model,
+            );
+            let action = item.map(|item| match item {
+                PowerModalItemAction::ConfirmSystem(action) => {
+                    MenuAction::View(View::ConfirmSystem(action))
+                }
+                _ => MenuAction::Cancel,
+            });
+            (action, dismissed)
         }
+        view => {
+            let (title, label, icon, confirm_action) = match view {
+                View::ConfirmLeave { .. } => {
+                    (t!("Exit Big Picture?"), t!("Exit Big Picture"), icons::DESKTOP, MenuAction::Leave)
+                }
+                View::ConfirmQuit if download.is_none() => {
+                    (t!("Quit Aurora?"), t!("Quit Aurora"), icons::POWER, MenuAction::Quit)
+                }
+                View::ConfirmQuit => {
+                    (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit)
+                }
+                View::ConfirmStop(id) => {
+                    (t!("Stop game"), t!("Stop game"), icons::STOP, MenuAction::Stop(id))
+                }
+                View::ConfirmSignOut => {
+                    (t!("Sign out of account"), t!("Sign out"), icons::SIGN_OUT, MenuAction::SignOut)
+                }
+                View::ConfirmSystem(action) => (
+                    power_question(action),
+                    power_action_label(action),
+                    power_action_icon(action),
+                    MenuAction::System(action),
+                ),
+                _ => unreachable!(),
+            };
+            let mut body_lines: Vec<String> = Vec::new();
+            let mut warning_callout: Option<String> = None;
+            match (view, download) {
+                (View::ConfirmQuit, Some(id)) => {
+                    let game = game_name(&f.app.state, id);
+                    warning_callout = Some(t!(
+                        "{game} is still downloading. If you exit, it continues the next time you open Aurora.",
+                        game = game
+                    ));
+                }
+                (View::ConfirmStop(id), _) => body_lines.push(game_name(&f.app.state, id)),
+                (View::ConfirmSignOut, _) => {
+                    if !f.app.demo
+                        && let Some(who) = super::identity::current(&f.app.state)
+                    {
+                        body_lines.push(who);
+                        body_lines.push(
+                            t!("To switch accounts, sign out and choose another account on the sign-in screen.")
+                                .to_owned(),
+                        );
+                    }
+                    if download.is_some() {
+                        warning_callout =
+                            Some(t!("A download is in progress. It may be interrupted.").to_owned());
+                    }
+                }
+                (View::ConfirmSystem(action), _) => {
+                    body_lines.push(power_consequence(action).to_owned());
+                    if power.confirm_availability(action) == Some(Availability::Challenge) {
+                        body_lines
+                            .push(t!("The system may ask you to authorize this action.").to_owned());
+                    }
+                    if download.is_some() && action != PowerAction::Lock {
+                        warning_callout =
+                            Some(t!("A download is in progress. It may be interrupted.").to_owned());
+                    }
+                    if matches!(action, PowerAction::Restart | PowerAction::ShutDown)
+                        && f.app.state.playing.is_some()
+                    {
+                        body_lines.push(t!("A game is running. It will be closed.").to_owned());
+                    }
+                    if action == PowerAction::Sleep && f.app.state.playing.is_some() {
+                        body_lines.push(t!("A game is running. It will be suspended.").to_owned());
+                    }
+                }
+                _ => {}
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if view == View::ConfirmQuit {
+                body_lines.push(t!("Quitting Aurora may also end this game mode session.").to_owned());
+            }
+            let Some(confirm_id) = view.confirm_id() else {
+                return None;
+            };
+            let spec = SpConfirmModalSpec {
+                title: title.to_owned(),
+                body_lines,
+                warning_callout,
+                cancel_id: menu_id("cancel"),
+                cancel_label: t!("Cancel").to_owned(),
+                confirm_id,
+                confirm_icon: Some(icon),
+                confirm_label: label.to_owned(),
+                destructive: true,
+            };
+            let outcome = steam_ui::modals::draw_confirm_modal(
+                ui,
+                &mut menu.focus,
+                &mut menu.scroll,
+                screen,
+                s,
+                e,
+                stick_delta,
+                active,
+                &spec,
+            );
+            // Same deliberate-confirm gate as before: reviewed state, no
+            // direction move this frame, and either a primary click or a
+            // press that started on the confirm row.
+            let pressed = press.then_some(previous).flatten();
+            let action = steam_confirm_intent(
+                outcome, active, ready && dir.is_none(), pressed == Some(confirm_id), confirm_action,
+            );
+            (action, outcome.dismissed_outside)
+        }
+    };
+
+    if focused && dismissed_outside && menu.dismiss_outside(now) {
+        ui.ctx().request_repaint();
     }
     action
 }
 
-fn steam_confirm_modal_rows(
-    rows: &mut SteamModalRows<'_>,
-    f: &Frame<'_>,
-    view: View,
-    download: Option<AppId>,
-    ready: bool,
-    pressed: Option<Id>,
-    power: &PowerStatus,
+
+fn steam_confirm_intent(
+    outcome: steam_ui::modals::SpConfirmOutcome,
+    active: bool,
+    ready_without_move: bool,
+    pressed_on_confirm: bool,
+    intent: MenuAction,
 ) -> Option<MenuAction> {
-    let (title, label, icon, action) = match view {
-        View::ConfirmLeave { .. } => (t!("Exit Big Picture?"), t!("Exit Big Picture"), icons::DESKTOP, MenuAction::Leave),
-        View::ConfirmQuit if download.is_none() => (t!("Quit Aurora?"), t!("Quit Aurora"), icons::POWER, MenuAction::Quit),
-        View::ConfirmQuit => (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit),
-        View::ConfirmStop(id) => (t!("Stop game"), t!("Stop game"), icons::STOP, MenuAction::Stop(id)),
-        View::ConfirmSignOut => (t!("Sign out of account"), t!("Sign out"), icons::SIGN_OUT, MenuAction::SignOut),
-        View::ConfirmSystem(action) => {
-            (power_question(action), power_action_label(action), power_action_icon(action), MenuAction::System(action))
-        }
-        _ => unreachable!(),
+    if outcome.dismissed_outside || !active {
+        // Outside/back dismissal is owned by the caller, not a confirm intent.
+        None
+    } else if outcome.cancel_activated {
+        Some(MenuAction::Cancel)
+    } else {
+        (ready_without_move
+            && outcome.confirm_activated
+            && (outcome.confirm_clicked_primary || (pressed_on_confirm && outcome.confirm_focused)))
+            .then_some(intent)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m4_power_confirm_host_blocks_dismiss_unready_and_same_frame_move() {
+    use steam_ui::modals::SpConfirmOutcome;
+    let actual = || MenuAction::System(PowerAction::Restart);
+    let clicked = SpConfirmOutcome {
+        dismissed_outside: false, cancel_activated: false,
+        confirm_activated: true, confirm_clicked_primary: true, confirm_focused: true,
     };
-    rows.heading(title);
-    match (view, download) {
-        (View::ConfirmQuit, Some(id)) => {
-            let game = game_name(&f.app.state, id);
-            rows.warning_banner(&t!(
-                "{game} is still downloading. If you exit, it continues the next time you open Aurora.",
-                game = game
-            ));
-        }
-        (View::ConfirmStop(id), _) => rows.note(&game_name(&f.app.state, id)),
-        (View::ConfirmSignOut, _) => {
-            if !f.app.demo
-                && let Some(who) = super::identity::current(&f.app.state)
-            {
-                rows.note(&who);
-                rows.note(t!("To switch accounts, sign out and choose another account on the sign-in screen."));
-            }
-            if download.is_some() {
-                rows.warning_banner(t!("A download is in progress. It may be interrupted."));
-            }
-        }
-        (View::ConfirmSystem(action), _) => {
-            rows.note(power_consequence(action));
-            if power.confirm_availability(action) == Some(Availability::Challenge) {
-                rows.note(t!("The system may ask you to authorize this action."));
-            }
-            if download.is_some() && action != PowerAction::Lock {
-                rows.warning_banner(t!("A download is in progress. It may be interrupted."));
-            }
-            if matches!(action, PowerAction::Restart | PowerAction::ShutDown) && f.app.state.playing.is_some() {
-                rows.note(t!("A game is running. It will be closed."));
-            }
-            if action == PowerAction::Sleep && f.app.state.playing.is_some() {
-                rows.note(t!("A game is running. It will be suspended."));
-            }
-        }
-        _ => {}
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if view == View::ConfirmQuit {
-        rows.note(t!("Quitting Aurora may also end this game mode session."));
-    }
-    let cancel = rows.button(menu_id("cancel"), icons::BACK, t!("Cancel"), "", false);
-    let id = view.confirm_id()?;
-    let rect = rows.next_rect(46.0);
-    let hit = rows.tile(id, rect, true);
-    rows.button_label(rect, icon, label, "", hit.focused, true);
-    let tapped = hit.response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-    let confirm = ready && hit.activated && (tapped || pressed == Some(id));
-    if cancel { Some(MenuAction::Cancel) } else { confirm.then_some(action) }
+    assert!(matches!(steam_confirm_intent(clicked, false, true, true, actual()), None));
+    assert!(matches!(steam_confirm_intent(clicked, true, false, true, actual()), None));
+    let outside = SpConfirmOutcome { dismissed_outside: true, ..clicked };
+    assert!(matches!(steam_confirm_intent(outside, true, true, true, actual()), None));
+    let back = SpConfirmOutcome { cancel_activated: true, ..clicked };
+    assert!(matches!(steam_confirm_intent(back, true, true, true, actual()), Some(MenuAction::Cancel)));
+    let controller = SpConfirmOutcome { confirm_clicked_primary: false, ..clicked };
+    let lost_focus = SpConfirmOutcome { confirm_focused: false, ..controller };
+    assert!(matches!(steam_confirm_intent(lost_focus, true, true, true, actual()), None));
+    assert!(matches!(steam_confirm_intent(controller, true, true, false, actual()), None));
+    assert!(matches!(steam_confirm_intent(controller, true, true, true, actual()), Some(MenuAction::System(PowerAction::Restart))));
 }
 
 pub(super) fn clipped_child(ui: &mut Ui, bounds: Rect, clip: Rect) -> Ui {

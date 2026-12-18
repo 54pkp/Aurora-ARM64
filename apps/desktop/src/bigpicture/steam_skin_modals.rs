@@ -4,8 +4,9 @@
 //! white-inverted focused pill, `#1a9fff` accent, and `#d94126` destructive /
 //! download-warning indicators).
 
-use egui::text::LayoutJob;
-use egui::{Color32, CornerRadius, FontId, Painter, Rect, Stroke, StrokeKind, pos2};
+#[cfg(test)]
+use egui::{text::LayoutJob, FontId, pos2};
+use egui::{Color32, CornerRadius, Painter, Rect, Stroke, StrokeKind};
 
 use super::steam_skin::SpPalette;
 
@@ -30,6 +31,7 @@ fn corner_radius(r: f32) -> CornerRadius {
 }
 
 /// Paint wrapped text bounded to `max_rows` lines inside `max_width`.
+#[cfg(test)]
 fn paint_wrapped(
     painter: &Painter,
     pos: egui::Pos2,
@@ -172,7 +174,8 @@ pub(crate) fn steam_surface_theme(base: &ui::Theme) -> ui::Theme {
 
 /// Paint a download-aware warning banner inside a SteamOS modal card.
 /// Returns the bounding rect occupied by the banner.
-pub(crate) fn paint_download_warning_banner(
+#[cfg(test)]
+fn paint_download_warning_banner(
     painter: &Painter,
     rect: Rect,
     text: &str,
