@@ -4413,6 +4413,7 @@
 "Caps" = "Caps"
 "Line start" = "Начало строки"
 "Pinyin" = "Пиньинь"
+"Move cursor" = "Переместить курсор"
 "Cancel Pinyin" = "Отмена пиньиня"
 "Remove PIN" = "Удалить PIN-код"
 "Plugin uninstalled. Saved permissions cleared." = "Плагин удалён. Сохранённые разрешения очищены."

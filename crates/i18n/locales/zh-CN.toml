@@ -4274,6 +4274,7 @@
 "Caps" = "大写"
 "Line start" = "行首"
 "Pinyin" = "拼音"
+"Move cursor" = "移动光标"
 "Cancel Pinyin" = "取消拼音"
 "Remove PIN" = "移除 PIN 码"
 "Plugin uninstalled. Saved permissions cleared." = "插件已卸载，已保存的权限已清除。"

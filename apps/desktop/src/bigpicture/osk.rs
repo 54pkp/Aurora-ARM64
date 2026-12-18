@@ -10,6 +10,7 @@ use super::osk_prefs::{OskInputLanguage, OskPositionMode, OskPreferences, OskThe
 use super::paint;
 use super::steam_skin::SpOskPalette;
 use super::steam_skin_osk::{self, OskSkinColors};
+use super::steam_ui::{glyphs::SteamGlyph, osk as steam_osk};
 use egui::{Align2, Color32, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
@@ -235,6 +236,11 @@ fn ui_haptics_allowed(strength: client::pads::haptics::HapticUiStrength) -> bool
 }
 
 fn emit_osk_haptic(side: client::HapticSide, kind: client::TouchpadHaptic) {
+    // Virtual input tests must not queue an OS/hardware haptic, even when a
+    // controller happens to be attached to the build host.
+    #[cfg(test)]
+    let _ = (side, kind);
+    #[cfg(not(test))]
     if ui_haptics_allowed(client::pads::ergonomics().rumble.ui_haptics) {
         client::trigger_touchpad_haptic(side, kind);
     }
@@ -1798,6 +1804,18 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
     }
 }
 
+/// The Steam overlay can paint during its entrance but does not accept edits
+/// or arm a hold until its owning surface is visible. Keep the legacy skin's
+/// timing unchanged. This guard has no authority over any external editor.
+fn overlay_slide_progress(state: &mut OskState, ctx: &egui::Context, now: f64) -> f32 {
+    let opened_at = *state.opened_at.get_or_insert(now);
+    if is_reduced_motion(ctx, state) {
+        1.0
+    } else {
+        super::focus::ease(((now - opened_at) / 0.16).clamp(0.0, 1.0) as f32)
+    }
+}
+
 /// Draw the SteamOS-style translucent bottom overlay keyboard and return any emitted [`OverlayAction`].
 #[allow(clippy::too_many_arguments)]
 pub fn draw_overlay(
@@ -1814,6 +1832,25 @@ pub fn draw_overlay(
         return Vec::new();
     }
     state.sync_prefs(ui.ctx());
+    let steam_skin = is_steam_skin(ui.ctx());
+    if steam_skin && (!screen.min.x.is_finite() || !screen.min.y.is_finite()
+        || !screen.max.x.is_finite() || !screen.max.y.is_finite()
+        || !screen.is_positive())
+    {
+        state.discard_presses();
+        state.cancel_confirm();
+        return Vec::new();
+    }
+    let steam_progress = steam_skin.then(|| overlay_slide_progress(state, ui.ctx(), now));
+    let steam_metrics = steam_skin.then(|| overlay_metrics(screen, s, state));
+    let dock_top_before_input = steam_skin.then(|| dock_at_top(state, screen));
+    let armed = steam_progress.is_none_or(|progress| {
+        let panel_h = steam_metrics.expect("Steam metrics for Steam progress").0;
+        let top = if dock_top_before_input == Some(true) { screen.top() } else { screen.bottom() - panel_h };
+        let resting_panel = Rect::from_min_size(pos2(screen.left(), top), vec2(screen.width(), panel_h));
+        progress >= 1.0 && ui.is_enabled()
+            && resting_panel.intersect(screen).intersect(ui.clip_rect()).is_positive()
+    });
     // Consume any lingering physical arrow key events while the OSK is open
     // so they navigate the OSK and never leak to background widgets.
     ui.ctx().input_mut(|i| {
@@ -1838,6 +1875,11 @@ pub fn draw_overlay(
             _ => true,
         });
     });
+    if !armed {
+        input = OskInput::default();
+        state.discard_presses();
+        state.cancel_confirm();
+    }
     if input.toggle {
         super::nav_sound::play(super::nav_sound::Cue::Back, state.nav_sounds);
         state.reset_focus();
@@ -1894,19 +1936,13 @@ pub fn draw_overlay(
         None
     };
 
-    let (panel_h, key_h, master_h, gap, pad_y) = overlay_metrics(screen, s, state);
-    let opened_at = *state.opened_at.get_or_insert(now);
-    let reduced_motion = is_reduced_motion(ui.ctx(), state);
-    let progress = if reduced_motion {
-        1.0_f32
-    } else {
-        super::focus::ease(((now - opened_at) / 0.16).clamp(0.0, 1.0) as f32)
-    };
+    let (panel_h, key_h, master_h, gap, pad_y) = steam_metrics.unwrap_or_else(|| overlay_metrics(screen, s, state));
+    let progress = steam_progress.unwrap_or_else(|| overlay_slide_progress(state, ui.ctx(), now));
     if progress < 1.0 {
         ui.ctx().request_repaint();
     }
     let offset = panel_h * (1.0 - progress);
-    let dock_top = dock_at_top(state, screen);
+    let dock_top = dock_top_before_input.unwrap_or_else(|| dock_at_top(state, screen));
     let panel = if dock_top {
         Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + panel_h))
             .translate(vec2(0.0, -offset))
@@ -1924,9 +1960,12 @@ pub fn draw_overlay(
         .show(ui.ctx(), |panel_ui| {
             panel_ui.set_min_size(panel.size());
             panel_ui.set_clip_rect(screen);
+            if !armed {
+                panel_ui.disable();
+            }
             draw_panel(
                 state, panel_ui, t, s, screen, panel, dock_top, key_h, master_h, gap, pad_y,
-                now, go_label, input, shortcut,
+                now, go_label, input, shortcut, armed,
             )
         })
         .inner
@@ -1965,6 +2004,7 @@ fn draw_panel(
     go_label: &str,
     input: OskInput,
     mut shortcut: Option<OverlayAction>,
+    armed: bool,
 ) -> Vec<OverlayAction> {
     let grid_w = (panel.width() - (28.0 * s).clamp(16.0, 48.0))
         .min(1680.0 * s)
@@ -2082,18 +2122,37 @@ fn draw_panel(
         p.with_clip_rect(cells[0]).galley(pos2(x, cells[0].center().y - size.y * 0.5), galley, color);
         if raw.is_empty() {
             let guide = cells[1].union(cells[7]);
-            let draft_hint;
-            let hint = if state.local_draft {
-                draft_hint = t!(
-                    "Y Space    LB / RB Move cursor    X Backspace    B Cancel    R2 {action}",
-                    action = go_label
-                );
-                &draft_hint
+            if steam_skin {
+                let swap = super::input::swapped_ab();
+                let back_label = if state.local_draft { t!("Cancel") } else { t!("Hide") };
+                let go = state.local_draft.then_some(go_label);
+                if !steam_osk::paint_host_hints(&p, guide, &osk_colors, Some(steam_osk_family()), swap, go, back_label, s) {
+                    // The same mapping is required when vector hints don't
+                    // fit; never leave an obsolete B hint when A and B are swapped.
+                    let mut hint = format!(
+                        "Y {}    LB / RB {}    X {}    {} {}",
+                        t!("Space"), t!("Move cursor"), t!("Delete"), if swap { "A" } else { "B" }, back_label
+                    );
+                    if let Some(go) = go {
+                        hint.push_str(&format!("    R2 {go}"));
+                    }
+                    p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint,
+                        w::font((15.0 * s).clamp(10.0, 20.0)), osk_colors.key_secondary_text);
+                }
             } else {
-                t!("Y Space    LB / RB Move cursor    X Backspace    B Hide keyboard")
-            };
-            let hint_col = if steam_skin { osk_colors.key_secondary_text } else { t.text_dim };
-            p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint, w::font((17.0 * s).clamp(11.0, 22.0)), hint_col);
+                let draft_hint;
+                let hint = if state.local_draft {
+                    draft_hint = t!(
+                        "Y Space    LB / RB Move cursor    X Backspace    B Cancel    R2 {action}",
+                        action = go_label
+                    );
+                    &draft_hint
+                } else {
+                    t!("Y Space    LB / RB Move cursor    X Backspace    B Hide keyboard")
+                };
+                let hint_col = if steam_skin { osk_colors.key_secondary_text } else { t.text_dim };
+                p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint, w::font((17.0 * s).clamp(11.0, 22.0)), hint_col);
+            }
         } else {
             const SLOT_NUMS: [&str; 5] = ["1", "2", "3", "4", "5"];
             for i in 1..8 {
@@ -2403,6 +2462,13 @@ fn draw_panel(
         None,
         None,
     );
+
+    // Do not retain or dispatch a pointer/controller/trackpad event from an
+    // unarmed frame. Rendering above stays live for the opening animation.
+    if !armed {
+        state.focus.pause_frame();
+        return Vec::new();
+    }
 
     // Dual-trackpad projection: project touching fingers onto keys, trigger hover haptics on key transitions, paint hover & L/R reticles.
     let tp_paint = panel_ui.painter();
@@ -2954,6 +3020,24 @@ fn find_key_at(caps: &[RenderedCap], pos: Pos2) -> Option<&RenderedCap> {
 /// Active toggles and Pinyin candidate #1 (`CapStyle::ActiveModifier` / `CapStyle::Accent`)
 /// render on `#1A9FFF` (`key_accent`) and MUST use [`SpOskPalette::DARK_TEXT`] (`#0E141B`,
 /// `>= 6.8:1` WCAG AA) rather than white (`2.82:1`).
+// The overlay's existing controller legends are the generic Xbox-like
+// fallback, not an assertion about the connected hardware. A/B preference
+// is applied separately exactly once by the Steam painter.
+fn steam_osk_family() -> paint::GlyphFamily {
+    paint::GlyphFamily::from_controller_hint(true, false, None)
+}
+
+fn steam_osk_key_kind(style: CapStyle) -> steam_osk::SteamOskKeyKind {
+    use steam_osk::SteamOskKeyKind as Kind;
+    match style {
+        CapStyle::Char => Kind::Character,
+        CapStyle::Modifier | CapStyle::Utility => Kind::Modifier,
+        CapStyle::OneShotShift => Kind::OneShotShift,
+        CapStyle::ActiveModifier | CapStyle::Accent => Kind::ToggleOn,
+    }
+}
+
+#[cfg(test)]
 fn steam_key_cap_text_color(focused: bool, style: CapStyle, colors: &OskSkinColors) -> Color32 {
     if focused {
         colors.key_focus_text
@@ -2980,10 +3064,14 @@ fn paint_key_cap(
     style: CapStyle,
     now: f64,
 ) -> (bool, bool) {
-    let hit = state.focus.item(ui, id, rect, clip.intersect(ui.clip_rect()), Place::Page);
-    let ptr_down = ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on());
+    let steam_skin = is_steam_skin(ui.ctx());
+    let key_clip = clip.intersect(ui.clip_rect());
+    let visible_and_armed = !steam_skin || (ui.is_enabled() && rect.intersect(key_clip).is_positive());
+    let hit = state.focus.item(ui, id, rect, key_clip, Place::Page);
+    let activated = visible_and_armed && hit.activated;
+    let ptr_down = visible_and_armed && ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on());
     let reduced_motion = is_reduced_motion(ui.ctx(), state);
-    if hit.activated {
+    if activated {
         super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
         if !reduced_motion {
             state.key_pop = Some((id, now));
@@ -3007,52 +3095,31 @@ fn paint_key_cap(
     } else {
         paint::grow(rect, 1.0 + 0.03 * hit.glow - bump)
     };
-    let steam_skin = is_steam_skin(ui.ctx());
-    let radius = if steam_skin {
-        (4.0 * s).clamp(2.5, 6.0)
-    } else {
-        (8.0 * s).clamp(5.0, 12.0)
-    };
-    let (fill, border_width, border_col, text_col, sec_col, badge_bg, badge_fg) = if steam_skin {
-        let fill = if hit.focused {
-            osk_colors.key_focused
-        } else {
-            match style {
-                CapStyle::Char => osk_colors.key_idle,
-                CapStyle::Modifier | CapStyle::Utility => osk_colors.key_modifier,
-                CapStyle::OneShotShift => osk_colors.key_oneshot_shift,
-                CapStyle::ActiveModifier | CapStyle::Accent => osk_colors.key_accent,
-            }
+    if steam_skin {
+        let hint = match badge {
+            // A/B is only present on the host Back cap; the visual mapper
+            // resolves the preference independently of its existing KeyOp.
+            Some("A" | "B") => Some(SteamGlyph::FaceBack),
+            Some("X") => Some(SteamGlyph::FaceX),
+            Some("Y") => Some(SteamGlyph::FaceY),
+            Some("LB") => Some(SteamGlyph::Lb),
+            Some("RB") => Some(SteamGlyph::Rb),
+            Some("L2") => Some(SteamGlyph::Lt),
+            Some("R2") => Some(SteamGlyph::Rt),
+            Some("L3") => Some(SteamGlyph::L3),
+            _ => None,
         };
-        let (bw, bc) = if hit.focused {
-            ((2.0 * s).max(1.5), osk_colors.key_accent)
-        } else {
-            match style {
-                CapStyle::ActiveModifier | CapStyle::Accent => (1.0, Color32::TRANSPARENT),
-                CapStyle::OneShotShift => (1.0, osk_colors.key_accent),
-                _ => (1.0, osk_colors.border_subtle),
-            }
-        };
-        let on_accent = !hit.focused && matches!(style, CapStyle::ActiveModifier | CapStyle::Accent);
-        let tc = steam_key_cap_text_color(hit.focused, style, osk_colors);
-        let sc = if hit.focused {
-            osk_colors.border_subtle
-        } else if on_accent {
-            SpOskPalette::DARK_TEXT
-        } else {
-            osk_colors.key_secondary_text
-        };
-        let (bbg, bfg) = if hit.focused || on_accent {
-            let ink = if hit.focused { osk_colors.key_focus_text } else { SpOskPalette::DARK_TEXT };
-            (
-                Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 32),
-                ink,
-            )
-        } else {
-            (Color32::from_white_alpha(28), Color32::from_white_alpha(230))
-        };
-        (fill, bw, bc, tc, sc, bbg, bfg)
-    } else {
+        steam_osk::paint_host_cap(
+            &ui.painter().with_clip_rect(key_clip), shown,
+            steam_osk::SteamOskHostKey { label: primary, secondary_label: secondary,
+                badge: hint, kind: steam_osk_key_kind(style) },
+            osk_colors, hit.focused, ptr_down, Some(steam_osk_family()),
+            super::input::swapped_ab(), s,
+        );
+        return (activated, ptr_down);
+    }
+    let radius = (8.0 * s).clamp(5.0, 12.0);
+    let (fill, border_width, border_col, text_col, sec_col, badge_bg, badge_fg) = {
         let base = match style {
             CapStyle::Char => w::mix(t.raised, Color32::from_rgb(36, 44, 58), 0.55),
             CapStyle::Modifier => w::mix(t.surface, Color32::from_rgb(24, 30, 42), 0.65),
@@ -3147,12 +3214,138 @@ fn paint_key_cap(
     if hit.focused {
         state.focus.ring_around_clipped(shown, radius, clip);
     }
-    (hit.activated, ptr_down)
+    (activated, ptr_down)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    fn m5_run_real_overlay(
+        ctx: &egui::Context,
+        state: &mut OskState,
+        now: f64,
+        input: OskInput,
+        enabled: bool,
+    ) -> Vec<OverlayAction> {
+        state.nav_sounds = false;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut pending = Some(input);
+        let mut outcome = Vec::new();
+        let mut frame = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                if let Some(input) = pending.take() {
+                    outcome = draw_overlay(state, ui, &Theme::default(), 1.0, screen, now, "Done", input);
+                }
+            },
+        );
+        frame.textures_delta.clear();
+        outcome
+    }
+
+    fn m5_steam_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
+            super::super::steam_skin_switch::ActiveSkin::SteamGameMode));
+        ctx
+    }
+
+    #[test]
+    fn m5_osk_real_opening_and_disabled_frames_are_inert_then_edit_only_memory() {
+        let ctx = m5_steam_context();
+        let mut state = OskState::local_draft();
+        let field = Id::unique("in-memory-osk-field");
+        let mut text = String::new();
+        state.sync_target(field, &text);
+        state.allow_pinyin(false);
+        held_keys(&mut state);
+        let same_frame = OskInput { confirm: true, y: true, rt: true, ..Default::default() };
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.0, same_frame, true).is_empty());
+        assert_no_pending_input(&state);
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.24, OskInput::default(), true).is_empty());
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.30, OskInput { x: true, rt: true, ..Default::default() }, false).is_empty());
+        // A visible launcher is not proof that its bottom-docked keyboard
+        // lies inside the current surface clip.
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut clipped = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                ui.set_clip_rect(Rect::from_min_size(screen.min, vec2(screen.width(), 65.0)));
+                assert!(draw_overlay(&mut state, ui, &Theme::default(), 1.0, screen, 1.34, "Done",
+                    OskInput { x: true, rt: true, ..Default::default() }).is_empty());
+            },
+        );
+        clipped.textures_delta.clear();
+
+        state.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 1usize)));
+        let chars = m5_run_real_overlay(&ctx, &mut state, 1.40, OskInput { confirm: true, ..Default::default() }, true);
+        assert_eq!(chars, [OverlayAction::Char('a')]);
+        for action in chars {
+            let _ = apply_overlay_action(&mut state, &mut text, action, None, false);
+        }
+        assert_eq!(text, "a");
+        let erase = m5_run_real_overlay(&ctx, &mut state, 1.5, OskInput { x: true, ..Default::default() }, true);
+        assert_eq!(erase, [OverlayAction::Backspace]);
+        let _ = apply_overlay_action(&mut state, &mut text, erase[0], None, false);
+        assert!(text.is_empty());
+        assert_eq!(m5_run_real_overlay(&ctx, &mut state, 1.6, OskInput { y: true, ..Default::default() }, true),
+            [OverlayAction::Char(' ')]);
+    }
+
+    #[test]
+    fn m5_osk_real_candidate_and_cancel_never_submit_over_an_edit() {
+        let ctx = m5_steam_context();
+        let mut state = OskState::local_draft();
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.0, OskInput::default(), true).is_empty());
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.2, OskInput::default(), true).is_empty());
+        preedit(&mut state, "nihao");
+        let expected = state.pinyin.candidates()[0].to_string();
+        m5_run_real_overlay(&ctx, &mut state, 1.25, OskInput::default(), true);
+        state.focus.current = Some(Id::unique(("bp-osk-pinyin", 2usize)));
+        let actions = m5_run_real_overlay(&ctx, &mut state, 1.30, OskInput { confirm: true, rt: true, ..Default::default() }, true);
+        let mut text = String::new();
+        let mut immutable_submission = false;
+        for action in actions {
+            immutable_submission |= action == OverlayAction::Submit;
+            let _ = apply_overlay_action(&mut state, &mut text, action, None, false);
+        }
+        assert_eq!(text, expected);
+        assert!(!immutable_submission && !state.composing());
+        preedit(&mut state, "nihao");
+        held_keys(&mut state);
+        let cancel = Id::unique(("bp-osk-k", 4usize, 6usize));
+        state.focus.current = Some(cancel);
+        let actions = m5_run_real_overlay(&ctx, &mut state, 1.40, OskInput { confirm: true, rt: true, ..Default::default() }, true);
+        assert!(actions.is_empty() && !state.composing());
+        assert_no_pending_input(&state);
+        assert_eq!(m5_run_real_overlay(&ctx, &mut state, 1.50, OskInput { back: true, ..Default::default() }, true),
+            [OverlayAction::Hide]);
+    }
+
+    #[test]
+    fn m5_osk_real_extended_hold_does_not_dispatch_before_release_or_after_back() {
+        let ctx = m5_steam_context();
+        let mut state = OskState::local_draft();
+        state.allow_pinyin(false);
+        m5_run_real_overlay(&ctx, &mut state, 1.0, OskInput::default(), true);
+        m5_run_real_overlay(&ctx, &mut state, 1.25, OskInput::default(), true);
+        let held = Id::unique(("bp-osk-k", 2usize, 1usize));
+        state.focus.current = Some(held);
+        state.set_confirm_down(true);
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.4, OskInput { confirm: true, ..Default::default() }, true).is_empty());
+        assert!(state.confirm_hold.is_some());
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.4 + EXTENDED_KEY_LONG_PRESS_SECS + 0.05, OskInput::default(), true).is_empty());
+        assert!(state.extended_popup().is_some());
+        assert!(m5_run_real_overlay(&ctx, &mut state, 2.1, OskInput { back: true, ..Default::default() }, true).is_empty());
+        assert!(state.extended_popup().is_none());
+        state.set_confirm_down(false);
+        assert!(m5_run_real_overlay(&ctx, &mut state, 2.2, OskInput::default(), true).is_empty());
+    }
 
     fn preedit(state: &mut OskState, raw: &str) {
         state.allow_pinyin(true);
@@ -4284,6 +4477,7 @@ mod tests {
         let theme = Theme::default();
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 800.0));
         let mut state = OskState::default();
+        state.nav_sounds = false;
         ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let actions = draw_overlay(
                 &mut state, ui, &theme, 0.72, screen, 1.0, "Search",
