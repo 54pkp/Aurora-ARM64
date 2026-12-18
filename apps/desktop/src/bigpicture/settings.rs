@@ -456,6 +456,8 @@ pub struct SettingsState {
     storage_return_expected: Option<Id>,
     bluetooth_overview_parent: Option<BluetoothOverviewParent>,
     bluetooth_transition_focus: Option<(Id, Option<usize>)>,
+    controller_calibration_parent: Option<ControllerCalibrationParent>,
+    controller_calibration_transition: Option<(Id, Option<usize>)>,
     /// Installed themes (cached per visit).
     themes: Option<Vec<(Option<String>, String)>>,
     /// Cached storage probe (library free space + picture cache size).
@@ -648,6 +650,8 @@ impl SettingsState {
         self.storage_return_expected = None;
         self.bluetooth_overview_parent = None;
         self.bluetooth_transition_focus = None;
+        self.controller_calibration_parent = None;
+        self.controller_calibration_transition = None;
     }
 
     pub(super) fn color_settings(&self) -> color_pass::DisplayColorSettings {
@@ -969,6 +973,9 @@ enum Act {
     Themes(steam_theme_nav::ThemeIntent),
     EnterNetworkDetails,
     EnterBluetoothOverview,
+    OpenControllerCalibration,
+    BackControllerCalibration,
+    TestController(pad_test::TestRequest),
     EnterStorageDetails(storage_details::ReadOnlyLibrarySelection),
 }
 type StepAct = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context, i32)>;
@@ -3039,6 +3046,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             ]
         }
         CONTROLLER => {
+            if controller_calibration_active(bp) {
+                // Reuse the controller inventory's existing cadence, but never enter
+                // the root's calibration, settings reads or configuration paths.
+                let snapshot = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
+                return controller_calibration_rows(bp, &snapshot);
+            }
             let p = &f.app.prefs;
             let (swap, repeat, stick) = (p.bigpicture_swap_ab, p.bigpicture_repeat.min(2), p.bigpicture_stick.min(2));
             let hints = p.bigpicture_hints;
@@ -3050,17 +3063,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     label: t!("Controllers connected").to_string(),
                     value: bp.pads.max(devices.controllers.len()).to_string(),
                 },
-                Row::Button {
-                    key: "ctrl-refresh".into(),
-                    icon: icons::REFRESH,
-                    label: t!("Refresh controllers").into(),
-                    danger: false,
-                    checked: false,
-                    act: act(|bp, _, _| {
-                        client::refresh_controllers();
-                        bp.settings.controller_cache = None;
-                    }),
-                },
+                controller_refresh_row(),
                 choice(
                     "ctrl-hints",
                     t!("Button hints"),
@@ -6254,6 +6257,17 @@ fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool)
     if !steam_skin {
         return rows;
     }
+    if controller_calibration_scope(bp) && !controller_calibration_active(bp) {
+        rows.insert(0, Row::Button {
+            key: CONTROLLER_CALIBRATION_ENTRY.into(),
+            icon: icons::CONTROLLER,
+            label: controller_calibration_title().into(),
+            danger: false,
+            checked: false,
+            act: Act::OpenControllerCalibration,
+        });
+        return rows;
+    }
     if bp.settings.section == BLUETOOTH {
         rows.insert(0, Row::Button {
             key: bluetooth_overview::ENTRY_KEY.into(),
@@ -6664,10 +6678,118 @@ fn show_bluetooth_overview(
     true
 }
 
+const CONTROLLER_CALIBRATION_ENTRY: &str = "ctrl-open-calibration-test";
+const CONTROLLER_CALIBRATION_BACK: &str = "ctrl-back-calibration-test";
+
+struct ControllerCalibrationParent {
+    row_index: Option<usize>,
+    scroll: f32,
+    scroll_target: f32,
+}
+
+fn controller_calibration_row_id(key: &str) -> Id {
+    Id::unique(("bp-set-row", CONTROLLER, key))
+}
+
+fn controller_calibration_title() -> &'static str {
+    bi("Calibration & Test", "校准与测试")
+}
+
+fn controller_calibration_scope(bp: &BigPicture) -> bool {
+    bp.is_steam_skin() && bp.page() == Page::Settings && bp.settings.section == CONTROLLER
+        && !bp.in_game() && bp.playback == super::Playback::Idle
+        && bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog
+        && !bp.osk_open() && !bp.settings.skin_dropdown.is_open()
+        && bp.settings.eject_confirm.is_none() && bp.settings.signout_guard.is_none()
+}
+
+fn controller_calibration_active(bp: &BigPicture) -> bool {
+    controller_calibration_scope(bp) && bp.settings.controller_calibration_parent.is_some()
+}
+
+fn open_controller_calibration(bp: &mut BigPicture) -> bool {
+    if !controller_calibration_scope(bp) || bp.settings.controller_calibration_parent.is_some()
+        || bp.settings.input_test.is_some()
+    {
+        return false;
+    }
+    let row_index = bp.settings.last_row_index;
+    let sc = bp.scroller("rows");
+    let (scroll, scroll_target) = (sc.pos, sc.target);
+    sc.pos = 0.0;
+    sc.target = 0.0;
+    bp.settings.controller_calibration_parent = Some(ControllerCalibrationParent { row_index, scroll, scroll_target });
+    bp.settings.controller_calibration_transition =
+        Some((controller_calibration_row_id(CONTROLLER_CALIBRATION_BACK), Some(0)));
+    bp.settings.rows_paused = None;
+    true
+}
+
+fn close_controller_calibration(bp: &mut BigPicture) -> bool {
+    if !controller_calibration_active(bp) || bp.settings.input_test.is_some() {
+        return false;
+    }
+    let Some(parent) = bp.settings.controller_calibration_parent.take() else { return false };
+    let row = controller_calibration_row_id(CONTROLLER_CALIBRATION_ENTRY);
+    bp.settings.controller_calibration_transition = Some((row, parent.row_index));
+    bp.settings.rows_paused = Some(row);
+    let sc = bp.scroller("rows");
+    sc.pos = parent.scroll;
+    sc.target = parent.scroll_target;
+    true
+}
+
+fn apply_controller_calibration_transition(bp: &mut BigPicture) {
+    if let Some((id, index)) = bp.settings.controller_calibration_transition.take() {
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        bp.settings.last_focus = Some(id);
+        bp.settings.last_row_index = index;
+    }
+}
+
+fn controller_refresh_row() -> Row {
+    Row::Button {
+        key: "ctrl-refresh".into(),
+        icon: icons::REFRESH,
+        label: t!("Refresh controllers").into(),
+        danger: false,
+        checked: false,
+        act: act(|bp, _, _| {
+            client::refresh_controllers();
+            bp.settings.controller_cache = None;
+        }),
+    }
+}
+
+fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::DetectionSnapshot) -> Vec<Row> {
+    let mut rows = vec![
+        Row::Button {
+            key: CONTROLLER_CALIBRATION_BACK.into(),
+            icon: icons::CARET_LEFT,
+            label: t!("Controller").into(),
+            danger: false,
+            checked: false,
+            act: Act::BackControllerCalibration,
+        },
+        controller_refresh_row(),
+    ];
+    let tests = pad_test::device_rows(bp, snapshot, pad_test::TestOrigin::CalibrationReadOnly);
+    if tests.is_empty() {
+        rows.push(Row::Info {
+            label: t!("Test Device Inputs").into(),
+            value: t!("Input unavailable").into(),
+        });
+    }
+    rows.extend(tests);
+    rows
+}
+
 /// One active Settings layer handles Back, before the launcher pops the page.
 pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
     consume_skin_dropdown_back(bp) || close_storage_details(bp)
-        || close_network_details(bp) || close_bluetooth_overview(bp) || consume_themes_back(bp)
+        || close_network_details(bp) || close_bluetooth_overview(bp)
+        || close_controller_calibration(bp) || consume_themes_back(bp)
 }
 
 fn cached_network_clock_status(bp: &BigPicture) -> Option<&'static str> {
@@ -7005,6 +7127,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         apply_network_transition_focus(bp);
         apply_storage_transition_focus(bp);
         apply_bluetooth_transition_focus(bp);
+        apply_controller_calibration_transition(bp);
         // The published Bluetooth overview must never enter the Bluetooth
         // root builder, which drains its worker and schedules real probes.
         if show_bluetooth_overview(bp, ui, f.view, f.pad, f.s, Instant::now()) {
@@ -7247,6 +7370,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         let header_rect = Rect::from_min_size(pos2(x, body_top - 2.0 * s), vec2(width, 38.0 * s));
         let active_title = match bp.settings.section {
             APPEARANCE if bp.settings.steam_theme_nav.is_open() => t!("Themes"),
+            CONTROLLER if controller_calibration_active(bp) => controller_calibration_title(),
             APPEARANCE => t!("Customization"),
             i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
         };
@@ -7865,6 +7989,19 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             if enter_bluetooth_overview(bp) {
                 ctx.request_repaint();
             }
+        }
+        (Some(Act::OpenControllerCalibration), _) => {
+            if open_controller_calibration(bp) {
+                ctx.request_repaint();
+            }
+        }
+        (Some(Act::BackControllerCalibration), _) => {
+            if close_controller_calibration(bp) {
+                ctx.request_repaint();
+            }
+        }
+        (Some(Act::TestController(request)), _) => {
+            pad_test::activate(bp, request, &ctx, f.app.prefs.bigpicture_swap_ab, f.app._rt.handle());
         }
         (Some(Act::EnterStorageDetails(selected)), _) => {
             if enter_storage_details(bp, &f.app.local.libraries, Instant::now(), selected) {

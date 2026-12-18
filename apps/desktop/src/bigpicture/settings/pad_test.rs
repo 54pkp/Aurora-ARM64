@@ -5,7 +5,7 @@ mod display;
 #[cfg(test)]
 mod tests;
 
-use super::{BigPicture, CONTROLLER, Page, Row, act, choice, step_act, step_index};
+use super::{Act, BigPicture, CONTROLLER, Page, Row, controller_calibration_active, choice, step_act, step_index};
 use crate::bigpicture::{Playback, input::Press};
 use super::pad_details::{addressable, controller_label, is_sysfs};
 use client::pads::emulation::EmulatedDevice;
@@ -628,6 +628,7 @@ struct View {
     opening: Option<Buttons>,
     stale: bool,
     motion_reason: MotionReason,
+    selected_back_only: bool,
 }
 
 impl View {
@@ -687,7 +688,7 @@ impl View {
             })
         });
         if self.live.is_some() || self.disconnected {
-            for p in pads {
+            for p in pads.iter().filter(|p| !self.selected_back_only || chosen.matches(p)) {
                 if p.live.raw_buttons & back == 0 && unique(p) && !self.armed.iter().any(|d| d.matches(p)) {
                     self.armed.push(Arc::new(Device::from(p)));
                 }
@@ -727,6 +728,7 @@ pub(super) struct Test {
     quiet_since: Option<Instant>,
     calibration: PadCalibration,
     gyro_calibrator: GyroCalibrator,
+    read_only: bool,
 }
 
 impl Test {
@@ -736,8 +738,9 @@ impl Test {
         ctx: &Context,
         swap: bool,
         rt: &tokio::runtime::Handle,
+        read_only: bool,
     ) -> Self {
-        let shared = Arc::new(Mutex::new(View::default()));
+        let shared = Arc::new(Mutex::new(View { selected_back_only: read_only, ..View::default() }));
         let data = shared.clone();
         let watch = pad.clone();
         // Match against the exact observed name. Only the display copy is sanitized.
@@ -780,7 +783,10 @@ impl Test {
             leaving: false,
             quiet_since: None,
             calibration: client::controller_settings().calibration.clamped(),
-            gyro_calibrator: GyroCalibrator::with_prior_bias(has_gyro, load_gyro_bias()),
+            gyro_calibrator: GyroCalibrator::with_prior_bias(
+                has_gyro, if read_only { GyroBias::default() } else { load_gyro_bias() },
+            ),
+            read_only,
         }
     }
 
@@ -821,10 +827,60 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
     rows_with_global_target(bp, devices, configured_global_target())
 }
 
-fn rows_with_global_target(
-    bp: &BigPicture,
-    devices: &DetectionSnapshot,
-    configured_global: Option<EmulatedDevice>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TestOrigin { ExistingRoot, CalibrationReadOnly }
+
+pub(super) struct TestRequest {
+    pad: Device,
+    display_name: String,
+    row_id: Id,
+    origin: TestOrigin,
+}
+
+fn activate_with(
+    bp: &mut BigPicture,
+    request: TestRequest,
+    current: impl FnOnce() -> DetectionSnapshot,
+    begin: impl FnOnce(TestRequest) -> Test,
+) -> bool {
+    let from_calibration = request.origin == TestOrigin::CalibrationReadOnly;
+    if bp.playback != Playback::Idle || bp.in_game() || bp.settings.input_test.is_some()
+        || bp.page() != Page::Settings || bp.settings.section != CONTROLLER
+        || bp.menu.is_some() || bp.quick_access.is_some() || bp.launch_dialog
+        || (from_calibration && !controller_calibration_active(bp))
+    {
+        return false;
+    }
+    // The cached visible row can outlive the actual connection. Use the same
+    // exact latest-snapshot identity guard before opening the existing reader.
+    if !request.pad.available(&current().controllers) {
+        bp.settings.controller_cache = None;
+        focus_refresh(bp);
+        return true;
+    }
+    let row_id = request.row_id;
+    bp.settings.input_test = Some(begin(request));
+    if from_calibration {
+        bp.focus.current = Some(row_id);
+        bp.settings.last_focus = Some(row_id);
+    }
+    true
+}
+
+pub(super) fn activate(
+    bp: &mut BigPicture, request: TestRequest, ctx: &Context,
+    swap: bool, rt: &tokio::runtime::Handle,
+) {
+    if activate_with(bp, request, client::poll_controllers, |request| {
+        Test::begin(request.pad, request.display_name, ctx, swap, rt,
+            request.origin == TestOrigin::CalibrationReadOnly)
+    }) {
+        ctx.request_repaint();
+    }
+}
+
+pub(super) fn device_rows(
+    bp: &BigPicture, devices: &DetectionSnapshot, origin: TestOrigin,
 ) -> Vec<Row> {
     if bp.in_game() || bp.playback != Playback::Idle {
         return vec![Row::Info {
@@ -832,8 +888,7 @@ fn rows_with_global_target(
             value: t!("Available when no game is running").into(),
         }];
     }
-    let mut out: Vec<Row> = devices
-        .controllers
+    devices.controllers
         .iter()
         .enumerate()
         .map(|(index, item)| {
@@ -845,7 +900,12 @@ fn rows_with_global_target(
                 };
             }
             let key = format!("ctrl-test-{}", item.id.trim());
-            let pad = Device::from(item);
+            let request = TestRequest {
+                pad: Device::from(item),
+                display_name: display_name.clone(),
+                row_id: Id::unique(("bp-set-row", CONTROLLER, key.as_str())),
+                origin,
+            };
             Row::Button {
                 key,
                 icon: icons::CONTROLLER,
@@ -856,37 +916,21 @@ fn rows_with_global_target(
                 ),
                 checked: false,
                 danger: false,
-                act: act(move |bp, f, ctx| {
-                    if bp.playback == Playback::Idle
-                        && !bp.in_game()
-                        && bp.settings.input_test.is_none()
-                        && bp.page() == Page::Settings
-                        && bp.settings.section == CONTROLLER
-                        && bp.menu.is_none()
-                        && bp.quick_access.is_none()
-                        && !bp.launch_dialog
-                    {
-                        // A row can outlive its cached connection. Check the
-                        // host's latest snapshot once, before attaching the tap.
-                        if !pad.available(&client::poll_controllers().controllers) {
-                            bp.settings.controller_cache = None;
-                            focus_refresh(bp);
-                            ctx.request_repaint();
-                            return;
-                        }
-                        bp.settings.input_test = Some(Test::begin(
-                            pad,
-                            display_name,
-                            ctx,
-                            f.app.prefs.bigpicture_swap_ab,
-                            f.app._rt.handle(),
-                        ));
-                        ctx.request_repaint();
-                    }
-                }),
+                act: Act::TestController(request),
             }
         })
-        .collect();
+        .collect()
+}
+
+fn rows_with_global_target(
+    bp: &BigPicture,
+    devices: &DetectionSnapshot,
+    configured_global: Option<EmulatedDevice>,
+) -> Vec<Row> {
+    let mut out = device_rows(bp, devices, TestOrigin::ExistingRoot);
+    if bp.in_game() || bp.playback != Playback::Idle {
+        return out;
+    }
     let addressable_pads: Vec<&DetectedController> = devices
         .controllers
         .iter()
@@ -907,6 +951,13 @@ pub(in crate::bigpicture) fn input_test(
     s: f32,
     presses: &[(Press, bool)],
     swap: bool,
+) -> bool {
+    input_test_at(bp, ui, theme, s, presses, swap, Instant::now())
+}
+
+fn input_test_at(
+    bp: &mut BigPicture, ui: &mut Ui, theme: &Theme, s: f32,
+    presses: &[(Press, bool)], swap: bool, now: Instant,
 ) -> bool {
     if bp.settings.input_test.is_none() {
         return false;
@@ -937,7 +988,7 @@ pub(in crate::bigpicture) fn input_test(
 
     let test = bp.settings.input_test.as_mut().unwrap();
     let view = test.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(live) = &view.live {
+    if !test.read_only && let Some(live) = &view.live {
         if live.has_motion && test.pad.has_gyro {
             test.gyro_calibrator.set_has_imu(true);
             if matches!(test.gyro_calibrator.state(), CalibrationState::Sampling { .. }) {
@@ -955,11 +1006,10 @@ pub(in crate::bigpicture) fn input_test(
             test.gyro_calibrator.set_has_imu(false);
         }
     }
-    let now = Instant::now();
     let back_key = presses.iter().any(|(p, key)| *p == Press::B && *key);
-    test.leaving |= view.exit || back_key;
-    let can_calibrate = test.pad.has_gyro && !test.leaving;
-    let gyro_ui = Some(display::GyroCalUi {
+    test.leaving |= view.exit || back_key || (test.read_only && view.disconnected);
+    let can_calibrate = !test.read_only && test.pad.has_gyro && !test.leaving;
+    let gyro_ui = (!test.read_only).then(|| display::GyroCalUi {
         state: test.gyro_calibrator.state(),
         progress: test.gyro_calibrator.progress(),
         bias: test.gyro_calibrator.bias(),
@@ -979,7 +1029,11 @@ pub(in crate::bigpicture) fn input_test(
     // Drain the launcher queue and key/pointer releases. The host reader
     // suppresses held controls individually until neutral, so a drifting
     // stick or a broken trigger cannot trap the user in the tester.
-    let clear = presses.is_empty() && ui.input(|i| i.keys_down.is_empty() && !i.pointer.any_down());
+    let held_selected_back = test.read_only && view.exit && view.live.as_ref().is_some_and(|live| {
+        live.raw_buttons & (if swap { 0x1000 } else { 0x2000 }) != 0
+    });
+    let clear = !held_selected_back && presses.is_empty()
+        && ui.input(|i| i.keys_down.is_empty() && !i.pointer.any_down());
     if test.quiet(now, clear) {
         if view.disconnected || view.live.is_none() {
             focus_refresh(bp);
@@ -1085,6 +1139,7 @@ fn example() -> Test {
             ..Default::default()
         },
         gyro_calibrator: GyroCalibrator::new(true),
+        read_only: false,
     }
 }
 
