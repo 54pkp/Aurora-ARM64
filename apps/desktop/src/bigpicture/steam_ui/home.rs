@@ -403,7 +403,12 @@ fn draw_inner(
     ui.painter()
         .rect_filled(canvas_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
 
-    // 2. Empty state (no recent/installed games yet).
+    let layout = compute_home_carousel_layout(
+        view, top, model.carousel.len(), bp.scroller("steam-home-carousel").pos, s,
+    );
+    let strip_avail_w = (view.width() - 2.0 * layout.gutter).max(1.0);
+
+    // 2. An empty recent-games strip must not hide independent news/friends/recommendations.
     if model.carousel.is_empty() {
         if let Some(old) = bp.home_backdrop.take() {
             ui.ctx().forget_image(&old);
@@ -413,7 +418,8 @@ fn draw_inner(
         {
             action = Some(empty_action);
         }
-        return ((view.height()).max(480.0 * s), action);
+        let tab_top = top + 288.0 * s + (44.0 * s).max(paint::MIN_HIT_TARGET_PX) * 0.5;
+        return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action);
     }
 
     // 3. Ambient blurred hero backdrop tracking the focused carousel card, extending behind the Top Bar.
@@ -441,7 +447,6 @@ fn draw_inner(
 
     // 4. Recent Games Carousel (`460:215` first card, `2:3` rest, `12px` gap, `.FeaturedSeparator`, `GoToLibrary` tail).
     let carousel_scroll_x = bp.scroller("steam-home-carousel").pos;
-    let layout = compute_home_carousel_layout(view, top, model.carousel.len(), carousel_scroll_x, s);
 
     // Crisp section heading ("Recently played").
     paint::line(
@@ -455,7 +460,6 @@ fn draw_inner(
     );
 
     let clip = ui.clip_rect();
-    let strip_avail_w = (view.width() - 2.0 * layout.gutter).max(1.0);
 
     // Registration pass in reading order (`0..=game_count`).
     let mut registered: Vec<(HomeCarouselCardLayout, Id, Hit)> =
@@ -619,10 +623,26 @@ fn draw_inner(
         }
     }
 
+    let tab_top = layout.label_band_rect.bottom() + 8.0 * s;
+    draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action)
+}
+
+fn draw_lower_tabs(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    input: &HomeDrawInput,
+    model: &HomeModel,
+    tab_bar_top: f32,
+    strip_avail_w: f32,
+    mut action: Option<HomeAction>,
+) -> (f32, Option<HomeAction>) {
+    let view = input.view;
+    let top = input.top;
+    let s = primitives::sanitize_scale(input.scale);
+    let clip = ui.clip_rect();
     // 5. Lower Centered 3-Tab Strip (`What's New` / `Friends` / `Recommended`) flanked by `[LB]`/`[RB]`.
     let content_w = strip_avail_w.min(SpMetrics::CONTENT_MAX_WIDTH * s);
     let content_left = view.center().x - content_w * 0.5;
-    let tab_bar_top = layout.label_band_rect.bottom() + 8.0 * s;
     let tab_bar_h = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
     let tab_bar_rect =
         Rect::from_min_size(pos2(content_left, tab_bar_top), vec2(content_w, tab_bar_h));
@@ -1781,6 +1801,49 @@ mod tests {
     }
 
     #[test]
+    fn lower_panels_activate_with_or_without_recent_games() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        for empty in [true, false] {
+            for tab in HomeTab::ALL {
+                let ctx = egui::Context::default();
+                let mut model = sample_home_model(tab);
+                if empty {
+                    model.carousel.clear();
+                }
+                let (id, expected) = match tab {
+                    HomeTab::WhatsNew => {
+                        let n = &model.news[0];
+                        (Id::unique(("bp-news", n.app_id, n.post_index)), HomeAction::OpenNews(n.app_id, n.post_index))
+                    }
+                    HomeTab::Friends => {
+                        let f = &model.friends[0];
+                        (Id::unique(("bp-steam-home-friend", f.steam_id)), HomeAction::OpenGame(f.game_app_id.unwrap()))
+                    }
+                    HomeTab::Recommended => {
+                        let r = &model.recommended[0];
+                        (Id::unique(("bp-steam-home-rec", r.app_id, r.owned_play_next)), HomeAction::OpenGame(r.app_id))
+                    }
+                };
+                let mut bp = BigPicture::default();
+                let mut action = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        bp.focus.current = Some(id);
+                        bp.focus.begin(ui, None, true);
+                        (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                            view: screen, top: 40.0, scale: 1.0, now: 0.0,
+                            lb: false, rb: false, glyph_family: GlyphFamily::SteamDeck, reduced_motion: true,
+                        }, &model);
+                    },
+                );
+                out.textures_delta.clear();
+                assert_eq!(action, Some(expected), "carousel empty={empty}, tab={tab:?}");
+            }
+        }
+    }
+
+    #[test]
     fn lb_rb_cycles_lower_three_tabs_in_official_order() {
         assert_eq!(
             HomeTab::ALL,
@@ -1895,5 +1958,139 @@ mod tests {
         assert_eq!(home_header_bg_opacity(f32::NEG_INFINITY, 1.0), 0.0);
         assert_eq!(home_header_bg_opacity(f32::INFINITY, 1.0), DEFAULT_HEADER_BG_OPACITY);
         assert!((home_header_bg_opacity(140.0, f32::NAN) - DEFAULT_HEADER_BG_OPACITY).abs() < 1e-5);
+    }
+
+
+    fn assert_visible_lower_panel_clicks(empty_recents: bool) {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+
+        for tab in HomeTab::ALL {
+            let ctx = egui::Context::default();
+            let mut model = sample_home_model(tab);
+            if empty_recents {
+                model.carousel.clear();
+            }
+            let (card, expected) = match tab {
+                HomeTab::WhatsNew => {
+                    let news = &model.news[0];
+                    (
+                        Id::unique(("bp-news", news.app_id, news.post_index)),
+                        HomeAction::OpenNews(news.app_id, news.post_index),
+                    )
+                }
+                HomeTab::Friends => {
+                    // Exercise opening the friend, not the owned-game shortcut.
+                    model.friends[0].owns_game = false;
+                    let friend = &model.friends[0];
+                    (
+                        Id::unique(("bp-steam-home-friend", friend.steam_id)),
+                        HomeAction::OpenFriend(friend.steam_id),
+                    )
+                }
+                HomeTab::Recommended => {
+                    let game = &model.recommended[0];
+                    (
+                        Id::unique(("bp-steam-home-rec", game.app_id, game.owned_play_next)),
+                        HomeAction::OpenGame(game.app_id),
+                    )
+                }
+            };
+            let draw = |bp: &mut BigPicture, now, events| {
+                let mut result = None;
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(screen),
+                        time: Some(now),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        result.get_or_insert_with(|| {
+                            ui.set_clip_rect(ui.clip_rect().intersect(view));
+                            bp.preferred = None;
+                            bp.focus.begin(ui, None, false);
+                            let (_, action) = draw_inner(
+                                bp,
+                                ui,
+                                HomeDrawInput {
+                                    view,
+                                    top: view.top(),
+                                    scale: 1.0,
+                                    now,
+                                    lb: false,
+                                    rb: false,
+                                    glyph_family: GlyphFamily::SteamDeck,
+                                    reduced_motion: true,
+                                },
+                                &model,
+                            );
+                            let preferred = bp.preferred.into_iter().collect::<Vec<_>>();
+                            bp.focus
+                                .end(&preferred, super::super::chrome::top_search_id());
+                            (action, ui.ctx().read_response(card))
+                        });
+                    },
+                )
+                .textures_delta
+                .clear();
+                result.expect("egui ran the HOME frame")
+            };
+            let mut bp = BigPicture::default();
+            let (idle, hit) = draw(&mut bp, 1.0, Vec::new());
+            assert_eq!(idle, None);
+            assert_ne!(bp.focus.current, Some(card), "do not pre-focus the card");
+            let hit = hit.unwrap_or_else(|| {
+                panic!(
+                    "HOME did not register a visible card: empty_recents={empty_recents}, {tab:?}"
+                )
+            });
+            let visible = hit.interact_rect.intersect(view);
+            assert!(
+                visible.is_positive(),
+                "card must intersect clipped HOME: {tab:?}"
+            );
+            let pos = visible.center();
+
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            let (pressed, hit) = draw(&mut bp, 1.1, pointer(true));
+            assert_eq!(pressed, None, "pointer down alone cannot activate {tab:?}");
+            assert!(
+                hit.is_some_and(|r| r.is_pointer_button_down_on()),
+                "pointer down did not hit {tab:?}"
+            );
+            let (released, hit) = draw(&mut bp, 1.2, pointer(false));
+            assert!(
+                hit.is_some_and(|r| r.clicked()),
+                "pointer release did not click {tab:?}"
+            );
+            assert_eq!(
+                released,
+                Some(expected),
+                "wrong HOME action: empty_recents={empty_recents}, {tab:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_recents_lower_panels_click_visible_cards() {
+        assert_visible_lower_panel_clicks(true);
+    }
+
+    #[test]
+    fn populated_recents_lower_panels_click_visible_cards() {
+        assert_visible_lower_panel_clicks(false);
     }
 }
