@@ -648,6 +648,31 @@ impl ReviewModal {
     pub(crate) fn handle_press(&mut self, press: Press, frame: u64) -> Option<ConflictAction> {
         self.session.as_mut()?.handle_press(press, frame)
     }
+
+
+    fn choose_frame_press(
+        &mut self,
+        presses: &[(Press, bool)],
+        frame: u64,
+        mut focus_moved: impl FnMut(),
+    ) -> Option<ConflictAction> {
+        // Inspect the whole frame before letting an A latch a destructive action.
+        // Back/Escape stays valid even before the first armed frame.
+        if presses.iter().any(|&(press, _)| press == Press::B) {
+            return self.handle_press(Press::B, frame);
+        }
+        for &(press, _) in presses {
+            let before = self.session.as_ref().map(|s| s.focused);
+            if let Some(action) = self.handle_press(press, frame) {
+                return Some(action);
+            }
+            let after = self.session.as_ref().map(|s| s.focused);
+            if matches!(press, Press::Move(_)) && before != after {
+                focus_moved();
+            }
+        }
+        None
+    }
 }
 
 /// Resolve the install directory for a launch-held conflict while preserving
@@ -728,6 +753,16 @@ pub(crate) fn sync_state(
     }
 }
 
+// A pointer click is only a fallback; it cannot supersede a pad/key choice.
+fn merge_review_pointer_choice(
+    chosen: Option<ConflictAction>,
+    clicked_focused: bool,
+    armed: bool,
+    action: ConflictAction,
+) -> Option<ConflictAction> {
+    chosen.or_else(|| (clicked_focused && (armed || action == ConflictAction::Cancel)).then_some(action))
+}
+
 /// Draw the Big Picture Cloud Save Conflict Review modal overlay and apply any
 /// explicit user confirmation.
 pub(crate) fn show(
@@ -743,20 +778,13 @@ pub(crate) fn show(
     let frame = ui.ctx().cumulative_frame_nr();
     let window_focused = handoff::focused(ui.ctx()) && !bp.launch_dialog && !f.app.exiting;
     let nav_sounds = bp.nav_sound_policy(f.app);
-    let mut chosen = None;
-    if window_focused {
-        for &(press, _) in presses {
-            let before = bp.cloud_conflict.session.as_ref().map(|s| s.focused);
-            if let Some(action) = bp.cloud_conflict.handle_press(press, frame) {
-                chosen = Some(action);
-                break;
-            }
-            let after = bp.cloud_conflict.session.as_ref().map(|s| s.focused);
-            if matches!(press, Press::Move(_)) && before != after {
-                nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
-            }
-        }
-    }
+    let mut chosen = if window_focused {
+        bp.cloud_conflict.choose_frame_press(presses, frame, || {
+            nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
+        })
+    } else {
+        None
+    };
 
     let Some(session) = bp.cloud_conflict.session.as_mut() else { return };
     let armed = session.armed(frame);
@@ -1184,9 +1212,7 @@ pub(crate) fn show(
                 );
             }
         }
-        if resp.clicked() && window_focused && chosen.is_none() && (armed || action == ConflictAction::Cancel) {
-            chosen = Some(action);
-        }
+        chosen = merge_review_pointer_choice(chosen, resp.clicked() && window_focused, armed, action);
         bx = rect.right() + btn_gap;
     }
 
@@ -1405,6 +1431,94 @@ mod tests {
             review: Some(Arc::new(())),
             ..Default::default()
         }
+    }
+
+    fn inert_launch_review() -> ReviewModal {
+        let mut modal = ReviewModal::default();
+        modal.sync_launch_hold(
+            1,
+            Some((
+                440,
+                PathBuf::from("synthetic-cloud-review"),
+                sample_report(true),
+                client::LaunchArgs::user(String::new()),
+                DriveLocation::Internal,
+            )),
+            10,
+        );
+        modal
+    }
+
+    fn inert_request_sink(modal: &ReviewModal, choice: Option<ConflictAction>) -> Vec<ConflictAction> {
+        choice
+            .filter(|action| modal.session.as_ref().is_some_and(|session| session.can_apply(*action)))
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn review_frame_cancel_beats_confirm_and_pointer_without_touching_saves() {
+        use ConflictAction::*;
+        for buttons in [
+            &[(Press::A, false), (Press::B, false)][..],
+            &[(Press::B, false), (Press::A, false)][..],
+            &[(Press::B, false)][..],
+        ] {
+            let mut modal = inert_launch_review();
+            modal.session.as_mut().unwrap().focused = UseCloudWithBackup;
+            let hardware = modal.choose_frame_press(buttons, 11, || {});
+            let merged = merge_review_pointer_choice(hardware, true, true, KeepLocalUpload);
+            assert_eq!(inert_request_sink(&modal, merged), [Cancel], "a same-frame Cancel must veto all other intent");
+            let session = modal.session.as_ref().unwrap();
+            assert!(session.held_launch.is_some(), "the inert sink never consumes the held launch");
+            assert!(session.resolving.is_none() && !session.confirm_latched);
+        }
+
+        // Both genuine single inputs still take their unchanged, typed paths.
+        let mut modal = inert_launch_review();
+        assert_eq!(modal.focused(), Some(Cancel));
+        assert_eq!(
+            inert_request_sink(&modal, merge_review_pointer_choice(None, true, false, KeepLocalUpload)),
+            []
+        );
+        assert_eq!(
+            inert_request_sink(&modal, merge_review_pointer_choice(None, true, true, KeepLocalUpload)),
+            [KeepLocalUpload]
+        );
+        modal.session.as_mut().unwrap().focused = UseCloudWithBackup;
+        let hardware = modal.choose_frame_press(&[(Press::A, false)], 11, || {});
+        assert_eq!(
+            inert_request_sink(&modal, merge_review_pointer_choice(hardware, true, true, PlayWithoutSyncing)),
+            [UseCloudWithBackup]
+        );
+    }
+
+    #[test]
+    fn review_frame_resolving_or_invalid_receipt_never_upgrades_a_stale_intent() {
+        use ConflictAction::*;
+        let mut modal = inert_launch_review();
+        assert_eq!(
+            modal.session.as_ref().unwrap().actions(),
+            [Cancel, KeepLocalUpload, UseCloudWithBackup, PlayWithoutSyncing]
+        );
+
+        let session = modal.session.as_mut().unwrap();
+        session.begin_resolving(UseCloudWithBackup);
+        assert_eq!(session.actions(), [Cancel]);
+        let stale_pointer = merge_review_pointer_choice(None, true, true, KeepLocalUpload);
+        assert!(inert_request_sink(&modal, stale_pointer).is_empty());
+
+        modal.session.as_mut().unwrap().resolving.as_mut().unwrap().error = Some("synthetic failure".into());
+        assert_eq!(modal.session.as_ref().unwrap().actions(), [Cancel, UseCloudWithBackup]);
+        assert!(inert_request_sink(&modal, stale_pointer).is_empty());
+        let retry = merge_review_pointer_choice(None, true, true, UseCloudWithBackup);
+        assert_eq!(inert_request_sink(&modal, retry), [UseCloudWithBackup]);
+
+        modal.session.as_mut().unwrap().report.review = None;
+        assert_eq!(modal.session.as_ref().unwrap().actions(), [Cancel]);
+        assert!(inert_request_sink(&modal, retry).is_empty());
+        let hardware = modal.choose_frame_press(&[(Press::A, false), (Press::B, false)], 12, || {});
+        assert_eq!(inert_request_sink(&modal, hardware), [Cancel]);
     }
 
     #[test]
