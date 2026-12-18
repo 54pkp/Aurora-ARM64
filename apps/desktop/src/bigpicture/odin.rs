@@ -329,7 +329,7 @@ fn steamworks_keyboard_owner(
     }
 }
 
-fn resolve_game_keyboard_owner(probe: bool, playing: Playback, osk_enabled: bool) -> Option<Owner> {
+pub(super) fn resolve_game_keyboard_owner(probe: bool, playing: Playback, osk_enabled: bool) -> Option<Owner> {
     if probe {
         return Some(Owner::Demo);
     }

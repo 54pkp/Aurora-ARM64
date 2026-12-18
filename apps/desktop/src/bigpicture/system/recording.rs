@@ -346,6 +346,13 @@ pub(crate) fn warm_backend_probe() {
     });
 }
 
+/// Capability metadata for passive shortcut help. Do not start the backend
+/// probe, construct the global recording manager, or scan clips from paint.
+pub(crate) fn cached_clip_export_supported() -> bool {
+    BACKEND_PROBE.get().and_then(|cell| cell.try_lock().ok())
+        .is_some_and(|probe| probe.done && probe.caps.ffmpeg.is_some())
+}
+
 fn cached_backend_caps() -> Option<BackendCaps> {
     let cell = BACKEND_PROBE.get()?;
     let guard = cell.lock().unwrap_or_else(|e| e.into_inner());

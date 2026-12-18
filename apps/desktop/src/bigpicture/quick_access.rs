@@ -1077,7 +1077,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.panel_rate = None;
     }
     close |= if help_active {
-        help_rows(&mut rows, steam_skin, &palette, bp.active_glyph_family(true))
+        steam_help_rows(&mut rows, bp, f, pad_mode);
+        false
     } else {
         match active_section {
             Section::System => {
@@ -3226,51 +3227,108 @@ fn friend_rows(
     false
 }
 
-fn help_rows(
-    rows: &mut DrawerRows<'_>,
-    steam_skin: bool,
-    palette: &SteamSkinPalette,
-    family: paint::GlyphFamily,
-) -> bool {
-    section_caption(rows, steam_skin, palette, t!("Support"));
-    let guide = family.guide_glyph();
-    let (confirm, _) = family.face_glyph(paint::FaceAction::Confirm);
-    let (back, _) = family.face_glyph(paint::FaceAction::Back);
-    let (search, _) = family.face_glyph(paint::FaceAction::Search);
-    let (lb, rb) = family.shoulder_glyphs();
-    let select = family.select_glyph();
-    let chords: [(&str, String, &str); 7] = [
-        ("help-chord-0", format!("{guide} + {confirm}"), t!("Quick Access")),
-        ("help-chord-1", format!("{guide} + {search}"), t!("Keyboard")),
-        ("help-chord-2", format!("{guide} + {rb}"), t!("Screenshot")),
-        ("help-chord-3", format!("{guide} + {select}"), t!("Save 30s clip")),
-        ("help-chord-4", format!("{guide} + LS"), t!("Brightness")),
-        ("help-chord-5", format!("{guide} + {lb}"), t!("Display")),
-        ("help-chord-6", format!("{guide} + {back}"), t!("Stop game")),
-    ];
-    let s = rows.s;
-    for (key, chord, desc) in &chords {
-        let rect = rows.next_rect(50.0);
-        if steam_skin {
-            let clip = if rows.active { rows.clip } else { Rect::NOTHING };
-            let hit = rows.focus.item(rows.ui, qa_id(key), rect, clip, rows.place);
-            steam_skin_panels::paint_qam_action_row(
-                rows.ui.painter(),
-                rect,
-                icons::CONTROLLER,
-                desc,
-                chord,
-                hit.focused,
-                false,
-                s,
-                palette,
-            );
-        } else {
-            let _ = rows.tile(qa_id(key), rect);
-            rows.button_text(rect, icons::CONTROLLER, desc, chord, rows.theme.text);
+/// Read-only data for the same launcher and dedicated game shortcut routes.
+/// A chord being recognized doesn't imply that the current surface handles it.
+#[derive(Clone, Copy, Default)]
+struct HelpRoute {
+    launcher: bool,
+    running_game: bool,
+    page_keyboard: bool,
+    game_keyboard: bool,
+    screenshot_route: bool,
+    clip_exporter: bool,
+    brightness_control: bool,
+}
+
+impl HelpRoute {
+    fn model(self, family: paint::GlyphFamily, swap_ab: bool, physical_south: bool)
+        -> super::steam_ui::qam::help::HelpModel
+    {
+        super::steam_ui::qam::help::HelpModel {
+            family,
+            swap_ab,
+            physical_south_quick_access: physical_south,
+            keyboard: if self.launcher { self.page_keyboard } else { self.game_keyboard },
+            screenshot: self.screenshot_route,
+            save_clip: self.clip_exporter,
+            brightness: self.launcher && self.brightness_control,
+            magnifier: self.launcher,
+            open_game_menu: self.launcher && self.running_game,
         }
     }
-    false
+}
+
+fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pad_mode: bool) {
+    use super::{PictureSurface, input};
+    let launcher = bp.surface == PictureSurface::Launcher;
+    let state = &f.app.state;
+    let running_game = state.playing.is_some();
+    let family = bp.active_glyph_family(pad_mode);
+    // Existing in-process receiver, or the existing Wayland fallback path.
+    // This is route availability, not a promise that a given capture succeeds.
+    let hook = state.playing.is_some_and(|game| {
+        f.app.overlay.ingame.as_ref().is_some_and(|session| session.is_active_for(Some(game)))
+    });
+    #[cfg(target_os = "linux")]
+    let wayland = !f.app.demo && state.phase == client::state::Phase::LoggedIn
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    #[cfg(not(target_os = "linux"))]
+    let wayland = false;
+    let page = bp.page();
+    let page_keyboard = bp.osk_open() || bp.activate_product.is_open()
+        || matches!(page, super::Page::Search | super::Page::Chat(_)) || page.library_field();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let page_keyboard = page_keyboard
+        && !(matches!(page, super::Page::LocalCollections(..)) && bp.local_groups.deleting());
+    // Use the real Odin keyboard owner resolver, without opening a layer or
+    // enabling its QA/demo bypass. Multiple and idle gameplay are not owners.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let game_keyboard = !launcher && super::odin::resolve_game_keyboard_owner(
+        false,
+        bp.playback,
+        std::env::var("AURORA_GAME_KEYBOARD").as_deref() != Ok("0"),
+    ).is_some();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let game_keyboard = false;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let brightness_control = bp.sys_status.controls.light.is_some();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let brightness_control = bp.sys_status.can_set_brightness;
+    let route = HelpRoute {
+        launcher,
+        running_game,
+        page_keyboard,
+        game_keyboard,
+        screenshot_route: hook || wayland,
+        clip_exporter: super::system::recording::cached_clip_export_supported(),
+        brightness_control,
+    };
+    let model = route.model(family, input::swapped_ab(), cfg!(all(target_os = "linux", target_arch = "aarch64")));
+    rows.y = super::steam_ui::qam::help::draw_help(
+        rows.ui, rows.focus, rows.clip, rows.span, rows.y, rows.s, rows.active, rows.place, &model,
+    );
+}
+
+#[test]
+fn m4_help_host_routes_filter_the_receiver_not_just_the_recognized_chord() {
+    let family = paint::GlyphFamily::Xbox;
+    let idle = HelpRoute { launcher: true, ..Default::default() }.model(family, false, false);
+    assert!(idle.magnifier);
+    assert!(!idle.keyboard && !idle.screenshot && !idle.save_clip && !idle.brightness && !idle.open_game_menu);
+    let ready = HelpRoute {
+        launcher: true, running_game: true, page_keyboard: true, game_keyboard: true,
+        screenshot_route: true, clip_exporter: true, brightness_control: true,
+    };
+    let launcher = ready.model(family, false, false);
+    assert!(launcher.keyboard && launcher.screenshot && launcher.save_clip && launcher.brightness
+        && launcher.magnifier && launcher.open_game_menu);
+    let drawer = HelpRoute { launcher: false, ..ready }.model(family, true, true);
+    assert!(drawer.keyboard && drawer.screenshot && drawer.save_clip && drawer.physical_south_quick_access);
+    assert!(!drawer.brightness && !drawer.magnifier && !drawer.open_game_menu);
+    let absent_daemon = HelpRoute { game_keyboard: false, clip_exporter: false, launcher: false, ..ready }
+        .model(paint::GlyphFamily::Keyboard, false, true);
+    assert!(!absent_daemon.keyboard && !absent_daemon.save_clip);
+    assert_eq!(absent_daemon.family, paint::GlyphFamily::Keyboard);
 }
 
 fn count_badge(p: &egui::Painter, theme: &Theme, pos: egui::Pos2, align: Align2, count: usize, s: f32) -> Rect {

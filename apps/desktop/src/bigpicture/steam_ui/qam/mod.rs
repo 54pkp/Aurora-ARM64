@@ -1,5 +1,6 @@
 //! SteamSkin QAM renderers for the integrated M4 rows only.
 pub(crate) mod activity;
+pub(crate) mod help;
 pub(crate) mod performance;
 pub(crate) mod quick_settings;
 pub(crate) mod rail;
