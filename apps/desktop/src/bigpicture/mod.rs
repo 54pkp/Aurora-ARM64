@@ -1629,7 +1629,7 @@ impl BigPicture {
             self.focus.current = Some(screens::chat_input_id());
             return;
         }
-        if settings::consume_skin_dropdown_back(self) || settings::consume_themes_back(self) {
+        if settings::consume_active_settings_back(self) {
             return;
         }
         if !self.stack.is_empty() {
@@ -2809,11 +2809,13 @@ impl BigPicture {
                         break;
                     }
                     Press::B => {
-                        if settings::consume_themes_back(self) {
-                            // The old frame may also contain A or a duplicate B.
-                            // Do not act on the abandoned child or its parent.
+                        if settings::consume_active_settings_back(self) {
+                            // Drop every old-frame action including a duplicate Back.
+                            // Do not replay movement or activation on the newly exposed parent.
                             press = false;
                             dir = None;
+                            (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
+                            stick_scroll = 0.0;
                             ctx.request_repaint();
                             nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
                             break;

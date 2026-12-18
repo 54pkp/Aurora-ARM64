@@ -15,6 +15,8 @@ use super::focus::{Dir, Place};
 mod steam_theme_nav;
 #[path = "steam_ui/settings_skin_dropdown.rs"]
 mod skin_dropdown;
+#[path = "steam_ui/settings_network_details.rs"]
+mod network_details;
 use super::osk_prefs::{self, OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
 use super::steam_skin::SpMotion;
 use super::steam_skin_settings;
@@ -440,6 +442,8 @@ pub struct SettingsState {
     section: usize,
     steam_theme_nav: steam_theme_nav::Navigation,
     skin_dropdown: skin_dropdown::SkinDropdown,
+    network_details: network_details::Navigation,
+    network_transition_focus: Option<(Id, Option<usize>)>,
     /// Installed themes (cached per visit).
     themes: Option<Vec<(Option<String>, String)>>,
     /// Cached storage probe (library free space + picture cache size).
@@ -625,6 +629,8 @@ impl SettingsState {
     pub(super) fn reset_themes_navigation(&mut self) {
         self.steam_theme_nav.clear();
         self.skin_dropdown.clear();
+        self.network_details.clear();
+        self.network_transition_focus = None;
     }
 
     pub(super) fn color_settings(&self) -> color_pass::DisplayColorSettings {
@@ -944,6 +950,7 @@ type SettingsEffect = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context
 enum Act {
     Effect(SettingsEffect),
     Themes(steam_theme_nav::ThemeIntent),
+    EnterNetworkDetails,
 }
 type StepAct = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context, i32)>;
 
@@ -4858,7 +4865,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     label: t!("Wi-Fi").into(),
                     value: bp.sys_status.wifi_detail().into(),
                 });
-                if let Some(detail) = &ctrl.wifi_detail {
+                if !bp.is_steam_skin() && let Some(detail) = &ctrl.wifi_detail {
                     let mut parts = Vec::new();
                     if !detail.ssid.is_empty() {
                         parts.push(detail.ssid.clone());
@@ -6222,12 +6229,172 @@ fn show_wifi_modal(
     true
 }
 
-fn settings_rows_for_skin(bp: &BigPicture, rows: Vec<Row>, steam_skin: bool) -> Vec<Row> {
-    if steam_skin {
-        steam_theme_nav::project_real_rows(bp, rows)
-    } else {
-        rows
+fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool) -> Vec<Row> {
+    if !steam_skin {
+        return rows;
     }
+    if bp.settings.section == INTERNET {
+        rows.insert(0, Row::Button {
+            key: network_details::ENTRY_KEY.into(),
+            icon: icons::LINK,
+            label: t!("Network details").into(),
+            danger: false,
+            checked: false,
+            act: Act::EnterNetworkDetails,
+        });
+        return rows;
+    }
+    steam_theme_nav::project_real_rows(bp, rows)
+}
+
+fn network_details_root(bp: &BigPicture) -> bool {
+    let available = bp.is_steam_skin()
+        && matches!(bp.page(), Page::Settings)
+        && bp.settings.section == INTERNET
+        && !bp.osk_open()
+        && !bp.settings.skin_dropdown.is_open()
+        && !bp.settings.steam_theme_nav.is_open()
+        && bp.settings.eject_confirm.is_none()
+        && bp.settings.signout_guard.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let available = available && bp.settings.wifi_modal.is_none();
+    available
+}
+
+fn network_details_open(bp: &BigPicture) -> bool {
+    network_details_root(bp) && bp.settings.network_details.is_open()
+}
+
+fn enter_network_details(bp: &mut BigPicture) -> bool {
+    let eligible = network_details_root(bp);
+    let row_index = bp.settings.last_row_index;
+    let rows = bp.scroller("rows");
+    let (pos, target) = (rows.pos, rows.target);
+    if !bp.settings.network_details.enter(eligible, row_index, pos, target) {
+        return false;
+    }
+    bp.settings.network_transition_focus = Some((network_details::back_id(), Some(0)));
+    let scroller = bp.scroller("network-details");
+    scroller.pos = 0.0;
+    scroller.target = 0.0;
+    true
+}
+
+fn close_network_details(bp: &mut BigPicture) -> bool {
+    if !network_details_open(bp) {
+        return false;
+    }
+    let Some(parent) = bp.settings.network_details.back() else { return false };
+    bp.settings.network_transition_focus = Some((parent.row, parent.row_index));
+    bp.settings.rows_paused = Some(parent.row);
+    let scroller = bp.scroller("rows");
+    scroller.pos = parent.scroll;
+    scroller.target = parent.scroll_target;
+    true
+}
+
+fn apply_network_transition_focus(bp: &mut BigPicture) {
+    if let Some((row, index)) = bp.settings.network_transition_focus.take() {
+        bp.focus.current = Some(row);
+        bp.focus.by_pointer = false;
+        bp.settings.last_focus = Some(row);
+        bp.settings.last_row_index = index;
+    }
+}
+
+/// One active Settings layer handles Back, before the launcher pops the page.
+pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
+    consume_skin_dropdown_back(bp) || close_network_details(bp) || consume_themes_back(bp)
+}
+
+fn cached_network_clock_status(bp: &BigPicture) -> Option<&'static str> {
+    use clock_recovery::ClockRecoveryStatus as Status;
+    let (_, probe) = bp.settings.clock_probe.as_ref()?;
+    Some(match probe.status {
+        Status::Synced => match probe.timedatectl.as_ref().and_then(|sample| sample.ntp_synchronized) {
+            Some(true) => bi("NTP synced", "NTP 已同步"),
+            Some(false) => bi("NTP unsynced", "NTP 未同步"),
+            None => bi("NTP unknown", "NTP 未知"),
+        },
+        Status::ColdBootEpochDetected { .. } => bi("Cold-boot epoch detected", "检测到冷启动时钟回退"),
+        Status::SkewDetectedViaHttpDate { .. } | Status::TlsErrorSuspectsClockSkew =>
+            bi("Clock skew detected", "检测到时钟偏差"),
+        Status::SyncInProgress => bi("Waiting for NTP sync", "等待 NTP 同步"),
+    })
+}
+
+fn draw_cached_network_details(
+    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
+    snapshot: &network_details::CachedNetwork<'_>,
+) {
+    let s = primitives::sanitize_scale(scale);
+    let clip = view.intersect(ui.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let title = t!("Network details");
+    let left = clip.left() + pad;
+    let top = clip.top() + 8.0 * s;
+    ui.painter().text(pos2(left, top), Align2::LEFT_TOP, title, w::font_bold(38.0 * s),
+        steam_skin_settings::COLOR_TEXT_PRIMARY);
+    let body = Rect::from_min_max(
+        pos2(left, (top + 68.0 * s).min(clip.bottom())),
+        pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
+    ).intersect(clip);
+    if !body.is_positive() {
+        return;
+    }
+    bp.preferred = Some(network_details::back_id());
+    let pos = bp.scroller("network-details").pos;
+    let origin = body.top() - pos;
+    let body_result = network_details::draw(ui, &mut bp.focus, body,
+        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, snapshot);
+    if body_result.action == Some(network_details::DetailsAction::Back) {
+        if close_network_details(bp) {
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+    if !ui.is_enabled() {
+        return;
+    }
+    let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
+        .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
+    let scroller = bp.scroller("network-details");
+    if ui.rect_contains_pointer(body) {
+        scroller.target -= ui.input(|i| i.smooth_scroll_delta.y);
+    }
+    if let Some((start, end)) = reveal {
+        scroller.reveal(start, end, body.height(), 16.0 * s);
+    }
+    scroller.clamp(body_result.next_y - origin, body.height());
+    scroller.step(ui);
+}
+
+fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame) {
+    // Only the already-published health snapshot is read by this page. The
+    // worker address report provides no connection or lease receipt, so even
+    // a matching SSID is not a license to expose a previous address.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (observed, status) = (
+        bp.sys_status.health.wifi_details.ssid.clone(),
+        Some(bp.sys_status.wifi_detail()),
+    );
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (observed, status): (Option<String>, Option<String>) = (None, None);
+    let clock = cached_network_clock_status(bp);
+    let link = if observed.is_some() { network_details::Link::Connected } else { network_details::Link::Unknown };
+    let snapshot = network_details::CachedNetwork {
+        link,
+        status_label: status.as_deref(),
+        observed_ssid: observed.as_deref(),
+        cache_active_ssid: None,
+        cache_unsettled: true,
+        address_receipt_current: false,
+        addresses: None,
+        clock_status: clock,
+    };
+    draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &snapshot);
 }
 
 fn skin_dropdown_root(bp: &BigPicture) -> bool {
@@ -6472,6 +6639,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     }
     if steam_skin {
         steam_theme_nav::apply_transition_focus(bp);
+        apply_network_transition_focus(bp);
+        // Never build the live Internet root while displaying this child:
+        // rows(INTERNET) may poll RTC diagnostics and queue a Wi-Fi scan.
+        if network_details_open(bp) {
+            draw_network_details_page(bp, ui, f);
+            return f.view.height();
+        }
+        if bp.settings.network_details.is_open() {
+            bp.settings.network_details.clear();
+        }
     } else {
         bp.settings.reset_themes_navigation();
     }
@@ -7296,6 +7473,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             intent.apply(bp);
             ctx.request_repaint();
         }
+        (Some(Act::EnterNetworkDetails), _) => {
+            if enter_network_details(bp) {
+                ctx.request_repaint();
+            }
+        }
         (_, Some((s_act, delta))) => s_act(bp, f, &ctx, delta),
         (Some(Act::Effect(effect)), None) => effect(bp, f, &ctx),
         (None, None) => {}
@@ -7313,6 +7495,120 @@ mod tests {
     const THEME_DEFAULT: &str = "theme-default";
     const THEME_REFRESH: &str = "theme-reload";
     const INTERFACE_SKIN: &str = "appearance-interface-skin";
+
+    fn virtual_network_root(ctx: &egui::Context) -> BigPicture {
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(INTERNET, 0.0);
+        apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(ctx);
+        let rows = bp.scroller("rows");
+        rows.pos = 31.0;
+        rows.target = 48.0;
+        bp.settings.last_row_index = Some(0);
+        bp
+    }
+
+    fn virtual_network_enter(ctx: &egui::Context, bp: &mut BigPicture) {
+        let projected = settings_rows_for_skin(bp, Vec::new(), true);
+        let Some(Row::Button { key, act: Act::EnterNetworkDetails, .. }) = projected.first() else {
+            panic!("missing actual Internet root action");
+        };
+        assert_eq!(key, network_details::ENTRY_KEY);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                bp.focus.current = Some(network_details::entry_id());
+                bp.focus.begin(ui, None, true);
+                let row = Rect::from_min_size(pos2(220.0, 100.0), egui::vec2(380.0, 64.0));
+                let action = bp.focus.item(ui, network_details::entry_id(), row, screen, Place::Bar);
+                assert!(action.activated);
+                assert!(enter_network_details(bp));
+            },
+        );
+        output.textures_delta.clear();
+        assert!(network_details_open(bp));
+        assert_eq!(bp.page(), Page::Settings);
+    }
+
+    #[test]
+    fn m5_network_details_host_back_consumes_one_active_layer_and_restores_original_targets() {
+        let ctx = egui::Context::default();
+        let mut bp = virtual_network_root(&ctx);
+        virtual_network_enter(&ctx, &mut bp);
+        apply_network_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(network_details::back_id()));
+        assert!(consume_active_settings_back(&mut bp));
+        apply_network_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(network_details::entry_id()));
+        assert_eq!(bp.settings.last_row_index, Some(0));
+        assert_eq!(bp.scroller("rows").pos, 31.0);
+        assert_eq!(bp.scroller("rows").target, 48.0);
+        assert_eq!(bp.page(), Page::Settings);
+        assert!(!network_details_open(&bp));
+        bp.back(1.0);
+        assert_ne!(bp.page(), Page::Settings);
+
+        // Independent direct footer/programmatic Back goes to the same owner.
+        let mut bp = virtual_network_root(&ctx);
+        virtual_network_enter(&ctx, &mut bp);
+        bp.back(2.0);
+        assert_eq!(bp.page(), Page::Settings);
+        assert!(!network_details_open(&bp));
+    }
+
+    #[test]
+    fn m5_network_details_host_draws_breadcrumb_routes_only_back_and_never_builds_old_rows() {
+        let ctx = egui::Context::default();
+        let mut bp = virtual_network_root(&ctx);
+        virtual_network_enter(&ctx, &mut bp);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
+        let fake_dns = vec!["192.0.2.53".to_string()];
+        let snapshot = network_details::CachedNetwork {
+            link: network_details::Link::Disconnected,
+            status_label: None,
+            observed_ssid: Some("Synthetic stale Wi-Fi"),
+            cache_active_ssid: Some("Synthetic stale Wi-Fi"),
+            cache_unsettled: false,
+            address_receipt_current: false,
+            addresses: Some(network_details::CachedAddresses {
+                ipv4: "192.0.2.8", gateway: "192.0.2.1", dns: &fake_dns,
+            }),
+            clock_status: None,
+        };
+        apply_network_transition_focus(&mut bp);
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                bp.focus.begin(ui, None, true);
+                draw_cached_network_details(&mut bp, ui, screen, 20.0, 1.0, &snapshot);
+            },
+        );
+        fn contains(shape: &egui::Shape, value: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text.contains(value),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains(shape, value)),
+                _ => false,
+            }
+        }
+        assert!(!output.shapes.iter().any(|shape| contains(&shape.shape, "192.0.2.")));
+        output.textures_delta.clear();
+        assert!(!network_details_open(&bp));
+        assert_eq!(bp.page(), Page::Settings);
+        apply_network_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(network_details::entry_id()));
+        assert_eq!(bp.scroller("rows").target, 48.0);
+        assert!(bp.settings.clock_rx.is_none() && bp.settings.clock_probe.is_none());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert!(!bp.settings.wifi_scanned_once);
+
+        // Default keeps every original root row, without the Steam-only entry.
+        assert!(settings_rows_for_skin(&bp, Vec::new(), false).is_empty());
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+        bp.sync_skin_with_ctx(&ctx);
+        assert!(!enter_network_details(&mut bp));
+    }
+
 
     fn virtual_skin_host(ctx: &egui::Context) -> BigPicture {
         let mut bp = BigPicture::default();
