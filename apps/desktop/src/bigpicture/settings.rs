@@ -11,6 +11,8 @@ pub(super) use pad_test::input_test;
 
 use super::color_pass;
 use super::focus::{Dir, Place};
+#[path = "steam_ui/settings.rs"]
+mod steam_theme_nav;
 use super::osk_prefs::{self, OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
 use super::steam_skin::SpMotion;
 use super::steam_skin_settings;
@@ -434,6 +436,7 @@ pub struct SettingsState {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) layout: super::screens::controller_layout::Picker,
     section: usize,
+    steam_theme_nav: steam_theme_nav::Navigation,
     /// Installed themes (cached per visit).
     themes: Option<Vec<(Option<String>, String)>>,
     /// Cached storage probe (library free space + picture cache size).
@@ -555,6 +558,7 @@ impl SettingsState {
 
     /// Open on this section (previews, Quick Access shortcuts).
     pub fn open_at(&mut self, section: usize) {
+        self.reset_themes_navigation();
         self.stop_input_test();
         self.section = section.min(sections().len().saturating_sub(1));
         if self.section != BLUETOOTH {
@@ -579,6 +583,10 @@ impl SettingsState {
         {
             self.proton_cache = None;
         }
+    }
+
+    pub(super) fn reset_themes_navigation(&mut self) {
+        self.steam_theme_nav.clear();
     }
 
     pub(super) fn color_settings(&self) -> color_pass::DisplayColorSettings {
@@ -894,11 +902,15 @@ const CORNERS: [FpsCorner; 5] = [
     FpsCorner::BottomRight,
 ];
 
-type Act = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context)>;
+type SettingsEffect = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context)>;
+enum Act {
+    Effect(SettingsEffect),
+    Themes(steam_theme_nav::ThemeIntent),
+}
 type StepAct = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context, i32)>;
 
 fn act(f: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context) + 'static) -> Act {
-    Box::new(f)
+    Act::Effect(Box::new(f))
 }
 
 fn step_act(f: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, i32) + 'static) -> StepAct {
@@ -3228,10 +3240,6 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
         }
         APPEARANCE => {
             let active_skin = current_active_skin(ctx, &mut bp.settings);
-            let skin_idx = ActiveSkin::ALL
-                .iter()
-                .position(|skin| *skin == active_skin)
-                .unwrap_or(0);
             let themes_list = bp
                 .settings
                 .themes
@@ -3246,45 +3254,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 })
                 .clone();
 
-            let skin_label = match active_skin {
-                ActiveSkin::AuroraDefault => t!("Aurora Default"),
-                ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
-            };
-            let mut out: Vec<Row> = vec![choice(
-                "appearance-interface-skin",
-                bi("Interface Skin", "界面皮肤"),
-                active_skin.description_for_lang(i18n::language()),
-                skin_label.to_string(),
-                skin_idx == 0,
-                skin_idx + 1 >= ActiveSkin::ALL.len(),
-                step_act(move |bp, f, ctx, delta| {
-                    let cur = current_active_skin(ctx, &mut bp.settings);
-                    let cur_idx = ActiveSkin::ALL.iter().position(|s| *s == cur).unwrap_or(0);
-                    let next_idx = step_index(ActiveSkin::ALL.len(), cur_idx, delta, delta > 1);
-                    let next_skin = ActiveSkin::ALL[next_idx];
-                    apply_live_skin(ctx, &mut bp.settings, next_skin);
-                    let next_label = match next_skin {
-                        ActiveSkin::AuroraDefault => t!("Aurora Default"),
-                        ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
-                    };
-                    f.actions.push(Action::Toast(format!(
-                        "{}: {}",
-                        bi("Interface Skin", "界面皮肤"),
-                        next_label
-                    )));
-                }),
-            )];
-            out.extend(themes_list.iter().map(|(id, name)| {
-                let selected = id.clone();
-                Row::Button {
-                    key: format!("theme-{}", id.as_deref().unwrap_or("default")),
-                    icon: icons::PAINT,
-                    label: name.clone(),
-                    danger: false,
-                    checked: *id == f.app.prefs.active_theme_id,
-                    act: act(move |_, f, _| f.actions.push(Action::ActivateTheme(selected))),
-                }
-            }));
+            let mut out = appearance_identity_and_theme_rows(active_skin, &themes_list, f.app.prefs.active_theme_id.as_deref());
 
             // Active theme options (Bool, Select, Slider) right inside Big Picture!
             let active_options = {
@@ -3392,17 +3362,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 }
             }
 
-            out.push(Row::Button {
-                key: "theme-reload".into(),
-                icon: icons::REFRESH,
-                label: t!("Reload themes").into(),
-                danger: false,
-                checked: false,
-                act: act(|bp, f, _| {
-                    bp.settings.themes = None;
-                    f.actions.push(Action::ReloadThemes);
-                }),
-            });
+            out.push(appearance_reload_theme_row());
             out
         }
         ACCOUNT => {
@@ -6236,6 +6196,91 @@ fn show_wifi_modal(
     true
 }
 
+fn settings_rows_for_skin(bp: &BigPicture, rows: Vec<Row>, steam_skin: bool) -> Vec<Row> {
+    if steam_skin {
+        steam_theme_nav::project_real_rows(bp, rows)
+    } else {
+        rows
+    }
+}
+
+/// Only the visible active Themes layer consumes Back. The existing
+/// Settings modal owners retain their handling and priority.
+pub(super) fn consume_themes_back(bp: &mut BigPicture) -> bool {
+    if !bp.is_steam_skin() || !matches!(bp.page(), Page::Settings) || bp.osk_open()
+        || bp.settings.eject_confirm.is_some() || bp.settings.signout_guard.is_some()
+    {
+        return false;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.settings.wifi_modal.is_some() {
+        return false;
+    }
+    steam_theme_nav::close_themes(bp)
+}
+
+fn appearance_identity_and_theme_rows(active_skin: ActiveSkin, themes_list: &[(Option<String>, String)], active_theme_id: Option<&str>) -> Vec<Row> {
+    let skin_idx = ActiveSkin::ALL
+        .iter()
+        .position(|skin| *skin == active_skin)
+        .unwrap_or(0);
+    let skin_label = match active_skin {
+        ActiveSkin::AuroraDefault => t!("Aurora Default"),
+        ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
+    };
+    let mut out: Vec<Row> = vec![choice(
+        "appearance-interface-skin",
+        bi("Interface Skin", "界面皮肤"),
+        active_skin.description_for_lang(i18n::language()),
+        skin_label.to_string(),
+        skin_idx == 0,
+        skin_idx + 1 >= ActiveSkin::ALL.len(),
+        step_act(move |bp, f, ctx, delta| {
+            let cur = current_active_skin(ctx, &mut bp.settings);
+            let cur_idx = ActiveSkin::ALL.iter().position(|s| *s == cur).unwrap_or(0);
+            let next_idx = step_index(ActiveSkin::ALL.len(), cur_idx, delta, delta > 1);
+            let next_skin = ActiveSkin::ALL[next_idx];
+            apply_live_skin(ctx, &mut bp.settings, next_skin);
+            let next_label = match next_skin {
+                ActiveSkin::AuroraDefault => t!("Aurora Default"),
+                ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
+            };
+            f.actions.push(Action::Toast(format!(
+                "{}: {}",
+                bi("Interface Skin", "界面皮肤"),
+                next_label
+            )));
+        }),
+    )];
+    out.extend(themes_list.iter().map(|(id, name)| {
+        let selected = id.clone();
+        Row::Button {
+            key: format!("theme-{}", id.as_deref().unwrap_or("default")),
+            icon: icons::PAINT,
+            label: name.clone(),
+            danger: false,
+            checked: id.as_deref() == active_theme_id,
+            act: act(move |_, f, _| f.actions.push(Action::ActivateTheme(selected))),
+        }
+    }));
+
+    out
+}
+
+fn appearance_reload_theme_row() -> Row {
+    Row::Button {
+        key: "theme-reload".into(),
+        icon: icons::REFRESH,
+        label: t!("Reload themes").into(),
+        danger: false,
+        checked: false,
+        act: act(|bp, f, _| {
+            bp.settings.themes = None;
+            f.actions.push(Action::ReloadThemes);
+        }),
+    }
+}
+
 /// The settings page: scrollable sections on the left, scrollable rows on the right.
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6253,6 +6298,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if show_wifi_modal(bp, ui, f, steam_skin) {
         return f.view.height();
+    }
+    if steam_skin {
+        steam_theme_nav::apply_transition_focus(bp);
+    } else {
+        bp.settings.reset_themes_navigation();
     }
     if bp.settings.section != BLUETOOTH && bp.settings.bt_scan.is_some() {
         bp.settings.bt_scan = None;
@@ -6356,11 +6406,19 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     // A shortcut opens with no current ID. Focus::end assigns the preferred
     // section after painting, so position the rail before its first hit test.
     let opening = bp.focus.current.is_none();
-    let nav_index = if opening {
+    let visual_order: Vec<usize>;
+    let order = if steam_skin {
+        steam_theme_nav::order()
+    } else {
+        visual_order = (0..list.len()).collect();
+        &visual_order
+    };
+    let followed_section = if opening {
         Some(bp.settings.section)
     } else {
         (0..list.len()).find(|&i| bp.focus.current == Some(nav_id(i)))
     };
+    let nav_index = followed_section.and_then(|section| order.iter().position(|&i| i == section));
     let nav_wheel = if ui.rect_contains_pointer(nav_area) {
         ui.input(|i| i.smooth_scroll_delta.y)
     } else {
@@ -6370,7 +6428,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         &mut bp.settings.nav_paused,
         nav_index.map(|i| {
             let y = i as f32 * (nav_h + nav_gap);
-            (nav_id(i), y, y + nav_h)
+            (nav_id(order[i]), y, y + nav_h)
         }),
         !opening && (nav_wheel != 0.0 || bp.focus.by_pointer),
         opening || dir.is_some(),
@@ -6381,7 +6439,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     if let Some((a, b)) = nav_reveal {
         nsc.reveal(a, b, nav_view, 16.0 * s);
     }
-    nsc.clamp(list.len() as f32 * (nav_h + nav_gap), nav_view);
+    nsc.clamp(order.len() as f32 * (nav_h + nav_gap), nav_view);
     if opening || reduced_motion {
         nsc.pos = nsc.target;
     }
@@ -6392,12 +6450,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     nav_child.set_clip_rect(nav_clip);
     let np = nav_child.painter().clone();
     let mut enter_rows = false;
-    for (i, (icon, label)) in list.iter().enumerate() {
-        let row_y = i as f32 * (nav_h + nav_gap);
+    for (visual_index, &i) in order.iter().enumerate() {
+        let (icon, label) = &list[i];
+        let row_y = visual_index as f32 * (nav_h + nav_gap);
         let r = Rect::from_min_size(pos2(left, body_top + row_y - nav_pos), vec2(nav_w, nav_h));
         let hit = bp.focus.item(&nav_child, nav_id(i), r, nav_clip, Place::Bar);
         if hit.focused && bp.settings.section != i {
             bp.settings.section = i;
+            bp.settings.reset_themes_navigation();
             bp.settings.confirm_until = 0.0;
             bp.settings.signout_guard = None;
             bp.settings.eject_confirm = None;
@@ -6451,7 +6511,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let section_header_h = if steam_skin { 46.0 * s } else { 0.0 };
     if steam_skin {
         let header_rect = Rect::from_min_size(pos2(x, body_top - 2.0 * s), vec2(width, 38.0 * s));
-        let active_title = list.get(bp.settings.section).map(|(_, l)| *l).unwrap_or("");
+        let active_title = match bp.settings.section {
+            APPEARANCE if bp.settings.steam_theme_nav.is_open() => t!("Themes"),
+            APPEARANCE => t!("Customization"),
+            i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
+        };
         steam_skin_settings::paint_settings_section_header_scaled(&p, header_rect, active_title, None, s);
     }
     let rows_top = body_top + section_header_h;
@@ -6471,6 +6535,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             *row = Row::Info { label: std::mem::take(label), value: t!("Available in the launcher").into() };
         }
     }
+    let list_rows = settings_rows_for_skin(bp, list_rows, steam_skin);
     let section = bp.settings.section;
     let pos = bp.scroller("rows").pos;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -7029,10 +7094,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     }
     sc.step(ui);
     let ctx = ui.ctx().clone();
-    if let Some((s_act, delta)) = picked_step {
-        s_act(bp, f, &ctx, delta);
-    } else if let Some(a) = picked {
-        a(bp, f, &ctx);
+    match (picked, picked_step) {
+        (Some(Act::Themes(intent)), _) => {
+            intent.apply(bp);
+            ctx.request_repaint();
+        }
+        (_, Some((s_act, delta))) => s_act(bp, f, &ctx, delta),
+        (Some(Act::Effect(effect)), None) => effect(bp, f, &ctx),
+        (None, None) => {}
     }
     f.view.height()
 }
@@ -7040,6 +7109,150 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    const THEME_NAV_ENTRY: &str = "appearance-open-themes";
+    const THEME_NAV_CRUMB: &str = "subpage-breadcrumb";
+    const THEME_DEFAULT: &str = "theme-default";
+    const THEME_REFRESH: &str = "theme-reload";
+    const INTERFACE_SKIN: &str = "appearance-interface-skin";
+
+    fn theme_id(key: &str) -> Id { Id::unique(("bp-set-row", APPEARANCE, key)) }
+
+    /// No SteamApp, manager, account, settings store, or effect is created.
+    /// Use the real host builders, Row act, egui focus and typed navigation.
+    fn themed_rows(bp: &BigPicture, steam_skin: bool) -> Vec<Row> {
+        let themes = vec![(None, t!("Default").to_owned())];
+        let mut source = appearance_identity_and_theme_rows(
+            if steam_skin { ActiveSkin::SteamGameMode } else { ActiveSkin::AuroraDefault },
+            &themes,
+            None,
+        );
+        source.push(appearance_reload_theme_row());
+        settings_rows_for_skin(bp, source, steam_skin)
+    }
+
+    fn input_theme_frame(
+        ctx: &egui::Context,
+        bp: &mut BigPicture,
+        dir: Option<Dir>,
+        confirm: bool,
+        pointer_events: Vec<egui::Event>,
+    ) -> Vec<String> {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 180.0));
+        let area = Rect::from_min_max(pos2(320.0, 25.0), pos2(697.0, 139.0));
+        let mut ids = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: pointer_events, ..Default::default() }, |ui| {
+            bp.focus.begin(ui, dir, confirm);
+            steam_theme_nav::apply_transition_focus(bp);
+            let scroll = bp.scroller("rows").pos;
+            let mut picked = None;
+            for (index, row) in themed_rows(bp, true).into_iter().enumerate() {
+                let (key, label, act) = match row {
+                    Row::Button { key, label, act, .. } => (key, label, Some(act)),
+                    Row::Choice { key, label, .. } => (key, label, None),
+                    _ => panic!("unexpected row in the real no-installed-theme list"),
+                };
+                let rect = Rect::from_min_size(pos2(area.left(), area.top() + index as f32 * 74.0 - scroll), vec2(area.width(), 64.0));
+                let id = theme_id(&key);
+                let hit = bp.focus.item(ui, id, rect, rect.intersect(area), Place::Bar);
+                primitives::paint_sp_legacy_row_bg(&ui.painter().with_clip_rect(area), rect, hit.focused, 1.0);
+                ui.painter().with_clip_rect(area).text(rect.center(), Align2::CENTER_CENTER, &label, w::font(15.0), Color32::WHITE);
+                if hit.focused {
+                    bp.settings.last_row_index = Some(index);
+                    bp.settings.last_focus = Some(id);
+                }
+                if hit.activated {
+                    match act {
+                        Some(Act::Themes(intent)) => picked = Some(intent),
+                        _ => panic!("a settings-writing row was activated in a navigation-only fixture"),
+                    }
+                }
+                ids.push(key);
+            }
+            if let Some(intent) = picked {
+                intent.apply(bp);
+                ui.ctx().request_repaint();
+            }
+            bp.focus.end(&[], theme_id(INTERFACE_SKIN));
+        });
+        out.textures_delta.clear();
+        ids
+    }
+
+    #[test]
+    fn m5_themes_real_rows_keyboard_pad_return_restore_semantic_focus_and_scroll() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        assert!(bp.skin.set_skin(ActiveSkin::SteamGameMode));
+        bp.settings.open_at(APPEARANCE);
+        // The surrounding launcher is not required to exercise this existing
+        // Settings page. Start there without going through real PIN/account setup.
+        bp.stack.push(Page::Settings);
+        bp.focus.current = Some(theme_id(INTERFACE_SKIN));
+        assert_eq!(input_theme_frame(&ctx, &mut bp, None, false, vec![]), [INTERFACE_SKIN, THEME_NAV_ENTRY]);
+        bp.scroller("rows").target = 22.0;
+        bp.scroller("rows").pos = 22.0;
+        input_theme_frame(&ctx, &mut bp, Some(Dir::Down), false, vec![]);
+        assert_eq!(bp.focus.current, Some(theme_id(THEME_NAV_ENTRY)));
+        input_theme_frame(&ctx, &mut bp, None, true, vec![]);
+        assert!(bp.settings.steam_theme_nav.is_open());
+        assert_eq!(bp.scroller("rows").pos, 0.0);
+        let child = input_theme_frame(&ctx, &mut bp, None, false, vec![]);
+        assert_eq!(child, [THEME_NAV_CRUMB, THEME_DEFAULT, THEME_REFRESH]);
+        assert_eq!(bp.focus.current, Some(theme_id(THEME_DEFAULT)));
+
+        bp.back(1.0);
+        assert!(matches!(bp.page(), Page::Settings));
+        assert!(!bp.settings.steam_theme_nav.is_open());
+        assert_eq!(input_theme_frame(&ctx, &mut bp, None, false, vec![]), [INTERFACE_SKIN, THEME_NAV_ENTRY]);
+        assert_eq!(bp.focus.current, Some(theme_id(THEME_NAV_ENTRY)));
+        assert_eq!(bp.settings.last_row_index, Some(1));
+        assert_eq!(bp.scroller("rows").pos, 22.0);
+        assert_eq!(bp.scroller("rows").target, 22.0);
+        assert_eq!(bp.settings.rows_paused, Some(theme_id(THEME_NAV_ENTRY)));
+        bp.back(2.0);
+        assert!(!matches!(bp.page(), Page::Settings));
+    }
+
+    #[test]
+    fn m5_themes_real_breadcrumb_click_does_not_activate_a_setting() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.settings.open_at(APPEARANCE);
+        bp.stack.push(Page::Settings);
+        bp.focus.current = Some(theme_id(THEME_NAV_ENTRY));
+        input_theme_frame(&ctx, &mut bp, None, true, vec![]);
+        input_theme_frame(&ctx, &mut bp, None, false, vec![]);
+        let point = pos2(417.0, 49.0);
+        for down in [true, false] {
+            input_theme_frame(&ctx, &mut bp, None, false, vec![
+                egui::Event::PointerMoved(point),
+                egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Primary,
+                    pressed: down, modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            assert_eq!(bp.settings.steam_theme_nav.is_open(), down);
+        }
+        assert_eq!(input_theme_frame(&ctx, &mut bp, None, false, vec![]), [INTERFACE_SKIN, THEME_NAV_ENTRY]);
+        assert_eq!(bp.focus.current, Some(theme_id(THEME_NAV_ENTRY)));
+    }
+
+    #[test]
+    fn m5_themes_legacy_order_and_original_row_actions_remain() {
+        let mut bp = BigPicture::default();
+        bp.settings.open_at(APPEARANCE);
+        let rows = themed_rows(&bp, false);
+        assert!(matches!(&rows[0], Row::Choice { key, .. } if key == INTERFACE_SKIN));
+        assert!(matches!(&rows[1], Row::Button { key, act: Act::Effect(_), .. } if key == THEME_DEFAULT));
+        assert!(matches!(&rows[2], Row::Button { key, act: Act::Effect(_), .. } if key == THEME_REFRESH));
+        let mut order = steam_theme_nav::order().to_vec();
+        order.sort_unstable();
+        assert_eq!(order, (0..sections().len()).collect::<Vec<_>>());
+        assert!(!consume_themes_back(&mut bp));
+    }
 
     #[test]
     fn focused_setting_tracks_reflow_without_undoing_manual_scroll() {

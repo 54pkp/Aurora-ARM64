@@ -1543,6 +1543,9 @@ impl BigPicture {
             self.manage.app_id = None;
         }
         self.profile.on_open_page(&page);
+        if matches!(page, Page::Settings) {
+            self.settings.reset_themes_navigation();
+        }
         // A fresh visit starts at the top.
         self.memory.remove(&page.key());
         self.scroll.retain(|k, _| !k.starts_with(&page.key()));
@@ -1553,6 +1556,9 @@ impl BigPicture {
     /// Replace the top stacked page in place (e.g. Normal ↔ Foil card view).
     pub(crate) fn replace_top(&mut self, page: Page, now: f64) {
         self.profile.on_open_page(&page);
+        if matches!(page, Page::Settings) {
+            self.settings.reset_themes_navigation();
+        }
         self.memory.remove(&page.key());
         self.scroll.retain(|k, _| !k.starts_with(&page.key()));
         if let Some(top) = self.stack.last_mut() {
@@ -1621,6 +1627,9 @@ impl BigPicture {
         if self.chat_emoticon_picker {
             self.chat_emoticon_picker = false;
             self.focus.current = Some(screens::chat_input_id());
+            return;
+        }
+        if settings::consume_themes_back(self) {
             return;
         }
         if !self.stack.is_empty() {
@@ -2795,6 +2804,15 @@ impl BigPicture {
                         break;
                     }
                     Press::B => {
+                        if settings::consume_themes_back(self) {
+                            // The old frame may also contain A or a duplicate B.
+                            // Do not act on the abandoned child or its parent.
+                            press = false;
+                            dir = None;
+                            ctx.request_repaint();
+                            nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                            break;
+                        }
                         self.back(now);
                         nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
                     }
