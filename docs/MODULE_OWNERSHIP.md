@@ -31,6 +31,7 @@ This document is the authoritative **Single Source of Truth (SSoT)** map for eve
 5. **Cross-Platform Parity Gate**: `crates/client` and shared desktop code MUST compile cleanly on both `aarch64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`. Platform-specific items live behind targeted `#[cfg(...)]` on the smallest enclosing item, never gating a module whose functions are called unconditionally.
 6. **Immutable Hardware & UX Redlines**:
    - `ActiveSkin::AuroraDefault` visuals and `SkinStylePatch` baseline restoration MUST remain untouched.
-   - `Odin3 NPU Power` (`0.1.1`) and `/run/vela-npu/power/` MUST remain **100% strictly read-only** across all Rust/JS/script layers.
+   - Device QA may write to `/run/vela-npu/power/` under the device lease. Record the previous setting, verify the value can be restored, and read back both the test value and the restored value. Keep the Odin3 NPU Power 0.1.1 panel read-only until its profile mapping and restoration have been verified.
+   - Device QA may set a verified Aurora build as the default boot entry. Preserve a tested recovery route and prefer the previous stable Aurora package on rollback. Return to the official Steam client only when required for recovery, explicitly requested, or approved for the specific compatibility flow.
    - Official Steam user data (`remotecache.vdf`, `localconfig.vdf`, `sharedconfig.vdf`, Steam directories) MUST NEVER be mutated by Aurora.
    - `packaging/odin3/decky/bridge.py` and `start-host` MUST NOT be modified without explicit Chief Architect sign-off.
