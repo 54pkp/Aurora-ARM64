@@ -144,10 +144,13 @@ impl Gate {
         // InputPlumber profiles can emit `ui_osk` directly for a Guide+X chord
         // once capture is active. Never accept it while idle (no Guide hold),
         // so play inputs or stray D-Bus signals cannot acquire capture.
+        // The deadline belongs to the physical Guide release, not to which
+        // ready branch the input loop happens to poll first.
+        let within_guide_window = self.pending_guide.is_some_and(|at| now < at);
         if action == "ui_osk" {
             if self.captured
                 && !self.draining
-                && self.pending_guide.is_some()
+                && within_guide_window
                 && value >= 0.5
                 && !self.guide_chord
             {
@@ -255,7 +258,7 @@ impl Gate {
             self.guide_chord = self.held & Key::Guide.mask() != 0;
             return self.send_chord(ChordTrigger::QuickAccess, Key::Quick, now);
         }
-        if down && key == Key::West && self.pending_guide.is_some() && !self.guide_chord {
+        if down && matches!(key, Key::West | Key::North) && within_guide_window && !self.guide_chord {
             self.pending_guide = None;
             self.guide_chord = true;
             return self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now);
@@ -1413,7 +1416,7 @@ mod tests {
         // took effect, profile emits ui_osk / late ui_action just after Guide
         // release. The chord partner inside the window must open the OSK and
         // the plain Guide menu must never fire.
-        for late in ["ui_osk", "ui_action"] {
+        for late in ["ui_osk", "ui_action", "ui_context"] {
             let mut g = Gate::default();
             let t = Instant::now();
             assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
@@ -1438,6 +1441,39 @@ mod tests {
         assert_eq!(g.event("ui_guide", 0.0, release), Step::Ignore);
         assert_eq!(g.due(release + Duration::from_millis(119)), Step::Ignore);
         assert_eq!(g.due(release + GUIDE_CHORD_WINDOW), Step::Key(Key::Guide));
+    }
+
+    #[test]
+    fn late_keyboard_aliases_observe_guide_deadline_independent_of_poll_order() {
+        for alias in ["ui_context", "ui_action", "ui_osk"] {
+            for offset in [119, 120, 121] {
+                for timer_first in [false, true] {
+                    let mut g = Gate::default();
+                    let press = Instant::now();
+                    let release = press + Duration::from_millis(60);
+                    let at = release + Duration::from_millis(offset);
+                    assert_eq!(g.event("ui_guide", 1.0, press), Step::Acquire);
+                    assert_eq!(g.event("ui_guide", 0.0, release), Step::Ignore);
+
+                    let (timer_step, button_step) = if timer_first {
+                        let timer = g.due(at);
+                        (timer, g.event(alias, 1.0, at))
+                    } else {
+                        let button = g.event(alias, 1.0, at);
+                        (g.due(at), button)
+                    };
+                    let expected = if offset < 120 {
+                        (Step::Ignore, Step::Key(Key::Keyboard))
+                    } else {
+                        (Step::Key(Key::Guide), Step::Ignore)
+                    };
+                    assert_eq!((timer_step, button_step), expected, "{alias} {offset} {timer_first}");
+                    assert_eq!(g.event(alias, 1.0, at), Step::Ignore);
+                    assert_eq!(g.event(alias, 0.0, at), Step::Ignore);
+                    assert_eq!(g.due(at.max(release + GUIDE_CHORD_WINDOW)), Step::Ignore);
+                }
+            }
+        }
     }
 
     #[test]

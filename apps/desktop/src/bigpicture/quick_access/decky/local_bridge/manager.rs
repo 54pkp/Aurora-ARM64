@@ -515,7 +515,12 @@ impl Manager {
                 }
             }
             ConnEvent::Frame(id, text) => self.frame(id, text).await,
-            ConnEvent::Binary(id) => self.fail_handle(id, BridgeStatus::ProtocolError).await,
+            ConnEvent::Binary(id) => {
+                // Late events from a retired connection cannot change the current view's status.
+                if self.handles.contains_key(&id) {
+                    self.fail_handle(id, BridgeStatus::ProtocolError).await;
+                }
+            }
             ConnEvent::PeerChanged(id) => {
                 self.senders.remove(&id);
                 if self.handles.contains_key(&id) {
@@ -2135,6 +2140,46 @@ mod tests {
         assert!(observing.try_recv().is_err());
         assert!(requesting.try_recv().is_err());
         assert!(manager.handles.contains_key(&2));
+    }
+
+    #[tokio::test]
+    async fn offline_recovery_delivers_backend_releases_and_ignores_retired_events() {
+        use super::ConnEvent;
+
+        let (mut manager, mut out, mut old, mut fresh) =
+            manager_with_inert_verified_endpoints(confirmed_fixture_result);
+        manager.event(ConnEvent::Closed(1)).await;
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Page(p)) if p["id"] == 1 && p["event"] == "close"));
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::BackendUnavailable))));
+        assert!(manager.health.is_retryable());
+        assert!(out.try_recv().is_err());
+
+        manager_deliver_fixture_opened(&mut manager, &mut out, 2).await;
+        manager_request_read_only_status(&mut manager, 2).await;
+        assert_one_read_only_request(&mut fresh);
+        assert!(out.try_recv().is_err(), "no version list before the backend response");
+
+        let mut state = fixture_backend_state();
+        state["app_state"]["available_flavors"] = json!([{"flavor": "ProtonGE", "releases": [{
+            "url": "https://github.com/fixture/example/releases/tag/GE-Proton10-42",
+            "tag_name": "GE-Proton10-42", "name": "Recovered fixture release", "body": null
+        }]}]);
+        manager.event(ConnEvent::Binary(1)).await;
+        manager.event(ConnEvent::Frame(1, state.to_string())).await;
+        assert!(out.try_recv().is_err(), "retired events must not disturb the recovered view");
+        assert!(manager.health.is_connected());
+
+        manager.event(ConnEvent::Frame(2, state.to_string())).await;
+        let Ok(BridgeOutput::Page(page)) = out.try_recv() else { panic!("missing recovered state") };
+        assert_eq!(page["id"], 2);
+        assert_eq!(page["event"], "message");
+        let recovered: Value = serde_json::from_str(page["data"].as_str().unwrap()).unwrap();
+        // The bridge projects a nullable release body to an empty string.
+        state["app_state"]["available_flavors"][0]["releases"][0]["body"] = json!("");
+        assert_eq!(recovered, state);
+        assert!(out.try_recv().is_err());
+        assert!(old.try_recv().is_err());
+        assert!(fresh.try_recv().is_err());
     }
 
     #[tokio::test]

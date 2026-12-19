@@ -530,23 +530,33 @@ mod parked_ipc {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_live_dialog_holds_the_restore_until_the_scope_exits() {
-        let (mut rig, mut events, watch) = rig();
-        let scenario = async {
-            park(&mut rig).await;
-            send(&mut rig.compositor, WINDOW, &event("new", DIALOG, 0)).await;
-            send(&mut rig.compositor, WINDOW, &event("focus", DIALOG, 0)).await;
-            send(&mut rig.compositor, WINDOW, &event("close", GAME, 0)).await;
-            // The dialog keeps the launch scope populated. The bounded wait
-            // expires but the mapped dialog blocks the restore without even
-            // reading a tree.
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            rig.populated.store(0, Ordering::SeqCst);
-            send(&mut rig.compositor, WINDOW, &event("close", DIALOG, 0)).await;
-            restore_after(&mut rig, &parked_on("DSI-1"), "DSI-1").await;
-        };
-        tokio::select! {
-            state = events.run_with(LAUNCHER, watch, true) => panic!("observer ended early: {state:?}"),
-            done = timeout(Duration::from_secs(4), scenario) => done.expect("dialog wait timed out"),
+        for urgent in [false, true] {
+            let (mut rig, mut events, watch) = rig();
+            let scenario = async {
+                park(&mut rig).await;
+                let mut urgency = event("urgent", LAUNCHER_VIEW, 0);
+                urgency["container"]["urgent"] = json!(urgent);
+                send(&mut rig.compositor, WINDOW, &urgency).await;
+                send(&mut rig.compositor, WINDOW, &event("new", DIALOG, 0)).await;
+                send(&mut rig.compositor, WINDOW, &event("focus", DIALOG, 0)).await;
+                send(&mut rig.compositor, WINDOW, &event("close", GAME, 0)).await;
+                // An early GET_TREE would otherwise stay queued until we replied after exit.
+                assert!(
+                    timeout(Duration::from_millis(300), rig.control.read_u8()).await.is_err(),
+                    "live dialog must prevent restore IPC (urgent={urgent})"
+                );
+                rig.populated.store(0, Ordering::SeqCst);
+                send(&mut rig.compositor, WINDOW, &event("close", DIALOG, 0)).await;
+                let mut parked = parked_on("DSI-1");
+                let away = &mut parked["nodes"][1]["nodes"][1];
+                away["urgent"] = json!(urgent);
+                away["nodes"][0]["urgent"] = json!(urgent);
+                restore_after(&mut rig, &parked, "DSI-1").await;
+            };
+            tokio::select! {
+                state = events.run_with(LAUNCHER, watch, true) => panic!("observer ended early: {state:?}"),
+                done = timeout(Duration::from_secs(4), scenario) => done.expect("dialog wait timed out"),
+            }
         }
     }
 
