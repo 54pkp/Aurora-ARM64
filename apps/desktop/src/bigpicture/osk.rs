@@ -2033,12 +2033,25 @@ fn draw_panel(
 
     let p = ui.painter().with_clip_rect(screen);
     let steam_skin = is_steam_skin(ui.ctx());
-    let osk_colors = active_osk_colors(ui.ctx(), state);
+    let preset = active_osk_theme(ui.ctx(), state);
+    let osk_colors = OskSkinColors::for_preset(preset);
+    let custom_palette = preset != OskThemePreset::default();
     if steam_skin {
         let mut backdrop_colors = osk_colors;
         backdrop_colors.shell_bg = apply_panel_opacity(osk_colors.shell_bg, state);
         steam_skin_osk::paint_osk_overlay_backdrop(&p, screen, panel, s, &backdrop_colors, dock_top);
     } else {
+        // Interface skin controls layout; an explicit keyboard preset controls
+        // color even when the keyboard keeps Aurora's original geometry.
+        let (panel_fill, fade_ink, edge_ink) = if custom_palette {
+            (osk_colors.shell_bg, osk_colors.shell_bg.gamma_multiply(0.55), osk_colors.key_accent)
+        } else {
+            (
+                w::mix(t.bg, Color32::from_rgb(12, 16, 22), 0.75),
+                Color32::from_rgba_unmultiplied(10, 14, 20, 140),
+                t.accent,
+            )
+        };
         let edge_h = (2.0 * s).max(1.5);
         if dock_top {
             let fade_bottom = Rect::from_min_max(
@@ -2046,15 +2059,15 @@ fn draw_panel(
                 pos2(screen.right(), (panel.bottom() + 28.0 * s).min(screen.bottom())),
             );
             let edge = Rect::from_min_size(pos2(panel.left(), panel.bottom() - edge_h), vec2(panel.width(), edge_h));
-            w::gradient(&p, fade_bottom, Color32::from_rgba_unmultiplied(10, 14, 20, 140), t.bg.gamma_multiply(0.0), false);
-            p.rect_filled(panel, 0.0, apply_panel_opacity(w::mix(t.bg, Color32::from_rgb(12, 16, 22), 0.75), state));
-            w::gradient(&p, edge, t.accent.gamma_multiply(0.25), t.accent.gamma_multiply(0.75), true);
+            w::gradient(&p, fade_bottom, fade_ink, t.bg.gamma_multiply(0.0), false);
+            p.rect_filled(panel, 0.0, apply_panel_opacity(panel_fill, state));
+            w::gradient(&p, edge, edge_ink.gamma_multiply(0.25), edge_ink.gamma_multiply(0.75), true);
         } else {
             let fade_top = Rect::from_min_max(pos2(screen.left(), (panel.top() - 28.0 * s).max(screen.top())), pos2(screen.right(), panel.top()));
             let edge = Rect::from_min_size(panel.min, vec2(panel.width(), edge_h));
-            w::gradient(&p, fade_top, t.bg.gamma_multiply(0.0), Color32::from_rgba_unmultiplied(10, 14, 20, 140), false);
-            p.rect_filled(panel, 0.0, apply_panel_opacity(w::mix(t.bg, Color32::from_rgb(12, 16, 22), 0.75), state));
-            w::gradient(&p, edge, t.accent.gamma_multiply(0.25), t.accent.gamma_multiply(0.75), true);
+            w::gradient(&p, fade_top, t.bg.gamma_multiply(0.0), fade_ink, false);
+            p.rect_filled(panel, 0.0, apply_panel_opacity(panel_fill, state));
+            w::gradient(&p, edge, edge_ink.gamma_multiply(0.25), edge_ink.gamma_multiply(0.75), true);
         }
     }
 
@@ -2177,7 +2190,7 @@ fn draw_panel(
                 };
                 let id = Id::unique(("bp-osk-pinyin", i));
                 let rect = cells[i];
-                let (hit, down) = paint_key_cap(state, &panel_ui, t, &osk_colors, s, panel, id, rect, label, sec, None, style, now);
+                let (hit, down) = paint_key_cap(state, &panel_ui, t, &osk_colors, custom_palette, s, panel, id, rect, label, sec, None, style, now);
                 if hit { op_triggered = Some((id, op)); }
                 if down { pointer_down_cap = Some(id); }
                 caps.push(RenderedCap { id, rect, op, secondary_op: None, secondary_label: None, extended_base: None });
@@ -2193,6 +2206,7 @@ fn draw_panel(
             &panel_ui,
             t,
             &osk_colors,
+            custom_palette,
             s,
             panel,
             grid_left,
@@ -2222,7 +2236,7 @@ fn draw_panel(
 
     // Helper closure-style state via method for crisp 5-row layout.
     let mut push_cap = |id: Id, rect: Rect, primary: &str, secondary: Option<&str>, badge: Option<&str>, style: CapStyle, op: KeyOp, secondary_op: Option<KeyOp>, secondary_label: Option<&str>| {
-        let (activated, ptr_down) = paint_key_cap(state, &panel_ui, t, &osk_colors, s, panel, id, rect, primary, secondary, badge, style, now);
+        let (activated, ptr_down) = paint_key_cap(state, &panel_ui, t, &osk_colors, custom_palette, s, panel, id, rect, primary, secondary, badge, style, now);
         if activated {
             op_triggered = Some((id, op));
         }
@@ -2951,6 +2965,7 @@ fn paint_master_row(
     ui: &Ui,
     t: &Theme,
     osk_colors: &OskSkinColors,
+    custom_palette: bool,
     s: f32,
     panel: Rect,
     left: f32,
@@ -2980,7 +2995,7 @@ fn paint_master_row(
         let rects = row_rects(left, y, width, h, gap, &weights);
         for (i, (label, style, op)) in items.into_iter().enumerate() {
             let id = Id::unique(("bp-osk-m", 0usize, i));
-            if paint_key_cap(state, ui, t, osk_colors, s, panel, id, rects[i], label, None, None, style, now).0 {
+            if paint_key_cap(state, ui, t, osk_colors, custom_palette, s, panel, id, rects[i], label, None, None, style, now).0 {
                 *op_triggered = Some((id, op));
             }
             caps.push(RenderedCap { id, rect: rects[i], op, secondary_op: None, secondary_label: None, extended_base: None });
@@ -2994,7 +3009,7 @@ fn paint_master_row(
             .collect();
         for (i, (label, style, op)) in items.into_iter().enumerate() {
             let id = Id::unique(("bp-osk-m", 1usize, i));
-            if paint_key_cap(state, ui, t, osk_colors, s, panel, id, rects[i], &label, None, None, style, now).0 {
+            if paint_key_cap(state, ui, t, osk_colors, custom_palette, s, panel, id, rects[i], &label, None, None, style, now).0 {
                 *op_triggered = Some((id, op));
             }
             caps.push(RenderedCap { id, rect: rects[i], op, secondary_op: None, secondary_label: None, extended_base: None });
@@ -3046,7 +3061,6 @@ fn steam_osk_key_kind(style: CapStyle) -> steam_osk::SteamOskKeyKind {
     }
 }
 
-#[cfg(test)]
 fn steam_key_cap_text_color(focused: bool, style: CapStyle, colors: &OskSkinColors) -> Color32 {
     if focused {
         colors.key_focus_text
@@ -3063,6 +3077,7 @@ fn paint_key_cap(
     ui: &Ui,
     t: &Theme,
     osk_colors: &OskSkinColors,
+    custom_palette: bool,
     s: f32,
     clip: Rect,
     id: Id,
@@ -3128,7 +3143,29 @@ fn paint_key_cap(
         return (activated, ptr_down);
     }
     let radius = (8.0 * s).clamp(5.0, 12.0);
-    let (fill, border_width, border_col, text_col, sec_col, badge_bg, badge_fg) = {
+    let (fill, border_width, border_col, text_col, sec_col, badge_bg, badge_fg) = if custom_palette {
+        // Paint the chosen preset on the legacy cap without moving anything
+        // or changing its text badge, hit rectangle, focus ring, or KeyOp.
+        let accented = matches!(style, CapStyle::ActiveModifier | CapStyle::Accent);
+        let fill = if hit.focused {
+            osk_colors.key_focused
+        } else {
+            match style {
+                CapStyle::Char => osk_colors.key_idle,
+                CapStyle::Modifier | CapStyle::Utility => osk_colors.key_modifier,
+                CapStyle::OneShotShift => osk_colors.key_oneshot_shift,
+                CapStyle::ActiveModifier | CapStyle::Accent => osk_colors.key_accent,
+            }
+        };
+        let ink = steam_key_cap_text_color(hit.focused, style, osk_colors);
+        let secondary_ink = if hit.focused || accented { ink } else { osk_colors.key_secondary_text };
+        let border = if hit.focused { osk_colors.key_accent } else { osk_colors.border_subtle };
+        let border_width = if hit.focused { (2.0 * s).max(1.5) } else { 1.0 };
+        (
+            fill, border_width, border, ink, secondary_ink,
+            ink.gamma_multiply(0.18), ink,
+        )
+    } else {
         let base = match style {
             CapStyle::Char => w::mix(t.raised, Color32::from_rgb(36, 44, 58), 0.55),
             CapStyle::Modifier => w::mix(t.surface, Color32::from_rgb(24, 30, 42), 0.65),

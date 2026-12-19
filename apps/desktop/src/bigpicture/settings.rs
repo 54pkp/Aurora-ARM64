@@ -9184,6 +9184,53 @@ mod tests {
     }
 
     #[test]
+    fn m5_osk_theme_aurora_default_search_caps_follow_preset_and_restore_original() {
+        use super::super::steam_skin_osk::OskSkinColors;
+        use osk_position_dropdown::tests::{next_painted_q, warm_keyboard_area_once};
+        let ctx = egui::Context::default();
+        let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+        bp.sync_skin_with_ctx(&ctx);
+        assert_eq!(current_active_skin(&ctx, &mut bp.settings), ActiveSkin::AuroraDefault);
+
+        let from = OskThemePreset::SteamDeckDefault;
+        let mut writes = Vec::new();
+        set_osk_theme(&mut bp.settings, &ctx, from, |_| {});
+        warm_keyboard_area_once(&ctx, from);
+        let original_fill = next_painted_q(&ctx, from);
+        let original_theme = ui::Theme::default();
+        assert_eq!(
+            original_fill,
+            ui::widgets::mix(original_theme.raised, egui::Color32::from_rgb(36, 44, 58), 0.55),
+            "the factory preset keeps the pre-existing AuroraDefault cap"
+        );
+        let q = Id::unique(("bp-osk-k", 1usize, 1usize));
+        let original_rect = ctx.read_response(q).expect("visible search Q cap").rect;
+        assert!(original_rect.center().y > 400.0, "bottom dock");
+        for (delta, expected) in [
+            (1, OskThemePreset::NightShift),
+            (1, OskThemePreset::HighContrast),
+            (-1, OskThemePreset::NightShift),
+            (-1, from),
+        ] {
+            let target = step_osk_theme(bp.settings.osk_prefs.theme, delta);
+            assert_eq!(target, expected);
+            set_osk_theme(&mut bp.settings, &ctx, target, |prefs| writes.push(prefs.theme));
+            let fill = next_painted_q(&ctx, target);
+            if target == from {
+                assert_eq!(fill, original_fill, "restore the exact original Aurora cap");
+            } else {
+                assert_eq!(fill, OskSkinColors::for_preset(target).key_idle);
+                assert_ne!(fill, original_fill);
+            }
+            assert_eq!(ctx.read_response(q).expect("visible search Q cap").rect, original_rect);
+            assert_eq!(current_active_skin(&ctx, &mut bp.settings), ActiveSkin::AuroraDefault);
+            assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockBottom);
+        }
+        assert_eq!(writes, [OskThemePreset::NightShift, OskThemePreset::HighContrast, OskThemePreset::NightShift, from]);
+    }
+
+    #[test]
     fn m5_osk_theme_host_cancel_focus_stale_and_default_keep_original_route() {
         use super::super::Press;
         let ctx = egui::Context::default();
