@@ -460,6 +460,18 @@ fn draw_inner(
     );
 
     let clip = ui.clip_rect();
+    let extent = (layout.strip_rect.size(), layout.content_width);
+    let extent_changed = ui.ctx().data_mut(|data| {
+        let key = Id::unique("steam-home-carousel-extent");
+        let before = data.get_temp::<(egui::Vec2, f32)>(key);
+        data.insert_temp(key, extent);
+        before.is_some_and(|before| before != extent)
+    });
+    let wheel_x = if ui.rect_contains_pointer(layout.strip_rect) {
+        ui.input(|i| i.smooth_scroll_delta.x)
+    } else {
+        0.0
+    };
 
     // Registration pass in reading order (`0..=game_count`).
     let mut registered: Vec<(HomeCarouselCardLayout, Id, Hit)> =
@@ -474,7 +486,10 @@ fn draw_inner(
             bp.preferred = Some(focus_id);
         }
         let hit = bp.focus.item(ui, focus_id, card_layout.rect, clip, Place::Page);
-        if hit.focused && bp.focus.moved {
+        // A viewport or UI-scale change can hide a still-selected card
+        // without producing a D-pad move. Follow only the non-pointer focus
+        // and leave a manual wheel scroll on this frame alone.
+        if hit.focused && (bp.focus.moved || (extent_changed && !bp.focus.by_pointer && wheel_x == 0.0)) {
             let start_x =
                 card_layout.rect.left() - (view.left() + layout.gutter) + carousel_scroll_x;
             let end_x = start_x + card_layout.rect.width();
@@ -498,14 +513,16 @@ fn draw_inner(
     // Horizontal pointer wheel scrolling over the carousel strip.
     {
         let sc = bp.scroller("steam-home-carousel");
-        if ui.rect_contains_pointer(layout.strip_rect) {
-            let dx = ui.input(|i| i.smooth_scroll_delta.x);
-            if dx != 0.0 {
-                sc.target -= dx;
-            }
+        if wheel_x != 0.0 {
+            sc.target -= wheel_x;
         }
         sc.clamp(layout.content_width, strip_avail_w);
         sc.step(ui);
+        // Geometry for this paint pass used the previous position. Ensure a
+        // snapped position (including reduced motion) paints on the next pass.
+        if sc.pos != carousel_scroll_x {
+            ui.ctx().request_repaint();
+        }
     }
 
     // Subtle `2px` vertical `.FeaturedSeparator` between card `0` and card `1`.
@@ -1995,6 +2012,242 @@ mod tests {
                 )));
             }
         }
+    }
+
+
+    #[derive(Clone, Copy)]
+    struct CarouselTestDisplay {
+        width: f32,
+        height: f32,
+        native_ppp: f32,
+        user_scale: f32,
+    }
+
+    impl CarouselTestDisplay {
+        fn new(width: f32, height: f32, native_ppp: f32, user_scale: f32) -> Self {
+            Self {
+                width,
+                height,
+                native_ppp,
+                user_scale,
+            }
+        }
+    }
+
+    fn drive_tail_across_display_change(
+        count: usize,
+        initial: CarouselTestDisplay,
+        changed: CarouselTestDisplay,
+        reduced_motion: bool,
+    ) {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                Id::unique("aurora_active_skin"),
+                crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        paint::set_reduced_motion_ctx(&ctx, reduced_motion);
+        let mut bp = BigPicture::default();
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let mut game = model.carousel[0].clone();
+        model.carousel = (0..count)
+            .map(|i| {
+                game.app_id = 4_082_111_000 + i as u32;
+                game.focus_id = Id::unique(("home-carousel-display-fixture", game.app_id));
+                game.title = format!("Fixture game {i}");
+                game.clone()
+            })
+            .collect();
+        model.news.clear();
+        bp.focus.current = Some(model.carousel[0].focus_id);
+        let mut now = 0.0;
+        let mut frame = |bp: &mut BigPicture, display: CarouselTestDisplay, dir, press| {
+            now += 1.0 / 60.0;
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(display.width, display.height));
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(display.native_ppp);
+            let mut action = None;
+            let mut clip = screen;
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert!((ui.ctx().pixels_per_point() - display.native_ppp).abs() < 0.001);
+                let scale = super::super::super::picture_scale(
+                    screen,
+                    ui.ctx().pixels_per_point(),
+                    ui.ctx().zoom_factor(),
+                    Some(125.0),
+                    display.user_scale,
+                    false,
+                );
+                let header = super::super::chrome::header_height(screen, scale);
+                clip = Rect::from_min_max(
+                    pos2(screen.left(), screen.top() + header),
+                    pos2(screen.right(), screen.bottom() - header),
+                );
+                ui.set_clip_rect(clip);
+                bp.focus.begin(ui, dir, press);
+                (_, action) = draw_inner(
+                    bp,
+                    ui,
+                    HomeDrawInput {
+                        view: clip,
+                        top: clip.top(),
+                        scale,
+                        now,
+                        lb: false,
+                        rb: false,
+                        glyph_family: GlyphFamily::SteamDeck,
+                        reduced_motion,
+                    },
+                    &model,
+                );
+            });
+            out.textures_delta.clear();
+            (out.shapes, clip, action)
+        };
+
+        let assert_visible_tail = |bp: &BigPicture,
+                                   shapes: &[egui::epaint::ClippedShape],
+                                   clip: Rect,
+                                   stage: &str| {
+            assert_eq!(bp.focus.current, Some(go_to_library_id()), "{stage}");
+            let (cap, _) = bp.focus.focused().expect("tail remains registered");
+            let label = t!("View more in your Library");
+            let (paint_clip, text) = shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.job.text == label => {
+                        Some((shape.clip_rect, text))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!("{stage}: selected tail must paint its label; cap={cap:?} clip={clip:?}")
+                });
+            let text_rect = Rect::from_min_size(text.pos, text.galley.size());
+            assert!(
+                paint_clip
+                    .intersect(clip)
+                    .expand(0.5)
+                    .contains_rect(text_rect),
+                "{stage}: selected tail label is visibly cut off; cap={cap:?} label={text_rect:?} clip={paint_clip:?}"
+            );
+            assert!(
+                clip.expand(0.5).contains_rect(cap),
+                "{stage}: focused card {cap:?} outside the visible viewport {clip:?}"
+            );
+            assert_eq!(text.fallback_color, SpPalette::HIGH_EMPHASIS, "{stage}");
+        };
+
+        let _ = frame(&mut bp, initial, None, false);
+        let expected = model
+            .carousel
+            .iter()
+            .skip(1)
+            .map(|card| card.focus_id)
+            .chain([go_to_library_id()]);
+        for id in expected {
+            let (_, _, action) = frame(
+                &mut bp,
+                initial,
+                Some(super::super::super::focus::Dir::Right),
+                false,
+            );
+            assert!(action.is_none());
+            assert_eq!(
+                bp.focus.current,
+                Some(id),
+                "must walk through real carousel focus ids"
+            );
+        }
+        let settle_count = if reduced_motion { 2 } else { 65 };
+        for _ in 0..settle_count {
+            let _ = frame(&mut bp, initial, None, false);
+        }
+        let (shapes, clip, _) = frame(&mut bp, initial, None, false);
+        assert_visible_tail(&bp, &shapes, clip, "before display change");
+        for _ in 0..settle_count {
+            let _ = frame(&mut bp, changed, None, false);
+        }
+        let (shapes, clip, action) = frame(&mut bp, changed, None, false);
+        assert!(action.is_none());
+        assert!(
+            !bp.focus.moved,
+            "must reveal a selected tail without a new D-pad move"
+        );
+        assert_visible_tail(
+            &bp,
+            &shapes,
+            clip,
+            "after display change with no controller input",
+        );
+
+        let (_, _, action) = frame(&mut bp, changed, None, true);
+        assert_eq!(action, Some(HomeAction::OpenLibrary));
+        let (_, _, action) = frame(
+            &mut bp,
+            changed,
+            Some(super::super::super::focus::Dir::Left),
+            false,
+        );
+        assert!(action.is_none());
+        assert_eq!(
+            bp.focus.current,
+            Some(model.carousel.last().unwrap().focus_id)
+        );
+        let (_, _, action) = frame(&mut bp, changed, None, true);
+        assert_eq!(
+            action,
+            Some(HomeAction::OpenGame(model.carousel.last().unwrap().app_id))
+        );
+    }
+
+    #[test]
+    fn home_tail_focus_survives_host_viewport_shrink() {
+        drive_tail_across_display_change(
+            5,
+            CarouselTestDisplay::new(960.0, 540.0, 1.0, 1.0),
+            CarouselTestDisplay::new(640.0, 540.0, 1.0, 1.0),
+            true,
+        );
+    }
+
+    #[test]
+    fn home_tail_focus_survives_host_density_change() {
+        // Same physical 1440x810 window, now on a 150% display; logical size shrinks.
+        drive_tail_across_display_change(
+            7,
+            CarouselTestDisplay::new(1440.0, 810.0, 1.0, 1.0),
+            CarouselTestDisplay::new(960.0, 540.0, 1.5, 1.0),
+            false,
+        );
+    }
+
+    #[test]
+    fn home_tail_focus_survives_host_user_scale_change() {
+        drive_tail_across_display_change(
+            7,
+            CarouselTestDisplay::new(1280.0, 800.0, 1.25, 1.0),
+            CarouselTestDisplay::new(1280.0, 800.0, 1.25, 1.5),
+            true,
+        );
+    }
+
+    #[test]
+    fn home_short_carousel_stays_visible_when_all_cards_still_fit() {
+        drive_tail_across_display_change(
+            1,
+            CarouselTestDisplay::new(1280.0, 720.0, 1.0, 1.0),
+            CarouselTestDisplay::new(640.0, 540.0, 1.0, 1.0),
+            true,
+        );
     }
 
     #[test]
