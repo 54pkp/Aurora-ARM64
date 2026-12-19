@@ -725,6 +725,23 @@ fn action_layers_summary(layout: &GameControllerLayout) -> String {
     }
 }
 
+fn template_snapshot_badge(
+    store: &templates::GameControllerLayoutStore,
+    app_id: AppId,
+    template: ControllerTemplateId,
+) -> (&'static str, &'static str) {
+    // layout_for() materializes a default for the editor. The template list
+    // only marks a snapshot actually present in the store for this game.
+    if store
+        .get(app_id)
+        .is_some_and(|layout| layout.app_id == app_id && layout.template_id == template)
+    {
+        (icons::CHECK, t!("Saved"))
+    } else {
+        (icons::CONTROLLER, "")
+    }
+}
+
 fn apply_template_snapshot(
     store: &mut templates::GameControllerLayoutStore,
     app_id: AppId,
@@ -1357,8 +1374,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         Notice::Saved => t!("Local layout preference updated."),
                         Notice::Kept => t!("Current layout kept."),
                         Notice::TemplateApplied => zh(
-                            "Built-in Steam Deck template snapshot saved to Aurora JSON.",
-                            "已将内置 Steam Deck 控制器模板快照保存至 Aurora 本地配置。",
+                            "Layout snapshot saved. The game's current controller bindings were not changed.",
+                            "布局快照已保存。游戏当前的手柄映射没有改变。",
                         ),
                         Notice::TemplateReverted => zh(
                             "Reverted to previous controller template snapshot.",
@@ -2068,17 +2085,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             }
             View::Templates => {
                 let (tpl_store, _) = templates::load_store();
-                let active_tpl = tpl_store.layout_for(id);
+                let layout_for_summary = tpl_store.layout_for(id);
                 note(
                     ui,
                     f,
                     &mut y,
                     zh(
-                        "Built-in Steam Deck controller templates (stored in Aurora JSON; Steam VDF is never modified).",
-                        "Steam Deck 内置控制器模板（仅保存在 Aurora 本地 JSON，绝不修改 Steam VDF）。",
+                        "Built-in Steam Deck controller templates. Snapshots are for preview only and do not change the game's current controller bindings.",
+                        "Steam Deck 内置控制器模板。快照仅供预览，不会改变游戏当前的手柄映射。",
                     ),
                 );
-                note(ui, f, &mut y, &action_layers_summary(&active_tpl));
+                note(ui, f, &mut y, &action_layers_summary(&layout_for_summary));
                 let has_undo = picker
                     .template_undo
                     .as_ref()
@@ -2110,9 +2127,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }
                 }
                 for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
-                    let is_current = active_tpl.template_id == tpl_id;
-                    let icon = if is_current { icons::CHECK } else { icons::CONTROLLER };
-                    let value = if is_current { t!("Current") } else { "" };
+                    let (icon, value) = template_snapshot_badge(&tpl_store, id, tpl_id);
                     let hit = compact_row(
                         bp,
                         ui,
@@ -2149,6 +2164,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     )
                 };
                 note(ui, f, &mut y, &flags_text);
+                note(
+                    ui,
+                    f,
+                    &mut y,
+                    zh(
+                        "Saving this snapshot does not change the game's current controller bindings.",
+                        "保存此快照不会改变游戏当前的手柄映射。",
+                    ),
+                );
                 let apply_hit = compact_row(
                     bp,
                     ui,
@@ -2156,7 +2180,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     key(1),
                     rect(y),
                     icons::CHECK,
-                    zh("Apply template snapshot", "应用模板快照"),
+                    zh("Save layout snapshot", "保存布局快照"),
                     "",
                 );
                 y += step;
@@ -2552,6 +2576,62 @@ mod tests {
 
         let retired = Picker::retire_to_entry();
         assert!(retired.view == View::Closed && retired.return_to_entry);
+    }
+
+    #[test]
+    fn m5_template_badge_only_marks_a_saved_snapshot_for_that_game() {
+        let mut store = templates::GameControllerLayoutStore::default();
+        let game: AppId = u32::MAX - 210;
+        let other: AppId = u32::MAX - 211;
+        let default = ControllerTemplateId::GamepadWithJoystickTrackpad;
+        let other_template = ControllerTemplateId::WebBrowser;
+        let no_badge = (icons::CONTROLLER, "");
+        let saved_badge = (icons::CHECK, t!("Saved"));
+
+        // This was the old false positive: layout_for supplies the default
+        // before any template is saved for this game.
+        assert_eq!(store.layout_for(game).template_id, default);
+        assert!(store.get(game).is_none());
+        assert!(
+            ControllerTemplateId::ALL
+                .into_iter()
+                .all(|template| { template_snapshot_badge(&store, game, template) == no_badge })
+        );
+
+        assert!(
+            apply_template_snapshot(&mut store, other, other_template)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            template_snapshot_badge(&store, other, other_template),
+            saved_badge
+        );
+        assert_eq!(
+            template_snapshot_badge(&store, game, other_template),
+            no_badge
+        );
+
+        // Even the default template may be deliberately saved; then and only
+        // then should the default list entry have a saved badge.
+        let previous = apply_template_snapshot(&mut store, game, default).unwrap();
+        assert!(previous.is_none());
+        assert_eq!(template_snapshot_badge(&store, game, default), saved_badge);
+        assert_eq!(template_snapshot_badge(&store, other, default), no_badge);
+        assert_eq!(
+            ControllerTemplateId::ALL
+                .into_iter()
+                .filter(|&template| { template_snapshot_badge(&store, game, template) == saved_badge })
+                .count(),
+            1
+        );
+
+        revert_template_snapshot(&mut store, game, previous).unwrap();
+        assert_eq!(template_snapshot_badge(&store, game, default), no_badge);
+        assert_eq!(
+            template_snapshot_badge(&store, other, other_template),
+            saved_badge
+        );
     }
 
     #[test]
