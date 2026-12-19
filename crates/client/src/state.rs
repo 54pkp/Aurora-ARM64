@@ -152,6 +152,8 @@ pub struct State {
     pub group_member_search: HashMap<GroupChatId, Vec<Persona>>,
     pub launching: Option<AppId>,
     pub playing: Option<AppId>,
+    /// In-memory game/session generation, even when start/stop events arrive between frames.
+    pub playing_revision: u64,
     /// The running game's lobby, if it's in one ("Invite to lobby").
     pub game_lobby: Option<u64>,
     /// The running game's join string, rich presence `connect` ("Invite to game").
@@ -253,7 +255,11 @@ impl State {
                 self.last_error = None;
             }
             Event::LoginFailed(msg) => {
-                *self = State { last_error: Some(msg.clone()), ..Default::default() };
+                *self = State {
+                    last_error: Some(msg.clone()),
+                    playing_revision: self.playing_revision.wrapping_add(1),
+                    ..Default::default()
+                };
             }
             Event::LoggedIn { steam_id, account } => {
                 self.notification_access = None;
@@ -269,6 +275,7 @@ impl State {
                     self.cart = None;
                 }
                 if self.steam_id != *steam_id {
+                    self.playing_revision = self.playing_revision.wrapping_add(1);
                     // A direct identity replacement need not include LoggedOut.
                     // Keep transport/link and unrelated background jobs intact.
                     self.friends.clear();
@@ -963,6 +970,7 @@ impl State {
                     self.launching = None;
                 }
                 self.playing = Some(*app_id);
+                self.playing_revision = self.playing_revision.wrapping_add(1);
                 self.game_lobby = None;
                 self.game_connect = None;
                 // Show it on our own status right away, like Steam (unless
@@ -979,6 +987,7 @@ impl State {
                 }
                 if self.playing == Some(*app_id) {
                     self.playing = None;
+                    self.playing_revision = self.playing_revision.wrapping_add(1);
                     self.game_lobby = None;
                     self.game_connect = None;
                     if let Some(p) = self.personas.get_mut(&self.steam_id) {
@@ -999,7 +1008,11 @@ impl State {
             Event::GameLobby { .. } | Event::GameConnect { .. } => {}
             Event::LoggedOut { reason } => {
                 self.inventory_access = None;
-                *self = State { last_error: Some(reason.clone()), ..Default::default() };
+                *self = State {
+                    last_error: Some(reason.clone()),
+                    playing_revision: self.playing_revision.wrapping_add(1),
+                    ..Default::default()
+                };
             }
             Event::ChatAttachmentFailed(_) | Event::ChatTextUnconfirmed => {}
             Event::Error(msg) => {
@@ -1108,7 +1121,11 @@ impl State {
             }
             Event::Hub(r) => self.hub.apply(r),
             Event::ConnectionError { message, .. } => {
-                *self = State { last_error: Some(message.clone()), ..Default::default() };
+                *self = State {
+                    last_error: Some(message.clone()),
+                    playing_revision: self.playing_revision.wrapping_add(1),
+                    ..Default::default()
+                };
             }
             Event::Link(l) => {
                 if self.online() && *l != crate::Link::Online {

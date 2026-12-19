@@ -461,6 +461,34 @@ fn probe_armada_telemetry_blocking() -> Option<ArmadaPowerTelemetry> {
 
 // ---- QAM Performance tab controller ----
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConflictProbeScope {
+    app: Option<AppId>,
+    playing_revision: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConflictProbeTag {
+    scope: ConflictProbeScope,
+    request: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct ConflictProbeReply {
+    tag: ConflictProbeTag,
+    plugins: Vec<String>,
+    tweaks_active: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct PendingConflictProbe {
+    tag: ConflictProbeTag,
+    rx: oneshot::Receiver<ConflictProbeReply>,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     loaded: bool,
@@ -478,9 +506,13 @@ pub(super) struct Panel {
     armada_telemetry: Option<ArmadaPowerTelemetry>,
     armada_profile: ArmadaPowerProfile,
     #[cfg(target_os = "linux")]
+    conflict_probe_scope: Option<ConflictProbeScope>,
+    #[cfg(target_os = "linux")]
     conflict_probe_requested: bool,
     #[cfg(target_os = "linux")]
-    conflict_probe_pending: Option<oneshot::Receiver<(Vec<String>, bool)>>,
+    conflict_probe_request: u64,
+    #[cfg(target_os = "linux")]
+    conflict_probe_pending: Option<PendingConflictProbe>,
     #[cfg(target_os = "linux")]
     cached_plugins: Vec<String>,
     #[cfg(target_os = "linux")]
@@ -532,6 +564,7 @@ impl Panel {
         self.armada_telemetry = None;
         #[cfg(target_os = "linux")]
         {
+            self.conflict_probe_scope = None;
             self.conflict_probe_requested = false;
             self.conflict_probe_pending = None;
             self.cached_plugins.clear();
@@ -556,11 +589,6 @@ impl Panel {
             self.saver.request_flush_async();
             self.last_app = normalized;
             self.save_error = false;
-            #[cfg(target_os = "linux")]
-            {
-                self.conflict_probe_requested = false;
-                self.conflict_probe_pending = None;
-            }
             #[cfg(test)]
             self.sync_active_override(normalized);
             true
@@ -601,22 +629,6 @@ impl Panel {
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.armada_pending = None;
-                }
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(rx) = self.conflict_probe_pending.as_mut() {
-            match rx.try_recv() {
-                Ok((plugins, tweaks_active)) => {
-                    if !plugins.is_empty() {
-                        self.cached_plugins = plugins;
-                    }
-                    self.armada_tweaks_active = tweaks_active;
-                    self.conflict_probe_pending = None;
-                }
-                Err(oneshot::error::TryRecvError::Empty) => {}
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    self.conflict_probe_pending = None;
                 }
             }
         }
@@ -671,34 +683,97 @@ impl Panel {
     }
 
     #[cfg(target_os = "linux")]
-    fn ensure_conflict_probe(
+    fn poll_conflict_probe(
         &mut self,
-        isolated: bool,
         active_app: Option<AppId>,
-        frame: &Frame<'_>,
-        ctx: egui::Context,
-    ) {
-        if self.conflict_probe_requested || isolated {
-            return;
+        state: &client::State,
+    ) -> Option<(ConflictProbeTag, bool)> {
+        let scope = ConflictProbeScope { app: active_app, playing_revision: state.playing_revision };
+        if self.conflict_probe_scope != Some(scope) {
+            self.conflict_probe_scope = Some(scope);
+            self.conflict_probe_requested = false;
+            self.armada_tweaks_active = false;
+        }
+
+        let mut pending = self.conflict_probe_pending.take()?;
+        match pending.rx.try_recv() {
+            Ok(reply) => {
+                let same_request = reply.tag == pending.tag;
+                // Plugin inventory is process-wide. A ready response for an old
+                // game can still carry it, but cannot set the per-scope flag.
+                if same_request && !reply.plugins.is_empty() {
+                    self.cached_plugins = reply.plugins;
+                }
+                let accepted = same_request && reply.tag.scope == scope;
+                if accepted {
+                    self.armada_tweaks_active = reply.tweaks_active;
+                }
+                Some((reply.tag, accepted))
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {
+                if pending.tag.scope == scope {
+                    self.conflict_probe_pending = Some(pending);
+                }
+                None
+            }
+            Err(oneshot::error::TryRecvError::Closed) => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn begin_conflict_probe(&mut self) -> Option<(ConflictProbeTag, oneshot::Sender<ConflictProbeReply>)> {
+        let scope = self.conflict_probe_scope?;
+        if self.conflict_probe_requested {
+            return None;
         }
         self.conflict_probe_requested = true;
+        self.conflict_probe_request = self.conflict_probe_request.wrapping_add(1);
+        let tag = ConflictProbeTag { scope, request: self.conflict_probe_request };
         let (tx, rx) = oneshot::channel();
-        self.conflict_probe_pending = Some(rx);
+        self.conflict_probe_pending = Some(PendingConflictProbe { tag, rx });
+        Some((tag, tx))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_conflict_probe(&mut self, isolated: bool, frame: &Frame<'_>, ctx: egui::Context) {
+        if isolated {
+            return;
+        }
+        let Some((tag, tx)) = self.begin_conflict_probe() else {
+            return;
+        };
         frame.app._rt.spawn(async move {
-            let result = tokio::task::spawn_blocking(move || {
+            let (plugins, tweaks_active) = tokio::task::spawn_blocking(move || {
                 let mut plugins = super::decky::cached_active_plugin_names();
                 if plugins.is_empty() {
                     plugins = super::decky::scan_local_plugin_names();
                 }
-                let tweaks_active = read_armada_tweaks_active(active_app);
+                let tweaks_active = read_armada_tweaks_active(tag.scope.app);
                 (plugins, tweaks_active)
             })
             .await
             .unwrap_or_else(|_| (Vec::new(), false));
-            if tx.send(result).is_ok() {
+            if tx.send(ConflictProbeReply { tag, plugins, tweaks_active }).is_ok() {
                 ctx.request_repaint();
             }
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn conflict_notices(
+        &self,
+        profile: PerformanceProfile,
+        launch_options: Option<&str>,
+        live_plugins: &[String],
+    ) -> Vec<PluginConflictNotice> {
+        let active_plugins = if live_plugins.is_empty() { &self.cached_plugins } else { live_plugins };
+        evaluate_plugin_overlaps(&PluginOverlapInput {
+            active_plugins,
+            launch_options,
+            env: None,
+            profile,
+            armada_tweaks_active: self.armada_tweaks_active,
+        })
     }
 
     fn ensure_armada_telemetry(&mut self, isolated: bool, frame: &Frame<'_>, ctx: egui::Context) {
@@ -766,7 +841,10 @@ impl Panel {
         let active_app = playing.filter(|&id| id != 0);
         self.observe_app(active_app);
         #[cfg(target_os = "linux")]
-        self.ensure_conflict_probe(isolated, active_app, f, rows.ui.ctx().clone());
+        {
+            let _ = self.poll_conflict_probe(active_app, &f.app.state);
+            self.ensure_conflict_probe(isolated, f, rows.ui.ctx().clone());
+        }
 
         qa_caption(rows, t!("Performance profile"));
 
@@ -993,23 +1071,12 @@ impl Panel {
         #[cfg(target_os = "linux")]
         if !isolated {
             let live_plugins = super::decky::cached_active_plugin_names();
-            let active_plugins = if !live_plugins.is_empty() {
-                live_plugins
-            } else {
-                self.cached_plugins.clone()
-            };
             let launch_options = rows.ui.ctx().data(|d| {
                 d.get_temp::<(Option<AppId>, Option<String>)>(egui::Id::unique(ACTIVE_LAUNCH_OPTIONS_CTX_KEY))
                     .and_then(|(cached_app, opts)| (cached_app == active_app).then_some(opts))
                     .flatten()
             });
-            let notices = evaluate_plugin_overlaps(&PluginOverlapInput {
-                active_plugins: &active_plugins,
-                launch_options: launch_options.as_deref(),
-                env: None,
-                profile: final_profile,
-                armada_tweaks_active: self.armada_tweaks_active,
-            });
+            let notices = self.conflict_notices(final_profile, launch_options.as_deref(), &live_plugins);
             render_conflict_banners(rows, &notices);
         }
         let env_overrides = merge_runtime_env(&final_profile, &BTreeMap::new());
@@ -1740,6 +1807,162 @@ mod tests {
                 "compact control height must clamp to >= 44px at scale={scale}"
             );
         }
+    }
+
+
+    #[cfg(target_os = "linux")]
+    fn s04_conflict_frame(
+        panel: &mut Panel,
+        state: &client::State,
+        page: &super::super::Page,
+    ) -> (Option<AppId>, Option<(ConflictProbeTag, bool)>) {
+        let app = super::super::perf_profile_app(state.playing, page);
+        panel.observe_app(app);
+        (app, panel.poll_conflict_probe(app, state))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn s04_11_qam_rejects_late_a_receipt_but_paints_fresh_b_warning() {
+        use super::super::{Page, Tab};
+        use crate::bigpicture::focus::{Focus, Place};
+        use egui::{Rangef, Shape};
+
+        fn painted(shape: &Shape, value: &str) -> bool {
+            match shape {
+                Shape::Text(text) => !text.galley.elided && text.galley.job.text.contains(value),
+                Shape::Vec(parts) => parts.iter().any(|part| painted(part, value)),
+                _ => false,
+            }
+        }
+
+        fn assert_banners(panel: &Panel, app: Option<AppId>, show_power: bool, show_npu: bool) {
+            let profile = panel.store.active_profile(app);
+            let notices = panel.conflict_notices(profile, None, &[]);
+            let power = PluginConflictNotice {
+                kind: PluginConflictKind::PowerProfileOverlap,
+                severity: PluginConflictSeverity::Warning,
+                plugins: vec!["Armada Control".into()],
+                armada_tweaks_active: true,
+            };
+            let npu = PluginConflictNotice {
+                kind: PluginConflictKind::NpuReadOnlyInvariant,
+                severity: PluginConflictSeverity::Info,
+                plugins: vec!["Odin3 NPU Power".into()],
+                armada_tweaks_active: false,
+            };
+            assert_eq!(notices.iter().any(|n| n.kind == power.kind && n.armada_tweaks_active), show_power);
+            let ctx = egui::Context::default();
+            // Bind the real painter's font family to egui's bundled fonts only.
+            // The desktop font loader also probes system font dirs, forbidden here.
+            let mut fonts = egui::FontDefinitions::default();
+            let bundled = fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(egui::FontFamily::Name("medium".into()), bundled);
+            ctx.set_fonts(fonts);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let id = qa_id("perf-profile-scope");
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(id);
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: Rangef::new(80.0, 720.0), y: 110.0, s: 1.0, active: true,
+                    place: Place::Page, open_style: true,
+                };
+                render_conflict_banners(&mut rows, &notices);
+                assert_eq!(rows.focus.current, Some(id), "read-only cards do not acquire focus");
+            });
+            assert_eq!(out.shapes.iter().any(|s| painted(&s.shape, &power.plugins[0])), show_power);
+            assert_eq!(out.shapes.iter().any(|s| painted(&s.shape, &npu.plugins[0])), show_npu);
+        }
+
+        const A: AppId = 4_000_000_641;
+        const B: AppId = 4_000_000_642;
+        let mut panel = Panel::default();
+        panel.store.global.fps_limit = FpsLimit::Fps60;
+        assert!(panel.store.set_per_game_enabled(A, true));
+        assert!(panel.store.update_active(Some(A), |p| p.fps_limit = FpsLimit::Fps40));
+        let original_store = panel.store.clone();
+        let live_telemetry = ArmadaPowerTelemetry { temperature_c: Some(52.25), ..Default::default() };
+        let (telemetry_tx, telemetry_rx) = oneshot::channel();
+        panel.armada_pending = Some(telemetry_rx);
+        telemetry_tx.send(Some(live_telemetry.clone())).unwrap();
+        panel.poll_background();
+
+        let mut state = client::State::default();
+        state.apply(&client::Event::GameStarted { app_id: A });
+        assert_eq!(s04_conflict_frame(&mut panel, &state, &Page::Game(B)), (Some(A), None));
+        let (a, a_tx) = panel.begin_conflict_probe().unwrap();
+        assert_eq!(a.scope.app, Some(A));
+        assert_eq!(a.scope.playing_revision, state.playing_revision);
+
+        state.apply(&client::Event::GameStopped { app_id: A });
+        state.apply(&client::Event::GameStarted { app_id: B });
+        let shared_plugins = vec!["Odin3 NPU Power".to_owned()];
+        a_tx.send(ConflictProbeReply { tag: a, plugins: shared_plugins.clone(), tweaks_active: true }).unwrap();
+        assert_eq!(s04_conflict_frame(&mut panel, &state, &Page::Game(A)), (Some(B), Some((a, false))));
+        assert_eq!(panel.store.active_scope(Some(B)), ProfileScope::Global);
+        assert_eq!(panel.store.active_profile(Some(B)).fps_limit, FpsLimit::Fps60);
+        assert_eq!(panel.cached_plugins, shared_plugins);
+        assert_banners(&panel, Some(B), false, true);
+
+        let (b, b_tx) = panel.begin_conflict_probe().unwrap();
+        assert_eq!(b.scope.app, Some(B));
+        assert_eq!(b.scope.playing_revision, state.playing_revision);
+        assert_ne!(b.request, a.request);
+        b_tx.send(ConflictProbeReply { tag: b, plugins: Vec::new(), tweaks_active: true }).unwrap();
+        assert_eq!(s04_conflict_frame(&mut panel, &state, &Page::Game(A)), (Some(B), Some((b, true))));
+        assert_banners(&panel, Some(B), true, true);
+        assert!(panel.begin_conflict_probe().is_none(), "one request per scope");
+
+        state.apply(&client::Event::GameStopped { app_id: B });
+        assert_eq!(s04_conflict_frame(&mut panel, &state, &Page::Tab(Tab::Home)), (None, None));
+        assert_banners(&panel, None, false, true);
+        assert_eq!(panel.cached_plugins, shared_plugins);
+        assert_eq!(panel.armada_telemetry, Some(live_telemetry));
+        assert_eq!(panel.store, original_store);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn s04_11_qam_same_app_relaunch_rejects_old_generation_without_an_intermediate_frame() {
+        use super::super::{Page, Tab};
+
+        const A: AppId = 4_000_000_651;
+        let mut state = client::State::default();
+        let mut panel = Panel::default();
+        let page = Page::Tab(Tab::Home);
+        state.apply(&client::Event::GameStarted { app_id: A });
+        assert_eq!(s04_conflict_frame(&mut panel, &state, &page), (Some(A), None));
+        let (first, tx) = panel.begin_conflict_probe().unwrap();
+
+        // The UI has not rendered between the two real lifecycle events.
+        state.apply(&client::Event::GameStopped { app_id: A });
+        state.apply(&client::Event::GameStarted { app_id: A });
+        assert_eq!(state.playing, first.scope.app);
+        assert_ne!(state.playing_revision, first.scope.playing_revision);
+        tx.send(ConflictProbeReply { tag: first, plugins: Vec::new(), tweaks_active: true }).unwrap();
+        assert_eq!(s04_conflict_frame(&mut panel, &state, &page), (Some(A), Some((first, false))));
+        assert!(!panel.armada_tweaks_active);
+
+        let (current, tx) = panel.begin_conflict_probe().unwrap();
+        assert_ne!(current.request, first.request);
+        tx.send(ConflictProbeReply { tag: current, plugins: Vec::new(), tweaks_active: true }).unwrap();
+        assert_eq!(s04_conflict_frame(&mut panel, &state, &page), (Some(A), Some((current, true))));
+        assert!(panel.armada_tweaks_active);
+
+        // A delayed stop for another App does not revoke the current observation.
+        state.apply(&client::Event::GameStopped { app_id: A + 1 });
+        assert_eq!(state.playing_revision, current.scope.playing_revision);
+        assert_eq!(s04_conflict_frame(&mut panel, &state, &page), (Some(A), None));
+        assert!(panel.armada_tweaks_active);
+
+        // Even an ALREADY ACCEPTED A flag must disappear on the first B frame.
+        state.apply(&client::Event::GameStarted { app_id: A + 1 });
+        assert_eq!(s04_conflict_frame(&mut panel, &state, &page), (Some(A + 1), None));
+        assert!(!panel.armada_tweaks_active);
     }
 
     #[test]
