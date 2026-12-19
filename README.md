@@ -90,6 +90,69 @@ Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal 
 
 <!-- odin3-progress:end -->
 
+## Steam official game-mode 1:1 acceptance
+
+**Definitions (from 2026-12-20).** Only an **official screenshot overlaid with a real Odin 3 screenshot for the same interface** counts. **Done** = in some round an official screenshot and an Odin 3 photo were overlaid and the pixel difference was ≤1%, verified by Dot; **Pending** = the overlay comparison has not been done yet; **Not done** = not implemented, or overlay difference >1%; **Suspected** = seen with a difference awaiting a ruling. Old-pack photos, spec excerpts, unit tests and CI are leads only and do not count as Done.
+
+**Pass criterion (overlay ≤1%).** For the same interface, the **official screenshot** and the **Odin 3 real screenshot** are overlaid (aligned at the same resolution and scale); the interface passes only if the **screen difference is ≤1%**. **>1% counts as failed/suspected**, with the difference % and the main difference areas recorded in the table. No interface has had an overlay measurement yet on day 1, so every "Latest diff%" is unmeasured and Done = 0.
+
+| Day | Date | Total | Done | Pending | Not done | Suspected | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Day 1 | 2026-12-20 | 27 | 0 | 20 | 1 | 6 | No interface has had the overlay comparison yet (every "Latest diff%" is unmeasured). Suspected counts six interface items; OBS-001 and the CM TlsFailure are two cross-interface observations listed below and do not occupy one of the 27 items. |
+
+**Counting rule.** Total 27 = Done 0 + Pending 20 + Not done 1 + Suspected 6; each interface is placed in exactly one class. The six suspected interface items are Top bar, Bottom bar prompt sets, Home, QAM Quick Settings, QAM Help and Power menu. The cross-interface/startup observations OBS-001 (EBUSY) and CM TlsFailure appear under Suspected observations below and are not counted in the 27.
+
+**Interface checklist (27 items).** The original 28 names listed both "QAM Quick Settings" and "QAM Settings"; they are the same QAM gear page (source `SteamRailTab::Settings` → `Section::System`, page title "Settings"; the spec calls it "Quick Settings"), so they are merged into one item and the other 26 names are unchanged. The "Latest diff% / round" column records each round's current overlay value: "— (unmeasured)" when not measured yet, "pass" at ≤1%, and the diff% plus main difference areas when >1%.
+
+| # | Interface | Status | Latest diff% / round | Evidence / notes |
+| ---: | --- | --- | --- | --- |
+| 1 | Top bar | Suspected | — (unmeasured) | r1 b-14: search still sits in the right-hand status cluster; the spec puts the search field in the left/centre flexible area (old-pack A-05) |
+| 2 | Bottom bar prompt sets | Suspected | — (unmeasured) | r1 saw both sets: Home cards "STEAM 菜单 · 选项 · 选择 · 快捷菜单" and lower tabs "LB/RB 切换标签 · A 选择 · B 返回顶部"; "快捷菜单" vs the spec's "快捷访问" awaits a ruling (old-pack A-05) |
+| 3 | Home | Suspected | — (unmeasured) | r1 b-14/15/16 show the new Home ("最近游戏", new cards/news); A-04: Guide+X in Home's left menu → "退出大屏幕模式？", unlike the official spec where B/STEAM closes the menu (r2 direct Guide+X opened the left menu, not OSK) |
+| 4 | Left main menu | Pending | — (unmeasured) | r1 c-05: 8 items in spec order, no avatar header and no bottom exit row; no official-screenshot comparison yet |
+| 5 | Left-menu running-game second level | Pending | — (unmeasured) | Merged in W04-03/W05; r1/r2 never entered a running game, not photographed |
+| 6 | QAM Quick Settings | Suspected | — (unmeasured) | c-01 seen (rail on the left, no ×, title "设置"); title should be "快速设置"; A-02 clipped "刷新设备" and A-03 "单应用音量" row were seen only on 31133c11, not on 5c163ab5 (awaiting ruling) |
+| 7 | QAM Notifications | Pending | — (unmeasured) | r2-02 seen (0 unread, three switches, notification list) |
+| 8 | QAM Friends | Pending | — (unmeasured) | r2-03 seen (friends list) |
+| 9 | QAM Performance | Pending | — (unmeasured) | c-02 seen; the top LSFG-VK card is clipped by the top edge (recorded for review) |
+| 10 | QAM Help | Suspected | — (unmeasured) | c-03 seen; title "客服" vs the spec's "帮助" (old-pack A-06) |
+| 11 | QAM Decky | Pending | — (unmeasured) | c-04 seen (Decky Loader v3.3.1 etc.) |
+| 12 | Game library | Pending | — (unmeasured) | Implemented; not photographed in this smoke run (nor in the old-pack audit) |
+| 13 | Game detail | Pending | — (unmeasured) | b-17 / r2-13 seen (Play, cloud, playtime, achievements, tabs) |
+| 14 | Gear context menu | Pending | — (unmeasured) | r2-15 seen (add to favourites / add to collection / manage / properties…) |
+| 15 | Properties left rail | Pending | — (unmeasured) | Merged in W04-05/W05; r1/r2 did not capture it (r2 reached the gear menu, ran out of time) |
+| 16 | Power menu | Suspected | — (unmeasured) | r2-10 shows six rows (Sleep / Shut Down / Restart / Switch to Desktop / Change Account / Restart Steam greyed out); in an Odin session (`AURORA_ODIN_SESSION=1`) the code hides "Exit Big Picture Mode", while the spec shows it in non-Gamescope sessions; awaiting ruling; nothing was confirmed |
+| 17 | Exit confirmation | Pending | — (unmeasured) | Implemented (W05 ConfirmLeave/ConfirmSystem tests); 31133c11 once showed the "退出大屏幕模式？" confirmation; not photographed in r1/r2 |
+| 18 | Uninstall confirmation | Pending | — (unmeasured) | Implemented in W05 (shared 660px shell, cancel first); not photographed |
+| 19 | Handoff modal | Pending | — (unmeasured) | Implemented in W05 (native consent, two 660px buttons); not photographed |
+| 20 | PIN modal | Pending | — (unmeasured) | Implemented (`pin_modal.rs`, PIN gate for desktop switch/family); not photographed |
+| 21 | Settings · General | Pending | — (unmeasured) | r2-04 seen (9 rail entries on the first screen, interface size 130% dropdown etc.) |
+| 22 | Settings · System | Pending | — (unmeasured) | r2-05 seen (battery, Wi-Fi, version `5c163ab571cb`) |
+| 23 | Settings · Display | Pending | — (unmeasured) | r2-06 seen (6 swatches, refresh target 120 Hz, vivid gamut preset, colour vividness) |
+| 24 | Settings · other categories | Not done | — (unmeasured) | Controller, Keyboard, Customization, Downloads, Storage, Library, Account, In Game, Compatibility and Game Recording exist; **9 official categories are known missing**: Friends & Chat, Cloud, Family, Remote Play, Home, Interface, Music, Broadcast, Voice (`settings_pages.rs` Unavailable); not photographed |
+| 25 | Controller layout page | Pending | — (unmeasured) | Merged in W04-05/W05; the nine rail entries visible in r2 did not include Controller and no entry was found; not photographed |
+| 26 | OSK virtual keyboard | Pending | — (unmeasured) | Merged in W03-05/W05; not photographed in r1/r2 (Guide+X on Home did not open the OSK) |
+| 27 | Library sort menu (☰) | Pending | — (unmeasured) | Implemented in `steam_ui/library.rs` (Sort by, six `LibrarySortMode` values); not photographed |
+
+**Suspected observations (awaiting ruling; includes cross-interface/startup items, not counted in the 27)**
+
+- **A-02** QAM Settings "刷新设备" first row half-clipped: seen only on 31133c11 (`b-06-qam.png`), not on the old pack; not seen on 5c163ab5 `c-01` (Bluetooth first row complete). Ruling needed: fixed by W05?
+- **A-03** extra "单应用音量 · pw-play 100%" row: seen only on 31133c11; not seen on 5c163ab5 `c-01`. Ruling needed: old-pack misread or a new row?
+- **A-04** Guide+X in Home's left menu → "退出大屏幕模式？" (not OSK), same on the A baseline; the official spec closes the left menu with B/STEAM. In r2 direct Guide+X on Home opened the left menu, not OSK; awaiting ruling.
+- **OBS-001** after returning to A, DSI-1 `Atomic commit failed: EBUSY` + `Page-flip failed`: once on 31133c11 at the switch-back moment (04:24:26); not reproduced on 5c163ab5 r1/r2, verify-A normal, no recurrence. Suspected transient; keep watching.
+- **CM TlsFailure**: 5c163ab5 r1 first start had 4×5001 ms TlsFailure → connection error page → retry signed in; the same candidate in r2 did not reproduce it (TlsWebSocket Complete 733 ms). Suspected transient; keep watching.
+
+**Rules**
+
+- A replication is approved only by checking **official screenshots** one-by-one against every interface; old-pack photos, spec excerpts, unit tests and CI are leads only.
+- Use **real Odin 3 screenshots**, one for every interface (all 27 items photographed individually; no photo, no Done).
+- **Pass criterion = the official screenshot and the Odin 3 real screenshot for the same interface are overlaid and the screen difference is ≤1%**; >1% counts as failed/suspected, with the diff% and main difference areas recorded.
+- **Every interface keeps iterating**: one round is never the end. Each round Dot overlays the official screenshot and the Odin 3 real screenshot for every interface and reports the diff%; any interface not at ≤1% enters the next iteration (proposal / front-end design / code → new screenshot → new overlay) until it passes.
+- **Dot is responsible for checking, proposing solutions, front-end design and writing code**; QA only takes Odin 3 on-device screenshots and files evidence per interface.
+- **Update this table every round**: update it by day and increment the day (Day 1 = 2026-12-20), append a row and refresh each interface's "Latest diff% / round"; an interface that was not re-photographed keeps its previous verdict and is not promoted from an old photo.
+
+Evidence: W05 merge content, the [feature ledger](docs/odin3-features.zh-CN.md), and QA files `ab-31133c11-audit.md`, `ab-smoke-5c163ab5.md`, `ab-smoke-5c163ab5-r2.md`, `oldpack-audit-summary.md` under `target/odin-dev/r5-logs/takeover-20261220/qa-4c845f02/` (local evidence, not committed).
+
 ## Module status
 
 The [development branch](https://github.com/54pkp/Aurora-ARM64/tree/codex/linux-arm64) targets Odin 3. The detailed test notes linked below are in Simplified Chinese.
