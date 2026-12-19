@@ -1362,7 +1362,14 @@ fn desktop_key_cap(
             } else {
                 osk_colors.border_subtle
             };
-            let tc = if pressed { osk_colors.key_focus_text } else { osk_colors.key_text };
+            let tc = if pressed {
+                osk_colors.key_focus_text
+            } else if accent || active {
+                // These caps keep a bright backing even when not pressed.
+                SpOskPalette::DARK_TEXT
+            } else {
+                osk_colors.key_text
+            };
             (fill, border, tc, paint::radius(4.0))
         } else {
             let base = if accent {
@@ -5707,6 +5714,290 @@ mod tests {
         assert!(ui_haptics_allowed(HapticUiStrength::Low));
         assert!(ui_haptics_allowed(HapticUiStrength::Medium));
         assert!(ui_haptics_allowed(HapticUiStrength::High));
+    }
+
+    #[test]
+    fn m5_desktop_login_osk_accent_caps_paint_readable_ink() {
+        use crate::bigpicture::steam_skin::wcag_contrast_ratio;
+
+        // This is the same label supplied by the desktop sign-in screen in
+        // English; no setting, locale, credentials, or device input is used.
+        const ACTION: &str = "Continue";
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let theme = Theme::default();
+
+        fn context(steam: bool) -> egui::Context {
+            let ctx = if steam {
+                m5_steam_context()
+            } else {
+                egui::Context::default()
+            };
+            // Named production font families, using bundled egui fonts only;
+            // this test concerns the actual painter colors, not font metrics.
+            let mut fonts = egui::FontDefinitions::default();
+            let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+            for family in [
+                w::font_medium(12.0).family,
+                w::font_semibold(12.0).family,
+                w::font_bold(12.0).family,
+            ] {
+                fonts.families.insert(family, proportional.clone());
+            }
+            ctx.set_fonts(fonts);
+            ctx
+        }
+
+        fn painted_shapes(frame: &egui::FullOutput) -> Vec<(Rect, &egui::Shape)> {
+            fn flatten<'a>(
+                clip: Rect,
+                shape: &'a egui::Shape,
+                out: &mut Vec<(Rect, &'a egui::Shape)>,
+            ) {
+                if let egui::Shape::Vec(children) = shape {
+                    for child in children {
+                        flatten(clip, child, out);
+                    }
+                } else {
+                    out.push((clip, shape));
+                }
+            }
+
+            let mut shapes = Vec::new();
+            for shape in &frame.shapes {
+                flatten(shape.clip_rect, &shape.shape, &mut shapes);
+            }
+            shapes
+        }
+
+        fn shown_key(
+            frame: &egui::FullOutput,
+            label: &str,
+            stage: &str,
+        ) -> (Pos2, Color32, Color32) {
+            let shapes = painted_shapes(frame);
+            let (index, center, ink) = shapes
+                .iter()
+                .enumerate()
+                .find_map(|(index, (clip, shape))| {
+                    let egui::Shape::Text(text) = shape else {
+                        return None;
+                    };
+                    if text.galley.job.text != label || text.galley.elided {
+                        return None;
+                    }
+                    let center = text.pos + text.galley.size() * 0.5;
+                    if !clip.contains(center) {
+                        return None;
+                    }
+                    let color = text.override_text_color.unwrap_or_else(|| {
+                        let color = text.galley.job.sections[0].format.color;
+                        if color == Color32::PLACEHOLDER {
+                            text.fallback_color
+                        } else {
+                            color
+                        }
+                    });
+                    Some((index, center, color))
+                })
+                .unwrap_or_else(|| {
+                    let mut labels = Vec::new();
+                    let mut matches = Vec::new();
+                    for (clip, shape) in &shapes {
+                        if let egui::Shape::Text(text) = shape {
+                            let center = text.pos + text.galley.size() * 0.5;
+                            labels.push(text.galley.job.text.as_str());
+                            if text.galley.job.text == label {
+                                matches.push((text.galley.elided, center, *clip));
+                            }
+                        }
+                    }
+                    panic!(
+                        "{stage}: {label:?} must be painted and on-screen; matches (elided, center, clip)={matches:?}; surviving labels={labels:?}"
+                    );
+                });
+            let fill = shapes[..index]
+                .iter()
+                .rev()
+                .find_map(|(clip, shape)| match shape {
+                    egui::Shape::Rect(rect)
+                        if clip.contains(center)
+                            && rect.rect.contains(center)
+                            && rect.fill.a() == 255 =>
+                    {
+                        Some(rect.fill)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!("{stage}: {label:?} at {center:?} needs an opaque painted backing")
+                });
+            (center, fill, ink)
+        }
+
+        let frame = |ctx: &egui::Context, state: &mut OskState, time, events| {
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| assert!(draw_desktop(ui, state, &theme, ACTION).is_none()),
+            );
+            frame.textures_delta.clear();
+            frame
+        };
+        let presets = [
+            OskThemePreset::SteamDeckDefault,
+            OskThemePreset::NightShift,
+            OskThemePreset::HighContrast,
+            OskThemePreset::OdinDark,
+        ];
+        for preset in presets {
+            let ctx = context(true);
+            let mut state = OskState::default();
+            state.apply_preferences(OskPreferences {
+                theme: preset,
+                ..Default::default()
+            });
+            state.nav_sounds = false;
+            state.shift = true;
+            let colors = OskSkinColors::for_preset(preset);
+            let idle = frame(&ctx, &mut state, 0.0, vec![]);
+            let idle_stage = format!("{preset:?} Steam inline idle");
+            let (action_pos, _, _) = shown_key(&idle, ACTION, &idle_stage);
+            for label in [ACTION, "SHIFT"] {
+                let (_, fill, ink) = shown_key(&idle, label, &idle_stage);
+                assert_eq!(fill, colors.key_accent, "{preset:?}/{label}");
+                let ratio = wcag_contrast_ratio(ink, fill);
+                assert!(
+                    ratio >= 4.5,
+                    "{preset:?}/{label} actual contrast {ratio:.2}:1"
+                );
+                assert_eq!(ink, SpOskPalette::DARK_TEXT, "{preset:?}/{label}");
+            }
+            let (_, fill, ink) = shown_key(&idle, "Q", &idle_stage);
+            assert_eq!((fill, ink), (colors.key_idle, colors.key_text));
+
+            // Warm pointer hit testing, then advance the real hover animation
+            // at 60 Hz without pressing or submitting.
+            let mut hovered = frame(
+                &ctx,
+                &mut state,
+                1.0 / 60.0,
+                vec![egui::Event::PointerMoved(action_pos)],
+            );
+            for step in 2..=12 {
+                hovered = frame(&ctx, &mut state, f64::from(step) / 60.0, vec![]);
+            }
+            let (_, fill, ink) =
+                shown_key(&hovered, ACTION, &format!("{preset:?} Steam inline hover"));
+            assert_eq!(fill, w::mix(colors.key_accent, colors.key_focused, 0.14));
+            assert_eq!(ink, SpOskPalette::DARK_TEXT);
+            assert!(wcag_contrast_ratio(ink, fill) >= 4.5);
+
+            let pressed = frame(
+                &ctx,
+                &mut state,
+                13.0 / 60.0,
+                vec![egui::Event::PointerButton {
+                    pos: action_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let (_, fill, ink) =
+                shown_key(&pressed, ACTION, &format!("{preset:?} Steam inline press"));
+            assert_eq!((fill, ink), (colors.key_focused, colors.key_focus_text));
+        }
+
+        let ctx = context(false);
+        let mut state = OskState::default();
+        state.apply_preferences(OskPreferences::default());
+        state.nav_sounds = false;
+        state.shift = true;
+        let aurora = frame(&ctx, &mut state, 0.0, vec![]);
+        let (_, fill, ink) = shown_key(&aurora, ACTION, "AuroraDefault inline idle");
+        assert_eq!((fill, ink), (theme.accent, theme.on_accent));
+        let (_, fill, ink) = shown_key(&aurora, "SHIFT", "AuroraDefault inline idle");
+        assert_eq!(
+            (fill, ink),
+            (w::mix(theme.raised, theme.accent, 0.28), theme.text)
+        );
+
+        // Search uses the separate overlay painter, not the desktop fix.
+        let ctx = context(true);
+        let mut state = OskState::local_draft();
+        state.apply_preferences(OskPreferences::default());
+        state.instant_menus = true;
+        state.nav_sounds = false;
+        state.allow_pinyin(false);
+        let mut search_frame = |now| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(
+                        draw_overlay(
+                            &mut state,
+                            ui,
+                            &theme,
+                            1.0,
+                            screen,
+                            now,
+                            "Search",
+                            OskInput::default(),
+                        )
+                        .is_empty()
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+
+        // An egui Area with no recorded size first measures invisibly;
+        // unlike the root inline painter, that frame cannot provide ink.
+        let area_id = Id::unique("bp-osk-overlay");
+        assert!(egui::AreaState::load(&ctx, area_id).is_none());
+        let sizing = search_frame(1.0);
+        let measured = egui::AreaState::load(&ctx, area_id)
+            .expect("Search overlay must have measured its Area");
+        assert!(
+            measured
+                .size
+                .is_some_and(|size| size.x > 0.0 && size.y > 0.0)
+        );
+        assert!(
+            !measured.interactable,
+            "Search sizing frame must be inert: {measured:?}"
+        );
+        assert!(
+            !painted_shapes(&sizing).iter().any(|(_, shape)|
+                matches!(shape, egui::Shape::Text(text) if text.galley.job.text == "Search")
+            ),
+            "Search must not paint a key label during the sizing frame"
+        );
+        let overlay = search_frame(1.25);
+        let visible =
+            egui::AreaState::load(&ctx, area_id).expect("Search overlay must retain its Area");
+        assert!(
+            visible.interactable,
+            "Search sample must be the first visible frame: {visible:?}"
+        );
+        let (_, fill, ink) = shown_key(
+            &overlay,
+            "Search",
+            "Steam Search overlay first visible frame",
+        );
+        assert_eq!(
+            (fill, ink),
+            (OskSkinColors::default().key_accent, SpOskPalette::DARK_TEXT)
+        );
     }
 
     #[test]
