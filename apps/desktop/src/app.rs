@@ -931,12 +931,7 @@ pub struct SteamApp {
     pub exiting: bool,
     /// "A download is in progress, exit anyway?" is showing.
     confirm_exit: bool,
-    /// Focus the Cancel button by default on the first frame the exit confirmation opens.
-    confirm_exit_needs_focus: bool,
-    /// Currently focused choice inside the exit confirmation modal (always defaults to Stay).
-    confirm_exit_focus: ExitDialogFocus,
-    /// Frame number on which the exit confirmation modal opened (guards opening-frame confirm).
-    confirm_exit_opened_frame: Option<u64>,
+    exit_confirm_state: ExitConfirmState,
     /// True after login until the initial persisted download queue is observed.
     download_queue_restore_pending: bool,
     window_mode: Option<WindowMode>,
@@ -1309,9 +1304,7 @@ impl SteamApp {
             activate: None,
             exiting: false,
             confirm_exit: false,
-            confirm_exit_needs_focus: false,
-            confirm_exit_focus: ExitDialogFocus::Stay,
-            confirm_exit_opened_frame: None,
+            exit_confirm_state: ExitConfirmState::default(),
             download_queue_restore_pending: false,
             window_mode: None,
             bigpicture,
@@ -3282,27 +3275,20 @@ impl SteamApp {
         has_active_downloads(&self.state)
     }
 
-    fn open_exit_confirm(&mut self) {
+    fn open_exit_confirm(&mut self, dialog: ExitConfirmState) {
         self.confirm_exit = true;
-        self.confirm_exit_needs_focus = true;
-        self.confirm_exit_focus = ExitDialogFocus::Stay;
-        self.confirm_exit_opened_frame = None;
+        self.exit_confirm_state = dialog;
     }
 
     fn close_exit_confirm(&mut self) {
         self.confirm_exit = false;
-        self.confirm_exit_needs_focus = false;
-        self.confirm_exit_focus = ExitDialogFocus::Stay;
-        self.confirm_exit_opened_frame = None;
+        self.exit_confirm_state = ExitConfirmState::default();
     }
 
     /// Exit the app, asking first if a download is in progress (like Steam).
     pub fn request_exit(&mut self, ctx: &egui::Context) {
-        if self.downloading() {
-            self.open_exit_confirm();
-        } else {
-            self.exiting = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if let Some(dialog) = begin_exit_request(&self.state, ctx, &mut self.exiting) {
+            self.open_exit_confirm(dialog);
         }
     }
 
@@ -3310,14 +3296,217 @@ impl SteamApp {
         if !self.confirm_exit {
             return;
         }
+        let input = self.exit_confirm_state.read_frame(
+            ctx,
+            self.bigpicture.active.then_some(&mut self.bigpicture.queued),
+        );
+
+        let t = self.prefs.theme.clone();
+        let name = self
+            .state
+            .downloads
+            .values()
+            .find(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+            .map(|d| d.app_id)
+            .or_else(|| self.state.download_queue.first().copied())
+            .and_then(|id| self.state.app_name(id).map(String::from))
+            .unwrap_or_default();
+        // No tray icon: the window minimizes instead.
+        let keep = if self.tray.available() {
+            i18n::t!("Keep downloading in the tray")
+        } else {
+            i18n::t!("Minimize and keep downloading")
+        };
+        let stay_label = i18n::t!("Stay in Aurora");
+        let exit_label = i18n::t!("Exit anyway");
+        let resume_note = i18n::t!("Active downloads will resume on next launch");
+        let body = if name.is_empty() {
+            resume_note.to_owned()
+        } else {
+            i18n::trf(
+                "{game} is still downloading. If you exit, it continues the next time you open Aurora.",
+                &[("game", name)],
+            )
+        };
+        let steam_modal = self.bigpicture.active
+            && (self.bigpicture.is_steam_skin() || crate::bigpicture::is_steam_skin_ctx(ctx));
+        let (mut exit, mut tray, mut cancel) = (false, false, false);
+        if steam_modal {
+            let screen = ctx.content_rect();
+            let raw_s = self.bigpicture.compute_scale(ctx, screen, self.prefs.bigpicture_scale);
+            let s = if raw_s.is_finite() && raw_s > 0.0 { raw_s.clamp(0.75, 2.0) } else { 1.0 };
+            let pal = crate::bigpicture::steam_skin_modals::SteamModalPalette::steam_deck();
+            let card_w = (screen.width() - 64.0 * s).clamp(320.0, 520.0 * s);
+            let btn_h = (48.0 * s).max(44.0);
+            let focus = self.exit_confirm_state.focus;
+            egui::Modal::new(egui::Id::unique("confirm-exit-steam"))
+                .backdrop_color(pal.backdrop)
+                .frame(
+                    egui::Frame::new()
+                        .fill(pal.card_surface)
+                        .stroke(egui::Stroke::new(1.0, pal.card_border))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same((24.0 * s).round().clamp(16.0, 36.0) as i8)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(card_w);
+                    ui.label(ui::widgets::text_bold(
+                        i18n::t!("A download is in progress"),
+                        (21.0 * s).max(18.0),
+                        pal.header_text,
+                    ));
+                    ui.add_space(10.0 * s);
+                    ui.add(
+                        egui::Label::new(ui::widgets::text(body, (15.5 * s).max(14.0), pal.body_text))
+                            .wrap(),
+                    );
+                    ui.add_space(6.0 * s);
+                    ui.add(
+                        egui::Label::new(ui::widgets::text(resume_note, (14.0 * s).max(13.0), pal.accent_blue))
+                            .wrap(),
+                    );
+                    ui.add_space(20.0 * s);
+                    for (choice, label, destructive) in [
+                        (ExitDialogFocus::Stay, stay_label, false),
+                        (ExitDialogFocus::HideToTray, keep, false),
+                        (ExitDialogFocus::ExitAnyway, exit_label, true),
+                    ] {
+                        let is_focused = focus == choice;
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, btn_h), egui::Sense::click());
+                        if resp.hovered() && self.exit_confirm_state.focus != choice {
+                            self.exit_confirm_state.focus = choice;
+                        }
+                        let p = ui.painter();
+                        let rad = egui::CornerRadius::same(6);
+                        let (fill, fg) = if is_focused {
+                            (pal.button_focused_fill, pal.button_focused_text)
+                        } else if destructive {
+                            (pal.warning_surface, pal.destructive_accent)
+                        } else {
+                            (pal.button_fill, pal.button_text)
+                        };
+                        p.rect_filled(rect, rad, fill);
+                        if is_focused {
+                            let ring_col = if destructive { pal.destructive_accent } else { pal.accent_blue };
+                            p.rect_stroke(
+                                rect.expand(2.0),
+                                egui::CornerRadius::same(8),
+                                egui::Stroke::new(2.0, ring_col),
+                                egui::StrokeKind::Outside,
+                            );
+                        } else {
+                            p.rect_stroke(
+                                rect,
+                                rad,
+                                egui::Stroke::new(1.0, pal.card_border),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let font = ui::widgets::font_bold((16.0 * s).max(14.0));
+                        p.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+                        if resp.clicked() {
+                            match choice {
+                                ExitDialogFocus::Stay => cancel = true,
+                                ExitDialogFocus::HideToTray => tray = true,
+                                ExitDialogFocus::ExitAnyway => exit = true,
+                            }
+                        }
+                        ui.add_space(10.0 * s);
+                    }
+                    let _ = std::mem::take(&mut self.exit_confirm_state.needs_focus);
+                });
+        } else {
+            ui::widgets::modal(ctx, egui::Id::unique("confirm-exit")).show(ctx, |ui| {
+                ui.set_width(500.0);
+                ui.label(ui::widgets::text_bold(i18n::t!("A download is in progress"), 19.0, t.text));
+                ui.add_space(10.0);
+                ui.add(egui::Label::new(ui::widgets::text(body, 14.0, t.text_dim)).wrap());
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(ui::widgets::text(resume_note, 13.0, t.accent)).wrap());
+                ui.add_space(22.0);
+                let focus = self.exit_confirm_state.focus;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let exit_resp = ui::widgets::button(ui, &t, Some(ui::icons::POWER), exit_label, ui::widgets::Kind::Danger, ui::widgets::Size::Md);
+                    if self.bigpicture.active && focus == ExitDialogFocus::ExitAnyway {
+                        ui.painter().rect_stroke(exit_resp.rect.expand(2.0), t.corner_small(), egui::Stroke::new(2.0, t.danger), egui::StrokeKind::Outside);
+                    }
+                    exit = exit_resp.clicked();
+                    let tray_resp = ui::widgets::button(ui, &t, None, keep, ui::widgets::Kind::Secondary, ui::widgets::Size::Md);
+                    if self.bigpicture.active && focus == ExitDialogFocus::HideToTray {
+                        ui.painter().rect_stroke(tray_resp.rect.expand(2.0), t.corner_small(), egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Outside);
+                    }
+                    tray = tray_resp.clicked();
+                    let cancel_resp = ui::widgets::button(ui, &t, None, stay_label, ui::widgets::Kind::Ghost, ui::widgets::Size::Md);
+                    if self.bigpicture.active && focus == ExitDialogFocus::Stay {
+                        ui.painter().rect_stroke(cancel_resp.rect.expand(2.0), t.corner_small(), egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Outside);
+                    }
+                    if std::mem::take(&mut self.exit_confirm_state.needs_focus) {
+                        cancel_resp.request_focus();
+                    }
+                    cancel = cancel_resp.clicked();
+                });
+            });
+        }
+        match input.action(self.exit_confirm_state.focus, cancel, tray, exit) {
+            ExitDialogAction::Cancel => {
+                self.close_exit_confirm();
+                ctx.request_repaint();
+            }
+            ExitDialogAction::HideToTray => {
+                self.close_exit_confirm();
+                self.hide_to_tray(&ctx);
+            }
+            ExitDialogAction::Exit => {
+                self.close_exit_confirm();
+                self.exiting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ExitDialogAction::KeepOpen => {}
+        }
+    }
+}
+
+/// Returns a fresh confirmation for an active download; only the other path may close.
+fn begin_exit_request(
+    state: &client::State,
+    ctx: &egui::Context,
+    exiting: &mut bool,
+) -> Option<ExitConfirmState> {
+    if has_active_downloads(state) {
+        Some(ExitConfirmState::opened())
+    } else {
+        *exiting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        None
+    }
+}
+
+#[derive(Default)]
+struct ExitConfirmState {
+    needs_focus: bool,
+    focus: ExitDialogFocus,
+    opened_frame: Option<u64>,
+}
+
+impl ExitConfirmState {
+    fn opened() -> Self {
+        Self { needs_focus: true, ..Self::default() }
+    }
+
+    fn read_frame(
+        &mut self,
+        ctx: &egui::Context,
+        queue: Option<&mut Vec<crate::bigpicture::input::Press>>,
+    ) -> ExitFrameInput {
         let frame = ctx.cumulative_frame_nr();
-        let opened = *self.confirm_exit_opened_frame.get_or_insert(frame);
+        let opened = *self.opened_frame.get_or_insert(frame);
         let armed = frame > opened;
         let mut pad_back = false;
         let mut pad_confirm = false;
         let mut pad_step: isize = 0;
-        if self.bigpicture.active {
-            for press in self.bigpicture.queued.drain(..) {
+        if let Some(queue) = queue {
+            for press in queue.drain(..) {
                 match press {
                     crate::bigpicture::input::Press::B => pad_back = true,
                     crate::bigpicture::input::Press::A => {
@@ -3360,176 +3549,21 @@ impl SteamApp {
         });
         let total_step = pad_step.saturating_add(key_step);
         if total_step != 0 {
-            self.confirm_exit_focus = self.confirm_exit_focus.step(total_step);
+            self.focus = self.focus.step(total_step);
             ctx.request_repaint();
         }
-        let escape = key_back || pad_back;
-        let confirm_focused = key_confirm || pad_confirm;
+        ExitFrameInput { back: key_back || pad_back, confirm: key_confirm || pad_confirm }
+    }
+}
 
-        let t = self.prefs.theme.clone();
-        let name = self
-            .state
-            .downloads
-            .values()
-            .find(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
-            .map(|d| d.app_id)
-            .or_else(|| self.state.download_queue.first().copied())
-            .and_then(|id| self.state.app_name(id).map(String::from))
-            .unwrap_or_default();
-        // No tray icon: the window minimizes instead.
-        let keep = if self.tray.available() {
-            i18n::t!("Keep downloading in the tray")
-        } else {
-            i18n::t!("Minimize and keep downloading")
-        };
-        let stay_label = i18n::t!("Stay in Aurora");
-        let exit_label = i18n::t!("Exit anyway");
-        let resume_note = i18n::t!("Active downloads will resume on next launch");
-        let body = if name.is_empty() {
-            resume_note.to_owned()
-        } else {
-            i18n::trf(
-                "{game} is still downloading. If you exit, it continues the next time you open Aurora.",
-                &[("game", name)],
-            )
-        };
-        let steam_modal = self.bigpicture.active
-            && (self.bigpicture.is_steam_skin() || crate::bigpicture::is_steam_skin_ctx(ctx));
-        let (mut exit, mut tray, mut cancel) = (false, false, false);
-        if steam_modal {
-            let screen = ctx.content_rect();
-            let raw_s = self.bigpicture.compute_scale(ctx, screen, self.prefs.bigpicture_scale);
-            let s = if raw_s.is_finite() && raw_s > 0.0 { raw_s.clamp(0.75, 2.0) } else { 1.0 };
-            let pal = crate::bigpicture::steam_skin_modals::SteamModalPalette::steam_deck();
-            let card_w = (screen.width() - 64.0 * s).clamp(320.0, 520.0 * s);
-            let btn_h = (48.0 * s).max(44.0);
-            let focus = self.confirm_exit_focus;
-            egui::Modal::new(egui::Id::unique("confirm-exit-steam"))
-                .backdrop_color(pal.backdrop)
-                .frame(
-                    egui::Frame::new()
-                        .fill(pal.card_surface)
-                        .stroke(egui::Stroke::new(1.0, pal.card_border))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same((24.0 * s).round().clamp(16.0, 36.0) as i8)),
-                )
-                .show(ctx, |ui| {
-                    ui.set_width(card_w);
-                    ui.label(ui::widgets::text_bold(
-                        i18n::t!("A download is in progress"),
-                        (21.0 * s).max(18.0),
-                        pal.header_text,
-                    ));
-                    ui.add_space(10.0 * s);
-                    ui.add(
-                        egui::Label::new(ui::widgets::text(body, (15.5 * s).max(14.0), pal.body_text))
-                            .wrap(),
-                    );
-                    ui.add_space(6.0 * s);
-                    ui.add(
-                        egui::Label::new(ui::widgets::text(resume_note, (14.0 * s).max(13.0), pal.accent_blue))
-                            .wrap(),
-                    );
-                    ui.add_space(20.0 * s);
-                    for (choice, label, destructive) in [
-                        (ExitDialogFocus::Stay, stay_label, false),
-                        (ExitDialogFocus::HideToTray, keep, false),
-                        (ExitDialogFocus::ExitAnyway, exit_label, true),
-                    ] {
-                        let is_focused = focus == choice;
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, btn_h), egui::Sense::click());
-                        if resp.hovered() && self.confirm_exit_focus != choice {
-                            self.confirm_exit_focus = choice;
-                        }
-                        let p = ui.painter();
-                        let rad = egui::CornerRadius::same(6);
-                        let (fill, fg) = if is_focused {
-                            (pal.button_focused_fill, pal.button_focused_text)
-                        } else if destructive {
-                            (pal.warning_surface, pal.destructive_accent)
-                        } else {
-                            (pal.button_fill, pal.button_text)
-                        };
-                        p.rect_filled(rect, rad, fill);
-                        if is_focused {
-                            let ring_col = if destructive { pal.destructive_accent } else { pal.accent_blue };
-                            p.rect_stroke(
-                                rect.expand(2.0),
-                                egui::CornerRadius::same(8),
-                                egui::Stroke::new(2.0, ring_col),
-                                egui::StrokeKind::Outside,
-                            );
-                        } else {
-                            p.rect_stroke(
-                                rect,
-                                rad,
-                                egui::Stroke::new(1.0, pal.card_border),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        let font = ui::widgets::font_bold((16.0 * s).max(14.0));
-                        p.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
-                        if resp.clicked() {
-                            match choice {
-                                ExitDialogFocus::Stay => cancel = true,
-                                ExitDialogFocus::HideToTray => tray = true,
-                                ExitDialogFocus::ExitAnyway => exit = true,
-                            }
-                        }
-                        ui.add_space(10.0 * s);
-                    }
-                    let _ = std::mem::take(&mut self.confirm_exit_needs_focus);
-                });
-        } else {
-            ui::widgets::modal(ctx, egui::Id::unique("confirm-exit")).show(ctx, |ui| {
-                ui.set_width(500.0);
-                ui.label(ui::widgets::text_bold(i18n::t!("A download is in progress"), 19.0, t.text));
-                ui.add_space(10.0);
-                ui.add(egui::Label::new(ui::widgets::text(body, 14.0, t.text_dim)).wrap());
-                ui.add_space(6.0);
-                ui.add(egui::Label::new(ui::widgets::text(resume_note, 13.0, t.accent)).wrap());
-                ui.add_space(22.0);
-                let focus = self.confirm_exit_focus;
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let exit_resp = ui::widgets::button(ui, &t, Some(ui::icons::POWER), exit_label, ui::widgets::Kind::Danger, ui::widgets::Size::Md);
-                    if self.bigpicture.active && focus == ExitDialogFocus::ExitAnyway {
-                        ui.painter().rect_stroke(exit_resp.rect.expand(2.0), t.corner_small(), egui::Stroke::new(2.0, t.danger), egui::StrokeKind::Outside);
-                    }
-                    exit = exit_resp.clicked();
-                    let tray_resp = ui::widgets::button(ui, &t, None, keep, ui::widgets::Kind::Secondary, ui::widgets::Size::Md);
-                    if self.bigpicture.active && focus == ExitDialogFocus::HideToTray {
-                        ui.painter().rect_stroke(tray_resp.rect.expand(2.0), t.corner_small(), egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Outside);
-                    }
-                    tray = tray_resp.clicked();
-                    let cancel_resp = ui::widgets::button(ui, &t, None, stay_label, ui::widgets::Kind::Ghost, ui::widgets::Size::Md);
-                    if self.bigpicture.active && focus == ExitDialogFocus::Stay {
-                        ui.painter().rect_stroke(cancel_resp.rect.expand(2.0), t.corner_small(), egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Outside);
-                    }
-                    if std::mem::take(&mut self.confirm_exit_needs_focus) {
-                        cancel_resp.request_focus();
-                    }
-                    cancel = cancel_resp.clicked();
-                });
-            });
-        }
-        let focused_action = confirm_focused.then(|| self.confirm_exit_focus.to_action());
-        match resolve_exit_dialog_with_focus(escape, cancel, tray, exit, focused_action) {
-            ExitDialogAction::Cancel => {
-                self.close_exit_confirm();
-                ctx.request_repaint();
-            }
-            ExitDialogAction::HideToTray => {
-                self.close_exit_confirm();
-                self.hide_to_tray(&ctx);
-            }
-            ExitDialogAction::Exit => {
-                self.close_exit_confirm();
-                self.exiting = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            ExitDialogAction::KeepOpen => {}
-        }
+struct ExitFrameInput {
+    back: bool,
+    confirm: bool,
+}
+
+impl ExitFrameInput {
+    fn action(self, focus: ExitDialogFocus, cancel: bool, tray: bool, exit: bool) -> ExitDialogAction {
+        resolve_exit_dialog_with_focus(self.back, cancel, tray, exit, self.confirm.then(|| focus.to_action()))
     }
 }
 
@@ -4383,7 +4417,7 @@ impl eframe::App for SteamApp {
         } else if ctx.input(|i| i.viewport().close_requested()) && !self.exiting && self.downloading() {
             // Closing for real while something downloads: ask first.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.open_exit_confirm();
+            self.open_exit_confirm(ExitConfirmState::opened());
         }
         self.exit_dialog(&ctx);
         let visible = !self.hidden && frame.is_window_attached();
@@ -5214,6 +5248,66 @@ mod memory_trim_tests {
         assert_eq!(super::resolve_exit_dialog(false, false, true, false), super::ExitDialogAction::HideToTray);
         assert_eq!(super::resolve_exit_dialog(false, false, false, true), super::ExitDialogAction::Exit);
         assert_eq!(super::resolve_exit_dialog(false, false, false, false), super::ExitDialogAction::KeepOpen);
+    }
+
+    #[test]
+    fn queued_download_exit_consumes_escape_or_b_over_armed_a_without_replay() {
+        use super::{begin_exit_request, ExitDialogAction, ExitDialogFocus};
+        use crate::bigpicture::{focus::Dir, input::Press};
+
+        for (escape_key, target) in [
+            (true, ExitDialogFocus::HideToTray),
+            (true, ExitDialogFocus::ExitAnyway),
+            (false, ExitDialogFocus::HideToTray),
+            (false, ExitDialogFocus::ExitAnyway),
+        ] {
+            let ctx = egui::Context::default();
+            let mut state = client::State::default();
+            state.download_queue.push(20);
+            let mut exiting = false;
+            let mut dialog = None;
+            let mut queue = vec![Press::Move(Dir::Right), Press::A];
+            if target == ExitDialogFocus::ExitAnyway {
+                queue.push(Press::Move(Dir::Down));
+            }
+
+            let opening = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let d = dialog.insert(begin_exit_request(&state, ui.ctx(), &mut exiting).unwrap());
+                assert_eq!(d.focus, ExitDialogFocus::Stay);
+                let input = d.read_frame(ui.ctx(), Some(&mut queue));
+                assert_eq!(d.focus, target);
+                assert_eq!(input.action(d.focus, false, false, false), ExitDialogAction::KeepOpen);
+                assert!(queue.is_empty());
+            });
+            let mut raw = egui::RawInput::default();
+            queue.push(Press::A);
+            if escape_key {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Escape, physical_key: None, pressed: true,
+                    repeat: false, modifiers: egui::Modifiers::NONE,
+                });
+            } else {
+                queue.push(Press::B);
+            }
+            let armed = ctx.run_ui(raw, |ui| {
+                let d = dialog.as_mut().unwrap();
+                let input = d.read_frame(ui.ctx(), Some(&mut queue));
+                assert!(input.confirm, "A must be armed for this conflict");
+                assert_eq!(input.action(d.focus, false, false, false), ExitDialogAction::Cancel);
+                assert!(queue.is_empty());
+                // A second consumer in this frame must see neither back nor confirm.
+                let replay = d.read_frame(ui.ctx(), Some(&mut queue));
+                assert_eq!(replay.action(d.focus, false, false, false), ExitDialogAction::KeepOpen);
+            });
+            assert!(!exiting);
+            for output in [opening, armed] {
+                assert!(!output.viewport_output.values().any(|v| v.commands.iter().any(|cmd|
+                    matches!(cmd, egui::ViewportCommand::Close | egui::ViewportCommand::Visible(false)
+                        | egui::ViewportCommand::Minimized(true))
+                )));
+                output.drop_without_applying_deltas();
+            }
+        }
     }
 
     #[test]

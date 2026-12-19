@@ -16,6 +16,11 @@
 #include <windows.h>
 #include <d3d11.h>
 
+static void receipt(const char *line) {
+    puts(line);
+    fflush(stdout);
+}
+
 static int failed(const char *stage, HRESULT status) {
     printf("error %s %08lx\n", stage, (unsigned long)status);
     return 1;
@@ -78,7 +83,8 @@ int main(void) {
     snprintf(completion,sizeof(completion),"d3d11 presented=%d feature=%x wayland=%d x11=%d",
         visible,(unsigned)level,GetModuleHandleA("winewayland.drv")!=NULL,
         GetModuleHandleA("winex11.drv")!=NULL);
-    puts(completion);
+    if (visible == FRAMES) receipt("odin-stage: presented-180");
+    receipt(completion);
     /* Some launchers swallow stdout. Allow the isolated compositor to
      * identify the actual test window and confirm the final swap count. */
     SetWindowTextA(window,completion);
@@ -94,7 +100,9 @@ int main(void) {
     ID3D11DeviceContext_Release(context);
     IDXGISwapChain_Release(swap);
     ID3D11Device_Release(device);
-    DestroyWindow(window);
+    receipt("odin-stage: released");
+    if (!DestroyWindow(window)) return failed("destroy",GetLastError());
+    receipt("odin-stage: destroyed");
     return visible==0;
 }
 #else

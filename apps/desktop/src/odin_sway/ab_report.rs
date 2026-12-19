@@ -4301,7 +4301,10 @@ pub(crate) fn parse_plane_observations_ndjson(
             .get("t_ns")
             .and_then(json::Json::as_u64)
             .ok_or_else(|| ReportError::new("plane row missing t_ns"))?;
-        let sample_ts = obj.get("sample_ts_ns").and_then(json::Json::as_u64);
+        let sample_ts = obj
+            .get("sample_ts_ns")
+            .map(|v| v.as_u64().ok_or_else(|| ReportError::new("invalid sample_ts_ns")))
+            .transpose()?;
         let plane = obj
             .get("plane")
             .and_then(json::Json::as_u64)
@@ -4317,12 +4320,14 @@ pub(crate) fn parse_plane_observations_ndjson(
             .and_then(json::Json::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
-        let fb = obj
-            .get("fb")
-            .or_else(|| obj.get("fb_id"))
-            .and_then(json::Json::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
+        let framebuffer = |v: &json::Json| v.as_u64().and_then(|v| u32::try_from(v).ok());
+        let fb = match (obj.get("fb"), obj.get("fb_id")) {
+            (Some(a), Some(b)) => framebuffer(a)
+                .filter(|id| Some(*id) == framebuffer(b))
+                .ok_or_else(|| ReportError::new("invalid or conflicting fb and fb_id"))?,
+            (Some(v), None) | (None, Some(v)) => framebuffer(v).unwrap_or(0),
+            (None, None) => 0,
+        };
         let plane_type = obj
             .get("type")
             .and_then(json::Json::as_str)
@@ -4337,11 +4342,14 @@ pub(crate) fn parse_plane_observations_ndjson(
             .and_then(json::Json::as_u64)
             .unwrap_or(0);
 
-        let start_new = if let Some(sts) = sample_ts {
-            current_sample_ts.is_some_and(|prev| prev != sts)
-        } else {
-            !current.is_empty()
-                && (seen_planes.contains(&plane) || t_ns.abs_diff(last_t_ns) > 2_000_000)
+        let start_new = match (current_sample_ts, sample_ts) {
+            _ if current.is_empty() => false,
+            (Some(prev), Some(next)) if next < prev => {
+                return Err(ReportError::new("sample_ts_ns batches are out of order"));
+            }
+            (Some(prev), Some(next)) => next != prev,
+            (None, None) => seen_planes.contains(&plane) || t_ns.abs_diff(last_t_ns) > 2_000_000,
+            _ => return Err(ReportError::new("mixed rows with and without sample_ts_ns")),
         };
         if start_new && !current.is_empty() {
             batches.push(std::mem::take(&mut current));
@@ -5337,6 +5345,60 @@ mod tests {
         let md = render_markdown(&summary, ReportLanguage::En);
         assert!(!md.contains("NaN"));
         assert!(!md.contains("inf"));
+    }
+
+    fn plane_row(t_ns: u64, plane: u32, fields: &str) -> String {
+        format!(r#"{{"t_ns":{t_ns},"plane":{plane},"crtc":118{fields}}}"#)
+    }
+
+    #[test]
+    fn plane_batches_accept_aliases_and_contiguous_multiplane_samples() {
+        let rows = [
+            plane_row(10, 47, r#","sample_ts_ns":10,"fb":201,"fb_id":201"#),
+            plane_row(11, 48, r#","sample_ts_ns":10,"fb_id":202"#),
+            plane_row(21, 47, r#","sample_ts_ns":20,"fb":203"#),
+        ];
+        let batches = parse_plane_observations_ndjson(&rows.join("\n")).unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!((batches[0].len(), batches[1].len()), (2, 1));
+        assert_eq!((batches[0][0].fb, batches[0][1].fb, batches[1][0].fb), (201, 202, 203));
+    }
+
+    #[test]
+    fn plane_batches_reject_conflicting_framebuffer_aliases() {
+        for fields in [r#","fb":201,"fb_id":202"#, r#","fb":201,"fb_id":null"#] {
+            assert!(parse_plane_observations_ndjson(&plane_row(10, 47, fields)).is_err());
+        }
+    }
+
+    #[test]
+    fn plane_batches_reject_reordered_reused_or_mixed_markers() {
+        let first = plane_row(10, 47, r#","sample_ts_ns":10"#);
+        let second = plane_row(20, 48, r#","sample_ts_ns":20"#);
+        let reused = plane_row(30, 49, r#","sample_ts_ns":10"#);
+        let legacy = plane_row(11, 48, "");
+        for rows in [
+            vec![first.as_str(), second.as_str(), reused.as_str()],
+            vec![second.as_str(), first.as_str()],
+            vec![first.as_str(), legacy.as_str()],
+            vec![legacy.as_str(), first.as_str()],
+        ] {
+            let raw = rows.join("\n");
+            assert!(parse_plane_observations_ndjson(&raw).is_err());
+        }
+        assert!(parse_plane_observations_ndjson(&plane_row(10, 47, r#","sample_ts_ns":null"#)).is_err());
+    }
+
+    #[test]
+    fn plane_batches_keep_unmarked_repeat_and_time_gap_boundaries() {
+        let rows = [
+            plane_row(10, 47, ""),
+            plane_row(11, 48, ""),
+            plane_row(12, 47, ""),
+            plane_row(2_000_013, 48, ""),
+        ];
+        let batches = parse_plane_observations_ndjson(&rows.join("\n")).unwrap();
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 1, 1]);
     }
 
     #[test]

@@ -467,39 +467,48 @@ async fn supervise(request: Settings) -> Result<()> {
     )
     .await;
     if !request.headless {
-        let uptime = started_at.map(|t| t.elapsed()).unwrap_or_default();
-        if boot_guard::is_healthy_session(outcome.is_ok(), uptime) {
-            boot_guard::record_healthy(&mut guard_state);
-            if let Some(path) = guard_path.as_deref() {
-                boot_guard::clear(path);
-            }
-        } else if let Err(err) = &outcome {
-            let tripped = boot_guard::record_failure(
-                &mut guard_state,
-                boot_guard::now_epoch(),
-                &err.to_string(),
-            );
-            if let Some(path) = guard_path.as_deref() {
-                if let Err(save_err) = boot_guard::save(path, &guard_state) {
-                    eprintln!(
-                        "aurora-sway: could not persist boot guard state {}: {save_err}",
-                        path.display()
-                    );
-                }
-            }
-            if tripped {
+        finish_boot_guard(&mut guard_state, guard_path.as_deref(), &outcome, started_at);
+    }
+    outcome
+}
+
+fn finish_boot_guard(
+    guard_state: &mut boot_guard::BootGuardState,
+    guard_path: Option<&Path>,
+    outcome: &Result<()>,
+    started_at: Option<Instant>,
+) {
+    // A signal during backoff returns Ok without a running session. Leave history intact.
+    if started_at.is_some_and(|t| boot_guard::is_healthy_session(outcome.is_ok(), t.elapsed())) {
+        boot_guard::record_healthy(guard_state);
+        if let Some(path) = guard_path {
+            boot_guard::clear(path);
+        }
+    } else if let Err(err) = outcome {
+        let tripped = boot_guard::record_failure(
+            guard_state,
+            boot_guard::now_epoch(),
+            &err.to_string(),
+        );
+        if let Some(path) = guard_path {
+            if let Err(save_err) = boot_guard::save(path, guard_state) {
                 eprintln!(
-                    "{}",
-                    boot_guard::fallback_message(
-                        guard_state.consecutive_failures,
-                        &guard_state.last_error,
-                        guard_path.as_deref(),
-                    )
+                    "aurora-sway: could not persist boot guard state {}: {save_err}",
+                    path.display()
                 );
             }
         }
+        if tripped {
+            eprintln!(
+                "{}",
+                boot_guard::fallback_message(
+                    guard_state.consecutive_failures,
+                    &guard_state.last_error,
+                    guard_path,
+                )
+            );
+        }
     }
-    outcome
 }
 
 async fn run_once(
@@ -1075,6 +1084,61 @@ mod tests {
         );
     }
 
+    // A third attempt (including a stock fallback) or a second backoff is a failure.
+    async fn run_two_planned_attempts(
+        second: (Result<()>, bool, Option<Instant>),
+    ) -> (Result<()>, Option<Instant>) {
+        let request = Settings::parse(&["--drm"]).unwrap();
+        let mut plan = request;
+        plan.vulkan = true;
+        plan.lab = Some(true);
+        assert_ne!(request, plan);
+        let mut attempts = [(Err("transient".into()), true, None), second].into_iter();
+        let mut sleeps = Vec::new();
+        let result = supervise_plan_retry_sequence(
+            request,
+            plan,
+            &STARTUP_RETRY_BACKOFFS,
+            |settings| {
+                assert_eq!(settings, plan);
+                std::future::ready(attempts.next().expect("unexpected third attempt"))
+            },
+            |delay| {
+                sleeps.push(delay);
+                std::future::ready(true)
+            },
+        )
+        .await;
+        assert!(attempts.next().is_none());
+        assert_eq!(sleeps, vec![STARTUP_RETRY_BACKOFFS[0]]);
+        result
+    }
+
+    #[tokio::test]
+    async fn second_attempt_success_clears_guard_history() {
+        let marker = Instant::now();
+        let (outcome, started) = run_two_planned_attempts((Ok(()), false, Some(marker))).await;
+        assert!(outcome.is_ok());
+        assert_eq!(started, Some(marker));
+
+        let mut history = boot_guard::BootGuardState::default();
+        boot_guard::record_failure(&mut history, boot_guard::now_epoch(), "previous");
+        finish_boot_guard(&mut history, None, &outcome, started);
+        assert_eq!(history, boot_guard::BootGuardState::default());
+    }
+
+    #[tokio::test]
+    async fn retry_turning_nonretryable_records_prestart_error_without_fallback() {
+        let (outcome, started) = run_two_planned_attempts((Err("fatal".into()), false, None)).await;
+        assert_eq!(outcome.as_ref().unwrap_err().to_string(), "fatal");
+        assert_eq!(started, None);
+
+        let mut history = boot_guard::BootGuardState::default();
+        finish_boot_guard(&mut history, None, &outcome, started);
+        assert_eq!(history.consecutive_failures, 1);
+        assert_eq!(history.last_error, "fatal");
+    }
+
     #[tokio::test]
     async fn supervise_plan_retry_never_retries_non_retryable_and_aborts_on_signal() {
         use std::sync::{Arc, Mutex};
@@ -1107,7 +1171,7 @@ mod tests {
         // 2. SIGTERM/SIGINT during backoff aborts immediately without retrying.
         let sig_attempts = Arc::new(Mutex::new(Vec::<Settings>::new()));
         let sig_attempts_c = Arc::clone(&sig_attempts);
-        let (sig_outcome, _) = supervise_plan_retry_sequence(
+        let (sig_outcome, sig_started) = supervise_plan_retry_sequence(
             request,
             plan,
             &STARTUP_RETRY_BACKOFFS,
@@ -1123,6 +1187,12 @@ mod tests {
         .await;
         assert!(sig_outcome.is_ok());
         assert_eq!(*sig_attempts.lock().unwrap(), vec![plan]);
+        assert_eq!(sig_started, None);
+        let mut history = boot_guard::BootGuardState::default();
+        boot_guard::record_failure(&mut history, boot_guard::now_epoch(), "previous");
+        let before = history.clone();
+        finish_boot_guard(&mut history, None, &sig_outcome, sig_started);
+        assert_eq!(history, before);
     }
 
     #[test]

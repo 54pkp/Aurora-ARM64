@@ -186,6 +186,28 @@ class FocusAudit:
             self.changes.append(current)
 
 
+D3D_TITLE = re.compile(r"d3d11 presented=([0-9]+) feature=[0-9a-f]+ wayland=[01] x11=[01]")
+
+
+def d3d_evidence(stdout, titles, post_exit_views):
+    """Only report observations: missing guest stdout cannot locate a crash."""
+    lines = set(stdout.splitlines())
+    via_title_or_line = any(
+        m and m[1] == "180" for m in (D3D_TITLE.fullmatch(v) for v in lines | titles)
+    )
+    return {
+        "presented_180": "observed" if via_title_or_line or "odin-stage: presented-180" in lines else "unknown",
+        "after_release": "observed" if "odin-stage: released" in lines else "unknown",
+        "after_destroy_window": "observed" if "odin-stage: destroyed" in lines else "unknown",
+        # Count only identified sample windows; Wine helpers and the focus
+        # fixture are not evidence that the sample's own window lingered.
+        "sample_windows_after_exit": None if post_exit_views is None else sum(
+            v.get("name") == "Odin D3D11" or bool(D3D_TITLE.fullmatch(v.get("name") or ""))
+            for v in post_exit_views
+        ),
+    }
+
+
 def inspect(sway, completed=None, extra=None, audit=None):
     require(sway.poll() is None, "compositor exited")
     p = subprocess.run(
@@ -214,9 +236,7 @@ def inspect(sway, completed=None, extra=None, audit=None):
                     v["focused"],
                 )
             )
-        if re.fullmatch(
-            r"d3d11 presented=[0-9]+ feature=[0-9a-f]+ wayland=[01] x11=[01]", title
-        ):
+        if D3D_TITLE.fullmatch(title):
             completed.add(title)
     return [
         (
@@ -504,6 +524,14 @@ mv /tmp/run/ready.tmp /tmp/run/ready
             finally:
                 stop(child)
             time.sleep(0.26)
+            if args.runtime != "fex":
+                # The finally block may have killed a timed-out child. Its
+                # cleanup cannot serve as evidence of a natural guest exit.
+                post_exit_views = inspect(sway) if info["code"] is not None else None
+                # Older wrappers relay the old completion line to stderr.
+                # Accept only its fixed grammar there, not arbitrary stage text.
+                legacy = {line for line in read(err).splitlines() if D3D_TITLE.fullmatch(line)}
+                info["d3d_teardown"] = d3d_evidence(read(out), completed | legacy, post_exit_views)
             if args.focus_probe:
                 require(monitor.poll() is None, "focus observer ended early")
                 info["returned"] = returned(inspect(sway), launcher)
@@ -549,9 +577,12 @@ mv /tmp/run/ready.tmp /tmp/run/ready
                     not args.focus_probe
                     or (info["returned"] and info["corrections"] <= 1)
                 )
-                and any(
-                    line.startswith(("d3d11 presented=180", "sdl submitted=180"))
-                    for line in info["sample"]
+                and (
+                    "sdl submitted=180" in info["sample"] if args.runtime == "fex"
+                    else (
+                        info["d3d_teardown"]["presented_180"] == "observed"
+                        and info["d3d_teardown"]["sample_windows_after_exit"] == 0
+                    )
                 )
                 and (args.display == "x11" or args.coexist or "Xwayland" not in procs)
                 and (
