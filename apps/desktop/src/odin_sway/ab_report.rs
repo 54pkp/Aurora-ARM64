@@ -3183,15 +3183,9 @@ fn compare_phase_verified_direct(
             return false;
         }
     }
-    if let Some(consistent) = phase
-        .get("consistent_runs")
-        .and_then(json::Json::as_u64)
-    {
-        if consistent != u64::from(runs) {
-            return false;
-        }
-    }
-    true
+    // The comparison producer counts runs with independent primary-plane evidence.
+    // Zero-copy flags and an aligned flip trace alone do not establish ownership.
+    phase.get("consistent_runs").and_then(json::Json::as_u64) == Some(u64::from(runs))
 }
 
 fn phase_is_verified_direct(phase: &BTreeMap<String, json::Json>) -> bool {
@@ -4139,7 +4133,8 @@ pub(crate) fn parse_flips(raw: &str) -> BTreeMap<FlipKey, Option<FlipRecord>> {
 /// Align `wp_presentation` `(seq, present_ns)` feedback pairs against
 /// `WLR_ODIN_TRACE_FLIPS=1` completions and multi-sample `odin3-planes` records.
 ///
-/// Mirrors `tools/odin3-scanout-test.py:join_flips`.
+/// The trace schema follows `tools/odin3-scanout-test.py:join_flips`. A snapshot must
+/// have exactly one plausible adjacent flip; alignment alone does not prove ownership.
 pub(crate) fn join_flips(
     records: &[Vec<PlaneObservation>],
     feedback: &[(u32, u64)],
@@ -4171,7 +4166,6 @@ pub(crate) fn join_flips(
         .map(|k| (k.at_ns, k.seq))
         .collect();
     timeline.sort_unstable();
-    let times: Vec<u64> = timeline.iter().map(|(at, _)| *at).collect();
     let mut by_time: BTreeMap<u64, usize> = BTreeMap::new();
     let mut by_seq: BTreeMap<u32, usize> = BTreeMap::new();
     for &(at, seq) in &timeline {
@@ -4208,8 +4202,7 @@ pub(crate) fn join_flips(
     let mut last_stamp = 0u64;
     if ids.len() == 1 && !frames.is_empty() {
         let plane = *ids.iter().next().unwrap();
-        let matched: BTreeMap<u64, (u64, FlipRecord)> =
-            frames.iter().map(|&(at, r)| (at, (at, r))).collect();
+        let matched: BTreeSet<u64> = frames.iter().map(|&(at, _)| at).collect();
         let first_at = frames[0].0;
         let last_at = frames[frames.len() - 1].0;
         for rec in records {
@@ -4226,24 +4219,32 @@ pub(crate) fn join_flips(
                 continue;
             }
             last_stamp = stamp;
-            let pos = times.partition_point(|&t| t <= stamp);
-            let prev = if pos > 0 {
-                matched.get(&times[pos - 1]).copied()
-            } else {
-                None
-            };
-            let nxt = times.get(pos).and_then(|t| matched.get(t).copied());
-            let matches_neighbor = [prev, nxt].into_iter().flatten().any(|(at, rec)| {
-                let expected_rot = if rec.requested_rotation == 0 {
-                    1u64
-                } else {
-                    u64::from(rec.requested_rotation)
+            let pos = timeline.partition_point(|&(at, _)| at <= stamp);
+            let prev = pos.checked_sub(1).and_then(|i| timeline.get(i));
+            let next = timeline.get(pos);
+            let mut candidates = [prev, next].into_iter().flatten().filter_map(|&(at, seq)| {
+                if stamp.abs_diff(at).saturating_mul(u64::from(hz)) > 1_500_000_000 {
+                    return None;
+                }
+                // An ambiguous completion or a matching non-client flip can also
+                // explain this sample. Do not discard it before checking uniqueness.
+                let key = FlipKey { crtc, seq, at_ns: at };
+                let rec = match flips.get(&key) {
+                    Some(Some(rec)) if by_time[&at] == 1 => rec,
+                    _ => return Some(false),
                 };
-                stamp.abs_diff(at).saturating_mul(u64::from(hz)) <= 1_500_000_000
-                    && rec.fb == p.fb
-                    && expected_rot == p.rotation_mask
+                let rotation = u64::from(if rec.requested_rotation == 0 {
+                    1
+                } else {
+                    rec.requested_rotation
+                });
+                (rec.plane == plane && rec.fb == p.fb && rotation == p.rotation_mask)
+                    .then(|| matched.contains(&at))
             });
-            if first_at <= stamp && stamp <= last_at && matches_neighbor {
+            if (first_at..=last_at).contains(&stamp)
+                && candidates.next() == Some(true)
+                && candidates.next().is_none()
+            {
                 snapshots += 1;
             }
         }
@@ -5399,6 +5400,61 @@ mod tests {
         ];
         let batches = parse_plane_observations_ndjson(&rows.join("\n")).unwrap();
         assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 1, 1]);
+    }
+
+    #[test]
+    fn compare_aligned_flips_without_consistent_runs_do_not_verify_direct_scanout() {
+        let report = r#"{
+            "groups":[{"conditions":{"scope":"panel"},"rows":[{
+                "compositor":"sway-vk","runs":1,"presented":4,"zero_copy":4,
+                "phases":{"full":{"presented":4,"zero":4,"hardware":4,
+                    "flips":{"state":"aligned","expected":4,"matched":4,"duplicate":0,
+                             "snapshots":3,"planes":[47],"framebuffers":2,"requested_rotation":[8]}}}
+            }]}],"failures":[]
+        }"#;
+        let summary = parse_and_summarize(&[report], RankConfig::default()).unwrap();
+        assert!(summary.buckets.verified_direct_scanout.is_empty());
+        assert!(!summary.overall[0].candidate.functional.verified_direct_scanout);
+    }
+
+    #[test]
+    fn flip_alignment_rejects_ambiguous_adjacent_framebuffers() {
+        let all = [
+            (1, 10_000_000), (2, 18_333_000), (3, 26_666_000), (4, 35_000_000), (5, 43_333_000),
+        ];
+        let without_second = [all[0], all[2], all[3], all[4]];
+        let trace = |second_fb| {
+            let log = all.iter().zip([201, second_fb, 202, 201, 202])
+                .map(|(&(seq, at), fb)| format!("Odin flip {seq} {at} 118 47 {fb} 8"))
+                .collect::<Vec<_>>().join("\n");
+            parse_flips(&log)
+        };
+        let flips = trace(201);
+        let records = [(14_000_000, 201), (28_000_000, 202), (36_000_000, 201)].map(|(t_ns, fb)| {
+            vec![PlaneObservation {
+                t_ns,
+                crtc: 118,
+                panel_crtc: 118,
+                plane: 47,
+                plane_type: "primary".to_owned(),
+                fb,
+                stable: true,
+                rotation_mask: 8,
+            }]
+        });
+        // The first sample could be flip 1 or 2, even if flip 2 belongs
+        // to a different client and therefore has no feedback in our input.
+        for feedback in [all.as_slice(), without_second.as_slice()] {
+            let result = join_flips(&records, feedback, &flips, 120);
+            assert_eq!(result.matched, feedback.len());
+            assert_eq!(result.snapshots, 2);
+            assert_eq!(result.state, FlipAlignmentState::Unconfirmed);
+        }
+        // A distinct buffer rules out the intervening non-client flip.
+        assert_eq!(
+            join_flips(&records, &without_second, &trace(203), 120).state,
+            FlipAlignmentState::Aligned,
+        );
     }
 
     #[test]

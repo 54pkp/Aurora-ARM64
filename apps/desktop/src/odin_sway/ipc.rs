@@ -1121,7 +1121,9 @@ async fn restore_launcher_if_needed<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn find_orphaned_parked_launcher(tree: &Value, pid: u32, launcher: &str) -> Option<u64> {
+fn sole_reconnect_launcher(
+    tree: &Value, pid: u32, launcher: &str, workspace: &str,
+) -> Option<(View, bool)> {
     fn collect<'a>(
         node: &'a Value,
         workspace: Option<&'a str>,
@@ -1143,25 +1145,16 @@ fn find_orphaned_parked_launcher(tree: &Value, pid: u32, launcher: &str) -> Opti
     }
     let mut views = Vec::new();
     collect(tree, None, &mut views);
-    let mut parked_launcher: Option<u64> = None;
-    for (ws, v) in views {
-        if v["pid"].as_u64() != Some(u64::from(pid)) {
-            return None;
-        }
-        if ws == Some("9001")
-            && v["app_id"] == launcher
-            && v["type"] == "con"
-            && v["shell"] == "xdg_shell"
-        {
-            let id = v["id"]
-                .as_u64()
-                .filter(|&id| id > 0 && id <= i32::MAX as u64)?;
-            if parked_launcher.replace(id).is_some() {
-                return None;
-            }
-        }
+    // Reconnect has no parking lease. A second mapped view, including an
+    // in-process dialog, prevents us from treating the launcher as orphaned.
+    let [(ws, v)] = views.as_slice() else { return None };
+    let view = View::from(v)?;
+    if *ws != Some(workspace) || view.pid != pid || v["app_id"] != launcher
+        || v["type"] != "con" || v["shell"] != "xdg_shell"
+    {
+        return None;
     }
-    parked_launcher
+    Some((view, v["focused"] == true && v["fullscreen_mode"] == 1))
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1170,19 +1163,35 @@ async fn reconcile_orphaned_parked_launcher<S: AsyncRead + AsyncWrite + Unpin>(
     pid: u32,
     launcher: &str,
 ) -> Result<bool> {
-    let tree = window_tree(commands).await?;
-    let Some(id) = find_orphaned_parked_launcher(&tree, pid, launcher) else {
+    let candidate = |tree: &Value, workspace: &str| {
+        sole_reconnect_launcher(tree, pid, launcher, workspace).map(|(view, _)| view)
+    };
+    let Some(target) = candidate(&window_tree(commands).await?, "9001") else {
         return Ok(false);
     };
+    if candidate(&window_tree(commands).await?, "9001") != Some(target) {
+        return Ok(false);
+    }
+    let id = target.id;
     let move_cmd = format!(
         r#"[con_id={id} pid={pid} app_id="^{launcher}$" workspace="^9001$" tiling] move container to workspace 1"#
     );
-    let reply = run_command(commands, &move_cmd).await?;
-    if reply[0]["success"] != true {
+    if run_command(commands, &move_cmd).await?[0]["success"] != true {
         return Ok(false);
     }
-    let _ = fullscreen(commands, View { id, pid }).await?;
-    Ok(true)
+    // A move ACK alone does not prove where the launcher ended up. Never
+    // replay the move or fullscreen another window if the scene changed.
+    if candidate(&window_tree(commands).await?, "1") != Some(target) {
+        return Ok(false);
+    }
+    let show_cmd = format!(
+        r#"[con_id={id} pid={pid} app_id="^{launcher}$" workspace="^1$" tiling] fullscreen enable"#
+    );
+    if run_command(commands, &show_cmd).await?[0]["success"] != true {
+        return Ok(false);
+    }
+    Ok(sole_reconnect_launcher(&window_tree(commands).await?, pid, launcher, "1")
+        == Some((target, true)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1587,7 +1596,8 @@ mod tests {
                 ]
             }]
         });
-        assert_eq!(find_orphaned_parked_launcher(&orphaned, APP, "SteamInRust"), Some(7));
+        assert_eq!(sole_reconnect_launcher(&orphaned, APP, "SteamInRust", "9001"),
+            Some((View { id: 7, pid: APP }, false)));
 
         let with_game = json!({
             "type": "root",
@@ -1606,7 +1616,7 @@ mod tests {
                 ]
             }]
         });
-        assert_eq!(find_orphaned_parked_launcher(&with_game, APP, "SteamInRust"), None);
+        assert_eq!(sole_reconnect_launcher(&with_game, APP, "SteamInRust", "9001"), None);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1672,6 +1682,24 @@ mod tests {
         }
     }
 
+    const RECONNECT_MOVE: &str =
+        r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^9001$" tiling] move container to workspace 1"#;
+    const RECONNECT_SHOW: &str =
+        r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^1$" tiling] fullscreen enable"#;
+
+    fn reconnect_launcher_tree(parked: bool, fullscreen: bool) -> Value {
+        let mut tree = json!({"type":"root","nodes":[{"type":"output","name":"DSI-1","nodes":[
+            {"type":"workspace","name":"1","nodes":[],"floating_nodes":[]},
+            {"type":"workspace","name":"9001","nodes":[],"floating_nodes":[]}
+        ]}]});
+        let ws = if parked { 1 } else { 0 };
+        tree["nodes"][0]["nodes"][ws]["nodes"] = json!([{
+            "pid":57, "id":7, "type":"con", "shell":"xdg_shell", "app_id":"SteamInRust",
+            "focused":!parked, "visible":!parked, "fullscreen_mode":u8::from(fullscreen)
+        }]);
+        tree
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn disconnect_triggers_reconnect_and_reconciles_orphaned_workspace_9001() {
         const APP: u32 = 57;
@@ -1683,20 +1711,7 @@ mod tests {
         let (mut control2, commands2) = tokio::io::duplex(64 * 1024);
         let mut second = Some(Events::mock_connection(stream2, commands2));
 
-        let orphaned_tree = json!({
-            "type": "root",
-            "nodes": [{
-                "type": "output",
-                "name": "DSI-1",
-                "nodes": [
-                    {"type": "workspace", "name": "1", "nodes": [], "floating_nodes": []},
-                    {"type": "workspace", "name": "9001", "nodes": [{
-                        "pid": APP, "id": 7, "type": "con", "shell": "xdg_shell",
-                        "app_id": "SteamInRust", "focused": false, "fullscreen_mode": 0
-                    }], "floating_nodes": []}
-                ]
-            }]
-        });
+        let orphaned_tree = reconnect_launcher_tree(true, false);
 
         let reconnect_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let attempts_ref = std::sync::Arc::clone(&reconnect_attempts);
@@ -1721,22 +1736,14 @@ mod tests {
             // Drop first compositor stream to trigger EOF disconnect.
             drop(compositor1);
 
-            // Reconnect must query GET_TREE and move orphaned Aurora from 9001 -> 1 + fullscreen.
-            ipc_exchange(&mut control2, GET_TREE, "", &orphaned_tree).await;
-            ipc_exchange(
-                &mut control2,
-                RUN_COMMAND,
-                r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^9001$" tiling] move container to workspace 1"#,
-                &json!([{"success":true}]),
-            )
-            .await;
-            ipc_exchange(
-                &mut control2,
-                RUN_COMMAND,
-                "[con_id=7 pid=57 tiling] fullscreen enable",
-                &json!([{"success":true}]),
-            )
-            .await;
+            let ok = json!([{"success":true}]);
+            for _ in 0..2 {
+                ipc_exchange(&mut control2, GET_TREE, "", &orphaned_tree).await;
+            }
+            ipc_exchange(&mut control2, RUN_COMMAND, RECONNECT_MOVE, &ok).await;
+            ipc_exchange(&mut control2, GET_TREE, "", &reconnect_launcher_tree(false, false)).await;
+            ipc_exchange(&mut control2, RUN_COMMAND, RECONNECT_SHOW, &ok).await;
+            ipc_exchange(&mut control2, GET_TREE, "", &reconnect_launcher_tree(false, true)).await;
 
             // Close the reconnected stream so follow_with_reconnect exits cleanly.
             compositor2.shutdown().await.unwrap();
@@ -1751,6 +1758,59 @@ mod tests {
             reconnect_attempts.load(std::sync::atomic::Ordering::SeqCst) >= 1,
             "expected at least one reconnect attempt"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w11_02_reconnect_rejects_partial_restore_without_repeating_move() {
+        let parked = reconnect_launcher_tree(true, false);
+        let moved = reconnect_launcher_tree(false, false);
+        let shown = reconnect_launcher_tree(false, true);
+        let dialog = json!([{"pid":57,"id":81,"type":"con","shell":"xdg_shell","app_id":"dialog"}]);
+        let mut occupied_before = parked.clone();
+        occupied_before["nodes"][0]["nodes"][0]["floating_nodes"] = dialog.clone();
+        let mut occupied_after = moved.clone();
+        occupied_after["nodes"][0]["nodes"][0]["floating_nodes"] = dialog;
+        let mut replaced = moved.clone();
+        replaced["nodes"][0]["nodes"][0]["nodes"][0]["id"] = json!(17);
+        let ok = json!([{"success":true}]);
+        let refused = json!([{"success":false}]);
+
+        // Each row lists the only permitted replies after discovery. Supplying
+        // a tree never implies that the preceding command changed anything.
+        for (second, after_move, show_ack, after_show, expected) in [
+            (&occupied_before, None, None, None, false),
+            (&parked, Some(&occupied_after), None, None, false),
+            (&parked, Some(&replaced), None, None, false),
+            (&parked, Some(&moved), Some(&refused), None, false),
+            (&parked, Some(&moved), Some(&ok), Some(&moved), false),
+            (&parked, Some(&moved), Some(&ok), Some(&shown), true),
+        ] {
+            let (mut control, mut commands) = tokio::io::duplex(4096);
+            let client = async {
+                assert_eq!(reconcile_orphaned_parked_launcher(&mut commands, 57, "SteamInRust").await.unwrap(), expected);
+                if after_move.is_some() {
+                    assert!(!reconcile_orphaned_parked_launcher(&mut commands, 57, "SteamInRust").await.unwrap());
+                }
+            };
+            let compositor = async {
+                ipc_exchange(&mut control, GET_TREE, "", &parked).await;
+                ipc_exchange(&mut control, GET_TREE, "", second).await;
+                if let Some(post) = after_move {
+                    ipc_exchange(&mut control, RUN_COMMAND, RECONNECT_MOVE, &ok).await;
+                    ipc_exchange(&mut control, GET_TREE, "", post).await;
+                    if let Some(ack) = show_ack {
+                        ipc_exchange(&mut control, RUN_COMMAND, RECONNECT_SHOW, ack).await;
+                    }
+                    if let Some(observed) = after_show {
+                        ipc_exchange(&mut control, GET_TREE, "", observed).await;
+                    }
+                    // The next reconnect sees Home already moved. No second move.
+                    ipc_exchange(&mut control, GET_TREE, "", after_show.unwrap_or(post)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(client, compositor) })
+                .await.expect("unexpected reconnect command or missing IPC receipt");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
