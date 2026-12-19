@@ -530,6 +530,69 @@ class Trial(unittest.TestCase):
         self.assertEqual(state("Odin flip 20 16666000 257 68 99 8\n"), "conflicting")
         self.assertEqual(state("Odin flip 2 16666000 258 68 99 8\n"), "aligned")
 
+    def test_flip_snapshot_requires_unique_client_explanation(self):
+        keys = [
+            (1, 10_000_000), (2, 18_333_000), (3, 26_666_000),
+            (4, 35_000_000), (5, 43_333_000),
+        ]
+        without_second = [keys[0], *keys[2:]]
+        rows = [
+            {"planes": [dict(panel_crtc=118, crtc=118, plane=47, type="primary",
+                             stable=True, fb=fb, t_ns=t, rotation_mask=8)]}
+            for t, fb in ((14_000_000, 201), (28_000_000, 202), (36_000_000, 201))
+        ]
+
+        def raw(second):
+            attrs = [(47, 201, 8), second, (47, 202, 8), (47, 201, 8), (47, 202, 8)]
+            return "".join(f"Odin flip {seq} {t} 118 {plane} {fb} {rot}\n"
+                           for (seq, t), (plane, fb, rot) in zip(keys, attrs))
+
+        def joined(feedback, log, hz=120):
+            return scan["join_flips"](rows, feedback, scan["parse_flips"](log), hz)
+
+        # A second possible explanation is ambiguous even without its feedback.
+        for feedback in (keys, without_second):
+            with self.subTest(feedback=len(feedback)):
+                result = joined(feedback, raw((47, 201, 8)))
+                self.assertEqual(result["matched"], len(feedback))
+                self.assertEqual(result["snapshots"], 2)
+                self.assertEqual(result["state"], "unconfirmed")
+
+        # Different FB, plane or rotation rules out the intervening completion.
+        for other in ((47, 203, 8), (48, 201, 8), (47, 201, 2)):
+            with self.subTest(other=other):
+                result = joined(without_second, raw(other))
+                self.assertEqual(result["snapshots"], 3)
+                self.assertEqual(result["state"], "aligned")
+
+        # A duplicate or time collision on the non-client side cannot rule it out.
+        distinct = raw((47, 203, 8))
+        for extra in ("Odin flip 2 18333000 118 47 204 8\n",
+                      "Odin flip 20 18333000 118 48 204 8\n"):
+            with self.subTest(extra=extra):
+                result = joined(without_second, distinct + extra)
+                self.assertEqual(result["snapshots"], 2)
+                self.assertEqual(result["state"], "unconfirmed")
+        # Identical seq/ns on another output are harmless when the sampled
+        # panel identity is consistent, not when the observations disagree.
+        two_outputs = (distinct + "Odin flip 1 10000000 119 47 201 8\n"
+                       "Odin flip 2 18333000 119 47 201 8\n")
+        result = joined(without_second, two_outputs)
+        self.assertEqual((result["state"], result["matched"], result["snapshots"]),
+                         ("aligned", 4, 3))
+        mixed = [
+            rows[0],
+            {"planes": [dict(rows[1]["planes"][0], panel_crtc=119, crtc=119)]},
+            rows[2],
+        ]
+        parsed = scan["parse_flips"](two_outputs)
+        self.assertEqual(scan["join_flips"](mixed, without_second, parsed, 120)["state"],
+                         "incomplete")
+        result = joined(without_second, "")
+        self.assertEqual((result["state"], result["matched"], result["snapshots"]),
+                         ("incomplete", 0, 0))
+        self.assertEqual(joined(without_second, two_outputs, hz=0)["state"], "incomplete")
+
     def test_partial_feedback_never_proves_all_presentations(self):
         keys = [[n, n * 16_666_000] for n in range(1, 17)]
         flips = {(7, n, t): (68, 10+n%2, 8) for n, t in keys}
@@ -548,6 +611,9 @@ class Trial(unittest.TestCase):
         def verdict():
             return scan["evidence"](trial, flips)["physical"]["full"]["verdict"]
 
+        untraced = scan["evidence"](trial)["physical"]["full"]
+        self.assertEqual(untraced["verdict"], "primary-consistent")
+        self.assertNotIn("flip_trace", untraced)
         self.assertEqual(verdict(), "primary-consistent")
         phase["_feedback"] = keys[:-1]
         self.assertEqual(verdict(), "trace-incomplete")

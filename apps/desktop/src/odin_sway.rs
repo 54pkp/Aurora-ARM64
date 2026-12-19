@@ -1195,6 +1195,83 @@ mod tests {
         assert_eq!(history, before);
     }
 
+    #[tokio::test]
+    async fn a05_02_reentry_counts_failed_launches_not_attempts() {
+        use std::future::ready;
+
+        let request = Settings::parse(&["--drm"]).unwrap();
+        let private = Settings { vulkan: true, lab: Some(true), ..request };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aurora-odin").join("sway-boot-guard.json");
+
+        let mut old = boot_guard::BootGuardState::default();
+        boot_guard::record_failure(&mut old, boot_guard::now_epoch(), "earlier startup failure");
+        boot_guard::save(&path, &old).unwrap();
+        finish_boot_guard(&mut old, Some(&path), &Ok(()), Some(Instant::now()));
+        assert_eq!(old, boot_guard::BootGuardState::default());
+        assert!(!path.exists());
+
+        // Each launch loads a fresh guard and selects from the original private
+        // candidate. Only the final outcome consumes one persistent failure.
+        for launch in 1_u32..=3 {
+            let mut guard = boot_guard::load(&path);
+            assert_eq!(guard.consecutive_failures, launch - 1);
+            let now = guard.last_failure_epoch.saturating_add(1);
+            let decision = boot_guard::evaluate(&guard, now, private != request);
+            let (plan, expected_attempts) = if launch == 1 {
+                assert_eq!(decision, boot_guard::BootDecision::Proceed);
+                (private, vec![private, private, private, request])
+            } else {
+                assert_eq!(decision, boot_guard::BootDecision::FallbackToStock { failures: launch - 1 });
+                (request, vec![request; 3])
+            };
+
+            let error = |attempt| format!("launch {launch} attempt {attempt}: Sway ready timeout");
+            let mut attempts = Vec::new();
+            let mut waits = Vec::new();
+            let (outcome, started_at) = supervise_plan_retry_sequence(
+                request,
+                plan,
+                &STARTUP_RETRY_BACKOFFS,
+                |settings| {
+                    attempts.push(settings);
+                    ready((Err(error(attempts.len()).into()), true, None))
+                },
+                |delay| {
+                    waits.push(delay);
+                    ready(true)
+                },
+            )
+            .await;
+
+            let last_error = error(expected_attempts.len());
+            assert_eq!(attempts, expected_attempts, "launch {launch}");
+            assert_eq!(waits, vec![Duration::from_millis(350), Duration::from_millis(700)]);
+            assert_eq!(started_at, None);
+            assert_eq!(outcome.as_ref().unwrap_err().to_string(), last_error);
+            finish_boot_guard(&mut guard, Some(&path), &outcome, started_at);
+
+            let persisted = boot_guard::load(&path);
+            assert_eq!(persisted, guard);
+            assert_eq!(persisted.consecutive_failures, launch);
+            assert_eq!(persisted.last_error, last_error);
+            assert_eq!(persisted.fallback_triggered, launch == 3);
+        }
+
+        let guard = boot_guard::load(&path);
+        assert_eq!(
+            boot_guard::evaluate(
+                &guard,
+                guard.last_failure_epoch.saturating_add(1),
+                private != request,
+            ),
+            boot_guard::BootDecision::FallbackToDesktop {
+                failures: 3,
+                last_error: "launch 3 attempt 3: Sway ready timeout".into(),
+            },
+        );
+    }
+
     #[test]
     fn classify_scanout_diag_detects_direct_scanout_and_exact_fallback_reasons() {
         let outputs = serde_json::json!([

@@ -431,6 +431,7 @@ async fn follow_with_reconnect<S, Conn, Fut, F>(
                 eprintln!("aurora-sway: window events interrupted: {e}");
             }
         }
+        let mut needs_reconciliation = true;
         loop {
             if attempts >= max_attempts {
                 eprintln!(
@@ -443,30 +444,51 @@ async fn follow_with_reconnect<S, Conn, Fut, F>(
             tokio::time::sleep(delay).await;
             match reconnect_fn().await {
                 Ok(mut reconnected) => {
-                    attempts = 0;
-                    match tokio::time::timeout(
-                        ACTION_TIMEOUT,
-                        reconcile_orphaned_parked_launcher(&mut reconnected.commands, pid, launcher),
-                    )
-                    .await
-                    {
-                        Ok(Ok(true)) => {
-                            eprintln!(
-                                "aurora-sway: recovered orphaned launcher from workspace 9001 after IPC reconnect"
-                            );
-                        }
-                        Ok(Ok(false)) => {}
-                        Ok(Err(err)) => {
-                            eprintln!(
-                                "aurora-sway: workspace 9001 reconciliation failed after reconnect: {err}"
-                            );
-                        }
-                        Err(_) => {
-                            eprintln!(
-                                "aurora-sway: workspace 9001 reconciliation timed out after reconnect"
-                            );
+                    if std::mem::take(&mut needs_reconciliation) {
+                        let synchronized = match tokio::time::timeout(
+                            ACTION_TIMEOUT,
+                            reconcile_orphaned_parked_launcher(&mut reconnected.commands, pid, launcher),
+                        )
+                        .await
+                        {
+                            Ok(Ok(true)) => {
+                                eprintln!(
+                                    "aurora-sway: recovered orphaned launcher from workspace 9001 after IPC reconnect"
+                                );
+                                true
+                            }
+                            Ok(Ok(false)) => true,
+                            Ok(Err(err)) => {
+                                eprintln!(
+                                    "aurora-sway: workspace 9001 reconciliation failed after reconnect: {err}"
+                                );
+                                false
+                            }
+                            Err(_) => {
+                                eprintln!(
+                                    "aurora-sway: workspace 9001 reconciliation timed out after reconnect"
+                                );
+                                false
+                            }
+                        };
+                        // A cancelled request can leave a partial frame or a late reply.
+                        // Keep the subscription if the command socket can be replaced.
+                        if !synchronized
+                            && !reconnect_commands_after_timeout(
+                                &mut reconnected.commands,
+                                #[cfg(target_os = "linux")]
+                                reconnected.reconnect.as_ref(),
+                                #[cfg(test)]
+                                &mut reconnected.reconnect_commands_override,
+                            )
+                            .await
+                        {
+                            // Drop both sockets if needed. On the fresh pair, resume
+                            // observing without replaying a possibly completed move.
+                            continue;
                         }
                     }
+                    attempts = 0;
                     events = reconnected;
                     break;
                 }
@@ -488,29 +510,31 @@ async fn reconnect_commands_after_timeout<S: CommandSocket>(
     commands: &mut S,
     #[cfg(target_os = "linux")] reconnect: Option<&(String, u32)>,
     #[cfg(test)] reconnect_override: &mut Option<Box<dyn FnMut() -> Option<S>>>,
-) {
+) -> bool {
     let _ = &*commands;
     #[cfg(test)]
     if let Some(factory) = reconnect_override
         && let Some(fresh) = factory()
     {
         *commands = fresh;
-        return;
+        return true;
     }
     #[cfg(target_os = "linux")]
     if let Some(res) = S::reconnect_command_socket(reconnect).await {
         match res {
             Ok(fresh) => {
                 *commands = fresh;
-                eprintln!("aurora-sway: reconnected Sway IPC command socket after transient timeout");
+                eprintln!("aurora-sway: reconnected Sway IPC command socket after interrupted exchange");
+                return true;
             }
             Err(err) => {
                 eprintln!(
-                    "aurora-sway: failed to reconnect Sway IPC command socket after transient timeout: {err}"
+                    "aurora-sway: failed to reconnect Sway IPC command socket after interrupted exchange: {err}"
                 );
             }
         }
     }
+    false
 }
 
 impl<S: CommandSocket> Events<S> {
@@ -1188,19 +1212,50 @@ async fn reconcile_orphaned_parked_launcher<S: AsyncRead + AsyncWrite + Unpin>(
     if run_command(commands, &move_cmd).await?[0]["success"] != true {
         return Ok(false);
     }
-    // A move ACK alone does not prove where the launcher ended up. Never
-    // replay the move or fullscreen another window if the scene changed.
-    if candidate(&window_tree(commands).await?, "1") != Some(target) {
-        return Ok(false);
+    // Reconnect has no lease to retry later. Give a partial restore one
+    // bounded, fresh observation and only retry display work, never the move.
+    let selector = format!(r#"[con_id={id} pid={pid} app_id="^{launcher}$" workspace="^1$" tiling]"#);
+    let mut show_acked = false;
+    for retry in [false, true] {
+        if retry {
+            tokio::time::sleep(DEBOUNCE).await;
+        }
+        let tree = window_tree(commands).await?;
+        let home = sole_reconnect_launcher(&tree, pid, launcher, "1");
+        if home == Some((target, true)) && show_acked {
+            return Ok(true);
+        }
+        if home.map(|(view, _)| view) != Some(target) {
+            if !retry && candidate(&tree, "9001") == Some(target) {
+                // The move ACK arrived before the tree showed relocation.
+                // Observe once more, but do not issue any command yet.
+                continue;
+            }
+            return Ok(false);
+        }
+        let (action, reply_count) = match restore_target(&tree, pid, launcher).filter(|v| v.id == id) {
+            Some(v) if v.needs_focus => ("focus, fullscreen enable", 2),
+            Some(_) => ("fullscreen enable", 1),
+            None if home == Some((target, true)) => ("fullscreen enable", 1),
+            None => continue,
+        };
+        let reply = run_command(commands, &format!("{selector} {action}")).await?;
+        if !reply.as_array().is_some_and(|acks| {
+            acks.len() == reply_count && acks.iter().all(|ack| ack["success"] == true)
+        }) {
+            continue;
+        }
+        show_acked = true;
+        match sole_reconnect_launcher(&window_tree(commands).await?, pid, launcher, "1") {
+            Some((view, shown)) if view == target => {
+                if shown {
+                    return Ok(true);
+                }
+            }
+            _ => return Ok(false),
+        }
     }
-    let show_cmd = format!(
-        r#"[con_id={id} pid={pid} app_id="^{launcher}$" workspace="^1$" tiling] fullscreen enable"#
-    );
-    if run_command(commands, &show_cmd).await?[0]["success"] != true {
-        return Ok(false);
-    }
-    Ok(sole_reconnect_launcher(&window_tree(commands).await?, pid, launcher, "1")
-        == Some((target, true)))
+    Ok(false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1695,6 +1750,8 @@ mod tests {
         r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^9001$" tiling] move container to workspace 1"#;
     const RECONNECT_SHOW: &str =
         r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^1$" tiling] fullscreen enable"#;
+    const RECONNECT_FOCUS_SHOW: &str =
+        r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^1$" tiling] focus, fullscreen enable"#;
 
     fn reconnect_launcher_tree(parked: bool, fullscreen: bool) -> Value {
         let mut tree = json!({"type":"root","nodes":[{"type":"output","name":"DSI-1","nodes":[
@@ -1750,7 +1807,12 @@ mod tests {
                 ipc_exchange(&mut control2, GET_TREE, "", &orphaned_tree).await;
             }
             ipc_exchange(&mut control2, RUN_COMMAND, RECONNECT_MOVE, &ok).await;
-            ipc_exchange(&mut control2, GET_TREE, "", &reconnect_launcher_tree(false, false)).await;
+            let moved = reconnect_launcher_tree(false, false);
+            ipc_exchange(&mut control2, GET_TREE, "", &moved).await;
+            ipc_exchange(&mut control2, RUN_COMMAND, RECONNECT_SHOW, &json!([{"success":false}])).await;
+            // No event kicks off the retry: the reconnect path itself must
+            // re-read Home and retry only fullscreen, not the move.
+            ipc_exchange(&mut control2, GET_TREE, "", &moved).await;
             ipc_exchange(&mut control2, RUN_COMMAND, RECONNECT_SHOW, &ok).await;
             ipc_exchange(&mut control2, GET_TREE, "", &reconnect_launcher_tree(false, true)).await;
 
@@ -1770,10 +1832,102 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn w11_02_reconnect_timeout_replaces_stale_command_socket_without_replaying_move() {
+        const APP: u32 = 57;
+        for keep_subscription in [true, false] {
+            let (initial_events, initial_stream) = tokio::io::duplex(4096);
+            let (_initial_control, initial_commands) = tokio::io::duplex(4096);
+            let initial = Events::mock_connection(initial_stream, initial_commands);
+            let (mut resumed_events, resumed_stream) = tokio::io::duplex(4096);
+            let (mut fallback_events, fallback_stream) = tokio::io::duplex(4096);
+            let (mut stale_control, stale_commands) = tokio::io::duplex(4096);
+            let (mut clean_control, clean_commands) = tokio::io::duplex(4096);
+            let resumed = Events::mock_connection(resumed_stream, stale_commands);
+            let (resumed, fallback) = if keep_subscription {
+                let mut replacement = Some(clean_commands);
+                (resumed.with_command_reconnector(move || replacement.take()), None)
+            } else {
+                (resumed, Some(Events::mock_connection(fallback_stream, clean_commands)))
+            };
+            let mut connections = [Some(resumed), fallback].into_iter().flatten();
+            let runner = follow_with_reconnect(
+                initial, APP, false, |_| None,
+                move || {
+                    let next = connections.next();
+                    async move { next.ok_or_else(|| Box::<dyn std::error::Error>::from("test reconnect finished")) }
+                },
+                2, Some(Duration::from_millis(5)),
+            );
+            let scenario = async {
+                drop(initial_events);
+                let parked = reconnect_launcher_tree(true, false);
+                let moved = reconnect_launcher_tree(false, false);
+                let ok = json!([{"success":true}]);
+                for _ in 0..2 {
+                    ipc_exchange(&mut stale_control, GET_TREE, "", &parked).await;
+                }
+                ipc_exchange(&mut stale_control, RUN_COMMAND, RECONNECT_MOVE, &ok).await;
+                ipc_exchange(&mut stale_control, GET_TREE, "", &moved).await;
+
+                let (len, kind) = recv_header(&mut stale_control).await.unwrap();
+                assert_eq!((len, kind), (RECONNECT_SHOW.len(), RUN_COMMAND));
+                let mut body = vec![0; len];
+                stale_control.read_exact(&mut body).await.unwrap();
+                assert_eq!(body, RECONNECT_SHOW.as_bytes());
+                // IPC_READ_TIMEOUT aborts read_exact while part of the reply
+                // header is in flight. The next event must use a fresh socket.
+                stale_control.write_all(&ipc_packet(RUN_COMMAND, &ok)[..7]).await.unwrap();
+                assert!(stale_control.read_u8().await.is_err(), "stale command socket was reused");
+
+                let active_events = if keep_subscription { &mut resumed_events } else { &mut fallback_events };
+                active_events.write_all(&ipc_packet(OUTPUT, &json!({"change":"unspecified"}))).await.unwrap();
+                // The only next tree read is from the normal OUTPUT handler;
+                // a second reconciliation would ask for GET_TREE again.
+                ipc_exchange(&mut clean_control, GET_TREE, "", &moved).await;
+                ipc_exchange(&mut clean_control, RUN_COMMAND, "[con_id=7 pid=57 tiling] fullscreen enable", &ok).await;
+                active_events.shutdown().await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(runner, scenario) })
+                .await
+                .expect("interrupted reconciliation did not resume on clean IPC");
+        }
+    }
+
+    async fn replay_reconnect_home(
+        parked: &Value,
+        steps: &[(u32, &str, &Value)],
+        expected: bool,
+        next_tree: Option<&Value>,
+    ) {
+        let (mut control, mut commands) = tokio::io::duplex(4096);
+        let client = async {
+            let reconcile = reconcile_orphaned_parked_launcher(&mut commands, 57, "SteamInRust");
+            assert_eq!(reconcile.await.unwrap(), expected);
+            if next_tree.is_some() {
+                // A later reconnect seeing the window already moved has no move to issue.
+                assert!(!reconcile_orphaned_parked_launcher(&mut commands, 57, "SteamInRust").await.unwrap());
+            }
+            commands.shutdown().await.unwrap();
+        };
+        let compositor = async {
+            ipc_exchange(&mut control, GET_TREE, "", parked).await;
+            for &(kind, command, reply) in steps {
+                ipc_exchange(&mut control, kind, command, reply).await;
+            }
+            if let Some(tree) = next_tree {
+                ipc_exchange(&mut control, GET_TREE, "", tree).await;
+            }
+            assert!(control.read_u8().await.is_err(), "unexpected reconnect command");
+        };
+        tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(client, compositor) })
+            .await
+            .expect("unexpected reconnect command or missing IPC receipt");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn w11_02_reconnect_rejects_partial_restore_without_repeating_move() {
         let parked = reconnect_launcher_tree(true, false);
         let moved = reconnect_launcher_tree(false, false);
-        let shown = reconnect_launcher_tree(false, true);
         let dialog = json!([{"pid":57,"id":81,"type":"con","shell":"xdg_shell","app_id":"dialog"}]);
         let mut occupied_before = parked.clone();
         occupied_before["nodes"][0]["nodes"][0]["floating_nodes"] = dialog.clone();
@@ -1783,43 +1937,82 @@ mod tests {
         replaced["nodes"][0]["nodes"][0]["nodes"][0]["id"] = json!(17);
         let ok = json!([{"success":true}]);
         let refused = json!([{"success":false}]);
+        let discovery = (GET_TREE, "", &parked);
+        let move_home = (RUN_COMMAND, RECONNECT_MOVE, &ok);
+        let observe_moved = (GET_TREE, "", &moved);
+        let show_home = (RUN_COMMAND, RECONNECT_SHOW, &ok);
+        let reject_show = (RUN_COMMAND, RECONNECT_SHOW, &refused);
 
-        // Each row lists the only permitted replies after discovery. Supplying
-        // a tree never implies that the preceding command changed anything.
-        for (second, after_move, show_ack, after_show, expected) in [
-            (&occupied_before, None, None, None, false),
-            (&parked, Some(&occupied_after), None, None, false),
-            (&parked, Some(&replaced), None, None, false),
-            (&parked, Some(&moved), Some(&refused), None, false),
-            (&parked, Some(&moved), Some(&ok), Some(&moved), false),
-            (&parked, Some(&moved), Some(&ok), Some(&shown), true),
-        ] {
-            let (mut control, mut commands) = tokio::io::duplex(4096);
-            let client = async {
-                assert_eq!(reconcile_orphaned_parked_launcher(&mut commands, 57, "SteamInRust").await.unwrap(), expected);
-                if after_move.is_some() {
-                    assert!(!reconcile_orphaned_parked_launcher(&mut commands, 57, "SteamInRust").await.unwrap());
-                }
-            };
-            let compositor = async {
-                ipc_exchange(&mut control, GET_TREE, "", &parked).await;
-                ipc_exchange(&mut control, GET_TREE, "", second).await;
-                if let Some(post) = after_move {
-                    ipc_exchange(&mut control, RUN_COMMAND, RECONNECT_MOVE, &ok).await;
-                    ipc_exchange(&mut control, GET_TREE, "", post).await;
-                    if let Some(ack) = show_ack {
-                        ipc_exchange(&mut control, RUN_COMMAND, RECONNECT_SHOW, ack).await;
-                    }
-                    if let Some(observed) = after_show {
-                        ipc_exchange(&mut control, GET_TREE, "", observed).await;
-                    }
-                    // The next reconnect sees Home already moved. No second move.
-                    ipc_exchange(&mut control, GET_TREE, "", after_show.unwrap_or(post)).await;
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(client, compositor) })
-                .await.expect("unexpected reconnect command or missing IPC receipt");
+        replay_reconnect_home(&parked, &[(GET_TREE, "", &occupied_before)], false, None).await;
+        for changed in [&occupied_after, &replaced] {
+            replay_reconnect_home(
+                &parked, &[discovery, move_home, (GET_TREE, "", changed)], false, Some(changed),
+            ).await;
         }
+        replay_reconnect_home(
+            &parked,
+            &[discovery, move_home, observe_moved, reject_show, observe_moved, reject_show],
+            false, Some(&moved),
+        ).await;
+        replay_reconnect_home(
+            &parked,
+            &[discovery, move_home, observe_moved, show_home, observe_moved,
+                observe_moved, show_home, observe_moved],
+            false, Some(&moved),
+        ).await;
+        replay_reconnect_home(
+            &parked, &[discovery, move_home, observe_moved, reject_show,
+                (GET_TREE, "", &occupied_after)], false, Some(&occupied_after),
+        ).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w11_02_reconnect_move_ack_is_not_a_relocation() {
+        let parked = reconnect_launcher_tree(true, false);
+        let moved = reconnect_launcher_tree(false, false);
+        let shown = reconnect_launcher_tree(false, true);
+        let ok = json!([{"success":true}]);
+        let refused = json!([{"success":false}]);
+        let discovery = (GET_TREE, "", &parked);
+        let move_home = (RUN_COMMAND, RECONNECT_MOVE, &ok);
+        replay_reconnect_home(
+            &parked, &[discovery, (RUN_COMMAND, RECONNECT_MOVE, &refused)], false, None,
+        ).await;
+        // Success with a still-parked tree must not cause fullscreen or another move.
+        replay_reconnect_home(
+            &parked, &[discovery, move_home, discovery, discovery], false, None,
+        ).await;
+        replay_reconnect_home(
+            &parked, &[discovery, move_home, discovery, (GET_TREE, "", &moved),
+                (RUN_COMMAND, RECONNECT_SHOW, &ok), (GET_TREE, "", &shown)], true, Some(&shown),
+        ).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w11_02_reconnect_finishes_partial_home_without_repeating_move() {
+        let parked = reconnect_launcher_tree(true, false);
+        let moved = reconnect_launcher_tree(false, false);
+        let shown = reconnect_launcher_tree(false, true);
+        let mut unfocused = shown.clone();
+        unfocused["nodes"][0]["nodes"][0]["nodes"][0]["focused"] = json!(false);
+        let ok = json!([{"success":true}]);
+        let both_ok = json!([{"success":true},{"success":true}]);
+        let discovery = (GET_TREE, "", &parked);
+        let move_home = (RUN_COMMAND, RECONNECT_MOVE, &ok);
+        let observe_moved = (GET_TREE, "", &moved);
+        let observe_shown = (GET_TREE, "", &shown);
+        let show_home = (RUN_COMMAND, RECONNECT_SHOW, &ok);
+        let observe_unfocused = (GET_TREE, "", &unfocused);
+
+        // Normal success control; the next reconnect must not move again.
+        replay_reconnect_home(&parked, &[discovery, move_home, observe_moved, show_home, observe_shown],
+            true, Some(&shown)).await;
+        // An ACK with lagging tree state can be confirmed without a second show command.
+        replay_reconnect_home(&parked, &[discovery, move_home, observe_moved, show_home, observe_moved, observe_shown],
+            true, Some(&shown)).await;
+        replay_reconnect_home(&parked, &[discovery, move_home, observe_moved, show_home, observe_unfocused,
+                observe_unfocused, (RUN_COMMAND, RECONNECT_FOCUS_SHOW, &both_ok), observe_shown],
+            true, Some(&shown)).await;
     }
 
     #[tokio::test(flavor = "current_thread")]

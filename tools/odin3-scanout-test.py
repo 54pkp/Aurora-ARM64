@@ -1895,12 +1895,14 @@ def parse_flips(raw):
 def join_flips(records, feedback, flips, hz):
     """Corroborate kernel completion metadata without claiming ownership.
 
-    DRM plane attributes can reflect the next queued frame. Check against
-    the nearest adjacent flip on either side within one and a half periods.
-    The actual Wayland-to-DRM join on (sequence, timestamp) is always exact.
+    DRM plane attributes can reflect the next queued frame. Consider the nearest
+    flip on either side within one and a half periods, but require a single
+    plausible completion and exact client feedback (sequence, timestamp).
+    Older summaries cannot establish that uniqueness without replaying raw data.
     """
     controllers = {p.get("panel_crtc") for rec in records for p in rec["planes"]}
-    if len(controllers) != 1 or not all(controllers) or not feedback:
+    if (len(controllers) != 1 or not all(controllers) or not feedback
+            or type(hz) is not int or hz <= 0):
         return {"state": "incomplete"}
     (crtc,) = controllers
     # Snapshot neighbours must come from the entire panel timeline. A flip
@@ -1931,7 +1933,8 @@ def join_flips(records, feedback, flips, hz):
     last_stamp = 0
     if len(ids) == 1:
         (plane,) = ids
-        matched = {f[0]: f for f in frames}
+        matched = {f[0] for f in frames}
+        first_at, last_at = frames[0][0], frames[-1][0]
         for rec in records:
             selected = [
                 p
@@ -1948,19 +1951,27 @@ def join_flips(records, feedback, flips, hz):
             if stamp <= last_stamp:
                 continue
             last_stamp = stamp
+            if not first_at <= stamp <= last_at:
+                continue
             pos = bisect_right(times, stamp)
-            prev = matched.get(times[pos - 1]) if pos else None
-            nxt = matched.get(times[pos]) if pos < len(times) else None
-            if (
-                frames[0][0] <= stamp <= frames[-1][0]
-                and any(
-                    f
-                    and abs(stamp - f[0]) * hz <= 1500000000
-                    and f[2] == p.get("fb")
-                    and (f[3] or 1) == p.get("rotation_mask")
-                    for f in (prev, nxt)
-                )
-            ):
+            candidates = []
+            for i in (pos - 1, pos):
+                if not 0 <= i < len(timeline):
+                    continue
+                at, seq = timeline[i]
+                if abs(stamp - at) * hz > 1_500_000_000:
+                    continue
+                flip = flips[(crtc, seq, at)]
+                # Ambiguous metadata and matching non-client flips might also
+                # explain the sample. Only a uniquely matched client flip counts.
+                if flip is None or by_time[at] != 1:
+                    candidates.append(False)
+                    continue
+                flip_plane, fb, request = flip
+                if (flip_plane == plane and fb == p.get("fb")
+                        and (request or 1) == p.get("rotation_mask")):
+                    candidates.append(at in matched)
+            if candidates == [True]:
                 snapshots += 1
     # DRM vblank counters may skip or wrap, but cannot run backwards.
     backwards = any(not 0 < ((b[0] - a[0]) & 0xffffffff) < 2**31
@@ -1987,7 +1998,11 @@ def join_flips(records, feedback, flips, hz):
 
 
 def evidence(result, flips=None):
-    """Report agreement among independent indicators, never a guessed pass."""
+    """Report agreement among independent indicators, never a guessed pass.
+
+    Without a flip trace, primary-consistent only describes sampled plane
+    corroboration; it is not a verified per-frame direct-scanout verdict.
+    """
     if result["scope"] != "panel":
         return {"scope": "virtual", "physical": None}
     report = result["report"]

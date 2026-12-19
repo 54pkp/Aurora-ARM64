@@ -10,7 +10,7 @@
 //! - Pure `std` only (zero external crate dependencies, zero `unsafe`).
 //! - Strictly separates four presentation paths:
 //!   1. `NativeWindow` (native Wayland window / UI readiness only)
-//!   2. `GpuComposite` (GPU composited path, including all virtual outputs)
+//!   2. `GpuComposite` (GPU composition or an unconfirmed panel path)
 //!   3. `VerifiedDirectScanout` (physical panel primary-plane verified direct scanout)
 //!   4. `Framegen` (frame-generation active, e.g. LSFG / interpolation)
 //! - Virtual `ZERO_COPY` or hardware clock flags never prove physical direct scanout.
@@ -1032,6 +1032,7 @@ fn ingest_compare_summary(
                 || row_warnings.iter().any(|w| w.contains("探针未成功"));
 
             let verified_direct_scanout = scope == Scope::Panel
+                && matches!(cond.get("trace").and_then(json::Json::as_str), Some("on" | "partial"))
                 && !fatal
                 && !software_fallback
                 && !atomic_fault
@@ -1195,14 +1196,11 @@ fn ingest_ranking_report(
             for i in 0..required_games {
                 game_map.insert(format!("game-{}", i + 1), i < games_verified);
             }
-            let physical_verified = scope == Scope::Panel
+            // Ranking status describes an untraced comparison. Preserve its
+            // recovery result but do not reconstruct missing flip evidence.
+            let menu_recovery_ok = scope == Scope::Panel
                 && !case_gaps.iter().any(|g| g == "physical_path" || g == "per_game_scanout")
                 && matches!(status, "timing" | "energy" | "energy_missing" | "margin_unknown");
-            let path = if physical_verified {
-                PresentationPath::VerifiedDirectScanout
-            } else {
-                PresentationPath::GpuComposite
-            };
             let mut warn = vec![format!("ingested from ranking summary (status={status})")];
             if choice == Some(arm_str) {
                 warn.push("selected as conditional block leader in ranking report".to_owned());
@@ -1213,7 +1211,7 @@ fn ingest_ranking_report(
                 renderer,
                 compositor_version: None,
                 scope,
-                path,
+                path: PresentationPath::GpuComposite,
                 pre_rotated: wl_transform != 0,
                 effect_profile: None,
                 runs: paired_rounds,
@@ -1231,8 +1229,8 @@ fn ingest_ranking_report(
                     None
                 },
                 protocol_flags: None,
-                verified_direct_scanout: physical_verified,
-                menu_recovery_ok: physical_verified,
+                verified_direct_scanout: false,
+                menu_recovery_ok,
                 output_hz,
                 fps: output_hz,
                 submitted: 0,
@@ -2603,7 +2601,7 @@ pub(crate) fn render_markdown(summary: &AbReportSummary, lang: ReportLanguage) -
     // Path separation summary line
     lines.push(match lang {
         ReportLanguage::ZhCn => format!(
-            "路径分离：直出已验证 {} · GPU 合成 {} · 原生窗口 {} · 插帧 {} · 失败 {}。",
+            "路径分离：直出已验证 {} · GPU 合成或未确认 {} · 原生窗口 {} · 插帧 {} · 失败 {}。",
             summary.buckets.verified_direct_scanout.len(),
             summary.buckets.gpu_composite.len(),
             summary.buckets.native_window.len(),
@@ -2611,7 +2609,7 @@ pub(crate) fn render_markdown(summary: &AbReportSummary, lang: ReportLanguage) -
             summary.failures.len()
         ),
         ReportLanguage::En => format!(
-            "Path separation: Verified Scanout {} · GPU Composite {} · Native Window {} · Framegen {} · Failed {}.",
+            "Path separation: Verified Scanout {} · GPU Composite or Unconfirmed {} · Native Window {} · Framegen {} · Failed {}.",
             summary.buckets.verified_direct_scanout.len(),
             summary.buckets.gpu_composite.len(),
             summary.buckets.native_window.len(),
@@ -2619,7 +2617,7 @@ pub(crate) fn render_markdown(summary: &AbReportSummary, lang: ReportLanguage) -
             summary.failures.len()
         ),
         ReportLanguage::Bilingual => format!(
-            "路径分离 / Paths: 直出已验证/Scanout {} · GPU合成/Composite {} · 原生窗口/Native {} · 插帧/Framegen {} · 失败/Failed {}.",
+            "路径分离 / Paths: 直出已验证/Scanout {} · GPU合成或未确认/Composite or Unconfirmed {} · 原生窗口/Native {} · 插帧/Framegen {} · 失败/Failed {}.",
             summary.buckets.verified_direct_scanout.len(),
             summary.buckets.gpu_composite.len(),
             summary.buckets.native_window.len(),
@@ -2762,7 +2760,7 @@ fn render_table(lines: &mut Vec<String>, rows: &[RankedCandidate], lang: ReportL
             r.rank,
             c.display_label(),
             fmt_scope(c.scope, lang),
-            fmt_path(c.path, c.pre_rotated, lang),
+            fmt_path(c.path, c.scope, c.pre_rotated, lang),
             fmt_functional(&c.functional, lang),
             fmt_frametime(&c.timing),
             fmt_latency(&c.timing, lang),
@@ -2822,8 +2820,13 @@ fn fmt_scope(scope: Scope, lang: ReportLanguage) -> &'static str {
     }
 }
 
-fn fmt_path(path: PresentationPath, pre_rotated: bool, lang: ReportLanguage) -> String {
+fn fmt_path(path: PresentationPath, scope: Scope, pre_rotated: bool, lang: ReportLanguage) -> String {
     let base = match (path, lang) {
+        (PresentationPath::GpuComposite, _) if scope == Scope::Panel => match lang {
+            ReportLanguage::ZhCn => "直出未确认",
+            ReportLanguage::En => "Scanout Unconfirmed",
+            ReportLanguage::Bilingual => "直出未确认/Scanout Unconfirmed",
+        },
         (PresentationPath::VerifiedDirectScanout, ReportLanguage::ZhCn) => "直出已验证",
         (PresentationPath::GpuComposite, ReportLanguage::ZhCn) => "GPU 合成",
         (PresentationPath::NativeWindow, ReportLanguage::ZhCn) => "原生窗口",
@@ -2853,18 +2856,18 @@ fn fmt_path(path: PresentationPath, pre_rotated: bool, lang: ReportLanguage) -> 
 fn fmt_path_heading(path: PresentationPath, lang: ReportLanguage) -> &'static str {
     match (path, lang) {
         (PresentationPath::VerifiedDirectScanout, ReportLanguage::ZhCn) => "已验证硬件直出",
-        (PresentationPath::GpuComposite, ReportLanguage::ZhCn) => "GPU 合成路径",
+        (PresentationPath::GpuComposite, ReportLanguage::ZhCn) => "GPU 合成或直出未确认",
         (PresentationPath::NativeWindow, ReportLanguage::ZhCn) => "原生窗口验证",
         (PresentationPath::Framegen, ReportLanguage::ZhCn) => "插帧路径（单列）",
         (PresentationPath::VerifiedDirectScanout, ReportLanguage::En) => "Verified Direct Scanout",
-        (PresentationPath::GpuComposite, ReportLanguage::En) => "GPU Composite",
+        (PresentationPath::GpuComposite, ReportLanguage::En) => "GPU Composite or Unconfirmed",
         (PresentationPath::NativeWindow, ReportLanguage::En) => "Native Window",
         (PresentationPath::Framegen, ReportLanguage::En) => "Framegen (Isolated)",
         (PresentationPath::VerifiedDirectScanout, ReportLanguage::Bilingual) => {
             "已验证硬件直出 / Verified Direct Scanout"
         }
         (PresentationPath::GpuComposite, ReportLanguage::Bilingual) => {
-            "GPU 合成 / GPU Composite"
+            "GPU 合成或直出未确认 / GPU Composite or Unconfirmed"
         }
         (PresentationPath::NativeWindow, ReportLanguage::Bilingual) => {
             "原生窗口 / Native Window"
@@ -3167,7 +3170,10 @@ fn compare_phase_verified_direct(
     {
         return false;
     }
-    if let Some(flips) = phase.get("flips").and_then(json::Json::as_object) {
+    if let Some(flips) = phase.get("flips") {
+        let Some(flips) = flips.as_object() else {
+            return false;
+        };
         if flips.get("state").and_then(json::Json::as_str) != Some("aligned") {
             return false;
         }
@@ -3185,7 +3191,10 @@ fn compare_phase_verified_direct(
     }
     // The comparison producer counts runs with independent primary-plane evidence.
     // Zero-copy flags and an aligned flip trace alone do not establish ownership.
-    phase.get("consistent_runs").and_then(json::Json::as_u64) == Some(u64::from(runs))
+    let runs = Some(u64::from(runs));
+    phase.get("consistent_runs").and_then(json::Json::as_u64) == runs
+        && phase.get("trace_runs").and_then(json::Json::as_u64) == runs
+        && phase.get("aligned_frames").and_then(json::Json::as_u64) == Some(presented)
 }
 
 fn phase_is_verified_direct(phase: &BTreeMap<String, json::Json>) -> bool {
@@ -3208,18 +3217,66 @@ fn phase_is_verified_direct(phase: &BTreeMap<String, json::Json>) -> bool {
     if presented == 0 || zero != presented || hardware != presented || timed_out > 0 {
         return false;
     }
-    if let Some(flips) = phase.get("flips").and_then(json::Json::as_object) {
-        if flips.get("state").and_then(json::Json::as_str) != Some("aligned") {
-            return false;
-        }
-        if flips.get("duplicate").and_then(json::Json::as_u64).unwrap_or(1) != 0 {
-            return false;
-        }
-        if flips.get("matched").and_then(json::Json::as_u64) != Some(presented) {
-            return false;
-        }
+    // A panel archive is one row per run, not a compare summary. Its
+    // independent evidence is the observed primary plane, not consistent_runs.
+    let Some(observations) = phase
+        .get("observations")
+        .and_then(json::Json::as_u64)
+        .filter(|&n| n >= 3)
+    else {
+        return false;
+    };
+    let Some([plane]) = phase
+        .get("planes")
+        .and_then(json::Json::as_array)
+    else {
+        return false;
+    };
+    let Some([id, format, rotation, _, width, height, dst_width, dst_height]) =
+        plane.as_array()
+    else {
+        return false;
+    };
+    let Some(id) = opt_u32(Some(id)).filter(|&id| id != 0) else {
+        return false;
+    };
+    let Some(rotation) = rotation.as_u64() else {
+        return false;
+    };
+    if !format.as_str().is_some_and(|s| !s.trim().is_empty())
+        || !matches!(
+            (rotation, width.as_u64(), height.as_u64()),
+            (1, Some(1080), Some(1920)) | (2 | 8, Some(1920), Some(1080))
+        )
+        || (dst_width.as_u64(), dst_height.as_u64()) != (Some(1080), Some(1920))
+    {
+        return false;
     }
-    true
+
+    // A legacy archive without flip evidence still supplies observations
+    // and timings, but it cannot verify a physical direct-scanout phase.
+    let Some(flips) = phase.get("flips").and_then(json::Json::as_object) else {
+        return false;
+    };
+    let rotation_matches = matches!(
+        flips.get("requested_rotation").and_then(json::Json::as_array),
+        Some([request]) if request.as_u64().map(|r| r.max(1)) == Some(rotation)
+    );
+    let plane_matches = flips.get("planes").map_or(true, |v| {
+        matches!(v.as_array(), Some([p]) if opt_u32(Some(p)) == Some(id))
+    });
+    rotation_matches && plane_matches && flip_trace_covers_phase(flips, presented, observations)
+}
+
+fn flip_trace_covers_phase(trace: &BTreeMap<String, json::Json>, presented: u64, observations: u64) -> bool {
+    let count = |key: &str| trace.get(key).and_then(json::Json::as_u64);
+    observations >= 3
+        && trace.get("state").and_then(json::Json::as_str) == Some("aligned")
+        && count("matched") == Some(presented)
+        && count("expected") == Some(presented)
+        && count("snapshots") == Some(observations)
+        && count("duplicate") == Some(0)
+        && count("framebuffers").is_some_and(|n| (2..=presented).contains(&n))
 }
 
 fn physical_evidence_verified(
@@ -3242,20 +3299,20 @@ fn physical_evidence_verified(
             return false;
         }
     }
-    if let Some(ft) = ev.get("flip_trace").and_then(json::Json::as_object) {
-        if ft.get("state").and_then(json::Json::as_str) != Some("aligned") {
-            return false;
-        }
-    }
-    if let Some(p) = phase {
-        let presented = p.get("presented").and_then(json::Json::as_u64).unwrap_or(0);
-        let zero = p.get("zero").and_then(json::Json::as_u64).unwrap_or(0);
-        let hardware = p.get("hardware").and_then(json::Json::as_u64).unwrap_or(0);
-        if presented == 0 || zero != presented || hardware != presented {
-            return false;
-        }
-    }
-    true
+    let (Some(trace), Some(phase), Some(samples)) = (
+        ev.get("flip_trace").and_then(json::Json::as_object),
+        phase,
+        ev.get("samples").and_then(json::Json::as_array),
+    ) else {
+        return false;
+    };
+    let presented = phase.get("presented").and_then(json::Json::as_u64).unwrap_or(0);
+    let zero = phase.get("zero").and_then(json::Json::as_u64).unwrap_or(0);
+    let hardware = phase.get("hardware").and_then(json::Json::as_u64).unwrap_or(0);
+    presented > 0
+        && zero == presented
+        && hardware == presented
+        && flip_trace_covers_phase(trace, presented, samples.len() as u64)
 }
 
 fn parse_scope(raw: Option<&str>) -> Result<Scope, ReportError> {
@@ -4445,8 +4502,16 @@ mod tests {
             "no-zero-copy"
         };
         let physical = if scope == "panel" {
+            let phase = |presented| format!(
+                r#"{{"verdict":"{verdict}","samples":["rotated-primary","rotated-primary","rotated-primary"],
+                    "framebuffers":3,"scene_direct":[true],"flip_trace":{{"state":"aligned","matched":{presented},
+                    "expected":{presented},"duplicate":0,"snapshots":3,"framebuffers":3}}}}"#
+            );
+            let full = phase(148);
+            let resumed = phase(214);
             format!(
-                r#"{{"full":{{"verdict":"{verdict}","samples":["rotated-primary"],"framebuffers":3,"scene_direct":[true],"flip_trace":{{"state":"aligned"}}}},"menu":{{"verdict":"no-zero-copy","samples":["different"],"framebuffers":2,"scene_direct":[false]}},"resumed":{{"verdict":"{verdict}","samples":["rotated-primary"],"framebuffers":3,"scene_direct":[true],"flip_trace":{{"state":"aligned"}}}}}}"#
+                r#"{{"full":{full},"menu":{{"verdict":"no-zero-copy","samples":["different"],"framebuffers":2,
+                      "scene_direct":[false]}},"resumed":{resumed}}}"#
             )
         } else {
             "null".to_owned()
@@ -4823,7 +4888,7 @@ mod tests {
                         "output_hz": 120,
                         "fps": 120,
                         "wl_transform": 0,
-                        "trace": "off"
+                        "trace": "on"
                     },
                     "unknown": [],
                     "warnings": [],
@@ -4845,9 +4910,9 @@ mod tests {
                             "pss_mib": 53.7,
                             "pacing": {"interval_ms": [8.32, 8.33, 8.34], "max_interval_ms": 8.40, "long": 0},
                             "phases": {
-                                "full": {"submitted": 444, "presented": 444, "zero": 444, "long": 0, "consistent_runs": 3, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [2.0, 2.5, 2.8]},
-                                "menu": {"submitted": 318, "presented": 318, "zero": 0, "long": 0, "consistent_runs": 0, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [1.5, 2.0, 2.2]},
-                                "resumed": {"submitted": 642, "presented": 642, "zero": 642, "long": 0, "consistent_runs": 3, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [2.0, 2.6, 2.9]}
+                                "full": {"submitted": 444, "presented": 444, "zero": 444, "long": 0, "consistent_runs": 3, "trace_runs": 3, "aligned_frames": 444, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [2.0, 2.5, 2.8]},
+                                "menu": {"submitted": 318, "presented": 318, "zero": 0, "long": 0, "consistent_runs": 0, "trace_runs": 3, "aligned_frames": 318, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [1.5, 2.0, 2.2]},
+                                "resumed": {"submitted": 642, "presented": 642, "zero": 642, "long": 0, "consistent_runs": 3, "trace_runs": 3, "aligned_frames": 642, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [2.0, 2.6, 2.9]}
                             },
                             "warnings": []
                         }
@@ -4928,6 +4993,8 @@ mod tests {
         }"#;
         let r_summary = parse_and_summarize(&[ranking_json], RankConfig::default()).unwrap();
         assert_eq!(r_summary.overall.len(), 2);
+        assert!(r_summary.buckets.verified_direct_scanout.is_empty());
+        assert!(r_summary.failures.is_empty());
     }
 
     #[test]
@@ -4972,6 +5039,26 @@ mod tests {
         assert_eq!(summary.overall[1].candidate.compositor, "sway");
         assert_eq!(summary.overall[2].candidate.compositor, "kwin");
         assert_eq!(summary.overall[3].candidate.compositor, "weston");
+    }
+
+    #[test]
+    fn scanout_trial_without_flip_trace_is_unconfirmed_not_failed() {
+        let direct = scanout_trial_json("panel", "sway-vk", "on", true, 8.1, 8.2, 2.5, "");
+        let verified = parse_and_summarize(&[&direct], RankConfig::default()).unwrap();
+        assert_eq!(verified.buckets.verified_direct_scanout.len(), 1);
+
+        let untraced = direct.replace(r#""flip_trace":"#, r#""omitted_trace":"#);
+        assert_ne!(untraced, direct);
+        let unknown = parse_and_summarize(&[&untraced], RankConfig::default()).unwrap();
+        assert!(unknown.buckets.verified_direct_scanout.is_empty());
+        assert!(unknown.failures.is_empty());
+        assert_eq!(unknown.overall[0].candidate.timing.presented, 600);
+        assert!(render_markdown(&unknown, ReportLanguage::En).contains("Scanout Unconfirmed"));
+
+        let partial = direct.replace(r#""expected":214"#, r#""expected":213"#);
+        assert_ne!(partial, direct);
+        let unknown = parse_and_summarize(&[&partial], RankConfig::default()).unwrap();
+        assert!(unknown.buckets.verified_direct_scanout.is_empty());
     }
 
     #[test]
@@ -5208,16 +5295,16 @@ mod tests {
         // zero=0 while lying about recovered_runs / consistent_runs.
         let compare_regressed = r#"{
             "groups": [{
-                "conditions": {"scope": "panel", "workload": "guide", "output_hz": 120, "wl_transform": 0},
+                "conditions": {"scope": "panel", "workload": "guide", "output_hz": 120, "wl_transform": 0, "trace": "on"},
                 "rows": [{
                     "compositor": "sway-vk", "variant": "on", "runs": 3,
                     "submitted": 1800, "presented": 1800, "zero_copy": 1200,
                     "recovered_runs": 3,
                     "pacing": {"interval_ms": [8.32, 8.33, 8.34], "max_interval_ms": 8.40, "long": 0},
                     "phases": {
-                        "full": {"submitted": 444, "presented": 444, "zero": 444, "consistent_runs": 3, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [2.0, 2.5, 2.8]},
-                        "menu": {"submitted": 318, "presented": 318, "zero": 0, "consistent_runs": 0, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [1.5, 2.0, 2.2]},
-                        "resumed": {"submitted": 642, "presented": 642, "zero": 0, "consistent_runs": 3, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [2.0, 2.6, 2.9]}
+                        "full": {"submitted": 444, "presented": 444, "zero": 444, "consistent_runs": 3, "trace_runs": 3, "aligned_frames": 444, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [2.0, 2.5, 2.8]},
+                        "menu": {"submitted": 318, "presented": 318, "zero": 0, "consistent_runs": 0, "trace_runs": 3, "aligned_frames": 318, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [1.5, 2.0, 2.2]},
+                        "resumed": {"submitted": 642, "presented": 642, "zero": 0, "consistent_runs": 3, "trace_runs": 3, "aligned_frames": 642, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [2.0, 2.6, 2.9]}
                     }
                 }]
             }],
@@ -5241,12 +5328,18 @@ mod tests {
         let panel_regressed = r#"{
             "brightness_restored": true,
             "runs": [{
-                "compositor": "sway", "variant": "stock", "output_hz": 120,
+                "compositor": "sway", "variant": "on", "output_hz": 120,
                 "totals": {"submitted": 600, "presented": 600, "zero_copy": 400},
                 "phases": {
-                    "full": {"presented": 148, "zero": 148, "hardware": 148, "verdict": "primary-consistent"},
+                    "full": {"presented": 148, "zero": 148, "hardware": 148, "verdict": "primary-consistent",
+                             "observations": 4, "planes": [[47,"XR30",8,"0x0500000000000001",1920,1080,1080,1920]],
+                             "flips": {"state":"aligned","matched":148,"expected":148,
+                                       "snapshots":4,"duplicate":0,"framebuffers":3,"requested_rotation":[8]}},
                     "menu": {"presented": 106, "zero": 0, "hardware": 106, "verdict": "no-zero-copy"},
-                    "resumed": {"presented": 214, "zero": 0, "hardware": 214, "verdict": "primary-consistent"}
+                    "resumed": {"presented": 214, "zero": 0, "hardware": 214, "verdict": "primary-consistent",
+                                "observations": 4, "planes": [[47,"XR30",8,"0x0500000000000001",1920,1080,1080,1920]],
+                                "flips": {"state":"aligned","matched":214,"expected":214,
+                                          "snapshots":4,"duplicate":0,"framebuffers":3,"requested_rotation":[8]}}
                 }
             }]
         }"#;
@@ -5254,6 +5347,52 @@ mod tests {
             parse_and_summarize(&[panel_regressed], RankConfig::default()).unwrap();
         assert!(p_summary.buckets.verified_direct_scanout.is_empty());
         assert_eq!(p_summary.buckets.gpu_composite.len(), 1);
+
+        let panel_ok = panel_regressed.replace(
+            r#""zero": 0, "hardware": 214"#,
+            r#""zero": 214, "hardware": 214"#,
+        );
+        let p_summary = parse_and_summarize(&[&panel_ok], RankConfig::default()).unwrap();
+        assert_eq!(p_summary.buckets.verified_direct_scanout.len(), 1);
+    }
+
+    #[test]
+    fn panel_archive_requires_primary_observations_and_consistent_claimed_trace() {
+        let primary = r#","observations":3,"planes":[[47,"XR30",8,"0x0500000000000001",1920,1080,1080,1920]]"#;
+        let trace = r#","flips":{"state":"aligned","matched":4,"expected":4,"snapshots":3,"duplicate":0,
+                                 "framebuffers":2,"requested_rotation":[8]}"#;
+        let is_verified = |primary: &str, trace: &str| {
+            let archive = format!(
+                r#"{{"brightness_restored":true,"runs":[{{
+                    "compositor":"sway-vk","output_hz":120,
+                    "totals":{{"submitted":4,"presented":4,"zero_copy":4}},
+                    "phases":{{"full":{{"presented":4,"zero":4,"hardware":4,
+                                      "verdict":"primary-consistent"{primary}{trace}}}}}
+                }}]}}"#
+            );
+            let summary = parse_and_summarize(&[&archive], RankConfig::default()).unwrap();
+            !summary.buckets.verified_direct_scanout.is_empty()
+        };
+        assert!(is_verified(primary, trace));
+        assert!(!is_verified(primary, ""));
+        assert!(!is_verified("", trace));
+        assert!(!is_verified(&primary.replace(r#""observations":3"#, r#""observations":2"#), trace));
+        let ambiguous_plane = primary.replace(
+            "1920]]",
+            r#"1920],[48,"XR30",8,"0x0500000000000001",1920,1080,1080,1920]]"#,
+        );
+        assert!(!is_verified(&ambiguous_plane, trace));
+
+        for (from, to) in [
+            (r#""expected":4"#, r#""expected":5"#),
+            (r#""snapshots":3"#, r#""snapshots":2"#),
+            (r#""state":"aligned""#, r#""state":"unconfirmed""#),
+            (r#""framebuffers":2"#, r#""framebuffers":1"#),
+            (r#""requested_rotation":[8]"#, r#""requested_rotation":[2]"#),
+        ] {
+            assert!(!is_verified(primary, &trace.replace(from, to)), "{from} -> {to}");
+        }
+        assert!(!is_verified(primary, r#","flips":null"#));
     }
 
     #[test]
@@ -5403,18 +5542,27 @@ mod tests {
     }
 
     #[test]
-    fn compare_aligned_flips_without_consistent_runs_do_not_verify_direct_scanout() {
-        let report = r#"{
-            "groups":[{"conditions":{"scope":"panel"},"rows":[{
-                "compositor":"sway-vk","runs":1,"presented":4,"zero_copy":4,
-                "phases":{"full":{"presented":4,"zero":4,"hardware":4,
-                    "flips":{"state":"aligned","expected":4,"matched":4,"duplicate":0,
-                             "snapshots":3,"planes":[47],"framebuffers":2,"requested_rotation":[8]}}}
-            }]}],"failures":[]
-        }"#;
-        let summary = parse_and_summarize(&[report], RankConfig::default()).unwrap();
-        assert!(summary.buckets.verified_direct_scanout.is_empty());
-        assert!(!summary.overall[0].candidate.functional.verified_direct_scanout);
+    fn compare_requires_independent_run_counts_and_full_trace_coverage() {
+        let is_verified = |trace: &str, evidence: &str| {
+            let report = format!(
+                r#"{{"groups":[{{"conditions":{{"scope":"panel","trace":"{trace}"}},"rows":[{{
+                    "compositor":"sway-vk","runs":1,"presented":4,"zero_copy":4,
+                    "phases":{{"full":{{"presented":4,"zero":4,"hardware":4{evidence}}}}}
+                }}]}}],"failures":[]}}"#
+            );
+            let summary = parse_and_summarize(&[&report], RankConfig::default()).unwrap();
+            assert!(summary.failures.is_empty());
+            !summary.buckets.verified_direct_scanout.is_empty()
+        };
+        let coverage = r#","trace_runs":1,"aligned_frames":4"#;
+        let consistency = r#","consistent_runs":1"#;
+        let complete = format!("{consistency}{coverage}");
+        assert!(is_verified("on", &complete));
+        assert!(!is_verified("off", consistency));
+        assert!(!is_verified("off", &complete));
+        assert!(!is_verified("on", consistency));
+        assert!(!is_verified("on", coverage));
+        assert!(!is_verified("on", &complete.replace(r#""aligned_frames":4"#, r#""aligned_frames":3"#)));
     }
 
     #[test]
@@ -5423,13 +5571,20 @@ mod tests {
             (1, 10_000_000), (2, 18_333_000), (3, 26_666_000), (4, 35_000_000), (5, 43_333_000),
         ];
         let without_second = [all[0], all[2], all[3], all[4]];
-        let trace = |second_fb| {
-            let log = all.iter().zip([201, second_fb, 202, 201, 202])
-                .map(|(&(seq, at), fb)| format!("Odin flip {seq} {at} 118 47 {fb} 8"))
-                .collect::<Vec<_>>().join("\n");
-            parse_flips(&log)
+        // Same synthetic timeline and samples as Python's
+        // test_flip_snapshot_requires_unique_client_explanation.
+        let trace = |second, extra: &str| {
+            let attrs = [(47, 201, 8), second, (47, 202, 8), (47, 201, 8), (47, 202, 8)];
+            let log = all.iter()
+                .zip(attrs)
+                .map(|(&(seq, at), (plane, fb, rot))| {
+                    format!("Odin flip {seq} {at} 118 {plane} {fb} {rot}\n")
+                })
+                .collect::<Vec<_>>()
+                .concat();
+            parse_flips(&(log + extra))
         };
-        let flips = trace(201);
+        let flips = trace((47, 201, 8), "");
         let records = [(14_000_000, 201), (28_000_000, 202), (36_000_000, 201)].map(|(t_ns, fb)| {
             vec![PlaneObservation {
                 t_ns,
@@ -5450,10 +5605,39 @@ mod tests {
             assert_eq!(result.snapshots, 2);
             assert_eq!(result.state, FlipAlignmentState::Unconfirmed);
         }
-        // A distinct buffer rules out the intervening non-client flip.
+        // A distinct FB, plane or rotation rules out the intervening completion.
+        for other in [(47, 203, 8), (48, 201, 8), (47, 201, 2)] {
+            let result = join_flips(&records, &without_second, &trace(other, ""), 120);
+            assert_eq!(result.snapshots, 3);
+            assert_eq!(result.state, FlipAlignmentState::Aligned);
+        }
+        for extra in [
+            "Odin flip 2 18333000 118 47 204 8\n",
+            "Odin flip 20 18333000 118 48 204 8\n",
+        ] {
+            let result = join_flips(&records, &without_second, &trace((47, 203, 8), extra), 120);
+            assert_eq!(result.snapshots, 2);
+            assert_eq!(result.state, FlipAlignmentState::Unconfirmed);
+        }
+
+        let two_outputs = trace((47, 203, 8), concat!(
+            "Odin flip 1 10000000 119 47 201 8\n",
+            "Odin flip 2 18333000 119 47 201 8\n",
+        ));
+        let result = join_flips(&records, &without_second, &two_outputs, 120);
+        assert_eq!((result.state, result.matched, result.snapshots), (FlipAlignmentState::Aligned, 4, 3));
+
+        let mut mixed = records.clone();
+        mixed[1][0].panel_crtc = 119;
+        mixed[1][0].crtc = 119;
+        let result = join_flips(&mixed, &without_second, &two_outputs, 120);
+        assert_eq!((result.state, result.matched, result.snapshots), (FlipAlignmentState::Incomplete, 0, 0));
+
+        let result = join_flips(&records, &without_second, &parse_flips(""), 120);
+        assert_eq!((result.state, result.matched, result.snapshots), (FlipAlignmentState::Incomplete, 0, 0));
         assert_eq!(
-            join_flips(&records, &without_second, &trace(203), 120).state,
-            FlipAlignmentState::Aligned,
+            join_flips(&records, &without_second, &two_outputs, 0).state,
+            FlipAlignmentState::Incomplete,
         );
     }
 
