@@ -10,7 +10,7 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to use Aurora from sign-in through game launch, the in-game menu and resume. The interface uses Rust and egui. Games use native Wayland where possible, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 16 Dec 2026, 18:44 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
+**Development preview · 19 Dec 2026 (UTC)** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
 
 **VVVVVV, TUNIC, and Toukiden 2 (approved Steam handoff) all ran fullscreen on Odin 3 with zero Gamescope.** All 17 Round-1 physical-screen failures are now cleared (17/17 passed). Keep your current launcher available while end-to-end checklist regression continues.
 
@@ -29,6 +29,12 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 **December 17 device checks.** [Build `c009c82`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49835015576) passed 2,115 automated tests with 3 ignored. Odin 3 resumed from sleep at Home and in VVVVVV, retaining game focus and the audio stream. The trailer played and the Tech Collections visibility change was reversed. Collection preview failed, three downloads returned HTTP 403, and five saved performance settings had no corresponding variables in the game process. Focus recovery and direct scanout remain open. [Device evidence and retest queue](docs/odin3-game-mode.zh-CN.md)
 
 **Current limitations.** Download errors remain unexplained. Resume during downloads, physical input after wake, cloud conflicts, in-game text entry, TUNIC Steamworks integration and direct scanout remain open. [Remaining checks by prerequisite](docs/odin3-game-mode.zh-CN.md#尚未整项通过的-70-项) · [Issues for targeted retesting](docs/odin3-game-mode.zh-CN.md#待测清单与执行顺序)
+
+**December 19 source and builds.** The ARM64 branch includes [`950d4fea`](https://github.com/54pkp/Aurora-ARM64/commit/950d4fea8b57bed4ef88a40398a4655c517bf6f1), which ties performance-conflict replies to the current game session. Its [formal ARM64 verification](https://github.com/54pkp/Aurora-ARM64/actions/runs/50463539691) passed. The earlier formal build [`1d5766e5`](https://github.com/54pkp/Aurora-ARM64/actions/runs/50460697896) blocks cross-library moves when an existing Proton compatibility directory could contain saves or the directory cannot be verified. It does not recover saves from past moves.
+
+**December 19 on Odin 3.** In a temporary test of `7e7edc56`, with keyboard prompts enabled in the Steam skin, Home opened the left menu and Esc returned focus to the same Hades card. In Customization → Themes (not Keyboard Themes), the first Esc returned to the source row and the second returned to Home. At 07:54 UTC the device returned to its pre-test `69c01a0d` build without rebooting. A separate QA-only build observed late-loading cover art and focus retention after a nonempty library filter, not first-frame confirmation handling. These checks did not deploy a new default build.
+
+**What is still separate.** The standalone desktop window and its Settings → Interface path were checked in an isolated offscreen ARM64 session, not on the physical display. Live Wi-Fi was not tested in this batch. Steam Game Mode visual parity is paused until phase three. The acceptance counts below are the existing checklist snapshot, not new CI totals.
 
 <!-- odin3-progress:begin -->
 

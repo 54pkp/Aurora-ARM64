@@ -10,7 +10,7 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式。目标是从开机、登录、选游戏到游玩、呼出快捷菜单和休眠恢复，日常只用 Aurora。主界面使用 Rust 和 egui，游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-17 02:44（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-19（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 **《VVVVVV》、《TUNIC》以及经授权官方 Steam 交接的《讨鬼传 2》均已在奥丁 3 无 Gamescope 原生 Sway Vulkan 120 Hz 内屏全屏运行。** 首轮 17 项实体屏失败已全部清零（17/17 通过）。在完整端到端回归验收完成前仍建议保留原有启动入口。
 
@@ -27,6 +27,12 @@
 **12 月 17 日实机补测**　[构建 `c009c82`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49835015576) 自动测试 2,115 项通过、3 项忽略。奥丁 3 首页和《VVVVVV》标题页均自动唤醒，游戏焦点及音频流保留。商店预告片可播放，Tech Collections 显示状态可还原，但收藏预览失败。三个下载样本返回 HTTP 403，五项性能设置已保存，游戏进程未见对应变量。焦点恢复和直出仍待处理。[实机证据与待复测清单](docs/odin3-game-mode.zh-CN.md)
 
 **当前限制**　下载失败原因待查。下载中休眠、唤醒后实体手柄、云冲突、游戏内文字输入、《TUNIC》Steamworks 和真实游戏直出仍需验收。[剩余 70 项与所需条件](docs/odin3-game-mode.zh-CN.md#尚未整项通过的-70-项) · [待修复和定向复测清单](docs/odin3-game-mode.zh-CN.md#待测清单与执行顺序)
+
+**12 月 19 日源码与构建**　ARM64 分支已合入 [`950d4fea`](https://github.com/54pkp/Aurora-ARM64/commit/950d4fea8b57bed4ef88a40398a4655c517bf6f1)，将性能设置冲突的回执限定在当前游戏会话。该提交已通过[正式 ARM64 验证](https://github.com/54pkp/Aurora-ARM64/actions/runs/50463539691)。此前的正式构建 [`1d5766e5`](https://github.com/54pkp/Aurora-ARM64/actions/runs/50460697896) 加入跨库移动护栏：检测到或无法核验可能含存档的 Proton 兼容目录时，不移动文件。它不能恢复此前移动影响的旧存档。
+
+**12 月 19 日奥丁 3 实机**　临时测试 `7e7edc56`：Steam 皮肤切到键盘提示后，Home 打开左侧菜单，Esc 回到原来的《Hades》卡片；在「自定义 → 主题」（非键盘主题）中，第一次 Esc 回到原入口，第二次回首页。15:54（北京时间）未重启即恢复到测试前的 `69c01a0d`。另一份仅限 QA 的构建还观察到封面稍后加载，以及库仍有结果时修改筛选后保留原游戏焦点；没有验到筛选后首个可交互帧的确认键行为。这些临时测试没有更换设备默认版本。
+
+**尚未覆盖的范围**　独立桌面窗口和「设置 → 界面」只在 ARM64 隔离离屏会话验证，不是实体屏结果。本轮未验真实 Wi-Fi；Steam 游戏模式的 1:1 视觉对照留到第三阶段。下方验收数字仍是已有清单快照，不是本轮 CI 的统计。
 
 <!-- odin3-progress:begin -->
 
