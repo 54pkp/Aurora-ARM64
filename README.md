@@ -10,7 +10,7 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to use Aurora from sign-in through game launch, the in-game menu and resume. The interface uses Rust and egui. Games use native Wayland where possible, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 19 Dec 2026, 20:05 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
+**Development preview · 19 Dec 2026, 20:10 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
 
 **VVVVVV, TUNIC, and Toukiden 2 (approved Steam handoff) all ran fullscreen on Odin 3 with zero Gamescope.** All 17 Round-1 physical-screen failures are now cleared (17/17 passed). Keep your current launcher available while end-to-end checklist regression continues.
 
@@ -41,6 +41,8 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 **Aurora v3.1 · December 19, 21:39 UTC+8.** [W01](https://github.com/54pkp/Aurora-ARM64/actions/runs/50488072039) passed the Guide shortcut, Decky reconnection and parked-window tests on ARM64. [W02–03](https://github.com/54pkp/Aurora-ARM64/actions/runs/50489203561) also passed CI. The combined build includes Sway startup retry handling, forum navigation and media pagination fixes. Physical verification is pending.
 
 **December 20 updates · 04:05 UTC+8.** [`315172ef`](https://github.com/54pkp/Aurora-ARM64/commit/315172ef21fd317361c22dd916fcc353b65ac95a) keeps failed leaderboard downloads distinct from valid empty pages, so a failed request no longer clears the last good total or hands out a usable entries handle. [`20d85eb6`](https://github.com/54pkp/Aurora-ARM64/commit/20d85eb681f0e88de9212a8d5bcbbe0412339462) fixes the narrow inline-metadata clamp and the compact property-rail hit target in the Steam skin, and removes the dedicated Steam QAM close glyph while AuroraDefault keeps its own close control. Windows local and ARM64 named regressions, the aarch64 check, i18n and 33 Python guards passed. No device deployment; real Steam, physical-screen and controller checks remain unverified.
+
+**December 20 G10/G11 group · 04:10 UTC+8.** [`2391b390`](https://github.com/54pkp/Aurora-ARM64/commit/2391b3909fef25e3804591b8a31af0fd3f622330) stops an open left menu from swallowing Guide+X, revokes a pending keyboard handoff when capture is released, retires replacement-layer failures before resync, refuses another Aurora instance during focus restore, and gives Steamworks floating keyboards geometry verified against the game window at the real scale, including 150% avoidance. ARM64 named tests 19/19, the merge-prep aarch64 check, i18n 8/8 and 33 Python guards passed. On the handheld only the standalone test binary ran; no package was deployed, and physical Guide+X, controller and 1:1 checks remain unverified. See the [handoff](docs/odin3-2026-12-19-handoff.zh-CN.md) for the `4c845f02` and `5e44f113` backfill.
 
 <!-- odin3-progress:begin -->
 
