@@ -1532,6 +1532,43 @@ mod tests {
     }
 
     #[test]
+    fn steam_keyboard_footer_menu_shows_the_real_home_shortcut() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let hints = steam_page_footer_prompts(
+            &Page::Tab(Tab::Home), false, false, false, None, None, "Back",
+        );
+        let keyboard = egui::Event::Key {
+            key: egui::Key::Home,
+            physical_key: Some(egui::Key::Home),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![keyboard],
+                ..Default::default()
+            },
+            |ui| {
+                let presses = crate::bigpicture::input::keyboard(ui.ctx(), false);
+                assert_eq!(presses, vec![Press::Guide], "Home must reach the menu action");
+                draw_footer_items(&mut bp, ui, 1.0, screen, false, 0.0, &hints);
+            },
+        );
+        out.textures_delta.clear();
+        let shapes = collect_shapes(&out.shapes);
+        let text: Vec<&str> = shapes.iter().filter_map(|shape| match shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(text.contains(&"Home"), "menu shortcut is not Home: {text:?}");
+        assert!(!text.contains(&"Guide"), "controller-only wording leaked: {text:?}");
+    }
+
+    #[test]
     fn footer_bar_is_40px_25px_glyphs_and_zero_keyboard_strings_in_gamepad_mode() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));

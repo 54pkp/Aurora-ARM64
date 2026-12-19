@@ -110,8 +110,9 @@ impl SteamGlyph {
                 Press::Move(Dir::Left | Dir::Right) => Self::KeyCap("←/→"),
                 Press::Move(Dir::Up | Dir::Down) => Self::KeyCap("↑/↓"),
                 Press::Scroll(_) => Self::KeyCap("Scroll"),
-                Press::Guide
-                | Press::ToggleOsk
+                // `input::key_map` binds the keyboard menu action to Home.
+                Press::Guide => Self::KeyCap("Home"),
+                Press::ToggleOsk
                 | Press::Screenshot
                 | Press::SaveClip
                 | Press::BrightnessStep(_)
