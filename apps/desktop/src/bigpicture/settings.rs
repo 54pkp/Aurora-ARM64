@@ -458,6 +458,7 @@ pub struct SettingsState {
     steam_theme_nav: steam_theme_nav::Navigation,
     skin_dropdown: skin_dropdown::SkinDropdown,
     osk_position_dropdown: osk_position_dropdown::PositionDropdown,
+    osk_theme_dropdown: osk_position_dropdown::ThemeDropdown,
     network_details: network_details::Navigation,
     network_transition_focus: Option<(Id, Option<usize>)>,
     storage_detail_parent: Option<StorageDetailParent>,
@@ -653,6 +654,7 @@ impl SettingsState {
         self.steam_theme_nav.clear();
         self.skin_dropdown.clear();
         self.osk_position_dropdown.clear();
+        self.osk_theme_dropdown.clear();
         self.network_details.clear();
         self.network_transition_focus = None;
         self.storage_detail_parent = None;
@@ -1144,8 +1146,38 @@ fn set_osk_position(
     ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), settings.osk_prefs.clone()));
 }
 
-fn persist_osk_position(prefs: &OskPreferences) {
+fn persist_osk_prefs(prefs: &OskPreferences) {
     let _ = prefs.save_to_disk();
+}
+
+fn set_osk_theme(
+    settings: &mut SettingsState, ctx: &egui::Context, target: OskThemePreset,
+    save: impl FnOnce(&OskPreferences),
+) {
+    // Preserve the old Theme choice transaction; tests replace only the save callback.
+    settings.osk_prefs.theme = target;
+    settings.osk_prefs.sanitize();
+    save(&settings.osk_prefs);
+    ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), settings.osk_prefs.clone()));
+}
+
+fn osk_theme_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
+    let theme_idx = OskThemePreset::ALL.iter().position(|&p| p == prefs.theme).unwrap_or(0);
+    choice(
+        osk_position_dropdown::THEME_ROW_KEY,
+        t!("Keyboard theme"),
+        bi(
+            "Visual style for the Big Picture on-screen keyboard.",
+            "大屏幕虚拟键盘的视觉主题。",
+        ),
+        prefs.theme.display_name(lang).to_string(),
+        theme_idx == 0,
+        theme_idx + 1 >= OskThemePreset::ALL.len(),
+        step_act(|bp, _, ctx, delta| {
+            let target = step_osk_theme(bp.settings.osk_prefs.theme, delta);
+            set_osk_theme(&mut bp.settings, ctx, target, persist_osk_prefs);
+        }),
+    )
 }
 
 fn osk_position_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
@@ -1162,7 +1194,7 @@ fn osk_position_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
         pos_idx + 1 >= OskPositionMode::ALL.len(),
         step_act(|bp, _, ctx, delta| {
             let target = step_osk_position(bp.settings.osk_prefs.position, delta);
-            set_osk_position(&mut bp.settings, ctx, target, persist_osk_position);
+            set_osk_position(&mut bp.settings, ctx, target, persist_osk_prefs);
         }),
     )
 }
@@ -5307,10 +5339,6 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             }
             let lang = i18n::language();
             let prefs = bp.settings.osk_prefs.clone().sanitized();
-            let theme_idx = OskThemePreset::ALL
-                .iter()
-                .position(|&p| p == prefs.theme)
-                .unwrap_or(0);
             let scale_frac = f32::from(prefs.scale_pct.saturating_sub(osk_prefs::SCALE_PCT_MIN))
                 / f32::from(osk_prefs::SCALE_PCT_MAX - osk_prefs::SCALE_PCT_MIN);
             let opacity_frac =
@@ -5331,25 +5359,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 .join(" · ");
 
             let mut out = vec![
-                choice(
-                    "osk-theme",
-                    t!("Keyboard theme"),
-                    bi(
-                        "Visual style for the Big Picture on-screen keyboard.",
-                        "大屏幕虚拟键盘的视觉主题。",
-                    ),
-                    prefs.theme.display_name(lang).to_string(),
-                    theme_idx == 0,
-                    theme_idx + 1 >= OskThemePreset::ALL.len(),
-                    step_act(|bp, _, ctx, delta| {
-                        bp.settings.osk_prefs.theme =
-                            step_osk_theme(bp.settings.osk_prefs.theme, delta);
-                        bp.settings.osk_prefs.sanitize();
-                        let _ = bp.settings.osk_prefs.save_to_disk();
-                        let updated = bp.settings.osk_prefs.clone();
-                        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
-                    }),
-                ),
+                osk_theme_row(&prefs, lang),
                 osk_position_row(&prefs, lang),
                 slider_choice(
                     "osk-scale",
@@ -6804,7 +6814,8 @@ fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::DetectionSnap
 
 /// One active Settings layer handles Back, before the launcher pops the page.
 pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
-    consume_skin_dropdown_back(bp) || consume_osk_position_back(bp) || close_storage_details(bp)
+    consume_skin_dropdown_back(bp) || consume_osk_position_back(bp) || consume_osk_theme_back(bp)
+        || close_storage_details(bp)
         || close_network_details(bp) || close_bluetooth_overview(bp)
         || close_controller_calibration(bp) || consume_themes_back(bp)
 }
@@ -6980,7 +6991,9 @@ fn restore_skin_row_focus(bp: &mut BigPicture) {
 fn try_open_skin_row(
     bp: &mut BigPicture, ctx: &egui::Context, key: &str, visible: bool, activated: bool,
 ) -> bool {
-    if key != skin_dropdown::ROW_KEY || !visible || !activated || !skin_dropdown_root(bp) {
+    if key != skin_dropdown::ROW_KEY || !visible || !activated || !skin_dropdown_root(bp)
+        || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
+    {
         return false;
     }
     let live = current_active_skin(ctx, &mut bp.settings);
@@ -7030,7 +7043,9 @@ fn restore_osk_position_row_focus(bp: &mut BigPicture) {
 fn try_open_osk_position_row(
     bp: &mut BigPicture, ctx: &egui::Context, key: &str, visible: bool, activated: bool,
 ) -> bool {
-    if key != osk_position_dropdown::ROW_KEY || !visible || !activated {
+    if key != osk_position_dropdown::ROW_KEY || !visible || !activated
+        || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
+    {
         return false;
     }
     let eligible = osk_position_dropdown_root(bp) && super::handoff::focused(ctx);
@@ -7050,12 +7065,49 @@ fn consume_osk_position_back(bp: &mut BigPicture) -> bool {
     true
 }
 
+fn restore_osk_theme_row_focus(bp: &mut BigPicture) {
+    if matches!(bp.page(), Page::Settings) && bp.settings.section == KEYBOARD {
+        let id = osk_position_dropdown::theme_root_focus_id();
+        bp.focus.current = Some(id);
+        bp.settings.last_focus = Some(id);
+        bp.settings.pending_step = None;
+    }
+}
+
+fn try_open_osk_theme_row(
+    bp: &mut BigPicture, ctx: &egui::Context, key: &str, visible: bool, activated: bool,
+) -> bool {
+    if key != osk_position_dropdown::THEME_ROW_KEY || !visible || !activated
+        || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
+    {
+        return false;
+    }
+    let eligible = osk_position_dropdown_root(bp) && super::handoff::focused(ctx);
+    let live = bp.settings.osk_prefs.theme;
+    if !bp.settings.osk_theme_dropdown.open(ctx, eligible, live) {
+        return false;
+    }
+    restore_osk_theme_row_focus(bp);
+    true
+}
+
+fn consume_osk_theme_back(bp: &mut BigPicture) -> bool {
+    if !osk_position_dropdown_root(bp) || !bp.settings.osk_theme_dropdown.cancel_from_host() {
+        return false;
+    }
+    restore_osk_theme_row_focus(bp);
+    true
+}
+
 fn settings_dropdown_open(bp: &BigPicture) -> bool {
     bp.settings.skin_dropdown.is_open() || bp.settings.osk_position_dropdown.is_open()
+        || bp.settings.osk_theme_dropdown.is_open()
 }
 
 fn settings_dropdown_closed_this_frame(bp: &BigPicture, ctx: &egui::Context) -> bool {
-    bp.settings.skin_dropdown.closed_this_frame(ctx) || bp.settings.osk_position_dropdown.closed_this_frame(ctx)
+    bp.settings.skin_dropdown.closed_this_frame(ctx)
+        || bp.settings.osk_position_dropdown.closed_this_frame(ctx)
+        || bp.settings.osk_theme_dropdown.closed_this_frame(ctx)
 }
 
 #[derive(Default)]
@@ -7087,13 +7139,18 @@ pub(super) fn capture_skin_dropdown(
         // A higher-priority existing modal keeps its entire input batch.
         bp.settings.skin_dropdown.clear();
         bp.settings.osk_position_dropdown.clear();
+        bp.settings.osk_theme_dropdown.clear();
         return SkinDropdownFrame::default();
     }
     let mut frame = SkinDropdownFrame { blocks_background: true, ..SkinDropdownFrame::default() };
+    let is_theme = bp.settings.osk_theme_dropdown.is_open();
     let is_position = bp.settings.osk_position_dropdown.is_open();
-    let scope_valid = if is_position { osk_position_dropdown_root(bp) } else { skin_dropdown_root(bp) };
+    let scope_valid = if is_theme || is_position { osk_position_dropdown_root(bp) } else { skin_dropdown_root(bp) };
     if !scope_valid || !focused {
-        if is_position {
+        if is_theme {
+            bp.settings.osk_theme_dropdown.cancel(ctx);
+            restore_osk_theme_row_focus(bp);
+        } else if is_position {
             bp.settings.osk_position_dropdown.cancel(ctx);
             restore_osk_position_row_focus(bp);
         } else {
@@ -7103,7 +7160,13 @@ pub(super) fn capture_skin_dropdown(
     } else if ctx.input(|input| input.key_pressed(egui::Key::Escape))
         || presses.iter().any(|&(press, _)| press == Press::B)
     {
-        if is_position { consume_osk_position_back(bp); } else { consume_skin_dropdown_back(bp); }
+        if is_theme {
+            consume_osk_theme_back(bp);
+        } else if is_position {
+            consume_osk_position_back(bp);
+        } else {
+            consume_skin_dropdown_back(bp);
+        }
     } else {
         for &(press, _) in presses.iter() {
             match press {
@@ -7164,13 +7227,34 @@ fn resolve_osk_position_dropdown(
     }
 }
 
+fn resolve_osk_theme_dropdown(
+    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame,
+    save: impl FnOnce(&OskPreferences),
+) {
+    if !osk_position_dropdown_root(bp) || !bp.settings.osk_theme_dropdown.is_open() {
+        return;
+    }
+    let live = bp.settings.osk_prefs.theme;
+    match bp.settings.osk_theme_dropdown.draw(ui, screen, scale, live, i18n::language(), input.dir, input.confirm) {
+        osk_position_dropdown::ThemeOutcome::Selected(choice) => {
+            restore_osk_theme_row_focus(bp);
+            if osk_position_dropdown_root(bp) && let Some(target) = choice.target_for(bp.settings.osk_prefs.theme) {
+                set_osk_theme(&mut bp.settings, ui.ctx(), target, save);
+            }
+        }
+        osk_position_dropdown::ThemeOutcome::Cancelled => restore_osk_theme_row_focus(bp),
+        _ => {}
+    }
+}
+
 pub(super) fn draw_skin_dropdown(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SkinDropdownFrame,
 ) {
     resolve_skin_dropdown(bp, ui, screen, f.s, input, |bp, ctx, delta| {
         apply_interface_skin_step(bp, f, ctx, delta);
     });
-    resolve_osk_position_dropdown(bp, ui, screen, f.s, input, persist_osk_position);
+    resolve_osk_position_dropdown(bp, ui, screen, f.s, input, persist_osk_prefs);
+    resolve_osk_theme_dropdown(bp, ui, screen, f.s, input, persist_osk_prefs);
 }
 
 /// Only the visible active Themes layer consumes Back. The existing
@@ -7939,7 +8023,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 
                 let skin_row = steam_skin && key == skin_dropdown::ROW_KEY && skin_dropdown_root(bp);
                 let position_row = steam_skin && key == osk_position_dropdown::ROW_KEY && osk_position_dropdown_root(bp);
-                if skin_row || position_row {
+                let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
+                if skin_row || position_row || theme_row {
                     let value_x = right - 26.0 * s;
                     let value = Align2::RIGHT_CENTER.anchor_size(pos2(value_x, shown.center().y), val_g.size());
                     q.galley(value.min, val_g, val_col);
@@ -7953,7 +8038,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                         q.galley(pos2(text_x, label_y + label_h + 6.0 * s), note, note_col);
                     }
                     let visible = r.intersect(row_clip).is_positive();
-                    if position_row {
+                    if theme_row {
+                        try_open_osk_theme_row(bp, ui.ctx(), &key, visible, hit.activated);
+                    } else if position_row {
                         try_open_osk_position_row(bp, ui.ctx(), &key, visible, hit.activated);
                     } else {
                         try_open_skin_row(bp, ui.ctx(), &key, visible, hit.activated);
@@ -9027,6 +9114,125 @@ mod tests {
         assert!(matches!(osk_position_row(&bp.settings.osk_prefs, i18n::language()), Row::Choice { at_end: true, .. }));
         assert_eq!(step_osk_position(OskPositionMode::AutoAvoidFocus, 2), OskPositionMode::DockBottom);
         assert_eq!(step_osk_position(OskPositionMode::DockTop, -1), OskPositionMode::DockBottom);
+    }
+
+    fn virtual_osk_theme_open(ctx: &egui::Context, bp: &mut BigPicture) {
+        let Row::Choice { key, .. } = osk_theme_row(&bp.settings.osk_prefs, i18n::language()) else {
+            panic!("real Keyboard theme row missing");
+        };
+        let rect = Rect::from_min_size(pos2(260.0, 130.0), vec2(450.0, 56.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
+        let id = osk_position_dropdown::theme_root_focus_id();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.current = Some(id);
+            bp.focus.begin(ui, None, true);
+            let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
+            assert!(try_open_osk_theme_row(bp, ctx, &key, rect.intersect(screen).is_positive(), hit.activated));
+            assert!(!try_open_osk_position_row(bp, ctx, osk_position_dropdown::ROW_KEY, true, true));
+        });
+        out.textures_delta.clear();
+        assert!(bp.settings.osk_theme_dropdown.is_open());
+    }
+
+    fn virtual_osk_theme_frame(
+        ctx: &egui::Context, bp: &mut BigPicture, mut presses: Vec<(super::super::Press, bool)>,
+        events: Vec<egui::Event>, focused: bool, writes: &mut Vec<OskThemePreset>,
+    ) {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
+        let mut out = ctx.run_ui(egui::RawInput { events, focused, screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let frame = capture_skin_dropdown(bp, ctx, &mut presses, true, focused);
+            assert!(frame.blocks_background && presses.is_empty());
+            resolve_osk_theme_dropdown(bp, ui, screen, 1.0, &frame, |prefs| writes.push(prefs.theme));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn m5_osk_theme_host_selects_once_and_paints_next_real_keycap() {
+        use super::super::{Press, steam_skin_osk::OskSkinColors};
+        use osk_position_dropdown::tests::next_painted_q;
+        let ctx = egui::Context::default();
+        let mut bp = virtual_position_host(&ctx, OskPositionMode::DockTop);
+        let from = OskThemePreset::SteamDeckDefault;
+        let theme = OskThemePreset::HighContrast;
+        set_osk_theme(&mut bp.settings, &ctx, from, |_| {});
+        assert_ne!(step_osk_theme(from, 2), theme, "old arrow is still one step");
+        assert_eq!(next_painted_q(&ctx, from), OskSkinColors::for_preset(from).key_idle);
+        virtual_osk_theme_open(&ctx, &mut bp);
+        let mut writes = Vec::new();
+        virtual_osk_theme_frame(&ctx, &mut bp, vec![], vec![], true, &mut writes);
+        let index = OskThemePreset::ALL.iter().position(|&p| p == theme).unwrap();
+        let pos = ctx.read_response(Id::unique(("sp-dropdown-opt", t!("Keyboard theme"), index)))
+            .expect("real theme option response").rect.center();
+        let pointer = |pressed| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE },
+        ];
+        virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], pointer(true), true, &mut writes);
+        assert!(writes.is_empty(), "opening pointer press never writes");
+        virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false), (Press::A, false)], pointer(false), true, &mut writes);
+        assert_eq!(writes, [theme]);
+        assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockTop);
+        assert_eq!(bp.focus.current, Some(osk_position_dropdown::theme_root_focus_id()));
+        assert!(!settings_dropdown_open(&bp));
+        assert_eq!(bp.scroller("rows").pos, 27.0);
+        assert_eq!(bp.scroller("rows").target, 53.0);
+        // The setter's own published context, not a test-supplied theme, drives OSK.
+        assert_eq!(next_painted_q(&ctx, theme), OskSkinColors::for_preset(theme).key_idle);
+    }
+
+    #[test]
+    fn m5_osk_theme_host_cancel_focus_stale_and_default_keep_original_route() {
+        use super::super::Press;
+        let ctx = egui::Context::default();
+        let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
+        let original = bp.settings.osk_prefs.theme;
+        let mut writes = Vec::new();
+        virtual_osk_theme_open(&ctx, &mut bp);
+        virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false), (Press::B, false)], vec![], true, &mut writes);
+        assert!(matches!(bp.page(), Page::Settings));
+        assert_eq!(bp.focus.current, Some(osk_position_dropdown::theme_root_focus_id()));
+        assert!(!settings_dropdown_open(&bp));
+
+        virtual_osk_theme_open(&ctx, &mut bp);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            bp.back(1.0);
+            assert!(!try_open_osk_theme_row(&mut bp, &ctx, osk_position_dropdown::THEME_ROW_KEY, true, true));
+            assert!(!try_open_osk_position_row(&mut bp, &ctx, osk_position_dropdown::ROW_KEY, true, true));
+            let mut same_frame = vec![(Press::A, false)];
+            assert!(capture_skin_dropdown(&mut bp, &ctx, &mut same_frame, true, true).blocks_background);
+            assert!(same_frame.is_empty());
+        });
+        out.textures_delta.clear();
+
+        virtual_osk_theme_open(&ctx, &mut bp);
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![escape], true, &mut writes);
+        assert!(!settings_dropdown_open(&bp));
+        assert_eq!(bp.settings.osk_prefs.theme, original);
+
+        virtual_osk_theme_open(&ctx, &mut bp);
+        virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![egui::Event::WindowFocused(false)], false, &mut writes);
+        assert!(!settings_dropdown_open(&bp));
+        assert_eq!(bp.settings.osk_prefs.theme, original);
+
+        virtual_osk_theme_open(&ctx, &mut bp);
+        set_osk_theme(&mut bp.settings, &ctx, OskThemePreset::OdinDark, |_| {});
+        virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
+        assert_eq!(bp.settings.osk_prefs.theme, OskThemePreset::OdinDark);
+        assert!(!settings_dropdown_open(&bp));
+        assert!(writes.is_empty());
+        assert_eq!(bp.scroller("rows").target, 53.0);
+
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+        bp.sync_skin_with_ctx(&ctx);
+        assert!(!try_open_osk_theme_row(&mut bp, &ctx, osk_position_dropdown::THEME_ROW_KEY, true, true));
+        assert!(matches!(osk_theme_row(&bp.settings.osk_prefs, i18n::language()), Row::Choice { at_end: true, .. }));
+        assert_eq!(step_osk_theme(OskThemePreset::OdinDark, 2), original);
     }
 
     fn virtual_skin_host(ctx: &egui::Context) -> BigPicture {

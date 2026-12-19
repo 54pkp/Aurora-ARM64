@@ -1,15 +1,20 @@
-//! Steam Keyboard position chooser. Settings retains root focus, the live
+//! Steam Keyboard position and theme choosers. Settings retains root focus, the live
 //! OskPreferences, and the single existing preference/cache write path.
 
 use egui::{Id, Key, Rect, Ui};
 use i18n::t;
 
 use super::super::focus::{Dir, Focus};
-use super::super::osk_prefs::OskPositionMode;
+use super::super::osk_prefs::{OskPositionMode, OskThemePreset};
 use super::super::steam_ui::primitives::{self, SpDropdownOutcome};
 use super::KEYBOARD;
 
 pub(super) const ROW_KEY: &str = "osk-position";
+pub(super) const THEME_ROW_KEY: &str = "osk-theme";
+
+pub(super) fn theme_root_focus_id() -> Id {
+    Id::unique(("bp-set-row", KEYBOARD, THEME_ROW_KEY))
+}
 
 pub(super) fn root_focus_id() -> Id {
     Id::unique(("bp-set-row", KEYBOARD, ROW_KEY))
@@ -19,73 +24,103 @@ fn title() -> &'static str {
     t!("Keyboard position")
 }
 
-fn index(position: OskPositionMode) -> usize {
-    // This order is also the existing root's StepAct order.
-    OskPositionMode::ALL
+fn theme_title() -> &'static str {
+    t!("Keyboard theme")
+}
+
+/// The signed position picker and theme picker share the same single modal
+/// transport. These are existing preference enums, not new settings values.
+pub(super) trait PickerValue: Copy + Default + Eq + 'static {
+    const OPTIONS: &'static [Self];
+    const CHECK_LEAF_FOCUS: bool = false;
+    fn title() -> &'static str;
+    fn label(self, lang: i18n::Lang) -> &'static str;
+}
+
+impl PickerValue for OskPositionMode {
+    const OPTIONS: &'static [Self] = &Self::ALL;
+    fn title() -> &'static str {
+        title()
+    }
+    fn label(self, lang: i18n::Lang) -> &'static str {
+        self.display_name(lang)
+    }
+}
+
+impl PickerValue for OskThemePreset {
+    const OPTIONS: &'static [Self] = &Self::ALL;
+    const CHECK_LEAF_FOCUS: bool = true;
+    fn title() -> &'static str {
+        theme_title()
+    }
+    fn label(self, lang: i18n::Lang) -> &'static str {
+        self.display_name(lang)
+    }
+}
+
+fn index<T: PickerValue>(value: T) -> usize {
+    T::OPTIONS
         .iter()
-        .position(|option| *option == position)
+        .position(|option| *option == value)
         .unwrap_or(0)
 }
 
+pub(super) type PositionDropdown = KeyboardDropdown<OskPositionMode>;
+pub(super) type Outcome = PickerOutcome<OskPositionMode>;
+pub(super) type ThemeDropdown = KeyboardDropdown<OskThemePreset>;
+pub(super) type ThemeOutcome = PickerOutcome<OskThemePreset>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PositionSelection {
-    from: OskPositionMode,
-    to: OskPositionMode,
+pub(super) struct Selection<T> {
+    from: T,
+    to: T,
 }
 
-impl PositionSelection {
-    /// Map to a typed position once, not a delta: root StepAct always takes
+impl<T: PickerValue> Selection<T> {
+    /// Map to a typed preference once, not a delta: root StepAct always takes
     /// exactly one step, so it cannot jump directly between every pair.
-    pub(super) fn target_for(self, live: OskPositionMode) -> Option<OskPositionMode> {
+    pub(super) fn target_for(self, live: T) -> Option<T> {
         (live == self.from && live != self.to).then_some(self.to)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Outcome {
+pub(super) enum PickerOutcome<T> {
     Closed,
     Open,
     Cancelled,
-    Selected(PositionSelection),
+    Selected(Selection<T>),
 }
 
 #[derive(Clone, Copy)]
-struct OpenState {
-    position: OskPositionMode,
+struct OpenState<T> {
+    value: T,
     frame: u64,
 }
 
 #[derive(Default)]
-pub(super) struct PositionDropdown {
-    opened: Option<OpenState>,
+pub(super) struct KeyboardDropdown<T> {
+    opened: Option<OpenState<T>>,
     opening_context: Option<egui::Context>,
     closed_in_frame: Option<u64>,
     focus: Focus,
 }
 
-impl PositionDropdown {
+impl<T: PickerValue> KeyboardDropdown<T> {
     pub(super) fn is_open(&self) -> bool {
         self.opened.is_some()
     }
 
     /// eligible is true only for the real Steam Keyboard settings root,
     /// without a higher-priority overlay. The opening gesture never selects.
-    pub(super) fn open(
-        &mut self,
-        ctx: &egui::Context,
-        eligible: bool,
-        live: OskPositionMode,
-    ) -> bool {
+    pub(super) fn open(&mut self, ctx: &egui::Context, eligible: bool, live: T) -> bool {
         let frame = ctx.cumulative_frame_nr();
         if !eligible || self.is_open() || self.closed_in_frame == Some(frame) {
             return false;
         }
         self.focus = Focus::default();
         self.opening_context = Some(ctx.clone());
-        self.opened = Some(OpenState {
-            position: live,
-            frame,
-        });
+        self.opened = Some(OpenState { value: live, frame });
         ctx.request_repaint();
         true
     }
@@ -125,18 +160,21 @@ impl PositionDropdown {
         ui: &Ui,
         screen: Rect,
         scale: f32,
-        live: OskPositionMode,
+        live: T,
         lang: i18n::Lang,
         dir: Option<Dir>,
         confirm: bool,
-    ) -> Outcome {
+    ) -> PickerOutcome<T> {
         let Some(opened) = self.opened else {
-            return Outcome::Closed;
+            return PickerOutcome::Closed;
         };
         let ctx = ui.ctx();
-        if ui.input(|input| input.key_pressed(Key::Escape)) || live != opened.position {
+        if (T::CHECK_LEAF_FOCUS && !super::super::handoff::focused(ctx))
+            || ui.input(|input| input.key_pressed(Key::Escape))
+            || live != opened.value
+        {
             self.cancel(ctx);
-            return Outcome::Cancelled;
+            return PickerOutcome::Cancelled;
         }
         let screen = screen.intersect(ui.clip_rect());
         let s = primitives::sanitize_scale(scale);
@@ -146,11 +184,11 @@ impl PositionDropdown {
             || screen.height() < 135.0 * s
         {
             self.cancel(ctx);
-            return Outcome::Cancelled;
+            return PickerOutcome::Cancelled;
         }
         if opened.frame == ctx.cumulative_frame_nr() {
             ctx.request_repaint();
-            return Outcome::Open;
+            return PickerOutcome::Open;
         }
 
         let pointer = ui.input(|i| {
@@ -159,38 +197,34 @@ impl PositionDropdown {
         let dir = dir.filter(|dir| !pointer && matches!(dir, Dir::Up | Dir::Down));
         self.focus
             .begin_drawer(ui, dir, confirm && !pointer, |_| false, false);
-        let options = OskPositionMode::ALL.map(|mode| mode.display_name(lang));
+        let options: Vec<_> = T::OPTIONS.iter().map(|mode| mode.label(lang)).collect();
         match primitives::sp_dropdown_overlay(
             ui,
             &mut self.focus,
             screen,
-            title(),
+            T::title(),
             &options,
-            index(opened.position),
+            index(opened.value),
             scale,
         ) {
-            SpDropdownOutcome::Open => Outcome::Open,
+            SpDropdownOutcome::Open => PickerOutcome::Open,
             SpDropdownOutcome::Cancelled => {
                 self.cancel(ctx);
-                Outcome::Cancelled
+                PickerOutcome::Cancelled
             }
             SpDropdownOutcome::Selected(i) => {
                 self.cancel(ctx);
-                let Some(to) = OskPositionMode::ALL
-                    .get(i)
-                    .copied()
-                    .filter(|to| *to != live)
-                else {
-                    return Outcome::Cancelled;
+                let Some(to) = T::OPTIONS.get(i).copied().filter(|to| *to != live) else {
+                    return PickerOutcome::Cancelled;
                 };
-                Outcome::Selected(PositionSelection { from: live, to })
+                PickerOutcome::Selected(Selection { from: live, to })
             }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
     use ui::Theme;
 
@@ -238,7 +272,11 @@ mod tests {
         })
     }
 
-    fn open_virtual_picker(ctx: &egui::Context, picker: &mut PositionDropdown, live: OskPositionMode) {
+    fn open_virtual_picker(
+        ctx: &egui::Context,
+        picker: &mut PositionDropdown,
+        live: OskPositionMode,
+    ) {
         let opening = run_picker(ctx, vec![], |ui| {
             assert!(picker.open(ctx, true, live));
             picker.draw(ui, screen(), 1.0, live, i18n::language(), None, false)
@@ -458,6 +496,253 @@ mod tests {
         assert_eq!(
             frame(&ctx, &mut picker, sink.prefs.position, vec![], true),
             Outcome::Closed
+        );
+    }
+
+    fn open_theme(ctx: &egui::Context, picker: &mut ThemeDropdown, live: OskThemePreset) {
+        assert_eq!(
+            run_theme(ctx, vec![], |ui| {
+                assert!(picker.open(ctx, true, live));
+                picker.draw(ui, screen(), 1.0, live, i18n::language(), None, true)
+            }),
+            ThemeOutcome::Open
+        );
+    }
+
+    fn run_theme(
+        ctx: &egui::Context,
+        events: Vec<Event>,
+        mut draw: impl FnMut(&Ui) -> ThemeOutcome,
+    ) -> ThemeOutcome {
+        let mut outcome = None;
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(screen()),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                outcome.get_or_insert_with(|| draw(ui));
+            },
+        )
+        .textures_delta
+        .clear();
+        outcome.expect("real Keyboard theme picker frame")
+    }
+
+    fn theme_frame(
+        ctx: &egui::Context,
+        picker: &mut ThemeDropdown,
+        live: OskThemePreset,
+        events: Vec<Event>,
+        confirm: bool,
+    ) -> ThemeOutcome {
+        run_theme(ctx, events, |ui| {
+            picker.draw(ui, screen(), 1.0, live, i18n::language(), None, confirm)
+        })
+    }
+
+    #[derive(Default)]
+    struct ThemeFixtureSink {
+        prefs: OskPreferences,
+        writes: usize,
+    }
+
+    impl ThemeFixtureSink {
+        fn publish(&self, ctx: &egui::Context) {
+            ctx.data_mut(|data| {
+                data.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), self.prefs.clone())
+            });
+        }
+
+        fn accept(&mut self, ctx: &egui::Context, outcome: ThemeOutcome) {
+            if let ThemeOutcome::Selected(choice) = outcome
+                && let Some(theme) = choice.target_for(self.prefs.theme)
+            {
+                self.prefs.theme = theme;
+                self.prefs.sanitize();
+                self.writes += 1;
+                self.publish(ctx);
+            }
+        }
+    }
+
+    pub(in crate::bigpicture::settings) fn next_painted_q(ctx: &egui::Context, preset: OskThemePreset) -> egui::Color32 {
+        let mut osk = OskState::default();
+        osk.instant_menus = true;
+        osk.nav_sounds = false;
+        osk.hover_haptics = false;
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(full),
+                events: vec![Event::PointerGone],
+                ..Default::default()
+            },
+            |ui| {
+                assert!(
+                    draw_overlay(
+                        &mut osk,
+                        ui,
+                        &Theme::default(),
+                        0.85,
+                        full,
+                        2.0,
+                        "Search",
+                        OskInput::default(),
+                    )
+                    .is_empty()
+                )
+            },
+        );
+        let bounds = osk
+            .rendered_key_bounds()
+            .expect("real overlay registered keys");
+        assert_eq!(osk.theme_preset, preset);
+        // Match the production character Q key's actual Response rectangle,
+        // not any similarly colored shell/background shape.
+        let cap = ctx
+            .read_response(Id::unique(("bp-osk-k", 1usize, 1usize)))
+            .expect("actual Q key")
+            .rect;
+        assert!(cap.is_positive() && bounds.contains_rect(cap));
+        fn key_fill(shape: &egui::Shape, target: Rect) -> Option<egui::Color32> {
+            match shape {
+                egui::Shape::Rect(r)
+                    if r.rect == target && r.fill != egui::Color32::TRANSPARENT =>
+                {
+                    Some(r.fill)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| key_fill(shape, target)),
+                _ => None,
+            }
+        }
+        let fill = out
+            .shapes
+            .iter()
+            .find_map(|shape| key_fill(&shape.shape, cap))
+            .expect("painted Q key fill");
+        out.textures_delta.clear();
+        fill
+    }
+
+    #[test]
+    fn m5_osk_theme_nonadjacent_target_is_written_once_and_paints_exact_next_keycap() {
+        use super::super::super::steam_skin_osk::OskSkinColors;
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        let mut sink = ThemeFixtureSink::default();
+        sink.publish(&ctx);
+        let from = sink.prefs.theme;
+        let target = OskThemePreset::HighContrast;
+        assert!(index(target).abs_diff(index(from)) > 1);
+        let previous_fill = next_painted_q(&ctx, from);
+        assert_eq!(previous_fill, OskSkinColors::for_preset(from).key_idle);
+
+        let mut picker = ThemeDropdown::default();
+        open_theme(&ctx, &mut picker, from);
+        assert_eq!(
+            theme_frame(&ctx, &mut picker, from, vec![], false),
+            ThemeOutcome::Open
+        );
+        let id = Id::unique(("sp-dropdown-opt", theme_title(), index(target)));
+        let pos = ctx
+            .read_response(id)
+            .expect("real localized option response")
+            .rect
+            .center();
+        let pointer = |pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        let opening_press = theme_frame(&ctx, &mut picker, from, pointer(true), true);
+        assert_eq!(opening_press, ThemeOutcome::Open);
+        sink.accept(&ctx, opening_press);
+        assert_eq!(sink.writes, 0);
+        let release = theme_frame(&ctx, &mut picker, from, pointer(false), true);
+        assert!(matches!(release, ThemeOutcome::Selected(_)));
+        sink.accept(&ctx, release);
+        sink.accept(&ctx, release); // Duplicate receipt rejected by typed live-value guard.
+        assert_eq!(sink.writes, 1);
+        assert_eq!(sink.prefs.theme, target);
+        assert_eq!(
+            theme_frame(&ctx, &mut picker, target, vec![], true),
+            ThemeOutcome::Closed
+        );
+
+        let fill = next_painted_q(&ctx, target);
+        assert_ne!(fill, previous_fill);
+        assert_eq!(fill, OskSkinColors::for_preset(target).key_idle);
+        assert_ne!(
+            fill,
+            OskSkinColors::for_preset(OskThemePreset::NightShift).key_idle
+        );
+    }
+
+    #[test]
+    fn m5_osk_theme_back_escape_and_lost_focus_beat_confirm_without_writing() {
+        let ctx = egui::Context::default();
+        let mut sink = ThemeFixtureSink::default();
+        sink.publish(&ctx);
+        let live = sink.prefs.theme;
+        let mut picker = ThemeDropdown::default();
+        assert!(!picker.open(&ctx, false, live));
+        assert_ne!(theme_root_focus_id(), root_focus_id());
+
+        open_theme(&ctx, &mut picker, live);
+        assert_eq!(
+            run_theme(&ctx, vec![], |ui| {
+                // Virtual host gives B priority over the entire A/B batch.
+                assert!(picker.cancel_from_host());
+                assert!(picker.closed_this_frame(&ctx));
+                assert!(!picker.open(&ctx, true, live));
+                picker.draw(ui, screen(), 1.0, live, i18n::language(), None, true)
+            }),
+            ThemeOutcome::Closed
+        );
+
+        open_theme(&ctx, &mut picker, live);
+        let escape = Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let result = theme_frame(&ctx, &mut picker, live, vec![escape], true);
+        assert_eq!(result, ThemeOutcome::Cancelled);
+        sink.accept(&ctx, result);
+
+        let ctx = egui::Context::default();
+        sink.publish(&ctx);
+        open_theme(&ctx, &mut picker, live);
+        let result = theme_frame(
+            &ctx,
+            &mut picker,
+            live,
+            vec![Event::WindowFocused(false)],
+            true,
+        );
+        assert_eq!(result, ThemeOutcome::Cancelled);
+        sink.accept(&ctx, result);
+        assert!(!picker.is_open());
+        assert_eq!(sink.prefs.theme, live);
+        assert_eq!(sink.writes, 0);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY)))
+                .unwrap()
+                .theme,
+            live
         );
     }
 }
