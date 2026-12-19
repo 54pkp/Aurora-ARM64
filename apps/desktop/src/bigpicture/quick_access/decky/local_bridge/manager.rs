@@ -405,6 +405,8 @@ struct Manager {
     auth: Auth,
     review: Option<PendingReview>,
     last_identity: Option<BackendIdentity>,
+    #[cfg(test)]
+    readonly_verifier_fixture: Option<fn(Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError>>,
     health: wine_cellar::BackendHealthTracker,
     conn_tx: mpsc::Sender<ConnEvent>,
     output: mpsc::Sender<BridgeOutput>,
@@ -430,6 +432,8 @@ pub(in super::super) fn start(
         auth: Auth::Unknown,
         review: None,
         last_identity: None,
+        #[cfg(test)]
+        readonly_verifier_fixture: None,
         health: wine_cellar::BackendHealthTracker::new(),
         conn_tx,
         output,
@@ -815,7 +819,14 @@ impl Manager {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
                     return;
                 };
-                match verify_backend(&self.config, self.last_identity.as_ref()).await {
+                #[cfg(not(test))]
+                let verified = verify_backend(&self.config, self.last_identity.as_ref()).await;
+                #[cfg(test)]
+                let verified = match self.readonly_verifier_fixture {
+                    Some(verify) => verify(self.last_identity.as_ref()),
+                    None => verify_backend(&self.config, self.last_identity.as_ref()).await,
+                };
+                match verified {
                     Ok(identity) => self.last_identity = Some(identity),
                     Err(VerifyError::Changed) => {
                         self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
@@ -1637,6 +1648,7 @@ mod tests {
             auth: Auth::Once,
             review: None,
             last_identity: None,
+            readonly_verifier_fixture: None,
             health: wine_cellar::BackendHealthTracker::new(),
             conn_tx,
             output: out_tx,
@@ -1979,6 +1991,150 @@ mod tests {
             Some(BridgeOutput::Status(BridgeStatus::MessageRejected))
         ));
         assert!(tool_dir.is_dir(), "active tool must remain intact");
+    }
+
+
+    // This fixture begins only after what the connection task would report as
+    // opened. It does not create a socket, run a plugin, or provide a real
+    // verification receipt. Per-handle channels stand in for connection tasks.
+    fn manager_with_inert_verified_endpoints(
+        verification: fn(Option<&super::BackendIdentity>) -> Result<super::BackendIdentity, super::VerifyError>,
+    ) -> (Manager, mpsc::Receiver<BridgeOutput>, mpsc::Receiver<super::ConnCommand>, mpsc::Receiver<super::ConnCommand>) {
+        let (mut manager, out) = test_manager(WritePolicy::ReadOnly, None);
+        manager.last_identity = Some(super::BackendIdentity { pid: 2000, inode: 4242 });
+        manager.readonly_verifier_fixture = Some(verification);
+        manager.handles.clear(); // do not start with an already promoted Manager role
+        let (request_tx, request_rx) = mpsc::channel(8);
+        let (observer_tx, observer_rx) = mpsc::channel(8);
+        for (id, tx) in [(1, request_tx), (2, observer_tx)] {
+            manager.handles.insert(id, Handle { state: HandleState::Connecting });
+            manager.senders.insert(id, tx);
+        }
+        (manager, out, request_rx, observer_rx)
+    }
+
+    fn confirmed_fixture_result(
+        expected: Option<&super::BackendIdentity>,
+    ) -> Result<super::BackendIdentity, super::VerifyError> {
+        let identity = super::BackendIdentity { pid: 2000, inode: 4242 };
+        assert_eq!(expected, Some(&identity), "verify again against the same configured test identity");
+        Ok(identity)
+    }
+
+    async fn manager_deliver_fixture_opened(
+        manager: &mut Manager, out: &mut mpsc::Receiver<BridgeOutput>, id: u64,
+    ) {
+        manager.event(super::ConnEvent::Opened(id)).await;
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Page(page)) if page["id"] == id && page["event"] == "open"));
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::AuthorizedOnce))));
+        assert!(matches!(&manager.handles[&id].state, HandleState::Open { role: Role::Observer, .. }));
+    }
+
+    async fn manager_request_read_only_status(manager: &mut Manager, id: u64) {
+        manager.command(super::BridgeCommand::Send {
+            id,
+            data: json!({"type": "RequestState", "available_compat_tools": []}).to_string(),
+        }).await;
+    }
+
+    fn fixture_backend_state() -> Value {
+        json!({"type": "UpdateState", "app_state": {
+            "available_flavors": [],
+            "installed_compatibility_tools": [],
+            "task_queue": [],
+            "in_progress": null,
+            "updater_state": "Idle",
+            "updater_last_check": 1_700_000_123_u64,
+        }})
+    }
+
+    fn assert_one_read_only_request(
+        endpoint: &mut mpsc::Receiver<super::ConnCommand>,
+    ) {
+        let Ok(super::ConnCommand::Send(text)) = endpoint.try_recv() else {
+            panic!("the requesting endpoint did not receive the manager's state query");
+        };
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(frame["type"], "RequestState");
+        // The host's prepared snapshot, not the page's empty fixture, was sent.
+        assert_eq!(frame["available_compat_tools"][0]["strToolName"], "GE-Proton10-34");
+        assert!(endpoint.try_recv().is_err(), "no additional requests or writes");
+    }
+
+    #[tokio::test]
+    async fn injected_verification_read_only_manager_state_roundtrip_stays_on_requesting_handle() {
+        let (mut manager, mut out, mut requesting, mut observing) =
+            manager_with_inert_verified_endpoints(confirmed_fixture_result);
+        assert_eq!(manager.config.advertisement()["readOnly"], json!(true));
+        manager_deliver_fixture_opened(&mut manager, &mut out, 1).await;
+        manager_deliver_fixture_opened(&mut manager, &mut out, 2).await;
+        assert!(out.try_recv().is_err());
+
+        manager_request_read_only_status(&mut manager, 1).await;
+        assert_one_read_only_request(&mut requesting);
+        assert!(observing.try_recv().is_err());
+        assert!(out.try_recv().is_err(), "a local tools snapshot is not an UpdateState reply");
+        assert!(matches!(&manager.handles[&1].state, HandleState::Open { role: Role::Manager, .. }));
+
+        let state = fixture_backend_state();
+        manager.event(super::ConnEvent::Frame(2, state.to_string())).await;
+        assert!(out.try_recv().is_err(), "observer handle must not relay manager state");
+        manager.event(super::ConnEvent::Frame(1, state.to_string())).await;
+        let Ok(BridgeOutput::Page(page)) = out.try_recv() else { panic!("expected projected state for the asking page") };
+        assert_eq!(page["id"], 1);
+        assert_eq!(page["event"], "message");
+        assert_eq!(serde_json::from_str::<Value>(page["data"].as_str().unwrap()).unwrap(), state);
+        assert!(out.try_recv().is_err());
+        assert!(observing.try_recv().is_err());
+        assert!(requesting.try_recv().is_err());
+
+        manager.command(super::BridgeCommand::Close { id: 1 }).await;
+        assert!(matches!(requesting.try_recv(), Ok(super::ConnCommand::Close)));
+        manager.event(super::ConnEvent::Frame(1, state.to_string())).await;
+        assert!(out.try_recv().is_err(), "a retired handle cannot deliver its state");
+        assert!(observing.try_recv().is_err(), "late frame cannot cross to another handle");
+    }
+
+    #[tokio::test]
+    async fn injected_changed_identity_denies_manager_state_before_any_transport_query() {
+        fn changed(_: Option<&super::BackendIdentity>) -> Result<super::BackendIdentity, super::VerifyError> {
+            Err(super::VerifyError::Changed)
+        }
+        let (mut manager, mut out, mut requesting, mut observing) =
+            manager_with_inert_verified_endpoints(changed);
+        manager_deliver_fixture_opened(&mut manager, &mut out, 1).await;
+        manager_deliver_fixture_opened(&mut manager, &mut out, 2).await;
+        manager_request_read_only_status(&mut manager, 1).await;
+        assert_eq!(manager.auth, Auth::Denied);
+        assert!(matches!(requesting.try_recv(), Ok(super::ConnCommand::Close)));
+        assert!(matches!(observing.try_recv(), Ok(super::ConnCommand::Close)));
+        assert!(requesting.try_recv().is_err() && observing.try_recv().is_err());
+        for id in [1, 2] {
+            assert!(matches!(out.try_recv(), Ok(BridgeOutput::Page(page)) if page["id"] == id && page["event"] == "close"));
+        }
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::BackendChanged))));
+        assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn injected_verification_read_only_manager_rejects_incomplete_state_without_page_delivery() {
+        let (mut manager, mut out, mut requesting, mut observing) =
+            manager_with_inert_verified_endpoints(confirmed_fixture_result);
+        manager_deliver_fixture_opened(&mut manager, &mut out, 1).await;
+        manager_deliver_fixture_opened(&mut manager, &mut out, 2).await;
+        manager_request_read_only_status(&mut manager, 1).await;
+        assert_one_read_only_request(&mut requesting);
+
+        let mut incomplete = fixture_backend_state();
+        incomplete["app_state"].as_object_mut().unwrap().remove("updater_last_check");
+        manager.event(super::ConnEvent::Frame(1, incomplete.to_string())).await;
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Page(page)) if page["id"] == 1 && page["event"] == "close"));
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::MessageRejected))));
+        assert!(matches!(requesting.try_recv(), Ok(super::ConnCommand::Close)));
+        assert!(out.try_recv().is_err());
+        assert!(observing.try_recv().is_err());
+        assert!(requesting.try_recv().is_err());
+        assert!(manager.handles.contains_key(&2));
     }
 
     #[tokio::test]
