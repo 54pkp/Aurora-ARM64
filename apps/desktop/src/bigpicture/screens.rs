@@ -2164,6 +2164,29 @@ fn sync_bp_sort_from_steam(bp: &mut BigPicture, mode: library_search::LibrarySor
     }
 }
 
+struct LibrarySortRow {
+    item: super::steam_ui::library::LibraryCapsuleItem,
+    last_played: u64,
+    playtime_mins: u32,
+    size_bytes: u64,
+}
+
+impl LibrarySortRow {
+    fn sort_key(&self) -> library_search::LibrarySortKey<'_> {
+        library_search::LibrarySortKey {
+            app_id: self.item.app_id,
+            title: &self.item.title,
+            last_played: self.last_played,
+            playtime_mins: self.playtime_mins,
+            size_bytes: self.size_bytes,
+            // Library entries have no release timestamp or player review aggregate.
+            // Leave both unknown so cmp_entries uses its normal title tiebreak.
+            release_date: 0,
+            review_score: None,
+        }
+    }
+}
+
 pub(crate) fn build_library_model(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -2308,14 +2331,7 @@ pub(crate) fn build_library_model(
     };
     let mut genre_counts: HashMap<String, usize> = HashMap::new();
 
-    struct RawItem {
-        item: LibraryCapsuleItem,
-        last_played: u64,
-        playtime_mins: u32,
-        size_bytes: u64,
-        deck: u8,
-    }
-    let mut raw_games: Vec<RawItem> = Vec::new();
+    let mut raw_games = Vec::new();
     let drilled = bp.steam_library_collection.clone();
 
     for e in &entries {
@@ -2431,7 +2447,7 @@ pub(crate) fn build_library_model(
             local_copy.map(|g| g.state),
             Some(model::InstallState::UpdateRequired)
         );
-        raw_games.push(RawItem {
+        raw_games.push(LibrarySortRow {
             item: LibraryCapsuleItem {
                 app_id: e.app_id,
                 focus_id: Id::unique(("bp-lib", e.app_id)),
@@ -2449,32 +2465,11 @@ pub(crate) fn build_library_model(
             last_played,
             playtime_mins: minutes,
             size_bytes,
-            deck,
         });
     }
 
     let sort_mode = steam_filter.sort_mode;
-    raw_games.sort_by(|a, b| {
-        let ka = library_search::LibrarySortKey {
-            app_id: a.item.app_id,
-            title: &a.item.title,
-            last_played: a.last_played,
-            playtime_mins: a.playtime_mins,
-            size_bytes: a.size_bytes,
-            release_date: u64::from(a.item.app_id),
-            review_score: Some(a.deck),
-        };
-        let kb = library_search::LibrarySortKey {
-            app_id: b.item.app_id,
-            title: &b.item.title,
-            last_played: b.last_played,
-            playtime_mins: b.playtime_mins,
-            size_bytes: b.size_bytes,
-            release_date: u64::from(b.item.app_id),
-            review_score: Some(b.deck),
-        };
-        sort_mode.cmp_entries(&ka, &kb)
-    });
+    raw_games.sort_by(|a, b| sort_mode.cmp_entries(&a.sort_key(), &b.sort_key()));
     if !query.is_empty() {
         library_search::rank_filtered_entries(&bp.library_query, &mut raw_games, |r| {
             (r.item.app_id, r.item.title.as_str(), r.item.installed, r.last_played)
@@ -10502,6 +10497,40 @@ mod steam_skin_screens_tests {
         let mid = downloads_queue_default_focus(3, 1, id);
         assert_ne!(mid, remove_id);
         assert_eq!(mid, Id::unique(("bp-q-up", id)));
+    }
+
+    #[test]
+    fn library_sort_unknown_release_and_reviews_ignore_app_id_and_deck() {
+        use library_search::LibrarySortMode::{ReleaseDate, ReviewScore};
+
+        let row = |app_id, title: &str, deck| LibrarySortRow {
+            item: steam_library::LibraryCapsuleItem {
+                app_id,
+                title: title.to_owned(),
+                focus_id: Id::unique(("bp-lib", app_id)),
+                installed: false,
+                update_pending: false,
+                running: false,
+                soundtrack: false,
+                deck_badge: steam_capsule_deck_badge(deck),
+            },
+            last_played: 0,
+            playtime_mins: 0,
+            size_bytes: 0,
+        };
+
+        for mode in [ReleaseDate, ReviewScore] {
+            // Highest ID and best Deck rating would both put Zulu first.
+            let mut rows = [row(90, "Zulu", 3), row(10, "Alpha", 1)];
+            for entry in &rows {
+                assert_eq!(entry.sort_key().release_date, 0);
+                assert_eq!(entry.sort_key().review_score, None);
+            }
+            rows.sort_by(|a, b| mode.cmp_entries(&a.sort_key(), &b.sort_key()));
+            assert_eq!(rows[0].item.title, "Alpha");
+            assert_eq!(rows[0].item.deck_badge, steam_library::CapsuleDeckBadge::Unsupported);
+            assert_eq!(rows[1].item.deck_badge, steam_library::CapsuleDeckBadge::Verified);
+        }
     }
 
     #[test]

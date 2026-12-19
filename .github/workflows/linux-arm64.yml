@@ -632,7 +632,7 @@ jobs:
             saved_login_ returning_to_saved_accounts saved_account_grid reachable_rows_keep_first \
             support_topic_ builtin::servers::tests:: builtin::library::download_builds::tests:: builtin::settings_controller:: \
             app::memory_trim_tests::queued_download_exit_consumes_escape_or_b_over_armed_a_without_replay \
-            app::odin_boot_media::tests:: app::odin_boot_net::tests:: builtin::store::suggest:: hub_files_retry_keeps_the_first_failed_query_intact same_named_subforums_navigate_by_path overlapping_file_pages_ launch_popup::tests:: install_target_ move_review_requires_complete move_confirmation_requires_fresh \
+            app::odin_boot_media::tests:: app::odin_boot_net::tests:: builtin::store::suggest:: library_sorts_uninstalled_account_history_and_isolates_other_accounts cloud_quota_tests:: hub_files_retry_keeps_the_first_failed_query_intact same_named_subforums_navigate_by_path overlapping_file_pages_ launch_popup::tests:: install_target_ move_review_requires_complete move_confirmation_requires_fresh \
             app::odin_protocol::tests:: protocol_detail_cannot_retarget launch_args_for_carries_controller_override \
             qr_pitch_ qr_retry_ qr_unreadable_ qr_after_guard_cancel saved_offline_splash_ connection_choice_is_local \
             broadcast_focus_loss broadcast_retry_has_one renderer_reopen_ renderer_close_cancels renderer_back_only \

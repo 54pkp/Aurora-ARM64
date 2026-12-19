@@ -373,6 +373,47 @@ enum Sort {
     Size,
 }
 
+/// One lookup table for this list pass. Never consult a different account's games.
+struct ListHistory<'a> {
+    state: &'a client::State,
+    owns_local: bool,
+    games: HashMap<AppId, &'a model::PlayerGame>,
+}
+
+impl<'a> ListHistory<'a> {
+    fn new(state: &'a client::State, accounts: &[model::LocalAccount], needed: bool) -> Self {
+        let mut games = HashMap::new();
+        if needed && state.steam_id != 0
+            && let Some(Ok(rows)) = state.player_games.get(&state.steam_id)
+        {
+            games.reserve(rows.len());
+            for row in rows {
+                games.entry(row.app_id).or_insert(row);
+            }
+        }
+        Self { state, owns_local: crate::offline_ui::owns_local_history(state, accounts), games }
+    }
+
+    fn get(&self, entry: &Entry<'_>) -> crate::offline_ui::PlayHistory {
+        crate::offline_ui::indexed_play_history(
+            self.state, entry.app_id, entry.installed.filter(|_| self.owns_local),
+            self.games.get(&entry.app_id).copied(),
+        )
+    }
+
+    fn sort(&self, items: &mut [Entry<'_>], mode: Sort) {
+        sort::sort_slice(items, mode.into(), |e| {
+            let mut key = sort::SortKey::from_local(e.app_id, e.name, e.installed, false);
+            if matches!(mode, Sort::Recent | Sort::Playtime) {
+                let history = self.get(e);
+                key.last_played = history.last;
+                key.playtime_minutes = history.minutes;
+            }
+            key
+        });
+    }
+}
+
 impl From<Sort> for sort::SortMode {
     fn from(value: Sort) -> Self {
         match value {
@@ -2012,22 +2053,16 @@ impl Library {
     fn filtered<'a>(&self, ctx: &'a Ctx) -> Vec<Entry<'a>> {
         let mut items = entries(ctx.state, ctx.local);
         let q = self.search.to_lowercase();
-        let owns_history = crate::offline_ui::owns_local_history(ctx.state, &ctx.local.accounts);
-        let mut playtime = HashMap::new();
-        if self.adv.play.iter().any(|p| *p >= 2)
-            && let Some(Ok(games)) = ctx.state.player_games.get(&ctx.state.steam_id)
-        {
-            playtime.reserve(games.len());
-            for game in games {
-                playtime.entry(game.app_id).or_insert(game.playtime_minutes);
-            }
-        }
+        let filter_history = self.filter == Filter::Playing || self.adv.play.iter().any(|p| *p >= 2);
+        let history = ListHistory::new(ctx.state, &ctx.local.accounts,
+            filter_history || matches!(self.sort, Sort::Recent | Sort::Playtime));
         items.retain(|e| {
+            let played = filter_history.then(|| history.get(e));
             (model::contains_ignore_case(e.name, &q))
                 && match self.filter {
                     Filter::All => true,
                     Filter::Installed => e.installed.is_some(),
-                    Filter::Playing => e.installed.filter(|_| owns_history).and_then(|g| g.last_played).is_some(),
+                    Filter::Playing => played.as_ref().is_some_and(|h| h.last.is_some()),
                     Filter::Favorites => self.favorites.contains(&e.app_id),
                     Filter::Collection(i) => self.collections.get(i).is_some_and(|c| c.games.contains(&e.app_id)),
                 }
@@ -2036,22 +2071,20 @@ impl Library {
                 } else {
                     self.show_hidden || !self.hidden.contains(&e.app_id)
                 }
-                && self.adv_match_kind(e, &playtime, owns_history, is_soundtrack_app(ctx, e.app_id))
+                && self.adv_match_kind(e, played.and_then(|h| h.minutes).unwrap_or(0), is_soundtrack_app(ctx, e.app_id))
         });
-        sort::sort_slice(&mut items, self.sort.into(), |e| {
-            sort::SortKey::from_local(e.app_id, e.name, e.installed, owns_history)
-        });
+        history.sort(&mut items, self.sort);
         items
     }
 
     /// Whether a game passes the advanced filters.
     #[cfg(test)]
-    fn adv_match(&self, e: &Entry, playtime: &HashMap<AppId, u64>, owns_history: bool) -> bool {
+    fn adv_match(&self, e: &Entry, minutes: u64) -> bool {
         let music = super::is_soundtrack_entry(e.owned, e.installed);
-        self.adv_match_kind(e, playtime, owns_history, music)
+        self.adv_match_kind(e, minutes, music)
     }
 
-    fn adv_match_kind(&self, e: &Entry, playtime: &HashMap<AppId, u64>, owns_history: bool, music: bool) -> bool {
+    fn adv_match_kind(&self, e: &Entry, minutes: u64, music: bool) -> bool {
         let f = &self.adv;
         let o = e.owned;
         // Like Steam, the library lists games unless other types are picked
@@ -2067,12 +2100,6 @@ impl Library {
         if f.count() == 0 {
             return true;
         }
-        let minutes = e
-            .installed
-            .filter(|_| owns_history)
-            .and_then(|g| g.playtime_minutes)
-            .or_else(|| playtime.get(&e.app_id).copied())
-            .unwrap_or(0);
         let play_ok = f.play.is_empty()
             || f.play.iter().any(|p| match p {
                 0 => e.installed.is_some(),
@@ -3143,14 +3170,12 @@ impl Library {
         let mut remove_game: Option<AppId> = None;
         let mut dropped_game: Option<AppId> = None;
 
-        let owns_history = crate::offline_ui::owns_local_history(ctx.state, &ctx.local.accounts);
+        let history = ListHistory::new(ctx.state, &ctx.local.accounts, matches!(self.sort, Sort::Recent | Sort::Playtime));
         let mut items: Vec<Entry> = entries(ctx.state, ctx.local)
             .into_iter()
             .filter(|e| game_ids.contains(&e.app_id))
             .collect();
-        sort::sort_slice(&mut items, self.sort.into(), |e| {
-            sort::SortKey::from_local(e.app_id, e.name, e.installed, owns_history)
-        });
+        history.sort(&mut items, self.sort);
 
         let viewport_bottom = ui.max_rect().bottom();
         egui::ScrollArea::vertical().id_salt(("lib-collection-detail", i)).auto_shrink([false, false]).show(ui, |ui| {
@@ -7246,9 +7271,54 @@ mod themed_library_tests {
     }
 
     #[test]
+    fn library_sorts_uninstalled_account_history_and_isolates_other_accounts() {
+        let mut state = client::State::default();
+        state.steam_id = 10;
+        state.apps = Some([(2, model::OwnedApp {
+            app_id: 2, name: "Zulu".into(), kind: "game".into(), ..Default::default()
+        })].into_iter().collect());
+        let row = |app_id, minutes, last| model::PlayerGame {
+            app_id, playtime_minutes: minutes, last_played: Some(last), ..Default::default()
+        };
+        state.player_games.insert(10, Ok(vec![row(2, 40, 50)]));
+        state.player_games.insert(20, Ok(vec![row(1, 900, 900)]));
+        let local = local::LocalState {
+            accounts: vec![model::LocalAccount {
+                steam_id: 20, account_name: "fixture".into(), persona_name: "fixture".into(),
+                most_recent: true, last_login: None,
+            }],
+            games: vec![InstalledGame {
+                app_id: 1, name: "Alpha".into(), install_dir: "/fixture/Alpha".into(), library: "/fixture".into(),
+                size_on_disk: 12, last_updated: None, last_update_bytes: None, last_played: Some(999),
+                playtime_minutes: Some(999), state: model::InstallState::Installed,
+            }],
+            ..Default::default()
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        let mut library = Library::default();
+        let ids = |items: Vec<Entry<'_>>| items.into_iter().map(|e| e.app_id).collect::<Vec<_>>();
+        for (mode, expected) in [(Sort::Recent, [2, 1]), (Sort::Playtime, [2, 1]), (Sort::Size, [1, 2])] {
+            library.sort = mode;
+            assert_eq!(ids(library.filtered(&ctx)), expected);
+            let mut collection = entries(&state, &local);
+            ListHistory::new(&state, &local.accounts, true).sort(&mut collection, mode);
+            assert_eq!(ids(collection), expected);
+        }
+        library.filter = Filter::Playing;
+        assert_eq!(ids(library.filtered(&ctx)), [2]);
+        library.filter = Filter::All;
+        library.adv.play.insert(2);
+        assert_eq!(ids(library.filtered(&ctx)), [2]);
+    }
+
+    #[test]
     fn default_library_counts_games_but_not_soundtracks() {
         let library = Library::default();
-        let playtime = HashMap::new();
         let game = InstalledGame {
             app_id: 1000, name: "Game".into(),
             install_dir: "/fixture/steamapps/common/Game".into(), library: "/fixture".into(),
@@ -7256,7 +7326,7 @@ mod themed_library_tests {
             playtime_minutes: None, state: model::InstallState::Installed,
         };
         let game_entry = Entry { app_id: 1000, name: "Game", installed: Some(&game), owned: None };
-        assert!(library.adv_match(&game_entry, &playtime, false));
+        assert!(library.adv_match(&game_entry, 0));
 
         let music = InstalledGame {
             app_id: 2000, name: "Soundtrack".into(),
@@ -7266,28 +7336,27 @@ mod themed_library_tests {
         };
         let music_entry = Entry { app_id: 2000, name: "Soundtrack", installed: Some(&music), owned: None };
         // Local-only audio is still a soundtrack, not a game, even without PICS metadata.
-        assert!(!library.adv_match(&music_entry, &playtime, false));
+        assert!(!library.adv_match(&music_entry, 0));
         let mut soundtracks = Library::default();
         soundtracks.soundtracks_only = true;
-        assert!(soundtracks.adv_match(&music_entry, &playtime, false));
+        assert!(soundtracks.adv_match(&music_entry, 0));
         let mut type_music = Library::default();
         type_music.adv.kinds.insert("music".into());
-        assert!(type_music.adv_match(&music_entry, &playtime, false));
+        assert!(type_music.adv_match(&music_entry, 0));
         let mut type_game = Library::default();
         type_game.adv.kinds.insert("game".into());
-        assert!(!type_game.adv_match(&music_entry, &playtime, false));
+        assert!(!type_game.adv_match(&music_entry, 0));
 
         // Owned metadata (offline or online) keeps the same classification.
         let owned = model::OwnedApp { app_id: 2000, name: "Soundtrack".into(), kind: "music".into(), ..Default::default() };
         let owned_entry = Entry { app_id: 2000, name: "Soundtrack", installed: None, owned: Some(&owned) };
-        assert!(!library.adv_match(&owned_entry, &playtime, false));
-        assert!(soundtracks.adv_match(&owned_entry, &playtime, false));
+        assert!(!library.adv_match(&owned_entry, 0));
+        assert!(soundtracks.adv_match(&owned_entry, 0));
     }
 
     #[test]
     fn common_path_row_uses_the_unified_app_kind() {
         let library = Library::default();
-        let playtime = HashMap::new();
         // Same-named common directory; the app is PICS music, so the unified
         // app-level flag (not the fallback path) must exclude it from games.
         let common_music = InstalledGame {
@@ -7297,11 +7366,11 @@ mod themed_library_tests {
             playtime_minutes: None, state: model::InstallState::Installed,
         };
         let entry = Entry { app_id: 2000, name: "Soundtrack", installed: Some(&common_music), owned: None };
-        assert!(library.adv_match_kind(&entry, &playtime, false, false));
-        assert!(!library.adv_match_kind(&entry, &playtime, false, true));
+        assert!(library.adv_match_kind(&entry, 0, false));
+        assert!(!library.adv_match_kind(&entry, 0, true));
         let mut type_music = Library::default();
         type_music.adv.kinds.insert("music".into());
-        assert!(type_music.adv_match_kind(&entry, &playtime, false, true));
+        assert!(type_music.adv_match_kind(&entry, 0, true));
     }
 
     #[test]

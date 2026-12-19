@@ -372,6 +372,24 @@ pub fn logo(app: AppId) -> String {
     custom_art(app, "logo").unwrap_or_else(|| art::logo(app))
 }
 
+/// A sync report measures usage before any uploads in that sync.
+fn cloud_usage_and_remaining(
+    report: Option<&model::CloudReport>,
+    configured_quota: u64,
+    live: bool,
+    syncing: bool,
+    pending: bool,
+) -> (Option<u64>, Option<u64>) {
+    let Some(r) = report else { return (None, None) };
+    if !live || syncing || pending || !r.errors.is_empty() || r.uploaded != 0
+        || r.review_changed || (!r.conflicts.is_empty() && r.review.is_none())
+    {
+        return (None, None);
+    }
+    let quota = if r.quota_bytes > 0 { r.quota_bytes } else { configured_quota };
+    (Some(r.cloud_bytes), (quota > 0).then(|| quota.saturating_sub(r.cloud_bytes)))
+}
+
 impl Library {
     pub(super) fn properties_window(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(app_id) = self.props.as_ref().map(|p| p.app) else { return };
@@ -499,14 +517,13 @@ impl Library {
                 });
             });
         });
-        // Used / available, like Steam.
-        let quota = report.as_ref().map(|r| r.quota_bytes).filter(|q| *q > 0).unwrap_or(cfg.quota);
+        let (used, remaining) = cloud_usage_and_remaining(report.as_ref(), cfg.quota, live, syncing, pending);
+        let size_label = |size: Option<u64>| size.map(ui::bytes).unwrap_or_else(|| "…".into());
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(w::text_semibold(t!("Available: {size}", size = ui::bytes(quota)), 12.5, t.accent));
+                ui.label(w::text_semibold(t!("Available: {size}", size = size_label(remaining)), 12.5, t.accent));
                 ui.label(w::text("/", 12.5, t.text_faint));
-                let used = report.as_ref().filter(|r| live && !syncing && !pending && r.errors.is_empty() && r.uploaded == 0).map(|r| ui::bytes(r.cloud_bytes)).unwrap_or_else(|| "…".into());
-                ui.label(w::text(t!("Used: {size}", size = used), 12.5, t.text_dim));
+                ui.label(w::text(t!("Used: {size}", size = size_label(used)), 12.5, t.text_dim));
             });
         });
         ui.horizontal_wrapped(|ui| {
@@ -1727,6 +1744,41 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cloud_quota_tests {
+    use super::cloud_usage_and_remaining;
+    use model::CloudReport;
+
+    #[test]
+    fn remaining_subtracts_usage_and_saturates() {
+        let mut r = CloudReport { quota_bytes: 100, cloud_bytes: 80, ..Default::default() };
+        assert_eq!(cloud_usage_and_remaining(Some(&r), 500, true, false, false), (Some(80), Some(20)));
+        r.cloud_bytes = 120;
+        assert_eq!(cloud_usage_and_remaining(Some(&r), 500, true, false, false), (Some(120), Some(0)));
+        r.quota_bytes = 0;
+        assert_eq!(cloud_usage_and_remaining(Some(&r), 500, true, false, false), (Some(120), Some(380)));
+        assert_eq!(cloud_usage_and_remaining(Some(&r), 0, true, false, false), (Some(120), None));
+    }
+
+    #[test]
+    fn untrusted_usage_hides_remaining() {
+        let unknown = (None, None);
+        let mut r = CloudReport { quota_bytes: 100, cloud_bytes: 80, ..Default::default() };
+        assert_eq!(cloud_usage_and_remaining(None, 100, true, false, false), unknown);
+        for (live, syncing, pending) in [(false, false, false), (true, true, false), (true, false, true)] {
+            assert_eq!(cloud_usage_and_remaining(Some(&r), 100, live, syncing, pending), unknown);
+        }
+        r.uploaded = 1;
+        assert_eq!(cloud_usage_and_remaining(Some(&r), 100, true, false, false), unknown);
+        r.uploaded = 0;
+        r.errors.push(("save".into(), "failed".into()));
+        assert_eq!(cloud_usage_and_remaining(Some(&r), 100, true, false, false), unknown);
+        r.errors.clear();
+        r.conflicts.push(Default::default());
+        assert_eq!(cloud_usage_and_remaining(Some(&r), 100, true, false, false), unknown);
+    }
 }
 
 #[cfg(test)]

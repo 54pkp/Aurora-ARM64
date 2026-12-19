@@ -193,6 +193,8 @@ fn install_state(state: InstallState) -> Option<bool> {
 
 fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local::LocalState) -> Catalog<'a> {
     let mut rows = Catalog::new();
+    // Local manifests are shared across accounts; play history is not.
+    let owns_history = crate::offline_ui::owns_local_history(state, &local.accounts);
     let owned = state.apps.as_ref();
     // Aurora's local inventory is already cached. Prefer a complete manifest
     // when the same title occurs on multiple drives.
@@ -223,6 +225,7 @@ fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local:
             };
             let Some(display_name) = title(name) else { continue };
             let installed_game = installed;
+            let history = installed_game.filter(|_| owns_history);
             let installed = match installed_game {
                 Some(game) => install_state(game.state),
                 None => (!local.libraries.is_empty()).then_some(false),
@@ -236,8 +239,8 @@ fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local:
                     installed,
                     launch_options: sanitize_launch_options(library.game_launch_options(id)),
                     global_compat_tools: (installed == Some(true) && windows_only(&app.launch)).then_some(true),
-                    minutes_playtime_forever: installed_game.and_then(|g| g.playtime_minutes),
-                    rt_last_time_played: installed_game.and_then(|g| g.last_played),
+                    minutes_playtime_forever: history.and_then(|g| g.playtime_minutes),
+                    rt_last_time_played: history.and_then(|g| g.last_played),
                     size_on_disk: installed_game.filter(|g| g.size_on_disk > 0).map(|g| g.size_on_disk),
                     steam_deck_compat_category: (app.deck > 0).then_some(app.deck),
                 },
@@ -257,8 +260,8 @@ fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local:
                     installed: install_state(game.state),
                     launch_options: sanitize_launch_options(library.game_launch_options(id)),
                     global_compat_tools: None,
-                    minutes_playtime_forever: game.playtime_minutes,
-                    rt_last_time_played: game.last_played,
+                    minutes_playtime_forever: if owns_history { game.playtime_minutes } else { None },
+                    rt_last_time_played: if owns_history { game.last_played } else { None },
                     size_on_disk: (game.size_on_disk > 0).then_some(game.size_on_disk),
                     steam_deck_compat_category: None,
                 },
@@ -1421,10 +1424,21 @@ mod tests {
         BTreeMap::from([(app.appid, app), (shortcut.appid, shortcut)])
     }
 
+    fn fixture_account(steam_id: SteamId, most_recent: bool) -> model::LocalAccount {
+        model::LocalAccount {
+            steam_id,
+            account_name: "fixture".into(),
+            persona_name: "Fixture".into(),
+            most_recent,
+            last_login: None,
+        }
+    }
+
     #[test]
     fn catalog_merges_cached_manifests_and_keeps_only_public_game_fields() {
         let mut state = client::State::default();
-        state.steam_id = 76561198000000000;
+        state.steam_id = 1;
+        state.phase = client::state::Phase::LoggedIn;
         state.account = "private-login".into();
         state.persona_name = "private-persona".into();
         state.apps = Some(BTreeMap::from([
@@ -1439,6 +1453,7 @@ mod tests {
         ]));
         state.app_names.insert(99, "Unrelated public profile".into());
         let mut local = local::LocalState::default();
+        local.accounts.push(fixture_account(state.steam_id, true));
         local.libraries.push("/private/library".into());
         local.steam_launch_options.insert(10, "--key=not-public".into());
         local.games = vec![
@@ -1450,7 +1465,7 @@ mod tests {
             installed(70, "Fallback", InstallState::UpdateRequired),
         ];
         let lib = Library::default();
-        let rows = catalog(&lib, &state, &local);
+        let rows = visible_catalog(&lib, &state, &local).unwrap();
         let data = build(Some(&rows), Playback::Steam(10), Some(40), json!({}), MAX_BYTES);
         assert_eq!(
             data,
@@ -1466,6 +1481,41 @@ mod tests {
                 ]
             })
         );
+    }
+
+    #[test]
+    fn catalog_omits_play_history_for_missing_or_different_local_owner() {
+        let mut state = client::State::default();
+        state.steam_id = 1;
+        state.account = "fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.apps = Some(BTreeMap::from([owned(10, "game", "Owned")]));
+        let mut local = local::LocalState::default();
+        local.games = vec![
+            installed(10, "Owned", InstallState::Installed),
+            installed(20, "Local only", InstallState::Installed),
+        ];
+        let lib = Library::default();
+        for accounts in [
+            vec![],
+            vec![fixture_account(2, false)],
+            vec![fixture_account(1, false), fixture_account(2, true)],
+        ] {
+            local.accounts = accounts;
+            let rows = visible_catalog(&lib, &state, &local).unwrap();
+            for id in [10, 20] {
+                let data = build(Some(&rows), Playback::Steam(id), Some(id), json!({}), MAX_BYTES);
+                let apps = data["apps"].as_array().unwrap();
+                assert_eq!(apps.len(), 2);
+                assert_eq!(data["game"]["appid"], id);
+                for row in apps.iter().chain(std::iter::once(&data["game"])) {
+                    assert_eq!(row["installed"], true);
+                    assert_eq!(row["size_on_disk"], 12345);
+                    assert!(row.get("minutes_playtime_forever").is_none());
+                    assert!(row.get("rt_last_time_played").is_none());
+                }
+            }
+        }
     }
 
     #[test]
