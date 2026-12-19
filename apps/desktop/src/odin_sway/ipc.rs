@@ -1927,6 +1927,169 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum W1102Reply {
+        Accepted,
+        MoveRejected,
+        FullscreenRejected,
+        OccupiedOnRecheck,
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w11_02_urgent_parked_home_returns_only_after_move_and_fullscreen_ack() {
+        replay_w11_02_urgent_parked_home(W1102Reply::Accepted).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w11_02_urgent_parked_home_keeps_retry_when_move_is_rejected() {
+        replay_w11_02_urgent_parked_home(W1102Reply::MoveRejected).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w11_02_urgent_parked_home_keeps_retry_when_fullscreen_is_rejected() {
+        replay_w11_02_urgent_parked_home(W1102Reply::FullscreenRejected).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w11_02_urgent_parked_home_does_not_take_over_newly_occupied_workspace() {
+        replay_w11_02_urgent_parked_home(W1102Reply::OccupiedOnRecheck).await;
+    }
+
+    async fn replay_w11_02_urgent_parked_home(reply: W1102Reply) {
+        use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+
+        const APP: u32 = 57;
+        const GAME: u32 = 201;
+        const PARK: &str =
+            r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^1$" tiling] move container to workspace number 9001"#;
+        const MOVE_HOME: &str =
+            r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^9001$" tiling] move container to workspace 1"#;
+        const SHOW_HOME: &str = "[con_id=7 pid=57 tiling] fullscreen enable";
+
+        let (mut compositor, stream) = tokio::io::duplex(64 * 1024);
+        let (mut control, commands) = tokio::io::duplex(64 * 1024);
+        let mut events = Events::mock_connection(stream, commands);
+        let populated = Arc::new(AtomicU8::new(1));
+        let mut watch = Watch::new(APP, |pid| {
+            (pid == GAME).then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", 44))
+        });
+        let lease_scope = Arc::clone(&populated);
+        watch.pin_override = Some(Box::new(move |pair| Some(Lease::mock(pair, lease_scope.clone()))));
+
+        let launcher = |urgent: bool, visible: bool, focused: bool, fullscreen: u8| json!({
+            "type":"con", "id":7, "pid":APP, "shell":"xdg_shell", "app_id":"SteamInRust",
+            "urgent":urgent, "visible":visible, "focused":focused, "fullscreen_mode":fullscreen,
+            "rect":{"x":0,"y":0,"width":960,"height":1080}, "nodes":[], "floating_nodes":[]
+        });
+        let workspace = |id, name, urgent, focused, nodes: Vec<Value>| json!({
+            "type":"workspace", "id":id, "name":name, "layout":"splith", "output":"DSI-1",
+            "urgent":urgent, "focused":focused,
+            "rect":{"x":0,"y":0,"width":1920,"height":1080}, "nodes":nodes, "floating_nodes":[]
+        });
+        let tree = |home: Vec<Value>, home_focused, parked: Vec<Value>| {
+            let mut workspaces = vec![workspace(3, "1", false, home_focused, home)];
+            if !parked.is_empty() {
+                workspaces.push(workspace(9, "9001", true, false, parked));
+            }
+            json!({
+                "type":"root", "floating_nodes":[], "nodes":[{
+                    "name":"__i3", "type":"output", "floating_nodes":[], "nodes":[{
+                        "name":"__i3_scratch", "type":"workspace", "nodes":[], "floating_nodes":[]
+                    }]
+                }, {
+                    "type":"output", "name":"DSI-1", "current_workspace":"1",
+                    "active":true, "power":true, "scale":1.0, "transform":"90",
+                    "rect":{"x":0,"y":0,"width":1920,"height":1080},
+                    "nodes":workspaces, "floating_nodes":[]
+                }]
+            })
+        };
+        let split_tree = tree(vec![launcher(false, true, false, 0), json!({
+            "type":"con", "id":8, "pid":GAME, "shell":"xdg_shell", "app_id":"game",
+            "urgent":false, "visible":true, "focused":true, "fullscreen_mode":0,
+            "rect":{"x":960,"y":0,"width":960,"height":1080}, "nodes":[], "floating_nodes":[]
+        })], false, vec![]);
+        let parked = |focused| tree(vec![], focused, vec![launcher(true, false, false, 0)]);
+        let occupied = tree(vec![json!({
+            "type":"con", "id":81, "pid":301, "shell":"xdg_shell", "app_id":"other",
+            "urgent":false, "visible":true, "focused":true, "fullscreen_mode":0,
+            "rect":{"x":0,"y":0,"width":1920,"height":1080}, "nodes":[], "floating_nodes":[]
+        })], false, vec![launcher(true, false, false, 0)]);
+        let ok = json!([{"success":true}]);
+        let rejected = json!([{"success":false,"error":"inert compositor refusal"}]);
+
+        let scenario = async {
+            // Obtain the real observer's lease through the existing split launch path.
+            for (change, mode) in [("new", 0), ("fullscreen_mode", 1), ("fullscreen_mode", 0)] {
+                compositor.write_all(&ipc_packet(WINDOW, &json!({
+                    "change":change, "container":{"id":8,"pid":GAME,"fullscreen_mode":mode}
+                }))).await.unwrap();
+            }
+            ipc_exchange(&mut control, GET_TREE, "", &split_tree).await;
+            ipc_exchange(&mut control, GET_TREE, "", &split_tree).await;
+            ipc_exchange(&mut control, RUN_COMMAND, PARK, &ok).await;
+
+            populated.store(0, Ordering::SeqCst);
+            compositor.write_all(&ipc_packet(WINDOW, &json!({
+                "change":"close", "container":{"id":8,"pid":GAME,"fullscreen_mode":0}
+            }))).await.unwrap();
+
+            // No focus yet; the observer must wait, not issue Move. No further
+            // events are fed: the real retry must see a safe, focused empty
+            // workspace 1. The already-known parked launcher remains urgent.
+            ipc_exchange(&mut control, GET_TREE, "", &parked(false)).await;
+            ipc_exchange(&mut control, GET_TREE, "", &parked(true)).await;
+            if reply == W1102Reply::OccupiedOnRecheck {
+                ipc_exchange(&mut control, GET_TREE, "", &occupied).await;
+                // A new foreground blocker invalidates the just-planned move.
+                ipc_exchange(&mut control, GET_TREE, "", &occupied).await;
+                ipc_exchange(&mut control, GET_TREE, "", &occupied).await;
+                return;
+            }
+            ipc_exchange(&mut control, GET_TREE, "", &parked(true)).await;
+            let move_ack = if reply == W1102Reply::MoveRejected { &rejected } else { &ok };
+            ipc_exchange(&mut control, RUN_COMMAND, MOVE_HOME, move_ack).await;
+
+            if reply != W1102Reply::MoveRejected {
+                // Move ACK is not fullscreen. The compositor only models that
+                // effect below, after it has received and accepted SHOW_HOME.
+                let moved_tiled = tree(vec![launcher(true, true, true, 0)], false, vec![]);
+                ipc_exchange(&mut control, GET_TREE, "", &moved_tiled).await;
+                ipc_exchange(&mut control, GET_TREE, "", &moved_tiled).await;
+                let show_ack = if reply == W1102Reply::FullscreenRejected { &rejected } else { &ok };
+                ipc_exchange(&mut control, RUN_COMMAND, SHOW_HOME, show_ack).await;
+                if reply == W1102Reply::Accepted {
+                    let shown = tree(vec![launcher(true, true, true, 1)], false, vec![]);
+                    ipc_exchange(&mut control, GET_TREE, "", &shown).await;
+                    assert!(tokio::time::timeout(
+                        RESTORE_WAIT_RETRY + DEBOUNCE, control.read_u8()
+                    ).await.is_err(), "confirmed Home should end recovery, not retry or issue another command");
+                    return;
+                }
+            }
+
+            // A failed ACK returns Wait. Reading a byte (cancel-safe in
+            // Tokio) detects any immediate follow-up rather than accidentally
+            // answering it with a tree that would hide ignored rejection.
+            assert!(tokio::time::timeout(
+                RESTORE_WAIT_RETRY / 2, control.read_u8()
+            ).await.is_err(), "rejected command must not progress before the retry");
+            let still_unrestored = if reply == W1102Reply::MoveRejected {
+                parked(false)
+            } else {
+                tree(vec![launcher(true, true, false, 0)], false, vec![])
+            };
+            // The lease is still live: a retry reads actual fixture state.
+            // No successful fullscreen tree is supplied for either refusal.
+            ipc_exchange(&mut control, GET_TREE, "", &still_unrestored).await;
+        };
+
+        tokio::select! {
+            state = events.run_with(APP, watch, true) => panic!("observer ended early: {state:?}"),
+            done = tokio::time::timeout(Duration::from_secs(3), scenario) => done.unwrap(),
+        }
+    }
+
     #[test]
     fn g0603_debounce_does_not_cancel_refocus_game_on_unrelated_window_new_or_close() {
         let game = View { id: 8, pid: 100 };
