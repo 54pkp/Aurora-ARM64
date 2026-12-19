@@ -88,6 +88,100 @@ impl Selection {
     }
 }
 
+const SOURCE_PREFIX: &str = "Move stopped to protect local saves. The original library contains Proton data for this game. Keep the original library connected.";
+const TARGET_PREFIX: &str = "Move stopped to protect local saves. The selected library already contains Proton data for this game.";
+const BOTH_PREFIXES: &str = "Move stopped to protect local saves. Both libraries contain Proton data for this game. No prefix was chosen or merged.";
+const PREFIX_UNKNOWN: &str = "The move was not completed because the Proton save location could not be verified. Check both library drives before retrying.";
+const MOVE_CANCELLED: &str = "Operation cancelled.";
+
+fn prefix_exists(apps: &std::fs::File, relative: &str) -> Result<bool, &'static str> {
+    use rustix::{fs::{Mode, OFlags, ResolveFlags, openat2}, io::Errno};
+
+    // The library FD is already pinned and locked. Only look up the exact
+    // app entry; never read it, follow Wine's links, or cross a nested mount.
+    match openat2(
+        apps,
+        relative,
+        OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    ) {
+        Ok(_) => Ok(true), // Any entry (including a final symlink) blocks Move.
+        Err(Errno::NOENT) => Ok(false),
+        // No syscall, aliasing, inaccessible metadata, and split mount
+        // are not evidence of an absent prefix.
+        Err(_) => Err(PREFIX_UNKNOWN),
+    }
+}
+
+struct MovePrefixGuard<'a> {
+    from: &'a std::fs::File,
+    to: &'a std::fs::File,
+    relative: String,
+    progress: &'a local::manage::Progress,
+    copying: std::cell::Cell<bool>,
+    late: std::cell::Cell<Option<&'static str>>,
+}
+
+impl<'a> MovePrefixGuard<'a> {
+    fn new(
+        from: &'a std::fs::File, to: &'a std::fs::File, app: model::AppId,
+        progress: &'a local::manage::Progress,
+    ) -> Result<Self, &'static str> {
+        if app == 0 {
+            return Err(PREFIX_UNKNOWN);
+        }
+        Ok(Self {
+            from, to, progress, relative: format!("compatdata/{app}"),
+            copying: std::cell::Cell::new(false),
+            late: std::cell::Cell::new(None),
+        })
+    }
+
+    fn preflight(&self) -> Result<(), &'static str> {
+        match (prefix_exists(self.from, &self.relative)?, prefix_exists(self.to, &self.relative)?) {
+            (false, false) => Ok(()),
+            (true, false) => Err(SOURCE_PREFIX),
+            (false, true) => Err(TARGET_PREFIX),
+            (true, true) => Err(BOTH_PREFIXES),
+        }
+    }
+
+    fn check(&self, step: MoveStep) -> Result<(), String> {
+        match step {
+            MoveStep::Copy(_) => {
+                self.preflight()?;
+                self.copying.set(true);
+            }
+            MoveStep::Prepare if self.copying.get() => {
+                if let Err(reason) = self.preflight() {
+                    // Copy owns staging at this second Prepare. Returning an
+                    // error here would skip the mover's verified cleanup.
+                    self.late.set(Some(reason));
+                    self.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            MoveStep::Prepare => self.preflight()?,
+            // These steps are already published. Keep the mover's existing
+            // recovery semantics; no new error after source rename/publication.
+            MoveStep::Renamed | MoveStep::Copied => {},
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &self, result: Result<local::manage::MoveReport, String>,
+    ) -> Result<local::manage::MoveReport, String> {
+        match (result, self.late.get()) {
+            // Only this exact terminal result means the mover reached its
+            // pre-publication cancellation/cleanup path. Preserve real
+            // source/pin/volume failures rather than hiding them as a block.
+            (Err(error), Some(reason)) if error == MOVE_CANCELLED => Err(reason.into()),
+            (result, _) => result,
+        }
+    }
+}
+
 pub(crate) fn run(
     selection: Result<Selection, StorageError>,
     game: &model::InstalledGame,
@@ -124,8 +218,19 @@ pub(crate) fn run(
     if first.last_updated != game.last_updated || first.size_on_disk != game.size_on_disk || first.state != game.state {
         return Err(StorageError::LibraryChanged.to_string());
     }
-    local::manage::move_game_locked(game, dest, progress, &_from, &_to, check)
+    // Only the selected, locked libraries and the verified manifest owner
+    // are in scope. The first check happens before the mover stages anything.
+    let prefix = MovePrefixGuard::new(&_from, &_to, game.app_id, progress)?;
+    prefix.preflight()?;
+    let result = local::manage::move_game_locked(game, dest, progress, &_from, &_to, |step| {
+        check(step)?;
+        prefix.check(step)
+    });
+    prefix.finish(result)
 }
+
+#[cfg(test)]
+mod move_prefix_tests;
 
 #[cfg(test)]
 #[test]
