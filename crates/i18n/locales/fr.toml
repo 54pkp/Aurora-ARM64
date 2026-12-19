@@ -2298,10 +2298,10 @@
 "Size on Disk" = "Taille sur le disque"
 
 # Steam Input templates, community layouts, binding editor & overlay panel
-"Live switching active" = "Changement en direct actif"
-"Live apply unavailable for this launch" = "Application en direct indisponible pour ce lancement"
-"Saved for next launch" = "Enregistré pour le prochain lancement"
-"Applied: {source}" = "Appliqué : {source}"
+"Controller bridge available" = "Passerelle de manette disponible"
+"Controller bridge unavailable for this launch" = "Passerelle de manette indisponible pour ce lancement"
+"Controller bridge status unknown" = "État de la passerelle de manette inconnu"
+"Last received by the controller bridge: {source}" = "Dernière configuration reçue par la passerelle de manette : {source}"
 "This launch is managed outside Aurora's Steam Input bridge. Changes will be saved for future Aurora-managed launches." = "Ce lancement est géré hors du pont Steam Input d'Aurora. Les modifications seront enregistrées pour les prochains lancements gérés par Aurora."
 "TEMPLATES & SAVED LAYOUTS" = "MODÈLES ET CONFIGURATIONS ENREGISTRÉES"
 "Template" = "Modèle"

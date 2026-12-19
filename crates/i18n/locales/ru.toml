@@ -2407,10 +2407,10 @@
 "Size on Disk" = "Размер на диске"
 
 # Steam Input templates, community layouts, binding editor & overlay panel
-"Live switching active" = "Переключение на лету активно"
-"Live apply unavailable for this launch" = "Применение на лету недоступно для этого запуска"
-"Saved for next launch" = "Сохранено для следующего запуска"
-"Applied: {source}" = "Применено: {source}"
+"Controller bridge available" = "Мост контроллера доступен"
+"Controller bridge unavailable for this launch" = "Мост контроллера недоступен для этого запуска"
+"Controller bridge status unknown" = "Состояние моста контроллера неизвестно"
+"Last received by the controller bridge: {source}" = "Последняя раскладка, полученная мостом контроллера: {source}"
 "This launch is managed outside Aurora's Steam Input bridge. Changes will be saved for future Aurora-managed launches." = "Этот запуск управляется вне моста Steam Input Aurora. Изменения будут сохранены для следующих запусков через Aurora."
 "TEMPLATES & SAVED LAYOUTS" = "ШАБЛОНЫ И СОХРАНЁННЫЕ РАСКЛАДКИ"
 "Template" = "Шаблон"

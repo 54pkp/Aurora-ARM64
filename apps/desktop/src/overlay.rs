@@ -589,9 +589,8 @@ pub struct Overlay {
     editor_epoch: u64,
     notes_dirty: Option<Instant>,
     /// Whether Aurora's live controller layout bridge is active for the running game.
-    controller_route_enabled: Option<bool>,
     /// Last layout source confirmed applied by the game bridge.
-    controller_applied_source: Option<String>,
+    controller_bridge: ControllerBridgeStatus,
     /// Pinnable in-game Timer & Clock widget state (`Win::Timer`).
     timer: OverlayTimerState,
     /// Aurora-local guide bookmarks (`$XDG_DATA_HOME/aurora/guide_bookmarks.json`).
@@ -715,8 +714,7 @@ impl Overlay {
             notes_status: None,
             editor_epoch: 0,
             notes_dirty: None,
-            controller_route_enabled: None,
-            controller_applied_source: None,
+            controller_bridge: ControllerBridgeStatus::default(),
             timer: OverlayTimerState::new(),
             guide_bookmarks: GuideBookmarkStore::load_default(),
             guide_toc_open: false,
@@ -729,7 +727,7 @@ impl Overlay {
 
     pub fn set_controller_route(&mut self, app_id: AppId, enabled: bool) {
         if self.game.is_none() || self.game.is_some_and(|(id, _)| id == app_id) {
-            self.controller_route_enabled = Some(enabled);
+            self.controller_bridge.set_route(app_id, enabled);
         }
     }
 
@@ -793,7 +791,7 @@ impl Overlay {
 
     pub fn set_controller_applied(&mut self, app_id: AppId, source: String) {
         if self.game.is_none() || self.game.is_some_and(|(id, _)| id == app_id) {
-            self.controller_applied_source = Some(source);
+            self.controller_bridge.receive(app_id, source);
         }
     }
 
@@ -849,10 +847,9 @@ impl Overlay {
         self.notes_status = None;
         self.notes_dirty = None;
         self.notes.clear();
-        if !same_app {
-            // Preserve a ControllerLayoutRoute event that arrived right before GameStarted.
-            self.controller_applied_source = None;
-        }
+        // A matching route may have arrived just before GameStarted. Do not
+        // carry another game's route or receipt into this game.
+        self.controller_bridge.begin_game(app_id);
     }
 
     /// Register Shift+Tab only while the game is the focused window (or the
@@ -967,8 +964,7 @@ impl Overlay {
         self.notes.clear();
         self.show_chord_sheet = false;
         self.steam_drawer_focus = crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame;
-        self.controller_route_enabled = None;
-        self.controller_applied_source = None;
+        self.controller_bridge = ControllerBridgeStatus::default();
         self.panels.end_game();
         if self.registered {
             if let Some(m) = &self.manager {
@@ -4443,6 +4439,75 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
     });
 }
 
+#[derive(Default)]
+struct ControllerBridgeStatus {
+    route: Option<(AppId, bool)>,
+    last_received: Option<String>,
+}
+
+impl ControllerBridgeStatus {
+    fn begin_game(&mut self, app_id: AppId) {
+        if self.route.is_some_and(|(id, _)| id != app_id) {
+            *self = Self::default();
+        }
+    }
+
+    fn set_route(&mut self, app_id: AppId, available: bool) {
+        if self.route != Some((app_id, available)) || !available {
+            self.last_received = None;
+        }
+        self.route = Some((app_id, available));
+    }
+
+    // An acknowledgement reports receipt by the bridge, not driver or game
+    // consumption. An empty receipt revokes any earlier displayed source.
+    fn receive(&mut self, app_id: AppId, source: String) {
+        if self.route == Some((app_id, true)) {
+            self.last_received = (!source.trim().is_empty()).then_some(source);
+        }
+    }
+
+    fn for_game(&self, app_id: AppId) -> (Option<bool>, Option<&str>) {
+        match self.route {
+            Some((id, true)) if id == app_id => (Some(true), self.last_received.as_deref()),
+            Some((id, false)) if id == app_id => (Some(false), None),
+            _ => (None, None),
+        }
+    }
+}
+
+fn paint_controller_bridge_status(
+    ui: &mut egui::Ui,
+    t: &Theme,
+    route: Option<bool>,
+    last_received: Option<&str>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        match route {
+            Some(true) => {
+                w::pill(ui, t!("Controller bridge available"), t.play, t.play.gamma_multiply(0.14));
+                if let Some(source) = last_received {
+                    ui.label(w::text(
+                        t!("Last received by the controller bridge: {source}", source = source),
+                        12.0,
+                        t.text_dim,
+                    ));
+                }
+            }
+            Some(false) => {
+                w::pill(ui, t!("Controller bridge unavailable for this launch"), t.away, t.away.gamma_multiply(0.14));
+            }
+            None => {
+                w::pill(ui, t!("Controller bridge status unknown"), t.text_dim, t.raised);
+            }
+        }
+    });
+}
+
+fn paint_controller_selected(ui: &mut egui::Ui, t: &Theme) {
+    w::pill(ui, t!("Selected"), t.play, t.play.gamma_multiply(0.14));
+}
+
 fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut Vec<Action>) {
     let Some((app_id, _)) = app.overlay.game else { return };
     let account = (app.state.steam_id & 0xFFFF_FFFF) as u32;
@@ -4459,28 +4524,11 @@ fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions
         pos,
         vec2(460.0, (screen.height() - STRIP - 140.0).clamp(320.0, 560.0)),
         |app, ui| {
-            let live_route = app.overlay.controller_route_enabled;
-            let applied_source = app.overlay.controller_applied_source.clone();
+            let (live_route, last_received) = app.overlay.controller_bridge.for_game(app_id);
             let current = client::app_binding(app_id);
             let options = client::managed_options(&app.local.steam_root, account, app_id);
 
-            ui.horizontal_wrapped(|ui| {
-                match live_route {
-                    Some(true) => {
-                        w::pill(ui, t!("Live switching active"), t.play, t.play.gamma_multiply(0.14));
-                    }
-                    Some(false) => {
-                        w::pill(ui, t!("Live apply unavailable for this launch"), t.away, t.away.gamma_multiply(0.14));
-                    }
-                    None => {
-                        w::pill(ui, t!("Saved for next launch"), t.text_dim, t.raised);
-                    }
-                }
-                if let Some(src) = applied_source.as_deref().filter(|s| !s.is_empty()) {
-                    let src = crate::builtin::settings_controller::template_display_title(&current, src);
-                    ui.label(w::text(t!("Applied: {source}", source = src), 12.0, t.text_dim));
-                }
-            });
+            paint_controller_bridge_status(ui, t, live_route, last_received);
             ui.add_space(6.0);
 
             if live_route == Some(false) {
@@ -4540,8 +4588,8 @@ fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if active {
-                                        w::pill(ui, t!("Active"), t.play, t.play.gamma_multiply(0.14));
-                                    } else if w::button(ui, t, None, t!("Apply"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                        paint_controller_selected(ui, t);
+                                    } else if w::button(ui, t, None, t!("Select"), w::Kind::Secondary, w::Size::Sm).clicked() {
                                         next_choice = Some(opt.choice.clone());
                                     }
                                 });
@@ -4885,6 +4933,87 @@ fn render_toasts_hud(
 #[cfg(test)]
 mod overlay_return_tests {
     use super::*;
+
+    #[test]
+    fn controller_bridge_receipt_stays_distinct_from_selection_and_is_retired_on_game_exit() {
+        fn render(status: &ControllerBridgeStatus, game: AppId, theme: &Theme) -> Vec<String> {
+            fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            texts(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 220.0))),
+                ..Default::default()
+            };
+            let frame = ctx.run_ui(raw, |ui| {
+                let (route, receipt) = status.for_game(game);
+                paint_controller_bridge_status(ui, theme, route, receipt);
+                // The current choice is B. The real selection badge must
+                // stay distinct from the preceding bridge receipt for A.
+                ui.horizontal(|ui| {
+                    ui.label("Fixture layout B");
+                    paint_controller_selected(ui, theme);
+                });
+            });
+            let mut labels = Vec::new();
+            for shape in frame.shapes {
+                texts(&shape.shape, &mut labels);
+            }
+            labels
+        }
+
+        let aurora = Theme::default();
+        let steam = steam_overlay_theme(&aurora);
+        for theme in [&aurora, &steam] {
+            let mut status = ControllerBridgeStatus::default();
+            status.receive(7, "Early unmatched reply".into());
+            status.set_route(7, true);
+            status.begin_game(7);
+            assert_eq!(status.for_game(7), (Some(true), None));
+            status.receive(7, "Fixture layout A".into());
+            status.receive(8, "Wrong App".into());
+            let received_a = t!("Last received by the controller bridge: {source}", source = "Fixture layout A");
+            let received_b = t!("Last received by the controller bridge: {source}", source = "Fixture layout B");
+            let labels = render(&status, 7, theme);
+            assert!(labels.iter().any(|line| line.as_str() == received_a.as_str()));
+            assert!(labels.iter().any(|line| line.as_str() == "Fixture layout B"));
+            assert!(labels.iter().any(|line| line.as_str() == t!("Selected")));
+            assert!(!labels.iter().any(|line| line.as_str() == received_b.as_str() || line.contains("Wrong App")));
+
+            status.receive(7, "Fixture layout B".into());
+            assert!(render(&status, 7, theme).iter().any(|line| line.as_str() == received_b.as_str()));
+            status.receive(7, " ".into());
+            assert_eq!(status.for_game(7), (Some(true), None));
+            status.receive(7, "Fixture layout A".into());
+            status.set_route(7, false);
+            status.receive(7, "Late receipt".into());
+            let disabled = render(&status, 7, theme);
+            assert!(disabled.iter().any(|line| line.as_str() == t!("Controller bridge unavailable for this launch")));
+            assert!(!disabled.iter().any(|line| line.as_str() == received_a.as_str() || line.contains("Late receipt")));
+
+            status.set_route(7, true);
+            assert_eq!(status.for_game(7), (Some(true), None));
+            status.receive(7, "Fixture layout A".into());
+            status.begin_game(8);
+            assert_eq!(status.for_game(7), (None, None));
+            assert_eq!(status.for_game(8), (None, None));
+            status.set_route(8, true);
+            status.receive(8, "Fixture layout B".into());
+            status = ControllerBridgeStatus::default(); // GameStopped uses this same reset.
+            let stopped = render(&status, 8, theme);
+            assert!(stopped.iter().any(|line| line.as_str() == t!("Controller bridge status unknown")));
+            assert!(!stopped.iter().any(|line| line.as_str() == received_b.as_str()));
+        }
+    }
 
     fn key(key: Key, repeat: bool) -> egui::Event {
         egui::Event::Key {
