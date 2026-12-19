@@ -88,10 +88,10 @@ impl Selection {
     }
 }
 
-const SOURCE_PREFIX: &str = "Move stopped to protect local saves. The original library contains Proton data for this game. Keep the original library connected.";
-const TARGET_PREFIX: &str = "Move stopped to protect local saves. The selected library already contains Proton data for this game.";
-const BOTH_PREFIXES: &str = "Move stopped to protect local saves. Both libraries contain Proton data for this game. No prefix was chosen or merged.";
-const PREFIX_UNKNOWN: &str = "The move was not completed because the Proton save location could not be verified. Check both library drives before retrying.";
+const SOURCE_PREFIX: &str = "Move stopped. The Proton save path for this game already exists in the original library and may hold local saves.";
+const TARGET_PREFIX: &str = "Move stopped. The Proton save path for this game already exists in the destination library and may hold local saves.";
+const BOTH_PREFIXES: &str = "Move stopped. Both libraries already have a Proton save path for this game. Either may hold local saves. Nothing was merged.";
+const PREFIX_UNKNOWN: &str = "Move stopped. Could not verify this game's Proton save paths. Check both library drives and try again.";
 const MOVE_CANCELLED: &str = "Operation cancelled.";
 
 fn prefix_exists(apps: &std::fs::File, relative: &str) -> Result<bool, &'static str> {
