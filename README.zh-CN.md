@@ -10,7 +10,7 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式。目标是从开机、登录、选游戏到游玩、呼出快捷菜单和休眠恢复，日常只用 Aurora。主界面使用 Rust 和 egui，游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-19 21:39（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-20 04:05（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 **《VVVVVV》、《TUNIC》以及经授权官方 Steam 交接的《讨鬼传 2》均已在奥丁 3 无 Gamescope 原生 Sway Vulkan 120 Hz 内屏全屏运行。** 首轮 17 项实体屏失败已全部清零（17/17 通过）。在完整端到端回归验收完成前仍建议保留原有启动入口。
 
@@ -37,6 +37,8 @@
 **12 月 19 日收尾**　[`a4fc1a34` 的正式 ARM64 验证](https://github.com/54pkp/Aurora-ARM64/actions/runs/50478438626)已逐名通过成就通知与独立成就列表快照的回归，仅新增测试，未更新掌机。实体机上，《VVVVVV》从标题正常退出后，原 Aurora 会话自动回前台；历史请求注意标记的失败变体未触发。目标窗抓帧和同名诱饵拒绝在 ARM64 私域通过，不等于实体座席。详见[交接与剩余条件](docs/odin3-2026-12-19-handoff.zh-CN.md)。
 
 **Aurora v3.1 · 12 月 19 日 21:39（北京时间）**　[第一批](https://github.com/54pkp/Aurora-ARM64/actions/runs/50488072039)在 ARM64 上通过了 Guide 组合键、Decky 重连与窗口恢复测试。[第二、三批合并构建](https://github.com/54pkp/Aurora-ARM64/actions/runs/50489203561)也已通过 CI，包含 Sway 启动重试、讨论区导航和媒体分页修复，等待掌机验证。
+
+**12 月 20 日增量 · 04:05（北京时间）**　[`315172ef`](https://github.com/54pkp/Aurora-ARM64/commit/315172ef21fd317361c22dd916fcc353b65ac95a) 把排行榜下载失败与合法空榜、空页分开：失败不再清空上次有效总数，也不会发出可用的条目句柄。[`20d85eb6`](https://github.com/54pkp/Aurora-ARM64/commit/20d85eb681f0e88de9212a8d5bcbbe0412339462) 修正 Steam 皮肤下详情页窄宽内联元数据的 clamp 边界和属性左轨在紧凑缩放下的命中高度，并移除 Steam QAM 的专用关闭叉号，AuroraDefault 保留原关闭入口。Windows 本地与 ARM64 具名回归、aarch64 check、i18n 及 33 项 Python 守卫通过。未部署掌机，真实 Steam、实体屏与实体按键验收仍未完成。
 
 <!-- odin3-progress:begin -->
 
