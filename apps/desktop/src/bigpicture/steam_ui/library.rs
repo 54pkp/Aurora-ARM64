@@ -18,7 +18,7 @@
 //!   `Y` opens inline Search + OSK, `☰` (`f.start`) cycles `LibrarySortMode`.
 //! - Two-pass `2:3` vertical cover grid (`5–6` cols @ `1280px` logical width, `2px` radius,
 //!   `1.04x` focus zoom + 4-stage `.FocusRing` + sheen + minimal `16px` pure-vector
-//!   bottom-right badges). **ZERO `Shape::Text` inside any game capsule rect.**
+//!   bottom-right badges). No text over painted cover art; an empty poster shows its title.
 
 use egui::epaint::Shadow;
 use egui::text::{LayoutJob, TextFormat};
@@ -1052,7 +1052,7 @@ fn draw_capsule_grid(
         bp.focus.moved = true;
     }
 
-    // Pass 1: Paint ALL unfocused `2:3` capsules first (ZERO Shape::Text inside capsule rect!).
+    // Pass 1: Paint ALL unfocused `2:3` capsules first.
     let mut focused_entry: Option<usize> = None;
     for (entry_idx, &(item_idx, rect, ref hit)) in visible_cells.iter().enumerate() {
         if hit.focused {
@@ -1117,11 +1117,34 @@ fn paint_game_capsule(
     let cap_u = art::capsule(item.app_id);
     let header_u = art::header(item.app_id);
     let urls = [cap_u.as_str(), header_u.as_str()];
-    primitives::sp_capsule_card(ui, rect, &urls, hit, style, s)
+    primitives::sp_capsule_card_with_placeholder(ui, rect, &urls, hit, style, s, |p, shown| {
+        paint_missing_game_title(p, shown, &item.title, s);
+    })
 }
 
-/// Paint minimal `16px` bottom-right status badges using 100% pure vector geometry
-/// (strictly ZERO `Shape::Text` shapes inside any game capsule rect!).
+fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32) {
+    if title.trim().is_empty() || !shown.is_positive() {
+        return;
+    }
+    let s = primitives::sanitize_scale(scale);
+    let inset = (12.0 * s).min(shown.width() * 0.12);
+    let area = shown.shrink(inset);
+    let clip = p.clip_rect().intersect(area);
+    if !clip.is_positive() {
+        return;
+    }
+    let ink = SpPalette::HIGH_EMPHASIS;
+    let mut job = LayoutJob::simple(title.to_owned(), w::font_bold(18.0 * s), ink, area.width());
+    job.wrap.max_rows = 2;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    job.halign = egui::Align::Center;
+    let galley = p.layout_job(job);
+    let pos = pos2(area.center().x, area.center().y - 0.5 * galley.size().y);
+    p.with_clip_rect(clip).galley(pos, galley, ink);
+}
+
+/// Paint minimal `16px` bottom-right status badges using 100% pure vector geometry.
 fn paint_capsule_vector_badges(p: &Painter, shown: Rect, item: &LibraryCapsuleItem, s: f32) {
     if !primitives::rect_is_finite(shown) {
         return;
@@ -2146,6 +2169,156 @@ mod tests {
         flat.into_iter().cloned().collect()
     }
 
+
+    #[derive(Clone, Copy)]
+    enum FixtureArt { Ready, Missing, PendingThenReady }
+
+    struct LibraryFixtureCovers {
+        textures: std::collections::HashMap<String, FixtureArt>,
+        texture: egui::load::SizedTexture,
+        waiting_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl egui::load::TextureLoader for LibraryFixtureCovers {
+        fn id(&self) -> &str { "aurora_library_cover_fixture" }
+
+        fn load(
+            &self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: egui::load::SizeHint,
+        ) -> egui::load::TextureLoadResult {
+            use egui::load::{LoadError, TexturePoll};
+            use std::sync::atomic::Ordering;
+            let url = w::parse_sized(uri).map_or(uri, |(url, ..)| url);
+            match self.textures.get(url).copied() {
+                Some(FixtureArt::PendingThenReady) if !self.waiting_ready.load(Ordering::Relaxed) => {
+                    Ok(TexturePoll::Pending { size: None })
+                }
+                Some(FixtureArt::Ready | FixtureArt::PendingThenReady) => {
+                    Ok(TexturePoll::Ready { texture: self.texture.clone() })
+                }
+                Some(FixtureArt::Missing) => Err(LoadError::Loading("HTTP 404 fixture".into())),
+                None => Err(LoadError::NotSupported),
+            }
+        }
+
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    fn install_fixture_covers(
+        ctx: &egui::Context, cards: &[(AppId, FixtureArt, FixtureArt)],
+    ) -> (egui::TextureHandle, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let texture = ctx.load_texture(
+            "Library anonymous cover fixture",
+            egui::ColorImage::filled([2, 3], Color32::from_rgb(115, 82, 42)),
+            egui::TextureOptions::LINEAR,
+        );
+        let waiting_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let textures = cards.iter().flat_map(|&(app, cover, alternate)| [
+            (art::capsule(app), cover), (art::header(app), alternate),
+        ]).collect();
+        ctx.add_texture_loader(std::sync::Arc::new(LibraryFixtureCovers {
+            textures, texture: egui::load::SizedTexture::from_handle(&texture), waiting_ready: waiting_ready.clone(),
+        }));
+        (texture, waiting_ready)
+    }
+
+    #[test]
+    fn steam_library_missing_cover_names_disappear_when_art_paints_and_second_card_refocuses() {
+        use super::super::super::{Page, Tab};
+        use std::sync::atomic::Ordering;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = screen;
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::AllGames);
+        let alpha = 4_171_231;
+        let beta = 4_171_232;
+        let ready = 4_171_233;
+        let alternate = 4_171_234;
+        let long = 4_171_235;
+        let titles = ["First Anonymous Game", "Second Anonymous Game", "Visible Cover", "Header Cover"];
+        let long_title = format!("Long title: {}", "WWWW".repeat(48));
+        model.games = [alpha, beta, ready, alternate, long].into_iter().enumerate().map(|(idx, app_id)| {
+            LibraryCapsuleItem {
+                app_id, focus_id: Id::unique(("bp-lib", app_id)),
+                title: titles.get(idx).map_or_else(|| long_title.clone(), |title| (*title).to_owned()),
+                installed: false, update_pending: false, running: false, soundtrack: false,
+                deck_badge: CapsuleDeckBadge::None,
+            }
+        }).collect();
+        let (texture, waiting) = install_fixture_covers(&ctx, &[
+            (alpha, FixtureArt::Missing, FixtureArt::Missing),
+            (beta, FixtureArt::PendingThenReady, FixtureArt::Ready),
+            (ready, FixtureArt::Ready, FixtureArt::Missing),
+            (alternate, FixtureArt::Missing, FixtureArt::Ready),
+            (long, FixtureArt::Missing, FixtureArt::Missing),
+        ]);
+        let metrics = compute_library_grid_metrics(view, 1.0);
+        let left = view.left() + metrics.gutter;
+        let top = 128.0;
+        let width = view.width() - 2.0 * metrics.gutter;
+        let card = |idx: usize| Rect::from_min_size(
+            pos2(left + (idx % metrics.cols) as f32 * (metrics.card_w + metrics.gap),
+                top + (idx / metrics.cols) as f32 * (metrics.card_h + metrics.gap)),
+            vec2(metrics.card_w, metrics.card_h),
+        );
+        let frame = |bp: &mut BigPicture, dir: Option<Dir>, activate: bool| {
+            let mut action = None;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, dir, activate);
+                let (_, next) = draw_capsule_grid(bp, ui, left, top, width, view,
+                    &base_draw_input(view, &theme), &metrics, &model, 1.0);
+                action = next;
+            });
+            output.textures_delta.clear();
+            (flatten_clipped_shapes(&output.shapes), action)
+        };
+        let named = |shapes: &[Shape], title: &str, idx| {
+            shapes.iter().any(|shape| matches!(shape, Shape::Text(t)
+                if t.galley.text() == title && card(idx).contains(t.pos)
+                    && (t.pos.x - card(idx).center().x).abs() < 0.01))
+        };
+        let covered = |shapes: &[Shape], idx| {
+            shapes.iter().any(|shape| shape.texture_id() == texture.id()
+                && shape.visual_bounding_rect().intersects(card(idx)))
+        };
+
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Library;
+        bp.stack.clear();
+        bp.focus.current = Some(model.games[0].focus_id);
+        let (initial, _) = frame(&mut bp, None, false);
+        assert!(named(&initial, titles[0], 0) && named(&initial, titles[1], 1));
+        assert!(!covered(&initial, 0) && !covered(&initial, 1), "pending must not fetch the header early");
+        assert!(covered(&initial, 2) && covered(&initial, 3));
+        assert!(!named(&initial, titles[2], 2) && !named(&initial, titles[3], 3));
+        assert!(initial.iter().any(|shape| matches!(shape, Shape::Text(t)
+            if card(4).contains(t.pos) && t.galley.elided && t.galley.rows.len() <= 2
+                && card(4).contains(t.galley.rect.translate(t.pos.to_vec2()).min)
+                && card(4).contains(t.galley.rect.translate(t.pos.to_vec2()).max))));
+
+        let (second_frame, _) = frame(&mut bp, Some(Dir::Right), false);
+        assert_eq!(bp.focus.current, Some(model.games[1].focus_id));
+        assert!(named(&second_frame, titles[1], 1));
+        let (_, action) = frame(&mut bp, None, true);
+        assert!(matches!(action, Some(LibraryAction::OpenGame(id)) if id == beta));
+        // The existing host maps that typed action to this navigation entry.
+        bp.open(Page::Game(beta), 2.0);
+        assert_eq!(bp.page(), Page::Game(beta));
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Library));
+        assert_eq!(bp.focus.current, Some(model.games[1].focus_id));
+        let (returned, _) = frame(&mut bp, None, false);
+        assert!(named(&returned, titles[1], 1));
+
+        waiting.store(true, Ordering::Relaxed);
+        let (loaded, _) = frame(&mut bp, None, false);
+        assert!(covered(&loaded, 1));
+        assert!(!named(&loaded, titles[1], 1) && named(&loaded, titles[0], 0));
+        assert_eq!(bp.focus.current, Some(model.games[1].focus_id));
+    }
+
     fn sample_games() -> Vec<LibraryCapsuleItem> {
         vec![
             LibraryCapsuleItem {
@@ -2348,6 +2521,9 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let theme = Theme::default();
         let model = sample_model(LibraryTab::AllGames);
+        let cards = model.games.iter().map(|item| (item.app_id, FixtureArt::Ready, FixtureArt::Missing))
+            .collect::<Vec<_>>();
+        let (_covers, _) = install_fixture_covers(&ctx, &cards);
         let mut bp = BigPicture::default();
         bp.focus.current = Some(model.games[0].focus_id);
 
@@ -2629,6 +2805,7 @@ mod tests {
             soundtrack: true,
             deck_badge: CapsuleDeckBadge::None,
         }];
+        let (_ost_cover, _) = install_fixture_covers(&ctx, &[(990001, FixtureArt::Ready, FixtureArt::Missing)]);
         let mut bp_ost = BigPicture::default();
         let mut out_ost = ctx.run_ui(
             egui::RawInput {
