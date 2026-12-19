@@ -1554,21 +1554,95 @@ mod initial_connect_retry_tests {
 
 async fn connect_any() -> Result<(Connection, net::connection::Events), Error> {
     let servers = net::directory::websocket_servers().await?;
-    let mut last = None;
-    for server in servers.iter().take(4) {
-        match tokio::time::timeout(Duration::from_secs(10), Connection::connect(server)).await {
+    first_cm(&servers, Duration::from_secs(1), Connection::connect).await.map_err(Into::into)
+}
+
+// Race only the transport handshake. Login starts once, after the remaining
+// futures have been dropped. Cancellation also drops every in-flight dial.
+async fn first_cm<'a, T, F>(
+    servers: &'a [String],
+    stagger: Duration,
+    dial: impl Fn(&'a str) -> F,
+) -> Result<T, net::Error>
+where
+    F: std::future::Future<Output = Result<T, net::Error>>,
+{
+    use futures_util::{stream::FuturesUnordered, StreamExt};
+    let mut pending = FuturesUnordered::new();
+    let mut servers = servers.iter().take(4);
+    let mut last = net::Error::NoServers;
+    loop {
+        if let Some(server) = servers.next() {
+            pending.push(tokio::time::timeout(Duration::from_secs(10), dial(server)));
+        }
+        let result = if servers.len() == 0 {
+            pending.next().await
+        } else {
+            tokio::select! {
+                biased;
+                result = pending.next() => result,
+                _ = tokio::time::sleep(stagger) => continue,
+            }
+        };
+        let Some(result) = result else { return Err(last) };
+        match result {
             Ok(Ok(c)) => return Ok(c),
             Ok(Err(e)) => {
                 tracing::warn!("CM connection attempt failed");
-                last = Some(e);
+                last = e;
             }
             Err(_) => {
                 tracing::warn!("CM connection attempt timed out");
-                last = Some(net::Error::Timeout);
+                last = net::Error::Timeout;
             }
         }
     }
-    Err(last.unwrap_or(net::Error::NoServers).into())
+}
+
+#[cfg(test)]
+mod cm_stagger_tests {
+    use super::first_cm;
+    use std::{cell::Cell, time::Duration};
+
+    #[tokio::test]
+    async fn two_stalled_handshakes_do_not_block_the_third() {
+        let servers = ["a", "b", "c", "d"].map(String::from);
+        let calls = Cell::new(0);
+        let active = Cell::new(0);
+        struct Guard<'a>(&'a Cell<usize>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) { self.0.set(self.0.get() - 1); }
+        }
+        let race = first_cm(&servers, Duration::from_millis(5), |name| {
+            calls.set(calls.get() + 1);
+            let active = &active;
+            async move {
+                active.set(active.get() + 1);
+                let _guard = Guard(active);
+                if name != "c" { std::future::pending::<()>().await; }
+                Ok(name)
+            }
+        });
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), race).await.unwrap().unwrap(), "c");
+        assert_eq!((calls.get(), active.get()), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn fast_success_stops_and_immediate_failures_keep_four_attempt_limit() {
+        let servers = ["a", "b", "c", "d", "e"].map(String::from);
+        for success in [true, false] {
+            let calls = Cell::new(0);
+            let race = first_cm(&servers, Duration::from_secs(10), |_| {
+                calls.set(calls.get() + 1);
+                std::future::ready(if success { Ok(()) } else { Err(net::Error::Timeout) })
+            });
+            let result = tokio::time::timeout(Duration::from_secs(2), race).await.unwrap();
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(calls.get(), if success { 1 } else { 4 });
+        }
+        assert!(matches!(first_cm::<(), _>(&[], Duration::ZERO, |_| std::future::pending()).await,
+                         Err(net::Error::NoServers)));
+    }
 }
 
 /// Returns `Ok(reason)` once a logged-in session ends, `Err` if login failed.
