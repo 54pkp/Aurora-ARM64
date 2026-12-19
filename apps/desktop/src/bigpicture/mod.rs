@@ -3152,7 +3152,7 @@ impl BigPicture {
         self.header_bg_opacity = DEFAULT_HEADER_BG_OPACITY;
         let pin_policy_before = self.pin_controller.as_ref().map(|c| c.policy());
         let height = screens::draw(self, &mut content, &mut f, pos);
-        overlay_blocks_bg |= settings::skin_dropdown_open(self);
+        overlay_blocks_bg |= settings::settings_dropdown_visible(self);
         if self.pin_controller.as_ref().map(|c| c.policy()) != pin_policy_before {
             self.persist_pin_controller();
         }
@@ -3383,12 +3383,16 @@ impl BigPicture {
             }
         } else {
             let mut hint_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
-            if settings::skin_dropdown_open(self) {
-                let pad_mode = self.effective_pad_mode(f.app.prefs.bigpicture_hints);
-                steam_ui::chrome::draw_footer_items(
-                    self, &mut hint_ui, s, screen, pad_mode, now, &[(Press::B, t!("Cancel").into())],
-                );
-                settings::draw_skin_dropdown(self, ui, &mut f, drawer_screen, &skin_dropdown_frame);
+            let hints = f.app.prefs.bigpicture_hints;
+            if settings::draw_settings_dropdown(
+                self, ui, &mut f, drawer_screen, &skin_dropdown_frame,
+                |bp| {
+                    let pad_mode = bp.effective_pad_mode(hints);
+                    steam_ui::chrome::draw_footer_items(
+                        bp, &mut hint_ui, s, screen, pad_mode, now, &[(Press::B, t!("Cancel").into())],
+                    );
+                },
+            ) {
                 self.sync_skin_with_ctx(&ctx);
             } else if view_layout_live && !drawer_open && !conflict_open && !activate_open && !pin_open {
                 let pad_mode = self.effective_pad_mode(f.app.prefs.bigpicture_hints);

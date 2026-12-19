@@ -7104,6 +7104,32 @@ fn settings_dropdown_open(bp: &BigPicture) -> bool {
         || bp.settings.osk_theme_dropdown.is_open()
 }
 
+enum VisibleSettingsDropdown {
+    Skin,
+    KeyboardPosition,
+    KeyboardTheme,
+}
+
+fn visible_settings_dropdown(bp: &BigPicture) -> Option<VisibleSettingsDropdown> {
+    if skin_dropdown_open(bp) {
+        return Some(VisibleSettingsDropdown::Skin);
+    }
+    if !osk_position_dropdown_root(bp) {
+        return None;
+    }
+    if bp.settings.osk_position_dropdown.is_open() {
+        Some(VisibleSettingsDropdown::KeyboardPosition)
+    } else if bp.settings.osk_theme_dropdown.is_open() {
+        Some(VisibleSettingsDropdown::KeyboardTheme)
+    } else {
+        None
+    }
+}
+
+pub(super) fn settings_dropdown_visible(bp: &BigPicture) -> bool {
+    visible_settings_dropdown(bp).is_some()
+}
+
 fn settings_dropdown_closed_this_frame(bp: &BigPicture, ctx: &egui::Context) -> bool {
     bp.settings.skin_dropdown.closed_this_frame(ctx)
         || bp.settings.osk_position_dropdown.closed_this_frame(ctx)
@@ -7247,14 +7273,34 @@ fn resolve_osk_theme_dropdown(
     }
 }
 
-pub(super) fn draw_skin_dropdown(
+pub(super) fn draw_settings_dropdown(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SkinDropdownFrame,
-) {
-    resolve_skin_dropdown(bp, ui, screen, f.s, input, |bp, ctx, delta| {
-        apply_interface_skin_step(bp, f, ctx, delta);
-    });
-    resolve_osk_position_dropdown(bp, ui, screen, f.s, input, persist_osk_prefs);
-    resolve_osk_theme_dropdown(bp, ui, screen, f.s, input, persist_osk_prefs);
+    draw_cancel_footer: impl FnOnce(&mut BigPicture),
+) -> bool {
+    draw_settings_dropdown_host(
+        bp, ui, screen, f.s, input, draw_cancel_footer,
+        |bp, ctx, delta| apply_interface_skin_step(bp, f, ctx, delta),
+        persist_osk_prefs,
+    )
+}
+
+/// Share the actual full-screen presentation gate with the isolated test
+/// host. Only side effects and footer ownership are supplied by the caller.
+#[allow(clippy::too_many_arguments)]
+fn draw_settings_dropdown_host(
+    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame,
+    draw_cancel_footer: impl FnOnce(&mut BigPicture),
+    apply_skin: impl FnOnce(&mut BigPicture, &egui::Context, i32),
+    save_osk: impl FnOnce(&OskPreferences),
+) -> bool {
+    let Some(picker) = visible_settings_dropdown(bp) else { return false };
+    draw_cancel_footer(bp);
+    match picker {
+        VisibleSettingsDropdown::Skin => resolve_skin_dropdown(bp, ui, screen, scale, input, apply_skin),
+        VisibleSettingsDropdown::KeyboardPosition => resolve_osk_position_dropdown(bp, ui, screen, scale, input, save_osk),
+        VisibleSettingsDropdown::KeyboardTheme => resolve_osk_theme_dropdown(bp, ui, screen, scale, input, save_osk),
+    }
+    true
 }
 
 /// Only the visible active Themes layer consumes Back. The existing
@@ -9322,6 +9368,156 @@ mod tests {
             },
         );
         frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn m5_settings_picker_host_paints_all_three_lists_and_routes_real_keyboard_frames() {
+        use super::super::{Press, steam_skin::SpPalette};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Case { Position, Theme, Skin }
+
+        fn visible_label(shape: &egui::Shape, clip: Rect, row: Rect, label: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.job.text == label
+                    && !t.galley.elided && clip.intersect(row).contains(t.pos),
+                egui::Shape::Vec(parts) => parts.iter().any(|part| visible_label(part, clip, row, label)),
+                _ => false,
+            }
+        }
+
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let modal_screen = Rect::from_min_max(viewport.min, pos2(viewport.right(), 680.0));
+        let lang = i18n::language();
+        let token = SpPalette::MODAL_SCRIM_40;
+        let scrim = egui::Color32::from_rgba_unmultiplied(token.r(), token.g(), token.b(), token.a());
+        for case in [Case::Position, Case::Theme, Case::Skin] {
+            let ctx = egui::Context::default();
+            let mut bp = match case {
+                Case::Position | Case::Theme => virtual_position_host(&ctx, OskPositionMode::DockBottom),
+                Case::Skin => virtual_skin_host(&ctx),
+            };
+            set_osk_position(&mut bp.settings, &ctx, OskPositionMode::DockBottom, |_| {});
+            let (root, title, choices, from, to, direction) = match case {
+                Case::Position => (
+                    osk_position_dropdown::root_focus_id(), t!("Keyboard position"),
+                    OskPositionMode::ALL.map(|item| item.display_name(lang)).to_vec(), 1, 2, egui::Key::ArrowDown,
+                ),
+                Case::Theme => (
+                    osk_position_dropdown::theme_root_focus_id(), t!("Keyboard theme"),
+                    OskThemePreset::ALL.map(|item| item.display_name(lang)).to_vec(), 0, 1, egui::Key::ArrowDown,
+                ),
+                Case::Skin => (
+                    skin_dropdown::root_focus_id(), bi("Interface Skin", "界面皮肤"),
+                    vec![t!("Aurora Default"), t!("Steam Game Mode")], 1, 0, egui::Key::ArrowUp,
+                ),
+            };
+
+            let mut osk_writes = Vec::new();
+            let mut skin_writes = Vec::new();
+            let mut frame = |bp: &mut BigPicture, key: Option<egui::Key>, open: bool, visible: bool| {
+                let mut footer = false;
+                let events = key.into_iter().flat_map(|key| [true, false].map(|pressed| egui::Event::Key {
+                    key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+                })).collect();
+                let mut out = ctx.run_ui(
+                    egui::RawInput { focused: true, screen_rect: Some(viewport), events, ..Default::default() },
+                    |ui| {
+                        let mut presses = bp.drain_pad_and_keys(&ctx, false);
+                        let input = capture_skin_dropdown(bp, &ctx, &mut presses, true, super::super::handoff::focused(&ctx));
+                        if open {
+                            assert!(!input.blocks_background);
+                            assert!(presses.iter().any(|&(p, keyboard)| p == Press::A && keyboard));
+                            let rect = Rect::from_min_size(pos2(420.0, 125.0), vec2(450.0, 56.0));
+                            bp.focus.current = Some(root);
+                            bp.focus.begin(ui, None, true);
+                            let hit = bp.focus.item(ui, root, rect, modal_screen, Place::Bar);
+                            let opened = match case {
+                                Case::Position => try_open_osk_position_row(bp, &ctx, osk_position_dropdown::ROW_KEY, true, hit.activated),
+                                Case::Theme => try_open_osk_theme_row(bp, &ctx, osk_position_dropdown::THEME_ROW_KEY, true, hit.activated),
+                                Case::Skin => try_open_skin_row(bp, &ctx, INTERFACE_SKIN, true, hit.activated),
+                            };
+                            assert!(opened && settings_dropdown_visible(bp), "{case:?}: picker owns opening frame");
+                        } else {
+                            assert!(input.blocks_background && presses.is_empty(), "{case:?}: no keys leak");
+                        }
+                        assert_eq!(
+                            draw_settings_dropdown_host(
+                                bp, ui, modal_screen, 0.85, &input,
+                                |_| footer = true,
+                                |bp, ctx, delta| {
+                                    step_interface_skin(ctx, &mut bp.settings, delta, |ctx, store, skin| {
+                                        skin_writes.push(skin);
+                                        apply_live_skin_with_path(ctx, store, skin, None);
+                                    });
+                                },
+                                |prefs| osk_writes.push(prefs.clone()),
+                            ),
+                            visible, "{case:?}: foreground host ownership"
+                        );
+                    },
+                );
+                assert_eq!(footer, visible);
+                out.textures_delta.clear();
+                out
+            };
+
+            let selected_rect = |out: &egui::FullOutput, focused| {
+                let mut focus_rect = None;
+                for (i, label) in choices.iter().enumerate() {
+                    let id = Id::unique(("sp-dropdown-opt", title, i));
+                    let r = ctx.read_response(id).expect("actual picker option Response").interact_rect;
+                    assert!(r.is_positive() && modal_screen.contains_rect(r), "{case:?}: visible option {label}");
+                    assert!(out.shapes.iter().any(|s| visible_label(&s.shape, s.clip_rect, r, label)),
+                        "{case:?}: clipped label {label} must really be painted");
+                    if i == focused {
+                        focus_rect = Some(r);
+                    }
+                }
+                let r = focus_rect.unwrap();
+                assert!(out.shapes.iter().any(|s| s.clip_rect.contains_rect(r)
+                    && matches!(&s.shape, egui::Shape::Rect(rs)
+                        if rs.rect == r && rs.fill == SpPalette::FOCUS_BG)),
+                    "{case:?}: focused option must have a visible highlight");
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(rs)
+                    if rs.rect == modal_screen && rs.fill == scrim)),
+                    "{case:?}: the modal paints a scrim and real text, not only a dim background");
+            };
+
+            frame(&mut bp, Some(egui::Key::Enter), true, true);
+            selected_rect(&frame(&mut bp, None, false, true), from);
+            selected_rect(&frame(&mut bp, Some(direction), false, true), to);
+            let dismissed = frame(&mut bp, Some(egui::Key::Escape), false, false);
+            assert!(dismissed.shapes.iter().all(|s| !matches!(&s.shape, egui::Shape::Rect(rs)
+                if rs.rect == modal_screen && rs.fill == scrim)));
+            assert!(!settings_dropdown_visible(&bp));
+            assert_eq!(bp.page(), Page::Settings);
+            assert_eq!(bp.focus.current, Some(root));
+            assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockBottom);
+            assert_eq!(bp.settings.osk_prefs.theme, OskThemePreset::SteamDeckDefault);
+            assert_eq!(current_active_skin(&ctx, &mut bp.settings), ActiveSkin::SteamGameMode);
+
+            frame(&mut bp, Some(egui::Key::Enter), true, true);
+            selected_rect(&frame(&mut bp, None, false, true), from);
+            frame(&mut bp, Some(direction), false, true);
+            frame(&mut bp, Some(egui::Key::Enter), false, true);
+            assert!(!settings_dropdown_visible(&bp));
+            assert_eq!(bp.focus.current, Some(root));
+            match case {
+                Case::Position => {
+                    assert!(skin_writes.is_empty() && osk_writes.len() == 1);
+                    assert_eq!(osk_writes[0].position, OskPositionMode::DockTop);
+                }
+                Case::Theme => {
+                    assert!(skin_writes.is_empty() && osk_writes.len() == 1);
+                    assert_eq!(osk_writes[0].theme, OskThemePreset::NightShift);
+                }
+                Case::Skin => {
+                    assert!(osk_writes.is_empty());
+                    assert_eq!(skin_writes, [ActiveSkin::AuroraDefault]);
+                }
+            }
+        }
     }
 
     #[test]
