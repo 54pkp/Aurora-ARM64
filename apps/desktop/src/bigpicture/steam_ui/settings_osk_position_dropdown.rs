@@ -568,13 +568,26 @@ pub(super) mod tests {
         }
     }
 
-    pub(in crate::bigpicture::settings) fn next_painted_q(ctx: &egui::Context, preset: OskThemePreset) -> egui::Color32 {
-        let mut osk = OskState::default();
+    fn keyboard_area_id() -> Id {
+        Id::unique("bp-osk-overlay")
+    }
+
+    fn q_key_id() -> Id {
+        Id::unique(("bp-osk-k", 1usize, 1usize))
+    }
+
+    fn keyboard_screen() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))
+    }
+
+    fn real_keyboard_frame(ctx: &egui::Context, osk: &mut OskState) -> egui::FullOutput {
+        let full = keyboard_screen();
+        // This is the existing no-grow path: Response rect and painter rect
+        // have the same geometry, without simulating key motion or input.
         osk.instant_menus = true;
         osk.nav_sounds = false;
         osk.hover_haptics = false;
-        let full = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
-        let mut out = ctx.run_ui(
+        ctx.run_ui(
             egui::RawInput {
                 focused: true,
                 screen_rect: Some(full),
@@ -583,49 +596,96 @@ pub(super) mod tests {
             },
             |ui| {
                 assert!(
-                    draw_overlay(
-                        &mut osk,
-                        ui,
-                        &Theme::default(),
-                        0.85,
-                        full,
-                        2.0,
-                        "Search",
-                        OskInput::default(),
-                    )
-                    .is_empty()
-                )
+                    draw_overlay(osk, ui, &Theme::default(), 0.85, full, 2.0, "Search", OskInput::default())
+                        .is_empty()
+                );
             },
+        )
+    }
+
+    fn q_response(ctx: &egui::Context) -> (egui::Response, Rect) {
+        let response = ctx.read_response(q_key_id()).expect("real Q Response from the OSK");
+        assert_eq!(
+            response.layer_id,
+            egui::LayerId::new(egui::Order::Foreground, keyboard_area_id()),
+            "Q must belong to the real OSK layer"
         );
-        let bounds = osk
-            .rendered_key_bounds()
-            .expect("real overlay registered keys");
-        assert_eq!(osk.theme_preset, preset);
-        // Match the production character Q key's actual Response rectangle,
-        // not any similarly colored shell/background shape.
-        let cap = ctx
-            .read_response(Id::unique(("bp-osk-k", 1usize, 1usize)))
-            .expect("actual Q key")
-            .rect;
-        assert!(cap.is_positive() && bounds.contains_rect(cap));
-        fn key_fill(shape: &egui::Shape, target: Rect) -> Option<egui::Color32> {
+        let key = ctx
+            .layer_transform_to_global(response.layer_id)
+            .map_or(response.rect, |transform| transform * response.rect);
+        assert!(key.is_positive() && keyboard_screen().contains_rect(key));
+        (response, key)
+    }
+
+    fn painted_q_fills(out: &egui::FullOutput, key: Rect) -> Vec<egui::Color32> {
+        fn exact_key_fill(shape: &egui::Shape, key: Rect, fills: &mut Vec<egui::Color32>) {
             match shape {
-                egui::Shape::Rect(r)
-                    if r.rect == target && r.fill != egui::Color32::TRANSPARENT =>
-                {
-                    Some(r.fill)
+                egui::Shape::Rect(r) if r.rect == key && r.fill != egui::Color32::TRANSPARENT => {
+                    fills.push(r.fill);
                 }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| key_fill(shape, target)),
-                _ => None,
+                egui::Shape::Vec(items) => {
+                    for shape in items {
+                        exact_key_fill(shape, key, fills);
+                    }
+                }
+                _ => {}
             }
         }
-        let fill = out
-            .shapes
-            .iter()
-            .find_map(|shape| key_fill(&shape.shape, cap))
-            .expect("painted Q key fill");
+        let mut fills = Vec::new();
+        for shape in &out.shapes {
+            if shape.clip_rect.contains_rect(key) {
+                exact_key_fill(&shape.shape, key, &mut fills);
+            }
+        }
+        fills
+    }
+
+    pub(in crate::bigpicture::settings) fn warm_keyboard_area_once(ctx: &egui::Context, preset: OskThemePreset) {
+        assert!(
+            egui::AreaState::load(ctx, keyboard_area_id()).is_none(),
+            "only a new Context needs the invisible sizing frame"
+        );
+        let mut osk = OskState::default();
+        let mut first = real_keyboard_frame(ctx, &mut osk);
+        assert_eq!(osk.theme_preset, preset, "preferences already sync in sizing");
+        let (response, q) = q_response(ctx);
+        let area = egui::AreaState::load(ctx, keyboard_area_id()).expect("egui saved the measured Area");
+        let fills = painted_q_fills(&first, q);
+        let shape_count = first.shapes.len();
+        first.textures_delta.clear();
+        assert!(area.size.is_some_and(|size| size.x > 0.0 && size.y > 0.0));
+        assert!(!area.interactable, "the cold sizing Area must be non-interactive: {area:?}");
+        assert!(
+            fills.is_empty(),
+            "sizing must not paint the Q cap: viewport={:?} layer={:?} response={:?} global={q:?} shapes={shape_count}",
+            ctx.viewport_id(), response.layer_id, response.rect,
+        );
+    }
+
+    pub(in crate::bigpicture::settings) fn next_painted_q(ctx: &egui::Context, preset: OskThemePreset) -> egui::Color32 {
+        let mut osk = OskState::default();
+        assert!(
+            egui::AreaState::load(ctx, keyboard_area_id()).and_then(|area| area.size).is_some(),
+            "a visible sample (including after commit) must not run another sizing frame"
+        );
+        let mut out = real_keyboard_frame(ctx, &mut osk);
+        let area = egui::AreaState::load(ctx, keyboard_area_id()).expect("visible keyboard Area");
+        let bounds = osk.rendered_key_bounds().expect("real overlay registered keys");
+        assert_eq!(osk.theme_preset, preset);
+        let (response, q) = q_response(ctx);
+        assert!(bounds.contains_rect(response.rect));
+        let fills = painted_q_fills(&out, q);
+        let shape_count = out.shapes.len();
+        let q_clips = out.shapes.iter().filter(|s| s.clip_rect.contains_rect(q)).count();
         out.textures_delta.clear();
-        fill
+        assert!(area.interactable, "sample must be the first visible, not a sizing pass: {area:?}");
+        assert_eq!(
+            fills.len(), 1,
+            "one painted Q fill: viewport={:?} layer={:?} response={:?} interact={:?} global={q:?} \
+             bounds={bounds:?} area={:?} shapes={shape_count} q_clip_shapes={q_clips} fills={fills:?}",
+            ctx.viewport_id(), response.layer_id, response.rect, response.interact_rect, area.rect(),
+        );
+        fills[0]
     }
 
     #[test]
@@ -639,6 +699,7 @@ pub(super) mod tests {
         let from = sink.prefs.theme;
         let target = OskThemePreset::HighContrast;
         assert!(index(target).abs_diff(index(from)) > 1);
+        warm_keyboard_area_once(&ctx, from);
         let previous_fill = next_painted_q(&ctx, from);
         assert_eq!(previous_fill, OskSkinColors::for_preset(from).key_idle);
 

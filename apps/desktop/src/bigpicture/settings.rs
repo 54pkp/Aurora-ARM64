@@ -9150,13 +9150,14 @@ mod tests {
     #[test]
     fn m5_osk_theme_host_selects_once_and_paints_next_real_keycap() {
         use super::super::{Press, steam_skin_osk::OskSkinColors};
-        use osk_position_dropdown::tests::next_painted_q;
+        use osk_position_dropdown::tests::{next_painted_q, warm_keyboard_area_once};
         let ctx = egui::Context::default();
         let mut bp = virtual_position_host(&ctx, OskPositionMode::DockTop);
         let from = OskThemePreset::SteamDeckDefault;
         let theme = OskThemePreset::HighContrast;
         set_osk_theme(&mut bp.settings, &ctx, from, |_| {});
         assert_ne!(step_osk_theme(from, 2), theme, "old arrow is still one step");
+        warm_keyboard_area_once(&ctx, from);
         assert_eq!(next_painted_q(&ctx, from), OskSkinColors::for_preset(from).key_idle);
         virtual_osk_theme_open(&ctx, &mut bp);
         let mut writes = Vec::new();
