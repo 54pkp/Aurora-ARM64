@@ -432,6 +432,47 @@ fn load_bindings_from_manifest(manifest_path: &str) -> Option<Bindings> {
     None
 }
 
+/// State of the supported revisioned InputLayout response path. A transport
+/// receipt is deliberately separate from what a later game poll observes.
+#[derive(Default)]
+pub(crate) struct RevisionedInputLayout {
+    known_revision: Option<u64>,
+    ack: Option<u64>,
+}
+
+impl RevisionedInputLayout {
+    pub(crate) fn request(&self) -> Request {
+        Request::InputLayout {
+            known_revision: self.known_revision,
+        }
+    }
+
+    pub(crate) fn accept_reply(&mut self, reply: Option<Reply>) -> bool {
+        match reply {
+            Some(Reply::InputLayout {
+                revision,
+                bindings,
+                source,
+            }) => {
+                let has = replace(&bindings, &source);
+                let mut s = st();
+                s.load_state = if has {
+                    LoadState::Loaded
+                } else {
+                    LoadState::Absent
+                };
+                drop(s);
+                LOAD_CV.notify_all();
+                self.known_revision = Some(revision);
+                self.ack = Some(revision);
+                true
+            }
+            Some(Reply::Ok) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Start the launch-scoped refresh worker. IPC and compilation stay off the
 /// game's input thread. A loaded layout and an empty layout both carry a revision.
 pub(crate) fn load() {
@@ -467,21 +508,12 @@ pub(crate) fn load() {
                 }
             }
             let mut guard = AbortGuard(false);
-            let mut known_revision = None;
-            let mut ack = None;
+            let mut layout = RevisionedInputLayout::default();
             loop {
-                match crate::ipc::request(Request::InputLayout { known_revision }) {
-                    Some(Reply::InputLayout { revision, bindings, source }) => {
-                        let has = replace(&bindings, &source);
-                        let mut s = st();
-                        s.load_state = if has { LoadState::Loaded } else { LoadState::Absent };
-                        drop(s);
-                        LOAD_CV.notify_all();
-                        known_revision = Some(revision);
-                        ack = Some(revision);
-                    }
-                    Some(Reply::Ok) => {}
-                    _ if known_revision.is_none() => {
+                let reply = crate::ipc::request(layout.request());
+                match layout.accept_reply(reply) {
+                    true => {}
+                    false if layout.known_revision.is_none() => {
                         // Older Aurora builds only answer the legacy request.
                         match crate::ipc::request(Request::InputConfig) {
                             Some(Reply::InputConfig { bindings, source }) => {
@@ -501,21 +533,20 @@ pub(crate) fn load() {
                             }
                         }
                     }
-                    _ => {
+                    false => {
                         // Stop keyboard/mouse output if the session disappeared.
                         replace("", "");
                         let mut s = st();
                         s.load_state = LoadState::TransientError;
                         drop(s);
                         LOAD_CV.notify_all();
-                        known_revision = None;
-                        ack = None;
+                        layout = RevisionedInputLayout::default();
                     }
                 }
-                if let Some(revision) = ack
+                if let Some(revision) = layout.ack
                     && matches!(crate::ipc::request(Request::InputLayoutApplied { revision }), Some(Reply::Ok))
                 {
-                    ack = None;
+                    layout.ack = None;
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
