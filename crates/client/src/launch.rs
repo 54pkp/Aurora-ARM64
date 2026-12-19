@@ -1090,30 +1090,49 @@ fn apply_device_emulation_and_face_layout(
     device_emulation::apply_for_launch(app_id, &policy, user_launch_options, cmd);
 }
 
-/// Pass Aurora's SDL3 controller mappings (`SDL_GAMECONTROLLERCONFIG`) and,
-/// when an external OS virtual Xbox 360 pad is translating non-Xbox controllers,
-/// suppress raw physical non-Xbox VID:PIDs in SDL games (`SDL_GAMECONTROLLER_IGNORE_DEVICES`)
-/// to prevent double input without any DLL injection.
+/// Other launch routes keep the original SDL defaults and filtering.
 fn apply_sdl_controller_env(cmd: &mut Command, ignore_translated_physical: bool) {
     let summary = crate::pads::connected_summary();
-    if !summary.sdl_mappings.is_empty() {
-        let mut lines: Vec<String> = std::env::var("SDL_GAMECONTROLLERCONFIG")
-            .ok()
+    apply_legacy_sdl_mapping_env(cmd, &summary.sdl_mappings, || std::env::var("SDL_GAMECONTROLLERCONFIG").ok());
+    apply_sdl_ignore_translated_devices(cmd, ignore_translated_physical, &summary.non_xbox_vid_pids);
+}
+
+fn apply_legacy_sdl_mapping_env(
+    cmd: &mut Command, mappings: &[String], inherited: impl FnOnce() -> Option<String>,
+) {
+    if !mappings.is_empty() {
+        let mut lines: Vec<String> = inherited()
             .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
             .unwrap_or_default();
-        for m in &summary.sdl_mappings {
+        for m in mappings {
             if !lines.iter().any(|existing| existing == m) {
                 lines.push(m.clone());
             }
         }
         cmd.env("SDL_GAMECONTROLLERCONFIG", lines.join("\n"));
     }
-    if ignore_translated_physical && !summary.non_xbox_vid_pids.is_empty() {
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn apply_odin_guest_sdl_controller_env(
+    cmd: &mut Command, opts: &UserOptions, ignore_translated_physical: bool,
+) {
+    let summary = crate::pads::connected_summary();
+    odin_binding::apply_guest_mapping_env(cmd, &opts.wrapper, &summary.sdl_mappings, |key| std::env::var_os(key));
+    apply_sdl_ignore_translated_devices(cmd, ignore_translated_physical, &summary.non_xbox_vid_pids);
+}
+
+/// Suppress raw physical non-Xbox VID:PIDs only when the existing launch
+/// path has an external virtual Xbox 360 pad translating them.
+fn apply_sdl_ignore_translated_devices(
+    cmd: &mut Command, ignore_translated_physical: bool, non_xbox_vid_pids: &[(u16, u16)],
+) {
+    if ignore_translated_physical && !non_xbox_vid_pids.is_empty() {
         let mut entries: Vec<String> = std::env::var("SDL_GAMECONTROLLER_IGNORE_DEVICES")
             .ok()
             .map(|s| s.split(',').map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
             .unwrap_or_default();
-        for (vid, pid) in &summary.non_xbox_vid_pids {
+        for (vid, pid) in non_xbox_vid_pids {
             let item = format!("0x{vid:04X}/0x{pid:04X}");
             if !entries.iter().any(|e| e.eq_ignore_ascii_case(&item)) {
                 entries.push(item);
@@ -1214,6 +1233,9 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     crate::odin_uri::attach(app.app_id, &mut cmd, &opts.wrapper)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    apply_odin_guest_sdl_controller_env(&mut cmd, &opts, ignore_physical_pads);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     apply_sdl_controller_env(&mut cmd, ignore_physical_pads);
     #[cfg(target_os = "linux")]
     if apply_vk_overlay_env(&mut cmd, overlay, overlay_on) {

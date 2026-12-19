@@ -49,6 +49,36 @@ pub(super) fn wrapper_sets(wrapper: &[String], key: &str) -> bool {
     wrapper.iter().any(|arg| arg.split_once('=').is_some_and(|(name, _)| name == key))
 }
 
+const SDL_MAPPING: &str = "SDL_GAMECONTROLLERCONFIG";
+const SDL_MAPPING_FILE: &str = "SDL_GAMECONTROLLERCONFIG_FILE";
+
+/// Called only by the ARM Aurora guest path, after launch options and
+/// command wrappers have been applied. Never read or modify the user's
+/// mapping file; its contents may include any controller.
+pub(super) fn apply_guest_mapping_env(
+    cmd: &mut std::process::Command,
+    wrapper: &[String],
+    mappings: &[String],
+    inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    if mappings.is_empty()
+        // Command tracks absence, set (including empty), and env_remove
+        // separately. Any recorded operation is an explicit choice.
+        || cmd.get_envs().any(|(key, _)| key == SDL_MAPPING || key == SDL_MAPPING_FILE)
+        || super::odin_wrapper::wrapper_declares_env(wrapper, &[SDL_MAPPING, SDL_MAPPING_FILE])
+        || inherited(SDL_MAPPING_FILE).is_some()
+    {
+        return;
+    }
+    let existing = inherited(SDL_MAPPING);
+    if existing.as_ref().is_some_and(|value| value.is_empty()) {
+        return;
+    }
+    if let Some(value) = merge(existing.unwrap_or_default().as_os_str(), mappings) {
+        cmd.env(SDL_MAPPING, value);
+    }
+}
+
 fn guid(line: &str) -> Option<String> {
     let mut fields = line.split(',');
     let id = fields.next()?;
@@ -246,6 +276,183 @@ mod tests {
     use Control::*;
 
     const LINE: &str = "03000000000000000000000000000000,Demo,a:b1,b:b0,x:b2,leftx:a0,guide:b8,platform:Linux,";
+
+    fn command_value<'a>(
+        cmd: &'a std::process::Command, key: &str,
+    ) -> Option<Option<&'a std::ffi::OsStr>> {
+        cmd.get_envs().find(|(name, _)| *name == key).map(|(_, value)| value)
+    }
+
+    #[test]
+    fn guest_mapping_respects_final_wrapped_explicit_value_empty_file_and_removal() {
+        use super::super::UserOptions;
+        use std::{ffi::OsStr, process::Command};
+        let mappings = [LINE.to_string()];
+        let explicit = LINE.replace("a:b1", "a:b8");
+        for (key, value) in [
+            (SDL_MAPPING, explicit.as_str()),
+            (SDL_MAPPING, ""),
+            (SDL_MAPPING_FILE, "/synthetic/not-opened.txt"),
+            (SDL_MAPPING_FILE, ""),
+        ] {
+            let raw = format!("{key}='{value}' /usr/bin/env -- LANG=fixture %command%");
+            let opts = UserOptions::parse(&raw);
+            let mut cmd = opts.wrap(Command::new("/inert/game"));
+            assert_eq!(command_value(&cmd, key), Some(Some(OsStr::new(value))));
+            apply_guest_mapping_env(&mut cmd, &opts.wrapper, &mappings, |_| panic!("explicit choice"));
+            assert_eq!(command_value(&cmd, key), Some(Some(OsStr::new(value))));
+            if key == SDL_MAPPING_FILE {
+                assert_eq!(command_value(&cmd, SDL_MAPPING), None, "FILE is the explicit provider");
+            }
+        }
+
+        for key in [SDL_MAPPING, SDL_MAPPING_FILE] {
+            let opts = UserOptions::parse("/usr/bin/env -- LANG=fixture %command%");
+            let mut base = Command::new("/inert/game");
+            base.env_remove(key).env("SDL_GAMECONTROLLER_IGNORE_DEVICES", "synthetic");
+            let mut cmd = opts.wrap(base);
+            assert_eq!(command_value(&cmd, key), Some(None));
+            apply_guest_mapping_env(&mut cmd, &opts.wrapper, &mappings, |_| panic!("explicit removal"));
+            assert_eq!(command_value(&cmd, key), Some(None));
+            assert_eq!(command_value(&cmd, "SDL_GAMECONTROLLER_IGNORE_DEVICES"), Some(Some(OsStr::new("synthetic"))));
+            if key == SDL_MAPPING_FILE {
+                assert_eq!(command_value(&cmd, SDL_MAPPING), None);
+            }
+        }
+
+        // Reproduce the old path using its actual post-wrap helper and a
+        // synthetic ambient value. No environment mutation or process spawn.
+        let opts = UserOptions::parse(&format!("{SDL_MAPPING}='{explicit}' %command%"));
+        let mut overwritten = opts.wrap(Command::new("/inert/game"));
+        super::super::apply_legacy_sdl_mapping_env(&mut overwritten, &mappings, || None);
+        assert_eq!(command_value(&overwritten, SDL_MAPPING), Some(Some(OsStr::new(LINE))));
+        assert_ne!(command_value(&overwritten, SDL_MAPPING), Some(Some(OsStr::new(&explicit))));
+        let mut removed = Command::new("/inert/game");
+        removed.env_remove(SDL_MAPPING);
+        let mut resurrected = UserOptions::default().wrap(removed);
+        super::super::apply_legacy_sdl_mapping_env(&mut resurrected, &mappings, || None);
+        assert_eq!(command_value(&resurrected, SDL_MAPPING), Some(Some(OsStr::new(LINE))));
+    }
+
+    #[test]
+    fn guest_mapping_keeps_defaults_through_the_existing_canonical_launch_wrappers() {
+        use super::super::{UserOptions, odin_wrapper};
+        use std::{ffi::{OsStr, OsString}, process::Command};
+        let mappings = [LINE.to_string()];
+        for (options, program) in [
+            ("armada-run %command%", "/usr/bin/armada-run"),
+            ("gamemoderun %command%", "/usr/bin/gamemoderun"),
+            ("odin3-npu-run %command%", "/usr/bin/odin3-npu-run"),
+            ("npu-run %command%", "/usr/bin/npu-run"),
+            ("lsfg-vk %command%", "/usr/bin/lsfg-vk"),
+            ("vela %command%", "/usr/bin/vela"),
+            ("vela-run %command%", "/usr/bin/vela-run"),
+            ("vela-launch %command%", "/usr/bin/vela-launch"),
+            ("mangohud --dlsym %command%", "/usr/bin/mangohud"),
+            ("GAME_FIXTURE=1 armada-run gamemoderun env -- LANG=fixture %command% SDL_GAMECONTROLLERCONFIG=game-argv", "/usr/bin/armada-run"),
+        ] {
+            let opts = odin_wrapper::check(UserOptions::parse(options), |_| true, || false)
+                .expect("the existing ARM policy must accept and canonicalize this wrapper");
+            let mut cmd = opts.wrap(Command::new("/inert/game"));
+            assert_eq!(cmd.get_program(), OsStr::new(program));
+            let argv: Vec<_> = cmd.get_args().map(OsStr::to_os_string).collect();
+            assert_eq!(command_value(&cmd, SDL_MAPPING), None);
+            apply_guest_mapping_env(&mut cmd, &opts.wrapper, &mappings, |_| None);
+            assert_eq!(command_value(&cmd, SDL_MAPPING), Some(Some(OsStr::new(LINE))), "{options}");
+            assert!(cmd.get_args().eq(argv.iter().map(OsString::as_os_str)));
+        }
+    }
+
+    #[test]
+    fn guest_mapping_leaves_explicit_wrapper_assignments_and_environment_unsets_untouched() {
+        use super::super::{UserOptions, odin_wrapper};
+        use std::{ffi::{OsStr, OsString}, process::Command};
+        let mappings = [LINE.to_string()];
+        for options in [
+            format!("/usr/bin/env -- {SDL_MAPPING}='' %command%"),
+            format!("gamemoderun env -- {SDL_MAPPING_FILE}=/synthetic/no-read %command%"),
+        ] {
+            let opts = odin_wrapper::check(UserOptions::parse(&options), |_| true, || false).unwrap();
+            let mut cmd = opts.wrap(Command::new("/inert/game"));
+            let argv: Vec<_> = cmd.get_args().map(OsStr::to_os_string).collect();
+            apply_guest_mapping_env(&mut cmd, &opts.wrapper, &mappings, |_| panic!("wrapper override"));
+            assert_eq!(command_value(&cmd, SDL_MAPPING), None);
+            assert_eq!(command_value(&cmd, SDL_MAPPING_FILE), None);
+            assert!(cmd.get_args().eq(argv.iter().map(OsString::as_os_str)));
+        }
+
+        // The current saved ARM wrapper policy still rejects env options
+        // other than --. Probe the mapping helper on the actual raw
+        // UserOptions::wrap result without accepting or executing the prefix.
+        for options in [
+            format!("/usr/bin/env -u {SDL_MAPPING} %command%"),
+            format!("env -u{SDL_MAPPING} %command%"),
+            format!("armada-run /usr/bin/env --unset {SDL_MAPPING} %command%"),
+            format!("/usr/bin/env --unset={SDL_MAPPING_FILE} %command%"),
+            "/usr/bin/env -i %command%".into(),
+            "/usr/bin/env --ignore-environment %command%".into(),
+            "/usr/bin/env - %command%".into(),
+        ] {
+            assert!(odin_wrapper::check(UserOptions::parse(&options), |_| true, || false).is_err(), "{options}");
+            let opts = UserOptions::parse(&options);
+            let mut cmd = opts.wrap(Command::new("/inert/game"));
+            let argv: Vec<_> = cmd.get_args().map(OsStr::to_os_string).collect();
+            apply_guest_mapping_env(&mut cmd, &opts.wrapper, &mappings, |_| panic!("explicit clear/unset"));
+            assert_eq!(command_value(&cmd, SDL_MAPPING), None);
+            assert_eq!(command_value(&cmd, SDL_MAPPING_FILE), None);
+            assert!(cmd.get_args().eq(argv.iter().map(OsString::as_os_str)));
+        }
+
+        let opts = UserOptions::parse("/usr/bin/env -u FIXTURE_ONLY -- LANG=fixture /usr/bin/gamemoderun %command%");
+        let mut cmd = opts.wrap(Command::new("/inert/game"));
+        apply_guest_mapping_env(&mut cmd, &opts.wrapper, &mappings, |_| None);
+        assert_eq!(command_value(&cmd, SDL_MAPPING), Some(Some(OsStr::new(LINE))));
+
+        let opts = UserOptions::parse("/usr/bin/env -- LANG=fixture %command%");
+        for value in ["", "/synthetic/no-read"] {
+            let mut cmd = opts.wrap(Command::new("/inert/game"));
+            apply_guest_mapping_env(&mut cmd, &opts.wrapper, &mappings, |key| {
+                assert_eq!(key, SDL_MAPPING_FILE, "don't inspect mappings once FILE is present");
+                Some(OsString::from(value))
+            });
+            assert_eq!(command_value(&cmd, SDL_MAPPING), None);
+        }
+    }
+
+    #[test]
+    fn guest_mapping_appends_only_unambiguous_guids_after_inherited_mapping() {
+        use super::super::UserOptions;
+        use std::{ffi::{OsStr, OsString}, process::Command};
+        let exact = "03000000a11100000122000001000000,Twin,a:b4,b:b1,crc:1234,";
+        let same = exact.replace("03000000", "03003412").replace("crc:1234,", "").replace("a:b4", "a:b5");
+        let other = LINE.replacen("0300", "03bf", 1);
+        let conflict = LINE.replacen("0300", "03af", 1);
+        let defaults = [same.clone(), conflict.clone(), conflict.replace("a:b1", "a:b8"), other.clone(), other.clone()];
+        let opts = UserOptions::parse("/usr/bin/env -- LANG=fixture %command% -novid");
+        let baseline = |key: &str| (key == SDL_MAPPING).then(|| OsString::from(exact));
+        let mut old = opts.wrap(Command::new("/inert/game"));
+        super::super::apply_legacy_sdl_mapping_env(&mut old, &defaults, || Some(exact.to_string()));
+        let old = command_value(&old, SDL_MAPPING).flatten().unwrap().to_str().unwrap();
+        assert!(old.lines().any(|line| line == same), "old append lets the second CRC-equivalent row win");
+
+        let mut candidate = opts.wrap(Command::new("/inert/game"));
+        apply_guest_mapping_env(&mut candidate, &opts.wrapper, &defaults, baseline);
+        let expected = format!("{exact}\n{other}");
+        assert_eq!(command_value(&candidate, SDL_MAPPING), Some(Some(OsStr::new(&expected))));
+        apply_guest_mapping_env(&mut candidate, &opts.wrapper, &defaults, |_| panic!("no duplicate on re-entry"));
+        assert_eq!(command_value(&candidate, SDL_MAPPING), Some(Some(OsStr::new(&expected))));
+
+        for inherited in ["", "unparseable synthetic mapping"] {
+            let mut candidate = Command::new("/inert/game");
+            apply_guest_mapping_env(&mut candidate, &[], &defaults, |key| {
+                (key == SDL_MAPPING).then(|| OsString::from(inherited))
+            });
+            assert_eq!(command_value(&candidate, SDL_MAPPING), None, "leave that inherited value in place");
+        }
+        let mut without_parent = Command::new("/inert/game");
+        apply_guest_mapping_env(&mut without_parent, &[], &[other.clone()], |_| None);
+        assert_eq!(command_value(&without_parent, SDL_MAPPING), Some(Some(OsStr::new(&other))));
+    }
 
     #[test]
     fn digital_cycles_are_simultaneous_and_preserve_metadata() {

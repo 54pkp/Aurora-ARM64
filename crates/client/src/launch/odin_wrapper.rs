@@ -233,6 +233,62 @@ fn known_wrapper(word: &str) -> Option<(WrapperKind, &'static str)> {
     }
 }
 
+/// Inspect only env operands in the launch prefix, not game arguments.
+/// Keep this separate from wrapper validation: an observed option is not
+/// permission to execute it. Known wrappers still run with the normal inherited
+/// defaults and can make their own runtime environment changes.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn wrapper_declares_env(mut words: &[String], keys: &[&str]) -> bool {
+    while let Some((program, args)) = words.split_first() {
+        words = args;
+        if is_env_wrapper(program) {
+            // env interprets options before assignments and stops at --.
+            while let Some((arg, rest)) = words.split_first() {
+                match arg.as_str() {
+                    "--" => {
+                        words = rest;
+                        break;
+                    }
+                    "-" | "-i" | "--ignore-environment" => return true,
+                    "-u" | "--unset" => {
+                        let Some((name, tail)) = rest.split_first() else { return false };
+                        if keys.contains(&name.as_str()) {
+                            return true;
+                        }
+                        words = tail;
+                    }
+                    arg => {
+                        let Some(name) = arg.strip_prefix("--unset=").or_else(|| arg.strip_prefix("-u")) else { break };
+                        if keys.contains(&name) {
+                            return true;
+                        }
+                        words = rest;
+                    }
+                }
+            }
+            while let Some((arg, rest)) = words.split_first() {
+                let Some((name, _)) = arg.split_once('=') else { break };
+                if !is_env_name(name) {
+                    break;
+                }
+                if keys.contains(&name) {
+                    return true;
+                }
+                words = rest;
+            }
+        } else if let Some((kind, _)) = known_wrapper(program) {
+            if kind == WrapperKind::MangoHud && words.first().is_some_and(|word| word == "--dlsym") {
+                words = &words[1..];
+            }
+        } else {
+            // No inferred choice in an opaque suffix. The real ARM guest
+            // still has to pass its existing, independent wrapper policy.
+            break;
+        }
+    }
+    false
+}
+
 fn is_truthy(value: &str) -> bool {
     value == "1"
         || value.eq_ignore_ascii_case("true")
@@ -742,7 +798,7 @@ pub(super) fn prepare(options: UserOptions) -> Result<UserOptions, String> {
 }
 
 #[cfg(test)]
-fn check(
+pub(super) fn check(
     options: UserOptions,
     trusted: impl Fn(&str) -> bool,
     gamemode_delegates: impl Fn() -> bool,
