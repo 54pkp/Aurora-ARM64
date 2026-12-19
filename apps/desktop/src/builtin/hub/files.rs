@@ -1,6 +1,8 @@
 //! Shared files: the hub's All / Screenshots / Artwork / Videos / News tabs,
 //! the guide list, and the page of one Workshop item, screenshot or guide.
 
+use std::collections::HashSet;
+
 use super::{FILM, HubTab, HubView, IMAGES, Io, ListState, NEWSPAPER, THUMBS_DOWN, View, author, columns, error, file_query, pager, rich, stars};
 use client::Command;
 use client::hub::{self, FileEntry, FileKind, Request};
@@ -108,9 +110,18 @@ fn hub_files_retry_keeps_the_first_failed_query_intact() {
     assert_ne!(failure.query.key(), query(1).key());
 }
 
+fn append_file_page(items: &mut Vec<FileEntry>, seen: &mut HashSet<u64>, page: &[FileEntry]) {
+    items.extend(page.iter().filter(|entry| seen.insert(entry.id)).cloned());
+}
+
+fn has_more_file_pages(pages: u32, per_page: u32, total: u64) -> bool {
+    pages < u32::MAX && u64::from(pages.max(1)) * u64::from(per_page) < total
+}
+
 /// Load `pages` pages of a query (for "load more" lists); returns what's loaded.
 fn load_pages(hv: &mut HubView, io: &mut Io, app: AppId, kind: FileKind, l: &ListState, per_page: u32, pages: u32) -> (Vec<FileEntry>, u64, bool, Option<FailedFiles>) {
     let mut items = Vec::new();
+    let mut seen = HashSet::new();
     let mut total = 0;
     let mut loading = false;
     let mut err = None;
@@ -120,7 +131,7 @@ fn load_pages(hv: &mut HubView, io: &mut Io, app: AppId, kind: FileKind, l: &Lis
         match io.state.hub.files.get(&key) {
             Some(Ok(p)) => {
                 total = p.total;
-                items.extend(p.items.iter().cloned());
+                append_file_page(&mut items, &mut seen, &p.items);
             }
             Some(Err(e)) => FailedFiles::remember(&mut err, q, e),
             None => {
@@ -326,7 +337,7 @@ fn media_tab(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, 
     grid(hv, ui, t, io, &mixed, 280.0);
     if let Some(failure) = err {
         failure.show(hv, ui, t, io);
-    } else if (mixed.len() as u64) < total {
+    } else if loading || has_more_file_pages(pages, per, total) {
         ui.vertical_centered(|ui| {
             if loading {
                 ui.add(egui::Spinner::new().color(t.accent));
@@ -1264,6 +1275,26 @@ pub(super) fn user_files(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_file_pages_keep_first_entry_and_server_order() {
+        let entry = |id, title: &str| FileEntry { id, title: title.into(), ..Default::default() };
+        let (mut items, mut seen) = (Vec::new(), HashSet::new());
+        append_file_page(&mut items, &mut seen, &[entry(3, "A"), entry(1, "B")]);
+        append_file_page(&mut items, &mut seen, &[entry(1, "later B"), entry(2, "C")]);
+        let visible: Vec<_> = items.iter().map(|e| (e.id, e.title.as_str())).collect();
+        assert_eq!(visible, [(3, "A"), (1, "B"), (2, "C")]);
+    }
+
+    #[test]
+    fn overlapping_file_pages_stop_at_requested_capacity() {
+        // [A, B], [B, C] yield only three cards but consume four server slots.
+        assert!(has_more_file_pages(1, 2, 4));
+        assert!(!has_more_file_pages(2, 2, 4));
+        assert!(has_more_file_pages(2, 2, 5));
+        assert!(!has_more_file_pages(3, 2, 5));
+        assert!(!has_more_file_pages(u32::MAX, 24, u64::MAX));
+    }
 
     #[test]
     fn required_dependencies_report_subscribed_missing_unavailable_and_unconfirmed() {

@@ -17,6 +17,16 @@ pub(super) fn page_key(view: &View) -> Option<String> {
     }
 }
 
+// Steam's default discussions view selects the first indexed forum.
+fn canonical_forum_path(path: &str) -> &str {
+    if path.is_empty() { "discussions/0/" } else { path }
+}
+
+fn subforum_target<'a>(active: &str, row: &'a hub::Forum) -> Option<&'a str> {
+    let target = canonical_forum_path(&row.path);
+    (canonical_forum_path(active) != target).then_some(target)
+}
+
 fn page_count(total: u64, size: u32) -> u32 {
     total.div_ceil(u64::from(size.max(1))).clamp(1, u32::MAX as u64) as u32
 }
@@ -130,7 +140,8 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
                 });
                 ui.add_space(4.0);
                 for f in &data.forums {
-                    let current = f.name == data.forum || (forum.is_empty() && f.path == "discussions/0/") || f.path == forum;
+                    let target = subforum_target(forum, f);
+                    let current = target.is_none();
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
                     if current || resp.hovered() {
                         ui.painter().rect_filled(r, t.corner_small(), if current { t.accent.gamma_multiply(0.16) } else { t.surface_hover });
@@ -138,8 +149,8 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
                     let name = ui.painter().layout(f.name.clone(), w::font_medium(13.0), if current { t.accent } else { t.text }, r.width() - 70.0);
                     ui.painter().galley(egui::pos2(r.left() + 8.0, r.center().y - name.size().y / 2.0), name, t.text);
                     ui.painter().text(egui::pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, super::files::group(f.threads), w::font(12.0), t.text_faint);
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !current {
-                        io.go(View::Forum { app, forum: f.path.clone() });
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && let Some(path) = target {
+                        io.go(View::Forum { app, forum: path.to_owned() });
                     }
                 }
             });
@@ -303,6 +314,22 @@ mod tests {
     use super::*;
 
     const TOPIC: &str = "https://steamcommunity.com/app/42/discussions/0/123/";
+
+    #[test]
+    fn same_named_subforums_navigate_by_path() {
+        let row = |path: &str| hub::Forum { name: "General".into(), path: path.into(), threads: 0 };
+        let first = row("discussions/0/");
+        let other = row("discussions/7/");
+        let trading = row("tradingforum/");
+        for active in ["", first.path.as_str()] {
+            assert_eq!(subforum_target(active, &first), None);
+            assert_eq!(subforum_target(active, &other), Some("discussions/7/"));
+            assert_eq!(subforum_target(active, &trading), Some("tradingforum/"));
+        }
+        assert_eq!(subforum_target(&other.path, &other), None);
+        assert_eq!(subforum_target(&other.path, &first), Some("discussions/0/"));
+        assert_eq!(subforum_target(&trading.path, &trading), None);
+    }
 
     #[test]
     fn discussion_entry_survives_desktop_reset() {

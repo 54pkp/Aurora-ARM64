@@ -1130,6 +1130,23 @@ fn group_online(state: &State) -> bool {
     state.online() && state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn
 }
 
+/// Render every target, but dispatch at most one unban per interaction.
+fn unban_rows(
+    can_ban: bool, group_id: GroupChatId, targets: impl Iterator<Item = SteamId>,
+    client: &impl Sender, mut row_clicked: impl FnMut(SteamId) -> bool,
+) {
+    if !can_ban { return; }
+    let mut selected = None;
+    for target in targets {
+        if row_clicked(target) && selected.is_none() {
+            selected = Some(target);
+        }
+    }
+    if let Some(steam_id) = selected {
+        client.send(Command::BanGroupMember { group_id, steam_id, ban: false });
+    }
+}
+
 /// Group chat modals (Create, Join by link, Invite friends, Settings/Links/Bans, Channels, Confirmations).
 pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sender, ui_state: &mut GroupUiState) {
     let Some(mut modal) = ui_state.modal.clone() else { return };
@@ -1390,18 +1407,22 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                     if let Some(Ok(bans)) = state.group_bans.get(group_id).filter(|r| !matches!(r, Ok(v) if v.is_empty())) {
                         ui.separator();
                         ui.label(w::caption_text(t, t!("Banned users")));
-                        for b in bans.iter().take(6) {
-                            let bp = state.persona(b.steam_id);
-                            let label = if bp.name.is_empty() { b.steam_id.to_string() } else { bp.display_name() };
-                            ui.horizontal(|ui| {
-                                ui.label(w::text(label, 12.5, t.text));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if w::button(ui, t, None, t!("Unban"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                        client.send(Command::BanGroupMember { group_id: *group_id, steam_id: b.steam_id, ban: false });
-                                    }
+                        egui::ScrollArea::vertical()
+                            .id_salt(("group-bans", state.steam_id, *group_id))
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                unban_rows(perms.can_ban, *group_id, bans.iter().map(|b| b.steam_id), client, |target| {
+                                    let bp = state.persona(target);
+                                    let label = if bp.name.is_empty() { target.to_string() } else { bp.display_name() };
+                                    ui.push_id(("group-ban", state.steam_id, *group_id, target), |ui| {
+                                        ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
+                                            let unban = w::button(ui, t, None, t!("Unban"), w::Kind::Secondary, w::Size::Sm).clicked();
+                                            ui.add(egui::Label::new(w::text(label, 12.5, t.text)).truncate());
+                                            unban
+                                        }).inner
+                                    }).inner
                                 });
                             });
-                        }
                     }
                 }
             }
@@ -1501,6 +1522,33 @@ mod tests {
     struct NoSend;
     impl Sender for NoSend {
         fn send(&self, _: Command) {}
+    }
+
+    #[derive(Default)]
+    struct BanRecorder(std::cell::RefCell<Vec<Command>>);
+
+    impl Sender for BanRecorder {
+        fn send(&self, cmd: Command) { self.0.borrow_mut().push(cmd); }
+    }
+
+    #[test]
+    fn seventh_ban_row_is_reachable_and_unbans_only_its_target() {
+        let client = BanRecorder::default();
+        let mut seen = Vec::new();
+        unban_rows(true, 42, 101..=109, &client, |target| {
+            seen.push(target);
+            target == 107
+        });
+        assert_eq!(seen, (101..=109).collect::<Vec<_>>());
+        assert!(matches!(client.0.borrow().as_slice(),
+            [Command::BanGroupMember { group_id: 42, steam_id: 107, ban: false }]));
+    }
+
+    #[test]
+    fn missing_ban_permission_draws_no_actions_and_sends_no_unban() {
+        let client = BanRecorder::default();
+        unban_rows(false, 42, 101..=109, &client, |_| panic!("unexpected action"));
+        assert!(client.0.borrow().is_empty());
     }
 
     #[test]

@@ -3032,13 +3032,21 @@ mod tests {
         tx: &tokio::sync::mpsc::UnboundedSender<client::Command>,
         f: impl FnOnce(&mut extensions::Ctx<'_>) -> R,
     ) -> R {
+        with_ctx_actions(state, tx, f).0
+    }
+
+    fn with_ctx_actions<R>(
+        state: &client::State,
+        tx: &tokio::sync::mpsc::UnboundedSender<client::Command>,
+        f: impl FnOnce(&mut extensions::Ctx<'_>) -> R,
+    ) -> (R, Vec<extensions::Action>) {
         let local = local::LocalState::default();
         let theme = ui::Theme::default();
         let client = client::Client::from_sender(tx.clone());
         let mut registry = extensions::Registry::default();
         let mut actions = Vec::new();
         let mut ctx = extensions::Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
-        f(&mut ctx)
+        (f(&mut ctx), actions)
     }
 
     #[test]
@@ -3263,6 +3271,10 @@ mod tests {
 
     #[test]
     fn bp_discovery_ignore_and_follow_work_in_demo_and_online() {
+        crate::builtin::with_language(i18n::Lang::English, check_bp_discovery_ignore_and_follow);
+    }
+
+    fn check_bp_discovery_ignore_and_follow() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut demo_state = client::State::default();
         demo_state.account = "demo".into();
@@ -3274,9 +3286,14 @@ mod tests {
         assert!(with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_is_followed(ctx, 1145360)));
 
         // Ignoring in demo mode marks ignored and advances immediately to pos + 1.
-        let next = with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_ignore_and_advance(ctx, 0, 1145360));
+        let (next, actions) = with_ctx_actions(&demo_state, &tx, |ctx| store.bp_discovery_ignore_and_advance(ctx, 0, 1145360));
         assert_eq!(next, Some(1));
+        assert!(matches!(actions.as_slice(), [extensions::Action::Toast(msg)] if msg == i18n::t!("Not interested")));
         assert!(with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_is_ignored(ctx, 1145360)));
+        let (next, actions) = with_ctx_actions(&demo_state, &tx, |ctx| store.bp_discovery_ignore_and_advance(ctx, 0, 1145360));
+        assert_eq!(next, None);
+        assert!(matches!(actions.as_slice(), [extensions::Action::Toast(msg)] if msg == i18n::t!("Interested again")));
+        assert!(!with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_is_ignored(ctx, 1145360)));
         assert!(rx.try_recv().is_err());
 
         // Online mode emits real Command::FollowApp and Command::IgnoreApp + SkipDiscoveryQueueItem.
@@ -3297,10 +3314,11 @@ mod tests {
             Ok(client::Command::FollowApp { app_id: 413150, follow: true })
         ));
 
-        let pending = with_ctx(&online_state, &tx, |ctx| {
+        let (pending, actions) = with_ctx_actions(&online_state, &tx, |ctx| {
             online_store.bp_discovery_ignore_and_advance(ctx, 2, 413150)
         });
         assert_eq!(pending, None);
+        assert!(actions.is_empty());
         assert!(matches!(
             rx.try_recv(),
             Ok(client::Command::IgnoreApp { app_id: 413150, ignore: true })
@@ -3309,6 +3327,26 @@ mod tests {
             rx.try_recv(),
             Ok(client::Command::SkipDiscoveryQueueItem { app_id: 413150, .. })
         ));
+        assert!(rx.try_recv().is_err());
+
+        // Use a fresh queue so a pending skip cannot mask an unwanted second skip.
+        online_store.bp_discovery_cancel();
+        online_state.ignored_apps.insert(413150);
+        let (next, actions) = with_ctx_actions(&online_state, &tx, |ctx| {
+            online_store.bp_discovery_ignore_and_advance(ctx, 2, 413150)
+        });
+        assert_eq!(next, None);
+        assert!(actions.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(client::Command::IgnoreApp { app_id: 413150, ignore: false })));
+        assert!(rx.try_recv().is_err());
+
+        online_state.apply(&client::Event::Link(client::Link::Offline));
+        let (next, actions) = with_ctx_actions(&online_state, &tx, |ctx| {
+            online_store.bp_discovery_ignore_and_advance(ctx, 2, 413150)
+        });
+        assert_eq!(next, None);
+        assert!(matches!(actions.as_slice(), [extensions::Action::Toast(msg)] if msg == i18n::t!("Steam didn't confirm this queue step. Try again.")));
+        assert!(rx.try_recv().is_err());
     }
 }
 

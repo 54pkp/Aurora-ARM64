@@ -233,6 +233,7 @@ impl Store {
         let next = !self.is_ignored(ctx, id);
         if ctx.state.account == "demo" {
             self.demo_ignored.insert(id, next);
+            ctx.toast(if next { t!("Not interested") } else { t!("Interested again") });
         } else {
             if !ctx.state.online() || ctx.state.steam_id == 0 {
                 ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
@@ -240,13 +241,7 @@ impl Store {
             }
             ctx.send(Command::IgnoreApp { app_id: id, ignore: next });
         }
-        if next {
-            ctx.toast(t!("Not interested"));
-            self.bp_discovery_advance(ctx, pos, id)
-        } else {
-            ctx.toast(t!("Interested again"));
-            None
-        }
+        if next { self.bp_discovery_advance(ctx, pos, id) } else { None }
     }
 
     fn is_followed(&self, ctx: &Ctx, id: AppId) -> bool {
