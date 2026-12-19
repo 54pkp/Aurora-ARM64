@@ -886,7 +886,9 @@ fn paint_properties_left_rail(
 
     let mut y = title_top + 36.0 * s;
     let avail_h = (layout.nav_rect.bottom() - y - 8.0 * s).max(1.0);
-    let ideal_row_h = (avail_h / (GamePropertiesTab::ALL.len() as f32)).clamp(paint::MIN_HIT_TARGET_PX, 48.0 * s);
+    let floor = paint::MIN_HIT_TARGET_PX;
+    let cap = (48.0 * s).max(floor);
+    let ideal_row_h = (avail_h / GamePropertiesTab::ALL.len() as f32).clamp(floor, cap);
     let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
     let mut chosen: Option<GamePropertiesTab> = None;
 
@@ -3654,6 +3656,79 @@ mod tests {
             assert_eq!(tab.label(), *expected);
             assert!(!tab.icon().is_empty());
             assert!(ids.insert(tab.id()), "duplicate tab focus ID for {tab:?}");
+        }
+    }
+
+    #[test]
+    fn properties_left_rail_preserves_hit_height_and_clicks_tail_at_compact_scales() {
+        // Keep every row in view: short-screen rail scrolling is a separate concern.
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let first = GamePropertiesTab::General;
+        let tail = GamePropertiesTab::Language;
+
+        for (scale, expected_h) in [(0.85, 44.0), (44.0 / 48.0, 44.0), (0.95, 45.6)] {
+            let ctx = egui::Context::default();
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let layout = compute_properties_layout(view, scale);
+            let mut focus = Focus::default();
+            let frame = |focus: &mut Focus, time, events| {
+                let mut result = None;
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        focus.begin(ui, None, false);
+                        let selected = paint_properties_left_rail(
+                            ui, focus, layout, "TUNIC", first, false, scale,
+                        );
+                        for tab in GamePropertiesTab::ALL {
+                            let response = ui.ctx().read_response(tab.id()).unwrap_or_else(|| {
+                                panic!("missing hit rectangle at {scale} for {tab:?}")
+                            });
+                            let height = response.interact_rect.height();
+                            assert!(
+                                (height - expected_h).abs() < 1e-3,
+                                "{tab:?} at {scale}: expected {expected_h}px hit height, got {height}px"
+                            );
+                            if tab == tail {
+                                result = Some((selected, response));
+                            }
+                        }
+                        focus.end(&[first.id()], first.id());
+                    },
+                )
+                .textures_delta
+                .clear();
+                result.expect("last tab registered by the properties painter")
+            };
+
+            let (idle, response) = frame(&mut focus, 1.0, Vec::new());
+            assert_eq!(idle, None);
+            assert_eq!(focus.current, Some(first.id()));
+            let pos = response.interact_rect.center();
+            let pointer = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            let (pressed, response) = frame(&mut focus, 2.0, pointer(true));
+            assert_eq!(pressed, None, "pointer down alone must not change tabs");
+            assert!(response.is_pointer_button_down_on(), "tail missed at {scale}");
+            let (released, response) = frame(&mut focus, 2.05, pointer(false));
+            assert!(response.clicked(), "tail click lost at {scale}");
+            assert_eq!(released, Some(tail), "wrong tab selected at {scale}");
+            assert_eq!(focus.current, Some(tail.id()));
         }
     }
 

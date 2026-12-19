@@ -938,7 +938,9 @@ fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel,
         }
         let lw = paint::text_width(p, label, label_font.clone());
         let vw = paint::text_width(p, value, value_font.clone());
-        let col_w = lw.max(vw).clamp(64.0 * s, (180.0 * s).min(remaining));
+        let hi = (180.0 * s).min(remaining);
+        let lo = (64.0 * s).min(hi);
+        let col_w = lw.max(vw).clamp(lo, hi);
 
         let _ = paint::line(
             &clipped,
@@ -1660,6 +1662,93 @@ mod tests {
         );
         out.textures_delta.clear();
         (flatten_clipped_shapes(&out.shapes), action)
+    }
+
+    #[test]
+    fn inline_metadata_paints_narrow_first_and_following_columns_within_clip() {
+        let mut model = sample_game_model(DetailTab::Activity);
+        // Force the first column to its 180-point cap when the strip is wide
+        // enough, so after the 20-point gap the following budget is exact.
+        model.cloud_status = "W".repeat(64);
+        model.last_played = "Now".into();
+        model.play_time.clear();
+        model.achievements_total = 0;
+        model.compat_badge = DetailCompatBadge::Unknown;
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 240.0));
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        for s in [1.0, 1.5] {
+            for (width, second_width) in [
+                (60.0_f32, None),
+                (63.99, None),
+                (200.0 + 55.99, None),
+                (200.0 + 56.0, Some(56.0)),
+                (200.0 + 64.0, Some(64.0)),
+            ] {
+                let stats = Rect::from_min_size(pos2(32.0, 48.0), vec2(width * s, 48.0 * s));
+                let parent_clip = Rect::from_min_max(
+                    pos2(8.0, stats.top() + 2.0 * s),
+                    pos2(screen.right() - 8.0, stats.bottom() - 2.0 * s),
+                );
+                let expected_clip = stats.intersect(parent_clip);
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let painter = ui.painter().with_clip_rect(parent_clip);
+                        paint_inline_metadata(&painter, stats, &model, s);
+                    },
+                );
+                out.textures_delta.clear();
+                let mut texts = Vec::new();
+                for clipped in &out.shapes {
+                    let mut shapes = Vec::new();
+                    collect_shapes(&clipped.shape, &mut shapes);
+                    for shape in shapes {
+                        if let Shape::Text(text) = shape {
+                            texts.push((clipped.clip_rect, text));
+                        }
+                    }
+                }
+                assert_eq!(texts.len(), if second_width.is_some() { 4 } else { 2 }, "{width}px at {s}x");
+                assert_eq!(texts[1].1.galley.job.text, model.cloud_status);
+                assert!(texts[1].1.galley.elided, "wide value must elide, not overflow");
+                if second_width.is_some() {
+                    assert_eq!(texts[3].1.galley.job.text, model.last_played);
+                }
+
+                for (idx, (clip, text)) in texts.into_iter().enumerate() {
+                    let (expected_x, expected_width) = if idx < 2 {
+                        (stats.left(), width.min(180.0) * s)
+                    } else {
+                        (stats.left() + 200.0 * s, second_width.unwrap() * s)
+                    };
+                    assert_eq!(clip, expected_clip, "{width}px at {s}x, text {idx}");
+                    assert!((text.pos.x - expected_x).abs() < 0.01, "{width}px at {s}x, text {idx}");
+                    // The galley cache rounds the wrap budget to integer points.
+                    // The clip and column positions still use the unrounded layout.
+                    assert_eq!(
+                        text.galley.job.wrap.max_width,
+                        expected_width.round(),
+                        "{width}px at {s}x, text {idx}: cached wrap width"
+                    );
+                    let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                    // Epaint allows up to half a point of wrapping slack and
+                    // then rounds the galley size; the actual clip stays exact.
+                    assert!(
+                        bounds.is_positive() && clip.expand(1.0).contains_rect(bounds),
+                        "{width}px at {s}x, text {idx}: text {bounds:?} outside clip {clip:?}"
+                    );
+                    assert!(
+                        text.visual_bounding_rect().intersect(clip).is_positive(),
+                        "{width}px at {s}x, text {idx}: no visible glyphs inside {clip:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

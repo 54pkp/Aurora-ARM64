@@ -146,8 +146,7 @@ pub(crate) fn compute_qam_rail_slots<T: Copy>(
 ///   `Dir::Right` steps the value (`(None, ±1, None)`).
 /// - On a non-steppable row in the content pane: `Dir::Left` jumps directly
 ///   to `active_tab_id` (`(None, 0, Some(active_tab_id))`); `Dir::Right`
-///   stays in the pane. An empty pane therefore never traps and never
-///   references the deleted `qa_id("close")` fallback.
+///   stays in the pane. An empty pane leaves focus on the rail.
 fn resolve_qam_horizontal_nav(
     dir: Option<Dir>,
     prev_focus: Option<Id>,
@@ -197,6 +196,7 @@ pub(crate) struct RailFrame {
 /// object into its previous section at frame end as before.
 pub(crate) fn begin_focus(ui: &Ui, focus: &mut Focus, input: RailInput<'_>) -> RailFrame {
     let previous_focus = focus.current;
+    let aurora_close = Id::unique(("bp-qa", "close"));
     let was_rail = previous_focus.is_some_and(|id| input.visible_tabs.contains(&id));
     let steppable = previous_focus.is_some_and(|id| focus.was_steppable(id));
     let dir = input.dir.filter(|_| input.active);
@@ -222,9 +222,14 @@ pub(crate) fn begin_focus(ui: &Ui, focus: &mut Focus, input: RailInput<'_>) -> R
         if entering { None } else { nav },
         input.active && input.pressed && dir.is_none(),
         |id| {
+            // The prior frame may still contain AuroraDefault's Close when
+            // changing skins. Never navigate to it in the Steam drawer.
+            if id == aurora_close {
+                return true;
+            }
             let rail = input.visible_tabs.contains(&id);
             if input.decky_subpage {
-                rail || id == Id::unique(("bp-qa", "close"))
+                rail
             } else if was_rail {
                 !rail
             } else {

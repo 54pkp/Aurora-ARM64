@@ -450,6 +450,14 @@ impl QuickAccess {
         self.stop.0 = None;
     }
 
+    fn dismiss_outside(&mut self, now: f64, focused: bool, editing: bool) -> bool {
+        if !focused || self.protect_decky || editing || self.closing.is_some() {
+            return false;
+        }
+        self.close(now);
+        true
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn preview_panel(&mut self) -> bool {
         if self.section != Section::Performance || self.closing.is_some() || self.pending.press || self.pending.dir.is_some() {
@@ -832,6 +840,26 @@ fn initial_focus_candidates(section: Section, help_active: bool, playing: Option
     ids
 }
 
+/// Paint the Steam QAM scrim/panel and report only clicks outside the panel.
+fn draw_steam_qam_panel(ui: &Ui, layout: rail::QamLayout, palette: &SteamSkinPalette, s: f32, extent: f32) -> bool {
+    let p = ui.painter().with_clip_rect(layout.bounds);
+    p.rect_filled(layout.bounds, 0.0, Color32::from_rgba_unmultiplied(6, 10, 14, (184.0 * extent) as u8));
+    paint::shadow(&p, layout.panel_rect, 0.0, s, extent, Color32::from_black_alpha(200));
+    p.rect_filled(layout.content_pane, 0.0, palette.qam_panel_bg);
+    p.rect_filled(layout.rail_rect, 0.0, palette.qam_rail_bg);
+    p.line_segment(
+        [pos2(layout.divider_x, layout.panel_rect.top()), pos2(layout.divider_x, layout.panel_rect.bottom())],
+        Stroke::new(1.0 * s, palette.qam_rail_divider),
+    );
+    let visible = layout.panel_rect.intersect(layout.bounds);
+    if visible.is_positive() {
+        ui.interact(visible, qa_id("panel"), Sense::click());
+    }
+    let outside = Rect::from_min_max(layout.bounds.min, pos2(layout.panel_rect.left(), layout.bounds.bottom()))
+        .intersect(layout.bounds);
+    outside.is_positive() && ui.interact(outside, qa_id("outside"), Sense::click()).clicked()
+}
+
 pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let Some(mut drawer) = bp.quick_access.take() else {
         return;
@@ -871,23 +899,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         return;
     }
     let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
-        let p = ui.painter().with_clip_rect(layout.bounds);
-        p.rect_filled(layout.bounds, 0.0, Color32::from_rgba_unmultiplied(6, 10, 14, (184.0 * e) as u8));
-        paint::shadow(&p, layout.panel_rect, 0.0, s, e, Color32::from_black_alpha(200));
-        p.rect_filled(layout.content_pane, 0.0, palette.qam_panel_bg);
-        p.rect_filled(layout.rail_rect, 0.0, palette.qam_rail_bg);
-        p.line_segment(
-            [pos2(layout.divider_x, layout.panel_rect.top()), pos2(layout.divider_x, layout.panel_rect.bottom())],
-            Stroke::new(1.0 * s, palette.qam_rail_divider),
-        );
-        let visible = layout.panel_rect.intersect(layout.bounds);
-        if visible.is_positive() {
-            ui.interact(visible, Id::unique(("bp-qa", "panel")), Sense::click());
-        }
-        let outside_rect = Rect::from_min_max(layout.bounds.min, pos2(layout.panel_rect.left(), layout.bounds.bottom()))
-            .intersect(layout.bounds);
-        let clicked = outside_rect.is_positive()
-            && ui.interact(outside_rect, Id::unique(("bp-qa", "outside")), Sense::click()).clicked();
+        let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e);
         (layout.panel_rect, clicked, layout.content_pane)
     } else {
         let (panel, clicked) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
@@ -905,8 +917,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.pending = PendingInput::default();
         drawer.stop.0 = None;
     }
-    if focused && outside && !drawer.protect_decky && !editing && drawer.closing.is_none() {
-        drawer.close(now);
+    if outside && drawer.dismiss_outside(now, focused, editing) {
         if let Some(cue) = drawer.pending_sound.take() {
             play_sound(bp, f, cue);
         }
@@ -968,7 +979,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let mut header_ui = clipped_child(ui, panel, panel.intersect(outer_clip));
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let (header_close, tab_clicked, steam_tab_clicked) = if let Some(layout) = steam_layout {
-        let (closed, rail_click) = draw_steam_header_and_rail(
+        let rail_click = draw_steam_header_and_rail(
             active_rail_tabs,
             active_steam_tab,
             &mut section.focus,
@@ -981,7 +992,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             &palette,
             steam_rail_badges(&f.app.state),
         );
-        (closed, None, rail_click)
+        (false, None, rail_click)
     } else {
         let (closed, top_click) = draw_header(
             drawer.tabs,
@@ -1408,31 +1419,10 @@ fn draw_steam_header_and_rail(
     active: bool,
     palette: &SteamSkinPalette,
     badges: (usize, usize),
-) -> (bool, Option<SteamRailTab>) {
+) -> Option<SteamRailTab> {
     let p = ui.painter().with_clip_rect(content_pane.union(rail_rect));
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
     let pad_x = (steam_skin_panels::QAM_CONTENT_PAD_X * s).min(content_pane.width() * 0.12);
-
-    // >= 44px Close button in the top-right corner of the content pane.
-    let close_size = (46.0 * s).max(paint::MIN_HIT_TARGET_PX);
-    let close = Rect::from_center_size(
-        pos2(header_rect.right() - pad_x * 0.5 - close_size * 0.5, header_rect.center().y),
-        vec2(close_size, close_size),
-    );
-    let close_hit = focus.item(ui, qa_id("close"), close, clip, Place::Bar);
-    if let Some(response) = close_hit.response {
-        response.on_hover_text(t!("Close"));
-    }
-    if close_hit.focused {
-        p.rect_filled(close, paint::radius(4.0 * s), palette.focus_fill);
-    }
-    p.text(
-        close.center(),
-        Align2::CENTER_CENTER,
-        icons::X,
-        w::font(19.0 * s),
-        if close_hit.focused { palette.focus_text } else { palette.text_secondary },
-    );
 
     paint::line(
         &p,
@@ -1441,7 +1431,7 @@ fn draw_steam_header_and_rail(
         active_tab.title(),
         w::font_bold(20.0 * s),
         palette.text_primary,
-        (close.left() - (header_rect.left() + pad_x) - 8.0 * s).max(1.0),
+        (header_rect.width() - 2.0 * pad_x).max(1.0),
     );
     p.line_segment(
         [
@@ -1502,7 +1492,7 @@ fn draw_steam_header_and_rail(
             );
         }
     }
-    (close_hit.activated, clicked)
+    clicked
 }
 
 fn live_banner(
@@ -3486,7 +3476,8 @@ mod tests {
     fn decky_manage_and_grants_back_steps_one_level_at_a_time_and_keeps_subpage_focus() {
         let mut drawer = QuickAccess::new(0.0, Section::System);
         drawer.tabs = SECTIONS;
-        drawer.input(&[(Press::Lb, false)], 1.0);
+        drawer.steam_mode = true;
+        drawer.select_steam_tab(SteamRailTab::Decky);
         assert_eq!(drawer.section, Section::Decky);
 
         // Enter Manage Plugins from Decky plugin list.
@@ -3603,13 +3594,16 @@ mod tests {
 
     #[test]
     fn close_shortcuts_stop_section_input() {
-        for close in [Press::B, Press::QuickAccess] {
-            let mut drawer = QuickAccess::new(0.0, Section::Performance);
-            drawer.input(&[(close, false), (Press::Rb, false)], 1.0);
-            assert_eq!(drawer.section, Section::Performance);
-            assert!(drawer.position(1.1, false).unwrap().1);
-            assert!(drawer.position(2.0, false).is_none());
-            assert!(drawer.position(1.0, true).is_none());
+        for steam_mode in [false, true] {
+            for close in [Press::B, Press::QuickAccess] {
+                let mut drawer = QuickAccess::new(0.0, Section::Performance);
+                drawer.steam_mode = steam_mode;
+                drawer.input(&[(close, false), (Press::Rb, false)], 1.0);
+                assert_eq!(drawer.section, Section::Performance);
+                assert!(drawer.position(1.1, false).unwrap().1);
+                assert!(drawer.position(2.0, false).is_none());
+                assert!(drawer.position(1.0, true).is_none());
+            }
         }
     }
 
@@ -3934,11 +3928,11 @@ fn m4_second_slice_host_right_enters_first_real_row_and_scrolls_then_left_return
                     &clip, &mut section.focus, true,
                     rail::RailInput { visible_tabs: &ids, active_tab: active_id, decky_subpage: false, dir: pending.dir, pressed: pending.press, active: true },
                 );
-                let (close, tab) = draw_steam_header_and_rail(
+                let tab = draw_steam_header_and_rail(
                     tabs, active, &mut section.focus, &mut clip, 1.0,
                     layout.content_pane, layout.header_rect, layout.rail_rect, true, &palette, (0, 0),
                 );
-                unexpected |= close || tab.is_some();
+                unexpected |= tab.is_some();
                 section.focus.item(&clip, banner_button, layout.header_rect.translate(vec2(2.0, 30.0)), layout.bounds, Place::Bar);
                 let viewport = layout.viewport;
                 if with_page {
@@ -3992,7 +3986,7 @@ fn m4_second_slice_real_rail_hover_does_not_switch_but_click_still_selects_frien
                 begin_quick_access_focus(&clip, focus, true, rail::RailInput {
                     visible_tabs: &ids, active_tab: current.tab_id(), decky_subpage: false, dir: None, pressed: false, active: true,
                 });
-                (_, chosen) = draw_steam_header_and_rail(
+                chosen = draw_steam_header_and_rail(
                     tabs, current, focus, &mut clip, 1.0, layout.content_pane, layout.header_rect, layout.rail_rect, true, &palette, (2, 3),
                 );
                 focus.end(&[current.tab_id()], current.tab_id());
@@ -4015,6 +4009,79 @@ fn m4_second_slice_real_rail_hover_does_not_switch_but_click_still_selects_frien
     assert!(clicked == selection);
     drawer.select_steam_tab(clicked);
     assert_eq!(drawer.section, Section::Friends);
+}
+
+#[cfg(test)]
+#[test]
+fn steam_qam_old_close_area_is_inert_and_scrim_still_dismisses() {
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let launcher = Rect::from_min_max(full.min, pos2(full.right(), 680.0));
+    for (screen, in_game) in [(launcher, false), (full, true)] {
+        let ctx = egui::Context::default();
+        let layout = rail::compute_qam_layout(screen, 1.0, 1.0, in_game);
+        let mut drawer = QuickAccess::new(0.0, Section::System);
+        drawer.steam_mode = true;
+        let current = drawer.active_steam_tab();
+        let tabs = drawer.steam_rail_tabs();
+        let ids: Vec<_> = tabs.iter().map(|tab| tab.tab_id()).collect();
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let old_pad = steam_skin_panels::QAM_CONTENT_PAD_X.min(layout.content_pane.width() * 0.12);
+        let old_close = pos2(layout.header_rect.right() - old_pad * 0.5 - 23.0, layout.header_rect.center().y);
+        let scrim = pos2(layout.bounds.left() + 32.0, layout.bounds.center().y);
+        assert!(layout.header_rect.contains(old_close));
+        assert!(layout.bounds.contains(scrim) && !layout.panel_rect.contains(scrim));
+
+        let draw = |drawer: &mut QuickAccess, time: f64, events: Vec<egui::Event>| {
+            let mut outside_clicked = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), focused: true, time: Some(time), events, ..Default::default() },
+                |ui| {
+                    let clicked = draw_steam_qam_panel(ui, layout, &palette, 1.0, 1.0);
+                    outside_clicked |= clicked;
+                    if clicked {
+                        drawer.dismiss_outside(time, super::handoff::focused(ui.ctx()), false);
+                    }
+                    let active = drawer.closing.is_none();
+                    let focus = drawer.active_focus_mut();
+                    let mut clip = clipped_child(ui, layout.panel_rect, layout.panel_rect.intersect(layout.bounds));
+                    begin_quick_access_focus(&clip, focus, true, rail::RailInput {
+                        visible_tabs: &ids, active_tab: current.tab_id(), decky_subpage: false,
+                        dir: None, pressed: false, active,
+                    });
+                    assert!(draw_steam_header_and_rail(
+                        tabs, current, focus, &mut clip, 1.0, layout.content_pane, layout.header_rect,
+                        layout.rail_rect, active, &palette, (0, 0),
+                    ).is_none(), "neither click should select a rail tab");
+                    focus.end(&[current.tab_id()], current.tab_id());
+                    assert!(!focus.exists(qa_id("close")));
+                },
+            );
+            out.textures_delta.clear();
+            let painted = |label: &str| out.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+            });
+            assert!(painted(current.title()), "the real Steam header must render");
+            assert!(!painted(icons::X), "Steam QAM must not paint a Close glyph");
+            assert!(ctx.read_response(qa_id("close")).is_none(), "no Close hitbox");
+            let panel_clicked = ctx.read_response(qa_id("panel")).is_some_and(|r| r.clicked());
+            (outside_clicked, panel_clicked)
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+
+        draw(&mut drawer, 1.0, vec![egui::Event::PointerMoved(old_close)]);
+        draw(&mut drawer, 1.02, vec![button(old_close, true)]);
+        let (outside, panel) = draw(&mut drawer, 1.04, vec![button(old_close, false)]);
+        assert!(panel && !outside, "the former Close location is inert panel space");
+        assert!(drawer.closing.is_none());
+
+        draw(&mut drawer, 1.06, vec![egui::Event::PointerMoved(scrim)]);
+        draw(&mut drawer, 1.08, vec![button(scrim, true)]);
+        let (outside, panel) = draw(&mut drawer, 1.10, vec![button(scrim, false)]);
+        assert!(outside && !panel, "a real click outside must hit the scrim only");
+        assert_eq!(drawer.closing, Some(1.10));
+    }
 }
 
 #[cfg(test)]
