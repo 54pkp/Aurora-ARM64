@@ -173,8 +173,8 @@ where
 
 /// Download (or update) `items`, or every subscribed item when `items` is
 /// empty. Traverses `d.children` dependencies via bounded BFS (depth cap `<= 4`,
-/// item cap `<= 128`, cycle-safe) on both single-item and full-app sync, and
-/// prunes unsubscribed local folders + `appworkshop_<app>.acf` on full-app sync.
+/// item cap <= 128, cycle-safe) on both single-item and full-app sync.
+/// A subscription snapshot is not authority to remove local content.
 pub async fn sync(
     conn: &Connection,
     me: SteamId,
@@ -184,52 +184,72 @@ pub async fn sync(
     items: Vec<u64>,
     options: SyncOptions,
 ) -> Result<Report, String> {
-    let full_sync = items.is_empty();
-    let ids = if full_sync { subscribed(conn, me, app).await? } else { items };
-    let mut report = Report::default();
-    let ws = library.join("steamapps").join("workshop");
-    let mut record = Record::load(&ws, app);
-    let seed_ids: Vec<u64> = ids.into_iter().filter(|&id| id != 0).collect();
-    if seed_ids.is_empty() {
-        if full_sync {
-            let _ = prune_unsubscribed_in_sync(&ws, app, &mut record, &HashSet::new())?;
-        }
-        return Ok(report);
-    }
-
-    let (resolved, keep_ids, missing) = resolve_dependencies_bfs(
-        seed_ids,
-        MAX_DEPENDENCY_DEPTH,
-        MAX_DEPENDENCY_ITEMS,
+    sync_with_catalogue(
+        conn, me, app, library, cell_id, items, options, subscribed(conn, me, app),
         |batch| async move {
             let req = CPublishedFileGetDetailsRequest {
                 publishedfileids: batch,
                 includechildren: Some(true),
                 ..Default::default()
             };
-            let resp: CPublishedFileGetDetailsResponse = conn
-                .call("PublishedFile.GetDetails#1", &req)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(resp
-                .publishedfiledetails
-                .into_iter()
-                .map(|d| {
-                    let id = d.publishedfileid();
-                    let valid = d.result() == 1 && app != 0 && d.consumer_appid() == app && !d.banned();
-                    let children = if valid {
-                        d.children
-                            .iter()
-                            .filter(|c| c.file_type() == 0)
-                            .map(|c| c.publishedfileid())
-                            .filter(|&cid| cid != 0 && cid != id)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    (id, d, children)
-                })
-                .collect())
+            conn.call("PublishedFile.GetDetails#1", &req).await.map_err(|e| e.to_string())
+        },
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_with_catalogue<F, Fut>(
+    conn: &Connection,
+    me: SteamId,
+    app: AppId,
+    library: &Path,
+    cell_id: u32,
+    items: Vec<u64>,
+    options: SyncOptions,
+    subscriptions: impl std::future::Future<Output = Result<Vec<u64>, String>>,
+    mut details: F,
+) -> Result<Report, String>
+where
+    F: FnMut(Vec<u64>) -> Fut,
+    Fut: std::future::Future<Output = Result<CPublishedFileGetDetailsResponse, String>>,
+{
+    let ids = if items.is_empty() { subscriptions.await? } else { items };
+    let mut report = Report::default();
+    let ws = library.join("steamapps").join("workshop");
+    let mut record = Record::load(&ws, app);
+    let seed_ids: Vec<u64> = ids.into_iter().filter(|&id| id != 0).collect();
+    if seed_ids.is_empty() {
+        return Ok(report);
+    }
+
+    let (resolved, _, missing) = resolve_dependencies_bfs(
+        seed_ids,
+        MAX_DEPENDENCY_DEPTH,
+        MAX_DEPENDENCY_ITEMS,
+        |batch| {
+            let response = details(batch);
+            async move {
+                let resp = response.await?;
+                Ok(resp
+                    .publishedfiledetails
+                    .into_iter()
+                    .map(|d| {
+                        let id = d.publishedfileid();
+                        let valid = d.result() == 1 && app != 0 && d.consumer_appid() == app && !d.banned();
+                        let children = if valid {
+                            d.children
+                                .iter()
+                                .filter(|c| c.file_type() == 0)
+                                .map(|c| c.publishedfileid())
+                                .filter(|&cid| cid != 0 && cid != id)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        (id, d, children)
+                    })
+                    .collect())
+            }
         },
     )
     .await?;
@@ -310,9 +330,6 @@ pub async fn sync(
     }
     for id in missing.into_iter().chain(pending) {
         report.failed.push((id, id.to_string(), "Steam returned no details for Workshop item".into()));
-    }
-    if full_sync {
-        let _ = prune_unsubscribed_in_sync(&ws, app, &mut record, &keep_ids)?;
     }
     Ok(report)
 }
@@ -685,43 +702,6 @@ fn workshop_item_handle(ws: &Path, app: AppId, file_id: u64, size: u64, updated:
     }
 }
 
-/// Safely prune all installed Workshop items for `app` that are no longer in `keep_ids`.
-/// Deletes each stale `content/<app>/<id>` strictly through `local::manage::delete_workshop_files`
-/// and atomically updates `appworkshop_<app>.acf` (never mutating official Steam VDFs).
-fn prune_unsubscribed_in_sync(
-    ws: &Path,
-    app: AppId,
-    record: &mut Record,
-    keep_ids: &HashSet<u64>,
-) -> Result<Vec<u64>, String> {
-    if app == 0 {
-        return Ok(Vec::new());
-    }
-    let stale: Vec<(u64, u64, u64)> = record
-        .installed
-        .iter()
-        .filter(|(id, _)| !keep_ids.contains(*id))
-        .map(|(&id, i)| (id, i.size, i.updated as u64))
-        .collect();
-    let mut pruned = Vec::new();
-    for (id, size, updated) in stale {
-        let item = workshop_item_handle(ws, app, id, size, updated);
-        match local::manage::delete_workshop_files(&item) {
-            Ok(()) => {
-                record.installed.remove(&id);
-                pruned.push(id);
-            }
-            Err(e) => {
-                tracing::warn!("workshop {app}/{id}: skipped pruning unsubscribed folder: {e}");
-            }
-        }
-    }
-    if !pruned.is_empty() {
-        record.save(ws, app).map_err(|e| e.to_string())?;
-    }
-    Ok(pruned)
-}
-
 /// Safely prune one unsubscribed Workshop item's local directory and `appworkshop_<app>.acf`
 /// entry strictly via `local::manage::delete_workshop_files` (symlink/escape-checked).
 pub fn prune_unsubscribed_item(library: &Path, app: AppId, file_id: u64) -> Result<bool, String> {
@@ -804,8 +784,306 @@ pub fn apply_unsubscribe_local_policy(
 }
 
 #[cfg(test)]
+pub(crate) mod workshop_preserve_fixture {
+    use super::*;
+
+    pub const APP: AppId = 42;
+    pub const OTHER_APP: AppId = 43;
+    pub const KEEP: u64 = 101;
+    pub const OTHER: u64 = 102;
+    pub const OWNER: SteamId = 77;
+    pub const TEMP_PREFIX: &str = "aurora-workshop-fixture-";
+
+    pub struct Fixture {
+        _temp: tempfile::TempDir,
+        pub library: PathBuf,
+        other_library: PathBuf,
+        app_bytes: Vec<u8>,
+        other_app_bytes: Vec<u8>,
+        other_library_bytes: Vec<u8>,
+    }
+
+    fn ws(lib: &Path) -> PathBuf {
+        lib.join("steamapps").join("workshop")
+    }
+
+    fn acf(lib: &Path, app: AppId) -> PathBuf {
+        ws(lib).join(format!("appworkshop_{app}.acf"))
+    }
+
+    fn payload(lib: &Path, app: AppId, item: u64) -> PathBuf {
+        ws(lib)
+            .join("content")
+            .join(app.to_string())
+            .join(item.to_string())
+            .join("edited.dat")
+    }
+
+    fn add(lib: &Path, app: AppId, items: &[(u64, &[u8])]) -> Vec<u8> {
+        let mut record = Record {
+            installed: BTreeMap::new(),
+        };
+        for (id, bytes) in items {
+            let path = payload(lib, app, *id);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            record.installed.insert(
+                *id,
+                Installed {
+                    size: bytes.len() as u64,
+                    updated: 7,
+                    manifest: 18,
+                    subscribed_by: OWNER,
+                },
+            );
+        }
+        record.save(&ws(lib), app).unwrap();
+        std::fs::read(acf(lib, app)).unwrap()
+    }
+
+    impl Fixture {
+        pub fn new() -> Self {
+            let temp = tempfile::Builder::new().prefix(TEMP_PREFIX).tempdir().unwrap();
+            let library = temp.path().join("owned-library");
+            let other_library = temp.path().join("other-library");
+            let app_bytes = add(
+                &library,
+                APP,
+                &[(KEEP, b"user edit"), (OTHER, b"same-game other item")],
+            );
+            let other_app_bytes = add(&library, OTHER_APP, &[(KEEP, b"other app")]);
+            let other_library_bytes = add(&other_library, APP, &[(KEEP, b"other disk")]);
+            Self {
+                _temp: temp,
+                library,
+                other_library,
+                app_bytes,
+                other_app_bytes,
+                other_library_bytes,
+            }
+        }
+
+        pub fn assert_siblings_preserved(&self) {
+            assert_eq!(
+                std::fs::read(payload(&self.library, APP, OTHER)).unwrap(),
+                b"same-game other item"
+            );
+            assert_eq!(
+                std::fs::read(payload(&self.library, OTHER_APP, KEEP)).unwrap(),
+                b"other app"
+            );
+            assert_eq!(
+                std::fs::read(payload(&self.other_library, APP, KEEP)).unwrap(),
+                b"other disk"
+            );
+            assert_eq!(
+                std::fs::read(acf(&self.library, OTHER_APP)).unwrap(),
+                self.other_app_bytes
+            );
+            assert_eq!(
+                std::fs::read(acf(&self.other_library, APP)).unwrap(),
+                self.other_library_bytes
+            );
+        }
+
+        pub fn assert_kept(&self) {
+            assert_eq!(
+                std::fs::read(payload(&self.library, APP, KEEP))
+                    .ok()
+                    .as_deref(),
+                Some(b"user edit".as_slice()),
+                "a normal Workshop action must preserve locally edited content"
+            );
+            assert_eq!(
+                std::fs::read(acf(&self.library, APP)).unwrap(),
+                self.app_bytes
+            );
+            assert_eq!(installed_ids(&self.library, APP), [KEEP, OTHER].into());
+            self.assert_siblings_preserved();
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+
+    async fn sync_kept_workshop_fixture(remaining: &[u64], missing_details: bool) {
+        use workshop_preserve_fixture::{APP, Fixture, OTHER, OWNER};
+
+        let fixture = Fixture::new();
+        // Each call reopens the saved Record; the process fixture tests a fresh executable.
+        // No connection, user, network or downloads can be reached.
+        for _ in 0..2 {
+            let conn = Connection::closed();
+            let report = sync_with_catalogue(
+                &conn,
+                OWNER,
+                APP,
+                &fixture.library,
+                0,
+                Vec::new(),
+                SyncOptions::default(),
+                std::future::ready(Ok(remaining.to_vec())),
+                |batch| {
+                    assert_eq!(batch, [OTHER]);
+                    let publishedfiledetails = if missing_details {
+                        vec![]
+                    } else {
+                        vec![PublishedFileDetails {
+                            publishedfileid: Some(OTHER),
+                            result: Some(1),
+                            consumer_appid: Some(APP),
+                            hcontent_file: Some(18),
+                            time_updated: Some(7),
+                            ..Default::default()
+                        }]
+                    };
+                    std::future::ready(Ok(CPublishedFileGetDetailsResponse {
+                        publishedfiledetails,
+                    }))
+                },
+            )
+            .await
+            .unwrap();
+            fixture.assert_kept();
+            assert!(report.downloaded.is_empty());
+            assert_eq!(report.failed.len(), usize::from(missing_details));
+        }
+    }
+
+    #[tokio::test]
+    async fn workshop_commands_and_replies_full_sync_preserves_local_when_subscription_list_is_empty()
+     {
+        sync_kept_workshop_fixture(&[], false).await;
+    }
+
+    #[tokio::test]
+    async fn workshop_commands_and_replies_full_sync_preserves_local_when_another_item_remains() {
+        sync_kept_workshop_fixture(&[workshop_preserve_fixture::OTHER], false).await;
+    }
+
+    #[tokio::test]
+    async fn workshop_commands_and_replies_full_sync_preserves_local_when_details_are_missing() {
+        sync_kept_workshop_fixture(&[workshop_preserve_fixture::OTHER], true).await;
+    }
+
+
+    #[test]
+    fn workshop_commands_and_replies_full_sync_preserves_local_in_fresh_process() {
+        use std::process::{Command, Stdio};
+        use workshop_preserve_fixture::{APP, Fixture, KEEP, OTHER, OWNER, TEMP_PREFIX};
+
+        const FILTER: &str = concat!(
+            "workshop::tests::",
+            "workshop_commands_and_replies_full_sync_preserves_local_in_fresh_process"
+        );
+        const TICKET: &str = "AURORA_PRIVATE_WORKSHOP_RESTART_V1";
+        const MARKER: &str = ".aurora-workshop-test-parent";
+
+        if let Some(ticket) = std::env::var_os(TICKET) {
+            let ticket = ticket.to_str().expect("parent ticket must be ASCII");
+            let (name, parent_pid) = ticket.split_once(':').expect("invalid parent ticket");
+            let suffix = name
+                .strip_prefix(TEMP_PREFIX)
+                .expect("requires a fixture directory");
+            assert!(suffix.len() >= 6 && suffix.bytes().all(|ch| ch.is_ascii_alphanumeric()));
+            let parent_pid = parent_pid.parse::<u32>().expect("numeric parent PID");
+            assert!(parent_pid > 0 && parent_pid != std::process::id());
+
+            // The ticket cannot supply an arbitrary directory. Resolve only
+            // the scoped fixture below the shared canonical temporary root.
+            let root = std::env::temp_dir().canonicalize().unwrap().join(name);
+            for entry in [
+                root.clone(),
+                root.join(MARKER),
+                root.join("owned-library"),
+                root.join("owned-library/steamapps"),
+                root.join("owned-library/steamapps/workshop"),
+                root.join("owned-library/steamapps/workshop/appworkshop_42.acf"),
+            ] {
+                assert_eq!(
+                    entry.canonicalize().unwrap(),
+                    entry,
+                    "fixture path redirected"
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(root.join(MARKER)).unwrap(),
+                ticket,
+                "parent must create the private fixture marker"
+            );
+
+            let library = root.join("owned-library");
+            assert_eq!(installed_ids(&library, APP), [KEEP, OTHER].into());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let conn = Connection::closed();
+            let report = runtime
+                .block_on(sync_with_catalogue(
+                    &conn,
+                    OWNER,
+                    APP,
+                    &library,
+                    0,
+                    Vec::new(),
+                    SyncOptions::default(),
+                    std::future::ready(Ok(vec![])),
+                    |_: Vec<u64>| {
+                        std::future::ready(Err("empty fixture list must not fetch details".into()))
+                    },
+                ))
+                .unwrap();
+            assert!(report.downloaded.is_empty() && report.failed.is_empty());
+            println!(
+                "private Workshop restart worker finished {}",
+                std::process::id()
+            );
+            return;
+        }
+
+        let fixture = Fixture::new();
+        let root = fixture.library.parent().unwrap();
+        let ticket = format!(
+            "{}:{}",
+            root.file_name().unwrap().to_str().unwrap(),
+            std::process::id()
+        );
+        std::fs::write(root.join(MARKER), &ticket).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", FILTER, "--test-threads=1", "--nocapture"])
+            .env(TICKET, &ticket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert_ne!(pid, std::process::id());
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let stalled = child.wait_with_output().unwrap();
+                panic!(
+                    "private Workshop child {pid} timed out and was reaped: {}",
+                    String::from_utf8_lossy(&stalled.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success()
+                && stdout.contains(&format!("private Workshop restart worker finished {pid}")),
+            "child {pid} did not complete the exact fixture: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fixture.assert_kept();
+    }
 
     #[test]
     fn finds_the_library_of_an_install() {
@@ -997,40 +1275,6 @@ mod tests {
             assert_eq!(capped.len(), MAX_DEPENDENCY_ITEMS);
             assert_eq!(visited_cap.len(), MAX_DEPENDENCY_ITEMS);
         });
-    }
-
-    #[test]
-    fn sync_pruning_removes_unsubscribed_items_and_updates_acf_safely() {
-        let lib = std::env::temp_dir().join(format!("sir-ws-prune-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&lib);
-        let ws = lib.join("steamapps").join("workshop");
-        let keep_dir = ws.join("content").join("620").join("101");
-        let drop_dir = ws.join("content").join("620").join("102");
-        let other_app_dir = ws.join("content").join("440").join("102");
-        std::fs::create_dir_all(&keep_dir).unwrap();
-        std::fs::create_dir_all(&drop_dir).unwrap();
-        std::fs::create_dir_all(&other_app_dir).unwrap();
-        std::fs::write(keep_dir.join("keep.pak"), b"keep").unwrap();
-        std::fs::write(drop_dir.join("drop.pak"), b"drop").unwrap();
-        std::fs::write(other_app_dir.join("other.pak"), b"other").unwrap();
-
-        let mut rec = Record { installed: BTreeMap::new() };
-        rec.installed.insert(101, Installed { size: 4, updated: 10, manifest: 1, subscribed_by: 77 });
-        rec.installed.insert(102, Installed { size: 4, updated: 11, manifest: 2, subscribed_by: 77 });
-        rec.save(&ws, 620).unwrap();
-
-        let keep: HashSet<u64> = [101].into_iter().collect();
-        let pruned = prune_unsubscribed_in_sync(&ws, 620, &mut rec, &keep).unwrap();
-        assert_eq!(pruned, vec![102]);
-        assert!(keep_dir.join("keep.pak").is_file());
-        assert!(!drop_dir.exists());
-        assert!(other_app_dir.join("other.pak").is_file());
-
-        let reloaded = Record::load(&ws, 620);
-        assert!(reloaded.installed.contains_key(&101));
-        assert!(!reloaded.installed.contains_key(&102));
-
-        let _ = std::fs::remove_dir_all(&lib);
     }
 
     #[cfg(unix)]

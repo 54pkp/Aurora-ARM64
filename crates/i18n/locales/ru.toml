@@ -3524,6 +3524,7 @@
 "Multiple installations" = "Найдено несколько установок"
 "Hide subscriptions confirmed this session" = "Скрыть подписки, подтверждённые в этом сеансе"
 "Unsubscribe and keep local files" = "Отписаться и сохранить локальные файлы"
+"Unsubscribe and remove local files" = "Отписаться и удалить локальные файлы"
 "Unsubscribed. Local files were kept." = "Подписка отменена. Локальные файлы сохранены."
 "No local Workshop records for this game." = "На устройстве нет записей Мастерской для этой игры."
 "Local files will be kept. Other accounts may use them." = "Локальные файлы сохранятся. Ими могут пользоваться другие аккаунты."

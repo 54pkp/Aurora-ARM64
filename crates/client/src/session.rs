@@ -42,6 +42,197 @@ fn family_request(command: &Command) -> bool {
         | Command::SetPreferredLender { .. })
 }
 
+fn may_remove_workshop_files(
+    active_owner: SteamId,
+    owner: SteamId,
+    online: bool,
+    app_id: AppId,
+    file_id: u64,
+) -> bool {
+    owner != 0 && owner == active_owner && online && app_id != 0 && file_id != 0
+}
+
+fn unambiguous_workshop_library(
+    mut libraries: impl Iterator<Item = std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let first = libraries.next()?;
+    libraries.all(|library| library == first).then_some(first)
+}
+
+async fn finish_workshop_unsubscribe(
+    result: Result<(), String>,
+    app_id: AppId,
+    file_id: u64,
+    policy: crate::workshop::LocalDeleteConfirmation,
+    source_live: impl Fn() -> bool + Send + 'static,
+    locate_library: impl FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
+) -> Event {
+    use crate::workshop::LocalDeleteConfirmation::ConfirmedDelete;
+
+    if result.is_ok() && policy == ConfirmedDelete && source_live() {
+        let _ = tokio::task::spawn_blocking(move || {
+            // The scope can retire both while awaiting Steam and while waiting
+            // for a blocking slot / reading the local install list. Never
+            // start a delete after observing that retirement.
+            if !source_live() {
+                return;
+            }
+            if let Some(library) = locate_library()
+                && source_live()
+                && let Err(e) = crate::workshop::apply_unsubscribe_local_policy(
+                    &library, app_id, file_id, policy,
+                )
+            {
+                tracing::warn!(
+                    "workshop {app_id}/{file_id}: refused to prune unsubscribed files: {e}"
+                );
+            }
+        })
+        .await;
+    }
+    Event::WorkshopUnsubscribed { file_id, result }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn workshop_commands_and_replies_plain_unsubscribe_preserves_local_after_success() {
+    use crate::workshop::{
+        LocalDeleteConfirmation::KeepLocalFiles,
+        workshop_preserve_fixture::{APP, Fixture, KEEP},
+    };
+
+    let fixture = Fixture::new();
+    let receipt = finish_workshop_unsubscribe(
+        Ok(()),
+        APP,
+        KEEP,
+        KeepLocalFiles,
+        || panic!("plain unsubscribe has no local write to authorize"),
+        || panic!("plain unsubscribe must not even select a local library"),
+    )
+    .await;
+    assert!(matches!(
+        receipt,
+        Event::WorkshopUnsubscribed {
+            file_id: KEEP,
+            result: Ok(())
+        }
+    ));
+    fixture.assert_kept();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn workshop_commands_and_replies_explicit_local_delete_requires_a_current_confirmed_scope() {
+    use crate::workshop::{
+        LocalDeleteConfirmation::ConfirmedDelete,
+        workshop_preserve_fixture::{APP, Fixture, KEEP, OTHER, OWNER},
+    };
+    let fixture = Fixture::new();
+    assert!(may_remove_workshop_files(OWNER, OWNER, true, APP, KEEP));
+    assert!(!may_remove_workshop_files(
+        OWNER,
+        OWNER + 1,
+        true,
+        APP,
+        KEEP
+    ));
+    assert!(!may_remove_workshop_files(OWNER, 0, true, APP, KEEP));
+    assert!(!may_remove_workshop_files(OWNER, OWNER, false, APP, KEEP));
+    assert!(!may_remove_workshop_files(OWNER, OWNER, true, 0, KEEP));
+    assert!(!may_remove_workshop_files(OWNER, OWNER, true, APP, 0));
+    let library = fixture.library.clone();
+    let ambiguous = unambiguous_workshop_library(
+        [library.clone(), library.join("not-the-same-library")].into_iter(),
+    );
+    assert!(ambiguous.is_none());
+    let _receipt = finish_workshop_unsubscribe(
+        Ok(()),
+        APP,
+        KEEP,
+        ConfirmedDelete,
+        || true,
+        move || ambiguous,
+    )
+    .await;
+    fixture.assert_kept();
+    let refusal = finish_workshop_unsubscribe(
+        Err("synthetic Steam refusal".into()),
+        APP,
+        KEEP,
+        ConfirmedDelete,
+        || panic!("do not begin on a failed reply"),
+        || panic!("do not choose a library after a failed reply"),
+    )
+    .await;
+    assert!(matches!(
+        refusal,
+        Event::WorkshopUnsubscribed { result: Err(_), .. }
+    ));
+    let owned_scope: Sink = std::sync::Arc::new(|_| {});
+    let scope = std::sync::Arc::new(login_events::LoginEvents::new(&owned_scope));
+    let retired = std::sync::Arc::downgrade(&scope);
+    drop(scope);
+    let _receipt = finish_workshop_unsubscribe(
+        Ok(()),
+        APP,
+        KEEP,
+        ConfirmedDelete,
+        move || retired.strong_count() != 0,
+        || panic!("stale connection may not select a library"),
+    )
+    .await;
+    let current = std::sync::Arc::new(login_events::LoginEvents::new(&owned_scope));
+    let live = std::sync::Arc::downgrade(&current);
+    let library = fixture.library.clone();
+    let _receipt = finish_workshop_unsubscribe(
+        Ok(()),
+        APP,
+        KEEP,
+        ConfirmedDelete,
+        move || live.strong_count() != 0,
+        move || {
+            drop(current);
+            Some(library)
+        },
+    )
+    .await;
+    fixture.assert_kept();
+
+    let library = fixture.library.clone();
+    let current = std::sync::Arc::new(login_events::LoginEvents::new(&owned_scope));
+    let live = std::sync::Arc::downgrade(&current);
+    let receipt = finish_workshop_unsubscribe(
+        Ok(()),
+        APP,
+        KEEP,
+        ConfirmedDelete,
+        move || live.strong_count() != 0,
+        move || Some(library),
+    )
+    .await;
+    assert!(matches!(
+        receipt,
+        Event::WorkshopUnsubscribed {
+            file_id: KEEP,
+            result: Ok(())
+        }
+    ));
+    assert_eq!(
+        crate::workshop::installed_ids(&fixture.library, APP),
+        [OTHER].into()
+    );
+    assert!(
+        !fixture
+            .library
+            .join("steamapps/workshop/content")
+            .join(APP.to_string())
+            .join(KEEP.to_string())
+            .exists()
+    );
+    fixture.assert_siblings_preserved();
+}
+
 // Untagged queue actions can wait behind a saved login. A command issued
 // by the preceding session must not operate on the new user's queue.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -57,7 +248,8 @@ fn download_action(command: &Command) -> bool {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn workshop_change(command: &Command) -> bool {
-    matches!(command, Command::WorkshopSubscribe { .. } | Command::UnsubscribeWorkshop { .. } | Command::SyncWorkshop { .. })
+    matches!(command, Command::WorkshopSubscribe { .. } | Command::UnsubscribeWorkshop { .. }
+        | Command::UnsubscribeWorkshopAndDeleteLocal { .. } | Command::SyncWorkshop { .. })
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
@@ -67,6 +259,7 @@ fn workshop_commands_and_replies_are_bound_to_the_connection() {
     for command in [
         Command::WorkshopSubscribe { app_id: 42, file_id: 7 },
         Command::UnsubscribeWorkshop { app_id: 42, file_id: 7 },
+        Command::UnsubscribeWorkshopAndDeleteLocal { owner: 77, app_id: 42, file_id: 7 },
         Command::SyncWorkshop { app_id: 42 },
     ] {
         let old = Queued::new(command, &inbox);
@@ -4357,7 +4550,16 @@ async fn online(
                         p.limit_kbps.store(limit_kbps, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                Some(Command::UnsubscribeWorkshop { app_id, file_id }) => st.unsubscribe(app_id, file_id, &st.workshop_events.events),
+                Some(Command::UnsubscribeWorkshop { app_id, file_id }) => st.unsubscribe(
+                    app_id, file_id, crate::workshop::LocalDeleteConfirmation::KeepLocalFiles, &st.workshop_events.events,
+                ),
+                Some(Command::UnsubscribeWorkshopAndDeleteLocal { owner, app_id, file_id }) => {
+                    if may_remove_workshop_files(st.me, owner, st.link == Link::Online, app_id, file_id) {
+                        st.unsubscribe(
+                            app_id, file_id, crate::workshop::LocalDeleteConfirmation::ConfirmedDelete, &st.workshop_events.events,
+                        );
+                    }
+                }
                 Some(Command::WorkshopQuery { request_id, language, app_id, query_type, page, search, days, tags }) => {
                     st.workshop_query(request_id, language, app_id, query_type, page, search, days, tags, sink)
                 }
@@ -5700,7 +5902,10 @@ impl Online {
         self.save_downloads(sink);
     }
 
-    fn unsubscribe(&self, app_id: AppId, file_id: u64, sink: &Sink) {
+    fn unsubscribe(
+        &self, app_id: AppId, file_id: u64, policy: crate::workshop::LocalDeleteConfirmation, sink: &Sink,
+    ) {
+        let source = std::sync::Arc::downgrade(&self.workshop_events);
         let (conn, sink, root) = (self.conn.clone(), sink.clone(), self.steam_root.clone());
         tokio::spawn(async move {
             let r: Result<CPublishedFileUnsubscribeResponse, _> = conn
@@ -5709,26 +5914,17 @@ impl Online {
                     &CPublishedFileUnsubscribeRequest { publishedfileid: Some(file_id), list_type: Some(1), appid: Some(app_id as i32), notify_client: Some(true) },
                 )
                 .await;
-            if r.is_ok() {
-                let library = tokio::task::spawn_blocking(move || {
-                    local::load(root)
-                        .ok()
-                        .and_then(|l| l.games.into_iter().find(|g| g.app_id == app_id))
-                        .map(|g| g.library)
-                })
-                .await
-                .ok()
-                .flatten();
-                if let Some(library) = library {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(e) = crate::workshop::prune_unsubscribed_item(&library, app_id, file_id) {
-                            tracing::warn!("workshop {app_id}/{file_id}: refused to prune unsubscribed files: {e}");
-                        }
-                    })
-                    .await;
-                }
-            }
-            sink(Event::WorkshopUnsubscribed { file_id, result: r.map(|_| ()).map_err(|e| e.to_string()) });
+            let receipt = finish_workshop_unsubscribe(
+                r.map(|_| ()).map_err(|e| e.to_string()), app_id, file_id, policy,
+                move || source.strong_count() != 0,
+                move || {
+                    let found = local::load(root).ok()?;
+                    unambiguous_workshop_library(found.games.into_iter()
+                        .filter(|g| g.app_id == app_id)
+                        .map(|g| g.library))
+                },
+            ).await;
+            sink(receipt);
         });
     }
 

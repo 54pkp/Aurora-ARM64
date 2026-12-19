@@ -3415,6 +3415,7 @@
 "Multiple installations" = "Varias instalaciones detectadas"
 "Hide subscriptions confirmed this session" = "Ocultar suscripciones confirmadas en esta sesión"
 "Unsubscribe and keep local files" = "Cancelar la suscripción y conservar los archivos locales"
+"Unsubscribe and remove local files" = "Cancelar la suscripción y eliminar los archivos locales"
 "Unsubscribed. Local files were kept." = "Suscripción cancelada. Se conservaron los archivos locales."
 "No local Workshop records for this game." = "No hay registros locales de Workshop para este juego."
 "Local files will be kept. Other accounts may use them." = "Los archivos locales se conservarán. Otras cuentas podrían usarlos."

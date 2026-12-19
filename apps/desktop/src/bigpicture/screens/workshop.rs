@@ -196,7 +196,7 @@ pub(crate) struct History {
     sub_loading: bool,
     sub_loaded: bool,
     detail_requested: std::collections::HashSet<(AppId, u64)>,
-    confirm_unsubscribe: Option<(AppId, u64)>,
+    confirm_unsubscribe: Option<(SteamId, AppId, u64)>,
     sync_in_flight: Option<AppId>,
 }
 
@@ -234,6 +234,181 @@ fn connection_notice(link: &client::Link) -> Option<&'static str> {
         client::Link::Reconnecting { .. } => Some(t!("Reconnecting. Workshop updates will resume when online.")),
         client::Link::Offline => Some(t!("Offline. Showing cached Workshop records only.")),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnsubscribeChoice {
+    Cancel,
+    Keep,
+    Delete,
+}
+
+impl UnsubscribeChoice {
+    const ALL: [Self; 3] = [Self::Cancel, Self::Keep, Self::Delete];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cancel => t!("Cancel"),
+            Self::Keep => t!("Unsubscribe and keep local files"),
+            Self::Delete => t!("Unsubscribe and remove local files"),
+        }
+    }
+
+    fn focus_id(self, target: UnsubscribeTarget) -> Id {
+        let key = match self {
+            Self::Cancel => "ws-unsub-cancel",
+            Self::Keep => "ws-unsub-keep",
+            Self::Delete => "ws-unsub-confirm",
+        };
+        Id::unique((key, target.owner, target.app, target.item))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UnsubscribeTarget {
+    owner: SteamId,
+    app: AppId,
+    item: u64,
+}
+
+enum UnsubscribeDecision {
+    Cancel,
+    Send(Command),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_unsubscribe_confirmation(
+    ui: &Ui,
+    focus: &mut crate::bigpicture::focus::Focus,
+    theme: &ui::Theme,
+    steam: bool,
+    start: egui::Pos2,
+    width: f32,
+    scale: f32,
+    target: UnsubscribeTarget,
+    access: AccessState,
+    online: bool,
+    active: bool,
+) -> (f32, Option<UnsubscribeDecision>) {
+    let (background, button, outline, normal_ink, muted_ink, danger, highlight) = if steam {
+        (
+            SpPalette::GREYNEUTRAL_6,
+            SpPalette::GREYNEUTRAL_7,
+            SpPalette::GREYNEUTRAL_8,
+            SpPalette::HIGH_EMPHASIS,
+            SpPalette::FIELD_LABEL,
+            SpPalette::DANGER,
+            SpPalette::GREYNEUTRAL_8,
+        )
+    } else {
+        (
+            theme.surface,
+            theme.raised,
+            theme.border,
+            theme.text,
+            theme.text_faint,
+            theme.danger,
+            theme.surface_hover,
+        )
+    };
+    let can_send = active
+        && online
+        && access == AccessState::Ready
+        && target.owner != 0
+        && target.app != 0
+        && target.item != 0;
+    let p = ui.painter();
+    let padding = (12.0 * scale).min(width * 0.1);
+    let button_width = (width - 2.0 * padding).max(1.0);
+    let button_x = start.x + padding;
+    let radius = paint::radius(if steam { 4.0 * scale } else { 12.0 * scale });
+    let heading = p.layout(
+        t!("Unsubscribe").to_owned(),
+        w::font_semibold(17.0 * scale),
+        normal_ink,
+        button_width,
+    );
+    let heading_position = pos2(button_x, start.y + padding);
+    let mut y = heading_position.y + heading.size().y + padding;
+    let mut rows = Vec::with_capacity(UnsubscribeChoice::ALL.len());
+    for choice in UnsubscribeChoice::ALL {
+        let enabled = if choice == UnsubscribeChoice::Cancel {
+            active
+        } else {
+            can_send
+        };
+        let ink = if enabled { normal_ink } else { muted_ink };
+        let mut job = egui::text::LayoutJob::simple(
+            choice.label().to_owned(),
+            w::font_semibold(15.0 * scale),
+            ink,
+            (button_width - 2.0 * padding).max(1.0),
+        );
+        job.wrap.break_anywhere = true;
+        let text = p.layout_job(job);
+        let height = (text.size().y + 2.0 * padding).max(paint::MIN_HIT_TARGET_PX);
+        let rect = Rect::from_min_size(pos2(button_x, y), vec2(button_width, height));
+        rows.push((choice, enabled, ink, rect, text));
+        y += height + 6.0 * scale;
+    }
+    let bottom = y - 6.0 * scale + padding;
+    let card = Rect::from_min_max(start, pos2(start.x + width, bottom));
+    p.rect_filled(card, radius, background);
+    p.rect_stroke(card, radius, Stroke::new(1.0, outline), StrokeKind::Inside);
+    p.galley(heading_position, heading, normal_ink);
+
+    let mut chosen = None;
+    let mut conflicting = false;
+    for (choice, enabled, ink, rect, text) in rows {
+        let hit = focus.item(
+            ui,
+            choice.focus_id(target),
+            rect,
+            ui.clip_rect(),
+            Place::Page,
+        );
+        let focused = hit.focused
+            || hit
+                .response
+                .as_ref()
+                .is_some_and(|r| r.is_pointer_button_down_on());
+        let fill = if focused { highlight } else { button };
+        let border = if choice == UnsubscribeChoice::Delete {
+            danger
+        } else {
+            outline
+        };
+        p.rect_filled(rect, radius, fill);
+        p.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+        let text_position = pos2(rect.left() + padding, rect.center().y - text.size().y * 0.5);
+        let text_rect = Rect::from_min_size(text_position, text.size());
+        let clip = rect.intersect(ui.clip_rect());
+        let readable = !text.elided && clip.expand(0.5).contains_rect(text_rect);
+        p.with_clip_rect(clip).galley(text_position, text, ink);
+        // A controller press already in flight cannot activate a clipped
+        // or disabled option. Treat competing inputs as no decision.
+        if hit.activated && enabled && readable {
+            conflicting |= chosen.replace(choice).is_some();
+        }
+    }
+    let decision = (!conflicting)
+        .then_some(chosen)
+        .flatten()
+        .map(|choice| match choice {
+            UnsubscribeChoice::Cancel => UnsubscribeDecision::Cancel,
+            UnsubscribeChoice::Keep => UnsubscribeDecision::Send(Command::UnsubscribeWorkshop {
+                app_id: target.app,
+                file_id: target.item,
+            }),
+            UnsubscribeChoice::Delete => {
+                UnsubscribeDecision::Send(Command::UnsubscribeWorkshopAndDeleteLocal {
+                    owner: target.owner,
+                    app_id: target.app,
+                    file_id: target.item,
+                })
+            }
+        });
+    (bottom, decision)
 }
 
 fn title(s: &str) -> String {
@@ -553,7 +728,7 @@ impl History {
                 row.change = Some(sub);
                 row.change_error = None;
                 self.sub_loaded = false;
-                if self.confirm_unsubscribe.is_some_and(|(_, id)| id == *file_id) {
+                if self.confirm_unsubscribe.is_some_and(|(_, _, id)| id == *file_id) {
                     self.confirm_unsubscribe = None;
                 }
             }
@@ -1159,45 +1334,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         }
 
         // Subscribe / Cancel-default Unsubscribe action controls.
-        let confirming_unsub = bp.workshop.confirm_unsubscribe == Some((app, id));
+        let confirming_unsub = bp.workshop.confirm_unsubscribe == Some((owner, app, id));
         if confirming_unsub {
-            let card_h = (128.0 * s).max(108.0);
-            let card = Rect::from_min_size(pos2(x, y), vec2(rw, card_h));
-            let p = ui.painter();
-            let rad = paint::radius(if f.is_steam_skin() { 4.0 * s } else { 12.0 * s });
-            let (bg, border, text_col) = if f.is_steam_skin() {
-                (SpPalette::GREYNEUTRAL_6, SpPalette::AMBER, SpPalette::HIGH_EMPHASIS)
-            } else {
-                (f.t.surface, f.t.danger, f.t.text)
-            };
-            p.rect_filled(card, rad, bg);
-            p.rect_stroke(card, rad, Stroke::new(1.5, border), StrokeKind::Inside);
-            let mut inner_y = card.top() + 14.0 * s;
-            let prompt_r = paint::wrapped(
-                p,
-                pos2(card.left() + 16.0 * s, inner_y),
-                t!("Unsubscribe from this Workshop item and remove its downloaded files?"),
-                w::font_semibold(17.0 * s),
-                text_col,
-                card.width() - 32.0 * s,
-                2,
+            let target = UnsubscribeTarget { owner, app, item: id };
+            bp.preferred = Some(UnsubscribeChoice::Cancel.focus_id(target));
+            let steam = f.is_steam_skin();
+            let (bottom, decision) = draw_unsubscribe_confirmation(
+                ui, &mut bp.focus, &f.t, steam, pos2(x, y), rw, s, target, access, online, active,
             );
-            inner_y += prompt_r.height() + 12.0 * s;
-            let cancel_id = Id::unique(("ws-unsub-cancel", owner, app, id));
-            let confirm_id = Id::unique(("ws-unsub-confirm", owner, app, id));
-            bp.preferred = Some(cancel_id);
-            let btns = [
-                (cancel_id, None, t!("Cancel"), paint::Kind::Secondary),
-                (confirm_id, Some(icons::TRASH), t!("Confirm unsubscribe"), paint::Kind::Danger),
-            ];
-            if let Some(choice) = draw_pill_row(bp, ui, f, card.left() + 16.0 * s, card.width() - 32.0 * s, &mut inner_y, &btns) && active {
+            if let Some(decision) = decision {
                 bp.workshop.confirm_unsubscribe = None;
-                if choice == 1 && online {
-                    f.app.client.send(Command::UnsubscribeWorkshop { app_id: app, file_id: id });
+                if let UnsubscribeDecision::Send(command) = decision {
+                    f.app.client.send(command);
                 }
                 ui.ctx().request_repaint();
             }
-            y = card.bottom().max(inner_y) + 14.0 * s;
+            y = bottom + 14.0 * s;
         } else {
             let sub_btn_id = Id::unique(("ws-toggle-sub", owner, app, id));
             let (btn_icon, btn_label, btn_kind, is_unsub) = if sub_state == Some(true) {
@@ -1218,8 +1370,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             let actions = [(sub_btn_id, btn_icon, btn_label, btn_kind)];
             if let Some(0) = draw_pill_row(bp, ui, f, x, rw, &mut y, &actions) && active && online {
                 if is_unsub {
-                    bp.workshop.confirm_unsubscribe = Some((app, id));
-                    bp.focus.current = Some(Id::unique(("ws-unsub-cancel", owner, app, id)));
+                    bp.workshop.confirm_unsubscribe = Some((owner, app, id));
+                    bp.focus.current = Some(UnsubscribeChoice::Cancel.focus_id(UnsubscribeTarget { owner, app, item: id }));
                     bp.focus.by_pointer = false;
                 } else {
                     f.app.client.send(Command::WorkshopSubscribe { app_id: app, file_id: id });
@@ -1529,6 +1681,192 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
 mod tests {
     use super::*;
     use client::hub::{FileEntry, Item};
+
+
+    #[test]
+    fn bigpicture_workshop_unsubscribe_renders_both_choices_and_routes_real_input() {
+        use crate::bigpicture::focus::{Dir, Focus};
+        use egui::{Event as Input, PointerButton};
+        let target = UnsubscribeTarget {
+            owner: 77,
+            app: 42,
+            item: 101,
+        };
+        for (width, steam) in [(220.0, true), (420.0, false)] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width + 20.0, 260.0));
+            let theme = ui::Theme::default();
+            let mut focus = Focus::default();
+            focus.current = Some(UnsubscribeChoice::Cancel.focus_id(target));
+            let mut time = 1.0;
+            let mut draw =
+                |focus: &mut Focus, dir, a, events, online, viewer, crop: Option<Rect>| {
+                    let access =
+                        access_state(false, false, Some(viewer), target.owner, target.app, true);
+                    let mut sent = Vec::new();
+                    let mut canceled = false;
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(time),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            if let Some(crop) = crop {
+                                ui.set_clip_rect(crop);
+                            }
+                            focus.begin(ui, dir, a);
+                            let active = !focus.moved;
+                            let (_, decision) = draw_unsubscribe_confirmation(
+                                ui,
+                                focus,
+                                &theme,
+                                steam,
+                                pos2(10.0, 8.0),
+                                width,
+                                1.0,
+                                target,
+                                access,
+                                online,
+                                active,
+                            );
+                            match decision {
+                                Some(UnsubscribeDecision::Cancel) => canceled = true,
+                                Some(UnsubscribeDecision::Send(command)) => sent.push(command),
+                                None => {}
+                            }
+                        },
+                    );
+                    time += 0.12;
+                    out.textures_delta.clear();
+                    (out.shapes, sent, canceled)
+                };
+            let (shapes, sent, canceled) = draw(&mut focus, None, false, vec![], true, 77, None);
+            assert_eq!(
+                focus.current,
+                Some(UnsubscribeChoice::Cancel.focus_id(target))
+            );
+            assert!(sent.is_empty() && !canceled);
+            let mut centers = Vec::new();
+            for choice in UnsubscribeChoice::ALL {
+                let (clip, text) = shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == choice.label() => {
+                            Some((s.clip_rect, t))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing visible option {choice:?} at width {width}")
+                    });
+                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                assert!(
+                    !text.galley.elided && clip.contains_rect(rect) && screen.contains_rect(rect)
+                );
+                centers.push(rect.center());
+            }
+
+            let (_, sent, canceled) = draw(&mut focus, None, true, vec![], true, 77, None);
+            assert!(
+                canceled && sent.is_empty(),
+                "Cancel is both the first focus and inert"
+            );
+            let (_, sent, _) = draw(&mut focus, Some(Dir::Down), false, vec![], true, 77, None);
+            assert!(sent.is_empty());
+            assert_eq!(
+                focus.current,
+                Some(UnsubscribeChoice::Keep.focus_id(target))
+            );
+            let (_, sent, _) = draw(&mut focus, None, true, vec![], true, 77, None);
+            assert!(matches!(
+                sent.as_slice(),
+                [Command::UnsubscribeWorkshop {
+                    app_id: 42,
+                    file_id: 101
+                }]
+            ));
+            let (_, sent, _) = draw(&mut focus, Some(Dir::Down), false, vec![], true, 77, None);
+            assert!(sent.is_empty());
+            assert_eq!(
+                focus.current,
+                Some(UnsubscribeChoice::Delete.focus_id(target))
+            );
+            let (_, sent, _) = draw(&mut focus, None, true, vec![], true, 77, None);
+            assert!(matches!(
+                sent.as_slice(),
+                [Command::UnsubscribeWorkshopAndDeleteLocal {
+                    owner: 77,
+                    app_id: 42,
+                    file_id: 101
+                }]
+            ));
+
+            for (index, choice) in [(1, UnsubscribeChoice::Keep), (2, UnsubscribeChoice::Delete)] {
+                let pos = centers[index];
+                let press = |pressed| Input::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let (_, sent, _) = draw(
+                    &mut focus,
+                    None,
+                    false,
+                    vec![Input::PointerMoved(pos)],
+                    true,
+                    77,
+                    None,
+                );
+                assert!(sent.is_empty());
+                let (_, sent, _) = draw(&mut focus, None, false, vec![press(true)], true, 77, None);
+                assert!(sent.is_empty(), "never dispatch on pointer down");
+                let (_, sent, _) =
+                    draw(&mut focus, None, false, vec![press(false)], true, 77, None);
+                match choice {
+                    UnsubscribeChoice::Keep => assert!(matches!(
+                        sent.as_slice(),
+                        [Command::UnsubscribeWorkshop {
+                            app_id: 42,
+                            file_id: 101
+                        }]
+                    )),
+                    UnsubscribeChoice::Delete => assert!(matches!(
+                        sent.as_slice(),
+                        [Command::UnsubscribeWorkshopAndDeleteLocal {
+                            owner: 77,
+                            app_id: 42,
+                            file_id: 101
+                        }]
+                    )),
+                    _ => unreachable!(),
+                }
+            }
+
+            for choice in [UnsubscribeChoice::Keep, UnsubscribeChoice::Delete] {
+                focus.current = Some(choice.focus_id(target));
+                let (_, sent, _) = draw(&mut focus, None, true, vec![], false, 77, None);
+                assert!(sent.is_empty(), "offline");
+                let (_, sent, _) = draw(&mut focus, None, true, vec![], true, 78, None);
+                assert!(sent.is_empty(), "wrong account");
+                let (_, sent, _) = draw(
+                    &mut focus,
+                    None,
+                    true,
+                    vec![],
+                    true,
+                    77,
+                    Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(screen.width(), 24.0),
+                    )),
+                );
+                assert!(sent.is_empty(), "control only partly or not visible");
+            }
+        }
+    }
 
     fn file(id: u64, app_id: AppId) -> FileEntry {
         FileEntry { id, app_id, title: format!("项目 {id}"), ..Default::default() }
