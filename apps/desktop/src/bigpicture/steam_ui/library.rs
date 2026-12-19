@@ -447,6 +447,7 @@ struct LibraryDrawInput<'a> {
     lt: bool,
     rt: bool,
     start: bool,
+    stick_scroll: f32,
     glyph_family: GlyphFamily,
     reduced_motion: bool,
 }
@@ -480,6 +481,7 @@ pub(crate) fn draw(
             lt: f.lt,
             rt: f.rt,
             start: f.start,
+            stick_scroll: f.stick_scroll,
             glyph_family,
             reduced_motion,
         },
@@ -977,6 +979,56 @@ fn trigger_page_target(
     ids.get(next).copied()
 }
 
+#[derive(Clone)]
+struct LibraryGridFocusObservation {
+    tab: LibraryTab,
+    collection: Option<CollectionKey>,
+    focused: Option<(Id, usize)>,
+    revealing: Option<Id>,
+}
+
+/// A facet/catalog repack can retain an AppId but move it out of the view.
+/// Keep that focus and reveal it, rather than opening a virtual-only item.
+/// Unchanged indices (including manual scrolling) retain their old policy.
+#[allow(clippy::too_many_arguments)]
+fn recover_repacked_game_focus(
+    bp: &mut BigPicture, ui: &Ui, model: &LibraryModel,
+    focus: Option<(Id, usize)>, card: impl Fn(usize) -> Rect, cols: usize,
+    interact: Rect, defer_reveal: bool,
+) -> Option<Id> {
+    if !ui.is_enabled() || model.search_open || !interact.is_positive() || cols == 0 {
+        // A drawer or text entry must not overwrite the last interactive layout.
+        return None;
+    }
+    let key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
+    let collection = model.drilled_collection.as_ref().map(|(key, _)| key.clone());
+    let previous = ui.ctx().data(|data| data.get_temp::<LibraryGridFocusObservation>(key))
+        .filter(|old| old.tab == model.active_tab && old.collection == collection);
+    let revealing = focus.and_then(|(id, index)| {
+        let previous = previous.as_ref()?;
+        let rect = card(index);
+        let hidden = !rect.intersect(interact).is_positive();
+        let relocated = previous.focused.is_some_and(|(old_id, old_index)|
+            old_id == id && old_index / cols != index / cols);
+        if !hidden || (!relocated && previous.revealing != Some(id)) {
+            return None;
+        }
+        if !defer_reveal {
+            let sc = bp.scroller("page");
+            let y = rect.top() - interact.top() + sc.pos;
+            sc.reveal(y, y + rect.height(), interact.height(), interact.height() * 0.2);
+            if (sc.target - sc.pos).abs() >= 0.5 { ui.ctx().request_repaint(); }
+        }
+        // A is still consumed by Focus::item itself; the action from this
+        // hidden card cannot leave the library during automatic recovery.
+        Some(id)
+    });
+    ui.ctx().data_mut(|data| data.insert_temp(key, LibraryGridFocusObservation {
+        tab: model.active_tab, collection, focused: focus, revealing,
+    }));
+    revealing
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_capsule_grid(
     bp: &mut BigPicture,
@@ -991,6 +1043,10 @@ fn draw_capsule_grid(
     s: f32,
 ) -> (f32, Option<LibraryAction>) {
     if model.games.is_empty() {
+        if ui.is_enabled() && !model.search_open {
+            let key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
+            ui.ctx().data_mut(|data| data.remove::<LibraryGridFocusObservation>(key));
+        }
         return draw_empty_state(bp, ui, left, top, width, clip, model, s);
     }
 
@@ -1001,11 +1057,21 @@ fn draw_capsule_grid(
 
     let ids: Vec<Id> = model.games.iter().map(|g| g.focus_id).collect();
     let jump = trigger_page_target(bp, input, model.search_open, cols, row_h, &ids);
-    let focused_row = model
-        .games
-        .iter()
-        .position(|g| Some(g.focus_id) == bp.focus.current)
-        .map(|k| k / cols);
+    let focused = bp.focus.current
+        .and_then(|id| ids.iter().position(|&item| item == id).map(|index| (id, index)));
+    let focused_row = focused.map(|(_, index)| index / cols);
+    let card = |index: usize| Rect::from_min_size(
+        pos2(left + (index % cols) as f32 * (card_size.x + gap),
+            top + (index / cols) as f32 * row_h), card_size,
+    );
+    // Exactly the inputs the host will consume after painting: never replace
+    // its scroll target on the same frame as an active wheel/right-stick gesture.
+    let manual_scroll = input.stick_scroll != 0.0
+        || (ui.rect_contains_pointer(input.view) && ui.input(|i| i.smooth_scroll_delta.y != 0.0));
+    let recovering = recover_repacked_game_focus(
+        bp, ui, model, focused, card, cols, clip.intersect(input.view),
+        manual_scroll || jump.is_some(),
+    );
     if !model.search_open {
         bp.preferred = Some(model.games[0].focus_id);
     }
@@ -1016,8 +1082,8 @@ fn draw_capsule_grid(
 
     for (idx, item) in model.games.iter().enumerate() {
         let row = idx / cols;
-        let col = idx % cols;
-        let cell_top = top + row as f32 * row_h;
+        let rect = card(idx);
+        let cell_top = rect.top();
         let near = cell_top + card_size.y + row_h > clip.top() && cell_top - row_h < clip.bottom();
         if !near
             && row != 0
@@ -1026,17 +1092,18 @@ fn draw_capsule_grid(
         {
             continue;
         }
-        let rect = Rect::from_min_size(
-            pos2(left + col as f32 * (card_size.x + gap), cell_top),
-            card_size,
-        );
         let hit = bp.focus.item(ui, item.focus_id, rect, clip, Place::Page);
         if let Some(resp) = &hit.response {
             resp.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &item.title)
             });
         }
-        if hit.activated && action.is_none() {
+        if recovering == Some(item.focus_id) && manual_scroll && hit.focused {
+            // A on a virtual card can set Focus::moved. Don't let the host's
+            // generic focus reveal undo the manual-scroll priority either.
+            bp.focus.moved = false;
+        }
+        if hit.activated && action.is_none() && recovering != Some(item.focus_id) {
             action = Some(LibraryAction::OpenGame(item.app_id));
         }
         if near {
@@ -2319,6 +2386,274 @@ mod tests {
         assert_eq!(bp.focus.current, Some(model.games[1].focus_id));
     }
 
+    fn multirow_fixture(view: Rect) -> (LibraryModel, usize, f32) {
+        let mut model = sample_model(LibraryTab::AllGames);
+        let m = compute_library_grid_metrics(view, 1.0);
+        model.games = (0..m.cols * 11).map(|idx| {
+            let app_id = 4_182_000 + idx as AppId;
+            LibraryCapsuleItem {
+                app_id, focus_id: Id::unique(("bp-lib", app_id)),
+                title: format!("Anonymous multirow game {idx}"),
+                installed: false, update_pending: false, running: false, soundtrack: false,
+                deck_badge: CapsuleDeckBadge::None,
+            }
+        }).collect();
+        model.counts.all_games = model.games.len();
+        (model, m.cols, m.card_h + m.gap)
+    }
+
+    fn multirow_frame(
+        ctx: &egui::Context, bp: &mut BigPicture, screen: Rect, view: Rect,
+        model: &LibraryModel, activate: bool,
+    ) -> (f32, f32, Option<LibraryAction>) {
+        let (pos, height, action, _) = multirow_frame_with_scroll(ctx, bp, screen, view, model, activate, 0.0, None);
+        (pos, height, action)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn multirow_frame_with_scroll(
+        ctx: &egui::Context, bp: &mut BigPicture, screen: Rect, view: Rect,
+        model: &LibraryModel, activate: bool, stick: f32, inject_wheel: Option<f32>,
+    ) -> (f32, f32, Option<LibraryAction>, f32) {
+        let theme = Theme::default();
+        let saved = bp.scroller("page").pos;
+        let mut result = (saved, 0.0, None, 0.0);
+        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        if let Some(delta) = inject_wheel {
+            raw.events.push(egui::Event::PointerMoved(view.center()));
+            raw.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, delta),
+                modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            });
+        }
+        let mut output = ctx.run_ui(raw, |ui| {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+            child.set_clip_rect(view);
+            bp.preferred = None;
+            bp.focus.begin(&child, None, activate);
+            let mut input = base_draw_input(view, &theme);
+            input.top -= saved;
+            input.stick_scroll = stick;
+            let (height, action) = draw_inner(bp, &child, input, model);
+            // Same pure Scroller/Focus boundaries as BigPicture::frame.
+            // Egui supplies deterministic predicted time; no compositor is involved.
+            let wheel = if child.rect_contains_pointer(view) { child.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+            let moved = bp.focus.moved;
+            let focused = bp.focus.focused();
+            let sc = bp.scroller("page");
+            sc.target += stick - wheel;
+            if let (true, Some((rect, Place::Page))) = (moved, focused) {
+                let y = rect.top() - view.top() + sc.pos;
+                sc.reveal(y, y + rect.height(), view.height(), view.height() * 0.2);
+                if sc.target < view.height() * 0.35 { sc.target = 0.0; }
+            }
+            sc.clamp(height, view.height());
+            sc.step(&child);
+            let first: Vec<Id> = bp.preferred.into_iter().collect();
+            bp.focus.end(&first, LibraryTab::AllGames.id());
+            result = (saved, height, action, wheel);
+        });
+        output.textures_delta.clear();
+        result
+    }
+
+    #[test]
+    fn steam_library_multirow_settled_return_starts_at_saved_offset_and_app_focus() {
+        use super::super::super::{Page, Tab};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let (model, cols, stride) = multirow_fixture(view);
+        let cards = model.games.iter().map(|item| (item.app_id, FixtureArt::Missing, FixtureArt::Missing))
+            .collect::<Vec<_>>();
+        let (_cover, _) = install_fixture_covers(&ctx, &cards);
+        let picked = &model.games[cols * 6 + 1];
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Library;
+        bp.stack.clear();
+        bp.focus.current = Some(picked.focus_id);
+        let offset = stride * 6.0 + 18.0;
+        {
+            let sc = bp.scroller("page");
+            sc.pos = offset;
+            sc.target = offset;
+        }
+        let (before_pos, _, _) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let before_rect = bp.focus.focused().unwrap().0;
+        assert!(before_rect.intersect(view).is_positive());
+        let (_, _, action) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        assert!(matches!(action, Some(LibraryAction::OpenGame(id)) if id == picked.app_id));
+        // This is the live OpenGame dispatch's page transition.
+        bp.open(Page::Game(picked.app_id), 2.0);
+        assert_eq!(bp.page(), Page::Game(picked.app_id));
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Library));
+        let (first_return_pos, _, _) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        assert_eq!(first_return_pos, before_pos);
+        assert_eq!(bp.focus.current, Some(picked.focus_id));
+        assert_eq!(bp.focus.focused().unwrap().0, before_rect);
+    }
+
+    #[test]
+    fn steam_library_multirow_empty_filter_drops_old_card_after_scroll_clamps() {
+        use super::super::super::Tab;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let (mut model, cols, stride) = multirow_fixture(view);
+        let old = model.games[cols * 6 + 1].focus_id;
+        model.games.clear();
+        model.active_filter_count = 1;
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Library;
+        bp.stack.clear();
+        bp.focus.current = Some(old);
+        {
+            let sc = bp.scroller("page");
+            sc.pos = stride * 6.0;
+            sc.target = sc.pos;
+        }
+        let (_, _, action) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        assert!(action.is_none());
+        assert_eq!(bp.scroller("page").pos, 0.0);
+        assert!(!bp.focus.exists(old));
+        let (after, _, action) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        assert_eq!(after, 0.0);
+        assert!(action.is_none());
+        assert_ne!(bp.focus.current, Some(old));
+        assert!(bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(view).is_positive()));
+    }
+
+    #[test]
+    fn steam_library_multirow_filter_never_leaves_retained_app_active_while_hidden() {
+        use super::super::super::Tab;
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, false);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let (mut model, cols, stride) = multirow_fixture(view);
+        let cards = model.games.iter().map(|item| (item.app_id, FixtureArt::Missing, FixtureArt::Missing))
+            .collect::<Vec<_>>();
+        let (_cover, _) = install_fixture_covers(&ctx, &cards);
+        let old_index = cols * 6 + 1;
+        let retained_id = model.games[old_index].focus_id;
+        let retained_app = model.games[old_index].app_id;
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Library;
+        bp.stack.clear();
+        bp.focus.current = Some(retained_id);
+        {
+            let sc = bp.scroller("page");
+            sc.pos = stride * 6.0 + 18.0;
+            sc.target = sc.pos;
+        }
+        let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        assert!(bp.focus.focused().unwrap().0.intersect(view).is_positive());
+
+        // A real facet result can keep the same AppId while removing all of
+        // the earlier entries. Four-plus rows remain; clamp needn't reach 0.
+        model.games.drain(..old_index);
+        model.active_filter_count = 1;
+        assert_eq!(model.games[0].focus_id, retained_id);
+        let (_, _, stale_activation) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        assert!(!matches!(stale_activation, Some(LibraryAction::OpenGame(_))),
+            "first update must not replay A on the hidden game");
+        // Run the real Scroller until it settles without replaying the A
+        // captured by the structural update. Only a new A may activate.
+        let mut settled = false;
+        for _ in 0..90 {
+            let (_, _, idle_action) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+            assert!(idle_action.is_none());
+            let sc = bp.scroller("page");
+            if (sc.target - sc.pos).abs() < 0.01 { settled = true; break; }
+        }
+        assert!(settled, "the retained card must not wait forever for a repaint");
+        let (stable_offset, _, _) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        assert_eq!(bp.focus.current, Some(retained_id));
+        assert!(bp.focus.focused().unwrap().0.intersect(view).is_positive(),
+            "retained game must scroll into view, offset={stable_offset}");
+        let (_, _, visible_activation) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        assert!(matches!(visible_activation, Some(LibraryAction::OpenGame(id)) if id == retained_app));
+
+        // Intentionally scroll away from the selected item in the unchanged
+        // model. A relocation repair cannot fight normal manual scrolling.
+        let manual_offset = stride * 2.0;
+        {
+            let sc = bp.scroller("page");
+            sc.pos = manual_offset;
+            sc.target = manual_offset;
+        }
+        let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        assert_eq!(bp.focus.current, Some(retained_id));
+        assert!(!bp.focus.focused().unwrap().0.intersect(view).is_positive());
+        assert!((bp.scroller("page").target - manual_offset).abs() < 0.01);
+    }
+
+    #[test]
+    fn steam_library_multirow_filter_yields_to_real_wheel_and_right_stick_then_recovers() {
+        use super::super::super::Tab;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let (mut model, cols, stride) = multirow_fixture(view);
+        let cards = model.games.iter().map(|item| (item.app_id, FixtureArt::Missing, FixtureArt::Missing))
+            .collect::<Vec<_>>();
+        let (_cover, _) = install_fixture_covers(&ctx, &cards);
+        let old_index = cols * 6 + 1;
+        let retained = model.games[old_index].focus_id;
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Library;
+        bp.stack.clear();
+        bp.focus.current = Some(retained);
+        {
+            let sc = bp.scroller("page");
+            sc.pos = stride * 6.0 + 18.0;
+            sc.target = sc.pos;
+        }
+        let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        assert!(bp.focus.focused().unwrap().0.intersect(view).is_positive());
+        model.games.drain(..old_index);
+        model.active_filter_count = 1;
+
+        // Genuine egui pointer+scroll-wheel while the new grid repacks.
+        // An A from that same frame must not open the invisible old target.
+        let prior = bp.scroller("page").target;
+        let (_, height, old_a, wheel) = multirow_frame_with_scroll(
+            &ctx, &mut bp, screen, view, &model, true, 0.0, Some(110.0),
+        );
+        assert!(wheel > 0.0, "fixture must exercise the visible view's real wheel path");
+        assert!(old_a.is_none(), "hidden game cannot consume the input as OpenGame");
+        let max_scroll = (height - view.height()).max(0.0);
+        assert!(max_scroll > stride * 2.0);
+        assert!((bp.scroller("page").target - (prior - wheel).clamp(0.0, max_scroll)).abs() < 0.01);
+
+        // Sustained explicit right-stick scroll gets the unchanged host rule
+        // as well, including any residual egui wheel animation in these frames.
+        for _ in 0..2 {
+            let prior = bp.scroller("page").target;
+            let (_, _, blocked, wheel) = multirow_frame_with_scroll(
+                &ctx, &mut bp, screen, view, &model, true, -30.0, None,
+            );
+            assert!(blocked.is_none());
+            assert!((bp.scroller("page").target - (prior - wheel - 30.0).clamp(0.0, max_scroll)).abs() < 0.01);
+            assert_eq!(bp.focus.current, Some(retained));
+        }
+
+        // Once manual input drains, the pending structural recovery can run.
+        let mut visible = false;
+        for _ in 0..120 {
+            let (_, _, idle_action) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+            assert!(idle_action.is_none());
+            if bp.focus.focused().is_some_and(|(r, _)| r.intersect(view).is_positive()) {
+                visible = true;
+                break;
+            }
+        }
+        assert!(visible, "manual input must defer, not permanently drop, structural recovery");
+        assert_eq!(bp.focus.current, Some(retained));
+    }
+
     fn sample_games() -> Vec<LibraryCapsuleItem> {
         vec![
             LibraryCapsuleItem {
@@ -2431,6 +2766,7 @@ mod tests {
             lt: false,
             rt: false,
             start: false,
+            stick_scroll: 0.0,
             glyph_family: GlyphFamily::Xbox,
             reduced_motion: true,
         }
