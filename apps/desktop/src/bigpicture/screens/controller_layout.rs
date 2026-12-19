@@ -766,6 +766,44 @@ fn revert_template_snapshot(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TemplateSnapshotFailure {
+    Read,
+    Invalid,
+    Write,
+}
+
+impl TemplateSnapshotFailure {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Read => zh(
+                "Could not read layout snapshots or their format is unsupported. The file was not overwritten.",
+                "布局快照无法读取，或文件格式不受支持。原文件未被覆盖。",
+            ),
+            Self::Invalid => zh(
+                "This layout snapshot could not be applied. Nothing was saved.",
+                "无法应用此布局快照，未保存任何更改。",
+            ),
+            Self::Write => zh(
+                "Could not save layout snapshots. You can retry.",
+                "无法保存布局快照，可以重试。",
+            ),
+        }
+    }
+}
+
+fn load_template_snapshot_for_write(
+    load: impl FnOnce() -> (templates::GameControllerLayoutStore, templates::LayoutLoadStatus),
+) -> Result<templates::GameControllerLayoutStore, TemplateSnapshotFailure> {
+    let (store, status) = load();
+    match status {
+        templates::LayoutLoadStatus::Loaded | templates::LayoutLoadStatus::Missing => Ok(store),
+        // The loader's default is useful for display, never as a replacement
+        // for an unreadable, rejected or unsupported existing document.
+        templates::LayoutLoadStatus::CorruptFallback => Err(TemplateSnapshotFailure::Read),
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum View {
     #[default]
@@ -786,6 +824,7 @@ enum Notice {
     Kept,
     TemplateApplied,
     TemplateReverted,
+    TemplateSnapshotFailed(TemplateSnapshotFailure),
 }
 
 enum Reply {
@@ -849,6 +888,60 @@ pub(in crate::bigpicture) struct Picker {
 impl Picker {
     pub(super) fn is_open(&self) -> bool {
         self.view != View::Closed
+    }
+
+    fn save_template_snapshot(
+        &mut self,
+        app_id: AppId,
+        template: ControllerTemplateId,
+        load: impl FnOnce() -> (templates::GameControllerLayoutStore, templates::LayoutLoadStatus),
+        save: impl FnOnce(&templates::GameControllerLayoutStore) -> std::io::Result<()>,
+    ) {
+        let result = (|| {
+            let mut store = load_template_snapshot_for_write(load)?;
+            let previous = apply_template_snapshot(&mut store, app_id, template)
+                .map_err(|_| TemplateSnapshotFailure::Invalid)?;
+            save(&store).map_err(|_| TemplateSnapshotFailure::Write)?;
+            self.template_undo = Some((app_id, previous));
+            Ok(Notice::TemplateApplied)
+        })();
+        self.finish_template_snapshot(result);
+    }
+
+    fn undo_template_snapshot(
+        &mut self,
+        app_id: AppId,
+        load: impl FnOnce() -> (templates::GameControllerLayoutStore, templates::LayoutLoadStatus),
+        save: impl FnOnce(&templates::GameControllerLayoutStore) -> std::io::Result<()>,
+    ) {
+        let Some((owner, previous)) = self.template_undo.as_ref() else { return };
+        if *owner != app_id {
+            return;
+        }
+        // Keep the original receipt until the existing writer confirms success.
+        let previous = previous.clone();
+        let result = (|| {
+            let mut store = load_template_snapshot_for_write(load)?;
+            revert_template_snapshot(&mut store, app_id, previous)
+                .map_err(|_| TemplateSnapshotFailure::Invalid)?;
+            save(&store).map_err(|_| TemplateSnapshotFailure::Write)?;
+            self.template_undo = None;
+            Ok(Notice::TemplateReverted)
+        })();
+        self.finish_template_snapshot(result);
+    }
+
+    fn finish_template_snapshot(&mut self, result: Result<Notice, TemplateSnapshotFailure>) {
+        match result {
+            Ok(notice) => {
+                self.notice = Some(notice);
+                self.switch(View::Browse);
+            }
+            Err(error) => {
+                // Stay at the same button with the reason and all retry state.
+                self.notice = Some(Notice::TemplateSnapshotFailed(error));
+            }
+        }
     }
 
     fn continuous(&mut self, root: &Path, frame: u64, wake: Option<InputStamp>) -> bool {
@@ -1381,6 +1474,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             "Reverted to previous controller template snapshot.",
                             "已还原为上一个控制器模板快照。",
                         ),
+                        Notice::TemplateSnapshotFailed(error) => error.message(),
                     });
                 }
                 let stage2_key = |tag: &'static str| {
@@ -2096,6 +2190,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     ),
                 );
                 note(ui, f, &mut y, &action_layers_summary(&layout_for_summary));
+                if let Some(Notice::TemplateSnapshotFailed(error)) = &picker.notice {
+                    note(ui, f, &mut y, error.message());
+                }
                 let has_undo = picker
                     .template_undo
                     .as_ref()
@@ -2112,18 +2209,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         "",
                     );
                     y += step;
-                    if ready && revert_hit.activated
-                        && let Some((_, prev)) = picker.template_undo.take()
-                    {
-                        let (mut store, _) = templates::load_store();
-                        if revert_template_snapshot(&mut store, id, prev).is_ok()
-                            && templates::save_store(&store).is_ok()
-                        {
-                            picker.notice = Some(Notice::TemplateReverted);
-                            picker.switch(View::Browse);
-                        } else {
-                            picker.switch(View::Failed);
-                        }
+                    if ready && revert_hit.activated {
+                        picker.undo_template_snapshot(id, templates::load_store, templates::save_store);
+                        ui.ctx().request_repaint();
                     }
                 }
                 for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
@@ -2150,6 +2238,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 note(ui, f, &mut y, tpl.name(locale_code()));
                 note(ui, f, &mut y, tpl.description(locale_code()));
                 note(ui, f, &mut y, &action_layers_summary(&preview_layout));
+                if let Some(Notice::TemplateSnapshotFailed(error)) = &picker.notice {
+                    note(ui, f, &mut y, error.message());
+                }
                 let flags_text = if is_zh() {
                     format!(
                         "陀螺仪: {} · 任天堂 ABXY 互换: {}",
@@ -2185,16 +2276,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 );
                 y += step;
                 if ready && apply_hit.activated {
-                    let (mut store, _) = templates::load_store();
-                    if let Ok(prev) = apply_template_snapshot(&mut store, id, tpl_id)
-                        && templates::save_store(&store).is_ok()
-                    {
-                        picker.template_undo = Some((id, prev));
-                        picker.notice = Some(Notice::TemplateApplied);
-                        picker.switch(View::Browse);
-                    } else {
-                        picker.switch(View::Failed);
-                    }
+                    picker.save_template_snapshot(id, tpl_id, templates::load_store, templates::save_store);
+                    ui.ctx().request_repaint();
                 }
                 for binding in &tpl.bindings {
                     let line = format!(
@@ -2631,6 +2714,133 @@ mod tests {
         assert_eq!(
             template_snapshot_badge(&store, other, other_template),
             saved_badge
+        );
+    }
+
+    #[test]
+    fn m5_template_snapshot_corrupt_load_blocks_both_real_actions_without_consuming_undo() {
+        use templates::{LayoutLoadStatus, load_store_from_path};
+
+        let dir = tempfile::tempdir().expect("private synthetic layouts directory");
+        let app = 42;
+        let prior = GameControllerLayout::for_app(app, ControllerTemplateId::WebBrowser);
+        let template = ControllerTemplateId::GamepadWithJoystickTrackpad;
+        let undo = Some((app, Some(prior)));
+        let mut picker = Picker { template_undo: undo.clone(), ..Picker::default() };
+        let unreadable = dir.path().join("non-file.json");
+        std::fs::create_dir(&unreadable).unwrap();
+        let marker = unreadable.join("untouched");
+        std::fs::write(&marker, b"sentinel").unwrap();
+
+        let malformed = dir.path().join("malformed.json");
+        let newer = dir.path().join("unsupported.json");
+        let encoding = dir.path().join("bad-encoding.json");
+        let inputs: [(&Path, &[u8]); 3] = [
+            (&malformed, b"{ truncated"),
+            (&newer, br#"{"schema_version":4294967295,"games":{}}"#),
+            (&encoding, b"\xff\x00\xfe"),
+        ];
+        for (path, bytes) in inputs {
+            std::fs::write(path, bytes).unwrap();
+        }
+        for path in [&malformed, &newer, &encoding, &unreadable] {
+            assert_eq!(load_store_from_path(path).1, LayoutLoadStatus::CorruptFallback);
+            picker.view = View::TemplatePreview(template);
+            picker.save_template_snapshot(
+                app, template, || load_store_from_path(path),
+                |_| panic!("fallback store must never be passed to the writer"),
+            );
+            assert!(picker.view == View::TemplatePreview(template));
+            assert!(matches!(picker.notice, Some(Notice::TemplateSnapshotFailed(TemplateSnapshotFailure::Read))));
+            assert_eq!(picker.template_undo, undo);
+
+            picker.view = View::Templates;
+            picker.undo_template_snapshot(
+                app, || load_store_from_path(path),
+                |_| panic!("undo must never write a fallback store"),
+            );
+            assert!(picker.view == View::Templates);
+            assert!(matches!(picker.notice, Some(Notice::TemplateSnapshotFailed(TemplateSnapshotFailure::Read))));
+            assert_eq!(picker.template_undo, undo);
+        }
+        for (path, bytes) in inputs {
+            assert_eq!(std::fs::read(path).unwrap().as_slice(), bytes);
+        }
+        assert_eq!(std::fs::read(&marker).unwrap().as_slice(), b"sentinel");
+        assert!(unreadable.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn m5_template_snapshot_write_refusal_keeps_receipt_then_actual_save_consumes_it_once() {
+        use templates::{LayoutLoadStatus, load_store_from_path, save_store_to_path};
+
+        let dir = tempfile::tempdir().expect("private synthetic layouts directory");
+        let path = dir.path().join("controller_layouts.json");
+        let app = 42;
+        let other = 77;
+        let first = ControllerTemplateId::WebBrowser;
+        let next = ControllerTemplateId::GamepadWithJoystickTrackpad;
+        let load = || load_store_from_path(&path);
+        let save = |store: &templates::GameControllerLayoutStore| save_store_to_path(&path, store);
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let mut picker = Picker { view: View::TemplatePreview(first), ..Picker::default() };
+
+        assert_eq!(load().1, LayoutLoadStatus::Missing);
+        picker.save_template_snapshot(app, first, load, save);
+        assert!(matches!(picker.notice, Some(Notice::TemplateApplied)));
+        assert!(picker.view == View::Browse);
+        assert_eq!(picker.template_undo, Some((app, None)));
+        let (mut store, status) = load();
+        assert_eq!(status, LayoutLoadStatus::Loaded);
+        let mut prior = store.get(app).unwrap().clone();
+        prior.custom_name = Some("Synthetic original".into());
+        prior.gyro_enabled = Some(true);
+        store.set_layout(prior.clone()).unwrap();
+        store.select_template(other, first).unwrap();
+        save(&store).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+
+        picker.view = View::TemplatePreview(next);
+        picker.save_template_snapshot(app, next, load, |candidate| {
+            assert_eq!(candidate.get(app).unwrap().template_id, next);
+            assert_eq!(candidate.get(other), store.get(other));
+            Err(denied())
+        });
+        assert!(matches!(picker.notice, Some(Notice::TemplateSnapshotFailed(TemplateSnapshotFailure::Write))));
+        assert!(picker.view == View::TemplatePreview(next));
+        assert_eq!(picker.template_undo, Some((app, None)), "failed save cannot replace an older receipt");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        picker.save_template_snapshot(app, next, load, save);
+        assert!(picker.view == View::Browse);
+        assert_eq!(picker.template_undo, Some((app, Some(prior.clone()))));
+        let current = std::fs::read(&path).unwrap();
+        assert_ne!(current, bytes);
+        assert_eq!(load().0.get(app).unwrap().template_id, next);
+        picker.view = View::Templates;
+        picker.undo_template_snapshot(
+            other, || panic!("a different AppId must not read or retry this receipt"),
+            |_| panic!("a different AppId must not write this receipt"),
+        );
+        picker.undo_template_snapshot(app, load, |candidate| {
+            assert_eq!(candidate.get(app), Some(&prior));
+            assert_eq!(candidate.get(other), store.get(other));
+            Err(denied())
+        });
+        assert!(matches!(picker.notice, Some(Notice::TemplateSnapshotFailed(TemplateSnapshotFailure::Write))));
+        assert!(picker.view == View::Templates);
+        assert_eq!(picker.template_undo, Some((app, Some(prior.clone()))));
+        assert_eq!(std::fs::read(&path).unwrap(), current);
+
+        picker.undo_template_snapshot(app, load, save);
+        assert!(matches!(picker.notice, Some(Notice::TemplateReverted)));
+        assert!(picker.view == View::Browse);
+        assert!(picker.template_undo.is_none());
+        assert_eq!(load().0, store, "restore the complete old record and preserve the other app");
+        picker.undo_template_snapshot(
+            app, || panic!("consumed undo must never get to the loader"),
+            |_| panic!("consumed undo must never get to the writer"),
         );
     }
 
