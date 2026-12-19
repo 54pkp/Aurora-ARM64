@@ -545,4 +545,137 @@ mod tests {
         out_default.textures_delta.clear();
         assert!(!out_default.shapes.is_empty(), "AuroraDefault achievement toast must continue rendering");
     }
+
+    // Cross the existing toast/list split without constructing SteamApp,
+    // dispatching a command, or claiming that this fixture synced to Steam.
+    #[test]
+    fn g13_02_polled_snapshot_updates_only_selected_game_and_shows_one_unlock() {
+        use client::{Event, State};
+        use egui::epaint::{ClippedShape, Shape};
+        use egui::{Color32, FontData, FontDefinitions, FontFamily, Pos2, Rect};
+        use std::sync::Arc;
+
+        const A: AppId = 2_089_001_302;
+        const B: AppId = A + 1;
+        const KEY: u32 = 17; // An internal row ID is only unique inside an app.
+        const ALPHA: &str = "QA Alpha";
+        const BETA: &str = "QA Beta";
+        const STALE: &str = "QA Old Poll";
+
+        // The application forwards these two event variants to the overlay
+        // and independently applies the typed event to its real client state.
+        fn consume(state: &mut State, n: &mut Notifications, event: Event) {
+            match &event {
+                Event::GameAchievementsUnlocked { app_id, achievements } => n.enqueue_stored(*app_id, achievements),
+                Event::AchievementUnlocks { app_id, since, achievements } => n.enqueue(*app_id, *since, achievements),
+                _ => {}
+            }
+            state.apply(&event);
+        }
+
+        fn snapshot(app_id: AppId, row: Achievement) -> Event {
+            Event::Achievements { app_id, language: "english".into(), result: Ok(vec![row]) }
+        }
+
+        fn visible_labels(shapes: &[ClippedShape], name: &str) -> usize {
+            fn count(shape: &Shape, clip: Rect, name: &str) -> usize {
+                match shape {
+                    Shape::Text(t) if t.galley.job.text == name && !t.galley.elided
+                        && t.galley.job.sections.iter().any(|s| s.format.color != Color32::TRANSPARENT) =>
+                    {
+                        let ink = shape.visual_bounding_rect();
+                        usize::from(ink.is_finite() && ink.is_positive() && clip.expand(0.5).contains_rect(ink))
+                    }
+                    Shape::Vec(children) => children.iter().map(|s| count(s, clip, name)).sum(),
+                    _ => 0,
+                }
+            }
+            shapes.iter().map(|s| count(&s.shape, s.clip_rect, name)).sum()
+        }
+
+        let ctx = egui::Context::default();
+        // Use only bundled fonts and egui defaults. Installing platform
+        // fallbacks could consult HOME, the system font cache, or fontconfig.
+        let mut fonts = FontDefinitions::default();
+        for (name, bytes) in [
+            ("g13-bold", &include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Bold.ttf"))[..]),
+            ("g13-semi", &include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-SemiBold.ttf"))[..]),
+            ("g13-icons", &include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/Phosphor.ttf"))[..]),
+        ] {
+            fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
+        }
+        for (family, name) in [("semibold", "g13-semi"), ("bold", "g13-bold")] {
+            fonts.families.insert(FontFamily::Name(family.into()), vec![name.into(), "g13-icons".into()]);
+        }
+        ctx.set_fonts(fonts);
+        ctx.data_mut(|d| d.insert_temp(
+            egui::Id::unique("aurora_active_skin"),
+            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+        ));
+        let theme = Theme::aurora();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let render = |n: &mut Notifications| {
+            n.update(true, &ctx);
+            if n.visible() {
+                // Sample the real stable paint phase rather than waiting out
+                // the animation (or mistaking a transparent entry for no cue).
+                n.expires = Some(Instant::now() + Duration::from_secs(3));
+            }
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                n.show(ui.ctx(), &theme);
+            });
+            out.textures_delta.clear();
+            [ALPHA, BETA, STALE].map(|name| visible_labels(&out.shapes, name))
+        };
+
+        let locked = |name: &str| Achievement { name: name.into(), ..Default::default() };
+        let unlocked = |name: &str, at| Achievement { name: name.into(), unlocked: true, unlock_time: at, ..Default::default() };
+        let mut state = State::default();
+        let mut n = Notifications::default();
+        n.start(A);
+        let (_, since) = n.session.expect("fixture has an active game");
+        consume(&mut state, &mut n, snapshot(A, locked(ALPHA)));
+        consume(&mut state, &mut n, snapshot(B, locked(BETA)));
+
+        // Wrong-game immediate/positive poll and same-game stale poll all
+        // leave the current paint and both decoded lists exactly as before.
+        consume(&mut state, &mut n, Event::GameAchievementsUnlocked { app_id: B, achievements: vec![unlocked(BETA, 0)] });
+        consume(&mut state, &mut n, Event::AchievementUnlocks { app_id: B, since, achievements: vec![(KEY, unlocked(BETA, since))] });
+        consume(&mut state, &mut n, Event::AchievementUnlocks {
+            app_id: A, since: since.checked_sub(1).expect("nonzero time"),
+            achievements: vec![(KEY, unlocked(STALE, since))],
+        });
+        assert_eq!(render(&mut n), [0, 0, 0]);
+        assert_eq!(state.achievements.get(&A), Some(&(0, 1)));
+        assert_eq!(state.achievements.get(&B), Some(&(0, 1)));
+
+        consume(&mut state, &mut n, Event::GameAchievementsUnlocked { app_id: A, achievements: vec![unlocked(ALPHA, 0)] });
+        assert_eq!(render(&mut n), [1, 0, 0], "one actual Alpha title in the live clip");
+        assert_eq!(state.achievements.get(&A), Some(&(0, 1)), "a toast is not an unlock-list update");
+
+        // The successful poll carries both a cue and a separate real list
+        // event. Only that list may advance the progress/details reducer.
+        let a_after = unlocked(ALPHA, since);
+        consume(&mut state, &mut n, Event::AchievementUnlocks { app_id: A, since, achievements: vec![(KEY, a_after.clone())] });
+        assert_eq!(state.achievements.get(&A), Some(&(0, 1)), "a polling cue is not an unlock-list update either");
+        consume(&mut state, &mut n, snapshot(A, a_after));
+        assert_eq!(state.achievements.get(&A), Some(&(1, 1)));
+        assert!(matches!(state.achievement_list.get(&A), Some(Ok(rows))
+            if rows.len() == 1 && rows[0].name == ALPHA && rows[0].unlocked && rows[0].unlock_time == since));
+        assert!(matches!(state.achievement_list.get(&B), Some(Ok(rows))
+            if rows.len() == 1 && rows[0].name == BETA && !rows[0].unlocked));
+        n.expires = Some(Instant::now());
+        assert_eq!(render(&mut n), [0, 0, 0], "after the actual expiry, no duplicate title may surface");
+
+        n.start(B);
+        let (_, b_since) = n.session.unwrap();
+        consume(&mut state, &mut n, Event::AchievementUnlocks { app_id: A, since, achievements: vec![(KEY + 1, unlocked(ALPHA, since))] });
+        consume(&mut state, &mut n, Event::GameAchievementsUnlocked { app_id: A, achievements: vec![unlocked(ALPHA, 0)] });
+        assert_eq!(render(&mut n), [0, 0, 0], "late App A cannot paint over the next App B");
+        // Positive control: the same in-app row ID is valid after the switch.
+        consume(&mut state, &mut n, Event::AchievementUnlocks { app_id: B, since: b_since, achievements: vec![(KEY, unlocked(BETA, b_since))] });
+        assert_eq!(render(&mut n), [0, 1, 0]);
+        assert_eq!(state.achievements.get(&B), Some(&(0, 1)), "B is still locked without its own list snapshot");
+        assert_eq!(state.achievements.get(&A), Some(&(1, 1)));
+    }
 }
