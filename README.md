@@ -10,7 +10,7 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to use Aurora from sign-in through game launch, the in-game menu and resume. The interface uses Rust and egui. Games use native Wayland where possible, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 19 Dec 2026 (UTC)** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
+**Development preview · 19 Dec 2026, 12:36 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
 
 **VVVVVV, TUNIC, and Toukiden 2 (approved Steam handoff) all ran fullscreen on Odin 3 with zero Gamescope.** All 17 Round-1 physical-screen failures are now cleared (17/17 passed). Keep your current launcher available while end-to-end checklist regression continues.
 
@@ -37,6 +37,8 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 **What is still separate.** The standalone desktop window and its Settings → Interface path were checked in an isolated offscreen ARM64 session, not on the physical display. Live Wi-Fi was not tested in this batch. Steam Game Mode visual parity is paused until phase three. The acceptance counts below are the existing checklist snapshot, not new CI totals.
 
 **December 19 closeout.** The [formal ARM64 run for `a4fc1a34`](https://github.com/54pkp/Aurora-ARM64/actions/runs/50478438626) passed the named achievement notification and snapshot isolation regression. This was a test-only change, not a device update. On Odin 3, VVVVVV's ordinary title-screen Quit returned the existing Aurora session to the foreground; the historical urgent-window failure did not trigger. The target-window capture and same-title decoy rejection passed in an isolated ARM64 session, not on the physical seat. See the [test handoff and remaining prerequisites](docs/odin3-2026-12-19-handoff.zh-CN.md).
+
+**Aurora v3 · December 19, 20:36 CST (UTC+8).** [W01](https://github.com/54pkp/Aurora-ARM64/actions/runs/50488072039) fixes the Guide keyboard shortcut near the release deadline and ignores late binary frames from closed Decky connections. The local controller suite passed 32 tests. The window restoration change adds regression coverage only. The handheld still runs `69c01a0d`. Its 120 display samples show a stable primary plane but cannot establish continuous direct scanout.
 
 <!-- odin3-progress:begin -->
 

@@ -10,7 +10,7 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式。目标是从开机、登录、选游戏到游玩、呼出快捷菜单和休眠恢复，日常只用 Aurora。主界面使用 Rust 和 egui，游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-19（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-19 20:36（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 **《VVVVVV》、《TUNIC》以及经授权官方 Steam 交接的《讨鬼传 2》均已在奥丁 3 无 Gamescope 原生 Sway Vulkan 120 Hz 内屏全屏运行。** 首轮 17 项实体屏失败已全部清零（17/17 通过）。在完整端到端回归验收完成前仍建议保留原有启动入口。
 
@@ -35,6 +35,8 @@
 **尚未覆盖的范围**　独立桌面窗口和「设置 → 界面」只在 ARM64 隔离离屏会话验证，不是实体屏结果。本轮未验真实 Wi-Fi；Steam 游戏模式的 1:1 视觉对照留到第三阶段。下方验收数字仍是已有清单快照，不是本轮 CI 的统计。
 
 **12 月 19 日收尾**　[`a4fc1a34` 的正式 ARM64 验证](https://github.com/54pkp/Aurora-ARM64/actions/runs/50478438626)已逐名通过成就通知与独立成就列表快照的回归，仅新增测试，未更新掌机。实体机上，《VVVVVV》从标题正常退出后，原 Aurora 会话自动回前台；历史请求注意标记的失败变体未触发。目标窗抓帧和同名诱饵拒绝在 ARM64 私域通过，不等于实体座席。详见[交接与剩余条件](docs/odin3-2026-12-19-handoff.zh-CN.md)。
+
+**Aurora v3 · 12 月 19 日 20:36（北京时间）**　[第一批改动](https://github.com/54pkp/Aurora-ARM64/actions/runs/50488072039)修复了松开 Guide 后键盘组合键的时限判断，并忽略 Decky 旧连接迟到的二进制帧。手柄本地测试通过 32 项。窗口恢复仅补充回归测试。掌机仍运行 `69c01a0d`，120 次采样均观察到稳定主平面，尚不足以证明持续直出。
 
 <!-- odin3-progress:begin -->
 
