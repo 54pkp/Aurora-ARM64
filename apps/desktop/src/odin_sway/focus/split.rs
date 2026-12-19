@@ -44,6 +44,7 @@ pub(crate) struct Pair {
     launcher: View,
     home: Home,
     scope: String,
+    game_started: u64,
 }
 
 /// The next safe step for a parked launcher, derived from a fresh IPC tree.
@@ -192,7 +193,7 @@ fn locate_home<'a>(root: &'a Value, home: &Home) -> Option<WsLoc<'a>> {
     by_name
 }
 
-fn park_scene(root: &Value) -> Option<&Value> {
+fn park_output(root: &Value) -> Option<&Value> {
     let [scratch, output] = children(root)? else { return None };
     let [hidden] = children(scratch)? else { return None };
     if root["type"] != "root"
@@ -203,11 +204,18 @@ fn park_scene(root: &Value) -> Option<&Value> {
         || output["name"] != "DSI-1"
         || output["active"] != true
         || output["power"] != true
-        || output["current_workspace"] != "1"
         || output["scale"].as_f64()? != 1.0
         || !matches!(output["transform"].as_str(), Some("90" | "270"))
         || rect(output)? != (0, 0, 1920, 1080)
     {
+        return None;
+    }
+    Some(output)
+}
+
+fn park_scene(root: &Value) -> Option<&Value> {
+    let output = park_output(root)?;
+    if output["current_workspace"] != "1" {
         return None;
     }
     let [home] = children(output)? else { return None };
@@ -339,7 +347,21 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
                 output: home["output"].as_str()?.to_owned(),
             },
             scope: w.process.scope.clone(),
+            game_started: w.process.started,
         })
+    }
+
+    /// Recheck the same non-console process and cgroup opened by the
+    /// successful parking transition, not merely a matching numeric PID.
+    pub(crate) fn parked_game_is_live(&self, lease: &Lease) -> bool {
+        let pair = &lease.pair;
+        lease.populated() == Some(true)
+            && self.still_owned(pair.game).is_some_and(|w| {
+                w.ever_fullscreen
+                    && !w.process.console
+                    && w.process.started == pair.game_started
+                    && w.process.scope == pair.scope
+            })
     }
 
     /// Whether any window from this launch scope is still mapped. While one
@@ -388,6 +410,13 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct ParkedGameScene<'a> {
+    parked_workspace: u64,
+    game_rect: (i64, i64, i64, i64),
+    transform: &'a str,
+}
+
 impl Pair {
     pub(crate) fn game(&self) -> View {
         self.game
@@ -397,6 +426,47 @@ impl Pair {
     }
     pub(crate) fn scope(&self) -> &str {
         &self.scope
+    }
+
+    /// This branch is only for the native split that this pair actually
+    /// parked. Refuse any foreign surfaces, display/workspace changes or
+    /// intentional full-width tiled layouts. There is no XWayland fallback.
+    pub(crate) fn parked_game_scene<'a>(&self, root: &'a Value) -> Option<ParkedGameScene<'a>> {
+        let output = park_output(root)?;
+        let [a, b] = children(output)? else { return None };
+        let (home, parked) = if a["id"].as_u64() == Some(self.home.id) { (a, b) } else { (b, a) };
+        let parking_id = parked["id"].as_u64().filter(|&id| id != self.home.id)?;
+        if output["name"] != self.home.output.as_str()
+            || output["current_workspace"] != self.home.name.as_str()
+            || home["id"].as_u64() != Some(self.home.id)
+            || home["name"] != self.home.name.as_str()
+            || home["output"] != self.home.output.as_str()
+            || parked["name"] != PARK
+            || parked["output"] != self.home.output.as_str()
+            || !sole_view(home, self.game)
+            || !sole_view(parked, self.launcher)
+            || rect(home)? != (0, 0, 1920, 1080)
+        {
+            return None;
+        }
+        let game = children(home)?.first()?;
+        let launcher = children(parked)?.first()?;
+        let game_rect = rect(game)?;
+        let focus = focus(root)?;
+        if native(game)? != self.game
+            || !matches!(game_rect, (0 | 960, 0, 960, 1080))
+            || super::is_placeholder_surface(game)
+            || game["visible"] != true
+            || restorable_launcher(launcher)? != self.launcher
+            || launcher["app_id"] != "SteamInRust"
+            || launcher["visible"] != false
+            || launcher["focused"] != false
+            || focus.view != Some(self.game)
+            || !std::ptr::eq(focus.workspace, home)
+        {
+            return None;
+        }
+        Some(ParkedGameScene { parked_workspace: parking_id, game_rect, transform: output["transform"].as_str()? })
     }
 
     /// Exact selector: only the verified launcher, currently on its original

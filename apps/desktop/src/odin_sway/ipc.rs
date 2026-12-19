@@ -81,6 +81,7 @@ impl RefocusDedupe {
 enum Action {
     Focus(Reason),
     Park(View),
+    RefocusParked(View),
     Restore,
 }
 
@@ -527,6 +528,7 @@ impl<S: CommandSocket> Events<S> {
         // launch scope is gone and the tree says it is safe to return.
         let mut pending: Option<(tokio::time::Instant, Action)> = None;
         let mut parked: Option<Lease> = None;
+        let mut parked_home_focused = false;
         let mut restore: Option<Restore> = None;
         let mut restore_wait_retries: u8 = 0;
         let mut launcher_dedupe = RefocusDedupe::default();
@@ -567,6 +569,14 @@ impl<S: CommandSocket> Events<S> {
                                     Ok::<Option<Outcome>, Box<dyn std::error::Error>>(None)
                                 }
                                 Action::Park(game) => Ok(park(&mut self.commands, &watch, game).await?.map(Outcome::Parked)),
+                                Action::RefocusParked(game) => {
+                                    if let Some(lease) = parked.as_ref().filter(|lease| lease.pair.game() == game)
+                                        && restore.is_none()
+                                    {
+                                        refocus_parked_game(&mut self.commands, &watch, lease).await?;
+                                    }
+                                    Ok(None)
+                                }
                                 Action::Restore => {
                                     let flow = match parked.as_ref() {
                                         Some(lease) => restore_now(&mut self.commands, &watch, lease).await?,
@@ -590,12 +600,14 @@ impl<S: CommandSocket> Events<S> {
                         {
                             BoundedAction::Ok(Some(Outcome::Parked(lease))) => {
                                 parked = Some(lease);
+                                parked_home_focused = false;
                                 restore = None;
                                 restore_wait_retries = 0;
                                 watchdog.begin_game_launch(started.elapsed().as_millis() as u64);
                             }
                             BoundedAction::Ok(Some(Outcome::Restore(RestoreFlow::Release))) => {
                                 parked = None;
+                                parked_home_focused = false;
                                 restore = None;
                                 restore_wait_retries = 0;
                             }
@@ -634,6 +646,16 @@ impl<S: CommandSocket> Events<S> {
                     watchdog.begin_display_transition(started.elapsed().as_millis() as u64);
                 }
                 if let Some(lease) = parked.as_ref() {
+                    // A structural display/workspace change revokes a queued
+                    // game correction, never the existing restore lease.
+                    if kind == OUTPUT || (kind == WORKSPACE
+                        && matches!(event["change"].as_str(), Some("empty" | "move" | "rename")))
+                    {
+                        parked_home_focused = false;
+                        if matches!(pending, Some((_, Action::RefocusParked(_)))) {
+                            pending = None;
+                        }
+                    }
                     // Focus and output changes are not interruptions. Keep the
                     // lease; only re-check whether it is now safe to restore.
                     if restore.is_some() {
@@ -705,9 +727,20 @@ impl<S: CommandSocket> Events<S> {
             let view = View::from(&event["container"]);
             if let Some(lease) = parked.as_ref() {
                 let pair = lease.pair.clone();
-                watch.event(&event, now);
+                let reason = watch.event(&event, now);
+                let change = event["change"].as_str();
+                let from_home = if change == Some("focus") {
+                    let from_home = parked_home_focused;
+                    parked_home_focused = view == Some(pair.launcher())
+                        && event["container"]["shell"] == "xdg_shell"
+                        && event["container"]["app_id"] == "SteamInRust";
+                    from_home
+                } else {
+                    false
+                };
                 if close && view == Some(pair.launcher()) {
                     // Nothing to bring back.
+                    parked_home_focused = false;
                     parked = None;
                     restore = None;
                     restore_wait_retries = 0;
@@ -738,7 +771,27 @@ impl<S: CommandSocket> Events<S> {
                     restore = Some(Restore { since: Instant::now() });
                     restore_wait_retries = 0;
                     watchdog.begin_game_exit(started.elapsed().as_millis() as u64);
+                    parked_home_focused = false;
                     pending = Some((tokio::time::Instant::now() + delay, Action::Restore));
+                } else {
+                    if matches!(pending, Some((_, Action::RefocusParked(_))))
+                        && ((change == Some("focus") && view != Some(pair.game()))
+                            || view.is_some_and(|v| (v.id == pair.game().id || v.id == pair.launcher().id)
+                                && matches!(change, Some("new" | "close" | "move" | "floating")))
+                            || (view == Some(pair.game()) && change == Some("fullscreen_mode")
+                                && event["container"]["fullscreen_mode"] != 0))
+                    {
+                        pending = None;
+                    }
+                    if from_home && reason == Some(Reason::RefocusGame { game: pair.game() })
+                        && event["container"]["shell"] == "xdg_shell"
+                        && watch.parked_game_is_live(lease)
+                    {
+                        // A rejection/timeout is not a successful correction.
+                        // Never auto-retry; a new Home -> game visit must
+                        // produce its own transition and pass fresh checks.
+                        pending = Some((tokio::time::Instant::now() + DEBOUNCE, Action::RefocusParked(pair.game())));
+                    }
                 }
                 continue;
             }
@@ -892,6 +945,28 @@ async fn park<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpin>(
     }
     let reply = run_command(s, &pair.park_command()).await?;
     Ok((reply[0]["success"] == true).then_some(lease))
+}
+
+/// The game already owns focus. Only fullscreen the exact verified tile;
+/// never move the launcher or send a focus command on this return path.
+async fn refocus_parked_game<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    watch: &Watch<F>,
+    lease: &Lease,
+) -> Result<()> {
+    let tree = window_tree(s).await?;
+    let Some(scene) = lease.pair.parked_game_scene(&tree) else { return Ok(()) };
+    if !watch.parked_game_is_live(lease) {
+        return Ok(());
+    }
+    let fresh = window_tree(s).await?;
+    if lease.pair.parked_game_scene(&fresh) != Some(scene) || !watch.parked_game_is_live(lease) {
+        return Ok(());
+    }
+    if !fullscreen(s, lease.pair.game()).await? {
+        eprintln!("aurora-sway: parked-game fullscreen rejected; no automatic retry");
+    }
+    Ok(())
 }
 
 /// Bring the parked launcher back only when a fresh tree says it is safe, and
@@ -2087,6 +2162,250 @@ mod tests {
         tokio::select! {
             state = events.run_with(APP, watch, true) => panic!("observer ended early: {state:?}"),
             done = tokio::time::timeout(Duration::from_secs(3), scenario) => done.unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn g06_03_parked_launcher_to_running_game_needs_one_fullscreen_ack() {
+        replay_g06_03_parked_game(G0603Replay::Accept).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum G0603Replay {
+        Accept,
+        ChangedFocus,
+        ChangedWorkspace,
+        ChangedScope,
+        ReusedPid,
+        UnpinnedScope,
+        XwaylandInstead,
+        FullscreenRefused,
+        CloseDuringRefocus,
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn g06_03_parked_game_rejects_unsafe_second_live_tree() {
+        for change in [
+            G0603Replay::ChangedFocus,
+            G0603Replay::ChangedWorkspace,
+            G0603Replay::XwaylandInstead,
+        ] {
+            replay_g06_03_parked_game(change).await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn g06_03_parked_game_rejects_changed_pid_start_time_scope_and_lease() {
+        for change in [
+            G0603Replay::ChangedScope,
+            G0603Replay::ReusedPid,
+            G0603Replay::UnpinnedScope,
+        ] {
+            replay_g06_03_parked_game(change).await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn g06_03_parked_game_rejected_ack_retries_only_after_new_home_visit() {
+        replay_g06_03_parked_game(G0603Replay::FullscreenRefused).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn g06_03_parked_game_close_aborts_refocus_and_restores_home() {
+        replay_g06_03_parked_game(G0603Replay::CloseDuringRefocus).await;
+    }
+
+    async fn replay_g06_03_parked_game(replay: G0603Replay) {
+        use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+
+        const APP: u32 = 57;
+        const GAME: u32 = 201;
+        const PARK: &str = r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^1$" tiling] move container to workspace number 9001"#;
+        const RETURN_GAME: &str = "[con_id=8 pid=201 tiling] fullscreen enable";
+        let (mut compositor, stream) = tokio::io::duplex(64 * 1024);
+        let (mut control, commands) = tokio::io::duplex(64 * 1024);
+        let mut events = Events::mock_connection(stream, commands);
+        let process_generation = AtomicU8::new(0);
+        let mut watch = Watch::new(APP, |pid| {
+            (pid == GAME).then(|| match process_generation.load(Ordering::SeqCst) {
+                1 => Process::test_game("app.slice/app-aurora-game43-57.scope", 44),
+                2 => Process::test_game("app.slice/app-aurora-game42-57.scope", 45),
+                _ => Process::test_game("app.slice/app-aurora-game42-57.scope", 44),
+            })
+        });
+        let live_scope = Arc::new(AtomicU8::new(1));
+        let lease_scope = Arc::clone(&live_scope);
+        watch.pin_override = Some(Box::new(move |pair| Some(Lease::mock(pair, lease_scope.clone()))));
+
+        let aurora = |visible, focused| json!({
+            "type":"con", "id":7, "pid":APP, "shell":"xdg_shell", "app_id":"SteamInRust",
+            "focused":focused, "visible":visible, "urgent":false, "window":null, "fullscreen_mode":0,
+            "rect":{"x":0,"y":0,"width":960,"height":1080}, "nodes":[], "floating_nodes":[]
+        });
+        let game = |visible, focused, mode| json!({
+            "type":"con", "id":8, "pid":GAME, "shell":"xdg_shell", "app_id":"fixture-game",
+            "focused":focused, "visible":visible, "urgent":false, "window":null, "fullscreen_mode":mode,
+            "rect":{"x":960,"y":0,"width":960,"height":1080},
+            "geometry":{"x":0,"y":0,"width":1920,"height":1080}, "nodes":[], "floating_nodes":[]
+        });
+        let workspace = |id, name, nodes: Vec<Value>| json!({
+            "type":"workspace", "id":id, "name":name, "layout":"splith", "output":"DSI-1",
+            "urgent":false, "focused":false,
+            "rect":{"x":0,"y":0,"width":1920,"height":1080}, "nodes":nodes, "floating_nodes":[]
+        });
+        let tree = |workspaces| json!({
+            "type":"root", "floating_nodes":[], "nodes":[{
+                "name":"__i3", "type":"output", "floating_nodes":[], "nodes":[{
+                    "name":"__i3_scratch", "type":"workspace", "nodes":[], "floating_nodes":[]
+                }]
+            }, {
+                "type":"output", "name":"DSI-1", "current_workspace":"1", "active":true,
+                "power":true, "scale":1.0, "transform":"90",
+                "rect":{"x":0,"y":0,"width":1920,"height":1080},
+                "nodes":workspaces, "floating_nodes":[]
+            }]
+        });
+        let split = tree(vec![workspace(3, "1", vec![aurora(true, false), game(true, true, 0)])]);
+        let returned_game_still_tiled = tree(vec![
+            workspace(3, "1", vec![game(true, true, 0)]),
+            workspace(9, "9001", vec![aurora(false, false)]),
+        ]);
+        let ok = json!([{"success":true}]);
+
+        let scenario = async {
+            // Acquire the actual split-parking lease. This is setup only;
+            // it is not a game-exit/launcher-restore test.
+            for (change, mode) in [("new", 0), ("fullscreen_mode", 1), ("fullscreen_mode", 0)] {
+                compositor.write_all(&ipc_packet(WINDOW, &json!({
+                    "change":change, "container":game(true, true, mode)
+                }))).await.unwrap();
+            }
+            ipc_exchange(&mut control, GET_TREE, "", &split).await;
+            ipc_exchange(&mut control, GET_TREE, "", &split).await;
+            ipc_exchange(&mut control, RUN_COMMAND, PARK, &ok).await;
+
+            // A running game stays alive in workspace 1 while Home gets
+            // focus in 9001, then Sway focuses that very game again.
+            compositor.write_all(&ipc_packet(WINDOW, &json!({
+                "change":"focus", "container":aurora(true, true)
+            }))).await.unwrap();
+            compositor.write_all(&ipc_packet(WORKSPACE, &json!({"change":"focus"}))).await.unwrap();
+            for _ in 0..2 {
+                compositor.write_all(&ipc_packet(WINDOW, &json!({
+                    "change":"focus", "container":game(true, true, 0)
+                }))).await.unwrap();
+            }
+
+            if matches!(replay, G0603Replay::CloseDuringRefocus) {
+                const MOVE_HOME: &str =
+                    r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^9001$" tiling] move container to workspace 1"#;
+                const SHOW_HOME: &str = "[con_id=7 pid=57 tiling] fullscreen enable";
+
+                // The real game refocus already accepted its first tree.
+                // Close it while the second GET_TREE reply is outstanding.
+                ipc_exchange(&mut control, GET_TREE, "", &returned_game_still_tiled).await;
+                assert_eq!(recv_header(&mut control).await.unwrap(), (0, GET_TREE));
+                live_scope.store(0, Ordering::SeqCst);
+                compositor.write_all(&ipc_packet(WINDOW, &json!({
+                    "change":"close", "container":game(false, false, 0)
+                }))).await.unwrap();
+                let mut empty_home = workspace(3, "1", vec![]);
+                empty_home["focused"] = json!(true);
+                let before_move = tree(vec![empty_home, workspace(9, "9001", vec![aurora(false, false)])]);
+                control.write_all(&ipc_packet(GET_TREE, &before_move)).await.unwrap();
+
+                // A game fullscreen would be a RUN_COMMAND instead of the
+                // first expected Restore GET_TREE and fail this exchange.
+                for _ in 0..2 {
+                    ipc_exchange(&mut control, GET_TREE, "", &before_move).await;
+                }
+                ipc_exchange(&mut control, RUN_COMMAND, MOVE_HOME, &ok).await;
+                let moved = tree(vec![workspace(3, "1", vec![aurora(true, true)])]);
+                for _ in 0..2 {
+                    ipc_exchange(&mut control, GET_TREE, "", &moved).await;
+                }
+                ipc_exchange(&mut control, RUN_COMMAND, SHOW_HOME, &ok).await;
+                let mut shown = moved;
+                shown["nodes"][1]["nodes"][0]["nodes"][0]["fullscreen_mode"] = json!(1);
+                ipc_exchange(&mut control, GET_TREE, "", &shown).await;
+                assert!(tokio::time::timeout(DEBOUNCE * 3, control.read_u8()).await.is_err(),
+                    "closed game must never interrupt or repeat Home restore");
+                return;
+            }
+
+            tokio::time::timeout(Duration::from_millis(700), async {
+                // Focus and a valid identity alone do not grant fullscreen;
+                // require two unchanged trees from the real IPC entry.
+                ipc_exchange(&mut control, GET_TREE, "", &returned_game_still_tiled).await;
+                // Mutate only after production asked for the second tree, so
+                // this proves the live recheck rather than the first fence.
+                assert_eq!(recv_header(&mut control).await.unwrap(), (0, GET_TREE));
+                let mut second = returned_game_still_tiled.clone();
+                match replay {
+                    G0603Replay::ChangedFocus => {
+                        second["nodes"][1]["nodes"][0]["nodes"][0]["focused"] = json!(false);
+                        second["nodes"][1]["nodes"][1]["nodes"][0]["focused"] = json!(true);
+                    }
+                    G0603Replay::ChangedWorkspace => second["nodes"][1]["nodes"][0]["id"] = json!(11),
+                    G0603Replay::ChangedScope => process_generation.store(1, Ordering::SeqCst),
+                    G0603Replay::ReusedPid => process_generation.store(2, Ordering::SeqCst),
+                    G0603Replay::UnpinnedScope => live_scope.store(2, Ordering::SeqCst),
+                    G0603Replay::XwaylandInstead => {
+                        let v = &mut second["nodes"][1]["nodes"][0]["nodes"][0];
+                        v["shell"] = json!("xwayland");
+                        v["window"] = json!(205);
+                        v["window_properties"] = json!({"transient_for":null,"window_type":"normal"});
+                    }
+                    _ => {}
+                }
+                control.write_all(&ipc_packet(GET_TREE, &second)).await.unwrap();
+                match replay {
+                    G0603Replay::Accept => ipc_exchange(&mut control, RUN_COMMAND, RETURN_GAME, &ok).await,
+                    G0603Replay::FullscreenRefused => {
+                        ipc_exchange(&mut control, RUN_COMMAND, RETURN_GAME, &json!([{"success":false}])).await;
+                    }
+                    _ => {}
+                }
+            }).await.expect("parked Home -> running tiled game never reached fullscreen IPC/ACK");
+
+            if !matches!(replay, G0603Replay::Accept | G0603Replay::FullscreenRefused) {
+                assert!(tokio::time::timeout(DEBOUNCE * 3, control.read_u8()).await.is_err(),
+                    "unsafe second observation must not cause any command");
+                return;
+            }
+
+            if matches!(replay, G0603Replay::FullscreenRefused) {
+                compositor.write_all(&ipc_packet(WINDOW, &json!({
+                    "change":"focus", "container":game(true, true, 0)
+                }))).await.unwrap();
+                assert!(tokio::time::timeout(DEBOUNCE * 3, control.read_u8()).await.is_err(),
+                    "failed ACK may not be followed by a timer retry or a duplicate focus retry");
+                // A genuine new trip through the same Home can still succeed.
+                compositor.write_all(&ipc_packet(WINDOW, &json!({
+                    "change":"focus", "container":aurora(true, true)
+                }))).await.unwrap();
+                compositor.write_all(&ipc_packet(WINDOW, &json!({
+                    "change":"focus", "container":game(true, true, 0)
+                }))).await.unwrap();
+                ipc_exchange(&mut control, GET_TREE, "", &returned_game_still_tiled).await;
+                ipc_exchange(&mut control, GET_TREE, "", &returned_game_still_tiled).await;
+                ipc_exchange(&mut control, RUN_COMMAND, RETURN_GAME, &ok).await;
+            }
+
+            // Model fullscreen only after a real success reply. Further
+            // focus and fullscreen events must not emit another command.
+            for change in ["fullscreen_mode", "focus"] {
+                compositor.write_all(&ipc_packet(WINDOW, &json!({
+                    "change":change, "container":game(true, true, 1)
+                }))).await.unwrap();
+            }
+            assert!(tokio::time::timeout(DEBOUNCE * 3, control.read_u8()).await.is_err(),
+                "one explicit return must not move Home, focus someone else or issue duplicate commands");
+        };
+
+        tokio::select! {
+            state = events.run_with(APP, watch, true) => panic!("observer ended early: {state:?}"),
+            done = tokio::time::timeout(Duration::from_secs(4), scenario) => done.unwrap(),
         }
     }
 
