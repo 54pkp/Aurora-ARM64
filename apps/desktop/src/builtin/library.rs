@@ -7752,6 +7752,312 @@ mod themed_library_tests {
         }
     }
 
+    // Exercise the actual account transition and desktop save sink, in memory,
+    // with binary VDF inputs that only exist inside this test's TempDir.
+    #[test]
+    fn l05_09_shortcut_rename_round_trip_is_account_scoped_and_vdf_read_only() {
+        const RAW_A: u32 = 91_050_901;
+        const RAW_B: u32 = 91_050_902;
+        const SAME_APP: u32 = 0x8d05_0901;
+
+        fn vdf(name: &str) -> Vec<u8> {
+            let mut bytes = b"\x00shortcuts\x00\x000\x00\x02appid\x00".to_vec();
+            bytes.extend_from_slice(&SAME_APP.to_le_bytes());
+            // Same program, cwd, arguments and AppID under two owners. No
+            // executable or cover exists and the test never opens either.
+            for (key, value) in [
+                ("AppName", name),
+                ("Exe", "/synthetic-l0509/never-run"),
+                ("StartDir", "/synthetic-l0509"),
+                ("LaunchOptions", "--synthetic-only"),
+            ] {
+                bytes.push(0x01);
+                bytes.extend_from_slice(key.as_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(value.as_bytes());
+                bytes.push(0);
+            }
+            bytes.extend_from_slice(&[0x08, 0x08, 0x08]);
+            bytes
+        }
+
+        fn signed_in(raw: u32, name: &str) -> (client::State, client::Event) {
+            let login = client::Event::LoggedIn {
+                steam_id: model::account_to_steam_id(raw),
+                account: name.into(),
+            };
+            let mut state = client::State::default();
+            state.apply(&login);
+            (state, login)
+        }
+
+        fn rename(library: &mut Library, index: usize, name: &str) {
+            let mut edited = library.custom[index].clone();
+            library.editing_shortcut = Some((index, edited.key()));
+            edited.name = name.into();
+            assert_eq!(library.save_shortcut(edited), Ok(index));
+            library.editing_shortcut = None; // desktop add_dialog does this on success
+        }
+
+        fn saved_row(library: &Library, owner: SteamId) -> serde_json::Value {
+            owner_payload(&library.save().unwrap(), owner)
+        }
+
+        fn owner_payload(payload: &str, owner: SteamId) -> serde_json::Value {
+            let saved: serde_json::Value = serde_json::from_str(payload).unwrap();
+            let mut found = saved["custom"].as_array().unwrap().iter().filter(|row| {
+                row["owner_account_id"].as_u64() == Some(owner)
+            });
+            let row = found.next().expect("owner-scoped Aurora metadata");
+            assert!(found.next().is_none(), "one shortcut per fixture owner");
+            row.clone()
+        }
+
+        // The same "prefs" payload and RON codec used by SteamApp; only the
+        // disk adapter is local to this test. This is not native app.ron's
+        // enclosing map or an invocation of eframe's private FileStorage.
+        struct PrivatePrefs(std::path::PathBuf, Option<String>);
+
+        impl PrivatePrefs {
+            fn open(path: &std::path::Path) -> Self {
+                let value = match std::fs::read_to_string(path) {
+                    Ok(value) => Some(value),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("reading private prefs: {error}"),
+                };
+                Self(path.to_path_buf(), value)
+            }
+        }
+
+        impl eframe::Storage for PrivatePrefs {
+            fn get_string(&self, key: &str) -> Option<String> {
+                assert_eq!(key, "prefs");
+                self.1.clone()
+            }
+
+            fn set_string(&mut self, key: &str, value: String) {
+                assert_eq!(key, "prefs");
+                self.1 = Some(value);
+            }
+
+            fn remove_string(&mut self, key: &str) {
+                assert_eq!(key, "prefs");
+                self.1 = None;
+            }
+
+            fn flush(&mut self) {
+                use std::io::Write as _;
+                let payload = self.1.as_ref().expect("serialized prefs");
+                let mut file = std::fs::File::create(&self.0).unwrap();
+                file.write_all(payload.as_bytes()).unwrap();
+                file.sync_all().unwrap();
+            }
+        }
+
+        fn persist(library: &Library, path: &std::path::Path) -> Vec<u8> {
+            use eframe::Storage as _;
+            let mut storage = PrivatePrefs::open(path);
+            let mut prefs: crate::app::Prefs = if storage.1.is_some() {
+                eframe::get_value(&storage, "prefs").expect("decode before replacing")
+            } else {
+                crate::app::Prefs::default()
+            };
+            prefs.ext_data.insert("library".into(), library.save().unwrap());
+            eframe::set_value(&mut storage, "prefs", &prefs);
+            storage.flush();
+            std::fs::read(path).unwrap()
+        }
+
+        fn read_library_payload(path: &std::path::Path) -> String {
+            let storage = PrivatePrefs::open(path);
+            let mut prefs: crate::app::Prefs =
+                eframe::get_value(&storage, "prefs").expect("read the private RON payload");
+            prefs.ext_data.remove("library").expect("stored Library payload")
+        }
+
+        #[cfg(unix)]
+        fn file_key(path: &std::path::Path) -> (u64, u64) {
+            use std::os::unix::fs::MetadataExt as _;
+            let info = std::fs::symlink_metadata(path).unwrap();
+            assert!(info.is_file() && !info.file_type().is_symlink());
+            (info.dev(), info.ino())
+        }
+
+        #[cfg(unix)]
+        let (_scratch, root) = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            // The Unix default is umask-dependent. Supply the owner-only
+            // mode to mkdir itself, before any fixture files can be written.
+            let parent = std::env::temp_dir().canonicalize().unwrap();
+            let scratch = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(&parent)
+                .unwrap();
+            let meta = std::fs::symlink_metadata(scratch.path()).unwrap();
+            assert!(meta.is_dir() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700, "scratch root must be owner-only");
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: geteuid has no preconditions and never fails.
+                assert_eq!(meta.uid(), unsafe { libc::geteuid() }, "scratch root must belong to this process");
+            }
+
+            let root = scratch.path().canonicalize().unwrap();
+            assert_eq!(root.as_path(), scratch.path());
+            assert_eq!(root.parent(), Some(parent.as_path()));
+            let resolved = std::fs::symlink_metadata(&root).unwrap();
+            assert_eq!((meta.dev(), meta.ino()), (resolved.dev(), resolved.ino()));
+            (scratch, root)
+        };
+        #[cfg(not(unix))]
+        let (_scratch, root) = {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path().canonicalize().unwrap();
+            (scratch, root)
+        };
+        let path = |raw: u32| root.join("userdata").join(raw.to_string()).join("config/shortcuts.vdf");
+        let a_file = path(RAW_A);
+        let b_file = path(RAW_B);
+        let a_bytes = vdf("Steam A - original");
+        let b_bytes = vdf("Steam B - original");
+        std::fs::create_dir_all(a_file.parent().unwrap()).unwrap();
+        std::fs::write(&a_file, &a_bytes).unwrap();
+        assert!(!b_file.exists());
+
+        let (state_a, login_a) = signed_in(RAW_A, "synthetic_l0509_a");
+        let (state_b, login_b) = signed_in(RAW_B, "synthetic_l0509_b");
+        let (sink, _receipts) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(sink);
+        let local = local::LocalState { steam_root: root.clone(), ..Default::default() };
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut library = Library::default();
+        let mut observe = |library: &mut Library, state: &client::State, login: Option<&client::Event>| {
+            let mut ctx = Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            if let Some(event) = login {
+                library.on_event(event, &mut ctx);
+            }
+            (library.shortcut_rows(&ctx), library.steam_shortcuts(&ctx))
+        };
+
+        let (rows, input) = observe(&mut library, &state_a, Some(&login_a));
+        assert!(rows.is_empty());
+        assert_eq!(input.len(), 1);
+        assert_eq!((input[0].0.name.as_str(), input[0].0.app_id, input[0].1),
+            ("Steam A - original", SAME_APP, true));
+        assert_eq!(library.import_shortcuts(vec![input[0].0.clone()]), 1);
+        rename(&mut library, 0, "Aurora A - local marker");
+        let (rows, _) = observe(&mut library, &state_a, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Aurora A - local marker");
+        let key_a = rows[0].key;
+        let original_a = saved_row(&library, state_a.steam_id);
+
+        // Leave a real desktop editor tuple open during the account edge.
+        let open_a = library.custom[0].clone();
+        library.editing_shortcut = Some((0, key_a));
+        library.adding = Some(open_a.clone());
+        library.custom_selected = Some(0);
+        let (rows, candidates) = observe(&mut library, &state_b, Some(&login_b));
+        assert!(rows.is_empty() && candidates.is_empty(),
+            "B without its own VDF must not fall back to A");
+        assert!(library.adding.is_none() && library.editing_shortcut.is_none()
+            && library.custom_selected.is_none(), "retire A's editor on the account edge");
+        assert!(!b_file.exists(), "B lookups do not create any Steam files");
+        assert_eq!(saved_row(&library, state_a.steam_id), original_a);
+
+        // Defense in depth: even if a stale desktop callback retained A's
+        // index + key, the same production saver must refuse the other owner.
+        let mut stale = open_a;
+        stale.name = "must not replace A".into();
+        library.editing_shortcut = Some((0, key_a));
+        assert!(library.save_shortcut(stale).is_err());
+        library.cancel_shortcut_dialogs();
+        assert_eq!(saved_row(&library, state_a.steam_id), original_a);
+
+        std::fs::create_dir_all(b_file.parent().unwrap()).unwrap();
+        std::fs::write(&b_file, &b_bytes).unwrap();
+        let (rows, input) = observe(&mut library, &state_b, None);
+        assert!(rows.is_empty());
+        assert_eq!(input.len(), 1);
+        assert_eq!((input[0].0.name.as_str(), input[0].0.app_id, input[0].1),
+            ("Steam B - original", SAME_APP, true),
+            "import identity is owner-scoped even at identical program/args/AppID");
+        assert_eq!(library.import_shortcuts(vec![input[0].0.clone()]), 1);
+        let (rows, _) = observe(&mut library, &state_b, None);
+        assert_eq!(rows.len(), 1);
+        let key_b = rows[0].key;
+        assert_ne!(key_b, key_a);
+        let index_b = library.custom.iter().position(|game| game.key() == key_b).unwrap();
+        let prefs_path = root.join("aurora-prefs-payload.ron");
+        let initial_a = a_file.canonicalize().unwrap();
+        let initial_b = b_file.canonicalize().unwrap();
+        assert!(initial_a.starts_with(&root) && initial_b.starts_with(&root));
+        assert_ne!(initial_a, initial_b);
+        #[cfg(unix)]
+        let vdf_ids = {
+            let keys = (file_key(&a_file), file_key(&b_file));
+            assert_ne!(keys.0, keys.1, "the VDF fixtures must be separate files");
+            keys
+        };
+        let before = persist(&library, &prefs_path);
+        assert_eq!(prefs_path.canonicalize().unwrap(), prefs_path);
+        let seeded = read_library_payload(&prefs_path);
+        assert_eq!(owner_payload(&seeded, state_a.steam_id), original_a);
+        assert_eq!(owner_payload(&seeded, state_b.steam_id)["name"], "Steam B - original");
+        #[cfg(unix)]
+        let prefs_id = file_key(&prefs_path);
+        rename(&mut library, index_b, "Aurora B - renamed");
+        let (rows, input) = observe(&mut library, &state_b, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].key, rows[0].name.as_str()), (key_b, "Aurora B - renamed"));
+        assert_eq!((input[0].0.name.as_str(), input[0].1), ("Steam B - original", false));
+        let renamed_b = saved_row(&library, state_b.steam_id);
+        assert_eq!(renamed_b["name"], "Aurora B - renamed");
+
+        // Update the same writable Aurora payload. The VDF files are inputs,
+        // not edit destinations, even though the two entries share the AppID.
+        let after = persist(&library, &prefs_path);
+        assert_ne!(before, after, "B rename must change the persisted payload");
+        assert_eq!(prefs_path.canonicalize().unwrap(), prefs_path);
+
+        #[cfg(unix)]
+        assert_eq!(file_key(&prefs_path), prefs_id, "write the same private file");
+
+        let (rows, input) = observe(&mut library, &state_a, Some(&login_a));
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].key, rows[0].name.as_str()), (key_a, "Aurora A - local marker"));
+        assert_eq!(input.len(), 1);
+        assert_eq!((input[0].0.name.as_str(), input[0].1), ("Steam A - original", false));
+        assert_eq!(saved_row(&library, state_a.steam_id), original_a);
+        assert_eq!(saved_row(&library, state_b.steam_id), renamed_b);
+        // Drop the live Library. Restore the different instance from disk,
+        // then exercise the same production owner transitions A -> B again.
+        drop(library);
+        let mut restored = Library::default();
+        restored.load(&read_library_payload(&prefs_path));
+        assert_eq!(restored.shortcut_count(), 0, "signed out: no owner's rows");
+        assert_eq!(saved_row(&restored, state_a.steam_id), original_a);
+        assert_eq!(saved_row(&restored, state_b.steam_id), renamed_b);
+        let (rows, _) = observe(&mut restored, &state_a, Some(&login_a));
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].key, rows[0].name.as_str()), (key_a, "Aurora A - local marker"));
+        let (rows, input) = observe(&mut restored, &state_b, Some(&login_b));
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].key, rows[0].name.as_str()), (key_b, "Aurora B - renamed"));
+        assert_eq!(input.len(), 1);
+        assert_eq!((input[0].0.name.as_str(), input[0].1), ("Steam B - original", false));
+        assert_eq!(std::fs::read(&prefs_path).unwrap(), after, "owner reads do not update the fixture");
+        assert_eq!(a_file.canonicalize().unwrap(), initial_a);
+        assert_eq!(b_file.canonicalize().unwrap(), initial_b);
+        #[cfg(unix)]
+        assert_eq!((file_key(&a_file), file_key(&b_file)), vdf_ids);
+        assert_eq!(std::fs::read(a_file).unwrap(), a_bytes);
+        assert_eq!(std::fs::read(b_file).unwrap(), b_bytes);
+    }
+
     #[test]
     fn game_page_requests_family_again_after_account_switch() {
         let mut library = Library::default();

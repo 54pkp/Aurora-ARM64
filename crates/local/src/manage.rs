@@ -4310,6 +4310,116 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn l10_08_uninstall_removes_only_selected_library_copy_and_rescans_remaining() {
+        use std::collections::BTreeMap;
+        use std::hash::{BuildHasher, RandomState};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        struct Scratch(PathBuf, (u64, u64));
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                // Only clean the private directory we created, not a
+                // replacement at the same path. Linux does not follow links.
+                if fs::symlink_metadata(&self.0).is_ok_and(|m| {
+                    m.is_dir() && (m.dev(), m.ino()) == self.1
+                }) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+        }
+
+        // Record directory presence and exact file bytes within the fixture.
+        // No followed links, scans outside the fixture or host library config.
+        fn contents(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+            let mut contents = BTreeMap::new();
+            let mut dirs = vec![root.to_path_buf()];
+            while let Some(dir) = dirs.pop() {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                    let ty = fs::symlink_metadata(&path).unwrap().file_type();
+                    let bytes = if ty.is_dir() {
+                        dirs.push(path);
+                        None
+                    } else {
+                        assert!(ty.is_file(), "unexpected fixture entry: {relative:?}");
+                        Some(fs::read(path).unwrap())
+                    };
+                    assert!(contents.insert(relative, bytes).is_none());
+                }
+            }
+            contents
+        }
+
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let root = parent.join(format!("aurora-l10-uninstall-{:016x}", RandomState::new().hash_one(0u8)));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap(); // Exclusive; never reuse existing content.
+        let identity = fs::symlink_metadata(&root).unwrap();
+        let scratch = Scratch(root, (identity.dev(), identity.ino()));
+        let root = &scratch.0;
+        let canonical = root.canonicalize().unwrap();
+        assert_eq!(&canonical, root);
+        assert_eq!(canonical.parent(), Some(parent.as_path()));
+        assert!(identity.is_dir() && identity.mode() & 0o777 == 0o700);
+
+        let a = root.join("a");
+        let b = root.join("b");
+        const APP: AppId = 1_900_000_101;
+        const OTHER_APP: AppId = 1_900_000_102;
+        let a_game = make_test_game(&a, APP, "Demo", "Synthetic Demo", true);
+        let b_game = make_test_game(&b, APP, "Demo", "Synthetic Demo", false);
+        let other = make_test_game(&a, OTHER_APP, "Other", "Synthetic Other", false);
+        fs::write(a_game.install_dir.join("disk.txt"), b"selected A").unwrap();
+        fs::write(a_game.install_dir.join("in-install.sav"), b"intentionally inside the deletion scope").unwrap();
+        fs::write(b_game.install_dir.join("disk.txt"), b"surviving B").unwrap();
+        fs::write(other.install_dir.join("disk.txt"), b"unrelated app").unwrap();
+        let save = a.join(format!("steamapps/compatdata/{APP}/pfx/user.sav"));
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, b"compatdata save must survive").unwrap();
+        let shader = a.join(format!("steamapps/shadercache/{APP}/cache.bin"));
+        fs::create_dir_all(shader.parent().unwrap()).unwrap();
+        fs::write(&shader, b"shader cache is not uninstalled").unwrap();
+        fs::write(root.join("outside-libraries.bin"), b"unregistered sentinel").unwrap();
+
+        let rescan = || {
+            let (mut first, a_complete) = crate::scan_rows(&a, false);
+            let (second, b_complete) = crate::scan_rows(&b, false);
+            assert!(a_complete && b_complete, "an incomplete scan is not an uninstall");
+            first.extend(second);
+            crate::merge_installations(first)
+        };
+        let (primary, copies) = rescan();
+        assert_eq!(copies.len(), 3);
+        assert_eq!(copies.iter().filter(|g| g.app_id == APP).count(), 2);
+        let selected = primary.iter().find(|g| g.app_id == APP).unwrap();
+        assert_eq!(selected.library, a);
+        assert_eq!(selected.install_dir, a_game.install_dir);
+        let common = a.join("steamapps/common");
+        assert_eq!(selected.install_dir.parent(), Some(common.as_path()));
+        assert_eq!(selected.install_dir.canonicalize().unwrap(), selected.install_dir);
+        assert!(selected.install_dir.starts_with(root));
+
+        let manifest = manifest_file(selected);
+        let game_rel = selected.install_dir.strip_prefix(root).unwrap();
+        let manifest_rel = manifest.strip_prefix(root).unwrap();
+        let mut expected = contents(root);
+        assert!(expected.contains_key(manifest_rel));
+        assert!(expected.contains_key(&game_rel.join("in-install.sav")));
+        expected.retain(|p, _| p.as_path() != manifest_rel && !p.starts_with(game_rel));
+
+        uninstall_with(selected, &Progress::default()).unwrap();
+        assert_eq!(contents(root), expected, "only the selected installation and its ACF may disappear");
+        let (primary, copies) = rescan();
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies.iter().filter(|g| g.app_id == APP).count(), 1);
+        let remaining = primary.iter().find(|g| g.app_id == APP).unwrap();
+        assert_eq!(remaining.library, b);
+        assert_eq!(remaining.install_dir, b_game.install_dir);
+        assert!(primary.iter().any(|g| g.app_id == OTHER_APP && g.install_dir == other.install_dir));
+    }
+
     #[test]
     fn verify_checks_manifest_identity_detects_missing_corrupt_and_honors_cancel() {
         assert!(!VerifyReport::default().healthy());
