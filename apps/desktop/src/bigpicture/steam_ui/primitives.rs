@@ -536,6 +536,20 @@ pub(crate) fn sp_capsule_card(
     style: SpCapsuleStyle,
     scale: f32,
 ) -> Rect {
+    sp_capsule_card_with_placeholder(ui, rect, urls, hit, style, scale, |_, _| {})
+}
+
+/// Use the same capsule painter, with an optional label inside the unloaded
+/// placeholder. The callback never runs for artwork painted on this pass.
+pub(super) fn sp_capsule_card_with_placeholder(
+    ui: &Ui,
+    rect: Rect,
+    urls: &[&str],
+    hit: &Hit,
+    style: SpCapsuleStyle,
+    scale: f32,
+    placeholder: impl FnOnce(&Painter, Rect),
+) -> Rect {
     if !rect_is_finite(rect) {
         return sanitize_rect(rect);
     }
@@ -575,11 +589,12 @@ pub(crate) fn sp_capsule_card(
     };
     p.add(drop.as_shape(shown, cr));
 
-    // 3. Capsule artwork or clean `#23262e -> #141a21` gradient placeholder (ZERO overlaid text).
+    // 3. Capsule artwork or its gradient placeholder, never both.
     let loaded = !urls.is_empty() && w::paint_cover_first(ui, shown, urls, cr);
     if !loaded {
         p.rect_filled(shown, cr, SpPalette::GREYNEUTRAL_6);
         w::gradient(p, shown, SpPalette::GREYNEUTRAL_6, SpPalette::GREYNEUTRAL_3, false);
+        placeholder(p, shown);
     }
 
     // 4. Subtle `1px` dark inner keyline (`rgba(6, 10, 14, 0.45)`) for bright-art edge definition.

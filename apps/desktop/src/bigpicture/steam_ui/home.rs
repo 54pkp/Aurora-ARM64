@@ -8,8 +8,8 @@
 //!   subsequent cards strictly `2:3` (`172 × 258px` at `1280px` logical width), uniform
 //!   `12px` card gap, subtle `2px` vertical `.FeaturedSeparator` between card `0` and `1`,
 //!   and tail `GoToLibrary` (`2:3`) tile.
-//! - Zero text overlaid inside ANY game capsule (focused or unfocused) and zero text
-//!   beneath unfocused cards. Two-pass paint draws the focused card last above neighbors
+//! - Keep artwork free of UI text; an unloaded capsule shows a clipped, single-line game name
+//!   instead. Unfocused cards have no label beneath. Two-pass paint draws the focused card last above neighbors
 //!   with `.CarouselCapsuleBackgroundGlow`, `1.04x` zoom, sheen, `.FocusRing`, and a
 //!   `52px` `.CarouselGameLabelWrapper` strictly beneath the focused game card only.
 //! - Centered lower 3-tab strip (`What's New` / `Friends` / `Recommended`) flanked by
@@ -527,7 +527,7 @@ fn draw_inner(
         SpMotion::CAROUSEL_LABEL_DELAY_SECS
     };
 
-    // Pass 1: Paint ALL unfocused cards first (ZERO text inside game capsules; ZERO text beneath unfocused cards).
+    // Pass 1: Paint all unfocused cards first, with no label beneath them.
     let mut focused_entry: Option<usize> = None;
     for (idx, (card_layout, focus_id, hit)) in registered.iter().enumerate() {
         if hit.focused {
@@ -556,7 +556,7 @@ fn draw_inner(
             let _ = paint_carousel_game_capsule(
                 ui,
                 card_layout.rect,
-                card.app_id,
+                card,
                 card_layout.is_featured_wide,
                 hit,
                 SpCapsuleStyle {
@@ -591,7 +591,7 @@ fn draw_inner(
             let shown = paint_carousel_game_capsule(
                 ui,
                 card_layout.rect,
-                card.app_id,
+                card,
                 card_layout.is_featured_wide,
                 hit,
                 SpCapsuleStyle {
@@ -787,23 +787,41 @@ fn paint_vertical_featured_separator(p: &Painter, rect: Rect) {
 fn paint_carousel_game_capsule(
     ui: &Ui,
     rect: Rect,
-    app_id: AppId,
+    card: &HomeCarouselCard,
     is_featured_wide: bool,
     hit: &Hit,
     style: SpCapsuleStyle,
     s: f32,
 ) -> Rect {
+    let placeholder = |p: &Painter, shown: Rect| {
+        let title = card.title.trim();
+        let bounds = shown.shrink(10.0 * s);
+        if title.is_empty() || !bounds.is_positive() {
+            return;
+        }
+        let clip = p.clip_rect().intersect(bounds);
+        if !clip.is_positive() {
+            return;
+        }
+        paint::line(
+            &p.with_clip_rect(clip),
+            bounds.center(),
+            Align2::CENTER_CENTER,
+            title,
+            w::font_semibold(16.0 * s),
+            SpPalette::HIGH_EMPHASIS,
+            bounds.width(),
+        );
+    };
+    let header = art::header(card.app_id);
+    let capsule = art::capsule(card.app_id);
     if is_featured_wide {
-        let header_u = art::header(app_id);
-        let hero_u = art::hero(app_id);
-        let cap_u = art::capsule(app_id);
-        let urls = [header_u.as_str(), hero_u.as_str(), cap_u.as_str()];
-        primitives::sp_capsule_card(ui, rect, &urls, hit, style, s)
+        let hero = art::hero(card.app_id);
+        let urls = [header.as_str(), hero.as_str(), capsule.as_str()];
+        primitives::sp_capsule_card_with_placeholder(ui, rect, &urls, hit, style, s, placeholder)
     } else {
-        let cap_u = art::capsule(app_id);
-        let header_u = art::header(app_id);
-        let urls = [cap_u.as_str(), header_u.as_str()];
-        primitives::sp_capsule_card(ui, rect, &urls, hit, style, s)
+        let urls = [capsule.as_str(), header.as_str()];
+        primitives::sp_capsule_card_with_placeholder(ui, rect, &urls, hit, style, s, placeholder)
     }
 }
 
@@ -1677,7 +1695,7 @@ mod tests {
     }
 
     #[test]
-    fn unfocused_capsules_render_zero_text_and_focused_reveals_below_card_label() {
+    fn home_placeholder_names_do_not_change_focus_label_band_or_card_bounds() {
         let model = sample_home_model(HomeTab::WhatsNew);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
@@ -1743,6 +1761,7 @@ mod tests {
                 .collect();
 
             let mut saw_focused_title_in_label_band = false;
+            let mut named_placeholders = vec![0; model.carousel.len()];
             let focused_title = &model.carousel[focused_idx].title;
 
             for shape in &shapes {
@@ -1752,16 +1771,20 @@ mod tests {
                 let text = ts.galley.job.text.as_str();
                 let text_rect = Rect::from_min_size(ts.pos, ts.galley.size());
 
-                // INSTANT-FAIL REDLINE 1: ZERO Shape::Text inside ANY game capsule rect (focused or unfocused).
+                let mut inside_placeholder = false;
                 for (card_i, &card_rect) in game_rects.iter().enumerate() {
-                    let inter = text_rect.intersect(card_rect);
-                    assert!(
-                        !inter.is_positive(),
-                        "text {text:?} ({text_rect:?}) must NEVER overlap game capsule {card_i} ({card_rect:?})"
-                    );
+                    if text_rect.intersect(card_rect).is_positive() {
+                        assert!(card_rect.shrink(9.0).contains_rect(text_rect));
+                        assert_eq!(text, model.carousel[card_i].title);
+                        named_placeholders[card_i] += 1;
+                        inside_placeholder = true;
+                    }
+                }
+                if inside_placeholder {
+                    continue;
                 }
 
-                // INSTANT-FAIL REDLINE 2: ZERO unfocused game card titles/statuses beneath unfocused cards.
+                // Still no unfocused title or status beneath a game card.
                 for (card_i, card) in model.carousel.iter().enumerate() {
                     if card_i == focused_idx {
                         continue;
@@ -1793,10 +1816,184 @@ mod tests {
                 }
             }
 
+            assert!(named_placeholders.iter().all(|&count| count == 1), "{named_placeholders:?}");
+            assert_eq!(bp.bg_want, Some(model.carousel[focused_idx].app_id));
             assert!(
                 saw_focused_title_in_label_band,
                 "focused card {focused_idx} title {focused_title:?} must be revealed inside label_band_rect"
             );
+        }
+    }
+
+
+    #[test]
+    fn home_capsule_drawn_texture_replaces_only_the_placeholder_name() {
+        use egui::load::{LoadError, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+
+        const MISSING: u8 = 0;
+        const PENDING: u8 = 1;
+        const READY: u8 = 2;
+
+        // Confined to this context, intercepting every request; no network,
+        // accounts, filesystem image decode or real Steam image cache.
+        struct FixtureLoader {
+            phase: AtomicU8,
+            texture: SizedTexture,
+        }
+        impl TextureLoader for FixtureLoader {
+            fn id(&self) -> &str {
+                "aurora::home-placeholder-test"
+            }
+            fn load(
+                &self,
+                _ctx: &egui::Context,
+                _uri: &str,
+                _options: egui::TextureOptions,
+                _hint: egui::load::SizeHint,
+            ) -> TextureLoadResult {
+                match self.phase.load(Ordering::Relaxed) {
+                    READY => Ok(TexturePoll::Ready {
+                        texture: self.texture,
+                    }),
+                    PENDING => Ok(TexturePoll::Pending { size: None }),
+                    _ => Err(LoadError::Loading("HTTP 404 synthetic fixture".into())),
+                }
+            }
+            fn forget(&self, _uri: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize {
+                0
+            }
+        }
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(840.0, 420.0));
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(w::font_semibold(16.0).family, proportional);
+        ctx.set_fonts(fonts);
+        let texture = ctx.load_texture(
+            "home-test-solid-cover",
+            egui::ColorImage::filled([8, 11], Color32::from_rgb(34, 86, 120)),
+            egui::TextureOptions::LINEAR,
+        );
+        let loader = Arc::new(FixtureLoader {
+            phase: AtomicU8::new(MISSING),
+            texture: SizedTexture::from_handle(&texture),
+        });
+        ctx.add_texture_loader(loader.clone());
+
+        let mut card = sample_home_model(HomeTab::WhatsNew).carousel.remove(0);
+        card.app_id = 4_080_000_751; // Synthetic URL namespace on this fake loader.
+        card.title = "Synthetic long game name that cannot fit in a narrow capsule".into();
+        for (featured, width, height) in [(false, 64.0, 96.0), (true, 552.0, 258.0)] {
+            let rect = Rect::from_min_size(pos2(80.0, 70.0), vec2(width, height));
+            let header = art::header(card.app_id);
+            let hero = art::hero(card.app_id);
+            let capsule = art::capsule(card.app_id);
+            let urls: &[&str] = if featured {
+                &[&header, &hero, &capsule]
+            } else {
+                &[&capsule, &header]
+            };
+            for focused in [false, true] {
+                let hit = Hit {
+                    focused,
+                    glow: if focused { 1.0 } else { 0.0 },
+                    activated: false,
+                    response: None,
+                };
+                let frame = |phase, home_path| {
+                    loader.phase.store(phase, Ordering::Relaxed);
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let shown = if home_path {
+                                paint_carousel_game_capsule(
+                                    ui,
+                                    rect,
+                                    &card,
+                                    featured,
+                                    &hit,
+                                    SpCapsuleStyle::default(),
+                                    1.0,
+                                )
+                            } else {
+                                primitives::sp_capsule_card(
+                                    ui,
+                                    rect,
+                                    urls,
+                                    &hit,
+                                    SpCapsuleStyle::default(),
+                                    1.0,
+                                )
+                            };
+                            assert_eq!(shown, rect);
+                        },
+                    );
+                    out.textures_delta.clear();
+                    out
+                };
+                for phase in [MISSING, PENDING] {
+                    let frame_out = frame(phase, true);
+                    let labels: Vec<_> = frame_out
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            Shape::Text(text) => Some((s.clip_rect, text)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(labels.len(), 1);
+                    let (clip, text) = labels[0];
+                    assert_eq!(text.galley.job.text, card.title);
+                    assert_eq!(
+                        text.galley.elided, !featured,
+                        "only the very narrow test card should elide"
+                    );
+                    assert_eq!(text.galley.rows.len(), 1);
+                    assert_eq!(text.fallback_color, SpPalette::HIGH_EMPHASIS);
+                    let actual = Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(clip.expand(0.5).contains_rect(actual));
+                    assert!(rect.shrink(9.0).contains_rect(actual));
+
+                    // Every non-text shape is identical to existing drawing,
+                    // including the placeholder gradient, the focus shadow,
+                    // and normal dimensions.
+                    let remaining: Vec<_> = frame_out
+                        .shapes
+                        .into_iter()
+                        .filter(|s| !matches!(s.shape, Shape::Text(_)))
+                        .collect();
+                    assert_eq!(remaining, frame(phase, false).shapes);
+                }
+
+                // Same context and same game, now with an actual drawn cover.
+                // A title cannot remain, and the exact clipped paint output
+                // (including tint, crop geometry and texture) is unchanged.
+                let ready = frame(READY, true);
+                assert_eq!(ready.shapes, frame(READY, false).shapes);
+                assert!(
+                    ready
+                        .shapes
+                        .iter()
+                        .all(|s| !matches!(s.shape, Shape::Text(_)))
+                );
+                let mesh = ctx.tessellate(ready.shapes, ready.pixels_per_point);
+                assert!(mesh.iter().any(|p| matches!(&p.primitive,
+                    egui::epaint::Primitive::Mesh(m) if m.texture_id == texture.id() && !m.indices.is_empty()
+                )));
+            }
         }
     }
 
