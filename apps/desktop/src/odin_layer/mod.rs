@@ -3,7 +3,7 @@
 mod egl;
 mod seat;
 pub(crate) mod text;
-use crate::odin_sway::text_target::{Guard, Owner};
+use crate::odin_sway::text_target::{FloatingPlacement, Guard, Owner};
 
 use std::{
     io::{self, Write},
@@ -12,12 +12,12 @@ use std::{
         unix::net::UnixStream,
     },
     sync::mpsc::{self, Receiver, Sender, SyncSender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_callback, wl_compositor, wl_region, wl_registry, wl_surface},
+    protocol::{wl_callback, wl_compositor, wl_output, wl_region, wl_registry, wl_surface},
 };
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols_wlr::layer_shell::v1::client::{
@@ -49,14 +49,28 @@ impl Wake {
 
 pub(crate) struct Frame {
     pub layout_size: [u32; 2],
+    pub floating_placement: Option<FloatingPlacement>,
     pub ppp: f32,
     pub primitives: std::sync::Arc<[egui::ClippedPrimitive]>,
     pub textures: egui::TexturesDelta,
     pub probe_label: Option<&'static str>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FloatingWindowRequest {
+    pub pid: u32,
+    pub request_id: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct KeyboardTarget {
+    pub owner: Owner,
+    pub floating: Option<FloatingWindowRequest>,
+}
+
 pub(crate) enum Message {
     Configure([u32; 2]),
+    FloatingPlacement { request: FloatingWindowRequest, placement: Option<FloatingPlacement> },
     /// A queued layout was superseded before commit. No frame callback is due.
     Redraw,
     Ready,
@@ -86,7 +100,7 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    pub fn open(repaint: egui::Context, keyboard: Option<Owner>, trace: bool) -> io::Result<Self> {
+    pub fn open(repaint: egui::Context, keyboard: Option<KeyboardTarget>, trace: bool) -> io::Result<Self> {
         Self::spawn(repaint, keyboard, trace, false, false, false)
     }
 
@@ -110,7 +124,7 @@ impl Host {
 
     fn spawn(
         repaint: egui::Context,
-        keyboard: Option<Owner>,
+        keyboard: Option<KeyboardTarget>,
         trace: bool,
         warm: bool,
         passive: bool,
@@ -128,6 +142,8 @@ impl Host {
             phase: WorkerPhase::Active,
             closed: false,
             size: None,
+            exact_size: None,
+            placement_output: None,
             clock_id: None,
             seat: Default::default(),
             text: None,
@@ -196,6 +212,8 @@ struct State {
     phase: WorkerPhase,
     closed: bool,
     size: Option<[u32; 2]>,
+    exact_size: Option<[u32; 2]>,
+    placement_output: Option<PlacementOutput>,
     clock_id: Option<u32>,
     seat: seat::Input,
     text: Option<text::Session>,
@@ -210,21 +228,97 @@ impl State {
     }
 }
 
+struct PlacementOutput {
+    global: u32,
+    output: wl_output::WlOutput,
+    name: Option<String>,
+    scale: Option<i32>,
+    entered: bool,
+    done: bool,
+    unambiguous: bool,
+}
+
+impl PlacementOutput {
+    fn verified_name(&self) -> Option<&str> {
+        if self.entered && self.done && self.unambiguous && self.scale == Some(1) {
+            self.name.as_deref().filter(|name| !name.is_empty())
+        } else {
+            None
+        }
+    }
+}
+
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
+        event: wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let Some(active) = &state.placement_output {
+            let changed = match event {
+                wl_registry::Event::Global { name, interface, .. } => interface == "wl_output" && name != active.global,
+                wl_registry::Event::GlobalRemove { name } => name == active.global,
+                _ => false,
+            };
+            if changed {
+                // This keyboard was allowed precise placement only on a single output.
+                state.placement_output = None;
+            }
+        }
     }
 }
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_region::WlRegion);
-delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: ignore ZwlrLayerShellV1);
+
+impl Dispatch<wl_output::WlOutput, ()> for State {
+    fn event(
+        state: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(info) = state.placement_output.as_mut().filter(|p| p.output.id() == output.id()) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Name { name } => {
+                info.unambiguous &= info.name.as_deref().is_none_or(|old| old == name.as_str());
+                info.name = Some(name);
+                info.done = false;
+            }
+            wl_output::Event::Scale { factor } => {
+                info.scale = Some(factor);
+                info.done = false;
+            }
+            wl_output::Event::Done => info.done = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(info) = &mut state.placement_output else { return };
+        match event {
+            wl_surface::Event::Enter { output } => info.entered = output.id() == info.output.id(),
+            wl_surface::Event::Leave { output } if output.id() == info.output.id() => info.entered = false,
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
     fn event(state: &mut Self, layer: &ZwlrLayerSurfaceV1, event: layer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
@@ -236,6 +330,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
                     return;
                 }
                 if state.trace { eprintln!("aurora-layer-step: ack"); }
+                state.exact_size = (width != 0 && height != 0).then_some([width, height]);
                 // The layer anchors to all edges. A zero dimension leaves
                 // that choice to the client. Prefer the previous size then.
                 let old = state.size.unwrap_or([1920, 1080]);
@@ -313,11 +408,50 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, &'static str> fo
     }
 }
 
+// Only a live Steamworks floating keyboard with a verifiable native target
+// refreshes geometry. The guard uses read-only IPC on the same compositor.
+struct FloatingRefresh {
+    request: FloatingWindowRequest,
+    configured: Option<[u32; 2]>,
+    current: Option<FloatingPlacement>,
+    refresh_at: Instant,
+}
+
+impl FloatingRefresh {
+    fn new(request: FloatingWindowRequest) -> Self {
+        Self { request, configured: None, current: None, refresh_at: Instant::now() }
+    }
+
+    fn update(
+        &mut self,
+        configured: Option<[u32; 2]>,
+        locate: impl FnOnce() -> Option<FloatingPlacement>,
+    ) -> Option<Message> {
+        if self.configured == configured && (configured.is_none() || Instant::now() < self.refresh_at) {
+            return None;
+        }
+        self.configured = configured;
+        let placement = configured.and_then(|size| locate().filter(|g| g.output_size_px == size));
+        self.refresh_at = Instant::now() + Duration::from_millis(200);
+        if self.current == placement {
+            return None;
+        }
+        self.current = placement;
+        Some(Message::FloatingPlacement { request: self.request, placement })
+    }
+
+    fn poll_timeout(&self) -> Option<i32> {
+        self.configured?;
+        let millis = self.refresh_at.saturating_duration_since(Instant::now()).as_millis();
+        Some(millis.clamp(1, i32::MAX as u128) as i32)
+    }
+}
+
 fn worker(
     state: &mut State,
     mut wake: UnixStream,
     frames: Receiver<Work>,
-    keyboard: Option<Owner>,
+    keyboard: Option<KeyboardTarget>,
     warm: bool,
     passive: bool,
     allow_scanout_bypass: bool,
@@ -333,13 +467,28 @@ fn worker(
         return Ok(());
     }
     let policy = SurfaceInputPolicy::for_mode(passive, keyboard.is_some());
-    let (target, conn) = if let Some(owner) = keyboard {
-        Guard::connect(owner)?
+    let (target, conn) = if let Some(request) = keyboard {
+        Guard::connect(request.owner)?
     } else {
         (None, Connection::connect_to_env()?)
     };
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let q = queue.handle();
+    let floating = keyboard.and_then(|request| request.floating)
+        .filter(|req| target.as_ref().is_some_and(|t| t.can_locate_floating(req.pid)));
+    if floating.is_some()
+        && let Some(global) = globals.contents().with_list(|list| {
+            let mut outputs = list.iter().filter(|g| g.interface == "wl_output");
+            let only = outputs.next()?;
+            (only.version >= 4 && outputs.next().is_none()).then_some(only.name)
+        })
+    {
+        // Observe the layer's actual entered output without selecting or moving it.
+        let output = globals.registry().bind(global, 4, &q, ());
+        state.placement_output = Some(PlacementOutput {
+            global, output, name: None, scale: None, entered: false, done: false, unambiguous: true,
+        });
+    }
     let compositor: wl_compositor::WlCompositor = globals.bind(&q, 1..=5, ())?;
     let shell: ZwlrLayerShellV1 = globals.bind(&q, 1..=4, ())?;
     let namespace = policy.namespace;
@@ -350,6 +499,8 @@ fn worker(
         state.phase = WorkerPhase::Active;
         state.closed = false;
         state.size = None;
+        state.exact_size = None;
+        let mut placement = floating.map(FloatingRefresh::new);
         state.seat = Default::default();
         let seat = if policy.bind_seat { seat::bind(&globals, &q) } else { None };
         if target.is_some() {
@@ -387,6 +538,16 @@ fn worker(
                 shutdown = true;
                 break 'active;
             }
+            if let Some(refresh) = &mut placement {
+                let output = state.placement_output.as_ref().and_then(PlacementOutput::verified_name);
+                let configured = state.exact_size.filter(|_| {
+                    output.is_some() && state.text.as_ref().is_some_and(|s| s.status() == text::Status::Active)
+                });
+                let pid = refresh.request.pid;
+                if let Some(message) = refresh.update(configured, || target.as_ref()?.floating_placement(pid, output?)) {
+                    state.send(message);
+                }
+            }
             if let Some(size) = state.size {
                 if renderer.is_none() {
                     renderer = Some(egl::Renderer::new(&conn, &surface, size)?);
@@ -403,17 +564,21 @@ fn worker(
                 events: libc::POLLIN,
                 revents: 0,
             });
+            let placement_timeout = placement.as_ref().and_then(FloatingRefresh::poll_timeout);
             let timeout = if state.size.is_none() {
                 let deadline = Duration::from_secs(3).saturating_sub(started.elapsed());
                 deadline.as_millis() as i32
             } else {
-                -1
+                placement_timeout.unwrap_or(-1)
             };
             // SAFETY: both descriptors are borrowed from live owners. poll only
             // writes revents on the two stack entries.
             let count = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
             if count == 0 {
                 drop(guard);
+                if state.size.is_some() && placement_timeout.is_some() {
+                    continue;
+                }
                 return Err("layer configure timed out".into());
             }
             if count < 0 {
@@ -517,9 +682,16 @@ fn worker(
                         renderer.as_mut().unwrap().attach_surface(&surface, size)?;
                         if state.trace { eprintln!("aurora-layer-step: reattach"); }
                     }
-                    // A configure may arrive while the UI is tessellating the old layout.
-                    // Return its slot without registering a callback or mapping a buffer.
-                    if frame.layout_size != size {
+                    // Do not submit a frame still using geometry already revoked by
+                    // a resize, a lost native field, or a changed Sway target.
+                    let floating_configured = state.exact_size == Some(size)
+                        && state.placement_output.as_ref().and_then(PlacementOutput::verified_name).is_some()
+                        && state.text.as_ref().is_some_and(|s| s.status() == text::Status::Active);
+                    let stale_placement = frame.floating_placement.is_some()
+                        && (!floating_configured
+                            || frame.floating_placement != placement.as_ref().and_then(|p| p.current));
+                    // Return the slot without registering a callback or mapping a stale buffer.
+                    if frame.layout_size != size || stale_placement {
                         renderer.as_mut().unwrap().update_textures_only(frame);
                         if state.trace { eprintln!("aurora-layer-step: skip"); }
                         state.send(Message::Redraw);
@@ -818,18 +990,47 @@ fn mark_teardown(stage: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveBatchAction, Frame, ParkedOutcome, SurfaceInputPolicy, TeardownPlan, Work,
+        ActiveBatchAction, FloatingPlacement, FloatingRefresh, FloatingWindowRequest, Frame, Message,
+        ParkedOutcome, SurfaceInputPolicy, TeardownPlan, Work,
         classify_active_batch, fold_parked_work, passive_toast_suppressed_for_scanout,
     };
 
     fn dummy_frame() -> Frame {
         Frame {
             layout_size: [1920, 1080],
+            floating_placement: None,
             ppp: 1.5,
             primitives: std::sync::Arc::from([]),
             textures: egui::TexturesDelta::default(),
             probe_label: None,
         }
+    }
+
+    #[test]
+    fn g11_03_layer_retires_unmatched_or_stale_floating_geometry() {
+        let request = FloatingWindowRequest { pid: 42, request_id: 7 };
+        let known = FloatingPlacement {
+            output_size_px: [1920, 1080],
+            window_origin_px: [240, 570],
+            window_size_px: [1440, 480],
+        };
+        let mut refresh = FloatingRefresh::new(request);
+        assert!(refresh.update(Some([1920, 1079]), || Some(known)).is_none());
+        assert!(matches!(
+            refresh.update(Some([1920, 1080]), || Some(known)),
+            Some(Message::FloatingPlacement { request: current, placement: Some(p) }) if current == request && p == known
+        ));
+        assert!(matches!(
+            refresh.update(None, || unreachable!("no exact active configure")),
+            Some(Message::FloatingPlacement { request: current, placement: None }) if current == request
+        ));
+        assert!(refresh.poll_timeout().is_none());
+        assert!(refresh.update(Some([1920, 1080]), || Some(known)).is_some());
+        refresh.refresh_at = std::time::Instant::now();
+        assert!(matches!(
+            refresh.update(Some([1920, 1080]), || None),
+            Some(Message::FloatingPlacement { placement: None, .. })
+        ));
     }
 
     #[test]

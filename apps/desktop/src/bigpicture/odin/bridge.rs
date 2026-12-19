@@ -27,10 +27,41 @@ use tokio::{
     time::timeout,
 };
 
+/// One capture attempt on the guard socket. A later TAKING never revalidates
+/// a queued press from the previous capture, even if the same drawer remains.
+#[derive(Clone)]
+pub(super) struct CaptureEpoch(Arc<AtomicBool>);
+
+impl CaptureEpoch {
+    pub(super) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    pub(super) fn is_live(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(super) fn revoke(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn observe_capture(capture: &mut Option<CaptureEpoch>, code: u8) {
+    if !matches!(code, plumber::TAKING | plumber::RELEASED | plumber::INVALIDATED) {
+        return;
+    }
+    if let Some(previous) = capture.take() {
+        previous.revoke();
+    }
+    if code == plumber::TAKING {
+        *capture = Some(CaptureEpoch::new());
+    }
+}
+
 enum Event {
     Ready,
     Invalidated,
-    Press(u8),
+    Press(u8, Option<CaptureEpoch>),
     Ended,
 }
 
@@ -243,21 +274,34 @@ impl Bridge {
                     } else {
                         let _ = receiver.shutdown(std::net::Shutdown::Write);
                     }
+                    let mut capture = None;
                     while receiver.read_exact(&mut buf).is_ok() {
-                        if receipt.as_mut().is_some_and(|r| r.update(buf[0])) || !sending {
+                        let code = buf[0];
+                        if receipt.as_mut().is_some_and(|r| r.update(code)) {
+                            observe_capture(&mut capture, code);
+                            if sending && code == plumber::RELEASED {
+                                // The layer may still be waiting for Hidden/Closed.
+                                wake.request();
+                            }
                             continue;
                         }
-                        let event = if buf[0] == plumber::INVALIDATED {
+                        if !sending {
+                            continue;
+                        }
+                        let event = if code == plumber::INVALIDATED {
+                            observe_capture(&mut capture, code);
                             reader_pause_sync.notify_invalidated();
                             Event::Invalidated
-                        } else if decode(buf[0], false).is_some() {
-                            Event::Press(buf[0])
+                        } else if decode(code, false).is_some() {
+                            // A Press follows successful capture on the ordered guard socket.
+                            Event::Press(code, capture.clone())
                         } else {
                             continue;
                         };
                         if tx.try_send(event).is_err() {
                             // Keep draining ownership notifications, even if
                             // the UI has gone away during an in-flight write.
+                            observe_capture(&mut capture, plumber::RELEASED);
                             reader_lost.store(true, Ordering::Release);
                             sending = false;
                             let _ = receiver.shutdown(std::net::Shutdown::Write);
@@ -265,6 +309,7 @@ impl Bridge {
                         }
                         wake.request();
                     }
+                    observe_capture(&mut capture, plumber::RELEASED);
                     reader_lost.store(true, Ordering::Release);
                     let needs_rescue = match process.wait() {
                         Ok(status) => !status.success() || receipt.as_ref().is_some_and(plumber::Receipt::owns_mode),
@@ -325,19 +370,44 @@ impl Bridge {
         }
     }
 
-    pub(super) fn next_press(&mut self, swap: bool) -> std::result::Result<Option<Press>, ()> {
+    pub(super) fn accepts_capture(&self, capture: &CaptureEpoch) -> bool {
+        self.reset.accepts() && !self.lost.load(Ordering::Acquire) && capture.is_live()
+    }
+
+    pub(super) fn next_captured_press(
+        &mut self,
+        swap: bool,
+    ) -> std::result::Result<Option<(Press, Option<CaptureEpoch>)>, ()> {
         loop {
             match self.events.try_recv() {
                 Ok(Event::Ended) => return Err(()),
                 Ok(_) if self.lost.load(Ordering::Acquire) => continue,
                 Ok(Event::Ready) if !self.reset.ready => self.reset.ready = true,
                 Ok(Event::Invalidated) if self.reset.sent => self.reset.sent = false,
-                Ok(Event::Press(code)) if self.reset.accepts() => return Ok(decode(code, swap)),
-                Ok(Event::Press(_)) => continue,
+                Ok(Event::Press(code, capture)) if self.reset.accepts() => {
+                    return Ok(decode(code, swap).map(|press| (press, capture)));
+                }
+                Ok(Event::Press(..)) => continue,
                 Err(mpsc::TryRecvError::Empty) => return Ok(None),
                 _ => return Err(()),
             }
             self.flush_reset();
+        }
+    }
+
+    #[cfg(test)]
+    fn next_press(&mut self, swap: bool) -> std::result::Result<Option<Press>, ()> {
+        self.next_captured_press(swap).map(|result| result.map(|(press, _)| press))
+    }
+
+    pub(super) fn finish_drawer(&mut self, resync: bool, was_closing: bool, drain_chord: bool) {
+        if drain_chord {
+            self.notify(plumber::RETIRE);
+        }
+        if resync {
+            self.invalidate(false);
+        } else if !was_closing && !drain_chord {
+            self.notify(plumber::CLOSED);
         }
     }
 
@@ -400,6 +470,59 @@ pub(super) fn decode(code: u8, swap: bool) -> Option<Press> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_press(code: u8) -> Event {
+        Event::Press(code, None)
+    }
+
+    #[test]
+    fn capture_release_revokes_delivered_and_queued_presses_across_a_new_take() {
+        let (socket, _guard) = UnixStream::pair().unwrap();
+        let (tx, events) = mpsc::channel();
+        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default(), pause_sync: None };
+        tx.send(Event::Ready).unwrap();
+        let mut current = None;
+        observe_capture(&mut current, plumber::TAKING);
+        tx.send(Event::Press(Key::Keyboard as u8, current.clone())).unwrap();
+        tx.send(Event::Press(Key::Keyboard as u8, current.clone())).unwrap();
+        let (press, delivered) = bridge.next_captured_press(false).unwrap().unwrap();
+        assert_eq!(press, Press::ToggleOsk);
+        let delivered = delivered.unwrap();
+        assert!(bridge.accepts_capture(&delivered));
+
+        observe_capture(&mut current, plumber::RELEASED);
+        observe_capture(&mut current, plumber::TAKING);
+        assert!(!bridge.accepts_capture(&delivered));
+        let (_press, queued) = bridge.next_captured_press(false).unwrap().unwrap();
+        assert!(!bridge.accepts_capture(&queued.unwrap()));
+        let next = current.as_ref().unwrap().clone();
+        assert!(bridge.accepts_capture(&next));
+        observe_capture(&mut current, plumber::INVALIDATED);
+        assert!(!bridge.accepts_capture(&next));
+    }
+
+    #[test]
+    fn drawer_start_failures_send_retire_before_resync_only_for_the_chord_path() {
+        for (was_closing, drain, expected) in [
+            (true, true, vec![plumber::RETIRE, plumber::RESYNC]),
+            (false, true, vec![plumber::RETIRE, plumber::RESYNC]),
+            (false, false, vec![plumber::RESYNC]),
+        ] {
+            let (socket, mut guard) = UnixStream::pair().unwrap();
+            guard.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let (tx, events) = mpsc::channel();
+            let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default(), pause_sync: None };
+            tx.send(Event::Ready).unwrap();
+            assert_eq!(bridge.next_press(false), Ok(None));
+            bridge.finish_drawer(true, was_closing, drain);
+            let mut seen = vec![0; expected.len()];
+            guard.read_exact(&mut seen).unwrap();
+            assert_eq!(seen, expected);
+            guard.set_nonblocking(true).unwrap();
+            assert_eq!(guard.read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+    }
+
     #[test]
     fn handshake_and_each_reset_barrier_precede_new_presses() {
         let mut reset = Reset::default();
@@ -446,7 +569,7 @@ mod tests {
         let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default(), pause_sync: None };
         tx.send(Event::Ready).unwrap();
         assert_eq!(bridge.next_press(false), Ok(None));
-        tx.send(Event::Press(Key::South as u8)).unwrap();
+        tx.send(test_press(Key::South as u8)).unwrap();
         assert!(tx.try_send(Event::Ended).is_err());
         bridge.lost.store(true, Ordering::Release);
         assert_eq!(bridge.next_press(false), Ok(None));
@@ -462,19 +585,19 @@ mod tests {
         let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default(), pause_sync: None };
         bridge.invalidate(true);
         tx.send(Event::Ready).unwrap();
-        tx.send(Event::Press(Key::Guide as u8)).unwrap();
+        tx.send(test_press(Key::Guide as u8)).unwrap();
         assert_eq!(bridge.next_press(false), Ok(None));
         let mut command = [0];
         guard.read_exact(&mut command).unwrap();
         assert_eq!(command, [plumber::PAUSE]);
         bridge.invalidate(false);
         tx.send(Event::Invalidated).unwrap();
-        tx.send(Event::Press(Key::South as u8)).unwrap();
+        tx.send(test_press(Key::South as u8)).unwrap();
         assert_eq!(bridge.next_press(false), Ok(None));
         guard.read_exact(&mut command).unwrap();
         assert_eq!(command, [plumber::RESYNC]);
         tx.send(Event::Invalidated).unwrap();
-        tx.send(Event::Press(Key::Select as u8)).unwrap();
+        tx.send(test_press(Key::Select as u8)).unwrap();
         assert_eq!(bridge.next_press(true), Ok(Some(Press::B)));
         bridge.invalidate(true);
         tx.send(Event::Ended).unwrap();
@@ -545,22 +668,22 @@ mod tests {
         let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default(), pause_sync: None };
 
         // Presses before Ready are dropped.
-        tx.send(Event::Press(Key::Screenshot as u8)).unwrap();
+        tx.send(test_press(Key::Screenshot as u8)).unwrap();
         assert_eq!(bridge.next_press(false), Ok(None));
 
         // Ready enables press delivery.
         tx.send(Event::Ready).unwrap();
-        tx.send(Event::Press(Key::Screenshot as u8)).unwrap();
+        tx.send(test_press(Key::Screenshot as u8)).unwrap();
         assert_eq!(bridge.next_press(false), Ok(Some(Press::Screenshot)));
 
-        tx.send(Event::Press(Key::SaveClip as u8)).unwrap();
+        tx.send(test_press(Key::SaveClip as u8)).unwrap();
         assert_eq!(bridge.next_press(false), Ok(Some(Press::SaveClip)));
 
-        tx.send(Event::Press(Key::Keyboard as u8)).unwrap();
+        tx.send(test_press(Key::Keyboard as u8)).unwrap();
         assert_eq!(bridge.next_press(true), Ok(Some(Press::ToggleOsk)));
 
         // Unrecognized packet byte yields Ok(None) rather than terminating the bridge.
-        tx.send(Event::Press(0)).unwrap();
+        tx.send(test_press(0)).unwrap();
         assert_eq!(bridge.next_press(false), Ok(None));
 
         // Protocol violations (duplicate Ready or unexpected Invalidated while not resetting)
@@ -579,7 +702,7 @@ mod tests {
         drop(guard2);
         bridge2.notify(plumber::ACK);
         assert!(bridge2.lost.load(Ordering::Acquire));
-        tx2.send(Event::Press(Key::Screenshot as u8)).unwrap();
+        tx2.send(test_press(Key::Screenshot as u8)).unwrap();
         assert_eq!(bridge2.next_press(false), Ok(None));
         drop(guard);
     }

@@ -3,12 +3,13 @@
 //! outside the short-lived layer. An SDL background event alone never grants
 //! us ownership of the buttons that still belong to the game.
 use super::{BigPicture, Device, Frame, Page, PictureSurface, Playback, Press, SteamApp, Tab, input, menu, quick_access};
-use crate::odin_layer::{self, Host, Message};
+use crate::odin_layer::{self, FloatingWindowRequest, Host, KeyboardTarget, Message};
 use egui::{Context, Pos2, Rect, Vec2, ViewportId};
 use extensions::Action;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
 use std::time::{Duration, Instant};
 mod bridge;
+use bridge::CaptureEpoch;
 pub(crate) use bridge::guard;
 pub(crate) mod controller_target;
 mod damage;
@@ -152,6 +153,7 @@ impl GameMenu {
             tl.close();
         }
         if let Some(drawer) = &mut self.drawer {
+            drawer.osk_after_close = None;
             drawer.warm = false;
             drawer.sheet.drafts = Default::default();
             drawer.sheet.chat_layout_cache = None;
@@ -279,16 +281,31 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
     Some(recv)
 }
 
+struct OskHandoff {
+    owner: Owner,
+    capture: Option<CaptureEpoch>,
+}
+
+impl OskHandoff {
+    fn is_live(&self) -> bool {
+        self.capture.as_ref().is_none_or(CaptureEpoch::is_live)
+    }
+}
+
 struct Drawer {
     runtime: Option<WarmLayer>,
     warm: bool,
     parked: bool,
     bridge_owned: bool,
+    bridge_capture: Option<CaptureEpoch>,
+    // Keep the inherited capture only until the replacement's first MAPPED.
+    replacement_capture: Option<CaptureEpoch>,
     size: Option<[u32; 2]>,
     slot: bool,
     submitted: bool,
     mapped: bool,
     closing: bool,
+    osk_after_close: Option<OskHandoff>,
     dirty: bool,
     events: Vec<egui::Event>,
     keys: Vec<Press>,
@@ -316,6 +333,11 @@ impl Drop for Drawer {
         }
         self.revoke_input();
     }
+}
+
+fn hotkey_keyboard_owner(probe: bool, playing: Playback) -> Option<Owner> {
+    let enabled = std::env::var("AURORA_GAME_KEYBOARD").as_deref() != Ok("0");
+    resolve_game_keyboard_owner(probe, playing, enabled)
 }
 
 fn steamworks_keyboard_owner(
@@ -357,9 +379,73 @@ impl Drawer {
         self.events.clear();
     }
 
+    fn enqueue_press(&mut self, main: &Context, key: Press, osk_owner: impl FnOnce() -> Option<Owner>) {
+        if self.closing || self.keys.len() > 16 {
+            return;
+        }
+        if key == Press::ToggleOsk
+            && self.editor.is_none()
+            && self.sheet.surface == PictureSurface::Drawer
+            && self.sheet.menu.is_some()
+            && let Some(owner) = osk_owner()
+        {
+            let capture = if self.bridge_owned {
+                let Some(epoch) = self.bridge_capture.as_ref().filter(|epoch| epoch.is_live()) else {
+                    return;
+                };
+                Some(epoch.clone())
+            } else {
+                None
+            };
+            // Retire the old Wayland layer, but do not let a later capture
+            // generation authorize this old chord.
+            let reply = self.close(None);
+            debug_assert!(reply.is_none());
+            self.osk_after_close = Some(OskHandoff { owner, capture });
+            return;
+        }
+        if self.mapped && self.pending_since.is_none() {
+            self.pending_since = Some(Instant::now());
+            main.request_repaint_after_for(if self.tcg { TCG_LIMIT } else { INPUT_LIMIT }, ViewportId::ROOT);
+        }
+        self.keys.push(key);
+        self.dirty = true;
+    }
+
+    fn drain_chord_on_finish(&self, was_closing: bool) -> bool {
+        // A synchronous replacement failure or an unexpected worker exit
+        // before the first MAPPED must both drain the inherited chord.
+        self.osk_after_close.is_some() || (!was_closing && self.replacement_capture.is_some())
+    }
+
+    // Call only after the outgoing layer reports that it is gone. Replace,
+    // rather than stack, the logical focus so closing the OSK returns to game.
+    fn finish(
+        &mut self,
+        root: &mut BigPicture,
+        can_open_overlay: bool,
+        open_osk: impl FnOnce(Owner, bool) -> std::io::Result<Self>,
+    ) -> std::io::Result<Option<Self>> {
+        use super::focus_arbitrator::FocusEvent;
+        root.apply_focus_event(FocusEvent::CloseTopOverlay);
+        let Some(handoff) = self.osk_after_close.take().filter(|handoff| can_open_overlay && handoff.is_live()) else {
+            return Ok(None);
+        };
+        let mut keyboard = open_osk(handoff.owner, self.bridge_owned)?;
+        if !handoff.is_live() {
+            // No frame has been submitted. Dropping the new host closes it
+            // without publishing an OSK that lost capture during startup.
+            return Ok(None);
+        }
+        keyboard.replacement_capture = handoff.capture;
+        root.apply_focus_event(FocusEvent::OpenOsk);
+        Ok(Some(keyboard))
+    }
+
     #[must_use]
     fn close(&mut self, submission: Option<game_keyboard::Submission>) -> Option<game_keyboard::SteamworksTextReply> {
         if self.trace { eprintln!("aurora-layer-step: close"); }
+        self.osk_after_close = None;
         self.drawer_opened_at = None;
         self.dirty = false;
         self.damage.reset();
@@ -412,7 +498,12 @@ impl Drawer {
         let mut warm_pool = None;
         let has_swaysock = std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
         let owner = steamworks_keyboard_owner(&req, has_swaysock);
-        let mut drawer = Self::open(main, app, Press::ToggleOsk, owner, false, bridge_owned, &mut warm_pool)?;
+        let floating = (req.floating && req.rect.is_some()).then_some(FloatingWindowRequest {
+            pid: req.pid,
+            request_id: req.request_id,
+        });
+        let keyboard = owner.map(|owner| KeyboardTarget { owner, floating });
+        let mut drawer = Self::open(main, app, Press::ToggleOsk, keyboard, false, bridge_owned, &mut warm_pool)?;
         if owner.is_none() {
             super::nav_sound::play(super::nav_sound::Cue::Confirm, app.prefs.ui_nav_sounds);
         }
@@ -424,7 +515,7 @@ impl Drawer {
         main: &Context,
         app: &SteamApp,
         press: Press,
-        keyboard: Option<Owner>,
+        keyboard: Option<KeyboardTarget>,
         probe: bool,
         bridge_owned: bool,
         warm_pool: &mut Option<WarmLayer>,
@@ -518,11 +609,14 @@ impl Drawer {
             warm,
             parked: false,
             bridge_owned,
+            bridge_capture: None,
+            replacement_capture: None,
             size: None,
             slot: false,
             submitted: false,
             mapped: false,
             closing: false,
+            osk_after_close: None,
             dirty: true,
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
@@ -578,6 +672,12 @@ impl Drawer {
                         i18n::t!("Game keyboard"),
                         i18n::t!("No text was inserted. Check the active field and try again."),
                     );
+                }
+                Ok(Message::FloatingPlacement { request, placement }) => {
+                    if self.editor.as_mut().is_some_and(|editor| editor.set_floating_placement(request, placement)) {
+                        self.damage.reset();
+                        self.dirty = true;
+                    }
                 }
                 Ok(Message::Text(status)) => {
                     if let Some(editor) = &mut self.editor {
@@ -1005,9 +1105,11 @@ impl Drawer {
         };
         self.slot = false;
         self.submitted = true;
+        let floating_placement = self.editor.as_ref().and_then(game_keyboard::Editor::used_floating_placement);
         let submitted = self.runtime.as_mut().is_some_and(|rt| {
             rt.host.submit(odin_layer::Frame {
                 layout_size: [w, h],
+                floating_placement,
                 primitives,
                 probe_label,
                 ppp,
@@ -1338,7 +1440,8 @@ impl ToastOverlay {
                 Ok(Message::Ready) => {
                     self.slot = true;
                 }
-                Ok(Message::Input(_) | Message::KeyboardFocus(_) | Message::Text(_) | Message::NotInserted) => {}
+                Ok(Message::Input(_) | Message::KeyboardFocus(_) | Message::Text(_)
+                    | Message::FloatingPlacement { .. } | Message::NotInserted) => {}
             }
         }
     }
@@ -1431,6 +1534,7 @@ impl ToastOverlay {
         self.slot = false;
         let submitted = self.host.submit(odin_layer::Frame {
             layout_size: [w, h],
+            floating_placement: None,
             primitives,
             probe_label: None,
             ppp,
@@ -1656,11 +1760,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     {
         return;
     }
-    let mut buttons: Vec<(Press, bool)> = vec![];
+    let mut buttons: Vec<(Press, bool, Option<CaptureEpoch>)> = vec![];
     if probe && let Some(keys) = &state.test {
         for event in keys.try_iter() {
             match event {
-                ProbeEvent::Key(key) => buttons.push((key, false)),
+                ProbeEvent::Key(key) => buttons.push((key, false, None)),
                 ProbeEvent::ActivatePlugin => {
                     if let Some(drawer) = &mut state.drawer
                         && !drawer.closing
@@ -1716,8 +1820,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut bridge_pressed = false;
     if let Some(bridge) = &mut state.controller {
         loop {
-            let press = match bridge.next_press(app.prefs.bigpicture_swap_ab) {
-                Ok(Some(press)) => press,
+            let (press, capture) = match bridge.next_captured_press(app.prefs.bigpicture_swap_ab) {
+                Ok(Some(event)) => event,
                 Ok(None) => break,
                 Err(()) => {
                     failed = true;
@@ -1725,7 +1829,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 }
             };
             bridge_pressed = true;
-            buttons.push((press, true));
+            buttons.push((press, true, capture));
         }
     }
     if failed {
@@ -1754,7 +1858,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         return;
     }
     for press in app.overlay.drain_sway_odin_presses() {
-        buttons.push((press, false));
+        buttons.push((press, false, None));
     }
     // A wake scheduled while draining the bridge will invalidate the
     // drawer in SteamApp::logic. Never dispatch these keys in the meantime.
@@ -1791,7 +1895,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         || target != Playback::Idle
         || (active && playing != Playback::Idle && odin_session);
     let mut bridge_instant_action = false;
-    for (key, from_bridge) in buttons {
+    for (key, from_bridge, capture) in buttons {
+        if from_bridge && key == Press::ToggleOsk
+            && !capture.as_ref().is_some_and(|epoch| {
+                layer.controller.as_ref().is_some_and(|bridge| bridge.accepts_capture(epoch))
+            })
+        {
+            continue;
+        }
         if key == Press::Screenshot {
             app.overlay.request_screenshot();
             if from_bridge {
@@ -1809,6 +1920,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         if let Some(drawer) = &mut layer.drawer {
             if from_bridge {
                 drawer.bridge_owned = true;
+                drawer.bridge_capture = capture;
             }
             if probe
                 && key == Press::A
@@ -1818,26 +1930,21 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             {
                 continue;
             }
-            if !drawer.closing && drawer.keys.len() <= 16 {
-                if drawer.mapped && drawer.pending_since.is_none() {
-                    drawer.pending_since = Some(Instant::now());
-                    main.request_repaint_after_for(if drawer.tcg { TCG_LIMIT } else { INPUT_LIMIT }, ViewportId::ROOT);
-                }
-                drawer.keys.push(key);
-                drawer.dirty = true;
-            }
+            drawer.enqueue_press(main, key, || {
+                if can_open_overlay { hotkey_keyboard_owner(probe, playing) } else { None }
+            });
         } else if can_open_overlay && matches!(key, Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
             let keyboard = if key == Press::ToggleOsk {
-                let osk_enabled = std::env::var("AURORA_GAME_KEYBOARD").as_deref() != Ok("0");
-                let Some(owner) = resolve_game_keyboard_owner(probe, playing, osk_enabled) else {
+                let Some(owner) = hotkey_keyboard_owner(probe, playing) else {
                     continue;
                 };
                 Some(owner)
             } else {
                 None
             };
-            match Drawer::open(main, app, key, keyboard, probe, from_bridge, &mut layer.warm) {
-                Ok(drawer) => {
+            match Drawer::open(main, app, key, keyboard.map(|owner| KeyboardTarget { owner, floating: None }), probe, from_bridge, &mut layer.warm) {
+                Ok(mut drawer) => {
+                    drawer.bridge_capture = capture;
                     if let Some(tl) = &mut layer.toast_layer
                         && !tl.closing
                     {
@@ -1877,48 +1984,57 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         let was_mapped = drawer.mapped;
         let had_keys = !drawer.keys.is_empty();
         let bridge_owned = drawer.bridge_owned;
+        if !was_closing && drawer.replacement_capture.as_ref().is_some_and(|epoch| {
+            !layer.controller.as_ref().is_some_and(|bridge| bridge.accepts_capture(epoch))
+        }) {
+            // The helper can release capture after host creation but before
+            // the replacement's first frame. Do not render that frame.
+            if let Some(reply) = drawer.close(None) {
+                send_steamworks_text_reply(&app.client, reply);
+            }
+        }
         if !drawer.draw(main, &mut bp, app, &mut actions, probe) {
-            if let Some(mut retired) = layer.drawer.take() {
-                if let Some(reply) = retired
-                    .editor
-                    .as_mut()
-                    .and_then(game_keyboard::Editor::cancel_steamworks_reply)
+            let mut retired = layer.drawer.take().expect("the drawn drawer is still owned here");
+            if let Some(reply) = retired
+                .editor
+                .as_mut()
+                .and_then(game_keyboard::Editor::cancel_steamworks_reply)
+            {
+                send_steamworks_text_reply(&app.client, reply);
+            }
+            if retired.parked && !layer.paused && target != Playback::Idle {
+                layer.warm = retired.take_warm();
+            }
+            let drain_chord = retired.drain_chord_on_finish(was_closing);
+            let capture_current = retired.osk_after_close.as_ref().and_then(|handoff| handoff.capture.as_ref())
+                .is_none_or(|epoch| layer.controller.as_ref().is_some_and(|bridge| bridge.accepts_capture(epoch)));
+            match retired.finish(&mut bp, can_open_overlay && !layer.paused && capture_current, |owner, owned| {
+                Drawer::open(main, app, Press::ToggleOsk, Some(KeyboardTarget { owner, floating: None }), probe, owned, &mut layer.warm)
+            }) {
+                Ok(next) => layer.drawer = next,
+                Err(e) => eprintln!("aurora-layer: failed to switch from menu to keyboard: {e}"),
+            }
+            // A successful handoff keeps the existing game overlay activation
+            // and InputPlumber capture until the new keyboard closes.
+            if layer.drawer.is_none() {
+                if let Some(app_id) = bp
+                    .focus_arbitrator
+                    .active_game_for_focus_restore()
+                    .or_else(|| playing.profile())
                 {
-                    send_steamworks_text_reply(&app.client, reply);
-                }
-                if retired.parked && !layer.paused && target != Playback::Idle {
-                    layer.warm = retired.take_warm();
-                }
-            }
-            bp.apply_focus_event(super::focus_arbitrator::FocusEvent::CloseTopOverlay);
-            if let Some(app_id) = bp
-                .focus_arbitrator
-                .active_game_for_focus_restore()
-                .or_else(|| playing.profile())
-            {
-                app.client.send(client::Command::OverlayActivated {
-                    app_id,
-                    active: false,
-                    user_initiated: true,
-                });
-                if !probe {
-                    let _ = crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id));
-                }
-            }
-            if bridge_owned
-                && let Some(bridge) = &mut layer.controller
-            {
-                if !was_closing {
-                    // Menu worker crashed or disconnected without a logical close:
-                    // restore InputPlumber InterceptMode to 0 immediately instead of
-                    // sending RETIRE (which enters draining mode and delays release).
-                    if !layer.paused && target != Playback::Idle {
-                        bridge.invalidate(false);
-                    } else {
-                        bridge.notify(plumber::CLOSED);
+                    app.client.send(client::Command::OverlayActivated {
+                        app_id,
+                        active: false,
+                        user_initiated: true,
+                    });
+                    if !probe {
+                        let _ = crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id));
                     }
-                } else if !layer.paused && target != Playback::Idle {
-                    bridge.invalidate(false);
+                }
+                if bridge_owned
+                    && let Some(bridge) = &mut layer.controller
+                {
+                    bridge.finish_drawer(!layer.paused && target != Playback::Idle, was_closing, drain_chord);
                 }
             }
         } else if bridge_owned
@@ -1929,7 +2045,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                     bridge.notify(plumber::RETIRE);
                 }
             } else if !was_mapped && drawer.mapped {
-                bridge.notify(plumber::MAPPED);
+                let replacement = drawer.replacement_capture.take();
+                if replacement.as_ref().is_none_or(|epoch| bridge.accepts_capture(epoch)) {
+                    bridge.notify(plumber::MAPPED);
+                } else {
+                    if let Some(reply) = drawer.close(None) {
+                        send_steamworks_text_reply(&app.client, reply);
+                    }
+                    bridge.notify(plumber::RETIRE);
+                }
             } else if (was_mapped && had_keys && drawer.keys.is_empty())
                 || (drawer.mapped && bridge_instant_action)
             {
@@ -2476,17 +2600,20 @@ mod tests {
         assert!(!idle.contains(i18n::t!("Recording active")));
     }
 
-    fn test_steamworks_drawer(req: SteamworksTextInputRequest) -> Drawer {
+    fn test_drawer(editor: Option<game_keyboard::Editor>) -> Drawer {
         Drawer {
             runtime: None,
             warm: false,
             parked: false,
             bridge_owned: false,
+            bridge_capture: None,
+            replacement_capture: None,
             size: None,
             slot: false,
             submitted: false,
             mapped: false,
             closing: false,
+            osk_after_close: None,
             dirty: false,
             events: Vec::new(),
             keys: Vec::new(),
@@ -2495,7 +2622,7 @@ mod tests {
             keyboard_focus: None,
             keyboard_owner: None,
             ime: Default::default(),
-            editor: Some(game_keyboard::Editor::for_steamworks(req)),
+            editor,
             trace: false,
             tcg: false,
             started: Instant::now(),
@@ -2503,6 +2630,209 @@ mod tests {
             last_label: None,
             damage: damage::Damage::default(),
         }
+    }
+
+    fn test_steamworks_drawer(req: SteamworksTextInputRequest) -> Drawer {
+        test_drawer(Some(game_keyboard::Editor::for_steamworks(req)))
+    }
+
+    #[test]
+    fn left_menu_guide_x_switches_once_without_bare_x_and_returns_game_focus() {
+        use super::super::focus_arbitrator::{FocusEvent, ForegroundLayer};
+        use gate::{Gate, Key, Step};
+
+        let main = Context::default();
+        let app_id = 70300;
+        for x in ["ui_action", "ui_context", "ui_osk"] {
+            for releases in [[x, "ui_guide"], ["ui_guide", x]] {
+                let mut gate = Gate::default();
+                let start = Instant::now();
+                assert_eq!(gate.event("ui_guide", 1.0, start), Step::Acquire);
+                assert_eq!(
+                    gate.event("ui_guide", 0.0, start + Duration::from_millis(300)),
+                    Step::Key(Key::Guide)
+                );
+                gate.mapped();
+
+                let mut root = BigPicture::default();
+                root.apply_focus_event(FocusEvent::GameStarted { app_id });
+                root.apply_focus_event(FocusEvent::OpenLeftMenu);
+                let mut left = test_drawer(None);
+                left.sheet.open_menu(0.0);
+                left.mapped = true;
+                left.bridge_owned = true;
+                left.bridge_capture = Some(CaptureEpoch::new());
+
+                let at = start + Duration::from_secs(1);
+                let mut presses = Vec::new();
+                for (name, value) in [("ui_guide", 1.0), (x, 1.0), (x, 1.0)] {
+                    match gate.event(name, value, at) {
+                        Step::Key(key) => presses.push(bridge::decode(key as u8, false).unwrap()),
+                        Step::Ignore => {}
+                        step => panic!("unexpected capture change during Guide+X: {step:?}"),
+                    }
+                }
+                assert_eq!(presses, [Press::ToggleOsk], "{x} {releases:?}");
+                left.enqueue_press(&main, presses[0], || Some(Owner::Game(app_id)));
+                assert!(left.closing && left.keys.is_empty() && left.sheet.menu.is_none());
+                // A duplicate arriving while the old layer retires is not
+                // re-resolved, carried to the next drawer, or sent to the game.
+                left.enqueue_press(&main, Press::ToggleOsk, || panic!("closing drawer accepted a second chord"));
+
+                let mut opened = 0;
+                let mut osk = left.finish(&mut root, true, |owner, owned| {
+                    opened += 1;
+                    assert_eq!(owner, Owner::Game(app_id));
+                    assert!(owned);
+                    let mut keyboard = test_drawer(Some(game_keyboard::Editor::new()));
+                    keyboard.bridge_owned = owned;
+                    Ok(keyboard)
+                }).unwrap().expect("Guide+X creates the keyboard after menu retirement");
+                assert_eq!(opened, 1);
+                assert!(left.osk_after_close.is_none());
+                assert!(osk.editor.is_some() && osk.keys.is_empty());
+                assert_eq!(root.focus_arbitrator.active_layer(), ForegroundLayer::OnScreenKeyboard);
+                assert!(gate.is_captured());
+
+                gate.mapped();
+                assert!(osk.close(None).is_none());
+                assert!(osk.finish(&mut root, true, |_, _| panic!("closing OSK reopened it")).unwrap().is_none());
+                assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(app_id));
+                assert_eq!(gate.closed(at), Step::Ignore);
+                assert!(gate.draining());
+                let mut release_count = 0;
+                for name in releases {
+                    match gate.event(name, 0.0, at) {
+                        Step::Ignore => {}
+                        Step::Release => release_count += 1,
+                        step => panic!("chord release escaped the drain: {step:?}"),
+                    }
+                }
+                assert_eq!(release_count, 1);
+                assert!(!gate.is_captured());
+            }
+        }
+    }
+
+    #[test]
+    fn left_menu_osk_handoff_does_not_survive_input_or_account_invalidation() {
+        let main = Context::default();
+        for account_change in [false, true] {
+            let mut left = test_drawer(None);
+            left.sheet.open_menu(0.0);
+            left.enqueue_press(&main, Press::ToggleOsk, || Some(Owner::Demo));
+            assert_eq!(left.osk_after_close.as_ref().map(|handoff| handoff.owner), Some(Owner::Demo));
+            let mut layer = GameMenu { drawer: Some(left), ..Default::default() };
+            if account_change {
+                layer.close_for_account_change();
+            } else {
+                layer.invalidate_input(true);
+            }
+            let mut retired = layer.drawer.take().unwrap();
+            assert!(retired.finish(&mut BigPicture::default(), true, |_, _| {
+                panic!("revoked Guide+X was replayed")
+            }).unwrap().is_none());
+        }
+    }
+
+    fn guarded_menu_for_replacement(main: &Context) -> (BigPicture, Drawer, CaptureEpoch) {
+        use super::super::focus_arbitrator::FocusEvent;
+
+        let capture = CaptureEpoch::new();
+        let mut root = BigPicture::default();
+        root.apply_focus_event(FocusEvent::GameStarted { app_id: 70300 });
+        root.apply_focus_event(FocusEvent::OpenLeftMenu);
+        let mut left = test_drawer(None);
+        left.sheet.open_menu(0.0);
+        left.bridge_owned = true;
+        left.bridge_capture = Some(capture.clone());
+        left.enqueue_press(main, Press::ToggleOsk, || Some(Owner::Game(70300)));
+        (root, left, capture)
+    }
+
+    #[test]
+    fn delayed_hidden_or_closed_cannot_open_a_revoked_keyboard_even_after_recapture() {
+        let main = Context::default();
+        for parked in [true, false] {
+            let (mut root, mut left, old) = guarded_menu_for_replacement(&main);
+            assert!(left.osk_after_close.as_ref().is_some_and(OskHandoff::is_live));
+            old.revoke();
+            // A later input may have a different live capture on the same bridge.
+            left.bridge_capture = Some(CaptureEpoch::new());
+            left.parked = parked; // Hidden (parked) and Closed both run finish().
+            assert!(left.finish(&mut root, true, |_, _| {
+                panic!("a stale chord must not create a replacement OSK")
+            }).unwrap().is_none());
+            assert!(left.osk_after_close.is_none());
+            assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(70300));
+        }
+    }
+
+    #[test]
+    fn capture_released_during_osk_start_does_not_publish_keyboard_focus() {
+        let main = Context::default();
+        let (mut root, mut left, capture) = guarded_menu_for_replacement(&main);
+        let next = left.finish(&mut root, true, |_, owned| {
+            assert!(owned);
+            capture.revoke();
+            Ok(test_drawer(Some(game_keyboard::Editor::new())))
+        }).unwrap();
+        assert!(next.is_none());
+        assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(70300));
+    }
+
+    #[test]
+    fn unmapped_replacement_worker_exit_drains_chord_without_changing_normal_crash_policy() {
+        let main = Context::default();
+        let (mut root, mut left, _) = guarded_menu_for_replacement(&main);
+        let mut next = left.finish(&mut root, true, |_, owned| {
+            assert!(owned);
+            let mut keyboard = test_drawer(Some(game_keyboard::Editor::new()));
+            keyboard.bridge_owned = owned;
+            Ok(keyboard)
+        }).unwrap().unwrap();
+        assert!(next.drain_chord_on_finish(false));
+        assert!(!next.drain_chord_on_finish(true), "an already-retiring worker does not send RETIRE twice");
+        assert!(!test_drawer(None).drain_chord_on_finish(false), "ordinary crashes still reset immediately");
+        next.replacement_capture = None; // first MAPPED consumes the marker
+        assert!(!next.drain_chord_on_finish(false));
+    }
+
+    #[test]
+    fn osk_replacement_start_error_consumes_request_and_returns_logical_game_focus() {
+        use super::super::focus_arbitrator::{FocusEvent, ForegroundLayer, InputRoutingTarget};
+
+        let main = Context::default();
+        let app_id = 70300;
+        let mut root = BigPicture::default();
+        root.apply_focus_event(FocusEvent::GameStarted { app_id });
+        root.apply_focus_event(FocusEvent::OpenLeftMenu);
+        let mut left = test_drawer(None);
+        left.sheet.open_menu(0.0);
+        left.mapped = true;
+        left.bridge_owned = true;
+        left.bridge_capture = Some(CaptureEpoch::new());
+
+        left.enqueue_press(&main, Press::ToggleOsk, || Some(Owner::Game(app_id)));
+        // Before the outgoing worker completes, the request is pending, not an active OSK.
+        assert!(left.closing);
+        assert!(left.bridge_owned);
+        assert_eq!(left.osk_after_close.as_ref().map(|handoff| handoff.owner), Some(Owner::Game(app_id)));
+        assert_eq!(root.focus_arbitrator.active_layer(), ForegroundLayer::LeftSteamMenu);
+
+        // Inject a synchronous Drawer::open failure once the old worker is gone.
+        let err = left.finish(&mut root, true, |owner, owned| {
+            assert_eq!(owner, Owner::Game(app_id));
+            assert!(owned);
+            Err(std::io::Error::other("fixture worker spawn failed"))
+        });
+        let Err(err) = err else { panic!("expected replacement startup error") };
+        assert_eq!(err.to_string(), "fixture worker spawn failed");
+        assert!(left.osk_after_close.is_none());
+        assert!(left.keys.is_empty());
+        assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(app_id));
+        assert_eq!(root.focus_arbitrator.routing_target(), InputRoutingTarget::RunningGame);
+        assert_eq!(root.focus_arbitrator.overlay_active_for_game(), None);
     }
 
     #[test]

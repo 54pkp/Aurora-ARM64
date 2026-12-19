@@ -82,6 +82,129 @@ fn focused(tree: &Value, demo: bool) -> Option<View> {
     }
 }
 
+/// Pixel coordinates relative to the single output on which the layer is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FloatingPlacement {
+    pub output_size_px: [u32; 2],
+    pub window_origin_px: [u32; 2],
+    pub window_size_px: [u32; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GeometryRect {
+    origin: [i32; 2],
+    size: [u32; 2],
+}
+
+impl GeometryRect {
+    fn parse(rect: &Value) -> Option<Self> {
+        let origin = [
+            i32::try_from(rect["x"].as_i64()?).ok()?,
+            i32::try_from(rect["y"].as_i64()?).ok()?,
+        ];
+        let size = [
+            u32::try_from(rect["width"].as_u64()?).ok()?,
+            u32::try_from(rect["height"].as_u64()?).ok()?,
+        ];
+        (size[0] != 0 && size[1] != 0).then_some(Self { origin, size })
+    }
+
+    fn offset_in(self, outer: Self) -> Option<[u32; 2]> {
+        let mut offset = [0; 2];
+        for (axis, result) in offset.iter_mut().enumerate() {
+            let distance = i64::from(self.origin[axis]) - i64::from(outer.origin[axis]);
+            *result = u32::try_from(distance).ok()?;
+            if (*result).checked_add(self.size[axis])? > outer.size[axis] {
+                return None;
+            }
+        }
+        Some(offset)
+    }
+}
+
+fn single_unscaled_output(outputs: &Value) -> Option<(&str, GeometryRect)> {
+    let mut active = outputs.as_array()?.iter().filter(|entry| entry["active"] == true);
+    let output = active.next()?;
+    if active.next().is_some()
+        || output["scale"].as_f64() != Some(1.0)
+        || output["power"] == false
+        || output["dpms"] == false
+    {
+        return None;
+    }
+    let name = output["name"].as_str().filter(|s| !s.is_empty())?;
+    Some((name, GeometryRect::parse(&output["rect"])?))
+}
+
+fn floating_placement_from_tree(
+    initial: View,
+    request_pid: u32,
+    layer_output: &str,
+    tree: &Value,
+    before: &Value,
+    after: &Value,
+) -> Option<FloatingPlacement> {
+    fn locate<'a>(
+        node: &'a Value,
+        window: View,
+        output_name: &str,
+        output_rect: GeometryRect,
+        in_output: bool,
+    ) -> Option<&'a Value> {
+        let in_output = if node["type"] == "output" {
+            if node["name"].as_str() != Some(output_name)
+                || GeometryRect::parse(&node["rect"]) != Some(output_rect)
+            {
+                return None;
+            }
+            true
+        } else {
+            in_output
+        };
+        if in_output && node["id"].as_u64() == Some(window.con)
+            && node["focused"] == true && node["visible"] == true
+        {
+            return Some(node);
+        }
+        ["nodes", "floating_nodes"].into_iter()
+            .flat_map(|key| node[key].as_array().into_iter().flatten())
+            .find_map(|child| locate(child, window, output_name, output_rect, in_output))
+    }
+
+    if initial.pid != request_pid || initial.shell != TargetShell::Wayland
+        || focused(tree, false) != Some(initial)
+    {
+        return None;
+    }
+    let (name, output_rect) = single_unscaled_output(before)?;
+    if name != layer_output || single_unscaled_output(after)? != (name, output_rect) {
+        return None;
+    }
+    let node = locate(tree, initial, name, output_rect, false)?;
+    let container = GeometryRect::parse(&node["rect"])?;
+    // Sway's window_rect is relative to the container, excluding its decorations.
+    let client = GeometryRect::parse(&node["window_rect"])?;
+    let geometry = GeometryRect::parse(&node["geometry"])?;
+    // Leave precise avoidance off for compositor resizing or a surface origin
+    // we cannot relate to the game's window-relative pixel coordinates.
+    if geometry.origin != [0, 0] || geometry.size != client.size {
+        return None;
+    }
+    let client_in_layout = GeometryRect {
+        origin: [
+            container.origin[0].checked_add(client.origin[0])?,
+            container.origin[1].checked_add(client.origin[1])?,
+        ],
+        size: client.size,
+    };
+    client_in_layout.offset_in(container)?;
+    Some(FloatingPlacement {
+        output_size_px: output_rect.size,
+        window_origin_px: client_in_layout.offset_in(output_rect)?,
+        window_size_px: client.size,
+    })
+}
+
 fn in_game_scope(cgroup: &str, app: u32, owner: u32) -> bool {
     if app == 0 || owner <= 1 {
         return false;
@@ -234,6 +357,32 @@ impl Guard {
         Ok((initial.map(|initial| Self { rt, session, initial }), conn))
     }
 
+    pub(crate) fn can_locate_floating(&self, pid: u32) -> bool {
+        matches!(self.session.owner, Owner::Game(_))
+            && self.initial.pid == pid
+            && self.initial.shell == TargetShell::Wayland
+    }
+
+    pub(crate) fn floating_placement(&self, pid: u32, layer_output: &str) -> Option<FloatingPlacement> {
+        if !self.can_locate_floating(pid) {
+            return None;
+        }
+        self.rt.block_on(async {
+            timeout(Duration::from_millis(35), async {
+                let mut socket = self.session.connect(&self.session.path).await?;
+                let before = ipc::outputs(&mut socket).await?;
+                let tree = ipc::window_tree(&mut socket).await?;
+                let after = ipc::outputs(&mut socket).await?;
+                Ok::<_, Box<dyn std::error::Error>>(floating_placement_from_tree(
+                    self.initial, pid, layer_output, &tree, &before, &after,
+                ))
+            })
+            .await
+            .ok()?
+            .ok()?
+        })
+    }
+
     pub(crate) fn unchanged(&self) -> bool {
         self.rt.block_on(async {
             matches!(timeout(Duration::from_millis(300),self.session.view()).await,Ok(Ok(v)) if v==self.initial)
@@ -245,6 +394,47 @@ impl Guard {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn g11_03_floating_placement_requires_same_window_and_single_unscaled_output() {
+        let panel = json!({"x":-640,"y":90,"width":1920,"height":1080});
+        let window = json!({
+            "id":17,"pid":123,"shell":"xdg_shell","type":"con","focused":true,"visible":true,
+            "fullscreen_mode":0,"app_id":"fixture",
+            "rect":{"x":-414,"y":634,"width":1468,"height":518},
+            "window_rect":{"x":14,"y":26,"width":1440,"height":480},
+            "geometry":{"x":0,"y":0,"width":1440,"height":480}
+        });
+        let tree = json!({"nodes":[{"type":"output","name":"fixture-panel","rect":panel,"nodes":[window]}]});
+        let outputs = json!([{"name":"fixture-panel","active":true,"scale":1.0,"rect":panel}]);
+        let target = focused(&tree, false).unwrap();
+        assert_eq!(
+            floating_placement_from_tree(target, 123, "fixture-panel", &tree, &outputs, &outputs),
+            Some(FloatingPlacement {
+                output_size_px: [1920, 1080],
+                window_origin_px: [240, 570],
+                window_size_px: [1440, 480],
+            })
+        );
+        assert_eq!(floating_placement_from_tree(target, 124, "fixture-panel", &tree, &outputs, &outputs), None);
+        assert_eq!(floating_placement_from_tree(target, 123, "other-panel", &tree, &outputs, &outputs), None);
+
+        let mut other_tree = tree.clone();
+        other_tree["nodes"][0]["nodes"][0]["id"] = json!(18);
+        assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &other_tree, &outputs, &outputs), None);
+        let mut stale = tree.clone();
+        stale["nodes"][0]["nodes"][0]["visible"] = json!(false);
+        assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &stale, &outputs, &outputs), None);
+        let mut ambiguous = tree.clone();
+        ambiguous["nodes"][0]["nodes"][0]["geometry"]["width"] = json!(1280);
+        assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &ambiguous, &outputs, &outputs), None);
+        let mut scaled = outputs.clone();
+        scaled[0]["scale"] = json!(1.5);
+        assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &tree, &outputs, &scaled), None);
+        let mut second = outputs.clone();
+        second.as_array_mut().unwrap().push(json!({"name":"other","active":true,"scale":1.0}));
+        assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &tree, &second, &second), None);
+    }
 
     #[test]
     fn requires_one_focused_native_fullscreen_view_in_the_launchers_own_scope() {

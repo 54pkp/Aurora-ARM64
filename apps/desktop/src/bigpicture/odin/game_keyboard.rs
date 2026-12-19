@@ -13,7 +13,8 @@ use super::super::{
     steam_skin_osk::OskSkinColors,
 };
 use super::pinyin_probe;
-use crate::odin_layer::text::Status;
+use crate::odin_layer::{FloatingWindowRequest, text::Status};
+use crate::odin_sway::text_target::FloatingPlacement;
 use client::ingame::{TextInputRequest, TextInputSession};
 use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
@@ -64,8 +65,50 @@ pub(super) struct Submission {
 struct SteamworksSession {
     token: String,
     request_id: u64,
+    pid: u32,
     rect: Option<(i32, i32, i32, i32)>,
+    placement: Option<FloatingPlacement>,
     session: TextInputSession,
+}
+
+// The Steamworks rectangle is already relative to the game window in pixels.
+// Do not reapply in-game pillarboxing or letterboxing. The verified Sway
+// origin is output-relative, and the only remaining conversion is to egui points.
+fn floating_field(
+    placement: FloatingPlacement,
+    (x, y, width, height): (i32, i32, i32, i32),
+    screen: Rect,
+    ppp: f32,
+) -> Option<Rect> {
+    if !ppp.is_finite() || ppp <= 0.0 || !screen.is_positive() {
+        return None;
+    }
+    let extent = screen.size() * ppp;
+    let [layer_w, layer_h] = placement.output_size_px;
+    if !extent.x.is_finite() || !extent.y.is_finite()
+        || (extent.x - layer_w as f32).abs() > 0.5
+        || (extent.y - layer_h as f32).abs() > 0.5
+    {
+        return None;
+    }
+    let [left, top] = [u32::try_from(x).ok()?, u32::try_from(y).ok()?];
+    let [width, height] = [u32::try_from(width).ok()?, u32::try_from(height).ok()?];
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let [right, bottom] = [left.checked_add(width)?, top.checked_add(height)?];
+    if right > placement.window_size_px[0] || bottom > placement.window_size_px[1] {
+        return None;
+    }
+    let [ox, oy] = placement.window_origin_px;
+    let [right, bottom] = [ox.checked_add(right)?, oy.checked_add(bottom)?];
+    if right > layer_w || bottom > layer_h {
+        return None;
+    }
+    Some(Rect::from_min_max(
+        screen.min + vec2(ox.checked_add(left)? as f32 / ppp, oy.checked_add(top)? as f32 / ppp),
+        screen.min + vec2(right as f32 / ppp, bottom as f32 / ppp),
+    ))
 }
 
 fn xwayland_fallback_allowed() -> bool {
@@ -336,12 +379,39 @@ impl Editor {
             steamworks: Some(SteamworksSession {
                 token: req.token,
                 request_id: req.request_id,
+                pid: req.pid,
                 rect: req.rect,
+                placement: None,
                 session,
             }),
             exercise: None,
             budget: 0,
         }
+    }
+
+    pub(super) fn set_floating_placement(
+        &mut self,
+        request: FloatingWindowRequest,
+        placement: Option<FloatingPlacement>,
+    ) -> bool {
+        let Some(sw) = self.steamworks.as_mut().filter(|sw| {
+            sw.session.is_floating() && sw.pid == request.pid && sw.request_id == request.request_id
+        }) else {
+            return false;
+        };
+        if sw.placement == placement {
+            return false;
+        }
+        sw.placement = placement;
+        true
+    }
+
+    pub(super) fn used_floating_placement(&self) -> Option<FloatingPlacement> {
+        if self.closed || self.status != Status::Active {
+            return None;
+        }
+        self.osk.avoid_rect?;
+        self.steamworks.as_ref()?.placement
     }
 
     pub(super) fn matches_steamworks_request(&self, request_id: u64) -> bool {
@@ -774,14 +844,6 @@ impl Editor {
             }
             input.handle_press(press, false);
         }
-        let ppp = ui.ctx().pixels_per_point().max(1.0);
-        self.osk.avoid_rect = self.steamworks.as_ref().and_then(|sw| sw.rect).map(|(x, y, w, h)| {
-            Rect::from_min_size(
-                pos2(x as f32 / ppp, y as f32 / ppp),
-                vec2((w.max(1)) as f32 / ppp, (h.max(1)) as f32 / ppp),
-            )
-        });
-        let dock_top = osk::dock_at_top(&self.osk, screen);
         let osk_h = osk::overlay_height(screen, s, &self.osk);
         let multiline = self.is_multiline();
         let box_h = if multiline {
@@ -789,6 +851,16 @@ impl Editor {
         } else {
             92.0 * s
         };
+        self.osk.avoid_rect = self.steamworks.as_ref()
+            .filter(|sw| sw.session.is_floating() && self.status == Status::Active)
+            .and_then(|sw| floating_field(sw.placement?, sw.rect?, screen, ui.ctx().pixels_per_point()))
+            .filter(|field| {
+                let room_top = field.top() - screen.top();
+                let room_bottom = screen.bottom() - field.bottom();
+                // The edit bar is visible alongside the keyboard and must avoid the field too.
+                room_top.max(room_bottom) >= osk_h + box_h
+            });
+        let dock_top = osk::dock_at_top(&self.osk, screen);
         let box_ = if dock_top {
             let y0 = (screen.top() + osk_h).min(screen.bottom() - box_h).max(screen.top());
             Rect::from_min_max(pos2(screen.left(), y0), pos2(screen.right(), (y0 + box_h).min(screen.bottom())))
@@ -902,6 +974,74 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn g11_03_floating_placement_avoids_field_and_draft_bar_at_150_percent() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let theme = Theme::default();
+        let request = FloatingWindowRequest { pid: 123, request_id: 9 };
+        let cases = [
+            ([240, 570], [1440, 480], (120, 408, 240, 42), [360, 978, 600, 1020], true),
+            // The game rendered into a 1600x900 viewport and already included
+            // its 30-pixel top letterbox margin in the window-relative rectangle.
+            ([160, 60], [1600, 960], (100, 910, 200, 20), [260, 970, 460, 990], true),
+            ([160, 60], [1600, 960], (100, 30, 200, 20), [260, 90, 460, 110], false),
+        ];
+        for (origin, size, field, [left, top, right, bottom], dock_top) in cases {
+            let ctx = egui::Context::default();
+            let expected_field = Rect::from_min_max(
+                pos2(left as f32 / 1.5, top as f32 / 1.5),
+                pos2(right as f32 / 1.5, bottom as f32 / 1.5),
+            );
+            let mut editor = Editor::for_steamworks(SteamworksTextInputRequest {
+                app_id: 42,
+                token: "fixture".into(),
+                pid: request.pid,
+                request_id: request.request_id,
+                floating: true,
+                password: false,
+                multiline: false,
+                description: String::new(),
+                char_max: 0,
+                existing_text: String::new(),
+                rect: Some(field),
+            });
+            let placement = FloatingPlacement {
+                output_size_px: [1920, 1080],
+                window_origin_px: origin,
+                window_size_px: size,
+            };
+            assert!(!editor.set_floating_placement(FloatingWindowRequest { request_id: 10, ..request }, Some(placement)));
+            assert_eq!(editor.used_floating_placement(), None);
+            assert!(editor.set_floating_placement(request, Some(placement)));
+            editor.change(Status::Active);
+
+            let mut draw = |now| {
+                let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() };
+                let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+                viewport.native_pixels_per_point = Some(1.5);
+                viewport.focused = Some(true);
+                let mut out = ctx.run_ui(raw, |ui| editor.frame(ui, screen, 0.72, &theme, now, &mut vec![]));
+                out.textures_delta.clear();
+                out
+            };
+            let _ = draw(1.0);
+            let shown = draw(2.0);
+            assert_eq!(shown.pixels_per_point, 1.5);
+            assert_eq!(editor.used_floating_placement(), Some(placement));
+            assert_eq!(editor.osk.avoid_rect, Some(expected_field));
+            assert_eq!(osk::dock_at_top(&editor.osk, screen), dock_top);
+            let bands: Vec<_> = shown.shapes.iter().filter_map(|shape| {
+                let egui::Shape::Rect(r) = &shape.shape else { return None };
+                (r.rect.width() >= screen.width() - 0.5 && r.rect.height() > 30.0).then_some(r.rect)
+            }).collect();
+            assert!(bands.len() >= 2, "expected rendered keyboard and draft backgrounds");
+            for band in bands {
+                assert!(!band.intersect(expected_field).is_positive(), "painted over the input field");
+            }
+            assert!(editor.set_floating_placement(request, None));
+        }
+    }
 
     #[test]
     fn game_word_limit_rejects_partial_name_and_allows_correction() {

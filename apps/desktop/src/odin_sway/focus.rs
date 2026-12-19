@@ -64,6 +64,27 @@ fn launch_scope(cgroup: &str, launcher: u32) -> Option<&str> {
     (id != 0 && id.to_string() == app && owner == launcher.to_string()).then_some(path)
 }
 
+// The exact-label fallback is for truly external processes, not a launch
+// owned by another Aurora (including a nested or unrecognized Aurora scope).
+fn focus_restore_scope(cgroup: &str, launcher: u32) -> Option<&str> {
+    if let Some(path) = launch_scope(cgroup, launcher) {
+        return Some(path);
+    }
+    if launcher < 2 || cgroup.len() > 4096 {
+        return None;
+    }
+    let mut entries = cgroup.lines().filter_map(|s| s.strip_prefix("0::/"));
+    let path = entries.next()?;
+    if entries.next().is_some()
+        || (!path.is_empty() && path.split('/').any(|part| {
+            matches!(part, "" | "." | "..") || part.starts_with("app-aurora-game")
+        }))
+    {
+        return None;
+    }
+    Some("")
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn process(pid: u32, launcher: u32) -> Option<Process> {
     identify(pid, launcher, |group, _| launch_scope(group, launcher).map(str::to_owned))
@@ -837,66 +858,95 @@ fn scene<'a>(v: &'a Value, mut workspace: Option<&'a Value>, found: &mut Vec<(&'
 #[path = "focus/split.rs"]
 pub(super) mod split;
 
-/// Find the Sway container id (`con_id`) of the running game window in a
-/// `GET_TREE` response so dismissing an overlay/QAM/OSK restores focus back
-/// to the game instead of stranding Sway on an empty workspace.
-pub(crate) fn find_game_con_id(tree: &Value, launcher_pid: u32, app_id: Option<u32>) -> Option<u64> {
-    fn walk(
-        node: &Value,
-        launcher_pid: u32,
-        wanted_class: Option<&str>,
-        best_exact: &mut Option<u64>,
-        best_fs: &mut Option<u64>,
-        best_any: &mut Option<u64>,
-    ) {
-        let is_window = matches!(node["type"].as_str(), Some("con" | "floating_con"))
-            && matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland"))
-            && node["app_id"] != "SteamInRust"
-            && !is_placeholder_surface(node);
-        if is_window
-            && let Some(con_id) = node["id"].as_u64().filter(|&id| id > 0 && id <= i32::MAX as u64)
-            && let Some(pid) = node["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 1)
-            && pid != launcher_pid
-        {
-            if let Some(class) = wanted_class
-                && node["window_properties"]["class"].as_str() == Some(class)
-                && best_exact.is_none()
-            {
-                *best_exact = Some(con_id);
-            }
-            if matches!(node["fullscreen_mode"].as_u64(), Some(1 | 2)) && best_fs.is_none() {
-                *best_fs = Some(con_id);
-            }
-            if best_any.is_none() {
-                *best_any = Some(con_id);
-            }
+/// Match a unique live game view independently of tree order, visibility,
+/// and fullscreen state. Native Wayland apps need not advertise a Steam ID:
+/// their surface PID can identify the exact Aurora launch scope instead.
+fn find_game_focus_view(
+    tree: &Value,
+    launcher_pid: u32,
+    app_id: Option<u32>,
+    mut identify: impl FnMut(u32) -> Option<Process>,
+) -> Option<View> {
+    if tree["type"] != "root" || !tree["nodes"].is_array() {
+        return None;
+    }
+    let app_id = app_id.filter(|&id| id != 0);
+    let wanted_scope = app_id.map(|id| format!("app-aurora-game{id}-{launcher_pid}.scope"));
+    let wanted_label = app_id.map(|id| format!("steam_app_{id}"));
+    let mut nodes = vec![tree];
+    let mut processes = HashMap::new();
+    let mut candidates = 0;
+    let mut found = None;
+    while let Some(node) = nodes.pop() {
+        for key in ["nodes", "floating_nodes"] {
+            nodes.extend(node[key].as_array().into_iter().flatten());
         }
-        for list in ["nodes", "floating_nodes"] {
-            for child in node[list].as_array().into_iter().flatten() {
-                walk(child, launcher_pid, wanted_class, best_exact, best_fs, best_any);
-            }
+        if !matches!(node["type"].as_str(), Some("con" | "floating_con"))
+            || node["app_id"] == "SteamInRust"
+            || node["sticky"] == true
+            || is_transient_or_placeholder_focus(node)
+        {
+            continue;
+        }
+        let label = match node["shell"].as_str() {
+            Some("xdg_shell") => node["app_id"].as_str(),
+            Some("xwayland") => node["window_properties"]["class"].as_str(),
+            _ => continue,
+        };
+        let Some(view) = View::from(node).filter(|view| view.pid != launcher_pid) else {
+            continue;
+        };
+        candidates += 1;
+        if candidates > MAX_WINDOWS {
+            return None;
+        }
+        let Some(process) = processes.entry(view.pid).or_insert_with(|| identify(view.pid)).as_ref() else {
+            continue;
+        };
+        if process.console {
+            continue;
+        }
+        let matches_game = if process.scope.is_empty() {
+            // Official Steam handoff can be outside Aurora's launch scope.
+            wanted_label.as_deref().is_some_and(|wanted| label == Some(wanted))
+        } else {
+            // A different known launch is not a match even if it claims the same label.
+            wanted_scope.as_deref().is_none_or(|wanted| process.scope.rsplit('/').next() == Some(wanted))
+        };
+        if matches_game && found.replace(view).is_some() {
+            return None;
         }
     }
-    let wanted_class = app_id.filter(|&id| id != 0).map(|id| format!("steam_app_{id}"));
-    let (mut exact, mut fs, mut any) = (None, None, None);
-    walk(tree, launcher_pid, wanted_class.as_deref(), &mut exact, &mut fs, &mut any);
-    exact.or(fs).or(any)
+    found
 }
 
-pub(crate) fn format_focus_con_id_cmd(con_id: u64) -> String {
-    format!("[con_id={con_id}] focus")
+const FOCUS_RUN_COMMAND: u32 = 0;
+const FOCUS_GET_TREE: u32 = 4;
+
+fn restore_game_focus(
+    launcher_pid: u32,
+    app_id: Option<u32>,
+    identify: impl FnMut(u32) -> Option<Process>,
+    mut request: impl FnMut(u32, &[u8]) -> Option<Value>,
+) -> bool {
+    let Some(tree) = request(FOCUS_GET_TREE, &[]) else {
+        return false;
+    };
+    let Some(view) = find_game_focus_view(&tree, launcher_pid, app_id, identify) else {
+        return false;
+    };
+    let command = format!("[con_id={} pid={}] focus", view.id, view.pid);
+    request(FOCUS_RUN_COMMAND, command.as_bytes()).is_some_and(|reply| reply[0]["success"] == true)
 }
 
-/// Restore Sway container focus to the running game's `con_id` via Sway IPC
-/// (`GET_TREE` + `RUN_COMMAND [con_id=<id>] focus`). Non-blocking bounded I/O.
+/// Restore the unique Sway game view using its numeric container and PID.
+/// An unverified or ambiguous scene must not issue a focus command.
 #[cfg(target_os = "linux")]
 pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
     const MAGIC: &[u8; 6] = b"i3-ipc";
-    const RUN_COMMAND: u32 = 0;
-    const GET_TREE: u32 = 4;
 
     let Ok(sock_path) = std::env::var("SWAYSOCK") else {
         return false;
@@ -911,19 +961,19 @@ pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
     let _ = stream.set_read_timeout(timeout);
     let _ = stream.set_write_timeout(timeout);
 
-    let send_recv = |s: &mut UnixStream, kind: u32, payload: &[u8]| -> Option<Vec<u8>> {
+    let request = |kind: u32, payload: &[u8]| -> Option<Value> {
         let mut hdr = [0u8; 14];
         hdr[..6].copy_from_slice(MAGIC);
         hdr[6..10].copy_from_slice(&(payload.len() as u32).to_ne_bytes());
         hdr[10..14].copy_from_slice(&kind.to_ne_bytes());
-        s.write_all(&hdr).ok()?;
+        stream.write_all(&hdr).ok()?;
         if !payload.is_empty() {
-            s.write_all(payload).ok()?;
+            stream.write_all(payload).ok()?;
         }
-        s.flush().ok()?;
+        stream.flush().ok()?;
         let mut rhdr = [0u8; 14];
-        s.read_exact(&mut rhdr).ok()?;
-        if &rhdr[..6] != MAGIC {
+        stream.read_exact(&mut rhdr).ok()?;
+        if &rhdr[..6] != MAGIC || u32::from_ne_bytes(rhdr[10..14].try_into().ok()?) != kind {
             return None;
         }
         let len = u32::from_ne_bytes(rhdr[6..10].try_into().ok()?) as usize;
@@ -931,27 +981,16 @@ pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
             return None;
         }
         let mut body = vec![0u8; len];
-        s.read_exact(&mut body).ok()?;
-        Some(body)
+        stream.read_exact(&mut body).ok()?;
+        serde_json::from_slice(&body).ok()
     };
 
-    let Some(tree_bytes) = send_recv(&mut stream, GET_TREE, &[]) else {
-        return false;
-    };
-    let Ok(tree) = serde_json::from_slice::<Value>(&tree_bytes) else {
-        return false;
-    };
-    let Some(con_id) = find_game_con_id(&tree, std::process::id(), app_id) else {
-        return false;
-    };
-    let cmd = format_focus_con_id_cmd(con_id);
-    let Some(reply_bytes) = send_recv(&mut stream, RUN_COMMAND, cmd.as_bytes()) else {
-        return false;
-    };
-    serde_json::from_slice::<Value>(&reply_bytes)
-        .ok()
-        .and_then(|v| v.as_array().and_then(|a| a.first()).and_then(|r| r["success"].as_bool()))
-        .unwrap_or(false)
+    let launcher = std::process::id();
+    restore_game_focus(launcher, app_id, |pid| {
+        // Reuse the live same-UID PID/start-time checks. Empty scope means
+        // only an exact application label can prove the window identity.
+        identify(pid, launcher, |group, _| focus_restore_scope(group, launcher).map(str::to_owned))
+    }, request)
 }
 
 #[cfg(test)]
@@ -1291,8 +1330,171 @@ mod robustness_tests {
         assert_eq!(watch.select(&with_stranger, why, now), None);
     }
 
+    fn restore_trace(
+        tree: &Value,
+        app_id: Option<u32>,
+        identify: impl FnMut(u32) -> Option<Process>,
+    ) -> (bool, Vec<(u32, String)>) {
+        let mut trace = Vec::new();
+        let ok = restore_game_focus(APP, app_id, identify, |kind, payload| {
+            trace.push((kind, String::from_utf8(payload.to_vec()).unwrap()));
+            match kind {
+                FOCUS_GET_TREE => Some(tree.clone()),
+                FOCUS_RUN_COMMAND => Some(json!([{"success": true}])),
+                _ => panic!("unexpected Sway packet {kind}"),
+            }
+        });
+        (ok, trace)
+    }
+
     #[test]
-    fn find_game_con_id_selects_running_game_and_skips_launcher_and_placeholders() {
+    fn restore_focus_trace_targets_windowed_native_game_not_unrelated_fullscreen_window() {
+        const APP_ID: u32 = 70300;
+        let native = json!({
+            "id": 201, "pid": 8123, "type": "con", "shell": "xdg_shell",
+            "app_id": "VVVVVV", "fullscreen_mode": 0, "focused": false,
+            "rect": {"width": 960, "height": 1080}
+        });
+        let unrelated = json!({
+            "id": 900, "pid": 9001, "type": "con", "shell": "xwayland",
+            "window_properties": {"class": "steam_app_42"}, "fullscreen_mode": 1, "focused": true,
+            "rect": {"width": 1920, "height": 1080}
+        });
+        let live_process = |pid| match pid {
+            8123 => Some(Process::test_game("app.slice/app-aurora-game70300-57.scope", 1)),
+            9001 => Some(Process::test_game("app.slice/app-aurora-game42-57.scope", 2)),
+            _ => None,
+        };
+        for nodes in [[native.clone(), unrelated.clone()], [unrelated.clone(), native.clone()]] {
+            let tree = json!({"type":"root","nodes":[{"type":"workspace","nodes":nodes}]});
+            let (ok, trace) = restore_trace(&tree, Some(APP_ID), live_process);
+            assert!(ok);
+            assert_eq!(trace, [
+                (FOCUS_GET_TREE, String::new()),
+                (FOCUS_RUN_COMMAND, "[con_id=201 pid=8123] focus".to_owned())
+            ]);
+        }
+        // A second eligible surface from the same process is ambiguous even
+        // when one of them is fullscreen or focused.
+        let mut twin = native.clone();
+        twin["id"] = json!(202);
+        twin["fullscreen_mode"] = json!(1);
+        twin["focused"] = json!(true);
+        let tree = json!({"type":"root","nodes":[native, twin]});
+        let (ok, trace) = restore_trace(&tree, Some(APP_ID), live_process);
+        assert!(!ok);
+        assert_eq!(trace, [(FOCUS_GET_TREE, String::new())]);
+
+        // An exact-looking label is not game ownership if the live PID
+        // identifies a different Aurora launch; never focus it on its own.
+        let mut mislabeled = unrelated;
+        mislabeled["window_properties"]["class"] = json!("steam_app_70300");
+        let tree = json!({"type":"root","nodes":[mislabeled]});
+        let (ok, trace) = restore_trace(&tree, Some(APP_ID), live_process);
+        assert!(!ok);
+        assert_eq!(trace, [(FOCUS_GET_TREE, String::new())]);
+    }
+
+    #[test]
+    fn restore_focus_retains_exact_live_labels_and_rejects_duplicate_labels() {
+        let mut game = json!({
+            "id": 512, "pid": 201, "type": "con", "shell": "xwayland",
+            "window_properties": {"class": "steam_app_553420"}, "fullscreen_mode": 0
+        });
+        let external_live = |pid| matches!(pid, 201 | 202).then(|| Process::test_game("", 1));
+        let mut another = game.clone();
+        another["id"] = json!(513);
+        another["pid"] = json!(202);
+        let tree = json!({"type":"root","nodes":[game.clone(), another]});
+        let (ok, trace) = restore_trace(&tree, Some(553420), external_live);
+        assert!(!ok);
+        assert_eq!(trace, [(FOCUS_GET_TREE, String::new())]);
+
+        game["shell"] = json!("xdg_shell");
+        game["app_id"] = json!("steam_app_553420");
+        game["window_properties"] = Value::Null;
+        let tree = json!({"type":"root","nodes":[game]});
+        assert_eq!(
+            find_game_focus_view(&tree, APP, Some(553420), external_live),
+            Some(View { id: 512, pid: 201 })
+        );
+        assert_eq!(find_game_focus_view(&tree, APP, Some(553420), |_| None), None);
+    }
+
+    #[test]
+    fn restore_focus_refuses_same_app_from_another_aurora_but_keeps_exact_external_match() {
+        let own = json!({"type":"con","shell":"xdg_shell","id":31,"pid":301,"app_id":"native-fixture"});
+        let foreign = json!({"type":"con","shell":"xwayland","id":32,"pid":302,
+                             "window_properties":{"class":"steam_app_42"},"fullscreen_mode":1});
+        let external = json!({"type":"con","shell":"xwayland","id":33,"pid":303,
+                              "window_properties":{"class":"steam_app_42"}});
+        for foreign_group in [
+            "0::/user.slice/app.slice/app-aurora-game42-75.scope\n",
+            "0::/user.slice/app.slice/app-aurora-game42-75.scope/runtime\n",
+        ] {
+            let identify_fixture = |pid| {
+                let raw = match pid {
+                    301 => "0::/user.slice/app.slice/app-aurora-game42-57.scope\n",
+                    302 => foreign_group,
+                    303 => "0::/user.slice/app.slice/app-steam-client.scope\n",
+                    _ => return None,
+                };
+                focus_restore_scope(raw, APP).map(|scope| Process::test_game(scope, u64::from(pid)))
+            };
+            for (nodes, expected) in [
+                (vec![foreign.clone(), own.clone()], Some("[con_id=31 pid=301] focus")),
+                (vec![foreign.clone()], None),
+                (vec![external.clone(), foreign.clone()], Some("[con_id=33 pid=303] focus")),
+                (vec![own.clone(), external.clone()], None),
+            ] {
+                let tree = json!({"type":"root","nodes":nodes});
+                let (ok, trace) = restore_trace(&tree, Some(42), identify_fixture);
+                let mut wanted = vec![(FOCUS_GET_TREE, String::new())];
+                if let Some(expected) = expected {
+                    wanted.push((FOCUS_RUN_COMMAND, expected.to_owned()));
+                }
+                assert_eq!(ok, expected.is_some());
+                assert_eq!(trace, wanted, "{foreign_group}");
+            }
+        }
+    }
+
+    #[test]
+    fn restore_focus_does_not_retarget_after_sway_rejects_or_loses_the_command() {
+        let tree = json!({
+            "type": "root",
+            "nodes": [
+                {"id": 41, "pid": 401, "type": "con", "shell": "xdg_shell",
+                 "app_id": "VVVVVV", "fullscreen_mode": 0},
+                {"id": 99, "pid": 999, "type": "con", "shell": "xdg_shell",
+                 "app_id": "OtherWindow", "fullscreen_mode": 1}
+            ]
+        });
+        let live_process = |pid| match pid {
+            401 => Some(Process::test_game("app.slice/app-aurora-game70300-57.scope", 1)),
+            999 => Some(Process::test_game("", 2)),
+            _ => None,
+        };
+        for reply in [Some(json!([{"success": false}])), None, Some(json!({"success": true}))] {
+            let mut trace = Vec::new();
+            let ok = restore_game_focus(APP, Some(70300), live_process, |kind, payload| {
+                trace.push((kind, String::from_utf8(payload.to_vec()).unwrap()));
+                match kind {
+                    FOCUS_GET_TREE => Some(tree.clone()),
+                    FOCUS_RUN_COMMAND => reply.clone(),
+                    _ => panic!("unexpected Sway packet {kind}"),
+                }
+            });
+            assert!(!ok);
+            assert_eq!(trace, [
+                (FOCUS_GET_TREE, String::new()),
+                (FOCUS_RUN_COMMAND, "[con_id=41 pid=401] focus".to_owned())
+            ]);
+        }
+    }
+
+    #[test]
+    fn find_game_focus_view_selects_running_game_and_skips_launcher_and_placeholders() {
         let tree = json!({
             "type": "root",
             "nodes": [{
@@ -1305,6 +1507,7 @@ mod robustness_tests {
                     },
                     {
                         "id": 218, "pid": 203, "type": "con", "shell": "xwayland",
+                        "window_properties": {"class": "steam_app_553420"},
                         "fullscreen_mode": 0, "rect": {"width": 1, "height": 1}
                     },
                     {
@@ -1316,8 +1519,12 @@ mod robustness_tests {
                 ]
             }]
         });
-        assert_eq!(find_game_con_id(&tree, APP, Some(553420)), Some(512));
-        assert_eq!(find_game_con_id(&tree, APP, None), Some(512));
-        assert_eq!(format_focus_con_id_cmd(512), "[con_id=512] focus");
+        let scoped = |_| Some(Process::test_game("app.slice/app-aurora-game553420-57.scope", 2));
+        let game = Some(View { id: 512, pid: 201 });
+        assert_eq!(find_game_focus_view(&tree, APP, Some(553420), scoped), game);
+        assert_eq!(find_game_focus_view(&tree, APP, None, scoped), game);
+        let external = |_| Some(Process::test_game("", 2));
+        assert_eq!(find_game_focus_view(&tree, APP, Some(553420), external), game);
+        assert_eq!(find_game_focus_view(&tree, APP, None, external), None);
     }
 }
