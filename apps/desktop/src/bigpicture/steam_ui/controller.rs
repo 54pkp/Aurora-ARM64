@@ -1,6 +1,5 @@
-//! M5 controller overview: read-only observations, not input configuration.
-//! Layout and colours follow cbe4aa5c; only the Settings navigation from
-//! def70c08 is retained. The host owns observing pads and changing pages.
+//! Steam Game Mode controller overview. The host owns all configuration,
+//! while this renderer emits intents from the real focus and pointer targets.
 
 use client::{ControllerFamily, DetectedController, DetectionSnapshot};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Ui, pos2, vec2};
@@ -11,6 +10,7 @@ use ui::{icons, widgets as w};
 use super::super::focus::Focus;
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpPalette};
+use super::super::steam_skin_controller::ControllerBindingSection;
 use super::glyphs::{self, GlyphStyle, SteamGlyph};
 use super::primitives::{self, SpButtonKind};
 
@@ -36,6 +36,12 @@ impl ControllerInputPreference {
     }
 }
 
+pub(crate) struct ControllerQuickSummary {
+    pub rear_bound: usize,
+    pub gyro_mode: &'static str,
+    pub action_set: &'static str,
+}
+
 pub(crate) struct ControllerOverviewModel<'a> {
     pub app_id: AppId,
     pub game_title: &'a str,
@@ -45,11 +51,21 @@ pub(crate) struct ControllerOverviewModel<'a> {
     /// Current snapshot obtained by the host's existing controller observer.
     /// Pass None during initialization or when the host cannot attest freshness.
     pub observed: Option<&'a DetectionSnapshot>,
+    pub layout_name: &'a str,
+    pub can_edit: bool,
+    pub can_view: bool,
+    pub rumble_enabled: bool,
+    pub quick: Option<ControllerQuickSummary>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControllerOverviewAction {
     OpenControllerSettings,
+    OpenSteamInput,
+    ChooseLayout,
+    EditLayout,
+    ViewLayout,
+    EditSection(ControllerBindingSection),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,8 +136,82 @@ pub(crate) fn settings_id(app_id: AppId) -> Id {
     Id::unique(("bp-game-controller-settings", app_id))
 }
 
-/// Paint a status section. The caller can retain the legacy controls below
-/// this section; selecting settings is the only event this painter can emit.
+fn quick_id(app_id: AppId, key: &'static str) -> Id {
+    Id::unique(("bp-controller-quick", app_id, key))
+}
+
+pub(crate) fn quick_section_id(app_id: AppId, section: ControllerBindingSection) -> Id {
+    quick_id(app_id, match section {
+        ControllerBindingSection::BackPaddles => "rear",
+        ControllerBindingSection::Gyro => "gyro",
+        ControllerBindingSection::ActionSets => "action-sets",
+        _ => return edit_layout_id(app_id),
+    })
+}
+
+pub(crate) fn choose_layout_id(app_id: AppId) -> Id {
+    Id::unique(("layout-open", app_id))
+}
+
+pub(crate) fn edit_layout_id(app_id: AppId) -> Id {
+    Id::unique(("bp-edit-controller-layout", app_id))
+}
+
+pub(crate) fn view_layout_id(app_id: AppId) -> Id {
+    Id::unique(("bp-open-view-layout-only", app_id))
+}
+
+struct OverviewLayout {
+    left: f32,
+    width: f32,
+    current: Rect,
+    edit: Rect,
+    inspect: Rect,
+    settings: Rect,
+    top_h: f32,
+}
+
+fn overview_layout(view: Rect, top: f32, s: f32) -> OverviewLayout {
+    let width = (view.width() * 0.66)
+        .clamp(580.0 * s, 800.0 * s)
+        .min((view.width() - 32.0 * s).max(1.0));
+    let left = view.center().x - width * 0.5;
+    let current = Rect::from_min_size(pos2(left, top + 72.0 * s), vec2(width, 58.0 * s));
+    let toolbar_top = current.bottom() + 12.0 * s;
+    let (edit, inspect, settings, top_h) = if width >= 280.0 * s {
+        let w = (width - 60.0 * s) / 2.0;
+        let row = |x: f32, w: f32| Rect::from_min_size(pos2(x, toolbar_top), vec2(w, 40.0 * s));
+        (row(left, w), row(left + w + 10.0 * s, w), row(left + width - 40.0 * s, 40.0 * s), 198.0 * s)
+    } else {
+        let row = |offset: f32, w: f32| Rect::from_min_size(pos2(left, toolbar_top + offset * s), vec2(w, 40.0 * s));
+        (row(0.0, width), row(48.0, width), row(96.0, width.min(40.0 * s)), 294.0 * s)
+    };
+    OverviewLayout { left, width, current, edit, inspect, settings, top_h }
+}
+
+pub(crate) fn view_layout_hit_rect(view: Rect, top: f32, scale: f32) -> Rect {
+    overview_layout(view, top, primitives::sanitize_scale(scale)).inspect
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overview_button(
+    ui: &Ui, focus: &mut Focus, clip: Rect, id: Id, rect: Rect,
+    icon: Option<&str>, label: &str, kind: SpButtonKind, enabled: bool, s: f32,
+) -> bool {
+    if !enabled {
+        let p = ui.painter().with_clip_rect(clip);
+        p.rect_filled(rect, primitives::corner_radius(SpMetrics::RADIUS_SM * s), SpPalette::GREYNEUTRAL_5);
+        paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font(15.0 * s),
+            SpPalette::GREYNEUTRAL_11, (rect.width() - 16.0 * s).max(1.0));
+        return false;
+    }
+    let hit = primitives::sp_button(ui, focus, id, rect, clip, icon, label, kind, None, s);
+    if kind == SpButtonKind::IconSquare && let Some(response) = hit.response {
+        response.on_hover_text(t!("Controller settings"));
+    }
+    ui.is_enabled() && rect.intersect(clip).is_positive() && hit.activated
+}
+
 pub(crate) fn draw_controller_overview(
     ui: &Ui,
     focus: &mut Focus,
@@ -133,57 +223,98 @@ pub(crate) fn draw_controller_overview(
     if !primitives::rect_is_finite(view) || !view.is_positive() || !top.is_finite() {
         return (0.0, None);
     }
+    use ControllerOverviewAction as Action;
     let s = primitives::sanitize_scale(scale);
-    let p = ui.painter().with_clip_rect(view.intersect(ui.clip_rect()));
-    let section_w = (view.width() * 0.66)
-        .clamp(580.0 * s, 800.0 * s)
-        .min((view.width() - 32.0 * s).max(1.0));
-    let left = view.center().x - section_w * 0.5;
+    let clip = view.intersect(ui.clip_rect());
+    let p = ui.painter().with_clip_rect(clip);
+    let layout = overview_layout(view, top, s);
+    let (left, section_w) = (layout.left, layout.width);
     let right = left + section_w;
     let state = observation(model.observed);
     let shown = match state {
         Observation::Detected(count) => count.min(MAX_VISIBLE_PADS),
         Observation::NotObserved | Observation::NoDevices => 0,
     };
-    let top_layout_h = 176.0 * s;
-    let bottom_layout_h = (106.0 + 44.0 * shown as f32) * s;
+    let quick_rows = if model.quick.is_some() { 5 } else { 2 };
+    let target_h = if model.virtual_target_label.is_some() { 28.0 * s } else { 0.0 };
+    let bottom_layout_h = (100.0 + 44.0 * (quick_rows + shown) as f32) * s + target_h;
     p.rect_filled(
-        Rect::from_min_max(pos2(view.left(), top), pos2(view.right(), top + top_layout_h)),
+        Rect::from_min_max(pos2(view.left(), top), pos2(view.right(), top + layout.top_h)),
         CornerRadius::ZERO, TOP_BACKGROUND,
     );
     p.rect_filled(
         Rect::from_min_max(
-            pos2(view.left(), top + top_layout_h),
-            pos2(view.right(), top + top_layout_h + bottom_layout_h),
+            pos2(view.left(), top + layout.top_h),
+            pos2(view.right(), (top + layout.top_h + bottom_layout_h).max(view.bottom())),
         ),
         CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2,
     );
     paint::line(
-        &p, pos2(left, top + 24.0 * s), Align2::LEFT_TOP, model.game_title,
-        w::font_bold(28.0 * s), SpPalette::HIGH_EMPHASIS, section_w,
+        &p, pos2(left, top + 13.0 * s), Align2::LEFT_TOP, t!("Controller Layout"),
+        w::font(14.0 * s), SpPalette::GREYNEUTRAL_12, section_w,
     );
-    let pill = Rect::from_min_size(pos2(left, top + 68.0 * s), vec2(section_w, 80.0 * s));
-    p.rect_filled(pill, primitives::corner_radius(SpMetrics::RADIUS_SM * s), SpPalette::GREYNEUTRAL_6);
+    paint::line(
+        &p, pos2(left, top + 32.0 * s), Align2::LEFT_TOP, model.game_title,
+        w::font_bold(26.0 * s), SpPalette::HIGH_EMPHASIS, section_w,
+    );
+
+    let id = model.app_id;
+    let current = format!("{}: {}", t!("Current Layout"), model.layout_name);
+    let mut intent = None;
+    for (action, id, rect, icon, label, kind, enabled) in [
+        (Action::ChooseLayout, choose_layout_id(id), layout.current, Some(icons::CONTROLLER), current.as_str(), SpButtonKind::Neutral, model.can_edit),
+        (Action::EditLayout, edit_layout_id(id), layout.edit, None, t!("Edit Layout"), SpButtonKind::Neutral, model.can_edit),
+        (Action::ViewLayout, view_layout_id(id), layout.inspect, None, t!("View Layout"), SpButtonKind::Neutral, model.can_view),
+        (Action::OpenControllerSettings, settings_id(id), layout.settings, Some(icons::GEAR), "", SpButtonKind::IconSquare, true),
+    ] {
+        if overview_button(ui, focus, clip, id, rect, icon, label, kind, enabled, s) && intent.is_none() {
+            intent = Some(action);
+        }
+    }
+
+    let mut y = top + layout.top_h + 14.0 * s;
+    paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Quick Settings"), w::font_semibold(16.0 * s),
+        SpPalette::HIGH_EMPHASIS, section_w);
+    y += 26.0 * s;
     let input = match model.steam_input_preference {
         ControllerInputPreference::FollowDefault => t!("Use the default settings"),
         ControllerInputPreference::Enabled => t!("Enabled"),
         ControllerInputPreference::Disabled => t!("Disabled"),
         ControllerInputPreference::Unknown => t!("Unknown"),
     };
-    paint::line(
-        &p, pos2(left + 12.0 * s, top + 89.0 * s), Align2::LEFT_CENTER,
-        &format!("{}: {input}", t!("Steam Input")), w::font(14.0 * s),
-        SpPalette::HIGH_EMPHASIS, (section_w - 24.0 * s).max(1.0),
-    );
+    {
+        let mut quick_row = |key: &'static str, label: &str, value: &str, action| {
+            let rect = Rect::from_min_size(pos2(left, y), vec2(section_w, 42.0 * s));
+            let hit = primitives::sp_row_action(
+                ui, focus, quick_id(id, key), rect, clip,
+                label, None, Some(value), false, s,
+            );
+            if ui.is_enabled() && rect.intersect(clip).is_positive() && hit.activated && intent.is_none() {
+                intent = Some(action);
+            }
+            y += 44.0 * s;
+        };
+        if let Some(quick) = &model.quick {
+            let rear = format!("{}/4", quick.rear_bound);
+            quick_row("rear", t!("Rear buttons"), &rear, Action::EditSection(ControllerBindingSection::BackPaddles));
+            quick_row("gyro", t!("Gyro behavior"), quick.gyro_mode, Action::EditSection(ControllerBindingSection::Gyro));
+        }
+        quick_row("rumble", t!("Controller vibration (rumble)"),
+            if model.rumble_enabled { t!("On") } else { t!("Off") }, Action::OpenControllerSettings);
+        quick_row("steaminput", t!("Steam Input"), input, Action::OpenSteamInput);
+        if let Some(quick) = &model.quick {
+            quick_row("action-sets", t!("Action Sets"), quick.action_set, Action::EditSection(ControllerBindingSection::ActionSets));
+        }
+    }
     if let Some(target) = model.virtual_target_label {
         paint::line(
-            &p, pos2(left + 12.0 * s, top + 124.0 * s), Align2::LEFT_CENTER,
+            &p, pos2(left, y + 4.0 * s), Align2::LEFT_TOP,
             &format!("{}: {target}", t!("Virtual controller target")), w::font(14.0 * s),
-            SpPalette::GREYNEUTRAL_12, (section_w - 24.0 * s).max(1.0),
+            SpPalette::GREYNEUTRAL_12, section_w,
         );
+        y += target_h;
     }
-
-    let mut y = top + top_layout_h + 16.0 * s;
+    y += 10.0 * s;
     let heading = match state {
         Observation::NotObserved => t!("Input unavailable").to_owned(),
         Observation::NoDevices => t!("No controllers detected").to_owned(),
@@ -221,15 +352,7 @@ pub(crate) fn draw_controller_overview(
         }
     }
 
-    let rect = Rect::from_min_size(pos2(left, y), vec2(section_w, 40.0 * s));
-    let clip = view.intersect(ui.clip_rect());
-    // Register even when scrolled out; the existing Page focus reveal moves
-    // it onscreen. Pointer hits and activation are confined to visible content.
-    let hit = primitives::sp_button(ui, focus, settings_id(model.app_id), rect, clip,
-        Some(icons::GEAR), t!("Controller settings"), SpButtonKind::Neutral, None, s);
-    let action = (ui.is_enabled() && rect.intersect(clip).is_positive() && hit.activated)
-        .then_some(ControllerOverviewAction::OpenControllerSettings);
-    (top_layout_h + bottom_layout_h, action)
+    (layout.top_h + bottom_layout_h, intent)
 }
 
 #[cfg(test)]
@@ -274,6 +397,61 @@ mod tests {
     }
 
     #[test]
+    fn controller_overview_pointer_routes_visible_controls_without_legacy_list() {
+        use ControllerOverviewAction as Action;
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let layout = overview_layout(view, 0.0, 1.0);
+        assert_eq!(layout.settings.size(), vec2(40.0, 40.0));
+        assert_eq!(layout.current.width(), 800.0);
+        assert_eq!(layout.edit.center().y, layout.inspect.center().y);
+        let fixture = ControllerOverviewModel {
+            app_id: 42, game_title: "Synthetic game", steam_input_preference: ControllerInputPreference::Enabled,
+            virtual_target_label: None, observed: None, layout_name: "Fixture layout",
+            can_edit: true, can_view: true, rumble_enabled: true,
+            quick: Some(ControllerQuickSummary { rear_bound: 2, gyro_mode: "Off", action_set: "Menu" }),
+        };
+        let section_width = layout.width;
+        for (point, expected) in [
+            (layout.current.center(), Action::ChooseLayout),
+            (layout.edit.center(), Action::EditLayout),
+            (layout.inspect.center(), Action::ViewLayout),
+            (layout.settings.center(), Action::OpenControllerSettings),
+            (pos2(layout.left + section_width * 0.5, layout.top_h + 60.0), Action::EditSection(ControllerBindingSection::BackPaddles)),
+        ] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut actual = None;
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            for (time, events) in [
+                (1.0, vec![]),
+                (1.04, vec![egui::Event::PointerMoved(point), pointer(true)]),
+                (1.09, vec![pointer(false)]),
+            ] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(time), events,
+                    ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, false);
+                    actual = draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &fixture).1;
+                });
+                out.textures_delta.clear();
+                let labels: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                }).collect();
+                assert!(labels.iter().any(|s| s.contains("Fixture layout")));
+                assert!(labels.contains(&t!("Quick Settings")));
+                assert!(!labels.contains(&t!("Enable Steam Input")));
+                if time < 1.09 {
+                    assert_eq!(actual, None);
+                }
+            }
+            assert_eq!(actual, Some(expected));
+        }
+    }
+
+    #[test]
     fn configured_virtual_controller_does_not_count_as_connected_and_only_settings_can_open() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
@@ -282,6 +460,8 @@ mod tests {
         let model = ControllerOverviewModel {
             app_id: 42, game_title: "Synthetic game", steam_input_preference: ControllerInputPreference::Enabled,
             virtual_target_label: Some("Configured virtual pad"), observed: Some(&empty),
+            layout_name: t!("Unavailable"), can_edit: false, can_view: false,
+            rumble_enabled: false, quick: None,
         };
         for press in [false, true] {
             let mut out = ctx.run_ui(

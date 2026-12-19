@@ -2366,7 +2366,11 @@ fn draw_panel(
             commit_label.unwrap_or(go_label),
             None,
             Some("R2"),
-            CapStyle::Accent,
+            if steam_skin && preset == OskThemePreset::SteamDeckDefault && !composing {
+                CapStyle::Modifier
+            } else {
+                CapStyle::Accent
+            },
             KeyOp::Action(OverlayAction::Submit),
             None,
             None,
@@ -5926,14 +5930,15 @@ mod tests {
             (w::mix(theme.raised, theme.accent, 0.28), theme.text)
         );
 
-        // Search uses the separate overlay painter, not the desktop fix.
+        // Search uses the overlay painter, separate from inline Continue.
         let ctx = context(true);
         let mut state = OskState::local_draft();
         state.apply_preferences(OskPreferences::default());
         state.instant_menus = true;
         state.nav_sounds = false;
         state.allow_pinyin(false);
-        let mut search_frame = |now| {
+        let search_frame = |state: &mut OskState, now, mut input, expected: &[OverlayAction]| {
+            let mut actions = Vec::new();
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -5941,22 +5946,14 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    assert!(
-                        draw_overlay(
-                            &mut state,
-                            ui,
-                            &theme,
-                            1.0,
-                            screen,
-                            now,
-                            "Search",
-                            OskInput::default(),
-                        )
-                        .is_empty()
-                    );
+                    actions.extend(draw_overlay(
+                        state, ui, &theme, 1.0, screen, now, "Search",
+                        std::mem::take(&mut input),
+                    ));
                 },
             );
             output.textures_delta.clear();
+            assert_eq!(actions.as_slice(), expected);
             output
         };
 
@@ -5964,7 +5961,7 @@ mod tests {
         // unlike the root inline painter, that frame cannot provide ink.
         let area_id = Id::unique("bp-osk-overlay");
         assert!(egui::AreaState::load(&ctx, area_id).is_none());
-        let sizing = search_frame(1.0);
+        let sizing = search_frame(&mut state, 1.0, OskInput::default(), &[]);
         let measured = egui::AreaState::load(&ctx, area_id)
             .expect("Search overlay must have measured its Area");
         assert!(
@@ -5982,7 +5979,7 @@ mod tests {
             ),
             "Search must not paint a key label during the sizing frame"
         );
-        let overlay = search_frame(1.25);
+        let overlay = search_frame(&mut state, 1.25, OskInput::default(), &[]);
         let visible =
             egui::AreaState::load(&ctx, area_id).expect("Search overlay must retain its Area");
         assert!(
@@ -5994,10 +5991,44 @@ mod tests {
             "Search",
             "Steam Search overlay first visible frame",
         );
-        assert_eq!(
-            (fill, ink),
-            (OskSkinColors::default().key_accent, SpOskPalette::DARK_TEXT)
+        assert_ne!(state.focus.current, Some(submit_key_id()));
+        assert_eq!((fill, ink), (Color32::BLACK, Color32::WHITE));
+
+        // Use the real overlay's preceding key and D-pad navigation, not a
+        // palette helper or a frame with a manually focused submit button.
+        let preceding = Id::unique(("bp-osk-k", 2usize, 11usize));
+        assert!(state.focus.exists(preceding));
+        state.focus.current = Some(preceding);
+        let focused = search_frame(
+            &mut state, 1.30, OskInput { dir: Some(Dir::Right), ..Default::default() }, &[],
         );
+        assert_eq!(state.focus.current, Some(submit_key_id()));
+        let (_, fill, ink) = shown_key(&focused, "Search", "Steam Search overlay focused");
+        assert_eq!((fill, ink), (Color32::WHITE, SpOskPalette::DARK_TEXT));
+        search_frame(
+            &mut state, 1.35, OskInput { rt: true, ..Default::default() }, &[OverlayAction::Submit],
+        );
+
+        for (index, preset) in [
+            OskThemePreset::NightShift, OskThemePreset::HighContrast, OskThemePreset::OdinDark,
+        ].into_iter().enumerate() {
+            state.apply_preferences(OskPreferences { theme: preset, ..Default::default() });
+            state.focus.current = Some(preceding);
+            let idle = search_frame(&mut state, 1.4 + 0.05 * index as f64, OskInput::default(), &[]);
+            let (_, fill, ink) = shown_key(&idle, "Search", &format!("{preset:?} overlay idle"));
+            assert_eq!((fill, ink), (OskSkinColors::for_preset(preset).key_accent, SpOskPalette::DARK_TEXT));
+        }
+
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+            ..Default::default()
+        });
+        preedit(&mut state, "ni");
+        assert!(!state.pinyin.candidates().is_empty());
+        state.focus.current = Some(preceding);
+        let composing = search_frame(&mut state, 1.6, OskInput::default(), &[]);
+        let (_, fill, ink) = shown_key(&composing, t!("Pick 1st"), "Steam overlay composing");
+        assert_eq!((fill, ink), (OskSkinColors::default().key_accent, SpOskPalette::DARK_TEXT));
     }
 
     #[test]

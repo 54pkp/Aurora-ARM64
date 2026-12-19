@@ -995,6 +995,8 @@ fn build_home_model(
         .enumerate()
         .map(|(i, (app_id, title, last_played, running))| {
             let is_inst = installed.is_some_and(|rows| rows.contains_key(&app_id));
+            let owned_game = f.app.state.apps.as_ref().and_then(|apps| apps.get(&app_id))
+                .map_or(is_inst, |app| !app.is_dlc());
             let focus_id = if i == 0 {
                 Id::unique(("bp-home-main", app_id))
             } else {
@@ -1017,6 +1019,7 @@ fn build_home_model(
                 installed: is_inst,
                 running,
                 soundtrack: is_soundtrack_app(&f.app.state, &f.app.local, app_id),
+                options_available: owned_game && !f.app.demo,
                 friends_playing: friends_playing_by_app.get(&app_id).copied().unwrap_or(0),
             }
         })
@@ -1220,6 +1223,7 @@ fn apply_home_action(
     use super::steam_ui::home::HomeAction;
     match action {
         HomeAction::OpenGame(id) => open_game(bp, f, id),
+        HomeAction::OpenOptions(id) => bp.open_game_gear_menu(id, f.now),
         HomeAction::OpenLibrary => bp.switch_tab(Tab::Library, f.now, true),
         HomeAction::SelectTab(tab) => {
             if bp.steam_home_tab != tab {
@@ -1248,19 +1252,13 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let installed = folders.ready.get();
     let recent = cached_recent_games(ui, f.app, &hidden);
     if bp.is_steam_skin() {
+        // Steam Home uses the Options menu, not the Aurora shelf's Y shortcut.
+        bp.home_manage = None;
         let model = build_home_model(bp, f, installed, &recent, &hidden);
         let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, &model);
         if let Some(act) = action {
             apply_home_action(bp, f, act);
         }
-        let target = model.focused_manage_target(bp.focus.current).filter(|_| {
-            action.is_none()
-                && ui.is_enabled()
-                && !f.app.demo
-                && bp.menu.is_none()
-                && bp.quick_access.is_none()
-        });
-        home_manage(bp, &f.app.state, target, installed, f.y, f.now);
         return height;
     }
     // Prioritize a currently running game as hero, then most recently played installed game.
@@ -3956,7 +3954,7 @@ pub(crate) fn build_gear_menu_model(
         .map(String::from)
         .or_else(|| bp.installation(f.app, id).map(|g| g.name.clone()))
         .unwrap_or_else(|| format!("App {id}"));
-    let (favorite, hidden, steam_read_only_collections) = with_library(f.app, f.actions, |lib, _| {
+    let (favorite, hidden, private, steam_read_only_collections) = with_library(f.app, f.actions, |lib, _| {
         let fav = lib.is_favorite(id);
         let hid = lib.hidden_set().contains(&id);
         let cols: Vec<String> = lib
@@ -3965,9 +3963,9 @@ pub(crate) fn build_gear_menu_model(
             .filter(|(k, set)| !k.starts_with('\0') && set.contains(&id))
             .map(|(k, _)| k)
             .collect();
-        (fav, hid, cols)
+        (fav, hid, lib.game_is_private(id), cols)
     })
-    .unwrap_or((false, false, Vec::new()));
+    .unwrap_or((false, false, false, Vec::new()));
 
     let can_move_install = !is_soundtrack && installed && f.app.local.libraries.len() > 1;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4003,6 +4001,13 @@ pub(crate) fn build_gear_menu_model(
         installed,
         favorite,
         hidden,
+        private,
+        can_open_controller: !is_soundtrack && !f.app.demo && id != 0,
+        can_manage_controller_defaults: cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && !is_soundtrack && !f.app.demo && id != 0
+            && !f.app.exiting && f.app.state.account != "demo" && model::account_id(f.app.state.steam_id) != 0
+            && f.app.state.phase == client::state::Phase::LoggedIn
+            && client::app_binding(id) != client::BindingChoice::Auto,
         can_move_install,
         has_multiple_copies,
         can_manage_local_collections,
@@ -4077,6 +4082,17 @@ pub(crate) fn apply_gear_menu_action(
         GameGearAction::ToggleHidden(id) => {
             with_library(f.app, f.actions, |lib, cx| lib.toggle_hidden(cx, id));
             bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+        }
+        GameGearAction::TogglePrivate(id) => {
+            if !is_soundtrack_app(&f.app.state, &f.app.local, id) {
+                with_library(f.app, f.actions, |lib, _| lib.toggle_game_private(id));
+                bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+            }
+        }
+        GameGearAction::OpenControllerLayout(id) => {
+            if !f.app.demo && id != 0 && !is_soundtrack_app(&f.app.state, &f.app.local, id) {
+                bp.open(Page::Controller(id), f.now);
+            }
         }
         GameGearAction::OpenUninstallConfirm(id) => {
             if !is_soundtrack_app(&f.app.state, &f.app.local, id) {
@@ -4948,6 +4964,7 @@ fn display_preference(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, y: &mu
     *y = paint::wrapped(ui.painter(), pos2(left, *y), tip, w::font(18.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 8.0 * s;
 }
 
+#[cfg(test)]
 fn controller_overview_from_snapshot(
     ui: &Ui,
     focus: &mut super::focus::Focus,
@@ -4964,12 +4981,117 @@ fn controller_overview_from_snapshot(
     draw_controller_overview(ui, focus, view, y, scale, &ControllerOverviewModel {
         app_id: id, game_title: name,
         steam_input_preference: ControllerInputPreference::from_override(override_mode),
-        virtual_target_label, observed,
+        virtual_target_label, observed, layout_name: t!("Unavailable"),
+        can_edit: false, can_view: false, rumble_enabled: false, quick: None,
     })
 }
 
 fn controller_settings_navigation(bp: &mut BigPicture, now: f64) {
     bp.open_settings_at(super::settings::CONTROLLER, now);
+}
+
+fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
+    use super::steam_ui::controller::{
+        self, ControllerInputPreference, ControllerOverviewAction as Intent, ControllerOverviewModel,
+    };
+    bp.bg_want = Some(id);
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (can_edit, can_view, target, quick) = {
+        let can_view = controller_view::live_origin(bp, ui, f, id).is_some();
+        let can_edit = controller_layout::overview_available(bp, ui, f, id);
+        if can_edit {
+            controller_layout::prepare_overview_return(bp, ui, id);
+        }
+        if can_view {
+            controller_view::apply_return(bp, id);
+        }
+        (
+            can_edit,
+            can_view,
+            can_edit.then(|| super::settings::game_input::virtual_target_row_value(id)),
+            can_edit.then(|| controller_layout::overview_summary(id)),
+        )
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (can_edit, can_view, target, quick) = (false, false, None::<String>, None);
+    bp.preferred = bp.preferred.or(Some(if can_edit {
+        controller::choose_layout_id(id)
+    } else {
+        controller::settings_id(id)
+    }));
+
+    let layout_name = if can_edit || can_view {
+        match client::app_binding(id) {
+            client::BindingChoice::Auto => t!("Automatic (default)"),
+            client::BindingChoice::LocalFile(_) => t!("Local controller file"),
+            client::BindingChoice::Workshop(_) => t!("Workshop layout"),
+            client::BindingChoice::Community(_) => t!("Community layout"),
+            client::BindingChoice::Custom(_) => t!("Custom layout"),
+            client::BindingChoice::Template(client::TemplateChoice::BuiltIn(builtin)) => match builtin {
+                client::BuiltInTemplate::Gamepad => t!("Gamepad"),
+                client::BuiltInTemplate::Camera => t!("Gamepad with Camera Controls"),
+                client::BuiltInTemplate::Keyboard => t!("Keyboard and Mouse"),
+                client::BuiltInTemplate::Precision => t!("Gamepad with High Precision Aim"),
+            },
+            client::BindingChoice::Template(client::TemplateChoice::Installed(_)) => t!("Installed layout template"),
+        }
+    } else {
+        t!("Unavailable")
+    };
+
+    let observed = if f.app.demo {
+        None
+    } else {
+        let (seen, stable) = bp.settings.observe_controllers(bp.pads, ui.ctx());
+        stable.then_some(seen)
+    };
+    let model = ControllerOverviewModel {
+        app_id: id,
+        game_title: f.app.state.app_name(id).unwrap_or(t!("Controller")),
+        steam_input_preference: ControllerInputPreference::from_override(client::app_controller(id)),
+        virtual_target_label: target.as_deref(), observed, layout_name, can_edit, can_view,
+        rumble_enabled: client::controller_settings().calibration.rumble_enabled, quick,
+    };
+    let (height, action) = controller::draw_controller_overview(ui, &mut bp.focus, f.view, top, f.s, &model);
+    match action {
+        Some(Intent::OpenControllerSettings) => controller_settings_navigation(bp, f.now),
+        Some(Intent::OpenSteamInput) if !f.app.demo && id != 0 => {
+            bp.manage.property_tab = super::steam_ui::game_menus::GamePropertiesTab::Controller;
+            bp.open(Page::GameManage(id), f.now);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Some(Intent::ChooseLayout) => {
+            controller_layout::open_from_overview(bp, ui, f, id, controller::choose_layout_id(id), None, true);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Some(Intent::EditLayout) => {
+            use super::steam_skin_controller::ControllerBindingSection;
+            controller_layout::open_from_overview(bp, ui, f, id, controller::edit_layout_id(id),
+                Some(ControllerBindingSection::Buttons), false);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Some(Intent::EditSection(section)) => {
+            controller_layout::open_from_overview(bp, ui, f, id, controller::quick_section_id(id, section),
+                Some(section), false);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Some(Intent::ViewLayout) => {
+            let rect = controller::view_layout_hit_rect(f.view, top, f.s);
+            controller_view::open_overview_view(bp, ui, f, id, rect);
+        }
+        _ => {}
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if action.is_none() && can_edit {
+        let rect = Rect::from_min_size(
+            pos2(f.view.left() + f.pad, top + height),
+            vec2((f.view.width() - 2.0 * f.pad).min(800.0 * f.s), 52.0 * f.s),
+        );
+        controller_templates_preview::entry(bp, ui, f, id, rect);
+        return height + 64.0 * f.s;
+    }
+    height
 }
 
 fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
@@ -4985,10 +5107,12 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     if let Some(height) = controller_templates_preview::page(bp, ui, f, top, id) {
         return height;
     }
+    if bp.is_steam_skin() {
+        return steam_controller_page(bp, ui, f, top, id);
+    }
     let s = f.s;
     let left = f.view.left() + f.pad;
     let mut y = top + 12.0 * s;
-    let steam_skin = paint_steam_viewport_bg(ui, f, top);
     heading(ui, f, &mut y, t!("Steam Input"));
     bp.bg_want = Some(id);
     let current = client::app_controller(id);
@@ -5040,44 +5164,15 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         }
         y += step;
     }
-    if steam_skin {
-        // With the layout editor open the earlier guard returns. Demo has no
-        // verified device observation; never try to probe it for this view.
-        let observed = if f.app.demo {
-            None
-        } else {
-            let (seen, stable) = bp.settings.observe_controllers(bp.pads, ui.ctx());
-            stable.then_some(seen)
-        };
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let target = Some(target_value.as_str());
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let target = None;
-        let label = f.app.state.app_name(id).unwrap_or(t!("Controller"));
-        let (height, action) = controller_overview_from_snapshot(
-            ui, &mut bp.focus, f.view, y, s, id, label, current, target, observed,
-        );
-        y += height;
-        if action == Some(super::steam_ui::controller::ControllerOverviewAction::OpenControllerSettings) {
-            controller_settings_navigation(bp, f.now);
-        }
-    } else {
-        let hit = compact_row(bp, ui, f, super::steam_ui::controller::settings_id(id),
-            Rect::from_min_size(pos2(left, y), size), icons::GEAR, t!("Controller settings"), "");
-        if hit.activated {
-            controller_settings_navigation(bp, f.now);
-        }
+    let hit = compact_row(bp, ui, f, super::steam_ui::controller::settings_id(id),
+        Rect::from_min_size(pos2(left, y), size), icons::GEAR, t!("Controller settings"), "");
+    if hit.activated {
+        controller_settings_navigation(bp, f.now);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         y += step;
         controller_layout::entry(bp, ui, f, id, Rect::from_min_size(pos2(left, y), size));
-        if steam_skin {
-            y += step;
-            controller_view::entry(bp, ui, f, id, Rect::from_min_size(pos2(left, y), size));
-            y += step;
-            controller_templates_preview::entry(bp, ui, f, id, Rect::from_min_size(pos2(left, y), size));
-        }
     }
     y - top + 96.0 * s
 }

@@ -2914,28 +2914,14 @@ impl SteamApp {
         };
         let modal_id = egui::Id::unique(("confirm-steam-handoff", exit, request_id));
         let (modal, focus_accent) = if steam_modal {
-            let pal = crate::bigpicture::steam_skin_modals::SteamModalPalette::steam_deck();
-            let steam_theme = steam_modal_theme(&self.prefs.theme, &pal);
-            let modal = steam_notice_modal(modal_id, &pal).show(ctx, |ui| {
-                ui.set_width(480.0);
-                let heading = if exit { t!("Exit the official Steam client?") } else { t!("Open the official Steam client?") };
-                ui.label(w::text_bold(heading, 20.0, pal.header_text));
-                ui.add_space(10.0);
-                ui.add(egui::Label::new(w::text(message, 16.0, pal.body_text)).wrap());
-                if !exit {
-                    ui.add_space(8.0);
-                    ui.add(egui::Label::new(w::text(t!("Steam may show its window and sync cloud saves. Approval applies only to this launch."), 14.0, pal.body_text)).wrap());
-                }
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    let cancel = if exit { t!("Keep Steam open") } else { t!("Cancel") };
-                    let action = if exit { t!("Checked, exit Steam") } else { t!("Open Steam this time") };
-                    let back = w::button(ui, &steam_theme, None, cancel, w::Kind::Secondary, w::Size::Md);
-                    let open = w::button(ui, &steam_theme, None, action, w::Kind::Primary, w::Size::Md);
-                    (back, open)
-                }).inner
-            });
-            (modal, pal.button_focused_fill)
+            use crate::bigpicture::steam_skin::SpPalette;
+            use crate::bigpicture::steam_ui::modals::draw_handoff_modal;
+            let heading = if exit { t!("Exit the official Steam client?") } else { t!("Open the official Steam client?") };
+            let cancel = if exit { t!("Keep Steam open") } else { t!("Cancel") };
+            let action = if exit { t!("Checked, exit Steam") } else { t!("Open Steam this time") };
+            let detail = (!exit).then(|| t!("Steam may show its window and sync cloud saves. Approval applies only to this launch."));
+            let modal = draw_handoff_modal(ctx, modal_id, heading, &message, detail, cancel, action);
+            (modal, SpPalette::FOCUS_BG)
         } else {
             let theme = &self.prefs.theme;
             let modal = w::modal(ctx, modal_id).show(ctx, |ui| {

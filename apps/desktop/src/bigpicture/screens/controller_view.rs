@@ -4,8 +4,7 @@
 mod view_only;
 
 use super::{BigPicture, Frame, Page, paint};
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-use super::compact_row;
+
 use crate::bigpicture::{Dir, Press, handoff};
 use crate::odin_resume::{Input, InputStamp};
 use client::{BindingChoice, LayoutDocument, pads::templates::GameControllerLayout};
@@ -13,8 +12,7 @@ use egui::{Context, Id, Rect, Ui};
 use model::{AppId, SteamId};
 use std::path::PathBuf;
 use ui::widgets as w;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-use ui::icons;
+
 use view_only::{ReadOnlyVisit, ViewLayoutIntent, ViewLayoutSnapshot};
 
 fn label(en: &'static str, zh: &'static str) -> &'static str {
@@ -136,7 +134,7 @@ fn layout_unresolved() -> &'static str {
 }
 
 fn opener_id(game: AppId) -> Id {
-    Id::unique(("bp-open-view-layout-only", game))
+    super::super::steam_ui::controller::view_layout_id(game)
 }
 
 pub(in crate::bigpicture) fn is_open(bp: &BigPicture) -> bool {
@@ -252,7 +250,7 @@ pub(in crate::bigpicture) fn capture(
     true
 }
 
-fn apply_return(bp: &mut BigPicture, game: AppId) {
+pub(super) fn apply_return(bp: &mut BigPicture, game: AppId) {
     if bp.settings.layout_view.return_to == Some(game) {
         bp.settings.layout_view.return_to = None;
         bp.focus.current = Some(opener_id(game));
@@ -262,17 +260,14 @@ fn apply_return(bp: &mut BigPicture, game: AppId) {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: AppId, rect: Rect) {
+pub(super) fn open_overview_view(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: AppId, rect: Rect) {
     let Some(origin) = live_origin(bp, ui, f, game) else { return };
-    apply_return(bp, game);
-    let title = label("View Layout", "查看布局");
-    let hit = compact_row(bp, ui, f, opener_id(game), rect, icons::CONTROLLER, title, i18n::t!("Read-only"));
-    // app_binding is an in-memory preference only; no config path or file.
-    open_from_hit(bp, ui, origin, rect, hit.activated, || (
+    // Only reached from the visible Steam overview View Layout intent.
+    // The original reader still verifies focus, pass, visit and wake stamp.
+    open_from_hit(bp, ui, origin, rect, true, || (
         client::app_binding(game), f.app.state.app_name(game).unwrap_or("").to_owned(),
     ));
 }
-
 fn open_from_hit(
     bp: &mut BigPicture, ui: &Ui, origin: ViewOrigin, rect: Rect, activated: bool,
     saved: impl FnOnce() -> (BindingChoice, String),

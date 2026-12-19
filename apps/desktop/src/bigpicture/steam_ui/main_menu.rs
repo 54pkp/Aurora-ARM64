@@ -7,7 +7,8 @@
 //! - **ZERO top user-profile header** and **ZERO bottom "Exit Big Picture" bar** in `View::Main`.
 //! - Strictly **8 permanent idle focusable rows** in exact official order:
 //!   `Home`, `Library`, `Store`, `Friends & Chat`, `Media` (NEVER `Screenshots`),
-//!   `Downloads`, `Settings`, `Power` (+ optional Running Game block above `sp_gradient_divider`).
+//!   `Downloads`, `Settings`, `Power` (+ a Running Game entry above `sp_gradient_divider`,
+//!   whose controls open in a separate pane to the right).
 //! - `48px` row height (floored at `44px`), `20px` icon, `18px` Medium label,
 //!   `#1a9fff` active-route left pill indicator (`3x24px`, `6px` radius),
 //!   `SURFACE_TRANSLUCENT_20` + smooth `1.1x` `cubic_bezier_steam_focus` scale (`1.0x` reduced motion)
@@ -39,9 +40,15 @@ pub(crate) enum MainMenuRoute {
 /// Pure user intent returned by [`draw`] and mapped to `menu::MenuAction` inside `menu.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MainMenuTarget {
+    OpenRunningGame(AppId),
     ResumeGame,
-    GameDetails(AppId),
     ControllerSettings(AppId),
+    Achievements(AppId),
+    Guides(AppId),
+    Notes(AppId),
+    GameRecording(AppId),
+    GameDetails(AppId),
+    SwitchWindows(AppId),
     ExitGame(AppId),
     Tab(Tab),
     Media,
@@ -66,7 +73,11 @@ pub(crate) struct MainMenuRow {
 pub(crate) struct MainMenuRunningGame {
     pub app_id: AppId,
     pub name: String,
+    pub icon_uri: Option<String>,
     pub in_game: bool,
+    pub notes_available: bool,
+    /// Set only when the host can revalidate an owned alternate window.
+    pub can_switch_windows: bool,
 }
 
 /// Read-only presentation model built by `menu.rs::build_main_menu_model`.
@@ -91,6 +102,10 @@ pub(crate) fn main_menu_item_id(key: &str) -> Id {
     Id::unique(("bp-menu", key))
 }
 
+pub(crate) fn running_game_item_id() -> Id {
+    main_menu_item_id("running-app")
+}
+
 /// Strictly `240.0 * s` (`SpMetrics::MAIN_MENU_WIDTH`), clamped to `screen.width() * 0.92`.
 pub(crate) fn compute_main_menu_width(screen: Rect, scale: f32) -> f32 {
     let s = primitives::sanitize_scale(scale);
@@ -99,6 +114,19 @@ pub(crate) fn compute_main_menu_width(screen: Rect, scale: f32) -> f32 {
         preferred.min(screen.width() * 0.92)
     } else {
         preferred
+    }
+}
+
+fn running_controls_width(screen: Rect, scale: f32) -> f32 {
+    (super::super::steam_skin_overlay::DRAWER_WIDTH * scale).min(screen.width() * 0.5)
+}
+
+pub(crate) fn visible_drawer_width(screen: Rect, scale: f32, running_panel: bool) -> f32 {
+    let left = compute_main_menu_width(screen, scale);
+    if running_panel {
+        (left + running_controls_width(screen, primitives::sanitize_scale(scale))).min(screen.width())
+    } else {
+        left
     }
 }
 
@@ -225,47 +253,36 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
     ]
 }
 
-/// Build the optional Running Game rows shown above `sp_gradient_divider` when a game is running.
+/// AppRunningControls order from the Steam main menu specification.
 pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<MainMenuRow> {
-    let mut rows = Vec::with_capacity(if running.in_game { 4 } else { 3 });
-    if running.in_game {
+    use MainMenuTarget as Target;
+    let id = running.app_id;
+    let mut rows = Vec::with_capacity(9);
+    let mut add = |key: &str, icon: &'static str, label: &str, target, danger| {
         rows.push(MainMenuRow {
-            id: main_menu_item_id("resume-game"),
-            icon: icons::PLAY,
-            label: t!("Resume game").to_owned(),
-            badge: String::new(),
-            active_route: false,
-            danger: false,
-            target: MainMenuTarget::ResumeGame,
+            id: main_menu_item_id(key), icon, label: label.to_owned(),
+            badge: String::new(), active_route: false, danger, target,
         });
+    };
+    // Outside the in-game surface, Leave would exit Big Picture, not resume.
+    if running.in_game {
+        add("resume-game", icons::PLAY, t!("Resume game"), Target::ResumeGame, false);
     }
-    rows.push(MainMenuRow {
-        id: main_menu_item_id("game"),
-        icon: icons::INFO,
-        label: t!("Game details").to_owned(),
-        badge: String::new(),
-        active_route: false,
-        danger: false,
-        target: MainMenuTarget::GameDetails(running.app_id),
-    });
-    rows.push(MainMenuRow {
-        id: main_menu_item_id("controller"),
-        icon: icons::CONTROLLER,
-        label: t!("Controller settings").to_owned(),
-        badge: String::new(),
-        active_route: false,
-        danger: false,
-        target: MainMenuTarget::ControllerSettings(running.app_id),
-    });
-    rows.push(MainMenuRow {
-        id: main_menu_item_id("stop"),
-        icon: icons::STOP,
-        label: t!("Exit game").to_owned(),
-        badge: String::new(),
-        active_route: false,
-        danger: true,
-        target: MainMenuTarget::ExitGame(running.app_id),
-    });
+    add("controller", icons::CONTROLLER, t!("Controller settings"), Target::ControllerSettings(id), false);
+    add("running-achievements", icons::TROPHY, t!("Achievements"), Target::Achievements(id), false);
+    add("running-guides", icons::BOOKS, t!("Guides"), Target::Guides(id), false);
+    add("running-notes", icons::NOTE, t!("Notes"), Target::Notes(id), false);
+    add("running-recording", icons::CAMERA, t!("Game Recording"), Target::GameRecording(id), false);
+    add("game", icons::INFO, t!("View game details"), Target::GameDetails(id), false);
+    if running.can_switch_windows {
+        add("running-windows", icons::MONITOR, t!("Switch Windows"), Target::SwitchWindows(id), false);
+    }
+    add("stop", icons::STOP, t!("Exit game"), Target::ExitGame(id), true);
+    if !running.notes_available
+        && let Some(notes) = rows.iter_mut().find(|row| row.target == Target::Notes(id))
+    {
+        notes.badge = t!("Unavailable").to_owned();
+    }
     rows
 }
 
@@ -282,70 +299,46 @@ fn paint_menu_divider(p: &egui::Painter, band: Rect, s: f32) {
     primitives::sp_gradient_divider(p, div_rect, SpPalette::GREYNEUTRAL_8);
 }
 
-fn paint_running_game_header(ui: &Ui, rect: Rect, running: &MainMenuRunningGame, s: f32) {
-    if !primitives::rect_is_finite(rect) {
-        return;
+fn running_game_entry(running: &MainMenuRunningGame, opened: bool) -> MainMenuRow {
+    MainMenuRow {
+        id: running_game_item_id(),
+        icon: icons::PLAY,
+        label: if running.name.trim().is_empty() {
+            t!("Running game").to_owned()
+        } else {
+            running.name.clone()
+        },
+        badge: icons::CARET_RIGHT.to_owned(),
+        active_route: opened,
+        danger: false,
+        target: MainMenuTarget::OpenRunningGame(running.app_id),
     }
-    let p = ui.painter();
-    let pad_left = 20.0 * s;
-    let pad_right = 16.0 * s;
-
-    let pill_w = (3.0 * s).max(2.0);
-    let pill_h = (16.0 * s).min(rect.height() * 0.65);
-    let pill = Rect::from_min_size(
-        pos2(rect.left(), rect.center().y - pill_h * 0.5),
-        vec2(pill_w, pill_h),
-    );
-    p.rect_filled(
-        pill,
-        primitives::corner_radius(SpMetrics::RADIUS_MD * s),
-        SpPalette::PLAY_GREEN,
-    );
-
-    let icon_cx = rect.left() + pad_left + 10.0 * s;
-    p.text(
-        pos2(icon_cx, rect.center().y),
-        Align2::CENTER_CENTER,
-        icons::PLAY,
-        w::font(13.0 * s),
-        SpPalette::PLAY_GREEN,
-    );
-
-    let title = if running.name.trim().is_empty() {
-        t!("Running game")
-    } else {
-        running.name.as_str()
-    };
-    let text_x = rect.left() + pad_left + 30.0 * s;
-    let max_w = (rect.right() - pad_right - text_x).max(1.0);
-    paint::line(
-        p,
-        pos2(text_x, rect.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        w::font_semibold(SpTypography::ACTIVITY_META * s),
-        SpPalette::PLAY_GREEN,
-        max_w,
-    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_menu_row(
     ui: &Ui,
-    focus: &mut Focus,
+    focus: Option<&mut Focus>,
     row: &MainMenuRow,
     rect: Rect,
     body_clip: Rect,
     s: f32,
     active: bool,
+    icon_uri: Option<&str>,
 ) -> bool {
     let clip = if active { body_clip } else { Rect::NOTHING };
-    let hit = focus.item(ui, row.id, rect, clip, Place::Page);
-    if hit.focused {
-        focus.hide_ring();
-    }
-    if let Some(response) = hit.response {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    }
+    let (focused, glow, picked) = if let Some(focus) = focus {
+        let hit = focus.item(ui, row.id, rect, clip, Place::Page);
+        if hit.focused {
+            focus.hide_ring();
+        }
+        if let Some(response) = hit.response {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        (hit.focused, hit.glow, hit.activated && active)
+    } else {
+        (false, 0.0, false)
+    };
 
     let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
     let high_contrast = ui.ctx().data(|d| {
@@ -354,11 +347,11 @@ fn paint_menu_row(
     });
 
     let scale_t = if reduced_motion {
-        if hit.focused { 1.0 } else { 0.0 }
+        if focused { 1.0 } else { 0.0 }
     } else {
         let raw = ui.ctx().animate_bool_with_time(
             row.id.with("sp-menu-scale"),
-            hit.focused,
+            focused,
             SpMotion::ITEM_SCALE_SECS,
         );
         ui_motion::cubic_bezier_steam_focus(raw)
@@ -373,7 +366,7 @@ fn paint_menu_row(
 
     // Row focus / hover surface: verbatim `ItemFocusAnim-translucent-white-20`
     // (or solid `#ffffff` only under high-contrast; `#de3618` on focused destructive rows).
-    if hit.focused {
+    if focused {
         let bg = if high_contrast {
             SpPalette::FOCUS_BG
         } else if row.danger {
@@ -382,11 +375,11 @@ fn paint_menu_row(
             SpPalette::SURFACE_TRANSLUCENT_20
         };
         p.rect_filled(rect, CornerRadius::ZERO, bg);
-    } else if hit.glow > 0.01 {
+    } else if glow > 0.01 {
         let fade_bg = if row.danger {
-            SpPalette::DESTRUCTIVE_RED.gamma_multiply(0.35 * hit.glow)
+            SpPalette::DESTRUCTIVE_RED.gamma_multiply(0.35 * glow)
         } else {
-            SpPalette::SURFACE_TRANSLUCENT_20.gamma_multiply(hit.glow)
+            SpPalette::SURFACE_TRANSLUCENT_20.gamma_multiply(glow)
         };
         p.rect_filled(rect, CornerRadius::ZERO, fade_bg);
     }
@@ -406,9 +399,9 @@ fn paint_menu_row(
         );
     }
 
-    let fg = if hit.focused && high_contrast {
+    let fg = if focused && high_contrast {
         SpPalette::FOCUS_INK
-    } else if hit.focused {
+    } else if focused {
         SpPalette::HIGH_EMPHASIS
     } else if row.danger {
         SpPalette::DESTRUCTIVE_RED
@@ -418,9 +411,9 @@ fn paint_menu_row(
         SpPalette::GREYNEUTRAL_11
     };
 
-    let badge_fg = if hit.focused && high_contrast {
+    let badge_fg = if focused && high_contrast {
         SpPalette::FOCUS_INK
-    } else if hit.focused {
+    } else if focused {
         SpPalette::HIGH_EMPHASIS
     } else {
         SpPalette::GREYNEUTRAL_11
@@ -432,13 +425,10 @@ fn paint_menu_row(
 
     let icon_cx = rect.left() + pad_left + 10.0 * s;
     let icon_size = SpMetrics::MAIN_MENU_ICON_SIZE * s * content_scale;
-    p.text(
-        pos2(icon_cx, cy),
-        Align2::CENTER_CENTER,
-        row.icon,
-        w::font(icon_size),
-        fg,
-    );
+    let icon_rect = Rect::from_center_size(pos2(icon_cx, cy), Vec2::splat(icon_size));
+    if !icon_uri.is_some_and(|uri| w::paint_cover(ui, icon_rect, uri, CornerRadius::ZERO)) {
+        p.text(pos2(icon_cx, cy), Align2::CENTER_CENTER, row.icon, w::font(icon_size), fg);
+    }
 
     let badge_font = w::font_medium(SpTypography::ACTIVITY_META * s);
     let badge_w = if row.badge.is_empty() {
@@ -473,13 +463,11 @@ fn paint_menu_row(
         );
     }
 
-    hit.activated
+    picked
 }
 
-/// Authoritative SteamOS Game Mode Left Main Menu drawer renderer.
-/// Uses `primitives::sp_slide_drawer`, `primitives::sp_gradient_divider`, `primitives::sp_scroll_fades`,
-/// and `menu::{clipped_child, scroll_body}`. Calls `focus.end(&[home], home)` before `scroll_body`.
-/// Returns `(Option<MainMenuTarget>, dismissed_outside)`.
+/// Draw the root menu and, while open, its right-hand running-game controls.
+/// The scrim covers both panes and only the active pane receives focus or clicks.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw(
     focus: &mut Focus,
@@ -491,6 +479,7 @@ pub(crate) fn draw(
     stick_delta: f32,
     active: bool,
     is_ingame_drawer: bool,
+    running_panel: bool,
     model: &MainMenuModel,
 ) -> (Option<MainMenuTarget>, bool) {
     let s = primitives::sanitize_scale(scale);
@@ -499,94 +488,63 @@ pub(crate) fn draw(
         return (None, false);
     }
 
+    let running_panel = running_panel && model.running_game.is_some();
+    let right_width = if running_panel {
+        running_controls_width(layout.bounds, s)
+    } else {
+        0.0
+    };
+    let left_width = layout.width.min(layout.bounds.width() - right_width);
     let (panel, dismissed_outside) = primitives::sp_slide_drawer(
-        ui,
-        layout.bounds,
-        false,
-        layout.width,
-        extent,
-        SpPalette::GREYNEUTRAL_2,
-        "bp-menu",
-        s,
+        ui, layout.bounds, false, left_width + right_width, extent,
+        SpPalette::GREYNEUTRAL_2, "bp-menu", s,
     );
-
-    let viewport = panel;
+    let viewport = Rect::from_min_size(panel.min, vec2(left_width, panel.height()));
     let body_clip = viewport.intersect(layout.bounds);
     let body_ui = menu::clipped_child(ui, viewport, body_clip);
 
     let idle_rows = build_idle_menu_rows(model);
-    let running_rows = model
-        .running_game
-        .as_ref()
-        .map(build_running_game_rows)
-        .unwrap_or_default();
-
     let pad_y = 12.0 * s;
     let row_h = layout.row_height;
     let row_gap = 2.0 * s;
     let divider_h = 16.0 * s;
-    let running_header_h = 34.0 * s;
-
-    let mut content_h = pad_y * 2.0
+    let content_h = pad_y * 2.0
         + (idle_rows.len() as f32) * row_h
         + (idle_rows.len().saturating_sub(2) as f32) * row_gap
-        + divider_h;
-    if model.running_game.is_some() {
-        content_h += running_header_h
-            + row_gap
-            + (running_rows.len() as f32) * row_h
-            + (running_rows.len().saturating_sub(1) as f32) * row_gap
-            + divider_h;
-    }
-
-    let top_offset = if content_h < viewport.height() {
-        (viewport.height() - content_h) * 0.5
-    } else {
-        0.0
-    };
+        + divider_h
+        + if model.running_game.is_some() { row_h + divider_h } else { 0.0 };
+    let top_offset = ((viewport.height() - content_h) * 0.5).max(0.0);
     let scroll_pos = if scroll.pos.is_finite() { scroll.pos } else { 0.0 };
-    let mut y = viewport.top() + top_offset - scroll_pos + pad_y;
-    let mut activated: Option<MainMenuTarget> = None;
+    let mut y = viewport.top() + top_offset + pad_y
+        - if running_panel { 0.0 } else { scroll_pos };
+    let header_y = y;
+    let mut activated = None;
 
     if let Some(running) = &model.running_game {
-        let header_rect = Rect::from_min_size(
-            pos2(viewport.left(), y),
-            vec2(viewport.width(), running_header_h),
-        );
-        paint_running_game_header(&body_ui, header_rect, running, s);
-        y += running_header_h + row_gap;
-
-        for (idx, row) in running_rows.iter().enumerate() {
-            let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-            if paint_menu_row(&body_ui, focus, row, rect, body_clip, s, active) {
-                activated = Some(row.target);
-            }
-            y += row_h;
-            if idx + 1 < running_rows.len() {
-                y += row_gap;
-            }
+        let entry = running_game_entry(running, running_panel);
+        let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
+        if paint_menu_row(
+            &body_ui, (!running_panel).then_some(&mut *focus), &entry,
+            rect, body_clip, s, active, running.icon_uri.as_deref(),
+        ) {
+            activated = Some(entry.target);
         }
-
-        let running_div = Rect::from_min_size(
-            pos2(viewport.left(), y),
-            vec2(viewport.width(), divider_h),
-        );
-        paint_menu_divider(body_ui.painter(), running_div, s);
+        y += row_h;
+        let divider = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), divider_h));
+        paint_menu_divider(body_ui.painter(), divider, s);
         y += divider_h;
     }
 
     for (idx, row) in idle_rows.iter().enumerate() {
         let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-        if paint_menu_row(&body_ui, focus, row, rect, body_clip, s, active) {
+        if paint_menu_row(
+            &body_ui, (!running_panel).then_some(&mut *focus), row, rect, body_clip, s, active, None,
+        ) {
             activated = Some(row.target);
         }
         y += row_h;
         if idx == 5 {
-            // Subtle gradient hairline between Downloads (5) and Settings (6); adds 0 focusable rows.
-            let div_band = Rect::from_min_size(
-                pos2(viewport.left(), y),
-                vec2(viewport.width(), divider_h),
-            );
+            let div_band = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), divider_h));
             paint_menu_divider(body_ui.painter(), div_band, s);
             y += divider_h;
         } else if idx + 1 < idle_rows.len() {
@@ -594,27 +552,38 @@ pub(crate) fn draw(
         }
     }
 
-    primitives::sp_scroll_fades(
-        body_ui.painter(),
-        viewport,
-        scroll_pos,
-        content_h,
-        SpPalette::GREYNEUTRAL_2,
-        s,
-    );
-
-    let home = main_menu_item_id("home");
-    focus.end(&[home], home);
-    let safe_stick = if stick_delta.is_finite() { stick_delta } else { 0.0 };
-    menu::scroll_body(
-        &body_ui,
-        focus,
-        scroll,
-        viewport,
-        content_h,
-        safe_stick,
-        active,
-    );
+    let stick_delta = if stick_delta.is_finite() { stick_delta } else { 0.0 };
+    if let Some(running) = model.running_game.as_ref().filter(|_| running_panel) {
+        let right = Rect::from_min_max(viewport.right_top(), panel.max);
+        let clip = right.intersect(layout.bounds);
+        let right_ui = menu::clipped_child(ui, right, clip);
+        right_ui.painter().vline(right.left(), right.y_range(), egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8));
+        let rows = build_running_game_rows(running);
+        let height = 2.0 * pad_y + rows.len() as f32 * row_h
+            + rows.len().saturating_sub(1) as f32 * row_gap;
+        let anchor = header_y.min(right.bottom() - height + pad_y).max(right.top() + pad_y);
+        let mut y = anchor - scroll_pos;
+        for row in &rows {
+            let rect = Rect::from_min_size(pos2(right.left(), y), vec2(right.width(), row_h));
+            if paint_menu_row(&right_ui, Some(&mut *focus), row, rect, clip, s, active, None) {
+                activated = Some(row.target);
+            }
+            y += row_h + row_gap;
+        }
+        let first = rows[0].id;
+        focus.end(&[first], first);
+        primitives::sp_scroll_fades(
+            right_ui.painter(), right, scroll_pos, height, SpPalette::GREYNEUTRAL_2, s,
+        );
+        menu::scroll_body(&right_ui, focus, scroll, right, height, stick_delta, active);
+    } else {
+        let home = main_menu_item_id("home");
+        focus.end(&[home], home);
+        primitives::sp_scroll_fades(
+            body_ui.painter(), viewport, scroll_pos, content_h, SpPalette::GREYNEUTRAL_2, s,
+        );
+        menu::scroll_body(&body_ui, focus, scroll, viewport, content_h, stick_delta, active);
+    }
 
     (activated, dismissed_outside)
 }
@@ -743,122 +712,85 @@ mod tests {
     }
 
     #[test]
-    fn running_game_section_renders_above_divider_and_emits_targets() {
-        let app_id: AppId = 440;
-        let running_ingame = MainMenuRunningGame {
-            app_id,
-            name: "Team Fortress 2".to_owned(),
-            in_game: true,
+    fn running_game_renders_one_root_entry_and_ordered_right_controls() {
+        use MainMenuTarget as Target;
+        let app = 440;
+        let mut running = MainMenuRunningGame {
+            app_id: app, name: "Team Fortress 2".to_owned(), icon_uri: None,
+            in_game: true, notes_available: true, can_switch_windows: false,
         };
-        let rows_ingame = build_running_game_rows(&running_ingame);
-        assert_eq!(rows_ingame.len(), 4);
-        assert_eq!(rows_ingame[0].label, t!("Resume game"));
-        assert_eq!(rows_ingame[0].target, MainMenuTarget::ResumeGame);
-        assert!(!rows_ingame[0].danger);
-        assert_eq!(rows_ingame[1].label, t!("Game details"));
-        assert_eq!(rows_ingame[1].target, MainMenuTarget::GameDetails(app_id));
-        assert_eq!(rows_ingame[2].label, t!("Controller settings"));
-        assert_eq!(rows_ingame[2].target, MainMenuTarget::ControllerSettings(app_id));
-        assert_eq!(rows_ingame[3].label, t!("Exit game"));
-        assert_eq!(rows_ingame[3].target, MainMenuTarget::ExitGame(app_id));
-        assert!(rows_ingame[3].danger);
-
-        // When not in-game overlay, `Resume game` is omitted while the 3 game controls remain.
-        let running_launcher = MainMenuRunningGame {
-            app_id,
-            name: "Team Fortress 2".to_owned(),
-            in_game: false,
+        let normal = [
+            Target::ResumeGame, Target::ControllerSettings(app), Target::Achievements(app),
+            Target::Guides(app), Target::Notes(app), Target::GameRecording(app),
+            Target::GameDetails(app), Target::ExitGame(app),
+        ];
+        let targets = |r: &MainMenuRunningGame| {
+            build_running_game_rows(r).into_iter().map(|r| r.target).collect::<Vec<_>>()
         };
-        let rows_launcher = build_running_game_rows(&running_launcher);
-        assert_eq!(rows_launcher.len(), 3);
-        assert_eq!(rows_launcher[0].target, MainMenuTarget::GameDetails(app_id));
-        assert_eq!(rows_launcher[1].target, MainMenuTarget::ControllerSettings(app_id));
-        assert_eq!(rows_launcher[2].target, MainMenuTarget::ExitGame(app_id));
+        assert_eq!(targets(&running).as_slice(), &normal);
+        running.in_game = false;
+        assert_eq!(targets(&running).as_slice(), &normal[1..]);
+        running.in_game = true;
+        running.can_switch_windows = true;
+        let mut multi = normal.to_vec();
+        multi.insert(multi.len() - 1, Target::SwitchWindows(app));
+        assert_eq!(targets(&running).as_slice(), multi.as_slice());
 
-        // Running game row IDs never duplicate idle row IDs.
-        let idle = build_idle_menu_rows(&sample_idle_model(MainMenuRoute::Home));
-        for r in &rows_ingame {
-            assert!(
-                idle.iter().all(|i| i.id != r.id),
-                "running game row `{}` must not collide with idle row IDs",
-                r.label
-            );
-        }
-
-        // Verify running game section renders strictly above the running-apps divider and Home row.
-        let ctx = egui::Context::default();
-        let drawer_screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 680.0));
-        let mut focus = Focus::default();
-        focus.current = Some(main_menu_item_id("resume-game"));
-        let mut scroll = Scroller::default();
+        let rows = build_running_game_rows(&running);
         let model = MainMenuModel {
-            active_route: MainMenuRoute::Home,
-            running_game: Some(running_ingame),
-            online_friends: 0,
-            active_downloads: 0,
+            running_game: Some(running),
+            ..sample_idle_model(MainMenuRoute::Home)
+        };
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut frame = |focus: &mut Focus, pane, press| {
+            let mut picked = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    focus.begin_drawer(ui, None, press, |_| false, true);
+                    picked = draw(
+                        focus, &mut scroll, ui, screen, 1.0, 1.0, 0.0, true, true, pane, &model,
+                    ).0;
+                },
+            );
+            out.textures_delta.clear();
+            let labels = collect_shapes(&out.shapes).into_iter().filter_map(|s| {
+                if let egui::Shape::Text(t) = s {
+                    Some((t.galley.job.text.clone(), t.pos))
+                } else {
+                    None
+                }
+            }).collect::<Vec<_>>();
+            (picked, labels)
+        };
+        let label_pos = |labels: &[(String, Pos2)], label: &str| {
+            labels.iter().find_map(|(t, pos)| (t == label).then_some(*pos))
         };
 
-        let mut activated = None;
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
-                ..Default::default()
-            },
-            |ui| {
-                focus.begin_drawer(ui, None, true, |_| false, true);
-                let (target, _outside) = draw(
-                    &mut focus,
-                    &mut scroll,
-                    ui,
-                    drawer_screen,
-                    1.0,
-                    1.0,
-                    0.0,
-                    true,
-                    false,
-                    &model,
-                );
-                activated = target;
-            },
-        );
-        out.textures_delta.clear();
-        assert_eq!(activated, Some(MainMenuTarget::ResumeGame));
+        focus.current = Some(running_game_item_id());
+        let (picked, labels) = frame(&mut focus, false, true);
+        assert_eq!(picked, Some(Target::OpenRunningGame(app)));
+        let title = label_pos(&labels, "Team Fortress 2").unwrap();
+        let home = label_pos(&labels, t!("Home")).unwrap();
+        assert!(title.x < 240.0 && title.y < home.y);
+        assert!(label_pos(&labels, icons::CARET_RIGHT).is_some());
+        assert!(rows.iter().all(|r| label_pos(&labels, &r.label).is_none()));
 
-        let shapes = collect_shapes(&out.shapes);
-        let mut resume_y = None;
-        let mut exit_y = None;
-        let mut home_y = None;
-        let mut divider_meshes = 0usize;
-        for shape in &shapes {
-            match shape {
-                egui::Shape::Text(text) => {
-                    let s = text.galley.job.text.trim();
-                    if s == t!("Resume game") {
-                        resume_y = Some(text.pos.y);
-                    } else if s == t!("Exit game") {
-                        exit_y = Some(text.pos.y);
-                    } else if s == t!("Home") {
-                        home_y = Some(text.pos.y);
-                    }
-                }
-                egui::Shape::Mesh(m)
-                    if m.vertices.len() == 6 && m.vertices[1].color == SpPalette::GREYNEUTRAL_8 =>
-                {
-                    divider_meshes += 1;
-                }
-                _ => {}
-            }
+        focus = Focus::default();
+        let (_, labels) = frame(&mut focus, true, false);
+        assert_eq!(focus.current, Some(main_menu_item_id("resume-game")));
+        assert!(!focus.exists(main_menu_item_id("home")), "painted parent must not take focus");
+        assert!(label_pos(&labels, t!("Home")).unwrap().x < 240.0);
+        let mut previous_y = f32::NEG_INFINITY;
+        for row in &rows {
+            let pos = label_pos(&labels, &row.label).expect("expected real action label");
+            assert!(pos.x >= 240.0 && pos.y > previous_y, "wrong pane/order for {:?}", row.target);
+            previous_y = pos.y;
         }
-        assert!(
-            divider_meshes >= 2,
-            "expected at least 2 gradient divider meshes (running-apps + Downloads/Settings), got {divider_meshes}"
-        );
-        let (ry, ey, hy) = (
-            resume_y.expect("Resume game painted"),
-            exit_y.expect("Exit game painted"),
-            home_y.expect("Home painted"),
-        );
-        assert!(ry < ey && ey < hy, "running game rows ({ry}, {ey}) must render above Home ({hy})");
+        assert_eq!(frame(&mut focus, true, true).0, Some(Target::ResumeGame));
     }
 
     #[test]
@@ -889,6 +821,7 @@ mod tests {
                     1.0,
                     0.0,
                     true,
+                    false,
                     false,
                     &model,
                 );
@@ -942,6 +875,7 @@ mod tests {
                     0.0,
                     true,
                     false,
+                    false,
                     &model,
                 );
                 target_home = target;
@@ -968,6 +902,7 @@ mod tests {
                     0.0,
                     true,
                     false,
+                    false,
                     &model,
                 );
             },
@@ -993,6 +928,7 @@ mod tests {
                     1.0,
                     0.0,
                     true,
+                    false,
                     false,
                     &model,
                 );

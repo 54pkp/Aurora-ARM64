@@ -1,6 +1,6 @@
-//! Only an explicitly invoked keyboard can query the private compositor.
-//! Validate the game scope, native surface and both peer sockets. Re-check
-//! before a UTF-8 commit. No titles or process environments leave the worker.
+//! Keyboard and explicit game-window selection in the private compositor.
+//! Validate focus, ownership and compositor peer before acting. No titles
+//! or process environments leave the worker.
 use super::{Result, ipc};
 #[cfg(target_os = "linux")]
 pub(crate) use super::focus::restore_game_focus_via_sway;
@@ -328,6 +328,168 @@ impl Session {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnedWindow {
+    view: View,
+    started: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GameWindowSwitch {
+    app_id: u32,
+    compositor: i32,
+    from: OwnedWindow,
+    to: OwnedWindow,
+}
+
+// An exclusive layer-shell drawer may retain keyboard focus while the seat's
+// focus stack records its underlying window. If no view reports direct focus,
+// follow the first child at each level; never fall back to an arbitrary window.
+fn switch_focus_id(tree: &Value) -> Option<u64> {
+    fn children(node: &Value) -> impl Iterator<Item = &Value> {
+        ["nodes", "floating_nodes"]
+            .into_iter()
+            .flat_map(move |key| node[key].as_array().into_iter().flatten())
+    }
+    fn explicit_focus(node: &Value, ids: &mut Vec<Option<u64>>) {
+        if node["focused"] == true && (node["shell"].is_string() || node["pid"].is_number()) {
+            ids.push(node["id"].as_u64());
+        }
+        for child in children(node) {
+            explicit_focus(child, ids);
+        }
+    }
+    let mut focused = Vec::new();
+    explicit_focus(tree, &mut focused);
+    match focused.as_slice() {
+        [id] => return *id,
+        [] => {}
+        _ => return None,
+    }
+
+    let mut node = tree;
+    loop {
+        let id = node["focus"].as_array()?.first()?.as_u64()?;
+        let mut matches = children(node).filter(|child| child["id"].as_u64() == Some(id));
+        let child = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        if matches!(child["shell"].as_str(), Some("xdg_shell" | "xwayland")) {
+            return Some(id);
+        }
+        node = child;
+    }
+}
+
+fn owned_window_switch(
+    tree: &Value, app_id: u32, compositor: i32, started: impl Fn(u32) -> Option<u64>,
+) -> Option<GameWindowSwitch> {
+    fn collect(node: &Value, started: &impl Fn(u32) -> Option<u64>, out: &mut Vec<OwnedWindow>) {
+        let shell = match node["shell"].as_str() {
+            Some("xdg_shell") => Some(TargetShell::Wayland),
+            Some("xwayland") => Some(TargetShell::XWayland),
+            _ => None,
+        };
+        if let Some(shell) = shell
+            && matches!(node["type"].as_str(), Some("con" | "floating_con"))
+            && node["app_id"] != "SteamInRust"
+            && matches!(node["fullscreen_mode"].as_u64(), Some(0 | 1 | 2))
+            && node["rect"]["width"].as_u64().is_some_and(|w| w >= 44)
+            && node["rect"]["height"].as_u64().is_some_and(|h| h >= 44)
+            && !node["scratchpad_state"].as_str().is_some_and(|s| s != "none")
+            && !node["window_properties"]["transient_for"].as_u64().is_some_and(|n| n != 0)
+            && !matches!(node["window_properties"]["window_type"].as_str(), Some("dialog" | "splash" | "utility"))
+            && let Some(con) = node["id"].as_u64().filter(|&n| n > 0 && n <= i32::MAX as u64)
+            && let Some(pid) = node["pid"].as_u64().and_then(|v| u32::try_from(v).ok()).filter(|&pid| pid > 1)
+            && let Some(stamp) = started(pid)
+        {
+            out.push(OwnedWindow { view: View { con, pid, shell }, started: stamp });
+        }
+        for list in ["nodes", "floating_nodes"] {
+            for child in node[list].as_array().into_iter().flatten() {
+                collect(child, started, out);
+            }
+        }
+    }
+
+    let active = switch_focus_id(tree)?;
+    let mut windows = Vec::new();
+    collect(tree, &started, &mut windows);
+    windows.sort_unstable_by_key(|w| w.view.con);
+    if windows.len() < 2 || windows.windows(2).any(|p| p[0].view.con == p[1].view.con) {
+        return None;
+    }
+    let index = windows.iter().position(|w| w.view.con == active)?;
+    Some(GameWindowSwitch {
+        app_id, compositor, from: windows[index], to: windows[(index + 1) % windows.len()],
+    })
+}
+
+fn owned_window_start(pid: u32, app_id: u32) -> Option<u64> {
+    // Unlike IME focus fallback, switching requires exact launch ownership.
+    // A same-UID helper, title match or arbitrary compositor window is not enough.
+    if !same_uid_non_launcher(pid) {
+        return None;
+    }
+    let proc = format!("/proc/{pid}");
+    let stamp = || {
+        let raw = fs::read_to_string(format!("{proc}/stat")).ok()?;
+        let (comm, tail) = raw.rsplit_once(") ")?;
+        let comm = comm.split_once(" (")?.1;
+        if ["conhost.exe", "wineconsole.exe", "winedbg"].iter().any(|name| comm.eq_ignore_ascii_case(name))
+            || tail.starts_with("Z ") || tail.starts_with("X ")
+        {
+            return None;
+        }
+        tail.split_ascii_whitespace().nth(19)?.parse::<u64>().ok()
+    };
+    let before = stamp()?;
+    let group = fs::read_to_string(format!("{proc}/cgroup")).ok()?;
+    (in_game_scope(&group, app_id, std::process::id()) && stamp() == Some(before)).then_some(before)
+}
+
+/// Run only on the menu's worker; caller shows the row only for a proven pair.
+pub(crate) fn probe_game_window_switch(app_id: u32) -> Option<GameWindowSwitch> {
+    let session = Session::current(Owner::Game(app_id)).ok()?;
+    let rt = Builder::new_current_thread().enable_io().enable_time().build().ok()?;
+    rt.block_on(async {
+        timeout(Duration::from_millis(500), async {
+            let mut socket = session.connect(&session.path).await.ok()?;
+            let tree = ipc::window_tree(&mut socket).await.ok()?;
+            owned_window_switch(&tree, app_id, session.compositor, |pid| owned_window_start(pid, app_id))
+        }).await.ok().flatten()
+    })
+}
+
+pub(crate) fn switch_game_window(plan: GameWindowSwitch, cancelled: &std::sync::atomic::AtomicBool) -> bool {
+    use std::sync::atomic::Ordering;
+    let Ok(session) = Session::current(Owner::Game(plan.app_id)) else { return false };
+    if session.compositor != plan.compositor || cancelled.load(Ordering::Acquire) {
+        return false;
+    }
+    let Ok(rt) = Builder::new_current_thread().enable_io().enable_time().build() else { return false };
+    rt.block_on(async {
+        timeout(Duration::from_millis(750), async {
+            let mut socket = session.connect(&session.path).await?;
+            let tree = ipc::window_tree(&mut socket).await?;
+            let fresh = owned_window_switch(&tree, plan.app_id, session.compositor, |pid| {
+                owned_window_start(pid, plan.app_id)
+            });
+            if fresh != Some(plan) || cancelled.load(Ordering::Acquire)
+                || !ipc::focus_owned_window(&mut socket, plan.to.view.con).await?
+            {
+                return Ok::<_, Box<dyn std::error::Error>>(false);
+            }
+            let tree = ipc::window_tree(&mut socket).await?;
+            let verified = owned_window_switch(&tree, plan.app_id, session.compositor, |pid| {
+                owned_window_start(pid, plan.app_id)
+            });
+            Ok(verified.is_some_and(|switch| switch.from == plan.to))
+        }).await.is_ok_and(|result| result.is_ok_and(|focused| focused))
+    })
+}
+
 pub(crate) struct Guard {
     rt: Runtime,
     session: Session,
@@ -434,6 +596,44 @@ mod tests {
         let mut second = outputs.clone();
         second.as_array_mut().unwrap().push(json!({"name":"other","active":true,"scale":1.0}));
         assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &tree, &second, &second), None);
+    }
+
+    #[test]
+    fn switch_plan_requires_two_distinct_owned_windows_and_current_focus() {
+        let view = |id: u64, pid: u32, current: bool, w: u32| json!({
+            "id": id, "pid": pid, "type": "con", "shell": "xdg_shell",
+            "focused": current, "fullscreen_mode": if current { 1 } else { 0 },
+            "rect": {"width": w, "height": 200},
+        });
+        let first = view(11, 101, true, 300);
+        let other = view(12, 102, false, 240);
+        let unrelated = view(13, 999, false, 400);
+        let placeholder = view(14, 102, false, 1);
+        let candidate = |pid| (pid == 101 || pid == 102).then_some(133u64);
+        let tree = json!({"nodes": [unrelated.clone(), first.clone(), placeholder.clone(), other.clone()]});
+        let plan = owned_window_switch(&tree, 440, 7, candidate).unwrap();
+        assert_eq!((plan.from.view.con, plan.to.view.con), (11, 12));
+        assert_ne!(owned_window_switch(&tree, 440, 7, |pid| candidate(pid).map(|s| s + 1)), Some(plan));
+
+        // Exclusive drawer holds keyboard focus; only the recorded, proven
+        // underlying focus is actionable. A stale or unrelated focus is not.
+        let mut layer_focus = json!({"focus": [70], "nodes": [{
+            "id": 70, "type": "workspace", "focus": [11, 12, 13],
+            "nodes": [view(11, 101, false, 300), other.clone(), unrelated.clone()],
+        }]});
+        assert_eq!(owned_window_switch(&layer_focus, 440, 7, candidate), Some(plan));
+        layer_focus["nodes"][0]["focus"] = json!([13, 11, 12]);
+        assert!(owned_window_switch(&layer_focus, 440, 7, candidate).is_none());
+        layer_focus["nodes"][0]["focus"] = json!([404]);
+        assert!(owned_window_switch(&layer_focus, 440, 7, candidate).is_none());
+        for tree in [
+            json!({"nodes": [first.clone(), unrelated.clone(), placeholder]}),
+            json!({"nodes": [first.clone(), other.clone(), other.clone()]}),
+            json!({"nodes": [first.clone(), view(12, 102, true, 240)]}),
+            json!({"nodes": [view(11, 101, false, 300), other.clone(), view(13, 999, true, 400)]}),
+        ] {
+            assert!(owned_window_switch(&tree, 440, 7, candidate).is_none());
+        }
     }
 
     #[test]

@@ -8,9 +8,7 @@ mod settings_pages;
 use super::BigPicture;
 use egui::Id;
 
-pub(super) fn order() -> &'static [usize] {
-    settings_pages::STEAM_SECTION_ORDER
-}
+pub(super) use settings_pages::{RailEntry, rail_entries};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Parent {

@@ -60,6 +60,7 @@ fn steam_modal_card_rect(screen: Rect, s: f32, content_height: f32) -> Rect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Main,
+    RunningGame(AppId),
     Power,
     /// Lock/sleep/restart/shut down live on their own page so the existing
     /// Power page keeps its rows and Back visible. No host action lives in
@@ -76,7 +77,7 @@ impl View {
     fn parent(self) -> Option<Self> {
         match self {
             Self::Main => None,
-            Self::Power | Self::ConfirmStop(_) | Self::ConfirmLeave { from_power: false } => Some(Self::Main),
+            Self::RunningGame(_) | Self::Power | Self::ConfirmStop(_) | Self::ConfirmLeave { from_power: false } => Some(Self::Main),
             Self::ConfirmLeave { from_power: true } => Some(Self::Power),
             Self::ConfirmQuit | Self::ConfirmSignOut | Self::SystemPower => Some(Self::Power),
             Self::ConfirmSystem(_) => Some(Self::SystemPower),
@@ -97,6 +98,7 @@ impl View {
     fn default_item(self) -> Id {
         menu_id(match self {
             Self::Main => "home",
+            Self::RunningGame(_) => "resume-game",
             Self::Power | Self::SystemPower => "back",
             _ => "cancel",
         })
@@ -168,15 +170,104 @@ fn review_snapshot(view: View, state: &client::State, power: &PowerStatus) -> (R
     (review, download)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Default)]
+struct RunningWindowMenu {
+    revision: Option<u64>,
+    probe: Option<std::sync::mpsc::Receiver<Option<crate::odin_sway::text_target::GameWindowSwitch>>>,
+    plan: Option<crate::odin_sway::text_target::GameWindowSwitch>,
+    switching: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Receiver<bool>)>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl Drop for RunningWindowMenu {
+    fn drop(&mut self) {
+        if let Some((cancelled, _)) = &self.switching {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl RunningWindowMenu {
+    fn poll(&mut self, id: AppId, revision: u64, ctx: &egui::Context) -> Option<bool> {
+        use std::sync::mpsc::{self, TryRecvError};
+        if self.revision != Some(revision) {
+            *self = Self::default();
+            self.revision = Some(revision);
+            let (tx, rx) = mpsc::channel();
+            let repaint = ctx.clone();
+            let thread = std::thread::Builder::new().name("running-window-probe".into()).spawn(move || {
+                let plan = crate::odin_sway::text_target::probe_game_window_switch(id);
+                if tx.send(plan).is_ok() {
+                    repaint.request_repaint();
+                }
+            });
+            if thread.is_ok() {
+                self.probe = Some(rx);
+            }
+        }
+        if let Some(probe) = &self.probe {
+            match probe.try_recv() {
+                Ok(plan) => {
+                    self.plan = plan;
+                    self.probe = None;
+                }
+                Err(TryRecvError::Disconnected) => self.probe = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let result = match self.switching.as_ref()?.1.try_recv() {
+            Ok(success) => success,
+            Err(TryRecvError::Disconnected) => false,
+            Err(TryRecvError::Empty) => return None,
+        };
+        self.switching = None;
+        if !result {
+            self.revision = None; // Refresh after a stale or rejected switch.
+        }
+        Some(result)
+    }
+
+    fn request_switch(&mut self, revision: u64, ctx: &egui::Context) {
+        use std::sync::{Arc, atomic::AtomicBool, mpsc};
+        if self.revision != Some(revision) || self.switching.is_some() {
+            return;
+        }
+        let Some(plan) = self.plan.take() else { return };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let guard = cancelled.clone();
+        let repaint = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new().name("running-window-switch".into()).spawn(move || {
+            let success = crate::odin_sway::text_target::switch_game_window(plan, &guard);
+            if tx.send(success).is_ok() {
+                repaint.request_repaint();
+            }
+        });
+        if thread.is_ok() {
+            self.switching = Some((cancelled, rx));
+        } else {
+            self.revision = None;
+        }
+    }
+}
+
 pub struct Menu {
     pad_target: Option<Id>,
     key_down: Option<(egui::Key, f64)>,
     key_requested: bool,
     reviewed: Option<Review>,
+    steam_system_from_power: bool,
     cancelled: bool,
     parent_focus: Option<Id>,
     navigated: bool,
     view: View,
+    stop_from_running_menu: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    game_windows: RunningWindowMenu,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    switched_window_revision: Option<u64>,
     focus: Focus,
     scroll: Scroller,
     opened: f64,
@@ -199,10 +290,16 @@ impl Menu {
         focus.current = Some(View::Main.default_item());
         Self {
             view: View::Main,
+            stop_from_running_menu: false,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            game_windows: RunningWindowMenu::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            switched_window_revision: None,
             pad_target: None,
             key_down: None,
             key_requested: false,
             reviewed: None,
+            steam_system_from_power: false,
             cancelled: false,
             parent_focus: None,
             navigated: false,
@@ -241,6 +338,12 @@ impl Menu {
         self.key_down = None;
         self.key_requested = false;
         self.reviewed = None;
+        self.steam_system_from_power = false;
+        self.stop_from_running_menu = matches!(
+            (self.view, view), (View::RunningGame(a), View::ConfirmStop(b)) if a == b
+        );
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.game_windows = RunningWindowMenu::default(); }
         self.view = view;
         self.focus = Focus::default();
         self.focus.current = Some(view.default_item());
@@ -250,15 +353,27 @@ impl Menu {
         self.stick = 0.0;
     }
 
-    /// Leave the current view for its parent. The system submenu and its
-    /// prompts remember the row that opened them; existing confirmations keep
-    /// their default-item behaviour. Returns false from Main (drawer closes).
+    fn open_action_view(&mut self, view: View, steam_skin: bool) {
+        let from_power = steam_skin && self.view == View::Power && matches!(view, View::ConfirmSystem(_));
+        self.set_view(view);
+        self.steam_system_from_power = from_power;
+    }
+
+    /// Reduce the current view to its parent and the row that opened it.
+    /// Running-game Exit and host Power use independent confirmation origins.
     fn leave_to_parent(&mut self) -> bool {
-        let Some(parent) = self.view.parent() else { return false };
-        let restore = match self.view {
-            View::ConfirmSystem(action) => Some(power_row_id(action)),
-            View::SystemPower => Some(menu_id("system")),
-            _ => None,
+        let Some(default_parent) = self.view.parent() else { return false };
+        let (parent, restore) = match self.view {
+            View::RunningGame(_) => (default_parent, Some(steam_ui::main_menu::running_game_item_id())),
+            View::ConfirmStop(id) if self.stop_from_running_menu => {
+                (View::RunningGame(id), Some(menu_id("stop")))
+            }
+            View::ConfirmSystem(action) => {
+                let parent = if self.steam_system_from_power { View::Power } else { default_parent };
+                (parent, Some(power_row_id(action)))
+            }
+            View::SystemPower => (default_parent, Some(menu_id("system"))),
+            _ => (default_parent, None),
         };
         self.set_view(parent);
         if let Some(id) = restore {
@@ -325,7 +440,7 @@ impl Menu {
         self.cancelled = true;
         // Outside clicks close the drawer from the top-level pages; a
         // confirmation or the system submenu only steps back one layer.
-        if matches!(self.view, View::Main | View::Power | View::SystemPower) {
+        if matches!(self.view, View::Main | View::RunningGame(_) | View::Power | View::SystemPower) {
             self.closing = Some(now);
         } else {
             self.leave_to_parent();
@@ -379,6 +494,51 @@ impl Menu {
 
     pub(super) fn back_label(&self) -> &'static str {
         if self.view == View::Main { t!("Close") } else { t!("Back") }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn running_game_footer_hints(&self) -> [(Press, String); 2] {
+        [(Press::A, t!("Select").into()), (Press::B, self.back_label().into())]
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn switched_window_revision(&self) -> Option<u64> {
+        self.switched_window_revision
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn on_running_game_stack(&self) -> bool {
+        matches!(self.view, View::RunningGame(_)) || self.stop_from_running_menu
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_steam_main(
+        &mut self, ui: &mut Ui, screen: Rect, s: f32, extent: f32, now: f64,
+        active: bool, is_ingame: bool, model: &steam_ui::main_menu::MainMenuModel,
+    ) -> Option<steam_ui::main_menu::MainMenuTarget> {
+        ui.input(|i| self.keyboard(now, &i.raw.events));
+        let (mut dir, mut press) = self.take_navigation(active);
+        if self.view == View::Main
+            && dir == Some(Dir::Right)
+            && self.focus.current == Some(steam_ui::main_menu::running_game_item_id())
+        {
+            dir = None;
+            press = true;
+        } else if matches!(self.view, View::RunningGame(_)) && dir == Some(Dir::Left) {
+            self.leave_to_parent();
+            dir = None;
+        }
+        self.focus.begin_drawer(ui, dir, press, |_| false, true);
+        let stick = std::mem::take(&mut self.stick) * 44.0 * s;
+        let (target, outside) = steam_ui::main_menu::draw(
+            &mut self.focus, &mut self.scroll, ui, screen, s, extent, stick, active, is_ingame,
+            matches!(self.view, View::RunningGame(_)), model,
+        );
+        if active && outside && self.dismiss_outside(now) {
+            ui.ctx().request_repaint();
+            return None;
+        }
+        target
     }
 
     pub fn input(&mut self, presses: &[(Press, bool)], now: f64) -> Outcome {
@@ -453,7 +613,27 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     menu.nav_sounds = f.app.prefs.ui_nav_sounds;
     menu.capture_parent_focus(bp.focus.current);
     let steam_skin = is_steam_skin(ui.ctx());
+    // Don't leave a Steam-only view (or its parent pointer) on AuroraDefault.
+    if !steam_skin {
+        menu.stop_from_running_menu = false;
+    }
+    if matches!(menu.view, View::RunningGame(id) if !steam_skin || f.app.state.playing != Some(id)) {
+        menu.set_view(View::Main);
+    }
     let (t, s, now) = (f.t.clone(), f.s, f.now);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (can_switch_windows, switched_window) = if let View::RunningGame(id) = menu.view
+        && menu.closing.is_none()
+        && bp.surface == super::PictureSurface::Drawer
+        && f.app.state.playing == Some(id)
+    {
+        let switched = menu.game_windows.poll(id, f.app.state.playing_revision, ui.ctx()) == Some(true);
+        (switched || menu.game_windows.plan.is_some() || menu.game_windows.switching.is_some(), switched)
+    } else {
+        (false, false)
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let can_switch_windows = false;
     let open_secs = if steam_skin { SpMotion::MAIN_MENU_SLIDE_SECS } else { OPEN_SECS };
     let Some((e, animating)) = drawer_position(now, menu.opened, menu.closing, open_secs, f.app.prefs.bigpicture_instant_menus) else {
         menu.restore_parent_focus(&mut bp.focus.current);
@@ -464,7 +644,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         ui.ctx().request_repaint();
     }
     let width = if steam_skin {
-        steam_ui::main_menu::compute_main_menu_width(screen, s)
+        steam_ui::main_menu::visible_drawer_width(screen, s, matches!(menu.view, View::RunningGame(_)))
     } else {
         (560.0 * s).min(screen.width() * 0.92)
     };
@@ -486,7 +666,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     // Capability queries only run when this page is reachable; a snapshot is
     // read-only and never starts a bus operation by itself.
     let mut power = bp.power.snapshot();
-    if menu.view == View::SystemPower && power.supported && !power.loading && power.capabilities.is_none() {
+    let show_host_power = menu.view == View::SystemPower
+        || (steam_skin && !bp.in_game() && menu.view == View::Power);
+    if show_host_power && power.supported && !power.loading && power.capabilities.is_none() {
         bp.power.probe();
         power = bp.power.snapshot();
     }
@@ -494,31 +676,15 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let ready = menu.review(review_state, bp.in_game());
     let cancelled = std::mem::take(&mut menu.cancelled);
     let active = !cancelled && focused && menu.closing.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let active = active && !switched_window && menu.game_windows.switching.is_none();
 
     let action = if steam_skin {
-        if menu.view == View::Main {
-            ui.input(|i| menu.keyboard(now, &i.raw.events));
-            let (dir, press) = menu.take_navigation(active);
-            menu.focus.begin_drawer(ui, dir, press, |_| false, true);
-            let model = build_main_menu_model(bp, &f.app.state);
-            let stick_delta = std::mem::take(&mut menu.stick) * 44.0 * s;
+        if matches!(menu.view, View::Main | View::RunningGame(_)) {
+            let model = build_main_menu_model(bp, f.app, can_switch_windows);
             let is_ingame_drawer = bp.surface == super::PictureSurface::Drawer;
-            let (target, outside) = steam_ui::main_menu::draw(
-                &mut menu.focus,
-                &mut menu.scroll,
-                ui,
-                screen,
-                s,
-                e,
-                stick_delta,
-                active,
-                is_ingame_drawer,
-                &model,
-            );
-            if focused && outside && menu.dismiss_outside(now) {
-                ui.ctx().request_repaint();
-            }
-            target.map(|tgt| map_main_menu_target(tgt, &f.app.state))
+            menu.draw_steam_main(ui, screen, s, e, now, active, is_ingame_drawer, &model)
+                .map(|target| map_main_menu_target(target, &f.app.state))
         } else {
             show_steam_modal(bp, &mut menu, ui, f, screen, e, focused, active, download, ready, &power)
         }
@@ -625,7 +791,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 bp.power.clear_outcome();
             }
             // Cancel/blur/stale paths derive the restored row from the view.
-            menu.set_view(view);
+            menu.open_action_view(view, steam_skin);
             ui.ctx().request_repaint();
         }
         Some(MenuAction::Cancel) => {
@@ -677,6 +843,39 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             bp.open(page, now);
             menu.closing = Some(now);
         }
+        Some(MenuAction::RunningNotes(id)) => {
+            if has_running_overlay(f.app, id) {
+                f.app.overlay.open_for_game_request(ui.ctx());
+                f.app.overlay.open_ingame_panel(super::steam_skin_overlay::OverlayMenuItem::Notes, id);
+                menu.closing = Some(now);
+            } else {
+                f.actions.push(Action::Toast(t!("Unavailable").into()));
+            }
+            ui.ctx().request_repaint();
+        }
+        Some(MenuAction::RunningRecording(id)) => {
+            if has_running_overlay(f.app, id) {
+                f.app.overlay.open_for_game_request(ui.ctx());
+                f.app.overlay.open_ingame_panel(super::steam_skin_overlay::OverlayMenuItem::GameRecording, id);
+                menu.closing = Some(now);
+            } else if f.app.state.playing == Some(id) {
+                if bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings) {
+                    bp.open(Page::Settings, now);
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                menu.navigated = true;
+                bp.open_settings_at(super::settings::GAME_RECORDING, now);
+                menu.closing = Some(now);
+            }
+            ui.ctx().request_repaint();
+        }
+        Some(MenuAction::SwitchRunningWindow(id)) => {
+            if f.app.state.playing == Some(id) {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                menu.game_windows.request_switch(f.app.state.playing_revision, ui.ctx());
+            }
+        }
         Some(MenuAction::QuickAccess) => {
             bp.open_quick_access(ui.ctx(), quick_access::Section::System, now);
             return;
@@ -722,6 +921,14 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         }
         None => {}
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if switched_window {
+        // Let the layer observe a verified choice before removing this menu,
+        // including when instant menus finish on the next draw.
+        menu.switched_window_revision = Some(f.app.state.playing_revision);
+        menu.closing = Some(now);
+        ui.ctx().request_repaint();
+    }
     if active && menu.closing.is_some() {
         ui.ctx().request_repaint();
     }
@@ -737,6 +944,9 @@ enum MenuAction {
     System(PowerAction),
     Tab(Tab),
     Page(Page),
+    RunningNotes(AppId),
+    RunningRecording(AppId),
+    SwitchRunningWindow(AppId),
     QuickAccess,
     Fullscreen,
     Leave,
@@ -1314,11 +1524,18 @@ pub(super) fn paint_vertical_scroll_fades(
     );
 }
 
+fn has_running_overlay(app: &super::SteamApp, id: AppId) -> bool {
+    app.state.playing == Some(id) && app.overlay.accepts_game_request(id)
+        && app.overlay.ingame.as_ref().is_some_and(|r| r.conn.app_id == id && r.is_alive())
+}
+
 fn build_main_menu_model(
     bp: &BigPicture,
-    state: &client::State,
+    app: &super::SteamApp,
+    can_switch_windows: bool,
 ) -> steam_ui::main_menu::MainMenuModel {
     use steam_ui::main_menu::{MainMenuModel, MainMenuRoute, MainMenuRunningGame};
+    let state = &app.state;
 
     let active_route = match bp.page() {
         Page::Tab(Tab::Home) => MainMenuRoute::Home,
@@ -1335,7 +1552,14 @@ fn build_main_menu_model(
     let running_game = state.playing.map(|app_id| MainMenuRunningGame {
         app_id,
         name: game_name(state, app_id),
+        icon_uri: state.apps.as_ref()
+            .and_then(|apps| apps.get(&app_id))
+            .and_then(|app| app.icon.as_deref())
+            .filter(|hash| hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|hash| model::art::icon(app_id, hash)),
         in_game: bp.in_game(),
+        notes_available: has_running_overlay(app, app_id),
+        can_switch_windows,
     });
 
     let online_friends = state
@@ -1362,9 +1586,15 @@ fn map_main_menu_target(
     use steam_ui::main_menu::MainMenuTarget;
 
     match target {
+        MainMenuTarget::OpenRunningGame(id) => MenuAction::View(View::RunningGame(id)),
         MainMenuTarget::ResumeGame => MenuAction::Leave,
-        MainMenuTarget::GameDetails(id) => MenuAction::Page(Page::Game(id)),
         MainMenuTarget::ControllerSettings(id) => MenuAction::Page(Page::Controller(id)),
+        MainMenuTarget::Achievements(id) => MenuAction::Page(Page::Embedded("achievements".into(), Some(id.to_string()))),
+        MainMenuTarget::Guides(id) => MenuAction::Page(Page::Embedded("guides".into(), Some(id.to_string()))),
+        MainMenuTarget::Notes(id) => MenuAction::RunningNotes(id),
+        MainMenuTarget::GameRecording(id) => MenuAction::RunningRecording(id),
+        MainMenuTarget::GameDetails(id) => MenuAction::Page(Page::Game(id)),
+        MainMenuTarget::SwitchWindows(id) => MenuAction::SwitchRunningWindow(id),
         MainMenuTarget::ExitGame(id) => MenuAction::View(View::ConfirmStop(id)),
         MainMenuTarget::Tab(tab) => MenuAction::Tab(tab),
         MainMenuTarget::Media => {
@@ -1456,12 +1686,13 @@ fn show_steam_modal(
         View::Power => {
             let model = PowerModalModel {
                 in_game: bp.in_game(),
-                fullscreen: !bp.is_windowed(),
                 power_supported: power.supported,
                 sleep_available: host_available(PowerAction::Sleep),
                 shutdown_available: host_available(PowerAction::ShutDown),
                 restart_available: host_available(PowerAction::Restart),
-                show_system_power_entry: power.supported,
+                show_exit_big_picture: std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+                    && !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.eq_ignore_ascii_case("gamescope"))
+                    && std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1"),
                 status_notes: power_notes(bp.in_game()),
             };
             let (item, dismissed) = steam_ui::modals::draw_power_modal(
@@ -1475,21 +1706,16 @@ fn show_steam_modal(
                 active,
                 &model,
             );
-            let action = item.map(|item| match item {
+            let action = item.and_then(|item| match item {
                 // Direct host rows still pass through the ConfirmSystem
                 // review page; nothing executes from the Power modal.
-                PowerModalItemAction::ConfirmSystem(action) => {
-                    MenuAction::View(View::ConfirmSystem(action))
+                PowerModalItemAction::ConfirmSystem(action) => Some(MenuAction::View(View::ConfirmSystem(action))),
+                PowerModalItemAction::SwitchToDesktop | PowerModalItemAction::ExitBigPicture => {
+                    Some(MenuAction::View(View::ConfirmLeave { from_power: true }))
                 }
-                PowerModalItemAction::SwitchToDesktop => {
-                    MenuAction::View(View::ConfirmLeave { from_power: true })
-                }
-                PowerModalItemAction::ToggleFullscreen => MenuAction::Fullscreen,
-                PowerModalItemAction::ChangeAccount => MenuAction::View(View::ConfirmSignOut),
-                PowerModalItemAction::QuitAurora => MenuAction::View(View::ConfirmQuit),
-                PowerModalItemAction::OpenSystemPower => MenuAction::View(View::SystemPower),
-                PowerModalItemAction::ReturnToGame => MenuAction::Leave,
-                PowerModalItemAction::Back => MenuAction::View(View::Main),
+                PowerModalItemAction::ChangeAccount => Some(MenuAction::View(View::ConfirmSignOut)),
+                PowerModalItemAction::ReturnToGame => Some(MenuAction::Leave),
+                PowerModalItemAction::RestartSteamUnavailable | PowerModalItemAction::Back => None,
             });
             (action, dismissed)
         }
@@ -1724,6 +1950,43 @@ fn steam_confirm_intent(
             && outcome.confirm_activated
             && (outcome.confirm_clicked_primary || (pressed_on_confirm && outcome.confirm_focused)))
             .then_some(intent)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn steam_power_confirmation_back_returns_to_original_row_without_changing_aurora_parent() {
+    for (steam, origin) in [(true, View::Power), (false, View::SystemPower)] {
+        let mut menu = Menu::new(0.0);
+        menu.nav_sounds = false;
+        menu.set_view(origin);
+        menu.open_action_view(View::ConfirmSystem(PowerAction::Restart), steam);
+        assert_eq!(menu.focus.current, Some(menu_id("cancel")));
+        let _ = menu.input(&[(Press::B, false)], 1.0);
+        assert_eq!(menu.view, origin);
+        assert_eq!(menu.focus.current, Some(power_row_id(PowerAction::Restart)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn integrated_confirmation_back_keeps_power_and_running_game_parents_separate() {
+    let id = 440;
+    let restart = PowerAction::Restart;
+    let mut menu = Menu::new(0.0);
+    menu.nav_sounds = false;
+    for (origin, prompt, steam_skin, parent, row) in [
+        (View::Power, View::ConfirmSystem(restart), true, View::Power, power_row_id(restart)),
+        (View::RunningGame(id), View::ConfirmStop(id), true, View::RunningGame(id), menu_id("stop")),
+        (View::SystemPower, View::ConfirmSystem(restart), false, View::SystemPower, power_row_id(restart)),
+        (View::Main, View::ConfirmStop(id), false, View::Main, menu_id("home")),
+    ] {
+        menu.open_action_view(origin, steam_skin);
+        menu.open_action_view(prompt, steam_skin);
+        assert_eq!(menu.focus.current, Some(menu_id("cancel")));
+        assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
+        assert_eq!(menu.view, parent);
+        assert_eq!(menu.focus.current, Some(row));
     }
 }
 
@@ -2943,6 +3206,107 @@ mod power_tests {
         assert!(!gate_desktop_switch(&mut bp, &mut actions, 203));
         assert!(actions.is_empty());
         assert!(!bp.pin_modal_open());
+    }
+
+    #[test]
+    fn steam_running_game_right_navigation_and_back_restore_each_focus() {
+        use steam_ui::main_menu::{MainMenuModel, MainMenuRoute, MainMenuRunningGame, MainMenuTarget};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let app_id = 440;
+        let model = MainMenuModel {
+            active_route: MainMenuRoute::Home,
+            running_game: Some(MainMenuRunningGame {
+                app_id, name: "Anonymous game".into(), icon_uri: None,
+                in_game: true, notes_available: false, can_switch_windows: false,
+            }),
+            online_friends: 0, active_downloads: 0,
+        };
+        let mut menu = Menu::new(0.0);
+        menu.nav_sounds = false;
+        let frame = |menu: &mut Menu, input| {
+            if let Some(key) = input {
+                assert!(menu.input(&[(key, false)], 2.0) == Outcome::None);
+            }
+            let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
+            let mut selected = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model);
+            }).textures_delta.clear();
+            selected
+        };
+        assert_eq!(frame(&mut menu, None), None);
+        assert_eq!(menu.focus.current, Some(menu_id("home")));
+        assert_eq!(frame(&mut menu, Some(Press::Move(Dir::Up))), None);
+        assert_eq!(menu.focus.current, Some(steam_ui::main_menu::running_game_item_id()));
+        let Some(target @ MainMenuTarget::OpenRunningGame(_)) = frame(&mut menu, Some(Press::Move(Dir::Right))) else {
+            panic!("Right must activate the real running-game entry");
+        };
+        let mut state = client::State::default();
+        state.playing = Some(app_id);
+        let MenuAction::View(view) = map_main_menu_target(target, &state) else { panic!("not a view") };
+        menu.set_view(view);
+        assert_eq!(frame(&mut menu, None), None);
+        assert_eq!(menu.view, View::RunningGame(app_id));
+        assert_eq!(menu.focus.current, Some(menu_id("resume-game")));
+        assert_eq!(menu.back_label(), t!("Back"));
+        assert_eq!(frame(&mut menu, Some(Press::Move(Dir::Down))), None);
+        assert_eq!(menu.focus.current, Some(menu_id("controller")));
+        assert_eq!(frame(&mut menu, Some(Press::A)), Some(MainMenuTarget::ControllerSettings(app_id)));
+
+        // Navigate to Exit and use its existing separate confirmation.
+        for _ in 0..6 {
+            assert_eq!(frame(&mut menu, Some(Press::Move(Dir::Down))), None);
+        }
+        assert_eq!(menu.focus.current, Some(menu_id("stop")));
+        let target = frame(&mut menu, Some(Press::A)).expect("Exit row selected");
+        assert_eq!(target, MainMenuTarget::ExitGame(app_id));
+        let MenuAction::View(view) = map_main_menu_target(target, &state) else { panic!("Exit must ask first") };
+        menu.set_view(view);
+        assert_eq!(menu.view, View::ConfirmStop(app_id));
+        assert!(menu.input(&[(Press::B, false)], 2.0) == Outcome::None);
+        assert_eq!(menu.view, View::RunningGame(app_id));
+        assert_eq!(menu.focus.current, Some(menu_id("stop")));
+        assert!(menu.closing.is_none());
+
+        assert_eq!(frame(&mut menu, Some(Press::B)), None);
+        assert_eq!(menu.view, View::Main);
+        assert_eq!(menu.focus.current, Some(steam_ui::main_menu::running_game_item_id()));
+        assert!(menu.closing.is_none());
+        assert_eq!(menu.back_label(), t!("Close"));
+        assert!(menu.input(&[(Press::B, false)], 3.0) == Outcome::None);
+        assert_eq!(menu.closing, Some(3.0));
+    }
+
+    #[test]
+    fn steam_running_game_footer_paints_pad_select_and_back_on_nested_layers() {
+        use super::super::steam_ui::glyphs::SteamGlyph;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let footer = Rect::from_min_max(pos2(0.0, 680.0), screen.max);
+        let mut menu = Menu::new(0.0);
+        let family = paint::GlyphFamily::SteamDeck;
+        for view in [View::RunningGame(440), View::ConfirmStop(440)] {
+            menu.set_view(view);
+            let hints = menu.running_game_footer_hints();
+            let prompts = hints.each_ref().map(|(press, label)| steam_ui::chrome::FooterPrompt {
+                glyph: SteamGlyph::from_press(*press, family), label,
+                align_left: false, flashed: false, hint_index: if *press == Press::B { 1 } else { 0 },
+            });
+            assert_eq!(prompts[0].glyph, SteamGlyph::FaceConfirm);
+            assert_eq!(prompts[1].glyph, SteamGlyph::FaceBack);
+            assert_eq!((prompts[0].label, prompts[1].label), (t!("Select"), t!("Back")));
+            let mut hit_rects = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                hit_rects = steam_ui::chrome::paint_footer_chrome(
+                    ui.painter(), footer, &prompts, family, 1.0, false,
+                );
+            });
+            out.textures_delta.clear();
+            assert_eq!(hit_rects.len(), 2);
+            assert!(hit_rects.iter().all(|(_, rect)| rect.is_positive() && footer.contains(rect.center())));
+            assert!(!out.shapes.is_empty());
+        }
     }
 
     #[test]

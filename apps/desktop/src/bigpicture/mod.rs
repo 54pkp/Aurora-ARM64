@@ -454,6 +454,7 @@ pub struct BigPicture {
     game_backdrop: Option<String>,
     /// Active lower 3-tab selection on the SteamOS Game Mode Home screen (`What's New` / `Friends` / `Recommended`).
     pub(crate) steam_home_tab: steam_ui::home::HomeTab,
+    steam_home_navigation: steam_ui::home::HomeNavigation,
     /// Active top category tab on the SteamOS Game Mode Library screen.
     pub(crate) steam_library_tab: steam_ui::library::LibraryTab,
     /// Active drilled-in collection when browsing inside a specific collection in SteamOS Library.
@@ -1302,7 +1303,7 @@ impl BigPicture {
     /// Compute `(toast_scale, bottom_inset)` for Big Picture toasts so they
     /// scale legibly with DPI and clear the bottom hint bar.
     pub(crate) fn toast_metrics(&self, ctx: &egui::Context, screen: Rect, user_scale: f32) -> (f32, f32) {
-        let s = self.compute_scale(ctx, screen, user_scale);
+        let s = self.launcher_page_scale(self.compute_scale(ctx, screen, user_scale));
         let hint_bar_h = if self.is_steam_skin() {
             steam_ui::chrome::footer_height(screen, s)
         } else {
@@ -1480,6 +1481,7 @@ impl BigPicture {
             self.settings.layout = Default::default();
         }
         self.home_manage = None;
+        self.steam_home_navigation = Default::default();
         #[cfg(target_os = "linux")]
         { self.media = Default::default(); }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2365,6 +2367,36 @@ impl BigPicture {
         picture_scale(screen, ctx.pixels_per_point(), layout_zoom(ctx), self.system.display_ppi(), user, self.deck_mode())
     }
 
+    fn is_steam_home_page(&self) -> bool {
+        self.is_steam_skin() && !self.in_game() && self.page() == Page::Tab(Tab::Home)
+    }
+
+    // The Home reference uses 60 px for the same 40-point footer that previously
+    // measured 72 px. Apply that ratio after picture_scale without changing the
+    // user's setting, the desktop zoom classification, or other pages/skins.
+    fn launcher_page_scale(&self, picture_scale: f32) -> f32 {
+        if self.is_steam_home_page() {
+            picture_scale * (5.0 / 6.0)
+        } else {
+            picture_scale
+        }
+    }
+
+    fn consume_steam_home_back(&mut self) -> bool {
+        if !self.is_steam_home_page() {
+            return false;
+        }
+        if self.steam_home_navigation.footer(&self.focus) == steam_ui::home::HomeFooter::LowerTabs {
+            let first = self.steam_home_navigation.first_focus.unwrap_or_else(top_search_id);
+            *self.scroller("page") = Scroller::default();
+            *self.scroller("steam-home-carousel") = Scroller::default();
+            self.focus.current = Some(first);
+            self.focus.by_pointer = false;
+        }
+        // The upper carousel has no Back action. Guide alone opens the menu.
+        true
+    }
+
     pub(crate) fn effective_pad_mode(&self, pref: ButtonHintMode) -> bool {
         if self.is_steam_skin() {
             return steam_ui::glyphs::effective_steam_pad_mode(
@@ -2403,7 +2435,7 @@ impl BigPicture {
     }
 
     /// Returns `true` when `Press::Start` (`☰` Menu/Options) should be routed into `Frame::start`
-    /// instead of opening the Left Main Menu (strictly SteamOS non-in-game Library & Game Detail;
+    /// instead of opening the Left Main Menu (SteamOS non-in-game Home, Library and Game Detail;
     /// `Press::Guide` always opens the Left Main Menu and `AuroraDefault` is untouched).
     pub(crate) fn should_route_start_to_page(&self, page: &Page) -> bool {
         self.is_steam_skin()
@@ -2418,6 +2450,7 @@ impl BigPicture {
             && !self.osk_open()
             && !self.launch_dialog
             && match page {
+                Page::Tab(Tab::Home) => true,
                 Page::Tab(Tab::Library) => self.shortcut_picker.is_none(),
                 Page::Game(_) => true,
                 _ => false,
@@ -2538,7 +2571,8 @@ impl BigPicture {
         let pin_open = self.pin_modal.is_some();
         let t = steam_skin_switch::resolved_frame_theme(&app.prefs.theme, self.skin.active_skin());
         let screen = ui.max_rect();
-        let s = self.compute_scale(&ctx, screen, app.prefs.bigpicture_scale);
+        let picture_scale = self.compute_scale(&ctx, screen, app.prefs.bigpicture_scale);
+        let s = self.launcher_page_scale(picture_scale);
         let now = ctx.input(|i| i.time);
         self.sys_status = self.system.snapshot(self.quick_access.is_some(), Some(&ctx));
         if !self.launch_dialog && !conflict_open && !activate_open && !pin_open && exit_shortcut(&ctx) {
@@ -2841,7 +2875,7 @@ impl BigPicture {
                         break;
                     }
                     Press::B => {
-                        if settings::consume_active_settings_back(self) {
+                        if self.consume_steam_home_back() || settings::consume_active_settings_back(self) {
                             // Drop every old-frame action including a duplicate Back.
                             // Do not replay movement or activation on the newly exposed parent.
                             press = false;
@@ -3078,6 +3112,8 @@ impl BigPicture {
             }
         }
 
+        // Input can navigate to a different page before this frame is painted.
+        let s = self.launcher_page_scale(picture_scale);
         // ---- draw ----
         let steam_skin = self.is_steam_skin();
         let top_h = if steam_skin {
@@ -5142,7 +5178,7 @@ mod layout_tests {
         bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
         let (ts_steam, inset_steam) = bp.toast_metrics(&ctx, screen, 1.0);
         assert!((1.0..=2.2).contains(&ts_steam));
-        let steam_footer_h = steam_ui::chrome::footer_height(screen, s);
+        let steam_footer_h = steam_ui::chrome::footer_height(screen, bp.launcher_page_scale(s));
         assert!(inset_steam > steam_footer_h);
     }
 
@@ -5683,7 +5719,7 @@ mod layout_tests {
     }
 
     #[test]
-    fn press_start_routes_to_page_only_on_steam_non_ingame_library_and_game() {
+    fn press_start_routes_to_page_only_on_steam_non_ingame_home_library_and_game() {
         let mut bp = BigPicture::default();
         // AuroraDefault: Press::Start always opens Left Main Menu (never routed to page).
         bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
@@ -5691,12 +5727,12 @@ mod layout_tests {
         assert!(!bp.should_route_start_to_page(&Page::Game(570)));
         assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Home)));
 
-        // SteamGameMode non-ingame: Library & Game route Press::Start to Frame::start.
+        // SteamGameMode non-ingame: Home, Library and Game route Start to the page.
         bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
         assert!(bp.should_route_start_to_page(&Page::Tab(Tab::Library)));
         assert!(bp.should_route_start_to_page(&Page::Game(570)));
+        assert!(bp.should_route_start_to_page(&Page::Tab(Tab::Home)));
         // Other pages still open Left Main Menu.
-        assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Home)));
         assert!(!bp.should_route_start_to_page(&Page::Settings));
         assert!(!bp.should_route_start_to_page(&Page::GameManage(570)));
 
@@ -5708,6 +5744,7 @@ mod layout_tests {
 
         // In-game drawer: Press::Start stays mapped to Menu.
         bp.surface = PictureSurface::Drawer;
+        assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Home)));
         assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Library)));
         assert!(!bp.should_route_start_to_page(&Page::Game(570)));
     }

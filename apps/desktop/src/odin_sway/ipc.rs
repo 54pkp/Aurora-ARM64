@@ -179,6 +179,15 @@ async fn run_command<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, cmd: &str) ->
     request(s, RUN_COMMAND, cmd).await
 }
 
+/// Numeric container selector from the menu's freshly verified game lease.
+pub(super) async fn focus_owned_window<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, con: u64) -> Result<bool> {
+    if con == 0 || con > i32::MAX as u64 {
+        return Ok(false);
+    }
+    let reply = run_command(s, &format!("[con_id={con}] focus")).await?;
+    Ok(reply.as_array().is_some_and(|rows| matches!(rows.as_slice(), [r] if r["success"] == true)))
+}
+
 pub(super) async fn outputs<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Value> {
     request(s, GET_OUTPUTS, "").await
 }

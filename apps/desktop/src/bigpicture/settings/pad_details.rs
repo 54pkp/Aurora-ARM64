@@ -1,6 +1,6 @@
 //! Read-only pages and Stage-2 controller ergonomics/reorder helpers inside the
 //! existing controller settings list.
-use super::{Row, choice, step_act, step_index};
+use super::{ChoiceChange, Row, choice, keyed_menu_step, menu_step, step_act, step_index};
 use client::pads::haptics::{
     ControllerErgonomicsProfile, StickResponseCurve,
 };
@@ -179,14 +179,14 @@ pub(super) fn stick_curve_row(left: bool) -> Row {
         current.label(is_zh()).to_owned(),
         idx == 0,
         idx + 1 >= StickResponseCurve::ALL.len(),
-        step_act(move |_, _, _, delta| {
+        menu_step(StickResponseCurve::ALL.iter().map(|curve| curve.label(is_zh())), Some(idx), move |_, _, _, change| {
             update_ergonomics(|p| {
                 let target = if left { &mut p.left_stick.curve } else { &mut p.right_stick.curve };
                 let cur = StickResponseCurve::ALL
                     .iter()
                     .position(|c| *c == *target)
                     .unwrap_or(0);
-                let next = step_index(StickResponseCurve::ALL.len(), cur, delta, delta > 1);
+                let next = change.index(StickResponseCurve::ALL.len(), cur);
                 *target = StickResponseCurve::ALL[next];
             });
         }),
@@ -295,8 +295,13 @@ pub(super) fn controller_order_row(pads: &[DetectedController], slot_index: usiz
         format!("P{} / {total}", slot.slot + 1),
         slot.slot == 0,
         slot.slot + 1 >= total,
-        step_act(move |_, _, _, delta| {
-            let target = step_index(total, slot_index, delta, false);
+        keyed_menu_step(slots.iter().map(|entry| (
+            entry.physical_key.as_str().to_owned(), format!("P{} · {}", entry.slot + 1, entry.name)
+        )), Some(slot_index), move |_, _, _, change| {
+            let target = match change {
+                ChoiceChange::Step(delta) => step_index(total, slot_index, delta, false),
+                ChoiceChange::Pick(i) => i,
+            };
             reorder_controller_slot(slot_index, target);
         }),
     ))

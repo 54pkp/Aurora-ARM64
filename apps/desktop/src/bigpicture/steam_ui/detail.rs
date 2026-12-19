@@ -11,7 +11,7 @@
 //!     gradient, live download progress bar, running `Resume` + `48×48px` red Stop
 //!     square, or Soundtrack-safe `Browse files` / `Store Page`).
 //!   - Middle inline metadata (`STEAM CLOUD`, `LAST PLAYED`, `PLAY TIME`, optional
-//!     `ACHIEVEMENTS` and compatibility badge) on the same row (`gap: 20px`).
+//!     `ACHIEVEMENTS`) on the same row (`gap: 20px`).
 //!   - Right `48×48px` icon-only squares (`[Controller, Info, Gear]` for games;
 //!     `[Favorite, Gear]` for soundtracks) — zero Aurora 2-row 8–9 button wall,
 //!     zero `"Launch preview"` / `"Refresh launch preview without starting"` box.
@@ -115,7 +115,7 @@ pub(crate) enum PrimaryCtaKind {
     SoundtrackBrowse { downloaded: bool },
 }
 
-/// Compatibility badge summary shown in action-row metadata and `Game Info` tab.
+/// Compatibility badge summary attached to the `Game Info` tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DetailCompatBadge {
     Verified,
@@ -668,7 +668,12 @@ fn draw_inner(
             && !model.activities.is_empty(),
     });
 
-    if let Some(idx) = primitives::sp_tab_bar(
+    let compat_addon = (!model.is_soundtrack && model.compat_badge != DetailCompatBadge::Unknown)
+        .then(|| {
+            let (icon, _, color) = model.compat_badge.meta();
+            primitives::SpTabAddon { index: DetailTab::GameInfo.index(), icon, color }
+        });
+    if let Some(idx) = primitives::sp_tab_bar_with_addon(
         ui,
         &mut bp.focus,
         tab_bar_rect,
@@ -677,6 +682,7 @@ fn draw_inner(
         model.active_tab.index(),
         input.glyph_family,
         s,
+        compat_addon,
     ) && action.is_none()
     {
         action = Some(GameDetailAction::SelectTab(DetailTab::from_index(idx)));
@@ -808,7 +814,7 @@ fn paint_hero_banner(ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailM
         return;
     }
 
-    let hero_url = art::hero(model.app_id);
+    let hero_url = crate::builtin::library::game_art_hero(model.app_id);
     let header_url = art::header(model.app_id);
     let loaded_hero = w::paint_cover_first(
         ui,
@@ -816,6 +822,14 @@ fn paint_hero_banner(ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailM
         &[hero_url.as_str(), header_url.as_str()],
         CornerRadius::ZERO,
     );
+    let backdrop = loaded_hero.then(|| {
+        if w::image_state(ui, &hero_url) == w::ImageState::Ready {
+            hero_url.clone()
+        } else {
+            header_url.clone()
+        }
+    });
+    super::chrome::remember_detail_backdrop(ui, model.app_id, hero_rect, backdrop);
     if !loaded_hero {
         primitives::sp_vertical_gradient(
             ui.painter(),
@@ -844,7 +858,7 @@ fn paint_hero_banner(ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailM
     );
 
     // Left-aligned transparent `library_logo.png` (bold `#ffffff` title fallback when unloaded).
-    let logo_url = art::logo(model.app_id);
+    let logo_url = crate::builtin::library::game_art_logo(model.app_id);
     if !w::paint_contain(ui, layout.logo_rect, &logo_url, Align2::LEFT_BOTTOM)
         && !model.name.is_empty()
     {
@@ -909,14 +923,7 @@ fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel,
                 SpPalette::FIELD_LABEL,
             ));
         }
-        if model.compat_badge != DetailCompatBadge::Unknown {
-            let (icon, label, color) = model.compat_badge.meta();
-            entries.push((
-                t!("Details").to_uppercase(),
-                format!("{icon} {label}"),
-                color,
-            ));
-        }
+
     }
 
     if entries.is_empty() {
@@ -1892,6 +1899,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compatibility_badge_is_drawn_inside_clickable_game_info_pill() {
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.app_id = u32::MAX - 9;
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let mut frame = |time, events| {
+            let mut intent = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, false);
+                intent = draw_inner(&mut bp, ui, DetailDrawInput {
+                    view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::SteamDeck,
+                }, &model).1;
+            });
+            out.textures_delta.clear();
+            (flatten_clipped_shapes(&out.shapes), intent)
+        };
+        let (shapes, _) = frame(1.0, vec![]);
+        let texts: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+            Shape::Text(text) => Some(text),
+            _ => None,
+        }).collect();
+        let tab = texts.iter().find(|text| {
+            text.galley.text() == DetailTab::GameInfo.label().to_uppercase()
+        }).expect("Game Info tab label");
+        let marks: Vec<_> = texts.iter().filter(|text| {
+            text.galley.text() == icons::CHECK && (text.pos.y - tab.pos.y).abs() < 6.0
+        }).collect();
+        assert_eq!(marks.len(), 1, "exactly one compatibility mark on the tab strip");
+        let mark = marks[0];
+        assert!(mark.pos.x >= tab.pos.x + tab.galley.size().x);
+        assert!(texts.iter().all(|text| !text.galley.text().contains(t!("Deck Verified"))));
+        let click = mark.pos + mark.galley.size() * 0.5;
+        let button = |pressed| egui::Event::PointerButton {
+            pos: click, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(1.04, vec![egui::Event::PointerMoved(click), button(true)]).1, None);
+        assert_eq!(frame(1.09, vec![button(false)]).1, Some(GameDetailAction::SelectTab(DetailTab::GameInfo)));
+
+        let mut unknown = sample_game_model(DetailTab::Activity);
+        unknown.compat_badge = DetailCompatBadge::Unknown;
+        let (shapes, _) = run_detail_frame(&mut BigPicture::default(), &unknown, false, false, false, false);
+        assert!(shapes.iter().all(|shape| !matches!(shape,
+            Shape::Text(text) if text.galley.text() == icons::CHECK && (text.pos.y - tab.pos.y).abs() < 6.0
+        )));
     }
 
     #[test]

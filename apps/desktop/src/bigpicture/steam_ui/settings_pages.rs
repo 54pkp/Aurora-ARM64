@@ -12,30 +12,69 @@ pub(super) const THEME_CRUMB: &str = "subpage-breadcrumb";
 pub(super) const SKIN: &str = "appearance-interface-skin";
 pub(super) const DEFAULT_THEME: &str = "theme-default";
 
-/// Visual order only. Original section, rail ID, action and scroll storage do not
-/// depend on the position in this list. "In Game" is the existing OVERLAY category.
-pub(super) const STEAM_SECTION_ORDER: &[usize] = &[
-    host::GENERAL,
-    host::SYSTEM,
-    host::SECURITY,
-    host::INTERNET,
-    host::NOTIFICATIONS,
-    host::DISPLAY,
-    host::POWER,
-    host::AUDIO,
-    host::BLUETOOTH,
-    host::CONTROLLER,
-    host::KEYBOARD,
-    host::APPEARANCE,
-    host::DOWNLOADS,
-    host::STORAGE,
-    host::LIBRARY,
-    host::ACCOUNT,
-    host::OVERLAY,
+/// Official SteamOS catalog order. Keep unsupported entries explicit rather
+/// than routing them to unrelated live sections. Game Recording is Aurora's
+/// additional real page, not one of the 28 entries from the source snapshot.
+#[derive(Clone, Copy)]
+pub(crate) enum RailEntry {
+    Live(usize),
+    Unavailable(&'static str, &'static str),
+    Developer,
+}
+
+use RailEntry::{Developer, Live, Unavailable};
+
+const OFFICIAL: &[RailEntry] = &[
+    Live(host::GENERAL),
+    Live(host::SYSTEM),
+    Live(host::SECURITY),
+    Live(host::INTERNET),
+    Live(host::NOTIFICATIONS),
+    Live(host::DISPLAY),
+    Live(host::POWER),
+    Live(host::AUDIO),
+    Live(host::BLUETOOTH),
+    Live(host::CONTROLLER),
+    Live(host::KEYBOARD),
+    Live(host::APPEARANCE),
+    Unavailable("Friends & Chat", "好友与聊天"),
+    Live(host::DOWNLOADS),
+    Unavailable("Cloud", "云"),
+    Unavailable("Family", "家庭"),
+    Unavailable("Remote Play", "远程畅玩"),
+    Live(host::STORAGE),
+    Unavailable("Home", "主页"),
+    Live(host::LIBRARY),
+    Developer,
+    Live(host::ACCOUNT),
+    Live(host::OVERLAY),
     #[cfg(target_os = "linux")]
-    host::COMPATIBILITY,
-    host::GAME_RECORDING,
+    Live(host::COMPATIBILITY),
+    #[cfg(not(target_os = "linux"))]
+    Unavailable("Compatibility", "兼容性"),
+    Unavailable("Interface", "界面"),
+    Unavailable("Music", "音乐"),
+    Unavailable("Broadcast", "直播"),
+    Unavailable("Voice", "语音"),
 ];
+
+impl RailEntry {
+    pub(crate) fn section(self) -> Option<usize> {
+        if let Self::Live(index) = self { Some(index) } else { None }
+    }
+
+    pub(crate) fn unavailable_names(self) -> Option<(&'static str, &'static str)> {
+        if let Self::Unavailable(en, zh) = self { Some((en, zh)) } else { None }
+    }
+}
+
+pub(crate) fn rail_entries() -> impl Iterator<Item = RailEntry> {
+    OFFICIAL.iter().copied()
+        // The upstream Developer page only exists in developer mode. Aurora
+        // has no such Settings mode or route; do not expose a dummy target.
+        .filter(|entry| !matches!(entry, Developer))
+        .chain(std::iter::once(Live(host::GAME_RECORDING)))
+}
 
 fn row_key(row: &Row) -> Option<&str> {
     match row {
@@ -114,13 +153,21 @@ mod tests {
 
     #[test]
     fn official_visual_order_maps_to_each_unchanged_section_once() {
-        let mut by_section = STEAM_SECTION_ORDER.to_vec();
+        assert_eq!(OFFICIAL.len(), 28);
+        assert!(matches!(OFFICIAL[20], Developer));
+        let mut by_section: Vec<_> = rail_entries().filter_map(RailEntry::section).collect();
+        assert_eq!(&by_section[..3], &[host::GENERAL, host::SYSTEM, host::SECURITY]);
+        assert_eq!(by_section.last(), Some(&host::GAME_RECORDING));
         by_section.sort_unstable();
         assert_eq!(by_section, (0..host::sections().len()).collect::<Vec<_>>());
-        assert_eq!(
-            &STEAM_SECTION_ORDER[..3],
-            &[host::GENERAL, host::SYSTEM, host::SECURITY]
-        );
+        let gaps: Vec<_> = rail_entries().filter_map(RailEntry::unavailable_names)
+            .map(|(en, _)| en).collect();
+        assert_eq!(gaps, [
+            "Friends & Chat", "Cloud", "Family", "Remote Play", "Home",
+            #[cfg(not(target_os = "linux"))]
+            "Compatibility",
+            "Interface", "Music", "Broadcast", "Voice",
+        ]);
     }
 
     #[test]

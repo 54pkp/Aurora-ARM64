@@ -372,6 +372,41 @@ pub fn logo(app: AppId) -> String {
     custom_art(app, "logo").unwrap_or_else(|| art::logo(app))
 }
 
+pub(crate) fn choose_custom_art(ctx: &egui::Context, app: AppId, kind: &'static str) {
+    if app == 0 || custom_art_kind_id(kind).is_none() {
+        return;
+    }
+    let Some(src) = rfd::FileDialog::new()
+        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+        .pick_file()
+    else {
+        return;
+    };
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        if install_custom_art(&src, app, kind).is_ok() {
+            refresh_custom_art(&ctx, app, kind);
+        }
+    });
+}
+
+pub(crate) fn clear_custom_art(ctx: &egui::Context, app: AppId, kind: &'static str) {
+    if app == 0 || custom_art_kind_id(kind).is_none() {
+        return;
+    }
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        reset_custom_art(app, kind);
+        refresh_custom_art(&ctx, app, kind);
+    });
+}
+
+fn refresh_custom_art(ctx: &egui::Context, app: AppId, kind: &str) {
+    invalidate_custom_art(app, kind);
+    ctx.forget_all_images();
+    ctx.request_repaint();
+}
+
 /// A sync report measures usage before any uploads in that sync.
 fn cloud_usage_and_remaining(
     report: Option<&model::CloudReport>,
@@ -1552,28 +1587,11 @@ impl Library {
                         ui.add(egui::Label::new(w::text(body, 12.5, t.text_dim)).wrap());
                         ui.horizontal(|ui| {
                             if w::button(ui, t, Some(icons::IMAGE), t!("Change"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                if let Some(src) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]).pick_file() {
-                                    let ctx_clone = ui.ctx().clone();
-                                    let kind = kind.to_string();
-                                    std::thread::spawn(move || {
-                                        if install_custom_art(&src, app, &kind).is_ok() {
-                                            invalidate_custom_art(app, &kind);
-                                            ctx_clone.forget_all_images();
-                                            ctx_clone.request_repaint();
-                                        }
-                                    });
-                                }
+                                choose_custom_art(ui.ctx(), app, kind);
                             }
                             let has_custom = custom_art(app, kind).is_some();
                             if ui.add_enabled_ui(has_custom, |ui| w::button(ui, t, None, t!("Reset"), w::Kind::Ghost, w::Size::Sm)).inner.clicked() {
-                                let ctx_clone = ui.ctx().clone();
-                                let kind = kind.to_string();
-                                std::thread::spawn(move || {
-                                    reset_custom_art(app, &kind);
-                                    invalidate_custom_art(app, &kind);
-                                    ctx_clone.forget_all_images();
-                                    ctx_clone.request_repaint();
-                                });
+                                clear_custom_art(ui.ctx(), app, kind);
                             }
                         });
                     });

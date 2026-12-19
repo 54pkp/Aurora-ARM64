@@ -5,7 +5,7 @@ mod display;
 #[cfg(test)]
 mod tests;
 
-use super::{Act, BigPicture, CONTROLLER, Page, Row, controller_calibration_active, choice, step_act, step_index};
+use super::{Act, BigPicture, CONTROLLER, Page, Row, controller_calibration_active, choice, menu_step, step_act};
 use crate::bigpicture::{Playback, input::Press};
 use super::pad_details::{addressable, controller_label, is_sysfs};
 use client::pads::emulation::EmulatedDevice;
@@ -321,13 +321,13 @@ fn gyro_calibration_row(pad: &DetectedController, active_targets: Option<&[Strin
         value,
         idx == 0,
         idx + 1 >= GYRO_BEHAVIORS.len(),
-        step_act(|_, _, _, delta| {
+        menu_step(GYRO_BEHAVIORS.iter().copied().map(gyro_behavior_label), Some(idx), |_, _, _, change| {
             let mut st = gyro_ui_state().lock().unwrap_or_else(|e| e.into_inner());
             let cur = GYRO_BEHAVIORS
                 .iter()
                 .position(|b| *b == st.behavior)
                 .unwrap_or(0);
-            let next = step_index(GYRO_BEHAVIORS.len(), cur, delta, delta > 1);
+            let next = change.index(GYRO_BEHAVIORS.len(), cur);
             st.behavior = GYRO_BEHAVIORS[next];
             let mut cfg = client::controller_settings();
             cfg.calibration.gyro_enabled = st.behavior.is_enabled();

@@ -23,7 +23,7 @@ use i18n::t;
 use model::{AppId, SteamId, art};
 use ui::{icons, widgets as w};
 
-use super::super::focus::{Hit, Place};
+use super::super::focus::{Focus, Hit, Place};
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
@@ -91,7 +91,7 @@ impl HomeTab {
 
 // ---------- Read-Only Presentation View-Models ----------
 
-/// View-model for a single game capsule in the Home "Recently Played" carousel.
+/// View-model for a single game capsule in the Home "Recent Games" carousel.
 #[derive(Clone, Debug)]
 pub(crate) struct HomeCarouselCard {
     pub app_id: AppId,
@@ -102,6 +102,7 @@ pub(crate) struct HomeCarouselCard {
     pub installed: bool,
     pub running: bool,
     pub soundtrack: bool,
+    pub options_available: bool,
     pub friends_playing: usize,
 }
 
@@ -151,13 +152,41 @@ pub(crate) struct HomeModel {
 }
 
 impl HomeModel {
-    /// Resolve `home_manage` `Y`-shortcut target for the currently focused carousel card (skipping soundtracks).
-    pub(crate) fn focused_manage_target(&self, focused: Option<Id>) -> Option<(Id, AppId)> {
+    /// Options are for a live library game, not a soundtrack or a store-only card.
+    fn focused_options_target(&self, focused: Option<Id>) -> Option<(Id, AppId)> {
         let id = focused?;
         self.carousel
             .iter()
-            .find(|c| c.focus_id == id && !c.soundtrack && c.app_id != 0)
+            .find(|c| c.focus_id == id && c.options_available && !c.soundtrack && c.app_id != 0)
             .map(|c| (c.focus_id, c.app_id))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HomeFooter {
+    Carousel { options: bool },
+    LowerTabs,
+}
+
+/// Per-frame link between the real Home focus items and the single chrome footer.
+#[derive(Default)]
+pub(crate) struct HomeNavigation {
+    pub(crate) first_focus: Option<Id>,
+    lower_top: Option<f32>,
+    options: Option<(Id, AppId)>,
+}
+
+impl HomeNavigation {
+    pub(crate) fn footer(&self, focus: &Focus) -> HomeFooter {
+        if self.lower_top.is_some_and(|top| {
+            focus.focused().is_some_and(|(rect, place)| place == Place::Page && rect.center().y >= top)
+        }) {
+            HomeFooter::LowerTabs
+        } else {
+            HomeFooter::Carousel {
+                options: self.options.is_some_and(|(id, _)| focus.current == Some(id)),
+            }
+        }
     }
 }
 
@@ -165,6 +194,7 @@ impl HomeModel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HomeAction {
     OpenGame(AppId),
+    OpenOptions(AppId),
     OpenLibrary,
     SelectTab(HomeTab),
     OpenNews(AppId, usize),
@@ -199,7 +229,7 @@ pub(crate) struct HomeCarouselLayout {
     pub cards: Vec<HomeCarouselCardLayout>,
 }
 
-/// Compute exact SteamOS Home "Recently Played" carousel geometry (`sp.js @ 10435123`):
+/// Compute exact SteamOS Home "Recent Games" carousel geometry (`sp.js @ 10435123`):
 /// - Card `0`: strictly `460:215` (`featured_w = card_h * (460.0 / 215.0)`).
 /// - Cards `1..game_count`: strictly `2:3` (`portrait_w × card_h`).
 /// - Tail `GoToLibrary` card (`index == game_count`): strictly `2:3` (`portrait_w × card_h`).
@@ -339,6 +369,7 @@ struct HomeDrawInput {
     now: f64,
     lb: bool,
     rb: bool,
+    start: bool,
     glyph_family: GlyphFamily,
     reduced_motion: bool,
 }
@@ -366,6 +397,7 @@ pub(crate) fn draw(
             now: f.now,
             lb: f.lb,
             rb: f.rb,
+            start: f.start,
             glyph_family,
             reduced_motion,
         },
@@ -382,6 +414,11 @@ fn draw_inner(
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
     let top = input.top;
+    bp.steam_home_navigation = HomeNavigation {
+        first_focus: model.carousel.first().map(|c| c.focus_id)
+            .or_else(|| model.installed_ready.then(empty_go_to_library_id)),
+        ..Default::default()
+    };
 
     // 1. Dynamic scroll-fading transparent Top Bar (`0.0` at top -> `0.90` at `>= 140px * s`).
     bp.set_header_bg_opacity(home_header_bg_opacity(view.top() - top, s));
@@ -448,12 +485,12 @@ fn draw_inner(
     // 4. Recent Games Carousel (`460:215` first card, `2:3` rest, `12px` gap, `.FeaturedSeparator`, `GoToLibrary` tail).
     let carousel_scroll_x = bp.scroller("steam-home-carousel").pos;
 
-    // Crisp section heading ("Recently played").
+    // The Steam-only title leaves the Aurora "Recently played" heading alone.
     paint::line(
         ui.painter(),
         layout.header_rect.left_center(),
         Align2::LEFT_CENTER,
-        t!("Recently played"),
+        t!("Recent Games|home"),
         w::font_bold(20.0 * s),
         SpPalette::HIGH_EMPHASIS,
         layout.header_rect.width(),
@@ -740,6 +777,15 @@ fn draw_lower_tabs(
         action = panel_action;
     }
 
+    bp.steam_home_navigation.lower_top = Some(tab_bar_rect.top());
+    let options = model.focused_options_target(bp.focus.current).filter(|_| {
+        bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(clip).is_positive())
+    });
+    bp.steam_home_navigation.options = options;
+    if input.start && ui.is_enabled() && action.is_none() {
+        action = options.map(|(_, app_id)| HomeAction::OpenOptions(app_id));
+    }
+
     let total_height = (panel_top + panel_h - top + 36.0 * s).max(view.height());
     (total_height, action)
 }
@@ -995,6 +1041,10 @@ fn paint_focused_carousel_label(
     }
 }
 
+fn empty_go_to_library_id() -> Id {
+    Id::unique("bp-steam-home-empty-go-library")
+}
+
 fn paint_empty_state(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -1051,7 +1101,7 @@ fn paint_empty_state(
     let btn_w = (paint::text_width(p, label, btn_font.clone()) + 52.0 * s).max(180.0 * s);
     let btn_h = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
     let btn_rect = Rect::from_center_size(pos2(cx, y + 148.0 * s), vec2(btn_w, btn_h));
-    let btn_id = Id::unique("bp-steam-home-empty-go-library");
+    let btn_id = empty_go_to_library_id();
     bp.preferred = Some(btn_id);
     let hit = bp
         .focus
@@ -1567,6 +1617,7 @@ mod tests {
                     installed: true,
                     running: true,
                     soundtrack: false,
+                    options_available: true,
                     friends_playing: 2,
                 },
                 HomeCarouselCard {
@@ -1577,6 +1628,7 @@ mod tests {
                     installed: true,
                     running: false,
                     soundtrack: false,
+                    options_available: true,
                     friends_playing: 0,
                 },
                 HomeCarouselCard {
@@ -1587,6 +1639,7 @@ mod tests {
                     installed: true,
                     running: false,
                     soundtrack: true,
+                    options_available: false,
                     friends_playing: 0,
                 },
             ],
@@ -1717,15 +1770,15 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
 
-        // Verify `focused_manage_target` returns game targets and skips soundtracks.
+        // Options target only genuine game cards, not soundtracks.
         assert_eq!(
-            model.focused_manage_target(Some(model.carousel[0].focus_id)),
+            model.focused_options_target(Some(model.carousel[0].focus_id)),
             Some((model.carousel[0].focus_id, model.carousel[0].app_id))
         );
         assert_eq!(
-            model.focused_manage_target(Some(model.carousel[2].focus_id)),
+            model.focused_options_target(Some(model.carousel[2].focus_id)),
             None,
-            "soundtracks must never be manage targets"
+            "soundtracks must not expose game Options"
         );
 
         // Verify both when card 0 (460:215 featured) is focused and when card 1 (2:3 portrait) is focused.
@@ -1762,6 +1815,7 @@ mod tests {
                             now: 1.0,
                             lb: false,
                             rb: false,
+                            start: false,
                             glyph_family: GlyphFamily::SteamDeck,
                             reduced_motion: true,
                         },
@@ -2103,6 +2157,7 @@ mod tests {
                         now,
                         lb: false,
                         rb: false,
+                        start: false,
                         glyph_family: GlyphFamily::SteamDeck,
                         reduced_motion,
                     },
@@ -2283,7 +2338,7 @@ mod tests {
                         bp.focus.begin(ui, None, true);
                         (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
                             view: screen, top: 40.0, scale: 1.0, now: 0.0,
-                            lb: false, rb: false, glyph_family: GlyphFamily::SteamDeck, reduced_motion: true,
+                            lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck, reduced_motion: true,
                         }, &model);
                     },
                 );
@@ -2291,6 +2346,89 @@ mod tests {
                 assert_eq!(action, Some(expected), "carousel empty={empty}, tab={tab:?}");
             }
         }
+    }
+
+    #[test]
+    fn steam_home_painter_calibrates_carousel_and_shares_options_and_lower_focus() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::AuroraDefault);
+        assert_eq!(bp.launcher_page_scale(1.8), 1.8, "Aurora's Home scale is unchanged");
+        assert!(!bp.consume_steam_home_back());
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.switch_tab(super::super::super::Tab::Library, 1.0, true);
+        assert_eq!(bp.launcher_page_scale(1.8), 1.8, "other Steam pages are unchanged");
+        bp.switch_tab(super::super::super::Tab::Home, 2.0, true);
+        let s = bp.launcher_page_scale(1.8);
+        assert!((s - 1.5).abs() < 0.001);
+        let top_h = super::super::chrome::header_height(screen, s);
+        let footer_h = super::super::chrome::footer_height(screen, s);
+        assert!((footer_h - 60.0).abs() < 0.01);
+        let view = Rect::from_min_max(pos2(0.0, top_h), pos2(screen.right(), screen.bottom() - footer_h));
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let game = &model.carousel[1];
+        let soundtrack = &model.carousel[2];
+        let news = &model.news[0];
+        let lower_card = Id::unique(("bp-news", news.app_id, news.post_index));
+        let lower_tab = HomeTab::WhatsNew.id();
+
+        for (id, confirm, want_action, want_footer) in [
+            (game.focus_id, false, Some(HomeAction::OpenOptions(game.app_id)), HomeFooter::Carousel { options: true }),
+            (game.focus_id, true, Some(HomeAction::OpenGame(game.app_id)), HomeFooter::Carousel { options: true }),
+            (soundtrack.focus_id, false, None, HomeFooter::Carousel { options: false }),
+            (go_to_library_id(), false, None, HomeFooter::Carousel { options: false }),
+            (lower_tab, false, None, HomeFooter::LowerTabs),
+            (lower_card, false, None, HomeFooter::LowerTabs),
+        ] {
+            let mut action = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.current = Some(id);
+                    bp.focus.begin(ui, None, confirm);
+                    (_, action) = draw_inner(
+                        &mut bp, ui,
+                        HomeDrawInput {
+                            view, top: view.top(), scale: s, now: 3.0,
+                            lb: false, rb: false, start: true,
+                            glyph_family: GlyphFamily::SteamDeck, reduced_motion: true,
+                        },
+                        &model,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(action, want_action, "focus {id:?}");
+            assert_eq!(bp.steam_home_navigation.footer(&bp.focus), want_footer);
+            let painted = flatten_clipped_shapes(&out.shapes);
+            assert!(painted.iter().any(|shape| matches!(shape, Shape::Text(text)
+                if text.galley.job.text == t!("Recent Games|home"))));
+            assert!(!painted.iter().any(|shape| matches!(shape, Shape::Text(text)
+                if text.galley.job.text == t!("Recently played"))));
+            let portrait = ctx.read_response(game.focus_id).expect("portrait item").rect;
+            let following = ctx.read_response(soundtrack.focus_id).expect("next portrait item").rect;
+            assert!((portrait.width() - 258.0).abs() < 0.01);
+            assert!((portrait.height() - 387.0).abs() < 0.01);
+            assert!((following.left() - portrait.right() - 18.0).abs() < 0.01);
+        }
+
+        bp.scroller("page").pos = 160.0;
+        bp.scroller("page").target = 160.0;
+        bp.scroller("steam-home-carousel").pos = 200.0;
+        bp.scroller("steam-home-carousel").target = 200.0;
+        assert!(bp.consume_steam_home_back());
+        assert_eq!(bp.scroller("page").pos, 0.0);
+        assert_eq!(bp.scroller("page").target, 0.0);
+        assert_eq!(bp.scroller("steam-home-carousel").pos, 0.0);
+        assert_eq!(bp.scroller("steam-home-carousel").target, 0.0);
+        assert_eq!(bp.focus.current, Some(model.carousel[0].focus_id));
+        assert!(bp.menu.is_none(), "Back from Home must not open the Guide menu");
     }
 
     #[test]
@@ -2339,6 +2477,7 @@ mod tests {
                         now: 1.0,
                         lb: false,
                         rb: true,
+                        start: false,
                         glyph_family: GlyphFamily::SteamDeck,
                         reduced_motion: true,
                     },
@@ -2369,6 +2508,7 @@ mod tests {
                         now: 2.0,
                         lb: true,
                         rb: false,
+                        start: false,
                         glyph_family: GlyphFamily::SteamDeck,
                         reduced_motion: true,
                     },
@@ -2472,6 +2612,7 @@ mod tests {
                                     now,
                                     lb: false,
                                     rb: false,
+                                    start: false,
                                     glyph_family: GlyphFamily::SteamDeck,
                                     reduced_motion: true,
                                 },

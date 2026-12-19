@@ -25,6 +25,7 @@ use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::{BigPicture, Frame, Page, Tab, nav_sound, quick_access, screens};
 use super::glyphs::{self, GlyphStyle, SteamGlyph};
+use super::home::HomeFooter;
 use super::primitives;
 
 // ---------- Canonical Focus IDs (SSoT — shared by `mod.rs::is_bar_id` and `AuroraDefault`) ----------
@@ -270,6 +271,88 @@ pub(crate) fn compute_top_bar_layout(
 #[inline]
 fn tabular_status_font(scale: f32) -> FontId {
     FontId::new(SpTypography::HEADER_STATUS * scale, FontFamily::Monospace)
+}
+
+#[derive(Clone)]
+struct DetailBackdrop {
+    app_id: model::AppId,
+    pass: u64,
+    hero_rect: Rect,
+    url: String,
+}
+
+fn detail_backdrop_id() -> Id {
+    Id::unique("steam-game-detail-backdrop")
+}
+
+pub(super) fn remember_detail_backdrop(
+    ui: &Ui,
+    app_id: model::AppId,
+    hero_rect: Rect,
+    url: Option<String>,
+) {
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx().data_mut(|data| {
+        if let Some(url) = url {
+            data.insert_temp(detail_backdrop_id(), DetailBackdrop { app_id, pass, hero_rect, url });
+        } else {
+            data.remove::<DetailBackdrop>(detail_backdrop_id());
+        }
+    });
+}
+
+/// Reuse the Hero cover transform and sample only the region underneath the header.
+fn detail_blur_shape(
+    texture: egui::load::SizedTexture,
+    hero: Rect,
+    bar: Rect,
+    opacity: f32,
+) -> Option<egui::Shape> {
+    let part = hero.intersect(bar);
+    if !primitives::rect_is_finite(hero) || !primitives::rect_is_finite(bar)
+        || !part.is_positive() || !opacity.is_finite() || opacity <= 0.001
+        || !texture.size.x.is_finite() || !texture.size.y.is_finite()
+        || texture.size.x <= 0.0 || texture.size.y <= 0.0
+    {
+        return None;
+    }
+    let scale = (hero.width() / texture.size.x).max(hero.height() / texture.size.y);
+    let cover = Rect::from_center_size(hero.center(), texture.size * scale);
+    let uv = |p: Pos2| pos2(
+        (p.x - cover.left()) / cover.width(),
+        (p.y - cover.top()) / cover.height(),
+    );
+    Some(egui::Shape::image(
+        texture.id,
+        part,
+        Rect::from_min_max(uv(part.min), uv(part.max)),
+        Color32::WHITE.gamma_multiply(opacity.clamp(0.0, 1.0)),
+    ))
+}
+
+fn paint_detail_blur(ui: &Ui, bar: Rect, app_id: model::AppId, opacity: f32) {
+    let data = ui.ctx().data(|d| d.get_temp::<DetailBackdrop>(detail_backdrop_id()));
+    let Some(data) = data.filter(|d| d.app_id == app_id && d.pass == ui.ctx().cumulative_pass_nr())
+    else {
+        return;
+    };
+    if !data.hero_rect.intersect(bar).is_positive() || opacity <= 0.001 {
+        return;
+    }
+    let px = (data.hero_rect.size() * ui.ctx().pixels_per_point() * 0.5).max(vec2(16.0, 16.0));
+    let mut uri = w::sized_url(&data.url, px, false);
+    if uri == data.url {
+        // The sized decoder cannot blur local artwork; keep the normal scrim.
+        return;
+    }
+    uri.push_str(w::BLUR_SUFFIX);
+    if let Ok(egui::load::TexturePoll::Ready { texture }) = ui.ctx().try_load_texture(
+        &uri,
+        egui::TextureOptions::LINEAR,
+        egui::load::SizeHint::default(),
+    ) && let Some(shape) = detail_blur_shape(texture, data.hero_rect, bar, opacity) {
+        ui.painter().add(shape);
+    }
 }
 
 /// Pure painter for the SteamOS `40px` Top Bar.
@@ -700,10 +783,32 @@ fn steam_page_footer_prompts(
     drawer_open: bool,
     modal_open: bool,
     shortcut_picker_open: bool,
-    x_hint: Option<String>,
-    y_hint: Option<String>,
+    (x_hint, y_hint): (Option<String>, Option<String>),
     back_label: &str,
+    home: Option<HomeFooter>,
 ) -> Vec<(Press, String)> {
+    if !drawer_open && !modal_open && matches!(page, Page::Tab(Tab::Home))
+        && let Some(home) = home
+    {
+        let mut hints = vec![(Press::Guide, t!("Menu").into())];
+        match home {
+            HomeFooter::Carousel { options } => {
+                if options {
+                    hints.push((Press::Start, t!("Options").into()));
+                }
+                hints.push((Press::A, t!("Select").into()));
+                hints.push((Press::QuickAccess, t!("Quick Access").into()));
+            }
+            HomeFooter::LowerTabs => {
+                // Separate hit rects for each shoulder, a single label for the pair.
+                hints.push((Press::Lb, String::new()));
+                hints.push((Press::Rb, t!("Switch tabs|home").into()));
+                hints.push((Press::A, t!("Select").into()));
+                hints.push((Press::B, t!("Back to top").into()));
+            }
+        }
+        return hints;
+    }
     let mut hints: Vec<(Press, String)> = Vec::with_capacity(7);
     let is_properties = matches!(page, Page::GameManage(_));
     let show_system_left =
@@ -926,6 +1031,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         skip_avatar_fill: true,
     };
 
+    if !state.opaque && let Page::Game(app_id) = bp.page() {
+        paint_detail_blur(ui, paint_layout.bar_rect, app_id, state.bg_opacity);
+    }
     let p = ui.painter().clone();
     paint_top_bar_chrome(&p, &paint_layout, &state, s);
 
@@ -1101,9 +1209,9 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         drawer_open,
         modal_open,
         bp.shortcut_picker.is_some(),
-        screens::x_hint(bp),
-        screens::y_hint(bp),
+        (screens::x_hint(bp), screens::y_hint(bp)),
         back,
+        bp.is_steam_home_page().then(|| bp.steam_home_navigation.footer(&bp.focus)),
     );
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut hints = hints;
@@ -1238,6 +1346,41 @@ pub(crate) fn draw_footer_items(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scrolled_detail_frost_draws_only_the_intersected_hero_with_cover_uvs() {
+        let ctx = egui::Context::default();
+        let bar = Rect::from_min_max(pos2(80.0, 0.0), pos2(880.0, 40.0));
+        let hero = Rect::from_min_max(pos2(80.0, -100.0), pos2(880.0, 300.0));
+        let mut texture_id = None;
+        let mut keep_texture = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let handle = ui.ctx().load_texture(
+                "offline-detail-hero-fixture",
+                egui::ColorImage::filled([4, 3], Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            );
+            let texture = egui::load::SizedTexture { id: handle.id(), size: vec2(4.0, 3.0) };
+            texture_id = Some(handle.id());
+            keep_texture = Some(handle);
+            assert!(detail_blur_shape(texture, hero, bar, 0.0).is_none());
+            assert!(detail_blur_shape(texture, hero.translate(vec2(0.0, -320.0)), bar, 1.0).is_none());
+            ui.painter().add(detail_blur_shape(texture, hero, bar, 0.5).expect("blur mesh"));
+        });
+        out.textures_delta.clear();
+        let mesh = out.shapes.iter().find_map(|item| match &item.shape {
+            egui::Shape::Mesh(mesh) if Some(mesh.texture_id) == texture_id => Some(mesh),
+            _ => None,
+        }).expect("header painter did not emit a textured mesh");
+        assert_eq!(mesh.vertices.len(), 4);
+        for v in &mesh.vertices {
+            assert!(bar.contains(v.pos));
+            assert!((v.uv.x - (v.pos.x - 80.0) / 800.0).abs() < 1e-4);
+            assert!((v.uv.y - (v.pos.y + 200.0) / 600.0).abs() < 1e-4);
+            assert!(v.color.a() < 255);
+        }
+        assert!(keep_texture.is_some());
+    }
+
     use super::*;
 
     fn collect_shapes<'a>(clipped: &'a [egui::epaint::ClippedShape]) -> Vec<&'a egui::Shape> {
@@ -1532,12 +1675,69 @@ mod tests {
     }
 
     #[test]
+    fn steam_home_footer_paints_separate_carousel_and_lower_tab_prompts() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = 1.5;
+        let bar = Rect::from_min_max(pos2(0.0, 1020.0), screen.max);
+        let mut bp = BigPicture::default();
+        let home = Page::Tab(Tab::Home);
+        for (region, want_presses, click) in [
+            (HomeFooter::Carousel { options: true }, vec![Press::Guide, Press::Start, Press::A, Press::QuickAccess], Press::Start),
+            (HomeFooter::LowerTabs, vec![Press::Guide, Press::Lb, Press::Rb, Press::A, Press::B], Press::B),
+        ] {
+            let hints = steam_page_footer_prompts(
+                &home, false, false, false, (None, Some(t!("Manage").into())), t!("Back"), Some(region),
+            );
+            assert_eq!(hints.iter().map(|(press, _)| *press).collect::<Vec<_>>(), want_presses);
+            let mut frame = |events| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
+                    |ui| draw_footer_items(&mut bp, ui, s, screen, true, 1.0, &hints),
+                );
+                out.textures_delta.clear();
+                out
+            };
+            let out = frame(vec![]);
+            let shapes = collect_shapes(&out.shapes);
+            for forbidden in [t!("Manage"), t!("Back")] {
+                // Back to top is a separate, working action and not a generic Back hint.
+                let label = forbidden.to_uppercase();
+                assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+                    if text.galley.job.text == label)));
+            }
+            for (_, hint) in hints.iter().filter(|(_, label)| !label.is_empty()) {
+                let label = hint.to_uppercase();
+                assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+                    if text.galley.job.text == label
+                        && bar.contains(text.visual_bounding_rect().center()))), "{hint}");
+            }
+            let (index, (_, label)) = hints.iter().enumerate().find(|(_, (press, _))| *press == click).unwrap();
+            let id = Id::unique(("bp-steam-footer", index, label));
+            let pos = ctx.read_response(id).expect("painted footer prompt hit target").rect.center();
+            assert!(bar.contains(pos));
+            let pointer = |pressed| vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = frame(pointer(true));
+            let _ = frame(pointer(false));
+            assert_eq!(bp.pointer_hint.take(), Some(click));
+        }
+        assert_eq!(SteamGlyph::from_press(Press::Start, GlyphFamily::SteamDeck), SteamGlyph::Menu);
+    }
+
+    #[test]
     fn steam_keyboard_footer_menu_shows_the_real_home_shortcut() {
         let ctx = egui::Context::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let hints = steam_page_footer_prompts(
-            &Page::Tab(Tab::Home), false, false, false, None, None, "Back",
+            &Page::Tab(Tab::Home), false, false, false, (None, None), "Back",
+            Some(HomeFooter::Carousel { options: true }),
         );
         let keyboard = egui::Event::Key {
             key: egui::Key::Home,
@@ -1726,9 +1926,9 @@ mod tests {
             false,
             false,
             false,
-            None,
-            None,
+            (None, None),
             "Back",
+            None,
         );
         let lib_presses: Vec<Press> = lib.iter().map(|(p, _)| *p).collect();
         assert_eq!(
@@ -1753,9 +1953,9 @@ mod tests {
             false,
             false,
             false,
-            Some("Favorite".into()),
-            Some("Manage".into()),
+            (Some("Favorite".into()), Some("Manage".into())),
             "Back",
+            None,
         );
         let detail_presses: Vec<Press> = detail.iter().map(|(p, _)| *p).collect();
         assert_eq!(
@@ -1770,9 +1970,9 @@ mod tests {
             false,
             false,
             false,
-            None,
-            None,
+            (None, None),
             "Back",
+            None,
         );
         let props_presses: Vec<Press> = props.iter().map(|(p, _)| *p).collect();
         assert_eq!(props_presses, vec![Press::A, Press::B]);

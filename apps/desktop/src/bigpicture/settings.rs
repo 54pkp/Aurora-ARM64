@@ -10,7 +10,7 @@ mod pad_test;
 pub(super) use pad_test::input_test;
 
 use super::color_pass;
-use super::focus::{Dir, Place};
+use super::focus::{Dir, Focus, Hit, Place};
 #[path = "steam_ui/settings.rs"]
 mod steam_theme_nav;
 #[path = "steam_ui/settings_skin_dropdown.rs"]
@@ -43,7 +43,7 @@ use super::{BigPicture, ButtonHintMode, Frame, Page, paint};
 use crate::builtin::downloads::{DownloadSettings, Downloads};
 use crate::builtin::settings::{AppFlags, FpsCorner};
 use client::Command;
-use egui::{Align2, Color32, CornerRadius, Id, Rect, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Painter, Rect, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
 use model::PersonaState;
@@ -459,6 +459,7 @@ pub struct SettingsState {
     skin_dropdown: skin_dropdown::SkinDropdown,
     osk_position_dropdown: osk_position_dropdown::PositionDropdown,
     osk_theme_dropdown: osk_position_dropdown::ThemeDropdown,
+    listed_dropdown: ListedDropdown,
     network_details: network_details::Navigation,
     network_transition_focus: Option<(Id, Option<usize>)>,
     storage_detail_parent: Option<StorageDetailParent>,
@@ -655,6 +656,7 @@ impl SettingsState {
         self.skin_dropdown.clear();
         self.osk_position_dropdown.clear();
         self.osk_theme_dropdown.clear();
+        self.listed_dropdown = ListedDropdown::default();
         self.network_details.clear();
         self.network_transition_focus = None;
         self.storage_detail_parent = None;
@@ -991,14 +993,74 @@ enum Act {
     EnterStorageDetails(storage_details::ReadOnlyLibrarySelection),
     ManageStorageApp(model::AppId),
 }
-type StepAct = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context, i32)>;
+type ChoiceEffect = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context, ChoiceChange)>;
+
+#[derive(Clone, Copy)]
+enum ChoiceChange {
+    Step(i32),
+    Pick(usize),
+}
+
+impl ChoiceChange {
+    fn index(self, len: usize, current: usize) -> usize {
+        match self {
+            Self::Step(delta) => step_index(len, current, delta, delta > 1),
+            Self::Pick(i) if i < len => i,
+            Self::Pick(_) => current,
+        }
+    }
+
+    fn item<T: Copy + PartialEq>(self, options: &[T], current: T) -> T {
+        let index = options.iter().position(|value| *value == current).unwrap_or(0);
+        options.get(self.index(options.len(), index)).copied().unwrap_or(current)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChoiceOptions {
+    // Stable values separate from visible text (e.g. two audio devices
+    // with the same display name still have different identities).
+    entries: Vec<(String, String)>,
+    selected: Option<usize>,
+}
+
+struct StepAct {
+    menu: Option<ChoiceOptions>,
+    run: ChoiceEffect,
+}
 
 fn act(f: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context) + 'static) -> Act {
     Act::Effect(Box::new(f))
 }
 
 fn step_act(f: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, i32) + 'static) -> StepAct {
-    Box::new(f)
+    StepAct {
+        menu: None,
+        run: Box::new(move |bp, frame, ctx, change| {
+            if let ChoiceChange::Step(delta) = change {
+                f(bp, frame, ctx, delta);
+            }
+        }),
+    }
+}
+
+fn menu_step<S: Into<String>>(
+    labels: impl IntoIterator<Item = S>, selected: Option<usize>,
+    run: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, ChoiceChange) + 'static,
+) -> StepAct {
+    keyed_menu_step(labels.into_iter().enumerate().map(|(i, label)| (i.to_string(), label.into())), selected, run)
+}
+
+fn keyed_menu_step(
+    entries: impl IntoIterator<Item = (String, String)>, selected: Option<usize>,
+    run: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, ChoiceChange) + 'static,
+) -> StepAct {
+    let entries: Vec<_> = entries.into_iter().collect();
+    let menu = (!entries.is_empty()).then(|| ChoiceOptions {
+        selected: selected.filter(|i| *i < entries.len()),
+        entries,
+    });
+    StepAct { menu, run: Box::new(run) }
 }
 
 enum Row {
@@ -2405,7 +2467,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             } else {
                 regions.iter().find(|(id, _)| *id == s.region).map(|(_, n)| n.clone()).unwrap_or_else(|| s.region.clone())
             };
-            let mut ids: Vec<String> = std::iter::once("auto".to_string()).chain(regions.into_iter().map(|(id, _)| id)).collect();
+            let mut ids: Vec<String> = std::iter::once("auto".to_string()).chain(regions.iter().map(|(id, _)| id.clone())).collect();
             // Keep a saved region reachable while the result list is empty or has changed.
             if client::STANDALONE_ARM && !ids.contains(&s.region) {
                 ids.insert(1, s.region.clone());
@@ -2445,8 +2507,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     region,
                     at == 0,
                     at + 1 >= count,
-                    step_act(move |_, f, _, delta| {
-                        let next_idx = step_index(count, at, delta, delta > 1);
+                    keyed_menu_step(ids.iter().map(|id| {
+                            let label = if id == "auto" { t!("Automatic (recommended)").to_owned() }
+                                else { regions.iter().find(|(key, _)| key == id).map(|(_, name)| name.clone()).unwrap_or_else(|| id.clone()) };
+                            (id.clone(), label)
+                        }).collect::<Vec<_>>(), ids.iter().position(|id| id == &s.region), move |_, f, _, change| {
+                        let next_idx = change.index(count, at);
                         let chosen = ids[next_idx].clone();
                         with_downloads(f, |d, cx| {
                             let mut st = d.tv_settings();
@@ -2472,12 +2538,17 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     shown,
                     if client::STANDALONE_ARM { s.limit_kbps <= speeds[0] } else { speed_idx == 0 },
                     if client::STANDALONE_ARM { s.limit_kbps >= speeds[speeds.len() - 1] } else { speed_idx + 1 >= speeds.len() },
-                    step_act(move |_, f, _, delta| {
+                    menu_step(speeds.iter().map(|&speed| if client::STANDALONE_ARM {
+                        format!("{speed} KiB/s")
+                    } else { format!("{:.1} MB/s", speed as f32 / 1000.0) }),
+                    speeds.iter().position(|speed| *speed == s.limit_kbps), move |_, f, _, change| {
                         with_downloads(f, |d, cx| {
                             let mut st = d.tv_settings();
-                            st.limit_kbps = if client::STANDALONE_ARM {
-                                download_step(speeds, st.limit_kbps, delta)
-                            } else { step_in(speeds, st.limit_kbps, delta) };
+                            st.limit_kbps = match change {
+                                ChoiceChange::Pick(i) => speeds[i],
+                                ChoiceChange::Step(delta) if client::STANDALONE_ARM => download_step(speeds, st.limit_kbps, delta),
+                                ChoiceChange::Step(delta) => step_in(speeds, st.limit_kbps, delta),
+                            };
                             d.tv_apply(cx, st);
                         });
                     }),
@@ -2500,10 +2571,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     hour(s.schedule_from),
                     s.schedule_from == 0,
                     s.schedule_from == 23,
-                    step_act(|_, f, _, delta| {
+                    menu_step((0u8..24).map(hour), Some(s.schedule_from as usize), |_, f, _, change| {
                         with_downloads(f, |d, cx| {
                             let mut st = d.tv_settings();
-                            st.schedule_from = step_index(24, st.schedule_from as usize, delta, delta > 1) as u8;
+                            st.schedule_from = change.index(24, st.schedule_from as usize) as u8;
                             d.tv_apply(cx, st);
                         });
                     }),
@@ -2515,10 +2586,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     hour(s.schedule_to),
                     s.schedule_to == 0,
                     s.schedule_to == 23,
-                    step_act(|_, f, _, delta| {
+                    menu_step((0u8..24).map(hour), Some(s.schedule_to as usize), |_, f, _, change| {
                         with_downloads(f, |d, cx| {
                             let mut st = d.tv_settings();
-                            st.schedule_to = step_index(24, st.schedule_to as usize, delta, delta > 1) as u8;
+                            st.schedule_to = change.index(24, st.schedule_to as usize) as u8;
                             d.tv_apply(cx, st);
                         });
                     }),
@@ -2532,12 +2603,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 s.connections.to_string(),
                 if client::STANDALONE_ARM { s.connections <= CONNECTIONS[0] } else { conn_idx == 0 },
                 if client::STANDALONE_ARM { s.connections >= CONNECTIONS[CONNECTIONS.len() - 1] } else { conn_idx + 1 >= CONNECTIONS.len() },
-                step_act(|_, f, _, delta| {
+                menu_step(CONNECTIONS.map(|count| count.to_string()), CONNECTIONS.iter().position(|count| *count == s.connections), |_, f, _, change| {
                     with_downloads(f, |d, cx| {
                         let mut st = d.tv_settings();
-                        st.connections = if client::STANDALONE_ARM {
-                            download_step(&CONNECTIONS, st.connections, delta)
-                        } else { step_in(&CONNECTIONS, st.connections, delta) };
+                        st.connections = match change {
+                            ChoiceChange::Pick(i) => CONNECTIONS[i],
+                            ChoiceChange::Step(delta) if client::STANDALONE_ARM => download_step(&CONNECTIONS, st.connections, delta),
+                            ChoiceChange::Step(delta) => step_in(&CONNECTIONS, st.connections, delta),
+                        };
                         d.tv_apply(cx, st);
                     });
                 }),
@@ -2687,8 +2760,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         cur_label,
                         cur_def == 0,
                         cur_def + 1 >= count,
-                        step_act(move |bp, _, _, delta| {
-                            let next = step_index(lib_paths.len(), cur_def, delta, delta > 1);
+                        menu_step(lib_paths.iter().cloned().collect::<Vec<_>>(), Some(cur_def), move |bp, _, _, change| {
+                            let next = change.index(lib_paths.len(), cur_def);
                             bp.settings.storage_prefs.default_library_path =
                                 Some(lib_paths[next].clone());
                             save_storage_prefs_to_disk(&bp.settings.storage_prefs);
@@ -2888,9 +2961,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     library_name(v as u8).to_string(),
                     v == 0,
                     v == 2,
-                    step_act(|bp, f, _, delta| {
+                    menu_step((0u8..3).map(library_name), Some(v), |bp, f, _, change| {
                         let cur = f.app.prefs.bigpicture_library.min(2) as usize;
-                        let next = step_index(3, cur, delta, delta > 1) as u8;
+                        let next = change.index(3, cur) as u8;
                         f.app.prefs.bigpicture_library = next;
                         bp.installed_only = None;
                     }),
@@ -2992,10 +3065,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     corner_label.to_string(),
                     corner_idx == 0,
                     corner_idx + 1 >= TOAST_CORNERS.len(),
-                    step_act(|bp, _, _, delta| {
+                    menu_step([t!("Bottom right"), t!("Top right"), t!("Bottom left")], Some(corner_idx), |bp, _, _, change| {
                         let cur = bp.settings.notif_policy.corner;
                         let idx = TOAST_CORNERS.iter().position(|c| *c == cur).unwrap_or(0);
-                        let next = TOAST_CORNERS[step_index(TOAST_CORNERS.len(), idx, delta, delta > 1)];
+                        let next = TOAST_CORNERS[change.index(TOAST_CORNERS.len(), idx)];
                         bp.settings.notif_policy.corner = next;
                         save_notif_policy_to_disk(&bp.settings.notif_policy);
                     }),
@@ -3099,8 +3172,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     hints.label().into(),
                     hints == ButtonHintMode::Auto,
                     hints == ButtonHintMode::Keyboard,
-                    step_act(|_, f, _, delta| {
-                        f.app.prefs.bigpicture_hints = step_button_hints(f.app.prefs.bigpicture_hints, delta);
+                    menu_step(ButtonHintMode::ALL.map(ButtonHintMode::label), ButtonHintMode::ALL.iter().position(|m| *m == hints), |_, f, _, change| {
+                        f.app.prefs.bigpicture_hints = match change {
+                            ChoiceChange::Step(delta) => step_button_hints(f.app.prefs.bigpicture_hints, delta),
+                            ChoiceChange::Pick(i) => ButtonHintMode::ALL[i],
+                        };
                     }),
                 ),
                 toggle(
@@ -3117,9 +3193,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     speed_name(repeat).to_string(),
                     repeat == 0,
                     repeat == 2,
-                    step_act(|_, f, _, delta| {
+                    menu_step((0u8..3).map(speed_name), Some(repeat as usize), |_, f, _, change| {
                         let cur = f.app.prefs.bigpicture_repeat.min(2) as usize;
-                        f.app.prefs.bigpicture_repeat = step_index(3, cur, delta, delta > 1) as u8;
+                        f.app.prefs.bigpicture_repeat = change.index(3, cur) as u8;
                     }),
                 ),
                 choice(
@@ -3129,9 +3205,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     level_name(stick).to_string(),
                     stick == 0,
                     stick == 2,
-                    step_act(|_, f, _, delta| {
+                    menu_step((0u8..3).map(level_name), Some(stick as usize), |_, f, _, change| {
                         let cur = f.app.prefs.bigpicture_stick.min(2) as usize;
-                        f.app.prefs.bigpicture_stick = step_index(3, cur, delta, delta > 1) as u8;
+                        f.app.prefs.bigpicture_stick = change.index(3, cur) as u8;
                     }),
                 ),
                 controller_toggle("ctrl-fam-xbox", t!("Enable Steam Input for Xbox controllers"), cfg.families.xbox, |c| &mut c.families.xbox),
@@ -3198,11 +3274,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     global_target.label_localized(is_zh_cn()).to_string(),
                     target_idx == 0,
                     target_idx + 1 >= targets.len(),
-                    step_act(|_, _, _, delta| {
+                    menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(target_idx), |_, _, _, change| {
                         let cur = game_input::effective_global_target();
                         let targets = client::pads::emulation::EmulatedDevice::ARMADA_IP_TARGETS;
                         let idx = targets.iter().position(|d| *d == cur).unwrap_or(0);
-                        let next = targets[step_index(targets.len(), idx, delta, delta > 1)];
+                        let next = targets[change.index(targets.len(), idx)];
                         game_input::set_global_target(next);
                     }),
                 ));
@@ -3218,14 +3294,17 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     game_input::face_layout_label(face_layout).to_string(),
                     !is_nintendo,
                     is_nintendo,
-                    step_act(|_, _, _, delta| {
+                    menu_step([
+                        game_input::face_layout_label(client::pads::emulation::FaceButtonLayout::XboxABXY),
+                        game_input::face_layout_label(client::pads::emulation::FaceButtonLayout::NintendoABXY),
+                    ], Some(is_nintendo as usize), |_, _, _, change| {
                         let cur = game_input::global_face_layout();
                         let layouts = [
                             client::pads::emulation::FaceButtonLayout::XboxABXY,
                             client::pads::emulation::FaceButtonLayout::NintendoABXY,
                         ];
                         let idx = layouts.iter().position(|l| *l == cur).unwrap_or(0);
-                        let next = layouts[step_index(layouts.len(), idx, delta, delta > 1)];
+                        let next = layouts[change.index(layouts.len(), idx)];
                         game_input::set_global_face_layout(next);
                     }),
                 ));
@@ -3297,10 +3376,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     corner.to_string(),
                     corner_idx == 0,
                     corner_idx + 1 >= CORNERS.len(),
-                    step_act(|_, f, _, delta| {
+                    menu_step([t!("Off"), t!("Top left"), t!("Top right"), t!("Bottom left"), t!("Bottom right")], Some(corner_idx), |_, f, _, change| {
                         let flags = f.app.shared_flags();
                         let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
-                        l.fps_counter = step_in(&CORNERS, l.fps_counter, delta);
+                        l.fps_counter = change.item(&CORNERS, l.fps_counter);
                     }),
                 ),
             ];
@@ -3400,8 +3479,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                                 label_shown,
                                 idx == 0,
                                 idx + 1 >= choices.len(),
-                                step_act(move |_, f, _, delta| {
-                                    let next = step_index(choices.len(), idx, delta, delta > 1);
+                                keyed_menu_step(opt.choices.iter().map(|c| (c.value.clone(), tr_theme(&c.label))), opt.choices.iter().position(|c| c.value == cur_val), move |_, f, _, change| {
+                                    let next = change.index(choices.len(), idx);
                                     f.actions.push(Action::SetThemeOption {
                                         theme_id: tid,
                                         key: k,
@@ -3491,8 +3570,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     i18n::tr_dyn(me.label()),
                     status_idx == 0,
                     status_idx + 1 >= STATUSES.len(),
-                    step_act(move |_, f, _, delta| {
-                        f.app.client.send(Command::SetPersonaState(step_in(&STATUSES, me, delta)));
+                    menu_step(STATUSES.iter().map(|state| i18n::tr_dyn(state.label())), STATUSES.iter().position(|state| *state == me), move |_, f, _, change| {
+                        f.app.client.send(Command::SetPersonaState(change.item(&STATUSES, me)));
                     }),
                 ),
             ];
@@ -3993,7 +4072,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     refresh_rate.label().to_string(),
                     !is_120hz,
                     is_120hz,
-                    step_act(|bp, f, _, delta| {
+                    menu_step([panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120].map(|rate| rate.label()),
+                        Some(is_120hz as usize), |bp, f, _, change| {
                         let cur = panel_refresh::PanelRefreshStore::global()
                             .lock()
                             .map(|s| s.baseline())
@@ -4007,7 +4087,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             panel_refresh::OdinRefreshRate::Hz120,
                         ];
                         let idx = rates.iter().position(|r| *r == cur).unwrap_or(1);
-                        let next = rates[step_index(rates.len(), idx, delta, delta > 1)];
+                        let next = rates[change.index(rates.len(), idx)];
                         bp.settings.panel_refresh_rate = Some(next);
                         if let Ok(mut store) = panel_refresh::PanelRefreshStore::global().lock() {
                             let _ = store.set_baseline(next);
@@ -4025,14 +4105,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     preset_label.to_string(),
                     preset_idx == 0,
                     preset_idx + 1 >= color_pass::ColorPreset::ALL.len(),
-                    step_act(|bp, _, ctx, delta| {
+                    menu_step(color_pass::ColorPreset::ALL.map(|preset| if zh { preset.label_zh() } else { preset.label_en() }), Some(preset_idx), |bp, _, ctx, change| {
                         let cur = bp.settings.color_engine.settings.preset;
                         let idx = color_pass::ColorPreset::ALL
                             .iter()
                             .position(|p| *p == cur)
                             .unwrap_or(0);
                         let next = color_pass::ColorPreset::ALL
-                            [step_index(color_pass::ColorPreset::ALL.len(), idx, delta, delta > 1)];
+                            [change.index(color_pass::ColorPreset::ALL.len(), idx)];
                         bp.settings.color_engine.settings.apply_preset(next);
                         persist_display_color(&bp.settings);
                         let eng = bp.settings.color_engine;
@@ -4123,10 +4203,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     hour(start_h),
                     start_h == 0,
                     start_h == 23,
-                    step_act(|bp, _, ctx, delta| {
+                    menu_step((0u8..24).map(hour), Some(start_h as usize), |bp, _, ctx, change| {
                         let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as usize;
                         let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as u8;
-                        let next_start = step_index(24, cur_start, delta, delta > 1) as u8;
+                        let next_start = change.index(24, cur_start) as u8;
                         bp.settings.night_mode.schedule =
                             display_ergonomics::NightModeSchedule::from_hm(next_start, 0, cur_end, 0);
                         persist_display_color(&bp.settings);
@@ -4141,10 +4221,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     hour(end_h),
                     end_h == 0,
                     end_h == 23,
-                    step_act(|bp, _, ctx, delta| {
+                    menu_step((0u8..24).map(hour), Some(end_h as usize), |bp, _, ctx, change| {
                         let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as u8;
                         let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as usize;
-                        let next_end = step_index(24, cur_end, delta, delta > 1) as u8;
+                        let next_end = change.index(24, cur_end) as u8;
                         bp.settings.night_mode.schedule =
                             display_ergonomics::NightModeSchedule::from_hm(cur_start, 0, next_end, 0);
                         persist_display_color(&bp.settings);
@@ -4190,7 +4270,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     format!("{txt_pct}%"),
                     txt_idx == 0,
                     txt_idx + 1 >= TEXT_SCALE_STEPS.len(),
-                    step_act(|bp, f, ctx, delta| {
+                    menu_step(TEXT_SCALE_STEPS.map(|pct| format!("{pct}%")), TEXT_SCALE_STEPS.iter().position(|pct| *pct == txt_pct), |bp, f, ctx, change| {
                         let cur = bp.settings.accessibility_cfg.ui_text_scale_pct;
                         let idx = TEXT_SCALE_STEPS
                             .iter()
@@ -4198,7 +4278,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             .min_by_key(|&(_, &v)| v.abs_diff(cur))
                             .map(|(i, _)| i)
                             .unwrap_or(0);
-                        let next = TEXT_SCALE_STEPS[step_index(TEXT_SCALE_STEPS.len(), idx, delta, delta > 1)];
+                        let next = TEXT_SCALE_STEPS[change.index(TEXT_SCALE_STEPS.len(), idx)];
                         bp.settings.accessibility_cfg.set_ui_text_scale_pct(next);
                         f.app.prefs.bigpicture_scale =
                             clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
@@ -4250,14 +4330,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     cb_mode.label(i18n::language()).to_string(),
                     cb_idx == 0,
                     cb_idx + 1 >= accessibility::ColorblindFilterMode::ALL.len(),
-                    step_act(|bp, f, ctx, delta| {
+                    menu_step(accessibility::ColorblindFilterMode::ALL.map(|mode| mode.label(i18n::language())), Some(cb_idx), |bp, f, ctx, change| {
                         let cur = bp.settings.accessibility_cfg.colorblind_mode;
                         let idx = accessibility::ColorblindFilterMode::ALL
                             .iter()
                             .position(|m| *m == cur)
                             .unwrap_or(0);
                         let next = accessibility::ColorblindFilterMode::ALL
-                            [step_index(accessibility::ColorblindFilterMode::ALL.len(), idx, delta, delta > 1)];
+                            [change.index(accessibility::ColorblindFilterMode::ALL.len(), idx)];
                         bp.settings.accessibility_cfg.colorblind_mode = next;
                         save_accessibility_to_disk(&bp.settings.accessibility_cfg);
                         let _ = super::publish_decky_live_accessibility_keys(
@@ -4285,7 +4365,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     dock_scaling_label(plan.scaling).to_string(),
                     dock_scale_idx == 0,
                     dock_scale_idx + 1 >= dock_profile::ScalingMode::ALL.len(),
-                    step_act(|bp, _, _, delta| {
+                    menu_step(dock_profile::ScalingMode::ALL.iter().copied().map(dock_scaling_label), Some(dock_scale_idx), |bp, _, _, change| {
                         let dock = bp
                             .settings
                             .dock_machine
@@ -4296,7 +4376,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             .position(|m| *m == cur)
                             .unwrap_or(0);
                         let next = dock_profile::ScalingMode::ALL
-                            [step_index(dock_profile::ScalingMode::ALL.len(), idx, delta, delta > 1)];
+                            [change.index(dock_profile::ScalingMode::ALL.len(), idx)];
                         dock.set_active_scaling(next);
                         let _ = dock.save_to_disk();
                     }),
@@ -4409,8 +4489,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     out_label,
                     cur_idx == 0,
                     cur_idx + 1 >= sinks.len(),
-                    step_act(move |bp, f, _, delta| {
-                        let next_idx = step_index(sinks.len(), cur_idx, delta, delta > 1);
+                    keyed_menu_step(sinks.iter().map(|sink| (sink.id.clone(), sink.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_idx), move |bp, f, _, change| {
+                        let next_idx = change.index(sinks.len(), cur_idx);
                         bp.settings.audio_output_idx = next_idx;
                         let target_id = sinks[next_idx].id.clone();
                         let dock = bp
@@ -4447,10 +4527,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     out_label,
                     out_idx == 0,
                     out_idx + 1 >= AUDIO_OUTPUT_KINDS.len(),
-                    step_act(|bp, _, _, delta| {
+                    menu_step(AUDIO_OUTPUT_KINDS.map(|kind| kind.display_name(zh)), Some(out_idx), |bp, _, _, change| {
                         let cur = bp.settings.audio_output_idx.min(AUDIO_OUTPUT_KINDS.len() - 1);
                         bp.settings.audio_output_idx =
-                            step_index(AUDIO_OUTPUT_KINDS.len(), cur, delta, delta > 1);
+                            change.index(AUDIO_OUTPUT_KINDS.len(), cur);
                     }),
                 ));
             }
@@ -4502,9 +4582,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         val_label,
                         cur_prof_idx == 0,
                         cur_prof_idx + 1 >= profiles.len(),
-                        step_act(move |bp, f, ctx, delta| {
+                        keyed_menu_step(profiles.iter().map(|profile| {
+                            let label = if profile.description.is_empty() { profile.name.clone() } else { profile.description.clone() };
+                            (format!("{card_name}:{}", profile.name), label)
+                        }).collect::<Vec<_>>(), Some(cur_prof_idx), move |bp, f, ctx, change| {
                             let next_idx =
-                                step_index(profiles.len(), cur_prof_idx, delta, delta > 1);
+                                change.index(profiles.len(), cur_prof_idx);
                             let next_prof = profiles[next_idx].name.clone();
                             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                             bp.system.set_bt_audio_profile(&card_name, &next_prof, ctx);
@@ -4543,8 +4626,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     cur_src.friendly_name.clone(),
                     cur_src_idx == 0,
                     cur_src_idx + 1 >= sources.len(),
-                    step_act(move |bp, f, ctx, delta| {
-                        let next_idx = step_index(sources.len(), cur_src_idx, delta, delta > 1);
+                    keyed_menu_step(sources.iter().map(|source| (source.id.clone(), source.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_src_idx), move |bp, f, ctx, change| {
+                        let next_idx = change.index(sources.len(), cur_src_idx);
                         bp.settings.audio_input_idx = next_idx;
                         let target_id = sources[next_idx].id.clone();
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5160,9 +5243,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     format_power_sleep_mins(sp.ac_sleep_mins, false),
                     sp.ac_sleep_mins == 0,
                     sp.ac_sleep_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
-                    step_act(|bp, _, ctx, delta| {
-                        let next =
-                            step_power_sleep_preset(bp.settings.power_sleep_policy.ac_sleep_mins, delta);
+                    menu_step(POWER_SLEEP_PRESETS_MINS.map(|mins| format_power_sleep_mins(mins, false)),
+                        POWER_SLEEP_PRESETS_MINS.iter().position(|mins| *mins == sp.ac_sleep_mins), |bp, _, ctx, change| {
+                        let next = match change {
+                            ChoiceChange::Step(delta) => step_power_sleep_preset(bp.settings.power_sleep_policy.ac_sleep_mins, delta),
+                            ChoiceChange::Pick(i) => POWER_SLEEP_PRESETS_MINS[i],
+                        };
                         bp.settings.power_sleep_policy.ac_sleep_mins = next;
                         bp.settings.power_sleep_policy =
                             bp.settings.power_sleep_policy.clone().sanitized();
@@ -5176,11 +5262,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     format_power_sleep_mins(sp.battery_sleep_mins, false),
                     sp.battery_sleep_mins == 0,
                     sp.battery_sleep_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
-                    step_act(|bp, _, ctx, delta| {
-                        let next = step_power_sleep_preset(
-                            bp.settings.power_sleep_policy.battery_sleep_mins,
-                            delta,
-                        );
+                    menu_step(POWER_SLEEP_PRESETS_MINS.map(|mins| format_power_sleep_mins(mins, false)),
+                        POWER_SLEEP_PRESETS_MINS.iter().position(|mins| *mins == sp.battery_sleep_mins), |bp, _, ctx, change| {
+                        let next = match change {
+                            ChoiceChange::Step(delta) => step_power_sleep_preset(bp.settings.power_sleep_policy.battery_sleep_mins, delta),
+                            ChoiceChange::Pick(i) => POWER_SLEEP_PRESETS_MINS[i],
+                        };
                         bp.settings.power_sleep_policy.battery_sleep_mins = next;
                         bp.settings.power_sleep_policy =
                             bp.settings.power_sleep_policy.clone().sanitized();
@@ -5194,9 +5281,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     format_power_sleep_mins(sp.ac_dim_mins, true),
                     sp.ac_dim_mins == 0,
                     sp.ac_dim_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
-                    step_act(|bp, _, ctx, delta| {
-                        let next =
-                            step_power_sleep_preset(bp.settings.power_sleep_policy.ac_dim_mins, delta);
+                    menu_step(POWER_SLEEP_PRESETS_MINS.map(|mins| format_power_sleep_mins(mins, true)),
+                        POWER_SLEEP_PRESETS_MINS.iter().position(|mins| *mins == sp.ac_dim_mins), |bp, _, ctx, change| {
+                        let next = match change {
+                            ChoiceChange::Step(delta) => step_power_sleep_preset(bp.settings.power_sleep_policy.ac_dim_mins, delta),
+                            ChoiceChange::Pick(i) => POWER_SLEEP_PRESETS_MINS[i],
+                        };
                         bp.settings.power_sleep_policy.ac_dim_mins = next;
                         bp.settings.power_sleep_policy =
                             bp.settings.power_sleep_policy.clone().sanitized();
@@ -5210,11 +5300,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     format_power_sleep_mins(sp.battery_dim_mins, true),
                     sp.battery_dim_mins == 0,
                     sp.battery_dim_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
-                    step_act(|bp, _, ctx, delta| {
-                        let next = step_power_sleep_preset(
-                            bp.settings.power_sleep_policy.battery_dim_mins,
-                            delta,
-                        );
+                    menu_step(POWER_SLEEP_PRESETS_MINS.map(|mins| format_power_sleep_mins(mins, true)),
+                        POWER_SLEEP_PRESETS_MINS.iter().position(|mins| *mins == sp.battery_dim_mins), |bp, _, ctx, change| {
+                        let next = match change {
+                            ChoiceChange::Step(delta) => step_power_sleep_preset(bp.settings.power_sleep_policy.battery_dim_mins, delta),
+                            ChoiceChange::Pick(i) => POWER_SLEEP_PRESETS_MINS[i],
+                        };
                         bp.settings.power_sleep_policy.battery_dim_mins = next;
                         bp.settings.power_sleep_policy =
                             bp.settings.power_sleep_policy.clone().sanitized();
@@ -5522,12 +5613,15 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     recording_mode_label(cfg.mode).to_string(),
                     mode_idx == 0,
                     mode_idx + 1 >= RECORDING_MODES.len(),
-                    step_act(|_, _, _, delta| {
+                    menu_step(RECORDING_MODES.map(recording_mode_label), Some(mode_idx), |_, _, _, change| {
                         let mut mgr = recording::RecordingManager::global()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         let mut next_cfg = mgr.config().clone();
-                        next_cfg.mode = step_recording_mode(next_cfg.mode, delta);
+                        next_cfg.mode = match change {
+                             ChoiceChange::Step(delta) => step_recording_mode(next_cfg.mode, delta),
+                             ChoiceChange::Pick(i) => RECORDING_MODES[i],
+                         };
                         let _ = mgr.update_config(next_cfg);
                     }),
                 ),
@@ -5562,12 +5656,15 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     recording_quality_label(cfg.quality).to_string(),
                     qual_idx == 0,
                     qual_idx + 1 >= RECORDING_QUALITIES.len(),
-                    step_act(|_, _, _, delta| {
+                    menu_step(RECORDING_QUALITIES.map(recording_quality_label), Some(qual_idx), |_, _, _, change| {
                         let mut mgr = recording::RecordingManager::global()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         let mut next_cfg = mgr.config().clone();
-                        next_cfg.quality = step_recording_quality(next_cfg.quality, delta);
+                        next_cfg.quality = match change {
+                             ChoiceChange::Step(delta) => step_recording_quality(next_cfg.quality, delta),
+                             ChoiceChange::Pick(i) => RECORDING_QUALITIES[i],
+                         };
                         let _ = mgr.update_config(next_cfg);
                     }),
                 ),
@@ -5611,8 +5708,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     format!("{}%", (bp_scale * 100.0).round() as u32),
                     size_idx == 0,
                     size_idx + 1 >= SIZES.len(),
-                    step_act(|_, f, _, delta| {
-                        f.app.prefs.bigpicture_scale = step_bp_scale(f.app.prefs.bigpicture_scale, delta);
+                    menu_step(SIZES.map(|size| format!("{}%", (size * 100.0).round() as u32)), SIZES.iter().position(|size| *size == bp_scale), |_, f, _, change| {
+                        f.app.prefs.bigpicture_scale = match change {
+                            ChoiceChange::Step(delta) => step_bp_scale(f.app.prefs.bigpicture_scale, delta),
+                            ChoiceChange::Pick(i) => SIZES[i],
+                        };
                     }),
                 ),
                 toggle(
@@ -5657,8 +5757,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     lang.native_name().to_string(),
                     lang_idx == 0,
                     lang_idx + 1 >= langs.len(),
-                    step_act(move |_, f, _, delta| {
-                        let next = langs[step_index(langs.len(), lang_idx, delta, delta > 1)];
+                    menu_step(langs.map(i18n::Lang::native_name), Some(lang_idx), move |_, f, _, change| {
+                        let next = langs[change.index(langs.len(), lang_idx)];
                         f.actions.push(Action::SetLanguage(next.code().into()));
                     }),
                 ),
@@ -5669,11 +5769,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     format!("{:.2}×", scroll_speed),
                     scroll_idx == 0,
                     scroll_idx + 1 >= SCROLL_SPEEDS.len(),
-                    step_act(|_, f, _, delta| {
+                    menu_step(SCROLL_SPEEDS.map(|speed| format!("{speed:.2}×")), SCROLL_SPEEDS.iter().position(|speed| *speed == scroll_speed), |_, f, _, change| {
                         let next = {
                             let flags = f.app.shared_flags();
                             let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
-                            l.scroll_speed = step_scroll_speed(l.scroll_speed, delta);
+                            l.scroll_speed = match change {
+                                ChoiceChange::Step(delta) => step_scroll_speed(l.scroll_speed, delta),
+                                ChoiceChange::Pick(i) => SCROLL_SPEEDS[i],
+                            };
                             l.scroll_speed
                         };
                         f.app.prefs.scroll_speed = next;
@@ -6814,7 +6917,8 @@ fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::DetectionSnap
 
 /// One active Settings layer handles Back, before the launcher pops the page.
 pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
-    consume_skin_dropdown_back(bp) || consume_osk_position_back(bp) || consume_osk_theme_back(bp)
+    (listed_dropdown_root(bp) && consume_listed_back(bp)) || consume_skin_dropdown_back(bp)
+        || consume_osk_position_back(bp) || consume_osk_theme_back(bp)
         || close_storage_details(bp)
         || close_network_details(bp) || close_bluetooth_overview(bp)
         || close_controller_calibration(bp) || consume_themes_back(bp)
@@ -7099,9 +7203,183 @@ fn consume_osk_theme_back(bp: &mut BigPicture) -> bool {
     true
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ListedChoiceOrigin {
+    section: usize,
+    row: Id,
+    title: String,
+    value: String,
+    options: ChoiceOptions,
+}
+
+#[derive(Default)]
+struct ListedDropdown {
+    opened: Option<(ListedChoiceOrigin, u64)>,
+    fresh: Option<(u64, StepAct)>,
+    context: Option<egui::Context>,
+    closed_frame: Option<u64>,
+    focus: super::focus::Focus,
+}
+
+impl ListedDropdown {
+    fn is_open(&self) -> bool { self.opened.is_some() }
+
+    fn closed_this_frame(&self, ctx: &egui::Context) -> bool {
+        self.closed_frame == Some(ctx.cumulative_frame_nr())
+    }
+
+    fn route_row(&mut self, ctx: &egui::Context, origin: ListedChoiceOrigin, step: StepAct, open: bool) {
+        let frame = ctx.cumulative_frame_nr();
+        if let Some((opened, _)) = &self.opened {
+            if opened == &origin {
+                self.fresh = Some((frame, step));
+            } else if (opened.section, opened.row) == (origin.section, origin.row) {
+                self.fresh = None; // the same row no longer offers the reviewed options
+            }
+            return;
+        }
+        if !open || self.closed_this_frame(ctx) {
+            return;
+        }
+        self.focus = super::focus::Focus::default();
+        self.context = Some(ctx.clone());
+        self.opened = Some((origin, frame));
+        self.fresh = Some((frame, step));
+        ctx.request_repaint();
+    }
+
+    fn close(&mut self, ctx: &egui::Context) -> Option<(usize, Id)> {
+        let (origin, _) = self.opened.take()?;
+        self.context = None;
+        self.fresh = None;
+        self.focus = super::focus::Focus::default();
+        self.closed_frame = Some(ctx.cumulative_frame_nr());
+        ctx.request_repaint();
+        Some((origin.section, origin.row))
+    }
+
+    fn draw(
+        &mut self, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame,
+    ) -> Option<(usize, Id, Option<(StepAct, usize)>)> {
+        let (origin, opened_frame) = self.opened.as_ref()?;
+        let ctx = ui.ctx();
+        let frame = ctx.cumulative_frame_nr();
+        let screen = screen.intersect(ui.clip_rect());
+        let s = primitives::sanitize_scale(scale);
+        let fresh = self.fresh.as_ref().is_some_and(|(at, _)| *at == frame);
+        if !fresh || !super::handoff::focused(ctx) || !ui.is_enabled()
+            || !primitives::rect_is_finite(screen) || screen.width() < 120.0 * s || screen.height() < 135.0 * s
+            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            return self.close(ctx).map(|(section, row)| (section, row, None));
+        }
+        if *opened_frame == frame {
+            ctx.request_repaint();
+            return None; // the opening A or pointer click is never a selection
+        }
+        let pointer = ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released());
+        let dir = input.dir.filter(|_| !pointer);
+        self.focus.begin_drawer(ui, dir, input.confirm && !pointer && dir.is_none(), |_| false, false);
+        let names: Vec<_> = origin.options.entries.iter().map(|(_, label)| label.as_str()).collect();
+        let selected = origin.options.selected.unwrap_or(names.len());
+        if origin.options.selected.is_none() && self.focus.current.is_none() {
+            self.focus.current = Some(Id::unique(("sp-dropdown-opt", origin.title.as_str(), 0usize)));
+        }
+        match primitives::sp_dropdown_overlay(ui, &mut self.focus, screen, &origin.title, &names, selected, s) {
+            primitives::SpDropdownOutcome::Open => None,
+            primitives::SpDropdownOutcome::Cancelled => self.close(ctx).map(|(section, row)| (section, row, None)),
+            primitives::SpDropdownOutcome::Selected(index) => {
+                let valid = index < names.len() && Some(index) != origin.options.selected;
+                let pick = self.fresh.take().filter(|_| valid).map(|(_, step)| (step, index));
+                self.close(ctx).map(|(section, row)| (section, row, pick))
+            }
+        }
+    }
+}
+
+fn listed_dropdown_root(bp: &BigPicture) -> bool {
+    let root = bp.is_steam_skin() && matches!(bp.page(), Page::Settings)
+        && !bp.osk_open() && bp.menu.is_none() && bp.quick_access.is_none()
+        && !bp.launch_dialog && !bp.pin_modal_open() && !bp.cloud_conflict.is_open()
+        && !bp.activate_product.is_open() && bp.settings.eject_confirm.is_none()
+        && bp.settings.signout_guard.is_none() && !network_details_open(bp)
+        && !storage_details_open(bp) && bp.settings.bluetooth_overview_parent.is_none()
+        && !controller_calibration_active(bp);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let root = root && bp.settings.wifi_modal.is_none();
+    root
+}
+
+fn restore_listed_choice(bp: &mut BigPicture, section: usize, row: Id) {
+    if matches!(bp.page(), Page::Settings) && bp.settings.section == section {
+        bp.focus.current = Some(row);
+        bp.focus.by_pointer = false;
+        bp.settings.last_focus = Some(row);
+        bp.settings.pending_step = None;
+    }
+}
+
+fn consume_listed_back(bp: &mut BigPicture) -> bool {
+    let Some(ctx) = bp.settings.listed_dropdown.context.clone() else { return false };
+    if let Some((section, row)) = bp.settings.listed_dropdown.close(&ctx) {
+        restore_listed_choice(bp, section, row);
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_listed_setting_row(
+    bp: &mut BigPicture, ctx: &egui::Context, id: Id, title: &str, value: &str,
+    visible: bool, activated: bool, step: StepAct,
+) {
+    if !visible || !listed_dropdown_root(bp) {
+        return;
+    }
+    let open = activated && !settings_dropdown_open(bp)
+        && !settings_dropdown_closed_this_frame(bp, ctx) && super::handoff::focused(ctx);
+    if !open && !bp.settings.listed_dropdown.is_open() {
+        return;
+    }
+    let Some(options) = step.menu.clone() else { return };
+    let section = bp.settings.section;
+    let origin = ListedChoiceOrigin {
+        section, row: id, title: title.to_owned(), value: value.to_owned(), options,
+    };
+    bp.settings.listed_dropdown.route_row(ctx, origin, step, open);
+    if open {
+        restore_listed_choice(bp, section, id);
+    }
+}
+
+/// Steam selectors reserve a 180px box, capping it only to fit a narrow row.
+fn settings_dropdown_box(rect: Rect, s: f32) -> Rect {
+    let right = rect.right() - (24.0 * s).min(rect.width() * 0.12);
+    let width = (180.0 * s).min((rect.width() * 0.55).max(0.0));
+    Rect::from_center_size(pos2(right - width * 0.5, rect.center().y), vec2(width, (38.0 * s).min(rect.height())))
+}
+
+fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: &str, focused: bool, s: f32) {
+    if !rect.is_positive() { return; }
+    let (fill, ink) = if focused {
+        (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
+    } else {
+        (steam_skin_settings::COLOR_ROW_SURFACE, steam_skin_settings::COLOR_TEXT_PRIMARY)
+    };
+    let p = p.with_clip_rect(rect);
+    p.rect_filled(rect, paint::radius(2.0 * s), fill);
+    let edge = (12.0 * s).min(rect.width() * 0.25);
+    paint::line(
+        &p, pos2(rect.left() + edge, rect.center().y), Align2::LEFT_CENTER,
+        value, w::font_medium(18.0 * s), ink, (rect.width() - 3.0 * edge - 14.0 * s).max(1.0),
+    );
+    p.text(pos2(rect.right() - edge, rect.center().y), Align2::CENTER_CENTER, icons::CARET_DOWN, w::font(16.0 * s), ink);
+}
+
 fn settings_dropdown_open(bp: &BigPicture) -> bool {
     bp.settings.skin_dropdown.is_open() || bp.settings.osk_position_dropdown.is_open()
-        || bp.settings.osk_theme_dropdown.is_open()
+        || bp.settings.osk_theme_dropdown.is_open() || bp.settings.listed_dropdown.is_open()
 }
 
 enum VisibleSettingsDropdown {
@@ -7128,12 +7406,14 @@ fn visible_settings_dropdown(bp: &BigPicture) -> Option<VisibleSettingsDropdown>
 
 pub(super) fn settings_dropdown_visible(bp: &BigPicture) -> bool {
     visible_settings_dropdown(bp).is_some()
+        || (listed_dropdown_root(bp) && bp.settings.listed_dropdown.is_open())
 }
 
 fn settings_dropdown_closed_this_frame(bp: &BigPicture, ctx: &egui::Context) -> bool {
     bp.settings.skin_dropdown.closed_this_frame(ctx)
         || bp.settings.osk_position_dropdown.closed_this_frame(ctx)
         || bp.settings.osk_theme_dropdown.closed_this_frame(ctx)
+        || bp.settings.listed_dropdown.closed_this_frame(ctx)
 }
 
 #[derive(Default)]
@@ -7166,14 +7446,21 @@ pub(super) fn capture_skin_dropdown(
         bp.settings.skin_dropdown.clear();
         bp.settings.osk_position_dropdown.clear();
         bp.settings.osk_theme_dropdown.clear();
+        bp.settings.listed_dropdown = ListedDropdown::default();
         return SkinDropdownFrame::default();
     }
     let mut frame = SkinDropdownFrame { blocks_background: true, ..SkinDropdownFrame::default() };
     let is_theme = bp.settings.osk_theme_dropdown.is_open();
     let is_position = bp.settings.osk_position_dropdown.is_open();
-    let scope_valid = if is_theme || is_position { osk_position_dropdown_root(bp) } else { skin_dropdown_root(bp) };
+    let is_listed = bp.settings.listed_dropdown.is_open();
+    let scope_valid = if is_listed {
+        listed_dropdown_root(bp) && bp.settings.listed_dropdown.opened.as_ref()
+            .is_some_and(|(origin, _)| origin.section == bp.settings.section)
+    } else if is_theme || is_position { osk_position_dropdown_root(bp) } else { skin_dropdown_root(bp) };
     if !scope_valid || !focused {
-        if is_theme {
+        if is_listed {
+            consume_listed_back(bp);
+        } else if is_theme {
             bp.settings.osk_theme_dropdown.cancel(ctx);
             restore_osk_theme_row_focus(bp);
         } else if is_position {
@@ -7186,7 +7473,9 @@ pub(super) fn capture_skin_dropdown(
     } else if ctx.input(|input| input.key_pressed(egui::Key::Escape))
         || presses.iter().any(|&(press, _)| press == Press::B)
     {
-        if is_theme {
+        if is_listed {
+            consume_listed_back(bp);
+        } else if is_theme {
             consume_osk_theme_back(bp);
         } else if is_position {
             consume_osk_position_back(bp);
@@ -7277,6 +7566,16 @@ pub(super) fn draw_settings_dropdown(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SkinDropdownFrame,
     draw_cancel_footer: impl FnOnce(&mut BigPicture),
 ) -> bool {
+    if listed_dropdown_root(bp) && bp.settings.listed_dropdown.is_open() {
+        draw_cancel_footer(bp);
+        if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, screen, f.s, input) {
+            restore_listed_choice(bp, section, row);
+            if let Some((step, index)) = pick {
+                (step.run)(bp, f, ui.ctx(), ChoiceChange::Pick(index));
+            }
+        }
+        return true;
+    }
     draw_settings_dropdown_host(
         bp, ui, screen, f.s, input, draw_cancel_footer,
         |bp, ctx, delta| apply_interface_skin_step(bp, f, ctx, delta),
@@ -7389,6 +7688,97 @@ fn appearance_reload_theme_row() -> Row {
     }
 }
 
+fn steam_settings_row_item(focus: &mut Focus, ui: &Ui, painter: &Painter, id: Id, rect: Rect, clip: Rect) -> Hit {
+    let hit = focus.item(ui, id, rect, clip, Place::Bar);
+    steam_skin_settings::paint_settings_flat_row(painter, rect, hit.focused);
+    hit
+}
+
+fn route_settings_action(
+    picked: &mut Option<Act>,
+    actions: &mut Vec<Action>,
+    activated: bool,
+    disabled_note: Option<&str>,
+    act: Act,
+) {
+    if activated {
+        if let Some(note) = disabled_note {
+            actions.push(Action::Toast(disabled_toggle_toast(note)));
+        } else {
+            *picked = Some(act);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SteamSettingsLayout {
+    rail: Rect,
+    pane: Rect,
+    title: Rect,
+    list: Rect,
+    content_x: f32,
+    content_w: f32,
+    header_top: f32,
+}
+
+fn steam_settings_layout(view: Rect, scale: f32) -> SteamSettingsLayout {
+    let s = primitives::sanitize_scale(scale);
+    let divider = view.left() + steam_rail_width(view.width(), s);
+    let right_edge = view.right().max(divider);
+    let rail = Rect::from_min_max(view.min, pos2(divider, view.bottom()));
+    let pane = Rect::from_min_max(pos2(divider, view.top()), pos2(right_edge, view.bottom()));
+    let title_bottom = (view.top() + 40.0 * s).min(view.bottom());
+    let title = Rect::from_min_max(rail.min, pos2(divider, title_bottom));
+    let list = Rect::from_min_max(pos2(rail.left(), title_bottom), rail.max);
+    let gutter = (view.width() * if view.width() / s >= 1500.0 { 0.04 } else { 0.028 })
+        .min(pane.width() * 0.15).max(0.0);
+    SteamSettingsLayout {
+        rail,
+        pane,
+        title,
+        list,
+        content_x: pane.left() + gutter,
+        content_w: (pane.width() - 2.0 * gutter).max(0.0).min(steam_skin_settings::MAX_CONTENT_WIDTH * s),
+        header_top: view.top() + 16.0 * s,
+    }
+}
+
+fn paint_steam_settings_columns(p: &egui::Painter, layout: SteamSettingsLayout, title: &str, s: f32) {
+    p.rect_filled(layout.rail, CornerRadius::ZERO, steam_skin_settings::COLOR_RAIL_BG);
+    p.rect_filled(layout.pane, CornerRadius::ZERO, steam_skin_settings::COLOR_CONTENT_BG);
+    p.vline(
+        layout.pane.left(), layout.pane.y_range(),
+        egui::Stroke::new(1.0, steam_skin_settings::COLOR_DIVIDER),
+    );
+    let clip = p.with_clip_rect(layout.title);
+    let inset = (18.0 * s).min(layout.title.width() * 0.12);
+    paint::line(
+        &clip, pos2(layout.title.left() + inset, layout.title.top() + 8.0 * s),
+        Align2::LEFT_TOP, title, w::font_bold(22.0 * s), Color32::WHITE,
+        (layout.title.width() - 2.0 * inset).max(0.0),
+    );
+}
+
+fn paint_unavailable_settings_category(
+    p: &egui::Painter, rect: Rect, names: (&str, &str), s: f32,
+) {
+    if !rect.is_positive() || !rect.intersects(p.clip_rect()) {
+        return;
+    }
+    let x = rect.left() + (42.0 * s).min(rect.width() * 0.2);
+    let width = (rect.right() - x - 12.0 * s).max(1.0);
+    paint::line(
+        p, pos2(x, rect.center().y - 7.0 * s), Align2::LEFT_CENTER,
+        if is_zh_cn() { names.1 } else { names.0 },
+        w::font_medium(16.0 * s), steam_skin_settings::COLOR_TEXT_SECONDARY, width,
+    );
+    paint::line(
+        p, pos2(x, rect.center().y + 11.0 * s), Align2::LEFT_CENTER,
+        bi("Not available in Aurora", "Aurora 暂不支持"),
+        w::font(11.0 * s), steam_skin_settings::COLOR_TEXT_SECONDARY, width,
+    );
+}
+
 /// The settings page: scrollable sections on the left, scrollable rows on the right.
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7446,15 +7836,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         bp.settings.bt_scan = None;
     }
     let left = f.view.left() + f.pad;
-    let top = if steam_skin {
-        f.view.top() + 8.0 * s
-    } else {
-        f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide
-    };
+    let top = f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;
     let p = ui.painter().clone();
-    let title_color = if steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
-    p.text(pos2(left, top), Align2::LEFT_TOP, t!("Settings"), w::font_bold(38.0 * s), title_color);
-    let body_top = top + 68.0 * s;
+    let steam_layout = steam_skin.then(|| steam_settings_layout(f.view, s));
+    let body_top = if let Some(layout) = steam_layout {
+        paint_steam_settings_columns(&p, layout, t!("Settings"), s);
+        layout.list.top()
+    } else {
+        p.text(pos2(left, top), Align2::LEFT_TOP, t!("Settings"), w::font_bold(38.0 * s), f.t.text);
+        top + 68.0 * s
+    };
 
     let list = sections();
     bp.settings.section = bp.settings.section.min(list.len().saturating_sub(1));
@@ -7498,66 +7889,40 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 
     let reduced_motion = f.app.prefs.bigpicture_instant_menus;
 
-    // Responsive rail width: Aurora default keeps exact baseline; Steam Game Mode uses sp.css 280px rail.
+    // A single rail rect owns Steam paint, row hits and the split with the right pane.
     let total_w = f.view.width() - 2.0 * f.pad;
-    let nav_w = if steam_skin {
-        steam_rail_width(total_w, s)
-    } else {
-        nav_column_width(total_w, s)
-    };
+    let nav_w = steam_layout.map_or_else(|| nav_column_width(total_w, s), |layout| layout.rail.width());
+    let nav_left = steam_layout.map_or(left, |layout| layout.rail.left());
     let nav_h = if steam_skin {
         steam_skin_settings::scaled_rail_row_height(s)
     } else {
         (64.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
     };
     let nav_gap = if steam_skin { 4.0 * s } else { 6.0 * s };
-    let nav_area = Rect::from_min_max(
+    let nav_area = steam_layout.map_or_else(|| Rect::from_min_max(
         pos2(left - 8.0 * s, body_top - 6.0 * s),
         pos2(left + nav_w + 8.0 * s, f.view.bottom() - 6.0 * s),
+    ), |layout| layout.list);
+    let x = steam_layout.map_or(left + nav_w + 30.0 * s, |layout| layout.content_x);
+    let width = steam_layout.map_or_else(
+        || (f.view.right() - f.pad - x).max(160.0).min(1120.0 * s),
+        |layout| layout.content_w,
     );
-    let x = left + nav_w + 30.0 * s;
-    let max_right_w = if steam_skin {
-        steam_skin_settings::MAX_CONTENT_WIDTH * s
-    } else {
-        1120.0 * s
-    };
-    let width = (f.view.right() - f.pad - x).max(160.0).min(max_right_w);
-
-    if steam_skin {
-        let divider_x = left + nav_w + 14.0 * s;
-        let rail_bg = Rect::from_min_max(
-            pos2(f.view.left(), body_top - 10.0 * s),
-            pos2(divider_x, f.view.bottom()),
-        );
-        let divider_rect = Rect::from_min_max(
-            pos2(divider_x, body_top - 10.0 * s),
-            pos2(divider_x + 1.0, f.view.bottom()),
-        );
-        let pane_bg = Rect::from_min_max(
-            pos2(divider_x + 1.0, body_top - 10.0 * s),
-            pos2(f.view.right(), f.view.bottom()),
-        );
-        p.rect_filled(rail_bg, CornerRadius::ZERO, steam_skin_settings::COLOR_RAIL_BG);
-        p.rect_filled(divider_rect, CornerRadius::ZERO, steam_skin_settings::COLOR_DIVIDER);
-        p.rect_filled(pane_bg, CornerRadius::ZERO, steam_skin_settings::COLOR_CONTENT_BG);
-    }
 
     // A shortcut opens with no current ID. Focus::end assigns the preferred
     // section after painting, so position the rail before its first hit test.
     let opening = bp.focus.current.is_none();
-    let visual_order: Vec<usize>;
-    let order = if steam_skin {
-        steam_theme_nav::order()
+    let order: Vec<_> = if steam_skin {
+        steam_theme_nav::rail_entries().collect()
     } else {
-        visual_order = (0..list.len()).collect();
-        &visual_order
+        (0..list.len()).map(steam_theme_nav::RailEntry::Live).collect()
     };
     let followed_section = if opening {
         Some(bp.settings.section)
     } else {
         (0..list.len()).find(|&i| bp.focus.current == Some(nav_id(i)))
     };
-    let nav_index = followed_section.and_then(|section| order.iter().position(|&i| i == section));
+    let nav_index = followed_section.and_then(|section| order.iter().position(|i| i.section() == Some(section)));
     let nav_wheel = if !skin_overlay && ui.rect_contains_pointer(nav_area) {
         ui.input(|i| i.smooth_scroll_delta.y)
     } else {
@@ -7565,9 +7930,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     };
     let nav_reveal = follow_row(
         &mut bp.settings.nav_paused,
-        nav_index.map(|i| {
+        nav_index.zip(followed_section).map(|(i, section)| {
             let y = i as f32 * (nav_h + nav_gap);
-            (nav_id(order[i]), y, y + nav_h)
+            (nav_id(section), y, y + nav_h)
         }),
         !opening && (nav_wheel != 0.0 || bp.focus.by_pointer),
         opening || dir.is_some(),
@@ -7591,10 +7956,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     nav_child.set_clip_rect(nav_clip);
     let np = nav_child.painter().clone();
     let mut enter_rows = false;
-    for (visual_index, &i) in order.iter().enumerate() {
-        let (icon, label) = &list[i];
+    for (visual_index, &entry) in order.iter().enumerate() {
         let row_y = visual_index as f32 * (nav_h + nav_gap);
-        let r = Rect::from_min_size(pos2(left, body_top + row_y - nav_pos), vec2(nav_w, nav_h));
+        let r = Rect::from_min_size(pos2(nav_left, body_top + row_y - nav_pos), vec2(nav_w, nav_h));
+        let Some(i) = entry.section() else {
+            if let Some(names) = entry.unavailable_names() {
+                paint_unavailable_settings_category(&np, r, names, s);
+            }
+            continue; // truthful visual label; no navigation ID or action
+        };
+        let (icon, label) = &list[i];
         let hit = bp.focus.item(&nav_child, nav_id(i), r, nav_clip, Place::Bar);
         if hit.focused && bp.settings.section != i {
             bp.settings.section = i;
@@ -7649,18 +8020,20 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     bp.preferred = Some(nav_id(bp.settings.section));
 
     // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
-    let section_header_h = if steam_skin { 46.0 * s } else { 0.0 };
-    if steam_skin {
-        let header_rect = Rect::from_min_size(pos2(x, body_top - 2.0 * s), vec2(width, 38.0 * s));
+    let rows_top = if let Some(layout) = steam_layout {
+        let header_rect = Rect::from_min_size(pos2(x, layout.header_top), vec2(width, 38.0 * s));
         let active_title = match bp.settings.section {
             APPEARANCE if bp.settings.steam_theme_nav.is_open() => t!("Themes"),
             CONTROLLER if controller_calibration_active(bp) => controller_calibration_title(),
+            OVERLAY => bi("In Game", "游戏中"),
             APPEARANCE => t!("Customization"),
             i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
         };
         steam_skin_settings::paint_settings_section_header_scaled(&p, header_rect, active_title, None, s);
-    }
-    let rows_top = body_top + section_header_h;
+        layout.header_top + 46.0 * s
+    } else {
+        body_top
+    };
     let area = Rect::from_min_max(
         pos2(x - 12.0 * s, rows_top - 8.0 * s),
         pos2(x + width + 12.0 * s, f.view.bottom() - 6.0 * s),
@@ -7710,13 +8083,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         let row_idx = rendered_rows.len();
         rendered_rows.push(bounds);
         first_row.get_or_insert(bounds);
-        let hit = bp.focus.item(child, id, r, row_clip, Place::Bar);
+        let hit = if steam_skin {
+            steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip)
+        } else {
+            bp.focus.item(child, id, r, row_clip, Place::Bar)
+        };
         if hit.focused {
             bp.settings.last_row_index = Some(row_idx);
             *reveal = Some(bounds);
         }
         if steam_skin {
-            primitives::paint_sp_legacy_row_bg(&q, r, hit.focused, s);
             (id, hit, r)
         } else {
             let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + 0.01 * hit.glow) };
@@ -7741,17 +8117,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     let storage_info = section == STORAGE;
                     let full = (width - 32.0 * s).max(40.0);
                     let id = Id::unique(("bp-status", section, label.as_str()));
-                    let predicted_focus = steam_skin && bp.focus.current == Some(id);
-                    let (mut text_col, mut dim_col) = if steam_skin {
-                        if predicted_focus {
-                            (steam_skin_settings::COLOR_FOCUS_TEXT, steam_skin_settings::COLOR_FOCUS_SECONDARY_TEXT)
-                        } else {
-                            (steam_skin_settings::COLOR_TEXT_PRIMARY, steam_skin_settings::COLOR_TEXT_SECONDARY)
-                        }
+                    let (text_col, dim_col) = if steam_skin {
+                        (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
                     } else {
                         (f.t.text, f.t.text_dim)
                     };
-                    let (h, mut status_galley) = if storage_info {
+                    let (h, status_galley) = if storage_info {
                         (98.0 * s, None)
                     } else {
                         let g = layout_wrapped(&q, &format!("{label} · {value}"), w::font(17.5 * s), text_col, full, 3);
@@ -7763,34 +8134,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     let row_idx = rendered_rows.len();
                     rendered_rows.push(bounds);
                     first_row.get_or_insert(bounds);
-                    let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
-                    if steam_skin {
-                        primitives::paint_sp_legacy_row_bg(&q, r, hit.focused, s);
-                        if hit.focused != predicted_focus {
-                            text_col = if hit.focused {
-                                steam_skin_settings::COLOR_FOCUS_TEXT
-                            } else {
-                                steam_skin_settings::COLOR_TEXT_PRIMARY
-                            };
-                            dim_col = if hit.focused {
-                                steam_skin_settings::COLOR_FOCUS_SECONDARY_TEXT
-                            } else {
-                                steam_skin_settings::COLOR_TEXT_SECONDARY
-                            };
-                            if !storage_info {
-                                status_galley = Some(layout_wrapped(
-                                    &q,
-                                    &format!("{label} · {value}"),
-                                    w::font(17.5 * s),
-                                    text_col,
-                                    full,
-                                    3,
-                                ));
-                            }
-                        }
+                    let hit = if steam_skin {
+                        steam_settings_row_item(&mut bp.focus, &child, &q, id, r, row_clip)
                     } else {
+                        let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
                         q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
-                    }
+                        hit
+                    };
                     if hit.focused {
                         bp.settings.last_row_index = Some(row_idx);
                         if !steam_skin {
@@ -7823,7 +8173,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                             &q,
                             &label,
                             w::font_semibold(16.0 * s),
-                            steam_skin_settings::COLOR_TEXT_PRIMARY,
+                            steam_skin_settings::COLOR_SETTING_LABEL,
                             inner_w,
                             2,
                         );
@@ -7831,7 +8181,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                             &q,
                             &value,
                             val_font,
-                            steam_skin_settings::COLOR_ACCENT,
+                            steam_skin_settings::COLOR_SETTING_VALUE,
                             inner_w,
                             3,
                         );
@@ -7840,18 +8190,18 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                         let h = steam_wrapped_info_row_height(label_h, val_h, s);
                         let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                         y += h + 10.0 * s;
-                        q.rect_filled(r, paint::radius(4.0 * s), steam_skin_settings::COLOR_ROW_SURFACE);
+                        steam_skin_settings::paint_settings_flat_row(&q, r, false);
                         let gap = 6.0 * s;
                         let top_y = r.center().y - (label_h + gap + val_h) * 0.5;
                         q.galley(
                             pos2(r.left() + pad_x, top_y),
                             label_g,
-                            steam_skin_settings::COLOR_TEXT_PRIMARY,
+                            steam_skin_settings::COLOR_SETTING_LABEL,
                         );
                         q.galley(
                             pos2(r.left() + pad_x, top_y + label_h + gap),
                             val_g,
-                            steam_skin_settings::COLOR_ACCENT,
+                            steam_skin_settings::COLOR_SETTING_VALUE,
                         );
                     } else {
                         let h = (steam_skin_settings::STANDARD_ROW_HEIGHT * s)
@@ -7878,17 +8228,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let h = (110.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + 10.0 * s;
-                let (bg, rad, lbl_col, dim_col) = if steam_skin {
-                    (
-                        steam_skin_settings::COLOR_ROW_SURFACE,
-                        CornerRadius::same(4),
-                        steam_skin_settings::COLOR_TEXT_PRIMARY,
-                        steam_skin_settings::COLOR_TEXT_SECONDARY,
-                    )
+                let (lbl_col, dim_col) = if steam_skin {
+                    steam_skin_settings::paint_settings_flat_row(&q, r, false);
+                    (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
                 } else {
-                    (f.t.surface.gamma_multiply(0.65), paint::radius(14.0 * s), f.t.text, f.t.text_dim)
+                    q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.65));
+                    (f.t.text, f.t.text_dim)
                 };
-                q.rect_filled(r, rad, bg);
                 let pad_x = 18.0 * s;
                 let inner_w = (r.width() - 2.0 * pad_x).max(40.0);
                 paint::line(
@@ -7919,12 +8265,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let h = (76.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + 10.0 * s;
-                let (bg, rad) = if steam_skin {
-                    (steam_skin_settings::COLOR_ROW_SURFACE, CornerRadius::same(4))
+                if steam_skin {
+                    steam_skin_settings::paint_settings_flat_row(&q, r, false);
                 } else {
-                    (f.t.surface.gamma_multiply(0.65), paint::radius(14.0 * s))
-                };
-                q.rect_filled(r, rad, bg);
+                    q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.65));
+                }
                 let swatch_rect = Rect::from_min_size(
                     pos2(r.left() + 18.0 * s, r.top() + 14.0 * s),
                     vec2((r.width() - 36.0 * s).max(40.0), (r.height() - 28.0 * s).max(20.0)),
@@ -7932,48 +8277,19 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 super::color_pass::paint_color_preview_swatches(&mut child, swatch_rect, &params, hdr_bypass);
             }
             Row::Toggle { key, label, note, on, enabled, act } => {
-                let predicted_focus =
-                    steam_skin && bp.focus.current == Some(Id::unique(("bp-set-row", section, key.as_str())));
-                let toggle_colors = |focused: bool| -> (Color32, Color32) {
-                    if steam_skin {
-                        if focused {
-                            (
-                                if enabled {
-                                    steam_skin_settings::COLOR_FOCUS_TEXT
-                                } else {
-                                    steam_skin_settings::COLOR_FOCUS_SECONDARY_TEXT
-                                },
-                                steam_skin_settings::COLOR_FOCUS_SECONDARY_TEXT,
-                            )
-                        } else {
-                            (
-                                if enabled {
-                                    steam_skin_settings::COLOR_TEXT_PRIMARY
-                                } else {
-                                    steam_skin_settings::COLOR_TEXT_SECONDARY
-                                },
-                                steam_skin_settings::COLOR_TEXT_SECONDARY,
-                            )
-                        }
-                    } else {
-                        (if enabled { f.t.text } else { f.t.text_faint }, f.t.text_dim)
-                    }
+                let (label_col, note_col) = if steam_skin {
+                    let secondary = steam_skin_settings::COLOR_SETTING_SECONDARY;
+                    (if enabled { steam_skin_settings::COLOR_SETTING_LABEL } else { secondary }, secondary)
+                } else {
+                    (if enabled { f.t.text } else { f.t.text_faint }, f.t.text_dim)
                 };
-                let (mut label_col, mut note_col) = toggle_colors(predicted_focus);
                 let room = (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0);
-                let mut label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
-                let mut note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), note_col, room, 3));
+                let label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
+                let note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), note_col, room, 3));
                 let h = compute_row_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some(), s);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + 10.0 * s;
                 let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
-                if steam_skin && hit.focused != predicted_focus {
-                    let (lc, nc) = toggle_colors(hit.focused);
-                    label_col = lc;
-                    note_col = nc;
-                    label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
-                    note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), note_col, room, 3));
-                }
                 let text_x = shown.left() + 24.0 * s;
                 let right = shown.right() - 24.0 * s;
                 let track = Rect::from_center_size(pos2(right - 34.0 * s, shown.center().y), vec2(68.0 * s, 36.0 * s));
@@ -8004,34 +8320,22 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 if let Some(ng) = note_g {
                     q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, note_col);
                 }
-                if hit.activated {
-                    if enabled {
-                        picked = Some(act);
-                    } else {
-                        f.actions.push(Action::Toast(disabled_toggle_toast(&note)));
-                    }
-                }
+                route_settings_action(
+                    &mut picked, f.actions, hit.activated, (!enabled).then_some(note.as_str()), act,
+                );
             }
             Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, step } => {
                 let predicted_focus =
                     steam_skin && bp.focus.current == Some(Id::unique(("bp-set-row", section, key.as_str())));
                 let choice_colors = |focused: bool| -> (Color32, Color32, Color32, Color32) {
                     if steam_skin {
-                        if focused {
-                            (
-                                steam_skin_settings::COLOR_FOCUS_TEXT,
-                                steam_skin_settings::COLOR_FOCUS_SECONDARY_TEXT,
-                                steam_skin_settings::COLOR_FOCUS_TEXT,
-                                steam_skin_settings::COLOR_TEXT_SECONDARY,
-                            )
-                        } else {
-                            (
-                                steam_skin_settings::COLOR_TEXT_PRIMARY,
-                                steam_skin_settings::COLOR_TEXT_SECONDARY,
-                                steam_skin_settings::COLOR_ACCENT,
-                                steam_skin_settings::COLOR_DIVIDER,
-                            )
-                        }
+                        let primary = steam_skin_settings::COLOR_SETTING_LABEL;
+                        (
+                            primary,
+                            steam_skin_settings::COLOR_SETTING_SECONDARY,
+                            if focused { primary } else { steam_skin_settings::COLOR_SETTING_VALUE },
+                            steam_skin_settings::COLOR_TEXT_SECONDARY,
+                        )
                     } else {
                         (f.t.text, f.t.text_dim, f.t.accent, f.t.text_faint)
                     }
@@ -8046,7 +8350,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     0.0
                 };
                 let slider_reserve = if slider_w > 0.0 { slider_w + 18.0 * s } else { 0.0 };
-                let controls_w = 10.0 * s + 18.0 * s + val_w + 18.0 * s + 18.0 * s + slider_reserve;
+                let skin_row = steam_skin && key == skin_dropdown::ROW_KEY && skin_dropdown_root(bp);
+                let position_row = steam_skin && key == osk_position_dropdown::ROW_KEY && osk_position_dropdown_root(bp);
+                let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
+                let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
+                let dropdown = skin_row || position_row || theme_row || listed_row;
+                let controls_w = if dropdown {
+                    (180.0 * s).min(width * 0.55) + 12.0 * s
+                } else {
+                    10.0 * s + 18.0 * s + val_w + 18.0 * s + 18.0 * s + slider_reserve
+                };
                 let room = (width - 48.0 * s - controls_w).max(100.0 * s);
                 let mut label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
                 let mut note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), note_col, room, 3));
@@ -8067,15 +8380,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let text_x = shown.left() + 24.0 * s;
                 let right = shown.right() - 24.0 * s;
 
-                let skin_row = steam_skin && key == skin_dropdown::ROW_KEY && skin_dropdown_root(bp);
-                let position_row = steam_skin && key == osk_position_dropdown::ROW_KEY && osk_position_dropdown_root(bp);
-                let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
-                if skin_row || position_row || theme_row {
-                    let value_x = right - 26.0 * s;
-                    let value = Align2::RIGHT_CENTER.anchor_size(pos2(value_x, shown.center().y), val_g.size());
-                    q.galley(value.min, val_g, val_col);
-                    q.text(pos2(right - 8.0 * s, shown.center().y), Align2::CENTER_CENTER,
-                        icons::CARET_DOWN, w::font(20.0 * s), val_col);
+                if dropdown {
+                    paint_settings_dropdown_box(&q, settings_dropdown_box(shown, s), &value, hit.focused, s);
                     let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
                     let label_y = shown.center().y - total_h * 0.5;
                     let label_h = label_g.size().y;
@@ -8084,7 +8390,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                         q.galley(pos2(text_x, label_y + label_h + 6.0 * s), note, note_col);
                     }
                     let visible = r.intersect(row_clip).is_positive();
-                    if theme_row {
+                    if listed_row {
+                        route_listed_setting_row(bp, ui.ctx(), id, &label, &value, visible, hit.activated, step);
+                    } else if theme_row {
                         try_open_osk_theme_row(bp, ui.ctx(), &key, visible, hit.activated);
                     } else if position_row {
                         try_open_osk_position_row(bp, ui.ctx(), &key, visible, hit.activated);
@@ -8116,7 +8424,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                             pos2((slider_left + slider_right) * 0.5, shown.center().y),
                             vec2(slider_w, 28.0 * s),
                         );
-                        primitives::paint_sp_slider_track(&q, slider_rect, frac, None, hit.focused, hit.focused, s);
+                        primitives::paint_sp_slider_track(&q, slider_rect, frac, None, hit.focused, false, s);
                     }
                 }
 
@@ -8149,34 +8457,19 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 }
             }
             Row::Button { key, icon, label, danger, checked, act } => {
-                let predicted_focus =
-                    steam_skin && bp.focus.current == Some(Id::unique(("bp-set-row", section, key.as_str())));
-                let btn_color = |focused: bool| -> Color32 {
-                    if steam_skin {
-                        if danger {
-                            Color32::from_rgb(0xd9, 0x41, 0x26)
-                        } else if focused {
-                            steam_skin_settings::COLOR_FOCUS_TEXT
-                        } else {
-                            steam_skin_settings::COLOR_TEXT_PRIMARY
-                        }
-                    } else if danger {
-                        f.t.danger
-                    } else {
-                        f.t.text
-                    }
+                let c = if steam_skin {
+                    if danger { steam_skin_settings::COLOR_SETTING_DANGER } else { steam_skin_settings::COLOR_SETTING_LABEL }
+                } else if danger {
+                    f.t.danger
+                } else {
+                    f.t.text
                 };
-                let mut c = btn_color(predicted_focus);
                 let room = (width - 48.0 * s - 48.0 * s - if checked { 42.0 * s } else { 12.0 * s }).max(80.0);
-                let mut label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), c, room, 2);
+                let label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), c, room, 2);
                 let h = compute_row_height(label_g.size().y, 0.0, false, s);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + 10.0 * s;
                 let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
-                if steam_skin && hit.focused != predicted_focus {
-                    c = btn_color(hit.focused);
-                    label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), c, room, 2);
-                }
                 let text_x = shown.left() + 24.0 * s;
                 let right = shown.right() - 24.0 * s;
                 q.text(pos2(text_x + 14.0 * s, shown.center().y), Align2::CENTER_CENTER, icon, w::font(25.0 * s), c);
@@ -8184,18 +8477,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 if checked {
                     let check_col = if steam_skin {
                         if hit.focused {
-                            steam_skin_settings::COLOR_FOCUS_TEXT
+                            steam_skin_settings::COLOR_SETTING_LABEL
                         } else {
-                            steam_skin_settings::COLOR_ACCENT
+                            steam_skin_settings::COLOR_SETTING_VALUE
                         }
                     } else {
                         f.t.accent
                     };
                     q.text(pos2(right - 14.0 * s, shown.center().y), Align2::CENTER_CENTER, icons::CHECK, w::font(25.0 * s), check_col);
                 }
-                if hit.activated {
-                    picked = Some(act);
-                }
+                route_settings_action(&mut picked, f.actions, hit.activated, None, act);
             }
         }
     }
@@ -8304,7 +8595,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 ctx.request_repaint();
             }
         }
-        (_, Some((s_act, delta))) => s_act(bp, f, &ctx, delta),
+        (_, Some((s_act, delta))) => (s_act.run)(bp, f, &ctx, ChoiceChange::Step(delta)),
         (Some(Act::Effect(effect)), None) => effect(bp, f, &ctx),
         (None, None) => {}
     }
@@ -8315,6 +8606,123 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn steam_settings_title_is_rail_local_and_actual_split_is_280() {
+        let view = Rect::from_min_size(pos2(30.0, 40.0), vec2(1280.0, 640.0));
+        let layout = steam_settings_layout(view, 1.0);
+        assert_eq!(layout.rail.width(), 280.0);
+        assert_eq!(layout.rail.right(), layout.pane.left());
+        assert_eq!(layout.list.top(), view.top() + 40.0);
+        assert_eq!(layout.header_top, view.top() + 16.0);
+        assert!(layout.content_x > layout.rail.right());
+        let narrow = steam_settings_layout(Rect::from_min_size(view.min, vec2(600.0, 500.0)), 1.5);
+        assert!(narrow.rail.width() <= 600.0 * 0.34 && narrow.content_w > 0.0);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(view), ..Default::default() },
+            |ui| {
+                paint_steam_settings_columns(ui.painter(), layout, "Test Settings", 1.0);
+                let row = Rect::from_min_size(layout.list.min, vec2(layout.rail.width(), 52.0));
+                paint_unavailable_settings_category(ui.painter(), row, ("Cloud", "云"), 1.0);
+            },
+        );
+        out.textures_delta.clear();
+        let title = out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "Test Settings" => Some((shape.clip_rect, text)),
+            _ => None,
+        }).expect("the actual left title painter emits visible text");
+        assert!(layout.title.contains(title.1.pos));
+        assert!(title.0.right() <= layout.rail.right());
+        assert_eq!(title.1.galley.job.sections[0].format.font_id.size, 22.0);
+        let marker = bi("Not available in Aurora", "Aurora 暂不支持");
+        assert!(out.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == marker && layout.list.contains(text.pos)
+        )));
+    }
+
+    #[test]
+    fn steam_listed_settings_real_picker_selects_exact_option_and_discards_stale_sources() {
+        use super::super::Press;
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let row = Rect::from_min_size(pos2(370.0, 125.0), vec2(610.0, 56.0));
+        let source = Id::unique(("bp-set-row", GENERAL, "test-listed-option"));
+        let title = "Test Options";
+        let labels = ["First", "Second", "Third", "Fourth"];
+        let mut bp = virtual_skin_host(&ctx);
+        bp.open_settings_at(GENERAL, 0.5);
+        let mut clock = 1.0;
+        let mut frame = |bp: &mut BigPicture, key: Option<egui::Key>, revision: u8| {
+            clock += 0.1;
+            let events = key.into_iter().flat_map(|key| [true, false].map(|pressed| egui::Event::Key {
+                key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+            })).collect();
+            let mut picked = None;
+            let mut consumed = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput { focused: true, screen_rect: Some(screen), time: Some(clock), events, ..Default::default() },
+                |ui| {
+                    let mut presses = bp.drain_pad_and_keys(&ctx, false);
+                    let had_input = !presses.is_empty();
+                    let route = capture_skin_dropdown(bp, &ctx, &mut presses, true, super::super::handoff::focused(&ctx));
+                    consumed = had_input && route.blocks_background && presses.is_empty();
+                    let mut activated = false;
+                    if !route.blocks_background {
+                        bp.focus.current = Some(source);
+                        bp.focus.begin(ui, None, presses.iter().any(|&(press, _)| press == Press::A));
+                        activated = bp.focus.item(ui, source, row, screen, Place::Bar).activated;
+                    }
+                    paint_settings_dropdown_box(ui.painter(), settings_dropdown_box(row, 1.0), labels[0], true, 1.0);
+                    let action = keyed_menu_step(
+                        labels.into_iter().enumerate().map(|(i, label)| (format!("{revision}:{i}"), label.to_owned())),
+                        Some(0), |_, _, _, _| panic!("no real preference sink in the offscreen fixture"),
+                    );
+                    route_listed_setting_row(bp, &ctx, source, title, labels[0], true, activated, action);
+                    if let Some((section, id, result)) = bp.settings.listed_dropdown.draw(ui, screen, 1.0, &route) {
+                        restore_listed_choice(bp, section, id);
+                        picked = result.map(|(_, index)| index);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            let painted: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            }).collect();
+            (picked, consumed, painted)
+        };
+
+        assert_eq!(settings_dropdown_box(row, 1.0).width(), 180.0);
+        let (pick, _, painted) = frame(&mut bp, Some(egui::Key::Enter), 0);
+        assert!(pick.is_none() && settings_dropdown_visible(&bp));
+        assert!(painted.iter().any(|text| text == icons::CARET_DOWN));
+        assert!(!painted.iter().any(|text| text == title), "opening Enter cannot activate an option");
+        let (_, _, painted) = frame(&mut bp, None, 0);
+        for label in labels {
+            assert!(painted.iter().any(|text| text == label), "missing visible option {label}");
+        }
+        assert!(frame(&mut bp, Some(egui::Key::ArrowDown), 0).1);
+        assert!(frame(&mut bp, Some(egui::Key::ArrowDown), 0).1);
+        let (picked, consumed, _) = frame(&mut bp, Some(egui::Key::Enter), 0);
+        assert_eq!(picked, Some(2)); // typed choice, not a single forward step
+        assert!(consumed && !settings_dropdown_open(&bp));
+        assert_eq!(bp.focus.current, Some(source));
+
+        frame(&mut bp, Some(egui::Key::Enter), 0);
+        assert!(settings_dropdown_visible(&bp));
+        let (pick, consumed, _) = frame(&mut bp, Some(egui::Key::Escape), 0);
+        assert!(pick.is_none() && consumed && !settings_dropdown_open(&bp));
+        assert_eq!(bp.focus.current, Some(source));
+
+        frame(&mut bp, Some(egui::Key::Enter), 0);
+        assert!(settings_dropdown_visible(&bp));
+        let (pick, consumed, _) = frame(&mut bp, Some(egui::Key::Enter), 1);
+        assert!(pick.is_none() && consumed && !settings_dropdown_open(&bp), "same names but updated identities cannot commit");
+        assert_eq!(bp.focus.current, Some(source));
+    }
 
     const THEME_NAV_ENTRY: &str = "appearance-open-themes";
     const THEME_NAV_CRUMB: &str = "subpage-breadcrumb";
@@ -9645,8 +10053,8 @@ mod tests {
                 };
                 let rect = Rect::from_min_size(pos2(area.left(), area.top() + index as f32 * 74.0 - scroll), vec2(area.width(), 64.0));
                 let id = theme_id(&key);
-                let hit = bp.focus.item(ui, id, rect, rect.intersect(area), Place::Bar);
-                primitives::paint_sp_legacy_row_bg(&ui.painter().with_clip_rect(area), rect, hit.focused, 1.0);
+                let painter = ui.painter().with_clip_rect(area);
+                let hit = steam_settings_row_item(&mut bp.focus, ui, &painter, id, rect, area);
                 ui.painter().with_clip_rect(area).text(rect.center(), Align2::CENTER_CENTER, &label, w::font(15.0), Color32::WHITE);
                 if hit.focused {
                     bp.settings.last_row_index = Some(index);
@@ -9668,6 +10076,78 @@ mod tests {
         });
         out.textures_delta.clear();
         ids
+    }
+
+    #[test]
+    fn flat_settings_row_a_and_pointer_dispatch_the_original_action_once() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 280.0));
+        let row = Rect::from_min_size(pos2(320.0, 64.0), vec2(368.0, 64.0));
+        let id = theme_id(THEME_NAV_ENTRY);
+        for (a, click, disabled) in [(true, false, false), (false, true, false), (true, true, false), (true, true, true)] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.open(Page::Settings, 1.0);
+            bp.settings.section = APPEARANCE;
+            bp.focus.current = Some(id);
+            let frame = |bp: &mut BigPicture, confirm, events| {
+                let mut applied = 0;
+                let mut toasts = Vec::new();
+                let mut out = ctx.run_ui(
+                    egui::RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
+                    |ui| {
+                        bp.focus.begin(ui, None, confirm);
+                        if let Some(act) = themed_rows(bp, true).into_iter().find_map(|r| match r {
+                            Row::Button { key, act, .. } if key == THEME_NAV_ENTRY => Some(act),
+                            _ => None,
+                        }) {
+                            let painter = ui.painter().with_clip_rect(screen);
+                            let hit = steam_settings_row_item(&mut bp.focus, ui, &painter, id, row, screen);
+                            let mut picked = None;
+                            route_settings_action(
+                                &mut picked, &mut toasts, hit.activated,
+                                disabled.then_some("Unavailable in this state"), act,
+                            );
+                            if let Some(act) = picked {
+                                let Act::Themes(intent) = act else {
+                                    panic!("the pre-existing Themes action must be preserved");
+                                };
+                                assert_eq!(intent, steam_theme_nav::ThemeIntent::Enter);
+                                applied += 1;
+                                intent.apply(bp);
+                            }
+                        }
+                        bp.focus.end(&[], id);
+                    },
+                );
+                out.textures_delta.clear();
+                (applied, toasts)
+            };
+
+            let pointer = |pressed| vec![
+                egui::Event::PointerMoved(row.center()),
+                egui::Event::PointerButton {
+                    pos: row.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            assert_eq!(frame(&mut bp, false, vec![]).0, 0);
+            if click {
+                assert_eq!(frame(&mut bp, false, pointer(true)).0, 0);
+            }
+            let (count, toasts) = frame(&mut bp, a, if click { pointer(false) } else { vec![] });
+            assert_eq!(count, if disabled { 0 } else { 1 }, "A={a} click={click} disabled={disabled}");
+            assert_eq!(bp.settings.steam_theme_nav.is_open(), !disabled);
+            if disabled {
+                assert!(matches!(toasts.as_slice(), [Action::Toast(text)] if text == "Unavailable in this state"));
+            } else {
+                assert!(toasts.is_empty());
+            }
+            let (count, toasts) = frame(&mut bp, false, vec![]);
+            assert_eq!(count, 0, "a passive frame must not replay the action");
+            assert!(toasts.is_empty());
+        }
     }
 
     #[test]
@@ -9738,7 +10218,9 @@ mod tests {
         assert!(matches!(&rows[0], Row::Choice { key, .. } if key == INTERFACE_SKIN));
         assert!(matches!(&rows[1], Row::Button { key, act: Act::Effect(_), .. } if key == THEME_DEFAULT));
         assert!(matches!(&rows[2], Row::Button { key, act: Act::Effect(_), .. } if key == THEME_REFRESH));
-        let mut order = steam_theme_nav::order().to_vec();
+        let mut order: Vec<_> = steam_theme_nav::rail_entries()
+            .filter_map(steam_theme_nav::RailEntry::section)
+            .collect();
         order.sort_unstable();
         assert_eq!(order, (0..sections().len()).collect::<Vec<_>>());
         assert!(!consume_themes_back(&mut bp));

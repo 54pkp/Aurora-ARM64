@@ -21,6 +21,7 @@ pub(crate) mod whats_new;
 mod cloud_browser;
 #[path = "library_props.rs"]
 mod props;
+pub(crate) use props::{capsule as game_art_capsule, choose_custom_art, clear_custom_art, custom_art, hero as game_art_hero, logo as game_art_logo};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[path = "library_archive.rs"]
 pub(crate) mod archive;
@@ -8656,6 +8657,18 @@ impl Library {
         self.bump_collections_rev();
         self.sync_collections(ctx);
         added
+    }
+
+    pub(crate) fn game_is_private(&self, id: AppId) -> bool {
+        self.games.get(&id).is_some_and(|settings| settings.private)
+    }
+
+    /// Local Aurora privacy, not an edit to Steam account privacy.
+    pub(crate) fn toggle_game_private(&mut self, id: AppId) {
+        if id != 0 {
+            let settings = self.games.entry(id).or_default();
+            settings.private = !settings.private;
+        }
     }
 
     pub(crate) fn toggle_hidden(&mut self, ctx: &mut Ctx, id: AppId) -> bool {

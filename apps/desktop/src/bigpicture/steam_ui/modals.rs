@@ -123,14 +123,13 @@ fn scroll_offset(scroll: &mut Scroller, stick_delta: f32, content_h: f32, viewpo
 // 2. SteamOS Power & SystemPower modals (`mod 6276 BasicContextMenuModal`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PowerModalItemAction {
     ConfirmSystem(PowerAction),
     SwitchToDesktop,
-    ToggleFullscreen,
     ChangeAccount,
-    QuitAurora,
-    OpenSystemPower,
+    RestartSteamUnavailable,
+    ExitBigPicture,
     ReturnToGame,
     Back,
 }
@@ -141,155 +140,93 @@ pub(crate) struct PowerModalRowSpec {
     pub icon: &'static str,
     pub label: String,
     pub trailing_value: Option<&'static str>,
+    pub enabled: bool,
     pub danger: bool,
     pub divider_after: bool,
     pub action: PowerModalItemAction,
 }
 
-/// Read-only view-model for the 1:1 SteamOS `Power` modal (`menu.rs`).
+/// Read-only view-model for the SteamOS `Power` modal.
 #[derive(Clone, Debug)]
 pub(crate) struct PowerModalModel {
     pub in_game: bool,
-    pub fullscreen: bool,
     pub power_supported: bool,
     pub sleep_available: bool,
     pub shutdown_available: bool,
     pub restart_available: bool,
-    pub show_system_power_entry: bool,
+    pub show_exit_big_picture: bool,
     pub status_notes: Vec<String>,
 }
 
-/// Build the official SteamOS `Power` modal rows in exact empirical order:
-/// `[Sleep, Shut Down, Restart | Switch to Desktop, Change Account,
-/// Quit Aurora, System power*, Back]`. `Back` is always last and is the
-/// safe default focus, so an accidental confirm press can never trigger a
-/// destructive action. In-game the session group collapses to
-/// `[Return to game, Back]`.
+/// Sleep, Shut Down, Restart | Desktop, Change Account, Restart Steam.
+/// Exiting Big Picture is a desktop-session option. Back lives in the
+/// existing B/footer route; it is not a row in this Steam skin.
 pub(crate) fn build_power_modal_rows(model: &PowerModalModel) -> Vec<PowerModalRowSpec> {
     let mut rows = Vec::new();
     if model.in_game {
+        // An in-game drawer has no authority over the launcher or OS session.
         rows.push(PowerModalRowSpec {
             id: menu_id("leave"),
             icon: icons::PLAY,
             label: t!("Return to game").to_owned(),
             trailing_value: None,
+            enabled: true,
             danger: false,
             divider_after: false,
             action: PowerModalItemAction::ReturnToGame,
-        });
-        rows.push(PowerModalRowSpec {
-            id: menu_id("back"),
-            icon: icons::BACK,
-            label: t!("Back").to_owned(),
-            trailing_value: None,
-            danger: false,
-            divider_after: false,
-            action: PowerModalItemAction::Back,
         });
         return rows;
     }
 
     if model.power_supported {
-        let host: [(bool, PowerAction, &'static str, String, bool); 3] = [
-            (
-                model.sleep_available,
-                PowerAction::Sleep,
-                icons::CLOCK,
-                t!("Sleep").to_owned(),
-                false,
-            ),
-            (
-                model.shutdown_available,
-                PowerAction::ShutDown,
-                icons::POWER,
-                t!("Shut down").to_owned(),
-                true,
-            ),
-            (
-                model.restart_available,
-                PowerAction::Restart,
-                icons::REFRESH,
-                t!("Restart").to_owned(),
-                true,
-            ),
-        ];
-        let host_start = rows.len();
-        for (available, action, icon, label, danger) in host {
-            if available {
-                rows.push(PowerModalRowSpec {
-                    id: power_row_id(action),
-                    icon,
-                    label,
-                    trailing_value: None,
-                    danger,
-                    divider_after: false,
-                    action: PowerModalItemAction::ConfirmSystem(action),
-                });
-            }
-        }
-        if rows.len() > host_start {
-            if let Some(last) = rows.last_mut() {
-                last.divider_after = true;
-            }
+        for (available, action, icon, label, danger) in [
+            (model.sleep_available, PowerAction::Sleep, icons::CLOCK, t!("Sleep"), false),
+            (model.shutdown_available, PowerAction::ShutDown, icons::POWER, t!("Shut Down"), true),
+            (model.restart_available, PowerAction::Restart, icons::REFRESH, t!("Restart"), true),
+        ] {
+            rows.push(PowerModalRowSpec {
+                id: power_row_id(action),
+                icon,
+                label: label.to_owned(),
+                trailing_value: (!available).then(|| t!("Unavailable")),
+                enabled: available,
+                danger,
+                divider_after: action == PowerAction::Restart,
+                action: PowerModalItemAction::ConfirmSystem(action),
+            });
         }
     }
 
-    rows.push(PowerModalRowSpec {
-        id: menu_id("leave"),
-        icon: icons::DESKTOP,
-        label: t!("Switch to Desktop").to_owned(),
-        trailing_value: None,
-        danger: false,
-        divider_after: false,
-        action: PowerModalItemAction::SwitchToDesktop,
-    });
-    rows.push(PowerModalRowSpec {
-        id: menu_id("fullscreen"),
-        icon: icons::MONITOR,
-        label: t!("Fullscreen").to_owned(),
-        trailing_value: Some(if model.fullscreen { t!("On") } else { t!("Off") }),
-        danger: false,
-        divider_after: false,
-        action: PowerModalItemAction::ToggleFullscreen,
-    });
-    rows.push(PowerModalRowSpec {
-        id: menu_id("signout"),
-        icon: icons::SIGN_OUT,
-        label: t!("Change Account").to_owned(),
-        trailing_value: None,
-        danger: false,
-        divider_after: false,
-        action: PowerModalItemAction::ChangeAccount,
-    });
-    rows.push(PowerModalRowSpec {
-        id: menu_id("quit"),
-        icon: icons::POWER,
-        label: t!("Quit Aurora").to_owned(),
-        trailing_value: None,
-        danger: true,
-        divider_after: false,
-        action: PowerModalItemAction::QuitAurora,
-    });
-    if model.power_supported && model.show_system_power_entry {
+    for (key, icon, label, action, enabled) in [
+        ("leave", icons::DESKTOP, t!("Switch to Desktop"), PowerModalItemAction::SwitchToDesktop, true),
+        ("signout", icons::SIGN_OUT, t!("Change Account"), PowerModalItemAction::ChangeAccount, true),
+        // Aurora has no verified official Steam restart command. Never turn
+        // this into a power reboot, quit, sign-out or external-client request.
+        ("restart-steam", icons::REFRESH, t!("Restart Steam"), PowerModalItemAction::RestartSteamUnavailable, false),
+    ] {
         rows.push(PowerModalRowSpec {
-            id: menu_id("system"),
-            icon: icons::POWER,
-            label: t!("System power").to_owned(),
-            trailing_value: None,
+            id: menu_id(key),
+            icon,
+            label: label.to_owned(),
+            trailing_value: (!enabled).then(|| t!("Unavailable")),
+            enabled,
             danger: false,
             divider_after: false,
-            action: PowerModalItemAction::OpenSystemPower,
+            action,
         });
     }
-    rows.push(PowerModalRowSpec {
-        id: menu_id("back"),
-        icon: icons::BACK,
-        label: t!("Back").to_owned(),
-        trailing_value: None,
-        danger: false,
-        divider_after: false,
-        action: PowerModalItemAction::Back,
-    });
+    if model.show_exit_big_picture {
+        rows.push(PowerModalRowSpec {
+            id: menu_id("exit-big-picture"),
+            icon: icons::SIGN_OUT,
+            label: t!("Exit Big Picture Mode").to_owned(),
+            trailing_value: None,
+            enabled: true,
+            danger: false,
+            divider_after: false,
+            action: PowerModalItemAction::ExitBigPicture,
+        });
+    }
     rows
 }
 
@@ -301,33 +238,36 @@ fn paint_power_row(
     clip: Rect,
     rect: Rect,
     row: &PowerModalRowSpec,
-    trailing_caret: bool,
     active: bool,
     s: f32,
 ) -> bool {
-    let hit = focus.item(ui, row.id, rect, clip, Place::Page);
-    if hit.focused {
+    let hit = row.enabled.then(|| focus.item(ui, row.id, rect, clip, Place::Page));
+    let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+    let glow = hit.as_ref().map_or(0.0, |hit| hit.glow);
+    if focused {
         focus.hide_ring();
     }
-    if let Some(resp) = &hit.response {
+    if let Some(resp) = hit.as_ref().and_then(|hit| hit.response.as_ref()) {
         resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     let p = ui.painter().with_clip_rect(clip);
-    if hit.focused {
+    if focused {
         let bg = if row.danger {
             SpPalette::DESTRUCTIVE_RED
         } else {
             SpPalette::FOCUS_BG
         };
         p.rect_filled(rect, CornerRadius::ZERO, bg);
-    } else if hit.glow > 0.01 {
+    } else if glow > 0.01 {
         p.rect_filled(
             rect,
             CornerRadius::ZERO,
-            SpPalette::GREYNEUTRAL_7.gamma_multiply(hit.glow.clamp(0.0, 1.0)),
+            SpPalette::GREYNEUTRAL_7.gamma_multiply(glow.clamp(0.0, 1.0)),
         );
     }
-    let ink = if hit.focused {
+    let ink = if !row.enabled {
+        SpPalette::GREYNEUTRAL_10
+    } else if focused {
         if row.danger {
             SpPalette::HIGH_EMPHASIS
         } else {
@@ -354,12 +294,6 @@ fn paint_power_row(
             pos2(rect.right() - pad_x, cy), Align2::RIGHT_CENTER, value, font, ink,
         );
         width + 10.0 * s
-    } else if trailing_caret {
-        p.text(
-            pos2(rect.right() - pad_x, cy), Align2::RIGHT_CENTER, icons::CARET_RIGHT,
-            w::font(14.0 * s), ink,
-        );
-        22.0 * s
     } else {
         0.0
     };
@@ -382,7 +316,7 @@ fn paint_power_row(
             SpPalette::FIELD_SEPARATOR,
         );
     }
-    active && hit.activated
+    active && hit.is_some_and(|hit| hit.activated)
 }
 
 /// Shared centered context-menu card painter for Power / SystemPower:
@@ -464,9 +398,8 @@ fn draw_context_menu_modal(
     let mut action = None;
     for row in rows {
         let rect = Rect::from_min_size(pos2(card.left(), y), vec2(card.width(), row_h));
-        let caret = row.action == PowerModalItemAction::OpenSystemPower;
-        if paint_power_row(ui, focus, clip, rect, row, caret, active, s) {
-            action = Some(row.action.clone());
+        if paint_power_row(ui, focus, clip, rect, row, active, s) {
+            action = Some(row.action);
         }
         y += row_h;
     }
@@ -477,7 +410,7 @@ fn draw_context_menu_modal(
 
 /// Render the centered SteamOS `Power` modal (`BasicContextMenuModal`).
 /// Returns `(Option<PowerModalItemAction>, dismissed_outside)`. Default
-/// focus is strictly `Back` (`menu_id("back")`).
+/// focus is the non-destructive desktop review / return-to-game row.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_power_modal(
     ui: &mut Ui,
@@ -503,7 +436,7 @@ pub(crate) fn draw_power_modal(
         t!("Power"),
         &model.status_notes,
         &rows,
-        menu_id("back"),
+        menu_id("leave"),
     )
 }
 
@@ -535,6 +468,7 @@ pub(crate) fn draw_system_power_modal(
         icon: icons::BACK,
         label: t!("Back").to_owned(),
         trailing_value: None,
+        enabled: true,
         danger: false,
         divider_after: false,
         action: PowerModalItemAction::Back,
@@ -545,6 +479,7 @@ pub(crate) fn draw_system_power_modal(
             icon,
             label: label.clone(),
             trailing_value: None,
+            enabled: true,
             danger: *danger,
             divider_after: false,
             action: PowerModalItemAction::ConfirmSystem(*action),
@@ -570,6 +505,106 @@ pub(crate) fn draw_system_power_modal(
 // ---------------------------------------------------------------------------
 // 3. Standard SteamOS confirmation modal (`mod 2053`, 660px, default-Cancel)
 // ---------------------------------------------------------------------------
+
+const CONFIRM_CARD_WIDTH: f32 = 660.0;
+const CONFIRM_CARD_PAD: f32 = 24.0;
+const CONFIRM_CARD_BORDER: f32 = 2.0;
+
+fn confirm_card_width(screen: Rect, scale: f32) -> f32 {
+    (CONFIRM_CARD_WIDTH * scale).min((screen.width() - 32.0 * scale).max(1.0))
+}
+
+fn confirm_heading_job(title: &str, width: f32, scale: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.append(
+        &title.to_uppercase(),
+        0.0,
+        egui::text::TextFormat {
+            font_id: w::font_bold(SpTypography::PAGE_TITLE * scale),
+            extra_letter_spacing: scale,
+            color: SpPalette::HIGH_EMPHASIS,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = width;
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    job
+}
+
+/// The handoff consent owner still receives the native egui modal response
+/// and the same Cancel/Confirm response order. Only the Steam skin paints it.
+pub(crate) fn draw_handoff_modal(
+    ctx: &egui::Context,
+    id: Id,
+    title: &str,
+    message: &str,
+    detail: Option<&str>,
+    cancel: &str,
+    confirm: &str,
+) -> egui::ModalResponse<(egui::Response, egui::Response)> {
+    let width = (confirm_card_width(ctx.content_rect(), 1.0)
+        - 2.0 * (CONFIRM_CARD_PAD + CONFIRM_CARD_BORDER)).max(1.0);
+    egui::Modal::new(id)
+        .backdrop_color(SpPalette::MODAL_SCRIM_40)
+        .frame(egui::Frame::new()
+            .fill(SpPalette::GREYNEUTRAL_2)
+            .stroke(Stroke::new(CONFIRM_CARD_BORDER, SpPalette::GREYNEUTRAL_6))
+            .corner_radius(CornerRadius::same(2))
+            .inner_margin(egui::Margin::same(CONFIRM_CARD_PAD as i8)))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.label(confirm_heading_job(title, width, 1.0));
+            ui.add_space(12.0);
+            ui.add(egui::Label::new(w::text(message, SpTypography::FIELD_LABEL, SpPalette::FIELD_LABEL)).wrap());
+            if let Some(detail) = detail {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(w::text(detail, SpTypography::ACTIVITY_META, SpPalette::GREYNEUTRAL_12)).wrap());
+            }
+            ui.add_space(20.0);
+            let gap = 12.0_f32.min(width * 0.25);
+            let button_size = vec2(((width - gap) * 0.5).max(1.0), 48.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let mut button = |label: &str| {
+                    let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
+                    let (fill, ink) = if response.has_focus() {
+                        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+                    } else {
+                        (SpPalette::GREYNEUTRAL_7, SpPalette::HIGH_EMPHASIS)
+                    };
+                    ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
+                    paint_line(
+                        &ui.painter().with_clip_rect(rect),
+                        rect.left() + 12.0, rect.center().y, label,
+                        w::font_medium(SpTypography::FIELD_LABEL), ink, (rect.width() - 24.0).max(1.0),
+                    );
+                    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                };
+                (button(cancel), button(confirm))
+            }).inner
+        })
+}
+
+pub(crate) fn uninstall_confirm_spec(
+    id: model::AppId,
+    name: &str,
+    size: &str,
+    location: String,
+    locked: bool,
+) -> SpConfirmModalSpec {
+    SpConfirmModalSpec {
+        title: t!("Uninstall {name}?", name = name),
+        body_lines: vec![t!("This deletes {size} from:", size = size), location],
+        warning_callout: Some(t!("Saves kept inside the game folder are deleted too. Steam Cloud saves aren't affected.").to_owned()),
+        cancel_id: Id::unique(("bp-manage-uninst-cancel", id)),
+        cancel_label: t!("Cancel").to_owned(),
+        confirm_id: Id::unique(("bp-manage-uninst-go", id)),
+        confirm_icon: Some(icons::TRASH),
+        confirm_label: t!("Uninstall").to_owned(),
+        destructive: !locked,
+    }
+}
 
 /// Specification for any standard SteamOS confirmation dialog
 /// (`ConfirmStop`, `ConfirmLeave`, `ConfirmQuit`, `ConfirmSignOut`,
@@ -696,8 +731,8 @@ pub(crate) fn draw_confirm_modal(
     if !primitives::rect_is_finite(screen) {
         return SpConfirmOutcome::dismissed(false);
     }
-    let pad = 24.0 * s;
-    let card_w = (660.0 * s).min((screen.width() - 32.0 * s).max(1.0));
+    let pad = CONFIRM_CARD_PAD * s;
+    let card_w = confirm_card_width(screen, s);
     let inner_w = (card_w - pad * 2.0).max(1.0);
     let title_h = 30.0 * s;
     let body_font = w::font(SpTypography::FIELD_LABEL * s);
@@ -721,23 +756,7 @@ pub(crate) fn draw_confirm_modal(
     let p = ui.painter().with_clip_rect(clip);
     let mut y = card.top() - offset + pad;
 
-    // Uppercase 1px-tracked `.DialogHeader` title (`#ffffff`).
-    let upper = spec.title.to_uppercase();
-    let mut job = LayoutJob::default();
-    job.append(
-        &upper,
-        0.0,
-        egui::text::TextFormat {
-            font_id: w::font_bold(SpTypography::PAGE_TITLE * s),
-            extra_letter_spacing: 1.0 * s,
-            color: SpPalette::HIGH_EMPHASIS,
-            ..Default::default()
-        },
-    );
-    job.wrap.max_width = inner_w;
-    job.wrap.max_rows = 1;
-    job.wrap.overflow_character = Some('…');
-    let galley = p.layout_job(job);
+    let galley = p.layout_job(confirm_heading_job(&spec.title, inner_w, s));
     p.galley(pos2(card.left() + pad, y), galley, SpPalette::HIGH_EMPHASIS);
     y += title_h + 12.0 * s;
 
@@ -898,7 +917,7 @@ fn pin_cell_ink(focused: bool, enabled: bool) -> Color32 {
 }
 
 /// Render 1:1 SteamOS Family View / Lock Screen PIN modal (`mod 4251`):
-/// - Vector masked 4-6 circle dot indicator + `500ms` horizontal error-shake.
+/// - Four fixed Steam-style circles + `500ms` horizontal error-shake.
 /// - Mode switch bar with vector `SteamGlyph::View`.
 /// - 3x4 sharp `2px`-radius numeric keypad (`>= 48px` cells) OR 2x4
 ///   Quick-PIN grid painted with **100% vector `SteamGlyph` badges**
@@ -980,11 +999,12 @@ pub(crate) fn draw_pin_modal(
     );
     y += 28.0 * s;
 
-    // Masked dot indicator (4-6 slots) with 500ms error shake.
+    // Fixed Steam geometry; an overflow count keeps existing five- and
+    // six-token credentials usable without showing any of their values.
     let shake = spec
         .error_shake_elapsed_secs
         .map_or(0.0, |e| pin_error_shake_offset_px(e, false));
-    let slots = spec.entered_len.clamp(MIN_PIN_LEN, MAX_PIN_LEN);
+    let slots = 4;
     let dot_r = 7.0 * s;
     let dot_gap = 26.0 * s;
     let dots_w = (slots - 1) as f32 * dot_gap;
@@ -1000,6 +1020,16 @@ pub(crate) fn draw_pin_modal(
                 Stroke::new((1.5 * s).max(1.0), SpPalette::GREYNEUTRAL_10),
             );
         }
+    }
+    let extra = spec.entered_len.min(MAX_PIN_LEN).saturating_sub(slots);
+    if extra > 0 {
+        p.text(
+            pos2(card.center().x + dots_w * 0.5 + 13.0 * s + shake, dots_cy),
+            Align2::LEFT_CENTER,
+            format!("+{extra}"),
+            w::font(SpTypography::ACTIVITY_META * s),
+            SpPalette::GREYNEUTRAL_12,
+        );
     }
     y += 44.0 * s;
 
@@ -1320,102 +1350,114 @@ mod tests {
     }
 
     #[test]
-    fn power_modal_follows_official_steamos_order_and_defaults_to_safe_back() {
+    fn steam_power_draw_orders_official_rows_and_ignores_restart_steam_clicks() {
+        use PowerModalItemAction::*;
         let model = PowerModalModel {
             in_game: false,
-            fullscreen: true,
             power_supported: true,
             sleep_available: true,
             shutdown_available: true,
             restart_available: true,
-            show_system_power_entry: true,
+            show_exit_big_picture: false,
             status_notes: Vec::new(),
         };
         let rows = build_power_modal_rows(&model);
-        let actions: Vec<&PowerModalItemAction> = rows.iter().map(|r| &r.action).collect();
-        assert_eq!(
-            actions,
-            vec![
-                &PowerModalItemAction::ConfirmSystem(PowerAction::Sleep),
-                &PowerModalItemAction::ConfirmSystem(PowerAction::ShutDown),
-                &PowerModalItemAction::ConfirmSystem(PowerAction::Restart),
-                &PowerModalItemAction::SwitchToDesktop,
-                &PowerModalItemAction::ToggleFullscreen,
-                &PowerModalItemAction::ChangeAccount,
-                &PowerModalItemAction::QuitAurora,
-                &PowerModalItemAction::OpenSystemPower,
-                &PowerModalItemAction::Back,
-            ]
-        );
-        assert!(rows[2].divider_after, "divider after host power group");
-        assert!(rows[1].danger && rows[2].danger && rows[6].danger);
-        assert_eq!(rows.last().unwrap().id, menu_id("back"));
+        assert_eq!(rows.iter().map(|row| row.action).collect::<Vec<_>>(), [
+            ConfirmSystem(PowerAction::Sleep),
+            ConfirmSystem(PowerAction::ShutDown),
+            ConfirmSystem(PowerAction::Restart),
+            SwitchToDesktop, ChangeAccount, RestartSteamUnavailable,
+        ]);
+        assert!(rows[2].divider_after && !rows[5].enabled);
+        let desktop = PowerModalModel { show_exit_big_picture: true, ..model.clone() };
+        assert_eq!(build_power_modal_rows(&desktop).last().unwrap().action, ExitBigPicture);
+        let in_game = PowerModalModel { in_game: true, ..desktop };
+        assert_eq!(build_power_modal_rows(&in_game).iter().map(|row| row.action).collect::<Vec<_>>(), [ReturnToGame]);
 
-        for fullscreen in [false, true] {
-            let rows = build_power_modal_rows(&PowerModalModel { fullscreen, ..model.clone() });
-            let toggles: Vec<_> = rows.iter()
-                .filter(|row| row.action == PowerModalItemAction::ToggleFullscreen)
-                .collect();
-            assert_eq!(toggles.len(), 1);
-            assert_eq!(toggles[0].id, menu_id("fullscreen"));
-            assert_eq!(toggles[0].label, t!("Fullscreen"));
-            assert_eq!(toggles[0].trailing_value, Some(if fullscreen { t!("On") } else { t!("Off") }));
-            assert!(!toggles[0].danger);
-        }
-
-        // Unavailable host actions are omitted; Back stays last/safe.
-        let sparse = PowerModalModel {
-            sleep_available: false,
-            shutdown_available: false,
-            restart_available: true,
-            show_system_power_entry: false,
-            ..model.clone()
-        };
-        let rows = build_power_modal_rows(&sparse);
-        assert_eq!(
-            rows.first().unwrap().action,
-            PowerModalItemAction::ConfirmSystem(PowerAction::Restart)
-        );
-        assert_eq!(rows.last().unwrap().action, PowerModalItemAction::Back);
-
-        // In-game collapses to Return to game + Back.
-        let in_game = PowerModalModel {
-            in_game: true,
-            ..model
-        };
-        let rows = build_power_modal_rows(&in_game);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].action, PowerModalItemAction::ReturnToGame);
-        assert_eq!(rows[1].action, PowerModalItemAction::Back);
-
-        // Headless render defaults focus to Back.
         let ctx = egui::Context::default();
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(screen()),
-                ..Default::default()
-            },
-            |ui| {
+        let row_h = modal_button_height(1.0);
+        let top = screen().center().y - (52.0 + 16.0 + row_h * rows.len() as f32) * 0.5;
+        let point = pos2(screen().center().x, top + 60.0 + row_h * 5.5);
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        for events in [vec![], vec![egui::Event::PointerMoved(point), pointer(true)], vec![pointer(false)]] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen()), events, ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
-                let (action, dismissed) = draw_power_modal(
-                    ui,
-                    &mut focus,
-                    &mut scroll,
-                    screen(),
-                    1.0,
-                    1.0,
-                    0.0,
-                    true,
-                    &in_game,
-                );
+                let (action, dismissed) = draw_power_modal(ui, &mut focus, &mut scroll, screen(), 1.0, 1.0, 0.0, true, &model);
+                assert_eq!(focus.current, Some(menu_id("leave")));
+                assert!(!focus.exists(menu_id("restart-steam")));
                 assert!(action.is_none() && !dismissed);
-            },
-        );
-        out.textures_delta.clear();
-        assert_eq!(focus.current, Some(menu_id("back")));
-        assert_finite(&flat_shapes(&out));
+            });
+            out.textures_delta.clear();
+            assert_finite(&flat_shapes(&out));
+            assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+                if text.galley.text() == t!("Restart Steam"))));
+        }
+    }
+
+    #[test]
+    fn steam_uninstall_draw_uses_shared_shell_and_cancel_first_without_dispatch() {
+        let spec = uninstall_confirm_spec(42, "Fixture app", "1 GB", "fixture/copy".to_owned(), false);
+        assert_eq!(spec.confirm_id, Id::unique(("bp-manage-uninst-go", 42_u32)));
+        assert_eq!(spec.cancel_id, Id::unique(("bp-manage-uninst-cancel", 42_u32)));
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        for (active, pressed) in [(false, true), (true, false), (true, true)] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+                focus.begin(ui, None, pressed);
+                let intent = draw_confirm_modal(ui, &mut focus, &mut scroll, screen(), 1.0, 1.0, 0.0, active, &spec);
+                assert_eq!(focus.current, Some(spec.cancel_id));
+                assert!(!intent.confirm_activated);
+                assert_eq!(intent.cancel_activated, active && pressed);
+            });
+            out.textures_delta.clear();
+            assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(rect)
+                if rect.fill == SpPalette::GREYNEUTRAL_2 && (rect.rect.width() - 660.0).abs() < 1.0)));
+        }
+    }
+
+    #[test]
+    fn steam_handoff_draw_keeps_native_consent_and_orders_two_660px_buttons() {
+        use super::super::super::handoff::{Consent, Input};
+        let ctx = egui::Context::default();
+        let mut consent = Consent::default();
+        let mut cancel = Rect::ZERO;
+        let mut decision = None;
+        let mut found_shell = false;
+        // Sample after the native modal Area has finished fading in, so the exact palette is visible.
+        let dt = f64::from(egui::RawInput::default().predicted_dt);
+        let settled = f64::from(ctx.global_style().animation_time) + 2.0 * dt;
+        for time in [0.0, dt, settled, settled + dt] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen()), time: Some(time), ..Default::default() }, |_| {
+                let modal = draw_handoff_modal(&ctx, Id::unique(("confirm-steam-handoff", false, 7_u64)),
+                    "Open the official Steam client?", "Fixture message", Some("One launch only."), "Cancel", "Open Steam this time");
+                cancel = modal.inner.0.rect;
+                assert!(modal.inner.0.rect.right() <= modal.inner.1.rect.left());
+                assert_eq!(modal.inner.0.rect.height(), 48.0);
+                assert!(consent.decide_for_request(7, Input::default(), &modal, SpPalette::FOCUS_BG).is_none());
+            });
+            out.textures_delta.clear();
+            found_shell |= flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(rect)
+                if rect.fill == SpPalette::GREYNEUTRAL_2 && (rect.rect.width() - 660.0).abs() < 3.0));
+        }
+        assert!(found_shell);
+        let point = cancel.center();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        for events in [vec![egui::Event::PointerMoved(point), pointer(true)], vec![pointer(false)]] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen()), events, ..Default::default() }, |_| {
+                let modal = draw_handoff_modal(&ctx, Id::unique(("confirm-steam-handoff", false, 7_u64)),
+                    "Open the official Steam client?", "Fixture message", Some("One launch only."), "Cancel", "Open Steam this time");
+                decision = decision.or_else(|| consent.decide_for_request(7, Input::default(), &modal, SpPalette::FOCUS_BG));
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(decision, Some(false));
     }
 
     #[test]
@@ -1700,7 +1742,8 @@ mod tests {
             .iter()
             .filter(|shape| matches!(shape, egui::Shape::Circle(c) if c.fill == SpPalette::BLUE_8))
             .count();
-        assert_eq!(filled_dots, 6, "6 masked filled dots");
+        assert_eq!(filled_dots, 4, "longer PINs do not move or add circles");
+        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t) if t.galley.text() == "+2")));
     }
 
 

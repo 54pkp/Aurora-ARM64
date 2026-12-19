@@ -875,6 +875,8 @@ pub(in crate::bigpicture) struct Picker {
     return_from_undo: bool,
     return_keep: Option<client::LayoutRequest>,
     return_to_entry: bool,
+    overview_opener: Option<Id>,
+    start_in_catalog: bool,
     displayed_request: Option<client::LayoutRequest>,
     root: PathBuf,
     seen: u64,
@@ -1320,40 +1322,80 @@ fn interactive(bp: &BigPicture, ui: &Ui) -> bool {
         && bp.quick_access.is_none() && !bp.launch_dialog
 }
 
-pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, rect: Rect) {
-    let Some(scope) = visit(bp, f, id) else { return };
-    let entry_id = Id::unique(("layout-open", id));
+pub(super) fn overview_available(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId) -> bool {
+    visit(bp, f, id).is_some() && ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL))
+        .is_none_or(|source| source.accepts(source.stamp()))
+}
+
+pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller::ControllerQuickSummary {
+    use super::super::steam_ui::controller::ControllerQuickSummary;
+    let cfg = controller_config(id);
+    let rear_bound = [
+        &cfg.back_paddles.l4, &cfg.back_paddles.r4, &cfg.back_paddles.l5, &cfg.back_paddles.r5,
+    ].into_iter().filter(|binding| binding.as_str() != "Unbound").count();
+    ControllerQuickSummary { rear_bound, gyro_mode: cfg.gyro_behavior.label(), action_set: cfg.action_set_name() }
+}
+
+pub(super) fn prepare_overview_return(bp: &mut BigPicture, ui: &Ui, id: AppId) {
+    use super::super::steam_ui::controller::choose_layout_id;
     if interactive(bp, ui) && std::mem::take(&mut bp.settings.layout.return_to_entry) {
+        let opener = bp.settings.layout.overview_opener.take().unwrap_or_else(|| choose_layout_id(id));
         bp.focus.current = None;
         bp.focus.moved = true;
-        bp.preferred = Some(entry_id);
-    }
-    let hit = compact_row(bp, ui, f, entry_id, rect,
-        icons::CONTROLLER, t!("Local layouts"), "");
-    if hit.activated && !bp.focus.moved && interactive(bp, ui) {
-        let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
-        let wake = input.as_ref().map(Input::stamp);
-        if input.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp)) {
-            return;
-        }
-        let root = f.app.local.steam_root.clone();
-        let picker = &mut bp.settings.layout;
-        if picker.root != root || picker.wake != wake {
-            *picker = Picker::default();
-        }
-        picker.root = root.clone();
-        picker.seen = ui.ctx().cumulative_frame_nr();
-        picker.wake = wake;
-        picker.pads = Some(bp.pads);
-        picker.selection.bind(scope, &client::app_binding(id));
-        picker.selection.items.clear();
-        picker.load(ui.ctx(), move || Reply::Items(game_input::catalog(
-            client::managed_options(&root, model::account_id(scope.owner), id),
-        )));
-        ui.ctx().request_repaint();
+        bp.preferred = Some(opener);
     }
 }
 
+pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, rect: Rect) {
+    if visit(bp, f, id).is_none() {
+        return;
+    }
+    let entry_id = Id::unique(("layout-open", id));
+    prepare_overview_return(bp, ui, id);
+    let hit = compact_row(bp, ui, f, entry_id, rect,
+        icons::CONTROLLER, t!("Local layouts"), "");
+    if hit.activated {
+        open_from_overview(bp, ui, f, id, entry_id, None, false);
+    }
+}
+
+pub(super) fn open_from_overview(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, opener: Id,
+    section: Option<ControllerBindingSection>, start_in_catalog: bool,
+) {
+    let Some(scope) = visit(bp, f, id) else { return };
+    if bp.focus.moved || !interactive(bp, ui) {
+        return;
+    }
+    let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
+    let wake = input.as_ref().map(Input::stamp);
+    if input.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp)) {
+        return;
+    }
+    let root = f.app.local.steam_root.clone();
+    let steam_skin = bp.is_steam_skin();
+    let picker = &mut bp.settings.layout;
+    if picker.root != root || picker.wake != wake {
+        *picker = Picker::default();
+    }
+    if steam_skin {
+        picker.overview_opener = Some(opener);
+        picker.start_in_catalog = start_in_catalog;
+        if let Some(section) = section {
+            picker.steam_section = section;
+        }
+    }
+    picker.root = root.clone();
+    picker.seen = ui.ctx().cumulative_frame_nr();
+    picker.wake = wake;
+    picker.pads = Some(bp.pads);
+    picker.selection.bind(scope, &client::app_binding(id));
+    picker.selection.items.clear();
+    picker.load(ui.ctx(), move || Reply::Items(game_input::catalog(
+        client::managed_options(&root, model::account_id(scope.owner), id),
+    )));
+    ui.ctx().request_repaint();
+}
 fn with_settings<R>(
     f: &mut Frame, scope: Visit, op: impl FnOnce(&mut crate::builtin::settings::Settings) -> R,
 ) -> Option<R> {
@@ -2114,6 +2156,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     bp.focus.current = None;
                     bp.focus.moved = true;
                     bp.preferred = Some(row_id);
+                }
+                if std::mem::take(&mut picker.start_in_catalog)
+                    && !picker.selection.items.is_empty()
+                {
+                    let index = picker.selection.items.iter().position(|item| item.choice == saved).unwrap_or(0);
+                    bp.focus.current = None;
+                    bp.focus.moved = true;
+                    bp.preferred = Some(key(index + 2));
                 }
                 let mut pick = None;
                 for (i, item) in picker.selection.items.iter().enumerate() {

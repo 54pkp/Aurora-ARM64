@@ -5,7 +5,7 @@
 //! [`SteamSettingsCategory`] icon/title mapping, and painting primitives for
 //! rail rows, section headers, value rows, and storage breakdown bars.
 
-use egui::{Align2, Color32, CornerRadius, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
 use i18n::Lang;
 use ui::{icons, widgets as w};
 
@@ -26,8 +26,6 @@ pub const COLOR_CONTENT_BG: Color32 = SpPalette::GREYNEUTRAL_3;
 pub const COLOR_FOCUS_PILL: Color32 = SpPalette::FOCUS_BG;
 /// Primary text color on white focus pill (`#0e141b`, `sp.css` `--color-greyneutral-2`).
 pub const COLOR_FOCUS_TEXT: Color32 = SpPalette::FOCUS_INK;
-/// Secondary description text on white focus pill (`#3d4450`, `sp.css` `--color-greyneutral-8`).
-pub const COLOR_FOCUS_SECONDARY_TEXT: Color32 = SpPalette::GREYNEUTRAL_8;
 /// SteamOS signature blue accent (`#1a9fff`, `sp.css` `--color-blue-8`).
 pub const COLOR_ACCENT: Color32 = SpPalette::BLUE_8;
 /// Primary light text on dark surfaces (`#b8bcbf`, `sp.css` `--color-greyneutral-12`).
@@ -38,6 +36,15 @@ pub const COLOR_TEXT_SECONDARY: Color32 = SpPalette::GREYNEUTRAL_11;
 pub const COLOR_ROW_SURFACE: Color32 = SpPalette::GREYNEUTRAL_5;
 /// Highlight fill for the selected rail category while focus is in the content pane (`#23262e`, `sp.css` `--color-greyneutral-6`).
 pub const COLOR_RAIL_ACTIVE_IDLE: Color32 = SpPalette::GREYNEUTRAL_6;
+
+// Ink for the dark, flat settings rows. The shared white-pill tokens above
+// still serve surfaces outside the Settings list.
+pub(super) const COLOR_SETTING_LABEL: Color32 = SpPalette::HIGH_EMPHASIS;
+pub(super) const COLOR_SETTING_SECONDARY: Color32 = SpPalette::GREYNEUTRAL_12;
+pub(super) const COLOR_SETTING_VALUE: Color32 = SpPalette::BLUE_10;
+pub(super) const COLOR_SETTING_DANGER: Color32 = Color32::from_rgb(0xff, 0xa1, 0x92);
+const COLOR_SETTING_FOCUS: Color32 = SpPalette::GREYNEUTRAL_8;
+const COLOR_SETTING_SEPARATOR: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 31);
 
 /// Exact SteamOS left category rail width in logical pixels (`sp.css` 280px).
 pub const RAIL_WIDTH: f32 = 280.0;
@@ -120,7 +127,7 @@ impl SteamSettingsCategory {
             Self::Downloads => "Downloads",
             Self::Storage => "Storage",
             Self::Library => "Library",
-            Self::Overlay => "Overlay",
+            Self::Overlay => "In Game",
             Self::Account => "Account",
             #[cfg(target_os = "linux")]
             Self::Compatibility => "Compatibility",
@@ -131,9 +138,9 @@ impl SteamSettingsCategory {
     /// Simplified Chinese (`zh-CN`) title matching SteamOS Game Mode.
     pub const fn title_zh(self) -> &'static str {
         match self {
-            Self::General => "常规",
+            Self::General => "通用",
             Self::System => "系统",
-            Self::Security => "安全",
+            Self::Security => "安全性",
             Self::Internet => "互联网",
             Self::Notifications => "通知",
             Self::Display => "显示",
@@ -146,8 +153,8 @@ impl SteamSettingsCategory {
             Self::Downloads => "下载",
             Self::Storage => "存储空间",
             Self::Library => "库",
-            Self::Overlay => "游戏内叠加界面",
-            Self::Account => "账户",
+            Self::Overlay => "游戏中",
+            Self::Account => "帐户",
             #[cfg(target_os = "linux")]
             Self::Compatibility => "兼容性",
             Self::GameRecording => "游戏录制",
@@ -195,11 +202,9 @@ impl SteamSettingsCategory {
 
 /// Paint a single category row in the left SteamOS rail.
 ///
-/// - When `focused` is true: white focus pill (`#ffffff`) with dark ink (`#0e141b`)
-///   and a subtle `#1a9fff` focus border.
-/// - When `selected` is true (and focus is in the right content pane): subtle elevated
-///   surface with a 3px `#1a9fff` left accent bar.
-/// - Otherwise: transparent row with muted icon (`#8b929a`) and light label.
+/// Focused rows fade from 40% white to transparent; the selected row left
+/// behind when focus moves to the content pane uses 22%. Both retain the
+/// thin left selection mark and light ink. Other rows are transparent.
 pub fn paint_settings_rail_row(
     painter: &Painter,
     rect: Rect,
@@ -213,31 +218,28 @@ pub fn paint_settings_rail_row(
     }
 
     let s = scale_from_height(rect.height(), STANDARD_ROW_HEIGHT);
-    let rounding = paint::radius(4.0 * s);
+    if selected || focused {
+        let shade = Color32::from_white_alpha(if focused { 102 } else { 56 });
+        let mut gradient = egui::Mesh::default();
+        gradient.colored_vertex(rect.left_top(), shade);
+        gradient.colored_vertex(rect.right_top(), Color32::TRANSPARENT);
+        gradient.colored_vertex(rect.right_bottom(), Color32::TRANSPARENT);
+        gradient.colored_vertex(rect.left_bottom(), shade);
+        gradient.add_triangle(0, 1, 2);
+        gradient.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(gradient));
 
-    if focused {
-        painter.rect_filled(rect, rounding, COLOR_FOCUS_PILL);
-        painter.rect_stroke(
-            rect,
-            rounding,
-            Stroke::new((1.5 * s).clamp(1.0, 3.0), COLOR_ACCENT),
-            StrokeKind::Inside,
-        );
-    } else if selected {
-        painter.rect_filled(rect, rounding, COLOR_RAIL_ACTIVE_IDLE);
         let indicator = Rect::from_min_size(
-            pos2(rect.left() + 2.0 * s, rect.top() + 8.0 * s),
-            vec2((3.0 * s).max(2.0), (rect.height() - 16.0 * s).max(0.0)),
+            pos2(rect.left(), rect.top() + 8.0 * s),
+            vec2((2.0 * s).min(rect.width()), (rect.height() - 16.0 * s).max(0.0)),
         );
-        if indicator.height() > 0.0 {
-            painter.rect_filled(indicator, paint::radius(2.0 * s), COLOR_ACCENT);
+        if indicator.is_positive() {
+            painter.rect_filled(indicator, CornerRadius::ZERO, COLOR_ACCENT);
         }
     }
 
-    let (icon_color, text_color) = if focused {
-        (COLOR_FOCUS_TEXT, COLOR_FOCUS_TEXT)
-    } else if selected {
-        (COLOR_ACCENT, COLOR_TEXT_PRIMARY)
+    let (icon_color, text_color) = if focused || selected {
+        (COLOR_SETTING_LABEL, COLOR_SETTING_LABEL)
     } else {
         (COLOR_TEXT_SECONDARY, COLOR_TEXT_PRIMARY)
     };
@@ -337,6 +339,22 @@ pub fn paint_settings_section_header_scaled(
     painter.rect_filled(rule, CornerRadius::ZERO, COLOR_DIVIDER);
 }
 
+/// Settings-only list background: transparent unless focused, with a
+/// single inside bottom rule. No moving or growing the registered hit box.
+pub(super) fn paint_settings_flat_row(painter: &Painter, rect: Rect, focused: bool) {
+    if !rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
+    if focused {
+        painter.rect_filled(rect, CornerRadius::ZERO, COLOR_SETTING_FOCUS);
+    }
+    let rule = Rect::from_min_max(
+        pos2(rect.left(), (rect.bottom() - 1.0).max(rect.top())),
+        rect.max,
+    );
+    painter.rect_filled(rule, CornerRadius::ZERO, COLOR_SETTING_SEPARATOR);
+}
+
 /// Paint a standard SteamOS settings value row (52px standard height).
 pub fn paint_settings_value_row(
     painter: &Painter,
@@ -351,24 +369,10 @@ pub fn paint_settings_value_row(
     }
 
     let s = scale_from_height(rect.height(), STANDARD_ROW_HEIGHT);
-    let rounding = paint::radius(4.0 * s);
-    if focused {
-        painter.rect_filled(rect, rounding, COLOR_FOCUS_PILL);
-        painter.rect_stroke(
-            rect,
-            rounding,
-            Stroke::new((1.5 * s).clamp(1.0, 3.0), COLOR_ACCENT),
-            StrokeKind::Inside,
-        );
-    } else {
-        painter.rect_filled(rect, rounding, COLOR_ROW_SURFACE);
-    }
-
-    let (label_color, desc_color, value_color) = if focused {
-        (COLOR_FOCUS_TEXT, COLOR_FOCUS_SECONDARY_TEXT, COLOR_FOCUS_TEXT)
-    } else {
-        (COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, COLOR_ACCENT)
-    };
+    paint_settings_flat_row(painter, rect, focused);
+    let label_color = COLOR_SETTING_LABEL;
+    let desc_color = COLOR_SETTING_SECONDARY;
+    let value_color = if focused { COLOR_SETTING_LABEL } else { COLOR_SETTING_VALUE };
 
     let pad_x = 16.0 * s;
     let inner_left = rect.left() + pad_x;
@@ -519,7 +523,6 @@ mod tests {
     #[test]
     fn settings_hit_targets_focus_contrast_and_painters() {
         assert!(wcag_contrast_ratio(COLOR_FOCUS_TEXT, COLOR_FOCUS_PILL) >= 7.0);
-        assert!(wcag_contrast_ratio(COLOR_FOCUS_SECONDARY_TEXT, COLOR_FOCUS_PILL) >= 7.0);
 
         assert!(STANDARD_ROW_HEIGHT >= MIN_TOUCH_TARGET_PX);
         for s in [0.67_f32, 1.0, 1.5, 0.0, -1.0, f32::NAN, f32::INFINITY] {
@@ -537,6 +540,83 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn settings_painters_draw_rail_fades_and_flat_rows_with_readable_text() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 480.0));
+        let rail = [40.0, 96.0, 152.0].map(|y| Rect::from_min_size(pos2(24.0, y), vec2(280.0, 52.0)));
+        let idle = Rect::from_min_size(pos2(342.0, 40.0), vec2(500.0, 52.0));
+        let focused = idle.translate(vec2(0.0, 56.0));
+        let clip = screen.shrink(8.0);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let painter = ui.painter().with_clip_rect(clip);
+                for (index, rect) in rail.into_iter().enumerate() {
+                    paint_settings_rail_row(
+                        &painter, rect, SteamSettingsCategory::Display, Lang::English,
+                        index != 2, index == 1,
+                    );
+                }
+                paint_settings_value_row(&painter, idle, "Idle label", None, "120 Hz", false);
+                paint_settings_value_row(&painter, focused, "Focused label", Some("Explanation"), "90 Hz", true);
+            },
+        );
+        out.textures_delta.clear();
+        let has_rect = |rect, color: Option<Color32>| {
+            out.shapes.iter().any(|clipped| {
+                clipped.clip_rect == clip
+                    && matches!(&clipped.shape, egui::Shape::Rect(shape)
+                        if shape.rect == rect && color.is_none_or(|c| shape.fill == c))
+            })
+        };
+        let mesh_for = |rect: Rect| {
+            out.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.vertices.first().is_some_and(|v| v.pos == rect.left_top()) => {
+                    assert_eq!(clipped.clip_rect, clip);
+                    Some(mesh)
+                }
+                _ => None,
+            })
+        };
+        for (rect, opacity) in [(rail[0], 56), (rail[1], 102)] {
+            let mesh = mesh_for(rect).expect("active rail row uses a fade mesh");
+            assert_eq!(mesh.vertices.len(), 4);
+            assert_eq!(mesh.vertices[0].color.a(), opacity);
+            assert_eq!(mesh.vertices[3].color.a(), opacity);
+            assert_eq!(mesh.vertices[1].color.a(), 0);
+            assert_eq!(mesh.vertices[2].color.a(), 0);
+            let marker = Rect::from_min_size(pos2(rect.left(), rect.top() + 8.0), vec2(2.0, 36.0));
+            assert!(has_rect(marker, Some(COLOR_ACCENT)));
+            assert!(!has_rect(rect, None), "active rail must not cover the fade with a pill");
+        }
+        assert!(!has_rect(rail[2], None) && mesh_for(rail[2]).is_none());
+        assert!(!has_rect(idle, None), "idle settings row must be transparent");
+        assert!(has_rect(focused, Some(Color32::from_rgb(0x3d, 0x44, 0x50))));
+        for rect in [idle, focused] {
+            let rule = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 1.0), rect.max);
+            assert!(has_rect(rule, Some(COLOR_SETTING_SEPARATOR)));
+        }
+        for (label, bg) in [
+            ("Idle label", COLOR_CONTENT_BG),
+            ("120 Hz", COLOR_CONTENT_BG),
+            ("Focused label", COLOR_SETTING_FOCUS),
+            ("Explanation", COLOR_SETTING_FOCUS),
+            ("90 Hz", COLOR_SETTING_FOCUS),
+        ] {
+            let text = out.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => Some(text),
+                _ => None,
+            }).expect("real settings painter must emit every label and value");
+            assert!(wcag_contrast_ratio(text.fallback_color, bg) >= 4.5, "{label}");
+        }
+        assert!(wcag_contrast_ratio(COLOR_SETTING_DANGER, COLOR_SETTING_FOCUS) >= 4.5);
     }
 
     #[test]

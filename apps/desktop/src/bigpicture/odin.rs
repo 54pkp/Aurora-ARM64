@@ -312,6 +312,7 @@ struct Drawer {
     pending_since: Option<Instant>,
     sheet: Box<BigPicture>,
     keyboard_focus: Option<bool>,
+    switched_window_revision: Option<u64>,
     keyboard_owner: Option<(model::SteamId, bool)>,
     ime: pinyin_probe::Trial,
     editor: Option<game_keyboard::Editor>,
@@ -611,6 +612,7 @@ impl Drawer {
             bridge_owned,
             bridge_capture: None,
             replacement_capture: None,
+            switched_window_revision: None,
             size: None,
             slot: false,
             submitted: false,
@@ -927,6 +929,9 @@ impl Drawer {
             };
             if bp.menu.is_some() {
                 menu::show(bp, ui, &mut frame, screen);
+                if let Some(revision) = bp.menu.as_ref().and_then(menu::Menu::switched_window_revision) {
+                    self.switched_window_revision = Some(revision);
+                }
             }
             if bp.quick_access.is_some() {
                 quick_access::show(bp, ui, &mut frame, screen);
@@ -948,13 +953,25 @@ impl Drawer {
                             recording_elapsed,
                         )
                     });
-                paint_ingame_footer_hint_strip(
-                    ui,
-                    screen,
-                    s,
-                    bp.device == Device::Keyboard,
-                    overlay_status.as_deref(),
-                );
+                if menu::is_steam_skin(ui.ctx())
+                    && let Some(menu) = bp.menu.as_ref().filter(|menu| menu.on_running_game_stack())
+                {
+                    let hints = menu.running_game_footer_hints();
+                    let pad = bp.device != Device::Keyboard;
+                    super::steam_ui::chrome::draw_footer_items(bp, ui, s, screen, pad, now, &hints);
+                    if let Some(status) = &overlay_status {
+                        let h = super::steam_ui::chrome::footer_height(screen, s);
+                        super::paint::line(
+                            ui.painter(), egui::pos2(screen.left() + 18.0 * s, screen.bottom() - h * 0.5),
+                            egui::Align2::LEFT_CENTER, status, ui::widgets::font_medium(12.0 * s),
+                            super::steam_skin::SpPalette::BLUE_8, (screen.width() * 0.45 - 18.0 * s).max(1.0),
+                        );
+                    }
+                } else {
+                    paint_ingame_footer_hint_strip(
+                        ui, screen, s, bp.device == Device::Keyboard, overlay_status.as_deref(),
+                    );
+                }
                 if app.overlay.ingame.is_none() && !app.toasts.is_empty() {
                     let corner = super::system::notif_rules::live_policy().corner;
                     paint_ingame_toasts(
@@ -2027,7 +2044,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                         active: false,
                         user_initiated: true,
                     });
-                    if !probe {
+                    // A verified same-launch window choice survives teardown.
+                    // Leave the OSK handoff, activation and capture release unchanged.
+                    let switched = was_closing
+                        && retired.switched_window_revision == Some(app.state.playing_revision);
+                    if !probe && !switched {
                         let _ = crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id));
                     }
                 }
@@ -2608,6 +2629,7 @@ mod tests {
             bridge_owned: false,
             bridge_capture: None,
             replacement_capture: None,
+            switched_window_revision: None,
             size: None,
             slot: false,
             submitted: false,

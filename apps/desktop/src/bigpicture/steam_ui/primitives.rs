@@ -671,6 +671,28 @@ pub(crate) fn sp_tab_bar(
     family: GlyphFamily,
     scale: f32,
 ) -> Option<usize> {
+    sp_tab_bar_with_addon(ui, focus, rect, clip, tabs, active_idx, family, scale, None)
+}
+
+/// A graphic attached to a single tab; it shares the tab's focus and pointer target.
+pub(crate) struct SpTabAddon {
+    pub index: usize,
+    pub icon: &'static str,
+    pub color: Color32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sp_tab_bar_with_addon(
+    ui: &Ui,
+    focus: &mut Focus,
+    rect: Rect,
+    clip: Rect,
+    tabs: &[SpTabItem<'_>],
+    active_idx: usize,
+    family: GlyphFamily,
+    scale: f32,
+    addon: Option<SpTabAddon>,
+) -> Option<usize> {
     if !rect_is_finite(rect) || tabs.is_empty() {
         return None;
     }
@@ -689,6 +711,7 @@ pub(crate) fn sp_tab_bar(
     let pad_x = 16.0 * s;
     let item_inner_gap = 6.0 * s;
     let dot_d = 5.0 * s;
+    let addon_w = 15.0 * s;
     let count_font = w::font_bold((11.0 * s).max(8.0));
 
     struct MeasuredTab {
@@ -700,7 +723,7 @@ pub(crate) fn sp_tab_bar(
     }
 
     let mut measured = Vec::with_capacity(tabs.len());
-    for tab in tabs {
+    for (idx, tab) in tabs.iter().enumerate() {
         let label_w = layout_tab_label(p, tab.label, s, SpPalette::HIGH_EMPHASIS)
             .map_or(0.0, |g| g.size().x);
         let count_text = tab.count.map(|n| n.to_string());
@@ -719,6 +742,9 @@ pub(crate) fn sp_tab_bar(
                 content_w += item_inner_gap;
             }
             content_w += dot_d;
+        }
+        if addon.as_ref().is_some_and(|a| a.index == idx) {
+            content_w += item_inner_gap + addon_w;
         }
         let pill_w = (content_w + pad_x * 2.0).max(paint::MIN_HIT_TARGET_PX);
         measured.push(MeasuredTab {
@@ -834,6 +860,18 @@ pub(crate) fn sp_tab_bar(
                 cx += item_inner_gap;
             }
             tab_p.circle_filled(pos2(cx + dot_d * 0.5, cy), dot_d * 0.5, SpPalette::BLUE_8);
+            cx += dot_d;
+        }
+        if let Some(addon) = addon.as_ref().filter(|a| a.index == idx) {
+            // Keep the icon inside the pill, even at a narrow viewport.
+            let icon_left = (cx + item_inner_gap).min(pill_rect.right() - addon_w - 4.0 * s);
+            tab_p.text(
+                pos2(icon_left + addon_w * 0.5, cy),
+                Align2::CENTER_CENTER,
+                addon.icon,
+                w::font(addon_w),
+                if focused { SpPalette::FOCUS_INK } else { addon.color },
+            );
         }
 
         x = pill_rect.right() + if idx + 1 < tabs.len() { tab_gap } else { flank_gap };
