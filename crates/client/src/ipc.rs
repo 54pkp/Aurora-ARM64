@@ -1272,8 +1272,15 @@ pub async fn lb_entries(conn: &Connection, app_id: AppId, lb: i32, request: i32,
         leaderboard_data_request: Some(request),
         steamids: users.to_vec(),
     };
-    match mms_request(conn, app_id, EMSG_LBS_GET_ENTRIES, &req).await.and_then(|p| p.body::<lbs::GetEntriesResponse>()) {
-        Ok(r) if r.eresult.unwrap_or(2) == 1 => Reply::LbEntries {
+    let reply = mms_request(conn, app_id, EMSG_LBS_GET_ENTRIES, &req)
+        .await
+        .and_then(|p| p.body::<lbs::GetEntriesResponse>());
+    leaderboard_entries_reply(lb, reply)
+}
+
+fn leaderboard_entries_reply(lb: i32, reply: net::Result<lbs::GetEntriesResponse>) -> Reply {
+    match reply {
+        Ok(r) if r.eresult == Some(net::eresult::OK) => Reply::LbEntries {
             total: r.leaderboard_entry_count(),
             entries: r
                 .entries
@@ -1289,7 +1296,7 @@ pub async fn lb_entries(conn: &Connection, app_id: AppId, lb: i32, request: i32,
         },
         other => {
             tracing::info!("leaderboard {lb} entries: {other:?}");
-            Reply::LbEntries { total: 0, entries: Vec::new() }
+            Reply::Err { message: "leaderboard entries unavailable".into() }
         }
     }
 }
@@ -1502,6 +1509,46 @@ mod tests {
         let env = protocol::Envelope { token: "t".into(), pid: 1, req: Request::StoreStats { stats: vec![(4, 1)], crc: 9, reset: false } };
         let back: protocol::Envelope = serde_json::from_str(&serde_json::to_string(&env).unwrap()).unwrap();
         assert!(matches!(back.req, Request::StoreStats { crc: 9, .. }));
+    }
+
+    #[test]
+    fn g13_04_host_preserves_empty_pages_but_rejects_failed_leaderboard_downloads() {
+        let board = 73;
+        for total in [0, 2] {
+            let reply = leaderboard_entries_reply(board, Ok(lbs::GetEntriesResponse {
+                eresult: Some(net::eresult::OK),
+                leaderboard_entry_count: Some(total),
+                entries: vec![],
+            }));
+            assert!(matches!(reply, Reply::LbEntries { total: count, entries } if count == total && entries.is_empty()));
+        }
+
+        let reply = leaderboard_entries_reply(board, Ok(lbs::GetEntriesResponse {
+            eresult: Some(net::eresult::OK),
+            leaderboard_entry_count: Some(2),
+            entries: vec![lbs::Entry {
+                steam_id_user: Some(7),
+                global_rank: Some(2),
+                score: Some(687),
+                details: Some(details_bytes(&[7, -4])),
+                ugc_id: None,
+            }],
+        }));
+        let Reply::LbEntries { total, entries } = reply else { panic!("expected ranked entries") };
+        assert_eq!(total, 2);
+        assert_eq!(entries.len(), 1);
+        let row = &entries[0];
+        assert_eq!((row.steam_id, row.rank, row.score, row.ugc), (7, 2, 687, u64::MAX));
+        assert_eq!(row.details, vec![7, -4]);
+
+        for failed in [
+            Ok(lbs::GetEntriesResponse { eresult: Some(net::eresult::FAIL), leaderboard_entry_count: Some(0), entries: vec![] }),
+            Ok(lbs::GetEntriesResponse::default()),
+            Err(net::Error::Disconnected),
+            Err(net::Error::Truncated),
+        ] {
+            assert!(matches!(leaderboard_entries_reply(board, failed), Reply::Err { .. }));
+        }
     }
 
     #[test]

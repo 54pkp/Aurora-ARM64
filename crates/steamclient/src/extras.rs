@@ -128,28 +128,40 @@ extern "C" fn lb_display(_t: This, lb: u64) -> i32 {
     x().boards.get(&lb).map(|b| b.3).unwrap_or(0)
 }
 
+struct LeaderboardDownload {
+    entry_set: u64,
+    count: i32,
+    failed: bool,
+}
+
+impl LeaderboardDownload {
+    fn from_reply(e: &mut Extras, lb: u64, reply: Option<Reply>) -> Self {
+        let Some(Reply::LbEntries { total, entries }) = reply else {
+            // Do not replace known board metadata or hand the caller an empty set on failure.
+            return Self { entry_set: 0, count: 0, failed: true };
+        };
+        if let Some(board) = e.boards.get_mut(&lb) {
+            board.1 = total;
+        }
+        let count = entries.len() as i32;
+        let entry_set = next_id(e);
+        e.entry_sets.insert(entry_set, entries);
+        Self { entry_set, count, failed: false }
+    }
+
+    fn complete(self, call: u64, lb: u64) {
+        let mut b = Bytes::new(24);
+        b.u64(0, lb).u64(8, self.entry_set).i32(16, self.count);
+        lock().complete(call, LEADERBOARD_SCORES_DOWNLOADED, b.0, self.failed);
+    }
+}
+
 fn download(lb: u64, request: i32, start: i32, end: i32, users: Vec<u64>) -> u64 {
     let call = lock().new_call();
     std::thread::spawn(move || {
-        let entries = match crate::ipc::request(Request::LbEntries { lb: lb as i32, request, start, end, users }) {
-            Some(Reply::LbEntries { total, entries }) => {
-                if let Some(b) = x().boards.get_mut(&lb) {
-                    b.1 = total;
-                }
-                entries
-            }
-            _ => Vec::new(),
-        };
-        let n = entries.len() as i32;
-        let handle = {
-            let mut e = x();
-            let h = next_id(&mut e);
-            e.entry_sets.insert(h, entries);
-            h
-        };
-        let mut b = Bytes::new(24);
-        b.u64(0, lb).u64(8, handle).i32(16, n);
-        lock().complete(call, LEADERBOARD_SCORES_DOWNLOADED, b.0, false);
+        let reply = crate::ipc::request(Request::LbEntries { lb: lb as i32, request, start, end, users });
+        let downloaded = LeaderboardDownload::from_reply(&mut x(), lb, reply);
+        downloaded.complete(call, lb);
     });
     call
 }
@@ -477,6 +489,191 @@ extern "C" fn http_timed_out(_t: This, h: u32, out: *mut bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn g13_04_guest_preserves_last_leaderboard_total_and_never_issues_a_failed_handle() {
+        fn complete(e: &mut Extras, board: u64, reply: Option<Reply>) -> (u64, i32, bool) {
+            let call = lock().new_call();
+            LeaderboardDownload::from_reply(e, board, reply).complete(call, board);
+            let mut g = lock();
+            let result = g.calls.remove(&call).expect("download completed");
+            let notice = call.to_le_bytes();
+            g.queue.retain(|(kind, data)| *kind != state::cb::API_CALL_COMPLETED || !data.starts_with(&notice));
+            assert_eq!(result.callback, LEADERBOARD_SCORES_DOWNLOADED);
+            assert_eq!(result.data.len(), 24);
+            assert_eq!(u64::from_le_bytes(result.data[..8].try_into().unwrap()), board);
+            let entries = u64::from_le_bytes(result.data[8..16].try_into().unwrap());
+            let count = i32::from_le_bytes(result.data[16..20].try_into().unwrap());
+            (entries, count, result.failed)
+        }
+
+        let _guard = state::TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let board = 73;
+        let mut e = Extras { next: 1, ..Default::default() };
+        e.boards.insert(board, ("fixture".into(), 4, 0, 0));
+        let (first, count, failed) = complete(&mut e, board, Some(Reply::LbEntries {
+            total: 2,
+            entries: vec![LbEntry { steam_id: 7, rank: 2, score: 687, details: vec![7, -4], ugc: u64::MAX }],
+        }));
+        assert_ne!(first, 0);
+        assert_eq!((count, failed, e.boards[&board].1), (1, false, 2));
+        assert_eq!(e.entry_sets[&first][0].score, 687);
+        let next = e.next;
+        for reply in [Some(Reply::Err { message: "fixture service failure".into() }), None] {
+            assert_eq!(complete(&mut e, board, reply), (0, 0, true));
+            assert_eq!(e.boards[&board].1, 2);
+            assert_eq!((e.next, e.entry_sets.len()), (next, 1));
+            assert!(!e.entry_sets.contains_key(&0));
+            assert_eq!(e.entry_sets[&first][0].details, vec![7, -4]);
+        }
+
+        let mut previous = first;
+        for total in [2, 0] {
+            let (handle, count, failed) = complete(&mut e, board, Some(Reply::LbEntries { total, entries: vec![] }));
+            assert_ne!(handle, 0);
+            assert_ne!(handle, previous);
+            assert_eq!((count, failed, e.boards[&board].1), (0, false, total));
+            assert!(e.entry_sets[&handle].is_empty());
+            previous = handle;
+        }
+    }
+
+    #[test]
+    fn g13_04_public_call_result_separates_failed_empty_and_ranked_downloads() {
+        // Enter through the same interface slots a game uses, never the
+        // private call map or real Steam. Only the decoded service reply is synthetic.
+        macro_rules! method {
+            ($obj:expr, $version:literal, $name:literal, ($($arg:ty),*) -> $ret:ty) => {{
+                #[cfg(not(all(windows, target_arch = "x86")))]
+                let slot = crate::slot_of($version, $name).expect("published method");
+                #[cfg(all(windows, target_arch = "x86"))]
+                let slot = crate::vt::layout32($version).unwrap().1.iter()
+                    .position(|&(name, _)| name == $name).expect("published method");
+                #[cfg(not(all(windows, target_arch = "x86")))]
+                type Method = unsafe extern "C" fn(This, $($arg),*) -> $ret;
+                #[cfg(all(windows, target_arch = "x86"))]
+                type Method = unsafe extern "thiscall" fn(This, $($arg),*) -> $ret;
+                assert!(!$obj.is_null());
+                // SAFETY: vt::get owns the vtable for the indicated version,
+                // and each selected method below uses its production signature.
+                unsafe {
+                    let table = *$obj.cast::<*const Fp>();
+                    std::mem::transmute::<Fp, Method>(*table.add(slot))
+                }
+            }};
+        }
+
+        const BOARD: u64 = 0x1304_1105;
+        struct Fixture {
+            calls: Vec<u64>,
+            entries: Vec<u64>,
+        }
+        impl Fixture {
+            fn post(&mut self, reply: Reply, pending: impl FnOnce(u64)) -> u64 {
+                let call = lock().new_call();
+                self.calls.push(call);
+                pending(call);
+                let download = LeaderboardDownload::from_reply(&mut x(), BOARD, Some(reply));
+                if download.entry_set != 0 {
+                    self.entries.push(download.entry_set);
+                }
+                download.complete(call, BOARD);
+                call
+            }
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                {
+                    let mut e = x();
+                    e.boards.remove(&BOARD);
+                    for entry in &self.entries {
+                        e.entry_sets.remove(entry);
+                    }
+                }
+                let mut g = lock();
+                for call in &self.calls {
+                    g.calls.remove(call);
+                }
+                g.queue.retain(|(kind, data)| {
+                    *kind != state::cb::API_CALL_COMPLETED
+                        || !self.calls.iter().any(|call| data.starts_with(&call.to_le_bytes()))
+                });
+            }
+        }
+
+        let _guard = state::TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut e = x();
+            assert!(!e.boards.contains_key(&BOARD));
+            e.boards.insert(BOARD, ("anonymous fixture".into(), 0, 0, 0));
+        }
+        let mut fixture = Fixture { calls: vec![], entries: vec![] };
+
+        let utils = crate::vt::get("SteamUtils010");
+        let stats = crate::vt::get("STEAMUSERSTATS_INTERFACE_VERSION012");
+        let is_completed = method!(utils, "SteamUtils010", "IsAPICallCompleted", (u64, *mut bool) -> bool);
+        let get_result = method!(utils, "SteamUtils010", "GetAPICallResult", (u64, *mut u8, i32, i32, *mut bool) -> bool);
+        let get_entry = method!(stats, "STEAMUSERSTATS_INTERFACE_VERSION012", "GetDownloadedLeaderboardEntry",
+            (u64, i32, *mut u8, *mut i32, i32) -> bool);
+        let get_total = method!(stats, "STEAMUSERSTATS_INTERFACE_VERSION012", "GetLeaderboardEntryCount", (u64) -> i32);
+        let pending = |call| {
+            let mut failed = false;
+            assert!(!unsafe { is_completed(utils, call, &mut failed) });
+        };
+        let result = |call, expected_failure: bool| {
+            let mut failed = !expected_failure;
+            assert!(unsafe { is_completed(utils, call, &mut failed) }, "the receipt itself is complete");
+            assert_eq!(failed, expected_failure, "poll failure bit");
+            let mut data = [0xa5_u8; 24];
+            failed = !expected_failure;
+            assert!(unsafe {
+                get_result(utils, call, data.as_mut_ptr(), data.len() as i32, LEADERBOARD_SCORES_DOWNLOADED, &mut failed)
+            }, "a failed service reply still has a typed completion");
+            assert_eq!(failed, expected_failure, "result failure bit");
+            assert_eq!(u64::from_le_bytes(data[..8].try_into().unwrap()), BOARD);
+            assert!(!unsafe { is_completed(utils, call, &mut failed) }, "the call result is consumed");
+            (u64::from_le_bytes(data[8..16].try_into().unwrap()), i32::from_le_bytes(data[16..20].try_into().unwrap()))
+        };
+        let ranked = |steam_id, rank, score, details| Reply::LbEntries {
+            total: 2,
+            entries: vec![LbEntry { steam_id, rank, score, details, ugc: u64::MAX }],
+        };
+        let read = |entries| {
+            let mut row = [0u8; 32];
+            let mut details = [0i32; 2];
+            assert!(unsafe { get_entry(stats, entries, 0, row.as_mut_ptr(), details.as_mut_ptr(), details.len() as i32) });
+            (
+                u64::from_le_bytes(row[..8].try_into().unwrap()),
+                i32::from_le_bytes(row[8..12].try_into().unwrap()),
+                i32::from_le_bytes(row[12..16].try_into().unwrap()),
+                details,
+            )
+        };
+
+        let (old, count) = result(fixture.post(ranked(7001, 2, 687, vec![7, -4]), pending), false);
+        assert_ne!(old, 0);
+        assert_eq!(count, 1);
+        assert_eq!(read(old), (7001, 2, 687, [7, -4]));
+        let failed_call = fixture.post(Reply::Err { message: "anonymous service rejection".into() }, pending);
+        assert_eq!(result(failed_call, true), (0, 0));
+        assert!(!unsafe { get_entry(stats, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), 0) });
+        assert_eq!(unsafe { get_total(stats, BOARD) }, 2);
+
+        let (empty, count) = result(fixture.post(Reply::LbEntries { total: 2, entries: vec![] }, pending), false);
+        assert_ne!(empty, 0);
+        assert_ne!(empty, old);
+        assert_eq!(count, 0);
+        assert_eq!(unsafe { get_total(stats, BOARD) }, 2, "the page is empty, not the board");
+        assert!(!unsafe { get_entry(stats, empty, 0, std::ptr::null_mut(), std::ptr::null_mut(), 0) });
+
+        let (latest, count) = result(fixture.post(ranked(7002, 1, 901, vec![11, 4]), pending), false);
+        assert_ne!(latest, 0);
+        assert_ne!(latest, old);
+        assert_ne!(latest, empty);
+        assert_eq!(count, 1);
+        assert_eq!(read(latest), (7002, 1, 901, [11, 4]));
+        assert_eq!(read(old), (7001, 2, 687, [7, -4]), "failure and later pages must not retire the old entry handle");
+    }
 
     #[test]
     fn leaderboard_entry_layout() {
