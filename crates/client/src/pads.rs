@@ -26,6 +26,7 @@ pub mod gyro;
 mod inspection;
 pub mod action_layers;
 pub mod emulation;
+pub mod virtual_controller_face;
 pub mod reorder;
 pub mod templates;
 pub mod chords;

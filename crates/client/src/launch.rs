@@ -1039,34 +1039,6 @@ pub(crate) fn steam_input_env_vars(
     env
 }
 
-const VIRTUAL_CONTROLLERS_FILENAME: &str = "game_virtual_controllers.json";
-const VIRTUAL_CONTROLLERS_SCHEMA_VERSION: u32 = 1;
-const MAX_VIRTUAL_CONTROLLERS_BYTES: usize = 256 * 1024;
-
-#[derive(serde::Deserialize, Default)]
-#[serde(default)]
-struct SavedVirtualControllerGame {
-    face_layout: Option<crate::pads::emulation::FaceButtonLayout>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(default)]
-struct SavedVirtualControllerStore {
-    schema_version: u32,
-    global_face_layout: crate::pads::emulation::FaceButtonLayout,
-    games: std::collections::BTreeMap<AppId, SavedVirtualControllerGame>,
-}
-
-impl Default for SavedVirtualControllerStore {
-    fn default() -> Self {
-        Self {
-            schema_version: VIRTUAL_CONTROLLERS_SCHEMA_VERSION,
-            global_face_layout: crate::pads::emulation::FaceButtonLayout::default(),
-            games: std::collections::BTreeMap::new(),
-        }
-    }
-}
-
 fn map_pad_face_layout(
     layout: crate::pads::emulation::FaceButtonLayout,
 ) -> device_emulation::FaceButtonLayout {
@@ -1080,34 +1052,12 @@ fn map_pad_face_layout(
     }
 }
 
-/// Read the saved face-button label preference (`XboxABXY` -> `0`, `NintendoABXY` -> `1`)
-/// from Aurora's `game_virtual_controllers.json` (per-game entry first, falling back to
-/// `global_face_layout`). Returns `None` when the file is absent, invalid, or unreadable.
 fn saved_face_layout_from_path(
     path: &Path,
     app_id: AppId,
 ) -> Option<device_emulation::FaceButtonLayout> {
-    if app_id == 0 {
-        return None;
-    }
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink()
-        || !meta.file_type().is_file()
-        || meta.len() as usize > MAX_VIRTUAL_CONTROLLERS_BYTES
-    {
-        return None;
-    }
-    let raw = std::fs::read_to_string(path).ok()?;
-    let store = serde_json::from_str::<SavedVirtualControllerStore>(&raw).ok()?;
-    if store.schema_version != VIRTUAL_CONTROLLERS_SCHEMA_VERSION {
-        return None;
-    }
-    let effective = store
-        .games
-        .get(&app_id)
-        .and_then(|game| game.face_layout)
-        .unwrap_or(store.global_face_layout);
-    Some(map_pad_face_layout(effective))
+    crate::pads::virtual_controller_face::load_saved_face_layout_from_path(path, app_id)
+        .map(map_pad_face_layout)
 }
 
 fn effective_emulation_policy_with_face_layout(
@@ -1130,7 +1080,7 @@ fn apply_device_emulation_and_face_layout(
     cmd: &mut Command,
 ) {
     let saved_face = saved_face_layout_from_path(
-        &crate::store::config_dir().join(VIRTUAL_CONTROLLERS_FILENAME),
+        &crate::store::config_dir().join(crate::pads::virtual_controller_face::FILENAME),
         app_id,
     );
     let policy = effective_emulation_policy_with_face_layout(
@@ -7618,7 +7568,7 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
     #[test]
     fn saved_virtual_controller_face_layout_applies_sdl_labels_and_respects_user_launch_options() {
         let dir = tempfile::tempdir().unwrap();
-        let vc_path = dir.path().join(VIRTUAL_CONTROLLERS_FILENAME);
+        let vc_path = dir.path().join(crate::pads::virtual_controller_face::FILENAME);
 
         // Missing file yields None (strictly opt-in, no unexpected env mutation).
         assert_eq!(saved_face_layout_from_path(&vc_path, 553420), None);

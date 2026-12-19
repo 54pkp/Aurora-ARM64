@@ -2,15 +2,15 @@
 //! overrides. Selecting a preview never writes a binding, and per-game virtual
 //! controller targets are persisted strictly in Aurora JSON (never Steam VDF).
 use client::pads::emulation::{EmulatedDevice, FaceButtonLayout};
+use client::pads::virtual_controller_face::{
+    FILENAME as VIRTUAL_TARGETS_FILENAME, MAX_BYTES as MAX_VIRTUAL_TARGETS_BYTES,
+    SCHEMA_VERSION as VIRTUAL_TARGETS_SCHEMA_VERSION, resolve_face_layout,
+};
 use client::{BindingChoice, BuiltInTemplate, FamilyToggles, TemplateChoice};
 use i18n::t;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-
-const VIRTUAL_TARGETS_FILENAME: &str = "game_virtual_controllers.json";
-const VIRTUAL_TARGETS_SCHEMA_VERSION: u32 = 1;
-const MAX_VIRTUAL_TARGETS_BYTES: usize = 256 * 1024;
 
 fn is_zh() -> bool {
     i18n::language() == i18n::Lang::SimplifiedChinese
@@ -22,7 +22,9 @@ fn is_zh() -> bool {
 pub(in crate::bigpicture) struct VirtualControllerPref {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::bigpicture) target: Option<EmulatedDevice>,
-    pub(in crate::bigpicture) face_layout: FaceButtonLayout,
+    /// Absent (including a new target-only record) means follow global.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::bigpicture) face_layout: Option<FaceButtonLayout>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -102,6 +104,15 @@ impl GameVirtualControllerStore {
         self.set_target_override(app_id, Some(target))
     }
 
+    fn cycle_target_override(&mut self, app_id: model::AppId, delta: isize) -> Option<EmulatedDevice> {
+        let next = cycle_optional_target(self.per_game_target_override(app_id), delta);
+        self.set_target_override(app_id, next).then_some(next).flatten()
+    }
+
+    fn effective_face_layout(&self, app_id: model::AppId) -> FaceButtonLayout {
+        resolve_face_layout(self.get(app_id).face_layout, self.global_face_layout)
+    }
+
     pub(in crate::bigpicture) fn set_face_layout(
         &mut self,
         app_id: model::AppId,
@@ -111,7 +122,7 @@ impl GameVirtualControllerStore {
             return false;
         }
         let entry = self.games.entry(app_id).or_default();
-        entry.face_layout = face_layout;
+        entry.face_layout = Some(face_layout);
         true
     }
 }
@@ -257,9 +268,7 @@ pub(in crate::bigpicture) fn cycle_virtual_target_with_global(
         return None;
     }
     let mut guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
-    let current = guard.per_game_target_override(app_id);
-    let next = cycle_optional_target(current, delta);
-    let _ = guard.set_target_override(app_id, next);
+    let next = guard.cycle_target_override(app_id, delta);
     let snapshot = guard.clone();
     drop(guard);
     let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
@@ -270,8 +279,7 @@ pub(in crate::bigpicture) fn virtual_face_layout(app_id: model::AppId) -> FaceBu
     virtual_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(app_id)
-        .face_layout
+        .effective_face_layout(app_id)
 }
 
 pub(in crate::bigpicture) fn set_virtual_face_layout(
@@ -844,11 +852,108 @@ mod tests {
         let target_440 = loaded.resolved_target(440, EmulatedDevice::DeckUhid);
         assert_eq!(target_440, EmulatedDevice::DualSense);
         assert!(target_440.is_motion_capable());
-        assert_eq!(loaded.get(440).face_layout, FaceButtonLayout::NintendoABXY);
+        assert_eq!(loaded.get(440).face_layout, Some(FaceButtonLayout::NintendoABXY));
         // Unconfigured game follows global_target (Xbox360), not hardcoded DeckUhid.
         assert_eq!(loaded.per_game_target_override(999), None);
         assert_eq!(loaded.resolved_target(999, EmulatedDevice::DeckUhid), EmulatedDevice::Xbox360);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m5_game_face_labels_target_only_edit_and_explicit_override_round_trip_through_launch_loader() {
+        use client::pads::virtual_controller_face::load_saved_face_layout_from_path;
+        use FaceButtonLayout::{NintendoABXY, XboxABXY};
+
+        let dir = tempfile::tempdir().expect("synthetic controller prefs directory");
+        let path = dir.path().join(VIRTUAL_TARGETS_FILENAME);
+        let a = 42;
+        let b = 77;
+        std::fs::write(&path, r#"{"schema_version":1,"global_face_layout":"NintendoABXY","games":{}}"#)
+            .unwrap();
+        let mut store = load_virtual_store_from_path(&path);
+        assert!(!store.games.contains_key(&a));
+        assert_eq!(store.effective_face_layout(a), NintendoABXY);
+        assert_eq!(load_saved_face_layout_from_path(&path, a), Some(NintendoABXY));
+
+        // Exercise the exact step used by the desktop target selector and the
+        // same JSON write routine it calls, without the real settings singleton.
+        assert_eq!(store.cycle_target_override(a, 2), Some(EmulatedDevice::XboxSeries));
+        save_virtual_store_to_path(&path, &store).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["games"]["42"]["target"], "xbox_series");
+        assert!(raw["games"]["42"].get("face_layout").is_none(), "target change cannot write a face override");
+        let mut store = load_virtual_store_from_path(&path);
+        assert_eq!(store.get(a).face_layout, None);
+        for app in [a, b] {
+            assert_eq!(store.effective_face_layout(app), NintendoABXY);
+            assert_eq!(load_saved_face_layout_from_path(&path, app), Some(NintendoABXY));
+        }
+
+        // The original writer produced exactly the explicit Xbox shape below.
+        // The launch reader still honors that shape; do not silently rewrite it.
+        let old_writer_path = dir.path().join("legacy-target-write.json");
+        let mut old_writer = raw;
+        old_writer["games"]["42"]["face_layout"] = serde_json::json!("XboxABXY");
+        std::fs::write(&old_writer_path, old_writer.to_string()).unwrap();
+        assert_eq!(load_saved_face_layout_from_path(&old_writer_path, a), Some(XboxABXY));
+        assert_eq!(load_saved_face_layout_from_path(&old_writer_path, b), Some(NintendoABXY));
+
+        assert!(store.set_face_layout(a, XboxABXY));
+        save_virtual_store_to_path(&path, &store).unwrap();
+        let mut store = load_virtual_store_from_path(&path);
+        assert_eq!(store.get(a).face_layout, Some(XboxABXY));
+        assert_eq!(store.effective_face_layout(a), XboxABXY);
+        assert_eq!(load_saved_face_layout_from_path(&path, a), Some(XboxABXY));
+        assert_eq!(store.effective_face_layout(b), NintendoABXY);
+        assert_eq!(load_saved_face_layout_from_path(&path, b), Some(NintendoABXY));
+
+        assert_eq!(store.cycle_target_override(a, -2), None);
+        save_virtual_store_to_path(&path, &store).unwrap();
+        let store = load_virtual_store_from_path(&path);
+        assert_eq!(store.per_game_target_override(a), None);
+        assert_eq!(load_saved_face_layout_from_path(&path, a), Some(XboxABXY));
+        assert_eq!(load_saved_face_layout_from_path(&path, b), Some(NintendoABXY));
+        assert_eq!(load_saved_face_layout_from_path(&path, 0), None);
+    }
+
+    #[test]
+    fn m5_game_face_labels_legacy_explicit_null_and_bad_documents_keep_existing_policy() {
+        use client::pads::virtual_controller_face::load_saved_face_layout_from_path;
+        use FaceButtonLayout::{NintendoABXY, XboxABXY};
+        let dir = tempfile::tempdir().expect("synthetic controller prefs directory");
+        let path = dir.path().join(VIRTUAL_TARGETS_FILENAME);
+        std::fs::write(
+            &path,
+            r#"{
+                "schema_version":1,"global_face_layout":"NintendoABXY","extra":true,
+                "games":{"42":{"face_layout":"XboxABXY","annotation":"old"},"77":{"face_layout":null},
+                         "99":{"face_layout":"NintendoABXY"},"10":{"target":"steam_deck"}}
+            }"#,
+        ).unwrap();
+        let store = load_virtual_store_from_path(&path);
+        for (app, explicit, effective) in [
+            (42, Some(XboxABXY), XboxABXY),
+            (77, None, NintendoABXY),
+            (99, Some(NintendoABXY), NintendoABXY),
+            (10, None, NintendoABXY),
+        ] {
+            assert_eq!(store.get(app).face_layout, explicit);
+            assert_eq!(store.effective_face_layout(app), effective);
+            assert_eq!(load_saved_face_layout_from_path(&path, app), Some(effective));
+        }
+        assert_eq!(store.per_game_target_override(10), Some(EmulatedDevice::DeckUhid), "old target alias survives");
+        for invalid in [
+            "{",
+            r#"{"schema_version":2,"global_face_layout":"NintendoABXY"}"#,
+            r#"{"schema_version":1,"global_face_layout":"UnknownFutureLayout"}"#,
+            r#"{"schema_version":1,"global_face_layout":"NintendoABXY","games":{"42":{"face_layout":"UnknownFutureLayout"}}}"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert_eq!(load_virtual_store_from_path(&path), GameVirtualControllerStore::default());
+            assert_eq!(load_saved_face_layout_from_path(&path, 42), None);
+            assert_eq!(load_saved_face_layout_from_path(&path, 77), None);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid, "readers never rewrite bad data");
+        }
     }
 
     #[test]
