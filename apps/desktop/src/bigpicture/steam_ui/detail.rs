@@ -43,6 +43,16 @@ const ACTION_ROW_PAD_Y_PX: f32 = 16.0;
 const ACTION_ICON_GAP_PX: f32 = 10.0;
 const STATS_GAP_PX: f32 = 20.0;
 
+/// Measured in o-40/41/42: a 399×91 play face, two 91-square
+/// controls, a 19px icon gap and a larger gap before the lower tabs.
+/// These are detail-only logical dimensions, not a second UI scale.
+const ODIN_DETAIL_PLAY_MIN_WIDTH: f32 = 222.0;
+const ODIN_DETAIL_CONTROL_SIDE: f32 = 50.5;
+const ODIN_DETAIL_ROW_LEADING_PAD: f32 = 17.0;
+const ODIN_DETAIL_ROW_TRAILING_PAD: f32 = 21.8;
+const ODIN_DETAIL_ICON_GAP: f32 = 10.5;
+const ODIN_DETAIL_STATS_LEADING_GAP: f32 = 17.0;
+
 // ---------- Official Lower 4-Tab Enumeration ----------
 
 /// Official SteamOS Game Detail lower 4 tabs (`sp.js` `Je()` exact order).
@@ -227,7 +237,7 @@ pub(crate) struct GameDetailHeroLayout {
     pub play_btn_rect: Rect,
     pub stop_btn_rect: Option<Rect>,
     pub stats_rect: Rect,
-    /// Strictly right-aligned `48×48px` icon-only squares (`[Controller, Gear]` for games;
+    /// Right-aligned icon-only squares (`[Controller, Gear]` for games;
     /// `[Favorite, Gear]` for soundtracks).
     pub icon_btn_rects: [Option<Rect>; 3],
 }
@@ -240,6 +250,13 @@ pub(crate) fn compute_detail_hero_layout(
     is_soundtrack: bool,
     show_stop_square: bool,
     scale: f32,
+) -> GameDetailHeroLayout {
+    detail_hero_layout(viewport, top_y, header_h, is_soundtrack, show_stop_square, scale, false)
+}
+
+fn detail_hero_layout(
+    viewport: Rect, top_y: f32, header_h: f32, is_soundtrack: bool,
+    show_stop_square: bool, scale: f32, native_rail: bool,
 ) -> GameDetailHeroLayout {
     let s = primitives::sanitize_scale(scale);
     let safe_vp = if primitives::rect_is_finite(viewport) {
@@ -291,18 +308,26 @@ pub(crate) fn compute_detail_hero_layout(
         pos2(inner_left + logo_w, logo_bottom),
     );
 
-    // Strictly ONE sleek horizontal Action Row (`padding: 16px 2.8vw`).
-    let play_h = (SpMetrics::DETAIL_PLAY_HEIGHT * s).max(paint::MIN_HIT_TARGET_PX);
-    let icon_side = (SpMetrics::DETAIL_ICON_BTN_SIZE * s).max(paint::MIN_HIT_TARGET_PX);
-    let pad_y = ACTION_ROW_PAD_Y_PX * s;
-    let row_h = play_h.max(icon_side) + pad_y * 2.0;
+    // Asymmetric padding positions the faces and the independent lower tabs
+    // without moving the artwork seam or adding a second action row.
+    let (play_h, icon_side, lead, trail, play_w, icon_gap, stats_gap) = if native_rail {
+        (ODIN_DETAIL_CONTROL_SIDE, ODIN_DETAIL_CONTROL_SIDE, ODIN_DETAIL_ROW_LEADING_PAD,
+            ODIN_DETAIL_ROW_TRAILING_PAD, ODIN_DETAIL_PLAY_MIN_WIDTH, ODIN_DETAIL_ICON_GAP,
+            ODIN_DETAIL_STATS_LEADING_GAP)
+    } else {
+        (SpMetrics::DETAIL_PLAY_HEIGHT, SpMetrics::DETAIL_ICON_BTN_SIZE, ACTION_ROW_PAD_Y_PX,
+            ACTION_ROW_PAD_Y_PX, SpMetrics::DETAIL_PLAY_MIN_WIDTH, ACTION_ICON_GAP_PX, STATS_GAP_PX)
+    };
+    let play_h = (play_h * s).max(paint::MIN_HIT_TARGET_PX);
+    let icon_side = (icon_side * s).max(paint::MIN_HIT_TARGET_PX);
+    let row_h = play_h.max(icon_side);
     let action_row_rect = Rect::from_min_size(
         pos2(safe_vp.left(), hero_rect.bottom()),
-        vec2(safe_vp.width(), row_h),
+        vec2(safe_vp.width(), row_h + (lead + trail) * s),
     );
-    let row_cy = action_row_rect.center().y;
+    let row_cy = action_row_rect.top() + lead * s + row_h * 0.5;
 
-    let play_w = (SpMetrics::DETAIL_PLAY_MIN_WIDTH * s)
+    let play_w = (play_w * s)
         .min((inner_w * 0.45).max(paint::MIN_HIT_TARGET_PX))
         .max(paint::MIN_HIT_TARGET_PX);
     let play_btn_rect = Rect::from_min_size(
@@ -310,7 +335,7 @@ pub(crate) fn compute_detail_hero_layout(
         vec2(play_w, play_h),
     );
 
-    let icon_gap = ACTION_ICON_GAP_PX * s;
+    let icon_gap = icon_gap * s;
     let icon_y = row_cy - icon_side * 0.5;
     let stop_btn_rect = if show_stop_square && !is_soundtrack {
         Some(Rect::from_min_size(
@@ -337,7 +362,7 @@ pub(crate) fn compute_detail_hero_layout(
         .flatten()
         .map(|r| r.left())
         .fold(inner_right, f32::min);
-    let stats_left = (left_after_cta + STATS_GAP_PX * s).min(right_before_icons);
+    let stats_left = (left_after_cta + stats_gap * s).min(right_before_icons);
     let stats_right = (right_before_icons - 16.0 * s).max(stats_left);
     let stats_rect = Rect::from_min_max(
         pos2(stats_left, row_cy - play_h * 0.5),
@@ -409,6 +434,37 @@ struct DetailDrawInput {
     start: bool,
     glyph_family: GlyphFamily,
     logo_anchor: Option<LibraryLogoAnchor>,
+    interface_high_contrast: Option<bool>,
+    odin_launcher: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DetailPaintStyle {
+    scale: f32,
+    high_contrast: bool,
+    native_rail: bool,
+    native_ambient: bool,
+}
+
+impl DetailPaintStyle {
+    fn for_frame(ui: &Ui, scale: f32, interface_high_contrast: Option<bool>) -> Self {
+        Self {
+            scale,
+            high_contrast: interface_high_contrast.unwrap_or_else(|| detail_high_contrast(ui)),
+            native_rail: false,
+            native_ambient: false,
+        }
+    }
+
+    fn with_odin_rail(mut self, odin_launcher: bool, soundtrack: bool, view: Rect, uncovered: Option<bool>) -> Self {
+        // Full layouts only: high zoom, narrow and short windows keep the old safe row.
+        self.native_rail = odin_launcher && !soundtrack && primitives::rect_is_finite(view)
+            && view.width() >= 760.0 * self.scale && view.height() >= 330.0 * self.scale;
+        // The geometry is stable behind a menu. Only the uncovered, ordinary
+        // page adopts the longer ambient tint; W22's overlay/contrast fallback stays.
+        self.native_ambient = self.native_rail && uncovered == Some(false) && !self.high_contrast;
+        self
+    }
 }
 
 /// Authoritative SteamOS Game Mode Game Detail renderer invoked from `screens::game()`.
@@ -422,6 +478,9 @@ pub(crate) fn draw(
 ) -> (f32, Option<GameDetailAction>) {
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let glyph_family = bp.active_glyph_family(pad_mode);
+    let verified_odin = super::chrome::verified_odin_chrome_session();
+    let odin_launcher = verified_odin && !bp.in_game();
+    let interface_high_contrast = super::chrome::launcher_detail_high_contrast(bp, ui, verified_odin);
     let logo_anchor = f.app.state.apps.as_ref()
         .and_then(|apps| apps.get(&model.app_id))
         .and_then(|app| app.logo_anchor);
@@ -437,6 +496,8 @@ pub(crate) fn draw(
             start: f.start,
             glyph_family,
             logo_anchor,
+            interface_high_contrast,
+            odin_launcher,
         },
         model,
     )
@@ -460,6 +521,8 @@ fn draw_inner(
 ) -> (f32, Option<GameDetailAction>) {
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
+    let style = DetailPaintStyle::for_frame(ui, s, input.interface_high_contrast)
+        .with_odin_rail(input.odin_launcher, model.is_soundtrack, view, input.interface_high_contrast);
     let top = input.top;
     let clip = ui.clip_rect();
 
@@ -482,14 +545,11 @@ fn draw_inner(
     let header_h = super::chrome::header_height(view, s);
     let show_stop_square =
         !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Running { .. });
-    let layout = compute_detail_hero_layout(
-        view,
-        top,
-        header_h,
-        model.is_soundtrack,
-        show_stop_square,
-        s,
-    );
+    let layout = if style.native_rail {
+        detail_hero_layout(view, top, header_h, model.is_soundtrack, show_stop_square, s, true)
+    } else {
+        compute_detail_hero_layout(view, top, header_h, model.is_soundtrack, show_stop_square, s)
+    };
 
     // Base SteamOS `#0e141b` canvas extending behind the `40px` Top Bar.
     let min_canvas_h = (view.height() + header_h).max(760.0 * s);
@@ -507,15 +567,15 @@ fn draw_inner(
     let hero_ui = detail_hero_ui(ui, view, layout.hero_rect, header_h);
     let behind_gear = !model.is_soundtrack
         && bp.game_gear_menu.as_ref().is_some_and(|gear| gear.app_id == model.app_id);
-    if let Some(soft_hero) = paint_hero_banner(&hero_ui, &layout, model, input.logo_anchor, behind_gear, clip, s) {
-        paint_detail_art_underlay(ui.painter(), layout.hero_rect, clip, soft_hero, s);
+    if let Some(soft_hero) = paint_hero_banner(&hero_ui, &layout, model, input.logo_anchor, behind_gear, clip, style) {
+        paint_detail_art_underlay(ui.painter(), layout.hero_rect, clip, soft_hero, style);
     }
 
-    // 3. Strictly ONE horizontal Action Row: `[218×48px CTA] [Stop*] [Inline Metadata] [Icon Squares]`.
+    // 3. One action row: primary CTA, optional Stop, metadata and two icon squares.
     let play_id = detail_play_id(model.app_id);
     bp.preferred = Some(play_id);
     let play_hit =
-        detail_primary_cta_button(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip, model, s);
+        detail_primary_cta_button(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip, model, style);
     if play_hit.activated && action.is_none() {
         action = Some(GameDetailAction::PrimaryCta);
     }
@@ -546,7 +606,7 @@ fn draw_inner(
         if let Some(fav_rect) = layout.icon_btn_rects[0] {
             let fav_hit = detail_icon_button(
                 ui, &mut bp.focus, detail_favorite_id(model.app_id), fav_rect, clip, icons::STAR,
-                if model.favorite { t!("Remove from Favorites") } else { t!("Add to Favorites") }, if model.favorite { SpPalette::AMBER } else { SpPalette::HIGH_EMPHASIS }, s,
+                if model.favorite { t!("Remove from Favorites") } else { t!("Add to Favorites") }, if model.favorite { SpPalette::AMBER } else { SpPalette::HIGH_EMPHASIS }, style,
             );
             if fav_hit.activated && action.is_none() {
                 action = Some(GameDetailAction::ToggleFavorite);
@@ -555,7 +615,7 @@ fn draw_inner(
         if let Some(gear_rect) = layout.icon_btn_rects[1] {
             let gear_hit = detail_icon_button(
                 ui, &mut bp.focus, detail_gear_id(model.app_id), gear_rect, clip, icons::GEAR,
-                t!("Manage"), SpPalette::HIGH_EMPHASIS, s,
+                t!("Manage"), SpPalette::HIGH_EMPHASIS, style,
             );
             if gear_hit.activated && action.is_none() {
                 action = Some(GameDetailAction::OpenGearMenu);
@@ -565,7 +625,7 @@ fn draw_inner(
         if let Some(ctrl_rect) = layout.icon_btn_rects[0] {
             let ctrl_hit = detail_icon_button(
                 ui, &mut bp.focus, detail_controller_id(model.app_id), ctrl_rect, clip, icons::CONTROLLER,
-                t!("Controller layout"), SpPalette::HIGH_EMPHASIS, s,
+                t!("Controller layout"), SpPalette::HIGH_EMPHASIS, style,
             );
             if ctrl_hit.activated && action.is_none() {
                 action = Some(GameDetailAction::OpenController);
@@ -574,7 +634,7 @@ fn draw_inner(
         if let Some(gear_rect) = layout.icon_btn_rects[1] {
             let gear_hit = detail_icon_button(
                 ui, &mut bp.focus, detail_gear_id(model.app_id), gear_rect, clip, icons::GEAR,
-                t!("Manage"), SpPalette::HIGH_EMPHASIS, s,
+                t!("Manage"), SpPalette::HIGH_EMPHASIS, style,
             );
             if gear_hit.activated && action.is_none() {
                 action = Some(GameDetailAction::OpenGearMenu);
@@ -626,7 +686,7 @@ fn draw_inner(
         &tab_items,
         model.active_tab.index(),
         input.glyph_family,
-        s,
+        style,
         compat_addon,
     ) && action.is_none()
     {
@@ -666,16 +726,16 @@ fn detail_tab_widths(available: f32, wanted: [f32; 4]) -> [f32; 4] {
 #[allow(clippy::too_many_arguments)]
 fn detail_tab_strip(
     ui: &Ui, focus: &mut super::super::focus::Focus, strip: Rect, clip: Rect,
-    tabs: &[SpTabItem<'_>; 4], active_idx: usize, family: GlyphFamily, s: f32,
+    tabs: &[SpTabItem<'_>; 4], active_idx: usize, family: GlyphFamily, style: DetailPaintStyle,
     addon: Option<SpTabAddon>,
 ) -> Option<usize> {
     use super::super::focus::Place;
+    let DetailPaintStyle { scale: s, high_contrast, .. } = style;
     if !primitives::rect_is_finite(strip) {
         return None;
     }
     let clipped = clip.intersect(strip).intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clipped);
-    let high_contrast = detail_high_contrast(ui);
     let font = w::font_semibold(SpTypography::TAB_LABEL * s);
     let count_font = w::font_bold(11.0 * s);
     let gap_budget = (strip.width() - 4.0 * paint::MIN_HIT_TARGET_PX).max(0.0);
@@ -725,7 +785,7 @@ fn detail_tab_strip(
         if let Some(response) = hit.response {
             response.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
-        let h = (34.0 * s).min(hit_rect.height());
+        let h = ((if style.native_rail { 36.0 } else { 34.0 }) * s).min(hit_rect.height());
         let face = Rect::from_center_size(hit_rect.center(), vec2(width, h));
         let radius = primitives::corner_radius(h * 0.5);
         let ink = if hit.focused { SpPalette::FOCUS_INK }
@@ -866,13 +926,13 @@ fn resolve_primary_cta(model: &GameDetailModel) -> (Option<&'static str>, String
 
 fn detail_primary_cta_button(
     ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
-    model: &GameDetailModel, s: f32,
+    model: &GameDetailModel, style: DetailPaintStyle,
 ) -> super::super::focus::Hit {
     let (icon, label, kind, progress) = resolve_primary_cta(model);
     if !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Play) {
-        detail_installed_play_button(ui, focus, id, rect, clip, &label, s)
+        detail_installed_play_button(ui, focus, id, rect, clip, &label, style)
     } else {
-        primitives::sp_button(ui, focus, id, rect, clip, icon, &label, kind, progress, s)
+        primitives::sp_button(ui, focus, id, rect, clip, icon, &label, kind, progress, style.scale)
     }
 }
 
@@ -889,9 +949,10 @@ fn detail_high_contrast(ui: &Ui) -> bool {
 /// Steam-skin buttons still render through the shared primitive unchanged.
 fn detail_installed_play_button(
     ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
-    label: &str, s: f32,
+    label: &str, style: DetailPaintStyle,
 ) -> super::super::focus::Hit {
     use super::super::focus::{Hit, Place};
+    let DetailPaintStyle { scale: s, high_contrast, .. } = style;
     if !primitives::rect_is_finite(rect) {
         return Hit { focused: false, activated: false, glow: 0.0, response: None };
     }
@@ -904,7 +965,6 @@ fn detail_installed_play_button(
 
     let p = ui.painter();
     let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
-    let high_contrast = detail_high_contrast(ui);
     if hit.focused {
         focus.hide_ring();
     }
@@ -960,18 +1020,148 @@ fn detail_installed_play_button(
 /// 40px controller toolbar and the AuroraDefault button renderer are separate.
 fn detail_icon_button(
     ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
-    icon: &str, hint: &str, normal_ink: Color32, s: f32,
+    icon: &str, hint: &str, normal_ink: Color32, style: DetailPaintStyle,
 ) -> super::super::focus::Hit {
-    let mut hit = primitives::sp_button(ui, focus, id, rect, clip, None, "", SpButtonKind::IconSquare, None, s);
+    use super::super::focus::{Hit, Place};
+    let DetailPaintStyle { scale: s, high_contrast, .. } = style;
+    if !primitives::rect_is_finite(rect) {
+        return Hit { focused: false, activated: false, glow: 0.0, response: None };
+    }
+    let hit_rect = Rect::from_center_size(rect.center(), vec2(
+        rect.width().max(paint::MIN_HIT_TARGET_PX),
+        rect.height().max(paint::MIN_HIT_TARGET_PX),
+    ));
+    let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+    let p = ui.painter();
+    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    if hit.focused {
+        focus.hide_ring();
+        let shade = egui::epaint::Shadow {
+            offset: [0, (3.0 * s).clamp(0.0, 127.0) as i8],
+            blur: (12.0 * s).clamp(1.0, 255.0) as u8,
+            spread: 0,
+            color: SpPalette::SHADOW_SUBTLE,
+        };
+        p.add(shade.as_shape(rect, cr));
+    }
+    p.rect_filled(rect, cr, if hit.focused { SpPalette::FOCUS_BG } else { SpPalette::ICON_BTN_BG });
+    if hit.focused && high_contrast {
+        p.rect_stroke(rect.expand(1.5 * s), cr,
+            Stroke::new((2.0 * s).max(1.5), SpPalette::BLUE_8), StrokeKind::Outside);
+    }
     let size = if icon == icons::CONTROLLER { 30.0 } else { 24.0 };
     let ink = if hit.focused { SpPalette::FOCUS_INK } else { normal_ink };
-    ui.painter().with_clip_rect(ui.clip_rect().intersect(clip).intersect(rect)).text(
-        rect.center(), Align2::CENTER_CENTER, icon, w::font(size * s), ink,
-    );
+    let clipped = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip).intersect(rect));
+    if let Some(mesh) = style.native_rail
+        .then(|| detail_solid_icon(icon, rect, s, ink)).flatten()
+    {
+        clipped.add(egui::Shape::mesh(mesh));
+    } else {
+        clipped.text(rect.center(), Align2::CENTER_CENTER, icon, w::font(size * s), ink);
+    }
     if let Some(response) = hit.response.take() {
-        hit.response = Some(response.on_hover_text(hint));
+        hit.response = Some(response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint));
     }
     hit
+}
+
+/// Solid silhouettes for the native detail strip only. Holes reveal the
+/// real face below (including a translucent idle face), not a painted color.
+fn detail_solid_icon(icon: &str, rect: Rect, s: f32, ink: Color32) -> Option<egui::Mesh> {
+    use std::sync::OnceLock;
+    static PAD: OnceLock<egui::Mesh> = OnceLock::new();
+    static GEAR: OnceLock<egui::Mesh> = OnceLock::new();
+    let (template, diameter) = match icon {
+        icons::CONTROLLER => (PAD.get_or_init(detail_pad_mesh), 25.0),
+        icons::GEAR => (GEAR.get_or_init(detail_gear_mesh), 21.6),
+        _ => return None,
+    };
+    let radius = 0.5 * (diameter * s).min(0.62 * rect.width().min(rect.height()));
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let mut mesh = template.clone();
+    for v in &mut mesh.vertices {
+        v.pos = rect.center() + v.pos.to_vec2() * radius;
+        v.color = ink;
+    }
+    Some(mesh)
+}
+
+fn detail_pad_mesh() -> egui::Mesh {
+    // Positive outer contour, with the directional pad and four button
+    // apertures cut out. Normalized half-width=1; grips have a central notch.
+    let shell = [
+        [-0.98, 0.39], [-0.94, 0.09], [-0.83, -0.26], [-0.72, -0.50],
+        [-0.57, -0.64], [-0.42, -0.70], [0.42, -0.70], [0.57, -0.64],
+        [0.72, -0.50], [0.83, -0.26], [0.94, 0.09], [0.98, 0.39],
+        [1.0, 0.58], [0.95, 0.70], [0.85, 0.72], [0.76, 0.68],
+        [0.48, 0.39], [0.36, 0.32], [-0.36, 0.32], [-0.48, 0.39],
+        [-0.76, 0.68], [-0.85, 0.72], [-0.95, 0.70], [-1.0, 0.58],
+    ];
+    let cross = [
+        [-0.48, -0.40], [-0.37, -0.40], [-0.37, -0.29], [-0.27, -0.29],
+        [-0.27, -0.18], [-0.37, -0.18], [-0.37, -0.07], [-0.48, -0.07],
+        [-0.48, -0.18], [-0.59, -0.18], [-0.59, -0.29], [-0.48, -0.29],
+    ];
+    let cutouts = [(0.48, -0.45), (0.63, -0.30), (0.33, -0.30), (0.48, -0.15)]
+        .map(|(x, y)| detail_icon_circle::<8>(x, y, 0.068));
+    detail_fill_contours(&[&shell, &cross, &cutouts[0], &cutouts[1], &cutouts[2], &cutouts[3]])
+}
+
+fn detail_icon_circle<const N: usize>(x: f32, y: f32, radius: f32) -> [[f32; 2]; N] {
+    std::array::from_fn(|i| {
+        let a = std::f32::consts::TAU * i as f32 / N as f32;
+        let (sin, cos) = a.sin_cos();
+        [x + radius * cos, y + radius * sin]
+    })
+}
+
+fn detail_gear_mesh() -> egui::Mesh {
+    let shell: [[f32; 2]; 32] = std::array::from_fn(|i| {
+        let (offset, radius) = [(-22.5, 0.78), (-10.0, 1.0), (10.0, 1.0), (22.0, 0.78)][i % 4];
+        let a = (i / 4) as f32 * std::f32::consts::FRAC_PI_4 + offset * std::f32::consts::PI / 180.0;
+        let (sin, cos) = a.sin_cos();
+        [radius * cos, radius * sin]
+    });
+    let hub = detail_icon_circle::<16>(0.0, 0.0, 0.34);
+    detail_fill_contours(&[&shell, &hub])
+}
+
+/// Tessellate these fixed, non-crossing contours once. The horizontal
+/// sweeps pair edges by even/odd fill so idle icons need no opaque backing.
+/// Frame paints only translate and tint the resulting mesh.
+fn detail_fill_contours(contours: &[&[[f32; 2]]]) -> egui::Mesh {
+    let mut rows: Vec<f32> = contours.iter().flat_map(|path| path.iter().map(|pt| pt[1])).collect();
+    rows.sort_by(f32::total_cmp);
+    rows.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+    let mut mesh = egui::Mesh::default();
+    let mut spans = Vec::new();
+    for row in rows.windows(2) {
+        let (y0, y1) = (row[0], row[1]);
+        let mid = (y0 + y1) * 0.5;
+        spans.clear();
+        for path in contours {
+            for (a, b) in path.iter().zip(path.iter().cycle().skip(1)) {
+                if mid <= a[1].min(b[1]) || mid >= a[1].max(b[1]) {
+                    continue;
+                }
+                let x_at = |y| a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]);
+                spans.push((x_at(mid), x_at(y0), x_at(y1)));
+            }
+        }
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for pair in spans.chunks_exact(2) {
+            let [left, right] = [pair[0], pair[1]];
+            let i = mesh.vertices.len() as u32;
+            for (x, y) in [(left.1, y0), (right.1, y0), (left.2, y1), (right.2, y1)] {
+                mesh.colored_vertex(pos2(x, y), Color32::WHITE);
+            }
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i + 1, i + 3, i + 2);
+        }
+    }
+    mesh
 }
 
 /// Place publisher art in its own per-app slot without relocating fallback text.
@@ -997,8 +1187,9 @@ fn detail_logo_slot(
 
 fn paint_hero_banner(
     ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailModel,
-    logo_anchor: Option<LibraryLogoAnchor>, behind_gear: bool, page_clip: Rect, s: f32,
+    logo_anchor: Option<LibraryLogoAnchor>, behind_gear: bool, page_clip: Rect, style: DetailPaintStyle,
 ) -> Option<egui::load::SizedTexture> {
+    let DetailPaintStyle { scale: s, high_contrast, .. } = style;
     let hero_rect = layout.hero_rect;
     if !primitives::rect_is_finite(hero_rect) {
         return None;
@@ -1016,9 +1207,8 @@ fn paint_hero_banner(
     } else {
         None
     };
-    let high_contrast = detail_high_contrast(ui);
     let hero_visible = hero_rect.intersect(ui.clip_rect()).is_positive();
-    let body_visible = detail_ambient_band(hero_rect, s).intersect(page_clip).is_positive();
+    let body_visible = detail_ambient_band(hero_rect, style).intersect(page_clip).is_positive();
     let wants_underlay = !model.is_soundtrack && !high_contrast && (hero_visible || body_visible);
     // The detail page and its Gear overlay share one bounded async variant of
     // the artwork that actually drew. Pending or unavailable variants keep
@@ -1089,23 +1279,29 @@ fn detail_hero_cover_uv(art: egui::load::SizedTexture, rect: Rect) -> Option<Rec
     Some(Rect::from_center_size(pos2(0.5, 0.5), uv))
 }
 
-fn detail_ambient_band(hero: Rect, s: f32) -> Rect {
-    Rect::from_min_size(pos2(hero.left(), hero.bottom()), vec2(hero.width(), 222.0 * s))
+fn detail_ambient_band(hero: Rect, style: DetailPaintStyle) -> Rect {
+    let height = if style.native_ambient { 330.0 } else { 222.0 };
+    Rect::from_min_size(pos2(hero.left(), hero.bottom()), vec2(hero.width(), height * style.scale))
 }
 
 /// Ambient color behind the action/tabs, not a second copy of the visible hero.
-/// Mirror only the lower color field of the low-resolution blurred artwork.
-/// The reserve above the body and all pointer targets stay unchanged.
+/// The same bounded real artwork supplies a longer color field on Odin; no
+/// new decode, full-screen fill, interaction or user/account data is needed.
 fn paint_detail_art_underlay(
-    p: &Painter, hero: Rect, clip: Rect, art: egui::load::SizedTexture, s: f32,
+    p: &Painter, hero: Rect, clip: Rect, art: egui::load::SizedTexture, style: DetailPaintStyle,
 ) {
     let Some(uv) = detail_hero_cover_uv(art, hero) else { return; };
-    let band = detail_ambient_band(hero, s);
+    let band = detail_ambient_band(hero, style);
     let h = band.height();
     let clipped = band.intersect(clip).intersect(p.clip_rect());
     if !clipped.is_positive() { return; }
+    let stops: &[(f32, u8)] = if style.native_ambient {
+        &[(0.0, 76), (0.42, 64), (0.84, 42), (1.0, 0)]
+    } else {
+        &[(0.0, 76), (0.42, 56), (1.0, 0)]
+    };
     let mut mesh = egui::Mesh::with_texture(art.id);
-    for (t, opacity) in [(0.0, 76), (0.42, 56), (1.0, 0)] {
+    for &(t, opacity) in stops {
         let py = band.top() + t * h;
         let sy = uv.bottom() - 0.44 * uv.height() * t;
         let color = Color32::WHITE.gamma_multiply(opacity as f32 / 255.0);
@@ -1113,8 +1309,10 @@ fn paint_detail_art_underlay(
             mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x, py), uv: pos2(sx, sy), color });
         }
     }
-    for offset in [0, 2] {
-        mesh.indices.extend_from_slice(&[offset, offset + 1, offset + 2, offset + 1, offset + 3, offset + 2]);
+    for row in 0..stops.len() as u32 - 1 {
+        let i = 2 * row;
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i + 1, i + 3, i + 2);
     }
     p.with_clip_rect(clipped).add(egui::Shape::mesh(mesh));
 }
@@ -1880,6 +2078,165 @@ mod tests {
     use egui::Shape;
 
     #[test]
+    fn w23_odin_detail_action_and_tab_band_match_measured_reference_without_moving_hero() {
+        let screen = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let layout = detail_hero_layout(screen, 72.0, 72.0, false, false, 1.8, true);
+        let legacy = compute_detail_hero_layout(screen, 72.0, 72.0, false, false, 1.8);
+        let near = |actual: f32, expected: f32| assert!((actual - expected).abs() < 1.0,
+            "{actual} is not within 1px of {expected}");
+        assert_eq!(layout.hero_rect, legacy.hero_rect);
+        assert_eq!(layout.logo_rect, legacy.logo_rect);
+        assert_eq!(layout.action_row_rect.top(), 536.0);
+        near(layout.play_btn_rect.left(), 54.0);
+        near(layout.play_btn_rect.right(), 453.0);
+        near(layout.play_btn_rect.top(), 567.0);
+        near(layout.play_btn_rect.bottom(), 658.0);
+        near(layout.stats_rect.left(), 484.0);
+        near(layout.action_row_rect.bottom() + 26.0 * 1.8, 743.5);
+        let [Some(pad), Some(gear), None] = layout.icon_btn_rects else { panic!("two actual icon slots"); };
+        near(pad.left(), 1666.0);
+        near(pad.right(), 1757.0);
+        near(gear.left(), 1776.0);
+        near(gear.right(), 1867.0);
+        for b in [layout.play_btn_rect, pad, gear] {
+            near(b.center().y, 612.5);
+            assert!(b.height() >= paint::MIN_HIT_TARGET_PX && b.width() >= paint::MIN_HIT_TARGET_PX);
+            assert!(screen.contains_rect(b));
+        }
+        let running = detail_hero_layout(screen, 72.0, 72.0, false, true, 1.8, true);
+        let stop = running.stop_btn_rect.expect("real Stop when running");
+        assert!(stop.left() > running.play_btn_rect.right() && stop.right() < running.stats_rect.left());
+        assert!(running.stats_rect.right() < running.icon_btn_rects[0].unwrap().left());
+        let scrolled = detail_hero_layout(screen, 32.0, 72.0, false, false, 1.8, true);
+        assert_eq!(scrolled.play_btn_rect, layout.play_btn_rect.translate(vec2(0.0, -40.0)));
+    }
+
+    #[test]
+    fn w23_odin_detail_icon_silhouettes_keep_true_focus_pointer_and_knockouts() {
+        use super::super::super::focus::Focus;
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let layout = detail_hero_layout(view, 72.0, 72.0, false, false, 1.8, true);
+        let ids = [detail_controller_id(440), detail_gear_id(440)];
+        let rects = [layout.icon_btn_rects[0].unwrap(), layout.icon_btn_rects[1].unwrap()];
+        let icons = [icons::CONTROLLER, icons::GEAR];
+        let in_mesh = |mesh: &egui::Mesh, point: Pos2| mesh.indices.chunks_exact(3).any(|ix| {
+            let a = mesh.vertices[ix[0] as usize].pos;
+            let b = mesh.vertices[ix[1] as usize].pos;
+            let c = mesh.vertices[ix[2] as usize].pos;
+            let cross = |o: Pos2, x: Pos2, y: Pos2| {
+                let p = x - o;
+                let q = y - o;
+                p.x * q.y - p.y * q.x
+            };
+            if cross(a, b, c).abs() < 1e-5 { return false; }
+            let v = [cross(a, b, point), cross(b, c, point), cross(c, a, point)];
+            v.iter().all(|x| *x >= -1e-4) || v.iter().all(|x| *x <= 1e-4)
+        });
+        for i in 0..2 {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut focus = Focus::default();
+            focus.current = Some(ids[i]);
+            let mut active = [false; 2];
+            let mut frame = |t, accept, events| {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(t), events, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, accept);
+                    let style = DetailPaintStyle::for_frame(ui, 1.8, Some(false))
+                        .with_odin_rail(true, false, view, Some(false));
+                    for j in 0..2 {
+                        let hit = detail_icon_button(ui, &mut focus, ids[j], rects[j], screen,
+                            icons[j], "diagnostic", SpPalette::HIGH_EMPHASIS, style);
+                        let actual = hit.response.unwrap().interact_rect;
+                        // Re-centering can move an edge by one f32 ULP. The
+                        // entire visible face must still be the click target.
+                        assert!(actual.min.distance(rects[j].min) < 0.001);
+                        assert!(actual.max.distance(rects[j].max) < 0.001);
+                        assert!(actual.width() >= paint::MIN_HIT_TARGET_PX);
+                        active[j] = hit.activated;
+                    }
+                    focus.end(&ids, ids[i]);
+                });
+                out.textures_delta.clear();
+                (out.shapes, active)
+            };
+            let (shapes, hits) = frame(1.0, true, vec![]);
+            assert!(hits[i] && !hits[1 - i]);
+            for j in 0..2 {
+                let glyph = shapes.iter().filter_map(|row| match &row.shape {
+                    Shape::Mesh(mesh) if !mesh.vertices.is_empty() && mesh.vertices.iter()
+                        .all(|v| rects[j].contains(v.pos)) => Some(mesh),
+                    _ => None,
+                }).next().expect("the bound action must paint a filled mesh, not an outline glyph");
+                assert!(glyph.is_valid() && glyph.indices.len() < 1200);
+                let ink = if i == j { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+                assert!(glyph.vertices.iter().all(|v| v.color == ink));
+                let c = rects[j].center();
+                let (hole, body) = if j == 0 {
+                    (c + vec2(-9.5, -5.2), c + vec2(-15.5, -4.5))
+                } else {
+                    (c, c + vec2(10.5, 1.0))
+                };
+                assert!(!in_mesh(glyph, hole), "icon opening must expose the actual face");
+                assert!(in_mesh(glyph, body));
+                let face = if i == j { SpPalette::FOCUS_BG } else { SpPalette::ICON_BTN_BG };
+                assert!(shapes.iter().any(|row| matches!(&row.shape, Shape::Rect(r)
+                    if r.rect == rects[j] && r.fill == face)));
+            }
+            let pos = rects[i].center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(frame(1.2, false, vec![egui::Event::PointerMoved(pos)]).1, [false, false]);
+            assert_eq!(frame(1.3, false, vec![button(true)]).1, [false, false]);
+            let (_, released) = frame(1.4, false, vec![button(false)]);
+            assert!(released[i] && !released[1 - i]);
+        }
+    }
+
+    #[test]
+    fn w23_odin_detail_ambient_reaches_lower_body_without_changing_covered_or_high_contrast_modes() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let hero = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 536.0));
+        let clip = Rect::from_min_max(pos2(20.0, 940.0), pos2(1900.0, 1004.0));
+        let art = egui::load::SizedTexture::new(egui::TextureId::User(512), vec2(512.0, 200.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for (odin, sound, viewport, contrast, rail, ambient) in [
+                (true, false, view, Some(false), true, true),
+                (true, false, view, Some(true), true, false),
+                (true, false, view, None, true, false),
+                (false, false, view, Some(false), false, false),
+                (true, true, view, Some(false), false, false),
+                (true, false, Rect::from_min_size(view.min, vec2(640.0, 360.0)), Some(false), false, false),
+            ] {
+                let style = DetailPaintStyle::for_frame(ui, 1.8, contrast)
+                    .with_odin_rail(odin, sound, viewport, contrast);
+                assert_eq!(style.native_rail, rail);
+                assert_eq!(style.native_ambient, ambient);
+                paint_detail_art_underlay(ui.painter(), hero, clip, art, style);
+            }
+        });
+        out.textures_delta.clear();
+        let mut meshes = out.shapes.iter().filter_map(|row| match &row.shape {
+            Shape::Mesh(mesh) if mesh.texture_id == art.id => Some((row.clip_rect, mesh)),
+            _ => None,
+        });
+        let (bounds, mesh) = meshes.next().expect("the native material must reach below the old band");
+        assert!(meshes.next().is_none(), "covered/contrast/legacy material must not reach the lower band");
+        assert_eq!(bounds, clip);
+        assert!(mesh.is_valid() && mesh.vertices.len() == 8);
+        assert!(mesh.vertices.iter().any(|v| v.pos.y > 1004.0 && v.color.a() >= 40));
+        assert_eq!(mesh.vertices.last().unwrap().color.a(), 0);
+        let uv = detail_hero_cover_uv(art, hero).unwrap();
+        assert!(mesh.vertices.iter().all(|v| uv.expand(1e-5).contains(v.uv)));
+    }
+
+    #[test]
     fn w18_detail_native_pill_keeps_same_order_and_real_pointer_selection() {
         use super::super::super::focus::{Dir, Focus};
         let ctx = egui::Context::default();
@@ -1894,7 +2251,7 @@ mod tests {
         let mut state = (None, [Rect::ZERO; 4]);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(0.0), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
-            state.0 = detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, GlyphFamily::Xbox, 1.9, badge());
+            state.0 = detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, GlyphFamily::Xbox, DetailPaintStyle::for_frame(ui, 1.9, None), badge());
             assert_eq!(state.0, None);
             state.1 = tabs.map(|tab| ui.ctx().read_response(tab.id).unwrap().interact_rect);
         });
@@ -1912,7 +2269,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some((i + 1) as f64 / 60.0),
                 events, ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
-                state.0 = detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, GlyphFamily::Xbox, 1.9, badge());
+                state.0 = detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, GlyphFamily::Xbox, DetailPaintStyle::for_frame(ui, 1.9, None), badge());
             });
             out.textures_delta.clear();
         }
@@ -1923,7 +2280,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some((i + 4) as f64 / 60.0),
                 ..Default::default() }, |ui| {
                 focus.begin(ui, dir, accept);
-                state.0 = detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, GlyphFamily::Xbox, 1.9, badge());
+                state.0 = detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, GlyphFamily::Xbox, DetailPaintStyle::for_frame(ui, 1.9, None), badge());
             });
             out.textures_delta.clear();
         }
@@ -1944,7 +2301,7 @@ mod tests {
         let mut hits = [Rect::ZERO; 4];
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
-            assert_eq!(detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 2, GlyphFamily::Xbox, 2.6,
+            assert_eq!(detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 2, GlyphFamily::Xbox, DetailPaintStyle::for_frame(ui, 2.6, None),
                 Some(SpTabAddon { index: 3, icon: icons::CHECK, color: SpPalette::PLAY_GREEN })), None);
             hits = tabs.map(|t| ui.ctx().read_response(t.id).unwrap().interact_rect);
         });
@@ -1966,7 +2323,7 @@ mod tests {
             });
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
-                assert_eq!(detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, family, 1.5, None), None);
+                assert_eq!(detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, family, DetailPaintStyle::for_frame(ui, 1.5, None), None), None);
             });
             out.textures_delta.clear();
             for label in ["LB", "RB"] {
@@ -2028,10 +2385,12 @@ mod tests {
         let layout = compute_detail_hero_layout(view, 72.0, 72.0, false, false, 1.8);
         let art = egui::load::SizedTexture::new(egui::TextureId::User(217), vec2(1920.0, 622.0));
 
-        for (ready, high_contrast, wants_native_edge) in [
-            (true, false, true),
-            (true, true, false),
-            (false, false, false),
+        for (ready, high_contrast, interface_high_contrast, wants_native_edge) in [
+            (true, false, None, true),
+            (true, true, None, false),
+            (false, false, None, false),
+            (true, true, Some(false), true),
+            (true, true, Some(true), false),
         ] {
             let ctx = egui::Context::default();
             if ready {
@@ -2040,7 +2399,8 @@ mod tests {
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let child = super::super::super::menu::clipped_child(ui, layout.hero_rect, screen);
-                assert!(paint_hero_banner(&child, &layout, &model, None, false, view, 1.8).is_none(),
+                let style = DetailPaintStyle::for_frame(&child, 1.8, interface_high_contrast);
+                assert!(paint_hero_banner(&child, &layout, &model, None, false, view, style).is_none(),
                     "there is no soft texture in the fixture");
             });
             out.textures_delta.clear();
@@ -2055,7 +2415,7 @@ mod tests {
             assert!(shapes.iter().any(|s| matches!(s, Shape::Mesh(mesh)
                 if mesh.vertices.iter().any(|v| v.pos == edge.left_top() && v.color == Color32::TRANSPARENT)
                     && mesh.vertices.iter().any(|v| v.pos == edge.right_bottom() && v.color == shade))),
-                "sharp-ready / high-contrast = {ready}/{high_contrast}");
+                "sharp-ready / inherited / interface = {ready}/{high_contrast}/{interface_high_contrast:?}");
         }
     }
 
@@ -2080,7 +2440,7 @@ mod tests {
                 screen_rect: Some(screen), time: Some(at), ..Default::default()
             }, |ui| {
                 focus.begin(ui, None, false);
-                let hit = detail_installed_play_button(ui, &mut focus, id, rect, screen, label, s);
+                let hit = detail_installed_play_button(ui, &mut focus, id, rect, screen, label, DetailPaintStyle::for_frame(ui, s, None));
                 assert!(hit.focused && !hit.activated);
                 assert_eq!(hit.response.unwrap().interact_rect, rect);
                 focus.end(&[id], id);
@@ -2097,6 +2457,42 @@ mod tests {
                 if r.rect == rect && r.fill == SpPalette::PLAY_GREEN)));
             assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
                 if r.rect.width() > rect.width() && r.stroke.color == SpPalette::FOCUS_BG)), high_contrast);
+        }
+    }
+
+
+    #[test]
+    fn w22_detail_icon_preserves_real_focus_without_borrowing_fps_outline() {
+        use super::super::super::focus::Focus;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let inherited = Id::unique("aurora_decky_live_high_contrast");
+        ctx.data_mut(|d| d.insert_temp(inherited, true));
+        let icon_id = detail_gear_id(440);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let rect = Rect::from_min_size(pos2(80.0, 100.0), vec2(48.0, 48.0));
+        for (at, interface, has_rim) in [(1.0, Some(false), false), (1.1, Some(true), true), (1.2, None, true)] {
+            let mut focus = Focus::default();
+            focus.current = Some(icon_id);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(at),
+                ..Default::default() }, |ui| {
+                focus.begin(ui, None, true);
+                let style = DetailPaintStyle::for_frame(ui, 1.0, interface);
+                let hit = detail_icon_button(ui, &mut focus, icon_id, rect, screen,
+                    icons::GEAR, "Manage", SpPalette::HIGH_EMPHASIS, style);
+                assert!(hit.focused && hit.activated);
+                assert_eq!(hit.response.unwrap().interact_rect, rect);
+                assert_eq!(ui.ctx().data(|d| d.get_temp::<bool>(inherited)), Some(true),
+                           "never modify the shared Decky/FPS preference");
+                focus.end(&[icon_id], icon_id);
+            });
+            out.textures_delta.clear();
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                if r.rect == rect && r.fill == SpPalette::FOCUS_BG)));
+            assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                if r.rect.width() > rect.width() && r.stroke.color == SpPalette::BLUE_8)), has_rim);
         }
     }
 
@@ -2122,8 +2518,9 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let painter = ui.painter().with_clip_rect(screen);
             let above_only = Rect::from_min_max(screen.min, pos2(screen.right(), hero.bottom() - 1.0));
-            paint_detail_art_underlay(&painter, hero, above_only, art, 1.9);
-            paint_detail_art_underlay(&painter, hero, body_clip, art, 1.9);
+            let style = DetailPaintStyle::for_frame(ui, 1.9, None);
+            paint_detail_art_underlay(&painter, hero, above_only, art, style);
+            paint_detail_art_underlay(&painter, hero, body_clip, art, style);
         });
         out.textures_delta.clear();
         let mut quads = out.shapes.iter().filter_map(|item| match &item.shape {
@@ -2273,6 +2670,8 @@ mod tests {
                         start,
                         glyph_family: GlyphFamily::SteamDeck,
                         logo_anchor: None,
+                        interface_high_contrast: None,
+                        odin_launcher: false,
                     },
                     model,
                 );
@@ -2621,7 +3020,7 @@ mod tests {
                 screen_rect: Some(screen), time: Some(time), events, ..Default::default()
             }, |ui| {
                 focus.begin(ui, dir, accept);
-                hit = Some(detail_primary_cta_button(ui, &mut focus, play_id, button, screen, &model, 1.0));
+                hit = Some(detail_primary_cta_button(ui, &mut focus, play_id, button, screen, &model, DetailPaintStyle::for_frame(ui, 1.0, None)));
                 let _ = focus.item(ui, gear_id, gear, screen, Place::Page);
                 focus.end(&[play_id], play_id);
             });
@@ -2670,7 +3069,7 @@ mod tests {
                 screen_rect: Some(screen), ..Default::default()
             }, |ui| {
                 focus.begin(ui, None, false);
-                let hit = detail_primary_cta_button(ui, &mut focus, Id::new("test-cta"), button, screen, &model, 1.0);
+                let hit = detail_primary_cta_button(ui, &mut focus, Id::new("test-cta"), button, screen, &model, DetailPaintStyle::for_frame(ui, 1.0, None));
                 assert!(!hit.focused && !hit.activated);
             });
             out.textures_delta.clear();
@@ -2778,6 +3177,8 @@ mod tests {
                     view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
                     glyph_family: GlyphFamily::SteamDeck,
                     logo_anchor: None,
+                    interface_high_contrast: None,
+                    odin_launcher: false,
                 }, &model).1;
             });
             out.textures_delta.clear();

@@ -127,7 +127,14 @@ fn record(slot: &mut Option<ActivityAction>, activated: bool, intent: ActivityAc
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewKind {
+    Notice,
+    Friend,
+}
+
 struct Preview<'a> {
+    kind: PreviewKind,
     title: &'a str,
     meta: &'a str,
     status_color: Color32,
@@ -155,7 +162,11 @@ impl Rows<'_> {
     }
 
     fn page_button(&mut self, key: &str, title: &str) -> bool {
-        let rect = self.next(SpMetrics::FIELD_ROW_HEIGHT);
+        self.page_button_sized(key, title, SpMetrics::FIELD_ROW_HEIGHT)
+    }
+
+    fn page_button_sized(&mut self, key: &str, title: &str, height: f32) -> bool {
+        let rect = self.next(height);
         primitives::sp_row_action(
             self.ui,
             self.focus,
@@ -213,20 +224,40 @@ impl Rows<'_> {
                 self.focus.hide_ring();
                 p.rect_filled(rect, CornerRadius::same(2), SpPalette::GREYNEUTRAL_8);
             }
-            p.line_segment(
-                [pos2(rect.left(), rect.bottom()), rect.right_bottom()],
-                Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR),
-            );
+            let friend = text.as_ref().is_some_and(|text| text.kind == PreviewKind::Friend);
+            if !friend {
+                p.line_segment(
+                    [pos2(rect.left(), rect.bottom()), rect.right_bottom()],
+                    Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR),
+                );
+            }
             if let Some(text) = text {
-                let size = (46.0 * s).min(rect.height() - 10.0 * s).max(1.0);
+                // o-68 at 1920x1080 has a 59px square avatar and roughly
+                // 84px row pitch. Match the density without changing the
+                // account-scoped model (native Favorites is a different list).
+                let (size, leading) = if friend {
+                    ((39.0 * s).min(rect.height() - 8.0 * s).min(rect.width() * 0.28).max(1.0),
+                     (2.0 * s).min(rect.width() * 0.04))
+                } else {
+                    ((46.0 * s).min(rect.height() - 10.0 * s).max(1.0), 11.0 * s)
+                };
                 let thumb = Rect::from_center_size(
-                    rect.left_center() + vec2(11.0 * s + size * 0.5, 0.0),
+                    rect.left_center() + vec2(leading + size * 0.5, 0.0),
                     vec2(size, size),
                 );
                 if thumb.intersect(visible).is_positive() {
                     paint_image(self.ui, thumb);
                 }
-                let left = thumb.right() + 10.0 * s;
+                let left = if friend {
+                    let strip = Rect::from_min_size(
+                        thumb.right_top() + vec2(3.0 * s, 0.0),
+                        vec2((3.0 * s).min(rect.width() * 0.07), thumb.height()),
+                    );
+                    p.rect_filled(strip, 0.0, text.status_color);
+                    strip.right() + 7.5 * s
+                } else {
+                    thumb.right() + 10.0 * s
+                };
                 let right = rect.right() - 11.0 * s;
                 let label_right = if text.unread_count > 0 {
                     let count = if text.unread_count > 99 {
@@ -248,24 +279,39 @@ impl Rows<'_> {
                     right - 9.0 * s
                 };
                 let title_w = (label_right - left).max(1.0);
-                paint::wrapped(
-                    &p,
-                    pos2(left, rect.top() + 7.0 * s),
-                    text.title,
-                    w::font_medium(SpTypography::FIELD_LABEL * s),
-                    SpPalette::HIGH_EMPHASIS,
-                    title_w,
-                    2,
-                );
-                paint::line(
-                    &p,
-                    pos2(left, rect.bottom() - 7.0 * s),
-                    Align2::LEFT_BOTTOM,
-                    text.meta,
-                    w::font(SpTypography::ACTIVITY_META * s),
-                    text.status_color,
-                    title_w,
-                );
+                if friend {
+                    // A single-line name keeps arbitrarily long nicknames
+                    // out of the status/readout line at the compact pitch.
+                    paint::line(
+                        &p, pos2(left, rect.center().y - 11.0 * s), Align2::LEFT_CENTER,
+                        text.title, w::font_medium(SpTypography::FIELD_LABEL * s),
+                        SpPalette::HIGH_EMPHASIS, title_w,
+                    );
+                    paint::line(
+                        &p, pos2(left, rect.center().y + 10.0 * s), Align2::LEFT_CENTER,
+                        text.meta, w::font(SpTypography::ACTIVITY_META * s),
+                        text.status_color, title_w,
+                    );
+                } else {
+                    paint::wrapped(
+                        &p,
+                        pos2(left, rect.top() + 7.0 * s),
+                        text.title,
+                        w::font_medium(SpTypography::FIELD_LABEL * s),
+                        SpPalette::HIGH_EMPHASIS,
+                        title_w,
+                        2,
+                    );
+                    paint::line(
+                        &p,
+                        pos2(left, rect.bottom() - 7.0 * s),
+                        Align2::LEFT_BOTTOM,
+                        text.meta,
+                        w::font(SpTypography::ACTIVITY_META * s),
+                        text.status_color,
+                        title_w,
+                    );
+                }
                 if text.unread_dot {
                     p.circle_filled(pos2(right, rect.center().y), 3.0 * s, SpPalette::BLUE_8);
                 }
@@ -397,6 +443,7 @@ pub(crate) fn draw_notifications(
             Id::unique(("bp-qa-notification", item.id, item.index)),
             72.0,
             can_paint_previews.then_some(Preview {
+                kind: PreviewKind::Notice,
                 title: if masked {
                     t!("New chat messages")
                 } else {
@@ -466,7 +513,7 @@ pub(crate) fn draw_friends(
         place,
     };
     let mut action = rows
-        .page_button("friends-page", t!("Friends"))
+        .page_button_sized("friends-page", t!("Friends"), 36.0)
         .then_some(ActivityAction::OpenFriendsPage);
     if model.friends.is_empty() {
         rows.note(t!("No friends online"));
@@ -474,8 +521,9 @@ pub(crate) fn draw_friends(
     for friend in &model.friends {
         let hit = rows.preview(
             Id::unique(("bp-qa-friend", friend.steam_id)),
-            64.0,
+            56.0,
             Some(Preview {
+                kind: PreviewKind::Friend,
                 title: &friend.display_name,
                 meta: &friend.status_text,
                 status_color: friend.status_color,
@@ -750,6 +798,65 @@ mod tests {
                 .iter()
                 .any(|item| has_text(&item.shape, REDACTED))
         );
+    }
+
+    #[test]
+    fn w23_friends_compact_geometry_uses_true_presence_and_keeps_real_actions() {
+        let s = 1.495;
+        let start = 224.51;
+        let span = Rangef::new(1380.4, 1889.6);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let playing = Color32::from_rgb(120, 188, 75);
+        let away = Color32::from_rgb(28, 163, 248);
+        let names = ["First real fixture", "Second real fixture"];
+        let states = ["In game", "Away"];
+        let model = FriendsModel {
+            friends: [playing, away].into_iter().enumerate().map(|(i, status_color)| FriendRowItem {
+                steam_id: MOCK_FRIEND + i as u64,
+                display_name: names[i].into(),
+                status_text: states[i].into(),
+                status_color,
+                unread: if i == 0 { 3 } else { 0 },
+            }).collect(),
+        };
+        let mut focus = Focus::default();
+        let mut avatars = Vec::new();
+        let mut bars = Vec::new();
+        let mut action = None;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            avatars.clear();
+            focus.current = Some(Id::unique(("bp-qa-friend", MOCK_FRIEND + 1)));
+            focus.begin(ui, None, true);
+            (_, action) = draw_friends(ui, &mut focus, screen, span, start, s, true,
+                Place::Page, &model, |_, id, rect| avatars.push((id, rect)));
+        });
+        out.textures_delta.clear();
+        assert_eq!(action, Some(ActivityAction::OpenChat(MOCK_FRIEND + 1)));
+        assert_eq!(avatars.len(), 2);
+        assert_eq!(avatars[0].0, MOCK_FRIEND);
+        assert_eq!(avatars[1].0, MOCK_FRIEND + 1);
+        assert!((avatars[0].1.width() - 39.0 * s).abs() < 0.01);
+        assert!((avatars[0].1.height() - 39.0 * s).abs() < 0.01);
+        assert!((avatars[1].1.top() - avatars[0].1.top() - 56.0 * s).abs() < 0.01);
+        assert!((avatars[0].1.left() - span.min - 2.0 * s).abs() < 0.01);
+        assert!(avatars[0].1.top() < 294.0);
+        for entry in &out.shapes {
+            if let Shape::Rect(r) = &entry.shape
+                && [playing, away].contains(&r.fill)
+            {
+                bars.push((r.fill, r.rect));
+            }
+        }
+        assert_eq!(bars.len(), 2);
+        for (i, (color, bar)) in bars.iter().enumerate() {
+            assert_eq!(*color, model.friends[i].status_color);
+            assert!((bar.height() - avatars[i].1.height()).abs() < 0.01);
+            assert!((bar.left() - avatars[i].1.right() - 3.0 * s).abs() < 0.01);
+        }
+        for label in ["3", names[0], names[1], states[0], states[1], t!("Friends")] {
+            assert!(out.shapes.iter().any(|item| has_text(&item.shape, label)), "missing {label}");
+        }
     }
 
     #[test]

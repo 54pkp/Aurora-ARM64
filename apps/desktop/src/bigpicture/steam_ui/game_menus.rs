@@ -942,6 +942,14 @@ enum PropertiesDropdownKind {
     SteamInput,
 }
 
+/// Read-only visibility for shared chrome. Keep the chooser's interaction
+/// state private; only the Properties renderer can open, close or apply it.
+pub(super) fn properties_dropdown_is_open(ui: &Ui, app_id: AppId) -> bool {
+    ui.ctx().data(|data| {
+        data.get_temp::<PropertiesDropdownKind>(Id::unique(("sp-props-dropdown", app_id))).is_some()
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SoundtrackPropAction {
     None,
@@ -4366,6 +4374,23 @@ mod tests {
         assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.points.len() == 3)));
     }
 
+
+
+    #[test]
+    fn w22_properties_dropdown_visibility_is_read_only_and_for_the_same_game() {
+        let ctx = egui::Context::default();
+        let id = 440;
+        let key = Id::unique(("sp-props-dropdown", id));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!properties_dropdown_is_open(ui, id));
+            ui.ctx().data_mut(|d| d.insert_temp(key, PropertiesDropdownKind::SteamInput));
+            assert!(properties_dropdown_is_open(ui, id));
+            assert!(!properties_dropdown_is_open(ui, id + 1));
+            assert_eq!(ui.ctx().data(|d| d.get_temp::<PropertiesDropdownKind>(key)),
+                       Some(PropertiesDropdownKind::SteamInput));
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn w21_manage_uninstall_focus_has_no_fade_until_the_real_list_scrolls() {

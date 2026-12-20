@@ -5,6 +5,7 @@
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod game_input;
+mod cloud_readout;
 mod pad_details;
 mod pad_test;
 pub(super) use pad_test::input_test;
@@ -839,10 +840,11 @@ pub(super) const ACCESSIBILITY: usize = GAME_RECORDING + 1;
 pub(super) const FRIENDS_CHAT: usize = ACCESSIBILITY + 1;
 pub(super) const SETTINGS_HOME: usize = FRIENDS_CHAT + 1;
 pub(super) const INTERFACE: usize = SETTINGS_HOME + 1;
+pub(super) const CLOUD_READOUT: usize = INTERFACE + 1;
 
 /// These local projections are specific to the Steam-style category rail.
 fn is_new_local_steam_category(section: usize) -> bool {
-    matches!(section, FRIENDS_CHAT | SETTINGS_HOME | INTERFACE)
+    matches!(section, FRIENDS_CHAT | SETTINGS_HOME | INTERFACE | CLOUD_READOUT)
 }
 
 const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
@@ -1138,6 +1140,8 @@ enum Row {
         label: String,
         value: String,
     },
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    SystemGroupHeading { title: &'static str },
     StorageBar {
         label: String,
         detail: String,
@@ -1242,6 +1246,7 @@ pub(crate) fn section_to_steam_category(
         FRIENDS_CHAT => C::FriendsChat,
         SETTINGS_HOME => C::Home,
         INTERFACE => C::Interface,
+        CLOUD_READOUT => C::Cloud,
         _ => C::General,
     }
 }
@@ -1696,6 +1701,7 @@ fn sections() -> Vec<(&'static str, &'static str)> {
     list.push((icons::USERS, bi("Friends & Chat", "好友与聊天")));
     list.push((icons::HOUSE, bi("Home", "主页")));
     list.push((icons::MONITOR, bi("Interface", "界面")));
+    list.push((icons::CLOUD_CHECK, bi("Cloud", "云")));
     list
 }
 
@@ -2666,6 +2672,30 @@ fn paint_settings_wide_slider(
     track
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn system_update_summary_rows(
+    mut device: Vec<Row>, legacy_before: usize, policy: Row, manual: [Row; 5], steam_launcher: bool,
+) -> Vec<Row> {
+    let [repo, branch, archive, pending, system_owner] = manual;
+    if steam_launcher {
+        // Present existing read-only records instead of implying SteamOS
+        // update actions or treating a package source as an update channel.
+        let mut grouped = vec![
+            Row::SystemGroupHeading { title: bi("Software Updates", "软件更新") },
+            policy,
+            system_owner,
+            Row::SystemGroupHeading { title: bi("Device and build information", "设备与构建信息") },
+        ];
+        grouped.append(&mut device);
+        grouped.extend([repo, branch, archive, pending]);
+        grouped
+    } else {
+        device.insert(legacy_before.min(device.len()), policy);
+        device.extend([repo, branch, archive, pending, system_owner]);
+        device
+    }
+}
+
 /// Same reported backlight and platform receiver as QAM; no implicit writes.
 fn settings_brightness_row(bp: &BigPicture, demo: bool) -> Row {
     let snapshot = &bp.sys_status;
@@ -3567,6 +3597,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
             local_home_news_row(flags.show_whats_new, flag(|x| &mut x.show_whats_new), true),
         ],
         INTERFACE => local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll).into(),
+        CLOUD_READOUT => cloud_readout::rows(flags.cloud),
         NOTIFICATIONS => {
             let [chat_popup, chat_preview] = local_chat_notification_rows(
                 flags.toast_messages, flags.hide_chat_previews,
@@ -4311,8 +4342,6 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 version,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 source,
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                updates,
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 Row::Info { label: t!("Aurora version").into(), value: env!("CARGO_PKG_VERSION").into() },
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4331,11 +4360,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
             ];
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
-                out.extend(crate::updater::manual_check().map(|(label, value)| Row::Info {
+                let manual = crate::updater::manual_check().map(|(label, value)| Row::Info {
                     label: label.into(), value: value.into(),
-                }));
+                });
+                // First capture the unchanged legacy [build version, source]
+                // prefix plus batteries/network; insert policy after it.
                 out.insert(0, Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
                 out.insert(0, Row::Info { label: t!("Battery").into(), value: bp.sys_status.battery_detail() });
+                out = system_update_summary_rows(out, 4, updates, manual, steam_skin && !bp.in_game());
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if let Some(pct) = bp.sys_status.battery_percent {
@@ -6264,6 +6296,86 @@ fn adjust_first_row_reveal(
 
 /// Compute adaptive height for a wrapped SteamOS `Row::Info` card (stacked
 /// label + multi-line value) while preserving the minimum row/touch height.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn steam_system_group_rect(origin: egui::Pos2, width: f32, scale: f32) -> Rect {
+    let s = primitives::sanitize_scale(scale);
+    Rect::from_min_size(origin + vec2(0.0, 24.0 * s), vec2(width, 24.0 * s))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct SteamSystemStatus {
+    label: std::sync::Arc<egui::Galley>,
+    value: Option<std::sync::Arc<egui::Galley>>,
+    pad: f32,
+    label_width: f32,
+    value_width: f32,
+    stacked: bool,
+    gap: f32,
+    height: f32,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn layout_steam_system_status(
+    p: &Painter, label: &str, value: &str, width: f32, scale: f32,
+) -> SteamSystemStatus {
+    let s = primitives::sanitize_scale(scale);
+    let pad = steam_skin_settings::settings_field_inset(width, s);
+    let inner = (width - 2.0 * pad).max(1.0);
+    let stacked = !value.is_empty() && inner < 320.0 * s;
+    let gap = if stacked { 4.0 * s } else { 16.0 * s };
+    let (label_width, value_width) = if value.is_empty() {
+        (inner, 0.0)
+    } else if stacked {
+        (inner, inner)
+    } else {
+        let value_width = inner * 0.46;
+        ((inner - value_width - gap).max(1.0), value_width)
+    };
+    let layout = |text: &str, col, max_width, max_rows| {
+        let mut job = egui::text::LayoutJob::simple(text.into(), w::font(16.0 * s), col, max_width);
+        job.wrap.max_rows = max_rows;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        p.layout_job(job)
+    };
+    let label = layout(label, steam_skin_settings::COLOR_SETTING_LABEL, label_width, 2);
+    let value = (!value.is_empty()).then(|| {
+        layout(value, steam_skin_settings::COLOR_SETTING_SECONDARY, value_width, if stacked { 4 } else { 3 })
+    });
+    let label_h = label.size().y;
+    let value_h = value.as_ref().map_or(0.0, |g| g.size().y);
+    let content_h = if stacked { label_h + gap + value_h } else { label_h.max(value_h) };
+    let height = (content_h + 22.0 * s).max(47.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+    SteamSystemStatus { label, value, pad, label_width, value_width, stacked, gap, height }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn paint_steam_system_status(p: &Painter, row: Rect, status: SteamSystemStatus) {
+    let label_h = status.label.size().y;
+    let left = row.left() + status.pad;
+    let right = row.right() - status.pad;
+    let value_h = status.value.as_ref().map_or(0.0, |g| g.size().y);
+    let label_top = if status.stacked {
+        row.center().y - (label_h + status.gap + value_h) * 0.5
+    } else {
+        row.center().y - label_h * 0.5
+    };
+    let label_right = if status.stacked { right } else { (left + status.label_width).min(right) };
+    let label_clip = Rect::from_min_max(pos2(left, row.top()), pos2(label_right, row.bottom()));
+    p.with_clip_rect(label_clip).galley(
+        pos2(left, label_top), status.label, steam_skin_settings::COLOR_SETTING_LABEL,
+    );
+    if let Some(value) = status.value {
+        let value_top = if status.stacked { label_top + label_h + status.gap } else { row.center().y - value_h * 0.5 };
+        let value_left = if status.stacked { left } else { right - status.value_width };
+        let text_x = if status.stacked { left } else { (right - value.size().x).max(value_left) };
+        let value_clip = Rect::from_min_max(pos2(value_left, row.top()), pos2(right, row.bottom()));
+        p.with_clip_rect(value_clip).galley(
+            pos2(text_x, value_top), value, steam_skin_settings::COLOR_SETTING_SECONDARY,
+        );
+    }
+}
+
 fn steam_wrapped_info_row_height(label_h: f32, value_h: f32, s: f32) -> f32 {
     let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
     let min_h = (steam_skin_settings::STANDARD_ROW_HEIGHT * s)
@@ -8549,6 +8661,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     nav_child.set_clip_rect(nav_clip);
     let np = nav_child.painter().clone();
     let mut enter_rows = false;
+    let reference_rail_icons = steam_skin && !bp.in_game();
     for slot in nav_slots {
         let r = Rect::from_min_size(
             pos2(nav_left, body_top + slot.top - nav_pos), vec2(nav_w, slot.height),
@@ -8586,8 +8699,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 r,
                 cat,
                 i18n::language(),
-                on,
-                hit.focused,
+                steam_skin_settings::SettingsRailRowState {
+                    selected: on,
+                    focused: hit.focused,
+                    launcher_reference_icons: reference_rail_icons,
+                },
                 nav_scale,
                 f.view.width(),
             );
@@ -8719,6 +8835,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 
     for (index, row) in list_rows.into_iter().enumerate() {
         match row {
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            Row::SystemGroupHeading { title } => {
+                let r = steam_system_group_rect(pos2(x, y), width, control_scale);
+                paint::line(&q.with_clip_rect(r), pos2(r.left(), r.center().y), Align2::LEFT_CENTER,
+                    title, w::font(16.0 * control_scale), steam_skin_settings::COLOR_SETTING_LABEL, r.width());
+                y = r.bottom() + row_gap;
+            }
             Row::Info { label, value } => {
                 if controller_inventory && index == 0 {
                     // Section heading, not a fake focus stop or another device.
@@ -8754,7 +8877,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     } else {
                         (f.t.text, f.t.text_dim)
                     };
-                    let (h, status_galley) = if storage_info {
+                    let system_status = (section == SYSTEM && steam_skin && !bp.in_game())
+                        .then(|| layout_steam_system_status(&q, &label, &value, width, control_scale));
+                    let (h, status_galley) = if let Some(status) = system_status.as_ref() {
+                        (status.height, None)
+                    } else if storage_info {
                         (98.0 * s, None)
                     } else {
                         let font = if steam_skin { field_label_font.clone() } else { w::font(17.5 * s) };
@@ -8794,6 +8921,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                             &label, w::font_medium(18.0 * s), dim_col, full);
                         paint::line(&q, pos2(left_x, r.top() + 66.0 * s), Align2::LEFT_CENTER,
                             &value, w::font_semibold(20.0 * s), text_col, full);
+                    } else if let Some(status) = system_status {
+                        // The same existing bp-status ID, row hit rectangle and
+                        // reveal path remain in use, with no new action.
+                        paint_steam_system_status(&q, r, status);
                     } else if let Some(g) = status_galley {
                         let at = pos2(r.left() + pad, r.center().y - g.size().y * 0.5);
                         if steam_skin {
@@ -11566,7 +11697,7 @@ mod tests {
         let library = local_home_news_row(true, no_op(), false);
         assert!(matches!(home, Row::Toggle{key,on:false,enabled:true,..} if key=="lib-whats-new"));
         assert!(matches!(library, Row::Toggle{key,on:true,enabled:true,..} if key=="lib-whats-new"));
-        for section in [FRIENDS_CHAT, SETTINGS_HOME, INTERFACE] {
+        for section in [FRIENDS_CHAT, SETTINGS_HOME, INTERFACE, CLOUD_READOUT] {
             assert!(is_new_local_steam_category(section));
             assert!(section > ACCESSIBILITY);
         }
@@ -11646,6 +11777,98 @@ mod tests {
         let (track, has_icon) = settings_wide_slider_track(narrow, WideSliderKind::Brightness, control);
         assert!(narrow.contains_rect(track));
         assert!(has_icon);
+    }
+
+    #[test]
+    fn w23_system_update_projection_preserves_existing_values_and_keeps_legacy_order() {
+        let row = |label: &str, value: &str| Row::Info { label: label.into(), value: value.into() };
+        let make = |steam| system_update_summary_rows(
+            vec![row("Battery","live"), row("Wi-Fi","live"), row("Version","build"),
+                 row("Source","workflow"), row("Mode","manual")],
+            4, row("Updates","Manual updates only"),
+            [row("GitHub Actions","repo"), row("Linux ARM64","branch"), row("Archive","archive"),
+             row("Pending","none staged"), row("System and driver updates","OS-managed")],
+            steam,
+        );
+        let new = make(true);
+        let old = make(false);
+        let labels = |rows: &[Row]| rows.iter().map(|row| match row {
+            Row::Info { label, .. } => label.clone(),
+            Row::SystemGroupHeading { title } => format!("# {title}"),
+            _ => panic!("no new actionable update route"),
+        }).collect::<Vec<_>>();
+        let restored = labels(&old);
+        assert_eq!(restored,
+            ["Battery","Wi-Fi","Version","Source","Updates","Mode","GitHub Actions",
+             "Linux ARM64","Archive","Pending","System and driver updates"]);
+        let grouped = labels(&new);
+        assert!(grouped[0].starts_with("# "));
+        assert_eq!(&grouped[1..3], &["Updates", "System and driver updates"]);
+        assert!(grouped[3].starts_with("# "));
+        let facts = |rows: Vec<Row>| {
+            let mut facts = rows.into_iter().filter_map(|row| match row {
+                Row::Info { label, value } => Some((label,value)),
+                Row::SystemGroupHeading { .. } => None,
+                _ => panic!("projection must stay read-only"),
+            }).collect::<Vec<_>>();
+            facts.sort_unstable();
+            facts
+        };
+        assert_eq!(facts(new), facts(old));
+    }
+
+    #[test]
+    fn w23_system_update_heading_anchors_to_reference_without_changing_the_parent_card() {
+        let layout = steam_system_group_rect(pos2(510.0, 326.8), 1357.0, 1.9);
+        assert_eq!(layout.left(), 510.0);
+        assert!((layout.center().y - 395.0).abs() < 0.4);
+        assert!((layout.bottom() + 11.4 - 429.0).abs() < 0.6);
+    }
+
+    #[test]
+    fn w23_system_status_is_readable_in_two_fields_or_stacked_when_narrow() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let scale = 1.9;
+        for (width, label, value, is_stack) in [
+            (1357.0, "Updates", "Manual updates only", false),
+            (320.0, "System and driver updates",
+                "Managed separately by the OS; Aurora never installs or reboots", true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let layout = layout_steam_system_status(ui.painter(), label, value, width, scale);
+                assert_eq!(layout.stacked, is_stack);
+                let value_size = layout.value.as_ref().unwrap().size();
+                let h = layout.height;
+                if is_stack {
+                    assert!(layout.label.size().y + 4.0 * scale + value_size.y < h);
+                    assert!(value_size.y > w::font(16.0 * scale).size * 1.5);
+                } else {
+                    assert!((h - 89.3).abs() < 1.0);
+                }
+                paint_steam_system_status(ui.painter(),
+                    Rect::from_min_size(pos2(510.0, 429.0), vec2(width, h)), layout);
+            });
+            out.textures_delta.clear();
+            let mut text = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((s.clip_rect, t)),
+                _ => None,
+            });
+            let (label_clip, label_shape) = text.next().unwrap();
+            let (value_clip, value_shape) = text.next().unwrap();
+            assert!(text.next().is_none());
+            assert_eq!(label_shape.galley.job.text, label);
+            assert_eq!(value_shape.galley.job.text, value);
+            if is_stack {
+                assert_eq!(label_clip, value_clip);
+                assert!(value_shape.pos.y > label_shape.pos.y + label_shape.galley.size().y);
+            } else {
+                assert!(label_clip.right() < value_clip.left());
+                assert!((value_clip.right() - 1844.2).abs() < 0.1);
+                assert!((value_shape.pos.x + value_shape.galley.size().x - value_clip.right()).abs() < 0.01);
+            }
+        }
     }
 
     #[test]
@@ -12122,6 +12345,7 @@ mod tests {
         assert_eq!(section_to_steam_category(KEYBOARD), C::Keyboard);
         assert_eq!(section_to_steam_category(ACCESSIBILITY), C::Accessibility);
         assert_eq!(section_to_steam_category(GAME_RECORDING), C::GameRecording);
+        assert_eq!(section_to_steam_category(CLOUD_READOUT), C::Cloud);
         #[cfg(target_os = "linux")]
         assert_eq!(section_to_steam_category(COMPATIBILITY), C::Compatibility);
     }

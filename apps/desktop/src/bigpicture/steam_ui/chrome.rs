@@ -182,7 +182,7 @@ impl OdinChrome {
     }
 }
 
-fn verified_odin_chrome_session() -> bool {
+pub(super) fn verified_odin_chrome_session() -> bool {
     cfg!(all(target_os = "linux", target_arch = "aarch64"))
         && super::super::is_odin_session_env(std::env::var_os("AURORA_ODIN_SESSION").as_deref())
 }
@@ -1103,13 +1103,59 @@ fn home_chrome_high_contrast(
     if verified_odin_home { interface() } else { inherited }
 }
 
+fn launcher_detail_interface_contrast(
+    page: &Page,
+    verified_odin: bool,
+    covered: bool,
+    interface: impl FnOnce() -> bool,
+) -> Option<bool> {
+    (verified_odin && !covered && matches!(page, Page::Game(_) | Page::GameManage(_)))
+        .then(interface)
+}
+
+/// Detail and its chrome must agree on the live interface setting, not the
+/// merged Decky flag (which also includes the FPS-counter ink preference).
+/// Covered routes keep their legacy contrast and existing safety paint.
+pub(super) fn launcher_detail_high_contrast(
+    bp: &mut BigPicture, ui: &Ui, verified_odin: bool,
+) -> Option<bool> {
+    let page = bp.page();
+    let properties_covered = if let Page::GameManage(app) = &page {
+        bp.manage.confirm_uninstall
+            || bp.manage.cleanup_plan.is_some()
+            || bp.manage.beta_preview.is_some()
+            || bp.manage.dlc_plan.is_some()
+            || bp.manage.launch.is_some()
+            || super::game_menus::properties_dropdown_is_open(ui, *app)
+    } else {
+        false
+    };
+    let covered = properties_covered
+        || bp.in_game()
+        || bp.menu.is_some()
+        || bp.quick_access.is_some()
+        || bp.library_filter_drawer.is_some()
+        || bp.game_gear_menu.is_some()
+        || bp.cloud_conflict.is_open()
+        || bp.activate_product.is_open()
+        || bp.pin_modal_open()
+        || bp.osk_open()
+        || bp.shortcut_picker.is_some();
+    launcher_detail_interface_contrast(&page, verified_odin, covered, || {
+        bp.settings.ensure_accessibility_loaded().high_contrast
+    })
+}
+
 fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, verified_odin: bool) -> bool {
+    if let Some(actual) = launcher_detail_high_contrast(bp, ui, verified_odin) {
+        return actual;
+    }
     let inherited = ui.ctx().data(|d| {
         d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
     });
     // The Decky key also combines the separate FPS-counter green-ink switch.
     // Only the real UI accessibility choice should mask the uncovered Odin
-    // Home chrome. Keep other surfaces' existing contrast pathways intact.
+    // Home chrome. Keep the existing fallback for other surfaces.
     let odin_home = verified_odin && use_home_chrome(bp, false);
     home_chrome_high_contrast(odin_home, inherited, || {
         bp.settings.ensure_accessibility_loaded().high_contrast
@@ -1857,6 +1903,44 @@ mod tests {
         assert_eq!(OdinChrome::for_page(&page, true, true, screen, 2.5), None);
         assert_eq!(OdinChrome::for_page(&page, false, false, screen, 2.5), None);
         assert_eq!(OdinChrome::for_page(&Page::Tab(Tab::Library), true, false, screen, 2.5), None);
+    }
+
+
+    #[test]
+    fn w22_odin_detail_and_properties_use_real_accessibility_without_unmasking_overlays() {
+        // The inherited flag is true even when only FPS ink is configured.
+        let inherited = true;
+        for page in [Page::Game(440), Page::GameManage(440)] {
+            let normal = launcher_detail_interface_contrast(&page, true, false, || false)
+                .unwrap_or(inherited);
+            let accessibility = launcher_detail_interface_contrast(&page, true, false, || true)
+                .unwrap_or(inherited);
+            assert!(!normal);
+            assert!(accessibility);
+            if matches!(page, Page::Game(_)) {
+                assert!(!is_chrome_opaque(&page, false, false, normal));
+                assert!(is_chrome_opaque(&page, false, false, accessibility));
+                assert!(is_chrome_opaque(&page, true, false, normal));
+                assert!(is_chrome_opaque(&page, false, true, normal));
+            } else {
+                assert!(properties_header_owns_fill(&page, false, false, normal, false, 0.0));
+                assert!(!properties_header_owns_fill(&page, false, false, accessibility, false, 0.0));
+                assert!(!properties_header_owns_fill(&page, false, true, normal, false, 0.0));
+                assert!(!properties_header_owns_fill(&page, false, false, normal, true, 0.0));
+            }
+            assert_eq!(
+                launcher_detail_interface_contrast(&page, true, true, || panic!("covered")),
+                None,
+            );
+            assert_eq!(
+                launcher_detail_interface_contrast(&page, false, false, || panic!("non-Odin")),
+                None,
+            );
+        }
+        assert_eq!(
+            launcher_detail_interface_contrast(&Page::Settings, true, false, || panic!("other route")),
+            None,
+        );
     }
 
     #[test]

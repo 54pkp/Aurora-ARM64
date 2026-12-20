@@ -2157,13 +2157,23 @@ fn paint_steam_sp_slider_row(
         w::font_medium(15.0 * s),
         val_fg,
     );
-    let track_h = (6.0 * s).max(4.0);
+    // At the R10 1920x1080 QAM width the native track/handle are 11px/45px
+    // while launcher scale alone paints 9px/36px. Grow only this painter
+    // as the field widens, leaving the glyph, labels and host row intact.
+    let slider_s = s.max((rect.width() / 300.0).min(s * 1.3).min(4.0));
+    let track_h = (SpMetrics::SLIDER_TRACK_HEIGHT * slider_s).max(4.0);
     // At the native 300-point pane Valve's leading glyph is centered ~28pt
     // and the ink track starts ~52pt from the pane edge. Keep the localized
     // label and reading; on a compact pane, preserve useful scrubbing width.
     let glyph = glyph.filter(|_| rect.width() >= 144.0 * s);
     let tick_labels = tick_labels.filter(|labels| rect.width() >= 180.0 * s && (2..=8).contains(&labels.len()));
-    let y = rect.bottom() - if tick_labels.is_some() { 30.0 * s } else { 18.0 * s };
+    let halo_extent = (0.5 * SpMetrics::SLIDER_HANDLE_DIAMETER
+        + SpMetrics::SLIDER_FOCUS_HALO_PX) * slider_s;
+    let y = rect.bottom() - if tick_labels.is_some() {
+        30.0 * s
+    } else {
+        (18.0 * s).max(halo_extent)
+    };
     let (left_pad, right_pad) = if let Some(g) = glyph {
         g.paint(p, pos2(rect.left() + pad + 12.0 * s, y), s, palette.text_secondary);
         (pad + 24.0 * s, pad - 12.0 * s)
@@ -2175,9 +2185,9 @@ fn paint_steam_sp_slider_row(
         vec2((rect.width() - left_pad - right_pad).max(1.0), track_h),
     );
     // A focused FIELD is dark grey. The white rail focus is not this surface.
-    primitives::paint_sp_slider_track(p, bar, fraction, tick_labels.map(|labels| labels.len() as u8), focused, false, s);
+    primitives::paint_sp_slider_track(p, bar, fraction, tick_labels.map(|labels| labels.len() as u8), focused, false, slider_s);
     // Tick labels, the painted knob and touch mapping share these exact centers.
-    let track = primitives::compute_sp_slider_geometry(bar, fraction, s).track;
+    let track = primitives::compute_sp_slider_geometry(bar, fraction, slider_s).track;
     if let Some(labels) = tick_labels {
         let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
         let step = track.width() / (labels.len() - 1) as f32;
@@ -2185,7 +2195,7 @@ fn paint_steam_sp_slider_row(
         for (i, text) in labels.iter().enumerate() {
             paint::line(
                 &p,
-                pos2(track.left() + i as f32 * step, track.bottom() + 7.0 * s),
+                pos2(track.left() + i as f32 * step, track.bottom() + 7.0 * slider_s),
                 Align2::CENTER_TOP,
                 text, w::font_medium(10.0 * s), palette.text_secondary, width,
             );
@@ -2292,6 +2302,68 @@ fn w09_qam_live_levels_paint_the_meter_icon_and_hit_the_visible_track() {
                 assert!(((handle.x - travel.left()) / travel.width() - fraction).abs() < 0.001);
                 assert!((track.left() - rect.left() - (if wide { 52.0 } else { 28.0 }) * s).abs() < 0.01);
                 assert!((rect.right() - track.right() - (if wide { 16.0 } else { 28.0 }) * s).abs() < 0.01);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w22_qam_native_slider_geometry_keeps_click_and_label_centers() {
+    use super::steam_skin::SpPalette;
+
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let s = 1.495;
+    let labels = ["Off", "1", "2", "3", "4"];
+    for (width, is_wide) in [(557.04, true), (300.0 * s, false), (120.0 * s, false)] {
+        for test in 0..3 {
+            let ticks = (test == 2).then_some(labels.as_slice());
+            let glyph = match test {
+                0 => QamLevelGlyph::for_host_level("brightness", icons::SPARKLE),
+                1 => QamLevelGlyph::for_host_level("volume", icons::SPEAKER_X),
+                _ => None,
+            };
+            let row = Rect::from_min_size(pos2(1356.48, 224.51),
+                vec2(width, if ticks.is_some() { 76.0 * s } else { 64.0 * s }));
+            for (fraction, focused) in [(0.0_f32, false), (0.5, true), (1.0, true)] {
+                let ctx = egui::Context::default();
+                let mut travel = Rect::NOTHING;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    travel = paint_steam_sp_slider_row(ui.painter(), row, glyph, ticks, "Level", "47%", fraction, focused, s, &palette);
+                });
+                out.textures_delta.clear();
+                let painted = out.shapes.iter().find_map(|draw| match &draw.shape {
+                    egui::Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED => Some(r.rect),
+                    _ => None,
+                }).expect("native track always drawn");
+                let thumb = out.shapes.iter().find_map(|draw| match &draw.shape {
+                    egui::Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG && c.radius > 8.0 => Some(c),
+                    _ => None,
+                }).expect("existing white thumb");
+                assert_eq!(painted, travel, "click math uses the exact painted travel");
+                let mapped = (thumb.center.x - travel.left()) / travel.width();
+                assert!((mapped - fraction).abs() < 0.001);
+                assert!((thumb.center.y - travel.center().y).abs() < 0.001);
+                if is_wide {
+                    assert!((43.8..=46.0).contains(&(thumb.radius * 2.0)));
+                    assert!((10.8..=11.5).contains(&travel.height()));
+                } else {
+                    assert!((thumb.radius * 2.0 - 24.0 * s).abs() < 0.001);
+                    assert!((travel.height() - 6.0 * s).abs() < 0.001);
+                }
+                assert!(row.expand(0.01).contains_rect(Rect::from_center_size(thumb.center, vec2(thumb.radius * 2.0, thumb.radius * 2.0))));
+                if test == 2 && width >= 180.0 * s {
+                    for (i, label) in labels.iter().enumerate() {
+                        let text = out.shapes.iter().find_map(|draw| match &draw.shape {
+                            egui::Shape::Text(t) if t.galley.text() == *label => Some(t),
+                            _ => None,
+                        }).expect("all five existing labels are drawn");
+                        let ink = Rect::from_min_size(text.pos, text.galley.size());
+                        assert!(row.expand(0.01).contains_rect(ink));
+                        assert!((ink.center().x - (travel.left() + travel.width() * i as f32 * 0.25)).abs() < 0.01);
+                    }
+                }
             }
         }
     }
@@ -3483,14 +3555,16 @@ fn steam_friend_rows(
         }).collect(),
     };
     let theme = rows.theme;
-    let scale = rows.s;
     let (y, intent) = activity::draw_friends(
-        rows.ui, rows.focus, rows.clip, rows.span, rows.y, scale, rows.active, rows.place,
+        rows.ui, rows.focus, rows.clip, rows.span, rows.y, rows.s, rows.active, rows.place,
         &model,
         |ui, id, rect| {
             if let Some(persona) = state.personas.get(&id) {
-                let color = crate::shell::status_color(theme, persona);
-                avatar(ui, theme, rect, persona.avatar_hash.as_deref(), color, scale);
+                let radius = egui::CornerRadius::same(1);
+                let uri = model::art::avatar(persona.avatar_hash.as_deref());
+                if !w::paint_cover(ui, rect, &uri, radius) {
+                    w::skeleton(ui, theme, rect, radius);
+                }
             }
         },
     );

@@ -37,6 +37,9 @@ const AMBIENT_ART_OPACITY: u8 = 31;
 // Preserve a little live art in that field, without letting a different
 // game's thumbnail change the whole screen's apparent illumination.
 const ODIN_RESTING_ART_OPACITY: f32 = 12.0;
+// A single tiny repeating wallpaper layer, generated locally without assets.
+const ODIN_RESTING_MOTIF_TILE: [usize; 2] = [240, 136];
+const ODIN_RESTING_MOTIF_ALPHA: u8 = 22;
 const FOCUS_WASH_MAX_ALPHA: f32 = 118.0;
 const FEATURED_SEPARATOR_WIDTH_PX: f32 = 2.0;
 const FEATURED_SEPARATOR_HEIGHT_RATIO: f32 = 230.0 / 258.0;
@@ -438,6 +441,13 @@ enum HomeAmbientTone {
     OdinResting,
 }
 
+#[derive(Clone, Copy)]
+enum HomeCaptionStyle {
+    Legacy,
+    Odin,
+    OdinFeatured(Rect),
+}
+
 fn odin_recents_enabled(
     view: Rect, pixels_per_point: f32, odin_session: bool, pad_mode: bool, covered: bool,
     interface_high_contrast: impl FnOnce() -> bool,
@@ -792,14 +802,16 @@ fn draw_inner(
                     .clamp(0.0, 1.0)
             };
             if label_t > 0.01 {
+                let caption = if odin_featured && !show_heading && ui.is_enabled() {
+                    HomeCaptionStyle::OdinFeatured(shown)
+                } else if input.odin_recents {
+                    HomeCaptionStyle::Odin
+                } else {
+                    HomeCaptionStyle::Legacy
+                };
                 paint_focused_carousel_label(
-                    ui.painter(),
-                    layout.label_band_rect,
-                    card_layout.rect,
-                    card,
-                    label_t,
-                    s,
-                    input.odin_recents,
+                    ui.painter(), layout.label_band_rect, card_layout.rect,
+                    card, label_t, s, caption,
                 );
             }
         }
@@ -1137,6 +1149,146 @@ fn paint_odin_resting_ambient(p: &Painter, rect: Rect) {
     p.add(mesh);
 }
 
+fn resting_motif_pixel(kind: usize, p: egui::Vec2) -> bool {
+    let dot = |x, y, r: f32| (p - vec2(x, y)).length_sq() <= r * r;
+    let oval = |x: f32, y: f32, rx: f32, ry: f32| ((p.x - x) / rx).powi(2) + ((p.y - y) / ry).powi(2) <= 1.0;
+    let stroke = |a: (f32, f32), b: (f32, f32), thickness: f32| {
+        let a = vec2(a.0, a.1);
+        let b = vec2(b.0, b.1);
+        let d = b - a;
+        let t = ((p - a).dot(d) / d.length_sq()).clamp(0.0, 1.0);
+        (p - (a + t * d)).length_sq() <= thickness * thickness
+    };
+    let polygon = |v: &[(f32, f32)]| {
+        let mut inside = false;
+        for (&(ax, ay), &(bx, by)) in v.iter().zip(v.iter().cycle().skip(1)) {
+            if (ay > p.y) != (by > p.y) && p.x < ax + (p.y - ay) * (bx - ax) / (by - ay) {
+                inside = !inside;
+            }
+        }
+        inside
+    };
+    match kind {
+        0 => { // globe
+            dot(0.0, 0.0, 0.83) && (!dot(0.0, 0.0, 0.65) || p.y.abs() < 0.09
+                || (oval(0.0, 0.0, 0.42, 0.82) && !oval(0.0, 0.0, 0.26, 0.73)))
+        }
+        1 => { // controller, carved buttons
+            let shell = oval(0.0, -0.08, 0.86, 0.49)
+                || oval(-0.59, 0.26, 0.24, 0.41) || oval(0.59, 0.26, 0.24, 0.41);
+            shell && !(dot(0.38, -0.14, 0.10) || dot(0.61, 0.02, 0.10)
+                || stroke((-0.59, -0.04), (-0.29, -0.04), 0.06)
+                || stroke((-0.44, -0.19), (-0.44, 0.11), 0.06))
+        }
+        2 => polygon(&[ // star
+            (0.0,-0.86),(0.21,-0.30),(0.82,-0.24),(0.39,0.13),(0.48,0.74),
+            (0.0,0.42),(-0.48,0.74),(-0.39,0.13),(-0.82,-0.24),(-0.21,-0.30),
+        ]),
+        3 => { // group
+            dot(0.0, -0.49, 0.25) || dot(-0.61, -0.23, 0.19) || dot(0.61, -0.23, 0.19)
+                || (p.y > 0.03 && p.y < 0.74
+                    && (oval(-0.60, 0.42, 0.23, 0.39) || oval(0.60, 0.42, 0.23, 0.39)
+                        || oval(0.0, 0.45, 0.32, 0.44)))
+        }
+        4 => { // music
+            let note = dot(-0.29, 0.33, 0.18) || dot(0.25, 0.18, 0.17)
+                || stroke((-0.17, 0.32), (-0.17, -0.38), 0.09)
+                || stroke((0.37, 0.17), (0.37, -0.52), 0.09)
+                || stroke((-0.17, -0.38), (0.37, -0.52), 0.11);
+            dot(0.0,0.0,0.78) && !note
+        }
+        5 => polygon(&[ // crown
+            (-0.78,-0.53),(-0.38,-0.17),(0.0,-0.67),(0.38,-0.17),(0.78,-0.53),
+            (0.62,0.55),(-0.62,0.55),
+        ]),
+        6 => { // speech balloon
+            let shell = dot(0.02, -0.09, 0.68) || polygon(&[(-0.46,0.29),(-0.70,0.66),(-0.12,0.51)]);
+            shell && !(dot(-0.27,-0.08,0.10) || dot(0.01,-0.08,0.10) || dot(0.29,-0.08,0.10))
+        }
+        _ => { // player
+            dot(0.0,-0.52,0.23) || (p.x.abs() < 0.37 && (-0.12..0.64).contains(&p.y))
+                || stroke((-0.71,-0.21),(-0.15,0.29),0.13)
+                || stroke((0.71,-0.21),(0.15,0.29),0.13)
+        }
+    }
+}
+
+fn odin_resting_motif_tile() -> egui::ColorImage {
+    let [width, height] = ODIN_RESTING_MOTIF_TILE;
+    let offsets = [(0.25,0.25),(0.75,0.25),(0.25,0.75),(0.75,0.75)];
+    let mut pixels = vec![Color32::TRANSPARENT; width * height];
+    for y in 0..height {
+        let row = y / 17;
+        let cy = (row as f32 + 0.5) * 17.0;
+        let first = if row % 2 == 0 { 15.0 } else { 45.0 };
+        for col in 0..4 {
+            let cx = first + col as f32 * 60.0;
+            let kind = (row * 5 + col * 3 + row / 2) % 8;
+            for x in (cx as usize - 9)..=(cx as usize + 8) {
+                let n = offsets.iter().filter(|(ox, oy)| {
+                    let p = vec2(x as f32 + ox - cx, y as f32 + oy - cy) / 8.6;
+                    resting_motif_pixel(kind, p)
+                }).count();
+                let alpha = ((n as u8 * ODIN_RESTING_MOTIF_ALPHA) + 2) / 4;
+                if alpha > 0 {
+                    pixels[y * width + x] = Color32::from_rgba_unmultiplied(70, 92, 120, alpha);
+                }
+            }
+        }
+    }
+    egui::ColorImage::new(ODIN_RESTING_MOTIF_TILE, pixels)
+}
+
+fn home_resting_motif_texture(ctx: &egui::Context) -> egui::TextureId {
+    let key = Id::unique("bp-odin-home-resting-motifs-v1");
+    if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return texture.id();
+    }
+    let texture = ctx.load_texture(
+        "home resting motifs", odin_resting_motif_tile(),
+        egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::LINEAR },
+    );
+    let tid = texture.id();
+    ctx.data_mut(|d| d.insert_temp(key, texture));
+    tid
+}
+
+fn paint_odin_resting_motifs(ui: &Ui, rect: Rect) {
+    let band = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + rect.height() * 0.84));
+    let visible = band.intersect(ui.clip_rect());
+    if !primitives::rect_is_finite(band) || !primitives::rect_is_finite(visible) {
+        return;
+    }
+    // The tile repeats across the wallpaper, not each individual game card.
+    // Scale with the view, preserve repeat phase under a scissor, and fade
+    // to zero before content. No theme asset, URL request or new game state.
+    let tile_w = band.width() * 0.25;
+    let tile_h = tile_w * (ODIN_RESTING_MOTIF_TILE[1] as f32 / ODIN_RESTING_MOTIF_TILE[0] as f32);
+    let knee = band.top() + band.height() * 0.65;
+    let ys = [visible.top(), knee.clamp(visible.top(), visible.bottom()), visible.bottom()];
+    let mut mesh = Mesh::with_texture(home_resting_motif_texture(ui.ctx()));
+    for y in ys {
+        let fade = ((band.bottom() - y) / (band.bottom() - knee)).clamp(0.0, 1.0);
+        for x in [visible.left(), visible.right()] {
+            let leftness = (x - band.left()) / band.width();
+            let tint = ((232.0 - 128.0 * leftness) * fade).round() as u8;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pos2(x, y),
+                uv: pos2((x - band.left()) / tile_w - 0.0375, (y - band.top()) / tile_h + 0.055),
+                color: Color32::from_white_alpha(tint),
+            });
+        }
+    }
+    for row in 0..2 {
+        if ys[row] < ys[row + 1] {
+            let i = (row * 2) as u32;
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i + 1, i + 3, i + 2);
+        }
+    }
+    ui.painter().add(mesh);
+}
+
 fn home_focus_wash_rect(
     layout: &HomeCarouselLayout, viewport: Rect, focused: Option<usize>, scale: f32,
 ) -> Option<Rect> {
@@ -1212,7 +1364,10 @@ fn paint_home_ambient(
     if hero_visible {
         match tone {
             HomeAmbientTone::Legacy => paint_home_ambient_base(p, rect),
-            HomeAmbientTone::OdinResting => paint_odin_resting_ambient(p, rect),
+            HomeAmbientTone::OdinResting => {
+                paint_odin_resting_ambient(p, rect);
+                paint_odin_resting_motifs(ui, rect);
+            }
         }
     }
     for url in urls {
@@ -1406,8 +1561,33 @@ fn paint_go_to_library_tile(
     shown
 }
 
-/// Paint `.CarouselGameLabelWrapper` (`52px * s`) strictly inside `label_band_rect`
-/// beneath the currently focused game card ONLY.
+/// A wide selected game's title starts near the painted left edge and can
+/// continue past the art, but it never pushes the footer, adds another line,
+/// or changes the registered card rectangles. Opt out if the art is clipped.
+fn featured_caption_gutter(
+    band: Rect, clip: Rect, card_rect: Rect, shown: Rect, s: f32,
+) -> Option<(Rect, f32, f32)> {
+    if !primitives::rect_is_finite(shown)
+        || shown.left() < clip.left() || shown.right() > clip.right()
+        || card_rect.left() + 0.5 * s < band.left()
+    {
+        return None;
+    }
+    let writable = Rect::from_min_max(
+        pos2(band.left() - 10.0 * s, band.top()),
+        band.right_bottom(),
+    ).intersect(clip);
+    if !primitives::rect_is_finite(writable) {
+        return None;
+    }
+    let x = (shown.left() + 3.0 * s).max(writable.left());
+    let width = (shown.width() + 32.0 * s).min(writable.right() - x);
+    (width > 1.0).then_some((writable, x, width))
+}
+
+/// Paint the focused game's title and real status underneath its artwork.
+/// The band always limits the height; only the fully visible Odin feature
+/// uses additional horizontal room in the existing Home gutter.
 fn paint_focused_carousel_label(
     p: &Painter,
     label_band_rect: Rect,
@@ -1415,27 +1595,29 @@ fn paint_focused_carousel_label(
     card: &HomeCarouselCard,
     alpha: f32,
     s: f32,
-    odin_recents: bool,
+    style: HomeCaptionStyle,
 ) {
     if !primitives::rect_is_finite(label_band_rect) || alpha <= 0.01 {
         return;
     }
-    let clipped = p.with_clip_rect(label_band_rect.intersect(p.clip_rect()));
+    let odin_recents = !matches!(style, HomeCaptionStyle::Legacy);
+    let featured = match style {
+        HomeCaptionStyle::OdinFeatured(shown) =>
+            featured_caption_gutter(label_band_rect, p.clip_rect(), card_rect, shown, s),
+        _ => None,
+    };
     let lift_y = (1.0 - alpha) * 4.0 * s;
-    let min_label_w = 240.0 * s;
-    let x = card_rect
-        .left()
-        .clamp(
-            label_band_rect.left(),
-            (label_band_rect.right() - min_label_w).max(label_band_rect.left()),
-        );
-    let max_w = card_rect
-        .width()
-        .max(min_label_w)
-        .min((label_band_rect.right() - x).max(1.0));
+    let (clip, x, max_w) = featured.unwrap_or_else(|| {
+        let band = label_band_rect;
+        let min_label_w = 240.0 * s;
+        let x = card_rect.left().clamp(band.left(), (band.right() - min_label_w).max(band.left()));
+        let width = card_rect.width().max(min_label_w).min((band.right() - x).max(1.0));
+        (band.intersect(p.clip_rect()), x, width)
+    });
+    let clipped = p.with_clip_rect(clip);
 
     // Row 1 is the media title, independent of install/playback status.
-    let title_inset_y = if odin_recents { 8.0 } else { 12.0 };
+    let title_inset_y = if featured.is_some() { 9.5 } else if odin_recents { 8.0 } else { 12.0 };
     let title_y = label_band_rect.top() + title_inset_y * s + lift_y;
     let (lead_icon, lead_color) = if card.running || (card.installed && !card.soundtrack) {
         (icons::PLAY, SpPalette::PLAY_GREEN)
@@ -1470,14 +1652,24 @@ fn paint_focused_carousel_label(
     );
 
     // Row 2 uses the existing install, play, soundtrack and friends state.
-    let meta_inset_y = if odin_recents { 30.0 } else { 34.0 };
+    let meta_inset_y = if featured.is_some() { 32.0 } else if odin_recents { 30.0 } else { 34.0 };
     let meta_y = label_band_rect.top() + meta_inset_y * s + lift_y;
     let meta_inset = if odin_recents { 16.0 * s } else { 0.0 };
     let meta_x = x + meta_inset;
     let meta_w = (max_w - meta_inset).max(1.0);
-    if odin_recents {
+    if featured.is_some() && lead_icon == icons::PLAY {
+        // A real playable/running game uses the solid compact play mark
+        // on the status line. Download and soundtrack glyphs stay truthful.
+        let y = meta_y + 13.0 * s;
+        let x = x + 1.4 * s;
+        clipped.add(egui::Shape::convex_polygon(
+            vec![pos2(x,y-5.0*s), pos2(x+8.7*s,y), pos2(x,y+5.0*s)],
+            lead_color.gamma_multiply(alpha), Stroke::NONE,
+        ));
+    } else if odin_recents {
+        let icon_y = if featured.is_some() { 11.0 } else { 7.0 };
         clipped.text(
-            pos2(x, meta_y + 7.0 * s),
+            pos2(x, meta_y + icon_y * s),
             Align2::LEFT_CENTER,
             lead_icon,
             w::font(12.0 * s),
@@ -2242,6 +2434,140 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn w22_resting_motif_tile_has_faint_repeatable_ink_and_clear_edges() {
+        let a = odin_resting_motif_tile();
+        let b = odin_resting_motif_tile();
+        assert_eq!(a.size, [240, 136]);
+        assert_eq!(a.pixels, b.pixels);
+        let [w, h] = a.size;
+        let mut lit = 0;
+        let mut partial = 0;
+        for (n, color) in a.pixels.iter().enumerate() {
+            let x = n % w;
+            let y = n / w;
+            let alpha = color.a();
+            assert!(alpha <= 22);
+            if alpha > 0 { lit += 1; }
+            if (1..22).contains(&alpha) { partial += 1; }
+            if x == 0 || x + 1 == w || y == 0 || y + 1 == h {
+                assert_eq!(*color, Color32::TRANSPARENT);
+            }
+        }
+        assert!((w * h / 20..w * h / 5).contains(&lit), "coverage {lit}");
+        assert!(partial > 0);
+        assert!(a.pixels[17 * w..34 * w] != a.pixels[34 * w..51 * w]);
+        println!("tile {} pixels: {} marked, {} antialiased", w * h, lit, partial);
+    }
+
+    #[test]
+    fn w22_resting_motif_upload_once_clips_and_does_not_follow_current_game() {
+        use std::sync::{Arc, Mutex, atomic::AtomicBool};
+        let ctx = egui::Context::default();
+        let loader = Arc::new(FocusWashLoader {
+            ready: AtomicBool::new(true), calls: Mutex::new(Vec::new()),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let tex_key = Id::unique("bp-odin-home-resting-motifs-v1");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let hero = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 600.0));
+        let crop = Rect::from_min_max(pos2(120.0, 70.0), pos2(1810.0, 651.0));
+        let a = "https://fixture.invalid/w22-a.jpg";
+        let b = "https://fixture.invalid/w22-b.jpg";
+        let mut same_id = None;
+        for (tone, url, upload) in [
+            (HomeAmbientTone::Legacy, a, false), (HomeAmbientTone::OdinResting, a, true),
+            (HomeAmbientTone::OdinResting, b, false), (HomeAmbientTone::Legacy, b, false),
+        ] {
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(crop);
+                    let uri = paint_home_ambient(ui, hero, &[url], None, tone);
+                    assert_eq!(uri, home_ambient_uri(url, hero.size()));
+                },
+            );
+            let texture = ctx.data(|d| d.get_temp::<egui::TextureHandle>(tex_key));
+            {
+                let mesh = texture.as_ref().and_then(|texture| {
+                    output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                        Shape::Mesh(m) if m.texture_id == texture.id() => Some(m),
+                        _ => None,
+                    })
+                });
+                let updates = texture.as_ref().map_or(0, |texture| {
+                    output.textures_delta.set.iter().filter(|(id, _)| **id == texture.id()).map(|(_, d)| d.len()).sum()
+                });
+                assert_eq!(updates, usize::from(upload));
+                assert_eq!(mesh.is_some(), tone == HomeAmbientTone::OdinResting);
+                if let Some(m) = mesh {
+                    let id = texture.as_ref().unwrap().id();
+                    assert_eq!(*same_id.get_or_insert(id), id);
+                    assert_eq!(m.vertices.len(), 6);
+                    assert!(m.vertices.iter().all(|v| crop.contains(v.pos)));
+                    assert_eq!(m.vertices[0].pos, crop.left_top());
+                    let want_u = crop.left() / (hero.width() * 0.25) - 0.0375;
+                    assert!((m.vertices[0].uv.x - want_u).abs() < 0.0001);
+                    assert!(m.vertices[1].uv.x - m.vertices[0].uv.x > 3.3);
+                    assert!(m.vertices[0].color.a() > m.vertices[1].color.a());
+                    assert!(m.vertices.iter().skip(4).all(|v| v.color.a() == 0));
+                    assert!((m.vertices[4].pos.y - 504.0).abs() < 0.001);
+                    if upload {
+                        assert!(output.textures_delta.set.iter().any(|(tid, change)|
+                            *tid == id && change.iter().any(|delta| delta.options.wrap_mode == egui::TextureWrapMode::Repeat)));
+                    }
+                }
+            }
+            output.textures_delta.clear();
+        }
+        let expected: Vec<_> = [a, a, b, b].into_iter().map(|url| home_ambient_uri(url, hero.size()).unwrap()).collect();
+        assert_eq!(*loader.calls.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn w22_resting_motif_stays_behind_real_home_cards_only_on_the_resting_route() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        for (odin, ready, scroll, covered, expected) in [
+            (true,true,0.0,false,true),(true,false,0.0,false,false),
+            (false,true,0.0,false,false),(true,true,38.0,false,false),(true,true,0.0,true,false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut model = sample_home_model(HomeTab::WhatsNew);
+            model.installed_ready = ready;
+            let game = model.carousel[0].focus_id;
+            let mut actual_action = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(2.0), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    if covered { ui.disable(); }
+                    bp.focus.current = Some(game);
+                    bp.focus.begin(ui, None, !covered);
+                    (_, actual_action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                        view, top: view.top() - scroll, scale: 1.5, now: 2.0,
+                        lb:false,rb:false,start:false,glyph_family:GlyphFamily::Xbox,
+                        reduced_motion:true,odin_recents:odin,
+                    }, &model);
+                },
+            );
+            out.textures_delta.clear();
+            let key = Id::unique("bp-odin-home-resting-motifs-v1");
+            let handle = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key));
+            assert_eq!(handle.is_some(), expected, "rest route {odin} {ready} {scroll} {covered}");
+            if expected {
+                assert_eq!(bp.focus.current, Some(game));
+                assert_eq!(actual_action, Some(HomeAction::OpenGame(model.carousel[0].app_id)));
+                let tid = handle.unwrap().id();
+                let ellipse = out.shapes.iter().position(|clipped| matches!(&clipped.shape,
+                    Shape::Mesh(m) if m.texture_id == tid)).unwrap();
+                assert!(out.shapes.iter().skip(ellipse+1).any(|clipped| !clipped.shape.visual_bounding_rect().is_negative()));
+            }
+        }
+    }
+
     #[test]
     fn w21_recents_honors_real_ui_contrast_and_short_circuits_other_routes() {
         let view = Rect::from_min_size(pos2(5.0, 12.0), vec2(768.0, 384.0));
@@ -2800,6 +3126,148 @@ mod tests {
         assert!(show_recents_heading(true, true, 65.0));
     }
 
+
+    #[test]
+    fn w23_featured_caption_follows_the_painted_edge_and_fits_a_title_beyond_the_art() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let band = Rect::from_min_max(pos2(46.0, 828.0), pos2(1874.0, 906.0));
+        let card = Rect::from_min_max(pos2(46.0, 504.0), pos2(740.0, 828.0));
+        let shown = Rect::from_min_max(pos2(37.0, 500.0), pos2(749.0, 833.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let c = &mut model.carousel[0];
+        c.status_label = "Actual play activity".into();
+        let mut input_width = 0.0;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                let p = ui.painter();
+                let font = w::font_bold(SpTypography::MENU_ITEM * 1.5);
+                let (sample, width) = (20..90).find_map(|n| {
+                    let title = "W".repeat(n);
+                    let width = p.layout_no_wrap(title.clone(), font.clone(), Color32::WHITE).size().x;
+                    (width > card.width() + 12.0 && width < shown.width() + 38.0)
+                        .then_some((title, width))
+                }).expect("one-line title between the old and the observed width");
+                c.title = sample;
+                input_width = width;
+                paint_focused_carousel_label(
+                    p, band, card, c, 1.0, 1.5, HomeCaptionStyle::OdinFeatured(shown),
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let (title, clip) = out.shapes.iter().find_map(|clipped| match &clipped.shape {
+            Shape::Text(t) if t.galley.job.text == c.title => Some((t, clipped.clip_rect)),
+            _ => None,
+        }).expect("title");
+        assert!(!title.galley.elided, "measured title of {input_width}px was elided under the wider caption");
+        assert!((title.pos.x - 41.5).abs() < 0.51);
+        assert!(title.pos.x + title.galley.size().x > shown.right());
+        assert!(title.pos.y >= band.top());
+        assert_eq!(clip.top(), band.top());
+        assert_eq!(clip.bottom(), band.bottom());
+        assert!(clip.left() < band.left() && screen.contains_rect(clip));
+    }
+
+    #[test]
+    fn w23_featured_caption_marks_only_real_play_actions_and_respects_horizontal_clip() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let band = Rect::from_min_max(pos2(46.0, 828.0), pos2(1874.0, 906.0));
+        let card = Rect::from_min_max(pos2(46.0, 504.0), pos2(740.0, 828.0));
+        let shown = Rect::from_min_max(pos2(37.0, 500.0), pos2(749.0, 833.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let c = &mut model.carousel[0];
+        c.title = "Evidence title".into();
+        c.status_label = "Evidence status".into();
+        c.running = false;
+        c.friends_playing = 0;
+        for (installed, soundtrack, requested, scissor, expected, text_glyph) in [
+            (true,false,HomeCaptionStyle::OdinFeatured(shown),screen,true,None),
+            (false,false,HomeCaptionStyle::OdinFeatured(shown),screen,false,Some(icons::DOWNLOAD)),
+            (true,true,HomeCaptionStyle::OdinFeatured(shown),screen,false,Some(icons::SPEAKER_HIGH)),
+            (true,false,HomeCaptionStyle::Odin,screen,false,Some(icons::PLAY)),
+            (true,false,HomeCaptionStyle::OdinFeatured(shown),
+                Rect::from_min_max(pos2(40.0, 0.0), screen.max),false,Some(icons::PLAY)),
+        ] {
+            c.installed = installed;
+            c.soundtrack = soundtrack;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| paint_focused_carousel_label(
+                    &ui.painter().with_clip_rect(scissor), band, card, c, 1.0, 1.5, requested,
+                ),
+            );
+            out.textures_delta.clear();
+            let icon = out.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Path(path) if path.closed && path.points.len() == 3
+                    && path.fill == SpPalette::PLAY_GREEN => Some((path, clipped.clip_rect)),
+                _ => None,
+            });
+            assert_eq!(icon.is_some(), expected);
+            let title = out.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(t) if t.galley.job.text == c.title => Some(t),
+                _ => None,
+            }).unwrap();
+            if let Some((path, clip)) = icon {
+                assert!(path.points.iter().all(|p| p.y > title.pos.y && clip.contains(*p)));
+                assert!((path.points[1].y - 895.5).abs() < 0.01);
+            }
+            if let Some(glyph) = text_glyph {
+                assert!(out.shapes.iter().any(|item| matches!(&item.shape,
+                    Shape::Text(t) if t.galley.job.text == glyph && t.pos.y > title.pos.y)));
+            }
+            assert!(out.shapes.iter().any(|item| matches!(&item.shape,
+                Shape::Text(t) if t.galley.job.text == c.status_label && t.pos.y > title.pos.y)));
+        }
+    }
+
+    #[test]
+    fn w23_home_draw_selects_featured_caption_in_steady_view_without_moving_focus_or_action() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        for (odin,ready,scroll,expected) in [
+            (true,true,0.0,true),(true,true,38.0,false),(true,false,0.0,false),(false,true,0.0,false),
+        ] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut bp = BigPicture::default();
+            let mut model = sample_home_model(HomeTab::WhatsNew);
+            model.installed_ready = ready;
+            model.carousel[0].title = "Stable title from the actual model".into();
+            model.carousel[0].installed = true;
+            let game = model.carousel[0].focus_id;
+            let mut action = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.current = Some(game);
+                    bp.focus.begin(ui, None, true);
+                    (_,action)=draw_inner(&mut bp, ui, HomeDrawInput {
+                        view, top: view.top()-scroll, scale:1.5, now:1.0,
+                        lb:false,rb:false,start:false,glyph_family:GlyphFamily::Xbox,
+                        reduced_motion:true,odin_recents:odin,
+                    }, &model);
+                },
+            );
+            out.textures_delta.clear();
+            let layout = compute_home_carousel_layout(view, view.top()-scroll, model.carousel.len(), 0.0, 1.5);
+            let clip=out.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(t) if t.galley.job.text == model.carousel[0].title
+                    && t.pos.y >= layout.label_band_rect.top() => Some(clipped.clip_rect),
+                _ => None,
+            }).expect("caption below art, not the empty-cover fallback");
+            assert_eq!(clip.left() < 40.0, expected);
+            let real = bp.focus.focused().expect("live selected card").0;
+            assert_eq!(real,layout.cards[0].rect);
+            assert_eq!(action,Some(HomeAction::OpenGame(model.carousel[0].app_id)));
+        }
+    }
+
     #[test]
     fn w16_odin_metadata_has_a_clean_title_and_keeps_the_actual_status_on_line_two() {
         let ctx = egui::Context::default();
@@ -2819,7 +3287,9 @@ mod tests {
             };
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                |ui| paint_focused_carousel_label(ui.painter(), band, card_rect, &card, 1.0, 1.5, true),
+                |ui| paint_focused_carousel_label(
+                    ui.painter(), band, card_rect, &card, 1.0, 1.5, HomeCaptionStyle::Odin,
+                ),
             );
             out.textures_delta.clear();
             let texts: Vec<_> = out.shapes.iter().filter_map(|x|
@@ -2889,7 +3359,7 @@ mod tests {
             if text.galley.job.text == t!("Recent Games|home"))));
         assert!(shapes.iter().any(|shape| matches!(shape, Shape::Text(text)
             if text.galley.job.text == card.title && text.pos.y >= expected.label_band_rect.top()
-               && (text.pos.x - expected.cards[0].rect.left()).abs() < 0.01)));
+               && (text.pos.x - expected.cards[0].rect.left()).abs() <= 15.0)));
     }
 
     #[test]

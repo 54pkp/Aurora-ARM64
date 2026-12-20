@@ -47,7 +47,7 @@ const REMAINING: &[RailEntry] = &[
     Live(host::NOTIFICATIONS),
     Live(host::FRIENDS_CHAT),
     Live(host::DOWNLOADS),
-    Unavailable("Cloud", "云"),
+    Live(host::CLOUD_READOUT),
     Unavailable("Family", "家庭"),
     Unavailable("Remote Play", "远程畅玩"),
     Live(host::SETTINGS_HOME),
@@ -116,6 +116,8 @@ fn row_key(row: &Row) -> Option<&str> {
     match row {
         Row::Toggle { key, .. } | Row::Choice { key, .. } | Row::Button { key, .. } => Some(key),
         Row::Info { .. } | Row::StorageBar { .. } | Row::ColorPreview { .. } => None,
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        Row::SystemGroupHeading { .. } => None,
     }
 }
 
@@ -204,7 +206,7 @@ mod tests {
         let gaps: Vec<_> = rail_entries().filter_map(RailEntry::unavailable_names)
             .map(|(en, _)| en).collect();
         assert_eq!(gaps, [
-            "Cloud", "Family", "Remote Play",
+            "Family", "Remote Play",
             #[cfg(not(target_os = "linux"))]
             "Compatibility",
             "Music", "Broadcast", "Voice",
@@ -235,18 +237,21 @@ mod tests {
     }
 
     #[test]
-    fn w20_gap_rail_has_three_real_local_entries_and_leaves_account_or_service_gaps_passive() {
+    fn w22_cloud_readout_is_a_unique_live_tail_entry_and_other_gaps_stay_passive() {
         let all: Vec<_> = rail_entries().collect();
-        for id in [host::FRIENDS_CHAT, host::SETTINGS_HOME, host::INTERFACE] {
+        for id in [host::FRIENDS_CHAT, host::SETTINGS_HOME, host::INTERFACE, host::CLOUD_READOUT] {
             assert_eq!(all.iter().filter(|entry| entry.section() == Some(id)).count(), 1);
         }
-        for name in ["Cloud", "Family", "Remote Play", "Music", "Broadcast", "Voice"] {
+        let downloads = all.iter().position(|row| *row == Live(host::DOWNLOADS)).unwrap();
+        assert_eq!(all[downloads + 1], Live(host::CLOUD_READOUT));
+        assert!(host::is_new_local_steam_category(host::CLOUD_READOUT));
+        for name in ["Family", "Remote Play", "Music", "Broadcast", "Voice"] {
             let row = all.iter().find(|row| row.unavailable_names().is_some_and(|(en, _)| en == name))
                 .expect("explicit unsupported entry");
             assert_eq!(row.section(), None);
         }
         assert!(all.iter().all(|row| !row.unavailable_names()
-            .is_some_and(|(name,_)| matches!(name, "Friends & Chat" | "Home" | "Interface"))));
+            .is_some_and(|(name,_)| matches!(name, "Friends & Chat" | "Home" | "Interface" | "Cloud"))));
     }
 
     #[test]

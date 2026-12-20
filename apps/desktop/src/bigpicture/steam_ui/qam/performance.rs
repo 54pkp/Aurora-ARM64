@@ -130,18 +130,24 @@ pub(crate) fn draw_battery_hero(
         p.rect_filled(rect, 0.0, SpPalette::GREYNEUTRAL_8);
     }
     let (primary, fraction, fill, charging) = model.visual();
-    let outer_pad = (7.0 * s).min(rect.width() * 0.10);
-    let width = (18.0 * s).min(rect.width() * 0.18);
-    let height = (30.0 * s).min(rect.height() * 0.58);
+    // o-70 measured a 43x76px battery outline (including its tip) in
+    // the 510px body; R10 painted 27x49px. Interpolate only the ink in
+    // this QAM row. A compact or zoomed pane keeps the original fit.
+    let native_mix = ((rect.width() / (300.0 * s) - 1.0) / 0.135).clamp(0.0, 1.0);
+    let outer_pad = ((7.0 - 5.5 * native_mix) * s).min(rect.width() * 0.10);
+    let width = ((18.0 + 10.5 * native_mix) * s).min(rect.width() * 0.18);
+    let height = ((30.0 + 18.0 * native_mix) * s).min(rect.height() * (0.58 + 0.18 * native_mix));
+    let tip_h = (2.5 * s).min(height * 0.24);
+    let lift = ((1.0 - 8.0 * native_mix) * s).max((height - rect.height()) * 0.5 + tip_h);
     let icon = Rect::from_center_size(
-        pos2(rect.left() + outer_pad + width * 0.5, rect.center().y + 1.0 * s),
+        pos2(rect.left() + outer_pad + width * 0.5, rect.center().y + lift),
         egui::vec2(width, height),
     );
-    let rim = (1.25 * s).min(width.min(height) * 0.18);
+    let rim = ((1.25 + 0.85 * native_mix) * s).min(width.min(height) * 0.18);
     p.rect_stroke(icon, 1.0, Stroke::new(rim, SpPalette::HIGH_EMPHASIS), egui::StrokeKind::Inside);
     let tip = Rect::from_center_size(
         pos2(icon.center().x, icon.top() - (1.25 * s).min(height * 0.12)),
-        egui::vec2(width * 0.45, (2.5 * s).min(height * 0.24)),
+        egui::vec2(width * 0.45, tip_h),
     );
     p.rect_filled(tip, 0.0, SpPalette::HIGH_EMPHASIS);
     let well = icon.shrink(2.0 * rim);
@@ -166,21 +172,32 @@ pub(crate) fn draw_battery_hero(
             line,
         );
     }
-    let x = icon.right() + (11.0 * s).min(rect.width() * 0.1);
+    let x = icon.right() + ((11.0 + 2.5 * native_mix) * s).min(rect.width() * 0.1);
     let w = (rect.right() - outer_pad - x).max(1.0);
-    let title_y = rect.top() + 5.0 * s;
+    let title_y = rect.top() + (5.0 - 3.0 * native_mix) * s;
+    let detail_y = rect.top() + (43.0 + 6.0 * native_mix) * s;
     let ink = if model.fault || model.percent.is_some_and(|p| p <= 15) {
         SpPalette::DESTRUCTIVE_RED
     } else {
         SpPalette::HIGH_EMPHASIS
     };
+    let mut title_size = (28.0 + 12.0 * native_mix) * s;
+    if native_mix > 0.0 {
+        // Fit localized status text without trading away the real readback
+        // below it (percent, charge state and reported temperature).
+        let title = p.layout_no_wrap(primary.clone(), w::font_medium(title_size), ink);
+        let fit = (w / title.size().x.max(1.0))
+            .min((detail_y - title_y - s).max(1.0) / title.size().y.max(1.0))
+            .min(1.0);
+        title_size = (title_size * fit).max(28.0 * s);
+    }
     paint::line(
         &p, pos2(x, title_y), Align2::LEFT_TOP, &primary,
-        w::font_medium(28.0 * s), ink, w,
+        w::font_medium(title_size), ink, w,
     );
     if model.detail != primary {
         paint::line(
-            &p, pos2(x, rect.top() + 43.0 * s), Align2::LEFT_TOP, model.detail,
+            &p, pos2(x, detail_y), Align2::LEFT_TOP, model.detail,
             w::font(13.0 * s), SpPalette::GREYNEUTRAL_12, w,
         );
     }
@@ -335,6 +352,50 @@ mod tests {
         assert!(labels.contains(&t!("Fully charged")));
         assert!(labels.contains(&"100%  35 C"));
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Rect(shape) if shape.fill == SpPalette::FRIEND_IN_GAME)));
+    }
+
+    #[test]
+    fn w22_qam_battery_hero_scales_ink_without_reflow_or_losing_readback() {
+        let s = 1.495;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let status = "100%  35 C";
+        for (width, is_wide) in [(509.2, true), (300.0 * s, false), (155.0, false)] {
+            let rect = Rect::from_min_size(pos2(1380.4, 224.51), vec2(width, 66.0 * s));
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                draw_battery_hero(ui, rect, rect, s, false, &BatteryHero {
+                    percent: Some(100), full: true, charging: false, fault: false, detail: status,
+                });
+            });
+            out.textures_delta.clear();
+            let shell = out.shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Rect(r) if r.stroke.color == SpPalette::HIGH_EMPHASIS => Some(r.rect),
+                _ => None,
+            }).expect("read-only battery shell painted");
+            let tip = out.shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Rect(r) if r.fill == SpPalette::HIGH_EMPHASIS && r.rect.bottom() <= shell.top() + 0.01 => Some(r.rect),
+                _ => None,
+            }).expect("battery tip preserved");
+            let icon = shell.union(tip);
+            assert!(rect.expand(0.01).contains_rect(icon));
+            let text = |label| out.shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(Rect::from_min_size(t.pos, t.galley.size())),
+                _ => None,
+            }).expect("real charge status and secondary readback remain visible");
+            let primary = text(t!("Fully charged"));
+            let secondary = text(status);
+            assert!(rect.expand(0.01).contains_rect(primary));
+            assert!(rect.expand(0.01).contains_rect(secondary));
+            assert!(primary.bottom() <= secondary.top() + 0.01);
+            if is_wide {
+                assert!((41.0..=44.5).contains(&icon.width()));
+                assert!((73.0..=77.0).contains(&icon.height()));
+                assert!(primary.height() >= 51.0);
+            } else {
+                assert!((icon.width() - 18.0 * s).abs() < 0.01);
+                assert!((icon.height() - 32.5 * s).abs() < 0.01);
+            }
+        }
     }
 
     fn has_full_visible_text(shape: &Shape, clip: Rect, expected: &str) -> bool {
