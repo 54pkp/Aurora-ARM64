@@ -1529,11 +1529,16 @@ pub(crate) fn compute_row_height(label_h: f32, note_h: f32, has_note: bool, s: f
 fn steam_field_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 {
     let content = label_h + if has_note { 6.0 * s + note_h } else { 0.0 };
     let (padding, minimum) = if has_note {
-        (2.0 * steam_skin_settings::SETTINGS_FIELD_PAD, 64.0)
+        let reference = steam_settings_reference_scale(s);
+        (2.0 * steam_skin_settings::SETTINGS_FIELD_PAD * reference, 64.0 * reference)
     } else {
-        (20.0, 48.0)
+        (20.0 * s, 48.0 * s)
     };
-    (padding * s + content).max(minimum * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
+    (padding + content).max(minimum).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
+}
+
+fn steam_settings_card_gap(s: f32) -> f32 {
+    steam_skin_settings::SETTINGS_CARD_GAP * steam_settings_reference_scale(s)
 }
 
 /// Preserve gamepad focus inside the right-hand settings pane across value,
@@ -7761,6 +7766,26 @@ fn settings_dropdown_box(rect: Rect, s: f32, cols: SettingsDropdownColumns) -> R
     )
 }
 
+#[derive(Clone, Copy)]
+struct SettingsDropdownLayout {
+    columns: SettingsDropdownColumns,
+    paint_scale: f32,
+}
+
+fn settings_dropdown_layout(width: f32, s: f32, preferred_width: f32) -> SettingsDropdownLayout {
+    // Full selectors have a measured equivalent in the reference. Do not
+    // widen Aurora-specific compact options against unrelated Steam rows.
+    let paint_scale = if preferred_width >= steam_skin_settings::SETTINGS_SELECTOR_WIDTH {
+        steam_settings_reference_scale(s)
+    } else {
+        primitives::sanitize_scale(s)
+    };
+    SettingsDropdownLayout {
+        columns: settings_dropdown_columns(width, paint_scale, preferred_width),
+        paint_scale,
+    }
+}
+
 fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: &str, focused: bool, s: f32) {
     if !rect.is_positive() {
         return;
@@ -8202,6 +8227,14 @@ fn route_settings_action(
     }
 }
 
+/// Reference CSS strokes in Steam Settings, not a change to app zoom.
+/// The same-device R8 ratio is consistent between the 430 / 456 rail and
+/// 449x72 / 475x76 standard selectors. Body glyphs and platform actions
+/// keep their own scale and input paths.
+fn steam_settings_reference_scale(scale: f32) -> f32 {
+    primitives::sanitize_scale(scale) * 1.06
+}
+
 #[derive(Clone, Copy)]
 struct SteamSettingsLayout {
     rail: Rect,
@@ -8210,11 +8243,14 @@ struct SteamSettingsLayout {
     content_x: f32,
     content_w: f32,
     header_top: f32,
+    rows_top: f32,
+    rail_scale: f32,
 }
 
 fn steam_settings_layout(view: Rect, scale: f32) -> SteamSettingsLayout {
     let s = primitives::sanitize_scale(scale);
-    let divider = view.left() + steam_rail_width(view.width(), s);
+    let rail_scale = steam_settings_reference_scale(s);
+    let divider = view.left() + steam_rail_width(view.width(), rail_scale);
     let right_edge = view.right().max(divider);
     let rail = Rect::from_min_max(view.min, pos2(divider, view.bottom()));
     let pane = Rect::from_min_max(pos2(divider, view.top()), pos2(right_edge, view.bottom()));
@@ -8223,23 +8259,25 @@ fn steam_settings_layout(view: Rect, scale: f32) -> SteamSettingsLayout {
     let list = rail;
     let gutter = (view.width() * if view.width() / s >= 1500.0 { 0.04 } else { 0.028 })
         .min(pane.width() * 0.15).max(0.0);
+    // First card is about 3px too far down on the R8 1080p capture.
+    let header_top = view.top() + 22.0 * s;
     SteamSettingsLayout {
         rail,
         pane,
         list,
         content_x: pane.left() + gutter,
         content_w: (pane.width() - 2.0 * gutter).max(0.0).min(steam_skin_settings::MAX_CONTENT_WIDTH * s),
-        header_top: view.top() + 24.0 * s,
+        header_top,
+        rows_top: header_top + 46.0 * s,
+        rail_scale,
     }
 }
 
 fn paint_steam_settings_columns(p: &egui::Painter, layout: SteamSettingsLayout) {
     p.rect_filled(layout.rail, CornerRadius::ZERO, steam_skin_settings::COLOR_RAIL_BG);
+    // The two official surfaces meet directly; the horizontal group rules
+    // still belong to the rail. Do not paint a third seam color.
     p.rect_filled(layout.pane, CornerRadius::ZERO, steam_skin_settings::COLOR_CONTENT_BG);
-    p.vline(
-        layout.pane.left(), layout.pane.y_range(),
-        egui::Stroke::new(1.0, steam_skin_settings::COLOR_DIVIDER),
-    );
 }
 
 fn paint_unavailable_settings_category(
@@ -8379,8 +8417,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let total_w = f.view.width() - 2.0 * f.pad;
     let nav_w = steam_layout.map_or_else(|| nav_column_width(total_w, s), |layout| layout.rail.width());
     let nav_left = steam_layout.map_or(left, |layout| layout.rail.left());
+    let nav_scale = steam_layout.map_or(s, |layout| layout.rail_scale);
     let nav_h = if steam_skin {
-        steam_skin_settings::scaled_rail_row_height(s)
+        steam_skin_settings::scaled_rail_row_height(nav_scale)
     } else {
         (64.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
     };
@@ -8405,7 +8444,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             .map(steam_theme_nav::RailEntry::Live).collect()
     };
     let (nav_slots, nav_extent) = steam_theme_nav::layout_rail_rows(
-        order, nav_h, nav_gap, if steam_skin { 16.0 * s } else { 0.0 },
+        order, nav_h, nav_gap, if steam_skin { 16.0 * nav_scale } else { 0.0 },
     );
     let followed_section = if opening {
         Some(bp.settings.section)
@@ -8427,7 +8466,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         !opening && (nav_wheel != 0.0 || bp.focus.by_pointer),
         opening || dir.is_some(),
     );
-    let nav_view = nav_area.height() - 8.0 * s;
+    let nav_view = nav_area.height() - 8.0 * nav_scale;
     let nsc = bp.scroller("nav");
     if !skin_overlay {
         nsc.target -= nav_wheel;
@@ -8453,9 +8492,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         );
         let Some(i) = slot.entry.section() else {
             if slot.entry == steam_theme_nav::RailEntry::Divider {
-                steam_skin_settings::paint_settings_rail_divider(&np, r, s);
+                steam_skin_settings::paint_settings_rail_divider(&np, r, nav_scale);
             } else if let Some(names) = slot.entry.unavailable_names() {
-                paint_unavailable_settings_category(&np, r, names, s, f.view.width());
+                paint_unavailable_settings_category(&np, r, names, nav_scale, f.view.width());
             }
             continue; // paint-only; no navigation ID, hit target or action
         };
@@ -8486,7 +8525,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 i18n::language(),
                 on,
                 hit.focused,
-                s,
+                nav_scale,
                 f.view.width(),
             );
         } else {
@@ -8526,7 +8565,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
         };
         steam_skin_settings::paint_settings_page_title(&p, header_rect, active_title, s);
-        layout.header_top + 46.0 * s
+        layout.rows_top
     } else {
         body_top
     };
@@ -8564,7 +8603,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let row_top = y;
     // The same-device official capture uses separated cards. Keep legacy
     // spacing for AuroraDefault and use actual card bounds for focus/reveal.
-    let row_gap = if steam_skin { steam_skin_settings::SETTINGS_CARD_GAP * s } else { 10.0 * s };
+    let row_gap = if steam_skin { steam_settings_card_gap(s) } else { 10.0 * s };
     let field_label_font = if steam_skin { w::font(16.0 * s) } else { w::font_semibold(22.0 * s) };
     let field_note_font = w::font(if steam_skin { 12.0 * s } else { 17.5 * s });
     let field_height = |label_h, note_h, has_note| {
@@ -8956,7 +8995,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
                 let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
                 let dropdown = skin_row || position_row || theme_row || listed_row;
-                let dropdown_columns = dropdown.then(|| {
+                let dropdown_layout = dropdown.then(|| {
                     let ink = if settings_dropdown_uses_compact_column(&key) {
                         let measure = |v: &str| paint::text_width(&q, v, w::font(16.0 * s));
                         let visible = measure(&value);
@@ -8976,10 +9015,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     } else {
                         0.0
                     };
-                    settings_dropdown_columns(width, s, settings_dropdown_preferred_width(&key, ink, s))
+                    settings_dropdown_layout(width, s, settings_dropdown_preferred_width(&key, ink, s))
                 });
-                let room = if let Some(cols) = dropdown_columns {
-                    cols.label_right - cols.label_left
+                let room = if let Some(layout) = dropdown_layout {
+                    layout.columns.label_right - layout.columns.label_left
                 } else {
                     let controls_w = 10.0 * s + 18.0 * s + val_w + 18.0 * s + 18.0 * s + slider_reserve;
                     (width - 48.0 * s - controls_w).max(100.0 * s)
@@ -8987,10 +9026,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
                 let mut note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
                 let mut h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
-                if dropdown {
-                    // 40px selector + 12px top and bottom; wrapping can increase this.
+                if let Some(layout) = dropdown_layout {
+                    // Reserved padding/height must use the same ruler as the
+                    // drawn selector; wrapping may need more than this floor.
                     h = h.max((steam_skin_settings::SETTINGS_SELECTOR_HEIGHT
-                        + 2.0 * steam_skin_settings::SETTINGS_FIELD_PAD) * s);
+                        + 2.0 * steam_skin_settings::SETTINGS_FIELD_PAD) * layout.paint_scale);
                 }
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + row_gap;
@@ -9013,8 +9053,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let text_x = shown.left() + pad;
                 let right = shown.right() - pad;
 
-                if let Some(cols) = dropdown_columns {
-                    paint_settings_dropdown_box(&q, settings_dropdown_box(shown, s, cols), &value, hit.focused, s);
+                if let Some(layout) = dropdown_layout {
+                    let cols = layout.columns;
+                    paint_settings_dropdown_box(&q, settings_dropdown_box(shown, layout.paint_scale, cols),
+                        &value, hit.focused, layout.paint_scale);
                     let x = shown.left() + cols.label_left;
                     let label_rect = Rect::from_min_max(
                         pos2(x, shown.top()),
@@ -9289,7 +9331,7 @@ mod tests {
         assert_eq!(layout.rail.width(), 256.0);
         assert_eq!(layout.rail.right(), layout.pane.left());
         assert_eq!(layout.list, layout.rail);
-        assert_eq!(layout.header_top, view.top() + 24.0);
+        assert_eq!(layout.header_top, view.top() + 22.0);
         assert!(layout.content_x > layout.rail.right());
         let narrow = steam_settings_layout(Rect::from_min_size(view.min, vec2(600.0, 500.0)), 1.5);
         assert!(narrow.rail.width() <= 600.0 * 0.34 && narrow.content_w > 0.0);
@@ -9554,8 +9596,8 @@ mod tests {
     #[test]
     fn w06_steam_field_density_preserves_wrapped_notes_and_aurora_default_size() {
         assert_eq!(steam_field_height(20.0, 0.0, false, 1.0), 48.0);
-        assert_eq!(steam_field_height(40.0, 48.0, true, 1.0), 118.0);
-        assert_eq!(steam_field_height(30.0, 36.0, true, 1.5), 111.0);
+        assert!((steam_field_height(40.0, 48.0, true, 1.0) - 119.44).abs() < 0.01);
+        assert!((steam_field_height(30.0, 36.0, true, 1.5) - 113.16).abs() < 0.01);
         assert!(steam_field_height(12.0, 0.0, false, 0.65) >= 44.0);
         assert_eq!(compute_row_height(20.0, 0.0, false, 1.0), 76.0);
         assert_eq!(compute_row_height(20.0, 12.0, true, 1.0), 98.0);
@@ -9564,7 +9606,7 @@ mod tests {
     #[test]
     fn w06_settings_split_gutter_and_selector_follow_logical_viewport_not_double_scale() {
         for (logical, scale, expected_rail, gutter) in [
-            (1000.0, 1.0, 240.0, 28.0), (1280.0, 1.0, 256.0, 35.84),
+            (1000.0, 1.0, 254.4, 28.0), (1280.0, 1.0, 256.0, 35.84),
             (1280.0, 1.5, 256.0, 35.84), (1600.0, 1.0, 320.0, 64.0),
         ] {
             let view = Rect::from_min_size(pos2(13.0, 40.0), vec2(logical * scale, 720.0 * scale));
@@ -9583,6 +9625,64 @@ mod tests {
         }
         assert_eq!(steam_rail_width(f32::NAN, 1.0), 0.0);
         assert_eq!(steam_rail_width(1280.0, f32::NAN), 256.0);
+    }
+
+    #[test]
+    fn w18_steam_settings_two_surfaces_anchor_to_the_reference_capture_without_resizing_controls() {
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let s = 430.0 / 240.0; // inferred from the old minimum, not global zoom
+        let layout = steam_settings_layout(view, s);
+        assert!((layout.rail.width() - 456.0).abs() < 1.0);
+        assert!((layout.content_x - 510.0).abs() < 1.0);
+        assert!((layout.content_x + layout.content_w - 1866.24).abs() < 0.01);
+        assert!((layout.rows_top - 194.0).abs() < 1.0);
+        assert_eq!(layout.list.top(), view.top());
+        let row = Rect::from_min_size(pos2(layout.content_x, layout.rows_top), vec2(layout.content_w, 64.0 * s));
+        let selector = settings_dropdown_box(row, s, settings_dropdown_columns(row.width(), s, 250.0));
+        assert!((selector.height() - 40.0 * s).abs() < 0.01, "column calibration must not zoom control ink");
+    }
+
+    #[test]
+    fn w18_steam_rail_uses_one_reference_scale_for_pixels_and_navigation_slots() {
+        let s = 430.0 / 240.0;
+        let rail_scale = steam_settings_reference_scale(s);
+        let nav_h = steam_skin_settings::scaled_rail_row_height(rail_scale);
+        let divider = 16.0 * rail_scale;
+        let (slots, full_height) = steam_theme_nav::layout_rail_rows(
+            steam_theme_nav::rail_entries(), nav_h, 0.0, divider,
+        );
+        assert!((nav_h - 80.0).abs() < 0.6);
+        assert!((slots[5].top - 350.4).abs() < 2.0);
+        assert_eq!(slots[4].entry.section(), None);
+        assert_eq!(slots[5].entry.section(), Some(DISPLAY));
+        let last = slots.last().unwrap();
+        assert!((full_height - last.top - last.height).abs() < 0.001);
+        for (w, h, zoom) in [(220.0, 140.0, 2.0), (640.0, 360.0, 1.5), (1280.0, 720.0, 1.0)] {
+            let small = Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h));
+            let layout = steam_settings_layout(small, zoom);
+            assert!(layout.rail.width() <= w * 0.34 + 0.01);
+            assert!(layout.content_w > 0.0);
+            assert_eq!(layout.pane.left(), layout.rail.right());
+            assert!(steam_skin_settings::scaled_rail_row_height(layout.rail_scale) >= 44.0);
+        }
+    }
+
+    #[test]
+    fn w18_steam_settings_rail_and_pane_meet_without_a_painted_vertical_seam() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let layout = steam_settings_layout(view, 430.0 / 240.0);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            paint_steam_settings_columns(ui.painter(), layout);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == layout.rail && r.fill == steam_skin_settings::COLOR_RAIL_BG)));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == layout.pane && r.fill == steam_skin_settings::COLOR_CONTENT_BG)));
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::LineSegment{points,..} if points[0].x == points[1].x
+                && (points[0].x - layout.pane.left()).abs() < 0.01)));
     }
 
     #[test]
@@ -9698,10 +9798,63 @@ mod tests {
 
     #[test]
     fn w15_explanation_card_meets_reference_height_and_retains_wrapped_copy_and_touch_floor() {
-        assert_eq!(steam_field_height(19.0, 14.0, true, 1.0), 64.0);
-        assert_eq!(steam_field_height(19.0, 56.0, true, 1.0), 105.0);
+        assert!((steam_field_height(19.0, 14.0, true, 1.0) - 67.84).abs() < 0.01);
+        assert!((steam_field_height(19.0, 56.0, true, 1.0) - 106.44).abs() < 0.01);
         assert_eq!(steam_field_height(19.0, 0.0, false, 1.0), 48.0);
         assert_eq!(steam_field_height(14.0, 0.0, false, 0.65), 44.0);
+    }
+
+    #[test]
+    fn w19_standard_selector_calibrates_to_observed_size_without_growing_compact_extensions() {
+        let s = 430.0 / 240.0;
+        let row = Rect::from_min_size(pos2(510.0, 194.0), vec2(1357.0, 121.0));
+        let wide = settings_dropdown_layout(row.width(), s, settings_dropdown_preferred_width("gen-lang", 0.0, s));
+        let wide_rect = settings_dropdown_box(row, wide.paint_scale, wide.columns);
+        assert!((wide_rect.left() - 1369.0).abs() < 1.0);
+        assert!((wide_rect.right() - 1844.0).abs() < 1.0);
+        assert!((wide_rect.width() - 475.0).abs() < 1.0);
+        assert!((wide_rect.height() - 76.0).abs() < 0.5);
+        let compact = settings_dropdown_layout(row.width(), s, settings_dropdown_preferred_width("disp-refresh-rate", 0.0, s));
+        let rect = settings_dropdown_box(row, compact.paint_scale, compact.columns);
+        assert_eq!(compact.paint_scale, s);
+        assert!((rect.width() - 160.0 * s).abs() < 0.01);
+        assert!((rect.height() - 40.0 * s).abs() < 0.01);
+    }
+
+    #[test]
+    fn w19_described_row_pitch_aligns_to_the_keyboard_reference_without_squeezing_copy() {
+        let s = 430.0 / 240.0;
+        let label = 36.0;
+        let note = 29.25;
+        let row = steam_field_height(label, note, true, s);
+        assert!((row - 121.5).abs() < 0.6);
+        assert!((row + steam_settings_card_gap(s) - 133.0).abs() < 0.7);
+        assert!(steam_field_height(label, note * 2.0, true, s) > row + 28.0);
+        assert_eq!(steam_field_height(14.0, 0.0, false, 0.65), 44.0);
+    }
+
+    #[test]
+    fn w19_wide_selector_calibrates_but_keeps_narrow_value_and_caret_separate() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 360.0));
+        let row = Rect::from_min_size(pos2(10.0, 30.0), vec2(240.0, 96.0));
+        let layout = settings_dropdown_layout(row.width(), 1.5, 250.0);
+        let cols = layout.columns;
+        assert!((layout.paint_scale - 1.59).abs() < 0.01);
+        let r = settings_dropdown_box(row, layout.paint_scale, cols);
+        assert!((r.width() - 132.0).abs() < 0.01);
+        assert!(row.contains(r.min) && row.contains(r.max));
+        assert!(row.left() + cols.label_right < r.left());
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_settings_dropdown_box(ui.painter(), r, "A long localized label", false, layout.paint_scale);
+        });
+        out.textures_delta.clear();
+        let (_, caret) = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Path(caret) if s.clip_rect == r && caret.closed && caret.points.len() == 3 => Some((s,caret)),
+            _ => None,
+        }).expect("arrow visible");
+        let text = out.shapes.iter().find(|shape| matches!(&shape.shape, egui::Shape::Text(_))).expect("value visible");
+        assert!(text.clip_rect.right() < caret.points[0].x);
     }
 
     #[test]

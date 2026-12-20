@@ -31,7 +31,8 @@ use ui::{icons, widgets as w};
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
-use super::primitives::{self, SpButtonKind, SpTabItem};
+use super::glyphs::{self, GlyphStyle, SteamGlyph};
+use super::primitives::{self, SpButtonKind, SpTabAddon, SpTabItem};
 
 const HEADER_FADE_SCROLL_PX: f32 = 140.0;
 const HERO_MIN_HEIGHT_PX: f32 = 336.0;
@@ -504,7 +505,11 @@ fn draw_inner(
     // texture and gradient through the reserved header strip only; keep
     // all actions and the rest of the page in the original clipped Ui.
     let hero_ui = detail_hero_ui(ui, view, layout.hero_rect, header_h);
-    paint_hero_banner(&hero_ui, &layout, model, input.logo_anchor, s);
+    let behind_gear = !model.is_soundtrack
+        && bp.game_gear_menu.as_ref().is_some_and(|gear| gear.app_id == model.app_id);
+    if let Some(soft_hero) = paint_hero_banner(&hero_ui, &layout, model, input.logo_anchor, behind_gear, clip, s) {
+        paint_detail_art_underlay(ui.painter(), layout.hero_rect, clip, soft_hero, s);
+    }
 
     // 3. Strictly ONE horizontal Action Row: `[218×48px CTA] [Stop*] [Inline Metadata] [Icon Squares]`.
     let play_id = detail_play_id(model.app_id);
@@ -584,21 +589,11 @@ fn draw_inner(
     let content_w = avail_w.min(SpMetrics::CONTENT_MAX_WIDTH * s);
     let content_left = view.center().x - content_w * 0.5;
 
-    let top_rule = Rect::from_min_size(
-        pos2(content_left, layout.action_row_rect.bottom()),
-        vec2(content_w, (1.0 * s).max(1.0)),
-    );
-    primitives::sp_gradient_divider(
-        ui.painter(),
-        top_rule,
-        SpPalette::GREYNEUTRAL_8.gamma_multiply(0.55),
-    );
-
-    let tab_bar_top = top_rule.bottom() + 8.0 * s;
-    let tab_bar_h = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    // The detail strip has no full-width rules. Leave the measured air
+    // between the action buttons and the selected, rounded label.
     let tab_bar_rect = Rect::from_min_size(
-        pos2(content_left, tab_bar_top),
-        vec2(content_w, tab_bar_h),
+        pos2(content_left, layout.action_row_rect.bottom() + 4.0 * s),
+        vec2(content_w, (44.0 * s).max(paint::MIN_HIT_TARGET_PX)),
     );
 
     let tab_items: [SpTabItem<'_>; 4] = DetailTab::ALL.map(|tab| SpTabItem {
@@ -623,7 +618,7 @@ fn draw_inner(
             let (icon, _, color) = model.compat_badge.meta();
             primitives::SpTabAddon { index: DetailTab::GameInfo.index(), icon, color }
         });
-    if let Some(idx) = primitives::sp_tab_bar_with_addon(
+    if let Some(idx) = detail_tab_strip(
         ui,
         &mut bp.focus,
         tab_bar_rect,
@@ -638,19 +633,9 @@ fn draw_inner(
         action = Some(GameDetailAction::SelectTab(DetailTab::from_index(idx)));
     }
 
-    let tab_rule = Rect::from_min_size(
-        pos2(content_left, tab_bar_rect.bottom() + 4.0 * s),
-        vec2(content_w, (1.0 * s).max(1.0)),
-    );
-    primitives::sp_gradient_divider(
-        ui.painter(),
-        tab_rule,
-        SpPalette::GREYNEUTRAL_8.gamma_multiply(0.65),
-    );
-
     // 5. Active Lower Tab Content.
     let panel_area = Rect::from_min_size(
-        pos2(content_left, tab_rule.bottom() + 14.0 * s),
+        pos2(content_left, tab_bar_rect.bottom() + 18.0 * s),
         vec2(content_w, 1.0),
     );
     let (panel_h, panel_action) = match model.active_tab {
@@ -665,6 +650,128 @@ fn draw_inner(
 
     let total_height = (panel_area.top() + panel_h - top + 36.0 * s).max(view.height());
     (total_height, action)
+}
+
+/// Category-specific layout for the four detail tabs. First drop the optional
+/// shoulder ornaments on compact views; then ellipsize text without overlapping
+/// hit targets or stealing space from a label that already fits.
+fn detail_tab_widths(available: f32, wanted: [f32; 4]) -> [f32; 4] {
+    let floor = paint::MIN_HIT_TARGET_PX.min(available / 4.0);
+    let free = (available - 4.0 * floor).max(0.0);
+    let flex: f32 = wanted.iter().map(|w| (w - floor).max(0.0)).sum();
+    let factor = if flex > 0.0 { (free / flex).min(1.0) } else { 0.0 };
+    wanted.map(|w| floor + (w - floor).max(0.0) * factor)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detail_tab_strip(
+    ui: &Ui, focus: &mut super::super::focus::Focus, strip: Rect, clip: Rect,
+    tabs: &[SpTabItem<'_>; 4], active_idx: usize, family: GlyphFamily, s: f32,
+    addon: Option<SpTabAddon>,
+) -> Option<usize> {
+    use super::super::focus::Place;
+    if !primitives::rect_is_finite(strip) {
+        return None;
+    }
+    let clipped = clip.intersect(strip).intersect(ui.clip_rect());
+    let p = ui.painter().with_clip_rect(clipped);
+    let high_contrast = ui.ctx().data(|d|
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+    let font = w::font_semibold(SpTypography::TAB_LABEL * s);
+    let count_font = w::font_bold(11.0 * s);
+    let gap_budget = (strip.width() - 4.0 * paint::MIN_HIT_TARGET_PX).max(0.0);
+    let gap = (5.0 * s).min(gap_budget / 3.0);
+    let pad = 14.0 * s;
+    let inset = 6.0 * s;
+    let count: [Option<(String, f32)>; 4] = tabs.map(|tab| tab.count.map(|n| {
+        let text = n.to_string();
+        let width = p.layout_no_wrap(text.clone(), count_font.clone(), SpPalette::FIELD_LABEL).size().x;
+        (text, width)
+    }));
+    let wanted = std::array::from_fn(|i| {
+        let tab = tabs[i];
+        let width = p.layout_no_wrap(tab.label.to_uppercase(), font.clone(), SpPalette::FIELD_LABEL).size().x;
+        width + 2.0 * pad + count[i].as_ref().map_or(0.0, |(_, w)| w + inset)
+            + if tab.unread_dot { 11.0 * s } else { 0.0 }
+            + if addon.as_ref().is_some_and(|a| a.index == i) { 20.0 * s } else { 0.0 }
+    });
+    let glyph_h = 20.0 * s;
+    let lb = glyphs::measure_glyph(&p, SteamGlyph::Lb, family, glyph_h, s);
+    let rb = glyphs::measure_glyph(&p, SteamGlyph::Rb, family, glyph_h, s);
+    // Reserve equal space on each side so differences in badge widths never
+    // move the centers of the four actual controls.
+    let ornament_w = lb.max(rb) + 12.0 * s;
+    let minimum_for_badges: f32 = wanted.iter().map(|w| w.max(paint::MIN_HIT_TARGET_PX)).sum();
+    let show_shoulders = family != GlyphFamily::Keyboard
+        && strip.width() >= minimum_for_badges + 3.0 * gap + 2.0 * ornament_w;
+    let available = strip.width() - 3.0 * gap - if show_shoulders { 2.0 * ornament_w } else { 0.0 };
+    let widths = detail_tab_widths(available, wanted);
+    let inner_w = widths.iter().sum::<f32>() + 3.0 * gap;
+    let mut x = strip.center().x - 0.5 * inner_w;
+    let y = strip.center().y;
+    if show_shoulders {
+        for (glyph, gx, w) in [(SteamGlyph::Lb, x - 12.0 * s - lb, lb),
+            (SteamGlyph::Rb, x + inner_w + 12.0 * s, rb)] {
+            glyphs::paint_glyph(&p, Rect::from_min_size(pos2(gx, y - glyph_h * 0.5), vec2(w, glyph_h)),
+                glyph, family, GlyphStyle::TabFlank, s);
+        }
+    }
+
+    let mut activated = None;
+    for (i, (tab, width)) in tabs.iter().zip(widths).enumerate() {
+        let hit_rect = Rect::from_min_size(pos2(x, strip.top()), vec2(width, strip.height()));
+        x += width + gap;
+        let hit = focus.item(ui, tab.id, hit_rect, clipped, Place::Page);
+        if hit.activated { activated = Some(i); }
+        if let Some(response) = hit.response {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        let h = (34.0 * s).min(hit_rect.height());
+        let face = Rect::from_center_size(hit_rect.center(), vec2(width, h));
+        let radius = primitives::corner_radius(h * 0.5);
+        let ink = if hit.focused { SpPalette::FOCUS_INK }
+            else if active_idx == i { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+        if hit.focused {
+            focus.hide_ring();
+            p.rect_filled(face, radius, SpPalette::FOCUS_BG);
+            if high_contrast {
+                p.rect_stroke(face, radius, Stroke::new((2.0 * s).max(1.0), SpPalette::BLUE_8), StrokeKind::Inside);
+            }
+        } else if active_idx == i {
+            p.rect_filled(face, radius, SpPalette::SURFACE_TRANSLUCENT_15);
+        } else if hit.glow > 0.01 {
+            p.rect_filled(face, radius, SpPalette::SURFACE_TRANSLUCENT_15.gamma_multiply(hit.glow.clamp(0.0, 1.0)));
+        }
+
+        let pp = p.with_clip_rect(clipped.intersect(hit_rect));
+        let side = pad.min(0.16 * width);
+        let full = (width - 2.0 * side).max(1.0);
+        let badge = addon.as_ref().filter(|a| a.index == i && full >= (34.0 * s).min(wanted[i]));
+        let badge_w = badge.map_or(0.0, |_| 20.0 * s);
+        let dot = tab.unread_dot && full - badge_w >= 40.0 * s;
+        let dot_w = if dot { 11.0 * s } else { 0.0 };
+        let count = count[i].as_ref().filter(|(_, w)| full - badge_w - dot_w - w - inset >= 28.0 * s);
+        let count_w = count.map_or(0.0, |(_, w)| w + inset);
+        let limit = (full - badge_w - dot_w - count_w).max(1.0);
+        let label = tab.label.to_uppercase();
+        let measured = pp.layout_no_wrap(label.clone(), font.clone(), ink).size().x.min(limit);
+        let mut tx = face.center().x - 0.5 * (measured + count_w + dot_w + badge_w);
+        paint::line(&pp, pos2(tx, y), Align2::LEFT_CENTER, &label, font.clone(), ink, limit);
+        tx += measured;
+        if let Some((value, w)) = count {
+            paint::line(&pp, pos2(tx + inset, y), Align2::LEFT_CENTER, value, count_font.clone(), ink, *w + 1.0);
+            tx += count_w;
+        }
+        if dot {
+            pp.circle_filled(pos2(tx + 7.0 * s, y), 2.5 * s, SpPalette::BLUE_8);
+            tx += dot_w;
+        }
+        if let Some(badge) = badge {
+            pp.text(pos2(tx + 12.0 * s, y), Align2::CENTER_CENTER, badge.icon, w::font(15.0 * s),
+                if hit.focused { SpPalette::FOCUS_INK } else { badge.color });
+        }
+    }
+    activated
 }
 
 // ---------- Hero & Action Row Painting Helpers ----------
@@ -881,30 +988,40 @@ fn detail_logo_slot(
 
 fn paint_hero_banner(
     ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailModel,
-    logo_anchor: Option<LibraryLogoAnchor>, s: f32,
-) {
+    logo_anchor: Option<LibraryLogoAnchor>, behind_gear: bool, page_clip: Rect, s: f32,
+) -> Option<egui::load::SizedTexture> {
     let hero_rect = layout.hero_rect;
     if !primitives::rect_is_finite(hero_rect) {
-        return;
+        return None;
     }
 
     let hero_url = crate::builtin::library::game_art_hero(model.app_id);
     let header_url = art::header(model.app_id);
-    let loaded_hero = w::paint_cover_first(
-        ui,
-        hero_rect,
-        &[hero_url.as_str(), header_url.as_str()],
-        CornerRadius::ZERO,
-    );
-    let backdrop = loaded_hero.then(|| {
-        if w::image_state(ui, &hero_url) == w::ImageState::Ready {
-            hero_url.clone()
-        } else {
-            header_url.clone()
-        }
-    });
-    super::chrome::remember_detail_backdrop(ui, model.app_id, hero_rect, backdrop);
-    if !loaded_hero {
+    let backdrop = if w::paint_cover(ui, hero_rect, &hero_url, CornerRadius::ZERO) {
+        Some(hero_url.as_str())
+    } else if w::image_state(ui, &hero_url) == w::ImageState::Missing
+        && w::paint_cover(ui, hero_rect, &header_url, CornerRadius::ZERO)
+    {
+        Some(header_url.as_str())
+    } else {
+        None
+    };
+    let high_contrast = ui.ctx().data(|d|
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+    let hero_visible = hero_rect.intersect(ui.clip_rect()).is_positive();
+    let body_visible = detail_ambient_band(hero_rect, s).intersect(page_clip).is_positive();
+    let wants_underlay = !model.is_soundtrack && !high_contrast && (hero_visible || body_visible);
+    // The detail page and its Gear overlay share one bounded async variant of
+    // the artwork that actually drew. Pending or unavailable variants keep
+    // the previous dark fade, rather than showing a blank color under Play.
+    let soft_hero = (wants_underlay || (behind_gear && hero_visible))
+        .then(|| backdrop.and_then(|url| detail_soft_art_texture(ui, hero_rect, url, false)))
+        .flatten();
+    if behind_gear && let Some(art) = soft_hero {
+        paint_detail_art(ui, hero_rect, art, None);
+    }
+    super::chrome::remember_detail_backdrop(ui, model.app_id, hero_rect, backdrop.map(str::to_owned));
+    if backdrop.is_none() {
         primitives::sp_vertical_gradient(
             ui.painter(),
             hero_rect,
@@ -921,25 +1038,127 @@ fn paint_hero_banner(
         Color32::TRANSPARENT,
     );
 
-    // Layer 2: Smooth bottom blend into `#0e141b` (`SpPalette::GREYNEUTRAL_2`).
-    let fade_top = hero_rect.top() + hero_rect.height() * 0.42;
-    let bottom_fade = Rect::from_min_max(pos2(hero_rect.left(), fade_top), hero_rect.max);
-    primitives::sp_vertical_gradient(
-        ui.painter(),
-        bottom_fade,
-        Color32::TRANSPARENT,
-        SpPalette::GREYNEUTRAL_2,
-    );
+    let underlay = if wants_underlay { soft_hero } else { None };
+    let (edge, shade) = detail_hero_edge_shade(hero_rect, underlay.is_some());
+    primitives::sp_vertical_gradient(ui.painter(), edge, Color32::TRANSPARENT, shade);
 
     // Existing user artwork and a missing product logo retain the local left-bottom preference.
     let logo_url = crate::builtin::library::game_art_logo(model.app_id);
     let local_override = logo_url.starts_with("file://") || hero_url.starts_with("file://");
     let (slot, align) = detail_logo_slot(layout, logo_anchor, local_override);
-    if !w::paint_contain(ui, slot, &logo_url, align)
-        && !model.name.is_empty()
-    {
+    let blurred_logo = behind_gear && w::image_state(ui, &logo_url) == w::ImageState::Ready
+        && detail_soft_art_texture(ui, slot, &logo_url, true)
+            .is_some_and(|art| paint_detail_art(ui, slot, art, Some(align)));
+    if !blurred_logo && !w::paint_contain(ui, slot, &logo_url, align) && !model.name.is_empty() {
         paint_hero_title(ui.painter(), layout.logo_rect, &model.name, s);
     }
+    underlay
+}
+
+/// The native reference retains the scenery down to the artwork/body seam.
+fn detail_hero_edge_shade(hero: Rect, has_underlay: bool) -> (Rect, Color32) {
+    let start = if has_underlay { 0.84 } else { 0.42 };
+    let shade = if has_underlay {
+        Color32::from_black_alpha(38)
+    } else {
+        SpPalette::GREYNEUTRAL_2
+    };
+    (Rect::from_min_max(pos2(hero.left(), hero.top() + hero.height() * start), hero.max), shade)
+}
+
+fn detail_hero_cover_uv(art: egui::load::SizedTexture, rect: Rect) -> Option<Rect> {
+    if !primitives::rect_is_finite(rect) || !art.size.x.is_finite() || !art.size.y.is_finite()
+        || art.size.x <= 0.0 || art.size.y <= 0.0 {
+        return None;
+    }
+    let fit = rect.size() / art.size;
+    let uv = rect.size() / (art.size * fit.x.max(fit.y));
+    Some(Rect::from_center_size(pos2(0.5, 0.5), uv))
+}
+
+fn detail_ambient_band(hero: Rect, s: f32) -> Rect {
+    Rect::from_min_size(pos2(hero.left(), hero.bottom()), vec2(hero.width(), 222.0 * s))
+}
+
+/// Ambient color behind the action/tabs, not a second copy of the visible hero.
+/// Mirror only the lower color field of the low-resolution blurred artwork.
+/// The reserve above the body and all pointer targets stay unchanged.
+fn paint_detail_art_underlay(
+    p: &Painter, hero: Rect, clip: Rect, art: egui::load::SizedTexture, s: f32,
+) {
+    let Some(uv) = detail_hero_cover_uv(art, hero) else { return; };
+    let band = detail_ambient_band(hero, s);
+    let h = band.height();
+    let clipped = band.intersect(clip).intersect(p.clip_rect());
+    if !clipped.is_positive() { return; }
+    let mut mesh = egui::Mesh::with_texture(art.id);
+    for (t, opacity) in [(0.0, 76), (0.42, 56), (1.0, 0)] {
+        let py = band.top() + t * h;
+        let sy = uv.bottom() - 0.44 * uv.height() * t;
+        let color = Color32::WHITE.gamma_multiply(opacity as f32 / 255.0);
+        for (x, sx) in [(band.left(), uv.left()), (band.right(), uv.right())] {
+            mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x, py), uv: pos2(sx, sy), color });
+        }
+    }
+    for offset in [0, 2] {
+        mesh.indices.extend_from_slice(&[offset, offset + 1, offset + 2, offset + 1, offset + 3, offset + 2]);
+    }
+    p.with_clip_rect(clipped).add(egui::Shape::mesh(mesh));
+}
+
+fn detail_gear_art_uri(url: &str, size: egui::Vec2, pixels_per_point: f32) -> Option<String> {
+    if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0
+        || !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+        return None;
+    }
+    let px = size * pixels_per_point;
+    let px = (px * (512.0 / px.x.max(px.y)).min(0.3)).max(vec2(16.0, 16.0));
+    let mut uri = w::sized_url(url, px, false);
+    if uri == url { return None; } // Local/animated or unsupported formats retain regular art.
+    uri.push_str(w::BLUR_SUFFIX);
+    Some(uri)
+}
+
+fn detail_gear_art_shape(
+    art: egui::load::SizedTexture, rect: Rect, contain: Option<Align2>,
+) -> Option<egui::Shape> {
+    let cover_uv = detail_hero_cover_uv(art, rect)?;
+    let (rect, uv) = if let Some(align) = contain {
+        let fit = rect.size() / art.size;
+        let full_uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        (align.align_size_within_rect(art.size * fit.x.min(fit.y), rect), full_uv)
+    } else {
+        (rect, cover_uv)
+    };
+    Some(egui::Shape::image(art.id, rect, uv, Color32::WHITE))
+}
+
+fn detail_soft_art_texture(
+    ui: &Ui, rect: Rect, url: &str, is_logo: bool,
+) -> Option<egui::load::SizedTexture> {
+    let uri = detail_gear_art_uri(url, rect.size(), ui.ctx().pixels_per_point())?;
+    // Share one cached backdrop between detail/gear and a separate logo
+    // variant; browsing many games must not pin one texture per app.
+    let slot = Id::unique(("sp-detail-gear-soft-art", is_logo));
+    let old = ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<String>(slot);
+        if previous.as_deref() == Some(uri.as_str()) { return None; }
+        data.insert_temp(slot, uri.clone());
+        previous
+    });
+    if let Some(old) = old {
+        ui.ctx().forget_image(&old);
+    }
+    match ui.ctx().try_load_texture(&uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()) {
+        Ok(egui::load::TexturePoll::Ready { texture }) => Some(texture),
+        _ => None,
+    }
+}
+
+fn paint_detail_art(ui: &Ui, rect: Rect, art: egui::load::SizedTexture, contain: Option<Align2>) -> bool {
+    let Some(shape) = detail_gear_art_shape(art, rect, contain) else { return false; };
+    ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).add(shape);
+    true
 }
 
 /// Anchor the measured galley, not a one-line font estimate: a wrapped
@@ -1646,6 +1865,163 @@ fn draw_game_info_tab(
 mod tests {
     use super::*;
     use egui::Shape;
+
+    #[test]
+    fn w18_detail_native_pill_keeps_same_order_and_real_pointer_selection() {
+        use super::super::super::focus::{Dir, Focus};
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let strip = Rect::from_min_size(pos2(40.0, 80.0), vec2(720.0, 84.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 360.0));
+        let tabs = DetailTab::ALL.map(|tab| SpTabItem {
+            id: tab.id(), label: tab.label(), count: (tab == DetailTab::YourStuff).then_some(7),
+            unread_dot: tab == DetailTab::Activity,
+        });
+        let badge = || Some(SpTabAddon { index: 3, icon: icons::CHECK, color: SpPalette::PLAY_GREEN });
+        let mut state = (None, [Rect::ZERO; 4]);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(0.0), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            state.0 = detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, GlyphFamily::Xbox, 1.9, badge());
+            assert_eq!(state.0, None);
+            state.1 = tabs.map(|tab| ui.ctx().read_response(tab.id).unwrap().interact_rect);
+        });
+        out.textures_delta.clear();
+        assert!(state.1.windows(2).all(|r| r[0].right() < r[1].left()));
+        assert!((state.1[0].left() + state.1[3].right() - 2.0 * strip.center().x).abs() < 0.01);
+        assert!(out.shapes.iter().any(|x| matches!(&x.shape, Shape::Rect(fill)
+            if fill.fill == SpPalette::SURFACE_TRANSLUCENT_15 && fill.rect.center() == state.1[0].center()
+                && fill.corner_radius.nw > 20)));
+        let point = state.1[2].center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        for (i, events) in [vec![egui::Event::PointerMoved(point)], vec![button(true)], vec![button(false)]].into_iter().enumerate() {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some((i + 1) as f64 / 60.0),
+                events, ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                state.0 = detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, GlyphFamily::Xbox, 1.9, badge());
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(state.0, Some(DetailTab::Community.index()));
+        focus.current = Some(DetailTab::Community.id());
+        focus.by_pointer = false;
+        for (i, (dir, accept)) in [(Some(Dir::Right), false), (None, true)].into_iter().enumerate() {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some((i + 4) as f64 / 60.0),
+                ..Default::default() }, |ui| {
+                focus.begin(ui, dir, accept);
+                state.0 = detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, GlyphFamily::Xbox, 1.9, badge());
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(state.0, Some(DetailTab::GameInfo.index()));
+    }
+
+    #[test]
+    fn w18_detail_tab_strip_handles_localized_labels_at_narrow_zoom() {
+        use super::super::super::focus::Focus;
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let strip = Rect::from_min_size(pos2(36.0, 48.0), vec2(202.0, 64.0));
+        let tabs = ["Actividad detallada", "Deine gespeicherten Inhalte", "Une communauté très longue",
+            "Sous-titres et informations de compatibilité"].map(|label| SpTabItem {
+                id: Id::unique(label), label, count: Some(999), unread_dot: true,
+            });
+        let mut hits = [Rect::ZERO; 4];
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            assert_eq!(detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 2, GlyphFamily::Xbox, 2.6,
+                Some(SpTabAddon { index: 3, icon: icons::CHECK, color: SpPalette::PLAY_GREEN })), None);
+            hits = tabs.map(|t| ui.ctx().read_response(t.id).unwrap().interact_rect);
+        });
+        out.textures_delta.clear();
+        assert!(hits.iter().all(|r| r.width() >= paint::MIN_HIT_TARGET_PX - 0.01 && strip.expand(0.01).contains_rect(*r)));
+        assert!(hits.windows(2).all(|r| r[0].right() < r[1].left()));
+    }
+
+    #[test]
+    fn w18_detail_does_not_paint_shoulders_in_keyboard_mode() {
+        use super::super::super::focus::Focus;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 360.0));
+        let strip = Rect::from_min_size(pos2(40.0, 40.0), vec2(880.0, 66.0));
+        for (family, expect) in [(GlyphFamily::Keyboard, false), (GlyphFamily::Xbox, true)] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let tabs = DetailTab::ALL.map(|tab| SpTabItem {
+                id: tab.id(), label: tab.label(), count: None, unread_dot: false,
+            });
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                assert_eq!(detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, family, 1.5, None), None);
+            });
+            out.textures_delta.clear();
+            for label in ["LB", "RB"] {
+                assert_eq!(out.shapes.iter().any(|c| matches!(&c.shape,
+                    Shape::Text(t) if t.galley.text() == label)), expect);
+            }
+        }
+    }
+
+    #[test]
+    fn w18_detail_gear_art_keeps_crop_anchor_and_bounds_decode_size() {
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(1000.0, 200.0));
+        let texture = egui::load::SizedTexture::new(egui::TextureId::User(43), vec2(400.0, 200.0));
+        let Shape::Mesh(cover) = detail_gear_art_shape(texture, rect, None).unwrap() else { panic!("image quad") };
+        let Shape::Mesh(logo) = detail_gear_art_shape(texture, rect, Some(Align2::LEFT_BOTTOM)).unwrap() else { panic!("image quad") };
+        assert!(cover.vertices.iter().all(|v| rect.contains(v.pos) && v.uv.y >= 0.29 && v.uv.y <= 0.71));
+        assert!(logo.vertices.iter().all(|v| v.pos.x < 411.0 && rect.contains(v.pos)));
+        assert!(detail_gear_art_uri("file:///local-art.png", rect.size(), 1.0).is_none());
+        assert!(detail_gear_art_uri("https://example.invalid/hero.webp", rect.size(), f32::NAN).is_none());
+        let uri = detail_gear_art_uri("https://example.invalid/hero.webp", rect.size(), 2.0).unwrap();
+        assert!(uri.ends_with(",blur"));
+        assert_eq!(w::parse_sized(uri.strip_suffix(w::BLUR_SUFFIX).unwrap()),
+            Some(("https://example.invalid/hero.webp", false, 512, 128)));
+    }
+
+    #[test]
+    fn w19_ready_detail_hero_keeps_scenery_at_the_edge_with_the_original_missing_art_fallback() {
+        let hero = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 536.0));
+        let (ready, shade) = detail_hero_edge_shade(hero, true);
+        let (fallback, opaque) = detail_hero_edge_shade(hero, false);
+        assert!(ready.top() > hero.height() * 0.8);
+        assert!(shade.a() < 64);
+        assert!((fallback.top() - hero.height() * 0.42).abs() < 0.001);
+        assert_eq!(opaque, SpPalette::GREYNEUTRAL_2);
+        assert_eq!(ready.bottom(), hero.bottom());
+    }
+
+    #[test]
+    fn w19_detail_ambient_mesh_uses_the_real_hero_texture_inside_body_clip_only() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let hero = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 536.0));
+        let body_clip = Rect::from_min_max(pos2(20.0, 76.0), pos2(1900.0, 840.0));
+        let art = egui::load::SizedTexture::new(egui::TextureId::User(109), vec2(400.0, 200.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let painter = ui.painter().with_clip_rect(screen);
+            let above_only = Rect::from_min_max(screen.min, pos2(screen.right(), hero.bottom() - 1.0));
+            paint_detail_art_underlay(&painter, hero, above_only, art, 1.9);
+            paint_detail_art_underlay(&painter, hero, body_clip, art, 1.9);
+        });
+        out.textures_delta.clear();
+        let mut quads = out.shapes.iter().filter_map(|item| match &item.shape {
+            Shape::Mesh(mesh) if mesh.texture_id == art.id => Some((item.clip_rect, mesh)),
+            _ => None,
+        });
+        let (clip, mesh) = quads.next().expect("one real textured underlay");
+        assert!(quads.next().is_none());
+        assert_eq!(clip.min, pos2(body_clip.left(), hero.bottom()));
+        assert_eq!(clip.max, body_clip.max);
+        assert!(mesh.is_valid() && mesh.vertices.len() == 6 && mesh.indices.len() == 12);
+        let uv = detail_hero_cover_uv(art, hero).unwrap();
+        assert_eq!(mesh.vertices[0].uv, uv.left_bottom());
+        assert_eq!(mesh.vertices[1].uv, uv.right_bottom());
+        assert!(mesh.vertices.iter().all(|v| uv.expand(1e-5).contains(v.uv)));
+        assert!(mesh.vertices[4].uv.y < mesh.vertices[0].uv.y);
+        assert!(mesh.vertices[0].color.a() > mesh.vertices[2].color.a());
+        assert_eq!(mesh.vertices[4].color.a(), 0);
+    }
 
     fn collect_shapes<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
         if let Shape::Vec(children) = shape {

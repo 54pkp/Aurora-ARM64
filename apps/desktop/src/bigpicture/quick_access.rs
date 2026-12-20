@@ -1159,6 +1159,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 )
             }
             Section::Performance => {
+                let perf_app = perf_profile_app(playing, &bp.page());
+                let early_profile = steam_skin && !f.app.demo;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if color_visible {
                     drawer.color.enter(f.app.demo);
@@ -1174,7 +1176,12 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                         color_report: if color_visible { drawer.color.report() } else { None },
                         _marker: std::marker::PhantomData,
                     };
-                    drawer.perf_status.show(&mut rows, bp, f, live);
+                    let profile = &mut drawer.perf_profile;
+                    drawer.perf_status.show(&mut rows, bp, f, live, |rows| {
+                        if early_profile {
+                            profile.show(rows, f, perf_app, step);
+                        }
+                    });
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if color_visible && !f.app.demo {
@@ -1187,8 +1194,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                         f,
                     );
                 }
-                let perf_app = perf_profile_app(playing, &bp.page());
-                drawer.perf_profile.show(&mut rows, f, perf_app, step);
+                if !early_profile {
+                    drawer.perf_profile.show(&mut rows, f, perf_app, step);
+                }
                 performance_rows(&mut rows, bp, f, step, steam_skin, &palette, &mut drawer.display_color)
             }
             Section::Notifications => notification_rows(&mut rows, bp, f, steam_skin, &palette),
@@ -1230,7 +1238,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             color_report: if color_visible { drawer.color.report() } else { None },
             _marker: std::marker::PhantomData,
         };
-        drawer.perf_status.show(&mut rows, bp, f, live);
+        drawer.perf_status.show(&mut rows, bp, f, live, |_| {});
     }
     if close || drawer.closing.is_some() || help_active || active_section != Section::Performance {
         drawer.perf_status.leave();
@@ -1477,7 +1485,6 @@ fn steam_rail_docks_last(rail_tabs: &[SteamRailTab]) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn steam_qam_rail_slots(
     rail_rect: Rect,
     tabs: &[SteamRailTab],
@@ -1493,6 +1500,7 @@ fn steam_qam_rail_slots(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_steam_header_and_rail(
     rail_tabs: &[SteamRailTab],
     active_tab: SteamRailTab,
@@ -1510,14 +1518,29 @@ fn draw_steam_header_and_rail(
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
     let pad_x = steam_qam_content_pad(content_pane.width(), s);
 
-    draw_steam_qam_title(&p, header_rect, pad_x, active_tab.title(), s, palette);
-    p.line_segment(
-        [
-            pos2(header_rect.left() + pad_x, header_rect.bottom()),
-            pos2(header_rect.right() - pad_x, header_rect.bottom()),
-        ],
-        Stroke::new(1.0 * s, palette.divider_hairline),
-    );
+    let title_scale = (header_rect.height() / SpMetrics::QAM_HEADER_HEIGHT).max(s);
+    draw_steam_qam_title(&p, header_rect, pad_x, active_tab.title(), title_scale, palette);
+    let high_contrast = ui.ctx().data(|d| {
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
+    if high_contrast {
+        p.line_segment(
+            [
+                pos2(header_rect.left() + pad_x, header_rect.bottom()),
+                pos2(header_rect.right() - pad_x, header_rect.bottom()),
+            ],
+            Stroke::new(s, palette.divider_hairline),
+        );
+    } else if header_rect.is_positive() {
+        // Native rows meet across a diffuse one-pixel seam, not an inset
+        // light rule. Anchor its centre to the display pixel grid.
+        let ppp = ui.ctx().pixels_per_point();
+        let y = ((header_rect.bottom() * ppp).floor() + 0.5) / ppp;
+        p.line_segment(
+            [pos2(header_rect.left(), y), pos2(header_rect.right(), y)],
+            Stroke::new(1.0 / ppp, Color32::from_rgb(14, 19, 27)),
+        );
+    }
 
     let (notifications, friend_messages) = badges;
     let slots = steam_qam_rail_slots(rail_rect, rail_tabs, s);
@@ -4631,6 +4654,103 @@ fn w17_qam_support_gap_cannot_activate_a_tab_and_dpad_down_still_reaches_help() 
     frame(1.02, None, vec![button(true)]);
     assert_eq!(frame(1.04, None, vec![button(false)]), (None, Some(active)));
     assert_eq!(frame(1.06, Some(Dir::Down), Vec::new()), (None, Some(SteamRailTab::Help.tab_id())));
+}
+
+#[cfg(test)]
+#[test]
+fn w18_qam_title_galley_scales_locally_and_right_reaches_the_visible_first_row() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let s = 1.495;
+    let qam = rail::compute_qam_layout(screen, s, 1.0, true);
+    let ctx = egui::Context::default();
+    let mut focus = Focus::default();
+    let gear = SteamRailTab::Settings;
+    let label = gear.title().to_uppercase();
+    let ids: Vec<_> = STEAM_RAIL_TABS.iter().map(|tab| tab.tab_id()).collect();
+    let readout = qa_id("test-real-header-first-row");
+    let pad = steam_qam_content_pad(qam.content_pane.width(), s);
+    let row_top = qam_banner_top(qam.viewport.top(), qam.viewport.bottom(), s, true) + 6.0 * s;
+    let row = Rect::from_min_max(
+        pos2(qam.viewport.left() + pad, row_top),
+        pos2(qam.viewport.right() - pad, row_top + SpMetrics::FIELD_ROW_HEIGHT * s),
+    );
+    assert!(qam.viewport.contains_rect(row));
+    assert!(row.top() > qam.header_rect.bottom());
+    for (i, dir) in [None, None, Some(Dir::Right)].into_iter().enumerate() {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(i as f64 + 1.0),
+            ..Default::default()
+        }, |ui| {
+            let mut header = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
+            rail::begin_focus(&header, &mut focus, rail::RailInput {
+                visible_tabs: &ids, active_tab: gear.tab_id(), decky_subpage: false, dir,
+                pressed: false, active: true,
+            });
+            assert!(draw_steam_header_and_rail(
+                STEAM_RAIL_TABS, gear, &mut focus, &mut header, s, qam.content_pane,
+                qam.header_rect, qam.rail_rect, true, &SteamSkinPalette::steam_deck_dark(), (0, 0),
+            ).is_none());
+            assert!(!focus.item(ui, readout, row, qam.viewport, Place::Page).activated);
+            focus.end(&[gear.tab_id()], gear.tab_id());
+        });
+        out.textures_delta.clear();
+        let titles: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some((text, shape.clip_rect)),
+            _ => None,
+        }).collect();
+        assert_eq!(titles.len(), 1);
+        let (title, clip) = titles[0];
+        let ink = Rect::from_min_size(title.pos, title.galley.size());
+        assert!((title.galley.job.sections[0].format.font_id.size - 41.8).abs() < 0.01);
+        assert!((ink.center().y - 136.8).abs() < 0.01);
+        assert!(clip.intersect(qam.header_rect).contains_rect(ink));
+        assert_eq!(focus.current, Some(if dir.is_some() { readout } else { gear.tab_id() }));
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn w18_qam_default_heading_seam_is_quiet_and_high_contrast_keeps_visible_divider() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let s = 1.495;
+    let qam = rail::compute_qam_layout(screen, s, 1.0, true);
+    let palette = SteamSkinPalette::steam_deck_dark();
+    for high_contrast in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
+        let mut focus = Focus::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut clip = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
+            focus.begin(&clip, None, false);
+            draw_steam_header_and_rail(
+                STEAM_RAIL_TABS, SteamRailTab::Settings, &mut focus, &mut clip, s, qam.content_pane,
+                qam.header_rect, qam.rail_rect, true, &palette, (0, 0),
+            );
+        });
+        out.textures_delta.clear();
+        let (points, stroke) = out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::LineSegment { points, stroke }
+                if (points[0].y - qam.header_rect.bottom()).abs() < 1.0
+                    && points[0].y == points[1].y
+                    && (points[1].x - points[0].x) > qam.content_pane.width() * 0.8 =>
+                Some((*points, *stroke)),
+            _ => None,
+        }).expect("title-to-content visual boundary");
+        if high_contrast {
+            let pad = steam_qam_content_pad(qam.content_pane.width(), s);
+            assert_eq!(stroke, Stroke::new(s, palette.divider_hairline));
+            assert!((points[0].x - qam.content_pane.left() - pad).abs() < 0.01);
+            assert!((points[1].x - qam.content_pane.right() + pad).abs() < 0.01);
+        } else {
+            let ppp = ctx.pixels_per_point();
+            assert_eq!(stroke, Stroke::new(1.0 / ppp, Color32::from_rgb(14, 19, 27)));
+            assert_eq!(points[0].x, qam.content_pane.left());
+            assert_eq!(points[1].x, qam.content_pane.right());
+            let physical_y = points[0].y * ppp;
+            assert!((physical_y - physical_y.floor() - 0.5).abs() < 0.001);
+        }
+    }
 }
 
 #[cfg(test)]

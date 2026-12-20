@@ -33,11 +33,16 @@ const HEADER_FADE_SCROLL_PX: f32 = 140.0;
 // Home shows ambient color, not a second legible copy of the hero art.
 const AMBIENT_MAX_EDGE_PX: f32 = 384.0;
 const AMBIENT_ART_OPACITY: u8 = 31;
+const FOCUS_WASH_MAX_ALPHA: f32 = 118.0;
 const FEATURED_SEPARATOR_WIDTH_PX: f32 = 2.0;
 const FEATURED_SEPARATOR_HEIGHT_RATIO: f32 = 230.0 / 258.0;
 // Same-handheld Steam's Home strip uses the mid-size portrait preset, not
 // the 172-point upper preset. Other pages and the user's zoom do not change.
 const RECENTS_PORTRAIT_WIDTH: f32 = 144.0;
+// The same unselected artwork in the official Odin capture and Aurora
+// drifts by another 4.5 output pixels over two gaps at the reference
+// scale. Keep the existing card dimensions; widen only the inter-card gap.
+const ODIN_RECENTS_CARD_GAP: f32 = 13.5;
 const RECENTS_GUTTER_VW: f32 = 0.024;
 const LOWER_TABS_GAP: f32 = 8.0;
 const POPULATED_TAB_BOTTOM_PAD: f32 = 24.0;
@@ -228,6 +233,7 @@ pub(crate) struct HomeCarouselCardLayout {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HomeCarouselLayout {
     pub gutter: f32,
+    card_gap: f32,
     pub header_rect: Rect,
     pub strip_rect: Rect,
     /// Optional `2px` vertical `.FeaturedSeparator` between card `0` and card `1`.
@@ -252,7 +258,21 @@ pub(crate) fn compute_home_carousel_layout(
     scroll_x: f32,
     scale: f32,
 ) -> HomeCarouselLayout {
+    compute_home_carousel_layout_with_gap(
+        viewport, top_y, game_count, scroll_x, scale, SpMetrics::CAROUSEL_CARD_GAP,
+    )
+}
+
+fn compute_home_carousel_layout_with_gap(
+    viewport: Rect,
+    top_y: f32,
+    game_count: usize,
+    scroll_x: f32,
+    scale: f32,
+    gap_points: f32,
+) -> HomeCarouselLayout {
     let s = primitives::sanitize_scale(scale);
+    let gap = gap_points * s;
     let safe_vp = if primitives::rect_is_finite(viewport) {
         viewport
     } else {
@@ -313,6 +333,7 @@ pub(crate) fn compute_home_carousel_layout(
     if game_count == 0 {
         return HomeCarouselLayout {
             gutter,
+            card_gap: gap,
             header_rect,
             strip_rect,
             featured_separator: None,
@@ -322,7 +343,6 @@ pub(crate) fn compute_home_carousel_layout(
         };
     }
 
-    let gap = SpMetrics::CAROUSEL_CARD_GAP * s;
     let total_cards = game_count + 1; // 0..game_count games + GoToLibrary tail card
     let mut cards = Vec::with_capacity(total_cards);
     let mut cursor_x = left_edge - safe_scroll;
@@ -355,6 +375,7 @@ pub(crate) fn compute_home_carousel_layout(
 
     HomeCarouselLayout {
         gutter,
+        card_gap: gap,
         header_rect,
         strip_rect,
         featured_separator,
@@ -505,9 +526,14 @@ fn draw_inner(
     ui.painter()
         .rect_filled(canvas_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
 
-    let layout = compute_home_carousel_layout(
-        view, top, model.carousel.len(), bp.scroller("steam-home-carousel").pos, s,
-    );
+    let carousel_pos = bp.scroller("steam-home-carousel").pos;
+    let layout = if input.odin_recents {
+        compute_home_carousel_layout_with_gap(
+            view, top, model.carousel.len(), carousel_pos, s, ODIN_RECENTS_CARD_GAP,
+        )
+    } else {
+        compute_home_carousel_layout(view, top, model.carousel.len(), carousel_pos, s)
+    };
     let strip_avail_w = (view.width() - 2.0 * layout.gutter).max(1.0);
 
     // 2. An empty recent-games strip must not hide independent news/friends/recommendations.
@@ -525,26 +551,30 @@ fn draw_inner(
     }
 
     // 3. Ambient blurred hero backdrop tracking the focused carousel card, extending behind the Top Bar.
-    let focused_game_idx = model
-        .carousel
-        .iter()
-        .position(|c| bp.focus.current == Some(c.focus_id))
-        .unwrap_or(0);
-    let focused_app_id = model.carousel[focused_game_idx].app_id;
+    let focused_game_idx = model.carousel.iter().position(|c| bp.focus.current == Some(c.focus_id));
+    let focused_app_id = model.carousel[focused_game_idx.unwrap_or(0)].app_id;
     bp.bg_want = Some(focused_app_id);
 
     let hero_h = (view.height() * 0.62).max(340.0 * s);
     let hero_rect = Rect::from_min_size(pos2(view.left(), full_top), vec2(view.width(), hero_h));
     let hero_url = art::hero(focused_app_id);
     let header_url = art::header(focused_app_id);
-    let backdrop_uri = paint_home_ambient(ui, hero_rect, &[&hero_url, &header_url]);
+    // The broad hero is still allowed to use game zero as its idle art.
+    // The card wash is different: it follows only real focus on a visible
+    // game, never the idle fallback, the page header or the library tail.
+    let focus_wash = if input.odin_recents && ui.is_enabled() {
+        home_focus_wash_rect(&layout, view, focused_game_idx, s)
+    } else {
+        None
+    };
+    let backdrop_uri = paint_home_ambient(ui, hero_rect, &[&hero_url, &header_url], focus_wash);
     if bp.home_backdrop != backdrop_uri {
         if let Some(old) = bp.home_backdrop.take() {
             ui.ctx().forget_image(&old);
         }
         bp.home_backdrop = backdrop_uri;
     }
-    // 4. Recent Games Carousel (`460:215` first card, `2:3` rest, `12px` gap, `.FeaturedSeparator`, `GoToLibrary` tail).
+    // 4. Recent Games Carousel: wide first, portraits, then GoToLibrary.
     let carousel_scroll_x = bp.scroller("steam-home-carousel").pos;
 
     // The heading's space stays reserved. Not painting this label on the
@@ -599,7 +629,7 @@ fn draw_inner(
                 start_x,
                 end_x,
                 strip_avail_w,
-                card_layout.rect.width() * 0.35 + SpMetrics::CAROUSEL_CARD_GAP * s,
+                card_layout.rect.width() * 0.35 + layout.card_gap,
             );
         }
         if hit.activated && action.is_none() {
@@ -1043,20 +1073,86 @@ fn paint_home_ambient_base(p: &Painter, rect: Rect) {
     );
 }
 
+fn home_focus_wash_rect(
+    layout: &HomeCarouselLayout, viewport: Rect, focused: Option<usize>, scale: f32,
+) -> Option<Rect> {
+    let card = layout.cards.get(focused?)?;
+    if card.is_go_to_library || !primitives::rect_is_finite(viewport)
+        || !card.rect.intersect(viewport).is_positive()
+    {
+        return None;
+    }
+    let s = primitives::sanitize_scale(scale);
+    let wash = Rect::from_min_max(
+        pos2(card.rect.left() - 62.0 * s, card.rect.bottom() - 20.0 * s),
+        pos2(card.rect.right() + 108.0 * s, layout.label_band_rect.bottom() + 50.0 * s),
+    );
+    // Keep the unclipped bounds for a natural falloff at the screen edge.
+    primitives::rect_is_finite(wash.intersect(viewport)).then_some(wash)
+}
+
+/// Soft, low-cost colour spill under the selected game, from the same
+/// already-blurred texture as the hero. Sampling the central strip, with
+/// transparent edges, avoids a second recognizable image under the caption.
+fn home_focus_wash_mesh(texture: egui::load::SizedTexture, wash: Rect) -> Option<Mesh> {
+    if !primitives::rect_is_finite(wash) || !texture.size.x.is_finite() || !texture.size.y.is_finite()
+        || texture.size.x <= 0.0 || texture.size.y <= 0.0
+    {
+        return None;
+    }
+    let columns = [(0.0, 0.0), (0.17, 1.0), (0.44, 0.82), (0.72, 0.43), (1.0, 0.0)];
+    let rows = [(0.0, 0.0), (0.26, 1.0), (0.58, 0.79), (0.80, 0.32), (1.0, 0.0)];
+    let mut mesh = Mesh::with_texture(texture.id);
+    mesh.vertices.reserve(columns.len() * rows.len());
+    mesh.indices.reserve((columns.len() - 1) * (rows.len() - 1) * 6);
+    for (v, vertical) in rows {
+        for (u, horizontal) in columns {
+            let alpha = (FOCUS_WASH_MAX_ALPHA * horizontal * vertical).round() as u8;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pos2(wash.left() + wash.width() * u, wash.top() + wash.height() * v),
+                uv: pos2(0.20 + u * 0.60, 0.42 + v * 0.16),
+                color: Color32::from_white_alpha(alpha),
+            });
+        }
+    }
+    let width = columns.len();
+    for row in 0..rows.len() - 1 {
+        for col in 0..width - 1 {
+            let tl = (row * width + col) as u32;
+            let tr = tl + 1;
+            let bl = tl + width as u32;
+            let br = bl + 1;
+            mesh.add_triangle(tl, tr, br);
+            mesh.add_triangle(tl, br, bl);
+        }
+    }
+    Some(mesh)
+}
+
 /// One resident blurred candidate per Home; return even the pending URI so
-/// the caller can retire it on title/viewport change. Keep the same quiet
-/// background when artwork is unavailable rather than flashing sharp logos.
-fn paint_home_ambient(ui: &Ui, rect: Rect, urls: &[&str]) -> Option<String> {
+/// the caller can retire it on title/viewport change. The optional focus
+/// wash reuses that exact texture and never issues a second image request.
+fn paint_home_ambient(
+    ui: &Ui, rect: Rect, urls: &[&str], focus_wash: Option<Rect>,
+) -> Option<String> {
     let clip = ui.clip_rect();
-    if !primitives::rect_is_finite(rect) || !rect.intersect(clip).is_positive() {
+    if !primitives::rect_is_finite(rect) {
+        return None;
+    }
+    let hero_visible = rect.intersect(clip).is_positive();
+    let wash = focus_wash.filter(|w| primitives::rect_is_finite(w.intersect(clip)));
+    if !hero_visible && wash.is_none() {
         return None;
     }
     let p = ui.painter();
-    paint_home_ambient_base(p, rect);
+    if hero_visible {
+        paint_home_ambient_base(p, rect);
+    }
     for url in urls {
         let Some(uri) = home_ambient_uri(url, rect.size()) else { continue };
         match ui.ctx().try_load_texture(&uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()) {
             Ok(egui::load::TexturePoll::Ready { texture }) => {
+                let mut used = false;
                 if let Some(mesh) = home_ambient_cover(texture, rect, clip) {
                     p.add(mesh);
                     let fade_y = rect.top() + rect.height() * 0.60;
@@ -1064,6 +1160,15 @@ fn paint_home_ambient(ui: &Ui, rect: Rect, urls: &[&str]) -> Option<String> {
                         p, Rect::from_min_max(pos2(rect.left(), fade_y), rect.max),
                         Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_2, false,
                     );
+                    used = true;
+                }
+                if let Some(wash) = wash
+                    && let Some(mesh) = home_focus_wash_mesh(texture, wash)
+                {
+                    p.with_clip_rect(wash.intersect(clip)).add(mesh);
+                    used = true;
+                }
+                if used {
                     return Some(uri);
                 }
             }
@@ -2109,7 +2214,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let hero = Rect::from_min_size(screen.min, vec2(screen.width(), 480.0));
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            assert!(paint_home_ambient(ui, hero, &[]).is_none());
+            assert!(paint_home_ambient(ui, hero, &[], None).is_none());
         });
         frame.textures_delta.clear();
         let meshes = frame.shapes.iter().filter_map(|s| match &s.shape {
@@ -2124,6 +2229,261 @@ mod tests {
     }
 
 
+
+
+
+    #[test]
+    fn w19_odin_recents_spacing_tracks_measured_art_without_changing_first_card_or_rows() {
+        let view = Rect::from_min_size(pos2(0.0, 60.0), vec2(1920.0, 960.0));
+        let legacy = compute_home_carousel_layout(view, view.top(), 6, 0.0, 1.5);
+        let odin = compute_home_carousel_layout_with_gap(
+            view, view.top(), 6, 0.0, 1.5, ODIN_RECENTS_CARD_GAP,
+        );
+        assert_eq!(legacy.cards[0], odin.cards[0]);
+        assert_eq!(legacy.strip_rect, odin.strip_rect);
+        assert_eq!(legacy.label_band_rect, odin.label_band_rect);
+        for i in 0..odin.cards.len() {
+            let a = legacy.cards[i].rect;
+            let b = odin.cards[i].rect;
+            assert!((b.left() - a.left() - 2.25 * i as f32).abs() < 0.005);
+            assert!((a.width() - b.width()).abs() < 0.005);
+            assert_eq!(a.y_range(), b.y_range());
+        }
+        for pair in odin.cards.windows(2) {
+            assert!((pair[1].rect.left() - pair[0].rect.right() - 20.25).abs() < 0.005);
+        }
+        assert!((odin.content_width - legacy.content_width - 13.5).abs() < 0.005);
+        assert!((odin.featured_separator.unwrap().center().x
+            - legacy.featured_separator.unwrap().center().x - 1.125).abs() < 0.005);
+        let right_gap = (view.right() - odin.gutter) - odin.cards.last().unwrap().rect.right();
+        let tail = compute_home_carousel_layout_with_gap(
+            view, view.top(), 6, -right_gap, 1.5, ODIN_RECENTS_CARD_GAP,
+        );
+        assert!(tail.cards.last().unwrap().is_go_to_library);
+        assert!((tail.cards.last().unwrap().rect.right() - (view.right() - odin.gutter)).abs() < 0.005);
+    }
+
+    #[test]
+    fn w19_odin_recents_real_later_card_uses_the_new_spacing_but_same_action_and_id() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let card = &model.carousel[2];
+        for measured in [false, true] {
+            let mut bp = BigPicture::default();
+            let mut action = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.current = Some(card.focus_id);
+                    bp.focus.begin(ui, None, true);
+                    (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                        view, top: view.top(), scale: 1.5, now: 1.0, lb: false, rb: false,
+                        start: false, glyph_family: GlyphFamily::Xbox, reduced_motion: true,
+                        odin_recents: measured,
+                    }, &model);
+                },
+            );
+            output.textures_delta.clear();
+            assert_eq!(action, Some(HomeAction::OpenGame(card.app_id)));
+            let layout = compute_home_carousel_layout(view, view.top(), model.carousel.len(), 0.0, 1.5);
+            let expected = layout.cards[2].rect.translate(vec2(if measured { 4.5 } else { 0.0 }, 0.0));
+            assert_eq!(bp.focus.current, Some(card.focus_id));
+            let (actual, place) = bp.focus.focused().expect("current-frame target");
+            assert_eq!(place, Place::Page);
+            assert!((actual.left() - expected.left()).abs() < 0.005, "{actual:?}, {expected:?}");
+            assert_eq!(actual.y_range(), expected.y_range());
+        }
+    }
+
+    #[test]
+    fn w19_odin_recents_visible_tail_and_confirm_use_the_same_scroll_extent() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        for i in 1..=7u32 {
+            let mut game = model.carousel[0].clone();
+            game.app_id = i;
+            game.focus_id = Id::unique(("w19-tail-item", i));
+            model.carousel.push(game);
+        }
+        let expected = compute_home_carousel_layout_with_gap(
+            view, view.top(), model.carousel.len(), 0.0, 1.5, ODIN_RECENTS_CARD_GAP,
+        );
+        let max_scroll = (expected.content_width - expected.strip_rect.width()).max(0.0);
+        assert!(max_scroll > 0.0);
+        let tail = go_to_library_id();
+        bp.focus.current = Some(tail);
+        let mut paint = |now: f64, confirm: bool, dpad: bool| {
+            let mut selected = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, confirm);
+                    bp.focus.moved = dpad;
+                    (_, selected) = draw_inner(&mut bp, ui, HomeDrawInput {
+                        view, top: view.top(), scale: 1.5, now, lb: false, rb: false, start: false,
+                        glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
+                    }, &model);
+                },
+            );
+            output.textures_delta.clear();
+            selected
+        };
+        assert_eq!(paint(1.0, false, true), None);
+        assert_eq!(paint(2.0, true, false), Some(HomeAction::OpenLibrary));
+        assert!((bp.scroller("steam-home-carousel").pos - max_scroll).abs() < 0.01);
+        let on_screen = ctx.read_response(tail).expect("tail rebound into actual visible focus").rect;
+        assert!(view.contains_rect(on_screen));
+        assert!((on_screen.right() - (view.right() - expected.gutter)).abs() < 0.01);
+    }
+
+    struct FocusWashLoader {
+        ready: std::sync::atomic::AtomicBool,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl egui::load::TextureLoader for FocusWashLoader {
+        fn id(&self) -> &str { "w18-home-wash-fixture" }
+
+        fn load(
+            &self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: egui::load::SizeHint,
+        ) -> egui::load::TextureLoadResult {
+            use egui::load::{LoadError, SizedTexture, TexturePoll};
+            if !uri.ends_with(w::BLUR_SUFFIX) {
+                return Err(LoadError::NotSupported);
+            }
+            self.calls.lock().unwrap().push(uri.to_owned());
+            if self.ready.load(std::sync::atomic::Ordering::Relaxed) {
+                Ok(TexturePoll::Ready { texture: SizedTexture {
+                    id: egui::TextureId::Managed(19), size: vec2(384.0, 192.0),
+                }})
+            } else {
+                Ok(TexturePoll::Pending { size: None })
+            }
+        }
+
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    #[test]
+    fn w18_home_focus_spill_is_under_the_actual_visible_focus_not_the_idle_cover() {
+        let view = Rect::from_min_size(pos2(0.0, 60.0), vec2(1920.0, 960.0));
+        let layout = compute_home_carousel_layout(view, view.top(), 4, 0.0, 1.5);
+        let first = home_focus_wash_rect(&layout, view, Some(0), 1.5).expect("focus wash");
+        let second = home_focus_wash_rect(&layout, view, Some(1), 1.5).expect("focus wash");
+        assert!(first.top() < layout.label_band_rect.top());
+        assert!(first.bottom() > layout.label_band_rect.bottom());
+        assert!(first.bottom() < view.bottom());
+        assert!(first.center().x < second.center().x);
+        assert!(home_focus_wash_rect(&layout, view, None, 1.5).is_none());
+        assert!(home_focus_wash_rect(&layout, view, Some(4), 1.5).is_none());
+        let shifted = compute_home_carousel_layout(view, view.top(), 4, 10000.0, 1.5);
+        assert!(home_focus_wash_rect(&shifted, view, Some(0), 1.5).is_none());
+    }
+
+    #[test]
+    fn w18_home_focus_spill_has_transparent_edges_and_valid_center_strip_uvs() {
+        let texture = egui::load::SizedTexture {
+            id: egui::TextureId::Managed(19), size: vec2(384.0, 192.0),
+        };
+        let rect = Rect::from_min_max(pos2(-15.0, 800.0), pos2(950.0, 980.0));
+        let m = home_focus_wash_mesh(texture, rect).expect("soft texture");
+        assert_eq!(m.texture_id, texture.id);
+        assert_eq!(m.vertices.len(), 25);
+        assert_eq!(m.indices.len(), 96);
+        let max_alpha = m.vertices.iter().map(|v| v.color.a()).max().unwrap();
+        assert_eq!(max_alpha, 118);
+        for (i, v) in m.vertices.iter().enumerate() {
+            assert!(rect.contains(v.pos));
+            assert!((0.199..=0.801).contains(&v.uv.x) && (0.419..=0.581).contains(&v.uv.y));
+            if i % 5 == 0 || i % 5 == 4 || i < 5 || i >= 20 {
+                assert_eq!(v.color.a(), 0);
+            }
+        }
+        assert!(home_focus_wash_mesh(texture, Rect::NOTHING).is_none());
+    }
+
+    #[test]
+    fn w18_home_focus_spill_reuses_one_ambient_uri_and_only_paints_ready_art() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+        let ctx = egui::Context::default();
+        let loader = Arc::new(FocusWashLoader {
+            ready: AtomicBool::new(false), calls: Mutex::new(Vec::new()),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let hero = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 595.0));
+        let wash = Rect::from_min_max(pos2(-20.0, 800.0), pos2(915.0, 980.0));
+        let url = "https://fixture.invalid/home-wash.jpg";
+        let wanted = home_ambient_uri(url, hero.size()).expect("the existing derivative");
+        for (ready, area, count) in [(false, Some(wash), 0), (true, Some(wash), 2), (true, None, 1)] {
+            loader.ready.store(ready, Ordering::Relaxed);
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    assert_eq!(
+                        paint_home_ambient(ui, hero, &[url], area).as_deref(), Some(wanted.as_str()),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let meshes: Vec<_> = out.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                Shape::Mesh(m) if m.texture_id == egui::TextureId::Managed(19) =>
+                    Some((m, clipped.clip_rect)),
+                _ => None,
+            }).collect();
+            assert_eq!(meshes.len(), count, "ready={ready} focus={area:?}");
+            if count == 2 {
+                assert_eq!(meshes[1].1, wash.intersect(screen));
+                assert_eq!(meshes[1].0.vertices.len(), 25);
+            }
+        }
+        assert_eq!(loader.calls.lock().unwrap().as_slice(), [wanted.clone(), wanted.clone(), wanted]);
+    }
+
+    #[test]
+    fn w18_home_draw_loses_the_focus_spill_when_focus_moves_to_the_header() {
+        use std::sync::{Arc, Mutex, atomic::AtomicBool};
+        let ctx = egui::Context::default();
+        let loader = Arc::new(FocusWashLoader {
+            ready: AtomicBool::new(true), calls: Mutex::new(Vec::new()),
+        });
+        ctx.add_texture_loader(loader);
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let game = model.carousel[0].focus_id;
+        let header = super::super::chrome::top_search_id();
+        for (time, focus, expected) in [(1.0, game, true), (2.0, header, false)] {
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.current = Some(focus);
+                    bp.focus.begin(ui, None, false);
+                    let _ = draw_inner(&mut bp, ui, HomeDrawInput {
+                        view, top: view.top(), scale: 1.5, now: time, lb: false, rb: false,
+                        start: false, glyph_family: GlyphFamily::Xbox, reduced_motion: true,
+                        odin_recents: true,
+                    }, &model);
+                },
+            );
+            output.textures_delta.clear();
+            let has_wash = output.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
+                if m.texture_id == egui::TextureId::Managed(19) && m.vertices.len() == 25));
+            assert_eq!(has_wash, expected, "focus={focus:?}");
+        }
+    }
 
     #[test]
     fn w17_odin_tabs_draw_reference_badges_from_live_fields_without_flanking_button_names() {

@@ -25,8 +25,8 @@ pub(crate) struct QamLayout {
     pub divider_x: f32,
     pub content_pane: Rect,
     pub header_rect: Rect,
-    /// Scrolling body viewport: content pane below the `64px` header,
-    /// extending to the panel bottom (no embedded footer reserved).
+    /// Scrolling body viewport below the QAM-local heading; extends to
+    /// the panel bottom (no embedded footer reserved).
     pub viewport: Rect,
 }
 
@@ -38,8 +38,8 @@ pub(crate) struct QamRailSlot<T> {
 }
 
 /// Compute the QAM layout between the shared top and bottom bars (zero
-/// duplicate footer). The horizontal geometry is locally calibrated; the
-/// top/bottom bounds, vertical layout, and control scale are unchanged.
+/// duplicate footer). The drawer and its inner heading are calibrated
+/// locally; the shared bars, outer panel bounds, and control scale are not.
 ///
 /// - Launcher (`is_ingame_drawer == false`): `screen` is the launcher
 ///   `drawer_screen` (full top, ending above the global footer), so the
@@ -94,10 +94,27 @@ pub(crate) fn compute_qam_layout(
     );
     let content_pane =
         Rect::from_min_max(pos2(rail_rect.right(), panel_rect.top()), panel_rect.max);
-    let header_h = (SpMetrics::QAM_HEADER_HEIGHT * s).min(content_pane.height().max(0.0));
+    // R8 retained the older 1.495x title while the native-width panel's
+    // content pane now represents ~1.90x. Calibrate the title alone, without
+    // moving the shared chrome or making the live body controls larger.
+    let chrome_top = chrome::header_height(screen, s);
+    let nominal_body = SpMetrics::QAM_TOTAL_WIDTH - SpMetrics::QAM_RAIL_WIDTH;
+    let desired_title = primitives::sanitize_scale((content_pane.width() / nominal_body).max(s));
+    // Leave a standard row plus its leading/clearance in the viewport when
+    // the original layout had the space. Continuous fit avoids a jump at
+    // the short-screen boundary, and never enlarges an already tight header.
+    let reserve = (SpMetrics::FIELD_ROW_HEIGHT + 24.0) * s;
+    let max_fit = ((content_pane.height() - reserve + chrome_top)
+        / (SpMetrics::HEADER_HEIGHT + SpMetrics::QAM_HEADER_HEIGHT))
+        .max(s);
+    let title_scale = desired_title.min(max_fit);
+    let local_top = (chrome::header_height(screen, title_scale) - chrome_top).max(0.0);
+    let header_top = content_pane.top() + local_top;
+    let header_bottom = (header_top + SpMetrics::QAM_HEADER_HEIGHT * title_scale)
+        .min(content_pane.bottom());
     let header_rect = Rect::from_min_max(
-        content_pane.min,
-        pos2(content_pane.right(), content_pane.top() + header_h),
+        pos2(content_pane.left(), header_top),
+        pos2(content_pane.right(), header_bottom),
     );
     let viewport = Rect::from_min_max(
         pos2(content_pane.left(), header_rect.bottom()),
@@ -480,7 +497,7 @@ mod tests {
             assert_eq!(qam.header_rect.x_range(), qam.viewport.x_range());
             close_px(qam.panel_rect.top(), chrome_top);
             close_px(qam.panel_rect.bottom(), chrome_bottom);
-            close_px(qam.header_rect.height(), SpMetrics::QAM_HEADER_HEIGHT * s);
+            assert_eq!(qam.header_rect.bottom(), qam.viewport.top());
         }
     }
 
@@ -524,6 +541,45 @@ mod tests {
         }
     }
 
+
+
+    #[test]
+    fn w18_qam_header_uses_native_inner_top_and_divider_without_moving_outer_chrome() {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = 1.495;
+        let bottom = full.bottom() - chrome::footer_height(full, s);
+        let launcher = Rect::from_min_max(full.min, pos2(full.right(), bottom));
+        for (screen, in_game) in [(launcher, false), (full, true)] {
+            let layout = compute_qam_layout(screen, s, 1.0, in_game);
+            close_px(layout.panel_rect.top(), 59.8);
+            close_px(layout.panel_rect.bottom(), bottom);
+            close_px(layout.rail_rect.top(), layout.panel_rect.top());
+            close_px(layout.header_rect.top(), 76.0);
+            close_px(layout.header_rect.bottom(), 197.6);
+            close_px(layout.viewport.top(), 197.6);
+            close_px(layout.content_pane.left(), 1350.0);
+        }
+    }
+
+    #[test]
+    fn w18_qam_wide_short_viewports_keep_the_available_first_row_space() {
+        for (w, h, s) in [(1920.0, 100.0, 1.495), (1920.0, 240.0, 1.495),
+            (1920.0, 350.0, 1.495), (3840.0, 300.0, 1.5), (220.0, 220.0, 2.0)]
+        {
+            let screen = Rect::from_min_size(pos2(13.0, 19.0), vec2(w, h));
+            let layout = compute_qam_layout(screen, s, 0.6, true);
+            let pane = layout.content_pane;
+            let original_header = (SpMetrics::QAM_HEADER_HEIGHT * s).min(pane.height());
+            let original_body = pane.height() - original_header;
+            let minimum = original_body.min((SpMetrics::FIELD_ROW_HEIGHT + 24.0) * s);
+            assert!(pane.contains_rect(layout.header_rect));
+            assert!(pane.contains_rect(layout.viewport));
+            assert!(layout.header_rect.height() >= original_header - 0.001);
+            assert!(layout.viewport.height() + 0.001 >= minimum);
+            assert_eq!(layout.viewport.top(), layout.header_rect.bottom());
+            assert_eq!(layout.divider_x, pane.left());
+        }
+    }
 
     #[test]
     fn w17_qam_native_stock_bands_fit_reference_positions_without_a_sixth_stock_tab() {

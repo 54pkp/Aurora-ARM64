@@ -305,10 +305,11 @@ fn paint_cover_state(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius) -> Im
     state
 }
 
-fn paint_cover_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, radius: CornerRadius) {
-    let tex = texture.size;
-    if !rect.is_positive() || !tex.x.is_finite() || !tex.y.is_finite() || tex.x <= 0.0 || tex.y <= 0.0 {
-        return;
+fn cover_texture_uv(rect: Rect, tex: Vec2) -> Option<Rect> {
+    if !rect.is_positive() || !rect.width().is_finite() || !rect.height().is_finite()
+        || !tex.x.is_finite() || !tex.y.is_finite() || tex.x <= 0.0 || tex.y <= 0.0
+    {
+        return None;
     }
     let (ta, ra) = (tex.x / tex.y, rect.width() / rect.height());
     let uv = if ta > ra {
@@ -318,24 +319,107 @@ fn paint_cover_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, r
         let h = ta / ra;
         Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
     };
-    egui::Image::from_texture(texture).uv(uv).corner_radius(radius).paint_at(ui, rect);
+    uv.is_positive().then_some(uv)
+}
+
+fn paint_cover_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, radius: CornerRadius) {
+    if let Some(uv) = cover_texture_uv(rect, texture.size) {
+        egui::Image::from_texture(texture).uv(uv).corner_radius(radius).paint_at(ui, rect);
+    }
+}
+
+/// The first available cover uses the same ordinary decoded texture in
+/// either rendering mode. Do not start a fallback while its primary loads.
+fn cover_texture_first(ui: &Ui, rect: Rect, urls: &[&str]) -> Option<egui::load::SizedTexture> {
+    for url in urls {
+        match load(ui, url, rect.size(), true) {
+            (_, Some(texture)) => return Some(texture),
+            (ImageState::Missing, _) => continue,
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Draw the first of `urls` that exists, covering `rect`. A later URL is only
 /// fetched once the earlier ones failed for good, not while they're still
 /// loading, so a fallback never competes with the image it stands in for.
 pub fn paint_cover_first(ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadius) -> bool {
-    for url in urls {
-        match load(ui, url, rect.size(), true) {
-            (_, Some(texture)) => {
-                paint_cover_texture(ui, rect, texture, radius);
-                return true;
-            }
-            (ImageState::Missing, _) => continue,
-            _ => return false,
-        }
+    let Some(texture) = cover_texture_first(ui, rect, urls) else { return false };
+    paint_cover_texture(ui, rect, texture, radius);
+    true
+}
+
+// Gaussian-like 3x3 taps. Weighted source-over uses w/sum_through_w
+// so each opaque sample contributes its normalized weight, not nine
+// near-transparent draws that change the backdrop's total opacity.
+fn cover_frost_taps(uv: Rect, rect: Rect, spread: f32) -> Option<[(Rect, u8); 9]> {
+    if !spread.is_finite() || spread <= 0.0 || !rect.is_positive() || !uv.is_positive()
+        || !rect.width().is_finite() || !rect.height().is_finite()
+        || !uv.width().is_finite() || !uv.height().is_finite()
+    {
+        return None;
     }
-    false
+    let spread = spread.min(rect.width().min(rect.height()) * 0.06);
+    if spread < 0.25 {
+        return None;
+    }
+    let step = uv.size() * vec2(spread / rect.width(), spread / rect.height());
+    let axis = [1_u16, 2, 1];
+    let mut total = 0_u16;
+    // Reuse the cover's center crop, allowing the default clamp-to-edge
+    // sampler to handle UVs just beyond its texture for the outer taps.
+    Some(std::array::from_fn(|i| {
+        let (x, y) = (i % 3, i / 3);
+        let weight = axis[x] * axis[y];
+        total += weight;
+        let shift = vec2((x as f32 - 1.0) * step.x, (y as f32 - 1.0) * step.y);
+        let alpha = ((255 * weight + total / 2) / total) as u8;
+        (uv.translate(shift), alpha)
+    }))
+}
+
+/// Soften an already selected cover for an occluded backdrop with a bounded
+/// tap kernel. This uses the same sized URI and texture ID as normal art, and
+/// neither loads blur variants nor allocates another texture.
+pub fn paint_soft_cover_first(ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadius, spread: f32) -> bool {
+    let Some(texture) = cover_texture_first(ui, rect, urls) else { return false };
+    let Some(uv) = cover_texture_uv(rect, texture.size) else { return true };
+    if let Some(taps) = cover_frost_taps(uv, rect, spread).filter(|_| ui.opacity() >= 0.99) {
+        for (sample, alpha) in taps {
+            egui::Image::from_texture(texture.clone()).uv(sample).corner_radius(radius)
+                .tint(Color32::from_white_alpha(alpha)).paint_at(ui, rect);
+        }
+    } else {
+        paint_cover_texture(ui, rect, texture, radius);
+    }
+    true
+}
+
+#[cfg(test)]
+mod cover_frost_tests {
+    use super::*;
+
+    #[test]
+    fn w18_cover_frost_kernel_is_bounded_and_normalized_on_the_same_crop() {
+        let rect = Rect::from_min_size(pos2(69.0, 281.0), vec2(255.0, 382.5));
+        let crop = cover_texture_uv(rect, vec2(400.0, 600.0)).unwrap();
+        let taps = cover_frost_taps(crop, rect, 9.0).unwrap();
+        assert_eq!(taps[4].0, crop);
+        assert_eq!(taps[0].1, 255);
+        let mut remaining = 1.0_f32;
+        for ((uv, alpha), expected) in taps.into_iter().zip([1.0, 2.0, 1.0, 2.0, 4.0, 2.0, 1.0, 2.0, 1.0]).rev() {
+            assert!((uv.width() - crop.width()).abs() < 1e-5 && (uv.height() - crop.height()).abs() < 1e-5);
+            let weight = f32::from(alpha) / 255.0;
+            assert!((weight * remaining - expected / 16.0).abs() < 0.005);
+            remaining *= 1.0 - weight;
+        }
+        assert_eq!(remaining, 0.0);
+        let clamped = cover_frost_taps(crop, rect, 10000.0).unwrap();
+        assert!((clamped[8].0.center().x - crop.center().x) <= 0.061);
+        assert!(cover_frost_taps(crop, rect, f32::NAN).is_none());
+        assert!(cover_frost_taps(crop, rect, 0.0).is_none());
+    }
 }
 
 /// Draw one cover with blur increasing toward the bottom. Return the sized

@@ -1899,12 +1899,13 @@ impl Panel {
         self.lifecycle = Lifecycle::Refreshing;
     }
 
-    pub(super) fn show(
+    pub(super) fn show<'rows>(
         &mut self,
-        rows: &mut DrawerRows<'_>,
+        rows: &mut DrawerRows<'rows>,
         bp: &BigPicture,
         f: &Frame<'_>,
         live: LiveContext<'_>,
+        after_battery: impl FnOnce(&mut DrawerRows<'rows>),
     ) {
         let now = Instant::now();
         let demo = f.app.demo;
@@ -1984,6 +1985,7 @@ impl Panel {
             i18n::language(),
         );
         let decky_text = format_decky_summary(view.decky);
+        render_performance_heading(rows, &view.battery, &battery_text, battery_eta_note.as_deref(), after_battery);
         let hud_level = rows
             .ui
             .ctx()
@@ -1991,20 +1993,6 @@ impl Panel {
             .unwrap_or(PerfOverlayLevel::Off);
         let pacing_text = format_frame_pacing_summary(hud_level, &view);
 
-        let battery_warn = view.battery.fault || view.battery.percent.is_some_and(|p| p <= 15);
-        let steam_hero = super::is_steam_skin(rows.ui.ctx());
-        if steam_hero {
-            render_battery_hero(rows, &view.battery, &battery_text);
-        } else {
-            qa_caption(rows, t!("Performance & Display"));
-            status_row(rows, "perf-battery", icons::LIGHTNING, t!("Battery"), &battery_text, battery_warn);
-        }
-        if let Some(eta_note) = battery_eta_note {
-            rows.note(&eta_note);
-        }
-        if steam_hero {
-            qa_caption(rows, t!("Performance & Display"));
-        }
         render_thermals(rows, &view.thermals);
         status_row(rows, "perf-display", icons::MONITOR, t!("Display mode"), &display_text, false);
         status_row(rows, "perf-compositor", icons::STACK, t!("Compositor"), compositor_text, false);
@@ -2041,6 +2029,93 @@ impl Panel {
 
         if let Some(delay) = self.next_repaint_delay(now, demo, isolated, rows.active) {
             rows.ui.ctx().request_repaint_after(delay);
+        }
+    }
+}
+
+fn render_performance_heading<'rows>(
+    rows: &mut DrawerRows<'rows>,
+    battery: &BatteryTelemetry,
+    battery_text: &str,
+    eta_note: Option<&str>,
+    after_battery: impl FnOnce(&mut DrawerRows<'rows>),
+) {
+    let steam_hero = super::is_steam_skin(rows.ui.ctx());
+    let battery_warn = battery.fault || battery.percent.is_some_and(|p| p <= 15);
+    if steam_hero {
+        render_battery_hero(rows, battery, battery_text);
+    } else {
+        qa_caption(rows, t!("Performance & Display"));
+        status_row(rows, "perf-battery", icons::LIGHTNING, t!("Battery"), battery_text, battery_warn);
+    }
+    if let Some(note) = eta_note {
+        rows.note(note);
+    }
+    if steam_hero {
+        // Keep the launcher/game profile controls in the first screen,
+        // without deleting any read-only diagnostics or polling twice.
+        after_battery(rows);
+        qa_caption(rows, t!("Performance & Display"));
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
+    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use egui::{Id, Rangef, Rect};
+
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let viewport = Rect::from_min_max(pos2(1350.0, 197.6), pos2(1920.0, 1020.2));
+    let battery = BatteryTelemetry { percent: Some(100), state: ChargeState::Full, ..Default::default() };
+    let thermal = ThermalTelemetry { cpu_tenths_c: Some(483), gpu_tenths_c: Some(524) };
+    let labels = [t!("Off"), "1", "2", "3", "4"];
+    let title = t!("Performance overlay level");
+    for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+        let mut focus = Focus::default();
+        let theme = ui::Theme::daylight();
+        let mut profile_calls = 0;
+        let mut draws = 0;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                draws += 1;
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: viewport,
+                    span: Rangef::new(1380.4, 1889.6), y: 224.51, s: 1.495, active: true,
+                    place: Place::Page, open_style: true,
+                };
+                render_performance_heading(&mut rows, &battery, "100%", None, |rows| {
+                    profile_calls += 1;
+                    let _ = super::qa_notch_slider(
+                        rows, super::Step { item: None, delta: 0 }, "perf-profile-overlay", icons::EYE,
+                        title, "2", 5, 2, Some(&labels),
+                    );
+                });
+                render_thermals(&mut rows, &thermal);
+            },
+        );
+        out.textures_delta.clear();
+        let y = |name: &str| ctx.read_response(qa_id(name)).map(|r| r.interact_rect.top());
+        let battery_y = y("perf-battery").expect("existing battery focus ID");
+        let thermal_y = y("perf-thermals").expect("retained telemetry focus ID");
+        assert!(battery_y < thermal_y);
+
+        if skin == ActiveSkin::SteamGameMode {
+            assert_eq!(profile_calls, draws, "real profile callback appears once per pass");
+            let hud_y = y("perf-profile-overlay").expect("existing steppable overlay focus ID");
+            assert!(battery_y < hud_y && hud_y < thermal_y);
+            assert!((hud_y - (224.51 + 76.0 * 1.495)).abs() < 0.01);
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
+                if text.galley.text() == title)));
+        } else {
+            assert_eq!(profile_calls, 0, "legacy profile is still rendered later by the host");
+            assert!(y("perf-profile-overlay").is_none());
         }
     }
 }

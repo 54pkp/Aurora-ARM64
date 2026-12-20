@@ -550,6 +550,22 @@ pub(super) fn sp_capsule_card_with_placeholder(
     scale: f32,
     placeholder: impl FnOnce(&Painter, Rect),
 ) -> Rect {
+    sp_capsule_card_with_art_spread(ui, rect, urls, hit, style, scale, 0.0, placeholder)
+}
+
+/// Draw existing poster artwork with optional modest softening for a modal's
+/// background. All ordinary capsule callers retain the exact sharp path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sp_capsule_card_with_art_spread(
+    ui: &Ui,
+    rect: Rect,
+    urls: &[&str],
+    hit: &Hit,
+    style: SpCapsuleStyle,
+    scale: f32,
+    spread: f32,
+    placeholder: impl FnOnce(&Painter, Rect),
+) -> Rect {
     if !rect_is_finite(rect) {
         return sanitize_rect(rect);
     }
@@ -590,7 +606,11 @@ pub(super) fn sp_capsule_card_with_placeholder(
     p.add(drop.as_shape(shown, cr));
 
     // 3. Capsule artwork or its gradient placeholder, never both.
-    let loaded = !urls.is_empty() && w::paint_cover_first(ui, shown, urls, cr);
+    let loaded = !urls.is_empty() && if spread > 0.0 {
+        w::paint_soft_cover_first(ui, shown, urls, cr, spread)
+    } else {
+        w::paint_cover_first(ui, shown, urls, cr)
+    };
     if !loaded {
         p.rect_filled(shown, cr, SpPalette::GREYNEUTRAL_6);
         w::gradient(p, shown, SpPalette::GREYNEUTRAL_6, SpPalette::GREYNEUTRAL_3, false);

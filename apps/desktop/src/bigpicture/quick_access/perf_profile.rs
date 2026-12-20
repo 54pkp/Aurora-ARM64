@@ -846,10 +846,12 @@ impl Panel {
             self.ensure_conflict_probe(isolated, f, rows.ui.ctx().clone());
         }
 
-        qa_caption(rows, t!("Performance profile"));
-
+        let steam_skin = super::is_steam_skin(rows.ui.ctx());
+        let overlay_first = steam_home_overlay_first(steam_skin, f.app.demo, active_app);
         let scope = self.store.active_scope(active_app);
-        scope_row(rows, scope, &f.app.state);
+        if !overlay_first {
+            profile_heading(rows, scope, active_app.is_none(), &f.app.state);
+        }
 
         let mut changed = false;
 
@@ -869,13 +871,10 @@ impl Panel {
             ) {
                 changed |= self.store.set_per_game_enabled(app_id, next);
             }
-        } else {
-            rows.note(t!("Launch a game to enable a per-game profile. Changes here apply to the global profile."));
         }
 
         // Steam's five visual stops are the same live profile values.
         // Resolve the scope after the per-game toggle, just like the other rows.
-        let steam_skin = super::is_steam_skin(rows.ui.ctx());
         if steam_skin {
             let overlay = self.store.active_profile(active_app).overlay_level;
             let labels = [t!("Off"), "1", "2", "3", "4"];
@@ -886,6 +885,11 @@ impl Panel {
             {
                 changed |= self.store.update_active(active_app, |p| p.overlay_level = next);
             }
+        }
+        if overlay_first {
+            // No game can change the scope in this layout. Keep the global
+            // explanation, but do not place it ahead of the primary control.
+            profile_heading(rows, scope, true, &f.app.state);
         }
         let profile = self.store.active_profile(active_app);
         let displayed_armada = profile
@@ -1113,6 +1117,28 @@ impl Panel {
         }
         rows.separator();
     }
+}
+
+fn steam_home_overlay_first(steam_skin: bool, demo: bool, active_app: Option<AppId>) -> bool {
+    steam_skin && !demo && active_app.is_none()
+}
+
+fn profile_heading(rows: &mut DrawerRows<'_>, scope: ProfileScope, no_game: bool, state: &client::State) {
+    qa_caption(rows, t!("Performance profile"));
+    scope_row(rows, scope, state);
+    if no_game {
+        rows.note(t!("Launch a game to enable a per-game profile. Changes here apply to the global profile."));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w19_global_steam_performance_overlay_moves_above_profile_intro_only_without_an_active_app() {
+    assert!(steam_home_overlay_first(true, false, None));
+    assert!(!steam_home_overlay_first(true, false, Some(70)));
+    assert!(!steam_home_overlay_first(true, true, None));
+    assert!(!steam_home_overlay_first(false, false, None));
+    assert!(!steam_home_overlay_first(false, false, Some(70)));
 }
 
 fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::State) {

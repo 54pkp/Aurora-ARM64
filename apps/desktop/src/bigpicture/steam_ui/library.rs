@@ -1,11 +1,10 @@
 //! 1:1 SteamOS Game Mode Library (`sp.js` `mod 62645` / `mod 19390` / `mod 39287` / `@ 10834874`).
 //!
 //! Empirical Odin 3 / Steam Deck specifications enforced here:
-//! - Radial `#060a0e -> #0e141b` viewport backdrop from top-left UV `(0.0, 0.0)`
-//!   (`primitives::sp_radial_backdrop`; flat `#060a0e` in high-contrast mode).
+//! - Library backplate: darker category band, soft seam, and a diagonal navy
+//!   gallery gradient (flat `#060a0e` in high-contrast mode).
 //! - `58px` top category tab bar (`SpMetrics::LIBRARY_TAB_BAR_HEIGHT`) centered via
-//!   `primitives::sp_tab_bar` flanked by vector `[LB]` / `[RB]` badges, with scrolled
-//!   `rgba(0, 0, 0, 0.5)` backdrop + bottom drop shadow when `scroll_y > 4px`.
+//!   `primitives::sp_library_tab_bar` and flanked by input-family badges.
 //!   Exact official order: `GreatOnDeck`, `AllGames`, `Installed`, `Favorites`,
 //!   `RemotePlay` (read-only notice, zero dead streaming buttons), `Collections`
 //!   (2×2 collage grid, zero VDF mutation), `NonSteam`, `Soundtracks`.
@@ -559,26 +558,7 @@ fn draw_inner(
     let high_contrast = is_high_contrast_ctx(ui.ctx());
     let scroll_y = (view.top() - top).max(0.0);
 
-    // Keep global Top Bar opaque-translucent over the Library radial backdrop.
     bp.set_header_bg_opacity(DEFAULT_HEADER_BG_OPACITY);
-
-    // 1. Verbatim `mod 19390 .GamepadLibrary` radial `#060a0e -> #0e141b` backdrop
-    //    starting from top-left UV `(0.0, 0.0)`, extending seamlessly behind `40px` Top Bar.
-    let header_h = chrome::header_height(view, s);
-    let full_top = top - header_h;
-    let backdrop_h = (view.height() + scroll_y + header_h + 120.0 * s).max(760.0 * s);
-    let backdrop_rect = Rect::from_min_size(
-        pos2(view.left(), full_top),
-        vec2(view.width(), backdrop_h),
-    );
-    primitives::sp_radial_backdrop(
-        ui.painter(),
-        backdrop_rect,
-        SpPalette::GREYNEUTRAL_1,
-        SpPalette::GREYNEUTRAL_2,
-        (0.0, 0.0),
-        high_contrast,
-    );
 
     let visible_tabs = model.counts.visible_tabs(model.active_tab);
     let active_tab_idx = visible_tabs
@@ -621,7 +601,8 @@ fn draw_inner(
     // 3. `58px` Top Category Tab Bar flanked by `[LB]` / `[RB]` (`mod 62645`).
     let tab_bar_h = (SpMetrics::LIBRARY_TAB_BAR_HEIGHT * s).max(paint::MIN_HIT_TARGET_PX);
     let tab_bar_full = Rect::from_min_size(pos2(view.left(), top), vec2(view.width(), tab_bar_h));
-    if scroll_y > 4.0 * s {
+    paint_library_backplate(ui.painter(), view, tab_bar_full, high_contrast, s);
+    if high_contrast && scroll_y > 4.0 * s {
         let p = ui.painter();
         let drop = Shadow {
             offset: [0, (4.0 * s).clamp(0.0, 127.0) as i8],
@@ -675,7 +656,7 @@ fn draw_inner(
     let sort = effective_sort(model.sort_mode);
     if recent_group {
         // Same-machine Steam's recent sort uses a leading group label.
-        paint_recent_section_header(ui.painter(), filter_header_rect, s);
+        paint_recent_section_header(ui.painter(), filter_header_rect, high_contrast, s);
     } else if !ordinary_game_gallery(model.active_tab) || model.active_filter_count != 0 || sort != LibrarySortMode::Title {
         let status_text = format_filter_header_status(sort, model.active_filter_count);
         paint_filter_header(ui.painter(), filter_header_rect, &status_text, model.active_filter_count > 0, s);
@@ -789,6 +770,75 @@ fn draw_inner(
     (total_height, action)
 }
 
+// The Steam category strip stays darker through the tab bar's trailing gutter
+// (o-33, o-34, o-36). Its short feather follows the tabs when the page scrolls;
+// the underlying gallery color is anchored to the viewport, not the library size.
+fn paint_library_backplate(p: &Painter, view: Rect, tabs: Rect, high_contrast: bool, scale: f32) {
+    if !primitives::rect_is_finite(view) || !primitives::rect_is_finite(tabs) {
+        return;
+    }
+    let s = primitives::sanitize_scale(scale);
+    let bounds = Rect::from_min_max(
+        pos2(view.left(), view.top() - chrome::header_height(view, s)),
+        view.right_bottom(),
+    );
+    let clip = bounds.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let p = p.with_clip_rect(clip);
+    if high_contrast {
+        p.rect_filled(bounds, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_1);
+        return;
+    }
+
+    // Keep the body mesh independent of the dark overlay: tessellating both
+    // into one mesh makes the gallery's interpolated colors drift as the
+    // tab-edge vertices move, especially visible in a short window.
+    let upper = [SpPalette::GREYNEUTRAL_1, Color32::from_rgb(11, 16, 22)];
+    let lower = [Color32::from_rgb(13, 19, 25), SpPalette::GREYNEUTRAL_2];
+    let mut gallery = egui::Mesh::default();
+    add_backplate_mesh_row(&mut gallery, bounds, bounds.top(), upper);
+    if view.top() > bounds.top() {
+        add_backplate_mesh_row(&mut gallery, bounds, view.top(), upper);
+    }
+    add_backplate_mesh_row(&mut gallery, bounds, bounds.bottom(), lower);
+    p.add(gallery);
+
+    let seam = tabs.bottom() + 5.0 * s;
+    let feather = (12.0 * s).min(view.height() * 0.25);
+    if feather <= 0.0 || seam + feather <= bounds.top() {
+        return;
+    }
+    let stop = |y: f32| y.clamp(bounds.top(), bounds.bottom());
+    let stops = [bounds.top(), stop(seam), stop(seam + 0.5 * feather), stop(seam + feather)];
+    let mut tab_band = egui::Mesh::default();
+    for (index, y) in stops.into_iter().enumerate() {
+        if index > 0 && y == stops[index - 1] {
+            continue;
+        }
+        let remaining = 1.0 - ((y - seam) / feather).clamp(0.0, 1.0);
+        let alpha = (255.0 * remaining * remaining).round() as u8;
+        add_backplate_mesh_row(&mut tab_band, bounds, y, [
+            Color32::from_rgba_unmultiplied(3, 5, 7, alpha),
+            Color32::from_rgba_unmultiplied(5, 8, 11, alpha),
+        ]);
+    }
+    if !tab_band.indices.is_empty() {
+        p.add(tab_band);
+    }
+}
+
+fn add_backplate_mesh_row(mesh: &mut egui::Mesh, bounds: Rect, y: f32, ink: [Color32; 2]) {
+    let index = mesh.vertices.len() as u32;
+    mesh.colored_vertex(pos2(bounds.left(), y), ink[0]);
+    mesh.colored_vertex(pos2(bounds.right(), y), ink[1]);
+    if index >= 2 {
+        mesh.add_triangle(index - 2, index - 1, index + 1);
+        mesh.add_triangle(index - 2, index + 1, index);
+    }
+}
+
 // ---------- Filter Header & Inline Search ----------
 
 fn ordinary_game_gallery(tab: LibraryTab) -> bool {
@@ -811,7 +861,7 @@ fn recent_gallery_padding(view: Rect, s: f32, show_group: bool) -> (f32, f32) {
     (12.0 * room, 6.0 * room)
 }
 
-fn paint_recent_section_header(p: &Painter, rect: Rect, s: f32) {
+fn paint_recent_section_header(p: &Painter, rect: Rect, high_contrast: bool, s: f32) {
     if !primitives::rect_is_finite(rect) {
         return;
     }
@@ -822,8 +872,22 @@ fn paint_recent_section_header(p: &Painter, rect: Rect, s: f32) {
     let start = rect.left() + text.size().x + 12.0 * s;
     p.galley(pos2(rect.left(), cy - text.size().y * 0.5), text, color);
     if start < rect.right() {
-        p.line_segment([pos2(start, cy), pos2(rect.right(), cy)],
-            Stroke::new((1.0 * s).max(1.0), SpPalette::FILTER_LINE));
+        let thickness = s.max(1.0);
+        if high_contrast {
+            p.line_segment([pos2(start, cy), pos2(rect.right(), cy)],
+                Stroke::new(thickness, SpPalette::FILTER_LINE));
+        } else {
+            // The Recent group rule fades into the open gallery, unlike a
+            // hard divider across the row. Keep the label and its spacing.
+            let rule = Rect::from_min_max(
+                pos2(start, cy - 0.5 * thickness),
+                pos2(rect.right(), cy + 0.5 * thickness),
+            );
+            primitives::sp_horizontal_gradient(
+                &p, rule, CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(187, 159, 165, 32), Color32::TRANSPARENT,
+            );
+        }
     }
 }
 
@@ -1125,6 +1189,30 @@ fn recover_repacked_game_focus(
     revealing
 }
 
+// The modal does not need a full frame readback or extra textures: give
+// visible poster covers a small texture-reuse budget while it is open.
+const MAX_SORT_SOFT_POSTERS: usize = 16;
+
+struct SortBackdropSoftening {
+    remaining: usize,
+    spread: f32,
+}
+
+impl SortBackdropSoftening {
+    fn new(open: bool, may_soften: bool, s: f32) -> Self {
+        let remaining = if open && may_soften { MAX_SORT_SOFT_POSTERS } else { 0 };
+        Self { remaining, spread: 5.0 * primitives::sanitize_scale(s) }
+    }
+
+    fn for_card(&mut self, art: Rect, clip: Rect) -> f32 {
+        if self.remaining == 0 || !art.intersect(clip).is_positive() {
+            return 0.0;
+        }
+        self.remaining -= 1;
+        self.spread
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_capsule_grid(
     bp: &mut BigPicture,
@@ -1221,6 +1309,11 @@ fn draw_capsule_grid(
         bp.focus.moved = true;
     }
 
+    let mut backdrop = SortBackdropSoftening::new(
+        bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu),
+        !is_high_contrast_ctx(ui.ctx()) && ui.opacity() >= 0.99,
+        s,
+    );
     // Pass 1: Paint ALL unfocused `2:3` capsules first.
     let mut focused_entry: Option<usize> = None;
     for (entry_idx, &(item_idx, rect, ref hit)) in visible_cells.iter().enumerate() {
@@ -1229,11 +1322,13 @@ fn draw_capsule_grid(
             continue;
         }
         let item = &model.games[item_idx];
+        let spread = backdrop.for_card(rect, clip);
         let shown = paint_game_capsule(
             ui,
             rect,
             item,
             hit,
+            spread,
             SpCapsuleStyle {
                 glow_alpha: 0.0,
                 sheen_e: 0.0,
@@ -1241,9 +1336,13 @@ fn draw_capsule_grid(
             },
             s,
         );
-        paint_capsule_vector_badges(ui.painter(), shown, item, s);
-        if let Some(unix) = timestamp(item_idx) {
-            paint_recent_date_strip(ui.painter(), shown, date_h, unix, today, false, s);
+        // Tiny status marks shouldn't punch sharp holes through the soft art
+        // underneath the chooser. Restore them in the next ordinary frame.
+        if spread == 0.0 {
+            paint_capsule_vector_badges(ui.painter(), shown, item, s);
+            if let Some(unix) = timestamp(item_idx) {
+                paint_recent_date_strip(ui.painter(), shown, date_h, unix, today, false, s);
+            }
         }
     }
 
@@ -1256,25 +1355,32 @@ fn draw_capsule_grid(
         } else {
             ((input.now - bp.focus.changed_at) as f32 / 0.55).clamp(0.0, 1.0)
         };
+        let spread = backdrop.for_card(rect, clip);
         let shown = paint_game_capsule(
             ui,
             rect,
             item,
             hit,
+            spread,
             SpCapsuleStyle {
-                glow_alpha: 0.35,
-                sheen_e,
+                glow_alpha: if spread > 0.0 { 0.0 } else { 0.35 },
+                sheen_e: if spread > 0.0 { 1.0 } else { sheen_e },
                 ring_sample: None,
             },
             s,
         );
-        paint_capsule_vector_badges(ui.painter(), shown, item, s);
-        if let Some(unix) = timestamp(item_idx) {
-            let focus_date_h = date_h * (shown.width() / card_size.x);
-            paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s);
+        if spread == 0.0 {
+            paint_capsule_vector_badges(ui.painter(), shown, item, s);
+            if let Some(unix) = timestamp(item_idx) {
+                let focus_date_h = date_h * (shown.width() / card_size.x);
+                paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s);
+            }
+            // Keep the focus outline around the actual artwork, not around the date.
+            bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+        } else {
+            // The still-focused grid item is obscured, not reassigned.
+            bp.focus.hide_ring();
         }
-        // Keep the focus outline around the actual artwork, not around the date.
-        bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
         bp.bg_want = Some(item.app_id);
     }
 
@@ -1412,14 +1518,17 @@ fn paint_game_capsule(
     rect: Rect,
     item: &LibraryCapsuleItem,
     hit: &Hit,
+    spread: f32,
     style: SpCapsuleStyle,
     s: f32,
 ) -> Rect {
     let cap_u = art::capsule(item.app_id);
     let header_u = art::header(item.app_id);
     let urls = [cap_u.as_str(), header_u.as_str()];
-    primitives::sp_capsule_card_with_placeholder(ui, rect, &urls, hit, style, s, |p, shown| {
-        paint_missing_game_title(p, shown, &item.title, s);
+    primitives::sp_capsule_card_with_art_spread(ui, rect, &urls, hit, style, s, spread, |p, shown| {
+        if spread == 0.0 {
+            paint_missing_game_title(p, shown, &item.title, s);
+        }
     })
 }
 
@@ -2326,7 +2435,8 @@ fn draw_sort_menu(
     }
     let content_height = row_h * SORT_MENU_ENTRIES.len() as f32;
     // The o-35 backdrop's channel intensities are roughly 15% of the prior
-    // frame away from edges. Add black under the shell; do not fake Steam's blur.
+    // frame away from edges. Add black under the shell. The gallery softens
+    // its existing cover textures separately; there is no full-frame readback.
     ui.painter().with_clip_rect(bounds).rect_filled(bounds, CornerRadius::ZERO,
         Color32::from_black_alpha(191));
     let shell = primitives::sp_modal_shell(ui, bounds, card, 1.0, None, s);
@@ -2723,6 +2833,170 @@ mod tests {
     }
 
 
+    fn backplate_frame(view: Rect, tab_top: f32, scale: f32, high_contrast: bool, clip: Rect) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        let tab = Rect::from_min_size(pos2(view.left(), tab_top), vec2(view.width(),
+            (SpMetrics::LIBRARY_TAB_BAR_HEIGHT * scale).max(paint::MIN_HIT_TARGET_PX)));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            paint_library_backplate(&ui.painter().with_clip_rect(clip), view, tab, high_contrast, scale);
+        });
+        out.textures_delta.clear();
+        out.shapes
+    }
+
+    fn backplate_rgb_at(shapes: &[egui::epaint::ClippedShape], point: Pos2) -> [i32; 3] {
+        let mut value: Option<[f32; 3]> = None;
+        let cross = |x: egui::Vec2, y: egui::Vec2| x.x * y.y - x.y * y.x;
+        for clipped in shapes {
+            if !clipped.clip_rect.contains(point) {
+                continue;
+            }
+            match &clipped.shape {
+                Shape::Rect(r) if r.rect.contains(point) => {
+                    value = Some([r.fill.r().into(), r.fill.g().into(), r.fill.b().into()]);
+                }
+                Shape::Mesh(m) => {
+                    for i in m.indices.chunks_exact(3) {
+                        let vs = [m.vertices[i[0] as usize], m.vertices[i[1] as usize], m.vertices[i[2] as usize]];
+                        let (p, q) = (vs[1].pos - vs[0].pos, vs[2].pos - vs[0].pos);
+                        let d = cross(p, q);
+                        if d.abs() < 0.001 {
+                            continue;
+                        }
+                        let (u, v) = (cross(point - vs[0].pos, q) / d, cross(p, point - vs[0].pos) / d);
+                        let coefficients = [1.0 - u - v, u, v];
+                        if coefficients.into_iter().all(|weight| weight >= -0.0001) {
+                            let rgba: [f32; 4] = std::array::from_fn(|c| (0..3)
+                                .map(|k| coefficients[k] * vs[k].color.to_array()[c] as f32)
+                                .sum());
+                            let dst = value.unwrap_or([0.0; 3]);
+                            value = Some(std::array::from_fn(|c| rgba[c] + dst[c] * (1.0 - rgba[3] / 255.0)));
+                            break; // Sample each mesh once, including points on a shared edge.
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        value.expect("backplate must cover the measured viewport sample").map(|c| c.round() as i32)
+    }
+
+    #[test]
+    fn w19_library_backplate_matches_official_neutral_gutters() {
+        let screen = Rect::from_min_max(Pos2::ZERO, pos2(1920.0, 1008.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), screen.max);
+        let shapes = backplate_frame(view, view.top(), 1.8, false, screen);
+        // Account- and focus-independent background sampled from o-33/34/36,
+        // never a gallery overlay acceptance or a claim about real poster colors.
+        let sample = [
+            (8.0, 184.0, [3, 5, 7]), (1900.0, 184.0, [5, 8, 11]),
+            (8.0, 196.0, [6, 9, 14]), (1900.0, 196.0, [9, 13, 18]),
+            (8.0, 208.0, [7, 11, 16]), (1900.0, 208.0, [11, 16, 22]),
+            (8.0, 705.0, [11, 16, 22]), (1900.0, 705.0, [13, 19, 26]),
+        ];
+        let mut abs_error = 0;
+        let mut peak = 0;
+        for (x, y, expected) in sample {
+            let actual = backplate_rgb_at(&shapes, pos2(x, y));
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                let diff = (actual - expected).abs();
+                peak = peak.max(diff);
+                abs_error += diff;
+            }
+        }
+        eprintln!("official neutral gutters: 8 positions / 24 RGB deltas; absolute sum {abs_error}, peak {peak}");
+        assert!(peak <= 2 && abs_error <= 24);
+    }
+
+    #[test]
+    fn w19_library_backplate_scrolls_only_the_seam_and_keeps_accessible_fallback() {
+        let clip = Rect::from_min_max(pos2(12.0, 0.0), pos2(629.0, 310.0));
+        let view = Rect::from_min_max(pos2(0.0, 52.0), pos2(640.0, 305.0));
+        let pinned = backplate_frame(view, view.top(), 1.3, false, clip);
+        let hidden = backplate_frame(view, view.top() - 500.0, 1.3, false, clip);
+        let p = pos2(617.0, view.top() + 18.0);
+        assert!(backplate_rgb_at(&pinned, p)[1] < backplate_rgb_at(&hidden, p)[1]);
+        let p = pos2(617.0, view.bottom() - 30.0);
+        assert_eq!(backplate_rgb_at(&pinned, p), backplate_rgb_at(&hidden, p));
+        let accessible = backplate_frame(view, view.top(), 1.3, true, clip);
+        for p in [pos2(24.0, 60.0), pos2(615.0, 300.0)] {
+            assert_eq!(backplate_rgb_at(&accessible, p), [6, 10, 14]);
+        }
+        assert!(accessible.iter().all(|s| clip.contains_rect(s.clip_rect)));
+    }
+
+    #[test]
+    fn w19_recent_group_rule_fades_without_losing_label_or_high_contrast_rule() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let title = Rect::from_min_size(pos2(18.0, 110.0), vec2(604.0, 28.0));
+        let frame = |high_contrast| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| paint_recent_section_header(ui.painter(), title, high_contrast, 1.3));
+            out.textures_delta.clear();
+            out
+        };
+        let (normal, accessible) = (frame(false), frame(true));
+        let label = |out: &egui::FullOutput| flatten_clipped_shapes(&out.shapes).iter().find_map(|s|
+            if let Shape::Text(t) = s { (t.galley.text() == t!("Recent")).then_some(t.pos) } else { None }
+        ).expect("Recent label");
+        assert_eq!(label(&normal), label(&accessible));
+        let normal = flatten_clipped_shapes(&normal.shapes);
+        let gradient = normal.iter().find_map(|s| if let Shape::Mesh(m) = s { Some(m) } else { None })
+            .expect("normal rule has fading quad");
+        assert!(gradient.vertices[0].color.a() > 0);
+        assert_eq!(gradient.vertices[1].color.a(), 0);
+        assert!(flatten_clipped_shapes(&accessible.shapes).iter().any(|s| matches!(s, Shape::LineSegment { .. })));
+    }
+
+    #[test]
+    fn w19_library_backplate_does_not_steal_recent_card_click_in_either_contrast() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::AllGames);
+        let now = 1_797_739_200;
+        model.sort_mode = LibrarySortMode::Recent;
+        model.games[0].last_played_unix = Some(now - 86_400);
+        let item = &model.games[0];
+        let mut first_geometry = None;
+        for high_contrast in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
+            let mut bp = BigPicture::default();
+            let frame = |bp: &mut BigPicture, events| {
+                let mut result = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                    child.set_clip_rect(view);
+                    bp.focus.begin(&child, None, false);
+                    let mut input = base_draw_input(view, &theme);
+                    input.scale = 1.8;
+                    input.wall_unix = Some(now);
+                    let (height, action) = draw_inner(bp, &child, input, &model);
+                    let target = ctx.read_response(item.focus_id).expect("card focus response").interact_rect;
+                    result = Some((height, action, target));
+                });
+                out.textures_delta.clear();
+                result.expect("one Library frame")
+            };
+            let (height, action, target) = frame(&mut bp, vec![]);
+            assert_eq!(action, None);
+            assert!((target.top() - 281.0).abs() < 1.0);
+            if let Some(geometry) = first_geometry {
+                assert_eq!((target, height), geometry);
+            }
+            first_geometry = Some((target, height));
+            let point = pos2(target.center().x, target.bottom() - 15.0);
+            let click = |pressed| egui::Event::PointerButton {
+                pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut bp, vec![egui::Event::PointerMoved(point)]);
+            assert_eq!(frame(&mut bp, vec![click(true)]).1, None);
+            assert_eq!(frame(&mut bp, vec![click(false)]).1, Some(LibraryAction::OpenGame(item.app_id)));
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum FixtureArt { Ready, Missing, PendingThenReady }
 
@@ -2777,6 +3051,94 @@ mod tests {
     }
 
     #[test]
+    fn w18_sort_backdrop_softens_same_poster_texture_and_restores_the_opening_card() {
+        use std::sync::{Arc, Mutex};
+        use egui::load::{TextureLoadResult, TextureLoader, TexturePoll, SizeHint, LoadError, SizedTexture};
+        struct SortedCoverFixture {
+            cover: String,
+            texture: SizedTexture,
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+        impl TextureLoader for SortedCoverFixture {
+            fn id(&self) -> &str { "w18-sort-backdrop-cover" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.calls.lock().unwrap().push(uri.to_owned());
+                if w::parse_sized(uri).is_some_and(|(url, _, _, _)| url == self.cover) {
+                    Ok(TexturePoll::Ready { texture: self.texture.clone() })
+                } else {
+                    Err(LoadError::NotSupported)
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1280.0, 741.0));
+        let theme = Theme::default();
+        let (mut model, _, _) = multirow_fixture(view);
+        model.games.truncate(1);
+        let game = &model.games[0];
+        let texture = ctx.load_texture("w18 anonymous poster", egui::ColorImage::filled([4, 6], Color32::WHITE), egui::TextureOptions::LINEAR);
+        let calls: Arc<Mutex<Vec<String>>> = Default::default();
+        ctx.add_texture_loader(Arc::new(SortedCoverFixture {
+            cover: art::capsule(game.app_id),
+            texture: SizedTexture::from_handle(&texture),
+            calls: calls.clone(),
+        }));
+
+        let m = compute_library_grid_metrics(view, 1.0);
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(game.focus_id);
+        let frame = |bp: &mut BigPicture, overlay: Option<LibraryFilterDrawerState>| {
+            bp.library_filter_drawer = overlay;
+            let mut clicked = None;
+            let mut region = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                child.set_clip_rect(view);
+                bp.focus.begin(&child, None, false);
+                let (_, action) = draw_capsule_grid(bp, &child, m.gutter, 180.0, view.width() - 2.0 * m.gutter,
+                    view, &base_draw_input(view, &theme), &m, &model, 1.0);
+                clicked = action;
+                region = child.ctx().read_response(game.focus_id).map(|r| r.interact_rect);
+            });
+            out.textures_delta.clear();
+            assert!(clicked.is_none());
+            assert_eq!(bp.focus.current, Some(game.focus_id));
+            let painted = flatten_clipped_shapes(&out.shapes).iter()
+                .filter(|shape| shape.texture_id() == texture.id()).count();
+            (painted, region.expect("one unchanged registered tile"))
+        };
+
+        let (normal, rect) = frame(&mut bp, None);
+        let (sorted, under_sort) = frame(&mut bp, Some(LibraryFilterDrawerState::sort_menu(0.0)));
+        let (filtered, under_filter) = frame(&mut bp, Some(LibraryFilterDrawerState::new(0.0)));
+        let (restored, after) = frame(&mut bp, None);
+        assert_eq!((normal, sorted, filtered, restored), (1, 9, 1, 1));
+        assert_eq!((under_sort, under_filter, after), (rect, rect, rect));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 4, "never request a separate decode or one texture per tap");
+        assert!(calls.iter().all(|u| u == &calls[0] && !u.ends_with(w::BLUR_SUFFIX)));
+    }
+
+    #[test]
+    fn w18_sort_backdrop_budget_ignores_offscreen_and_high_contrast_art() {
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let card = Rect::from_min_size(pos2(30.0, 120.0), vec2(120.0, 180.0));
+        let mut bg = SortBackdropSoftening::new(true, true, 1.8);
+        assert_eq!(bg.for_card(card.translate(vec2(640.0, 0.0)), clip), 0.0);
+        for _ in 0..MAX_SORT_SOFT_POSTERS {
+            assert!((bg.for_card(card, clip) - 9.0).abs() < 0.01);
+        }
+        assert_eq!(bg.for_card(card, clip), 0.0);
+        assert_eq!(SortBackdropSoftening::new(true, false, 1.8).for_card(card, clip), 0.0);
+        assert_eq!(SortBackdropSoftening::new(false, true, 1.8).for_card(card, clip), 0.0);
+    }
+
+    #[test]
     fn steam_library_missing_cover_names_disappear_when_art_paints_and_second_card_refocuses() {
         use super::super::super::{Page, Tab};
         use std::sync::atomic::Ordering;
@@ -2797,7 +3159,8 @@ mod tests {
                 app_id, focus_id: Id::unique(("bp-lib", app_id)),
                 title: titles.get(idx).map_or_else(|| long_title.clone(), |title| (*title).to_owned()),
                 installed: false, update_pending: false, running: false, soundtrack: false,
-                last_played_unix: None,                deck_badge: CapsuleDeckBadge::None,
+                last_played_unix: None,
+                deck_badge: CapsuleDeckBadge::None,
             }
         }).collect();
         let (texture, waiting) = install_fixture_covers(&ctx, &[
@@ -2881,7 +3244,8 @@ mod tests {
                 app_id, focus_id: Id::unique(("bp-lib", app_id)),
                 title: format!("Anonymous multirow game {idx}"),
                 installed: false, update_pending: false, running: false, soundtrack: false,
-                last_played_unix: None,                deck_badge: CapsuleDeckBadge::None,
+                last_played_unix: None,
+                deck_badge: CapsuleDeckBadge::None,
             }
         }).collect();
         model.counts.all_games = model.games.len();
@@ -3150,7 +3514,8 @@ mod tests {
                 update_pending: false,
                 running: true,
                 soundtrack: false,
-                last_played_unix: None,                deck_badge: CapsuleDeckBadge::Verified,
+                last_played_unix: None,
+                deck_badge: CapsuleDeckBadge::Verified,
             },
             LibraryCapsuleItem {
                 app_id: 1145360,
@@ -3160,7 +3525,8 @@ mod tests {
                 update_pending: true,
                 running: false,
                 soundtrack: false,
-                last_played_unix: None,                deck_badge: CapsuleDeckBadge::Playable,
+                last_played_unix: None,
+                deck_badge: CapsuleDeckBadge::Playable,
             },
             LibraryCapsuleItem {
                 app_id: 367520,
@@ -3170,7 +3536,8 @@ mod tests {
                 update_pending: false,
                 running: false,
                 soundtrack: false,
-                last_played_unix: None,                deck_badge: CapsuleDeckBadge::Unsupported,
+                last_played_unix: None,
+                deck_badge: CapsuleDeckBadge::Unsupported,
             },
             LibraryCapsuleItem {
                 app_id: 1245620,
@@ -3180,7 +3547,8 @@ mod tests {
                 update_pending: false,
                 running: false,
                 soundtrack: false,
-                last_played_unix: None,                deck_badge: CapsuleDeckBadge::None,
+                last_played_unix: None,
+                deck_badge: CapsuleDeckBadge::None,
             },
         ]
     }

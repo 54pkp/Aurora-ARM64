@@ -7,8 +7,8 @@
 //!   stack (`B` pops submenu back to `Root` before closing), zero Steam VDF mutations (local
 //!   Aurora `Shelf` JSON only), and strict Soundtrack safety (Soundtracks NEVER emit `Play`,
 //!   `Uninstall`, `Move`, `Compatibility`, `Controller`, or `Properties…`).
-//! - **2-Column Game Properties Multi-Tab Modal**: `240px` (`<= 20%` wide) `#2b2d33` left rail +
-//!   `1px #3d4450` vertical divider + `#1a1c21` right content pane covering all 11 official tabs
+//! - **2-Column Game Properties Multi-Tab Modal**: a scaled `240px` `#2b2d33` left rail
+//!   abuts the `#1a1c21` right content pane with up to 11 capability-gated tabs
 //!   (`General`, `Compatibility` [hosting Linux `runtime_ui`, ARM64 Launch Preview & Refresh
 //!   Launch Preview, `runtime_choice` entry, and Reset Compatibility], `Updates`, `Installed Files`,
 //!   `Game Versions & Betas`, `Controller`, `DLC`, `Workshop`, `Customization`, `Privacy`,
@@ -430,7 +430,11 @@ fn gear_manage_side_layout(
     let gaps_before = (0..anchor).filter(|&i| gear_gap_after(root, i, GearMenuView::Root)).count();
     let anchor_y = parent.top() + list.body_height(anchor, gaps_before);
     let bottom = bounds.bottom() - list.margin;
-    let core = children.len().min(3);
+    // Do not promote an unrelated local action into the native aperture
+    // when this game lacks private/install capability. Its row remains in
+    // the same content and is reachable by scrolling or D-pad.
+    let core = children.iter().take_while(|row| matches!(row.key, "hide" | "private" | "uninstall")).count();
+    if core == 0 { return None; }
     let core_gaps = (0..core.saturating_sub(1)).filter(|&i| gear_gap_after(children, i, GearMenuView::Manage)).count();
     let min_child_h = list.body_height(core, core_gaps);
     // The native Manage child begins half a row above the highlighted
@@ -877,17 +881,15 @@ pub(crate) fn draw_gear_menu(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PropertiesModalLayout {
     pub nav_rect: Rect,
-    pub divider_x: f32,
     pub content_rect: Rect,
 }
 
-/// Compute `240px` left-rail (`<= 20%` on wide viewports) + `1px` divider + right-pane geometry.
+/// Compute the scaled `240px` left-rail and adjacent right-pane geometry.
 pub(crate) fn compute_properties_layout(viewport: Rect, scale: f32) -> PropertiesModalLayout {
     if !primitives::rect_is_finite(viewport) {
         let zero = Rect::from_min_size(Pos2::ZERO, Vec2::ZERO);
         return PropertiesModalLayout {
             nav_rect: zero,
-            divider_x: 0.0,
             content_rect: zero,
         };
     }
@@ -898,15 +900,12 @@ pub(crate) fn compute_properties_layout(viewport: Rect, scale: f32) -> Propertie
     // at least 58% of the width so both columns remain operable.
     let compact_limit = viewport.width() * 0.42;
     let nav_w = preferred_nav.min(compact_limit).min((viewport.width() - 1.0).max(0.0));
-    let divider_x = viewport.left() + nav_w;
-    let nav_rect = Rect::from_min_max(viewport.min, pos2(divider_x, viewport.bottom()));
-    let content_left = (divider_x + 1.0).min(viewport.right());
-    let content_rect = Rect::from_min_max(pos2(content_left, viewport.top()), viewport.max);
-    PropertiesModalLayout {
-        nav_rect,
-        divider_x,
-        content_rect,
-    }
+    // o-46 changes directly from #2b2d33 to #1a1c21 at x456 in
+    // the 1.9x reference, in both header and body. No stroked seam.
+    let seam = viewport.left() + nav_w;
+    let nav_rect = Rect::from_min_max(viewport.min, pos2(seam, viewport.bottom()));
+    let content_rect = Rect::from_min_max(pos2(seam, viewport.top()), viewport.max);
+    PropertiesModalLayout { nav_rect, content_rect }
 }
 
 /// Extend the two solid panes under the Properties top bar, without adding
@@ -993,13 +992,6 @@ fn paint_properties_left_rail(
 ) -> Option<GamePropertiesTab> {
     let p = ui.painter();
     p.rect_filled(layout.nav_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
-    p.line_segment(
-        [
-            pos2(layout.divider_x + 0.5, layout.nav_rect.top()),
-            pos2(layout.divider_x + 0.5, layout.nav_rect.bottom()),
-        ],
-        Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
-    );
 
     let nav_p = p.with_clip_rect(layout.nav_rect.intersect(p.clip_rect()));
     let pad_x = (26.0 * s).min(layout.nav_rect.width() * 0.25);
@@ -1464,7 +1456,7 @@ pub(crate) fn draw_properties(
     bp.manage
         .refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
 
-    // 3. 2-column layout geometry (`240px` left rail + `1px` divider + `#1a1c21` right pane).
+    // 3. Adjoining Properties panes with the pinned left rail.
     let orig_view = f.view;
     let orig_pad = f.pad;
     let layout = compute_properties_layout(orig_view, s);
@@ -1601,13 +1593,6 @@ pub(crate) fn draw_properties(
     if let Some(dd_kind) = active_dropdown {
         ui.painter()
             .rect_filled(layout.nav_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
-        ui.painter().line_segment(
-            [
-                pos2(layout.divider_x + 0.5, layout.nav_rect.top()),
-                pos2(layout.divider_x + 0.5, layout.nav_rect.bottom()),
-            ],
-            Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
-        );
         let (dd_title, options, selected): (&str, [&str; 3], usize) = match dd_kind {
             PropertiesDropdownKind::AutoUpdate => (
                 t!("Automatic updates"),
@@ -3704,6 +3689,74 @@ pub(crate) fn draw_properties(
 mod tests {
     use super::*;
 
+    #[test]
+    fn w18_manage_does_not_promote_local_rows_when_a_core_action_is_absent() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut model = sample_game_gear_model(false, true);
+        model.private = None;
+        let s = 1.8;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
+        let bounds = Rect::from_min_max(pos2(0.0, 72.0), screen.max);
+        let list = super::super::modals::FlatContextList::new(bounds, s);
+        let root = build_gear_menu_rows(&model, GearMenuView::Root);
+        let idx = root.iter().position(|r| r.key == "manage").unwrap();
+        let rows = build_gear_menu_rows(&model, GearMenuView::Manage);
+        assert_eq!(&rows[..3].iter().map(|r| r.key).collect::<Vec<_>>(), &["hide", "uninstall", "browse"]);
+        let (_, child) = gear_manage_side_layout(bounds, list, &root, idx, &rows).unwrap();
+        assert!((child.height() - list.body_height(2, 1)).abs() < 0.01);
+
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        state.push_submenu(GearMenuView::Manage, gear_row_id(model.app_id, GearMenuView::Root, "manage", idx));
+        let mut action = (None, false);
+        let mut browse_visible = false;
+        let mut frame = |n, dir, accept| {
+            state.pending_dir = dir;
+            state.pending_press = accept;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(n),
+                ..Default::default() }, |ui| {
+                action = draw_gear_menu(&mut state, ui, screen, s, n, 0.0, &model);
+                browse_visible = ui.ctx().read_response(gear_row_id(model.app_id, GearMenuView::Manage, "browse", 2))
+                    .is_some_and(|r| r.interact_rect.height() >= list.row_h - 0.01);
+            });
+            out.textures_delta.clear();
+            (action.clone(), browse_visible)
+        };
+        assert_eq!(frame(1.0, None, false), ((None, false), false));
+        assert_eq!(frame(1.1, Some(Dir::Down), false).0, (None, false));
+        assert_eq!(frame(1.2, Some(Dir::Down), false).0, (None, false));
+        assert!(frame(1.3, None, false).1, "D-pad must reveal the unchanged local Browse row");
+        assert_eq!(frame(1.4, None, true).0, (Some(GameGearAction::BrowseLocalFiles(model.app_id)), true));
+    }
+
+    #[test]
+    fn w19_properties_body_and_header_meet_at_sampled_seam_without_a_stroked_divider() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let header = Rect::from_min_max(screen.min, pos2(screen.right(), 76.0));
+        let body = Rect::from_min_max(pos2(screen.left(), header.bottom()), pos2(screen.right(), 1004.0));
+        let layout = compute_properties_layout(body, 1.9);
+        assert_eq!(layout.nav_rect.right(), 456.0);
+        assert_eq!(layout.content_rect.left(), layout.nav_rect.right());
+        let mut focus = Focus::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            paint_properties_header_backdrop(ui.painter(), header, 1.9);
+            paint_properties_left_rail(ui, &mut focus, layout, (42, "The Witness"), GamePropertiesTab::General,
+                &visible_property_tabs(false, false), false, 1.9);
+            let rail = ui.ctx().read_response(GamePropertiesTab::General.id()).expect("true General control");
+            assert!(rail.interact_rect.height() >= paint::MIN_HIT_TARGET_PX);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r)
+            if r.fill == SpPalette::PROPERTIES_NAV_BG && r.rect.right() == 456.0 && r.rect.top() == 0.0)));
+        assert!(out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r)
+            if r.fill == SpPalette::PROPERTIES_NAV_BG && r.rect == layout.nav_rect)));
+        assert!(!out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::LineSegment { points, stroke }
+            if stroke.color == SpPalette::GREYNEUTRAL_8
+                && (points[0].x - 456.0).abs() <= 1.0 && points[0].x == points[1].x)));
+    }
+
     fn collect_text_strings(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
         fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
@@ -4308,13 +4361,13 @@ mod tests {
 
     #[test]
     fn properties_modal_has_240px_left_rail_and_all_11_official_tabs() {
-        // 1280x720 @ 1.0x: exact 240px left rail + 1px divider + right pane.
+        // 1280x720 @ 1.0x: exact 240px left rail, then the adjacent right pane.
         let vp_720 = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let layout_720 = compute_properties_layout(vp_720, 1.0);
         assert!((layout_720.nav_rect.width() - 240.0).abs() < 1e-4);
         assert!(layout_720.nav_rect.width() <= vp_720.width() * 0.20 + 1e-4);
-        assert!((layout_720.divider_x - 240.0).abs() < 1e-4);
-        assert!((layout_720.content_rect.left() - 241.0).abs() < 1e-4);
+        assert!((layout_720.nav_rect.right() - 240.0).abs() < 1e-4);
+        assert_eq!(layout_720.content_rect.left(), layout_720.nav_rect.right());
         assert!((layout_720.content_rect.right() - 1280.0).abs() < 1e-4);
 
         // 1920x1080 @ 1.5x: exact 360px left rail (`<= 20%` of 1920 = 384px).
@@ -4322,7 +4375,7 @@ mod tests {
         let layout_1080 = compute_properties_layout(vp_1080, 1.5);
         assert!((layout_1080.nav_rect.width() - 360.0).abs() < 1e-4);
         assert!(layout_1080.nav_rect.width() <= vp_1080.width() * 0.20 + 1e-4);
-        assert!((layout_1080.content_rect.left() - 361.0).abs() < 1e-4);
+        assert_eq!(layout_1080.content_rect.left(), layout_1080.nav_rect.right());
 
         // At normal viewport widths the minimum wins over the nominal width cap.
         let vp_narrow = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 640.0));
@@ -4331,11 +4384,12 @@ mod tests {
         assert!((compute_properties_layout(vp_1080, 1.9).nav_rect.width() - 456.0).abs() < 1e-3);
         let compact = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 220.0));
         let layout_compact = compute_properties_layout(compact, 1.9);
-        assert!(layout_compact.content_rect.width() >= 360.0 * 0.58 - 1.01);
+        assert_eq!(layout_compact.content_rect.left(), layout_compact.nav_rect.right());
+        assert!(layout_compact.content_rect.width() >= 360.0 * 0.58 - 1e-4);
 
         // NaN & degenerate rect guards.
         let layout_nan = compute_properties_layout(Rect::NOTHING, f32::NAN);
-        assert!(layout_nan.divider_x.is_finite() && layout_nan.nav_rect.width() == 0.0);
+        assert!(layout_nan.content_rect.left().is_finite() && layout_nan.nav_rect.width() == 0.0);
 
         // Exact 11 official tabs in empirical `sp.js mod 78023` order.
         assert_eq!(GamePropertiesTab::ALL.len(), 11);
