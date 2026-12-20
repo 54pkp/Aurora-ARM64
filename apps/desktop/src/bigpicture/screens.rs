@@ -10578,7 +10578,8 @@ mod steam_skin_screens_tests {
         assert!(detail.hero_rect.height() <= SpMetrics::DETAIL_HERO_HEIGHT + 1e-3);
         assert!((detail.top_gradient_rect.height() - SpMetrics::DETAIL_TOP_GRADIENT_HEIGHT).abs() < 1e-3);
         assert!(detail.action_row_rect.top() >= detail.hero_rect.bottom() - 1e-3);
-        assert_eq!(detail.icon_btn_rects.iter().flatten().count(), 3);
+        assert_eq!(detail.icon_btn_rects.iter().flatten().count(), 2);
+        assert!(detail.icon_btn_rects[2].is_none());
     }
 
     #[test]
