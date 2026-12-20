@@ -2165,7 +2165,6 @@ fn sync_bp_sort_from_steam(bp: &mut BigPicture, mode: library_search::LibrarySor
 
 struct LibrarySortRow {
     item: super::steam_ui::library::LibraryCapsuleItem,
-    last_played: u64,
     playtime_mins: u32,
     size_bytes: u64,
 }
@@ -2175,7 +2174,7 @@ impl LibrarySortRow {
         library_search::LibrarySortKey {
             app_id: self.item.app_id,
             title: &self.item.title,
-            last_played: self.last_played,
+            last_played: self.item.last_played_unix.unwrap_or(0),
             playtime_mins: self.playtime_mins,
             size_bytes: self.size_bytes,
             // Library entries have no release timestamp or player review aggregate.
@@ -2439,7 +2438,6 @@ pub(crate) fn build_library_model(
             account.copied(),
         );
         let minutes = played.minutes.unwrap_or(0).min(u64::from(u32::MAX)) as u32;
-        let last_played = played.last.unwrap_or(0);
         let size_bytes = valid.map_or(0, |g| g.size_on_disk);
         let deck = e.owned.map_or(0, |o| o.deck);
         let update_pending = matches!(
@@ -2455,13 +2453,13 @@ pub(crate) fn build_library_model(
                 update_pending,
                 running: f.app.state.playing == Some(e.app_id),
                 soundtrack,
+                last_played_unix: played.last,
                 deck_badge: if soundtrack {
                     super::steam_ui::library::CapsuleDeckBadge::None
                 } else {
                     steam_capsule_deck_badge(deck)
                 },
             },
-            last_played,
             playtime_mins: minutes,
             size_bytes,
         });
@@ -2473,7 +2471,7 @@ pub(crate) fn build_library_model(
     raw_games.sort_by(|a, b| sort_mode.cmp_entries(&a.sort_key(), &b.sort_key()));
     if !query.is_empty() {
         library_search::rank_filtered_entries(&bp.library_query, &mut raw_games, |r| {
-            (r.item.app_id, r.item.title.as_str(), r.item.installed, r.last_played)
+            (r.item.app_id, r.item.title.as_str(), r.item.installed, r.item.last_played_unix.unwrap_or(0))
         });
     }
     let games: Vec<LibraryCapsuleItem> = raw_games.into_iter().map(|r| r.item).collect();
@@ -10617,9 +10615,9 @@ mod steam_skin_screens_tests {
                 update_pending: false,
                 running: false,
                 soundtrack: false,
+                last_played_unix: None,
                 deck_badge: steam_capsule_deck_badge(deck),
             },
-            last_played: 0,
             playtime_mins: 0,
             size_bytes: 0,
         };

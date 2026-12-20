@@ -19,6 +19,7 @@
 //! - Two-pass `2:3` cover grid (5 cols at the narrow reference; 6 in a wide standard-scale view; 2px radius,
 //!   `1.04x` focus zoom + 4-stage `.FocusRing` + sheen + minimal `16px` pure-vector
 //!   bottom-right badges). No text over painted cover art; an empty poster shows its title.
+//! - Recent-sort portrait tiles may show their account-scoped play date below the cover.
 
 use egui::epaint::Shadow;
 use egui::text::{LayoutJob, TextFormat};
@@ -148,6 +149,8 @@ pub(crate) struct LibraryCapsuleItem {
     pub update_pending: bool,
     pub running: bool,
     pub soundtrack: bool,
+    /// Already scoped to the selected account by the Library model builder.
+    pub last_played_unix: Option<u64>,
     pub deck_badge: CapsuleDeckBadge,
 }
 
@@ -485,6 +488,7 @@ struct LibraryDrawInput<'a> {
     top: f32,
     scale: f32,
     now: f64,
+    wall_unix: Option<u64>,
     theme: &'a Theme,
     x: bool,
     y: bool,
@@ -518,6 +522,8 @@ pub(crate) fn draw(
             top,
             scale: f.s,
             now: f.now,
+            wall_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()),
             theme: &f.t,
             x: f.x,
             y: f.y,
@@ -664,15 +670,11 @@ fn draw_inner(
     // Both Valve gallery variants leave this strip clear for an unfiltered,
     // ordinary grid. Keep the space and any non-default status; toggling a facet
     // should not move the cards or silently hide an active filter.
-    let game_gallery = matches!(model.active_tab,
-        LibraryTab::GreatOnDeck | LibraryTab::AllGames | LibraryTab::Installed | LibraryTab::Favorites);
     let sort = effective_sort(model.sort_mode);
-    if game_gallery && sort == LibrarySortMode::Recent && model.active_filter_count == 0
-        && !model.search_open && model.search_query.is_empty()
-    {
+    if show_recent_gallery(model) {
         // Same-machine Steam's recent sort uses a leading group label.
         paint_recent_section_header(ui.painter(), filter_header_rect, s);
-    } else if !game_gallery || model.active_filter_count != 0 || sort != LibrarySortMode::Title {
+    } else if !ordinary_game_gallery(model.active_tab) || model.active_filter_count != 0 || sort != LibrarySortMode::Title {
         let status_text = format_filter_header_status(sort, model.active_filter_count);
         paint_filter_header(ui.painter(), filter_header_rect, &status_text, model.active_filter_count > 0, s);
     }
@@ -786,6 +788,15 @@ fn draw_inner(
 }
 
 // ---------- Filter Header & Inline Search ----------
+
+fn ordinary_game_gallery(tab: LibraryTab) -> bool {
+    matches!(tab, LibraryTab::GreatOnDeck | LibraryTab::AllGames | LibraryTab::Installed | LibraryTab::Favorites)
+}
+
+fn show_recent_gallery(model: &LibraryModel) -> bool {
+    ordinary_game_gallery(model.active_tab) && effective_sort(model.sort_mode) == LibrarySortMode::Recent
+        && model.active_filter_count == 0 && !model.search_open && model.search_query.is_empty()
+}
 
 fn paint_recent_section_header(p: &Painter, rect: Rect, s: f32) {
     if !primitives::rect_is_finite(rect) {
@@ -1126,6 +1137,10 @@ fn draw_capsule_grid(
     let gap = metrics.gap;
     let card_size = vec2(metrics.card_w, metrics.card_h);
     let row_h = card_size.y + metrics.row_gap;
+    let recent_now = input.wall_unix.filter(|_| show_recent_gallery(model));
+    let today = recent_now.and_then(local_recent_day);
+    let date_h = recent_date_strip_height(metrics.card_w, metrics.row_gap);
+    let timestamp = |idx: usize| recent_card_timestamp(model.games[idx].last_played_unix, recent_now);
 
     let ids: Vec<Id> = model.games.iter().map(|g| g.focus_id).collect();
     let jump = trigger_page_target(bp, input, model.search_open, cols, row_h, &ids);
@@ -1136,12 +1151,13 @@ fn draw_capsule_grid(
         pos2(left + (index % cols) as f32 * (card_size.x + gap),
             top + (index / cols) as f32 * row_h), card_size,
     );
+    let tile = |index: usize| recent_tile_target(card(index), date_h, timestamp(index).is_some());
     // Exactly the inputs the host will consume after painting: never replace
     // its scroll target on the same frame as an active wheel/right-stick gesture.
     let manual_scroll = input.stick_scroll != 0.0
         || (ui.rect_contains_pointer(input.view) && ui.input(|i| i.smooth_scroll_delta.y != 0.0));
     let recovering = recover_repacked_game_focus(
-        bp, ui, model, focused, card, cols, clip.intersect(input.view),
+        bp, ui, model, focused, tile, cols, clip.intersect(input.view),
         manual_scroll || jump.is_some(),
     );
     if !model.search_open {
@@ -1156,7 +1172,8 @@ fn draw_capsule_grid(
         let row = idx / cols;
         let rect = card(idx);
         let cell_top = rect.top();
-        let near = cell_top + card_size.y + row_h > clip.top() && cell_top - row_h < clip.bottom();
+        let hit_rect = tile(idx);
+        let near = hit_rect.bottom() + row_h > clip.top() && cell_top - row_h < clip.bottom();
         if !near
             && row != 0
             && Some(item.focus_id) != jump
@@ -1164,7 +1181,7 @@ fn draw_capsule_grid(
         {
             continue;
         }
-        let hit = bp.focus.item(ui, item.focus_id, rect, clip, Place::Page);
+        let hit = bp.focus.item(ui, item.focus_id, hit_rect, clip, Place::Page);
         if let Some(resp) = &hit.response {
             resp.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &item.title)
@@ -1212,6 +1229,9 @@ fn draw_capsule_grid(
             s,
         );
         paint_capsule_vector_badges(ui.painter(), shown, item, s);
+        if let Some(unix) = timestamp(item_idx) {
+            paint_recent_date_strip(ui.painter(), shown, date_h, unix, today, false, s);
+        }
     }
 
     // Pass 2: Paint FOCUSED `2:3` capsule LAST on top of neighbors (`1.04x` zoom + sheen + `.FocusRing`).
@@ -1236,13 +1256,142 @@ fn draw_capsule_grid(
             s,
         );
         paint_capsule_vector_badges(ui.painter(), shown, item, s);
+        if let Some(unix) = timestamp(item_idx) {
+            let focus_date_h = date_h * (shown.width() / card_size.x);
+            paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s);
+        }
+        // Keep the focus outline around the actual artwork, not around the date.
         bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
         bp.bg_want = Some(item.app_id);
     }
 
     let rows = model.games.len().div_ceil(cols);
-    let bottom = top + (rows - 1) as f32 * row_h + card_size.y;
+    let last_start = (rows - 1) * cols;
+    let bottom = (last_start..model.games.len()).map(|i| tile(i).bottom())
+        .fold(top, f32::max);
     (bottom, action)
+}
+
+// Official Odin o-34/o-36: 255px unzoomed art, then a 45px date strip.
+// The W10 row pitch already bounds both; keep the surplus as inter-row air.
+fn recent_date_strip_height(cover_width: f32, row_gap: f32) -> f32 {
+    (cover_width * (45.0 / 255.0)).min(row_gap * 0.7).max(0.0)
+}
+
+fn recent_date_strip_rect(cover: Rect, height: f32) -> Rect {
+    Rect::from_min_size(cover.left_bottom(), vec2(cover.width(), height))
+}
+
+fn recent_tile_target(cover: Rect, height: f32, has_date: bool) -> Rect {
+    if has_date { cover.union(recent_date_strip_rect(cover, height)) } else { cover }
+}
+
+fn recent_card_timestamp(last: Option<u64>, now: Option<u64>) -> Option<u64> {
+    let now = now?;
+    last.filter(|&ts| ts != 0 && ts <= now)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RecentCalendarDay {
+    year: i32,
+    month: u8,
+    day: u8,
+}
+
+impl RecentCalendarDay {
+    fn next_day(self) -> Self {
+        let leap = self.year % 4 == 0 && (self.year % 100 != 0 || self.year % 400 == 0);
+        let last = match self.month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        if self.day < last {
+            Self { day: self.day + 1, ..self }
+        } else if self.month < 12 {
+            Self { month: self.month + 1, day: 1, ..self }
+        } else {
+            Self { year: self.year + 1, month: 1, day: 1 }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn local_recent_day(unix: u64) -> Option<RecentCalendarDay> {
+    let unix = libc::time_t::try_from(unix).ok()?;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // The OS applies the timezone and DST rule for this timestamp, not today's offset.
+    // localtime_r sets the caller-owned tm on success; never read it on failure.
+    let local = unsafe {
+        if libc::localtime_r(&unix, tm.as_mut_ptr()).is_null() { return None; }
+        tm.assume_init()
+    };
+    let year = local.tm_year.checked_add(1900)?;
+    if !(1900..=9999).contains(&year) || !(0..12).contains(&local.tm_mon)
+        || !(1..=31).contains(&local.tm_mday)
+    {
+        return None;
+    }
+    Some(RecentCalendarDay { year, month: (local.tm_mon + 1) as u8, day: local.tm_mday as u8 })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn local_recent_day(_unix: u64) -> Option<RecentCalendarDay> {
+    // Other platforms use the established absolute UTC date format. A
+    // relative label based on the wrong timezone is worse than an absolute date.
+    None
+}
+
+fn relative_recent_day(played: RecentCalendarDay, today: RecentCalendarDay) -> Option<&'static str> {
+    if played == today { Some(t!("Today")) }
+    else if played.next_day() == today { Some(t!("Yesterday")) }
+    else { None }
+}
+
+fn format_recent_card_date(unix: u64, today: Option<RecentCalendarDay>) -> std::borrow::Cow<'static, str> {
+    let (Some(played), Some(today)) = (local_recent_day(unix), today) else {
+        return std::borrow::Cow::Owned(ui::date(unix));
+    };
+    if let Some(day) = relative_recent_day(played, today) {
+        return std::borrow::Cow::Borrowed(day);
+    }
+    let RecentCalendarDay { year, month, day } = played;
+    if i18n::language() == i18n::Lang::SimplifiedChinese {
+        if year == today.year { format!("{month}月{day}日").into() }
+        else { format!("{year}年{month}月{day}日").into() }
+    } else {
+        let months = [t!("Jan"), t!("Feb"), t!("Mar"), t!("Apr"), t!("May"), t!("Jun"),
+            t!("Jul"), t!("Aug"), t!("Sep"), t!("Oct"), t!("Nov"), t!("Dec")];
+        let month = months[usize::from(month - 1)];
+        if year == today.year { format!("{day} {month}").into() }
+        else { format!("{day} {month} {year}").into() }
+    }
+}
+
+fn paint_recent_date_strip(
+    p: &Painter, cover: Rect, height: f32, unix: u64, today: Option<RecentCalendarDay>,
+    focused: bool, s: f32,
+) {
+    let rect = recent_date_strip_rect(cover, height);
+    let clip = rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let p = p.with_clip_rect(clip);
+    let fill = if focused { SpPalette::GREYNEUTRAL_7 } else { Color32::from_rgb(43, 48, 53) };
+    let r = (2.0 * s).clamp(0.0, 255.0) as u8;
+    p.rect_filled(rect, CornerRadius { nw: 0, ne: 0, sw: r, se: r }, fill);
+    let color = SpPalette::FIELD_LABEL;
+    let text = format_recent_card_date(unix, today);
+    let font = w::font((SpTypography::FIELD_DESC * s).min(height * 0.58));
+    let mut job = LayoutJob::simple(text.into_owned(), font, color, (rect.width() - 12.0 * s).max(1.0));
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    let top_left = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
+    p.galley(top_left, galley, color);
 }
 
 fn paint_game_capsule(
@@ -2621,7 +2770,7 @@ mod tests {
                 app_id, focus_id: Id::unique(("bp-lib", app_id)),
                 title: titles.get(idx).map_or_else(|| long_title.clone(), |title| (*title).to_owned()),
                 installed: false, update_pending: false, running: false, soundtrack: false,
-                deck_badge: CapsuleDeckBadge::None,
+                last_played_unix: None,                deck_badge: CapsuleDeckBadge::None,
             }
         }).collect();
         let (texture, waiting) = install_fixture_covers(&ctx, &[
@@ -2705,7 +2854,7 @@ mod tests {
                 app_id, focus_id: Id::unique(("bp-lib", app_id)),
                 title: format!("Anonymous multirow game {idx}"),
                 installed: false, update_pending: false, running: false, soundtrack: false,
-                deck_badge: CapsuleDeckBadge::None,
+                last_played_unix: None,                deck_badge: CapsuleDeckBadge::None,
             }
         }).collect();
         model.counts.all_games = model.games.len();
@@ -2974,7 +3123,7 @@ mod tests {
                 update_pending: false,
                 running: true,
                 soundtrack: false,
-                deck_badge: CapsuleDeckBadge::Verified,
+                last_played_unix: None,                deck_badge: CapsuleDeckBadge::Verified,
             },
             LibraryCapsuleItem {
                 app_id: 1145360,
@@ -2984,7 +3133,7 @@ mod tests {
                 update_pending: true,
                 running: false,
                 soundtrack: false,
-                deck_badge: CapsuleDeckBadge::Playable,
+                last_played_unix: None,                deck_badge: CapsuleDeckBadge::Playable,
             },
             LibraryCapsuleItem {
                 app_id: 367520,
@@ -2994,7 +3143,7 @@ mod tests {
                 update_pending: false,
                 running: false,
                 soundtrack: false,
-                deck_badge: CapsuleDeckBadge::Unsupported,
+                last_played_unix: None,                deck_badge: CapsuleDeckBadge::Unsupported,
             },
             LibraryCapsuleItem {
                 app_id: 1245620,
@@ -3004,7 +3153,7 @@ mod tests {
                 update_pending: false,
                 running: false,
                 soundtrack: false,
-                deck_badge: CapsuleDeckBadge::None,
+                last_played_unix: None,                deck_badge: CapsuleDeckBadge::None,
             },
         ]
     }
@@ -3068,6 +3217,7 @@ mod tests {
             top: view.top(),
             scale: 1.0,
             now: 2.0,
+            wall_unix: None,
             theme,
             x: false,
             y: false,
@@ -3332,6 +3482,88 @@ mod tests {
         });
         out.textures_delta.clear();
         (result.0, result.1, flatten_clipped_shapes(&out.shapes))
+    }
+
+    #[test]
+    fn w12_recent_day_markers_cross_leap_day_and_year_without_implying_unknown_data() {
+        let day = |year, month, day| RecentCalendarDay { year, month, day };
+        assert_eq!(relative_recent_day(day(2024, 2, 28), day(2024, 2, 29)), Some(t!("Yesterday")));
+        assert_eq!(relative_recent_day(day(2100, 2, 28), day(2100, 3, 1)), Some(t!("Yesterday")));
+        assert_eq!(relative_recent_day(day(2025, 12, 31), day(2026, 1, 1)), Some(t!("Yesterday")));
+        assert_eq!(relative_recent_day(day(2026, 7, 2), day(2026, 7, 2)), Some(t!("Today")));
+        assert_eq!(relative_recent_day(day(2026, 7, 1), day(2026, 7, 3)), None);
+        assert_eq!(recent_card_timestamp(Some(5), Some(9)), Some(5));
+        for missing in [None, Some(0), Some(10)] {
+            assert_eq!(recent_card_timestamp(missing, Some(9)), None);
+        }
+        assert_eq!(recent_card_timestamp(Some(5), None), None);
+    }
+
+    #[test]
+    fn w12_recent_library_date_strip_shares_click_target_without_repacking_cells() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1002.0));
+        let s = 1.8;
+        let top = 281.0; // Fixture isolates card/strip geometry, not live chrome offset.
+        let m = compute_library_grid_metrics(view, s);
+        let cover = Rect::from_min_size(pos2(m.gutter, top), vec2(m.card_w, m.card_h));
+        let mut model = sample_model(LibraryTab::AllGames);
+        let now = 1_797_739_200;
+        model.sort_mode = LibrarySortMode::Recent;
+        model.games[0].last_played_unix = Some(now - 86_400);
+        model.games[1].last_played_unix = None;
+        model.games[2].last_played_unix = Some(now + 1);
+        let covers = model.games.iter().map(|game| (game.app_id, FixtureArt::Ready, FixtureArt::Missing)).collect::<Vec<_>>();
+        let (_handle, _) = install_fixture_covers(&ctx, &covers);
+        let mut bp = BigPicture::default();
+        let expected_app = model.games[0].app_id;
+        let frame = |bp: &mut BigPicture, model: &LibraryModel, events| {
+            let mut observation = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                child.set_clip_rect(view);
+                bp.focus.begin(&child, None, false);
+                let mut input = base_draw_input(view, &theme);
+                input.wall_unix = Some(now);
+                let (bottom, action) = draw_capsule_grid(bp, &child, m.gutter, top,
+                    view.width() - 2.0 * m.gutter, view, &input, &m, model, s);
+                let hit = |i: usize| child.ctx().read_response(model.games[i].focus_id).expect("live tile").interact_rect;
+                observation = Some((bottom, action, hit(0), hit(1), hit(2)));
+            });
+            out.textures_delta.clear();
+            (observation.unwrap(), flatten_clipped_shapes(&out.shapes))
+        };
+        let ((bottom, act, known, missing, future), shapes) = frame(&mut bp, &model, vec![]);
+        assert_eq!(act, None);
+        assert!((known.height() - cover.height() - 45.0).abs() <= 1.0);
+        assert!((missing.height() - cover.height()).abs() < 0.1);
+        assert_eq!(future.height(), missing.height());
+        assert!((bottom - known.bottom()).abs() < 0.1);
+        let date = format_recent_card_date(now - 86_400, local_recent_day(now));
+        let strip = recent_date_strip_rect(cover, known.height() - cover.height());
+        assert!(shapes.iter().any(|s| matches!(s, Shape::Text(t)
+            if t.galley.text() == date.as_ref() && strip.contains(t.pos) && t.pos.y > cover.bottom())));
+        let point = strip.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        for events in [vec![egui::Event::PointerMoved(point)], vec![button(true)]] {
+            let ((_, action, _, _, _), _) = frame(&mut bp, &model, events);
+            assert!(action.is_none());
+        }
+        let ((_, action, _, _, _), _) = frame(&mut bp, &model, vec![button(false)]);
+        assert_eq!(action, Some(LibraryAction::OpenGame(expected_app)));
+        model.sort_mode = LibrarySortMode::Title;
+        let ((plain_bottom, _, plain, _, _), shapes) = frame(&mut bp, &model, vec![]);
+        assert!((plain.height() - cover.height()).abs() < 0.1);
+        assert!((plain_bottom - cover.bottom()).abs() < 0.1);
+        assert!(!shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.text() == date.as_ref())));
+        model.sort_mode = LibrarySortMode::Recent;
+        model.active_filter_count = 1;
+        let ((_, _, filtered, _, _), _) = frame(&mut bp, &model, vec![]);
+        assert_eq!(filtered, plain);
     }
 
     #[test]
@@ -3810,7 +4042,7 @@ mod tests {
             update_pending: false,
             running: false,
             soundtrack: true,
-            deck_badge: CapsuleDeckBadge::None,
+            last_played_unix: None,            deck_badge: CapsuleDeckBadge::None,
         }];
         let (_ost_cover, _) = install_fixture_covers(&ctx, &[(990001, FixtureArt::Ready, FixtureArt::Missing)]);
         let mut bp_ost = BigPicture::default();
