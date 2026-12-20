@@ -455,6 +455,7 @@ pub struct SettingsState {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(super) controller_templates: super::screens::controller_templates_preview::State,
     section: usize,
+    section_initialized: bool,
     steam_theme_nav: steam_theme_nav::Navigation,
     skin_dropdown: skin_dropdown::SkinDropdown,
     osk_position_dropdown: osk_position_dropdown::PositionDropdown,
@@ -588,8 +589,26 @@ impl SettingsState {
         self.input_test = None;
     }
 
+    /// Begin ordinary Steam Settings at System without overriding deep links.
+    fn initialize_section(&mut self, steam_skin: bool) -> bool {
+        if !self.section_initialized {
+            self.section_initialized = true;
+            if steam_skin {
+                self.section = SYSTEM;
+            }
+        }
+        if !steam_skin && self.section == ACCESSIBILITY {
+            // The dedicated category is only in SteamSkin. If the live skin
+            // changes here, its original controls are still on Display.
+            self.open_at(DISPLAY);
+            return true;
+        }
+        false
+    }
+
     /// Open on this section (previews, Quick Access shortcuts).
     pub fn open_at(&mut self, section: usize) {
+        self.section_initialized = true;
         self.reset_themes_navigation();
         self.stop_input_test();
         self.section = section.min(sections().len().saturating_sub(1));
@@ -814,6 +833,7 @@ pub(super) const KEYBOARD: usize = 16;
 pub(super) const GAME_RECORDING: usize = 18;
 #[cfg(not(target_os = "linux"))]
 pub(super) const GAME_RECORDING: usize = 17;
+pub(super) const ACCESSIBILITY: usize = GAME_RECORDING + 1;
 
 const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
 const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
@@ -1184,6 +1204,7 @@ pub(crate) fn section_to_steam_category(
         SECURITY => C::Security,
         KEYBOARD => C::Keyboard,
         GAME_RECORDING => C::GameRecording,
+        ACCESSIBILITY => C::Accessibility,
         _ => C::General,
     }
 }
@@ -1613,6 +1634,7 @@ fn sections() -> Vec<(&'static str, &'static str)> {
     list.push((icons::SHIELD, t!("Security")));
     list.push((icons::KEYBOARD, t!("Keyboard")));
     list.push((icons::CAMERA, t!("Game Recording")));
+    list.push((icons::USER_CIRCLE, t!("Accessibility")));
     list
 }
 
@@ -2461,7 +2483,111 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
     rows
 }
 
-fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool) -> Vec<Row> {
+    let _ = bp.settings.ensure_accessibility_loaded();
+    let acc_labels = accessibility::AccessibilityLabels::for_lang(i18n::language());
+    let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
+    let cb_idx = accessibility::ColorblindFilterMode::ALL
+        .iter()
+        .position(|m| *m == cb_mode)
+        .unwrap_or(0);
+    const TEXT_SCALE_STEPS: [u8; 6] = [100, 110, 120, 130, 140, 150];
+    let txt_pct = accessibility::clamp_ui_text_scale_pct(bp.settings.accessibility_cfg.ui_text_scale_pct);
+    let txt_idx = TEXT_SCALE_STEPS
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &v)| v.abs_diff(txt_pct))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    vec![
+        choice(
+            "disp-acc-text-scale",
+            acc_labels.ui_text_scale,
+            t!("Accessibility"),
+            format!("{txt_pct}%"),
+            txt_idx == 0,
+            txt_idx + 1 >= TEXT_SCALE_STEPS.len(),
+            menu_step(TEXT_SCALE_STEPS.map(|pct| format!("{pct}%")), TEXT_SCALE_STEPS.iter().position(|pct| *pct == txt_pct), |bp, f, ctx, change| {
+                let cur = bp.settings.accessibility_cfg.ui_text_scale_pct;
+                let idx = TEXT_SCALE_STEPS
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &v)| v.abs_diff(cur))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let next = TEXT_SCALE_STEPS[change.index(TEXT_SCALE_STEPS.len(), idx)];
+                bp.settings.accessibility_cfg.set_ui_text_scale_pct(next);
+                f.app.prefs.bigpicture_scale =
+                    clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
+                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                let _ = super::publish_decky_live_accessibility_keys(
+                    ctx,
+                    &f.app.prefs,
+                    &bp.settings.accessibility_cfg,
+                );
+            }),
+        ),
+        toggle(
+            "disp-acc-high-contrast",
+            acc_labels.high_contrast,
+            t!("Accessibility"),
+            bp.settings.accessibility_cfg.high_contrast,
+            act(|bp, f, ctx| {
+                bp.settings.accessibility_cfg.high_contrast =
+                    !bp.settings.accessibility_cfg.high_contrast;
+                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                let _ = super::publish_decky_live_accessibility_keys(
+                    ctx,
+                    &f.app.prefs,
+                    &bp.settings.accessibility_cfg,
+                );
+            }),
+        ),
+        toggle(
+            "disp-acc-reduced-motion",
+            acc_labels.reduced_motion,
+            t!("Accessibility"),
+            reduced_motion,
+            act(|bp, f, ctx| {
+                f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus;
+                bp.settings.accessibility_cfg.reduced_motion =
+                    f.app.prefs.bigpicture_instant_menus;
+                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                let _ = super::publish_decky_live_accessibility_keys(
+                    ctx,
+                    &f.app.prefs,
+                    &bp.settings.accessibility_cfg,
+                );
+            }),
+        ),
+        choice(
+            "disp-acc-colorblind",
+            acc_labels.colorblind_filter,
+            t!("Accessibility"),
+            cb_mode.label(i18n::language()).to_string(),
+            cb_idx == 0,
+            cb_idx + 1 >= accessibility::ColorblindFilterMode::ALL.len(),
+            menu_step(accessibility::ColorblindFilterMode::ALL.map(|mode| mode.label(i18n::language())), Some(cb_idx), |bp, f, ctx, change| {
+                let cur = bp.settings.accessibility_cfg.colorblind_mode;
+                let idx = accessibility::ColorblindFilterMode::ALL
+                    .iter()
+                    .position(|m| *m == cur)
+                    .unwrap_or(0);
+                let next = accessibility::ColorblindFilterMode::ALL
+                    [change.index(accessibility::ColorblindFilterMode::ALL.len(), idx)];
+                bp.settings.accessibility_cfg.colorblind_mode = next;
+                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                let _ = super::publish_decky_live_accessibility_keys(
+                    ctx,
+                    &f.app.prefs,
+                    &bp.settings.accessibility_cfg,
+                );
+            }),
+        ),
+    ]
+}
+
+fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
     let screen = ctx.content_rect().size();
     let flags = *f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner());
     match bp.settings.section {
@@ -3864,6 +3990,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             }
             out
         }
+        ACCESSIBILITY => accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus),
         DISPLAY => {
             ensure_display_color_loaded(&mut bp.settings, ctx);
             let _ = bp.settings.ensure_accessibility_loaded();
@@ -4051,21 +4178,6 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 }
                 _ => bi("Read-only · Standard panel timing", "只读 · 标准面板时序").to_string(),
             };
-            let acc_labels = accessibility::AccessibilityLabels::for_lang(i18n::language());
-            let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
-            let cb_idx = accessibility::ColorblindFilterMode::ALL
-                .iter()
-                .position(|m| *m == cb_mode)
-                .unwrap_or(0);
-            const TEXT_SCALE_STEPS: [u8; 6] = [100, 110, 120, 130, 140, 150];
-            let txt_pct = accessibility::clamp_ui_text_scale_pct(bp.settings.accessibility_cfg.ui_text_scale_pct);
-            let txt_idx = TEXT_SCALE_STEPS
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &v)| v.abs_diff(txt_pct))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-
             let mut out = vec![
                 Row::ColorPreview {
                     params: preview_params,
@@ -4268,91 +4380,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     }),
                 ));
             }
+            if !steam_skin {
+                out.extend(accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus));
+            }
             out.extend([
-                choice(
-                    "disp-acc-text-scale",
-                    acc_labels.ui_text_scale,
-                    t!("Accessibility"),
-                    format!("{txt_pct}%"),
-                    txt_idx == 0,
-                    txt_idx + 1 >= TEXT_SCALE_STEPS.len(),
-                    menu_step(TEXT_SCALE_STEPS.map(|pct| format!("{pct}%")), TEXT_SCALE_STEPS.iter().position(|pct| *pct == txt_pct), |bp, f, ctx, change| {
-                        let cur = bp.settings.accessibility_cfg.ui_text_scale_pct;
-                        let idx = TEXT_SCALE_STEPS
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|&(_, &v)| v.abs_diff(cur))
-                            .map(|(i, _)| i)
-                            .unwrap_or(0);
-                        let next = TEXT_SCALE_STEPS[change.index(TEXT_SCALE_STEPS.len(), idx)];
-                        bp.settings.accessibility_cfg.set_ui_text_scale_pct(next);
-                        f.app.prefs.bigpicture_scale =
-                            clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
-                        save_accessibility_to_disk(&bp.settings.accessibility_cfg);
-                        let _ = super::publish_decky_live_accessibility_keys(
-                            ctx,
-                            &f.app.prefs,
-                            &bp.settings.accessibility_cfg,
-                        );
-                    }),
-                ),
-                toggle(
-                    "disp-acc-high-contrast",
-                    acc_labels.high_contrast,
-                    t!("Accessibility"),
-                    bp.settings.accessibility_cfg.high_contrast,
-                    act(|bp, f, ctx| {
-                        bp.settings.accessibility_cfg.high_contrast =
-                            !bp.settings.accessibility_cfg.high_contrast;
-                        save_accessibility_to_disk(&bp.settings.accessibility_cfg);
-                        let _ = super::publish_decky_live_accessibility_keys(
-                            ctx,
-                            &f.app.prefs,
-                            &bp.settings.accessibility_cfg,
-                        );
-                    }),
-                ),
-                toggle(
-                    "disp-acc-reduced-motion",
-                    acc_labels.reduced_motion,
-                    t!("Accessibility"),
-                    f.app.prefs.bigpicture_instant_menus,
-                    act(|bp, f, ctx| {
-                        f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus;
-                        bp.settings.accessibility_cfg.reduced_motion =
-                            f.app.prefs.bigpicture_instant_menus;
-                        save_accessibility_to_disk(&bp.settings.accessibility_cfg);
-                        let _ = super::publish_decky_live_accessibility_keys(
-                            ctx,
-                            &f.app.prefs,
-                            &bp.settings.accessibility_cfg,
-                        );
-                    }),
-                ),
-                choice(
-                    "disp-acc-colorblind",
-                    acc_labels.colorblind_filter,
-                    t!("Accessibility"),
-                    cb_mode.label(i18n::language()).to_string(),
-                    cb_idx == 0,
-                    cb_idx + 1 >= accessibility::ColorblindFilterMode::ALL.len(),
-                    menu_step(accessibility::ColorblindFilterMode::ALL.map(|mode| mode.label(i18n::language())), Some(cb_idx), |bp, f, ctx, change| {
-                        let cur = bp.settings.accessibility_cfg.colorblind_mode;
-                        let idx = accessibility::ColorblindFilterMode::ALL
-                            .iter()
-                            .position(|m| *m == cur)
-                            .unwrap_or(0);
-                        let next = accessibility::ColorblindFilterMode::ALL
-                            [change.index(accessibility::ColorblindFilterMode::ALL.len(), idx)];
-                        bp.settings.accessibility_cfg.colorblind_mode = next;
-                        save_accessibility_to_disk(&bp.settings.accessibility_cfg);
-                        let _ = super::publish_decky_live_accessibility_keys(
-                            ctx,
-                            &f.app.prefs,
-                            &bp.settings.accessibility_cfg,
-                        );
-                    }),
-                ),
                 Row::Info {
                     label: bi("HDR Color Guard", "HDR 色彩保护").into(),
                     value: hdr_guard_notice,
@@ -7746,7 +7777,6 @@ fn route_settings_action(
 struct SteamSettingsLayout {
     rail: Rect,
     pane: Rect,
-    title: Rect,
     list: Rect,
     content_x: f32,
     content_w: f32,
@@ -7759,15 +7789,14 @@ fn steam_settings_layout(view: Rect, scale: f32) -> SteamSettingsLayout {
     let right_edge = view.right().max(divider);
     let rail = Rect::from_min_max(view.min, pos2(divider, view.bottom()));
     let pane = Rect::from_min_max(pos2(divider, view.top()), pos2(right_edge, view.bottom()));
-    let title_bottom = (view.top() + 40.0 * s).min(view.bottom());
-    let title = Rect::from_min_max(rail.min, pos2(divider, title_bottom));
-    let list = Rect::from_min_max(pos2(rail.left(), title_bottom), rail.max);
+    // Official o-76 / o-78: the first category starts below the global
+    // chrome, with no duplicated title row inside the rail.
+    let list = rail;
     let gutter = (view.width() * if view.width() / s >= 1500.0 { 0.04 } else { 0.028 })
         .min(pane.width() * 0.15).max(0.0);
     SteamSettingsLayout {
         rail,
         pane,
-        title,
         list,
         content_x: pane.left() + gutter,
         content_w: (pane.width() - 2.0 * gutter).max(0.0).min(steam_skin_settings::MAX_CONTENT_WIDTH * s),
@@ -7775,19 +7804,12 @@ fn steam_settings_layout(view: Rect, scale: f32) -> SteamSettingsLayout {
     }
 }
 
-fn paint_steam_settings_columns(p: &egui::Painter, layout: SteamSettingsLayout, title: &str, s: f32) {
+fn paint_steam_settings_columns(p: &egui::Painter, layout: SteamSettingsLayout) {
     p.rect_filled(layout.rail, CornerRadius::ZERO, steam_skin_settings::COLOR_RAIL_BG);
     p.rect_filled(layout.pane, CornerRadius::ZERO, steam_skin_settings::COLOR_CONTENT_BG);
     p.vline(
         layout.pane.left(), layout.pane.y_range(),
         egui::Stroke::new(1.0, steam_skin_settings::COLOR_DIVIDER),
-    );
-    let clip = p.with_clip_rect(layout.title);
-    let inset = (18.0 * s).min(layout.title.width() * 0.12);
-    paint::line(
-        &clip, pos2(layout.title.left() + inset, layout.title.top() + 8.0 * s),
-        Align2::LEFT_TOP, title, w::font_bold(22.0 * s), Color32::WHITE,
-        (layout.title.width() - 2.0 * inset).max(0.0),
     );
 }
 
@@ -7822,6 +7844,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     }
     let s = f.s;
     let steam_skin = current_active_skin(ui.ctx(), &mut bp.settings).is_steam_game_mode();
+    if bp.settings.initialize_section(steam_skin) {
+        bp.focus.current = None;
+    }
     if show_eject_confirm_modal(bp, ui, f, steam_skin) {
         return f.view.height();
     }
@@ -7872,7 +7897,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let p = ui.painter().clone();
     let steam_layout = steam_skin.then(|| steam_settings_layout(f.view, s));
     let body_top = if let Some(layout) = steam_layout {
-        paint_steam_settings_columns(&p, layout, t!("Settings"), s);
+        paint_steam_settings_columns(&p, layout);
         layout.list.top()
     } else {
         p.text(pos2(left, top), Align2::LEFT_TOP, t!("Settings"), w::font_bold(38.0 * s), f.t.text);
@@ -7947,14 +7972,21 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let order: Vec<_> = if steam_skin {
         steam_theme_nav::rail_entries().collect()
     } else {
-        (0..list.len()).map(steam_theme_nav::RailEntry::Live).collect()
+        (0..list.len()).filter(|&section| section != ACCESSIBILITY)
+            .map(steam_theme_nav::RailEntry::Live).collect()
     };
+    let (nav_slots, nav_extent) = steam_theme_nav::layout_rail_rows(
+        order, nav_h, nav_gap, if steam_skin { 16.0 * s } else { 0.0 },
+    );
     let followed_section = if opening {
         Some(bp.settings.section)
     } else {
         (0..list.len()).find(|&i| bp.focus.current == Some(nav_id(i)))
     };
-    let nav_index = followed_section.and_then(|section| order.iter().position(|i| i.section() == Some(section)));
+    let followed = followed_section.and_then(|section| {
+        nav_slots.iter().find(|slot| slot.entry.section() == Some(section))
+            .map(|slot| (nav_id(section), slot.top, slot.top + slot.height))
+    });
     let nav_wheel = if !skin_overlay && ui.rect_contains_pointer(nav_area) {
         ui.input(|i| i.smooth_scroll_delta.y)
     } else {
@@ -7962,10 +7994,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     };
     let nav_reveal = follow_row(
         &mut bp.settings.nav_paused,
-        nav_index.zip(followed_section).map(|(i, section)| {
-            let y = i as f32 * (nav_h + nav_gap);
-            (nav_id(section), y, y + nav_h)
-        }),
+        followed,
         !opening && (nav_wheel != 0.0 || bp.focus.by_pointer),
         opening || dir.is_some(),
     );
@@ -7977,7 +8006,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             nsc.reveal(a, b, nav_view, 16.0 * s);
         }
         let tail_pad = if steam_skin { 40.0 * s } else { 0.0 };
-        nsc.clamp(order.len() as f32 * (nav_h + nav_gap) + tail_pad, nav_view);
+        nsc.clamp(nav_extent + tail_pad, nav_view);
         if opening || reduced_motion {
             nsc.pos = nsc.target;
         }
@@ -7989,14 +8018,17 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     nav_child.set_clip_rect(nav_clip);
     let np = nav_child.painter().clone();
     let mut enter_rows = false;
-    for (visual_index, &entry) in order.iter().enumerate() {
-        let row_y = visual_index as f32 * (nav_h + nav_gap);
-        let r = Rect::from_min_size(pos2(nav_left, body_top + row_y - nav_pos), vec2(nav_w, nav_h));
-        let Some(i) = entry.section() else {
-            if let Some(names) = entry.unavailable_names() {
+    for slot in nav_slots {
+        let r = Rect::from_min_size(
+            pos2(nav_left, body_top + slot.top - nav_pos), vec2(nav_w, slot.height),
+        );
+        let Some(i) = slot.entry.section() else {
+            if slot.entry == steam_theme_nav::RailEntry::Divider {
+                steam_skin_settings::paint_settings_rail_divider(&np, r, s);
+            } else if let Some(names) = slot.entry.unavailable_names() {
                 paint_unavailable_settings_category(&np, r, names, s, f.view.width());
             }
-            continue; // truthful visual label; no navigation ID or action
+            continue; // paint-only; no navigation ID, hit target or action
         };
         let (icon, label) = &list[i];
         let hit = bp.focus.item(&nav_child, nav_id(i), r, nav_clip, Place::Bar);
@@ -8064,7 +8096,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             APPEARANCE => t!("Customization"),
             i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
         };
-        steam_skin_settings::paint_settings_section_header_scaled(&p, header_rect, active_title, None, s);
+        steam_skin_settings::paint_settings_page_title(&p, header_rect, active_title, s);
         layout.header_top + 46.0 * s
     } else {
         body_top
@@ -8073,7 +8105,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         pos2(x - 12.0 * s, rows_top - 8.0 * s),
         pos2(x + width + 12.0 * s, f.view.bottom() - 6.0 * s),
     );
-    let mut list_rows = rows(bp, f, ui.ctx());
+    let mut list_rows = rows(bp, f, ui.ctx(), steam_skin);
     if bp.in_game() {
         for row in &mut list_rows {
             let label = match row {
@@ -8327,26 +8359,36 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 } else {
                     (if enabled { f.t.text } else { f.t.text_faint }, f.t.text_dim)
                 };
-                let room = (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0);
+                let room = if steam_skin {
+                    let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 44.0));
+                    steam_skin_settings::settings_toggle_geometry(bounds, s).label.width().max(1.0)
+                } else {
+                    (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0)
+                };
                 let label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
                 let note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
                 let h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + row_gap;
                 let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
-                let text_x = shown.left() + 24.0 * s;
-                let right = shown.right() - 24.0 * s;
-                let (track_w, track_h) = if steam_skin { (38.0, 22.0) } else { (68.0, 36.0) };
-                let track = Rect::from_center_size(
-                    pos2(right - track_w * s * 0.5, shown.center().y), vec2(track_w * s, track_h * s),
-                );
                 if steam_skin {
-                    let switch_secs = if reduced_motion { 0.0 } else { SpMotion::TOGGLE_SECS };
-                    let anim_t = child
-                        .ctx()
-                        .animate_bool_with_time(id.with("sp-switch"), on && enabled, switch_secs);
-                    primitives::sp_toggle(&q, track, on && enabled, hit.focused, anim_t, s);
+                    let geom = steam_skin_settings::settings_toggle_geometry(shown, s);
+                    if enabled {
+                        let switch_secs = if reduced_motion { 0.0 } else { SpMotion::TOGGLE_SECS };
+                        let anim_t = child.ctx().animate_bool_with_time(id.with("sp-switch"), on, switch_secs);
+                        primitives::sp_toggle(&q, geom.track, on, hit.focused, anim_t, s);
+                    } else {
+                        steam_skin_settings::paint_locked_settings_toggle(&q, geom.track, on);
+                    }
+                    steam_skin_settings::paint_settings_toggle_text(
+                        &q, geom.label, label_g, note_g, (label_col, note_col), s,
+                    );
                 } else {
+                    let text_x = shown.left() + 24.0 * s;
+                    let right = shown.right() - 24.0 * s;
+                    let track = Rect::from_center_size(
+                        pos2(right - 34.0 * s, shown.center().y), vec2(68.0 * s, 36.0 * s),
+                    );
                     let switch_secs = if reduced_motion { 0.0 } else { 0.14 };
                     let k = child.ctx().animate_bool_with_time(id.with("switch"), on, switch_secs);
                     let fill = if enabled {
@@ -8360,12 +8402,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                         13.0 * s,
                         if enabled { Color32::WHITE } else { f.t.text_faint },
                     );
-                }
-                let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
-                let label_y = shown.center().y - total_h * 0.5;
-                q.galley(pos2(text_x, label_y), label_g, label_col);
-                if let Some(ng) = note_g {
-                    q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, note_col);
+                    let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
+                    let label_y = shown.center().y - total_h * 0.5;
+                    q.galley(pos2(text_x, label_y), label_g, label_col);
+                    if let Some(ng) = note_g {
+                        q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, note_col);
+                    }
                 }
                 route_settings_action(
                     &mut picked, f.actions, hit.activated, (!enabled).then_some(note.as_str()), act,
@@ -8672,7 +8714,7 @@ mod tests {
         let layout = steam_settings_layout(view, 1.0);
         assert_eq!(layout.rail.width(), 256.0);
         assert_eq!(layout.rail.right(), layout.pane.left());
-        assert_eq!(layout.list.top(), view.top() + 40.0);
+        assert_eq!(layout.list, layout.rail);
         assert_eq!(layout.header_top, view.top() + 24.0);
         assert!(layout.content_x > layout.rail.right());
         let narrow = steam_settings_layout(Rect::from_min_size(view.min, vec2(600.0, 500.0)), 1.5);
@@ -8682,23 +8724,50 @@ mod tests {
         let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(view), ..Default::default() },
             |ui| {
-                paint_steam_settings_columns(ui.painter(), layout, "Test Settings", 1.0);
+                paint_steam_settings_columns(ui.painter(), layout);
                 let row = Rect::from_min_size(layout.list.min, vec2(layout.rail.width(), 52.0));
                 paint_unavailable_settings_category(ui.painter(), row, ("Cloud", "云"), 1.0, view.width());
             },
         );
         out.textures_delta.clear();
-        let title = out.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.job.text == "Test Settings" => Some((shape.clip_rect, text)),
-            _ => None,
-        }).expect("the actual left title painter emits visible text");
-        assert!(layout.title.contains(title.1.pos));
-        assert!(title.0.right() <= layout.rail.right());
-        assert_eq!(title.1.galley.job.sections[0].format.font_id.size, 22.0);
+        assert!(!out.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text.as_str() == t!("Settings")
+        )), "Steam rail has no separate Settings caption");
         let marker = bi("Not available in Aurora", "Aurora 暂不支持");
         assert!(out.shapes.iter().any(|shape| matches!(
             &shape.shape, egui::Shape::Text(text) if text.galley.job.text == marker && layout.list.contains(text.pos)
         )));
+    }
+
+    #[test]
+    fn w11_initial_steam_section_respects_deep_links_and_aurora_keeps_its_display_route() {
+        let mut fresh = SettingsState::default();
+        assert!(!fresh.initialize_section(true));
+        assert_eq!(fresh.section, SYSTEM);
+
+        let mut skipped = SettingsState::default();
+        skipped.open_at(KEYBOARD);
+        assert!(!skipped.initialize_section(true));
+        assert_eq!(skipped.section, KEYBOARD);
+
+        let mut legacy = SettingsState::default();
+        assert!(!legacy.initialize_section(false));
+        assert_eq!(legacy.section, GENERAL);
+        legacy.open_at(ACCESSIBILITY);
+        assert!(legacy.initialize_section(false));
+        assert_eq!(legacy.section, DISPLAY);
+    }
+
+    #[test]
+    fn w11_accessibility_moves_only_existing_real_effects() {
+        let mut bp = BigPicture::default();
+        bp.settings.accessibility_loaded = true; // isolated; never read home-state in this test.
+        let rows = accessibility_rows(&mut bp, false);
+        assert!(matches!(rows.as_slice(), [
+            Row::Choice { key: a, .. }, Row::Toggle { key: b, act: Act::Effect(_), .. },
+            Row::Toggle { key: c, act: Act::Effect(_), .. }, Row::Choice { key: d, .. },
+        ] if a == "disp-acc-text-scale" && b == "disp-acc-high-contrast"
+            && c == "disp-acc-reduced-motion" && d == "disp-acc-colorblind"));
     }
 
     #[test]
@@ -10858,6 +10927,7 @@ mod tests {
         assert_eq!(section_to_steam_category(POWER), C::Power);
         assert_eq!(section_to_steam_category(SECURITY), C::Security);
         assert_eq!(section_to_steam_category(KEYBOARD), C::Keyboard);
+        assert_eq!(section_to_steam_category(ACCESSIBILITY), C::Accessibility);
         assert_eq!(section_to_steam_category(GAME_RECORDING), C::GameRecording);
         #[cfg(target_os = "linux")]
         assert_eq!(section_to_steam_category(COMPATIBILITY), C::Compatibility);

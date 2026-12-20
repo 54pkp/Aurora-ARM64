@@ -286,7 +286,8 @@ impl SpMetrics {
     /// M4 official 348px right sidebar: 48px left icon rail and 300px content.
     pub const QAM_TOTAL_WIDTH: f32 = 348.0;
     pub const QAM_RAIL_WIDTH: f32 = 48.0;
-    pub const QAM_HEADER_HEIGHT: f32 = 44.0;
+    /// Native QAM header region above the divider (approximately 122px at 1.90x).
+    pub const QAM_HEADER_HEIGHT: f32 = 64.0;
     pub const QAM_RAIL_TAB_HEIGHT: f32 = 64.0;
 }
 

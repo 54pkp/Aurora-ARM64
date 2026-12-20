@@ -33,6 +33,12 @@ const HEADER_FADE_SCROLL_PX: f32 = 140.0;
 const TOP_GRADIENT_HEIGHT_PX: f32 = 75.0;
 const FEATURED_SEPARATOR_WIDTH_PX: f32 = 2.0;
 const FEATURED_SEPARATOR_HEIGHT_RATIO: f32 = 230.0 / 258.0;
+// Same-handheld Steam's Home strip uses the mid-size portrait preset, not
+// the 172-point upper preset. Other pages and the user's zoom do not change.
+const RECENTS_PORTRAIT_WIDTH: f32 = 144.0;
+const RECENTS_GUTTER_VW: f32 = 0.024;
+const LOWER_TABS_GAP: f32 = 8.0;
+const POPULATED_TAB_BOTTOM_PAD: f32 = 24.0;
 
 // ---------- Lower 3-Tab Strip Model ----------
 
@@ -254,21 +260,18 @@ pub(crate) fn compute_home_carousel_layout(
         0.0
     };
 
-    let gutter = (safe_vp.width() * SpMetrics::PAGE_GUTTER_VW)
+    let gutter = (safe_vp.width() * RECENTS_GUTTER_VW)
         .clamp(12.0 * s, (safe_vp.width() * 0.08).max(12.0 * s));
     let avail_w = (safe_vp.width() - 2.0 * gutter).max(1.0);
     let left_edge = safe_vp.left() + gutter;
 
-    let header_top = safe_top + 12.0 * s;
     let header_h = 28.0 * s;
     let header_gap = 12.0 * s;
-    let header_rect = Rect::from_min_size(pos2(left_edge, header_top), vec2(avail_w, header_h));
-    let strip_top = header_rect.bottom() + header_gap;
 
-    // Exact SteamOS portrait & featured-wide formulas (`sp.js @ 10435123`),
+    // SteamOS portrait & featured-wide aspect formulas (`sp.js @ 10435123`),
     // scaling down proportionally only on ultra-narrow/ultra-short viewports while
     // preserving the exact `460:215` and `2:3` aspect ratios.
-    let base_portrait_w = SpMetrics::HOME_PORTRAIT_WIDTH * s;
+    let base_portrait_w = RECENTS_PORTRAIT_WIDTH * s;
     let max_featured_w = (avail_w * 0.92).max(120.0 * s);
     let max_portrait_by_w =
         max_featured_w / ((1.0 / SpMetrics::CAPSULE_PORTRAIT_ASPECT) * SpMetrics::HOME_FEATURED_ASPECT);
@@ -281,10 +284,25 @@ pub(crate) fn compute_home_carousel_layout(
     let card_h = portrait_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT;
     let featured_w = card_h * SpMetrics::HOME_FEATURED_ASPECT;
 
+    let label_h = SpMetrics::CAROUSEL_LABEL_HEIGHT * s;
+    let min_offset = 12.0 * s + header_h + header_gap;
+    // Keep the hero open above the populated strip. Reserve the label and
+    // lower tabs at the foot of the first viewport; the active tab's content
+    // is the continuation of the same scroll page, not another first-screen
+    // row. Anchor to the body height and subtract scrolling only via top_y.
+    let tail = label_h + LOWER_TABS_GAP * s + home_tab_bar_height(s) + POPULATED_TAB_BOTTOM_PAD * s;
+    let strip_offset = if game_count == 0 {
+        min_offset
+    } else {
+        (safe_vp.height() - card_h - tail).max(min_offset)
+    };
+    let strip_top = safe_top + strip_offset;
+    let header_rect = Rect::from_min_size(
+        pos2(left_edge, strip_top - header_gap - header_h), vec2(avail_w, header_h),
+    );
     let strip_rect = Rect::from_min_size(pos2(left_edge, strip_top), vec2(avail_w, card_h));
     let label_band_rect = Rect::from_min_size(
-        pos2(left_edge, strip_rect.bottom()),
-        vec2(avail_w, SpMetrics::CAROUSEL_LABEL_HEIGHT * s),
+        pos2(left_edge, strip_rect.bottom()), vec2(avail_w, label_h),
     );
 
     if game_count == 0 {
@@ -339,6 +357,15 @@ pub(crate) fn compute_home_carousel_layout(
         content_width,
         cards,
     }
+}
+
+fn home_tab_bar_height(s: f32) -> f32 {
+    (44.0 * s).max(paint::MIN_HIT_TARGET_PX)
+}
+
+fn home_lower_panel_top(tab_bottom: f32, s: f32, has_recents: bool) -> f32 {
+    let panel_gap = if has_recents { 20.0 } else { 14.0 };
+    tab_bottom + 4.0 * s + (1.0 * s).max(1.0) + panel_gap * s
 }
 
 /// Dynamic Home Top Bar opacity (`0.0` at scroll top -> `DEFAULT_HEADER_BG_OPACITY` at `>= 140px * s`).
@@ -677,7 +704,7 @@ fn draw_inner(
         }
     }
 
-    let tab_top = layout.label_band_rect.bottom() + 8.0 * s;
+    let tab_top = layout.label_band_rect.bottom() + LOWER_TABS_GAP * s;
     draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action)
 }
 
@@ -697,7 +724,7 @@ fn draw_lower_tabs(
     // 5. Lower Centered 3-Tab Strip (`What's New` / `Friends` / `Recommended`) flanked by `[LB]`/`[RB]`.
     let content_w = strip_avail_w.min(SpMetrics::CONTENT_MAX_WIDTH * s);
     let content_left = view.center().x - content_w * 0.5;
-    let tab_bar_h = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let tab_bar_h = home_tab_bar_height(s);
     let tab_bar_rect =
         Rect::from_min_size(pos2(content_left, tab_bar_top), vec2(content_w, tab_bar_h));
 
@@ -737,7 +764,7 @@ fn draw_lower_tabs(
     );
 
     // 6. Active Lower Tab Content Strip.
-    let panel_top = divider_rect.bottom() + 14.0 * s;
+    let panel_top = home_lower_panel_top(tab_bar_rect.bottom(), s, !model.carousel.is_empty());
     let (panel_h, panel_action) = match model.active_tab {
         HomeTab::WhatsNew => draw_whats_new_panel(
             bp,
@@ -1765,6 +1792,33 @@ mod tests {
     }
 
     #[test]
+    fn w11_home_populated_first_screen_has_hero_clearance_and_keeps_tabs_above_footer() {
+        for scale in [1.0, 1.5] {
+            let width = 1280.0 * scale;
+            let view = Rect::from_min_size(pos2(17.0, 9.0 + 40.0 * scale), vec2(width, 640.0 * scale));
+            let layout = compute_home_carousel_layout(view, view.top(), 6, 0.0, scale);
+            let strip = layout.strip_rect;
+            let portrait = layout.cards[1].rect;
+            assert!((strip.top() - (view.top() + 296.0 * scale)).abs() < 0.01, "{strip:?}");
+            assert!((portrait.width() - 144.0 * scale).abs() < 0.01);
+            assert!((portrait.height() - 216.0 * scale).abs() < 0.01);
+            assert!((layout.cards[0].rect.left() - (view.left() + width * 0.024)).abs() < 0.01);
+            assert!(layout.header_rect.bottom() < strip.top());
+            let tabs = Rect::from_min_size(
+                pos2(strip.left(), layout.label_band_rect.bottom() + 8.0 * scale),
+                vec2(strip.width(), 44.0 * scale),
+            );
+            assert!(view.contains_rect(tabs));
+            assert!(home_lower_panel_top(tabs.bottom(), scale, true) > view.bottom());
+            let scrolled = compute_home_carousel_layout(view, view.top() - 140.0, 6, 0.0, scale);
+            assert_eq!(scrolled.strip_rect, strip.translate(vec2(0.0, -140.0)));
+            assert!(home_lower_panel_top(tabs.bottom() - 140.0, scale, true) < view.bottom());
+            let empty = compute_home_carousel_layout(view, view.top(), 0, 0.0, scale);
+            assert!(empty.cards.is_empty() && empty.strip_rect.top() < strip.top());
+        }
+    }
+
+    #[test]
     fn home_placeholder_names_do_not_change_focus_label_band_or_card_bounds() {
         let model = sample_home_model(HomeTab::WhatsNew);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
@@ -2413,8 +2467,9 @@ mod tests {
                 if text.galley.job.text == t!("Recently played"))));
             let portrait = ctx.read_response(game.focus_id).expect("portrait item").rect;
             let following = ctx.read_response(soundtrack.focus_id).expect("next portrait item").rect;
-            assert!((portrait.width() - 258.0).abs() < 0.01);
-            assert!((portrait.height() - 387.0).abs() < 0.01);
+            assert!((portrait.width() - 216.0).abs() < 0.01);
+            assert!((portrait.height() - 324.0).abs() < 0.01);
+            assert!((portrait.top() - 504.0).abs() < 0.01);
             assert!((following.left() - portrait.right() - 18.0).abs() < 0.01);
         }
 
@@ -2588,7 +2643,7 @@ mod tests {
                     )
                 }
             };
-            let draw = |bp: &mut BigPicture, now, events| {
+            let draw = |bp: &mut BigPicture, now, page_scroll, events| {
                 let mut result = None;
                 ctx.run_ui(
                     egui::RawInput {
@@ -2607,7 +2662,7 @@ mod tests {
                                 ui,
                                 HomeDrawInput {
                                     view,
-                                    top: view.top(),
+                                    top: view.top() - page_scroll,
                                     scale: 1.0,
                                     now,
                                     lb: false,
@@ -2630,7 +2685,12 @@ mod tests {
                 result.expect("egui ran the HOME frame")
             };
             let mut bp = BigPicture::default();
-            let (idle, hit) = draw(&mut bp, 1.0, Vec::new());
+            if !empty_recents {
+                let (resting, hidden) = draw(&mut bp, 1.0, 0.0, Vec::new());
+                assert!(resting.is_none() && hidden.is_none(), "no first-screen target for {tab:?}");
+            }
+            let page_scroll = if empty_recents { 0.0 } else { view.height() * 0.5 };
+            let (idle, hit) = draw(&mut bp, 1.05, page_scroll, Vec::new());
             assert_eq!(idle, None);
             assert_ne!(bp.focus.current, Some(card), "do not pre-focus the card");
             let hit = hit.unwrap_or_else(|| {
@@ -2656,13 +2716,13 @@ mod tests {
                     },
                 ]
             };
-            let (pressed, hit) = draw(&mut bp, 1.1, pointer(true));
+            let (pressed, hit) = draw(&mut bp, 1.1, page_scroll, pointer(true));
             assert_eq!(pressed, None, "pointer down alone cannot activate {tab:?}");
             assert!(
                 hit.is_some_and(|r| r.is_pointer_button_down_on()),
                 "pointer down did not hit {tab:?}"
             );
-            let (released, hit) = draw(&mut bp, 1.2, pointer(false));
+            let (released, hit) = draw(&mut bp, 1.2, page_scroll, pointer(false));
             assert!(
                 hit.is_some_and(|r| r.clicked()),
                 "pointer release did not click {tab:?}"

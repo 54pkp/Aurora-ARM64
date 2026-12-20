@@ -2368,6 +2368,7 @@ fn draw_panel(
         });
     };
 
+    let first_key_row_y = y;
     let home_id = if emoji_mode {
         // Curated 4x8 tofu-safe Emoji / Emoticon grid (>= 44px cells).
         let weights = [1.0_f32; 8];
@@ -2920,16 +2921,32 @@ fn draw_panel(
                 ..osk_colors
             }
         };
-        let (popup_rect, pill_rects) = steam_skin_osk::paint_extended_keys_popup(
-            &p,
-            screen,
-            popup.anchor_rect,
-            popup.variants,
-            popup.selected,
-            s,
-            &popup_colors,
-            t!("Hold A for accented characters"),
-        );
+        let (popup_rect, pill_rects) = if let Some(metrics) = steam_metrics {
+            // Use the visible key's current rect after a preference/viewport
+            // change, not the position remembered when its hold started.
+            if let Some(cap) = caps.iter().find(|cap| cap.id == popup.anchor_id) {
+                steam_osk::paint_extended_row(
+                    &p, screen, cap.rect, popup.variants, popup.selected, metrics.scale,
+                    cap.rect.top() == first_key_row_y, &popup_colors,
+                )
+            } else {
+                (Rect::NOTHING, Vec::new())
+            }
+        } else {
+            steam_skin_osk::paint_extended_keys_popup(
+                &p,
+                screen,
+                popup.anchor_rect,
+                popup.variants,
+                popup.selected,
+                s,
+                &popup_colors,
+                t!("Hold A for accented characters"),
+            )
+        };
+        if steam_metrics.is_some() && pill_rects.is_empty() {
+            state.extended_popup = None;
+        }
         let clicked_pos = ui.input(|i| {
             if i.pointer.primary_clicked() {
                 i.pointer.interact_pos()

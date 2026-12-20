@@ -16,7 +16,7 @@
 //! - Gamepad shortcuts: `LB`/`RB` step visible tabs, `X` toggles the `348px` right
 //!   Slide-Over Filter & Sort Drawer (`LibraryFilterDrawerState` / `draw_filter_drawer`),
 //!   `Y` opens inline Search + OSK; the host sends `☰` to the separate Sort By dialog.
-//! - Two-pass `2:3` vertical cover grid (5 cols at the Valve reference width of 1280, 2px radius,
+//! - Two-pass `2:3` cover grid (5 cols at the narrow reference; 6 in a wide standard-scale view; 2px radius,
 //!   `1.04x` focus zoom + 4-stage `.FocusRing` + sheen + minimal `16px` pure-vector
 //!   bottom-right badges). No text over painted cover art; an empty poster shows its title.
 
@@ -48,6 +48,10 @@ const LIBRARY_REFERENCE_WIDTH: f32 = 1280.0;
 const GALLERY_GUTTER: f32 = 48.0;
 const GALLERY_COLUMN_GAP: f32 = 47.0;
 const GALLERY_ROW_GAP_PER_CARD_WIDTH: f32 = 63.0 / 200.0;
+// o-34/o-36, same-machine Steam: gallery x=69..1852, six 255-wide covers.
+const WIDE_GALLERY_REFERENCE_WIDTH: f32 = 1920.0;
+const WIDE_GALLERY_GUTTER: f32 = 69.0;
+const WIDE_GALLERY_COLUMN_GAP: f32 = 51.0;
 const FILTER_HEADER_HEIGHT_PX: f32 = 28.0;
 const INLINE_SEARCH_HEIGHT_PX: f32 = 48.0;
 const MAX_VISIBLE_DRAWER_TAGS: usize = 12;
@@ -353,20 +357,26 @@ pub(crate) struct LibraryGridMetrics {
     pub card_h: f32,
 }
 
-/// Use five near-200x300 capsules at the 1280px Valve reference width. The
-/// per-axis gaps are deliberately different; a single 14px gap packed the art
-/// too tightly. Smaller screens and larger UI zoom can still reduce the count.
+/// Interpolate the narrow five-column and wide six-column reference
+/// geometries in egui viewport coordinates. Column count is derived from
+/// layout width and UI scale, never set from a screenshot's pixel width.
 pub(crate) fn compute_library_grid_metrics(viewport: Rect, scale: f32) -> LibraryGridMetrics {
     let s = primitives::sanitize_scale(scale);
     let width = if primitives::rect_is_finite(viewport) { viewport.width().max(1.0) }
         else { LIBRARY_REFERENCE_WIDTH };
     let spacing = (width / LIBRARY_REFERENCE_WIDTH).min(s);
-    let gutter = GALLERY_GUTTER * spacing;
-    let gap = GALLERY_COLUMN_GAP * spacing;
+    let wide_unit = width / WIDE_GALLERY_REFERENCE_WIDTH;
+    let wide_mix = ((width - LIBRARY_REFERENCE_WIDTH)
+        / (WIDE_GALLERY_REFERENCE_WIDTH - LIBRARY_REFERENCE_WIDTH)).clamp(0.0, 1.0);
+    let blend = |small: f32, wide: f32| small + (wide - small) * wide_mix;
+    let gutter = blend(GALLERY_GUTTER * spacing, WIDE_GALLERY_GUTTER * wide_unit);
+    let gap = blend(GALLERY_COLUMN_GAP * spacing, WIDE_GALLERY_COLUMN_GAP * wide_unit);
     let available = (width - 2.0 * gutter).max(1.0);
-    // The upper size budget (not a fixed width) leaves room around the 200px
-    // reference so a one-pixel resize doesn't repack the reference five columns.
-    let max_card_w = 212.0 * s;
+    // At wider layouts allow the measured six-cover pitch, until the user
+    // enlarges the UI enough to need fewer and larger cards. 1.8 is a layout
+    // calibration point for Aurora, not an inference of Steam's zoom setting.
+    let wide_scale = (s / (1.8 * wide_unit).max(f32::MIN_POSITIVE)).max(1.0);
+    let max_card_w = blend(212.0 * s, 270.0 * wide_unit * wide_scale);
     let cols = (((available + gap) / (max_card_w + gap)).ceil() as usize).clamp(1, 10);
     let card_w = ((available - gap * (cols - 1) as f32) / cols as f32).max(1.0);
     LibraryGridMetrics {
@@ -656,8 +666,14 @@ fn draw_inner(
     // should not move the cards or silently hide an active filter.
     let game_gallery = matches!(model.active_tab,
         LibraryTab::GreatOnDeck | LibraryTab::AllGames | LibraryTab::Installed | LibraryTab::Favorites);
-    if !game_gallery || model.active_filter_count != 0 || effective_sort(model.sort_mode) != LibrarySortMode::Title {
-        let status_text = format_filter_header_status(effective_sort(model.sort_mode), model.active_filter_count);
+    let sort = effective_sort(model.sort_mode);
+    if game_gallery && sort == LibrarySortMode::Recent && model.active_filter_count == 0
+        && !model.search_open && model.search_query.is_empty()
+    {
+        // Same-machine Steam's recent sort uses a leading group label.
+        paint_recent_section_header(ui.painter(), filter_header_rect, s);
+    } else if !game_gallery || model.active_filter_count != 0 || sort != LibrarySortMode::Title {
+        let status_text = format_filter_header_status(sort, model.active_filter_count);
         paint_filter_header(ui.painter(), filter_header_rect, &status_text, model.active_filter_count > 0, s);
     }
     y = filter_header_rect.bottom() + 8.0 * s;
@@ -770,6 +786,22 @@ fn draw_inner(
 }
 
 // ---------- Filter Header & Inline Search ----------
+
+fn paint_recent_section_header(p: &Painter, rect: Rect, s: f32) {
+    if !primitives::rect_is_finite(rect) {
+        return;
+    }
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let color = SpPalette::GREYNEUTRAL_12;
+    let text = p.layout_no_wrap(t!("Recent").into(), w::font(SpTypography::FIELD_LABEL * s), color);
+    let cy = rect.center().y;
+    let start = rect.left() + text.size().x + 12.0 * s;
+    p.galley(pos2(rect.left(), cy - text.size().y * 0.5), text, color);
+    if start < rect.right() {
+        p.line_segment([pos2(start, cy), pos2(rect.right(), cy)],
+            Stroke::new((1.0 * s).max(1.0), SpPalette::FILTER_LINE));
+    }
+}
 
 fn paint_filter_header(p: &Painter, rect: Rect, text: &str, has_filters: bool, s: f32) {
     if !primitives::rect_is_finite(rect) {
@@ -1931,24 +1963,61 @@ fn draw_empty_state(
 
 // ---------- `☰` Library Sort Menu ----------
 
-// Use the reference order here without changing the independent X drawer's order.
-const SORT_MENU_MODES: [LibrarySortMode; 6] = [
-    LibrarySortMode::Title,
-    LibrarySortMode::Recent,
-    LibrarySortMode::Playtime,
-    LibrarySortMode::ReleaseDate,
-    LibrarySortMode::Size,
-    LibrarySortMode::ReviewScore,
+// Same-machine official o-35 shows ten rows. Presentation-only entries
+// deliberately have no LibrarySortMode, so there is no pretend sort to save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortMenuEntry {
+    Mode(LibrarySortMode),
+    FriendsPlaying,
+    AchievementCompletion,
+    AddedDate,
+    Metacritic,
+}
+
+const SORT_MENU_ENTRIES: [SortMenuEntry; 10] = [
+    SortMenuEntry::Mode(LibrarySortMode::Title),
+    SortMenuEntry::FriendsPlaying,
+    SortMenuEntry::AchievementCompletion,
+    SortMenuEntry::Mode(LibrarySortMode::Playtime),
+    SortMenuEntry::Mode(LibrarySortMode::Recent),
+    SortMenuEntry::Mode(LibrarySortMode::ReleaseDate),
+    SortMenuEntry::AddedDate,
+    SortMenuEntry::Mode(LibrarySortMode::Size),
+    SortMenuEntry::Metacritic,
+    SortMenuEntry::Mode(LibrarySortMode::ReviewScore),
 ];
 
-fn sort_menu_label(mode: LibrarySortMode) -> &'static str {
-    match mode {
-        LibrarySortMode::Title => t!("Alphabetical"),
-        LibrarySortMode::Recent => t!("Recently played"),
-        LibrarySortMode::Playtime => t!("Playtime"),
-        LibrarySortMode::ReleaseDate => t!("Release date"),
-        LibrarySortMode::Size => t!("Disk size"),
-        LibrarySortMode::ReviewScore => mode.localized_label(),
+impl SortMenuEntry {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mode(LibrarySortMode::Title) => t!("Alphabetical"),
+            Self::Mode(LibrarySortMode::Playtime) => t!("Play time"),
+            Self::Mode(LibrarySortMode::Recent) => t!("Last played date|library-sort"),
+            Self::Mode(LibrarySortMode::ReleaseDate) => t!("Release date"),
+            Self::Mode(LibrarySortMode::Size) => t!("Disk size|library-sort"),
+            Self::Mode(LibrarySortMode::ReviewScore) => t!("Steam Reviews|library-sort"),
+            Self::FriendsPlaying => t!("Friends playing|library-sort"),
+            Self::AchievementCompletion => t!("Achievement completion|library-sort"),
+            Self::AddedDate => t!("Date added to library|library-sort"),
+            Self::Metacritic => t!("Metacritic score|library-sort"),
+        }
+    }
+
+    fn id(self) -> Id {
+        match self {
+            Self::Mode(mode) => sort_menu_id(mode),
+            Self::FriendsPlaying => Id::unique("bp-steam-lib-sort-dialog-friends-playing"),
+            Self::AchievementCompletion => Id::unique("bp-steam-lib-sort-dialog-achievement-completion"),
+            Self::AddedDate => Id::unique("bp-steam-lib-sort-dialog-date-added"),
+            Self::Metacritic => Id::unique("bp-steam-lib-sort-dialog-metacritic"),
+        }
+    }
+
+    fn selectable(self) -> Option<LibrarySortMode> {
+        match self {
+            Self::Mode(mode) if sort_available(mode) => Some(mode),
+            _ => None,
+        }
     }
 }
 
@@ -1993,6 +2062,72 @@ fn draw_sort_choice(
     (hit.activated && rect.intersect(clip).is_positive()).then_some(LibraryAction::SetSort(mode))
 }
 
+fn sort_menu_viewport(bounds: Rect, screen: Rect, s: f32) -> (Rect, f32) {
+    // Measured official card at x=695..1226, y=105..1001. A narrow viewport
+    // still gets a full-size (scrollable) row rather than shrinking the text.
+    let inset = (12.0 * s).min(bounds.width() * 0.05);
+    let width = (screen.width() * (532.0 / 1920.0)).max(220.0 * s)
+        .min(bounds.width() - 2.0 * inset);
+    let top = (screen.top() + screen.height() * (105.0 / 1002.0))
+        .max(bounds.top() + (8.0 * s).min(bounds.height() * 0.05))
+        .min(bounds.bottom());
+    let row = paint::row_height(50.5, s);
+    let height = (row * SORT_MENU_ENTRIES.len() as f32).min(bounds.bottom() - top);
+    (Rect::from_min_size(pos2(bounds.center().x - width * 0.5, top), vec2(width, height)), row)
+}
+
+fn draw_sort_picker_row(
+    ui: &Ui, focus: &mut Focus, entry: SortMenuEntry, rect: Rect, viewport: Rect,
+    current: LibrarySortMode, s: f32,
+) -> Option<LibraryAction> {
+    let selectable = entry.selectable();
+    // Presentation-only entries may have stable IDs (for assertions), but
+    // never register a hit area, focus target, click sound, or preference writer.
+    let hit = selectable.map(|_| focus.item(ui, entry.id(), rect, viewport, Place::Page));
+    let focused = hit.as_ref().is_some_and(|h| h.focused);
+    let label = entry.label();
+    if let Some(resp) = hit.as_ref().and_then(|h| h.response.as_ref()) {
+        let _ = resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    }
+    let p = ui.painter().with_clip_rect(rect.intersect(viewport));
+    let ink = if focused {
+        focus.hide_ring();
+        p.rect_filled(rect, CornerRadius::ZERO, SpPalette::HIGH_EMPHASIS);
+        SpPalette::FOCUS_INK
+    } else if selectable.is_some() {
+        SpPalette::GREYNEUTRAL_12
+    } else {
+        SpPalette::GREYNEUTRAL_11
+    };
+
+    let side = 15.0 * s;
+    let max_text_w = (rect.width() - side * 2.0).max(1.0);
+    let cy = rect.center().y;
+    let right = if selectable.is_none() { Some(t!("Unavailable")) }
+        else if selectable == Some(current) && !focused { Some(icons::CHECK) }
+        else { None };
+    let mut available = max_text_w;
+    if let Some(badge) = right {
+        let color = if selectable.is_some() { ink } else { SpPalette::GREYNEUTRAL_12 };
+        let galley = p.layout_no_wrap(badge.to_owned(), w::font(13.0 * s), color);
+        available = (available - galley.size().x - 10.0 * s).max(1.0);
+        p.galley(pos2(rect.right() - side - galley.size().x, cy - galley.size().y * 0.5), galley, color);
+    }
+    let mut job = LayoutJob::simple(label.to_owned(), w::font(18.0 * s), ink, available);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = p.layout_job(job);
+    p.galley(pos2(rect.left() + side, cy - galley.size().y * 0.5), galley, ink);
+    if let Some(mode) = selectable
+        && hit.is_some_and(|h| h.activated)
+        && rect.intersect(viewport).is_positive()
+    {
+        return Some(LibraryAction::SetSort(mode));
+    }
+    None
+}
+
 fn draw_sort_menu(
     state: &mut LibraryFilterDrawerState,
     ui: &mut Ui,
@@ -2012,13 +2147,16 @@ fn draw_sort_menu(
         return (None, false);
     }
 
-    let inset = (16.0 * s).min(bounds.width().min(bounds.height()) * 0.08);
-    let room = bounds.shrink(inset);
-    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
-    let height = row_h * SORT_MENU_MODES.len() as f32;
-    let card = Rect::from_center_size(room.center(),
-        vec2((360.0 * s).min(room.width()), (48.0 * s + height).min(room.height())));
-    let shell = primitives::sp_modal_shell(ui, bounds, card, 1.0, Some(t!("Sort by")), s);
+    let (card, row_h) = sort_menu_viewport(bounds, screen, s);
+    if !card.is_positive() {
+        return (None, false);
+    }
+    let height = row_h * SORT_MENU_ENTRIES.len() as f32;
+    // The o-35 backdrop's channel intensities are roughly 15% of the prior
+    // frame away from edges. Add black under the shell; do not fake Steam's blur.
+    ui.painter().with_clip_rect(bounds).rect_filled(bounds, CornerRadius::ZERO,
+        Color32::from_black_alpha(191));
+    let shell = primitives::sp_modal_shell(ui, bounds, card, 1.0, None, s);
     if shell.dismissed_outside {
         return (None, true);
     }
@@ -2026,6 +2164,8 @@ fn draw_sort_menu(
     if !viewport.is_positive() {
         return (None, false);
     }
+    // Flat titleless picker, unlike the other titled modal shells.
+    ui.painter().with_clip_rect(viewport).rect_filled(viewport, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
     // A legacy unsupported preference already sorts alphabetically. Reflect that
     // without changing the preference on open, cancel, or controller navigation.
     let current = effective_sort(current);
@@ -2034,7 +2174,7 @@ fn draw_sort_menu(
     if opening {
         // First paint exposes the checked choice even on short screens.
         state.focus.current = Some(active_id);
-        let idx = SORT_MENU_MODES.iter().position(|&mode| mode == current).unwrap_or(0);
+        let idx = SORT_MENU_ENTRIES.iter().position(|&entry| entry.selectable() == Some(current)).unwrap_or(0);
         let top = idx as f32 * row_h;
         state.scroll.reveal(top, top + row_h, viewport.height(), 0.0);
         state.scroll.clamp(height, viewport.height());
@@ -2047,12 +2187,10 @@ fn draw_sort_menu(
     state.scroll.clamp(height, viewport.height());
 
     let mut action = None;
-    for (i, mode) in SORT_MENU_MODES.into_iter().enumerate() {
+    for (i, entry) in SORT_MENU_ENTRIES.into_iter().enumerate() {
         let rect = Rect::from_min_size(pos2(viewport.left(), viewport.top()
             + i as f32 * row_h - state.scroll.pos), vec2(viewport.width(), row_h));
-        let row = draw_sort_choice(&body, &mut state.focus, sort_menu_id(mode), rect, viewport,
-            sort_menu_label(mode), mode, current, s);
-        action = action.or(row);
+        action = action.or(draw_sort_picker_row(&body, &mut state.focus, entry, rect, viewport, current, s));
     }
     state.focus.end(&[active_id], active_id);
     menu::scroll_body(&body, &state.focus, &mut state.scroll, viewport, height, 0.0, true);
@@ -3136,7 +3274,9 @@ mod tests {
                 reference_top = Some(first.top());
             });
             out.textures_delta.clear();
-            let status = format_filter_header_status(sort, filters);
+            let status = if sort == LibrarySortMode::Recent && filters == 0 {
+                t!("Recent").to_owned()
+            } else { format_filter_header_status(sort, filters) };
             let labels = flatten_clipped_shapes(&out.shapes);
             assert_eq!(labels.iter().any(|sh| matches!(sh, Shape::Text(t) if t.galley.text() == status.as_str())),
                 show_status, "status visibility for {sort:?}/{filters}");
@@ -3151,11 +3291,14 @@ mod tests {
             assert_eq!(compute_library_grid_metrics(rect(w), 1.0).cols, 5);
         }
         let hidpi = compute_library_grid_metrics(rect(1920.0), 1.5);
-        assert_eq!(hidpi.cols, 5);
-        for (a, b) in [(hidpi.gutter, base.gutter), (hidpi.card_w, base.card_w),
-            (hidpi.gap, base.gap), (hidpi.row_gap, base.row_gap)] {
-            assert!((a / 1.5 - b).abs() < 0.05);
+        assert_eq!(base.cols, 5);
+        assert_eq!(hidpi.cols, 6);
+        let positions = [69.0, 375.0, 680.0, 986.0, 1292.0, 1597.0];
+        for (i, x) in positions.into_iter().enumerate() {
+            assert!((hidpi.gutter + i as f32 * (hidpi.card_w + hidpi.gap) - x).abs() < 2.0);
         }
+        assert!((hidpi.card_w - 255.0).abs() < 1.0);
+        assert!(compute_library_grid_metrics(rect(1920.0), 2.2).cols < hidpi.cols);
         let small = compute_library_grid_metrics(rect(640.0), 1.3);
         assert!((1..5).contains(&small.cols));
         assert!((2.0 * small.gutter + small.cols as f32 * small.card_w
@@ -3192,6 +3335,36 @@ mod tests {
     }
 
     #[test]
+    fn w10_library_sort_picker_matches_skin_and_exposes_only_four_interactions() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let model = sample_model(LibraryTab::AllGames);
+        let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+        let (act, close, shapes) = sort_frame_observe(&ctx, &mut state, screen, 1.8, &model, vec![], |ui, state| {
+            let title = sort_menu_id(LibrarySortMode::Title);
+            let hit = ui.ctx().read_response(title).expect("real focused row").interact_rect;
+            assert!((hit.left() - 695.0).abs() < 2.0 && (hit.width() - 532.0).abs() < 2.0);
+            assert!((hit.top() - 105.0).abs() < 2.0 && (hit.height() - 91.0).abs() < 2.0);
+            assert_eq!(state.focus.current, Some(title));
+            for entry in SORT_MENU_ENTRIES {
+                assert_eq!(state.focus.exists(entry.id()), entry.selectable().is_some());
+                assert_eq!(ui.ctx().read_response(entry.id()).is_some(), entry.selectable().is_some());
+            }
+        });
+        assert_eq!((act, close), (None, false));
+        assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+            if r.fill == SpPalette::HIGH_EMPHASIS && (r.rect.width() - 532.0).abs() < 2.0
+                && (r.rect.height() - 91.0).abs() < 2.0)));
+        let painted: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+            Shape::Text(t) if SORT_MENU_ENTRIES.map(SortMenuEntry::label).contains(&t.galley.text()) => {
+                Some(t.galley.text())
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(painted, SORT_MENU_ENTRIES.map(SortMenuEntry::label));
+    }
+
+    #[test]
     fn w07_sort_draws_six_options_moves_focus_without_mutation_and_confirms() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
@@ -3204,11 +3377,12 @@ mod tests {
             Shape::Text(text) => Some(text.galley.text()),
             _ => None,
         }).collect();
-        assert_eq!(labels.iter().filter(|&&s| s == icons::CHECK).count(), 1);
-        assert!(labels.contains(&t!("Sort by")));
-        let actual: Vec<_> = labels.iter().copied()
-            .filter(|label| SORT_MENU_MODES.iter().any(|&m| *label == sort_menu_label(m))).collect();
-        let expected: Vec<_> = SORT_MENU_MODES.map(sort_menu_label).into_iter().collect();
+        // Keep this existing test name for the targeted regression selector.
+        assert!(!labels.contains(&t!("Sort by")));
+        assert_eq!(labels.iter().filter(|&&s| s == t!("Unavailable")).count(), 6);
+        let expected = SORT_MENU_ENTRIES.map(SortMenuEntry::label);
+        let actual: Vec<_> = labels.iter().copied().filter(|label| expected.contains(label)).collect();
+        assert_eq!(actual.len(), 10);
         assert_eq!(actual, expected);
         assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Recent)));
         // Even with confirm present, movement alone must not silently commit a new sort.
@@ -3216,11 +3390,11 @@ mod tests {
         assert!(!state.handle_press(Press::A, 0.1));
         let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
         assert_eq!((action, close), (None, false));
-        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Playtime)));
+        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Size)));
         assert_eq!(model.sort_mode, LibrarySortMode::Recent);
         assert!(!state.handle_press(Press::A, 0.2));
         let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
-        assert_eq!((action, close), (Some(LibraryAction::SetSort(LibrarySortMode::Playtime)), true));
+        assert_eq!((action, close), (Some(LibraryAction::SetSort(LibrarySortMode::Size)), true));
 
         let mut compact = LibraryFilterDrawerState::sort_menu(0.0);
         model.sort_mode = LibrarySortMode::Size; // last selectable row; must scroll at 1.3x
@@ -3257,10 +3431,16 @@ mod tests {
             let mut state = if modal { LibraryFilterDrawerState::sort_menu(-2.0) }
                 else { LibraryFilterDrawerState::new(-2.0) };
             let (_, _, shapes) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
-            assert_eq!(shapes.iter().filter(|s| matches!(s, Shape::Text(t) if t.galley.text() == t!("Unavailable"))).count(), 2);
-            for mode in [LibrarySortMode::ReleaseDate, LibrarySortMode::ReviewScore] {
-                let id = if modal { sort_menu_id(mode) } else { drawer_sort_id(mode) };
-                let label = if modal { sort_menu_label(mode) } else { mode.localized_label() };
+            assert_eq!(shapes.iter().filter(|s| matches!(s, Shape::Text(t) if t.galley.text() == t!("Unavailable"))).count(),
+                if modal { 6 } else { 2 });
+            let disabled: Vec<_> = if modal {
+                SORT_MENU_ENTRIES.into_iter().filter(|entry| entry.selectable().is_none())
+                    .map(|entry| (entry.id(), entry.label())).collect()
+            } else {
+                [LibrarySortMode::ReleaseDate, LibrarySortMode::ReviewScore].into_iter()
+                    .map(|mode| (drawer_sort_id(mode), mode.localized_label())).collect()
+            };
+            for (id, label) in disabled {
                 let point = shapes.iter().find_map(|s| match s {
                     Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
                     _ => None,
@@ -3297,9 +3477,9 @@ mod tests {
         let (act, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
         assert_eq!((act, close), (None, false));
         assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Title)));
-        for (dir, expected) in [(Dir::Up, LibrarySortMode::Size), (Dir::Up, LibrarySortMode::Playtime),
+        for (dir, expected) in [(Dir::Up, LibrarySortMode::Size), (Dir::Up, LibrarySortMode::Recent),
             (Dir::Down, LibrarySortMode::Size), (Dir::Down, LibrarySortMode::Title),
-            (Dir::Down, LibrarySortMode::Recent)] {
+            (Dir::Down, LibrarySortMode::Playtime)] {
             assert!(!state.handle_press(Press::Move(dir), 0.1));
             let (act, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
             assert_eq!((act, close), (None, false));
@@ -3393,8 +3573,11 @@ mod tests {
         bp.focus.pause_frame();
         let state = bp.library_filter_drawer.as_mut().unwrap();
         let _ = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
-        assert!(!state.handle_press(Press::Move(Dir::Down), 3.1));
-        let _ = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
+        for now in [3.1, 3.15] {
+            assert!(!state.handle_press(Press::Move(Dir::Down), now));
+            let (action, close, _) = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
+            assert_eq!((action, close), (None, false));
+        }
         assert!(!state.handle_press(Press::A, 3.2));
         let (action, close, _) = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
         assert!(close);

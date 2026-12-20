@@ -10,7 +10,7 @@ use i18n::Lang;
 use ui::{icons, widgets as w};
 
 use super::paint;
-use super::steam_skin::SpPalette;
+use super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 
 // ---------------------------------------------------------------------------
 // Exact SteamOS / Steam Deck Game Mode Visual Tokens (single-source SpPalette)
@@ -102,6 +102,7 @@ pub enum SteamSettingsCategory {
     Controller,
     Keyboard,
     Customization,
+    Accessibility,
     Downloads,
     Storage,
     Library,
@@ -128,6 +129,7 @@ impl SteamSettingsCategory {
             Self::Controller => "Controller",
             Self::Keyboard => "Keyboard",
             Self::Customization => "Customization",
+            Self::Accessibility => "Accessibility",
             Self::Downloads => "Downloads",
             Self::Storage => "Storage",
             Self::Library => "Library",
@@ -154,6 +156,7 @@ impl SteamSettingsCategory {
             Self::Controller => "控制器",
             Self::Keyboard => "键盘",
             Self::Customization => "自定义",
+            Self::Accessibility => "辅助功能",
             Self::Downloads => "下载",
             Self::Storage => "存储空间",
             Self::Library => "库",
@@ -177,7 +180,7 @@ impl SteamSettingsCategory {
     pub const fn icon(self) -> &'static str {
         match self {
             Self::General => icons::GEAR,
-            Self::System => icons::INFO,
+            Self::System => icons::GEAR,
             Self::Security => icons::LOCK,
             Self::Internet => icons::GLOBE,
             Self::Notifications => icons::BELL,
@@ -188,6 +191,7 @@ impl SteamSettingsCategory {
             Self::Controller => icons::CONTROLLER,
             Self::Keyboard => icons::KEYBOARD,
             Self::Customization => icons::PALETTE,
+            Self::Accessibility => icons::USER_CIRCLE,
             Self::Downloads => icons::DOWNLOAD,
             Self::Storage => icons::DRIVES,
             Self::Library => icons::BOOKS,
@@ -286,6 +290,22 @@ pub fn paint_settings_rail_row(
     }
 }
 
+/// Paint-only separator between observed Settings categories. o-76 uses
+/// y=410..412 and x=50..406 at the reference scale, with the rail color outside.
+pub(super) fn paint_settings_rail_divider(p: &Painter, rect: Rect, scale: f32) {
+    if !rect_is_finite(rect) || !rect.is_positive() || !rect.intersects(p.clip_rect()) {
+        return;
+    }
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let inset = (26.0 * s).min(rect.width() * 0.19);
+    let h = s.max(1.0).min(rect.height());
+    let line = Rect::from_min_max(
+        pos2(rect.left() + inset, rect.center().y - h * 0.5),
+        pos2(rect.right() - inset, rect.center().y + h * 0.5),
+    );
+    p.rect_filled(line, CornerRadius::ZERO, SpPalette::FIELD_SEPARATOR);
+}
+
 /// Scaled typography and rule metrics for the SteamOS settings section header.
 pub fn settings_section_header_metrics(scale: f32) -> (f32, f32, f32) {
     let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
@@ -362,6 +382,80 @@ pub(super) fn paint_settings_flat_row(painter: &Painter, rect: Rect, focused: bo
         rect.max,
     );
     painter.rect_filled(rule, CornerRadius::ZERO, COLOR_SETTING_SEPARATOR);
+}
+
+/// Main Settings content title, backed by the official Odin 3 System shot.
+pub(super) fn paint_settings_page_title(p: &Painter, rect: Rect, title: &str, scale: f32) {
+    if !rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    paint::line(
+        &p, pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER,
+        title, w::font_bold(SpTypography::PAGE_TITLE * s), Color32::WHITE, rect.width(),
+    );
+}
+
+/// Split a Settings Field once for wrapping, clipping and control placement.
+#[derive(Clone, Copy)]
+pub(super) struct SettingsToggleGeometry {
+    pub label: Rect,
+    pub track: Rect,
+}
+
+pub(super) fn settings_toggle_geometry(row: Rect, scale: f32) -> SettingsToggleGeometry {
+    if !rect_is_finite(row) || !row.is_positive() {
+        return SettingsToggleGeometry { label: Rect::NOTHING, track: Rect::NOTHING };
+    }
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let inset = (24.0 * s).min(row.width() * 0.12);
+    let track_right = row.right() - inset;
+    let track_w = (SpMetrics::TOGGLE_WIDTH * s).min((row.width() - inset * 2.0) * 0.55);
+    let track_h = (SpMetrics::TOGGLE_HEIGHT * s).min(row.height());
+    let track_left = track_right - track_w;
+    let label_left = row.left() + inset;
+    let gap = (12.0 * s).min((track_left - label_left) * 0.5);
+    let label_right = track_left - gap;
+    SettingsToggleGeometry {
+        label: Rect::from_min_max(pos2(label_left, row.top()), pos2(label_right, row.bottom())),
+        track: Rect::from_min_size(pos2(track_left, row.center().y - track_h * 0.5), vec2(track_w, track_h)),
+    }
+}
+
+pub(super) fn paint_settings_toggle_text(
+    p: &Painter,
+    label_rect: Rect,
+    label: std::sync::Arc<egui::Galley>,
+    note: Option<std::sync::Arc<egui::Galley>>,
+    colors: (Color32, Color32),
+    s: f32,
+) {
+    if !label_rect.is_positive() {
+        return;
+    }
+    // A single glyph can exceed even a wrapped text budget. Clip both lines
+    // rather than letting them paint under the toggle or outside the pane.
+    let p = p.with_clip_rect(label_rect.intersect(p.clip_rect()));
+    let label_h = label.size().y;
+    let gap = 6.0 * s;
+    let total_h = label_h + note.as_ref().map_or(0.0, |g| gap + g.size().y);
+    let y = label_rect.center().y - total_h * 0.5;
+    p.galley(pos2(label_rect.left(), y), label, colors.0);
+    if let Some(note) = note {
+        p.galley(pos2(label_rect.left(), y + label_h + gap), note, colors.1);
+    }
+}
+
+/// Muted visual, but the thumb still represents the actual locked state.
+pub(super) fn paint_locked_settings_toggle(p: &Painter, track: Rect, on: bool) {
+    if !rect_is_finite(track) || !track.is_positive() {
+        return;
+    }
+    let r = track.height().min(track.width()) * 0.5;
+    p.rect_filled(track, paint::radius(track.height() * 0.5), SpPalette::SURFACE_TRANSLUCENT_15);
+    let x = if on { track.right() - r } else { track.left() + r };
+    p.circle_filled(pos2(x, track.center().y), r, COLOR_TEXT_SECONDARY);
 }
 
 /// Paint a standard SteamOS settings value row (52px standard height).
@@ -488,6 +582,89 @@ mod tests {
     use crate::bigpicture::steam_skin::wcag_contrast_ratio;
 
     #[test]
+    fn w10_settings_page_title_uses_official_white_without_underline() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let rect = Rect::from_min_size(pos2(256.0, 72.0), vec2(900.0, 54.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_settings_page_title(ui.painter(), rect, "System", 1.5);
+        });
+        out.textures_delta.clear();
+        let mut found = false;
+        for clipped in out.shapes {
+            match clipped.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "System" => {
+                    assert!(rect.contains(t.pos));
+                    assert_eq!(t.fallback_color, Color32::WHITE);
+                    assert!((t.galley.job.sections[0].format.font_id.size - 33.0).abs() < 0.01);
+                    assert_eq!(clipped.clip_rect, rect);
+                    found = true;
+                }
+                egui::Shape::Rect(r) => assert!(
+                    !(r.rect.left() == rect.left() && r.rect.right() == rect.right() && r.rect.bottom() == rect.bottom()),
+                    "the official page title has no underline",
+                ),
+                _ => {}
+            }
+        }
+        assert!(found);
+    }
+
+    #[test]
+    fn w10_toggle_has_valve_dimensions_and_never_overlaps_label_on_narrow_settings() {
+        for scale in [0.65_f32, 1.0, 1.3, 1.5, 2.0] {
+            for logical_width in [12.0, 48.0, 80.0, 120.0, 600.0] {
+                let row = Rect::from_min_size(pos2(22.0, 42.0), vec2(logical_width * scale, 56.0 * scale));
+                let g = settings_toggle_geometry(row, scale);
+                assert!(row.expand(0.001).contains(g.track.min) && row.expand(0.001).contains(g.track.max));
+                assert!(g.label.left() >= row.left() && g.label.right() > g.label.left());
+                assert!(g.label.right() <= g.track.left());
+                if logical_width >= 120.0 {
+                    assert!((g.track.width() - 38.0 * scale).abs() < 0.001);
+                    assert!((g.track.height() - 22.0 * scale).abs() < 0.001);
+                    assert!(g.track.left() - g.label.right() >= 12.0 * scale - 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w10_disabled_toggle_paints_actual_thumb_side_and_clips_overlong_text() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 360.0));
+        let row = Rect::from_min_size(pos2(40.0, 30.0), vec2(100.0, 70.0));
+        let g = settings_toggle_geometry(row, 1.5);
+        let off_track = g.track.translate(vec2(0.0, 80.0));
+        let label = "Only enabled input language remains on";
+        let note = "Can't disable the last input language";
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            let make_unwrapped = |str: &str| p.layout_no_wrap(str.to_owned(), w::font(16.0), Color32::WHITE);
+            paint_settings_toggle_text(p, g.label, make_unwrapped(label), Some(make_unwrapped(note)),
+                (COLOR_SETTING_LABEL, COLOR_SETTING_SECONDARY), 1.5);
+            paint_locked_settings_toggle(p, g.track, true);
+            paint_locked_settings_toggle(p, off_track, false);
+        });
+        out.textures_delta.clear();
+        for expected in [label, note] {
+            let emitted = out.shapes.iter().find(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.job.text == expected)).expect("production text painter emitted both lines");
+            assert_eq!(emitted.clip_rect, g.label);
+        }
+        let circles: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Circle(c) if c.fill.a() > 0 => Some(c),
+            _ => None,
+        }).collect();
+        assert_eq!(circles.len(), 2);
+        let on = circles[0];
+        let off = circles[1];
+        assert_eq!((on.fill, off.fill), (COLOR_TEXT_SECONDARY, COLOR_TEXT_SECONDARY));
+        assert!((on.center.x - (g.track.right() - on.radius)).abs() < 0.001);
+        assert!((off.center.x - (off_track.left() + off.radius)).abs() < 0.001);
+        assert!(on.center.x > g.track.center().x && off.center.x < off_track.center().x);
+    }
+
+    #[test]
     fn settings_categories_have_non_empty_icons_and_localized_titles() {
         let cats = [
             SteamSettingsCategory::General,
@@ -502,6 +679,7 @@ mod tests {
             SteamSettingsCategory::Controller,
             SteamSettingsCategory::Keyboard,
             SteamSettingsCategory::Customization,
+            SteamSettingsCategory::Accessibility,
             SteamSettingsCategory::Downloads,
             SteamSettingsCategory::Storage,
             SteamSettingsCategory::Library,
@@ -634,6 +812,27 @@ mod tests {
             }
         }
         assert!(wcag_contrast_ratio(COLOR_SETTING_DANGER, COLOR_SETTING_FOCUS) >= 4.5);
+    }
+
+    #[test]
+    fn w11_settings_rail_divider_is_inset_and_keeps_its_own_span() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let gap = Rect::from_min_size(pos2(0.0, 396.0), vec2(456.0, 30.4));
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| paint_settings_rail_divider(ui.painter(), gap, 1.9),
+        );
+        out.textures_delta.clear();
+        let ink: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(shape) if shape.rect.intersects(gap) => Some(shape),
+            _ => None,
+        }).collect();
+        assert_eq!(ink.len(), 1);
+        assert!((ink[0].rect.left() - 50.0).abs() < 1.0);
+        assert!((ink[0].rect.right() - 406.0).abs() < 1.0);
+        assert!((ink[0].rect.center().y - 411.0).abs() < 1.0);
+        assert_eq!(ink[0].fill, SpPalette::FIELD_SEPARATOR);
     }
 
     #[test]

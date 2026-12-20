@@ -124,6 +124,87 @@ pub(crate) fn paint_host_cap(
         cap.label, w::font_semibold(size), ink);
 }
 
+/// Steam KeyboardExtendedRow: five ordinary key rows remain unchanged.
+/// Attach the accent choices directly above their owner (below for TopRow).
+fn extended_row_layout(
+    screen: Rect, anchor: Rect, count: usize, scale: f32, first_key_row: bool,
+) -> (Rect, Vec<Rect>) {
+    if count == 0 || !rect_is_finite(screen) || !rect_is_finite(anchor)
+        || !screen.intersect(anchor).is_positive()
+    {
+        return (Rect::NOTHING, Vec::new());
+    }
+    let s = sanitize_scale(scale);
+    let n = count as f32;
+    let h = (44.0 * s).max(paint::MIN_HIT_TARGET_PX).min(screen.height());
+    let key_w = (48.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    // Eight choices can exceed a very narrow viewport. Keep all of them
+    // visible rather than letting the last touch target extend outside.
+    let gap = (3.0 * s).min(screen.width() / (2.0 * n));
+    let width = (key_w * n + gap * (n - 1.0)).min(screen.width());
+    let cell = (width - gap * (n - 1.0)) / n;
+    let x = (anchor.center().x - 0.5 * width)
+        .clamp(screen.left(), (screen.right() - width).max(screen.left()));
+    let above = anchor.top() - h;
+    let below = anchor.bottom();
+    let (preferred, alternate) = if first_key_row { (below, above) } else { (above, below) };
+    let fits = |y: f32| y >= screen.top() && y + h <= screen.bottom();
+    let y = if fits(preferred) {
+        preferred
+    } else if fits(alternate) {
+        alternate
+    } else {
+        preferred.clamp(screen.top(), (screen.bottom() - h).max(screen.top()))
+    };
+    let row = Rect::from_min_max(
+        pos2(x, y), pos2((x + width).min(screen.right()), (y + h).min(screen.bottom())),
+    );
+    let cells = (0..count).map(|i| {
+        let left = row.left() + i as f32 * (cell + gap);
+        let right = if i + 1 == count { row.right() } else { (left + cell).min(row.right()) };
+        Rect::from_min_max(pos2(left, row.top()), pos2(right, row.bottom()))
+    }).collect();
+    (row, cells)
+}
+
+/// Paint Steam's accent choices within the same cells used for touch. The
+/// caller still owns long-press, cancel and selection; AuroraDefault keeps
+/// its own popup. This change does not replace any accessibility colors.
+pub(crate) fn paint_extended_row(
+    painter: &Painter,
+    screen: Rect,
+    anchor: Rect,
+    variants: &[char],
+    selected: usize,
+    scale: f32,
+    first_key_row: bool,
+    colors: &OskSkinColors,
+) -> (Rect, Vec<Rect>) {
+    let screen = screen.intersect(painter.clip_rect());
+    let (row, cells) = extended_row_layout(screen, anchor, variants.len(), scale, first_key_row);
+    let s = sanitize_scale(scale);
+    for (i, (&ch, &rect)) in variants.iter().zip(&cells).enumerate() {
+        let p = painter.with_clip_rect(rect);
+        let focused = i == selected;
+        let (fill, ink) = if focused {
+            (colors.key_focused, colors.key_focus_text)
+        } else {
+            (colors.key_idle, colors.key_text)
+        };
+        let radius = paint::radius(2.0 * s);
+        p.rect_filled(rect, radius, fill);
+        if focused {
+            p.rect_stroke(rect, radius, Stroke::new((2.0 * s).max(1.5), colors.key_accent), StrokeKind::Inside);
+        }
+        let mut label = [0; 4];
+        paint::line(
+            &p, rect.center(), Align2::CENTER_CENTER, ch.encode_utf8(&mut label),
+            w::font_medium((20.0 * s).clamp(15.0, 26.0)), ink, (rect.width() - 4.0).max(1.0),
+        );
+    }
+    (row, cells)
+}
+
 /// True when vector hints were painted. Return false for keyboard input,
 /// invalid geometry or an insufficient strip; the host keeps its old hints.
 #[allow(clippy::too_many_arguments)]
@@ -189,6 +270,70 @@ mod tests {
             egui::Shape::Text(s) => s.galley.text() == target,
             egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, target)),
             _ => false,
+        }
+    }
+
+    #[test]
+    fn w10_steam_osk_extended_row_uses_css_geometry_on_both_rows_and_docks() {
+        let screen = Rect::from_min_size(pos2(17.0, 9.0), vec2(1280.0, 720.0));
+        for y in [12.0, 111.0, 495.0, 610.0] {
+            let anchor = Rect::from_min_size(pos2(1150.0, y), vec2(75.0, 44.0));
+            let first = matches!(y as i32, 12 | 495);
+            let (row, cells) = extended_row_layout(screen, anchor, 8, 1.0, first);
+            assert_eq!(if first { row.top() } else { row.bottom() },
+                       if first { anchor.bottom() } else { anchor.top() });
+            assert!(screen.contains_rect(row));
+            assert!(cells.iter().all(|r| row.contains_rect(*r) && r.size() == vec2(48.0, 44.0)));
+            assert!(cells.windows(2).all(|pair| pair[0].right() + 3.0 == pair[1].left()));
+        }
+
+        let narrow = Rect::from_min_size(pos2(17.25, 7.75), vec2(319.75, 370.0));
+        let anchor = Rect::from_min_size(pos2(22.0, 275.0), vec2(65.0, 66.0));
+        let (row, cells) = extended_row_layout(narrow, anchor, 8, 1.5, true);
+        // There is no room beneath this key at 150%; use the other side
+        // without hiding the first or last target or creating overlapping hits.
+        assert_eq!(row.bottom(), anchor.top());
+        assert_eq!(row.height(), 66.0);
+        assert!(narrow.contains_rect(row));
+        assert_eq!(cells.len(), 8);
+        assert!(cells.iter().all(|r| r.is_positive() && narrow.contains_rect(*r)));
+        assert!(cells.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+
+        let offscreen = anchor.translate(vec2(1200.0, 0.0));
+        let invalid = Rect::from_min_max(pos2(f32::NAN, 0.0), pos2(10.0, 10.0));
+        assert!(extended_row_layout(narrow, offscreen, 3, 1.0, false).1.is_empty());
+        assert!(extended_row_layout(narrow, invalid, 3, 1.0, false).1.is_empty());
+    }
+
+    #[test]
+    fn w10_steam_osk_extended_labels_are_clipped_to_their_own_touch_cells() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(w::font_medium(20.0).family, proportional);
+        ctx.set_fonts(fonts);
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let anchor = Rect::from_min_size(pos2(100.0, 490.0), vec2(80.0, 44.0));
+        let colors = OskSkinColors::default();
+        let mut cells = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(viewport), ..Default::default() },
+            |ui| {
+                cells = paint_extended_row(
+                    ui.painter(), viewport, anchor, &['\u{00e0}', '\u{00e1}', '\u{00e2}'], 1, 1.0, false, &colors,
+                ).1;
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(cells.len(), 3);
+        for (i, cell) in cells.iter().enumerate() {
+            let label = ['\u{00e0}', '\u{00e1}', '\u{00e2}'][i].to_string();
+            let fill = if i == 1 { colors.key_focused } else { colors.key_idle };
+            assert!(out.shapes.iter().any(|s| s.clip_rect == *cell && matches!(
+                &s.shape, egui::Shape::Rect(r) if r.rect == *cell && r.fill == fill
+            )));
+            assert!(out.shapes.iter().any(|s| s.clip_rect == *cell && has_text(&s.shape, &label)));
+            assert_eq!(cells.iter().filter(|r| r.contains(cell.center())).count(), 1);
         }
     }
 

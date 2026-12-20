@@ -12,40 +12,46 @@ pub(super) const THEME_CRUMB: &str = "subpage-breadcrumb";
 pub(super) const SKIN: &str = "appearance-interface-skin";
 pub(super) const DEFAULT_THEME: &str = "theme-default";
 
-/// Official SteamOS catalog order. Keep unsupported entries explicit rather
-/// than routing them to unrelated live sections. Game Recording is Aurora's
-/// additional real page, not one of the 28 entries from the source snapshot.
-#[derive(Clone, Copy)]
+/// The leading groups follow official Odin 3 shots o-76/o-78..o-82.
+/// A divider has neither a Settings page nor a focus target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RailEntry {
     Live(usize),
     Unavailable(&'static str, &'static str),
-    Developer,
+    Divider,
 }
 
-use RailEntry::{Developer, Live, Unavailable};
+use RailEntry::{Divider, Live, Unavailable};
 
-const OFFICIAL: &[RailEntry] = &[
-    Live(host::GENERAL),
+const CAPTURED_PREFIX: &[RailEntry] = &[
     Live(host::SYSTEM),
-    Live(host::SECURITY),
     Live(host::INTERNET),
-    Live(host::NOTIFICATIONS),
+    Live(host::STORAGE),
+    Live(host::BLUETOOTH),
+    Divider,
     Live(host::DISPLAY),
     Live(host::POWER),
     Live(host::AUDIO),
-    Live(host::BLUETOOTH),
     Live(host::CONTROLLER),
     Live(host::KEYBOARD),
     Live(host::APPEARANCE),
+    Live(host::ACCESSIBILITY),
+    Live(host::SECURITY),
+    Divider,
+];
+
+// Still reachable, but the captures do not establish an official order
+// for this tail. Keep the original actions and honest unavailable entries.
+const REMAINING: &[RailEntry] = &[
+    Live(host::GENERAL),
+    Live(host::NOTIFICATIONS),
     Unavailable("Friends & Chat", "好友与聊天"),
     Live(host::DOWNLOADS),
     Unavailable("Cloud", "云"),
     Unavailable("Family", "家庭"),
     Unavailable("Remote Play", "远程畅玩"),
-    Live(host::STORAGE),
     Unavailable("Home", "主页"),
     Live(host::LIBRARY),
-    Developer,
     Live(host::ACCOUNT),
     Live(host::OVERLAY),
     #[cfg(target_os = "linux")]
@@ -56,6 +62,7 @@ const OFFICIAL: &[RailEntry] = &[
     Unavailable("Music", "音乐"),
     Unavailable("Broadcast", "直播"),
     Unavailable("Voice", "语音"),
+    Live(host::GAME_RECORDING),
 ];
 
 impl RailEntry {
@@ -69,11 +76,40 @@ impl RailEntry {
 }
 
 pub(crate) fn rail_entries() -> impl Iterator<Item = RailEntry> {
-    OFFICIAL.iter().copied()
-        // The upstream Developer page only exists in developer mode. Aurora
-        // has no such Settings mode or route; do not expose a dummy target.
-        .filter(|entry| !matches!(entry, Developer))
-        .chain(std::iter::once(Live(host::GAME_RECORDING)))
+    CAPTURED_PREFIX.iter().chain(REMAINING).copied()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RailSlot {
+    pub entry: RailEntry,
+    pub top: f32,
+    pub height: f32,
+}
+
+/// One geometry for drawing, hit registration, focus reveal and scrollbar
+/// limits. A group gap consumes only its own height, not a full item slot.
+pub(crate) fn layout_rail_rows(
+    entries: impl IntoIterator<Item = RailEntry>,
+    row_height: f32,
+    row_gap: f32,
+    divider_height: f32,
+) -> (Vec<RailSlot>, f32) {
+    let pitch = row_height + row_gap;
+    let mut rows = 0;
+    let mut dividers = 0;
+    let mut slots = Vec::new();
+    for entry in entries {
+        let top = rows as f32 * pitch + dividers as f32 * divider_height;
+        let height = if entry == Divider {
+            dividers += 1;
+            divider_height
+        } else {
+            rows += 1;
+            row_height
+        };
+        slots.push(RailSlot { entry, top, height });
+    }
+    (slots, rows as f32 * pitch + dividers as f32 * divider_height)
 }
 
 fn row_key(row: &Row) -> Option<&str> {
@@ -153,10 +189,15 @@ mod tests {
 
     #[test]
     fn official_visual_order_maps_to_each_unchanged_section_once() {
-        assert_eq!(OFFICIAL.len(), 28);
-        assert!(matches!(OFFICIAL[20], Developer));
-        let mut by_section: Vec<_> = rail_entries().filter_map(RailEntry::section).collect();
-        assert_eq!(&by_section[..3], &[host::GENERAL, host::SYSTEM, host::SECURITY]);
+        let all: Vec<_> = rail_entries().collect();
+        assert_eq!(&all[..14], &[
+            Live(host::SYSTEM), Live(host::INTERNET), Live(host::STORAGE), Live(host::BLUETOOTH),
+            Divider, Live(host::DISPLAY), Live(host::POWER), Live(host::AUDIO),
+            Live(host::CONTROLLER), Live(host::KEYBOARD), Live(host::APPEARANCE),
+            Live(host::ACCESSIBILITY), Live(host::SECURITY), Divider,
+        ]);
+        assert_eq!(all[14], Live(host::GENERAL));
+        let mut by_section: Vec<_> = all.into_iter().filter_map(RailEntry::section).collect();
         assert_eq!(by_section.last(), Some(&host::GAME_RECORDING));
         by_section.sort_unstable();
         assert_eq!(by_section, (0..host::sections().len()).collect::<Vec<_>>());
@@ -168,6 +209,29 @@ mod tests {
             "Compatibility",
             "Interface", "Music", "Broadcast", "Voice",
         ]);
+    }
+
+    #[test]
+    fn w11_compact_captured_group_spacing_and_scroll_do_not_create_focus_targets() {
+        // Official o-76/o-78: first row begins at y=76, Display at y~427
+        // after four 80px rows and a 31px gap. Row selection never targets a divider.
+        let (slots, extent) = layout_rail_rows(rail_entries(), 80.0, 0.0, 30.4);
+        assert_eq!((slots[0].top, slots[0].height), (0.0, 80.0));
+        assert_eq!((slots[4].top, slots[4].height), (320.0, 30.4));
+        assert!((76.0 + slots[5].top - 427.0).abs() < 1.0);
+        assert_eq!(slots[3].entry.section(), Some(host::BLUETOOTH));
+        assert_eq!(slots[4].entry.section(), None);
+        assert_eq!(slots[4].entry.unavailable_names(), None);
+        assert_eq!(slots[5].entry.section(), Some(host::DISPLAY));
+        assert!((76.0 + slots[11].top - 907.0).abs() < 1.0);
+        assert!(slots[13].entry == Divider && slots[14].entry == Live(host::GENERAL));
+        let last = slots.last().unwrap();
+        assert_eq!(extent, last.top + last.height);
+
+        // Legacy entries do not carry gap slots; keep their exact pitch.
+        let (legacy, extent) = layout_rail_rows([Live(0), Live(1), Live(2)], 64.0, 6.0, 0.0);
+        assert_eq!(legacy.iter().map(|slot| slot.top).collect::<Vec<_>>(), [0.0, 70.0, 140.0]);
+        assert_eq!(extent, 210.0);
     }
 
     #[test]

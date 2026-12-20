@@ -19,7 +19,7 @@ pub(crate) struct QamLayout {
     pub divider_x: f32,
     pub content_pane: Rect,
     pub header_rect: Rect,
-    /// Scrolling body viewport: content pane below the `44px` header,
+    /// Scrolling body viewport: content pane below the `64px` header,
     /// extending to the panel bottom (no embedded footer reserved).
     pub viewport: Rect,
 }
@@ -106,9 +106,9 @@ pub(crate) fn compute_qam_layout(
 }
 
 /// Compute non-overlapping vertical icon slots strictly inside `rail_rect`:
-/// `64px * scale` tall each (top-aligned under an `8px` pad), shrinking
-/// toward the `48px` floor — and below it only when the rail is too short
-/// to fit every tab — so slots never overlap or escape the rail.
+/// `64px * scale` tall each, vertically centered with an optional bottom dock.
+/// Short viewports shrink the slots together so that they never overlap or
+/// escape the rail.
 pub(crate) fn compute_qam_rail_slots<T: Copy>(
     rail_rect: Rect,
     tabs: &[T],
@@ -119,24 +119,32 @@ pub(crate) fn compute_qam_rail_slots<T: Copy>(
         return Vec::new();
     }
     let s = primitives::sanitize_scale(scale);
-    let top_pad = (8.0 * s).min(rail_rect.height() * 0.05);
-    let usable_h = (rail_rect.height() - top_pad * 2.0).max(0.0);
+    let pad = (8.0 * s).min(rail_rect.height() * 0.05);
+    let inner_top = rail_rect.top() + pad;
+    let inner_bottom = rail_rect.bottom() - pad;
+    let usable_h = (inner_bottom - inner_top).max(0.0);
     let slot_h = (SpMetrics::QAM_RAIL_TAB_HEIGHT * s).min(usable_h / tabs.len() as f32);
+    let main_count = tabs.len() - usize::from(dock_last);
+    let main_height = main_count as f32 * slot_h;
+    let main_end = if dock_last { inner_bottom - slot_h } else { inner_bottom };
+    // Keep the ordinary stack centered at the same location when Decky is
+    // toggled, unless a compact rail needs the available space above its dock.
+    let centered_top = rail_rect.center().y - main_height * 0.5;
+    let main_top = centered_top.min(main_end - main_height).max(inner_top);
     tabs.iter()
         .enumerate()
-        .map(|(i, &tab)| QamRailSlot {
-            tab,
-            rect: Rect::from_min_size(
-                pos2(
-                    rail_rect.left(),
-                    if dock_last && i + 1 == tabs.len() {
-                        rail_rect.bottom() - top_pad - slot_h
-                    } else {
-                        rail_rect.top() + top_pad + i as f32 * slot_h
-                    },
-                ),
-                egui::vec2(rail_rect.width(), slot_h),
-            ),
+        .map(|(i, &tab)| {
+            let (top, bottom) = if i == main_count {
+                (main_end, inner_bottom)
+            } else {
+                let top = (main_top + i as f32 * slot_h).min(main_end);
+                let bottom = (main_top + (i + 1) as f32 * slot_h).min(main_end);
+                (top, bottom)
+            };
+            QamRailSlot {
+                tab,
+                rect: Rect::from_min_max(pos2(rail_rect.left(), top), pos2(rail_rect.right(), bottom)),
+            }
         })
         .collect()
 }
@@ -369,7 +377,7 @@ mod tests {
         assert_eq!(layout.panel_rect.size(), vec2(348.0, 640.0));
         assert_eq!(layout.rail_rect.width(), 48.0);
         assert_eq!(layout.content_pane.width(), 300.0);
-        assert_eq!(layout.header_rect.height(), 44.0);
+        assert_eq!(layout.header_rect.height(), 64.0);
         assert_eq!(layout.rail_rect.right(), layout.content_pane.left());
         let ingame = compute_qam_layout(screen, 1.0, 1.0, true);
         assert_eq!(ingame.panel_rect, layout.panel_rect);
@@ -396,6 +404,47 @@ mod tests {
             let slots = compute_qam_rail_slots(rail, &tabs, 1.0, true);
             assert!(slots.windows(2).all(|p| p[0].rect.bottom() <= p[1].rect.top() + 0.001));
             assert!(slots.iter().all(|slot| rail.expand(0.001).contains_rect(slot.rect)));
+        }
+    }
+
+    #[test]
+    fn w11_qam_stock_rail_and_title_match_native_positions_at_reference_scale() {
+        // Geometry from official Odin F2 captures o-67 through o-72. The
+        // measured effective drawer scale is test input, not an app default.
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = 1.90;
+        let layout = compute_qam_layout(full, s, 1.0, true);
+        let close = |actual: f32, expected: f32| {
+            assert!((actual - expected).abs() <= 2.0, "{actual} != {expected}");
+        };
+        close(layout.panel_rect.left(), 1260.0);
+        close(layout.rail_rect.right(), 1350.0);
+        close(layout.panel_rect.top(), 76.0);
+        close(layout.header_rect.bottom(), 197.0);
+        let tabs = [0, 1, 2, 3, 4, 5];
+        let slots = compute_qam_rail_slots(layout.rail_rect, &tabs, s, false);
+        close(slots[0].rect.top(), 177.0);
+        close(slots[0].rect.height(), 122.0);
+        close(slots[5].rect.bottom(), 906.0);
+        assert!((slots[0].rect.top() - layout.rail_rect.top()
+            - (layout.rail_rect.bottom() - slots[5].rect.bottom())).abs() < 0.01);
+        assert!(slots.windows(2).all(|pair| pair[0].rect.bottom() == pair[1].rect.top()));
+    }
+
+    #[test]
+    fn w11_qam_compact_rail_keeps_decky_separate_without_displacing_normal_tabs_when_it_fits() {
+        let tabs = [0, 1, 2, 3, 4, 5];
+        for height in [68.0, 193.0, 351.0, 650.0, 970.0] {
+            let rail = Rect::from_min_size(pos2(120.0, 83.0), vec2(72.0, height));
+            let slots = compute_qam_rail_slots(rail, &tabs, 1.5, true);
+            let ordinary = compute_qam_rail_slots(rail, &tabs[..5], 1.5, false);
+            assert!(slots.iter().all(|slot| rail.expand(0.001).contains_rect(slot.rect)));
+            assert!(slots.windows(2).all(|pair| pair[0].rect.bottom() <= pair[1].rect.top()));
+            assert_eq!(slots.iter().map(|slot| slot.tab).collect::<Vec<_>>(), tabs);
+            assert_eq!(slots[5].rect.bottom(), rail.bottom() - (8.0_f32 * 1.5).min(height * 0.05));
+            if ordinary[4].rect.bottom() <= slots[5].rect.top() {
+                assert_eq!(&slots[..5], ordinary.as_slice());
+            }
         }
     }
 

@@ -1419,6 +1419,43 @@ fn steam_rail_badges(state: &client::State) -> (usize, usize) {
     (notifications, friend_messages)
 }
 
+fn draw_steam_qam_title(
+    p: &egui::Painter,
+    header: Rect,
+    pad_x: f32,
+    text: &str,
+    s: f32,
+    palette: &SteamSkinPalette,
+) {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&text.to_uppercase(), 0.0, egui::text::TextFormat {
+        font_id: w::font_bold(22.0 * s),
+        extra_letter_spacing: s,
+        color: palette.text_primary,
+        ..Default::default()
+    });
+    job.wrap.max_width = (header.width() - 2.0 * pad_x).max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let title = p.with_clip_rect(header.intersect(p.clip_rect()));
+    let galley = title.layout_job(job);
+    let top = (header.center().y - galley.size().y * 0.5).max(header.top());
+    title.galley(pos2(header.left() + pad_x, top), galley, palette.text_primary);
+}
+
+fn steam_rail_docks_last(rail_tabs: &[SteamRailTab]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        rail_tabs.last() == Some(&SteamRailTab::Decky)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = rail_tabs;
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_steam_header_and_rail(
     rail_tabs: &[SteamRailTab],
@@ -1437,18 +1474,7 @@ fn draw_steam_header_and_rail(
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
     let pad_x = (steam_skin_panels::QAM_CONTENT_PAD_X * s).min(content_pane.width() * 0.12);
 
-    let mut job = egui::text::LayoutJob::default();
-    job.append(&active_tab.title().to_uppercase(), 0.0, egui::text::TextFormat {
-        font_id: w::font_bold(16.0 * s), extra_letter_spacing: s,
-        color: palette.text_primary, ..Default::default()
-    });
-    job.wrap.max_width = (header_rect.width() - 2.0 * pad_x).max(1.0);
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('…');
-    let title = p.with_clip_rect(header_rect.intersect(p.clip_rect()));
-    let galley = title.layout_job(job);
-    title.galley(header_rect.min + vec2(pad_x, 6.0 * s), galley, palette.text_primary);
+    draw_steam_qam_title(&p, header_rect, pad_x, active_tab.title(), s, palette);
     p.line_segment(
         [
             pos2(header_rect.left() + pad_x, header_rect.bottom()),
@@ -1458,11 +1484,7 @@ fn draw_steam_header_and_rail(
     );
 
     let (notifications, friend_messages) = badges;
-    #[cfg(target_os = "linux")]
-    let dock_last = rail_tabs.last() == Some(&SteamRailTab::Decky);
-    #[cfg(not(target_os = "linux"))]
-    let dock_last = false;
-    let slots = rail::compute_qam_rail_slots(rail_rect, rail_tabs, s, dock_last);
+    let slots = rail::compute_qam_rail_slots(rail_rect, rail_tabs, s, steam_rail_docks_last(rail_tabs));
     let mut clicked = None;
     for rail::QamRailSlot { tab, rect } in slots {
         let slot = steam_skin_panels::QamLiveRailSlot { rect };
@@ -4085,8 +4107,10 @@ fn w06_qam_draws_each_localized_title_once_without_close() {
                 if text.galley.text() == title.as_str() {
                     seen += 1;
                     assert!((text.pos.x - layout.header_rect.left() - 16.0).abs() < 0.1);
-                    assert!((text.pos.y - layout.header_rect.top() - 6.0).abs() < 0.1);
-                    assert!(shape.clip_rect.contains_rect(Rect::from_min_size(text.pos, text.galley.size())));
+                    let ink = Rect::from_min_size(text.pos, text.galley.size());
+                    assert!((ink.center().y - layout.header_rect.center().y).abs() < 0.1);
+                    assert_eq!(text.galley.job.sections[0].format.font_id.size, 22.0);
+                    assert!(shape.clip_rect.contains_rect(ink));
                 }
             }
         }
@@ -4178,7 +4202,7 @@ fn m4_second_slice_real_rail_hover_does_not_switch_but_click_still_selects_frien
     let selection = SteamRailTab::Friends;
     let ids: Vec<_> = tabs.iter().map(|tab| tab.tab_id()).collect();
     let palette = SteamSkinPalette::steam_deck_dark();
-    let slot = rail::compute_qam_rail_slots(layout.rail_rect, tabs, 1.0, false)
+    let slot = rail::compute_qam_rail_slots(layout.rail_rect, tabs, 1.0, steam_rail_docks_last(tabs))
         .into_iter().find(|slot| slot.tab == selection).unwrap();
     let pos = slot.rect.center();
     let draw = |focus: &mut Focus, time: f64, events: Vec<egui::Event>| {

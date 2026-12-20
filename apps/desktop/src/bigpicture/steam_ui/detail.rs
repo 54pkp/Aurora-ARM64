@@ -7,8 +7,9 @@
 //!   the `75px` `.TopGradient`, smooth bottom blend into `#0e141b`, and left-aligned
 //!   transparent `library_logo.png` (bold `#ffffff` title fallback when unloaded).
 //! - **Strictly ONE horizontal Action Row** (`.PlaySection` / `.ActionRow`):
-//!   - Left `218×48px` primary CTA (`Play` green gradient, `Install`/`Update` blue
-//!     gradient, live download progress bar, running `Resume` + `48×48px` red Stop
+//!   - Left `218×48px` primary CTA (installed Play solid green on focus, translucent
+//!     neutral at rest; `Install`/`Update` blue gradient; download progress;
+//!     running `Resume` + `48×48px` red Stop
 //!     square, or Soundtrack-safe `Browse files` / `Store Page`).
 //!   - Middle inline metadata (`STEAM CLOUD`, `LAST PLAYED`, `PLAY TIME`, optional
 //!     `ACHIEVEMENTS`) on the same row (`gap: 20px`).
@@ -488,19 +489,8 @@ fn draw_inner(
     // 3. Strictly ONE horizontal Action Row: `[218×48px CTA] [Stop*] [Inline Metadata] [Icon Squares]`.
     let play_id = detail_play_id(model.app_id);
     bp.preferred = Some(play_id);
-    let (cta_icon, cta_label, cta_kind, cta_progress) = resolve_primary_cta(model);
-    let play_hit = primitives::sp_button(
-        ui,
-        &mut bp.focus,
-        play_id,
-        layout.play_btn_rect,
-        clip,
-        cta_icon,
-        &cta_label,
-        cta_kind,
-        cta_progress,
-        s,
-    );
+    let play_hit =
+        detail_primary_cta_button(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip, model, s);
     if play_hit.activated && action.is_none() {
         action = Some(GameDetailAction::PrimaryCta);
     }
@@ -755,6 +745,88 @@ fn resolve_primary_cta(model: &GameDetailModel) -> (Option<&'static str>, String
             }
         }
     }
+}
+
+fn detail_primary_cta_button(
+    ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
+    model: &GameDetailModel, s: f32,
+) -> super::super::focus::Hit {
+    let (icon, label, kind, progress) = resolve_primary_cta(model);
+    if !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Play) {
+        detail_installed_play_button(ui, focus, id, rect, clip, &label, s)
+    } else {
+        primitives::sp_button(ui, focus, id, rect, clip, icon, &label, kind, progress, s)
+    }
+}
+
+const DETAIL_PLAY_IDLE_FACE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 32);
+
+/// The installed, non-running Play CTA uses the face of the actual focused state.
+/// Keep this treatment local: downloads, Resume, soundtracks and all other
+/// Steam-skin buttons still render through the shared primitive unchanged.
+fn detail_installed_play_button(
+    ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
+    label: &str, s: f32,
+) -> super::super::focus::Hit {
+    use super::super::focus::{Hit, Place};
+    if !primitives::rect_is_finite(rect) {
+        return Hit { focused: false, activated: false, glow: 0.0, response: None };
+    }
+    let hit_rect = Rect::from_center_size(rect.center(), vec2(
+        rect.width().max(paint::MIN_HIT_TARGET_PX),
+        rect.height().max(paint::MIN_HIT_TARGET_PX),
+    ));
+    let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+    hit.response = hit.response.map(|r| r.on_hover_cursor(egui::CursorIcon::PointingHand));
+
+    let p = ui.painter();
+    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    if hit.focused {
+        focus.hide_ring();
+        let drop = egui::epaint::Shadow {
+            offset: [0, (3.0 * s).clamp(0.0, 127.0) as i8],
+            blur: (12.0 * s).clamp(1.0, 255.0) as u8,
+            spread: 0,
+            color: SpPalette::SHADOW_SUBTLE,
+        };
+        p.add(drop.as_shape(rect, cr));
+    }
+    let face = if hit.focused { SpPalette::PLAY_GREEN } else { DETAIL_PLAY_IDLE_FACE };
+    p.rect_filled(rect, cr, face);
+    if hit.focused {
+        // Keep the existing crisp keyboard/controller focus outline.
+        p.rect_stroke(
+            rect.expand(1.5 * s), cr,
+            Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG), StrokeKind::Outside,
+        );
+    }
+
+    let ink = SpPalette::HIGH_EMPHASIS;
+    let icon = p.layout_no_wrap(icons::PLAY.to_owned(), w::font(18.0 * s), ink);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(label, 0.0, egui::TextFormat {
+        font_id: w::font_bold(SpTypography::PLAY_BUTTON * s),
+        extra_letter_spacing: s,
+        color: ink,
+        ..Default::default()
+    });
+    let pad = 14.0 * s;
+    let gap = 8.0 * s;
+    job.wrap.max_width = (rect.width() - pad * 2.0 - icon.size().x - gap).max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let title = p.layout_job(job);
+    let total = icon.size().x + gap + title.size().x;
+    let x = (rect.center().x - total * 0.5).max(rect.left() + pad);
+    let y = rect.center().y;
+    let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let label_x = x + icon.size().x + gap;
+    let icon_pos = Align2::LEFT_CENTER.anchor_size(pos2(x, y), icon.size()).min;
+    let title_pos = Align2::LEFT_CENTER.anchor_size(pos2(label_x, y), title.size()).min;
+    clipped.galley(icon_pos, icon, ink);
+    clipped.galley(title_pos, title, ink);
+    hit
 }
 
 /// Keep these exact glyph metrics local to the game action strip; the
@@ -1920,6 +1992,91 @@ mod tests {
                     ts.galley.job.text
                 );
             }
+        }
+    }
+
+    #[test]
+    fn w10_detail_installed_play_uses_live_focus_and_preserves_real_activation() {
+        use super::super::super::focus::{Dir, Focus, Place};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let model = sample_game_model(DetailTab::Activity);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 210.0));
+        let button = Rect::from_min_size(pos2(30.0, 62.0), vec2(218.0, 48.0));
+        let gear = Rect::from_min_size(pos2(602.0, 62.0), vec2(48.0, 48.0));
+        let play_id = detail_play_id(model.app_id);
+        let gear_id = detail_gear_id(model.app_id);
+        let mut focus = Focus::default();
+        focus.current = Some(gear_id);
+        let mut frame = |time, dir, accept, events| {
+            let mut hit = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, dir, accept);
+                hit = Some(detail_primary_cta_button(ui, &mut focus, play_id, button, screen, &model, 1.0));
+                let _ = focus.item(ui, gear_id, gear, screen, Place::Page);
+                focus.end(&[play_id], play_id);
+            });
+            out.textures_delta.clear();
+            let hit = hit.unwrap();
+            let fill = flatten_clipped_shapes(&out.shapes).iter().find_map(|shape| match shape {
+                Shape::Rect(r) if r.rect == button && r.fill != Color32::TRANSPARENT => Some(r.fill),
+                _ => None,
+            });
+            let mouse_clicked = hit.response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+            (fill, hit.focused, hit.activated, mouse_clicked, focus.current)
+        };
+        let neutral = (Some(DETAIL_PLAY_IDLE_FACE), false, false, false, Some(gear_id));
+        let focused = (Some(SpPalette::PLAY_GREEN), true, false, false, Some(play_id));
+        assert_eq!(frame(1.0, None, false, vec![egui::Event::PointerMoved(gear.center())]), neutral);
+        assert_eq!(frame(1.02, Some(Dir::Left), false, vec![]), focused);
+        assert_eq!(frame(1.04, None, true, vec![]), (Some(SpPalette::PLAY_GREEN), true, true, false, Some(play_id)));
+        assert_eq!(frame(1.06, Some(Dir::Right), false, vec![]), neutral);
+        assert_eq!(frame(1.70, None, false, vec![egui::Event::PointerMoved(button.center())]), focused);
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: button.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(1.72, None, false, vec![pointer(true)]), focused);
+        assert_eq!(frame(1.76, None, false, vec![pointer(false)]), (Some(SpPalette::PLAY_GREEN), true, true, true, Some(play_id)));
+    }
+
+    #[test]
+    fn w10_detail_play_face_does_not_recolor_downloads_resume_or_soundtracks() {
+        use super::super::super::focus::Focus;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 210.0));
+        let button = Rect::from_min_size(pos2(30.0, 62.0), vec2(218.0, 48.0));
+        for (mode, soundtrack, expected) in [
+            (PrimaryCtaKind::Install, false, SpPalette::INSTALL_GRADIENT_START),
+            (PrimaryCtaKind::Update, false, SpPalette::INSTALL_GRADIENT_START),
+            (PrimaryCtaKind::Downloading { progress: 0.5, label: String::new() }, false, SpPalette::BLUE_8),
+            (PrimaryCtaKind::Running { can_resume: true }, false, SpPalette::PLAY_GRADIENT_START),
+            (PrimaryCtaKind::Play, true, SpPalette::GREYNEUTRAL_7),
+        ] {
+            let mut model = sample_game_model(DetailTab::Activity);
+            model.is_soundtrack = soundtrack;
+            model.primary_cta = mode;
+            let mut focus = Focus::default();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, false);
+                let hit = detail_primary_cta_button(ui, &mut focus, Id::new("test-cta"), button, screen, &model, 1.0);
+                assert!(!hit.focused && !hit.activated);
+            });
+            out.textures_delta.clear();
+            let flat = flatten_clipped_shapes(&out.shapes);
+            assert!(flat.iter().any(|shape| match shape {
+                Shape::Rect(r) => r.rect == button && r.fill == expected,
+                Shape::Mesh(m) => m.vertices.iter().any(|v| button.contains(v.pos) && v.color == expected),
+                _ => false,
+            }), "visual style changed for {:?}, soundtrack={soundtrack}", model.primary_cta);
+            assert!(!flat.iter().any(|shape| matches!(shape,
+                Shape::Rect(r) if r.rect == button && r.fill == DETAIL_PLAY_IDLE_FACE
+            )));
         }
     }
 

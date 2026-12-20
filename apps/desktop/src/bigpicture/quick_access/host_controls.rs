@@ -139,6 +139,19 @@ fn draw_steam_status_card(
     rows.ui.painter().galley(pos2(rect.left() + 12.0 * s, text_y), galley, fg);
 }
 
+// Quick Settings leads with the two real level controls when Steam does.
+// The ordinary skin keeps its established System-first order, and the
+// read-only/demo fallback must not move controls ahead of the availability gate.
+fn quick_settings_level_front(
+    steam_skin: bool,
+    host_available: bool,
+    light: bool,
+    output: bool,
+) -> (bool, bool) {
+    let front = steam_skin && host_available;
+    (front && light, front && output)
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
@@ -306,9 +319,57 @@ impl Panel {
             }
             ctx.request_repaint();
         }
-        qa_caption(rows, t!("System"));
         let palette = SteamSkinPalette::steam_deck_dark();
         let is_steam_skin = super::is_steam_skin(rows.ui.ctx());
+        let (brightness_first, volume_first) = quick_settings_level_front(
+            is_steam_skin,
+            !f.app.demo && !controls.unavailable,
+            controls.light.is_some(),
+            controls.current.is_some(),
+        );
+        let volume_icon = if sys.volume_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
+        let volume_intent = |rows: &mut DrawerRows<'_>| {
+            level(rows, step, "volume", volume_icon, t!("Volume"), volume, 0, sys.can_set_volume)
+                .filter(|_| same_output && volume_ready && Self::directed_at(rows, step, "volume"))
+        };
+        let brightness_intent = |rows: &mut DrawerRows<'_>, key: &Backlight| {
+            let pointer_active = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
+            let intent = level(
+                rows,
+                step,
+                "brightness",
+                icons::SPARKLE,
+                t!("Brightness"),
+                brightness,
+                5,
+                sys.can_set_brightness,
+            ).filter(|_| same_light && brightness_ready && Self::directed_at(rows, step, "brightness"))
+                .and_then(|value| key.level_target(brightness, value, pointer_active));
+            if !sys.can_set_brightness {
+                rows.note(t!("Brightness is read-only."));
+            }
+            intent
+        };
+        // The first row already labels Brightness. Avoid painting a second
+        // heading over it; Audio groups Volume before the device/status rows.
+        if brightness_first && let Some(key) = &controls.light {
+            if let Some(value) = brightness_intent(rows, key) {
+                play_sound(bp, f, Cue::FocusMove);
+                bp.system.set_light(key, value.clamp(5, 100), &ctx);
+                ctx.request_repaint();
+            }
+            rows.gap(14.0);
+        }
+        if volume_first && let Some(output) = &controls.current {
+            qa_caption(rows, t!("Audio"));
+            if let Some(value) = volume_intent(rows) {
+                play_sound(bp, f, Cue::FocusMove);
+                bp.system.set_levels(output, Some(value.min(100)), false, &ctx);
+                ctx.request_repaint();
+            }
+            rows.gap(14.0);
+        }
+        qa_caption(rows, t!("System"));
         // Read-only focus targets let the D-pad reveal each status even on
         // the game layer where no wheel or right-stick event is available.
         for (key, text) in [
@@ -524,13 +585,7 @@ impl Panel {
             if controls.raw_volume.is_some_and(|v| v > 100) {
                 rows.note(t!("Volume exceeds 100%."));
             }
-            let icon = if sys.volume_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
-            if let Some(value) =
-                level(rows, step, "volume", icon, t!("Volume"), volume, 0, sys.can_set_volume)
-                && same_output
-                && volume_ready
-                && Self::directed_at(rows, step, "volume")
-            {
+            if !volume_first && let Some(value) = volume_intent(rows) {
                 play_sound(bp, f, Cue::FocusMove);
                 bp.system.set_levels(output, Some(value.min(100)), false, &ctx);
                 ctx.request_repaint();
@@ -538,7 +593,7 @@ impl Panel {
             let action = if sys.volume_muted { t!("Unmute") } else { t!("Mute") };
             let toggle = mute_action(sys.volume_muted, controls.raw_volume, controls.pending_audio, sys.can_set_volume);
             if (sys.can_set_volume || controls.pending_audio)
-                && qa_button(rows, qa_id("mute"), icon, action, "", false)
+                && qa_button(rows, qa_id("mute"), volume_icon, action, "", false)
                 && rows.active
                 && same_mute
                 && Self::directed_at(rows, step, "mute")
@@ -590,31 +645,16 @@ impl Panel {
                 rows.note(t!("Cannot read audio output."));
             }
         }
-        if let Some(key) = &controls.light {
-            let pointer_active = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
-            if let Some(value) = level(
-                rows,
-                step,
-                "brightness",
-                icons::SPARKLE,
-                t!("Brightness"),
-                brightness,
-                5,
-                sys.can_set_brightness,
-            ) && same_light
-                && brightness_ready
-                && Self::directed_at(rows, step, "brightness")
-                && let Some(value) = key.level_target(brightness, value, pointer_active)
-            {
-                play_sound(bp, f, Cue::FocusMove);
-                bp.system.set_light(key, value.clamp(5, 100), &ctx);
-                ctx.request_repaint();
+        if !brightness_first {
+            if let Some(key) = &controls.light {
+                if let Some(value) = brightness_intent(rows, key) {
+                    play_sound(bp, f, Cue::FocusMove);
+                    bp.system.set_light(key, value.clamp(5, 100), &ctx);
+                    ctx.request_repaint();
+                }
+            } else if !controls.loading {
+                rows.note(t!("Cannot read brightness."));
             }
-            if !sys.can_set_brightness {
-                rows.note(t!("Brightness is read-only."));
-            }
-        } else if !controls.loading {
-            rows.note(t!("Cannot read brightness."));
         }
         rows.separator();
     }
@@ -633,6 +673,15 @@ mod tests {
     fn output(index: u32) -> Output {
         Output { target: Target::Pulse { name: format!("sink_{index}"), index }, label: "Headphones".into() }
     }
+    #[test]
+    fn w10_qam_front_levels_require_steam_and_a_real_host_source() {
+        for (light, output) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(quick_settings_level_front(true, true, light, output), (light, output));
+            assert_eq!(quick_settings_level_front(false, true, light, output), (false, false));
+            assert_eq!(quick_settings_level_front(true, false, light, output), (false, false));
+        }
+    }
+
     #[test]
     fn volume_step_does_not_cross_an_external_unmute() {
         let mut p = Panel::default();
