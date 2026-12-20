@@ -90,6 +90,15 @@ pub fn account_id(steam_id: SteamId) -> u32 {
     (steam_id & 0xFFFF_FFFF) as u32
 }
 
+/// Publisher-selected position for Steam library logo artwork.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LibraryLogoAnchor {
+    BottomLeft,
+    CenterTop,
+    CenterCenter,
+    CenterBottom,
+}
+
 /// An app the logged-in account owns, resolved through PICS.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OwnedApp {
@@ -138,6 +147,9 @@ pub struct OwnedApp {
     /// install folder (app info `extended/installscript`), when declared.
     #[serde(default)]
     pub install_script: Option<String>,
+    /// Publisher artwork placement. Older caches retain the bottom-left fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_anchor: Option<LibraryLogoAnchor>,
 }
 
 /// A game's Steam Cloud setup, from its app info (`ufs`).

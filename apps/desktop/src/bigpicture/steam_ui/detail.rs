@@ -4,7 +4,7 @@
 //! Empirical Odin 3 / Steam Deck specifications enforced here:
 //! - Full-bleed `406px` max Hero (`clamp(336px, 80px + 20vw, 406px)`) extending
 //!   directly behind the transparent scroll-fading `40px` Top Bar, layered with
-//!   the `75px` `.TopGradient`, smooth bottom blend into `#0e141b`, and left-aligned
+//!   the `75px` `.TopGradient`, smooth bottom blend into `#0e141b`, and publisher-positioned
 //!   transparent `library_logo.png` (bold `#ffffff` title fallback when unloaded).
 //! - **Strictly ONE horizontal Action Row** (`.PlaySection` / `.ActionRow`):
 //!   - Left `218×48px` primary CTA (installed Play solid green on focus, translucent
@@ -25,7 +25,7 @@ use egui::{
     Align2, Color32, CornerRadius, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use i18n::t;
-use model::{AppId, art};
+use model::{AppId, LibraryLogoAnchor, art};
 use ui::{icons, widgets as w};
 
 use super::super::paint::{self, GlyphFamily};
@@ -218,6 +218,7 @@ pub(crate) struct GameDetailHeroLayout {
     pub hero_rect: Rect,
     pub top_gradient_rect: Rect,
     pub logo_rect: Rect,
+    pub logo_band: Rect,
     pub action_row_rect: Rect,
     pub play_btn_rect: Rect,
     pub stop_btn_rect: Option<Rect>,
@@ -269,9 +270,10 @@ pub(crate) fn compute_detail_hero_layout(
     let top_grad_h = (SpMetrics::DETAIL_TOP_GRADIENT_HEIGHT * s).min(hero_rect.height());
     let top_gradient_rect = Rect::from_min_size(hero_rect.min, vec2(hero_rect.width(), top_grad_h));
 
-    // Left-aligned transparent Logo region (`85%` valid vertical region below header).
+    // Default left-aligned transparent Logo region (`85%` valid vertical region below header).
     let logo_top_bound = hero_rect.top() + safe_header_h.min(hero_rect.height() * 0.35);
     let logo_bottom = (hero_rect.bottom() - 18.0 * s).max(logo_top_bound + 24.0 * s);
+    let logo_band = Rect::from_min_max(pos2(inner_left, logo_top_bound), pos2(inner_right, logo_bottom));
     let logo_avail_h = (logo_bottom - logo_top_bound).max(24.0 * s);
     let logo_h = (logo_avail_h * 0.85).max(24.0 * s);
     let logo_w = (inner_w * 0.52).clamp((160.0 * s).min(inner_w), (560.0 * s).min(inner_w));
@@ -348,6 +350,7 @@ pub(crate) fn compute_detail_hero_layout(
         hero_rect,
         top_gradient_rect,
         logo_rect,
+        logo_band,
         action_row_rect,
         play_btn_rect,
         stop_btn_rect,
@@ -406,6 +409,7 @@ struct DetailDrawInput {
     rb: bool,
     start: bool,
     glyph_family: GlyphFamily,
+    logo_anchor: Option<LibraryLogoAnchor>,
 }
 
 /// Authoritative SteamOS Game Mode Game Detail renderer invoked from `screens::game()`.
@@ -419,6 +423,9 @@ pub(crate) fn draw(
 ) -> (f32, Option<GameDetailAction>) {
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let glyph_family = bp.active_glyph_family(pad_mode);
+    let logo_anchor = f.app.state.apps.as_ref()
+        .and_then(|apps| apps.get(&model.app_id))
+        .and_then(|app| app.logo_anchor);
     draw_inner(
         bp,
         ui,
@@ -430,6 +437,7 @@ pub(crate) fn draw(
             rb: f.rb,
             start: f.start,
             glyph_family,
+            logo_anchor,
         },
         model,
     )
@@ -484,7 +492,7 @@ fn draw_inner(
         .rect_filled(canvas_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
 
     // 2. Full-bleed Hero (`406px` max) + `75px` `.TopGradient` + smooth bottom blend + Logo.
-    paint_hero_banner(ui, &layout, model, s);
+    paint_hero_banner(ui, &layout, model, input.logo_anchor, s);
 
     // 3. Strictly ONE horizontal Action Row: `[218×48px CTA] [Stop*] [Inline Metadata] [Icon Squares]`.
     let play_id = detail_play_id(model.app_id);
@@ -847,7 +855,31 @@ fn detail_icon_button(
     hit
 }
 
-fn paint_hero_banner(ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailModel, s: f32) {
+/// Place publisher art in its own per-app slot without relocating fallback text.
+fn detail_logo_slot(
+    layout: &GameDetailHeroLayout, anchor: Option<LibraryLogoAnchor>, local_override: bool,
+) -> (Rect, Align2) {
+    use LibraryLogoAnchor::*;
+    let anchor = if local_override { BottomLeft } else { anchor.unwrap_or(BottomLeft) };
+    if anchor == BottomLeft {
+        return (layout.logo_rect, Align2::LEFT_BOTTOM);
+    }
+    let band = layout.logo_band;
+    let size = layout.logo_rect.size();
+    let x = band.center().x - size.x * 0.5;
+    let (y, alignment) = match anchor {
+        CenterTop => (band.top(), Align2::CENTER_TOP),
+        CenterCenter => (band.center().y - size.y * 0.5, Align2::CENTER_CENTER),
+        CenterBottom => (band.bottom() - size.y, Align2::CENTER_BOTTOM),
+        BottomLeft => unreachable!("handled above"),
+    };
+    (Rect::from_min_size(pos2(x, y), size), alignment)
+}
+
+fn paint_hero_banner(
+    ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailModel,
+    logo_anchor: Option<LibraryLogoAnchor>, s: f32,
+) {
     let hero_rect = layout.hero_rect;
     if !primitives::rect_is_finite(hero_rect) {
         return;
@@ -896,9 +928,11 @@ fn paint_hero_banner(ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailM
         SpPalette::GREYNEUTRAL_2,
     );
 
-    // Left-aligned transparent `library_logo.png` (bold `#ffffff` title fallback when unloaded).
+    // Existing user artwork and a missing product logo retain the local left-bottom preference.
     let logo_url = crate::builtin::library::game_art_logo(model.app_id);
-    if !w::paint_contain(ui, layout.logo_rect, &logo_url, Align2::LEFT_BOTTOM)
+    let local_override = logo_url.starts_with("file://") || hero_url.starts_with("file://");
+    let (slot, align) = detail_logo_slot(layout, logo_anchor, local_override);
+    if !w::paint_contain(ui, slot, &logo_url, align)
         && !model.name.is_empty()
     {
         paint_hero_title(ui.painter(), layout.logo_rect, &model.name, s);
@@ -1738,6 +1772,7 @@ mod tests {
                         rb,
                         start,
                         glyph_family: GlyphFamily::SteamDeck,
+                        logo_anchor: None,
                     },
                     model,
                 );
@@ -1850,6 +1885,39 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w11_publisher_logo_uses_its_declared_anchor_without_moving_fallback_or_actions() {
+        use LibraryLogoAnchor::*;
+        let nearly = |a: f32,b: f32| (a - b).abs() < 1e-3;
+        for (w, h, s) in [(640.0, 360.0, 1.0), (1280.0, 720.0, 1.0), (1920.0, 1080.0, 1.5)] {
+            let header = 40.0 * s;
+            let vp = Rect::from_min_max(pos2(0.0, header), pos2(w, h - header));
+            let layout = compute_detail_hero_layout(vp, header, header, false, false, s);
+            assert_eq!(layout.hero_rect.top(), 0.0);
+            assert_eq!(layout.hero_rect.bottom(), layout.action_row_rect.top());
+            assert_eq!(detail_logo_slot(&layout, None, false), (layout.logo_rect, Align2::LEFT_BOTTOM));
+            assert_eq!(detail_logo_slot(&layout, Some(BottomLeft), false), (layout.logo_rect, Align2::LEFT_BOTTOM));
+            assert_eq!(detail_logo_slot(&layout, Some(CenterCenter), true), (layout.logo_rect, Align2::LEFT_BOTTOM));
+            for (anchor, align) in [
+                (CenterTop, Align2::CENTER_TOP), (CenterCenter, Align2::CENTER_CENTER),
+                (CenterBottom, Align2::CENTER_BOTTOM),
+            ] {
+                let (rect, used) = detail_logo_slot(&layout, Some(anchor), false);
+                assert_eq!(used, align);
+                assert!(layout.logo_band.expand(1e-3).contains_rect(rect));
+                assert!(nearly(rect.center().x, layout.hero_rect.center().x));
+                assert!(nearly(rect.width(), layout.logo_rect.width()));
+                assert!(nearly(rect.height(), layout.logo_rect.height()));
+                match anchor {
+                    CenterTop => assert!(nearly(rect.top(), layout.logo_band.top())),
+                    CenterCenter => assert!(nearly(rect.center().y, layout.logo_band.center().y)),
+                    CenterBottom => assert!(nearly(rect.bottom(), layout.logo_band.bottom())),
+                    BottomLeft => unreachable!(),
+                }
+            }
+        }
     }
 
     #[test]
@@ -2171,6 +2239,7 @@ mod tests {
                 intent = draw_inner(&mut bp, ui, DetailDrawInput {
                     view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
                     glyph_family: GlyphFamily::SteamDeck,
+                    logo_anchor: None,
                 }, &model).1;
             });
             out.textures_delta.clear();

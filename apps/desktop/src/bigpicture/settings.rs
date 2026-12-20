@@ -7403,9 +7403,9 @@ struct SettingsDropdownColumns {
 fn settings_dropdown_columns(width: f32, s: f32) -> SettingsDropdownColumns {
     let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
     let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-    let inset = (24.0 * s).min(width * 0.12);
+    let inset = steam_skin_settings::settings_field_inset(width, s);
     let selector_right = width - inset;
-    let selector_left = selector_right - (180.0 * s).min(width * 0.55);
+    let selector_left = selector_right - (steam_skin_settings::SETTINGS_SELECTOR_WIDTH * s).min(width * 0.55);
     SettingsDropdownColumns {
         label_left: inset,
         label_right: (selector_left - 12.0 * s).max(inset),
@@ -7416,7 +7416,7 @@ fn settings_dropdown_columns(width: f32, s: f32) -> SettingsDropdownColumns {
 
 fn settings_dropdown_box(rect: Rect, s: f32) -> Rect {
     let cols = settings_dropdown_columns(rect.width(), s);
-    let h = (38.0 * s).min(rect.height());
+    let h = (steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * s).min(rect.height());
     Rect::from_min_max(
         pos2(rect.left() + cols.selector_left, rect.center().y - h * 0.5),
         pos2(rect.left() + cols.selector_right, rect.center().y + h * 0.5),
@@ -7424,20 +7424,36 @@ fn settings_dropdown_box(rect: Rect, s: f32) -> Rect {
 }
 
 fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: &str, focused: bool, s: f32) {
-    if !rect.is_positive() { return; }
+    if !rect.is_positive() {
+        return;
+    }
     let (fill, ink) = if focused {
         (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
     } else {
-        (steam_skin_settings::COLOR_ROW_SURFACE, steam_skin_settings::COLOR_TEXT_PRIMARY)
+        (steam_skin_settings::COLOR_SETTING_SELECTOR, steam_skin_settings::COLOR_SETTING_LABEL)
     };
-    let p = p.with_clip_rect(rect);
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
     p.rect_filled(rect, paint::radius(2.0 * s), fill);
-    let edge = (12.0 * s).min(rect.width() * 0.25);
-    paint::line(
-        &p, pos2(rect.left() + edge, rect.center().y), Align2::LEFT_CENTER,
-        value, w::font(16.0 * s), ink, (rect.width() - 3.0 * edge - 14.0 * s).max(1.0),
-    );
-    p.text(pos2(rect.right() - edge, rect.center().y), Align2::CENTER_CENTER, icons::CARET_DOWN, w::font(16.0 * s), ink);
+    let inset = (16.0 * s).min(rect.width() * 0.20);
+    let half = (6.0 * s).min(rect.width() * 0.10).min(rect.height() * 0.25);
+    let center = pos2(rect.right() - inset - half, rect.center().y);
+    let glyph = [
+        pos2(center.x - half, center.y - half * 0.5),
+        pos2(center.x + half, center.y - half * 0.5),
+        pos2(center.x, center.y + half * 0.5),
+    ];
+    let right = center.x - half - (8.0 * s).min(rect.width() * 0.1);
+    let left = rect.left() + inset;
+    if right > left {
+        let bounds = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
+        paint::line(
+            &p.with_clip_rect(bounds), pos2(left, rect.center().y), Align2::LEFT_CENTER,
+            value, w::font(16.0 * s), ink, bounds.width(),
+        );
+    }
+    if half > 0.0 {
+        p.add(egui::Shape::convex_polygon(glyph.to_vec(), ink, egui::Stroke::NONE));
+    }
 }
 
 fn settings_dropdown_open(bp: &BigPicture) -> bool {
@@ -7751,9 +7767,11 @@ fn appearance_reload_theme_row() -> Row {
     }
 }
 
-fn steam_settings_row_item(focus: &mut Focus, ui: &Ui, painter: &Painter, id: Id, rect: Rect, clip: Rect) -> Hit {
+fn steam_settings_row_item(
+    focus: &mut Focus, ui: &Ui, painter: &Painter, id: Id, rect: Rect, clip: Rect, scale: f32,
+) -> Hit {
     let hit = focus.item(ui, id, rect, clip, Place::Bar);
-    steam_skin_settings::paint_settings_flat_row(painter, rect, hit.focused);
+    steam_skin_settings::paint_settings_field_card(painter, rect, hit.focused, scale);
     hit
 }
 
@@ -8132,9 +8150,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let mut reveal = None;
     let mut rendered_rows: Vec<(Id, f32, f32)> = Vec::new();
     let row_top = y;
-    // CSS separates adjacent Steam fields with a hairline, not a band of empty
-    // space. AuroraDefault retains its original card spacing and type sizes.
-    let row_gap = if steam_skin { 0.0 } else { 10.0 * s };
+    // The same-device official capture uses separated cards. Keep legacy
+    // spacing for AuroraDefault and use actual card bounds for focus/reveal.
+    let row_gap = if steam_skin { steam_skin_settings::SETTINGS_CARD_GAP * s } else { 10.0 * s };
     let field_label_font = if steam_skin { w::font(16.0 * s) } else { w::font_semibold(22.0 * s) };
     let field_note_font = w::font(if steam_skin { 12.0 * s } else { 17.5 * s });
     let field_height = |label_h, note_h, has_note| {
@@ -8160,7 +8178,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         rendered_rows.push(bounds);
         first_row.get_or_insert(bounds);
         let hit = if steam_skin {
-            steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip)
+            steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip, s)
         } else {
             bp.focus.item(child, id, r, row_clip, Place::Bar)
         };
@@ -8191,7 +8209,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 // Read-only status rows must be reachable with a controller too.
                 if matches!(section, SYSTEM | LIBRARY | STORAGE) {
                     let storage_info = section == STORAGE;
-                    let full = (width - 32.0 * s).max(40.0);
+                    let pad = if steam_skin {
+                        steam_skin_settings::settings_field_inset(width, s)
+                    } else {
+                        16.0 * s
+                    };
+                    let full = if steam_skin && !storage_info {
+                        (width - 2.0 * pad).max(1.0)
+                    } else {
+                        (width - 32.0 * s).max(40.0)
+                    };
                     let id = Id::unique(("bp-status", section, label.as_str()));
                     let (text_col, dim_col) = if steam_skin {
                         (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
@@ -8201,8 +8228,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     let (h, status_galley) = if storage_info {
                         (98.0 * s, None)
                     } else {
-                        let g = layout_wrapped(&q, &format!("{label} · {value}"), w::font(17.5 * s), text_col, full, 3);
-                        ((g.size().y + 20.0 * s).max(76.0 * s), Some(g))
+                        let font = if steam_skin { field_label_font.clone() } else { w::font(17.5 * s) };
+                        let g = layout_wrapped(&q, &format!("{label} · {value}"), font, text_col, full, 3);
+                        let h = if steam_skin {
+                            steam_field_height(g.size().y, 0.0, false, s)
+                        } else {
+                            (g.size().y + 20.0 * s).max(76.0 * s)
+                        };
+                        (h, Some(g))
                     };
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                     y += h + row_gap;
@@ -8211,7 +8244,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     rendered_rows.push(bounds);
                     first_row.get_or_insert(bounds);
                     let hit = if steam_skin {
-                        steam_settings_row_item(&mut bp.focus, &child, &q, id, r, row_clip)
+                        steam_settings_row_item(&mut bp.focus, &child, &q, id, r, row_clip, s)
                     } else {
                         let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
                         q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
@@ -8233,12 +8266,18 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                         paint::line(&q, pos2(left_x, r.top() + 66.0 * s), Align2::LEFT_CENTER,
                             &value, w::font_semibold(20.0 * s), text_col, full);
                     } else if let Some(g) = status_galley {
-                        q.galley(pos2(r.left() + 16.0 * s, r.center().y - g.size().y * 0.5), g, text_col);
+                        let at = pos2(r.left() + pad, r.center().y - g.size().y * 0.5);
+                        if steam_skin {
+                            let ink = r.shrink2(vec2(pad, 0.0)).intersect(q.clip_rect());
+                            q.with_clip_rect(ink).galley(at, g, text_col);
+                        } else {
+                            q.galley(at, g, text_col);
+                        }
                     }
                     continue;
                 }
                 if steam_skin {
-                    let pad_x = 16.0 * s;
+                    let pad_x = steam_skin_settings::settings_field_inset(width, s);
                     let inner_w = (width - 2.0 * pad_x).max(40.0);
                     let val_font = w::font_semibold(15.0 * s);
                     let needs_wrap = !value.is_empty()
@@ -8266,7 +8305,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                         let h = steam_wrapped_info_row_height(label_h, val_h, s);
                         let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                         y += h + row_gap;
-                        steam_skin_settings::paint_settings_flat_row(&q, r, false);
+                        steam_skin_settings::paint_settings_field_card(&q, r, false, s);
                         let gap = 6.0 * s;
                         let top_y = r.center().y - (label_h + gap + val_h) * 0.5;
                         q.galley(
@@ -8305,7 +8344,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + row_gap;
                 let (lbl_col, dim_col) = if steam_skin {
-                    steam_skin_settings::paint_settings_flat_row(&q, r, false);
+                    steam_skin_settings::paint_settings_field_card(&q, r, false, s);
                     (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
                 } else {
                     q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.65));
@@ -8342,7 +8381,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + row_gap;
                 if steam_skin {
-                    steam_skin_settings::paint_settings_flat_row(&q, r, false);
+                    steam_skin_settings::paint_settings_field_card(&q, r, false, s);
                 } else {
                     q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.65));
                 }
@@ -8453,7 +8492,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 };
                 let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
                 let mut note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
-                let h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
+                let mut h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
+                if dropdown {
+                    // 40px selector + 12px top and bottom; wrapping can increase this.
+                    h = h.max((steam_skin_settings::SETTINGS_SELECTOR_HEIGHT
+                        + 2.0 * steam_skin_settings::SETTINGS_FIELD_PAD) * s);
+                }
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + row_gap;
                 let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
@@ -8467,8 +8511,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
                     note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
                 }
-                let text_x = shown.left() + 24.0 * s;
-                let right = shown.right() - 24.0 * s;
+                let pad = if steam_skin {
+                    steam_skin_settings::settings_field_inset(shown.width(), s)
+                } else {
+                    24.0 * s
+                };
+                let text_x = shown.left() + pad;
+                let right = shown.right() - pad;
 
                 if let Some(cols) = dropdown_columns {
                     paint_settings_dropdown_box(&q, settings_dropdown_box(shown, s), &value, hit.focused, s);
@@ -8569,8 +8618,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + row_gap;
                 let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
-                let text_x = shown.left() + 24.0 * s;
-                let right = shown.right() - 24.0 * s;
+                let pad = if steam_skin {
+                    steam_skin_settings::settings_field_inset(shown.width(), s)
+                } else {
+                    24.0 * s
+                };
+                let text_x = shown.left() + pad;
+                let right = shown.right() - pad;
                 q.text(pos2(text_x + 14.0 * s, shown.center().y), Align2::CENTER_CENTER, icon, w::font(25.0 * s), c);
                 q.galley(pos2(text_x + 48.0 * s, shown.center().y - label_g.size().y * 0.5), label_g, c);
                 if checked {
@@ -8795,7 +8849,8 @@ mod tests {
             let row = Rect::from_min_size(pos2(layout.content_x, layout.list.top()),
                 vec2(layout.content_w, 52.0 * scale));
             let selector = settings_dropdown_box(row, scale);
-            assert!((selector.width() / scale - 180.0).abs() < 0.001);
+            assert!((selector.width() / scale - 250.0).abs() < 0.001);
+            assert!((selector.height() / scale - 40.0).abs() < 0.001);
             assert!(row.contains(selector.min) && row.contains(selector.max));
         }
         assert_eq!(steam_rail_width(f32::NAN, 1.0), 0.0);
@@ -8814,14 +8869,44 @@ mod tests {
                 if logical_width >= 120.0 {
                     assert!(c.selector_left - c.label_right >= 12.0 * scale - 0.001);
                 }
-                let target = (180.0 * scale).min(width * 0.55);
+                let target = (250.0 * scale).min(width * 0.55);
                 assert!((c.selector_right - c.selector_left - target).abs() < 0.001);
             }
         }
-        // 240px: the old fixed 100px text minimum painted through the selector at x=84.
+        // At 240px the 55% cap leaves an explicit label column and gap.
         let c = settings_dropdown_columns(240.0, 1.0);
-        assert_eq!((c.label_left, c.label_right, c.selector_left), (24.0, 72.0, 84.0));
+        assert_eq!((c.label_left, c.label_right, c.selector_left), (12.0, 84.0, 96.0));
         assert_eq!(settings_dropdown_columns(f32::NAN, 1.0).selector_right, 0.0);
+    }
+
+    #[test]
+    fn w12_closed_selector_matches_the_measured_steam_control_and_clips_text() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let row = Rect::from_min_size(pos2(40.0, 75.0), vec2(600.0, 64.0));
+        let box_rect = settings_dropdown_box(row, 1.0);
+        assert_eq!(box_rect.size(), vec2(250.0, 40.0));
+        assert_eq!(row.right() - box_rect.right(), 12.0);
+        let other = box_rect.translate(vec2(0.0, 74.0));
+        let text = "A long dropdown label definitely won't paint under the caret";
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_settings_dropdown_box(ui.painter(), box_rect, text, false, 1.0);
+            paint_settings_dropdown_box(ui.painter(), other, "Focused", true, 1.0);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == box_rect && r.fill == Color32::from_rgb(68, 70, 77))));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == other && r.fill == Color32::WHITE)));
+        let caret = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Path(path) if s.clip_rect == box_rect => Some(path),
+            _ => None,
+        }).expect("closed box draws a filled triangle");
+        assert_eq!(caret.points.len(), 3);
+        assert!(caret.closed);
+        let text = out.shapes.iter().find(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.job.text == text)).expect("value present");
+        assert!(text.clip_rect.right() < caret.points[0].x);
     }
 
     #[test]
@@ -8877,10 +8962,10 @@ mod tests {
             (picked, consumed, painted)
         };
 
-        assert_eq!(settings_dropdown_box(row, 1.0).width(), 180.0);
+        assert_eq!(settings_dropdown_box(row, 1.0).width(), 250.0);
         let (pick, _, painted) = frame(&mut bp, Some(egui::Key::Enter), 0);
         assert!(pick.is_none() && settings_dropdown_visible(&bp));
-        assert!(painted.iter().any(|text| text == icons::CARET_DOWN));
+        assert!(painted.iter().any(|text| text == labels[0]));
         assert!(!painted.iter().any(|text| text == title), "opening Enter cannot activate an option");
         let (_, _, painted) = frame(&mut bp, None, 0);
         for label in labels {
@@ -10236,7 +10321,7 @@ mod tests {
                 let rect = Rect::from_min_size(pos2(area.left(), area.top() + index as f32 * 74.0 - scroll), vec2(area.width(), 64.0));
                 let id = theme_id(&key);
                 let painter = ui.painter().with_clip_rect(area);
-                let hit = steam_settings_row_item(&mut bp.focus, ui, &painter, id, rect, area);
+                let hit = steam_settings_row_item(&mut bp.focus, ui, &painter, id, rect, area, 1.0);
                 ui.painter().with_clip_rect(area).text(rect.center(), Align2::CENTER_CENTER, &label, w::font(15.0), Color32::WHITE);
                 if hit.focused {
                     bp.settings.last_row_index = Some(index);
@@ -10283,7 +10368,7 @@ mod tests {
                             _ => None,
                         }) {
                             let painter = ui.painter().with_clip_rect(screen);
-                            let hit = steam_settings_row_item(&mut bp.focus, ui, &painter, id, row, screen);
+                            let hit = steam_settings_row_item(&mut bp.focus, ui, &painter, id, row, screen, 1.0);
                             let mut picked = None;
                             route_settings_action(
                                 &mut picked, &mut toasts, hit.activated,

@@ -10832,6 +10832,7 @@ mod steam_skin_screens_tests {
             genres: Vec::new(),
             deck,
             install_script: None,
+            logo_anchor: None,
         };
 
         let verified = make_app(10, "Hades", 3, vec![28]);

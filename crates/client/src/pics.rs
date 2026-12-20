@@ -519,9 +519,29 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
         cloud: parse_cloud(info),
         store_assets: common.obj("header_image").is_some() || common.str("store_asset_mtime").is_some() || common.obj("library_assets").is_some(),
         art: art_paths(common),
+        logo_anchor: parse_library_logo_anchor(common),
         categories: common.obj("category").map(|c| c.iter().filter_map(|(k, _)| k.strip_prefix("category_")?.parse().ok()).collect()).unwrap_or_default(),
         genres: common.obj("genres").map(|g| g.iter().filter_map(|(_, v)| v.as_str()?.parse().ok()).collect()).unwrap_or_default(),
         deck: common.obj("steam_deck_compatibility").and_then(|d| d.u64("category")).unwrap_or(0) as u8,
+    })
+}
+
+fn parse_library_logo_anchor(common: &vdf::Obj) -> Option<model::LibraryLogoAnchor> {
+    use model::LibraryLogoAnchor::*;
+    // Full app info nests this with the actual asset. Older compact metadata
+    // sometimes only exposes library_assets/logo_position.
+    [
+        &["library_assets_full", "library_logo", "logo_position"][..],
+        &["library_assets", "logo_position"][..],
+    ].into_iter().find_map(|path| {
+        let value = common.path(path)?.str("pinned_position")?.trim();
+        match value.to_ascii_lowercase().as_str() {
+            "bottomleft" => Some(BottomLeft),
+            "centertop" | "topcenter" => Some(CenterTop),
+            "centercenter" => Some(CenterCenter),
+            "centerbottom" | "bottomcenter" => Some(CenterBottom),
+            _ => None,
+        }
     })
 }
 
@@ -857,6 +877,36 @@ mod tests {
         assert!(model::art::header(3891560).ends_with("/store_item_assets/steam/apps/3891560/3833/header.jpg"));
         // Old-style apps keep the classic address.
         assert!(model::art::logo(3891560).ends_with("/steam/apps/3891560/logo.png"));
+    }
+
+    #[test]
+    fn w11_appinfo_logo_position_is_per_app_and_legacy_cache_is_compatible() {
+        use model::LibraryLogoAnchor::*;
+        let data = |full: &str, compact: &str| format!(
+            r#""appinfo" {{ "common" {{ "name" "Logo Fixture" "type" "Game"
+                "library_assets_full" {{ "library_logo" {{ "logo_position" {{ "pinned_position" "{full}" }} }} }}
+                "library_assets" {{ "logo_position" {{ "pinned_position" "{compact}" }} }}
+            }} }}"#,
+        );
+        for (full, compact, expected) in [
+            ("CenterCenter", "BottomLeft", Some(CenterCenter)),
+            ("BottomLeft", "CenterCenter", Some(BottomLeft)),
+            ("CenterTop", "", Some(CenterTop)),
+            ("centerbottom", "", Some(CenterBottom)),
+            ("bad value", " BottomLeft ", Some(BottomLeft)),
+            (" CenterRight ", "", None),
+        ] {
+            let app = super::parse_app(42, &data(full, compact)).unwrap();
+            assert_eq!(app.logo_anchor, expected);
+            let encoded = serde_json::to_string(&app).unwrap();
+            let restored: model::OwnedApp = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(restored.logo_anchor, expected);
+        }
+        let pre_w11: model::OwnedApp = serde_json::from_str(
+            r#"{"app_id":42,"name":"Previous cache","kind":"game","launch":[]}"#,
+        ).unwrap();
+        assert_eq!(pre_w11.logo_anchor, None);
+        assert!(!serde_json::to_string(&pre_w11).unwrap().contains("logo_anchor"));
     }
 
     #[test]

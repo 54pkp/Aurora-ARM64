@@ -37,9 +37,8 @@ pub const COLOR_ROW_SURFACE: Color32 = SpPalette::GREYNEUTRAL_5;
 /// Highlight fill for the selected rail category while focus is in the content pane (`#23262e`, `sp.css` `--color-greyneutral-6`).
 pub const COLOR_RAIL_ACTIVE_IDLE: Color32 = SpPalette::GREYNEUTRAL_6;
 
-// Ink for the dark, flat settings rows. The shared white-pill tokens above
-// still serve surfaces outside the Settings list.
-pub(super) const COLOR_SETTING_LABEL: Color32 = SpPalette::HIGH_EMPHASIS;
+// The official Settings Field ink sampled from o-76/o-78 on Odin 3.
+pub(super) const COLOR_SETTING_LABEL: Color32 = Color32::from_rgb(0xdc, 0xde, 0xdf);
 pub(super) const COLOR_SETTING_SECONDARY: Color32 = SpPalette::GREYNEUTRAL_12;
 pub(super) const COLOR_SETTING_VALUE: Color32 = SpPalette::BLUE_10;
 // Read-only Field values are not links or choices (Settings reference §8, Info Row).
@@ -47,7 +46,8 @@ pub(super) const COLOR_INFO_LABEL: Color32 = SpPalette::GREYNEUTRAL_12;
 pub(super) const COLOR_INFO_VALUE: Color32 = SpPalette::HIGH_EMPHASIS;
 pub(super) const COLOR_SETTING_DANGER: Color32 = Color32::from_rgb(0xff, 0xa1, 0x92);
 const COLOR_SETTING_FOCUS: Color32 = SpPalette::GREYNEUTRAL_8;
-const COLOR_SETTING_SEPARATOR: Color32 = SpPalette::FIELD_SEPARATOR;
+const COLOR_SETTING_CARD: Color32 = SpPalette::GREYNEUTRAL_6;
+pub(super) const COLOR_SETTING_SELECTOR: Color32 = Color32::from_rgb(0x44, 0x46, 0x4d);
 
 /// Lower CSS bound of the responsive left category rail (sp.css module 91371).
 pub const MIN_RAIL_WIDTH: f32 = 240.0;
@@ -57,6 +57,19 @@ pub const MAX_CONTENT_WIDTH: f32 = 1100.0;
 pub const STANDARD_ROW_HEIGHT: f32 = 52.0;
 /// Minimum pointer/touch target height floor in logical pixels.
 pub const MIN_TOUCH_TARGET_PX: f32 = 44.0;
+
+/// o-76/o-78/o-80: 23px field inset, 11–12px inter-card gap and a
+/// 475×76px selector at the reference ~1.9x Settings scale.
+pub(super) const SETTINGS_CARD_GAP: f32 = 6.0;
+pub(super) const SETTINGS_FIELD_PAD: f32 = 12.0;
+pub(super) const SETTINGS_SELECTOR_WIDTH: f32 = 250.0;
+pub(super) const SETTINGS_SELECTOR_HEIGHT: f32 = 40.0;
+
+pub(super) fn settings_field_inset(width: f32, scale: f32) -> f32 {
+    let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    (SETTINGS_FIELD_PAD * scale).min(width * 0.12)
+}
 
 /// Compute scaled SteamOS settings rail row height enforcing the `>= 44.0px` touch target floor.
 pub fn scaled_rail_row_height(s: f32) -> f32 {
@@ -368,20 +381,15 @@ pub fn paint_settings_section_header_scaled(
     painter.rect_filled(rule, CornerRadius::ZERO, COLOR_DIVIDER);
 }
 
-/// Settings-only list background: transparent unless focused, with a
-/// single inside bottom rule. No moving or growing the registered hit box.
-pub(super) fn paint_settings_flat_row(painter: &Painter, rect: Rect, focused: bool) {
-    if !rect_is_finite(rect) || !rect.is_positive() {
+/// Steam Settings fields are separate, small-radius cards. Draw within
+/// the existing hit rect so the visual focus does not grow over card gaps.
+pub(super) fn paint_settings_field_card(painter: &Painter, rect: Rect, focused: bool, scale: f32) {
+    if !rect_is_finite(rect) || !rect.is_positive() || !rect.intersects(painter.clip_rect()) {
         return;
     }
-    if focused {
-        painter.rect_filled(rect, CornerRadius::ZERO, COLOR_SETTING_FOCUS);
-    }
-    let rule = Rect::from_min_max(
-        pos2(rect.left(), (rect.bottom() - 1.0).max(rect.top())),
-        rect.max,
-    );
-    painter.rect_filled(rule, CornerRadius::ZERO, COLOR_SETTING_SEPARATOR);
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let fill = if focused { COLOR_SETTING_FOCUS } else { COLOR_SETTING_CARD };
+    painter.rect_filled(rect, paint::radius(2.0 * s), fill);
 }
 
 /// Main Settings content title, backed by the official Odin 3 System shot.
@@ -409,7 +417,7 @@ pub(super) fn settings_toggle_geometry(row: Rect, scale: f32) -> SettingsToggleG
         return SettingsToggleGeometry { label: Rect::NOTHING, track: Rect::NOTHING };
     }
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let inset = (24.0 * s).min(row.width() * 0.12);
+    let inset = settings_field_inset(row.width(), s);
     let track_right = row.right() - inset;
     let track_w = (SpMetrics::TOGGLE_WIDTH * s).min((row.width() - inset * 2.0) * 0.55);
     let track_h = (SpMetrics::TOGGLE_HEIGHT * s).min(row.height());
@@ -453,7 +461,7 @@ pub(super) fn paint_locked_settings_toggle(p: &Painter, track: Rect, on: bool) {
         return;
     }
     let r = track.height().min(track.width()) * 0.5;
-    p.rect_filled(track, paint::radius(track.height() * 0.5), SpPalette::SURFACE_TRANSLUCENT_15);
+    p.rect_filled(track, paint::radius(track.height() * 0.5), SpPalette::GREYNEUTRAL_10);
     let x = if on { track.right() - r } else { track.left() + r };
     p.circle_filled(pos2(x, track.center().y), r, COLOR_TEXT_SECONDARY);
 }
@@ -472,12 +480,12 @@ pub fn paint_settings_value_row(
     }
 
     let s = scale_from_height(rect.height(), STANDARD_ROW_HEIGHT);
-    paint_settings_flat_row(painter, rect, focused);
+    paint_settings_field_card(painter, rect, focused, s);
     let label_color = COLOR_INFO_LABEL;
     let desc_color = COLOR_SETTING_SECONDARY;
     let value_color = COLOR_INFO_VALUE;
 
-    let pad_x = 16.0 * s;
+    let pad_x = settings_field_inset(rect.width(), s);
     let inner_left = rect.left() + pad_x;
     let inner_right = rect.right() - pad_x;
     let inner_w = (inner_right - inner_left).max(0.0);
@@ -730,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_painters_draw_rail_fades_and_flat_rows_with_readable_text() {
+    fn settings_painters_draw_rail_fades_and_discrete_cards_with_readable_text() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 480.0));
@@ -787,15 +795,15 @@ mod tests {
             assert!(!has_rect(rect, None), "active rail must not cover the fade with a pill");
         }
         assert!(!has_rect(rail[2], None) && mesh_for(rail[2]).is_none());
-        assert!(!has_rect(idle, None), "idle settings row must be transparent");
+        assert!(has_rect(idle, Some(Color32::from_rgb(0x23, 0x26, 0x2e))));
         assert!(has_rect(focused, Some(Color32::from_rgb(0x3d, 0x44, 0x50))));
         for rect in [idle, focused] {
             let rule = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 1.0), rect.max);
-            assert!(has_rect(rule, Some(COLOR_SETTING_SEPARATOR)));
+            assert!(!has_rect(rule, None), "cards must not draw the old line over their gap");
         }
         for (label, bg) in [
-            ("Idle label", COLOR_CONTENT_BG),
-            ("120 Hz", COLOR_CONTENT_BG),
+            ("Idle label", COLOR_SETTING_CARD),
+            ("120 Hz", COLOR_SETTING_CARD),
             ("Focused label", COLOR_SETTING_FOCUS),
             ("Explanation", COLOR_SETTING_FOCUS),
             ("90 Hz", COLOR_SETTING_FOCUS),
@@ -833,6 +841,35 @@ mod tests {
         assert!((ink[0].rect.right() - 406.0).abs() < 1.0);
         assert!((ink[0].rect.center().y - 411.0).abs() < 1.0);
         assert_eq!(ink[0].fill, SpPalette::FIELD_SEPARATOR);
+    }
+
+    #[test]
+    fn w12_card_inset_and_disabled_switch_stay_local_to_settings() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1024.0, 720.0));
+        let row = Rect::from_min_size(pos2(30.0, 40.0), vec2(600.0, 122.0));
+        let scale = 1.9;
+        let toggle = settings_toggle_geometry(row, scale);
+        assert!((row.right() - toggle.track.right() - 22.8).abs() < 0.001);
+        assert!((toggle.track.width() - 72.2).abs() < 0.001);
+        assert!((toggle.track.height() - 41.8).abs() < 0.001);
+        assert!(toggle.label.right() < toggle.track.left() - 1.0);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_settings_field_card(ui.painter(), row, false, scale);
+            paint_locked_settings_toggle(ui.painter(), toggle.track, true);
+        });
+        out.textures_delta.clear();
+        let filled: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(shape) if shape.rect.intersects(row) => Some(shape),
+            _ => None,
+        }).collect();
+        assert_eq!(filled.len(), 2);
+        assert_eq!((filled[0].rect, filled[0].fill), (row, Color32::from_rgb(35, 38, 46)));
+        assert_eq!((filled[1].rect, filled[1].fill), (toggle.track, Color32::from_rgb(103, 112, 123)));
+        let thumb = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Circle(c) => Some(c), _ => None,
+        }).expect("locked toggle still has a visible thumb");
+        assert!(thumb.center.x > toggle.track.center().x);
     }
 
     #[test]

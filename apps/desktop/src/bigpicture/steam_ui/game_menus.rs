@@ -113,6 +113,7 @@ pub(crate) enum GearMenuView {
     AddToCollection,
     Manage,
     Developer,
+    RemoveFromCollection,
 }
 
 /// Overlay state for the `⚙` Game Gear Context Menu
@@ -126,7 +127,6 @@ pub(crate) struct GameGearMenuState {
     pending_dir: Option<Dir>,
     pending_press: bool,
     root_return_focus: Option<Id>,
-    manage_return_focus: Option<Id>,
 }
 
 impl GameGearMenuState {
@@ -140,7 +140,6 @@ impl GameGearMenuState {
             pending_dir: None,
             pending_press: false,
             root_return_focus: None,
-            manage_return_focus: None,
         }
     }
 
@@ -174,11 +173,7 @@ impl GameGearMenuState {
     }
 
     fn push_submenu(&mut self, next: GearMenuView, return_id: Id) {
-        if next == GearMenuView::Developer {
-            self.manage_return_focus = Some(return_id);
-        } else {
-            self.root_return_focus = Some(return_id);
-        }
+        self.root_return_focus = Some(return_id);
         self.view = next;
         self.focus.current = None;
         self.focus.by_pointer = false;
@@ -186,13 +181,8 @@ impl GameGearMenuState {
     }
 
     fn pop_submenu(&mut self) {
-        if self.view == GearMenuView::Developer {
-            self.view = GearMenuView::Manage;
-            self.focus.current = self.manage_return_focus.take();
-        } else {
-            self.view = GearMenuView::Root;
-            self.focus.current = self.root_return_focus.take();
-        }
+        self.view = GearMenuView::Root;
+        self.focus.current = self.root_return_focus.take();
         self.focus.by_pointer = false;
         self.scroll = Scroller::default();
     }
@@ -254,6 +244,7 @@ pub(crate) struct GearMenuRowSpec {
     pub has_submenu: bool,
     pub danger: bool,
     pub checked: Option<bool>,
+    local_collection_intent: Option<(u64, bool)>,
 }
 
 /// Build the exact Gear Menu rows for `(model, view)`, enforcing strict Soundtrack safety
@@ -262,178 +253,134 @@ pub(crate) fn build_gear_menu_rows(
     model: &GameGearMenuModel,
     view: GearMenuView,
 ) -> Vec<GearMenuRowSpec> {
+    let mut favorite = gear_row("favorite", if model.favorite {
+        t!("Remove from Favorites")
+    } else {
+        t!("Add to Favorites")
+    });
+    favorite.checked = Some(model.favorite);
+
     if model.is_soundtrack {
-        // Soundtracks are strictly read-only audio items: NEVER emit Play, Uninstall,
-        // Move, Compatibility, Controller, Manage, Add to collection, or Properties….
-        let mut rows = Vec::with_capacity(4);
-        rows.push(GearMenuRowSpec {
-            key: "favorite",
-            label: if model.favorite {
-                t!("Remove from Favorites").to_owned()
-            } else {
-                t!("Add to Favorites").to_owned()
-            },
-            has_submenu: false,
-            danger: false,
-            checked: Some(model.favorite),
-        });
+        // Never expose app-management intents on a Soundtrack.
+        let mut rows = vec![favorite];
         if model.installed {
-            rows.push(GearMenuRowSpec {
-                key: "browse",
-                label: t!("Browse files").to_owned(),
-                has_submenu: false,
-                danger: false,
-                checked: None,
-            });
+            rows.push(gear_row("browse", t!("Browse files")));
         }
-        rows.push(GearMenuRowSpec {
-            key: "store",
-            label: t!("Store Page").to_owned(),
-            has_submenu: false,
-            danger: false,
-            checked: None,
-        });
-        rows.push(GearMenuRowSpec {
-            key: "support",
-            label: t!("Support").to_owned(),
-            has_submenu: false,
-            danger: false,
-            checked: None,
-        });
+        rows.push(gear_row("store", t!("Store Page")));
+        rows.push(gear_row("support", t!("Support")));
         return rows;
     }
 
     match view {
-        GearMenuView::Root => vec![
-            GearMenuRowSpec {
-                key: "favorite",
-                label: if model.favorite {
-                    t!("Remove from Favorites").to_owned()
-                } else {
-                    t!("Add to Favorites").to_owned()
-                },
-                has_submenu: false,
-                danger: false,
-                checked: Some(model.favorite),
-            },
-            GearMenuRowSpec {
-                key: "collections",
-                label: t!("Add to collection").to_owned(),
-                has_submenu: true,
-                danger: false,
-                checked: None,
-            },
-            GearMenuRowSpec {
-                key: "manage",
-                label: t!("Manage").to_owned(),
-                has_submenu: true,
-                danger: false,
-                checked: None,
-            },
-            GearMenuRowSpec {
-                key: "properties",
-                label: t!("Properties…").to_owned(),
-                has_submenu: false,
-                danger: false,
-                checked: None,
-            },
-        ],
+        GearMenuView::Root => {
+            let mut rows = vec![favorite, gear_submenu("collections", t!("Add to collection"))];
+            if can_remove_local_collection(model) {
+                rows.push(gear_submenu("remove_collections", t!("Remove from collection")));
+            }
+            rows.push(gear_submenu("manage", t!("Manage")));
+            if model.can_manage_controller_defaults {
+                rows.push(gear_submenu("developer", t!("Developer")));
+            }
+            rows.push(gear_row("properties", t!("Properties…")));
+            rows.push(gear_row("cancel", t!("Cancel")));
+            rows
+        }
         GearMenuView::AddToCollection => {
-            let mut rows = Vec::with_capacity(
-                2 + model.local_collections.len() + model.steam_read_only_collections.len(),
-            );
-            rows.push(GearMenuRowSpec {
-                key: "back",
-                label: t!("Back").to_owned(),
-                has_submenu: false,
-                danger: false,
-                checked: None,
-            });
-            // Local Aurora collections (Shelf JSON only — zero Steam VDF mutation).
-            for col in &model.local_collections {
-                rows.push(GearMenuRowSpec {
-                    key: "local_collection",
-                    label: format!("{} ({})", col.name, col.count),
-                    has_submenu: false,
-                    danger: false,
-                    checked: Some(col.is_member),
-                });
-            }
+            let mut rows = vec![gear_row("back", t!("Back"))];
             if model.can_manage_local_collections {
-                rows.push(GearMenuRowSpec {
-                    key: "manage_local_collections",
-                    label: t!("Local collections").to_owned(),
-                    has_submenu: true,
-                    danger: false,
-                    checked: None,
-                });
+                for col in &model.local_collections {
+                    rows.push(local_collection_row("local_collection", col, !col.is_member));
+                }
+                rows.push(gear_submenu("manage_local_collections", t!("Local collections")));
             }
-            // Steam collections are strictly read-only in Aurora (never write Steam VDFs).
+            // Steam collections remain read-only. Never write Steam VDFs.
             for name in &model.steam_read_only_collections {
-                rows.push(GearMenuRowSpec {
-                    key: "steam_collection_readonly",
-                    label: format!("{name} · {}", t!("Read only")),
-                    has_submenu: false,
-                    danger: false,
-                    checked: Some(true),
-                });
+                let mut row = gear_row("steam_collection_readonly", &format!("{name} · {}", t!("Read only")));
+                row.checked = Some(true);
+                rows.push(row);
             }
             rows
         }
+        GearMenuView::RemoveFromCollection => {
+            let mut rows = Vec::new();
+            if can_remove_local_collection(model) {
+                for col in model.local_collections.iter().filter(|col| col.is_member) {
+                    rows.push(local_collection_row("remove_local_collection", col, false));
+                }
+            }
+            rows.push(gear_row("back", t!("Back")));
+            rows
+        }
         GearMenuView::Manage => {
-            let mut rows = vec![gear_row("back", t!("Back"))];
+            let mut hide = gear_row("hide", if model.hidden { t!("Unhide this game") } else { t!("Hide this game") });
+            hide.checked = Some(model.hidden);
+            let mut rows = vec![hide];
+            if let Some(private) = model.private {
+                let mut row = gear_row("private", if private { t!("Unmark as private") } else { t!("Mark as private") });
+                row.checked = Some(private);
+                rows.push(row);
+            }
             if model.installed {
                 let mut uninstall = gear_row("uninstall", t!("Uninstall"));
                 uninstall.danger = true;
                 rows.push(uninstall);
-            }
-
-            let mut hide = gear_row("hide", if model.hidden { t!("Unhide this game") } else { t!("Hide this game") });
-            hide.checked = Some(model.hidden);
-            rows.push(hide);
-
-            if let Some(private) = model.private {
-                let mut privacy = gear_row("private", if private { t!("Unmark as private") } else { t!("Mark as private") });
-                privacy.checked = Some(private);
-                rows.push(privacy);
-            }
-
-            if model.installed {
                 rows.push(gear_row("browse", t!("Browse local files")));
             }
             if model.can_open_controller {
                 rows.push(gear_row("controller", t!("Controller layout")));
             }
-            if model.can_manage_controller_defaults {
-                let mut developer = gear_row("developer", t!("Developer"));
-                developer.has_submenu = true;
-                rows.push(developer);
-            }
-            // Preserve Aurora-specific installed-copy operations below the Steam rows.
+            // Keep functional Aurora-specific operations after the core Steam actions.
             if model.installed && model.can_move_install {
                 rows.push(gear_row("move", t!("Move install folder")));
             }
             if model.has_multiple_copies {
                 rows.push(gear_row("choose_copy", t!("Choose an installed copy")));
             }
+            rows.push(gear_row("back", t!("Back")));
             rows
         }
         GearMenuView::Developer => {
-            let mut rows = vec![gear_row("back", t!("Back"))];
+            let mut rows = Vec::new();
             if model.can_manage_controller_defaults {
-                // The existing local layout picker handles preview and confirmation.
+                // Existing app-specific path only; never invent a Steam-only destructive action.
                 rows.push(gear_row("controller", t!("Preview or reset controller layout")));
             }
+            rows.push(gear_row("back", t!("Back")));
             rows
         }
     }
 }
 
+fn can_remove_local_collection(model: &GameGearMenuModel) -> bool {
+    model.can_manage_local_collections && model.local_collections.iter().any(|col| col.is_member)
+}
+
 fn gear_row(key: &'static str, label: &str) -> GearMenuRowSpec {
-    GearMenuRowSpec { key, label: label.to_owned(), has_submenu: false, danger: false, checked: None }
+    GearMenuRowSpec {
+        key, label: label.to_owned(), has_submenu: false, danger: false, checked: None,
+        local_collection_intent: None,
+    }
+}
+
+fn gear_submenu(key: &'static str, label: &str) -> GearMenuRowSpec {
+    GearMenuRowSpec { has_submenu: true, ..gear_row(key, label) }
+}
+
+fn local_collection_row(key: &'static str, col: &GearLocalCollectionRow, member: bool) -> GearMenuRowSpec {
+    GearMenuRowSpec {
+        checked: Some(col.is_member), local_collection_intent: Some((col.group_key, member)),
+        ..gear_row(key, &format!("{} ({})", col.name, col.count))
+    }
 }
 
 fn gear_row_id(app_id: AppId, view: GearMenuView, key: &'static str, ordinal: usize) -> Id {
+    // Capability-gated rows may appear or disappear before a submenu closes.
+    // The surviving singleton's focus ID must not change with its old ordinal.
+    let ordinal = if matches!(key, "local_collection" | "remove_local_collection" | "steam_collection_readonly") {
+        ordinal
+    } else {
+        0
+    };
     Id::unique(("sp-gear-row", app_id, view as u8, key, ordinal))
 }
 
@@ -441,8 +388,8 @@ fn gear_row_icon(key: &'static str, checked: Option<bool>) -> Option<&'static st
     match key {
         "back" => Some(icons::CARET_LEFT),
         "favorite" => Some(icons::STAR),
-        "collections" | "manage_local_collections" => Some(icons::TAG),
-        "local_collection" => Some(if checked == Some(true) { icons::CHECK } else { icons::TAG }),
+        "collections" | "remove_collections" | "manage_local_collections" => Some(icons::TAG),
+        "local_collection" | "remove_local_collection" => Some(if checked == Some(true) { icons::CHECK } else { icons::TAG }),
         "steam_collection_readonly" => Some(icons::LOCK),
         "manage" => Some(icons::SLIDERS),
         "browse" => Some(icons::FOLDER),
@@ -473,8 +420,11 @@ pub(crate) fn draw_gear_menu(
         return (None, false);
     }
 
-    if model.is_soundtrack && state.view != GearMenuView::Root {
-        state.view = GearMenuView::Root;
+    if (model.is_soundtrack && state.view != GearMenuView::Root)
+        || (state.view == GearMenuView::RemoveFromCollection && !can_remove_local_collection(model))
+        || (state.view == GearMenuView::Developer && !model.can_manage_controller_defaults)
+    {
+        state.pop_submenu();
     }
 
     let header_h = chrome::header_height(screen, s);
@@ -499,6 +449,7 @@ pub(crate) fn draw_gear_menu(
             }
         }
         GearMenuView::AddToCollection => t!("Add to collection"),
+        GearMenuView::RemoveFromCollection => t!("Remove from collection"),
         GearMenuView::Manage => t!("Manage"),
         GearMenuView::Developer => t!("Developer"),
     };
@@ -506,11 +457,15 @@ pub(crate) fn draw_gear_menu(
     let min_w = SpMetrics::CONTEXT_MENU_MIN_WIDTH * s;
     let max_w = (420.0 * s).min((bounds.width() - 32.0 * s).max(min_w));
     let card_w = (360.0 * s).clamp(min_w.min(bounds.width()), max_w.min(bounds.width()));
-    let title_bar_h = 52.0 * s;
+    // The game root uses a centered caption above the list. Keep the original
+    // integrated title for soundtracks, submenus and very short layouts.
+    let external_title = !model.is_soundtrack && view == GearMenuView::Root && bounds.height() >= 152.0 * s;
+    let caption_h = if external_title { 34.0 * s } else { 0.0 };
+    let title_bar_h = if external_title { 0.0 } else { 52.0 * s };
     let content_h = pad_y * 2.0 + (rows.len() as f32) * row_h;
-    let max_card_h = (bounds.height() - 32.0 * s).max(title_bar_h + row_h);
+    let max_card_h = (bounds.height() - caption_h - 32.0 * s).max(title_bar_h + row_h);
     let card_h = (title_bar_h + content_h).min(max_card_h);
-    let card_rect = Rect::from_center_size(bounds.center(), vec2(card_w, card_h));
+    let card_rect = Rect::from_center_size(bounds.center() + vec2(0.0, caption_h * 0.5), vec2(card_w, card_h));
 
     let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
     let extent = if reduced_motion || !now.is_finite() || !state.opened_at.is_finite() {
@@ -528,11 +483,22 @@ pub(crate) fn draw_gear_menu(
         bounds,
         card_rect,
         extent,
-        Some(header_title),
+        (!external_title).then_some(header_title),
         s,
     );
     if modal_chrome.dismissed_outside {
         return (None, true);
+    }
+    if external_title {
+        paint::line(
+            &ui.painter().with_clip_rect(bounds),
+            pos2(card_rect.center().x, card_rect.top() - caption_h * 0.5),
+            Align2::CENTER_CENTER,
+            header_title,
+            w::font(SpTypography::FIELD_LABEL * s),
+            SpPalette::HIGH_EMPHASIS,
+            card_rect.width(),
+        );
     }
 
     let dir = state.pending_dir.take();
@@ -555,7 +521,6 @@ pub(crate) fn draw_gear_menu(
     let mut submenu_push: Option<(GearMenuView, Id)> = None;
     let mut pop_submenu = false;
 
-    let mut local_col_idx = 0usize;
     let pad_x = 14.0 * s;
 
     for (idx, row) in rows.iter().enumerate() {
@@ -667,7 +632,13 @@ pub(crate) fn draw_gear_menu(
             max_w,
         );
 
-        if idx + 1 < rows.len() {
+        let next = rows.get(idx + 1);
+        let separator = if !model.is_soundtrack && view == GearMenuView::Root {
+            next.is_some_and(|next| matches!(next.key, "properties" | "cancel"))
+        } else {
+            next.is_some()
+        };
+        if separator {
             p.line_segment(
                 [
                     pos2(rect.left() + pad_x, rect.bottom() - 0.5),
@@ -677,14 +648,6 @@ pub(crate) fn draw_gear_menu(
             );
         }
 
-        let local_col_snapshot = if row.key == "local_collection" {
-            let entry = model.local_collections.get(local_col_idx).cloned();
-            local_col_idx += 1;
-            entry
-        } else {
-            None
-        };
-
         if hit.activated {
             match row.key {
                 "back" => {
@@ -693,6 +656,12 @@ pub(crate) fn draw_gear_menu(
                 "collections" => {
                     submenu_push = Some((GearMenuView::AddToCollection, id));
                 }
+                "remove_collections" if can_remove_local_collection(model) => {
+                    submenu_push = Some((GearMenuView::RemoveFromCollection, id));
+                }
+                "cancel" => {
+                    close_menu = true;
+                }
                 "manage" => {
                     submenu_push = Some((GearMenuView::Manage, id));
                 }
@@ -700,13 +669,13 @@ pub(crate) fn draw_gear_menu(
                     emitted_action = Some(GameGearAction::ToggleFavorite(model.app_id));
                     close_menu = true;
                 }
-                "local_collection" => {
-                    if let Some(col) = local_col_snapshot {
+                "local_collection" | "remove_local_collection" => {
+                    if let Some((group_key, member)) = row.local_collection_intent {
                         emitted_action = Some(GameGearAction::ToggleLocalCollection {
-                            app_id: model.app_id,
-                            group_key: col.group_key,
-                            member: !col.is_member,
+                            app_id: model.app_id, group_key, member,
                         });
+                        // The last removable entry may disappear as soon as this succeeds.
+                        close_menu = row.key == "remove_local_collection";
                     }
                 }
                 "manage_local_collections" => {
@@ -740,7 +709,7 @@ pub(crate) fn draw_gear_menu(
                     emitted_action = Some(GameGearAction::OpenControllerLayout(model.app_id));
                     close_menu = true;
                 }
-                "developer" => {
+                "developer" if model.can_manage_controller_defaults => {
                     submenu_push = Some((GearMenuView::Developer, id));
                 }
                 "uninstall" => {
@@ -3675,9 +3644,9 @@ mod tests {
         let root_keys: Vec<&str> = root_rows.iter().map(|r| r.key).collect();
         assert_eq!(
             root_keys,
-            vec!["favorite", "collections", "manage", "properties"]
+            vec!["favorite", "collections", "remove_collections", "manage", "developer", "properties", "cancel"]
         );
-        assert!(root_rows[1].has_submenu && root_rows[2].has_submenu);
+        assert!(root_rows[1..=4].iter().all(|row| row.has_submenu));
 
         let col_rows = build_gear_menu_rows(&game_model, GearMenuView::AddToCollection);
         assert_eq!(col_rows[0].key, "back");
@@ -3689,13 +3658,13 @@ mod tests {
         let manage_keys: Vec<&str> = manage_rows.iter().map(|r| r.key).collect();
         assert_eq!(
             manage_keys,
-            vec!["back", "uninstall", "hide", "private", "browse", "controller", "developer", "move", "choose_copy"]
+            vec!["hide", "private", "uninstall", "browse", "controller", "move", "choose_copy", "back"]
         );
-        assert!(manage_rows[1].danger);
+        assert!(manage_rows[2].danger);
 
         // 3. Strict Soundtrack safety across ALL views (downloaded and not downloaded).
         let ost_downloaded = sample_game_gear_model(true, true);
-        for view in [GearMenuView::Root, GearMenuView::AddToCollection, GearMenuView::Manage] {
+        for view in [GearMenuView::Root, GearMenuView::AddToCollection, GearMenuView::RemoveFromCollection, GearMenuView::Manage, GearMenuView::Developer] {
             let rows = build_gear_menu_rows(&ost_downloaded, view);
             let keys: Vec<&str> = rows.iter().map(|r| r.key).collect();
             assert_eq!(keys, vec!["favorite", "browse", "store", "support"]);
@@ -3747,6 +3716,111 @@ mod tests {
     }
 
     #[test]
+    fn w11_gear_root_remove_is_local_only_and_developer_is_capability_gated() {
+        let mut model = sample_game_gear_model(false, true);
+        model.local_collections.push(GearLocalCollectionRow {
+            group_key: 8, name: "Other".into(), count: 0, is_member: false,
+        });
+        let keys = |model: &GameGearMenuModel, view| {
+            build_gear_menu_rows(model, view).iter().map(|row| row.key).collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&model, GearMenuView::Root),
+            ["favorite", "collections", "remove_collections", "manage", "developer", "properties", "cancel"]);
+        let removal = build_gear_menu_rows(&model, GearMenuView::RemoveFromCollection);
+        assert_eq!(removal.len(), 2);
+        assert_eq!(removal[0].local_collection_intent, Some((7, false)));
+        assert_eq!(removal[1].key, "back");
+        assert!(!removal.iter().any(|r| r.label.contains("Valve Classics")));
+        assert!(!keys(&model, GearMenuView::Manage).contains(&"developer"));
+        assert_eq!(gear_row_id(440, GearMenuView::Root, "manage", 3), gear_row_id(440, GearMenuView::Root, "manage", 2));
+        assert_ne!(gear_row_id(440, GearMenuView::AddToCollection, "local_collection", 1),
+            gear_row_id(440, GearMenuView::AddToCollection, "local_collection", 2));
+
+        model.local_collections[0].is_member = false;
+        model.can_manage_controller_defaults = false;
+        assert_eq!(keys(&model, GearMenuView::Root), ["favorite", "collections", "manage", "properties", "cancel"]);
+        assert_eq!(keys(&model, GearMenuView::RemoveFromCollection), ["back"]);
+        assert_eq!(keys(&model, GearMenuView::Developer), ["back"]);
+        model.local_collections[0].is_member = true;
+        model.can_manage_local_collections = false;
+        assert_eq!(keys(&model, GearMenuView::RemoveFromCollection), ["back"]);
+        assert!(!keys(&model, GearMenuView::AddToCollection).contains(&"local_collection"));
+        assert!(keys(&model, GearMenuView::AddToCollection).contains(&"steam_collection_readonly"));
+    }
+
+    #[test]
+    fn w11_gear_game_title_is_centered_above_the_root_panel() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
+        let model = sample_game_gear_model(false, true);
+        let mut state = GameGearMenuState::new(440, 1.0);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert_eq!(draw_gear_menu(&mut state, ui, screen, 1.0, 2.0, 0.0, &model), (None, false));
+        });
+        out.textures_delta.clear();
+        let title = out.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == model.title.as_str() => {
+                Some(Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            _ => None,
+        }).expect("gear caption");
+        let rail = out.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) if rect.fill == SpPalette::GREYNEUTRAL_6 && rect.rect.width() >= 280.0 => {
+                Some(rect.rect)
+            }
+            _ => None,
+        }).expect("gear panel");
+        assert!((title.center().x - rail.center().x).abs() < 0.75);
+        assert!(title.bottom() < rail.top());
+    }
+
+    #[test]
+    fn w11_gear_remove_cancel_and_developer_draw_through_existing_actions() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
+        let model = sample_game_gear_model(false, true);
+        let mut frame_nr = 0_u32;
+        let mut frame = |state: &mut GameGearMenuState| {
+            frame_nr += 1;
+            let now = 2.0 + f64::from(frame_nr) / 60.0;
+            let mut actual = (None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                actual = draw_gear_menu(state, ui, screen, 1.0, now, 0.0, &model);
+            }).textures_delta.clear();
+            actual
+        };
+        let mut state = GameGearMenuState::new(440, 1.0);
+        let return_id = gear_row_id(440, GearMenuView::Root, "remove_collections", 2);
+        state.focus.current = Some(return_id);
+        assert!(!state.handle_press(Press::A, 2.0));
+        assert_eq!(frame(&mut state), (None, false));
+        assert_eq!(state.view, GearMenuView::RemoveFromCollection);
+        assert!(!state.handle_press(Press::B, 2.0));
+        assert_eq!(state.view, GearMenuView::Root);
+        assert_eq!(state.focus.current, Some(return_id));
+        assert!(!state.handle_press(Press::A, 2.0));
+        assert_eq!(frame(&mut state), (None, false));
+        state.focus.current = Some(gear_row_id(440, GearMenuView::RemoveFromCollection, "remove_local_collection", 0));
+        assert!(!state.handle_press(Press::A, 2.0));
+        assert_eq!(frame(&mut state), (Some(GameGearAction::ToggleLocalCollection {
+            app_id: 440, group_key: 7, member: false,
+        }), true));
+
+        let mut state = GameGearMenuState::new(440, 1.0);
+        state.focus.current = Some(gear_row_id(440, GearMenuView::Root, "developer", 4));
+        assert!(!state.handle_press(Press::A, 2.0));
+        assert_eq!(frame(&mut state), (None, false));
+        assert_eq!(state.view, GearMenuView::Developer);
+        assert!(!state.handle_press(Press::B, 2.0));
+        assert_eq!(state.focus.current, Some(gear_row_id(440, GearMenuView::Root, "developer", 4)));
+        state.focus.current = Some(gear_row_id(440, GearMenuView::Root, "cancel", 6));
+        assert!(!state.handle_press(Press::A, 2.0));
+        assert_eq!(frame(&mut state), (None, true));
+    }
+
+    #[test]
     fn privacy_and_recording_rows_require_their_own_backend_evidence() {
         use super::super::super::system::recording::RecordingState as State;
         let mut game = sample_game_gear_model(false, true);
@@ -3778,12 +3852,15 @@ mod tests {
             ("controller", t!("Controller layout"), Some(GameGearAction::OpenControllerLayout(440))),
             ("developer", t!("Developer"), None),
         ] {
-            let indices = build_gear_menu_rows(&model, GearMenuView::Manage);
-            let which = indices.iter().position(|row| row.key == key).expect("Manage row");
+            let view = if key == "developer" { GearMenuView::Root } else { GearMenuView::Manage };
+            let indices = build_gear_menu_rows(&model, view);
+            let which = indices.iter().position(|row| row.key == key).expect("visible row");
             let mut state = GameGearMenuState::new(440, 1.0);
             let root_focus = gear_row_id(440, GearMenuView::Root, "manage", 2);
-            let submenu_focus = gear_row_id(440, GearMenuView::Manage, key, which);
-            state.push_submenu(GearMenuView::Manage, root_focus);
+            let submenu_focus = gear_row_id(440, view, key, which);
+            if view == GearMenuView::Manage {
+                state.push_submenu(GearMenuView::Manage, root_focus);
+            }
             state.focus.current = Some(submenu_focus);
             assert!(!state.handle_press(Press::A, 2.0));
             let mut actual = None;
@@ -3795,15 +3872,15 @@ mod tests {
             out.textures_delta.clear();
             let labels = collect_text_strings(&out.shapes);
             assert!(labels.iter().any(|s| s == label));
-            assert!(labels.iter().any(|s| s == t!("Local only")));
+            if view == GearMenuView::Manage {
+                assert!(labels.iter().any(|s| s == t!("Local only")));
+            }
             assert_eq!(actual, expected);
             if key == "developer" {
                 assert_eq!(state.view, GearMenuView::Developer);
                 assert!(!state.handle_press(Press::B, 2.1));
-                assert_eq!(state.view, GearMenuView::Manage);
+                assert_eq!(state.view, GearMenuView::Root);
                 assert_eq!(state.focus.current, Some(submenu_focus));
-                assert!(!state.handle_press(Press::B, 2.2));
-                assert_eq!(state.focus.current, Some(root_focus));
             }
         }
     }
