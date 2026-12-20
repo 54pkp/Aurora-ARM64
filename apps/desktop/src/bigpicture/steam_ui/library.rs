@@ -2512,6 +2512,75 @@ impl SortPickerRow {
     }
 }
 
+
+// A named, local-only face for the W52 zh-CN reference role, not a UI fallback.
+const W52_SORT_FRIENDS_LABEL: &str = "好友正在玩";
+const W52_SORT_FRIENDS_FACE: &str = "aurora-steam-sort-friends-han-light";
+const W52_SORT_FRIENDS_PX: f32 = 30.4;
+const W52_SORT_FRIENDS_ADVANCE: f32 = 30.42;
+const W52_SORT_FRIENDS_TTF: &[u8] = include_bytes!("sort_font_w52/DroidSansFallback-W52.ttf");
+
+fn w52_sort_friends_family() -> egui::FontFamily {
+    egui::FontFamily::Name(W52_SORT_FRIENDS_FACE.into())
+}
+
+fn w52_sort_friends_face_registered(
+    fonts: &egui::FontDefinitions,
+    family: &egui::FontFamily,
+) -> bool {
+    fonts
+        .families
+        .get(family)
+        .is_some_and(|stack| stack.iter().any(|face| face == W52_SORT_FRIENDS_FACE))
+        && fonts.font_data.contains_key(W52_SORT_FRIENDS_FACE)
+}
+
+fn w52_queue_sort_friends_face(ctx: &egui::Context) {
+    use egui::epaint::text::{
+        FontInsert, FontPriority, FontTweak, HintingTarget, InsertFontFamily, SmoothHinting,
+    };
+
+    let family = w52_sort_friends_family();
+    if ctx.fonts(|fonts| w52_sort_friends_face_registered(fonts.definitions(), &family)) {
+        return;
+    }
+    // Register a private family, not a new fallback for Proportional or icons.
+    // The render path below keeps the original face until this one is active.
+    ctx.add_font(FontInsert::new(
+        W52_SORT_FRIENDS_FACE,
+        egui::FontData::from_static(W52_SORT_FRIENDS_TTF)
+            .tweak(FontTweak {
+                hinting: Some(true),
+                hinting_target: HintingTarget::Smooth(SmoothHinting {
+                    light: true,
+                    symmetric_rendering: true,
+                    preserve_linear_metrics: true,
+                }),
+                ..Default::default()
+            })
+            .lcd(false),
+        vec![InsertFontFamily {
+            family,
+            priority: FontPriority::Highest,
+        }],
+    ));
+    ctx.request_repaint();
+}
+
+fn w52_sort_friends_font(p: &Painter, label: &str, unit: f32) -> Option<egui::FontId> {
+    if label != W52_SORT_FRIENDS_LABEL {
+        return None;
+    }
+    let family = w52_sort_friends_family();
+    let id = egui::FontId::new(W52_SORT_FRIENDS_PX * unit, family);
+    p.ctx()
+        .fonts_mut(|fonts| {
+            w52_sort_friends_face_registered(fonts.definitions(), &id.family)
+                && fonts.has_glyphs(&id, label)
+        })
+        .then_some(id)
+}
+
 // A scoped approximation to the W41 measured typography, not a replacement
 // font, raster table, or locale override. Unmeasured script mixtures use the
 // existing single-run layout rather than being forced onto a Han grid.
@@ -2545,9 +2614,25 @@ impl SortPickerReferenceLabel {
         r.snap(row.ideal_top + (SORT_PICKER_REFERENCE_FIRST_BASELINE + correction) * r.unit)
     }
 
-    fn append(self, p: &Painter, job: &mut LayoutJob, label: &str, ink: Color32, unit: f32) {
+    fn append(
+        self,
+        p: &Painter,
+        job: &mut LayoutJob,
+        label: &str,
+        ink: Color32,
+        unit: f32,
+        allow_friends_face: bool,
+    ) {
+        let friends_font = if self == Self::FriendsHan && allow_friends_face {
+            w52_sort_friends_font(p, label, unit)
+        } else {
+            None
+        };
         let (han, size, advance) = match self {
             Self::Han => (label, 30.4, 30.4),
+            Self::FriendsHan if friends_font.is_some() => {
+                (label, W52_SORT_FRIENDS_PX, W52_SORT_FRIENDS_ADVANCE)
+            }
             Self::FriendsHan => (label, 29.4, 30.51),
             Self::BrandHan { split } => {
                 // Preserve the translator's full UTF-8 string and space. epaint
@@ -2562,7 +2647,7 @@ impl SortPickerReferenceLabel {
                 (han, 30.4, 30.4)
             }
         };
-        let font_id = w::font(size * unit);
+        let font_id = friends_font.unwrap_or_else(|| w::font(size * unit));
         let extra_letter_spacing = p.ctx().fonts_mut(|fonts| {
             // This is a slight tracking correction for known monospaced Han
             // fallback advances. Never squeeze proportional or missing glyphs.
@@ -2623,7 +2708,7 @@ impl SortPickerText {
         });
         let mut job = if let Some((r, style)) = reference {
             let mut job = LayoutJob::default();
-            style.append(p, &mut job, label, ink, r.unit);
+            style.append(p, &mut job, label, ink, r.unit, !self.high_contrast);
             job.wrap.max_width = available;
             job
         } else {
@@ -2809,6 +2894,9 @@ fn draw_sort_menu(
         return (None, false);
     }
     let text = SortPickerText::new(s, high_contrast, reference);
+    if reference.is_some() && SortMenuEntry::FriendsPlaying.label() == W52_SORT_FRIENDS_LABEL {
+        w52_queue_sort_friends_face(ui.ctx());
+    }
     let height = sort_picker_scroll_height(ui, viewport, row_h, text);
     // Flat titleless picker, unlike the other titled modal shells.
     ui.painter().with_clip_rect(viewport).rect_filled(viewport, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
@@ -4890,6 +4978,105 @@ mod tests {
         out.textures_delta.clear();
     }
 
+
+    #[test]
+    fn w52_sort_friends_loads_a_private_light_gray_face_and_keeps_original_families() {
+        let screen = Rect::from_min_max(Pos2::ZERO, pos2(1920.0, 1008.0));
+        let r = sort_picker_reference(screen, screen, 1.8, 1.0).unwrap();
+        let row = SortPickerRow::new(r.card, 1, r.row_h, 0.0, Some(r));
+        let text = SortPickerText::new(1.8, false, Some(r));
+        let ink = SpPalette::GREYNEUTRAL_12;
+        let ctx = egui::Context::default();
+        let mut original_families = None;
+        let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut first = ctx.run_ui(input(), |ui| {
+            // Force an ordinary layout before queuing the private face.
+            let (_, fallback) = text.layout_label(
+                ui.painter(), SortMenuEntry::FriendsPlaying, W52_SORT_FRIENDS_LABEL, row, 420.0, ink,
+            );
+            assert_eq!(fallback.job.sections[0].format.font_id, w::font(29.4));
+            original_families = Some(ui.ctx().fonts(|fonts| fonts.definitions().families.clone()));
+            w52_queue_sort_friends_face(ui.ctx());
+        });
+        first.textures_delta.clear();
+        let mut second = ctx.run_ui(input(), |ui| {
+            let family = w52_sort_friends_family();
+            let mut families = ui.ctx().fonts(|fonts| {
+                let defs = fonts.definitions();
+                let face = &defs.font_data[W52_SORT_FRIENDS_FACE];
+                assert!(!face.lcd);
+                assert_eq!(face.tweak.hinting, Some(true));
+                assert!(matches!(face.tweak.hinting_target,
+                    egui::epaint::text::HintingTarget::Smooth(hint) if hint.light && hint.preserve_linear_metrics));
+                defs.families.clone()
+            });
+            assert_eq!(families.remove(&family), Some(vec![W52_SORT_FRIENDS_FACE.to_owned()]));
+            assert_eq!(Some(families), original_families);
+            let (_, glyphs) = text.layout_label(
+                ui.painter(), SortMenuEntry::FriendsPlaying, W52_SORT_FRIENDS_LABEL, row, 420.0, ink,
+            );
+            assert_eq!(glyphs.job.text, W52_SORT_FRIENDS_LABEL);
+            assert_eq!(glyphs.job.sections.len(), 1);
+            assert!(!glyphs.elided);
+            let style = &glyphs.job.sections[0].format;
+            assert_eq!(style.font_id, egui::FontId::new(30.4, family));
+            assert_eq!(style.color, ink);
+        });
+        second.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_sort_friends_exact_label_gate_preserves_other_faces_and_contrast() {
+        let screen = Rect::from_min_max(Pos2::ZERO, pos2(1920.0, 1008.0));
+        let r = sort_picker_reference(screen, screen, 1.8, 1.0).unwrap();
+        let row = SortPickerRow::new(r.card, 1, r.row_h, 0.0, Some(r));
+        let ink = SpPalette::GREYNEUTRAL_12;
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut install = ctx.run_ui(input(), |ui| w52_queue_sort_friends_face(ui.ctx()));
+        install.textures_delta.clear();
+        let mut out = ctx.run_ui(input(), |ui| {
+            let normal = SortPickerText::new(1.8, false, Some(r));
+            let accessible = SortPickerText::new(1.8, true, None);
+            let regular_non_reference = SortPickerText::new(1.8, false, None);
+            let friends = SortMenuEntry::FriendsPlaying;
+            let title = SortMenuEntry::Mode(LibrarySortMode::Title);
+            for (text, entry, label, size) in [
+                (normal, friends, "朋友正在玩", 29.4),
+                (normal, friends, "Friends playing", 30.5),
+                (normal, title, W52_SORT_FRIENDS_LABEL, 30.4),
+                (accessible, friends, W52_SORT_FRIENDS_LABEL, 18.0 * 1.8),
+                (regular_non_reference, friends, W52_SORT_FRIENDS_LABEL, 17.0 * 1.8),
+            ] {
+                let (_, galley) = text.layout_label(ui.painter(), entry, label, row, 420.0, ink);
+                assert_eq!(galley.job.text, label);
+                assert_eq!(galley.job.sections[0].format.font_id, w::font(size));
+                assert_eq!(galley.job.sections[0].format.color, ink);
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_sort_font_cannot_make_friends_or_other_unavailable_rows_interactive() {
+        let screen = Rect::from_min_max(Pos2::ZERO, pos2(1920.0, 1008.0));
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut install = ctx.run_ui(input(), |ui| w52_queue_sort_friends_face(ui.ctx()));
+        install.textures_delta.clear();
+        let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+        let mut out = ctx.run_ui(input(), |ui| {
+            assert_eq!(draw_sort_menu(&mut state, ui, screen, 1.8, LibrarySortMode::Title, true), (None, false));
+            assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Title)));
+            assert_eq!(SORT_MENU_ENTRIES.iter().filter(|entry| entry.selectable().is_some()).count(), 4);
+            for entry in SORT_MENU_ENTRIES {
+                let actionable = entry.selectable().is_some();
+                assert_eq!(state.focus.exists(entry.id()), actionable);
+                assert_eq!(ui.ctx().read_response(entry.id()).is_some(), actionable);
+            }
+        });
+        out.textures_delta.clear();
+    }
     #[test]
     fn w42_sort_picker_clips_only_blank_tail_and_keeps_visible_status() {
         let screen = Rect::from_min_max(Pos2::ZERO, pos2(1920.0, 1008.0));
