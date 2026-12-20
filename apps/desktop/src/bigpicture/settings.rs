@@ -1522,10 +1522,16 @@ pub(crate) fn compute_row_height(label_h: f32, note_h: f32, has_note: bool, s: f
     content_h.max(min_h)
 }
 
-/// The Steam Field.Classic skin uses 10 logical px of vertical padding.
+/// Described Steam fields fit a 40px control plus 12px above/below it.
+/// Short single-line rows keep their own density and absolute hit floor.
 fn steam_field_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 {
     let content = label_h + if has_note { 6.0 * s + note_h } else { 0.0 };
-    (20.0 * s + content).max(48.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
+    let (padding, minimum) = if has_note {
+        (2.0 * steam_skin_settings::SETTINGS_FIELD_PAD, 64.0)
+    } else {
+        (20.0, 48.0)
+    };
+    (padding * s + content).max(minimum * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
 }
 
 /// Preserve gamepad focus inside the right-hand settings pane across value,
@@ -7623,12 +7629,35 @@ struct SettingsDropdownColumns {
     selector_right: f32,
 }
 
-fn settings_dropdown_columns(width: f32, s: f32) -> SettingsDropdownColumns {
+/// The full Steam selector matches real equivalent choices (e.g. language,
+/// keyboard positioning and the color filter). Aurora-specific choices use the
+/// compact action column, not a full-width Steam system-control lookalike.
+fn settings_dropdown_uses_compact_column(key: &str) -> bool {
+    matches!(key,
+        "disp-refresh-rate" | "disp-color-preset"
+        | "ctrl-global-virtual-target" | "ctrl-global-face-layout"
+        | "appearance-interface-skin"
+    )
+}
+
+fn settings_dropdown_preferred_width(key: &str, value_width: f32, scale: f32) -> f32 {
+    const COMPACT_MIN: f32 = 160.0;
+    const COMPACT_MAX: f32 = 205.0;
+    if !settings_dropdown_uses_compact_column(key) {
+        return steam_skin_settings::SETTINGS_SELECTOR_WIDTH;
+    }
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let ink = if value_width.is_finite() { value_width.max(0.0) / scale } else { 0.0 };
+    // Same padding/caret as the standard box; long text still ellipsizes.
+    (ink + 52.0).clamp(COMPACT_MIN, COMPACT_MAX)
+}
+
+fn settings_dropdown_columns(width: f32, s: f32, preferred_width: f32) -> SettingsDropdownColumns {
     let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
     let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
     let inset = steam_skin_settings::settings_field_inset(width, s);
     let selector_right = width - inset;
-    let selector_left = selector_right - (steam_skin_settings::SETTINGS_SELECTOR_WIDTH * s).min(width * 0.55);
+    let selector_left = selector_right - (preferred_width * s).min(width * 0.55);
     SettingsDropdownColumns {
         label_left: inset,
         label_right: (selector_left - 12.0 * s).max(inset),
@@ -7637,8 +7666,7 @@ fn settings_dropdown_columns(width: f32, s: f32) -> SettingsDropdownColumns {
     }
 }
 
-fn settings_dropdown_box(rect: Rect, s: f32) -> Rect {
-    let cols = settings_dropdown_columns(rect.width(), s);
+fn settings_dropdown_box(rect: Rect, s: f32, cols: SettingsDropdownColumns) -> Rect {
     let h = (steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * s).min(rect.height());
     Rect::from_min_max(
         pos2(rect.left() + cols.selector_left, rect.center().y - h * 0.5),
@@ -8623,7 +8651,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 };
                 let room = if steam_skin {
                     let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 44.0));
-                    steam_skin_settings::settings_toggle_geometry(bounds, s).label.width().max(1.0)
+                    steam_skin_settings::settings_toggle_geometry(bounds, s, !note.is_empty()).label.width().max(1.0)
                 } else {
                     (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0)
                 };
@@ -8634,7 +8662,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 y += h + row_gap;
                 let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
                 if steam_skin {
-                    let geom = steam_skin_settings::settings_toggle_geometry(shown, s);
+                    let geom = steam_skin_settings::settings_toggle_geometry(shown, s, !note.is_empty());
                     if enabled {
                         let switch_secs = if reduced_motion { 0.0 } else { SpMotion::TOGGLE_SECS };
                         let anim_t = child.ctx().animate_bool_with_time(id.with("sp-switch"), on, switch_secs);
@@ -8748,7 +8776,28 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
                 let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
                 let dropdown = skin_row || position_row || theme_row || listed_row;
-                let dropdown_columns = dropdown.then(|| settings_dropdown_columns(width, s));
+                let dropdown_columns = dropdown.then(|| {
+                    let ink = if settings_dropdown_uses_compact_column(&key) {
+                        let measure = |v: &str| paint::text_width(&q, v, w::font(16.0 * s));
+                        let visible = measure(&value);
+                        // Fit to the available options, not just to the current
+                        // choice, so selecting another option doesn't reflow it.
+                        if skin_row {
+                            visible.max(measure(&t!("Aurora Default"))).max(measure(&t!("Steam Game Mode")))
+                        } else if let Some(options) = &step.menu {
+                            options
+                                .entries
+                                .iter()
+                                .map(|(_, label)| measure(label))
+                                .fold(visible, f32::max)
+                        } else {
+                            visible
+                        }
+                    } else {
+                        0.0
+                    };
+                    settings_dropdown_columns(width, s, settings_dropdown_preferred_width(&key, ink, s))
+                });
                 let room = if let Some(cols) = dropdown_columns {
                     cols.label_right - cols.label_left
                 } else {
@@ -8785,7 +8834,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let right = shown.right() - pad;
 
                 if let Some(cols) = dropdown_columns {
-                    paint_settings_dropdown_box(&q, settings_dropdown_box(shown, s), &value, hit.focused, s);
+                    paint_settings_dropdown_box(&q, settings_dropdown_box(shown, s, cols), &value, hit.focused, s);
                     let x = shown.left() + cols.label_left;
                     let label_rect = Rect::from_min_max(
                         pos2(x, shown.top()),
@@ -9139,8 +9188,8 @@ mod tests {
     #[test]
     fn w06_steam_field_density_preserves_wrapped_notes_and_aurora_default_size() {
         assert_eq!(steam_field_height(20.0, 0.0, false, 1.0), 48.0);
-        assert_eq!(steam_field_height(40.0, 48.0, true, 1.0), 114.0);
-        assert_eq!(steam_field_height(30.0, 36.0, true, 1.5), 105.0);
+        assert_eq!(steam_field_height(40.0, 48.0, true, 1.0), 118.0);
+        assert_eq!(steam_field_height(30.0, 36.0, true, 1.5), 111.0);
         assert!(steam_field_height(12.0, 0.0, false, 0.65) >= 44.0);
         assert_eq!(compute_row_height(20.0, 0.0, false, 1.0), 76.0);
         assert_eq!(compute_row_height(20.0, 12.0, true, 1.0), 98.0);
@@ -9160,7 +9209,8 @@ mod tests {
             assert!(layout.content_w <= 1100.0 * scale);
             let row = Rect::from_min_size(pos2(layout.content_x, layout.list.top()),
                 vec2(layout.content_w, 52.0 * scale));
-            let selector = settings_dropdown_box(row, scale);
+            let cols = settings_dropdown_columns(row.width(), scale, 250.0);
+            let selector = settings_dropdown_box(row, scale, cols);
             assert!((selector.width() / scale - 250.0).abs() < 0.001);
             assert!((selector.height() / scale - 40.0).abs() < 0.001);
             assert!(row.contains(selector.min) && row.contains(selector.max));
@@ -9174,7 +9224,7 @@ mod tests {
         for scale in [0.65, 1.0, 1.5, 2.0] {
             for logical_width in [0.0, 16.0, 120.0, 200.0, 240.0, 320.0, 720.0] {
                 let width = logical_width * scale;
-                let c = settings_dropdown_columns(width, scale);
+                let c = settings_dropdown_columns(width, scale, 250.0);
                 assert!(0.0 <= c.label_left && c.label_left <= c.label_right);
                 assert!(c.label_right <= c.selector_left && c.selector_left <= c.selector_right);
                 assert!(c.selector_right <= width);
@@ -9186,9 +9236,9 @@ mod tests {
             }
         }
         // At 240px the 55% cap leaves an explicit label column and gap.
-        let c = settings_dropdown_columns(240.0, 1.0);
+        let c = settings_dropdown_columns(240.0, 1.0, 250.0);
         assert_eq!((c.label_left, c.label_right, c.selector_left), (12.0, 84.0, 96.0));
-        assert_eq!(settings_dropdown_columns(f32::NAN, 1.0).selector_right, 0.0);
+        assert_eq!(settings_dropdown_columns(f32::NAN, 1.0, 250.0).selector_right, 0.0);
     }
 
     #[test]
@@ -9196,7 +9246,7 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
         let row = Rect::from_min_size(pos2(40.0, 75.0), vec2(600.0, 64.0));
-        let box_rect = settings_dropdown_box(row, 1.0);
+        let box_rect = settings_dropdown_box(row, 1.0, settings_dropdown_columns(row.width(), 1.0, 250.0));
         assert_eq!(box_rect.size(), vec2(250.0, 40.0));
         assert_eq!(row.right() - box_rect.right(), 12.0);
         let other = box_rect.translate(vec2(0.0, 74.0));
@@ -9219,6 +9269,73 @@ mod tests {
         let text = out.shapes.iter().find(|s| matches!(&s.shape, egui::Shape::Text(t)
             if t.galley.job.text == text)).expect("value present");
         assert!(text.clip_rect.right() < caret.points[0].x);
+    }
+
+    #[test]
+    fn w15_aurora_extensions_use_a_compact_column_not_a_full_system_selector() {
+        for key in [
+            "disp-refresh-rate", "disp-color-preset", "appearance-interface-skin",
+            "ctrl-global-virtual-target", "ctrl-global-face-layout",
+        ] {
+            for s in [0.65, 1.0, 1.8, 1.9, 2.0] {
+                assert_eq!(settings_dropdown_preferred_width(key, 90.0 * s, s), 160.0);
+                assert!((settings_dropdown_preferred_width(key, 131.0 * s, s) - 183.0).abs() < 0.001);
+                assert_eq!(settings_dropdown_preferred_width(key, 240.0 * s, s), 205.0);
+            }
+        }
+        for key in ["gen-lang", "disp-acc-colorblind", "osk-position", "osk-theme", "future-dropdown"] {
+            assert_eq!(settings_dropdown_preferred_width(key, 50.0, 1.0), 250.0);
+        }
+        let r = Rect::from_min_size(pos2(510.0, 648.0), vec2(1357.0, 121.0));
+        let std = settings_dropdown_columns(r.width(), 1.9, 250.0);
+        let compact = settings_dropdown_columns(r.width(), 1.9, 160.0);
+        let wide_box = settings_dropdown_box(r, 1.9, std);
+        let small_box = settings_dropdown_box(r, 1.9, compact);
+        assert!((wide_box.left() - 1369.2).abs() < 0.01);
+        assert!((small_box.left() - 1540.2).abs() < 0.01);
+        assert!((small_box.height() - 76.0).abs() < 0.01);
+        assert_eq!(small_box.right(), wide_box.right());
+        assert!(compact.label_right > std.label_right);
+    }
+
+    #[test]
+    fn w15_compact_selector_uses_the_same_clip_and_anchor_on_narrow_and_large_viewports() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 900.0));
+        let value = "An exceptionally long localized virtual controller target label";
+        for (logical_w, scale, focused) in [(120.0, 1.0, false), (720.0, 1.8, true)] {
+            let row = Rect::from_min_size(pos2(40.0, 75.0), vec2(logical_w * scale, 64.0 * scale));
+            let desired = settings_dropdown_preferred_width("ctrl-global-virtual-target", 500.0, scale);
+            assert_eq!(desired, 205.0);
+            let cols = settings_dropdown_columns(row.width(), scale, desired);
+            let box_rect = settings_dropdown_box(row, scale, cols);
+            assert!(row.contains(box_rect.min) && row.contains(box_rect.max));
+            assert!(row.left() + cols.label_right < box_rect.left() && box_rect.width() <= row.width() * 0.55 + 0.001);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_settings_dropdown_box(ui.painter(), box_rect, value, focused, scale);
+            });
+            out.textures_delta.clear();
+            let fill = if focused { Color32::WHITE } else { Color32::from_rgb(68, 70, 77) };
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.rect == box_rect && r.fill == fill)));
+            let caret = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Path(p) if s.clip_rect == box_rect && p.closed && p.points.len() == 3 => Some(p),
+                _ => None,
+            }).expect("compact picker retains its actual disclosure glyph");
+            for shape in &out.shapes {
+                if matches!(&shape.shape, egui::Shape::Text(_)) {
+                    assert!(shape.clip_rect.right() < caret.points[0].x);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w15_explanation_card_meets_reference_height_and_retains_wrapped_copy_and_touch_floor() {
+        assert_eq!(steam_field_height(19.0, 14.0, true, 1.0), 64.0);
+        assert_eq!(steam_field_height(19.0, 56.0, true, 1.0), 105.0);
+        assert_eq!(steam_field_height(19.0, 0.0, false, 1.0), 48.0);
+        assert_eq!(steam_field_height(14.0, 0.0, false, 0.65), 44.0);
     }
 
     #[test]
@@ -9254,7 +9371,7 @@ mod tests {
                         bp.focus.begin(ui, None, presses.iter().any(|&(press, _)| press == Press::A));
                         activated = bp.focus.item(ui, source, row, screen, Place::Bar).activated;
                     }
-                    paint_settings_dropdown_box(ui.painter(), settings_dropdown_box(row, 1.0), labels[0], true, 1.0);
+                    paint_settings_dropdown_box(ui.painter(), settings_dropdown_box(row, 1.0, settings_dropdown_columns(row.width(), 1.0, 250.0)), labels[0], true, 1.0);
                     let action = keyed_menu_step(
                         labels.into_iter().enumerate().map(|(i, label)| (format!("{revision}:{i}"), label.to_owned())),
                         Some(0), |_, _, _, _| panic!("no real preference sink in the offscreen fixture"),
@@ -9274,7 +9391,7 @@ mod tests {
             (picked, consumed, painted)
         };
 
-        assert_eq!(settings_dropdown_box(row, 1.0).width(), 250.0);
+        assert_eq!(settings_dropdown_box(row, 1.0, settings_dropdown_columns(row.width(), 1.0, 250.0)).width(), 250.0);
         let (pick, _, painted) = frame(&mut bp, Some(egui::Key::Enter), 0);
         assert!(pick.is_none() && settings_dropdown_visible(&bp));
         assert!(painted.iter().any(|text| text == labels[0]));

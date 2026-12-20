@@ -8,7 +8,13 @@ use super::super::super::focus::{Dir, Focus, Place};
 use super::super::super::steam_skin::SpMetrics;
 use super::super::{chrome, primitives};
 
-/// Empirical `348px` QAM drawer geometry (`[48px Inner-Left Rail | 300px Content Pane]`).
+// Same-device native Steam o-67..o-72: 660px total and 90px inner rail
+// in a 1920px viewport. These are horizontal QAM-only floor ratios, not
+// global UI scales. Logical tokens still govern above the floor.
+const NATIVE_QAM_WIDTH_RATIO: f32 = 660.0 / 1920.0;
+const NATIVE_QAM_RAIL_RATIO: f32 = 90.0 / 1920.0;
+
+/// The right-hand QAM drawer and its inner-left rail.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct QamLayout {
     /// Scrim area: the screen strip the drawer may occupy, already clamped
@@ -31,9 +37,9 @@ pub(crate) struct QamRailSlot<T> {
     pub rect: Rect,
 }
 
-/// Compute strictly `348px` (`48px` inner-left rail + `300px` right content
-/// pane) QAM layout clamped cleanly between the `40px` Top Bar and `40px`
-/// Bottom Action Bar (zero duplicate footer).
+/// Compute the QAM layout between the shared top and bottom bars (zero
+/// duplicate footer). The horizontal geometry is locally calibrated; the
+/// top/bottom bounds, vertical layout, and control scale are unchanged.
 ///
 /// - Launcher (`is_ingame_drawer == false`): `screen` is the launcher
 ///   `drawer_screen` (full top, ending above the global footer), so the
@@ -44,9 +50,9 @@ pub(crate) struct QamRailSlot<T> {
 ///   strip to the single global `chrome::draw_footer_bar`.
 ///
 /// `extent` is the slide-in fraction (`0` = fully off the right edge,
-/// `1` = flush); the panel keeps its full `348px * scale` width (clamped
-/// to `90%` of the screen width, rail/content shrinking proportionally)
-/// at every extent.
+/// `1` = flush). At every extent the drawer keeps the larger of its
+/// scale-aware logical width and the native horizontal floor. A narrow
+/// viewport caps the drawer at 90%, shrinking both panes proportionally.
 pub(crate) fn compute_qam_layout(
     screen: Rect,
     scale: f32,
@@ -73,11 +79,14 @@ pub(crate) fn compute_qam_layout(
     let bottom = bottom.max(top);
     let bounds = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), bottom));
 
-    let width = (SpMetrics::QAM_TOTAL_WIDTH * s).min(screen.width().max(0.0) * 0.90);
-    let rail_w = width * (SpMetrics::QAM_RAIL_WIDTH / SpMetrics::QAM_TOTAL_WIDTH);
+    let screen_w = screen.width().max(0.0);
+    let desired_width = (SpMetrics::QAM_TOTAL_WIDTH * s).max(screen_w * NATIVE_QAM_WIDTH_RATIO);
+    let desired_rail = (SpMetrics::QAM_RAIL_WIDTH * s).max(screen_w * NATIVE_QAM_RAIL_RATIO);
+    let width = desired_width.min(screen_w * 0.90);
+    let rail_w = desired_rail * (width / desired_width);
     let panel_rect = Rect::from_min_max(
         pos2(screen.right() - width * e, top),
-        pos2(screen.right() - width * e + width, bottom),
+        pos2(screen.right() + width * (1.0 - e), bottom),
     );
     let rail_rect = Rect::from_min_max(
         panel_rect.min,
@@ -149,8 +158,7 @@ pub(crate) fn compute_qam_rail_slots<T: Copy>(
         .collect()
 }
 
-/// Mirrored inner-left rail horizontal D-pad arbitration
-/// (`[48px Rail | 300px Content]`):
+/// Mirrored inner-left rail horizontal D-pad arbitration:
 /// - On rail (`prev_is_rail_tab`): `Dir::Right` requests content entry;
 ///   `begin_focus` uses the first actual page row, not geometric proximity.
 ///   `Dir::Left`
@@ -370,8 +378,8 @@ mod tests {
     }
 
     #[test]
-    fn m4_rail_geometry_uses_48_300_and_visible_stable_ids() {
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+    fn m4_rail_geometry_uses_logical_48_300_when_floor_is_smaller() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 720.0));
         let launcher = Rect::from_min_max(screen.min, pos2(screen.right(), 680.0));
         let layout = compute_qam_layout(launcher, 1.0, 1.0, false);
         assert_eq!(layout.panel_rect.size(), vec2(348.0, 640.0));
@@ -404,6 +412,75 @@ mod tests {
             let slots = compute_qam_rail_slots(rail, &tabs, 1.0, true);
             assert!(slots.windows(2).all(|p| p[0].rect.bottom() <= p[1].rect.top() + 0.001));
             assert!(slots.iter().all(|slot| rail.expand(0.001).contains_rect(slot.rect)));
+        }
+    }
+
+
+    fn close_px(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 0.01, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn w15_qam_matches_native_horizontal_geometry_at_captured_launcher_scale() {
+        // R3/R4 share this effective Aurora scale (348 * 1.495 ≈ 520 px).
+        // The official refs start at x=1260 with rail divider at x=1350.
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = 1.495;
+        let chrome_top = chrome::header_height(full, s);
+        let chrome_bottom = full.bottom() - chrome::footer_height(full, s);
+        let launcher = Rect::from_min_max(full.min, pos2(full.right(), chrome_bottom));
+        for (screen, is_ingame) in [(launcher, false), (full, true)] {
+            let qam = compute_qam_layout(screen, s, 1.0, is_ingame);
+            close_px(qam.panel_rect.left(), 1260.0);
+            close_px(qam.panel_rect.right(), 1920.0);
+            close_px(qam.divider_x, 1350.0);
+            close_px(qam.rail_rect.width(), 90.0);
+            close_px(qam.content_pane.width(), 570.0);
+            assert_eq!(qam.rail_rect.right(), qam.content_pane.left());
+            assert_eq!(qam.header_rect.x_range(), qam.viewport.x_range());
+            close_px(qam.panel_rect.top(), chrome_top);
+            close_px(qam.panel_rect.bottom(), chrome_bottom);
+            close_px(qam.header_rect.height(), SpMetrics::QAM_HEADER_HEIGHT * s);
+        }
+    }
+
+    #[test]
+    fn w15_qam_horizontal_floor_respects_zoom_narrow_viewports_and_sliding_clip() {
+        // Ratio floor on a regular viewport, unchanged scale-aware logical
+        // size at high zoom, and proportional narrow-width compression.
+        let origin = pos2(23.0, 17.0);
+        for (available, s, width, rail) in [
+            (1280.0, 1.0, 440.0, 60.0),
+            (1920.0, 2.25, 783.0, 108.0),
+            (220.0, 2.0, 198.0, 198.0 * 48.0 / 348.0),
+            (0.0, 1.0, 0.0, 0.0),
+        ] {
+            let screen = Rect::from_min_size(origin, vec2(available, 360.0));
+            for (extent, fraction) in [
+                (0.0, 0.0),
+                (0.5, 0.5),
+                (1.0, 1.0),
+                (1.5, 1.0),
+                (f32::NAN, 0.0),
+            ] {
+                let qam = compute_qam_layout(screen, s, extent, true);
+                close_px(qam.panel_rect.width(), width);
+                close_px(qam.rail_rect.width(), rail);
+                close_px(qam.panel_rect.left(), screen.right() - width * fraction);
+                close_px(qam.panel_rect.intersect(qam.bounds).width().max(0.0), width * fraction);
+                assert!(qam.panel_rect.left() >= screen.left() + available * 0.10 - 0.001);
+                assert_eq!(qam.divider_x, qam.content_pane.left());
+                assert_eq!(qam.content_pane.right(), qam.panel_rect.right());
+                assert!(qam.content_pane.width() >= 0.0);
+                let slots = compute_qam_rail_slots(qam.rail_rect, &keys(), s, true);
+                if rail == 0.0 {
+                    assert!(slots.is_empty());
+                    continue;
+                }
+                assert_eq!(slots.len(), 6);
+                assert!(slots.iter().all(|slot| qam.rail_rect.contains_rect(slot.rect)));
+                assert!(slots.windows(2).all(|pair| pair[0].rect.bottom() <= pair[1].rect.top()));
+            }
         }
     }
 

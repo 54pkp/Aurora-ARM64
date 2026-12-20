@@ -55,6 +55,82 @@ fn centered_card(screen: Rect, width: f32, height: f32, s: f32) -> Rect {
     )
 }
 
+// These tokens are local to the launcher Power and flat game gear lists.
+// The official 1920×1080 reference uses 1.90 px/pt: 280×48 pt
+// gives a 532px-wide list with ~91px rows. Group separators have no hit area.
+#[derive(Clone, Copy)]
+pub(super) struct FlatContextList {
+    pub width: f32,
+    pub row_h: f32,
+    pub gap: f32,
+    pub caption: f32,
+    pub margin: f32,
+}
+
+impl FlatContextList {
+    pub(super) fn new(bounds: Rect, s: f32) -> Self {
+        let margin = (16.0 * s).min(bounds.width() * 0.25);
+        Self {
+            width: (SpMetrics::CONTEXT_MENU_MIN_WIDTH * s).min(bounds.width() - 2.0 * margin),
+            row_h: (SpMetrics::FIELD_ROW_HEIGHT * s).max(super::super::paint::MIN_HIT_TARGET_PX),
+            gap: (2.0 * s).max(1.0),
+            caption: 42.0 * s,
+            margin,
+        }
+    }
+
+    pub(super) fn body_height(self, rows: usize, gaps: usize) -> f32 {
+        self.row_h * rows as f32 + self.gap * gaps as f32
+    }
+
+    pub(super) fn centered(self, bounds: Rect, height: f32) -> Rect {
+        let bottom = (bounds.bottom() - self.margin).max(bounds.top() + 1.0);
+        let top = (bounds.top() + self.caption + self.margin).min(bottom - 1.0);
+        let height = height.min(bottom - top).max(1.0);
+        let y = (bounds.center().y - 0.5 * height).clamp(top, (bottom - height).max(top));
+        Rect::from_min_size(pos2(bounds.center().x - 0.5 * self.width, y), vec2(self.width, height))
+    }
+}
+
+pub(super) fn paint_flat_context_caption(
+    p: &Painter, panel: Rect, anchor_x: f32, title: &str, s: f32,
+) {
+    super::super::paint::line(
+        p, pos2(anchor_x, panel.top() - 26.0 * s), Align2::CENTER_CENTER,
+        title, w::font(18.0 * s), SpPalette::FIELD_LABEL, panel.width(),
+    );
+}
+
+pub(super) fn paint_flat_context_gap(p: &Painter, rect: Rect) {
+    p.rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
+}
+
+// Square, borderless modal chrome only for the verified flat lists. Keep the
+// legacy shell and its scrim unchanged for confirmations/in-game/System Power.
+// This is a dim layer, not a fabricated compositor/background blur.
+pub(super) fn flat_context_shell(
+    ui: &Ui, screen: Rect, scrim: Rect, card: Rect, extent: f32,
+) -> primitives::SpModalChrome {
+    let p = ui.painter().with_clip_rect(screen);
+    let opacity = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
+    p.rect_filled(scrim, CornerRadius::ZERO, Color32::from_black_alpha((188.0 * opacity).round() as u8));
+    p.rect_filled(card, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+    let inside = card.intersect(screen);
+    let strips = [
+        Rect::from_min_max(screen.min, pos2(screen.right(), inside.top())),
+        Rect::from_min_max(pos2(screen.left(), inside.bottom()), screen.max),
+        Rect::from_min_max(pos2(screen.left(), inside.top()), pos2(inside.left(), inside.bottom())),
+        Rect::from_min_max(pos2(inside.right(), inside.top()), pos2(screen.right(), inside.bottom())),
+    ];
+    let mut dismissed_outside = false;
+    for (i, strip) in strips.into_iter().enumerate() {
+        if strip.is_positive() {
+            dismissed_outside |= ui.interact(strip, Id::unique(("steam-flat-context-outside", i)), Sense::click()).clicked();
+        }
+    }
+    primitives::SpModalChrome { content_rect: card, dismissed_outside }
+}
+
 /// Paint wrapped text bounded to `max_rows` lines; returns occupied rect.
 fn paint_wrapped(
     p: &Painter,
@@ -239,7 +315,7 @@ fn paint_power_row(
     }
     let p = ui.painter().with_clip_rect(clip);
     if focused {
-        let bg = if row.danger {
+        let bg = if row.danger && !flat_labels {
             SpPalette::DESTRUCTIVE_RED
         } else {
             SpPalette::FOCUS_BG
@@ -255,7 +331,7 @@ fn paint_power_row(
     let ink = if !row.enabled {
         SpPalette::GREYNEUTRAL_10
     } else if focused {
-        if row.danger {
+        if row.danger && !flat_labels {
             SpPalette::HIGH_EMPHASIS
         } else {
             SpPalette::FOCUS_INK
@@ -265,7 +341,7 @@ fn paint_power_row(
     } else {
         SpPalette::FIELD_LABEL
     };
-    let pad_x = 16.0 * s;
+    let pad_x = (if flat_labels { 14.0 } else { 16.0 }) * s;
     let cy = rect.center().y;
     let icon_w = if flat_labels {
         0.0
@@ -298,7 +374,7 @@ fn paint_power_row(
         ink,
         (rect.width() - pad_x * 2.0 - icon_w - trailing_w).max(1.0),
     );
-    if row.divider_after {
+    if row.divider_after && !flat_labels {
         primitives::sp_gradient_divider(
             &p,
             Rect::from_min_size(
@@ -336,33 +412,38 @@ fn draw_context_menu_modal(
     if !primitives::rect_is_finite(screen) || rows.is_empty() {
         return (None, false);
     }
-    let row_h = modal_button_height(s);
     let external_title = launcher_power && screen.height() >= 152.0 * s;
-    let caption_h = if external_title { 34.0 * s } else { 0.0 };
+    let flat_bounds = Rect::from_min_max(
+        pos2(screen.left(), screen.top() + super::chrome::header_height(screen, s)), screen.max,
+    );
+    let flat = external_title.then(|| FlatContextList::new(flat_bounds, s));
+    let row_h = flat.map_or_else(|| modal_button_height(s), |list| list.row_h);
     let header_h = if external_title { 0.0 } else { 52.0 * s };
-    let pad_y = 8.0 * s;
+    let pad_y = if external_title { 0.0 } else { 8.0 * s };
     let note_font = w::font(SpTypography::ACTIVITY_META * s);
-    let card_w = (400.0 * s).clamp(
+    let card_w = flat.map_or_else(|| (400.0 * s).clamp(
         (SpMetrics::CONTEXT_MENU_MIN_WIDTH * s).min(screen.width()),
         (440.0 * s).min(screen.width()),
-    );
+    ), |list| list.width);
     let note_w = (card_w - 32.0 * s).max(1.0);
     let notes_h: f32 = notes
         .iter()
         .map(|n| wrapped_height(ui.painter(), n, note_font.clone(), note_w, 4) + 8.0 * s)
         .sum();
-    let content_h = pad_y * 2.0 + notes_h + rows.len() as f32 * row_h;
+    let group_gaps = rows.iter().take(rows.len().saturating_sub(1)).filter(|row| row.divider_after).count();
+    let list_h = flat.map_or(row_h * rows.len() as f32, |list| list.body_height(rows.len(), group_gaps));
+    let content_h = pad_y * 2.0 + notes_h + list_h;
     let card_h = header_h + content_h;
-    let card_span = Rect::from_min_max(pos2(screen.left(), screen.top() + caption_h), screen.max);
-    let card = centered_card(card_span, card_w, card_h, s);
+    let card = flat.map_or_else(|| centered_card(screen, card_w, card_h, s), |list| list.centered(flat_bounds, card_h));
 
-    let chrome = primitives::sp_modal_shell(ui, screen, card, extent, None, s);
+    let chrome = if external_title {
+        flat_context_shell(ui, screen, flat_bounds, card, extent)
+    } else {
+        primitives::sp_modal_shell(ui, screen, card, extent, None, s)
+    };
     let p = ui.painter().with_clip_rect(screen);
     if external_title {
-        p.text(
-            pos2(card.center().x, card.top() - caption_h * 0.5),
-            Align2::CENTER_CENTER, title, w::font_medium(18.0 * s), SpPalette::FIELD_LABEL,
-        );
+        paint_flat_context_caption(&p, card, card.center().x, title, s);
     } else {
         paint_line(
             &p, card.left() + 16.0 * s, card.top() + header_h * 0.5, title,
@@ -391,12 +472,19 @@ fn draw_context_menu_modal(
         y += rect.height() + 8.0 * s;
     }
     let mut action = None;
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         let rect = Rect::from_min_size(pos2(card.left(), y), vec2(card.width(), row_h));
-        if paint_power_row(ui, focus, clip, rect, row, active, s, launcher_power) {
+        if paint_power_row(ui, focus, clip, rect, row, active, s, external_title) {
             action = Some(row.action);
         }
         y += row_h;
+        if let Some(list) = flat.filter(|_| row.divider_after && i + 1 < rows.len()) {
+            paint_flat_context_gap(
+                &p.with_clip_rect(clip),
+                Rect::from_min_size(pos2(card.left(), y), vec2(card.width(), list.gap)),
+            );
+            y += list.gap;
+        }
     }
     focus.end(&[default_id], default_id);
     if launcher_power && active && content_h > viewport.height() {
@@ -1406,16 +1494,19 @@ mod tests {
         let ctx = egui::Context::default();
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
-        let row_h = modal_button_height(1.0);
-        let top = screen().center().y + 17.0 - (16.0 + row_h * rows.len() as f32) * 0.5;
-        let point = pos2(screen().center().x, top + 8.0 + row_h * 4.5);
+        let screen = screen();
+        let bounds = Rect::from_min_max(pos2(screen.left(), screen.top() + super::super::chrome::header_height(screen, 1.0)), screen.max);
+        let list = FlatContextList::new(bounds, 1.0);
+        let card = list.centered(bounds, list.body_height(rows.len(), 3));
+        // Restart Steam is the fifth row with one preceding separator.
+        let point = pos2(screen.center().x, card.top() + list.row_h * 4.5 + list.gap);
         let pointer = |pressed| egui::Event::PointerButton {
             pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
         };
         for events in [vec![], vec![egui::Event::PointerMoved(point), pointer(true)], vec![pointer(false)]] {
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen()), events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
-                let (action, dismissed) = draw_power_modal(ui, &mut focus, &mut scroll, screen(), 1.0, 1.0, 0.0, true, &model);
+                let (action, dismissed) = draw_power_modal(ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 0.0, true, &model);
                 assert_eq!(focus.current, Some(menu_id("leave")));
                 assert!(!focus.exists(menu_id("restart-steam")));
                 assert!(action.is_none() && !dismissed);
@@ -1425,6 +1516,35 @@ mod tests {
             assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Text(text)
                 if text.galley.text() == t!("Restart Steam"))));
         }
+    }
+
+    #[test]
+    fn w15_power_flat_launcher_paints_real_groups_and_keeps_safe_default() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1003.0));
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let model = PowerModalModel {
+            in_game: false, power_supported: true, sleep_available: true,
+            shutdown_available: true, restart_available: true,
+            show_exit_big_picture: true, status_notes: Vec::new(),
+        };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, viewport, 1.9, 1.0, 0.0, true, &model), (None, false));
+            assert_eq!(focus.current, Some(menu_id("leave")));
+            assert!(!focus.exists(menu_id("restart-steam")));
+            let initial = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
+            assert!((initial.width() - 532.0).abs() < 1e-3);
+            assert!((initial.height() - 91.2).abs() < 1e-3);
+            let restart = ui.ctx().read_response(power_row_id(PowerAction::Restart)).unwrap().rect;
+            let change = ui.ctx().read_response(menu_id("signout")).unwrap().rect;
+            assert!((change.top() - restart.bottom() - 3.8).abs() < 1e-3);
+        });
+        out.textures_delta.clear();
+        assert_eq!(flat_shapes(&out).iter().filter(|shape| matches!(shape, egui::Shape::Rect(rect)
+            if rect.fill == Color32::BLACK && (rect.rect.width() - 532.0).abs() < 1e-3
+                && (rect.rect.height() - 3.8).abs() < 1e-3)).count(), 3);
     }
 
     #[test]

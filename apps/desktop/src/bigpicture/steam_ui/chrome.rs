@@ -138,16 +138,56 @@ pub(crate) struct TopBarState<'a> {
     pub skip_avatar_fill: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OdinChrome {
+    Home,
+    Library,
+    Detail,
+    Settings,
+}
+
+impl OdinChrome {
+    fn for_page(page: &Page, verified_odin: bool, covered: bool, screen: Rect) -> Option<Self> {
+        // The empirical reference is the 1920x1080 Odin session; keep the
+        // desktop, compact windows and all overlaid/accessible routes on the
+        // existing painter. This never classifies the physical controller.
+        if !verified_odin || covered || screen.width() < 960.0 || screen.height() < 540.0 {
+            return None;
+        }
+        match page {
+            Page::Tab(Tab::Home) => Some(Self::Home),
+            Page::Tab(Tab::Library) => Some(Self::Library),
+            Page::Game(_) => Some(Self::Detail),
+            Page::Settings => Some(Self::Settings),
+            _ => None,
+        }
+    }
+
+    fn measure_scale(self, base: f32, width: f32) -> f32 {
+        // Home already applies its own W11 5/6 content scale. The platform
+        // chrome is the same density across captures, but keep its reserved
+        // bands and the Home content viewport exactly as they were.
+        let scale = if self == Self::Home { base * 1.2 } else { base };
+        scale.min(width / 500.0)
+    }
+}
+
+fn verified_odin_chrome_session() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && super::super::is_odin_session_env(std::env::var_os("AURORA_ODIN_SESSION").as_deref())
+}
+
 /// Compute pure, strictly non-overlapping `40px` Top Bar layout with ZERO Aurora nav tabs
 /// and right status cluster strictly L→R:
 /// `[Download*] [Bell] [Recording*] [BT*] [Wi-Fi] [Battery*] [Clock] [32×32 Square Avatar]`.
-pub(crate) fn compute_top_bar_layout(
+fn compute_top_bar_layout(
     screen: Rect,
     scale: f32,
     has_download: bool,
     is_recording: bool,
     has_bluetooth: bool,
     has_battery: bool,
+    odin: Option<OdinChrome>,
 ) -> TopBarLayout {
     let s = primitives::sanitize_scale(scale);
     let safe_screen = if primitives::rect_is_finite(screen) {
@@ -161,37 +201,50 @@ pub(crate) fn compute_top_bar_layout(
         safe_screen.min,
         pos2(safe_screen.right(), safe_screen.top() + bar_h),
     );
-    let cy = bar_rect.center().y;
-    let pad_right = (10.0 * s).min(bar_rect.width() * 0.04);
-    let pad_left = (bar_rect.width() * SpMetrics::PAGE_GUTTER_VW)
+    let s = odin.map_or(s, |o| o.measure_scale(s, bar_rect.width()));
+    let cy = match odin {
+        Some(OdinChrome::Home) => bar_rect.top() + bar_h * 0.58,
+        Some(_) => bar_rect.top() + bar_h * 0.525,
+        None => bar_rect.center().y,
+    };
+    let pad_right = if odin.is_some() {
+        (bar_rect.width() * 0.018).clamp(12.0 * s, 24.0 * s)
+    } else {
+        (10.0 * s).min(bar_rect.width() * 0.04)
+    };
+    let left_ratio = if odin == Some(OdinChrome::Library) { 0.013 } else { SpMetrics::PAGE_GUTTER_VW };
+    let pad_left = (bar_rect.width() * left_ratio)
         .clamp(8.0 * s, (bar_rect.width() * 0.08).max(8.0 * s));
-    let gap = (10.0 * s).min(bar_rect.width() * 0.015);
+    let gap = if odin.is_some() { 14.0 * s } else { 10.0 * s }
+        .min(bar_rect.width() * 0.015);
 
+    let slot = |right: f32, w: f32, h: f32| {
+        let h = h.min(bar_h).max(1.0);
+        let y = (cy - h * 0.5).max(bar_rect.top()).min(bar_rect.bottom() - h);
+        Rect::from_min_size(pos2(right - w, y), vec2(w, h))
+    };
     let mut rx = bar_rect.right() - pad_right;
 
-    // 8. Square 32×32px User Avatar (.CurrentUserAvatar).
-    let avatar_side = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
-    let avatar_rect = Rect::from_min_size(
-        pos2(rx - avatar_side, cy - avatar_side * 0.5),
-        vec2(avatar_side, avatar_side),
-    );
-    rx = avatar_rect.left() - gap;
+    // 8. The status cluster reserves the complete square avatar slot even
+    // when Home's existing shorter band constrains the painted avatar size.
+    let avatar_slot = if odin.is_some() { 36.0 * s } else { SpMetrics::AVATAR_SIZE * s };
+    let avatar_side = if odin.is_some() { avatar_slot.min(bar_h - 3.0 * s) } else { avatar_slot.min(bar_h) }
+        .max(1.0);
+    let avatar_slot = if odin.is_some() { avatar_slot.max(avatar_side) } else { avatar_side };
+    let avatar_rect = slot(rx - (avatar_slot - avatar_side) * 0.5, avatar_side, avatar_side);
+    rx -= avatar_slot + gap;
 
     // 7. Tabular-nums Clock (.Clock).
     let clock_w = (58.0 * s).min((bar_rect.width() * 0.12).max(24.0 * s));
-    let clock_h = (24.0 * s).min(bar_h).max(1.0);
-    let clock_rect = Rect::from_min_size(
-        pos2(rx - clock_w, cy - clock_h * 0.5),
-        vec2(clock_w, clock_h),
-    );
+    let clock_rect = slot(rx, clock_w, 24.0 * s);
     rx = clock_rect.left() - gap;
 
     // 6. Optional Host Battery (% + 22px Icon).
     let battery_rect = if has_battery {
-        let bat_w = (82.0 * s).min((bar_rect.width() * 0.14).max(40.0 * s));
-        let bat_h = (SpMetrics::HEADER_BATTERY_HEIGHT * s).min(bar_h).max(1.0);
-        let r = Rect::from_min_size(pos2(rx - bat_w, cy - bat_h * 0.5), vec2(bat_w, bat_h));
-        rx = r.left() - gap;
+        let max_battery_w = if odin.is_some() { 62.0 } else { 82.0 };
+        let bat_w = (max_battery_w * s).min((bar_rect.width() * 0.14).max(40.0 * s));
+        let r = slot(rx, bat_w, SpMetrics::HEADER_BATTERY_HEIGHT * s);
+        rx = r.left() - if odin.is_some() { 5.0 * s } else { gap };
         Some(r)
     } else {
         None
@@ -199,16 +252,13 @@ pub(crate) fn compute_top_bar_layout(
 
     // 5. Wi-Fi Signal Icon (18px glyph in 22px slot).
     let wifi_size = (SpMetrics::HEADER_ICON_SIZE * s + 4.0 * s).min(bar_h).max(1.0);
-    let wifi_rect = Rect::from_min_size(
-        pos2(rx - wifi_size, cy - wifi_size * 0.5),
-        vec2(wifi_size, wifi_size),
-    );
-    rx = wifi_rect.left() - gap;
+    let wifi_rect = slot(rx, wifi_size, wifi_size);
+    rx = wifi_rect.left() - if odin.is_some() { 7.0 * s } else { gap };
 
     // 4. Optional Bluetooth Indicator.
     let bt_rect = if has_bluetooth {
         let bt_size = (SpMetrics::HEADER_ICON_SIZE * s).min(bar_h).max(1.0);
-        let r = Rect::from_min_size(pos2(rx - bt_size, cy - bt_size * 0.5), vec2(bt_size, bt_size));
+        let r = slot(rx, bt_size, bt_size);
         rx = r.left() - gap;
         Some(r)
     } else {
@@ -219,7 +269,7 @@ pub(crate) fn compute_top_bar_layout(
     let recording_rect = if is_recording {
         let rec_w = (22.0 * s).min(bar_h).max(1.0);
         let rec_h = (SpMetrics::HEADER_ICON_SIZE * s).min(bar_h).max(1.0);
-        let r = Rect::from_min_size(pos2(rx - rec_w, cy - rec_h * 0.5), vec2(rec_w, rec_h));
+        let r = slot(rx, rec_w, rec_h);
         rx = r.left() - gap;
         Some(r)
     } else {
@@ -228,17 +278,14 @@ pub(crate) fn compute_top_bar_layout(
 
     // 2. Notification Bell (.NotificationsIcon).
     let bell_side = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
-    let bell_rect = Rect::from_min_size(
-        pos2(rx - bell_side, cy - bell_side * 0.5),
-        vec2(bell_side, bell_side),
-    );
-    rx = bell_rect.left() - gap;
+    let bell_rect = slot(rx, bell_side, bell_side);
+    rx = bell_rect.left() - if odin.is_some() { 5.0 * s } else { gap };
 
     // 1. Optional Download Progress Capsule (.HeaderDownloadContainer).
     let download_rect = if has_download {
         let dl_w = (72.0 * s).min((bar_rect.width() * 0.12).max(48.0 * s));
         let dl_h = (28.0 * s).min((bar_h - 4.0 * s).max(1.0)).max(1.0);
-        let r = Rect::from_min_size(pos2(rx - dl_w, cy - dl_h * 0.5), vec2(dl_w, dl_h));
+        let r = slot(rx, dl_w, dl_h);
         rx = r.left() - gap;
         Some(r)
     } else {
@@ -249,11 +296,11 @@ pub(crate) fn compute_top_bar_layout(
     let search_h = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
     let search_right = (rx - 4.0 * s).max(bar_rect.left() + 1.0);
     let search_left = (bar_rect.left() + pad_left).min((search_right - 1.0).max(bar_rect.left()));
-    let search_rect = Rect::from_min_max(
-        pos2(search_left, cy - search_h * 0.5),
-        pos2(search_right.max(search_left + 1.0), cy + search_h * 0.5),
-    )
-    .intersect(bar_rect);
+    let search_rect = slot(
+        search_right.max(search_left + 1.0),
+        search_right.max(search_left + 1.0) - search_left,
+        search_h,
+    ).intersect(bar_rect);
 
     TopBarLayout {
         bar_rect,
@@ -357,20 +404,29 @@ fn paint_detail_blur(ui: &Ui, bar: Rect, app_id: model::AppId, opacity: f32) {
 }
 
 /// Pure painter for the SteamOS `40px` Top Bar.
-pub(crate) fn paint_top_bar_chrome(
+fn paint_top_bar_chrome(
     p: &Painter,
     layout: &TopBarLayout,
     state: &TopBarState<'_>,
     scale: f32,
+    odin: Option<OdinChrome>,
 ) {
     if !primitives::rect_is_finite(layout.bar_rect) {
         return;
     }
     let s = primitives::sanitize_scale(scale);
+    let s = odin.map_or(s, |o| o.measure_scale(s, layout.bar_rect.width()));
 
     // 1. Dynamic backdrop: solid `#000000` when opaque, else scroll-faded `rgba(0,0,0,0.5)`.
     if state.opaque {
-        p.rect_filled(layout.bar_rect, CornerRadius::ZERO, SpPalette::FOOTER_QAM_BG);
+        let fill = if odin == Some(OdinChrome::Settings) {
+            // Settings has a dark slate header even when its content panes
+            // are individually opaque. Modal / QAM / high-contrast stay black.
+            Color32::from_rgb(33, 35, 41)
+        } else {
+            SpPalette::FOOTER_QAM_BG
+        };
+        p.rect_filled(layout.bar_rect, CornerRadius::ZERO, fill);
     } else {
         let op = if state.bg_opacity.is_finite() {
             state.bg_opacity.clamp(0.0, 1.0)
@@ -400,6 +456,7 @@ pub(crate) fn paint_top_bar_chrome(
             state.page_title,
             s,
             state.home_edge_search,
+            odin == Some(OdinChrome::Library),
         );
     }
 
@@ -433,14 +490,18 @@ pub(crate) fn paint_top_bar_chrome(
 
     // 7. Wi-Fi signal bars.
     if layout.wifi_rect.is_positive() {
-        paint_wifi_icon(p, layout.wifi_rect, state.wifi_strength, s);
+        if odin.is_some() {
+            paint_odin_wifi_icon(p, layout.wifi_rect, state.wifi_strength, s);
+        } else {
+            paint_wifi_icon(p, layout.wifi_rect, state.wifi_strength, s);
+        }
     }
 
     // 8. Optional Host Battery (% + 22px icon).
     if let (Some(bat_rect), Some(pct)) = (layout.battery_rect, state.battery_percent)
         && bat_rect.is_positive()
     {
-        paint_battery_indicator(p, bat_rect, pct, state.battery_charging, s);
+        paint_battery_indicator(p, bat_rect, pct, state.battery_charging, s, odin.is_some());
     }
 
     // 9. Tabular-nums clock.
@@ -465,7 +526,7 @@ pub(crate) fn paint_top_bar_chrome(
         }
         if !state.skip_avatar_fill {
             paint_avatar_fallback(p, layout.avatar_rect, state.avatar_initials, s);
-            paint_avatar_presence_border(p, layout.avatar_rect, state.presence, s);
+            paint_avatar_presence_border(p, layout.avatar_rect, state.presence, s, odin.is_some());
         }
     }
 }
@@ -489,6 +550,7 @@ fn paint_search_bar(
     page_title: Option<&str>,
     s: f32,
     home_edge: bool,
+    inline_library: bool,
 ) {
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     let cy = rect.center().y;
@@ -518,6 +580,23 @@ fn paint_search_bar(
             SpPalette::GREYNEUTRAL_11,
             max_w,
         );
+    } else if inline_library && page_title.is_none() {
+        // Leave the Library's search affordance visible at the leading edge
+        // when focus remains on the game grid; it still opens Aurora's real
+        // Search page and advertises only the query it supports.
+        let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
+        clipped.text(
+            pos2(rect.left() + 3.0 * s, cy), Align2::LEFT_CENTER,
+            icons::SEARCH, icon_font, SpPalette::HIGH_EMPHASIS,
+        );
+        let x = rect.left() + 36.0 * s;
+        if rect.right() > x + 1.0 {
+            paint::line(
+                &clipped, pos2(x, cy), Align2::LEFT_CENTER, placeholder,
+                w::font_medium(SpTypography::HEADER_SEARCH * s), SpPalette::GREYNEUTRAL_11,
+                rect.right() - x,
+            );
+        }
     } else {
         if let Some(title) = page_title
             && !title.is_empty()
@@ -679,7 +758,39 @@ fn paint_wifi_icon(p: &Painter, rect: Rect, strength: u8, s: f32) {
     }
 }
 
-fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool, s: f32) {
+fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: u8, s: f32) {
+    // Three nested sector arcs plus the point: paint the four existing levels
+    // and keep the disconnect slash. Never infer connectivity from the skin.
+    let side = rect.width().min(rect.height()) * 0.72;
+    let corner = rect.center() + vec2(-side * 0.44, side * 0.44);
+    let strength = strength.min(4);
+    let ink = |level| if level <= strength {
+        SpPalette::HIGH_EMPHASIS
+    } else {
+        SpPalette::GREYNEUTRAL_11.gamma_multiply(0.35)
+    };
+    let sw = (1.7 * s).clamp(1.0, 3.1);
+    p.circle_filled(corner, (side * 0.068).max(1.0), ink(1));
+    for level in 2..=4 {
+        let radius = side * (0.30 + 0.27 * f32::from(level - 2));
+        let points = (0..=8).map(|i| {
+            let angle = -std::f32::consts::FRAC_PI_2
+                + std::f32::consts::FRAC_PI_2 * (i as f32 / 8.0);
+            corner + vec2(angle.cos() * radius, angle.sin() * radius)
+        }).collect();
+        p.add(egui::Shape::line(points, Stroke::new(sw, ink(level))));
+    }
+    if strength == 0 {
+        p.line_segment([
+            rect.left_bottom() + vec2(3.0 * s, -3.0 * s),
+            rect.right_top() + vec2(-3.0 * s, 3.0 * s),
+        ], Stroke::new(sw, SpPalette::DESTRUCTIVE_RED));
+    }
+}
+
+fn paint_battery_indicator(
+    p: &Painter, rect: Rect, percent: u8, charging: bool, s: f32, odin: bool,
+) {
     let pct = percent.min(100);
     let (fill_color, text_color) = if charging {
         (SpPalette::PLAY_GREEN, SpPalette::HIGH_EMPHASIS)
@@ -694,7 +805,7 @@ fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool,
     let cy = rect.center().y;
     let icon_h = (SpMetrics::HEADER_BATTERY_HEIGHT * s).min(rect.height());
     let body_h = (icon_h * 0.62).clamp(8.0 * s, icon_h);
-    let body_w = (body_h * 1.75).min(rect.width() * 0.42);
+    let body_w = (body_h * 1.75).min(rect.width() * if odin { 0.37 } else { 0.42 });
     let cap_w = (2.5 * s).max(1.5);
     let cap_h = (body_h * 0.44).max(3.0 * s);
 
@@ -714,7 +825,7 @@ fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool,
         pos2(pct_right, cy),
         Align2::RIGHT_CENTER,
         &label,
-        tabular_status_font(s),
+        tabular_status_font(if odin { s * 0.70 } else { s }),
         text_color,
         max_label_w,
     );
@@ -777,9 +888,11 @@ fn paint_avatar_fallback(p: &Painter, rect: Rect, initials: &str, s: f32) {
     }
 }
 
-fn paint_avatar_presence_border(p: &Painter, rect: Rect, presence: UserPresence, s: f32) {
+fn paint_avatar_presence_border(
+    p: &Painter, rect: Rect, presence: UserPresence, s: f32, odin: bool,
+) {
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
-    let border_w = (2.0 * s).clamp(1.0, 3.0);
+    let border_w = if odin { s.clamp(1.0, 2.0) } else { (2.0 * s).clamp(1.0, 3.0) };
     p.rect_stroke(
         rect,
         r_sm,
@@ -917,6 +1030,19 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         .data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")))
         .unwrap_or(false);
     let home_edge_search = use_home_chrome(bp, high_contrast);
+    let drawer_open = bp.quick_access.is_some()
+        || bp.menu.is_some()
+        || bp.library_filter_drawer.is_some();
+    let modal_open = bp.cloud_conflict.is_open()
+        || bp.activate_product.is_open()
+        || bp.pin_modal_open()
+        || bp.game_gear_menu.is_some();
+    let odin = OdinChrome::for_page(
+        &bp.page(), verified_odin_chrome_session(),
+        drawer_open || modal_open || bp.osk_open() || high_contrast || bp.in_game()
+            || bp.shortcut_picker.is_some() || super::super::settings::settings_dropdown_visible(bp),
+        screen,
+    );
 
     let mut layout = compute_top_bar_layout(
         screen,
@@ -925,6 +1051,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         is_recording,
         bt_active,
         battery_percent.is_some(),
+        odin,
     );
 
     layout.search_rect = home_search_area(layout.bar_rect, layout.search_rect, home_edge_search);
@@ -987,6 +1114,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         );
     }
 
+    // Focus activation can open the notification drawer or navigate in this
+    // frame. Re-read the live cover state before painting the backdrop.
     let drawer_open = bp.quick_access.is_some()
         || bp.menu.is_some()
         || bp.library_filter_drawer.is_some();
@@ -1079,7 +1208,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         paint_detail_blur(ui, paint_layout.bar_rect, app_id, state.bg_opacity);
     }
     let p = ui.painter().clone();
-    paint_top_bar_chrome(&p, &paint_layout, &state, s);
+    paint_top_bar_chrome(&p, &paint_layout, &state, s, odin);
 
     // Paint real square 32×32px avatar texture (fallback to `#2d323d` square + initials when unloaded).
     let avatar_url = model::art::avatar_full(me.and_then(|m| m.avatar_hash.as_deref()));
@@ -1089,7 +1218,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         if !w::paint_cover(ui, av_rect, &avatar_url, cr) {
             paint_avatar_fallback(&p, av_rect, &initials, s);
         }
-        paint_avatar_presence_border(&p, av_rect, presence, s);
+        paint_avatar_presence_border(&p, av_rect, presence, s, odin.is_some());
     }
 }
 
@@ -1146,9 +1275,10 @@ pub(crate) fn paint_footer_chrome(
     scale: f32,
     opaque: bool,
 ) -> Vec<(usize, Rect)> {
-    paint_footer_chrome_for_home(p, bar_rect, prompts, family, scale, opaque, false)
+    paint_footer_chrome_for_home(p, bar_rect, prompts, family, scale, opaque, false, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_footer_chrome_for_home(
     p: &Painter,
     bar_rect: Rect,
@@ -1157,6 +1287,7 @@ fn paint_footer_chrome_for_home(
     scale: f32,
     opaque: bool,
     home: bool,
+    odin: Option<OdinChrome>,
 ) -> Vec<(usize, Rect)> {
     if !primitives::rect_is_finite(bar_rect) {
         return Vec::new();
@@ -1172,6 +1303,17 @@ fn paint_footer_chrome_for_home(
     p.rect_filled(bar_rect, CornerRadius::ZERO, fill);
     if home && !opaque {
         paint_home_footer_wash(p, bar_rect);
+    } else if odin.is_some() {
+        // The recorded uncovered Library/Detail/Settings bars are charcoal,
+        // not the flat black used by a modal. Keep the scene's own frame
+        // below and preserve the original Home wash exactly.
+        let (top, bottom) = if odin == Some(OdinChrome::Settings) {
+            (Color32::from_rgb(25, 27, 31), Color32::from_rgb(20, 22, 25))
+        } else {
+            (Color32::from_rgba_unmultiplied(37, 40, 42, 192),
+             Color32::from_rgba_unmultiplied(31, 34, 36, 192))
+        };
+        w::gradient(p, bar_rect, top, bottom, false);
     }
 
     // 2. Top 1px center-peaked gradient hairline (`rgba(255,255,255,0.05)` peak).
@@ -1182,7 +1324,7 @@ fn paint_footer_chrome_for_home(
     primitives::sp_gradient_divider(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
 
     // 3. Safe horizontal padding (`padding: 0 calc(12px + 1.4vw - 8px)`).
-    let pad_x = footer_safe_inset(bar_rect.width(), s, home && !opaque);
+    let pad_x = footer_safe_inset(bar_rect.width(), s, odin.is_some() || (home && !opaque));
     let inner = Rect::from_min_max(
         pos2(bar_rect.left() + pad_x, bar_rect.top()),
         pos2(bar_rect.right() - pad_x, bar_rect.bottom()),
@@ -1191,28 +1333,54 @@ fn paint_footer_chrome_for_home(
         return Vec::new();
     }
 
-    let cy = bar_rect.center().y;
-    let item_gap = 12.0 * s;
+    let old_s = s;
+    let s = odin.map_or(s, |o| {
+        // Leave the outer allocation alone and fit the legend into the
+        // existing band, reserving enough room for the standard glyph pad.
+        (o.measure_scale(s, bar_rect.width()) * 0.94).min(bar_rect.height() / 30.0)
+    });
+    let cy = odin.map_or(bar_rect.center().y, |o| {
+        let ref_s = o.measure_scale(old_s, bar_rect.width());
+        let r = SpMetrics::FOOTER_GLYPH_HEIGHT * s * 0.5;
+        (bar_rect.bottom() - 20.6 * ref_s).max(bar_rect.top() + r)
+    });
+    let item_gap = if odin.is_some() { 16.0 * s } else { 12.0 * s };
+    let item_inset = if odin.is_some() { 1.35 } else { 8.0 };
     let flash_radius = primitives::corner_radius(SpMetrics::RADIUS_MD * s);
     let clipped = p.with_clip_rect(inner);
     let mut hit_rects = Vec::with_capacity(prompts.len());
 
     // 4. Left-aligned prompts (e.g. `[STEAM] MENU`).
-    let mut lx = inner.left();
-    for item in prompts.iter().filter(|it| it.align_left) {
-        let style = if item.flashed {
+    let style_for = |item: &FooterPrompt<'_>| {
+        if item.flashed {
             GlyphStyle::PressedFlash
+        } else if odin.is_some() {
+            GlyphStyle::OdinFooterLight
         } else {
             GlyphStyle::FooterLight
-        };
+        }
+    };
+    let glyph_for = |item: &FooterPrompt<'_>| {
+        if odin.is_some() && family == GlyphFamily::Xbox && item.glyph == SteamGlyph::Steam {
+            SteamGlyph::XboxGuide
+        } else {
+            item.glyph
+        }
+    };
+
+    let mut lx = inner.left();
+    for item in prompts.iter().filter(|it| it.align_left) {
+        let style = style_for(item);
+        let glyph = glyph_for(item);
         if item.flashed {
-            let w_item = glyphs::measure_prompt_item(p, item.glyph, item.label, family, s);
+            let w_item = glyphs::measure_prompt_item_inset(p, glyph, item.label, family, s, item_inset);
             let pill_h = (SpMetrics::FOOTER_GLYPH_HEIGHT * s + 6.0 * s).min(bar_rect.height());
             let pill = Rect::from_min_size(pos2(lx, cy - pill_h * 0.5), vec2(w_item, pill_h));
             clipped.rect_filled(pill, flash_radius, SpPalette::SURFACE_TRANSLUCENT_15);
         }
-        let visual =
-            glyphs::paint_prompt_item(&clipped, pos2(lx, cy), item.glyph, item.label, family, style, s);
+        let visual = glyphs::paint_prompt_item_inset(
+            &clipped, pos2(lx, cy), glyph, item.label, family, style, s, item_inset,
+        );
         hit_rects.push((item.hint_index, visual.intersect(bar_rect)));
         lx = visual.right() + item_gap;
     }
@@ -1222,31 +1390,21 @@ fn paint_footer_chrome_for_home(
     if !right_items.is_empty() {
         let widths: Vec<f32> = right_items
             .iter()
-            .map(|it| glyphs::measure_prompt_item(p, it.glyph, it.label, family, s))
+            .map(|it| glyphs::measure_prompt_item_inset(p, glyph_for(it), it.label, family, s, item_inset))
             .collect();
         let gaps_total = item_gap * (right_items.len().saturating_sub(1) as f32);
         let total_right_w: f32 = widths.iter().sum::<f32>() + gaps_total;
         let mut rx = (inner.right() - total_right_w).max(lx);
 
         for (item, w_item) in right_items.into_iter().zip(widths.into_iter()) {
-            let style = if item.flashed {
-                GlyphStyle::PressedFlash
-            } else {
-                GlyphStyle::FooterLight
-            };
+            let style = style_for(item);
             if item.flashed {
                 let pill_h = (SpMetrics::FOOTER_GLYPH_HEIGHT * s + 6.0 * s).min(bar_rect.height());
                 let pill = Rect::from_min_size(pos2(rx, cy - pill_h * 0.5), vec2(w_item, pill_h));
                 clipped.rect_filled(pill, flash_radius, SpPalette::SURFACE_TRANSLUCENT_15);
             }
-            let visual = glyphs::paint_prompt_item(
-                &clipped,
-                pos2(rx, cy),
-                item.glyph,
-                item.label,
-                family,
-                style,
-                s,
+            let visual = glyphs::paint_prompt_item_inset(
+                &clipped, pos2(rx, cy), glyph_for(item), item.label, family, style, s, item_inset,
             );
             hit_rects.push((item.hint_index, visual.intersect(bar_rect)));
             rx = visual.right() + item_gap;
@@ -1405,9 +1563,16 @@ pub(crate) fn draw_footer_items(
         || bp.game_gear_menu.is_some();
     let opaque = is_chrome_opaque(&bp.page(), drawer_open, modal_open, high_contrast);
 
+    let odin = OdinChrome::for_page(
+        &page, verified_odin_chrome_session(),
+        drawer_open || modal_open || bp.osk_open() || high_contrast || bp.in_game()
+            || bp.shortcut_picker.is_some() || super::super::settings::settings_dropdown_visible(bp),
+        screen,
+    );
     let p = ui.painter().with_clip_rect(screen);
-    let hit_rects = if use_home_chrome(bp, high_contrast) {
-        paint_footer_chrome_for_home(&p, bar_rect, &prompts, family, s, opaque, true)
+    let home = use_home_chrome(bp, high_contrast);
+    let hit_rects = if home || odin.is_some() {
+        paint_footer_chrome_for_home(&p, bar_rect, &prompts, family, s, opaque, home, odin)
     } else {
         paint_footer_chrome(&p, bar_rect, &prompts, family, s, opaque)
     };
@@ -1529,6 +1694,114 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn odin_status_cluster_is_inset_without_moving_the_home_bands_or_hit_order() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let legacy = compute_top_bar_layout(screen, 1.5, false, false, false, true, None);
+        let home = compute_top_bar_layout(
+            screen, 1.5, false, false, false, true, Some(OdinChrome::Home),
+        );
+        assert_eq!(home.bar_rect, legacy.bar_rect);
+        assert!((home.avatar_rect.center().x - 1852.0).abs() < 4.0, "{home:?}");
+        assert!(home.avatar_rect.width() >= 54.0, "{home:?}");
+        assert!((home.clock_rect.center().x - 1742.0).abs() < 8.0, "{home:?}");
+        let search = home_search_area(home.bar_rect, home.search_rect, true);
+        assert_eq!(search.min, screen.min);
+        assert!(search.right() < home.bell_rect.left());
+
+        for (size, base) in [(vec2(1920.0, 1080.0), 1.8), (vec2(960.0, 540.0), 2.6)] {
+            let view = Rect::from_min_size(pos2(12.0, 20.0), size);
+            for bits in 0u8..16 {
+                let l = compute_top_bar_layout(
+                    view, base, bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0,
+                    Some(OdinChrome::Library),
+                );
+                let slots: Vec<_> = [
+                    Some(l.search_rect), l.download_rect, Some(l.bell_rect), l.recording_rect,
+                    l.bt_rect, Some(l.wifi_rect), l.battery_rect, Some(l.clock_rect),
+                    Some(l.avatar_rect),
+                ].into_iter().flatten().collect();
+                assert!(slots.iter().all(|r| r.is_positive() && l.bar_rect.contains_rect(*r)), "{l:?}");
+                assert!(slots.windows(2).all(|p| p[0].right() <= p[1].left()), "{l:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn odin_reference_chrome_does_not_opt_in_overlays_compact_or_other_platforms() {
+        let wide = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let library = Page::Tab(Tab::Library);
+        assert_eq!(OdinChrome::for_page(&library, true, false, wide), Some(OdinChrome::Library));
+        assert_eq!(OdinChrome::for_page(&library, true, true, wide), None);
+        assert_eq!(OdinChrome::for_page(&library, false, false, wide), None);
+        assert_eq!(OdinChrome::for_page(&library, true, false, compact), None);
+        assert_eq!(OdinChrome::for_page(&Page::GameManage(1), true, false, wide), None);
+    }
+
+    #[test]
+    fn odin_top_library_draws_search_at_left_and_retains_actual_status_information() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let odin = Some(OdinChrome::Library);
+        let layout = compute_top_bar_layout(screen, 1.8, false, false, false, true, odin);
+        let mut state = sample_top_state();
+        state.search_focused = false;
+        state.search_placeholder = "Search games";
+        state.page_title = None;
+        state.clock_text = "07:58";
+        state.battery_percent = Some(100);
+        state.battery_charging = true;
+        state.wifi_strength = 0;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state, 1.8, odin),
+        );
+        out.textures_delta.clear();
+        let shapes = collect_shapes(&out.shapes);
+        for expected in ["Search games", "07:58", "100%"] {
+            assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
+                if t.galley.job.text == expected && !t.galley.elided)), "lost {expected}");
+        }
+        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::LineSegment { stroke, .. }
+            if stroke.color == SpPalette::DESTRUCTIVE_RED)), "disconnect indicator hidden");
+    }
+
+    #[test]
+    fn odin_home_footer_centers_on_reference_and_keeps_action_indices_and_w13_wash() {
+        let ctx = egui::Context::default();
+        let bar = Rect::from_min_max(pos2(0.0, 1020.0), pos2(1920.0, 1080.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let family = GlyphFamily::Xbox;
+        let prompts = [
+            FooterPrompt { glyph: SteamGlyph::Steam, label: "Menu",
+                align_left: true, flashed: false, hint_index: 3 },
+            FooterPrompt { glyph: SteamGlyph::FaceConfirm, label: "Select",
+                align_left: false, flashed: false, hint_index: 7 },
+            FooterPrompt { glyph: SteamGlyph::QuickAccess, label: "Quick Access",
+                align_left: false, flashed: false, hint_index: 9 },
+        ];
+        let mut hits = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| { hits = paint_footer_chrome_for_home(
+                ui.painter(), bar, &prompts, family, 1.5, false, true, Some(OdinChrome::Home),
+            ); },
+        );
+        out.textures_delta.clear();
+        assert_eq!(hits.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [3, 7, 9]);
+        assert!(hits.iter().all(|(_, r)| bar.contains_rect(*r)));
+        let shapes = collect_shapes(&out.shapes);
+        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Circle(x)
+            if x.fill == SpPalette::PLAY_GREEN && (x.center.y - 1043.0).abs() < 1.0)));
+        assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
+            if t.galley.job.text == "STEAM")));
+        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Mesh(m)
+            if m.vertices.len() == 6 && m.vertices[1].pos == bar.center_top()
+              && m.vertices[1].color.a() == 136 && m.vertices[4].color.a() == 162)));
+    }
+
     #[test]
     fn top_bar_is_40px_zero_aurora_tabs_square_32px_avatar_and_non_overlapping() {
         // Canonical focus IDs must all be distinct.
@@ -1553,7 +1826,7 @@ mod tests {
 
         for (screen, scale) in cases {
             assert!((header_height(screen, scale) - 40.0 * scale).abs() < 1e-4);
-            let layout = compute_top_bar_layout(screen, scale, true, true, true, true);
+            let layout = compute_top_bar_layout(screen, scale, true, true, true, true, None);
             assert!((layout.bar_rect.height() - 40.0 * scale).abs() < 1e-4);
             assert!(screen.contains_rect(layout.bar_rect));
 
@@ -1596,7 +1869,7 @@ mod tests {
         // Paint at 1280×800 @ 1.0x and inspect shapes.
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
-        let layout = compute_top_bar_layout(screen, 1.0, true, true, true, true);
+        let layout = compute_top_bar_layout(screen, 1.0, true, true, true, true, None);
         let state = sample_top_state();
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -1604,7 +1877,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                paint_top_bar_chrome(ui.painter(), &layout, &state, 1.0);
+                paint_top_bar_chrome(ui.painter(), &layout, &state, 1.0, None);
             },
         );
         out.textures_delta.clear();
@@ -1658,7 +1931,7 @@ mod tests {
     fn top_bar_scroll_fade_transparent_translucent_and_opaque() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
-        let layout = compute_top_bar_layout(screen, 1.0, false, false, false, true);
+        let layout = compute_top_bar_layout(screen, 1.0, false, false, false, true, None);
 
         // 1. Hero top (bg_opacity = 0.0, opaque = false): emits NO backdrop rect.
         let mut state_hero = sample_top_state();
@@ -1669,7 +1942,7 @@ mod tests {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
-            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_hero, 1.0),
+            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_hero, 1.0, None),
         );
         out_hero.textures_delta.clear();
         let hero_bg = collect_shapes(&out_hero.shapes).iter().any(|s| match s {
@@ -1687,7 +1960,7 @@ mod tests {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
-            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_mid, 1.0),
+            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_mid, 1.0, None),
         );
         out_mid.textures_delta.clear();
         let mid_fill = collect_shapes(&out_mid.shapes)
@@ -1713,7 +1986,7 @@ mod tests {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
-            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_scrolled, 1.0),
+            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_scrolled, 1.0, None),
         );
         out_scrolled.textures_delta.clear();
         let scrolled_fill = collect_shapes(&out_scrolled.shapes)
@@ -1734,7 +2007,7 @@ mod tests {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
-            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_opaque, 1.0),
+            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_opaque, 1.0, None),
         );
         out_opaque.textures_delta.clear();
         let opaque_fill = collect_shapes(&out_opaque.shapes)
@@ -1755,7 +2028,7 @@ mod tests {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
-            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_search, f32::NAN),
+            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_search, f32::NAN, None),
         );
         out_search.textures_delta.clear();
         let has_white_search = collect_shapes(&out_search.shapes).iter().any(|s| match s {
@@ -1776,7 +2049,7 @@ mod tests {
         for (width, scale) in [(1920.0, 1.5), (640.0, 1.0)] {
             let screen = Rect::from_min_size(pos2(17.0, 9.0), vec2(width, 720.0));
             for has_download in [false, true] {
-                let base = compute_top_bar_layout(screen, scale, has_download, true, true, true);
+                let base = compute_top_bar_layout(screen, scale, has_download, true, true, true, None);
                 let area = home_search_area(base.bar_rect, base.search_rect, true);
                 assert!(base.bar_rect.contains_rect(area));
                 assert_eq!(area.min, base.bar_rect.min);
@@ -1789,7 +2062,7 @@ mod tests {
                 for (target, flush) in [(area, true), (base.search_rect, false)] {
                     let mut out = ctx.run_ui(
                         egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                        |ui| paint_search_bar(ui.painter(), target, true, "Search games", None, scale, flush),
+                        |ui| paint_search_bar(ui.painter(), target, true, "Search games", None, scale, flush, false),
                     );
                     out.textures_delta.clear();
                     let shadow = out.shapes.iter().find_map(|s| match &s.shape {
@@ -1823,7 +2096,7 @@ mod tests {
         for (home, opaque) in [(true, false), (false, false), (true, true)] {
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                |ui| { paint_footer_chrome_for_home(ui.painter(), bar, &[], GlyphFamily::SteamDeck, 1.5, opaque, home); },
+                |ui| { paint_footer_chrome_for_home(ui.painter(), bar, &[], GlyphFamily::SteamDeck, 1.5, opaque, home, None); },
             );
             out.textures_delta.clear();
             let wash = out.shapes.iter().find_map(|c| match &c.shape {

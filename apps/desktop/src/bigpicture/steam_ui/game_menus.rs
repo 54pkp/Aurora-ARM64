@@ -23,8 +23,8 @@ use ui::{icons, widgets as w};
 use super::super::focus::{self, Dir, Focus, Place, Scroller};
 use super::super::input::Press;
 use super::super::screens::with_library;
-use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
-use super::super::{BigPicture, Frame, Page, game_language, identity, manage, menu, osk, paint, remote_play, ui_motion};
+use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
+use super::super::{BigPicture, Frame, Page, game_language, identity, manage, menu, osk, paint, remote_play};
 use super::chrome;
 use super::primitives::{self, SpButtonKind, SpDropdownOutcome};
 
@@ -74,22 +74,6 @@ impl GamePropertiesTab {
             Self::GameRecording => t!("Game Recording"),
             Self::Privacy => t!("Privacy"),
             Self::Customization => t!("Customization"),
-        }
-    }
-
-    pub(crate) fn icon(self) -> &'static str {
-        match self {
-            Self::General => icons::GEAR,
-            Self::Compatibility => icons::SLIDERS,
-            Self::Updates => icons::DOWNLOAD,
-            Self::InstalledFiles => icons::FOLDER,
-            Self::Betas => icons::BRANCH,
-            Self::Controller => icons::CONTROLLER,
-            Self::Dlc => icons::PACKAGE,
-            Self::Workshop => icons::CUBE,
-            Self::GameRecording => icons::PLAY,
-            Self::Privacy => icons::LOCK,
-            Self::Customization => icons::PALETTE,
         }
     }
 
@@ -411,41 +395,57 @@ fn gear_row_icon(key: &'static str, checked: Option<bool>) -> Option<&'static st
     }
 }
 
-/// On a wide viewport keep the highlighted parent beside the active Manage panel.
+// The official root groups Properties and Cancel. Separate the official
+// Manage core from additional local commands without hiding those commands.
+fn gear_gap_after(rows: &[GearMenuRowSpec], index: usize, view: GearMenuView) -> bool {
+    let Some(next) = rows.get(index + 1) else { return false };
+    match view {
+        GearMenuView::Root => matches!(next.key, "properties" | "cancel"),
+        GearMenuView::Manage => matches!(next.key, "uninstall")
+            || (matches!(rows[index].key, "hide" | "private" | "uninstall")
+                && !matches!(next.key, "private" | "uninstall")),
+        _ => false,
+    }
+}
+
+fn gear_group_count(rows: &[GearMenuRowSpec], view: GearMenuView) -> usize {
+    (0..rows.len()).filter(|&i| gear_gap_after(rows, i, view)).count()
+}
+
+/// Overflowing Aurora-only actions scroll in place instead of displacing the
+/// child panel away from its parent. Only child items are interactive.
 fn gear_manage_side_layout(
-    bounds: Rect, width: f32, row_h: f32, pad_y: f32, scale: f32,
-    parent_rows: usize, anchor: usize, child_rows: usize,
+    bounds: Rect, list: super::modals::FlatContextList,
+    root: &[GearMenuRowSpec], anchor: usize, children: &[GearMenuRowSpec],
 ) -> Option<(Rect, Rect)> {
-    let margin = 16.0 * scale;
-    let caption = 34.0 * scale;
-    let parent_h = row_h * parent_rows as f32 + 2.0 * pad_y;
-    if bounds.width() < 2.0 * width + 2.0 * margin
-        || bounds.height() < parent_h + caption + 2.0 * margin
-        || anchor >= parent_rows
+    let parent_h = list.body_height(root.len(), gear_group_count(root, GearMenuView::Root));
+    if bounds.width() < 2.5 * list.width
+        || list.width < paint::MIN_HIT_TARGET_PX
+        || bounds.height() < parent_h + list.caption + 2.0 * list.margin
+        || anchor >= root.len() || children.is_empty()
     {
         return None;
     }
-    let center = bounds.center();
-    let top = center.y - (parent_h - caption) * 0.5;
-    let parent = Rect::from_min_size(pos2(center.x - width, top), vec2(width, parent_h));
-    let child_h = (row_h * child_rows as f32 + 2.0 * pad_y).min(bounds.height() - 2.0 * margin);
-    let child_top = (top + pad_y + (anchor as f32 - 0.5) * row_h)
-        .clamp(bounds.top() + margin, (bounds.bottom() - margin - child_h).max(bounds.top() + margin));
-    let child = Rect::from_min_size(pos2(center.x, child_top), vec2(width, child_h));
-    Some((parent, child))
+    let parent = list.centered(bounds, parent_h).translate(vec2(-0.5 * list.width, 0.0));
+    let gaps_before = (0..anchor).filter(|&i| gear_gap_after(root, i, GearMenuView::Root)).count();
+    let anchor_y = parent.top() + list.body_height(anchor, gaps_before);
+    let bottom = bounds.bottom() - list.margin;
+    let core = children.len().min(3);
+    let core_gaps = (0..core.saturating_sub(1)).filter(|&i| gear_gap_after(children, i, GearMenuView::Manage)).count();
+    let min_child_h = list.body_height(core, core_gaps);
+    let child_top = (anchor_y - 0.5 * list.row_h).clamp(bounds.top() + list.margin, bottom - min_child_h);
+    let child_h = list.body_height(children.len(), gear_group_count(children, GearMenuView::Manage)).min(bottom - child_top);
+    Some((parent, Rect::from_min_size(pos2(parent.right(), child_top), vec2(list.width, child_h))))
 }
 
 fn paint_gear_manage_parent(
-    ui: &Ui, bounds: Rect, rect: Rect, rows: &[GearMenuRowSpec], row_h: f32, pad_y: f32, s: f32,
+    ui: &Ui, bounds: Rect, rect: Rect, rows: &[GearMenuRowSpec], list: super::modals::FlatContextList, s: f32,
 ) {
     let p = ui.painter().with_clip_rect(bounds.intersect(rect));
-    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
-    p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_6);
-    p.rect_stroke(rect, cr, Stroke::new((1.0 * s).max(1.0), SpPalette::GREYNEUTRAL_8), egui::StrokeKind::Inside);
+    p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+    let mut top = rect.top();
     for (i, row) in rows.iter().enumerate() {
-        let cell = Rect::from_min_size(
-            pos2(rect.left(), rect.top() + pad_y + i as f32 * row_h), vec2(rect.width(), row_h),
-        );
+        let cell = Rect::from_min_size(pos2(rect.left(), top), vec2(rect.width(), list.row_h));
         let manage = row.key == "manage";
         if manage {
             p.rect_filled(cell, CornerRadius::ZERO, SpPalette::FOCUS_BG);
@@ -457,15 +457,16 @@ fn paint_gear_manage_parent(
         );
         if row.has_submenu {
             p.text(
-                pos2(cell.right() - 14.0 * s, cell.center().y), Align2::RIGHT_CENTER,
-                icons::CARET_RIGHT, w::font(14.0 * s), ink,
+                pos2(cell.right() - 10.0 * s, cell.center().y), Align2::RIGHT_CENTER,
+                icons::CARET_RIGHT, w::font(14.0 * s), SpPalette::GREYNEUTRAL_11,
             );
         }
-        if rows.get(i + 1).is_some_and(|next| matches!(next.key, "properties" | "cancel")) {
-            p.line_segment(
-                [pos2(cell.left(), cell.bottom() - 0.5), pos2(cell.right(), cell.bottom() - 0.5)],
-                Stroke::new(1.0, SpPalette::FIELD_SEPARATOR),
-            );
+        top += list.row_h;
+        if gear_gap_after(rows, i, GearMenuView::Root) {
+            super::modals::paint_flat_context_gap(&p, Rect::from_min_size(
+                pos2(rect.left(), top), vec2(rect.width(), list.gap),
+            ));
+            top += list.gap;
         }
     }
 }
@@ -504,8 +505,8 @@ pub(crate) fn draw_gear_menu(
 
     let view = state.view;
     let rows = build_gear_menu_rows(model, view);
-    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
-    let pad_y = 8.0 * s;
+    use super::modals::{FlatContextList, flat_context_shell, paint_flat_context_caption, paint_flat_context_gap};
+    let list = FlatContextList::new(bounds, s);
     let header_title: &str = match view {
         GearMenuView::Root => {
             if model.title.trim().is_empty() {
@@ -520,25 +521,33 @@ pub(crate) fn draw_gear_menu(
         GearMenuView::Developer => t!("Developer"),
     };
 
-    let min_w = SpMetrics::CONTEXT_MENU_MIN_WIDTH * s;
-    let max_w = (420.0 * s).min((bounds.width() - 32.0 * s).max(min_w));
-    let card_w = (360.0 * s).clamp(min_w.min(bounds.width()), max_w.min(bounds.width()));
-    // The game root uses a centered caption above the list. Keep the original
-    // integrated title for soundtracks, submenus and very short layouts.
     let external_title = !model.is_soundtrack && view == GearMenuView::Root && bounds.height() >= 152.0 * s;
-    let caption_h = if external_title { 34.0 * s } else { 0.0 };
-    let title_bar_h = if external_title { 0.0 } else { 52.0 * s };
-    let content_h = pad_y * 2.0 + (rows.len() as f32) * row_h;
-    let max_card_h = (bounds.height() - caption_h - 32.0 * s).max(title_bar_h + row_h);
-    let card_h = (title_bar_h + content_h).min(max_card_h);
-    let single_card = Rect::from_center_size(bounds.center() + vec2(0.0, caption_h * 0.5), vec2(card_w, card_h));
     let parent_rows = (view == GearMenuView::Manage && !model.is_soundtrack)
         .then(|| build_gear_menu_rows(model, GearMenuView::Root));
     let side = parent_rows.as_ref().and_then(|root| {
         let active = root.iter().position(|row| row.key == "manage")?;
-        gear_manage_side_layout(bounds, card_w, row_h, pad_y, s, root.len(), active, rows.len())
+        gear_manage_side_layout(bounds, list, root, active, &rows)
     });
-    let card_rect = side.map_or(single_card, |(_, child)| child);
+    let flat = external_title || side.is_some();
+    let row_h = if flat { list.row_h } else { paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s) };
+    let pad_y = if flat { 0.0 } else { 8.0 * s };
+    let content_h = if flat {
+        list.body_height(rows.len(), gear_group_count(&rows, view))
+    } else {
+        pad_y * 2.0 + rows.len() as f32 * row_h
+    };
+    let card_rect = if let Some((_, child)) = side {
+        child
+    } else if external_title {
+        list.centered(bounds, content_h)
+    } else {
+        let min_w = SpMetrics::CONTEXT_MENU_MIN_WIDTH * s;
+        let max_w = (420.0 * s).min((bounds.width() - 32.0 * s).max(min_w));
+        let card_w = (360.0 * s).clamp(min_w.min(bounds.width()), max_w.min(bounds.width()));
+        let title_bar_h = 52.0 * s;
+        let max_card_h = (bounds.height() - 32.0 * s).max(title_bar_h + row_h);
+        Rect::from_center_size(bounds.center(), vec2(card_w, (title_bar_h + content_h).min(max_card_h)))
+    };
 
     let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
     let extent = if reduced_motion || !now.is_finite() || !state.opened_at.is_finite() {
@@ -551,14 +560,11 @@ pub(crate) fn draw_gear_menu(
         focus::ease(raw)
     };
 
-    let modal_chrome = primitives::sp_modal_shell(
-        ui,
-        bounds,
-        card_rect,
-        extent,
-        (!external_title && side.is_none()).then_some(header_title),
-        s,
-    );
+    let modal_chrome = if flat {
+        flat_context_shell(ui, bounds, bounds, card_rect, extent)
+    } else {
+        primitives::sp_modal_shell(ui, bounds, card_rect, extent, Some(header_title), s)
+    };
     if modal_chrome.dismissed_outside {
         if side.is_some_and(|(parent, _)| ui.input(|input| {
             input.pointer.interact_pos().is_some_and(|pos| parent.contains(pos))
@@ -574,18 +580,10 @@ pub(crate) fn draw_gear_menu(
     }
     let p = ui.painter().with_clip_rect(bounds);
     if let (Some((parent, _)), Some(root)) = (side, parent_rows.as_ref()) {
-        paint_gear_manage_parent(ui, bounds, parent, root, row_h, pad_y, s);
-        paint::line(
-            &p, pos2(parent.right(), parent.top() - 17.0 * s), Align2::CENTER_CENTER,
-            header_title, w::font(SpTypography::FIELD_LABEL * s),
-            SpPalette::HIGH_EMPHASIS, card_rect.width(),
-        );
+        paint_gear_manage_parent(ui, bounds, parent, root, list, s);
+        paint_flat_context_caption(&p, parent, parent.right(), header_title, s);
     } else if external_title {
-        paint::line(
-            &p, pos2(card_rect.center().x, card_rect.top() - caption_h * 0.5), Align2::CENTER_CENTER,
-            header_title, w::font(SpTypography::FIELD_LABEL * s),
-            SpPalette::HIGH_EMPHASIS, card_rect.width(),
-        );
+        paint_flat_context_caption(&p, card_rect, card_rect.center().x, header_title, s);
     }
 
     let dir = state.pending_dir.take();
@@ -627,7 +625,7 @@ pub(crate) fn draw_gear_menu(
         let p = body_ui.painter();
         let readonly_row = row.key == "steam_collection_readonly";
         let bg = if hit.focused {
-            if row.danger {
+            if row.danger && !flat {
                 SpPalette::DESTRUCTIVE_RED
             } else {
                 SpPalette::FOCUS_BG
@@ -642,12 +640,12 @@ pub(crate) fn draw_gear_menu(
         }
 
         let ink = if hit.focused {
-            if row.danger {
+            if row.danger && !flat {
                 SpPalette::HIGH_EMPHASIS
             } else {
                 SpPalette::FOCUS_INK
             }
-        } else if row.danger {
+        } else if row.danger && !flat {
             SpPalette::DESTRUCTIVE_RED
         } else if readonly_row {
             SpPalette::GREYNEUTRAL_11
@@ -657,8 +655,7 @@ pub(crate) fn draw_gear_menu(
 
         let cy = rect.center().y;
         let mut text_x = rect.left() + pad_x;
-        let flat_labels = !model.is_soundtrack && (view == GearMenuView::Root || side.is_some());
-        if let Some(icon) = (!flat_labels).then(|| gear_row_icon(row.key, row.checked)).flatten() {
+        if let Some(icon) = (!flat && (model.is_soundtrack || view != GearMenuView::Root)).then(|| gear_row_icon(row.key, row.checked)).flatten() {
             p.text(
                 pos2(text_x + 8.0 * s, cy),
                 Align2::CENTER_CENTER,
@@ -721,12 +718,11 @@ pub(crate) fn draw_gear_menu(
         );
 
         let next = rows.get(idx + 1);
-        let separator = if !model.is_soundtrack && view == GearMenuView::Root {
-            next.is_some_and(|next| matches!(next.key, "properties" | "cancel"))
-        } else {
-            next.is_some()
-        };
-        if separator {
+        if flat && gear_gap_after(&rows, idx, view) {
+            paint_flat_context_gap(p, Rect::from_min_size(
+                pos2(rect.left(), rect.bottom()), vec2(rect.width(), list.gap),
+            ));
+        } else if !flat && next.is_some() {
             p.line_segment(
                 [
                     pos2(rect.left() + pad_x, rect.bottom() - 0.5),
@@ -823,7 +819,7 @@ pub(crate) fn draw_gear_menu(
             }
         }
 
-        y += row_h;
+        y += row_h + if flat && gear_gap_after(&rows, idx, view) { list.gap } else { 0.0 };
     }
 
     primitives::sp_scroll_fades(
@@ -928,7 +924,7 @@ enum LaunchPreviewAction {
 }
 
 // The page scroller follows Place::Page only. Keep the pinned rail's own offset,
-// otherwise its 11 minimum-size targets cannot be reached on a short viewport.
+// otherwise its minimum-size targets cannot be reached on a short viewport.
 #[derive(Clone, Copy, Default)]
 struct PropertiesRailScroll {
     offset: f32,
@@ -979,8 +975,8 @@ fn paint_properties_left_rail(
     );
 
     let nav_p = p.with_clip_rect(layout.nav_rect.intersect(p.clip_rect()));
-    let pad_x = 16.0 * s;
-    let title_top = layout.nav_rect.top() + 14.0 * s;
+    let pad_x = (26.0 * s).min(layout.nav_rect.width() * 0.25);
+    let title_top = layout.nav_rect.top() + 10.0 * s;
     let title_max_w = (layout.nav_rect.width() - 2.0 * pad_x).max(1.0);
     let heading = if game_title.trim().is_empty() {
         t!("Properties")
@@ -997,12 +993,14 @@ fn paint_properties_left_rail(
         title_max_w,
     );
 
-    let rows_top = (title_top + 36.0 * s).min(layout.nav_rect.bottom());
+    let rows_top = (layout.nav_rect.top() + 52.0 * s).min(layout.nav_rect.bottom());
     let rows_bottom = (layout.nav_rect.bottom() - 8.0 * s).max(rows_top);
     let rows = Rect::from_min_max(pos2(layout.nav_rect.left(), rows_top), pos2(layout.nav_rect.right(), rows_bottom));
     let avail_h = rows.height();
     let floor = paint::MIN_HIT_TARGET_PX;
-    let cap = (48.0 * s).max(floor);
+    // Preserve the established 44–48px targets up to 1x; at larger
+    // text scales use the official denser rail without shrinking hit targets.
+    let cap = (42.0 * s).max((48.0 * s).min(48.0)).max(floor);
     if tabs.is_empty() { return None; }
     let row_h = (avail_h / tabs.len() as f32).clamp(floor, cap);
     let focused = (!locked_tab && !focus.by_pointer)
@@ -1024,7 +1022,6 @@ fn paint_properties_left_rail(
     let mut y = rows_top - offset;
     // Neither the pointer nor a scrolling row may cover the fixed game title.
     let nav_p = nav_p.with_clip_rect(clip);
-    let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
     let mut chosen: Option<GamePropertiesTab> = None;
 
     for &tab in tabs {
@@ -1043,71 +1040,22 @@ fn paint_properties_left_rail(
 
         let active = tab == active_tab;
         let emphasized = hit.focused || active;
-        let scale_t = if reduced_motion {
-            if emphasized { 1.0 } else { 0.0 }
-        } else {
-            let raw = ui.ctx().animate_bool_with_time(
-                tab_id.with("sp-prop-rail-scale"),
-                emphasized,
-                SpMotion::ITEM_SCALE_SECS,
-            );
-            ui_motion::cubic_bezier_steam_focus(raw)
-        };
-        let item_scale = if reduced_motion { 1.0 } else { 1.0 + 0.10 * scale_t };
-
-        if hit.focused {
+        if emphasized {
             primitives::sp_horizontal_gradient(
-                &nav_p,
-                rect,
-                CornerRadius::ZERO,
-                SpPalette::ACTIVE_TAB_BLUE_40,
-                Color32::TRANSPARENT,
-            );
-            let accent = Rect::from_min_size(
-                rect.min,
-                vec2((2.0 * s).max(2.0), rect.height()),
-            );
-            nav_p.rect_filled(accent, CornerRadius::ZERO, SpPalette::BLUE_8);
-        } else if active {
-            primitives::sp_horizontal_gradient(
-                &nav_p,
-                rect,
-                CornerRadius::ZERO,
-                SpPalette::ACTIVE_TAB_BLUE_22,
+                &nav_p, rect, CornerRadius::ZERO,
+                if active { SpPalette::ACTIVE_TAB_BLUE_40 } else { SpPalette::ACTIVE_TAB_BLUE_22 },
                 Color32::TRANSPARENT,
             );
         }
-
-        let ink = if emphasized {
-            SpPalette::HIGH_EMPHASIS
-        } else {
-            SpPalette::GREYNEUTRAL_12
-        };
-
-        let cy = rect.center().y;
-        let icon_x = rect.left() + pad_x + 8.0 * s;
-        nav_p.text(
-            pos2(icon_x, cy),
-            Align2::CENTER_CENTER,
-            tab.icon(),
-            w::font(16.0 * s * item_scale),
-            ink,
-        );
-
-        let text_x = rect.left() + pad_x + 26.0 * s + (item_scale - 1.0) * 4.0 * s;
-        let text_w = (rect.right() - pad_x - text_x).max(1.0);
+        if active {
+            let accent = Rect::from_min_size(rect.min, vec2((2.0 * s).max(2.0), rect.height()));
+            nav_p.rect_filled(accent, CornerRadius::ZERO, SpPalette::BLUE_8);
+        }
+        let ink = if emphasized { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
         paint::line(
-            &nav_p,
-            pos2(text_x, cy),
-            Align2::LEFT_CENTER,
-            tab.label(),
-            if emphasized {
-                w::font_semibold(SpTypography::FIELD_LABEL * s * item_scale)
-            } else {
-                w::font(SpTypography::FIELD_LABEL * s * item_scale)
-            },
-            ink,
-            text_w,
+            &nav_p, pos2(rect.left() + pad_x, rect.center().y), Align2::LEFT_CENTER,
+            tab.label(), w::font(SpTypography::FIELD_LABEL * s), ink,
+            (rect.width() - 2.0 * pad_x).max(1.0),
         );
 
         if !locked_tab && (hit.activated || (hit.focused && !focus.by_pointer && active_tab != tab)) {
@@ -1117,6 +1065,54 @@ fn paint_properties_left_rail(
     }
 
     chosen
+}
+
+fn property_field_background(ui: &Ui, rect: Rect, clip: Rect, s: f32, fill: Color32) {
+    ui.painter().with_clip_rect(clip).rect_filled(
+        rect, primitives::corner_radius(2.0 * s), fill,
+    );
+}
+
+/// One real focus/click target for the existing Game Language selector.
+/// The inner selection well is decorative; the caller alone owns opening and applying language.
+fn paint_property_language(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, value: &str, s: f32,
+) -> bool {
+    let hit = focus.item(ui, id, rect, clip, Place::Page);
+    if let Some(response) = hit.response {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let clip = rect.intersect(clip);
+    let p = ui.painter().with_clip_rect(clip);
+    property_field_background(ui, rect, clip, s, if hit.focused { SpPalette::GREYNEUTRAL_8 } else { SpPalette::GREYNEUTRAL_6 });
+    let pad = (12.0 * s).min(rect.width() * 0.08);
+    let value_max = (rect.width() - 2.0 * pad).max(1.0);
+    let value_w = (rect.width() * 0.35).max((96.0 * s).min(value_max * 0.62)).min(value_max);
+    let center = pos2(rect.right() - pad - value_w * 0.5, rect.center().y);
+    let well = Rect::from_center_size(center, vec2(value_w, (40.0 * s).min(rect.height() - 2.0 * s)));
+    p.rect_filled(well, primitives::corner_radius(2.0 * s), Color32::from_rgb(0x41, 0x44, 0x4b));
+    if hit.focused {
+        focus.hide_ring();
+        p.rect_stroke(rect, primitives::corner_radius(2.0 * s), Stroke::new((1.5 * s).max(1.0), SpPalette::FOCUS_BG), egui::StrokeKind::Inside);
+    }
+    let font = w::font(SpTypography::FIELD_LABEL * s);
+    paint::line(
+        &p, pos2(rect.left() + pad, rect.center().y), Align2::LEFT_CENTER,
+        t!("Language"), font.clone(), SpPalette::FIELD_LABEL,
+        (well.left() - rect.left() - 2.0 * pad).max(1.0),
+    );
+    let inner = (16.0 * s).min(value_w * 0.13);
+    let glyph = (6.0 * s).min(value_w * 0.08);
+    let at = pos2(well.right() - inner - glyph, well.center().y);
+    p.add(egui::Shape::convex_polygon(vec![
+        at + vec2(-glyph, -glyph * 0.45), at + vec2(glyph, -glyph * 0.45),
+        at + vec2(0.0, glyph * 0.55),
+    ], SpPalette::FIELD_LABEL, Stroke::NONE));
+    paint::line(
+        &p, pos2(well.left() + inner, well.center().y), Align2::LEFT_CENTER,
+        value, font, SpPalette::FIELD_LABEL, (value_w - 2.0 * inner - 3.0 * glyph).max(1.0),
+    );
+    hit.activated
 }
 
 /// Strictly read-only Soundtrack Properties surface (ZERO Play/Install/Verify/Move/Compat/Controller/Uninstall).
@@ -1445,11 +1441,11 @@ pub(crate) fn draw_properties(
     let orig_view = f.view;
     let orig_pad = f.pad;
     let layout = compute_properties_layout(orig_view, s);
-    let content_pad = (orig_view.width() * SpMetrics::PAGE_GUTTER_VW).clamp(20.0 * s, 48.0 * s);
+    let content_pad = (orig_view.width() * SpMetrics::PAGE_GUTTER_VW)
+        .clamp(20.0 * s, 48.0 * s).min(layout.content_rect.width() * 0.15);
     let left = layout.content_rect.left() + content_pad;
     let width = (layout.content_rect.width() - 2.0 * content_pad)
-        .min(SpMetrics::CONTENT_MAX_WIDTH * s)
-        .max(160.0 * s);
+        .min(SpMetrics::CONTENT_MAX_WIDTH * s).max(1.0);
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let clip = ui.clip_rect().intersect(layout.content_rect);
 
@@ -1712,7 +1708,8 @@ pub(crate) fn draw_properties(
     f.view = layout.content_rect;
     f.pad = content_pad;
 
-    let mut y = top + 20.0 * s;
+    let general_page = active_tab == GamePropertiesTab::General;
+    let mut y = top + if general_page { 32.0 * s } else { 20.0 * s };
     paint::line(
         ui.painter(),
         pos2(left, y),
@@ -1723,10 +1720,12 @@ pub(crate) fn draw_properties(
         width,
     );
     y += 34.0 * s;
-    ui.painter().line_segment(
-        [pos2(left, y), pos2(left + width, y)],
-        Stroke::new(1.0, SpPalette::FIELD_SEPARATOR),
-    );
+    if !general_page {
+        ui.painter().line_segment(
+            [pos2(left, y), pos2(left + width, y)],
+            Stroke::new(1.0, SpPalette::FIELD_SEPARATOR),
+        );
+    }
     y += 14.0 * s;
 
     match active_tab {
@@ -1747,11 +1746,14 @@ pub(crate) fn draw_properties(
                 f.pad = orig_pad;
                 return (y - top).max(orig_view.height());
             }
+            let tile_h = (46.0 * s).max(paint::MIN_HIT_TARGET_PX);
+            let overlay_tile = Rect::from_min_size(pos2(left, y), vec2(width, tile_h));
+            property_field_background(ui, overlay_tile, clip, s, SpPalette::GREYNEUTRAL_6);
             if primitives::sp_row_toggle(
                 ui,
                 &mut bp.focus,
                 Id::unique(("bp-manage-overlay", id)),
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                overlay_tile,
                 clip,
                 t!("In-game overlay"),
                 None,
@@ -1764,7 +1766,7 @@ pub(crate) fn draw_properties(
                     lib.set_game_overlay(id, !snap.overlay_on)
                 });
             }
-            y += row_h;
+            y += tile_h + 6.0 * s;
 
             let target = if snap.language.is_empty() {
                 bp.manage.installed_language.as_deref()
@@ -1775,35 +1777,14 @@ pub(crate) fn draw_properties(
                 .map(game_language::label)
                 .unwrap_or_else(|| t!("Keep game language"))
                 .to_owned();
-            let lang_id = Id::unique(("bp-manage-language", id));
-            if primitives::sp_row_action(
-                ui,
-                &mut bp.focus,
-                lang_id,
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                clip,
-                t!("Language"),
-                None,
-                Some(&status),
-                false,
-                s,
-            )
-            .activated
-            {
+            let lang_h = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
+            if paint_property_language(
+                ui, &mut bp.focus, Id::unique(("bp-manage-language", id)),
+                Rect::from_min_size(pos2(left, y), vec2(width, lang_h)), clip, &status, s,
+            ) {
                 bp.open(Page::GameLanguage(id), f.now);
             }
-            y += row_h;
-
-            if let Some(inst_lang) = bp.manage.installed_language.as_deref() {
-                primitives::sp_row_info(
-                    ui.painter(),
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    t!("Installed"),
-                    game_language::label(inst_lang),
-                    s,
-                );
-                y += row_h;
-            }
+            y += lang_h;
 
             // Steam Cloud section.
             if secondary {
@@ -1820,10 +1801,10 @@ pub(crate) fn draw_properties(
                 .bottom()
                     + 12.0 * s;
             } else if let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
-                y += 14.0 * s;
-                let chdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-                primitives::sp_section_header(ui.painter(), chdr, t!("Steam Cloud"), s);
-                y = chdr.bottom() + 4.0 * s;
+                y += 28.0 * s;
+                paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("Steam Cloud"),
+                    w::font_semibold(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, width);
+                y += 28.0 * s;
 
                 let live = (!f.app.demo || crate::demo::mock_cloud_active())
                     && crate::offline_ui::cloud_live(&f.app.state);
@@ -1858,11 +1839,13 @@ pub(crate) fn draw_properties(
                 }
                 let report = f.app.state.cloud.get(&id).cloned();
                 let syncing = f.app.state.cloud_syncing.contains(&id);
+                let cloud_tile = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                property_field_background(ui, cloud_tile, clip, s, SpPalette::GREYNEUTRAL_6);
                 if primitives::sp_row_toggle(
                     ui,
                     &mut bp.focus,
                     Id::unique(("bp-manage-cloud-toggle", id)),
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    cloud_tile,
                     clip,
                     t!("Keep saves in sync with Steam Cloud"),
                     if cloud_on && !global_on {
@@ -2109,6 +2092,17 @@ pub(crate) fn draw_properties(
                         y += row_h;
                     }
                 }
+            }
+
+            if let Some(inst_lang) = bp.manage.installed_language.as_deref() {
+                primitives::sp_row_info(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    t!("Installed"),
+                    game_language::label(inst_lang),
+                    s,
+                );
+                y += row_h;
             }
 
             // Steam Family & ARM64 Local Collections.
@@ -3832,6 +3826,126 @@ mod tests {
     }
 
     #[test]
+    fn w15_gear_root_flat_rows_share_official_width_and_unfocusable_groups() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut model = sample_game_gear_model(false, true);
+        model.local_collections = vec![GearLocalCollectionRow {
+            group_key: 7, name: "Owned list".into(), count: 1, is_member: true,
+        }];
+        model.can_manage_local_collections = true;
+        model.can_manage_controller_defaults = true;
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1003.0));
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            assert_eq!(draw_gear_menu(&mut state, ui, view, 1.9, 1.0, 0.0, &model), (None, false));
+            let lookup = |key| ui.ctx().read_response(gear_row_id(model.app_id, GearMenuView::Root, key, 0)).unwrap().rect;
+            let favorite = lookup("favorite");
+            let developer = lookup("developer");
+            let properties = lookup("properties");
+            assert!((favorite.width() - 532.0).abs() < 1e-3);
+            assert!((favorite.height() - 91.2).abs() < 1e-3);
+            assert!((properties.top() - developer.bottom() - 3.8).abs() < 1e-3);
+            assert!((lookup("cancel").top() - properties.bottom() - 3.8).abs() < 1e-3);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+            if rect.fill == Color32::BLACK && (rect.rect.width() - 532.0).abs() < 1e-3
+                && (rect.rect.height() - 3.8).abs() < 1e-3)));
+    }
+
+    #[test]
+    fn w15_manage_extra_rows_scroll_without_displacing_the_first_child() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut model = sample_game_gear_model(false, true);
+        model.local_collections = vec![GearLocalCollectionRow {
+            group_key: 7, name: "Owned list".into(), count: 1, is_member: true,
+        }];
+        model.can_manage_local_collections = true;
+        model.can_manage_controller_defaults = true;
+        model.has_multiple_copies = true;
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1003.0));
+        let bounds = Rect::from_min_max(pos2(0.0, 76.0), view.max);
+        let list = super::super::modals::FlatContextList::new(bounds, 1.9);
+        let root = build_gear_menu_rows(&model, GearMenuView::Root);
+        let children = build_gear_menu_rows(&model, GearMenuView::Manage);
+        let i = root.iter().position(|r| r.key == "manage").unwrap();
+        let (parent, child) = gear_manage_side_layout(bounds, list, &root, i, &children).unwrap();
+        assert!((child.top() - (parent.top() + (i as f32 - 0.5) * list.row_h)).abs() < 1e-3);
+        assert!(child.height() < children.len() as f32 * list.row_h);
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        let root_focus = gear_row_id(model.app_id, GearMenuView::Root, "manage", i);
+        let tail = gear_row_id(model.app_id, GearMenuView::Manage, "back", children.len() - 1);
+        state.push_submenu(GearMenuView::Manage, root_focus);
+        let mut tail_whole = false;
+        for frame in 0..children.len() + 12 {
+            if frame > 0 && state.focus.current != Some(tail) { state.pending_dir = Some(Dir::Down); }
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), time: Some(frame as f64 / 60.0), ..Default::default()
+            }, |ui| {
+                assert_eq!(draw_gear_menu(&mut state, ui, view, 1.9, 1.0, 0.0, &model), (None, false));
+                assert!(!state.focus.exists(root_focus));
+                tail_whole = state.focus.current == Some(tail) && ui.ctx().read_response(tail)
+                    .is_some_and(|r| r.interact_rect.height() >= list.row_h - 1e-3);
+            });
+            out.textures_delta.clear();
+            if tail_whole { break; }
+        }
+        assert!(tail_whole, "D-pad must reveal the entire final Back target");
+        assert!(!state.handle_press(Press::B, 1.1));
+        assert_eq!(state.focus.current, Some(root_focus));
+    }
+
+    #[test]
+    fn w15_properties_rail_text_and_current_marker_do_not_depend_on_right_pane_focus() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1003.0));
+        let layout = compute_properties_layout(viewport, 1.9);
+        let mut focus = Focus::default();
+        let tabs = visible_property_tabs(false, false);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            focus.current = Some(Id::unique("right properties pane"));
+            focus.begin(ui, None, false);
+            assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::General, &tabs, false, 1.9), None);
+            let first = ui.ctx().read_response(GamePropertiesTab::General.id()).unwrap().rect;
+            assert!((first.top() - 174.8).abs() < 0.01);
+            assert!((first.height() - 79.8).abs() < 0.01);
+            assert!(!focus.exists(GamePropertiesTab::Dlc.id()) && !focus.exists(GamePropertiesTab::Workshop.id()));
+        });
+        out.textures_delta.clear();
+        let labels = collect_text_strings(&out.shapes);
+        assert!(labels.iter().any(|label| label == t!("General")));
+        assert!(labels.iter().all(|label| label != icons::GEAR));
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+            if rect.fill == SpPalette::BLUE_8 && rect.rect.left() == 0.0 && (rect.rect.height() - 79.8).abs() < 0.01)));
+    }
+
+    #[test]
+    fn w15_property_language_well_is_a_single_real_click_target() {
+        let ctx = egui::Context::default();
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let row = Rect::from_min_size(pos2(285.0, 220.0), vec2(880.0, 64.0));
+        let id = Id::unique(("bp-manage-language", 440_u32));
+        let at = pos2(row.right() - 35.0, row.center().y);
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: at, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let mut focus = Focus::default();
+        for (i, events) in [vec![], vec![egui::Event::PointerMoved(at), pointer(true)], vec![pointer(false)]].into_iter().enumerate() {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(i as f64 / 60.0), events, ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                assert_eq!(paint_property_language(ui, &mut focus, id, row, bounds, "English", 1.0), i == 2);
+                assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, row);
+            });
+            out.textures_delta.clear();
+            assert!(collect_text_strings(&out.shapes).iter().any(|label| label == "English"));
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.fill == Color32::from_rgb(0x41, 0x44, 0x4b) && (rect.rect.width() - 308.0).abs() < 1e-3)));
+        }
+    }
+
+    #[test]
     fn w14_manage_keeps_parent_visible_but_only_registers_child_on_wide_screen() {
         let ctx = egui::Context::default();
         paint::set_reduced_motion_ctx(&ctx, true);
@@ -3841,10 +3955,9 @@ mod tests {
         for (width, expect_side) in [(1280.0, true), (640.0, false)] {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 680.0));
             let bounds = Rect::from_min_max(pos2(0.0, chrome::header_height(screen, 1.0)), screen.max);
-            let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, 1.0);
             let parent = gear_manage_side_layout(
-                bounds, 360.0, row_h, 8.0, 1.0, root.len(), anchor,
-                build_gear_menu_rows(&model, GearMenuView::Manage).len(),
+                bounds, super::super::modals::FlatContextList::new(bounds, 1.0),
+                &root, anchor, &build_gear_menu_rows(&model, GearMenuView::Manage),
             );
             assert_eq!(parent.is_some(), expect_side);
             if let Some((p, c)) = parent {
@@ -4127,7 +4240,6 @@ mod tests {
         let mut ids = std::collections::HashSet::new();
         for (tab, expected) in GamePropertiesTab::ALL.iter().zip(expected_labels.iter()) {
             assert_eq!(tab.label(), *expected);
-            assert!(!tab.icon().is_empty());
             assert!(ids.insert(tab.id()), "duplicate tab focus ID for {tab:?}");
         }
     }

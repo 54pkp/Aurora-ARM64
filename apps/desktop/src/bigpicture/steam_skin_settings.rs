@@ -412,22 +412,27 @@ pub(super) struct SettingsToggleGeometry {
     pub track: Rect,
 }
 
-pub(super) fn settings_toggle_geometry(row: Rect, scale: f32) -> SettingsToggleGeometry {
+pub(super) fn settings_toggle_geometry(row: Rect, scale: f32, has_note: bool) -> SettingsToggleGeometry {
     if !rect_is_finite(row) || !row.is_positive() {
         return SettingsToggleGeometry { label: Rect::NOTHING, track: Rect::NOTHING };
     }
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let inset = settings_field_inset(row.width(), s);
-    let track_right = row.right() - inset;
-    let track_w = (SpMetrics::TOGGLE_WIDTH * s).min((row.width() - inset * 2.0) * 0.55);
+    let switch_inset = (16.0 * s).min(row.width() * 0.12);
+    let track_right = row.right() - switch_inset;
+    let track_w = (SpMetrics::TOGGLE_WIDTH * s).min((row.width() - inset - switch_inset) * 0.55);
     let track_h = (SpMetrics::TOGGLE_HEIGHT * s).min(row.height());
     let track_left = track_right - track_w;
     let label_left = row.left() + inset;
     let gap = (12.0 * s).min((track_left - label_left) * 0.5);
     let label_right = track_left - gap;
+    let center_offset = (row.height() - track_h) * 0.5;
+    // In reference fields with descriptions the switch aligns to the first
+    // line; wrapping the second line must not move it down the resulting row.
+    let offset = if has_note { (SETTINGS_FIELD_PAD * s).min(center_offset) } else { center_offset };
     SettingsToggleGeometry {
         label: Rect::from_min_max(pos2(label_left, row.top()), pos2(label_right, row.bottom())),
-        track: Rect::from_min_size(pos2(track_left, row.center().y - track_h * 0.5), vec2(track_w, track_h)),
+        track: Rect::from_min_size(pos2(track_left, row.top() + offset), vec2(track_w, track_h)),
     }
 }
 
@@ -623,7 +628,7 @@ mod tests {
         for scale in [0.65_f32, 1.0, 1.3, 1.5, 2.0] {
             for logical_width in [12.0, 48.0, 80.0, 120.0, 600.0] {
                 let row = Rect::from_min_size(pos2(22.0, 42.0), vec2(logical_width * scale, 56.0 * scale));
-                let g = settings_toggle_geometry(row, scale);
+                let g = settings_toggle_geometry(row, scale, true);
                 assert!(row.expand(0.001).contains(g.track.min) && row.expand(0.001).contains(g.track.max));
                 assert!(g.label.left() >= row.left() && g.label.right() > g.label.left());
                 assert!(g.label.right() <= g.track.left());
@@ -641,7 +646,7 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 360.0));
         let row = Rect::from_min_size(pos2(40.0, 30.0), vec2(100.0, 70.0));
-        let g = settings_toggle_geometry(row, 1.5);
+        let g = settings_toggle_geometry(row, 1.5, true);
         let off_track = g.track.translate(vec2(0.0, 80.0));
         let label = "Only enabled input language remains on";
         let note = "Can't disable the last input language";
@@ -849,8 +854,8 @@ mod tests {
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1024.0, 720.0));
         let row = Rect::from_min_size(pos2(30.0, 40.0), vec2(600.0, 122.0));
         let scale = 1.9;
-        let toggle = settings_toggle_geometry(row, scale);
-        assert!((row.right() - toggle.track.right() - 22.8).abs() < 0.001);
+        let toggle = settings_toggle_geometry(row, scale, true);
+        assert!((row.right() - toggle.track.right() - 30.4).abs() < 0.001);
         assert!((toggle.track.width() - 72.2).abs() < 0.001);
         assert!((toggle.track.height() - 41.8).abs() < 0.001);
         assert!(toggle.label.right() < toggle.track.left() - 1.0);
@@ -870,6 +875,25 @@ mod tests {
             egui::Shape::Circle(c) => Some(c), _ => None,
         }).expect("locked toggle still has a visible thumb");
         assert!(thumb.center.x > toggle.track.center().x);
+    }
+
+    #[test]
+    fn w15_described_toggle_matches_accessibility_reference_first_line_anchor() {
+        let row = Rect::from_min_max(pos2(510.0, 382.0), pos2(1867.0, 503.0));
+        let g = settings_toggle_geometry(row, 1.9, true);
+        assert!((g.track.left() - 1764.4).abs() < 0.01);
+        assert!((g.track.right() - 1836.6).abs() < 0.01);
+        assert!((g.track.top() - 404.8).abs() < 0.01);
+        assert!((g.track.height() - 41.8).abs() < 0.01);
+        let taller = Rect::from_min_max(row.min, pos2(row.right(), row.bottom() + 50.0));
+        assert_eq!(g.track, settings_toggle_geometry(taller, 1.9, true).track);
+        assert_eq!(settings_toggle_geometry(row, 1.9, false).track.center().y, row.center().y);
+        for (width, height, scale) in [(12.0, 10.0, 0.65), (48.0, 22.0, 1.5), (120.0, 48.0, 2.0)] {
+            let small = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));
+            let t = settings_toggle_geometry(small, scale, true);
+            assert!(small.contains(t.track.min) && small.contains(t.track.max));
+            assert!(t.label.right() < t.track.left());
+        }
     }
 
     #[test]

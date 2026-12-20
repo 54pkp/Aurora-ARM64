@@ -24,6 +24,8 @@ use super::primitives::{corner_radius, rect_is_finite, sanitize_scale};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SteamGlyph {
     Steam,
+    /// Xbox guide mark for the measured Odin launcher footer; mappings are unchanged.
+    XboxGuide,
     QuickAccess,
     Menu,
     View,
@@ -50,6 +52,8 @@ pub(crate) enum SteamGlyph {
 pub(crate) enum GlyphStyle {
     /// Standard `.BasicFooter` badge: `#ffffff` silhouette with `#0e141b` ink/vectors.
     FooterLight,
+    /// Colored face badges on the uncovered Odin launcher, not overlay/OSK glyphs.
+    OdinFooterLight,
     /// Active press flash (`bp.flash` within `0.3s`): `#1a9fff` fill with `#0e141b` ink.
     PressedFlash,
     /// Subtle flanking shoulder badge beside tab bars (`LB`/`RB`, `mod 62645`):
@@ -61,7 +65,8 @@ impl GlyphStyle {
     #[inline]
     const fn colors(self) -> (Color32, Color32) {
         match self {
-            Self::FooterLight => (SpPalette::HIGH_EMPHASIS, SpPalette::FOCUS_INK),
+            Self::FooterLight | Self::OdinFooterLight =>
+                (SpPalette::HIGH_EMPHASIS, SpPalette::FOCUS_INK),
             Self::PressedFlash => (SpPalette::BLUE_8, SpPalette::FOCUS_INK),
             Self::TabFlank => (SpPalette::SURFACE_TRANSLUCENT_15, SpPalette::FIELD_LABEL),
         }
@@ -244,6 +249,7 @@ pub(crate) fn measure_glyph(
             let font = w::font_bold((height * 0.42).max(6.0));
             (text_width(p, label, font) + height * 0.72).max(height * 1.65)
         }
+        SteamGlyph::XboxGuide => height,
         SteamGlyph::QuickAccess => height * 1.45,
         SteamGlyph::Menu | SteamGlyph::View => height * 1.35,
         SteamGlyph::FaceConfirm
@@ -403,13 +409,35 @@ pub(crate) fn paint_glyph(
     let h = rect.height();
     let w = rect.width();
     let c = rect.center();
-    let (fill, ink) = style.colors();
+    let (mut fill, ink) = style.colors();
+    if style == GlyphStyle::OdinFooterLight && family == GlyphFamily::Xbox {
+        fill = match glyph {
+            SteamGlyph::FaceConfirm => SpPalette::PLAY_GREEN,
+            SteamGlyph::FaceBack => SpPalette::DANGER,
+            SteamGlyph::FaceX => SpPalette::BLUE_9,
+            SteamGlyph::FaceY => SpPalette::AMBER,
+            _ => fill,
+        };
+    }
 
     match glyph {
         SteamGlyph::Steam => {
             p.rect_filled(rect, corner_radius(h * 0.5), fill);
             let font = w::font_bold((h * 0.42).max(6.0));
             draw_centered_text(p, c, steam_pill_label(family), font, ink);
+        }
+        SteamGlyph::XboxGuide => {
+            let r = h.min(w) * 0.5;
+            p.circle_filled(c, r, fill);
+            // An X across the circular guide badge, made from geometry instead of a font.
+            let q = |x, y| c + vec2(r * x, r * y);
+            let stroke = Stroke::new((r * 0.16).clamp(1.0, 3.5), ink);
+            for sign in [-1.0, 1.0] {
+                p.add(Shape::line(vec![
+                    q(-0.77 * sign, -0.61), q(-0.48 * sign, -0.44),
+                    q(-0.18 * sign, -0.12), q(0.22 * sign, 0.37), q(0.47 * sign, 0.84),
+                ], stroke));
+            }
         }
         SteamGlyph::QuickAccess => {
             p.rect_filled(rect, corner_radius(h * 0.5), fill);
@@ -550,8 +578,19 @@ pub(crate) fn measure_prompt_item(
     family: GlyphFamily,
     scale: f32,
 ) -> f32 {
+    measure_prompt_item_inset(p, glyph, label, family, scale, 8.0)
+}
+
+pub(super) fn measure_prompt_item_inset(
+    p: &Painter,
+    glyph: SteamGlyph,
+    label: &str,
+    family: GlyphFamily,
+    scale: f32,
+    inset: f32,
+) -> f32 {
     let s = sanitize_scale(scale);
-    let pad_x = 8.0 * s;
+    let pad_x = inset * s;
     let glyph_h = SpMetrics::FOOTER_GLYPH_HEIGHT * s;
     let glyph_w = measure_glyph(p, glyph, family, glyph_h, s);
     let label_w = layout_footer_label(p, label, s, SpPalette::HIGH_EMPHASIS)
@@ -575,11 +614,25 @@ pub(crate) fn paint_prompt_item(
     style: GlyphStyle,
     scale: f32,
 ) -> Rect {
+    paint_prompt_item_inset(p, pos, glyph, label, family, style, scale, 8.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_prompt_item_inset(
+    p: &Painter,
+    pos: Pos2,
+    glyph: SteamGlyph,
+    label: &str,
+    family: GlyphFamily,
+    style: GlyphStyle,
+    scale: f32,
+    inset: f32,
+) -> Rect {
     if !pos.x.is_finite() || !pos.y.is_finite() {
         return Rect::NOTHING;
     }
     let s = sanitize_scale(scale);
-    let pad_x = 8.0 * s;
+    let pad_x = inset * s;
     let pad_y = 5.0 * s;
     let gap = 8.0 * s;
     let glyph_h = SpMetrics::FOOTER_GLYPH_HEIGHT * s;

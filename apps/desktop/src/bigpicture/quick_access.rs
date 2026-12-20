@@ -4433,6 +4433,58 @@ fn steam_qam_old_close_area_is_inert_and_scrim_still_dismisses() {
 
 #[cfg(test)]
 #[test]
+fn w15_qam_real_rail_click_uses_widened_panel_not_the_scrim() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let s = 1.495;
+    let qam = rail::compute_qam_layout(screen, s, 1.0, true);
+    let ctx = egui::Context::default();
+    let mut focus = Focus::default();
+    let current = SteamRailTab::Settings;
+    let wanted = SteamRailTab::Friends;
+    focus.current = Some(current.tab_id());
+    let ids: Vec<_> = STEAM_RAIL_TABS.iter().map(|tab| tab.tab_id()).collect();
+    let pal = SteamSkinPalette::steam_deck_dark();
+    let row_y = rail::compute_qam_rail_slots(
+        qam.rail_rect, STEAM_RAIL_TABS, s, steam_rail_docks_last(STEAM_RAIL_TABS),
+    ).into_iter().find(|slot| slot.tab == wanted).unwrap().rect.center().y;
+    // x=1305 is a real rail slot after the correction, but was scrim before.
+    let rail_point = pos2(1305.0, row_y);
+    let out_point = pos2(1230.0, row_y);
+    let mut frame = |time, events| {
+        let mut result = (false, None);
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, time: Some(time), events,
+            ..Default::default()
+        }, |ui| {
+            let outside = draw_steam_qam_panel(ui, qam, &pal, s, 1.0);
+            let mut clip = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
+            rail::begin_focus(&clip, &mut focus, rail::RailInput {
+                visible_tabs: &ids, active_tab: current.tab_id(), decky_subpage: false,
+                dir: None, pressed: false, active: true,
+            });
+            let clicked = draw_steam_header_and_rail(
+                STEAM_RAIL_TABS, current, &mut focus, &mut clip, s, qam.content_pane,
+                qam.header_rect, qam.rail_rect, true, &pal, (0, 0),
+            );
+            focus.end(&[current.tab_id()], current.tab_id());
+            result = (outside, clicked);
+        });
+        output.textures_delta.clear();
+        result
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    frame(1.0, vec![egui::Event::PointerMoved(rail_point)]);
+    assert_eq!(frame(1.02, vec![button(rail_point, true)]), (false, None));
+    assert_eq!(frame(1.04, vec![button(rail_point, false)]), (false, Some(wanted)));
+    frame(1.06, vec![egui::Event::PointerMoved(out_point)]);
+    assert_eq!(frame(1.08, vec![button(out_point, true)]), (false, None));
+    assert_eq!(frame(1.10, vec![button(out_point, false)]), (true, None));
+}
+
+#[cfg(test)]
+#[test]
 fn m4_second_slice_aurora_default_retains_legacy_footer_spacing() {
     assert_eq!(default_qam_footer(600.0, 1.0), 16.0);
     assert_eq!(default_qam_footer(900.0, 1.5), 24.0);
