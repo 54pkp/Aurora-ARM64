@@ -3319,11 +3319,17 @@ impl BigPicture {
         }
         if let Some(mut gear) = self.game_gear_menu.take() {
             let gear_model = screens::build_gear_menu_model(self, &mut f, gear.app_id);
+            let detail_launcher_gear = self.is_steam_skin()
+                && matches!(self.page(), Page::Game(id) if id == gear.app_id)
+                && !self.in_game() && !gear_model.is_soundtrack;
+            let gear_scale = steam_ui::game_menus::launcher_detail_panel_scale(
+                drawer_screen, s, ui.ctx().pixels_per_point(), detail_launcher_gear,
+            );
             let (action, close) = steam_ui::game_menus::draw_gear_menu(
                 &mut gear,
                 ui,
                 drawer_screen,
-                s,
+                gear_scale,
                 now,
                 0.0,
                 &gear_model,
@@ -3694,10 +3700,10 @@ impl BigPicture {
             if let Page::GameManage(id) = self.page()
                 && !crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, id)
                 && h.is_finite() && h > 0.0
-                && !ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
+                && let Some(rail_scale) = steam_ui::game_menus::properties_header_panel_scale(self, ui, f.view, f.s)
             {
                 let band = Rect::from_min_size(screen.min, vec2(screen.width(), h.min(screen.height())));
-                steam_ui::game_menus::paint_properties_header_backdrop(ui.painter(), band, f.s);
+                steam_ui::game_menus::paint_properties_header_backdrop(ui.painter(), band, rail_scale);
                 self.set_header_bg_opacity(0.0);
             }
             steam_ui::chrome::draw_top_bar(self, ui, f, screen);

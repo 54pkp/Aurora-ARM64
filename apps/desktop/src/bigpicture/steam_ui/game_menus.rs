@@ -884,6 +884,47 @@ pub(crate) fn draw_gear_menu(
     (emitted_action, close_menu)
 }
 
+/// The Odin detail reference uses the same 1.9-size geometry for both
+/// the app-specific list and its Properties rail. Calibrate the local
+/// presentation only, never the app's scale or a confirmation's metrics.
+fn detail_panel_reference_scale(view: Rect, scale: f32, ppp: f32, on_verified_launcher: bool) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    if on_verified_launcher && primitives::rect_is_finite(view) && ppp.is_finite() && ppp > 0.0
+        && view.width() * ppp >= 960.0 && view.height() * ppp >= 450.0
+        && view.width() >= 760.0 * s && view.height() >= 330.0 * s
+    {
+        primitives::sanitize_scale(s * (19.0 / 18.0))
+    } else {
+        s
+    }
+}
+
+pub(crate) fn launcher_detail_panel_scale(
+    view: Rect, scale: f32, ppp: f32, on_launcher: bool,
+) -> f32 {
+    detail_panel_reference_scale(view, scale, ppp, on_launcher && chrome::verified_odin_chrome_session())
+}
+
+fn properties_header_allows_substrate(verified_odin: bool, inherited: bool, interface: Option<bool>) -> bool {
+    if verified_odin { interface == Some(false) } else { !inherited }
+}
+
+/// In the Odin launcher, use exactly the ordinary/uncovered/true-interface
+/// predicate used by top chrome. A covered route cannot expose the rail
+/// through a safety modal, and the FPS palette is not an interface preference.
+pub(crate) fn properties_header_panel_scale(
+    bp: &mut BigPicture, ui: &Ui, view: Rect, s: f32,
+) -> Option<f32> {
+    let verified_odin = chrome::verified_odin_chrome_session();
+    let inherited = if verified_odin { false } else {
+        ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
+    };
+    let interface = chrome::launcher_detail_high_contrast(bp, ui, verified_odin);
+    properties_header_allows_substrate(verified_odin, inherited, interface).then(|| {
+        detail_panel_reference_scale(view, s, ui.ctx().pixels_per_point(), verified_odin && !bp.in_game())
+    })
+}
+
 /// Pure 2-column geometry for the Game Properties Multi-Tab Modal (`PagedSettingsDialog`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PropertiesModalLayout {
@@ -1556,7 +1597,10 @@ pub(crate) fn draw_properties(
     // 3. Adjoining Properties panes with the pinned left rail.
     let orig_view = f.view;
     let orig_pad = f.pad;
-    let layout = compute_properties_layout(orig_view, s);
+    let props_rail_scale = launcher_detail_panel_scale(
+        orig_view, s, ui.ctx().pixels_per_point(), !bp.in_game(),
+    );
+    let layout = compute_properties_layout(orig_view, props_rail_scale);
     let content_pad = (orig_view.width() * SpMetrics::PAGE_GUTTER_VW)
         .clamp(20.0 * s, 48.0 * s).min(layout.content_rect.width() * 0.15);
     let left = layout.content_rect.left() + content_pad;
@@ -1797,7 +1841,7 @@ pub(crate) fn draw_properties(
         bp.manage.property_tab,
         &tabs,
         has_inline_confirm || bp.manage.launch.is_some(),
-        s,
+        props_rail_scale,
     ) {
         bp.manage.property_tab = selected_tab;
         ui.ctx().request_repaint();
@@ -4298,6 +4342,91 @@ mod tests {
             assert!(collect_text_strings(&out.shapes).iter().any(|label| label == "English"));
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
                 if rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d) && (rect.rect.width() - 308.0).abs() < 1e-3)));
+        }
+    }
+
+    #[test]
+    fn w26_odin_properties_draws_real_interface_backdrop_and_one_calibrated_seam() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let header = Rect::from_min_max(screen.min, pos2(view.right(), view.top()));
+        assert!((detail_panel_reference_scale(view, 1.8, 1.0, true) - 1.9).abs() < 0.001);
+        assert_eq!(detail_panel_reference_scale(view, 1.8, 1.0, false), 1.8);
+        assert_eq!(detail_panel_reference_scale(view, 1.8, f32::NAN, true), 1.8);
+        assert_eq!(detail_panel_reference_scale(Rect::from_min_size(Pos2::ZERO, vec2(650.0, 460.0)), 1.0, 1.0, true), 1.0);
+        assert_eq!(detail_panel_reference_scale(view, 3.3, 1.0, true), primitives::sanitize_scale(3.3));
+        let hidpi = Rect::from_min_size(pos2(0.0, 36.0), vec2(960.0, 468.0));
+        let hidpi_s = detail_panel_reference_scale(hidpi, 0.9, 2.0, true);
+        assert!((compute_properties_layout(hidpi, hidpi_s).nav_rect.width() * 2.0 - 456.0).abs() < 0.001);
+
+        for (i, (verified, inherited, interface, draw)) in [
+            (true, true, Some(false), true), // FPS tint alone is not accessibility mode.
+            (true, false, Some(true), false),
+            (true, false, None, false), // Actual route is covered.
+            (false, true, None, false),
+            (false, false, None, true),
+        ].into_iter().enumerate() {
+            let scale = detail_panel_reference_scale(view, 1.8, 1.0, verified);
+            let layout = compute_properties_layout(view, scale);
+            let seam = if verified { 456.0 } else { 432.0 };
+            assert!((layout.nav_rect.right() - seam).abs() <= 0.001);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0 + i as f64),
+                ..Default::default() }, |ui| {
+                if properties_header_allows_substrate(verified, inherited, interface) {
+                    paint_properties_header_backdrop(ui.painter(), header, scale);
+                }
+            });
+            out.textures_delta.clear();
+            let backdrops = out.shapes.iter().filter(|item| matches!(&item.shape, egui::Shape::Rect(r)
+                if r.fill == SpPalette::PROPERTIES_NAV_BG && (r.rect.right() - layout.nav_rect.right()).abs() < 0.001
+                    && r.rect.bottom() == view.top())).count();
+            assert_eq!(backdrops, usize::from(draw));
+        }
+    }
+
+    #[test]
+    fn w26_odin_manage_aperture_copies_reference_width_without_new_actions() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
+        let s = detail_panel_reference_scale(screen, 1.8, 1.0, true);
+        let header = chrome::header_height(screen, s);
+        let bounds = Rect::from_min_max(pos2(0.0, header), screen.max);
+        let list = super::super::modals::FlatContextList::new(bounds, s);
+        let model = sample_game_gear_model(false, true);
+        let root = build_gear_menu_rows(&model, GearMenuView::Root);
+        let rows = build_gear_menu_rows(&model, GearMenuView::Manage);
+        let anchor = root.iter().position(|r| r.key == "manage").unwrap();
+        let anchor_id = gear_row_id(model.app_id, GearMenuView::Root, "manage", anchor);
+        let (parent, child) = gear_manage_side_layout(bounds, list, &root, anchor, &rows).unwrap();
+        assert_eq!(parent.right(), child.left());
+        assert!((child.width() - 532.0).abs() < 0.001);
+        assert!((list.row_h - 91.2).abs() < 0.001);
+        assert_eq!(rows[..3].iter().map(|r| r.key).collect::<Vec<_>>(), vec!["hide", "private", "uninstall"]);
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        state.push_submenu(GearMenuView::Manage, anchor_id);
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert_eq!(draw_gear_menu(&mut state, ui, screen, s, 1.0, 0.0, &model), (None, false));
+            assert!(ui.ctx().read_response(anchor_id).is_none(), "parent remains presentation-only");
+            for k in ["hide", "private", "uninstall"] {
+                let id = gear_row_id(model.app_id, GearMenuView::Manage, k, 0);
+                assert!(ui.ctx().read_response(id).is_some_and(|r|
+                    r.interact_rect.height() >= list.row_h - 0.001 && child.expand(0.001).contains_rect(r.interact_rect)));
+            }
+        });
+        frame.textures_delta.clear();
+        assert_eq!(state.focus.current, Some(gear_row_id(model.app_id, GearMenuView::Manage, "hide", 0)));
+        assert!(!state.handle_press(Press::B, 1.1));
+        assert_eq!(state.view, GearMenuView::Root);
+        // Verify an already-restricted real action set remains restricted.
+        let mut restricted = model.clone();
+        restricted.can_manage_controller_defaults = false;
+        restricted.local_collections.clear();
+        restricted.installed = false;
+        for (v, key) in [(GearMenuView::Root, "developer"), (GearMenuView::Root, "remove_collections"),
+            (GearMenuView::Manage, "uninstall")] {
+            assert!(!build_gear_menu_rows(&restricted, v).iter().any(|row| row.key == key));
         }
     }
 

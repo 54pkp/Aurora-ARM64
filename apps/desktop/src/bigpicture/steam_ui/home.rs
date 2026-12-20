@@ -867,6 +867,53 @@ fn paint_odin_home_friend_silhouettes(p: &Painter, slot: Rect, color: Color32) {
     person(0.263, 0.270, 0.527, 0.900, 0.238);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HomeTabRowStyle {
+    Legacy,
+    Resting,
+    RestingSimplifiedChinese,
+}
+
+impl HomeTabRowStyle {
+    fn for_home(resting: bool, simplified_chinese: bool) -> Self {
+        if !resting {
+            Self::Legacy
+        } else if simplified_chinese {
+            Self::RestingSimplifiedChinese
+        } else {
+            Self::Resting
+        }
+    }
+}
+
+fn odin_home_native_zh_label(
+    p: &Painter,
+    label: &egui::Galley,
+    allow_native: bool,
+    font_size: f32,
+    scale: f32,
+) -> Option<std::sync::Arc<egui::Galley>> {
+    if !allow_native {
+        return None;
+    }
+    let font = egui::FontId::new(font_size, ui::theme::odin_home_zh_label_family());
+    let covered = p.fonts_mut(|f| {
+        f.definitions().families.contains_key(&font.family) && f.has_glyphs(&font, &label.job.text)
+    });
+    if !covered {
+        return None;
+    }
+    let candidate = p.layout_no_wrap(label.job.text.clone(), font, Color32::PLACEHOLDER);
+    let size = candidate.size();
+    let ink = candidate.mesh_bounds.translate(-size * 0.5);
+    let limit = Rect::from_center_size(Pos2::ZERO, label.size() + vec2(2.0 * scale, 4.0 * scale));
+    // Compose the measured label once with a real heavier face. Keep the
+    // original advance, tab hit and adjoining icons, or retain the old label
+    // entirely if the native metrics would spill into them.
+    (candidate.rows.len() == 1 && limit.contains_rect(ink) && size.x <= limit.width())
+        .then_some(candidate)
+}
+
 // Odin's normal populated Home has a quiet three-item legend. Stick to the
 // existing tab IDs, focus host and actions; the lower footer still advertises
 // shoulder switching when it applies.
@@ -880,7 +927,7 @@ fn draw_odin_home_tab_row(
     active: usize,
     family: GlyphFamily,
     scale: f32,
-    resting_badge: bool,
+    style: HomeTabRowStyle,
 ) -> Option<usize> {
     if !primitives::rect_is_finite(row) || tabs.is_empty() {
         return None;
@@ -950,8 +997,17 @@ fn draw_odin_home_tab_row(
             Color32::from_rgb(173, 181, 185)
         };
         let label_w = run.label.size().x;
-        let label_pos = Align2::LEFT_CENTER.anchor_size(pos2(x, cy), run.label.size()).min;
-        p.galley(label_pos, run.label, ink);
+        let native = odin_home_native_zh_label(
+            p, &run.label, style == HomeTabRowStyle::RestingSimplifiedChinese && !hit.focused,
+            label_font.size, s,
+        );
+        if let Some(native) = native {
+            let pos = Align2::CENTER_CENTER.anchor_size(pos2(x + label_w * 0.5, cy), native.size()).min;
+            p.galley(pos, native, ink);
+        } else {
+            let pos = Align2::LEFT_CENTER.anchor_size(pos2(x, cy), run.label.size()).min;
+            p.galley(pos, run.label, ink);
+        }
         let mut right = x + label_w;
         if tab.unread_dot {
             right += addon_gap;
@@ -964,7 +1020,7 @@ fn draw_odin_home_tab_row(
             let badge = Rect::from_min_size(
                 pos2(right + addon_gap, cy - badge_h * 0.5), vec2(run.badge_w, badge_h),
             );
-            let reference = resting_badge && !hit.focused;
+            let reference = style != HomeTabRowStyle::Legacy && !hit.focused;
             // Match the official idle icon's neutral ink. The real numeric
             // count stays a little lighter for 4.62:1 contrast on the pill.
             let badge_ink = if reference {
@@ -1027,10 +1083,13 @@ fn draw_lower_tabs(
     // the old legend art on scroll, UI coverage and non-reference states.
     let resting_badge =
         ui.is_enabled() && !show_recents_heading(odin_tabs, model.installed_ready, view.top() - top);
+    let row_style = HomeTabRowStyle::for_home(
+        resting_badge, i18n::language() == i18n::Lang::SimplifiedChinese,
+    );
     let activated = if odin_tabs {
         draw_odin_home_tab_row(
             ui, &mut bp.focus, tab_bar_rect, clip, &tab_items, model.active_tab.index(),
-            input.glyph_family, s, resting_badge,
+            input.glyph_family, s, row_style,
         )
     } else {
         primitives::sp_tab_bar(
@@ -3082,7 +3141,7 @@ mod tests {
             |ui| {
                 focus.begin(ui, None, false);
                 assert_eq!(draw_odin_home_tab_row(
-                    ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5, false,
+                    ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5, HomeTabRowStyle::Legacy,
                 ), None);
             },
         );
@@ -3122,7 +3181,9 @@ mod tests {
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
                 focus.begin(ui, None, false);
-                draw_odin_home_tab_row(ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5, true);
+                draw_odin_home_tab_row(
+                    ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5, HomeTabRowStyle::Resting,
+                );
             },
         );
         out.textures_delta.clear();
@@ -3164,7 +3225,8 @@ mod tests {
                     focus.begin(ui, None, focused);
                     assert_eq!(
                         draw_odin_home_tab_row(
-                            ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5, resting,
+                            ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5,
+                            HomeTabRowStyle::for_home(resting, false),
                         ),
                         focused.then_some(HomeTab::Friends.index()),
                     );
@@ -3283,6 +3345,68 @@ mod tests {
             assert_eq!(glyph, if expect_figure { 2 } else { 0 },
                 "odin={odin}, scroll={scroll}, enabled={enabled}, ready={ready}, populated={populated}, count={count}");
             assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == "32")), count > 0);
+        }
+    }
+
+    #[test]
+    fn w26_odin_home_native_zh_tab_label_preserves_hit_rows_active_focus_and_fallback() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let row = Rect::from_min_size(pos2(450.0, 918.0), vec2(1020.0, 66.0));
+        let tabs = [
+            SpTabItem { id: HomeTab::WhatsNew.id(), label: "News", count: None, unread_dot: true },
+            SpTabItem { id: HomeTab::Friends.id(), label: "Friends", count: Some(32), unread_dot: false },
+            SpTabItem { id: HomeTab::Recommended.id(), label: "Recommended", count: None, unread_dot: false },
+        ];
+        let family = ui::theme::odin_home_zh_label_family();
+        let render = |has_family: bool, style: HomeTabRowStyle, on_friends: bool| {
+            let ctx = egui::Context::default();
+            if has_family {
+                let mut fonts = egui::FontDefinitions::default();
+                // Portable fixture for paint routing: the production face
+                // loader separately certifies the specific native SC face.
+                let baseline = fonts.families[&egui::FontFamily::Proportional].clone();
+                fonts.families.insert(family.clone(), baseline);
+                ctx.set_fonts(fonts);
+            }
+            let mut focus = Focus::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    if on_friends {
+                        focus.current = Some(HomeTab::Friends.id());
+                    }
+                    focus.begin(ui, None, on_friends);
+                    assert_eq!(
+                        draw_odin_home_tab_row(
+                            ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5, style,
+                        ),
+                        on_friends.then_some(HomeTab::Friends.index()),
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            let hits: [Rect; 3] = std::array::from_fn(|i| ctx.read_response(tabs[i].id).unwrap().rect);
+            let picked = tabs.iter().map(|tab| {
+                flatten_clipped_shapes(&output.shapes).into_iter().find_map(|s| match s {
+                    Shape::Text(t) if t.galley.job.text == tab.label => {
+                        Some(t.galley.job.sections[0].format.font_id.family == family)
+                    }
+                    _ => None,
+                }).expect("exactly one original label")
+            }).collect::<Vec<_>>();
+            (hits, picked)
+        };
+        let (legacy, _) = render(false, HomeTabRowStyle::Legacy, false);
+        for (has_face, resting, chinese, focused, expected) in [
+            (true, true, true, false, [true, true, true]),
+            (true, true, true, true, [true, false, true]),
+            (true, false, true, false, [false, false, false]),
+            (true, true, false, false, [false, false, false]),
+            (false, true, true, false, [false, false, false]),
+        ] {
+            let (rects, native) = render(has_face, HomeTabRowStyle::for_home(resting, chinese), focused);
+            assert_eq!(rects, legacy);
+            assert_eq!(native, expected);
         }
     }
 

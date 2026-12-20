@@ -454,6 +454,78 @@ pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
+/// A private family for the three resting Odin Home labels, not a fallback
+/// for body text, overlays, other locales, or any of the standard weights.
+pub fn odin_home_zh_label_family() -> FontFamily {
+    FontFamily::Name("odin-home-zh-label".into())
+}
+
+#[cfg(any(all(target_os = "linux", target_arch = "aarch64"), test))]
+fn odin_home_zh_label_font(bytes: &'static [u8], lcd: bool) -> Option<egui::FontData> {
+    use skrifa::{MetadataProvider as _, Tag, string::StringId};
+    // A TTC may put JP first. Check the actual family rather than assuming
+    // that a fallback-list index or a filename denotes Simplified Chinese.
+    for (index, font) in (0..16).map_while(|i| skrifa::FontRef::from_index(bytes, i).ok().map(|f| (i, f))) {
+        let is_sc = [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME]
+            .into_iter()
+            .filter_map(|id| font.localized_strings(id).english_or_first())
+            .any(|name| matches!(name.to_string().as_str(), "Noto Sans CJK SC" | "Noto Sans SC"));
+        if !is_sc || font.outline_glyphs().format().is_none() {
+            continue;
+        }
+        let mut tweak = text_tweak();
+        if let Some(axis) = font.axes().get_by_tag(Tag::new(b"wght")) {
+            // The variable SC file can default to Thin, not Regular.
+            if !(axis.min_value()..=axis.max_value()).contains(&650.0) {
+                continue;
+            }
+            tweak.coords.push(b"wght", 650.0);
+        } else if !(600.0..=750.0).contains(&font.attributes().weight.value()) {
+            // Only a real semibold/bold static face, never a synthetic duplicate.
+            continue;
+        }
+        let mut data = egui::FontData::from_static(bytes).tweak(tweak).lcd(lcd);
+        data.index = index;
+        return Some(data);
+    }
+    None
+}
+
+#[cfg(any(all(target_os = "linux", target_arch = "aarch64"), test))]
+fn register_odin_home_zh_label(fonts: &mut egui::FontDefinitions, data: egui::FontData) {
+    let key = "odin-home-zh-native";
+    fonts.font_data.insert(key.into(), std::sync::Arc::new(data));
+    // No fallback in this private family: the Home painter checks full
+    // coverage and falls back to its original measured label when needed.
+    fonts.families.insert(odin_home_zh_label_family(), vec![key.into()]);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn discover_odin_home_zh_label(lcd: bool) -> Option<egui::FontData> {
+    if std::env::var_os("AURORA_ODIN_SESSION").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    linux_fonts::discover().iter().filter(|font| !font.is_emoji).find_map(|font| {
+        let file = font.path.file_name()?.to_str()?;
+        if !file.starts_with("NotoSansCJK") && !file.starts_with("NotoSansSC") {
+            return None;
+        }
+        // Packages with static collections normally provide a sibling Bold
+        // file. A variable font is reused from the existing mmap cache.
+        let sibling = match file {
+            "NotoSansCJK-Regular.ttc" => Some("NotoSansCJK-Bold.ttc"),
+            "NotoSansCJKsc-Regular.otf" => Some("NotoSansCJKsc-Bold.otf"),
+            "NotoSansSC-Regular.ttf" => Some("NotoSansSC-Bold.ttf"),
+            "NotoSansSC-Regular.otf" => Some("NotoSansSC-Bold.otf"),
+            _ => None,
+        };
+        sibling.and_then(|name| map_font(&font.path.with_file_name(name)))
+            .and_then(|bytes| odin_home_zh_label_font(bytes, lcd))
+            .or_else(|| map_font(&font.path).and_then(|bytes| odin_home_zh_label_font(bytes, lcd)))
+    })
+}
+
+
 // Heavy weight preset: body and medium text in Geist Bold, semibold and bold
 // in Geist ExtraBold. Balanced weight preset: Inter Regular/Medium/SemiBold/Bold.
 const GEIST_BOLD: &[u8] = include_bytes!("../assets/fonts/Geist-Bold.ttf");
@@ -2087,6 +2159,12 @@ pub fn install_fonts_for_theme(
     }
     mono.push("phosphor".into());
     mono.extend(fallbacks);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if custom_regular.is_none() && custom_bold.is_none()
+        && let Some(data) = discover_odin_home_zh_label(lcd)
+    {
+        register_odin_home_zh_label(&mut fonts, data);
+    }
     ctx.set_fonts(fonts);
     #[cfg(target_os = "linux")]
     if !bitmap_emoji_faces.is_empty() {
@@ -2109,6 +2187,17 @@ mod tests {
         metro.dark = false;
         assert_eq!(metro.link_color(), metro.accent_text());
         assert_ne!(metro.link_color(), Color32::WHITE);
+    }
+
+    #[test]
+    fn w26_odin_home_zh_private_font_does_not_change_standard_font_families() {
+        let mut fonts = egui::FontDefinitions::default();
+        let existing = fonts.families.clone();
+        assert!(odin_home_zh_label_font(b"not a font", false).is_none());
+        assert!(odin_home_zh_label_font(INTER_BOLD, false).is_none());
+        register_odin_home_zh_label(&mut fonts, egui::FontData::from_static(INTER_BOLD));
+        assert_eq!(fonts.families.remove(&odin_home_zh_label_family()).unwrap(), ["odin-home-zh-native"]);
+        assert_eq!(fonts.families, existing);
     }
 
     #[test]

@@ -1882,7 +1882,7 @@ fn qa_toggle(
         let rect = steam_qam_field_rect(rows, 48.0);
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
-        paint_steam_sp_toggle_row(rows.ui.painter(), rect, icon, label, on, hit.focused, rows.s, &palette);
+        paint_steam_sp_toggle_row(rows.ui.painter(), rect, item, icon, label, on, hit.focused, rows.s, &palette);
         (rect, hit.activated)
     } else {
         let rect = rows.next_rect(56.0);
@@ -2022,14 +2022,26 @@ fn toggle_row(
     let rect = steam_qam_field_rect(rows, 48.0);
     let clip = if rows.active { rows.clip } else { Rect::NOTHING };
     let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
-    paint_steam_sp_toggle_row(rows.ui.painter(), rect, icon, label, on, hit.focused, rows.s, palette);
+    paint_steam_sp_toggle_row(rows.ui.painter(), rect, id, icon, label, on, hit.focused, rows.s, palette);
     hit.activated
+}
+
+/// Native Odin QAM device switches are ~72×42 px at the wide 557px field
+/// instead of the 57×33 compact control. Keep small panes and non-device
+/// toggles on the shared size, and never use this scale for layout or input.
+fn steam_quick_toggle_pill_scale(item: Id, width: f32, s: f32) -> f32 {
+    if item != qa_id("system-airplane") && item != qa_id("night-mode") {
+        return s;
+    }
+    let wide = ((width / s - 300.0) / 72.0).clamp(0.0, 1.0);
+    s.max((s * (1.0 + wide * (4.0 / 15.0))).min(4.0))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_steam_sp_toggle_row(
     p: &egui::Painter,
     rect: Rect,
+    item: Id,
     icon: &str,
     label: &str,
     on: bool,
@@ -2039,8 +2051,10 @@ fn paint_steam_sp_toggle_row(
 ) {
     steam_skin_panels::paint_qam_field_surface(p, rect, focused, s);
     let pad = (16.0 * s).min(rect.width() * 0.16);
-    let inner = Rect::from_min_max(pos2(rect.left() + pad, rect.top()), pos2(rect.right() - pad, rect.bottom()));
-    let pill = primitives::toggle_track_rect(inner, s);
+    let pill_s = steam_quick_toggle_pill_scale(item, rect.width(), s);
+    let right_pad = (16.0 * pill_s).min(rect.width() * 0.16);
+    let inner = Rect::from_min_max(pos2(rect.left() + pad, rect.top()), pos2(rect.right() - right_pad, rect.bottom()));
+    let pill = primitives::toggle_track_rect(inner, pill_s);
     let before_pill = (pill.left() - inner.left()).max(0.0);
     let gap = (10.0 * s).min(before_pill * 0.20);
     let label_end = pill.left() - gap;
@@ -2062,7 +2076,7 @@ fn paint_steam_sp_toggle_row(
             w::font_semibold(16.0 * s), palette.text_primary, ink_clip.width(),
         );
     }
-    primitives::sp_toggle(p, pill, on, focused, if on { 1.0 } else { 0.0 }, s);
+    primitives::sp_toggle(p, pill, on, focused, if on { 1.0 } else { 0.0 }, pill_s);
 }
 
 #[test]
@@ -2074,7 +2088,7 @@ fn w13_qam_toggle_icons_reserve_space_without_pushing_text_into_the_switch() {
             let ctx = egui::Context::default();
             let rect = Rect::from_min_size(pos2(60.0, 45.0), vec2(width * scale, 48.0 * scale));
             let mut result = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                paint_steam_sp_toggle_row(ui.painter(), rect, icons::GLOBE, "Airplane mode active", true, focused, scale, &palette);
+                paint_steam_sp_toggle_row(ui.painter(), rect, qa_id("system-airplane"), icons::GLOBE, "Airplane mode active", true, focused, scale, &palette);
             });
             result.textures_delta.clear();
             let shapes: Vec<_> = result.shapes.iter().filter_map(|sh| match &sh.shape {
@@ -2087,6 +2101,64 @@ fn w13_qam_toggle_icons_reserve_space_without_pushing_text_into_the_switch() {
             assert!(clip.expand(0.001).contains_rect(Rect::from_min_size(txt.pos, txt.galley.size())));
             let pad = (16.0 * scale).min(rect.width() * 0.16);
             assert!(clip.right() < rect.right() - pad - 38.0 * scale);
+        }
+    }
+}
+
+#[test]
+fn w26_qam_device_switches_match_wide_ink_but_keep_compact_and_nondevice_geometry() {
+    use super::steam_skin::SpPalette;
+
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let s = 1.495;
+    for (key, device) in [
+        ("system-airplane", true),
+        ("night-mode", true),
+        ("mic-mute", false),
+        ("night-mode-schedule", false),
+    ] {
+        for (width, wide) in [(557.04, true), (300.0 * s, false), (122.0 * s, false)] {
+            let rect = Rect::from_min_size(pos2(1356.48, 720.0), vec2(width, 48.0 * s));
+            for on in [false, true] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| paint_steam_sp_toggle_row(
+                        ui.painter(), rect, qa_id(key), icons::GLOBE, "Actual device state",
+                        on, false, s, &palette,
+                    ),
+                );
+                out.textures_delta.clear();
+                let fill = if on { SpPalette::BLUE_8 } else { SpPalette::SURFACE_TRANSLUCENT_15 };
+                let track = out.shapes.iter().find_map(|d| match &d.shape {
+                    egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                    _ => None,
+                }).expect("the real switch track");
+                let thumb = out.shapes.iter().find_map(|d| match &d.shape {
+                    egui::Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG => Some(c),
+                    _ => None,
+                }).expect("the real switch thumb");
+                let expanded = device && wide;
+                if expanded {
+                    assert!((71.0..=73.0).contains(&track.width()));
+                    assert!((41.0..=43.0).contains(&track.height()));
+                    assert!((1881.5..=1884.5).contains(&track.right()));
+                } else {
+                    assert!((track.width() - 38.0 * s).abs() < 0.04);
+                    assert!((track.height() - 22.0 * s).abs() < 0.04);
+                }
+                let expected_x = if on { track.right() - thumb.radius } else { track.left() + thumb.radius };
+                assert!((thumb.center.x - expected_x).abs() < 0.03);
+                assert!(rect.contains_rect(track));
+                let (ink, clip) = out.shapes.iter().find_map(|d| match &d.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Actual device state" => Some((t,d.clip_rect)),
+                    _ => None,
+                }).expect("localized label is still present");
+                assert!(clip.right() < track.left());
+                assert!(clip.expand(0.1).contains_rect(Rect::from_min_size(ink.pos, ink.galley.size())));
+            }
         }
     }
 }

@@ -7931,6 +7931,33 @@ fn settings_dropdown_box(rect: Rect, s: f32, cols: SettingsDropdownColumns) -> R
     )
 }
 
+fn settings_compact_display_refresh(launcher_display: bool, listed_row: bool, key: &str) -> bool {
+    launcher_display && listed_row && key == "disp-refresh-rate"
+}
+
+/// The launcher reserves a compact first Display field after Brightness.
+/// Keep Aurora's real refresh selector and detail text in that footprint when
+/// they fit; wrapping still expands the card and its original hit target.
+fn settings_dropdown_note_gap(compact_refresh: bool, scale: f32) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    (if compact_refresh { 3.0 } else { 6.0 }) * s
+}
+
+fn settings_display_refresh_row_height(label_h: f32, note_h: Option<f32>, scale: f32) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    let content = label_h + note_h.map_or(0.0, |h| h + settings_dropdown_note_gap(true, s));
+    (content.max(32.0 * s) + 10.0 * s).max(49.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
+}
+
+fn settings_display_refresh_selector_box(row: Rect, s: f32, columns: SettingsDropdownColumns) -> Rect {
+    let outer = settings_dropdown_box(row, s, columns);
+    let height = (32.0 * primitives::sanitize_scale(s)).min(outer.height());
+    Rect::from_min_max(
+        pos2(outer.left(), outer.center().y - height * 0.5),
+        pos2(outer.right(), outer.center().y + height * 0.5),
+    )
+}
+
 #[derive(Clone, Copy)]
 struct SettingsDropdownLayout {
     columns: SettingsDropdownColumns,
@@ -9286,6 +9313,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
                 let dropdown = skin_row || position_row || theme_row || listed_row;
                 let launcher_theme_row = theme_row && steam_launcher;
+                let compact_refresh = settings_compact_display_refresh(
+                    steam_launcher && section == DISPLAY, listed_row, &key,
+                );
                 let label = if launcher_theme_row {
                     bi("Current Keyboard Theme", "当前键盘主题").to_owned()
                 } else {
@@ -9330,8 +9360,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 };
                 let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
                 let mut note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
-                let mut h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
-                if let Some(layout) = dropdown_layout {
+                let note_height = note_g.as_ref().map(|g| g.size().y);
+                let mut h = field_height(label_g.size().y, note_height.unwrap_or(0.0), note_height.is_some());
+                if compact_refresh {
+                    h = settings_display_refresh_row_height(label_g.size().y, note_height, s);
+                } else if let Some(layout) = dropdown_layout {
                     // Reserved padding/height must use the same ruler as the
                     // drawn selector; wrapping may need more than this floor.
                     h = h.max((steam_skin_settings::SETTINGS_SELECTOR_HEIGHT
@@ -9360,8 +9393,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 
                 if let Some(layout) = dropdown_layout {
                     let cols = layout.columns;
-                    paint_settings_dropdown_box(&q, settings_dropdown_box(shown, layout.paint_scale, cols),
-                        &value, hit.focused, layout.paint_scale);
+                    let selector = if compact_refresh {
+                        settings_display_refresh_selector_box(shown, layout.paint_scale, cols)
+                    } else {
+                        settings_dropdown_box(shown, layout.paint_scale, cols)
+                    };
+                    paint_settings_dropdown_box(&q, selector, &value, hit.focused, layout.paint_scale);
                     if let Some(preview) = settings_keyboard_theme_swatch_rect(shown, layout) {
                         let colors = super::steam_skin_osk::OskSkinColors::for_preset(bp.settings.osk_prefs.theme);
                         paint_settings_keyboard_theme_swatch(&q, preview, colors, layout.paint_scale);
@@ -9374,12 +9411,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     if label_rect.is_positive() {
                         // Even a single ellipsis/glyph may exceed an extremely narrow wrap budget.
                         let lp = q.with_clip_rect(label_rect.intersect(q.clip_rect()));
-                        let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
+                        let note_gap = settings_dropdown_note_gap(compact_refresh, s);
+                        let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| note_gap + g.size().y);
                         let label_y = shown.center().y - total_h * 0.5;
                         let label_h = label_g.size().y;
                         lp.galley(pos2(x, label_y), label_g, label_col);
                         if let Some(note) = note_g {
-                            lp.galley(pos2(x, label_y + label_h + 6.0 * s), note, note_col);
+                            lp.galley(pos2(x, label_y + label_h + note_gap), note, note_col);
                         }
                     }
                     let visible = r.intersect(row_clip).is_positive();
@@ -12120,6 +12158,57 @@ mod tests {
             assert_eq!(next.columns.selector_right, base.columns.selector_right);
             assert_eq!(next.columns.label_left, base.columns.label_left);
         }
+    }
+
+    #[test]
+    fn w26_display_refresh_places_the_real_color_card_back_near_o78() {
+        let s = 430.0 / 240.0;
+        assert!(settings_compact_display_refresh(true, true, "disp-refresh-rate"));
+        let height = settings_display_refresh_row_height(34.0, Some(25.0), s);
+        let row = Rect::from_min_size(pos2(510.0, 346.0), vec2(1357.0, height));
+        let columns = settings_dropdown_columns(row.width(), s, 160.0);
+        let legacy = settings_dropdown_box(row, s, columns);
+        let compact = settings_display_refresh_selector_box(row, s, columns);
+        assert!((height - 88.0).abs() < 0.5);
+        assert!((row.bottom() + steam_settings_card_gap(s) - 445.0).abs() < 0.6);
+        assert!((compact.height() - 57.3).abs() < 0.2);
+        assert!(compact.height() > 44.0 && row.contains_rect(compact));
+        assert_eq!((compact.left(), compact.right(), compact.center().y),
+                   (legacy.left(), legacy.right(), legacy.center().y));
+    }
+
+    #[test]
+    fn w26_display_refresh_preserves_real_caption_including_wrapped_support_text() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = 430.0 / 240.0;
+        let snippet = "出厂默认 · 120Hz 56 / 60Hz 2006";
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            let label = layout_wrapped(p, "刷新率目标", w::font(16.0 * s), Color32::WHITE, 960.0, 2);
+            let note = layout_wrapped(p, snippet, w::font(12.0 * s), Color32::GRAY, 960.0, 3);
+            let normal = settings_display_refresh_row_height(label.size().y, Some(note.size().y), s);
+            assert!((normal - 88.0).abs() < 0.5);
+            let wrap = layout_wrapped(p, snippet, w::font(12.0 * s), Color32::GRAY, 125.0, 3);
+            let narrow = settings_display_refresh_row_height(label.size().y, Some(wrap.size().y), s);
+            assert!(wrap.size().y > note.size().y && narrow > normal);
+            assert!(narrow >= label.size().y + wrap.size().y + settings_dropdown_note_gap(true, s));
+            assert_eq!(wrap.job.text, snippet);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w26_display_refresh_compaction_does_not_escape_the_single_launcher_selector() {
+        for (root, listed, key) in [
+            (false, true, "disp-refresh-rate"), (true, false, "disp-refresh-rate"),
+            (true, true, "disp-color-preset"), (false, true, "osk-theme"),
+        ] {
+            assert!(!settings_compact_display_refresh(root, listed, key));
+        }
+        assert_eq!(settings_dropdown_note_gap(false, 1.0), 6.0);
+        assert!(settings_display_refresh_row_height(10.0, None, 0.5) >= 44.0);
     }
 
     #[test]

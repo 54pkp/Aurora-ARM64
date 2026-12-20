@@ -189,6 +189,34 @@ fn draw_steam_status_row(
     p.galley(detail_pos, detail, detail_fg);
 }
 
+fn airplane_snapshot_unchanged(previous: &mut Option<bool>, current: Option<bool>) -> bool {
+    let shown = std::mem::replace(previous, current);
+    current.is_some() && shown == current
+}
+
+fn draw_airplane_mode(
+    rows: &mut DrawerRows<'_>,
+    step: Step,
+    current: Option<bool>,
+    same_readback: bool,
+    palette: &SteamSkinPalette,
+) -> Option<bool> {
+    let steam_skin = super::is_steam_skin(rows.ui.ctx());
+    if current.is_none() && steam_skin {
+        // On this skin, an unavailable radio readback isn't a known OFF.
+        // Keep the original focus destination without offering a write.
+        draw_steam_status_row(rows, "system-airplane", t!("Airplane mode"), t!("Unknown"), 1, palette);
+        return None;
+    }
+    qa_toggle(
+        rows, step, qa_id("system-airplane"), icons::GLOBE, t!("Airplane mode"),
+        current.unwrap_or(false),
+    )
+    // A press on an unknown or changed prior snapshot cannot decide for the
+    // current radio state. The visible row still consumes its own focus input.
+    .filter(|_| !steam_skin || same_readback)
+}
+
 // Quick Settings leads with the two real level controls when Steam does.
 // The ordinary skin keeps its established System-first order, and the
 // read-only/demo fallback must not move controls ahead of the availability gate.
@@ -210,6 +238,7 @@ pub(super) struct Panel {
     last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
     last_bluetooth: Option<(Option<bool>, bool)>,
+    last_airplane: Option<bool>,
     last_brightness: Option<u8>,
     last_light: Option<Backlight>,
     airplane_ssh_blocked: bool,
@@ -222,6 +251,7 @@ impl Panel {
         self.cancel();
         self.reset_app_volume();
         self.settle = true;
+        self.last_airplane = None;
     }
 
     pub(super) fn focus(&mut self, focused: bool) {
@@ -499,14 +529,8 @@ impl Panel {
             self.airplane_ssh_blocked = false;
         }
         let airplane_current = sys.airplane_mode_is_on();
-        if let Some(desired) = qa_toggle(
-            rows,
-            step,
-            qa_id("system-airplane"),
-            icons::GLOBE,
-            t!("Airplane mode"),
-            airplane_current.unwrap_or(false),
-        ) {
+        let same_airplane = airplane_snapshot_unchanged(&mut self.last_airplane, airplane_current);
+        if let Some(desired) = draw_airplane_mode(rows, step, airplane_current, same_airplane, &palette) {
             match airplane_toggle_decision(
                 airplane_current,
                 desired,
@@ -1153,6 +1177,64 @@ mod tests {
         assert!(out.shapes.iter().any(|d| matches!(&d.shape, egui::Shape::Rect(r) if
             r.rect == rect && r.fill == super::super::super::steam_skin::SpPalette::GREYNEUTRAL_8)));
         assert_eq!(value.fallback_color, palette.text_primary);
+    }
+
+    #[test]
+    fn w26_qam_airplane_unknown_is_read_only_and_known_state_keeps_the_ssh_gate() {
+        use super::super::super::steam_skin::SpPalette;
+        use super::super::super::steam_skin_switch::ActiveSkin;
+
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        let theme = ui::Theme::daylight();
+        for (steam, state, mut prior, active, expected) in [
+            (true, None, Some(false), true, None),
+            (true, Some(false), None, true, None),
+            (true, Some(false), Some(true), true, None),
+            (true, Some(false), Some(false), true, Some(true)),
+            (true, Some(true), Some(true), true, Some(false)),
+            (true, Some(false), Some(false), false, None),
+            (false, None, None, true, Some(true)),
+        ] {
+            let same = airplane_snapshot_unchanged(&mut prior, state);
+            assert_eq!(prior, state);
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let skin = if steam { ActiveSkin::SteamGameMode } else { ActiveSkin::AuroraDefault };
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), skin));
+            let mut focus = super::super::super::focus::Focus::default();
+            let mut intent = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    focus.current = Some(qa_id("system-airplane"));
+                    focus.begin(ui, None, active);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus: &mut focus, clip: screen,
+                        span: egui::Rangef::new(1380.0, 1890.0), y: 720.0, s: 1.495,
+                        active, place: super::super::super::focus::Place::Page, open_style: true,
+                    };
+                    intent = draw_airplane_mode(&mut rows, Step { item: None, delta: 0 }, state, same, &palette);
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(intent, expected);
+            assert!(focus.exists(qa_id("system-airplane")));
+            let thumb = out.shapes.iter().any(|d| matches!(&d.shape,
+                egui::Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG));
+            assert_eq!(thumb, steam && state.is_some());
+            if steam && state.is_none() {
+                assert!(w25_label_shapes(&out, t!("Unknown")).is_some());
+            }
+            if let Some(desired) = intent {
+                let after = airplane_toggle_decision(state, desired, true, false, false, false);
+                assert_eq!(after, if desired {
+                    AirplaneToggleDecision::BlockedBySsh
+                } else {
+                    AirplaneToggleDecision::Set(false)
+                });
+            }
+        }
     }
 
     #[test]

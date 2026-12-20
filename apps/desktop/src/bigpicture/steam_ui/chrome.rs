@@ -421,6 +421,10 @@ fn paint_detail_blur(ui: &Ui, bar: Rect, app_id: model::AppId, opacity: f32) {
     }
 }
 
+fn solid_native_status_bell(odin: Option<OdinChrome>, opaque: bool) -> bool {
+    !opaque && matches!(odin, Some(OdinChrome::Home | OdinChrome::Detail))
+}
+
 /// Pure painter for the SteamOS `40px` Top Bar.
 fn paint_top_bar_chrome(
     p: &Painter,
@@ -505,7 +509,8 @@ fn paint_top_bar_chrome(
     // 4. Notification bell cell.
     if layout.bell_rect.is_positive() {
         paint_bell_cell(
-            p, layout.bell_rect, state.unread_notifications, state.bell_focused, s, odin_home,
+            p, layout.bell_rect, state.unread_notifications, state.bell_focused, s,
+            solid_native_status_bell(odin, state.opaque),
         );
     }
 
@@ -527,11 +532,7 @@ fn paint_top_bar_chrome(
 
     // 7. Wi-Fi signal bars.
     if layout.wifi_rect.is_positive() {
-        if odin.is_some() {
-            paint_odin_wifi_icon(p, layout.wifi_rect, state.wifi_strength, s);
-        } else {
-            paint_wifi_icon(p, layout.wifi_rect, state.wifi_strength.unwrap_or(0), s);
-        }
+        paint_status_wifi(p, layout.wifi_rect, state.wifi_strength, odin.is_some(), s);
     }
 
     // 8. Optional Host Battery (% + 22px icon).
@@ -730,19 +731,19 @@ fn paint_download_capsule(
 }
 
 fn paint_bell_cell(
-    p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32, odin_home: bool,
+    p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32, solid_native: bool,
 ) {
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     let fg = if focused {
         p.rect_filled(rect, r_sm, SpPalette::FOCUS_BG);
         SpPalette::FOCUS_INK
-    } else if odin_home || unread > 0 {
+    } else if solid_native || unread > 0 {
         SpPalette::HIGH_EMPHASIS
     } else {
         SpPalette::FIELD_LABEL
     };
 
-    if odin_home {
+    if solid_native {
         let c = rect.center();
         let u = (7.5 * s).min(rect.height() * 0.27);
         let pt = |x, y| c + vec2(u * x, u * y);
@@ -796,6 +797,16 @@ fn paint_bluetooth_icon(p: &Painter, rect: Rect, s: f32) {
     ];
     for pair in pts.windows(2) {
         p.line_segment([pair[0], pair[1]], stroke);
+    }
+}
+
+fn paint_status_wifi(p: &Painter, rect: Rect, signal: Option<u8>, native: bool, s: f32) {
+    if native {
+        paint_odin_wifi_icon(p, rect, signal, s);
+    } else if let Some(strength) = signal {
+        // Unknown radio data must not become a red disconnect slash when
+        // an Odin detail overlay temporarily uses the legacy painter.
+        paint_wifi_icon(p, rect, strength, s);
     }
 }
 
@@ -1163,6 +1174,11 @@ fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, verified_odin: bool) -> bo
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn detail_uses_measured_radio(page: &Page, verified_odin: bool, in_game: bool) -> bool {
+    verified_odin && !in_game && matches!(page, Page::Game(_) | Page::GameManage(_))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn measured_wifi_strength(signal: Option<u8>, known_disconnected: bool) -> Option<u8> {
     if known_disconnected {
         Some(0)
@@ -1306,7 +1322,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let wifi_strength = {
         let health = &bp.sys_status.health;
         let signal = health.wifi_details.signal;
-        if odin == Some(OdinChrome::Home) {
+        if odin == Some(OdinChrome::Home) || detail_uses_measured_radio(&route_page, verified_odin, bp.in_game()) {
+            // Reuse reported radio status through detail overlays as well.
             // A signed-in Steam client is not proof of a full Wi-Fi signal.
             measured_wifi_strength(signal, bp.sys_status.wifi_known_disconnected())
         } else {
@@ -1905,6 +1922,57 @@ mod tests {
         assert_eq!(OdinChrome::for_page(&Page::Tab(Tab::Library), true, false, screen, 2.5), None);
     }
 
+
+    #[test]
+    fn w26_detail_chrome_paints_only_measured_wifi_and_reuses_native_bell() {
+        for (route, verified, in_game, expected) in [
+            (Page::Game(440), true, false, true),
+            (Page::GameManage(440), true, false, true),
+            (Page::Settings, true, false, false),
+            (Page::Game(440), false, false, false),
+            (Page::Game(440), true, true, false),
+        ] {
+            assert_eq!(detail_uses_measured_radio(&route, verified, in_game), expected);
+        }
+        assert_eq!(measured_wifi_strength(None, false), None);
+        assert_eq!(measured_wifi_strength(Some(0), false), None);
+        assert_eq!(measured_wifi_strength(Some(99), true), Some(0));
+        assert_eq!(measured_wifi_strength(Some(42), false), Some(2));
+        assert!(solid_native_status_bell(Some(OdinChrome::Detail), false));
+        assert!(solid_native_status_bell(Some(OdinChrome::Home), false));
+        assert!(!solid_native_status_bell(Some(OdinChrome::Detail), true));
+        assert!(!solid_native_status_bell(Some(OdinChrome::Library), false));
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let bell = Rect::from_min_size(pos2(1395.0, 10.0), vec2(76.0, 52.0));
+        let wifi = Rect::from_min_size(pos2(1512.0, 10.0), vec2(72.0, 52.0));
+        for (i, (odin, covered, value, expected_arc, slash)) in [
+            (Some(OdinChrome::Detail), false, None, true, false),
+            (Some(OdinChrome::Detail), false, Some(2), true, false),
+            (None, true, None, false, false),
+            (None, true, Some(0), false, true),
+        ].into_iter().enumerate() {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0 + i as f64),
+                ..Default::default() }, |ui| {
+                paint_bell_cell(ui.painter(), bell, 1, false, 1.8, solid_native_status_bell(odin, covered));
+                paint_status_wifi(ui.painter(), wifi, value, odin.is_some(), 1.8);
+            });
+            out.textures_delta.clear();
+            // Foreground geometry only: do not claim a screenshot-pass with
+            // modeled telemetry or satisfy it with a red/white fabricated icon.
+            let solid = out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Path(path)
+                if path.closed && path.fill == SpPalette::HIGH_EMPHASIS && path.points.iter().all(|p| bell.contains(*p))));
+            assert_eq!(solid, odin == Some(OdinChrome::Detail) && !covered);
+            let has_arcs = out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Path(path)
+                if !path.closed && path.points.len() == 9 && path.points.iter().all(|p| wifi.contains(*p))));
+            assert_eq!(has_arcs, expected_arc);
+            let has_slash = out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::LineSegment { points, stroke }
+                if stroke.color == SpPalette::DESTRUCTIVE_RED && points.iter().all(|p| wifi.contains(*p))));
+            assert_eq!(has_slash, slash);
+        }
+    }
 
     #[test]
     fn w22_odin_detail_and_properties_use_real_accessibility_without_unmasking_overlays() {
