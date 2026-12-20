@@ -73,6 +73,120 @@ fn paint_value(p: &Painter, pos: Pos2, value: &str, size: f32, width: f32, color
     height
 }
 
+/// Values already resolved by the host telemetry panel. No sampling here.
+pub(crate) struct BatteryHero<'a> {
+    pub percent: Option<u8>,
+    pub full: bool,
+    pub charging: bool,
+    pub fault: bool,
+    pub detail: &'a str,
+}
+
+impl BatteryHero<'_> {
+    fn visual(&self) -> (String, Option<f32>, Color32, bool) {
+        let percent = self.percent.map(|p| p.min(100));
+        let low = percent.is_some_and(|p| p <= 15);
+        let full = self.full && !self.fault && percent.is_none_or(|p| p >= 95);
+        let primary = if self.fault {
+            t!("Battery fault").to_owned()
+        } else if full {
+            t!("Fully charged").to_owned()
+        } else if let Some(p) = percent {
+            format!("{p}%")
+        } else if self.charging {
+            t!("Charging").to_owned()
+        } else {
+            t!("Unavailable").to_owned()
+        };
+        let color = if self.fault || low {
+            SpPalette::DESTRUCTIVE_RED
+        } else if full || self.charging {
+            SpPalette::FRIEND_IN_GAME
+        } else {
+            SpPalette::HIGH_EMPHASIS
+        };
+        let fraction = percent.map(|p| f32::from(p) * 0.01).or(full.then_some(1.0));
+        (primary, fraction, color, (full || self.charging) && !self.fault)
+    }
+}
+
+/// Native Steam Performance starts with a prominent, flat battery summary.
+/// This painter uses the existing read-only row; it does not own focus or actions.
+pub(crate) fn draw_battery_hero(
+    ui: &Ui,
+    rect: Rect,
+    clip: Rect,
+    scale: f32,
+    focused: bool,
+    model: &BatteryHero<'_>,
+) {
+    let visible = rect.intersect(clip).intersect(ui.clip_rect());
+    if !primitives::rect_is_finite(rect) || !visible.is_positive() {
+        return;
+    }
+    let s = primitives::sanitize_scale(scale);
+    let p = ui.painter().with_clip_rect(visible);
+    if focused {
+        p.rect_filled(rect, 0.0, SpPalette::GREYNEUTRAL_8);
+    }
+    let (primary, fraction, fill, charging) = model.visual();
+    let outer_pad = (7.0 * s).min(rect.width() * 0.10);
+    let width = (18.0 * s).min(rect.width() * 0.18);
+    let height = (30.0 * s).min(rect.height() * 0.58);
+    let icon = Rect::from_center_size(
+        pos2(rect.left() + outer_pad + width * 0.5, rect.center().y + 1.0 * s),
+        egui::vec2(width, height),
+    );
+    let rim = (1.25 * s).min(width.min(height) * 0.18);
+    p.rect_stroke(icon, 1.0, Stroke::new(rim, SpPalette::HIGH_EMPHASIS), egui::StrokeKind::Inside);
+    let tip = Rect::from_center_size(
+        pos2(icon.center().x, icon.top() - (1.25 * s).min(height * 0.12)),
+        egui::vec2(width * 0.45, (2.5 * s).min(height * 0.24)),
+    );
+    p.rect_filled(tip, 0.0, SpPalette::HIGH_EMPHASIS);
+    let well = icon.shrink(2.0 * rim);
+    if let Some(level) = fraction.filter(|&level| level > 0.0) {
+        let top = well.bottom() - level * well.height();
+        p.rect_filled(
+            Rect::from_min_max(pos2(well.left(), top), well.max),
+            0.0,
+            fill,
+        );
+    }
+    if charging && height >= 17.0 {
+        let c = icon.center();
+        let line = Stroke::new(1.25 * s, SpPalette::FOCUS_INK);
+        p.line(
+            vec![
+                c + egui::vec2(2.5, -6.0) * s,
+                c + egui::vec2(-2.5, 0.0) * s,
+                c + egui::vec2(2.0, 0.0) * s,
+                c + egui::vec2(-2.5, 6.0) * s,
+            ],
+            line,
+        );
+    }
+    let x = icon.right() + (11.0 * s).min(rect.width() * 0.1);
+    let w = (rect.right() - outer_pad - x).max(1.0);
+    let title_y = rect.top() + 5.0 * s;
+    let ink = if model.fault || model.percent.is_some_and(|p| p <= 15) {
+        SpPalette::DESTRUCTIVE_RED
+    } else {
+        SpPalette::HIGH_EMPHASIS
+    };
+    paint::line(
+        &p, pos2(x, title_y), Align2::LEFT_TOP, &primary,
+        w::font_medium(28.0 * s), ink, w,
+    );
+    if model.detail != primary {
+        paint::line(
+            &p, pos2(x, rect.top() + 43.0 * s), Align2::LEFT_TOP, model.detail,
+            w::font(13.0 * s), SpPalette::GREYNEUTRAL_12, w,
+        );
+    }
+    p.hline(rect.x_range(), rect.bottom() - 0.5 * s, Stroke::new(s, SpPalette::FIELD_SEPARATOR));
+}
+
 /// Read-only row kinds, using existing resolved host values and stable host IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadoutKind {
@@ -176,6 +290,52 @@ mod tests {
     use egui::{Id, Pos2, Shape, vec2};
 
     use super::*;
+
+    #[test]
+    fn w13_battery_hero_does_not_turn_unknown_or_faults_into_a_full_battery() {
+        let mut model = BatteryHero { percent: None, full: false, charging: false, fault: false, detail: "" };
+        let (label, fraction, color, lightning) = model.visual();
+        assert_eq!(label, t!("Unavailable"));
+        assert_eq!(fraction, None);
+        assert_ne!(color, SpPalette::FRIEND_IN_GAME);
+        assert!(!lightning);
+        model.full = true;
+        assert_eq!(model.visual().0, t!("Fully charged"));
+        assert_eq!(model.visual().1, Some(1.0));
+        model.percent = Some(8);
+        let (label, fraction, color, _) = model.visual();
+        assert_eq!(label, "8%");
+        assert!((fraction.unwrap() - 0.08).abs() < 0.0001);
+        assert_eq!(color, SpPalette::DESTRUCTIVE_RED);
+        model.fault = true;
+        let (label, _, color, lightning) = model.visual();
+        assert_eq!(label, t!("Battery fault"));
+        assert_eq!(color, SpPalette::DESTRUCTIVE_RED);
+        assert!(!lightning);
+    }
+
+    #[test]
+    fn w13_battery_hero_paints_real_summary_and_secondary_readback_without_clipping() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 680.0));
+        let pane = Rect::from_min_size(Pos2::new(290.0, 90.0), vec2(450.0, 99.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            draw_battery_hero(ui, pane, pane, 1.5, false, &BatteryHero {
+                percent: Some(100), full: true, charging: false, fault: false, detail: "100%  35 C",
+            });
+        });
+        out.textures_delta.clear();
+        let mut labels = Vec::new();
+        for s in &out.shapes {
+            if let Shape::Text(sh) = &s.shape {
+                labels.push(sh.galley.text());
+                assert!(s.clip_rect.expand(0.01).contains_rect(Rect::from_min_size(sh.pos, sh.galley.size())));
+            }
+        }
+        assert!(labels.contains(&t!("Fully charged")));
+        assert!(labels.contains(&"100%  35 C"));
+        assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Rect(shape) if shape.fill == SpPalette::FRIEND_IN_GAME)));
+    }
 
     fn has_full_visible_text(shape: &Shape, clip: Rect, expected: &str) -> bool {
         match shape {

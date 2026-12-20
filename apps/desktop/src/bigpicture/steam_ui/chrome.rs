@@ -117,6 +117,7 @@ pub(crate) struct TopBarState<'a> {
     /// Optional subpage title displayed on the left when search is not focused (e.g. `None` on Home/Library/Detail).
     pub page_title: Option<&'a str>,
     pub search_focused: bool,
+    pub home_edge_search: bool,
     pub search_placeholder: &'a str,
     pub download_summary: Option<(f32, &'a str)>,
     pub download_focused: bool,
@@ -398,6 +399,7 @@ pub(crate) fn paint_top_bar_chrome(
             state.search_placeholder,
             state.page_title,
             s,
+            state.home_edge_search,
         );
     }
 
@@ -468,6 +470,17 @@ pub(crate) fn paint_top_bar_chrome(
     }
 }
 
+// The focused field on the uncovered Steam Home touches the top and left
+// edges. Keep the right boundary computed from the live optional status
+// widgets, so downloads and other statuses do not overlap the search area.
+fn home_search_area(bar: Rect, search: Rect, home: bool) -> Rect {
+    if home {
+        Rect::from_min_max(bar.min, pos2(search.right(), bar.bottom())).intersect(bar)
+    } else {
+        search
+    }
+}
+
 fn paint_search_bar(
     p: &Painter,
     rect: Rect,
@@ -475,16 +488,26 @@ fn paint_search_bar(
     placeholder: &str,
     page_title: Option<&str>,
     s: f32,
+    home_edge: bool,
 ) {
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     let cy = rect.center().y;
     let icon_font = w::font(SpMetrics::HEADER_ICON_SIZE * s);
 
     if focused {
-        p.rect_filled(rect, r_sm, SpPalette::FOCUS_BG);
-        let icon_pos = pos2(rect.left() + 10.0 * s, cy);
+        let clipped;
+        let (p, radius, icon_inset, text_inset) = if home_edge {
+            // An expanding strip may briefly be narrower than its content.
+            // Clip the magnifier and placeholder to the actual white field.
+            clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
+            (&clipped, CornerRadius::ZERO, 20.0, 54.0)
+        } else {
+            (p, r_sm, 10.0, 34.0)
+        };
+        p.rect_filled(rect, radius, SpPalette::FOCUS_BG);
+        let icon_pos = pos2(rect.left() + icon_inset * s, cy);
         p.text(icon_pos, Align2::LEFT_CENTER, icons::SEARCH, icon_font, SpPalette::FOCUS_INK);
-        let text_x = rect.left() + 34.0 * s;
+        let text_x = rect.left() + text_inset * s;
         let max_w = (rect.right() - text_x - 10.0 * s).max(1.0);
         paint::line(
             p,
@@ -862,6 +885,23 @@ fn steam_page_footer_prompts(
     hints
 }
 
+fn home_chrome_visible(
+    is_home: bool, drawer_open: bool, modal_open: bool, osk_open: bool, high_contrast: bool,
+) -> bool {
+    is_home && !drawer_open && !modal_open && !osk_open && !high_contrast
+}
+
+fn use_home_chrome(bp: &BigPicture, high_contrast: bool) -> bool {
+    home_chrome_visible(
+        bp.is_steam_home_page(),
+        bp.quick_access.is_some() || bp.menu.is_some() || bp.library_filter_drawer.is_some(),
+        bp.cloud_conflict.is_open() || bp.activate_product.is_open() || bp.pin_modal_open()
+            || bp.game_gear_menu.is_some(),
+        bp.osk_open(),
+        high_contrast,
+    )
+}
+
 /// Stateful Top Bar entry point called from `BigPicture::top_bar()` when `self.is_steam_skin()`.
 pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, screen: Rect) {
     let s = f.s;
@@ -872,8 +912,13 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         .is_some_and(|m| m.is_recording());
     let bt_active = bp.sys_status.bluetooth_active();
     let battery_percent = bp.sys_status.battery_percent;
+    let high_contrast = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")))
+        .unwrap_or(false);
+    let home_edge_search = use_home_chrome(bp, high_contrast);
 
-    let layout = compute_top_bar_layout(
+    let mut layout = compute_top_bar_layout(
         screen,
         s,
         dl_summary.is_some(),
@@ -881,6 +926,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         bt_active,
         battery_percent.is_some(),
     );
+
+    layout.search_rect = home_search_area(layout.bar_rect, layout.search_rect, home_edge_search);
 
     // Register strictly the 4 canonical SteamOS focus targets (0 Aurora nav tabs).
     let search_hit = bp.focus.item(ui, top_search_id(), layout.search_rect, screen, Place::Bar);
@@ -940,10 +987,6 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         );
     }
 
-    let high_contrast = ui
-        .ctx()
-        .data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")))
-        .unwrap_or(false);
     let drawer_open = bp.quick_access.is_some()
         || bp.menu.is_some()
         || bp.library_filter_drawer.is_some();
@@ -1014,6 +1057,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         opaque,
         page_title: None,
         search_focused: search_hit.focused,
+        home_edge_search,
         search_placeholder: t!("Search games"),
         download_summary,
         download_focused: dl_focused,
@@ -1060,6 +1104,36 @@ pub(crate) struct FooterPrompt<'a> {
     pub hint_index: usize,
 }
 
+fn footer_safe_inset(width: f32, s: f32, home: bool) -> f32 {
+    // Home's captured gamepad legend begins about 50 px from either edge
+    // at 1920x1080. Do not change the safe area of the other footer routes.
+    let inset = if home {
+        width * 0.026
+    } else {
+        width * (SpMetrics::PAGE_GUTTER_VW * 0.5) + 4.0 * s
+    };
+    inset.clamp(8.0 * s, (width * 0.08).max(8.0 * s))
+}
+
+fn paint_home_footer_wash(p: &Painter, rect: Rect) {
+    let mut mesh = egui::Mesh::default();
+    let edge = Color32::TRANSPARENT;
+    let top = Color32::from_rgba_unmultiplied(44, 60, 69, 136);
+    let bottom = Color32::from_rgba_unmultiplied(60, 79, 89, 162);
+    let x = rect.center().x;
+    mesh.colored_vertex(rect.left_top(), edge);
+    mesh.colored_vertex(pos2(x, rect.top()), top);
+    mesh.colored_vertex(rect.right_top(), edge);
+    mesh.colored_vertex(rect.left_bottom(), edge);
+    mesh.colored_vertex(pos2(x, rect.bottom()), bottom);
+    mesh.colored_vertex(rect.right_bottom(), edge);
+    mesh.add_triangle(0, 1, 4);
+    mesh.add_triangle(0, 4, 3);
+    mesh.add_triangle(1, 2, 5);
+    mesh.add_triangle(1, 5, 4);
+    p.add(mesh);
+}
+
 /// Pure painter for the `40px` SteamOS `.BasicFooter` / `.QuickAccessFooter`:
 /// translucent `rgba(0,0,0,0.5)` (or `#000000` when `opaque`) + `sp_gradient_divider` top hairline,
 /// left prompts (`STEAM Menu`) and right contextual prompts rendered exclusively via
@@ -1071,6 +1145,18 @@ pub(crate) fn paint_footer_chrome(
     family: GlyphFamily,
     scale: f32,
     opaque: bool,
+) -> Vec<(usize, Rect)> {
+    paint_footer_chrome_for_home(p, bar_rect, prompts, family, scale, opaque, false)
+}
+
+fn paint_footer_chrome_for_home(
+    p: &Painter,
+    bar_rect: Rect,
+    prompts: &[FooterPrompt<'_>],
+    family: GlyphFamily,
+    scale: f32,
+    opaque: bool,
+    home: bool,
 ) -> Vec<(usize, Rect)> {
     if !primitives::rect_is_finite(bar_rect) {
         return Vec::new();
@@ -1084,6 +1170,9 @@ pub(crate) fn paint_footer_chrome(
         SpPalette::BAR_TRANSLUCENT_BG
     };
     p.rect_filled(bar_rect, CornerRadius::ZERO, fill);
+    if home && !opaque {
+        paint_home_footer_wash(p, bar_rect);
+    }
 
     // 2. Top 1px center-peaked gradient hairline (`rgba(255,255,255,0.05)` peak).
     let hairline_rect = Rect::from_min_max(
@@ -1093,8 +1182,7 @@ pub(crate) fn paint_footer_chrome(
     primitives::sp_gradient_divider(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
 
     // 3. Safe horizontal padding (`padding: 0 calc(12px + 1.4vw - 8px)`).
-    let pad_x = (bar_rect.width() * (SpMetrics::PAGE_GUTTER_VW * 0.5) + 4.0 * s)
-        .clamp(8.0 * s, (bar_rect.width() * 0.08).max(8.0 * s));
+    let pad_x = footer_safe_inset(bar_rect.width(), s, home && !opaque);
     let inner = Rect::from_min_max(
         pos2(bar_rect.left() + pad_x, bar_rect.top()),
         pos2(bar_rect.right() - pad_x, bar_rect.bottom()),
@@ -1318,7 +1406,11 @@ pub(crate) fn draw_footer_items(
     let opaque = is_chrome_opaque(&bp.page(), drawer_open, modal_open, high_contrast);
 
     let p = ui.painter().with_clip_rect(screen);
-    let hit_rects = paint_footer_chrome(&p, bar_rect, &prompts, family, s, opaque);
+    let hit_rects = if use_home_chrome(bp, high_contrast) {
+        paint_footer_chrome_for_home(&p, bar_rect, &prompts, family, s, opaque, true)
+    } else {
+        paint_footer_chrome(&p, bar_rect, &prompts, family, s, opaque)
+    };
 
     let min_target = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
     for (hint_index, item_rect) in hit_rects {
@@ -1418,6 +1510,7 @@ mod tests {
             opaque: false,
             page_title: None,
             search_focused: false,
+            home_edge_search: false,
             search_placeholder: "Search games",
             download_summary: Some((0.42, "42%")),
             download_focused: false,
@@ -1677,6 +1770,78 @@ mod tests {
     }
 
     #[test]
+    fn w13_home_search_paints_to_left_and_top_without_moving_the_status_widgets() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        for (width, scale) in [(1920.0, 1.5), (640.0, 1.0)] {
+            let screen = Rect::from_min_size(pos2(17.0, 9.0), vec2(width, 720.0));
+            for has_download in [false, true] {
+                let base = compute_top_bar_layout(screen, scale, has_download, true, true, true);
+                let area = home_search_area(base.bar_rect, base.search_rect, true);
+                assert!(base.bar_rect.contains_rect(area));
+                assert_eq!(area.min, base.bar_rect.min);
+                assert_eq!(area.bottom(), base.bar_rect.bottom());
+                assert_eq!(area.right(), base.search_rect.right());
+                assert_eq!(home_search_area(base.bar_rect, base.search_rect, false), base.search_rect);
+                for status in [base.download_rect, Some(base.bell_rect), Some(base.avatar_rect)].into_iter().flatten() {
+                    assert!(!status.intersect(area).is_positive());
+                }
+                for (target, flush) in [(area, true), (base.search_rect, false)] {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| paint_search_bar(ui.painter(), target, true, "Search games", None, scale, flush),
+                    );
+                    out.textures_delta.clear();
+                    let shadow = out.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) if r.rect == target && r.fill == SpPalette::FOCUS_BG =>
+                            Some((r.corner_radius, s.clip_rect)),
+                        _ => None,
+                    }).expect("focused highlight");
+                    assert_eq!(shadow.0 == CornerRadius::ZERO, flush);
+                    if flush {
+                        assert_eq!(shadow.1, target);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w13_only_uncovered_home_enables_wider_footer_pad_and_accent_wash() {
+        let visible = |r: (bool, bool, bool, bool, bool)| home_chrome_visible(r.0, r.1, r.2, r.3, r.4);
+        assert!(visible((true, false, false, false, false)));
+        assert!(!visible((false, false, false, false, false)));
+        assert!(!visible((true, true, false, false, false)));
+        assert!(!visible((true, false, true, false, false)));
+        assert!(!visible((true, false, false, true, false)));
+        assert!(!visible((true, false, false, false, true)));
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let bar = Rect::from_min_max(pos2(0.0, 1020.0), screen.max);
+        assert!((footer_safe_inset(screen.width(), 1.5, true) - 49.92).abs() < 0.01);
+        assert!((footer_safe_inset(screen.width(), 1.5, false) - 32.88).abs() < 0.01);
+        for (home, opaque) in [(true, false), (false, false), (true, true)] {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| { paint_footer_chrome_for_home(ui.painter(), bar, &[], GlyphFamily::SteamDeck, 1.5, opaque, home); },
+            );
+            out.textures_delta.clear();
+            let wash = out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Mesh(m) if m.vertices.len() == 6
+                    && m.vertices[1].pos == bar.center_top()
+                    && m.vertices[4].pos == bar.center_bottom()
+                    && m.vertices[1].color.a() == 136 && m.vertices[4].color.a() == 162 => Some(m),
+                _ => None,
+            });
+            assert_eq!(wash.is_some(), home && !opaque);
+            if let Some(m) = wash {
+                assert!(m.vertices.iter().all(|v| bar.contains(v.pos)));
+                assert!(m.vertices[0].color == Color32::TRANSPARENT && m.vertices[5].color == Color32::TRANSPARENT);
+            }
+        }
+    }
+
+    #[test]
     fn steam_home_footer_paints_separate_carousel_and_lower_tab_prompts() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
@@ -1684,6 +1849,8 @@ mod tests {
         let s = 1.5;
         let bar = Rect::from_min_max(pos2(0.0, 1020.0), screen.max);
         let mut bp = BigPicture::default();
+        bp.skin.set_skin(super::super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+        assert!(use_home_chrome(&bp, false));
         let home = Page::Tab(Tab::Home);
         for (region, want_presses, click) in [
             (HomeFooter::Carousel { options: true }, vec![Press::Guide, Press::Start, Press::A, Press::QuickAccess], Press::Start),

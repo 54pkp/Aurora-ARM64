@@ -1819,7 +1819,7 @@ fn qa_toggle(
         let rect = steam_qam_field_rect(rows, 48.0);
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
-        paint_steam_sp_toggle_row(rows.ui.painter(), rect, label, on, hit.focused, rows.s, &palette);
+        paint_steam_sp_toggle_row(rows.ui.painter(), rect, icon, label, on, hit.focused, rows.s, &palette);
         (rect, hit.activated)
     } else {
         let rect = rows.next_rect(56.0);
@@ -1955,35 +1955,73 @@ fn toggle_row(
     let rect = steam_qam_field_rect(rows, 48.0);
     let clip = if rows.active { rows.clip } else { Rect::NOTHING };
     let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
-    paint_steam_sp_toggle_row(rows.ui.painter(), rect, label, on, hit.focused, rows.s, palette);
+    paint_steam_sp_toggle_row(rows.ui.painter(), rect, icon, label, on, hit.focused, rows.s, palette);
     hit.activated
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_steam_sp_toggle_row(
     p: &egui::Painter,
     rect: Rect,
+    icon: &str,
     label: &str,
     on: bool,
     focused: bool,
     s: f32,
     palette: &SteamSkinPalette,
 ) {
-    let fg = palette.text_primary;
     steam_skin_panels::paint_qam_field_surface(p, rect, focused, s);
-    let pad = 16.0 * s;
+    let pad = (16.0 * s).min(rect.width() * 0.16);
     let inner = Rect::from_min_max(pos2(rect.left() + pad, rect.top()), pos2(rect.right() - pad, rect.bottom()));
     let pill = primitives::toggle_track_rect(inner, s);
-    let label_max_w = (pill.left() - inner.left() - 10.0 * s).max(20.0);
-    paint::line(
-        p,
-        pos2(inner.left(), rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        w::font_semibold(16.0 * s),
-        fg,
-        label_max_w,
-    );
+    let before_pill = (pill.left() - inner.left()).max(0.0);
+    let gap = (10.0 * s).min(before_pill * 0.20);
+    let label_end = pill.left() - gap;
+    let mut label_left = inner.left();
+    // Keep the supplied control icon on normal panels; on a narrow pane drop
+    // the ornament before sacrificing the label or expanding any hitbox.
+    if !icon.is_empty() && before_pill >= 86.0 * s {
+        p.text(
+            pos2(inner.left() + 10.0 * s, rect.center().y), Align2::CENTER_CENTER,
+            icon, w::font(20.0 * s), palette.text_secondary,
+        );
+        label_left += 28.0 * s;
+    }
+    if label_end > label_left {
+        let ink_clip = Rect::from_min_max(pos2(label_left, rect.top()), pos2(label_end, rect.bottom()));
+        paint::line(
+            &p.with_clip_rect(ink_clip.intersect(p.clip_rect())),
+            pos2(label_left, rect.center().y), Align2::LEFT_CENTER, label,
+            w::font_semibold(16.0 * s), palette.text_primary, ink_clip.width(),
+        );
+    }
     primitives::sp_toggle(p, pill, on, focused, if on { 1.0 } else { 0.0 }, s);
+}
+
+#[test]
+fn w13_qam_toggle_icons_reserve_space_without_pushing_text_into_the_switch() {
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 420.0));
+    for (width, scale, show_icon) in [(300.0, 1.0, true), (300.0, 1.5, true), (120.0, 1.0, false)] {
+        for focused in [false, true] {
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(pos2(60.0, 45.0), vec2(width * scale, 48.0 * scale));
+            let mut result = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_steam_sp_toggle_row(ui.painter(), rect, icons::GLOBE, "Airplane mode active", true, focused, scale, &palette);
+            });
+            result.textures_delta.clear();
+            let shapes: Vec<_> = result.shapes.iter().filter_map(|sh| match &sh.shape {
+                egui::Shape::Text(text) => Some((text, sh.clip_rect)),
+                _ => None,
+            }).collect();
+            assert_eq!(shapes.len(), if show_icon { 2 } else { 1 });
+            assert_eq!(shapes.iter().any(|(sh, _)| sh.galley.text() == icons::GLOBE), show_icon);
+            let (txt, clip) = shapes.iter().find(|(sh, _)| sh.galley.text() != icons::GLOBE).unwrap();
+            assert!(clip.expand(0.001).contains_rect(Rect::from_min_size(txt.pos, txt.galley.size())));
+            let pad = (16.0 * scale).min(rect.width() * 0.16);
+            assert!(clip.right() < rect.right() - pad - 38.0 * scale);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

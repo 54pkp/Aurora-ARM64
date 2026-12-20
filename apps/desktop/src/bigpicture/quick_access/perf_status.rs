@@ -1972,8 +1972,6 @@ impl Panel {
         }
         let _ = &live;
 
-        qa_caption(rows, t!("Performance & Display"));
-
         let battery_text = format_battery_summary(&view.battery);
         let battery_eta_note = format_battery_eta_note(&view.battery);
         let display_text = format_display_summary(&view.display);
@@ -1994,9 +1992,18 @@ impl Panel {
         let pacing_text = format_frame_pacing_summary(hud_level, &view);
 
         let battery_warn = view.battery.fault || view.battery.percent.is_some_and(|p| p <= 15);
-        status_row(rows, "perf-battery", icons::LIGHTNING, t!("Battery"), &battery_text, battery_warn);
+        let steam_hero = super::is_steam_skin(rows.ui.ctx());
+        if steam_hero {
+            render_battery_hero(rows, &view.battery, &battery_text);
+        } else {
+            qa_caption(rows, t!("Performance & Display"));
+            status_row(rows, "perf-battery", icons::LIGHTNING, t!("Battery"), &battery_text, battery_warn);
+        }
         if let Some(eta_note) = battery_eta_note {
             rows.note(&eta_note);
+        }
+        if steam_hero {
+            qa_caption(rows, t!("Performance & Display"));
         }
         render_thermals(rows, &view.thermals);
         status_row(rows, "perf-display", icons::MONITOR, t!("Display mode"), &display_text, false);
@@ -2036,6 +2043,23 @@ impl Panel {
             rows.ui.ctx().request_repaint_after(delay);
         }
     }
+}
+
+fn render_battery_hero(rows: &mut DrawerRows<'_>, battery: &BatteryTelemetry, detail: &str) {
+    use super::super::steam_ui::qam::performance::{BatteryHero, draw_battery_hero};
+    let rect = rows.next_rect(66.0);
+    let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, qa_id("perf-battery"), rect, clip, rows.place);
+    if let Some(response) = hit.response {
+        let _ = response.on_hover_text(detail);
+    }
+    draw_battery_hero(rows.ui, rect, rows.clip, rows.s, hit.focused, &BatteryHero {
+        percent: battery.percent,
+        full: battery.state == ChargeState::Full,
+        charging: battery.state == ChargeState::Charging,
+        fault: battery.fault,
+        detail,
+    });
 }
 
 fn render_thermals(rows: &mut DrawerRows<'_>, thermals: &ThermalTelemetry) {
