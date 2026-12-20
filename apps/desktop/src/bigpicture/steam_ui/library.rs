@@ -2373,14 +2373,15 @@ fn draw_sort_picker_row(
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     }
     let p = ui.painter().with_clip_rect(rect.intersect(viewport));
+    let high_contrast = is_high_contrast_ctx(ui.ctx());
     let ink = if focused {
         focus.hide_ring();
         p.rect_filled(rect, CornerRadius::ZERO, SpPalette::HIGH_EMPHASIS);
         SpPalette::FOCUS_INK
-    } else if selectable.is_some() {
-        SpPalette::GREYNEUTRAL_12
     } else {
-        SpPalette::GREYNEUTRAL_11
+        // Official sort labels have one foreground shade; retain a separate
+        // readable cue for our unavailable entries without looking disabled twice.
+        SpPalette::GREYNEUTRAL_12
     };
 
     let side = 15.0 * s;
@@ -2391,12 +2392,19 @@ fn draw_sort_picker_row(
         else { None };
     let mut available = max_text_w;
     if let Some(badge) = right {
-        let color = if selectable.is_some() { ink } else { SpPalette::GREYNEUTRAL_12 };
+        let color = if selectable.is_some() { ink } else if high_contrast {
+            SpPalette::GREYNEUTRAL_12
+        } else {
+            SpPalette::GREYNEUTRAL_11
+        };
         let galley = p.layout_no_wrap(badge.to_owned(), w::font(13.0 * s), color);
         available = (available - galley.size().x - 10.0 * s).max(1.0);
         p.galley(pos2(rect.right() - side - galley.size().x, cy - galley.size().y * 0.5), galley, color);
     }
-    let mut job = LayoutJob::simple(label.to_owned(), w::font(18.0 * s), ink, available);
+    // Eight same-title CJK rows in o-35 have about 0.943x the ink width of
+    // the R9 chooser. Adjust this layer only, not the hit rows or global font.
+    let label_size = if high_contrast { 18.0 } else { 17.0 };
+    let mut job = LayoutJob::simple(label.to_owned(), w::font(label_size * s), ink, available);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = p.layout_job(job);
@@ -4028,6 +4036,49 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(painted, SORT_MENU_ENTRIES.map(SortMenuEntry::label));
+    }
+
+    #[test]
+    fn w20_sort_picker_uses_reference_text_without_losing_accessible_status() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let model = sample_model(LibraryTab::AllGames);
+        let s = 1.8;
+        let entries = SORT_MENU_ENTRIES.map(SortMenuEntry::label);
+        for high_contrast in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
+            let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+            let (action, close, shapes) = sort_frame_observe(
+                &ctx, &mut state, screen, s, &model, vec![], |ui, state| {
+                    let targets = SORT_MENU_ENTRIES.into_iter().filter(|entry| state.focus.exists(entry.id())).count();
+                    assert_eq!(targets, 4);
+                    for entry in SORT_MENU_ENTRIES {
+                        assert_eq!(ui.ctx().read_response(entry.id()).is_some(), entry.selectable().is_some());
+                    }
+                },
+            );
+            assert_eq!((action, close), (None, false));
+            let label_size = if high_contrast { 18.0 } else { 17.0 } * s;
+            let caption_ink = if high_contrast { SpPalette::GREYNEUTRAL_12 } else { SpPalette::GREYNEUTRAL_11 };
+            let mut captions = 0;
+            let mut labels = Vec::new();
+            for shape in &shapes {
+                let Shape::Text(t) = shape else { continue; };
+                let text = t.galley.text();
+                let format = &t.galley.job.sections[0].format;
+                if let Some(i) = entries.iter().position(|label| *label == text) {
+                    assert!((format.font_id.size - label_size).abs() < 0.001);
+                    assert_eq!(format.color, if i == 0 { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_12 });
+                    labels.push(text);
+                } else if text == t!("Unavailable") {
+                    assert!((format.font_id.size - 13.0 * s).abs() < 0.001);
+                    assert_eq!(format.color, caption_ink);
+                    captions += 1;
+                }
+            }
+            assert_eq!(labels, entries);
+            assert_eq!(captions, 6, "unsupported entries keep their real status explanation");
+        }
     }
 
     #[test]

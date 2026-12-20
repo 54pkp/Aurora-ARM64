@@ -4107,9 +4107,14 @@ pub(crate) fn apply_gear_menu_action(
         }
         GameGearAction::OpenUninstallConfirm(id) => {
             if !is_soundtrack_app(&f.app.state, &f.app.local, id) {
-                bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
-                bp.manage.confirm_uninstall = true;
-                bp.open(Page::GameManage(id), f.now);
+                if let Some(game) = bp.installation(f.app, id).filter(|game| game.app_id == id) {
+                    let request = super::manage::GearUninstallRequest::for_copy(f.app.state.steam_id, game);
+                    bp.open_gear_uninstall_review(request, f.now);
+                } else {
+                    // The copy vanished before the menu action was consumed.
+                    bp.open(Page::GameManage(id), f.now);
+                }
+                ui.ctx().request_repaint();
             }
         }
         GameGearAction::OpenProperties(id, tab) => {

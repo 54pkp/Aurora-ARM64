@@ -675,8 +675,7 @@ fn detail_tab_strip(
     }
     let clipped = clip.intersect(strip).intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clipped);
-    let high_contrast = ui.ctx().data(|d|
-        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+    let high_contrast = detail_high_contrast(ui);
     let font = w::font_semibold(SpTypography::TAB_LABEL * s);
     let count_font = w::font_bold(11.0 * s);
     let gap_budget = (strip.width() - 4.0 * paint::MIN_HIT_TARGET_PX).max(0.0);
@@ -803,7 +802,7 @@ fn resolve_primary_cta(model: &GameDetailModel) -> (Option<&'static str>, String
     match &model.primary_cta {
         PrimaryCtaKind::Play => (
             Some(icons::PLAY),
-            t!("Play").to_uppercase(),
+            t!("Play").to_string(),
             SpButtonKind::PlayGreen,
             None,
         ),
@@ -877,7 +876,13 @@ fn detail_primary_cta_button(
     }
 }
 
-const DETAIL_PLAY_IDLE_FACE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 32);
+const DETAIL_PLAY_IDLE_FACE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 34);
+
+fn detail_high_contrast(ui: &Ui) -> bool {
+    ui.ctx().data(|d| {
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    })
+}
 
 /// The installed, non-running Play CTA uses the face of the actual focused state.
 /// Keep this treatment local: downloads, Resume, soundtracks and all other
@@ -899,8 +904,11 @@ fn detail_installed_play_button(
 
     let p = ui.painter();
     let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    let high_contrast = detail_high_contrast(ui);
     if hit.focused {
         focus.hide_ring();
+    }
+    if hit.focused && high_contrast {
         let drop = egui::epaint::Shadow {
             offset: [0, (3.0 * s).clamp(0.0, 127.0) as i8],
             blur: (12.0 * s).clamp(1.0, 255.0) as u8,
@@ -911,38 +919,39 @@ fn detail_installed_play_button(
     }
     let face = if hit.focused { SpPalette::PLAY_GREEN } else { DETAIL_PLAY_IDLE_FACE };
     p.rect_filled(rect, cr, face);
-    if hit.focused {
-        // Keep the existing crisp keyboard/controller focus outline.
+    if hit.focused && high_contrast {
+        // The native focused face is already green; keep added definition in accessibility mode.
         p.rect_stroke(
             rect.expand(1.5 * s), cr,
             Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG), StrokeKind::Outside,
         );
     }
 
+    // o-40/o-41/o-42: a solid start triangle in a fixed leading slot,
+    // never a glyph/text group that shifts when translation width changes.
     let ink = SpPalette::HIGH_EMPHASIS;
-    let icon = p.layout_no_wrap(icons::PLAY.to_owned(), w::font(18.0 * s), ink);
-    let mut job = egui::text::LayoutJob::default();
-    job.append(label, 0.0, egui::TextFormat {
-        font_id: w::font_bold(SpTypography::PLAY_BUTTON * s),
-        extra_letter_spacing: s,
-        color: ink,
-        ..Default::default()
-    });
-    let pad = 14.0 * s;
-    let gap = 8.0 * s;
-    job.wrap.max_width = (rect.width() - pad * 2.0 - icon.size().x - gap).max(1.0);
+    let w = rect.width();
+    let pad = (20.0 * s).min(w * 0.14);
+    let icon_w = (18.0 * s).min(w * 0.19);
+    let icon_h = (20.0 * s).min(rect.height() * 0.46);
+    let gap = (19.0 * s).min(w * 0.12);
+    let x = rect.left() + pad;
+    let y = rect.center().y;
+    let label_x = x + icon_w + gap;
+    let size = (SpTypography::PLAY_BUTTON - 3.0) * s;
+    let mut job = egui::text::LayoutJob::simple(
+        label.to_owned(), w::font(size), ink, (rect.right() - pad - label_x).max(1.0),
+    );
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');
     let title = p.layout_job(job);
-    let total = icon.size().x + gap + title.size().x;
-    let x = (rect.center().x - total * 0.5).max(rect.left() + pad);
-    let y = rect.center().y;
     let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
-    let label_x = x + icon.size().x + gap;
-    let icon_pos = Align2::LEFT_CENTER.anchor_size(pos2(x, y), icon.size()).min;
+    clipped.add(egui::Shape::convex_polygon(
+        vec![pos2(x, y - icon_h * 0.5), pos2(x + icon_w, y), pos2(x, y + icon_h * 0.5)],
+        ink, Stroke::NONE,
+    ));
     let title_pos = Align2::LEFT_CENTER.anchor_size(pos2(label_x, y), title.size()).min;
-    clipped.galley(icon_pos, icon, ink);
     clipped.galley(title_pos, title, ink);
     hit
 }
@@ -997,7 +1006,8 @@ fn paint_hero_banner(
 
     let hero_url = crate::builtin::library::game_art_hero(model.app_id);
     let header_url = art::header(model.app_id);
-    let backdrop = if w::paint_cover(ui, hero_rect, &hero_url, CornerRadius::ZERO) {
+    let hero_ready = w::paint_cover(ui, hero_rect, &hero_url, CornerRadius::ZERO);
+    let backdrop = if hero_ready {
         Some(hero_url.as_str())
     } else if w::image_state(ui, &hero_url) == w::ImageState::Missing
         && w::paint_cover(ui, hero_rect, &header_url, CornerRadius::ZERO)
@@ -1006,8 +1016,7 @@ fn paint_hero_banner(
     } else {
         None
     };
-    let high_contrast = ui.ctx().data(|d|
-        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+    let high_contrast = detail_high_contrast(ui);
     let hero_visible = hero_rect.intersect(ui.clip_rect()).is_positive();
     let body_visible = detail_ambient_band(hero_rect, s).intersect(page_clip).is_positive();
     let wants_underlay = !model.is_soundtrack && !high_contrast && (hero_visible || body_visible);
@@ -1039,7 +1048,11 @@ fn paint_hero_banner(
     );
 
     let underlay = if wants_underlay { soft_hero } else { None };
-    let (edge, shade) = detail_hero_edge_shade(hero_rect, underlay.is_some());
+    // Protect the real art/body seam as soon as sharp Hero art is ready.
+    // The optional ambient decode may be slow, unsupported, or local-only.
+    // Neither it nor a cropped fallback header determines sharp Hero opacity.
+    let native_edge = hero_ready && !model.is_soundtrack && !high_contrast;
+    let (edge, shade) = detail_hero_edge_shade(hero_rect, native_edge);
     primitives::sp_vertical_gradient(ui.painter(), edge, Color32::TRANSPARENT, shade);
 
     // Existing user artwork and a missing product logo retain the local left-bottom preference.
@@ -1056,9 +1069,9 @@ fn paint_hero_banner(
 }
 
 /// The native reference retains the scenery down to the artwork/body seam.
-fn detail_hero_edge_shade(hero: Rect, has_underlay: bool) -> (Rect, Color32) {
-    let start = if has_underlay { 0.84 } else { 0.42 };
-    let shade = if has_underlay {
+fn detail_hero_edge_shade(hero: Rect, native_edge: bool) -> (Rect, Color32) {
+    let start = if native_edge { 0.84 } else { 0.42 };
+    let shade = if native_edge {
         Color32::from_black_alpha(38)
     } else {
         SpPalette::GREYNEUTRAL_2
@@ -1977,6 +1990,114 @@ mod tests {
         assert!(uri.ends_with(",blur"));
         assert_eq!(w::parse_sized(uri.strip_suffix(w::BLUR_SUFFIX).unwrap()),
             Some(("https://example.invalid/hero.webp", false, 512, 128)));
+    }
+
+
+    #[test]
+    fn w21_ready_sharp_hero_keeps_edge_when_the_ambient_decode_cannot_draw() {
+        struct HeroFixture {
+            sharp_uri: String,
+            art: egui::load::SizedTexture,
+        }
+        impl egui::load::TextureLoader for HeroFixture {
+            fn id(&self) -> &str { "w21-ready-detail-hero" }
+            fn load(
+                &self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: egui::load::SizeHint,
+            ) -> egui::load::TextureLoadResult {
+                use egui::load::{LoadError, TexturePoll};
+                if uri == self.sharp_uri || uri.strip_prefix(self.sharp_uri.as_str())
+                    .is_some_and(|suffix| suffix.starts_with("#sir-fit="))
+                {
+                    if uri.ends_with(w::BLUR_SUFFIX) {
+                        return Ok(TexturePoll::Pending { size: None });
+                    }
+                    return Ok(TexturePoll::Ready { texture: self.art });
+                }
+                Err(LoadError::NotSupported)
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.app_id = 21_704_183;
+        let url = crate::builtin::library::game_art_hero(model.app_id);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let layout = compute_detail_hero_layout(view, 72.0, 72.0, false, false, 1.8);
+        let art = egui::load::SizedTexture::new(egui::TextureId::User(217), vec2(1920.0, 622.0));
+
+        for (ready, high_contrast, wants_native_edge) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let ctx = egui::Context::default();
+            if ready {
+                ctx.add_texture_loader(std::sync::Arc::new(HeroFixture { sharp_uri: url.clone(), art }));
+            }
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let child = super::super::super::menu::clipped_child(ui, layout.hero_rect, screen);
+                assert!(paint_hero_banner(&child, &layout, &model, None, false, view, 1.8).is_none(),
+                    "there is no soft texture in the fixture");
+            });
+            out.textures_delta.clear();
+            let (edge, shade) = detail_hero_edge_shade(layout.hero_rect, wants_native_edge);
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let painted_hero = shapes.iter().any(|s| match s {
+                Shape::Mesh(mesh) => mesh.texture_id == art.id,
+                Shape::Rect(rect) => rect.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == art.id),
+                _ => false,
+            });
+            assert_eq!(painted_hero, ready, "the normal texture must really be painted");
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Mesh(mesh)
+                if mesh.vertices.iter().any(|v| v.pos == edge.left_top() && v.color == Color32::TRANSPARENT)
+                    && mesh.vertices.iter().any(|v| v.pos == edge.right_bottom() && v.color == shade))),
+                "sharp-ready / high-contrast = {ready}/{high_contrast}");
+        }
+    }
+
+    #[test]
+    fn w21_installed_play_paints_native_leading_triangle_and_keeps_accessible_focus() {
+        use super::super::super::focus::Focus;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let id = detail_play_id(21_704_183);
+        let rect = Rect::from_min_size(pos2(54.0, 567.0), vec2(399.0, 91.0));
+        let s = 1.9;
+        let (px, label_x) = (rect.left() + 20.0 * s, rect.left() + 57.0 * s);
+        for (at, label, high_contrast) in [(1.0, "Play", false), (1.1, "Iniciar el juego", false),
+            (1.2, "Play", true)]
+        {
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(at), ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, false);
+                let hit = detail_installed_play_button(ui, &mut focus, id, rect, screen, label, s);
+                assert!(hit.focused && !hit.activated);
+                assert_eq!(hit.response.unwrap().interact_rect, rect);
+                focus.end(&[id], id);
+            });
+            out.textures_delta.clear();
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Path(path)
+                if path.closed && path.fill == SpPalette::HIGH_EMPHASIS && path.points.len() == 3
+                    && (path.points[0].x - px).abs() < 0.001
+                    && (path.points[1].y - rect.center().y).abs() < 0.001)));
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Text(text)
+                if text.galley.text() == label && (text.pos.x - label_x).abs() < 0.001)));
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                if r.rect == rect && r.fill == SpPalette::PLAY_GREEN)));
+            assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                if r.rect.width() > rect.width() && r.stroke.color == SpPalette::FOCUS_BG)), high_contrast);
+        }
     }
 
     #[test]

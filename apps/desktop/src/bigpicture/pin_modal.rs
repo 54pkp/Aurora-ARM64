@@ -672,6 +672,19 @@ impl PinLockModal {
         }
     }
 
+    fn display_steam_feedback(
+        &self, danger: Color32, accent: Color32, body_fg: Color32,
+    ) -> Option<(String, Color32)> {
+        // The setup prompt already explains both steps. Never say the PIN is
+        // saved while the user is still choosing or confirming it.
+        if self.purpose == PinModalPurpose::ConfigureNew
+            && matches!(self.feedback, None | Some(PinFeedback::ConfirmStepPrompt))
+        {
+            return None;
+        }
+        self.display_feedback(danger, accent, body_fg)
+    }
+
     /// Only pointer intentions from the view are accepted here. The real
     /// controller queue, B semantics, cooldown and persistence stay in their
     /// original receiver. Discard the rest of a dismissed pointer frame.
@@ -837,7 +850,7 @@ impl PinLockModal {
         let t_theme = &f.t;
         if steam {
             use super::steam_ui::modals::{PinModalViewSpec, draw_pin_modal};
-            let feedback = self.display_feedback(
+            let feedback = self.display_steam_feedback(
                 palette.destructive_accent, palette.accent_blue, palette.body_text,
             );
             let pointer_armed = armed && !bp.chat_input_blocked && super::handoff::focused(&ctx);
@@ -1566,6 +1579,19 @@ mod tests {
     }
     // Gate-only fixture: append inside pin_modal.rs::tests in the isolated candidate.
     // Does not call submit, persistence, real device input, or a credential store.
+
+    #[test]
+    fn steam_pin_setup_omits_premature_saved_feedback() {
+        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 100);
+        let warning = Color32::RED;
+        let body = Color32::WHITE;
+        assert!(modal.display_feedback(warning, body, body).is_some(), "legacy skin unchanged");
+        assert!(modal.display_steam_feedback(warning, body, body).is_none());
+        modal.feedback = Some(PinFeedback::ConfirmStepPrompt);
+        assert!(modal.display_steam_feedback(warning, body, body).is_none());
+        modal.feedback = Some(PinFeedback::ConfirmMismatch);
+        assert_eq!(modal.display_steam_feedback(warning, body, body).map(|(_, color)| color), Some(warning));
+    }
 
     #[test]
     fn steam_pin_host_numeric_b_erases_before_cancelling_without_verification() {

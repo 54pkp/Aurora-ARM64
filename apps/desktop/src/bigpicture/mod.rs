@@ -1237,7 +1237,7 @@ impl BigPicture {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.local_groups.discard_editor();
         self.manage.launch = None;
-        self.manage.confirm_uninstall = false;
+        self.manage.clear_uninstall_review();
         shortcuts::close_picker(self);
         self.settings.stop_input_test();
         if let Some(uri) = self.game_backdrop.take() {
@@ -1508,7 +1508,7 @@ impl BigPicture {
         self.chat_nudge = 0.0;
         self.chat_edges = (false, false);
         self.manage.launch = None;
-        self.manage.confirm_uninstall = false;
+        self.manage.clear_uninstall_review();
         self.select_page();
         shortcuts::close_picker(self);
         self.chat_keys = false;
@@ -1585,6 +1585,13 @@ impl BigPicture {
         self.scroll.retain(|k, _| !k.starts_with(&page.key()));
         self.stack.push(page);
         self.arrive(now, 1.0);
+    }
+
+    /// Opening a fresh Properties visit clears old confirmations. Queue the
+    /// exact Gear request after that transition, not before it.
+    pub(crate) fn open_gear_uninstall_review(&mut self, request: manage::GearUninstallRequest, now: f64) {
+        self.open(Page::GameManage(request.app_id), now);
+        self.manage.queue_gear_uninstall_review(request);
     }
 
     /// Replace the top stacked page in place (e.g. Normal ↔ Foil card view).

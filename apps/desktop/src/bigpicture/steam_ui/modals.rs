@@ -1042,7 +1042,22 @@ fn pin_cell_ink(focused: bool, enabled: bool) -> Color32 {
     }
 }
 
-/// Render 1:1 SteamOS Family View / Lock Screen PIN modal (`mod 4251`):
+fn pin_modal_prompt(
+    purpose: PinModalPurpose, confirm_second_stage: bool, input_mode: PinInputMode,
+) -> &'static str {
+    match (purpose, confirm_second_stage, input_mode) {
+        (PinModalPurpose::ConfigureNew, true, _) => t!("Enter the same PIN again to confirm"),
+        (PinModalPurpose::ConfigureNew, false, PinInputMode::QuickPin) => {
+            t!("Choose 4-6 controller buttons for your PIN")
+        }
+        (PinModalPurpose::ConfigureNew, false, PinInputMode::Numeric) => {
+            t!("Choose a 4-6 digit PIN")
+        }
+        _ => t!("Enter your 4-6 digit PIN to unlock"),
+    }
+}
+
+/// Render SteamOS-styled Family View / Lock Screen PIN modal (`mod 4251`):
 /// - Four fixed Steam-style circles + `500ms` horizontal error-shake.
 /// - Mode switch bar with vector `SteamGlyph::View`.
 /// - 3x4 sharp `2px`-radius numeric keypad (`>= 48px` cells) OR 2x4
@@ -1109,11 +1124,7 @@ pub(crate) fn draw_pin_modal(
         (inner_w - 30.0 * s).max(1.0),
     );
     y += 30.0 * s;
-    let prompt = if spec.confirm_second_stage {
-        t!("Confirm")
-    } else {
-        t!("Enter your 4-6 digit PIN to unlock")
-    };
+    let prompt = pin_modal_prompt(spec.purpose, spec.confirm_second_stage, spec.input_mode);
     paint_line(
         &p,
         card.left() + pad,
@@ -1969,6 +1980,21 @@ mod tests {
             out.textures_delta.clear();
         }
     }
+    #[test]
+    fn steam_pin_setup_labels_follow_stage_and_input_mode() {
+        use PinInputMode::{Numeric, QuickPin};
+        use PinModalPurpose::{ConfigureNew, Unlock, VerifyToDisable};
+
+        assert_eq!(pin_modal_prompt(ConfigureNew, false, Numeric), t!("Choose a 4-6 digit PIN"));
+        assert_eq!(pin_modal_prompt(ConfigureNew, false, QuickPin), t!("Choose 4-6 controller buttons for your PIN"));
+        for mode in [Numeric, QuickPin] {
+            assert_eq!(pin_modal_prompt(ConfigureNew, true, mode), t!("Enter the same PIN again to confirm"));
+        }
+        for purpose in [Unlock, VerifyToDisable] {
+            assert_eq!(pin_modal_prompt(purpose, false, Numeric), t!("Enter your 4-6 digit PIN to unlock"));
+        }
+    }
+
     #[test]
     fn pin_modal_renders_masked_dots_3x4_numeric_vector_quick_pin_and_500ms_shake() {
         // Shake decays to exactly 0.0 at/after 0.50s and under reduced motion.

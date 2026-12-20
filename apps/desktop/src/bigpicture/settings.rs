@@ -836,6 +836,14 @@ pub(super) const GAME_RECORDING: usize = 18;
 #[cfg(not(target_os = "linux"))]
 pub(super) const GAME_RECORDING: usize = 17;
 pub(super) const ACCESSIBILITY: usize = GAME_RECORDING + 1;
+pub(super) const FRIENDS_CHAT: usize = ACCESSIBILITY + 1;
+pub(super) const SETTINGS_HOME: usize = FRIENDS_CHAT + 1;
+pub(super) const INTERFACE: usize = SETTINGS_HOME + 1;
+
+/// These local projections are specific to the Steam-style category rail.
+fn is_new_local_steam_category(section: usize) -> bool {
+    matches!(section, FRIENDS_CHAT | SETTINGS_HOME | INTERFACE)
+}
 
 const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
 const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
@@ -1231,6 +1239,9 @@ pub(crate) fn section_to_steam_category(
         KEYBOARD => C::Keyboard,
         GAME_RECORDING => C::GameRecording,
         ACCESSIBILITY => C::Accessibility,
+        FRIENDS_CHAT => C::FriendsChat,
+        SETTINGS_HOME => C::Home,
+        INTERFACE => C::Interface,
         _ => C::General,
     }
 }
@@ -1537,6 +1548,16 @@ fn steam_field_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 
     (padding + content).max(minimum).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
 }
 
+/// Use the rail/selector calibration only for matching Steam launcher fields.
+/// In-game Settings keeps its existing density and AuroraDefault never uses it.
+fn steam_settings_control_scale(scale: f32, launcher: bool) -> f32 {
+    if launcher {
+        primitives::sanitize_scale(steam_settings_reference_scale(scale))
+    } else {
+        primitives::sanitize_scale(scale)
+    }
+}
+
 fn steam_settings_card_gap(s: f32) -> f32 {
     steam_skin_settings::SETTINGS_CARD_GAP * steam_settings_reference_scale(s)
 }
@@ -1672,6 +1693,9 @@ fn sections() -> Vec<(&'static str, &'static str)> {
     list.push((icons::KEYBOARD, t!("Keyboard")));
     list.push((icons::CAMERA, t!("Game Recording")));
     list.push((icons::USER_CIRCLE, t!("Accessibility")));
+    list.push((icons::USERS, bi("Friends & Chat", "好友与聊天")));
+    list.push((icons::HOUSE, bi("Home", "主页")));
+    list.push((icons::MONITOR, bi("Interface", "界面")));
     list
 }
 
@@ -2893,6 +2917,101 @@ fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool)
     ]
 }
 
+fn local_home_news_row(on: bool, action: Act, home_scope: bool) -> Row {
+    let note = if home_scope {
+        bi("Show recent news from the games you play on Aurora Home.",
+            "在 Aurora 主页显示你玩过的游戏的近期消息。")
+    } else {
+        t!("Show recent news from the games you play on the library home.")
+    };
+    toggle("lib-whats-new", t!("Show What's new"), note, on, action)
+}
+
+/// A local display/notification projection, not Steam social account settings.
+fn local_chat_notification_rows(popups: bool, hide_previews: bool, popup: Act, preview: Act) -> [Row; 2] {
+    [
+        toggle("notif-chat", t!("New chat messages"),
+            t!("Show a pop-up when a friend messages you."), popups, popup),
+        toggle("notif-hide-chat", t!("Hide chat previews"),
+            t!("Hide names and messages in pop-ups. Notification history stays visible."),
+            hide_previews, preview),
+    ]
+}
+
+/// Shared host rows: no new preference names, backend or duplicated mutation.
+fn local_interface_rows(f: &Frame, saved_scroll_speed: f32, smooth_scroll: bool) -> [Row; 6] {
+    let bp_scale = clamp_bp_scale(f.app.prefs.bigpicture_scale);
+    let size_idx = nearest_f32_index(&SIZES, bp_scale);
+    let scroll_speed = clamp_scroll_speed(saved_scroll_speed);
+    let scroll_idx = nearest_f32_index(&SCROLL_SPEEDS, scroll_speed);
+    [
+        choice(
+            "gen-scale",
+            t!("Interface size"),
+            t!("Scales Big Picture text and tiles for your TV or handheld screen."),
+            format!("{}%", (bp_scale * 100.0).round() as u32),
+            size_idx == 0,
+            size_idx + 1 >= SIZES.len(),
+            menu_step(SIZES.map(|size| format!("{}%", (size * 100.0).round() as u32)), SIZES.iter().position(|size| *size == bp_scale), |_, f, _, change| {
+                f.app.prefs.bigpicture_scale = match change {
+                    ChoiceChange::Step(delta) => step_bp_scale(f.app.prefs.bigpicture_scale, delta),
+                    ChoiceChange::Pick(i) => SIZES[i],
+                };
+            }),
+        ),
+        toggle(
+            "gen-instant-menus",
+            t!("Instant menus"),
+            t!("Skip slide animations for the main and quick access menus, including in games."),
+            f.app.prefs.bigpicture_instant_menus,
+            act(|_, f, _| f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus),
+        ),
+        toggle(
+            "gen-nav-sounds",
+            t!("UI navigation sounds"),
+            t!("Play subtle audio cues when moving focus, confirming, going back, or switching tabs."),
+            f.app.prefs.ui_nav_sounds,
+            act(|_, f, _| f.app.prefs.ui_nav_sounds = !f.app.prefs.ui_nav_sounds),
+        ),
+        interface_language_row(false),
+        choice(
+            "gen-scroll",
+            t!("Scroll speed"),
+            t!("How far the mouse wheel and touchpad scroll."),
+            format!("{:.2}×", scroll_speed),
+            scroll_idx == 0,
+            scroll_idx + 1 >= SCROLL_SPEEDS.len(),
+            menu_step(SCROLL_SPEEDS.map(|speed| format!("{speed:.2}×")), SCROLL_SPEEDS.iter().position(|speed| *speed == scroll_speed), |_, f, _, change| {
+                let next = {
+                    let flags = f.app.shared_flags();
+                    let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
+                    l.scroll_speed = match change {
+                        ChoiceChange::Step(delta) => step_scroll_speed(l.scroll_speed, delta),
+                        ChoiceChange::Pick(i) => SCROLL_SPEEDS[i],
+                    };
+                    l.scroll_speed
+                };
+                f.app.prefs.scroll_speed = next;
+            }),
+        ),
+        toggle(
+            "gen-smooth-scroll",
+            t!("Smooth scrolling"),
+            t!("Glide each mouse wheel step over a few frames. Off: the page jumps the whole step at once."),
+            smooth_scroll,
+            act(|_, f, _| {
+                let next = {
+                    let flags = f.app.shared_flags();
+                    let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
+                    l.smooth_scroll = !l.smooth_scroll;
+                    l.smooth_scroll
+                };
+                f.app.prefs.smooth_scroll = next;
+            }),
+        ),
+    ]
+}
+
 fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
     let screen = ctx.content_rect().size();
     let flags = *f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner());
@@ -3413,13 +3532,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                     flags.cloud,
                     flag(|x| &mut x.cloud),
                 ),
-                toggle(
-                    "lib-whats-new",
-                    t!("Show What's new"),
-                    t!("Show recent news from the games you play on the library home."),
-                    flags.show_whats_new,
-                    flag(|x| &mut x.show_whats_new),
-                ),
+                local_home_news_row(flags.show_whats_new, flag(|x| &mut x.show_whats_new), false),
                 Row::Info {
                     label: super::remote_play::SETTINGS_TITLE.into(),
                     value: super::remote_play::SETTINGS_SHORT_STATUS.into(),
@@ -3446,7 +3559,19 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
             }
             out
         }
+        FRIENDS_CHAT => local_chat_notification_rows(
+            flags.toast_messages, flags.hide_chat_previews,
+            flag(|x| &mut x.toast_messages), flag(|x| &mut x.hide_chat_previews),
+        ).into(),
+        SETTINGS_HOME => vec![
+            local_home_news_row(flags.show_whats_new, flag(|x| &mut x.show_whats_new), true),
+        ],
+        INTERFACE => local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll).into(),
         NOTIFICATIONS => {
+            let [chat_popup, chat_preview] = local_chat_notification_rows(
+                flags.toast_messages, flags.hide_chat_previews,
+                flag(|x| &mut x.toast_messages), flag(|x| &mut x.hide_chat_previews),
+            );
             if !bp.settings.notif_policy_loaded {
                 bp.settings.notif_policy_loaded = true;
                 bp.settings.notif_policy = load_notif_policy_from_disk();
@@ -3511,20 +3636,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                         save_notif_policy_to_disk(&bp.settings.notif_policy);
                     }),
                 ),
-                toggle(
-                    "notif-chat",
-                    t!("New chat messages"),
-                    t!("Show a pop-up when a friend messages you."),
-                    flags.toast_messages,
-                    flag(|x| &mut x.toast_messages),
-                ),
-                toggle(
-                    "notif-hide-chat",
-                    t!("Hide chat previews"),
-                    t!("Hide names and messages in pop-ups. Notification history stays visible."),
-                    flags.hide_chat_previews,
-                    flag(|x| &mut x.hide_chat_previews),
-                ),
+                chat_popup,
+                chat_preview,
                 toggle(
                     "notif-steam",
                     t!("Steam notifications"),
@@ -6049,39 +6162,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
             out
         }
         _ => {
-            let bp_scale = clamp_bp_scale(f.app.prefs.bigpicture_scale);
-            let size_idx = nearest_f32_index(&SIZES, bp_scale);
-            let scroll_speed = clamp_scroll_speed(flags.scroll_speed);
-            let scroll_idx = nearest_f32_index(&SCROLL_SPEEDS, scroll_speed);
+            let [scale, animations, navigation_sounds, language, scroll_speed, smooth_scrolling] =
+                local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll);
             vec![
-                choice(
-                    "gen-scale",
-                    t!("Interface size"),
-                    t!("Scales Big Picture text and tiles for your TV or handheld screen."),
-                    format!("{}%", (bp_scale * 100.0).round() as u32),
-                    size_idx == 0,
-                    size_idx + 1 >= SIZES.len(),
-                    menu_step(SIZES.map(|size| format!("{}%", (size * 100.0).round() as u32)), SIZES.iter().position(|size| *size == bp_scale), |_, f, _, change| {
-                        f.app.prefs.bigpicture_scale = match change {
-                            ChoiceChange::Step(delta) => step_bp_scale(f.app.prefs.bigpicture_scale, delta),
-                            ChoiceChange::Pick(i) => SIZES[i],
-                        };
-                    }),
-                ),
-                toggle(
-                    "gen-instant-menus",
-                    t!("Instant menus"),
-                    t!("Skip slide animations for the main and quick access menus, including in games."),
-                    f.app.prefs.bigpicture_instant_menus,
-                    act(|_, f, _| f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus),
-                ),
-                toggle(
-                    "gen-nav-sounds",
-                    t!("UI navigation sounds"),
-                    t!("Play subtle audio cues when moving focus, confirming, going back, or switching tabs."),
-                    f.app.prefs.ui_nav_sounds,
-                    act(|_, f, _| f.app.prefs.ui_nav_sounds = !f.app.prefs.ui_nav_sounds),
-                ),
+                scale,
+                animations,
+                navigation_sounds,
                 toggle(
                     "gen-fullscreen",
                     t!("Fullscreen"),
@@ -6103,42 +6189,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                         prefs.bigpicture_start_explicit = true;
                     }),
                 ),
-                interface_language_row(false),
-                choice(
-                    "gen-scroll",
-                    t!("Scroll speed"),
-                    t!("How far the mouse wheel and touchpad scroll."),
-                    format!("{:.2}×", scroll_speed),
-                    scroll_idx == 0,
-                    scroll_idx + 1 >= SCROLL_SPEEDS.len(),
-                    menu_step(SCROLL_SPEEDS.map(|speed| format!("{speed:.2}×")), SCROLL_SPEEDS.iter().position(|speed| *speed == scroll_speed), |_, f, _, change| {
-                        let next = {
-                            let flags = f.app.shared_flags();
-                            let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
-                            l.scroll_speed = match change {
-                                ChoiceChange::Step(delta) => step_scroll_speed(l.scroll_speed, delta),
-                                ChoiceChange::Pick(i) => SCROLL_SPEEDS[i],
-                            };
-                            l.scroll_speed
-                        };
-                        f.app.prefs.scroll_speed = next;
-                    }),
-                ),
-                toggle(
-                    "gen-smooth-scroll",
-                    t!("Smooth scrolling"),
-                    t!("Glide each mouse wheel step over a few frames. Off: the page jumps the whole step at once."),
-                    flags.smooth_scroll,
-                    act(|_, f, _| {
-                        let next = {
-                            let flags = f.app.shared_flags();
-                            let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
-                            l.smooth_scroll = !l.smooth_scroll;
-                            l.smooth_scroll
-                        };
-                        f.app.prefs.smooth_scroll = next;
-                    }),
-                ),
+                language,
+                scroll_speed,
+                smooth_scrolling,
                 toggle(
                     "gen-auto-offline",
                     t!("Start offline when Steam is unreachable"),
@@ -8137,6 +8190,11 @@ struct SettingsActionField {
     icon: egui::Pos2,
 }
 
+fn settings_action_card_height(label_h: f32, scale: f32) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    (label_h + 24.0 * s).max(64.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
+}
+
 fn settings_action_field(row: Rect, scale: f32) -> Option<SettingsActionField> {
     let s = primitives::sanitize_scale(scale);
     // Keep the existing single-column layout on narrow screens rather than
@@ -8373,6 +8431,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 
     let list = sections();
     bp.settings.section = bp.settings.section.min(list.len().saturating_sub(1));
+    if !steam_skin && is_new_local_steam_category(bp.settings.section) {
+        bp.settings.section = GENERAL;
+        bp.focus.current = Some(nav_id(GENERAL));
+        bp.settings.last_focus = None;
+    }
     let cur = bp.focus.current;
     let was = bp.settings.last_focus;
     let is_nav = |id: Option<Id>| (0..list.len()).any(|i| id == Some(nav_id(i)));
@@ -8440,7 +8503,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let order: Vec<_> = if steam_skin {
         steam_theme_nav::rail_entries().collect()
     } else {
-        (0..list.len()).filter(|&section| section != ACCESSIBILITY)
+        (0..list.len()).filter(|&section| section != ACCESSIBILITY && !is_new_local_steam_category(section))
             .map(steam_theme_nav::RailEntry::Live).collect()
     };
     let (nav_slots, nav_extent) = steam_theme_nav::layout_rail_rows(
@@ -8604,6 +8667,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     // The same-device official capture uses separated cards. Keep legacy
     // spacing for AuroraDefault and use actual card bounds for focus/reveal.
     let row_gap = if steam_skin { steam_settings_card_gap(s) } else { 10.0 * s };
+    let control_scale = steam_settings_control_scale(s, steam_skin && !bp.in_game());
     let field_label_font = if steam_skin { w::font(16.0 * s) } else { w::font_semibold(22.0 * s) };
     let field_note_font = w::font(if steam_skin { 12.0 * s } else { 17.5 * s });
     let field_height = |label_h, note_h, has_note| {
@@ -8865,7 +8929,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 };
                 let room = if steam_skin {
                     let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 44.0));
-                    steam_skin_settings::settings_toggle_geometry(bounds, s, !note.is_empty()).label.width().max(1.0)
+                    steam_skin_settings::settings_toggle_geometry(bounds, control_scale, !note.is_empty()).label.width().max(1.0)
                 } else {
                     (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0)
                 };
@@ -8876,11 +8940,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 y += h + row_gap;
                 let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
                 if steam_skin {
-                    let geom = steam_skin_settings::settings_toggle_geometry(shown, s, !note.is_empty());
+                    let geom = steam_skin_settings::settings_toggle_geometry(shown, control_scale, !note.is_empty());
                     if enabled {
                         let switch_secs = if reduced_motion { 0.0 } else { SpMotion::TOGGLE_SECS };
                         let anim_t = child.ctx().animate_bool_with_time(id.with("sp-switch"), on, switch_secs);
-                        primitives::sp_toggle(&q, geom.track, on, hit.focused, anim_t, s);
+                        primitives::sp_toggle(&q, geom.track, on, hit.focused, anim_t, control_scale);
                     } else {
                         steam_skin_settings::paint_locked_settings_toggle(&q, geom.track, on);
                     }
@@ -8920,26 +8984,26 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } => {
                 if steam_skin && let Some(slider) = wide_slider {
                     let fraction = slider_fraction.unwrap_or(0.0);
-                    let height = settings_wide_slider_height(slider.kind, s);
+                    let height = settings_wide_slider_height(slider.kind, control_scale);
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, height));
                     y += height + row_gap;
                     let (id, hit, shown) = register_row(
                         bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r,
                     );
                     let track = paint_settings_wide_slider(
-                        &q, shown, slider, fraction, &label, &value, &note, hit.focused, s,
+                        &q, shown, slider, fraction, &label, &value, &note, hit.focused, control_scale,
                     );
                     if slider.enabled && !skin_overlay {
                         bp.settings.choice_ids.insert(id);
                         if !at_start {
                             bp.settings.choice_can_step_left.insert(id);
                         }
-                        let touch = track.expand2(vec2(0.0, 10.0 * s)).intersect(shown).intersect(row_clip);
+                        let touch = track.expand2(vec2(0.0, 10.0 * control_scale)).intersect(shown).intersect(row_clip);
                         let pick = if touch.is_positive() {
                             let reply = child.interact(touch, id.with("settings-wide-range"), egui::Sense::click_and_drag());
                             if reply.clicked() || reply.drag_stopped() {
                                 reply.interact_pointer_pos().and_then(|pos| {
-                                    let line = primitives::compute_sp_slider_geometry(track, fraction, s).track;
+                                    let line = primitives::compute_sp_slider_geometry(track, fraction, control_scale).track;
                                     settings_wide_slider_index(pos.x, fraction, line, slider.steps)
                                 })
                             } else {
@@ -9157,17 +9221,17 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 };
                 if let Some((title, button)) = affordance
                     && let Some(field) = settings_action_field(
-                        Rect::from_min_size(pos2(x, y), vec2(width, 64.0 * s)), s,
+                        Rect::from_min_size(pos2(x, y), vec2(width, settings_action_card_height(0.0, control_scale))),
+                        control_scale,
                     )
                 {
                     let label_g = layout_wrapped(&q, title, field_label_font.clone(), c, field.title.width(), 2);
-                    let h = (label_g.size().y + 24.0 * s).max(64.0 * s)
-                        .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                    let h = settings_action_card_height(label_g.size().y, control_scale);
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                     y += h + row_gap;
                     let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
-                    if let Some(field) = settings_action_field(shown, s) {
-                        paint_settings_action_field(&q, field, icon, &label_g, c, button, hit.focused, s);
+                    if let Some(field) = settings_action_field(shown, control_scale) {
+                        paint_settings_action_field(&q, field, icon, &label_g, c, button, hit.focused, control_scale);
                     }
                     // The right button is paint only; the existing row owns
                     // the one semantic focus, click and activation path.
@@ -11493,6 +11557,98 @@ mod tests {
     }
 
     #[test]
+    fn w20_local_home_and_chat_rows_reuse_real_keys_without_access_settings() {
+        let no_op = || act(|_, _, _| {});
+        let [popup, preview] = local_chat_notification_rows(false, true, no_op(), no_op());
+        assert!(matches!(popup, Row::Toggle{key,on:false,enabled:true,..} if key=="notif-chat"));
+        assert!(matches!(preview, Row::Toggle{key,on:true,enabled:true,..} if key=="notif-hide-chat"));
+        let home = local_home_news_row(false, no_op(), true);
+        let library = local_home_news_row(true, no_op(), false);
+        assert!(matches!(home, Row::Toggle{key,on:false,enabled:true,..} if key=="lib-whats-new"));
+        assert!(matches!(library, Row::Toggle{key,on:true,enabled:true,..} if key=="lib-whats-new"));
+        for section in [FRIENDS_CHAT, SETTINGS_HOME, INTERFACE] {
+            assert!(is_new_local_steam_category(section));
+            assert!(section > ACCESSIBILITY);
+        }
+        for section in [GENERAL, LIBRARY, NOTIFICATIONS, ACCOUNT, SECURITY] {
+            assert!(!is_new_local_steam_category(section));
+        }
+    }
+
+    #[test]
+    fn w21_settings_launcher_action_field_matches_the_reference_card_and_button() {
+        let s = 430.0 / 240.0;
+        let layout = steam_settings_layout(Rect::from_min_size(pos2(0.0, 72.0), vec2(1920.0, 936.0)), s);
+        let control = steam_settings_control_scale(s, true);
+        // Measure the matching official control, not the unrelated second controller.
+        let h = settings_action_card_height(32.0, control);
+        let card = Rect::from_min_size(pos2(layout.content_x, 262.0), vec2(layout.content_w, h));
+        let field = settings_action_field(card, control).unwrap();
+        assert!((h - 122.0).abs() < 0.6);
+        assert!((field.button.width() - 304.0).abs() < 0.5);
+        assert!((field.button.height() - 76.0).abs() < 0.3);
+        assert!((field.button.left() - 1540.0).abs() < 1.0);
+        assert!((field.button.top() - 285.0).abs() < 0.5);
+        assert!(field.title.right() < field.button.left());
+        assert!(settings_action_card_height(103.0, control) > h);
+    }
+
+    #[test]
+    fn w21_settings_launcher_wide_slider_tracks_keep_visible_and_click_endpoints_in_sync() {
+        let s = 430.0 / 240.0;
+        let layout = steam_settings_layout(Rect::from_min_size(pos2(0.0, 72.0), vec2(1920.0, 936.0)), s);
+        let control = steam_settings_control_scale(s, true);
+        for (kind, steps, h, left, cy) in [
+            (WideSliderKind::Brightness, 96, 140.0, 593.0, 289.0),
+            (WideSliderKind::TextScale, 6, 176.0, 533.0, 296.5),
+        ] {
+            let height = settings_wide_slider_height(kind, control);
+            assert!((height - h).abs() < 1.4);
+            let card = Rect::from_min_size(pos2(layout.content_x, layout.rows_top), vec2(layout.content_w, height));
+            let (bounds, _) = settings_wide_slider_track(card, kind, control);
+            let line = primitives::compute_sp_slider_geometry(bounds, 0.40, control).track;
+            assert!((line.left() - left).abs() < 0.9);
+            assert!((line.right() - 1844.0).abs() < 0.9);
+            assert!((line.center().y - cy).abs() < 0.4);
+            assert_eq!(settings_wide_slider_index(line.left(), 0.40, line, steps), Some(0));
+            assert_eq!(settings_wide_slider_index(line.right(), 0.40, line, steps), Some(steps - 1));
+            assert_eq!(settings_wide_slider_index(line.left() + line.width() * 0.40, 0.40, line, steps), None);
+        }
+    }
+
+    #[test]
+    fn w21_settings_launcher_switch_top_alignment_matches_o82_and_wrap_never_hits_it() {
+        let s = 430.0 / 240.0;
+        let control = steam_settings_control_scale(s, true);
+        let card = Rect::from_min_size(pos2(510.0, 382.0), vec2(1357.0, 121.0));
+        let short = steam_skin_settings::settings_toggle_geometry(card, control, true);
+        let tall = steam_skin_settings::settings_toggle_geometry(card.expand2(vec2(0.0, 24.0)).translate(vec2(0.0, 24.0)), control, true);
+        let no_note = steam_skin_settings::settings_toggle_geometry(card, control, false);
+        assert!((short.track.size() - vec2(72.0, 42.0)).length() < 0.4);
+        assert!((short.track.left() - 1765.0).abs() < 0.6);
+        assert!((short.track.top() - 405.0).abs() < 0.3);
+        assert_eq!(short.track, tall.track);
+        assert_eq!(no_note.track.center().y, card.center().y);
+        assert!(short.label.right() < short.track.left());
+    }
+
+    #[test]
+    fn w21_settings_overlay_scale_and_narrow_action_fallback_remain_safe() {
+        let s = 430.0 / 240.0;
+        assert_eq!(steam_settings_control_scale(s, false), s);
+        assert!(steam_settings_control_scale(f32::NAN, true).is_finite());
+        assert_eq!(steam_settings_control_scale(100.0, true), primitives::sanitize_scale(100.0));
+        assert_eq!(steam_settings_control_scale(100.0, true), primitives::sanitize_scale(100.0));
+        assert_eq!(steam_settings_control_scale(100.0, true), primitives::sanitize_scale(100.0));
+        let control = steam_settings_control_scale(s, true);
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(230.0 * control, 63.0 * control));
+        assert!(settings_action_field(narrow, control).is_none());
+        let (track, has_icon) = settings_wide_slider_track(narrow, WideSliderKind::Brightness, control);
+        assert!(narrow.contains_rect(track));
+        assert!(has_icon);
+    }
+
+    #[test]
     fn sections_constants_match_list_order() {
         let s = sections();
         assert_eq!(s[GENERAL].1, t!("General"));
@@ -11505,6 +11661,10 @@ mod tests {
         assert_eq!(s[APPEARANCE].1, t!("Appearance"));
         assert_eq!(s[ACCOUNT].1, t!("Account"));
         assert_eq!(s[SYSTEM].1, t!("System"));
+        assert_eq!(s[FRIENDS_CHAT].1, bi("Friends & Chat", "好友与聊天"));
+        assert_eq!(s[SETTINGS_HOME].1, bi("Home", "主页"));
+        assert_eq!(s[INTERFACE].1, bi("Interface", "界面"));
+        assert_eq!(s.len(), INTERFACE + 1);
     }
 
     #[test]

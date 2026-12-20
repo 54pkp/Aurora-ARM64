@@ -255,6 +255,26 @@ mod version_tests {
     }
 }
 
+/// One-shot handoff from the Gear menu across opening and initializing a
+/// Properties visit. This authorizes rendering a review, never uninstalling.
+pub(crate) struct GearUninstallRequest {
+    owner: model::SteamId,
+    pub(crate) app_id: AppId,
+    library: PathBuf,
+    install_dir: PathBuf,
+}
+
+impl GearUninstallRequest {
+    pub(crate) fn for_copy(owner: model::SteamId, game: &model::InstalledGame) -> Self {
+        Self {
+            owner,
+            app_id: game.app_id,
+            library: game.library.clone(),
+            install_dir: game.install_dir.clone(),
+        }
+    }
+}
+
 /// Cached filesystem probes for the currently open Manage page (avoids per-frame I/O).
 #[derive(Default)]
 pub struct ManageState {
@@ -271,6 +291,7 @@ pub struct ManageState {
     pub installed_depots: Vec<local::manage::InstalledDepot>,
     pub move_targets: Vec<(PathBuf, Option<u64>)>,
     pub confirm_uninstall: bool,
+    gear_uninstall_request: Option<GearUninstallRequest>,
     uninstall_focus: Option<Id>,
     restore_focus: Option<Id>,
     beta_return_focus: Option<Id>,
@@ -286,6 +307,33 @@ pub struct ManageState {
 }
 
 impl ManageState {
+    pub(crate) fn queue_gear_uninstall_review(&mut self, request: GearUninstallRequest) {
+        self.gear_uninstall_request = Some(request);
+    }
+
+    pub(crate) fn clear_uninstall_review(&mut self) {
+        self.confirm_uninstall = false;
+        self.gear_uninstall_request = None;
+    }
+
+    /// Run only after refreshing the destination page. Never retarget an
+    /// intent to a different account, app or concurrently selected copy.
+    pub(crate) fn arm_gear_uninstall_review(
+        &mut self, owner: model::SteamId, id: AppId, primary_copy: Option<&model::InstalledGame>,
+    ) -> bool {
+        let Some(request) = self.gear_uninstall_request.take() else { return false; };
+        if self.app_id != Some(id) || request.app_id != id || request.owner != owner
+            || !primary_copy.is_some_and(|game| {
+                game.app_id == id && game.library == request.library && game.install_dir == request.install_dir
+            })
+        {
+            return false;
+        }
+        self.property_tab = GamePropertiesTab::InstalledFiles;
+        self.confirm_uninstall = true;
+        true
+    }
+
     pub fn refresh_if_needed(
         &mut self,
         app_id: AppId,

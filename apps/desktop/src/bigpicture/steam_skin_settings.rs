@@ -124,6 +124,9 @@ pub enum SteamSettingsCategory {
     #[cfg(target_os = "linux")]
     Compatibility,
     GameRecording,
+    FriendsChat,
+    Home,
+    Interface,
 }
 
 impl SteamSettingsCategory {
@@ -151,6 +154,9 @@ impl SteamSettingsCategory {
             #[cfg(target_os = "linux")]
             Self::Compatibility => "Compatibility",
             Self::GameRecording => "Game Recording",
+            Self::FriendsChat => "Friends & Chat",
+            Self::Home => "Home",
+            Self::Interface => "Interface",
         }
     }
 
@@ -178,6 +184,9 @@ impl SteamSettingsCategory {
             #[cfg(target_os = "linux")]
             Self::Compatibility => "兼容性",
             Self::GameRecording => "游戏录制",
+            Self::FriendsChat => "好友与聊天",
+            Self::Home => "主页",
+            Self::Interface => "界面",
         }
     }
 
@@ -213,6 +222,9 @@ impl SteamSettingsCategory {
             #[cfg(target_os = "linux")]
             Self::Compatibility => icons::PUZZLE,
             Self::GameRecording => icons::CAMERA,
+            Self::FriendsChat => icons::USERS,
+            Self::Home => icons::HOUSE,
+            Self::Interface => icons::MONITOR,
         }
     }
 }
@@ -701,6 +713,9 @@ mod tests {
             #[cfg(target_os = "linux")]
             SteamSettingsCategory::Compatibility,
             SteamSettingsCategory::GameRecording,
+            SteamSettingsCategory::FriendsChat,
+            SteamSettingsCategory::Home,
+            SteamSettingsCategory::Interface,
         ];
         for cat in cats {
             assert!(!cat.icon().is_empty());

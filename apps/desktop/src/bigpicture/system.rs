@@ -50,6 +50,15 @@ impl SystemStatus {
         { self.battery_percent.map(|p| if self.battery_charging { format!("{bolt} {p}%") } else { format!("{p}%") }) }
     }
 
+    /// Distinguish an explicitly disconnected radio from missing signal telemetry.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn wifi_known_disconnected(&self) -> bool {
+        matches!(
+            self.health.wifi,
+            telemetry::Wifi::Disconnected | telemetry::Wifi::Blocked | telemetry::Wifi::Unavailable
+        )
+    }
+
     pub(crate) fn bluetooth_active(&self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {

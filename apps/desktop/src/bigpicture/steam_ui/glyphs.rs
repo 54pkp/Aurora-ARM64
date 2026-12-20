@@ -26,6 +26,8 @@ pub(crate) enum SteamGlyph {
     Steam,
     /// Xbox guide mark for the measured Odin launcher footer; mappings are unchanged.
     XboxGuide,
+    /// Xbox Start/Menu badge used only by the measured Odin Home legend.
+    XboxStart,
     QuickAccess,
     Menu,
     View,
@@ -250,6 +252,7 @@ pub(crate) fn measure_glyph(
             (text_width(p, label, font) + height * 0.72).max(height * 1.65)
         }
         SteamGlyph::XboxGuide => height,
+        SteamGlyph::XboxStart => height * 1.15,
         SteamGlyph::QuickAccess => height * 1.45,
         SteamGlyph::Menu | SteamGlyph::View => height * 1.35,
         SteamGlyph::FaceConfirm
@@ -446,6 +449,16 @@ pub(crate) fn paint_glyph(
             p.circle_filled(pos2(c.x - dx, c.y), dot_r, ink);
             p.circle_filled(c, dot_r, ink);
             p.circle_filled(pos2(c.x + dx, c.y), dot_r, ink);
+        }
+        SteamGlyph::XboxStart => {
+            let pill = Rect::from_center_size(c, vec2(w, h * 0.60));
+            p.rect_filled(pill, corner_radius(pill.height() * 0.5), fill);
+            p.add(Shape::convex_polygon(
+                vec![c + vec2(-h * 0.09, -h * 0.18),
+                     c + vec2(h * 0.13, 0.0),
+                     c + vec2(-h * 0.09, h * 0.18)],
+                ink, Stroke::NONE,
+            ));
         }
         SteamGlyph::Menu => {
             p.rect_filled(rect, corner_radius(h * 0.5), fill);

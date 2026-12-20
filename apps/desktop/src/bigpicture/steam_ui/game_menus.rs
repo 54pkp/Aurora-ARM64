@@ -598,6 +598,7 @@ pub(crate) fn draw_gear_menu(
         paint_flat_context_caption(&p, card_rect, card_rect.center().x, header_title, s);
     }
 
+    let exact_core_aperture = side.is_some();
     let dir = state.pending_dir.take();
     let press = std::mem::take(&mut state.pending_press);
     state.focus.begin_drawer(ui, dir, press, |_| false, true);
@@ -843,14 +844,20 @@ pub(crate) fn draw_gear_menu(
         y += row_h + if flat && gear_gap_after(&rows, idx, view) { list.gap } else { 0.0 };
     }
 
-    primitives::sp_scroll_fades(
-        body_ui.painter(),
-        viewport,
-        scroll_pos,
-        content_h,
-        SpPalette::GREYNEUTRAL_6,
-        s,
-    );
+    // The unscrolled native Manage aperture shows whole core rows.
+    // Do not darken the lower part of the focused Uninstall row merely
+    // because other Aurora actions are reachable below. The shared scroll
+    // indicator, navigation and fades during real scrolling remain intact.
+    if !exact_core_aperture || scroll_pos > 0.5 {
+        primitives::sp_scroll_fades(
+            body_ui.painter(),
+            viewport,
+            scroll_pos,
+            content_h,
+            SpPalette::GREYNEUTRAL_6,
+            s,
+        );
+    }
 
     if let Some(first) = first_id {
         state.focus.end(&[first], first);
@@ -1357,6 +1364,87 @@ fn detect_missing_compat_tool(mode: Option<&client::LaunchMode>) -> Option<Strin
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+type UninstallReview = (model::SteamId, (std::path::PathBuf, std::path::PathBuf), u64);
+
+fn uninstall_review_key(id: AppId) -> Id {
+    Id::unique(("bp-steam-uninstall-review", id))
+}
+
+fn uninstall_scroll_key(id: AppId) -> Id {
+    Id::unique(("bp-steam-uninstall-scroll", id))
+}
+
+fn uninstall_pending_focus_key(id: AppId) -> Id {
+    Id::unique(("sp-props-pending-focus", id))
+}
+
+fn arm_gear_uninstall_for_properties(
+    ctx: &egui::Context, state: &mut manage::ManageState, owner: model::SteamId,
+    id: AppId, primary_copy: Option<&model::InstalledGame>,
+) -> bool {
+    if !state.arm_gear_uninstall_review(owner, id, primary_copy) {
+        return false;
+    }
+    // A previous visit may have left renderer memory for this AppID. Each
+    // Gear request starts a new review, with Cancel and a fresh paint frame.
+    ctx.data_mut(|data| {
+        data.remove::<UninstallReview>(uninstall_review_key(id));
+        data.remove::<Scroller>(uninstall_scroll_key(id));
+        data.remove::<Id>(uninstall_pending_focus_key(id));
+    });
+    true
+}
+
+/// None means the active review's account or copy has changed.
+/// A new review is painted inactive, even if Accept opened it.
+fn prepare_uninstall_dialog(
+    ctx: &egui::Context, focus: &mut Focus, game: &model::InstalledGame,
+    owner: model::SteamId, cancel_id: Id,
+) -> Option<bool> {
+    let id = game.app_id;
+    let key = uninstall_review_key(id);
+    let frame = ctx.cumulative_frame_nr();
+    match ctx.data(|data| data.get_temp::<UninstallReview>(key)) {
+        Some((old_owner, (library, install_dir), shown)) => {
+            if old_owner != owner || library != game.library || install_dir != game.install_dir {
+                return None;
+            }
+            Some(shown < frame && super::super::handoff::focused(ctx))
+        }
+        None => {
+            ctx.data_mut(|data| {
+                data.insert_temp(key, (owner, (game.library.clone(), game.install_dir.clone()), frame));
+                data.remove::<Id>(uninstall_pending_focus_key(id));
+            });
+            focus.current = Some(cancel_id);
+            ctx.request_repaint();
+            Some(false)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UninstallDialogIntent {
+    Stay,
+    Cancel,
+    Locked,
+    Submit,
+}
+
+fn uninstall_dialog_intent(
+    outcome: super::modals::SpConfirmOutcome, ready: bool, last_dir: Option<Dir>, locked: bool,
+) -> UninstallDialogIntent {
+    if outcome.dismissed_outside || outcome.cancel_activated {
+        UninstallDialogIntent::Cancel
+    } else if !ready || !outcome.confirm_activated || last_dir.is_some() {
+        UninstallDialogIntent::Stay
+    } else if locked {
+        UninstallDialogIntent::Locked
+    } else {
+        UninstallDialogIntent::Submit
+    }
+}
+
 /// Authoritative SteamOS 2-Column Game Properties Multi-Tab Modal invoked from `manage::page()`
 /// when `bp.is_steam_skin()`. Reuses `manage` business/safety helpers (`manage/runtime_ui`,
 /// `manage/move_ui`, `manage/family_copy`, `manage/install`, `manage/progress`, `manage/retry`,
@@ -1375,6 +1463,7 @@ pub(crate) fn draw_properties(
 
     // 1. Strict read-only Soundtrack guard (ZERO Play/Uninstall/Compat/Controller controls).
     if crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, id) {
+        bp.manage.clear_uninstall_review();
         let copy = crate::builtin::music_copy(&f.app.state, &f.app.local, id);
         let name = f
             .app
@@ -1473,16 +1562,19 @@ pub(crate) fn draw_properties(
         .ctx()
         .data(|d| d.get_temp::<PropertiesDropdownKind>(dropdown_key));
 
-    let pending_focus_key = Id::unique(("sp-props-pending-focus", id));
+    let pending_focus_key = uninstall_pending_focus_key(id);
+    let uninstall_review_key = uninstall_review_key(id);
+    let uninstall_scroll_key = uninstall_scroll_key(id);
+    let primary_copy = installed.as_ref().filter(|_| !secondary);
+    // The normal page refresh above clears stale state. Only now may a
+    // matching, one-shot request from Gear open the unchanged review shell.
+    arm_gear_uninstall_for_properties(ui.ctx(), &mut bp.manage, f.app.state.steam_id, id, primary_copy);
     let mut pending_focus = ui.ctx().data(|d| d.get_temp::<Id>(pending_focus_key));
 
     // Uninstall owns this frame before any Properties row can consume input.
     // Other inline confirmations and their focus paths are unchanged.
-    let uninstall_review_key = Id::unique(("bp-steam-uninstall-review", id));
-    let uninstall_scroll_key = Id::unique(("bp-steam-uninstall-scroll", id));
-    type UninstallReview = (model::SteamId, (std::path::PathBuf, std::path::PathBuf), u64);
     if bp.manage.confirm_uninstall {
-        if let Some(game) = installed.as_ref().filter(|_| !secondary) {
+        if let Some(game) = primary_copy {
             let uninst_id = Id::unique(("bp-manage-uninst", id));
             let locked = op_busy || running || launch_pending || snap.uninstalling
                 || f.app.state.launching == Some(id);
@@ -1490,11 +1582,9 @@ pub(crate) fn draw_properties(
                 id, &name, &ui::bytes(game.size_on_disk), game.install_dir.display().to_string(), locked,
             );
             let ctx = ui.ctx().clone();
-            let frame = ctx.cumulative_frame_nr();
-            let owner = f.app.state.steam_id;
-            let copy = (game.library.clone(), game.install_dir.clone());
-            let reviewed = ctx.data(|d| d.get_temp::<UninstallReview>(uninstall_review_key));
-            if reviewed.as_ref().is_some_and(|review| review.0 != owner || review.1 != copy) {
+            let Some(ready) = prepare_uninstall_dialog(
+                &ctx, &mut bp.focus, game, f.app.state.steam_id, spec.cancel_id,
+            ) else {
                 bp.manage.cancel_inline_confirm(&mut bp.focus);
                 bp.preferred = Some(uninst_id);
                 ctx.data_mut(|d| {
@@ -1504,37 +1594,28 @@ pub(crate) fn draw_properties(
                 });
                 ctx.request_repaint();
                 return orig_view.height();
-            }
-            if reviewed.is_none() {
-                ctx.data_mut(|d| {
-                    d.insert_temp(uninstall_review_key, (owner, copy, frame));
-                    d.remove::<Id>(pending_focus_key);
-                });
-                bp.focus.current = Some(spec.cancel_id);
-                ctx.request_repaint();
-            }
+            };
             bp.preferred = Some(spec.cancel_id);
             let screen = ctx.content_rect();
             let mut scroll = ctx.data(|d| d.get_temp::<Scroller>(uninstall_scroll_key)).unwrap_or_default();
             let mut modal_ui = menu::clipped_child(ui, screen, screen);
-            let ready = reviewed.is_some_and(|(_, _, shown)| shown < frame)
-                && super::super::handoff::focused(&ctx);
             let wheel = ui.input(|i| i.smooth_scroll_delta.y);
             let outcome = super::modals::draw_confirm_modal(
                 &mut modal_ui, &mut bp.focus, &mut scroll, screen, s, 1.0, f.stick_scroll - wheel, ready, &spec,
             );
             ctx.data_mut(|d| d.insert_temp(uninstall_scroll_key, scroll));
-            if outcome.dismissed_outside || outcome.cancel_activated {
-                bp.manage.cancel_inline_confirm(&mut bp.focus);
-                bp.preferred = Some(uninst_id);
-                ctx.data_mut(|d| {
-                    d.remove::<UninstallReview>(uninstall_review_key);
-                    d.remove::<Scroller>(uninstall_scroll_key);
-                    d.insert_temp(pending_focus_key, uninst_id);
-                });
-                ctx.request_repaint();
-            } else if outcome.confirm_activated && bp.focus.last_dir.is_none() {
-                if locked {
+            match uninstall_dialog_intent(outcome, ready, bp.focus.last_dir, locked) {
+                UninstallDialogIntent::Cancel => {
+                    bp.manage.cancel_inline_confirm(&mut bp.focus);
+                    bp.preferred = Some(uninst_id);
+                    ctx.data_mut(|d| {
+                        d.remove::<UninstallReview>(uninstall_review_key);
+                        d.remove::<Scroller>(uninstall_scroll_key);
+                        d.insert_temp(pending_focus_key, uninst_id);
+                    });
+                    ctx.request_repaint();
+                }
+                UninstallDialogIntent::Locked => {
                     let message = if running || f.app.state.launching == Some(id) {
                         t!("Close the game first.")
                     } else if snap.uninstalling {
@@ -1543,7 +1624,8 @@ pub(crate) fn draw_properties(
                         manage::busy_message()
                     };
                     manage::notify_locked(bp, f, message);
-                } else {
+                }
+                UninstallDialogIntent::Submit => {
                     let started = with_library(f.app, f.actions, |lib, cx| {
                         lib.start_uninstall_bg(cx, ctx.clone(), game.clone(), name.clone())
                     }).unwrap_or(false);
@@ -1560,6 +1642,7 @@ pub(crate) fn draw_properties(
                     }
                     ctx.request_repaint();
                 }
+                UninstallDialogIntent::Stay => {}
             }
             return orig_view.height();
         }
@@ -3757,6 +3840,191 @@ mod tests {
                 && (points[0].x - 456.0).abs() <= 1.0 && points[0].x == points[1].x)));
     }
 
+    fn w20_gear_uninstall_fixture(id: AppId) -> model::InstalledGame {
+        model::InstalledGame {
+            app_id: id,
+            name: "Fake installed title".to_owned(),
+            library: "w20-fixture-only-library".into(),
+            install_dir: "w20-fixture-only-library/steamapps/common/fake".into(),
+            size_on_disk: 512,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn w20_render_uninstall_review(
+        bp: &mut BigPicture, ctx: &egui::Context, game: &model::InstalledGame, owner: model::SteamId,
+        step: u32, dir: Option<Dir>, accepted: bool, focused: bool, locked: bool,
+        fake_dispatch: &mut Vec<(model::SteamId, AppId, std::path::PathBuf)>,
+    ) -> (bool, UninstallDialogIntent, Option<Id>) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let spec = super::super::modals::uninstall_confirm_spec(
+            game.app_id, &game.name, "512 B", game.install_dir.display().to_string(), locked,
+        );
+        let mut scroll = Scroller::default();
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(f64::from(step) / 60.0), focused,
+            ..Default::default()
+        }, |ui| {
+            bp.focus.begin(ui, dir, accepted);
+            let ready = prepare_uninstall_dialog(ctx, &mut bp.focus, game, owner, spec.cancel_id)
+                .expect("fixture still identifies the reviewed copy");
+            let outcome = super::super::modals::draw_confirm_modal(
+                ui, &mut bp.focus, &mut scroll, screen, 1.0, 1.0, 0.0, ready, &spec,
+            );
+            let intent = uninstall_dialog_intent(outcome, ready, bp.focus.last_dir, locked);
+            if intent == UninstallDialogIntent::Submit {
+                fake_dispatch.push((owner, game.app_id, game.install_dir.clone()));
+            }
+            result = Some((ready, intent, bp.focus.current));
+        });
+        out.textures_delta.clear();
+        // A genuine renderer title, not just a pending flag.
+        assert!(collect_text_strings(&out.shapes).iter().any(|label|
+            label == &spec.title.to_uppercase() || label == &spec.title));
+        result.unwrap()
+    }
+
+    #[test]
+    fn w20_gear_uninstall_reaches_cancel_first_dialog_after_open_and_initial_refresh() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let model = sample_game_gear_model(false, true);
+        let game = w20_gear_uninstall_fixture(model.app_id);
+        let id = game.app_id;
+        let owner = 71;
+        let mut gear = GameGearMenuState::new(id, 0.0);
+        let root = build_gear_menu_rows(&model, GearMenuView::Root);
+        let manage = root.iter().position(|r| r.key == "manage").unwrap();
+        gear.push_submenu(GearMenuView::Manage, gear_row_id(id, GearMenuView::Root, "manage", manage));
+        let mut activated = (None, false);
+        let mut seen = Vec::new();
+        for (i, press) in [None, Some(Press::Move(Dir::Down)), Some(Press::Move(Dir::Down)), Some(Press::A)]
+            .into_iter().enumerate()
+        {
+            let now = 1.0 + i as f64 / 60.0;
+            if let Some(press) = press { assert!(!gear.handle_press(press, now)); }
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                ..Default::default() }, |ui| {
+                activated = draw_gear_menu(&mut gear, ui, screen, 1.0, now, 0.0, &model);
+                seen.push(gear.focus.current);
+            });
+            out.textures_delta.clear();
+        }
+        for (i, key) in ["hide", "private", "uninstall"].into_iter().enumerate() {
+            assert_eq!(seen[i], Some(gear_row_id(id, GearMenuView::Manage, key, i)));
+        }
+        assert_eq!(activated, (Some(GameGearAction::OpenUninstallConfirm(id)), true));
+
+        let mut bp = BigPicture::default();
+        bp.open(Page::Game(id), 1.1);
+        bp.open_gear_uninstall_review(manage::GearUninstallRequest::for_copy(owner, &game), 1.2);
+        assert_eq!(bp.page(), Page::GameManage(id));
+        assert!(!bp.manage.confirm_uninstall, "navigation cannot pre-arm destructive confirmation");
+        // Don't probe actual installs; prime only the same app-changed reset.
+        bp.manage.refresh_if_needed(id, None, &[], false);
+        assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
+        ctx.data_mut(|data| data.insert_temp(uninstall_review_key(id),
+            (owner, (game.library.clone(), game.install_dir.clone()), 0_u64)));
+        assert!(arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, owner, id, Some(&game)));
+        assert!(bp.manage.confirm_uninstall);
+        assert_eq!(bp.manage.property_tab, GamePropertiesTab::InstalledFiles);
+        assert!(ctx.data(|data| data.get_temp::<UninstallReview>(uninstall_review_key(id))).is_none());
+        let mut dispatch = Vec::new();
+        let (ready, intent, focus) = w20_render_uninstall_review(
+            &mut bp, &ctx, &game, owner, 90, None, true, true, false, &mut dispatch,
+        );
+        assert!(!ready);
+        assert_eq!(intent, UninstallDialogIntent::Stay);
+        assert_eq!(focus, Some(Id::unique(("bp-manage-uninst-cancel", id))));
+        assert!(dispatch.is_empty());
+        bp.back(2.0);
+        assert_eq!(bp.page(), Page::GameManage(id));
+        assert!(!bp.manage.confirm_uninstall);
+        assert_eq!(bp.focus.current, Some(Id::unique(("bp-manage-uninst", id))));
+        assert!(!arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, owner, id, Some(&game)));
+    }
+
+    #[test]
+    fn w20_gear_uninstall_one_shot_rejects_other_copies_accounts_apps_and_visits() {
+        let ctx = egui::Context::default();
+        let original = w20_gear_uninstall_fixture(440);
+        let mut moved = original.clone();
+        moved.install_dir = "w20-fixture-different-copy".into();
+        let other = w20_gear_uninstall_fixture(441);
+        for (owner, id, copy) in [
+            (7, 440, Some(&moved)), // same app, changed install path
+            (8, 440, Some(&original)),
+            (7, 441, Some(&other)),
+            (7, 440, None),        // missing or non-primary copy
+        ] {
+            let mut bp = BigPicture::default();
+            bp.open_gear_uninstall_review(manage::GearUninstallRequest::for_copy(7, &original), 1.0);
+            bp.manage.refresh_if_needed(id, None, &[], false);
+            assert!(!arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, owner, id, copy));
+            assert!(!bp.manage.confirm_uninstall);
+            bp.manage.refresh_if_needed(original.app_id, None, &[], false);
+            assert!(!arm_gear_uninstall_for_properties(
+                &ctx, &mut bp.manage, 7, original.app_id, Some(&original),
+            ), "a rejected request is consumed; a matching copy later cannot resurrect it");
+        }
+
+        let mut bp = BigPicture::default();
+        bp.bind_chat_account(7);
+        bp.open_gear_uninstall_review(manage::GearUninstallRequest::for_copy(7, &original), 1.0);
+        bp.open(Page::GameLanguage(original.app_id), 1.1);
+        bp.back(1.2);
+        bp.manage.refresh_if_needed(original.app_id, None, &[], false);
+        assert!(!arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, 7, original.app_id, Some(&original)));
+        bp.open_gear_uninstall_review(manage::GearUninstallRequest::for_copy(7, &original), 2.0);
+        bp.bind_chat_account(8);
+        bp.manage.refresh_if_needed(original.app_id, None, &[], false);
+        assert!(!arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, 7, original.app_id, Some(&original)));
+        assert!(!bp.manage.confirm_uninstall);
+
+        // A read-only soundtrack classification drops the request even if the
+        // catalog later presents this AppID as a game again.
+        bp.open_gear_uninstall_review(manage::GearUninstallRequest::for_copy(7, &original), 3.0);
+        bp.manage.clear_uninstall_review();
+        bp.manage.refresh_if_needed(original.app_id, None, &[], false);
+        assert!(!arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, 7, original.app_id, Some(&original)));
+    }
+
+    #[test]
+    fn w20_uninstall_review_records_only_explicit_focused_unlocked_confirm() {
+        let ctx = egui::Context::default();
+        let game = w20_gear_uninstall_fixture(440);
+        let mut bp = BigPicture::default();
+        bp.open_gear_uninstall_review(manage::GearUninstallRequest::for_copy(7, &game), 0.0);
+        bp.manage.refresh_if_needed(game.app_id, None, &[], false);
+        assert!(arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, 7, game.app_id, Some(&game)));
+        let mut dispatch = Vec::new();
+        let cancel = Id::unique(("bp-manage-uninst-cancel", game.app_id));
+        let go = Id::unique(("bp-manage-uninst-go", game.app_id));
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 1, None, true, true, false, &mut dispatch),
+            (false, UninstallDialogIntent::Stay, Some(cancel)));
+        let outcome = w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 2, Some(Dir::Right), true, true, false, &mut dispatch);
+        assert_eq!(outcome, (true, UninstallDialogIntent::Stay, Some(go)));
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 3, None, true, false, false, &mut dispatch).1,
+            UninstallDialogIntent::Stay);
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 4, None, true, true, true, &mut dispatch).1,
+            UninstallDialogIntent::Locked);
+        let mut swapped = game.clone();
+        swapped.library = "w20-fixture-other-library".into();
+        assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, &swapped, 7, cancel), None);
+        assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, &game, 8, cancel), None);
+        assert!(dispatch.is_empty());
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 5, None, true, true, false, &mut dispatch).1,
+            UninstallDialogIntent::Submit);
+        assert_eq!(dispatch, vec![(7, game.app_id, game.install_dir)]);
+    }
+
     fn collect_text_strings(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
         fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
@@ -4096,6 +4364,49 @@ mod tests {
         out.textures_delta.clear();
         assert!(collect_text_strings(&out.shapes).iter().all(|text| text != icons::CARET_RIGHT));
         assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.points.len() == 3)));
+    }
+
+
+    #[test]
+    fn w21_manage_uninstall_focus_has_no_fade_until_the_real_list_scrolls() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let model = sample_game_gear_model(false, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
+        let bounds = Rect::from_min_max(pos2(0.0, chrome::header_height(screen, 1.8)), screen.max);
+        let root = build_gear_menu_rows(&model, GearMenuView::Root);
+        let rows = build_gear_menu_rows(&model, GearMenuView::Manage);
+        let idx = root.iter().position(|row| row.key == "manage").unwrap();
+        let list = super::super::modals::FlatContextList::new(bounds, 1.8);
+        let (_, child) = gear_manage_side_layout(bounds, list, &root, idx, &rows).unwrap();
+        let i = rows.iter().position(|row| row.key == "uninstall").unwrap();
+        let focus_id = gear_row_id(model.app_id, GearMenuView::Manage, "uninstall", i);
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        state.push_submenu(GearMenuView::Manage, gear_row_id(model.app_id, GearMenuView::Root, "manage", idx));
+        let mut render = |offset: f32, now: f64| {
+            state.scroll.pos = offset;
+            state.scroll.target = offset;
+            state.focus.current = Some(focus_id);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                ..Default::default() }, |ui| {
+                assert_eq!(draw_gear_menu(&mut state, ui, screen, 1.8, now, 0.0, &model), (None, false));
+                assert!(state.focus.exists(focus_id));
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let fade_at_bottom = |shapes: &[egui::epaint::ClippedShape]| shapes.iter().any(|item|
+            matches!(&item.shape, egui::Shape::Mesh(mesh) if mesh.vertices.len() == 4
+                && mesh.vertices.iter().any(|v| v.pos == child.right_bottom() && v.color == SpPalette::GREYNEUTRAL_6)
+                && mesh.vertices.iter().any(|v| v.pos.x == child.left() && v.pos.y > child.top()
+                    && v.color == Color32::TRANSPARENT)));
+        let start = render(0.0, 1.0);
+        assert!(start.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(r)
+            if r.fill == SpPalette::FOCUS_BG && (r.rect.bottom() - child.bottom()).abs() < 0.001
+                && r.rect.left() == child.left() && r.rect.right() == child.right())));
+        assert!(!fade_at_bottom(&start), "the complete focused row retains its white face");
+        let shifted = render(list.row_h * 0.3, 1.1);
+        assert!(fade_at_bottom(&shifted), "a truly scrolling list retains its overflow fade");
     }
 
     #[test]

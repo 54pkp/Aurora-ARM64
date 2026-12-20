@@ -125,8 +125,8 @@ pub(crate) struct TopBarState<'a> {
     pub bell_focused: bool,
     pub is_recording: bool,
     pub bluetooth_active: bool,
-    /// Wi-Fi signal strength `0..=4` (`0` draws disconnected slash).
-    pub wifi_strength: u8,
+    /// Wi-Fi strength 1..=4, known disconnect (0), or unknown (None).
+    pub wifi_strength: Option<u8>,
     /// Host battery percentage `Some(0..=100)` when a battery is present.
     pub battery_percent: Option<u8>,
     pub battery_charging: bool,
@@ -147,11 +147,21 @@ enum OdinChrome {
 }
 
 impl OdinChrome {
-    fn for_page(page: &Page, verified_odin: bool, covered: bool, screen: Rect) -> Option<Self> {
+    fn for_page(
+        page: &Page, verified_odin: bool, covered: bool, screen: Rect, pixels_per_point: f32,
+    ) -> Option<Self> {
         // The empirical reference is the 1920x1080 Odin session; keep the
         // desktop, compact windows and all overlaid/accessible routes on the
         // existing painter. This never classifies the physical controller.
-        if !verified_odin || covered || screen.width() < 960.0 || screen.height() < 540.0 {
+        if !verified_odin || covered || !primitives::rect_is_finite(screen) {
+            return None;
+        }
+        // Match Home's physical-room guard: a higher compositor/egui scale
+        // is not a small display. Preserve the existing other-page geometry.
+        let unit = if matches!(page, Page::Tab(Tab::Home)) { pixels_per_point } else { 1.0 };
+        if !unit.is_finite() || unit <= 0.0
+            || screen.width() * unit < 960.0 || screen.height() * unit < 540.0
+        {
             return None;
         }
         match page {
@@ -203,7 +213,7 @@ fn compute_top_bar_layout(
     );
     let s = odin.map_or(s, |o| o.measure_scale(s, bar_rect.width()));
     let cy = match odin {
-        Some(OdinChrome::Home) => bar_rect.top() + bar_h * 0.58,
+        Some(OdinChrome::Home) => bar_rect.top() + bar_h * 0.63,
         Some(_) => bar_rect.top() + bar_h * 0.525,
         None => bar_rect.center().y,
     };
@@ -228,8 +238,11 @@ fn compute_top_bar_layout(
     // 8. The status cluster reserves the complete square avatar slot even
     // when Home's existing shorter band constrains the painted avatar size.
     let avatar_slot = if odin.is_some() { 36.0 * s } else { SpMetrics::AVATAR_SIZE * s };
-    let avatar_side = if odin.is_some() { avatar_slot.min(bar_h - 3.0 * s) } else { avatar_slot.min(bar_h) }
-        .max(1.0);
+    let avatar_side = match odin {
+        Some(OdinChrome::Home) => avatar_slot.min(bar_h - 1.5 * s),
+        Some(_) => avatar_slot.min(bar_h - 3.0 * s),
+        None => avatar_slot.min(bar_h),
+    }.max(1.0);
     let avatar_slot = if odin.is_some() { avatar_slot.max(avatar_side) } else { avatar_side };
     let avatar_rect = slot(rx - (avatar_slot - avatar_side) * 0.5, avatar_side, avatar_side);
     rx -= avatar_slot + gap;
@@ -278,7 +291,12 @@ fn compute_top_bar_layout(
 
     // 2. Notification Bell (.NotificationsIcon).
     let bell_side = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
-    let bell_rect = slot(rx, bell_side, bell_side);
+    let bell_h = if odin == Some(OdinChrome::Home) {
+        // Keep the wide focus cell, but leave vertical room for the
+        // measured lower baseline instead of clamping it back to the center.
+        bell_side.min(bar_h * 0.74)
+    } else { bell_side };
+    let bell_rect = slot(rx, bell_side, bell_h);
     rx = bell_rect.left() - if odin.is_some() { 5.0 * s } else { gap };
 
     // 1. Optional Download Progress Capsule (.HeaderDownloadContainer).
@@ -416,6 +434,7 @@ fn paint_top_bar_chrome(
     }
     let s = primitives::sanitize_scale(scale);
     let s = odin.map_or(s, |o| o.measure_scale(s, layout.bar_rect.width()));
+    let odin_home = odin == Some(OdinChrome::Home) && !state.opaque;
 
     // 1. Dynamic backdrop: solid `#000000` when opaque, else scroll-faded `rgba(0,0,0,0.5)`.
     if state.opaque {
@@ -428,6 +447,9 @@ fn paint_top_bar_chrome(
         };
         p.rect_filled(layout.bar_rect, CornerRadius::ZERO, fill);
     } else {
+        if odin_home {
+            paint_odin_home_header_wash(p, layout.bar_rect);
+        }
         let op = if state.bg_opacity.is_finite() {
             state.bg_opacity.clamp(0.0, 1.0)
         } else {
@@ -447,7 +469,20 @@ fn paint_top_bar_chrome(
     }
 
     // 2. Left Search / Title container.
-    if layout.search_rect.is_positive() {
+    if layout.search_rect.is_positive() && odin_home
+        && !state.search_focused && state.page_title.is_none()
+    {
+        let slot = layout.search_rect;
+        let center = pos2(slot.right() - 11.5 * s, layout.bell_rect.center().y - s);
+        let r = (5.7 * s).min(slot.height() * 0.20);
+        let stroke = Stroke::new((2.5 * s).min(r * 0.50), SpPalette::HIGH_EMPHASIS);
+        let clipped = p.with_clip_rect(slot);
+        clipped.circle_stroke(center, r, stroke);
+        clipped.line_segment(
+            [center + vec2(r * 0.70, r * 0.70), center + vec2(r * 1.36, r * 1.36)],
+            stroke,
+        );
+    } else if layout.search_rect.is_positive() {
         paint_search_bar(
             p,
             layout.search_rect,
@@ -469,7 +504,9 @@ fn paint_top_bar_chrome(
 
     // 4. Notification bell cell.
     if layout.bell_rect.is_positive() {
-        paint_bell_cell(p, layout.bell_rect, state.unread_notifications, state.bell_focused, s);
+        paint_bell_cell(
+            p, layout.bell_rect, state.unread_notifications, state.bell_focused, s, odin_home,
+        );
     }
 
     // 5. Optional Game Recording indicator.
@@ -493,7 +530,7 @@ fn paint_top_bar_chrome(
         if odin.is_some() {
             paint_odin_wifi_icon(p, layout.wifi_rect, state.wifi_strength, s);
         } else {
-            paint_wifi_icon(p, layout.wifi_rect, state.wifi_strength, s);
+            paint_wifi_icon(p, layout.wifi_rect, state.wifi_strength.unwrap_or(0), s);
         }
     }
 
@@ -505,13 +542,17 @@ fn paint_top_bar_chrome(
     }
 
     // 9. Tabular-nums clock.
-    if layout.clock_rect.is_positive() {
+    if layout.clock_rect.is_positive() && !state.clock_text.is_empty() {
         paint::line(
             p,
             layout.clock_rect.center(),
             Align2::CENTER_CENTER,
             state.clock_text,
-            tabular_status_font(s),
+            if odin_home {
+                w::font_bold(SpTypography::HEADER_STATUS * s)
+            } else {
+                tabular_status_font(s)
+            },
             SpPalette::HIGH_EMPHASIS,
             layout.clock_rect.width(),
         );
@@ -529,6 +570,23 @@ fn paint_top_bar_chrome(
             paint_avatar_presence_border(p, layout.avatar_rect, state.presence, s, odin.is_some());
         }
     }
+}
+
+fn paint_odin_home_header_wash(p: &Painter, bar: Rect) {
+    // The stable Home header continues the blue-grey scene, it is not its
+    // own black strip. Fade into the live game backdrop; never copy a capture.
+    let mut mesh = egui::Mesh::default();
+    for (position, color) in [
+        (bar.left_top(), Color32::from_rgba_unmultiplied(21, 34, 47, 228)),
+        (bar.right_top(), Color32::from_rgba_unmultiplied(15, 23, 32, 228)),
+        (bar.left_bottom(), Color32::TRANSPARENT),
+        (bar.right_bottom(), Color32::TRANSPARENT),
+    ] {
+        mesh.colored_vertex(position, color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    p.add(mesh);
 }
 
 // The focused field on the uncovered Steam Home touches the top and left
@@ -671,24 +729,39 @@ fn paint_download_capsule(
     );
 }
 
-fn paint_bell_cell(p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32) {
+fn paint_bell_cell(
+    p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32, odin_home: bool,
+) {
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     let fg = if focused {
         p.rect_filled(rect, r_sm, SpPalette::FOCUS_BG);
         SpPalette::FOCUS_INK
-    } else if unread > 0 {
+    } else if odin_home || unread > 0 {
         SpPalette::HIGH_EMPHASIS
     } else {
         SpPalette::FIELD_LABEL
     };
 
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icons::BELL,
-        w::font(SpMetrics::HEADER_ICON_SIZE * s),
-        fg,
-    );
+    if odin_home {
+        let c = rect.center();
+        let u = (7.5 * s).min(rect.height() * 0.27);
+        let pt = |x, y| c + vec2(u * x, u * y);
+        p.circle_filled(pt(0.0, -0.30), u * 0.67, fg);
+        p.add(egui::Shape::convex_polygon(
+            vec![pt(-0.64, -0.30), pt(0.64, -0.30), pt(0.73, 0.29),
+                 pt(1.0, 0.60), pt(-1.0, 0.60), pt(-0.73, 0.29)],
+            fg, Stroke::NONE,
+        ));
+        p.circle_filled(pt(0.0, 0.86), u * 0.20, fg);
+    } else {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            icons::BELL,
+            w::font(SpMetrics::HEADER_ICON_SIZE * s),
+            fg,
+        );
+    }
 
     if unread > 0 {
         let dot_pos = pos2(rect.center().x + 6.5 * s, rect.center().y - 6.5 * s);
@@ -758,13 +831,13 @@ fn paint_wifi_icon(p: &Painter, rect: Rect, strength: u8, s: f32) {
     }
 }
 
-fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: u8, s: f32) {
+fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
     // Three nested sector arcs plus the point: paint the four existing levels
     // and keep the disconnect slash. Never infer connectivity from the skin.
     let side = rect.width().min(rect.height()) * 0.72;
     let corner = rect.center() + vec2(-side * 0.44, side * 0.44);
-    let strength = strength.min(4);
-    let ink = |level| if level <= strength {
+    let known_strength = strength.map_or(0, |level| level.min(4));
+    let ink = |level| if level <= known_strength {
         SpPalette::HIGH_EMPHASIS
     } else {
         SpPalette::GREYNEUTRAL_11.gamma_multiply(0.35)
@@ -780,7 +853,7 @@ fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: u8, s: f32) {
         }).collect();
         p.add(egui::Shape::line(points, Stroke::new(sw, ink(level))));
     }
-    if strength == 0 {
+    if strength == Some(0) {
         p.line_segment([
             rect.left_bottom() + vec2(3.0 * s, -3.0 * s),
             rect.right_top() + vec2(-3.0 * s, 3.0 * s),
@@ -1024,6 +1097,35 @@ fn use_home_chrome(bp: &BigPicture, high_contrast: bool) -> bool {
     )
 }
 
+fn home_chrome_high_contrast(
+    verified_odin_home: bool, inherited: bool, interface: impl FnOnce() -> bool,
+) -> bool {
+    if verified_odin_home { interface() } else { inherited }
+}
+
+fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, verified_odin: bool) -> bool {
+    let inherited = ui.ctx().data(|d| {
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
+    // The Decky key also combines the separate FPS-counter green-ink switch.
+    // Only the real UI accessibility choice should mask the uncovered Odin
+    // Home chrome. Keep other surfaces' existing contrast pathways intact.
+    let odin_home = verified_odin && use_home_chrome(bp, false);
+    home_chrome_high_contrast(odin_home, inherited, || {
+        bp.settings.ensure_accessibility_loaded().high_contrast
+    })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn measured_wifi_strength(signal: Option<u8>, known_disconnected: bool) -> Option<u8> {
+    if known_disconnected {
+        Some(0)
+    } else {
+        // A zero/stale reading with unknown radio state is not a disconnect.
+        signal.filter(|pct| *pct > 0).map(|pct| u16::from(pct).div_ceil(25).min(4) as u8)
+    }
+}
+
 /// Stateful Top Bar entry point called from `BigPicture::top_bar()` when `self.is_steam_skin()`.
 pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, screen: Rect) {
     let s = f.s;
@@ -1034,10 +1136,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         .is_some_and(|m| m.is_recording());
     let bt_active = bp.sys_status.bluetooth_active();
     let battery_percent = bp.sys_status.battery_percent;
-    let high_contrast = ui
-        .ctx()
-        .data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")))
-        .unwrap_or(false);
+    let verified_odin = verified_odin_chrome_session();
+    let high_contrast = chrome_high_contrast(bp, ui, verified_odin);
     let home_edge_search = use_home_chrome(bp, high_contrast);
     let drawer_open = bp.quick_access.is_some()
         || bp.menu.is_some()
@@ -1046,11 +1146,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         || bp.activate_product.is_open()
         || bp.pin_modal_open()
         || bp.game_gear_menu.is_some();
+    let route_page = bp.page();
     let odin = OdinChrome::for_page(
-        &bp.page(), verified_odin_chrome_session(),
+        &route_page, verified_odin,
         drawer_open || modal_open || bp.osk_open() || high_contrast || bp.in_game()
             || bp.shortcut_picker.is_some() || super::super::settings::settings_dropdown_visible(bp),
-        screen,
+        screen, ui.ctx().pixels_per_point(),
     );
 
     let mut layout = compute_top_bar_layout(
@@ -1140,8 +1241,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     };
 
     let page = bp.page();
+    let high_contrast = chrome_high_contrast(bp, ui, verified_odin);
     let opaque = is_chrome_opaque(&page, drawer_open, modal_open, high_contrast)
         && !properties_header_owns_fill(&page, drawer_open, modal_open, high_contrast, focus_in_bar, bg_opacity);
+    let odin = odin.filter(|o| *o != OdinChrome::Home
+        || (page == route_page && !opaque && !bp.osk_open()));
 
     let unread = f
         .app
@@ -1151,20 +1255,21 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         .map_or(0usize, |d| d.unread as usize)
         + f.app.state.total_unread();
 
+    let legacy_online_strength = || if f.app.state.online() { 4 } else { 0 };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let wifi_strength: u8 = if let Some(sig) = bp.sys_status.health.wifi_details.signal {
-        if sig == 0 {
-            0
+    let wifi_strength = {
+        let health = &bp.sys_status.health;
+        let signal = health.wifi_details.signal;
+        if odin == Some(OdinChrome::Home) {
+            // A signed-in Steam client is not proof of a full Wi-Fi signal.
+            measured_wifi_strength(signal, bp.sys_status.wifi_known_disconnected())
         } else {
-            ((u16::from(sig) + 24) / 25).min(4) as u8
+            Some(signal.map(|pct| u16::from(pct).div_ceil(25).min(4) as u8)
+                .unwrap_or_else(legacy_online_strength))
         }
-    } else if f.app.state.online() {
-        4
-    } else {
-        0
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let wifi_strength: u8 = if f.app.state.online() { 4 } else { 0 };
+    let wifi_strength = Some(legacy_online_strength());
 
     let me = f.app.state.me();
     let initials: String = me
@@ -1185,7 +1290,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         UserPresence::Offline
     };
 
-    let clock_text = if bp.sys_status.clock.is_empty() {
+    let clock_text = if bp.sys_status.clock.is_empty() && odin != Some(OdinChrome::Home) {
         "12:00"
     } else {
         bp.sys_status.clock.as_str()
@@ -1274,6 +1379,32 @@ fn paint_home_footer_wash(p: &Painter, rect: Rect) {
     p.add(mesh);
 }
 
+fn paint_odin_home_footer_wash(p: &Painter, bar: Rect) -> Rect {
+    // Only the paint band bleeds above the existing layout. Input and space
+    // reservations still begin at the original 40-point footer boundary.
+    let paint_band = Rect::from_min_max(
+        bar.left_top() - vec2(0.0, bar.height() * 0.28),
+        bar.right_bottom(),
+    );
+    let mut mesh = egui::Mesh::default();
+    for (fraction, top, bottom) in [
+        (0.0, [15, 22, 29], [17, 25, 31]),
+        (0.35, [30, 38, 45], [37, 47, 55]),
+        (0.66, [41, 55, 62], [53, 71, 79]),
+        (1.0, [16, 24, 30], [18, 29, 35]),
+    ] {
+        let x = paint_band.left() + paint_band.width() * fraction;
+        mesh.colored_vertex(pos2(x, paint_band.top()), Color32::from_rgb(top[0], top[1], top[2]));
+        mesh.colored_vertex(pos2(x, paint_band.bottom()), Color32::from_rgb(bottom[0], bottom[1], bottom[2]));
+    }
+    for i in [0, 2, 4] {
+        mesh.add_triangle(i, i + 2, i + 1);
+        mesh.add_triangle(i + 2, i + 3, i + 1);
+    }
+    p.add(mesh);
+    paint_band
+}
+
 /// Pure painter for the `40px` SteamOS `.BasicFooter` / `.QuickAccessFooter`:
 /// translucent `rgba(0,0,0,0.5)` (or `#000000` when `opaque`) + `sp_gradient_divider` top hairline,
 /// left prompts (`STEAM Menu`) and right contextual prompts rendered exclusively via
@@ -1311,9 +1442,17 @@ fn paint_footer_chrome_for_home(
     } else {
         SpPalette::BAR_TRANSLUCENT_BG
     };
-    p.rect_filled(bar_rect, CornerRadius::ZERO, fill);
+    let odin_home = home && !opaque && odin == Some(OdinChrome::Home);
+    let paint_band = if odin_home {
+        paint_odin_home_footer_wash(p, bar_rect)
+    } else {
+        p.rect_filled(bar_rect, CornerRadius::ZERO, fill);
+        bar_rect
+    };
     if home && !opaque {
-        paint_home_footer_wash(p, bar_rect);
+        if !odin_home {
+            paint_home_footer_wash(p, bar_rect);
+        }
     } else if odin.is_some() {
         // The recorded uncovered Library/Detail/Settings bars are charcoal,
         // not the flat black used by a modal. Keep the scene's own frame
@@ -1329,8 +1468,8 @@ fn paint_footer_chrome_for_home(
 
     // 2. Top 1px center-peaked gradient hairline (`rgba(255,255,255,0.05)` peak).
     let hairline_rect = Rect::from_min_max(
-        bar_rect.min,
-        pos2(bar_rect.right(), (bar_rect.top() + 1.0).min(bar_rect.bottom())),
+        paint_band.min,
+        pos2(paint_band.right(), (paint_band.top() + 1.0).min(paint_band.bottom())),
     );
     primitives::sp_gradient_divider(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
 
@@ -1372,10 +1511,11 @@ fn paint_footer_chrome_for_home(
         }
     };
     let glyph_for = |item: &FooterPrompt<'_>| {
-        if odin.is_some() && family == GlyphFamily::Xbox && item.glyph == SteamGlyph::Steam {
-            SteamGlyph::XboxGuide
-        } else {
-            item.glyph
+        match (odin, family, item.glyph) {
+            (Some(_), GlyphFamily::Xbox, SteamGlyph::Steam) => SteamGlyph::XboxGuide,
+            (Some(OdinChrome::Home), GlyphFamily::Xbox, SteamGlyph::Menu) if odin_home =>
+                SteamGlyph::XboxStart,
+            _ => item.glyph,
         }
     };
 
@@ -1561,10 +1701,8 @@ pub(crate) fn draw_footer_items(
         })
         .collect();
 
-    let high_contrast = ui
-        .ctx()
-        .data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")))
-        .unwrap_or(false);
+    let verified_odin = verified_odin_chrome_session();
+    let high_contrast = chrome_high_contrast(bp, ui, verified_odin);
     let drawer_open = bp.quick_access.is_some()
         || bp.menu.is_some()
         || bp.library_filter_drawer.is_some();
@@ -1575,10 +1713,10 @@ pub(crate) fn draw_footer_items(
     let opaque = is_chrome_opaque(&bp.page(), drawer_open, modal_open, high_contrast);
 
     let odin = OdinChrome::for_page(
-        &page, verified_odin_chrome_session(),
+        &page, verified_odin,
         drawer_open || modal_open || bp.osk_open() || high_contrast || bp.in_game()
             || bp.shortcut_picker.is_some() || super::super::settings::settings_dropdown_visible(bp),
-        screen,
+        screen, ui.ctx().pixels_per_point(),
     );
     let p = ui.painter().with_clip_rect(screen);
     let home = use_home_chrome(bp, high_contrast);
@@ -1694,7 +1832,7 @@ mod tests {
             bell_focused: false,
             is_recording: true,
             bluetooth_active: true,
-            wifi_strength: 4,
+            wifi_strength: Some(4),
             battery_percent: Some(85),
             battery_charging: false,
             clock_text: "14:30",
@@ -1705,6 +1843,134 @@ mod tests {
         }
     }
 
+
+
+
+    #[test]
+    fn w20_home_chrome_selects_real_room() {
+        let page = Page::Tab(Tab::Home);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(768.0, 432.0));
+        assert_eq!(OdinChrome::for_page(&page, true, false, screen, 2.5), Some(OdinChrome::Home));
+        for scale in [1.0, 0.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(OdinChrome::for_page(&page, true, false, screen, scale), None);
+        }
+        assert_eq!(OdinChrome::for_page(&page, true, true, screen, 2.5), None);
+        assert_eq!(OdinChrome::for_page(&page, false, false, screen, 2.5), None);
+        assert_eq!(OdinChrome::for_page(&Page::Tab(Tab::Library), true, false, screen, 2.5), None);
+    }
+
+    #[test]
+    fn w20_home_uses_interface_contrast_not_fps_tint() {
+        assert!(!home_chrome_high_contrast(true, true, || false), "FPS digits are not interface contrast");
+        assert!(home_chrome_high_contrast(true, false, || true), "actual accessibility takes precedence");
+        assert!(home_chrome_high_contrast(false, true, || panic!("other panels must not read it")));
+    }
+
+    #[test]
+    fn w20_odin_home_header_wash_moves_ink_without_changing_reserved_band() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let odin = Some(OdinChrome::Home);
+        let mut layout = compute_top_bar_layout(screen, 1.5, false, false, false, false, odin);
+        assert_eq!(layout.bar_rect.height(), header_height(screen, 1.5));
+        layout.search_rect = home_search_area(layout.bar_rect, layout.search_rect, true);
+        assert_eq!(layout.search_rect.min, screen.min);
+        assert!(layout.search_rect.right() < layout.bell_rect.left());
+        assert!((layout.bell_rect.center().y - 38.0).abs() < 0.5);
+        let mut state = sample_top_state();
+        state.bg_opacity = 0.0;
+        state.home_edge_search = true;
+        state.wifi_strength = Some(2);
+        state.battery_percent = None;
+        state.clock_text = "07:58";
+        for (focus, opaque, route) in [
+            (false, false, odin), (true, false, odin), (false, true, None), (false, false, None),
+        ] {
+            state.search_focused = focus;
+            state.opaque = opaque;
+            state.unread_notifications = usize::from(focus);
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| paint_top_bar_chrome(ui.painter(), &layout, &state, 1.5, route),
+            );
+            out.textures_delta.clear();
+            let shapes = collect_shapes(&out.shapes);
+            assert_eq!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Mesh(m)
+                if m.vertices.len() == 4 && m.vertices[0].pos == layout.bar_rect.left_top()
+                    && m.vertices[2].color == Color32::TRANSPARENT)), route.is_some());
+            assert_eq!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+                if r.rect == layout.search_rect && r.fill == SpPalette::FOCUS_BG)), focus);
+            assert_eq!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Circle(circle)
+                if circle.fill == SpPalette::BLUE_8 && layout.bell_rect.contains(circle.center))), focus);
+            assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
+                if t.galley.job.text == state.clock_text)));
+            assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
+                if t.galley.job.text.ends_with('%'))));
+        }
+    }
+
+    #[test]
+    fn w20_home_wifi_does_not_substitute_steam_login_for_signal() {
+        assert_eq!(measured_wifi_strength(None, false), None);
+        assert_eq!(measured_wifi_strength(Some(71), false), Some(3));
+        assert_eq!(measured_wifi_strength(Some(0), false), None);
+        assert_eq!(measured_wifi_strength(Some(100), true), Some(0));
+        let ctx = egui::Context::default();
+        let slot = Rect::from_min_size(pos2(30.0, 30.0), vec2(42.0, 42.0));
+        for (signal, white_arcs, slash) in [(None, 0, false), (Some(0), 0, true), (Some(2), 1, false), (Some(4), 3, false)] {
+            let mut out = ctx.run_ui(egui::RawInput::default(),
+                |ui| paint_odin_wifi_icon(ui.painter(), slot, signal, 1.5));
+            out.textures_delta.clear();
+            let shapes = collect_shapes(&out.shapes);
+            assert_eq!(shapes.iter().filter(|shape| matches!(shape, egui::Shape::Path(path)
+                if path.stroke.color == egui::epaint::ColorMode::Solid(SpPalette::HIGH_EMPHASIS))).count(), white_arcs);
+            assert_eq!(shapes.iter().any(|shape| matches!(shape, egui::Shape::LineSegment { stroke, .. }
+                if stroke.color == SpPalette::DESTRUCTIVE_RED)), slash);
+        }
+    }
+
+    #[test]
+    fn w20_odin_home_options_badge_does_not_turn_into_a_fictitious_back_action() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let bar = Rect::from_min_max(pos2(0.0, 1020.0), screen.max);
+        let page = Page::Tab(Tab::Home);
+        let hints = steam_page_footer_prompts(
+            &page, false, false, false, (None, None), t!("Back"),
+            Some(HomeFooter::Carousel { options: true }),
+        );
+        assert_eq!(hints.iter().map(|(press, _)| *press).collect::<Vec<_>>(),
+            [Press::Guide, Press::Start, Press::A, Press::QuickAccess]);
+        for (family, odin, home, expected_arrow) in [
+            (GlyphFamily::Xbox, Some(OdinChrome::Home), true, true),
+            (GlyphFamily::Xbox, None, true, false),
+            (GlyphFamily::Keyboard, Some(OdinChrome::Home), true, false),
+            (GlyphFamily::Nintendo, Some(OdinChrome::Home), true, false),
+        ] {
+            let prompts = hints.iter().enumerate().map(|(i, (press, label))| FooterPrompt {
+                glyph: SteamGlyph::from_press(*press, family), label, align_left: *press == Press::Guide,
+                flashed: false, hint_index: i,
+            }).collect::<Vec<_>>();
+            let mut hit_rects = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| { hit_rects = paint_footer_chrome_for_home(
+                    ui.painter(), bar, &prompts, family, 1.5, false, home, odin,
+                ); },
+            );
+            out.textures_delta.clear();
+            assert_eq!(hit_rects.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2, 3]);
+            assert!(hit_rects.iter().all(|(_, r)| r.is_positive() && bar.contains_rect(*r)));
+            let options = hit_rects[1].1;
+            let shapes = collect_shapes(&out.shapes);
+            assert_eq!(shapes.iter().any(|s| matches!(s, egui::Shape::Path(path)
+                if path.closed && path.points.len() == 3
+                    && path.fill == SpPalette::FOCUS_INK
+                    && path.points.iter().all(|pt| options.contains(*pt)))), expected_arrow);
+        }
+    }
 
     #[test]
     fn odin_status_cluster_is_inset_without_moving_the_home_bands_or_hit_order() {
@@ -1744,11 +2010,11 @@ mod tests {
         let wide = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let compact = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
         let library = Page::Tab(Tab::Library);
-        assert_eq!(OdinChrome::for_page(&library, true, false, wide), Some(OdinChrome::Library));
-        assert_eq!(OdinChrome::for_page(&library, true, true, wide), None);
-        assert_eq!(OdinChrome::for_page(&library, false, false, wide), None);
-        assert_eq!(OdinChrome::for_page(&library, true, false, compact), None);
-        assert_eq!(OdinChrome::for_page(&Page::GameManage(1), true, false, wide), None);
+        assert_eq!(OdinChrome::for_page(&library, true, false, wide, 1.0), Some(OdinChrome::Library));
+        assert_eq!(OdinChrome::for_page(&library, true, true, wide, 1.0), None);
+        assert_eq!(OdinChrome::for_page(&library, false, false, wide, 1.0), None);
+        assert_eq!(OdinChrome::for_page(&library, true, false, compact, 1.0), None);
+        assert_eq!(OdinChrome::for_page(&Page::GameManage(1), true, false, wide, 1.0), None);
     }
 
     #[test]
@@ -1764,7 +2030,7 @@ mod tests {
         state.clock_text = "07:58";
         state.battery_percent = Some(100);
         state.battery_charging = true;
-        state.wifi_strength = 0;
+        state.wifi_strength = Some(0);
         let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| paint_top_bar_chrome(ui.painter(), &layout, &state, 1.8, odin),
@@ -1780,7 +2046,7 @@ mod tests {
     }
 
     #[test]
-    fn odin_home_footer_centers_on_reference_and_keeps_action_indices_and_w13_wash() {
+    fn odin_home_footer_centers_on_reference_and_keeps_action_indices_and_paint_band() {
         let ctx = egui::Context::default();
         let bar = Rect::from_min_max(pos2(0.0, 1020.0), pos2(1920.0, 1080.0));
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -1809,8 +2075,10 @@ mod tests {
         assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
             if t.galley.job.text == "STEAM")));
         assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Mesh(m)
-            if m.vertices.len() == 6 && m.vertices[1].pos == bar.center_top()
-              && m.vertices[1].color.a() == 136 && m.vertices[4].color.a() == 162)));
+            if m.vertices.len() == 8
+                && (m.vertices[0].pos.y - 1003.2).abs() < 0.01
+                && m.vertices[1].pos.y == bar.bottom()
+                && m.vertices[5].color == Color32::from_rgb(53, 71, 79))));
     }
 
     #[test]

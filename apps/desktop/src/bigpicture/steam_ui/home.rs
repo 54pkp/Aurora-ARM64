@@ -33,6 +33,10 @@ const HEADER_FADE_SCROLL_PX: f32 = 140.0;
 // Home shows ambient color, not a second legible copy of the hero art.
 const AMBIENT_MAX_EDGE_PX: f32 = 384.0;
 const AMBIENT_ART_OPACITY: u8 = 31;
+// The uncovered Odin resting reference is largely a blue-grey field.
+// Preserve a little live art in that field, without letting a different
+// game's thumbnail change the whole screen's apparent illumination.
+const ODIN_RESTING_ART_OPACITY: f32 = 12.0;
 const FOCUS_WASH_MAX_ALPHA: f32 = 118.0;
 const FEATURED_SEPARATOR_WIDTH_PX: f32 = 2.0;
 const FEATURED_SEPARATOR_HEIGHT_RATIO: f32 = 230.0 / 258.0;
@@ -428,14 +432,22 @@ struct HomeDrawInput {
     odin_recents: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeAmbientTone {
+    Legacy,
+    OdinResting,
+}
+
 fn odin_recents_enabled(
     view: Rect, pixels_per_point: f32, odin_session: bool, pad_mode: bool, covered: bool,
+    interface_high_contrast: impl FnOnce() -> bool,
 ) -> bool {
     // The compact guard is about the physical room available. Zoom and a
     // high-DPI output can expose fewer egui points at the same panel size.
     odin_session && pad_mode && !covered && primitives::rect_is_finite(view)
         && pixels_per_point.is_finite() && pixels_per_point > 0.0
         && view.width() * pixels_per_point >= 960.0 && view.height() * pixels_per_point >= 480.0
+        && !interface_high_contrast()
 }
 
 fn show_recents_heading(odin_recents: bool, ready: bool, scroll: f32) -> bool {
@@ -458,19 +470,19 @@ pub(crate) fn draw(
     let glyph_family = bp.active_glyph_family(pad_mode);
     let reduced_motion =
         f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
-    let high_contrast = ui.ctx().data(|d| {
-        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-    });
     let odin_recents = odin_recents_enabled(
         f.view,
         ui.ctx().pixels_per_point(),
         cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && super::super::is_odin_session_env(std::env::var_os("AURORA_ODIN_SESSION").as_deref()),
         pad_mode,
-        high_contrast || bp.in_game() || bp.osk_open() || bp.menu.is_some()
+        bp.in_game() || bp.osk_open() || bp.menu.is_some()
             || bp.quick_access.is_some() || bp.library_filter_drawer.is_some()
             || bp.cloud_conflict.is_open() || bp.activate_product.is_open() || bp.pin_modal_open()
             || bp.game_gear_menu.is_some(),
+        // The merged Decky setting also includes bright FPS-counter ink.
+        // Home's rich layout, like the W20 chrome, follows actual UI contrast.
+        || bp.settings.ensure_accessibility_loaded().high_contrast,
     );
     draw_inner(
         bp,
@@ -567,7 +579,15 @@ fn draw_inner(
     } else {
         None
     };
-    let backdrop_uri = paint_home_ambient(ui, hero_rect, &[&hero_url, &header_url], focus_wash);
+    let show_heading = show_recents_heading(input.odin_recents, model.installed_ready, view.top() - top);
+    let ambient_tone = if ui.is_enabled() && !show_heading {
+        HomeAmbientTone::OdinResting
+    } else {
+        HomeAmbientTone::Legacy
+    };
+    let backdrop_uri = paint_home_ambient(
+        ui, hero_rect, &[&hero_url, &header_url], focus_wash, ambient_tone,
+    );
     if bp.home_backdrop != backdrop_uri {
         if let Some(old) = bp.home_backdrop.take() {
             ui.ctx().forget_image(&old);
@@ -579,7 +599,7 @@ fn draw_inner(
 
     // The heading's space stays reserved. Not painting this label on the
     // normal first screen cannot move the games or their hit areas.
-    if show_recents_heading(input.odin_recents, model.installed_ready, view.top() - top) {
+    if show_heading {
         paint::line(
             ui.painter(),
             layout.header_rect.left_center(),
@@ -1036,7 +1056,7 @@ fn home_ambient_uri(url: &str, size: egui::Vec2) -> Option<String> {
 }
 
 fn home_ambient_cover(
-    texture: egui::load::SizedTexture, rect: Rect, clip: Rect,
+    texture: egui::load::SizedTexture, rect: Rect, clip: Rect, tone: HomeAmbientTone,
 ) -> Option<Mesh> {
     let visible = rect.intersect(clip);
     let tex = texture.size;
@@ -1059,6 +1079,16 @@ fn home_ambient_cover(
         Rect::from_min_max(to_uv(visible.min), to_uv(visible.max)),
         Color32::from_white_alpha(AMBIENT_ART_OPACITY),
     );
+    if tone == HomeAmbientTone::OdinResting {
+        for vertex in &mut mesh.vertices {
+            let x = (vertex.pos.x - rect.left()) / rect.width();
+            let y = (vertex.pos.y - rect.top()) / rect.height();
+            // Sample the true gradient at the clipped vertices instead of
+            // unintentionally restarting the fade at the scissor edges.
+            let mix = ODIN_RESTING_ART_OPACITY * (1.0 - 0.42 * x) * (1.0 - y);
+            vertex.color = Color32::from_white_alpha(mix.round() as u8);
+        }
+    }
     Some(mesh)
 }
 
@@ -1071,6 +1101,40 @@ fn paint_home_ambient_base(p: &Painter, rect: Rect) {
         p, Rect::from_min_max(pos2(rect.left(), mid_y), rect.max),
         tint, SpPalette::GREYNEUTRAL_2, false,
     );
+}
+
+fn paint_odin_resting_ambient(p: &Painter, rect: Rect) {
+    // Low-frequency palette from stable Home captures (not game artwork or
+    // a screenshot asset). One mesh also paints correctly for pending art.
+    let columns = [0.0, 0.34, 0.67, 1.0];
+    let rows = [
+        (0.0, [[21, 35, 48], [19, 31, 43], [16, 26, 36], [15, 23, 32]]),
+        (0.41, [[23, 39, 54], [20, 34, 47], [17, 28, 38], [15, 23, 32]]),
+        (0.79, [[22, 38, 52], [19, 32, 44], [17, 26, 36], [15, 22, 30]]),
+        (1.0, [[0; 3]; 4]),
+    ];
+    let bottom = rows.len() - 1;
+    let width = columns.len();
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve(rows.len() * width);
+    mesh.indices.reserve(bottom * (width - 1) * 6);
+    for (row, (y, colors)) in rows.into_iter().enumerate() {
+        for (x, [r, g, b]) in columns.into_iter().zip(colors) {
+            let color = if row == bottom { SpPalette::GREYNEUTRAL_2 } else { Color32::from_rgb(r, g, b) };
+            mesh.colored_vertex(
+                pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height()), color,
+            );
+        }
+    }
+    for row in 0..bottom {
+        for column in 0..width - 1 {
+            let tl = (row * width + column) as u32;
+            let bl = tl + width as u32;
+            mesh.add_triangle(tl, tl + 1, bl);
+            mesh.add_triangle(tl + 1, bl + 1, bl);
+        }
+    }
+    p.add(mesh);
 }
 
 fn home_focus_wash_rect(
@@ -1133,7 +1197,7 @@ fn home_focus_wash_mesh(texture: egui::load::SizedTexture, wash: Rect) -> Option
 /// the caller can retire it on title/viewport change. The optional focus
 /// wash reuses that exact texture and never issues a second image request.
 fn paint_home_ambient(
-    ui: &Ui, rect: Rect, urls: &[&str], focus_wash: Option<Rect>,
+    ui: &Ui, rect: Rect, urls: &[&str], focus_wash: Option<Rect>, tone: HomeAmbientTone,
 ) -> Option<String> {
     let clip = ui.clip_rect();
     if !primitives::rect_is_finite(rect) {
@@ -1146,20 +1210,25 @@ fn paint_home_ambient(
     }
     let p = ui.painter();
     if hero_visible {
-        paint_home_ambient_base(p, rect);
+        match tone {
+            HomeAmbientTone::Legacy => paint_home_ambient_base(p, rect),
+            HomeAmbientTone::OdinResting => paint_odin_resting_ambient(p, rect),
+        }
     }
     for url in urls {
         let Some(uri) = home_ambient_uri(url, rect.size()) else { continue };
         match ui.ctx().try_load_texture(&uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()) {
             Ok(egui::load::TexturePoll::Ready { texture }) => {
                 let mut used = false;
-                if let Some(mesh) = home_ambient_cover(texture, rect, clip) {
+                if let Some(mesh) = home_ambient_cover(texture, rect, clip, tone) {
                     p.add(mesh);
-                    let fade_y = rect.top() + rect.height() * 0.60;
-                    w::gradient(
-                        p, Rect::from_min_max(pos2(rect.left(), fade_y), rect.max),
-                        Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_2, false,
-                    );
+                    if tone == HomeAmbientTone::Legacy {
+                        let fade_y = rect.top() + rect.height() * 0.60;
+                        w::gradient(
+                            p, Rect::from_min_max(pos2(rect.left(), fade_y), rect.max),
+                            Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_2, false,
+                        );
+                    }
                     used = true;
                 }
                 if let Some(wash) = wash
@@ -2172,6 +2241,112 @@ mod tests {
         assert!(primitives::rect_is_finite(empty.label_band_rect));
     }
 
+
+    #[test]
+    fn w21_recents_honors_real_ui_contrast_and_short_circuits_other_routes() {
+        let view = Rect::from_min_size(pos2(5.0, 12.0), vec2(768.0, 384.0));
+        let real_contrast_reads = std::cell::Cell::new(0);
+        let ui_contrast = || {
+            real_contrast_reads.set(real_contrast_reads.get() + 1);
+            true
+        };
+        assert!(!odin_recents_enabled(view, 2.5, true, true, true, ui_contrast));
+        assert!(!odin_recents_enabled(view, 2.5, false, true, false, ui_contrast));
+        assert!(!odin_recents_enabled(view, 2.5, true, false, false, ui_contrast));
+        assert_eq!(real_contrast_reads.get(), 0);
+        assert!(!odin_recents_enabled(view, 2.5, true, true, false, ui_contrast));
+        assert_eq!(real_contrast_reads.get(), 1);
+        assert!(odin_recents_enabled(view, 2.5, true, true, false, || false));
+    }
+
+    #[test]
+    fn w21_odin_resting_palette_is_drawn_only_on_populated_uncovered_home() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        for (odin, ready, scroll, covered, expected) in [
+            (true, true, 0.0, false, true), (true,true,0.0,true,false),
+            (true, false, 0.0, false, false), (true, true, 80.0, false, false),
+            (false, true, 0.0, false, false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut model = sample_home_model(HomeTab::WhatsNew);
+            model.installed_ready = ready;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    if covered { ui.disable(); }
+                    bp.focus.current = Some(model.carousel[0].focus_id);
+                    bp.focus.begin(ui, None, false);
+                    let _ = draw_inner(&mut bp, ui, HomeDrawInput {
+                        view, top: view.top() - scroll, scale: 1.5, now: 1.0,
+                        lb: false, rb: false, start: false, glyph_family: GlyphFamily::Xbox,
+                        reduced_motion: true, odin_recents: odin,
+                    }, &model);
+                },
+            );
+            output.textures_delta.clear();
+            let mesh = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Mesh(m) if m.texture_id == egui::TextureId::default()
+                    && m.vertices.len() == 16 && m.indices.len() == 54
+                    && m.vertices[0].pos == screen.min => Some(m),
+                _ => None,
+            });
+            assert_eq!(mesh.is_some(), expected, "odin={odin} ready={ready} scroll={scroll} covered={covered}");
+            if let Some(m) = mesh {
+                assert!(m.vertices.iter().all(|v| screen.contains(v.pos) && v.color.a() == 255));
+                assert!(m.vertices[4].color.b() > m.vertices[7].color.b() + 16);
+                assert!(m.vertices[8].color.g() > m.vertices[11].color.g() + 14);
+                assert!(m.vertices.iter().skip(12).all(|v| v.color == SpPalette::GREYNEUTRAL_2));
+            }
+        }
+    }
+
+    #[test]
+    fn w21_resting_art_is_dimmed_in_place_and_focus_spill_is_unchanged() {
+        use std::sync::{Arc, Mutex, atomic::AtomicBool};
+        let ctx = egui::Context::default();
+        let loader = Arc::new(FocusWashLoader { ready: AtomicBool::new(true), calls: Mutex::new(Vec::new()) });
+        ctx.add_texture_loader(loader.clone());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,1080.0));
+        let hero = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,595.0));
+        let wash = Rect::from_min_max(pos2(-20.0,800.0), pos2(915.0,980.0));
+        let url = "https://fixture.invalid/w21-hero.jpg";
+        let wanted = home_ambient_uri(url, hero.size()).unwrap();
+        let x = Rect::from_min_max(pos2(180.0, 230.0), pos2(1710.0, 540.0));
+        let mut legacy_wash = None;
+        for tone in [HomeAmbientTone::Legacy, HomeAmbientTone::OdinResting] {
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    assert_eq!(
+                        paint_home_ambient(ui, hero, &[url], Some(wash), tone).as_deref(),
+                        Some(wanted.as_str()),
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            let images: Vec<_> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                Shape::Mesh(m) if m.texture_id == egui::TextureId::Managed(19) => Some(m),
+                _ => None,
+            }).collect();
+            assert_eq!(images.len(), 2);
+            let texture = egui::load::SizedTexture { id: egui::TextureId::Managed(19), size: vec2(384.0, 192.0) };
+            let cropped = home_ambient_cover(texture, hero, x, tone).expect("existing UV cover");
+            let alpha = images[0].vertices.iter().map(|v| v.color.a()).collect::<Vec<_>>();
+            if tone == HomeAmbientTone::Legacy {
+                assert!(alpha.iter().all(|a| *a == 31));
+                legacy_wash = Some(images[1].vertices.clone());
+            } else {
+                assert!(alpha.iter().all(|a| *a <= 12) && alpha.iter().filter(|a| **a == 0).count() == 2);
+                assert!(cropped.vertices.iter().all(|v| x.contains(v.pos) && v.color.a() < 8));
+                assert_eq!(legacy_wash.as_ref().unwrap(), &images[1].vertices);
+            }
+        }
+        assert_eq!(loader.calls.lock().unwrap().as_slice(), [wanted.clone(), wanted]);
+    }
+
     #[test]
     fn w14_home_ambient_requests_only_small_all_over_blurred_derivatives() {
         let url = "https://fixture.invalid/art.jpg?kind=hero";
@@ -2194,7 +2369,7 @@ mod tests {
         let clip = Rect::from_min_max(pos2(117.0, 45.0), pos2(1217.0, 333.0));
         let id = egui::TextureId::Managed(19);
         let texture = egui::load::SizedTexture { id, size: vec2(384.0, 192.0) };
-        let mesh = home_ambient_cover(texture, rect, clip).expect("visible tinted cover");
+        let mesh = home_ambient_cover(texture, rect, clip, HomeAmbientTone::Legacy).expect("visible tinted cover");
         assert_eq!(mesh.texture_id, id);
         assert_eq!(mesh.vertices.len(), 4);
         for v in &mesh.vertices {
@@ -2205,7 +2380,7 @@ mod tests {
             assert!((v.uv.y - expected_v).abs() < 0.0001);
             assert_eq!(v.color.a(), 31, "background art must remain ambient");
         }
-        assert!(home_ambient_cover(texture, rect, clip.translate(vec2(0.0, 1000.0))).is_none());
+        assert!(home_ambient_cover(texture, rect, clip.translate(vec2(0.0, 1000.0)), HomeAmbientTone::Legacy).is_none());
     }
 
     #[test]
@@ -2214,7 +2389,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let hero = Rect::from_min_size(screen.min, vec2(screen.width(), 480.0));
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            assert!(paint_home_ambient(ui, hero, &[], None).is_none());
+            assert!(paint_home_ambient(ui, hero, &[], None, HomeAmbientTone::Legacy).is_none());
         });
         frame.textures_delta.clear();
         let meshes = frame.shapes.iter().filter_map(|s| match &s.shape {
@@ -2431,7 +2606,7 @@ mod tests {
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
                     assert_eq!(
-                        paint_home_ambient(ui, hero, &[url], area).as_deref(), Some(wanted.as_str()),
+                        paint_home_ambient(ui, hero, &[url], area, HomeAmbientTone::Legacy).as_deref(), Some(wanted.as_str()),
                     );
                 },
             );
@@ -2555,11 +2730,11 @@ mod tests {
     #[test]
     fn w17_odin_home_reference_uses_physical_not_logical_viewport_room() {
         let high_dpi = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 450.0));
-        assert!(!odin_recents_enabled(high_dpi, 1.0, true, true, false));
-        assert!(odin_recents_enabled(high_dpi, 2.0, true, true, false));
-        assert!(!odin_recents_enabled(high_dpi, f32::NAN, true, true, false));
-        assert!(!odin_recents_enabled(high_dpi, 2.0, true, true, true));
-        assert!(!odin_recents_enabled(high_dpi, 2.0, false, true, false));
+        assert!(!odin_recents_enabled(high_dpi, 1.0, true, true, false, || false));
+        assert!(odin_recents_enabled(high_dpi, 2.0, true, true, false, || false));
+        assert!(!odin_recents_enabled(high_dpi, f32::NAN, true, true, false, || false));
+        assert!(!odin_recents_enabled(high_dpi, 2.0, true, true, true, || false));
+        assert!(!odin_recents_enabled(high_dpi, 2.0, false, true, false, || false));
     }
 
     #[test]
@@ -2614,11 +2789,11 @@ mod tests {
     #[test]
     fn w16_odin_caption_scope_keeps_startup_scrolled_and_other_modes() {
         let view = Rect::from_min_size(pos2(0.0, 60.0), vec2(1920.0, 960.0));
-        assert!(odin_recents_enabled(view, 1.0, true, true, false));
-        assert!(!odin_recents_enabled(view, 1.0, true, true, true));
-        assert!(!odin_recents_enabled(view, 1.0, true, false, false));
-        assert!(!odin_recents_enabled(view, 1.0, false, true, false));
-        assert!(!odin_recents_enabled(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), 1.0, true, true, false));
+        assert!(odin_recents_enabled(view, 1.0, true, true, false, || false));
+        assert!(!odin_recents_enabled(view, 1.0, true, true, true, || false));
+        assert!(!odin_recents_enabled(view, 1.0, true, false, false, || false));
+        assert!(!odin_recents_enabled(view, 1.0, false, true, false, || false));
+        assert!(!odin_recents_enabled(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), 1.0, true, true, false, || false));
         assert!(!show_recents_heading(true, true, 0.0));
         assert!(show_recents_heading(false, true, 0.0));
         assert!(show_recents_heading(true, false, 0.0));

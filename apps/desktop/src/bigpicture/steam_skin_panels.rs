@@ -162,7 +162,7 @@ fn paint_qam_glyph(p: &Painter, center: egui::Pos2, size: f32, glyph: QamRailGly
             p.circle_filled(at(0.0, -3.0), 6.0 * u, ink);
             polygon(vec![at(-6.0, -3.0), at(6.0, -3.0), at(7.5, 4.0), at(-7.5, 4.0)], ink);
             p.rect_filled(Rect::from_min_max(at(-8.5, 3.5), at(8.5, 6.0)), 1.0, ink);
-            p.circle_filled(at(0.0, 7.2), 2.1 * u, ink);
+            p.circle_filled(at(0.0, 8.1), 2.5 * u, ink);
         }
         QamRailGlyph::Friends => {
             p.circle_filled(at(-4.6, -4.4), 3.6 * u, ink);
@@ -205,7 +205,24 @@ fn paint_qam_glyph(p: &Painter, center: egui::Pos2, size: f32, glyph: QamRailGly
     }
 }
 
-/// Selected rail uses white/20; keyboard focus inverts the entire row and enlarges the icon.
+fn qam_rail_glyph_base_size(slot: Rect, glyph: QamRailGlyph, scale: f32) -> f32 {
+    let baseline = 24.0 * scale;
+    if slot.height() < slot.width() {
+        return baseline; // Compact rows keep the old size/cap.
+    }
+    // Native Odin's 90px rail has stock ink footprints from 35 to 41px
+    // wide. Our normalized masks have different intrinsic sizes.
+    let native_box = match glyph {
+        QamRailGlyph::Notifications | QamRailGlyph::Friends | QamRailGlyph::Help => 50.0,
+        QamRailGlyph::Settings => 45.6,
+        QamRailGlyph::Performance => 48.0,
+        #[cfg(target_os = "linux")]
+        QamRailGlyph::Decky => return baseline,
+    };
+    baseline.max(slot.width() * (native_box / 90.0))
+}
+
+/// Paint the slot without changing its focus or hitbox.
 pub(crate) fn paint_qam_rail_slot(
     painter: &Painter,
     slot: &QamLiveRailSlot,
@@ -228,7 +245,8 @@ pub(crate) fn paint_qam_rail_slot(
     } else {
         palette.text_secondary
     };
-    let size = (24.0 * s * if focused { 1.1 } else { 1.0 })
+    let base = qam_rail_glyph_base_size(slot.rect, glyph, s);
+    let size = (base * if focused { 1.1 } else { 1.0 })
         .min(slot.rect.width() * 0.82)
         .min(slot.rect.height() * 0.91);
     let cut = if focused { palette.focus_fill } else { palette.qam_rail_bg };
@@ -351,6 +369,67 @@ mod tests {
                 }
             }
         }
+    }
+
+
+    #[test]
+    fn w20_qam_stock_ink_bounds_follow_native_width_at_r9_frame_scale() {
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let full = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let rect = Rect::from_min_size(pos2(1260.0, 175.5), vec2(90.0, 121.5));
+        let slot = QamLiveRailSlot { rect };
+        for (glyph, w, h) in [
+            (QamRailGlyph::Notifications, 36.0, 41.0),
+            (QamRailGlyph::Friends, 41.0, 34.0),
+            (QamRailGlyph::Settings, 38.0, 38.0),
+            (QamRailGlyph::Performance, 38.0, 38.0),
+            (QamRailGlyph::Help, 35.0, 42.0),
+        ] {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(full), ..Default::default() },
+                |ui| paint_qam_rail_slot(ui.painter(), &slot, glyph, false, false, 1.495, &palette),
+            );
+            out.textures_delta.clear();
+            let mut ink = Rect::NOTHING;
+            for shape in &out.shapes {
+                assert!(!matches!(shape.shape, egui::Shape::Text(_)));
+                ink = ink.union(shape.shape.visual_bounding_rect());
+            }
+            assert!(rect.contains_rect(ink));
+            assert!((ink.width() - w).abs() <= 2.0, "{glyph:?} ink: {:?}", ink.size());
+            assert!((ink.height() - h).abs() <= 2.0, "{glyph:?} ink: {:?}", ink.size());
+            assert!((ink.center().x - rect.center().x).abs() < 1.5);
+        }
+    }
+
+    #[test]
+    fn w20_qam_compact_rail_and_focus_keep_their_original_limits() {
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1440.0, 1080.0));
+        for (size, scale) in [(vec2(90.0, 42.0), 1.495), (vec2(22.0, 21.0), 1.5)] {
+            let rect = Rect::from_min_size(pos2(920.0, 240.0), size);
+            let s = 24.0 * scale;
+            assert_eq!(qam_rail_glyph_base_size(rect, QamRailGlyph::Help, scale), s);
+            for focused in [false, true] {
+                let ctx = egui::Context::default();
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| paint_qam_rail_slot(ui.painter(), &QamLiveRailSlot { rect }, QamRailGlyph::Help,
+                        false, focused, scale, &palette),
+                );
+                out.textures_delta.clear();
+                assert!(out.shapes.iter().all(|shape| rect.expand(0.01).contains_rect(shape.shape.visual_bounding_rect())));
+                let white_focus = out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                    if r.rect == rect && r.fill == palette.focus_fill));
+                assert_eq!(white_focus, focused);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(qam_rail_glyph_base_size(
+            Rect::from_min_size(egui::Pos2::ZERO, vec2(90.0, 121.5)),
+            QamRailGlyph::Decky, 1.495,
+        ), 24.0 * 1.495);
     }
 
     #[test]

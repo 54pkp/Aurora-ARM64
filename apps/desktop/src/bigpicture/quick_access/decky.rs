@@ -622,11 +622,15 @@ impl Panel {
         let snapshot = self.snapshot.as_ref()?;
         let installed = &snapshot.local;
         let recoverable_failure = snapshot.runtime.err().filter(|&err| is_recoverable_failure(err));
-        if let Some(version) = installed.version.as_deref() {
-            rows.heading(&t!("Decky Loader {version}", version = version));
-        } else {
-            rows.heading("Decky Loader");
-        }
+        let steam_picker = matches!(
+            active_skin,
+            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode
+        );
+        let loader_label = installed
+            .version
+            .as_deref()
+            .map(|version| t!("Decky Loader {version}", version = version));
+        picker_loader_label(rows, steam_picker, loader_label.as_deref().unwrap_or("Decky Loader"));
         if let Some(notice) = self.status_notice() {
             rows.note(notice);
         }
@@ -687,7 +691,7 @@ impl Panel {
         } else {
             t!("{n} installed", n = count)
         };
-        if rows.button(qa_id("decky-refresh"), icons::REFRESH, t!("Refresh"), &value, false) && !returning {
+        if picker_refresh(rows, steam_picker, &value) && !returning {
             self.start(f, rows.ui.ctx().clone());
             rows.ui.ctx().request_repaint();
             return None;
@@ -931,6 +935,28 @@ fn status_label(status: Status) -> &'static str {
         Status::Disabled => t!("Disabled by Decky"),
         Status::Missing => t!("Not loaded"),
     }
+}
+
+fn picker_loader_label(rows: &mut DrawerRows<'_>, steam_picker: bool, label: &str) {
+    // Quick Access already paints the Decky title in SteamSkin. The loader
+    // identity/version is a secondary readout, not a second page heading.
+    if steam_picker {
+        rows.note(label);
+    } else {
+        rows.heading(label);
+    }
+}
+
+fn picker_refresh(rows: &mut DrawerRows<'_>, steam_picker: bool, count: &str) -> bool {
+    // The old inline value is limited to 36% of the row. Let the complete
+    // inventory state wrap on its own line without adding a focus target.
+    let inline = if steam_picker {
+        rows.note(count);
+        ""
+    } else {
+        count
+    };
+    rows.button(qa_id("decky-refresh"), icons::REFRESH, t!("Refresh"), inline, false)
 }
 
 fn plugin_id(plugin: &Plugin) -> Id {
@@ -2172,6 +2198,81 @@ pub(super) mod native_modal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const W21_LOADER_LABEL: &str = "Decky Loader v3.3.1";
+    const W21_COUNT_LABEL: &str = "255 visible · 128 loaded";
+
+    fn w21_picker_frame(
+        ctx: &egui::Context,
+        focus: &mut super::super::super::focus::Focus,
+        steam_picker: bool,
+        events: Vec<egui::Event>,
+    ) -> (egui::Rect, bool, Vec<egui::epaint::TextShape>) {
+        use super::super::super::focus::Place;
+        let size = vec2(212.0, 420.0);
+        let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let theme = ui::Theme::default();
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+            focus.begin_drawer(ui, None, false, |_| false, true);
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus, clip, span: clip.x_range(), y: 4.0,
+                s: 1.25, active: true, place: Place::Page, open_style: true,
+            };
+            picker_loader_label(&mut rows, steam_picker, W21_LOADER_LABEL);
+            let activated = picker_refresh(&mut rows, steam_picker, W21_COUNT_LABEL);
+            let hit = ctx.read_response(qa_id("decky-refresh")).expect("existing Refresh response");
+            result = Some((hit.interact_rect, activated));
+        });
+        out.textures_delta.clear();
+        let (hit, activated) = result.expect("picker was painted");
+        let labels = out.shapes.into_iter().filter_map(|clip| match clip.shape {
+            egui::Shape::Text(text) => Some(text),
+            _ => None,
+        }).collect();
+        (hit, activated, labels)
+    }
+
+    #[test]
+    fn w21_steam_picker_has_full_wrapping_count_and_secondary_loader_identity() {
+        use super::super::super::focus::Focus;
+        for steam_picker in [true, false] {
+            let ctx = egui::Context::default();
+            let (hit, activated, labels) = w21_picker_frame(&ctx, &mut Focus::default(), steam_picker, vec![]);
+            assert!(!activated);
+            let loader = labels.iter().find(|text| text.galley.text() == W21_LOADER_LABEL)
+                .expect("loader version remains visible");
+            let count = labels.iter().find(|text| text.galley.text() == W21_COUNT_LABEL)
+                .expect("actual count string is painted");
+            let size = loader.galley.job.sections[0].format.font_id.size;
+            if steam_picker {
+                assert_eq!(size, 17.5 * 1.25);
+                assert!(!loader.galley.elided && !count.galley.elided);
+                assert!(count.pos.y + count.galley.size().y <= hit.top());
+            } else {
+                assert_eq!(size, 24.0 * 1.25);
+                assert!(count.pos.y >= hit.top() && count.pos.y < hit.bottom());
+            }
+        }
+    }
+
+    #[test]
+    fn w21_decky_readouts_preserve_the_actual_refresh_click_and_minimum_target() {
+        use super::super::super::focus::Focus;
+        for steam_picker in [true, false] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let (hit, activated, _) = w21_picker_frame(&ctx, &mut focus, steam_picker, vec![]);
+            assert!(!activated && hit.height() >= 44.0);
+            let pos = hit.center();
+            let click = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            w21_picker_frame(&ctx, &mut focus, steam_picker, vec![egui::Event::PointerMoved(pos)]);
+            assert!(!w21_picker_frame(&ctx, &mut focus, steam_picker, vec![click(true)]).1);
+            assert!(w21_picker_frame(&ctx, &mut focus, steam_picker, vec![click(false)]).1);
+        }
+    }
+
     #[test]
     fn only_matching_enabled_modules_can_open() {
         let mut p = Plugin {

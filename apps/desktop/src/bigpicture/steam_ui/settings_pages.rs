@@ -45,12 +45,12 @@ const CAPTURED_PREFIX: &[RailEntry] = &[
 const REMAINING: &[RailEntry] = &[
     Live(host::GENERAL),
     Live(host::NOTIFICATIONS),
-    Unavailable("Friends & Chat", "好友与聊天"),
+    Live(host::FRIENDS_CHAT),
     Live(host::DOWNLOADS),
     Unavailable("Cloud", "云"),
     Unavailable("Family", "家庭"),
     Unavailable("Remote Play", "远程畅玩"),
-    Unavailable("Home", "主页"),
+    Live(host::SETTINGS_HOME),
     Live(host::LIBRARY),
     Live(host::ACCOUNT),
     Live(host::OVERLAY),
@@ -58,7 +58,7 @@ const REMAINING: &[RailEntry] = &[
     Live(host::COMPATIBILITY),
     #[cfg(not(target_os = "linux"))]
     Unavailable("Compatibility", "兼容性"),
-    Unavailable("Interface", "界面"),
+    Live(host::INTERFACE),
     Unavailable("Music", "音乐"),
     Unavailable("Broadcast", "直播"),
     Unavailable("Voice", "语音"),
@@ -204,10 +204,10 @@ mod tests {
         let gaps: Vec<_> = rail_entries().filter_map(RailEntry::unavailable_names)
             .map(|(en, _)| en).collect();
         assert_eq!(gaps, [
-            "Friends & Chat", "Cloud", "Family", "Remote Play", "Home",
+            "Cloud", "Family", "Remote Play",
             #[cfg(not(target_os = "linux"))]
             "Compatibility",
-            "Interface", "Music", "Broadcast", "Voice",
+            "Music", "Broadcast", "Voice",
         ]);
     }
 
@@ -232,6 +232,21 @@ mod tests {
         let (legacy, extent) = layout_rail_rows([Live(0), Live(1), Live(2)], 64.0, 6.0, 0.0);
         assert_eq!(legacy.iter().map(|slot| slot.top).collect::<Vec<_>>(), [0.0, 70.0, 140.0]);
         assert_eq!(extent, 210.0);
+    }
+
+    #[test]
+    fn w20_gap_rail_has_three_real_local_entries_and_leaves_account_or_service_gaps_passive() {
+        let all: Vec<_> = rail_entries().collect();
+        for id in [host::FRIENDS_CHAT, host::SETTINGS_HOME, host::INTERFACE] {
+            assert_eq!(all.iter().filter(|entry| entry.section() == Some(id)).count(), 1);
+        }
+        for name in ["Cloud", "Family", "Remote Play", "Music", "Broadcast", "Voice"] {
+            let row = all.iter().find(|row| row.unavailable_names().is_some_and(|(en, _)| en == name))
+                .expect("explicit unsupported entry");
+            assert_eq!(row.section(), None);
+        }
+        assert!(all.iter().all(|row| !row.unavailable_names()
+            .is_some_and(|(name,_)| matches!(name, "Friends & Chat" | "Home" | "Interface"))));
     }
 
     #[test]
