@@ -30,7 +30,9 @@ use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 use super::primitives::{self, SpCapsuleStyle, SpTabItem};
 
 const HEADER_FADE_SCROLL_PX: f32 = 140.0;
-const TOP_GRADIENT_HEIGHT_PX: f32 = 75.0;
+// Home shows ambient color, not a second legible copy of the hero art.
+const AMBIENT_MAX_EDGE_PX: f32 = 384.0;
+const AMBIENT_ART_OPACITY: u8 = 31;
 const FEATURED_SEPARATOR_WIDTH_PX: f32 = 2.0;
 const FEATURED_SEPARATOR_HEIGHT_RATIO: f32 = 230.0 / 258.0;
 // Same-handheld Steam's Home strip uses the mid-size portrait preset, not
@@ -499,16 +501,13 @@ fn draw_inner(
     let hero_rect = Rect::from_min_size(pos2(view.left(), full_top), vec2(view.width(), hero_h));
     let hero_url = art::hero(focused_app_id);
     let header_url = art::header(focused_app_id);
-    let backdrop_uri =
-        w::paint_blurred_cover_first(ui, hero_rect, hero_rect, &[&hero_url, &header_url]);
+    let backdrop_uri = paint_home_ambient(ui, hero_rect, &[&hero_url, &header_url]);
     if bp.home_backdrop != backdrop_uri {
         if let Some(old) = bp.home_backdrop.take() {
             ui.ctx().forget_image(&old);
         }
         bp.home_backdrop = backdrop_uri;
     }
-    paint_ambient_hero_scrim(ui.painter(), hero_rect, s);
-
     // 4. Recent Games Carousel (`460:215` first card, `2:3` rest, `12px` gap, `.FeaturedSeparator`, `GoToLibrary` tail).
     let carousel_scroll_x = bp.scroller("steam-home-carousel").pos;
 
@@ -819,36 +818,88 @@ fn draw_lower_tabs(
 
 // ---------- Internal Painting Helpers ----------
 
-fn paint_ambient_hero_scrim(p: &Painter, hero_rect: Rect, s: f32) {
-    if !primitives::rect_is_finite(hero_rect) {
-        return;
+/// Use only the existing all-over blur variant, at a bounded decode size.
+/// The progressive game-detail blur intentionally leaves its top sharp.
+fn home_ambient_uri(url: &str, size: egui::Vec2) -> Option<String> {
+    if url.is_empty() || !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+        return None;
     }
-    // Calm ambient darkening over blurred artwork so foreground cards stay crisp.
-    p.rect_filled(
-        hero_rect,
-        CornerRadius::ZERO,
-        SpPalette::GREYNEUTRAL_2.gamma_multiply(0.45),
+    let downsample = (AMBIENT_MAX_EDGE_PX / size.x.max(size.y)).min(1.0);
+    let mut uri = w::sized_url(url, (size * downsample).min(egui::Vec2::splat(AMBIENT_MAX_EDGE_PX)), true);
+    if uri == url {
+        return None; // No unblurred original for an unsupported or animated asset.
+    }
+    uri.push_str(w::BLUR_SUFFIX);
+    Some(uri)
+}
+
+fn home_ambient_cover(
+    texture: egui::load::SizedTexture, rect: Rect, clip: Rect,
+) -> Option<Mesh> {
+    let visible = rect.intersect(clip);
+    let tex = texture.size;
+    if !primitives::rect_is_finite(rect) || !primitives::rect_is_finite(visible)
+        || !tex.x.is_finite() || !tex.y.is_finite() || tex.x <= 0.0 || tex.y <= 0.0
+    {
+        return None;
+    }
+    let ta = tex.x / tex.y;
+    let ra = rect.width() / rect.height();
+    let crop = if ta > ra { vec2(ra / ta, 1.0) } else { vec2(1.0, ta / ra) };
+    let uv0 = (egui::Vec2::splat(1.0) - crop) * 0.5;
+    let to_uv = |point: Pos2| pos2(
+        uv0.x + (point.x - rect.left()) / rect.width() * crop.x,
+        uv0.y + (point.y - rect.top()) / rect.height() * crop.y,
     );
-    // `.TopGradient`: top `75px * s` dark fade behind the transparent `40px` Top Bar.
-    let top_h = (TOP_GRADIENT_HEIGHT_PX * s).min(hero_rect.height());
-    let top_rect = Rect::from_min_size(hero_rect.min, vec2(hero_rect.width(), top_h));
+    let mut mesh = Mesh::with_texture(texture.id);
+    mesh.add_rect_with_uv(
+        visible,
+        Rect::from_min_max(to_uv(visible.min), to_uv(visible.max)),
+        Color32::from_white_alpha(AMBIENT_ART_OPACITY),
+    );
+    Some(mesh)
+}
+
+fn paint_home_ambient_base(p: &Painter, rect: Rect) {
+    let mid_y = rect.top() + rect.height() * 0.44;
+    let night = Color32::from_rgb(20, 32, 45);
+    let tint = Color32::from_rgb(21, 36, 50);
+    w::gradient(p, Rect::from_min_max(rect.min, pos2(rect.right(), mid_y)), night, tint, false);
     w::gradient(
-        p,
-        top_rect,
-        SpPalette::BAR_TRANSLUCENT_BG,
-        Color32::TRANSPARENT,
-        false,
+        p, Rect::from_min_max(pos2(rect.left(), mid_y), rect.max),
+        tint, SpPalette::GREYNEUTRAL_2, false,
     );
-    // Smooth bottom fade into `#0e141b` (`SpPalette::GREYNEUTRAL_2`).
-    let fade_top = hero_rect.top() + hero_rect.height() * 0.35;
-    let bottom_rect = Rect::from_min_max(pos2(hero_rect.left(), fade_top), hero_rect.max);
-    w::gradient(
-        p,
-        bottom_rect,
-        Color32::TRANSPARENT,
-        SpPalette::GREYNEUTRAL_2,
-        false,
-    );
+}
+
+/// One resident blurred candidate per Home; return even the pending URI so
+/// the caller can retire it on title/viewport change. Keep the same quiet
+/// background when artwork is unavailable rather than flashing sharp logos.
+fn paint_home_ambient(ui: &Ui, rect: Rect, urls: &[&str]) -> Option<String> {
+    let clip = ui.clip_rect();
+    if !primitives::rect_is_finite(rect) || !rect.intersect(clip).is_positive() {
+        return None;
+    }
+    let p = ui.painter();
+    paint_home_ambient_base(p, rect);
+    for url in urls {
+        let Some(uri) = home_ambient_uri(url, rect.size()) else { continue };
+        match ui.ctx().try_load_texture(&uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()) {
+            Ok(egui::load::TexturePoll::Ready { texture }) => {
+                if let Some(mesh) = home_ambient_cover(texture, rect, clip) {
+                    p.add(mesh);
+                    let fade_y = rect.top() + rect.height() * 0.60;
+                    w::gradient(
+                        p, Rect::from_min_max(pos2(rect.left(), fade_y), rect.max),
+                        Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_2, false,
+                    );
+                    return Some(uri);
+                }
+            }
+            Ok(egui::load::TexturePoll::Pending { .. }) => return Some(uri),
+            Err(_) => {} // The local base is valid; try the alternate blurred cover.
+        }
+    }
+    None
 }
 
 fn paint_vertical_featured_separator(p: &Painter, rect: Rect) {
@@ -1789,6 +1840,62 @@ mod tests {
         assert!(empty.featured_separator.is_none());
         assert_eq!(empty.content_width, 0.0);
         assert!(primitives::rect_is_finite(empty.label_band_rect));
+    }
+
+    #[test]
+    fn w14_home_ambient_requests_only_small_all_over_blurred_derivatives() {
+        let url = "https://fixture.invalid/art.jpg?kind=hero";
+        for view in [vec2(1280.0, 435.0), vec2(1920.0, 595.2), vec2(600.0, 938.0)] {
+            let uri = home_ambient_uri(url, view).expect("sized static derivative");
+            assert!(!uri.ends_with(w::BLUR_BOTTOM_SUFFIX));
+            let plain = uri.strip_suffix(w::BLUR_SUFFIX).expect("fully blurred variant");
+            let (source, cover, width, height) = w::parse_sized(plain).expect("sized input");
+            assert_eq!(source, url);
+            assert!(cover && width <= 384 && height <= 384);
+        }
+        assert!(home_ambient_uri("https://fixture.invalid/art.gif", vec2(1920.0, 595.2)).is_none());
+        assert!(home_ambient_uri(url, vec2(f32::NAN, 595.2)).is_none());
+        assert!(home_ambient_uri("", vec2(1920.0, 595.2)).is_none());
+    }
+
+    #[test]
+    fn w14_home_ambient_texture_uses_dim_tint_and_preserves_cover_clip() {
+        let rect = Rect::from_min_size(pos2(17.0, 9.0), vec2(1280.0, 360.0));
+        let clip = Rect::from_min_max(pos2(117.0, 45.0), pos2(1217.0, 333.0));
+        let id = egui::TextureId::Managed(19);
+        let texture = egui::load::SizedTexture { id, size: vec2(384.0, 192.0) };
+        let mesh = home_ambient_cover(texture, rect, clip).expect("visible tinted cover");
+        assert_eq!(mesh.texture_id, id);
+        assert_eq!(mesh.vertices.len(), 4);
+        for v in &mesh.vertices {
+            assert!(clip.contains(v.pos));
+            let expected_u = (v.pos.x - rect.left()) / rect.width();
+            let expected_v = 0.21875 + (v.pos.y - rect.top()) / rect.height() * 0.5625;
+            assert!((v.uv.x - expected_u).abs() < 0.0001);
+            assert!((v.uv.y - expected_v).abs() < 0.0001);
+            assert_eq!(v.color.a(), 31, "background art must remain ambient");
+        }
+        assert!(home_ambient_cover(texture, rect, clip.translate(vec2(0.0, 1000.0))).is_none());
+    }
+
+    #[test]
+    fn w14_home_missing_art_retains_the_dark_tone_without_loading_a_texture() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let hero = Rect::from_min_size(screen.min, vec2(screen.width(), 480.0));
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(paint_home_ambient(ui, hero, &[]).is_none());
+        });
+        frame.textures_delta.clear();
+        let meshes = frame.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Mesh(m) if m.texture_id == egui::TextureId::default() => Some(m),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(meshes.len() >= 2);
+        assert!(meshes.iter().flat_map(|m| &m.vertices).any(|v| v.pos.y == hero.top()
+            && v.color == Color32::from_rgb(20, 32, 45)));
+        assert!(meshes.iter().flat_map(|m| &m.vertices).any(|v| v.pos.y == hero.bottom()
+            && v.color == SpPalette::GREYNEUTRAL_2));
     }
 
     #[test]

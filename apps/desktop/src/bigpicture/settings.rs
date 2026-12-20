@@ -1015,7 +1015,7 @@ enum Act {
 }
 type ChoiceEffect = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context, ChoiceChange)>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChoiceChange {
     Step(i32),
     Pick(usize),
@@ -1083,6 +1083,19 @@ fn keyed_menu_step(
     StepAct { menu, run: Box::new(run) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideSliderKind {
+    Brightness,
+    TextScale,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WideSlider {
+    kind: WideSliderKind,
+    steps: usize,
+    enabled: bool,
+}
+
 enum Row {
     Toggle {
         key: String,
@@ -1100,6 +1113,7 @@ enum Row {
         at_start: bool,
         at_end: bool,
         slider_fraction: Option<f32>,
+        wide_slider: Option<WideSlider>,
         step: StepAct,
     },
     Button {
@@ -1150,6 +1164,7 @@ fn choice(
         at_start,
         at_end,
         slider_fraction: None,
+        wide_slider: None,
         step,
     }
 }
@@ -1174,8 +1189,17 @@ fn slider_choice(
         at_start,
         at_end,
         slider_fraction: Some(clamped),
+        wide_slider: None,
         step,
     }
+}
+
+fn use_wide_slider(mut row: Row, slider: WideSlider, fraction: f32) -> Row {
+    if let Row::Choice { wide_slider, slider_fraction, .. } = &mut row {
+        *wide_slider = Some(slider);
+        *slider_fraction = Some(if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 });
+    }
+    row
 }
 
 /// Map every Big Picture settings section index onto a unified [`steam_skin_settings::SteamSettingsCategory`].
@@ -2483,7 +2507,204 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
     rows
 }
 
-fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool) -> Vec<Row> {
+const SETTINGS_LIGHT_MIN: u8 = 5;
+const SETTINGS_LIGHT_MAX: u8 = 100;
+const SETTINGS_LIGHT_POINTS: usize = (SETTINGS_LIGHT_MAX - SETTINGS_LIGHT_MIN) as usize + 1;
+
+fn settings_light_request(current: Option<u8>, change: ChoiceChange) -> Option<(u8, bool)> {
+    let current = current?.clamp(SETTINGS_LIGHT_MIN, SETTINGS_LIGHT_MAX);
+    let target = match change {
+        ChoiceChange::Step(direction) if direction != 0 => {
+            (i32::from(current) + 5 * direction.signum())
+                .clamp(i32::from(SETTINGS_LIGHT_MIN), i32::from(SETTINGS_LIGHT_MAX)) as u8
+        }
+        ChoiceChange::Pick(i) if i < SETTINGS_LIGHT_POINTS => SETTINGS_LIGHT_MIN + i as u8,
+        _ => return None,
+    };
+    (target != current).then_some((target, matches!(change, ChoiceChange::Pick(_))))
+}
+
+fn settings_wide_slider_index(x: f32, fraction: f32, track: Rect, steps: usize) -> Option<usize> {
+    if steps < 2 || !x.is_finite() || !fraction.is_finite()
+        || !track.left().is_finite() || !track.width().is_finite() || track.width() <= 0.0
+    {
+        return None;
+    }
+    let last = (steps - 1) as f32;
+    let current = (fraction.clamp(0.0, 1.0) * last).round() as usize;
+    let desired = (((x - track.left()) / track.width()).clamp(0.0, 1.0) * last).round() as usize;
+    (desired != current).then_some(desired)
+}
+
+fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f32 {
+    let logical = match kind {
+        WideSliderKind::Brightness => 74.0,
+        WideSliderKind::TextScale => 92.0,
+    };
+    logical * primitives::sanitize_scale(scale)
+}
+
+fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale: f32) -> (Rect, bool) {
+    let s = primitives::sanitize_scale(scale);
+    let pad = steam_skin_settings::settings_field_inset(rect.width(), s);
+    let interior = (rect.width() - 2.0 * pad).max(0.0);
+    // Compact windows should still get a real track, even when the icon cannot fit.
+    let show_icon = kind == WideSliderKind::Brightness && interior >= 80.0 * s;
+    let icon_pad = if show_icon { 29.0 * s } else { 0.0 };
+    let x0 = rect.left() + pad + icon_pad;
+    let x1 = rect.right() - pad;
+    let y = rect.top() + if kind == WideSliderKind::Brightness { 50.0 * s } else { 54.0 * s };
+    (
+        Rect::from_min_max(pos2(x0, y - 14.0 * s), pos2(x1.max(x0), y + 14.0 * s)).intersect(rect),
+        show_icon,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_settings_wide_slider(
+    p: &Painter, rect: Rect, slider: WideSlider, fraction: f32,
+    label: &str, value: &str, note: &str, focused: bool, scale: f32,
+) -> Rect {
+    let s = primitives::sanitize_scale(scale);
+    let (track, show_icon) = settings_wide_slider_track(rect, slider.kind, s);
+    let pad = steam_skin_settings::settings_field_inset(rect.width(), s);
+    let left = rect.left() + pad;
+    let right = rect.right() - pad;
+    let inner = (right - left).max(0.0);
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let pos_y = rect.top() + 12.0 * s;
+    let label_color = if slider.enabled {
+        steam_skin_settings::COLOR_SETTING_LABEL
+    } else {
+        steam_skin_settings::COLOR_TEXT_SECONDARY
+    };
+    let status = if !note.is_empty() { note } else if focused { value } else { "" };
+    let status_width = if status.is_empty() { 0.0 } else { inner * 0.40 };
+    paint::line(
+        &p, pos2(left, pos_y), Align2::LEFT_TOP, label, w::font(16.0 * s),
+        label_color, (inner - status_width - if status_width > 0.0 { 8.0 * s } else { 0.0 }).max(0.0),
+    );
+    if status_width > 0.0 {
+        paint::line(
+            &p, pos2(right, pos_y), Align2::RIGHT_TOP, status, w::font(12.0 * s),
+            steam_skin_settings::COLOR_TEXT_PRIMARY, status_width,
+        );
+    }
+    if show_icon {
+        p.text(pos2(left, track.center().y), Align2::LEFT_CENTER, icons::SPARKLE,
+            w::font(16.0 * s), label_color);
+    }
+    if track.is_positive() {
+        let mut track_p = p.with_clip_rect(rect);
+        if !slider.enabled {
+            track_p.set_opacity(0.45);
+        }
+        primitives::paint_sp_slider_track(
+            &track_p, track, fraction, None, focused && slider.enabled, false, s,
+        );
+    }
+    if slider.kind == WideSliderKind::TextScale {
+        let y = rect.bottom() - 9.0 * s;
+        for (align, x, label) in [
+            (Align2::LEFT_BOTTOM, left, bi("Smaller text", "更小的字体")),
+            (Align2::RIGHT_BOTTOM, right, bi("Larger text", "更大的字体")),
+        ] {
+            paint::line(&p, pos2(x, y), align, label, w::font(11.0 * s),
+                steam_skin_settings::COLOR_TEXT_PRIMARY, inner * 0.48);
+        }
+    }
+    track
+}
+
+/// Same reported backlight and platform receiver as QAM; no implicit writes.
+fn settings_brightness_row(bp: &BigPicture, demo: bool) -> Row {
+    let snapshot = &bp.sys_status;
+    let Some(shown) = snapshot.brightness_percent else {
+        return Row::Info {
+            label: t!("Brightness").into(),
+            value: bi("Backlight unavailable", "屏幕亮度不可用").into(),
+        };
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let target = snapshot.controls.light.clone();
+    let enabled = !demo && snapshot.can_set_brightness;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let enabled = enabled && target.is_some() && !snapshot.controls.pending_light
+        && !snapshot.controls.unavailable;
+    let shown = shown.clamp(SETTINGS_LIGHT_MIN, SETTINGS_LIGHT_MAX);
+    let percent = f32::from(shown - SETTINGS_LIGHT_MIN)
+        / f32::from(SETTINGS_LIGHT_MAX - SETTINGS_LIGHT_MIN);
+    let step = StepAct {
+        menu: None,
+        run: Box::new(move |bp, f, ctx, change| {
+            if !enabled || f.app.demo || !bp.sys_status.can_set_brightness || !super::handoff::focused(ctx) {
+                return;
+            }
+            let latest = bp.sys_status.brightness_percent;
+            let Some((desired, absolute)) = settings_light_request(latest, change) else { return; };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let controls = &bp.sys_status.controls;
+                if controls.pending_light || controls.unavailable || controls.light != target {
+                    return;
+                }
+                if let Some(key) = target.as_ref()
+                    && let Some(value) = key.level_target(latest, desired, absolute)
+                    && Some(value) != latest
+                {
+                    bp.system.set_light(key, value, ctx);
+                    ctx.request_repaint();
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                let _ = absolute;
+                bp.system.set_brightness(desired, Some(ctx.clone()));
+                ctx.request_repaint();
+            }
+        }),
+    };
+    let note = if enabled { "" } else { bi("Not adjustable now", "当前不可调节") };
+    use_wide_slider(
+        choice("disp-brightness", t!("Brightness"), note, format!("{shown}%"),
+            shown == SETTINGS_LIGHT_MIN, shown == SETTINGS_LIGHT_MAX, step),
+        WideSlider { kind: WideSliderKind::Brightness, steps: SETTINGS_LIGHT_POINTS, enabled }, percent,
+    )
+}
+
+fn steam_display_rows(mut rows: Vec<Row>, brightness: Row) -> Vec<Row> {
+    // The swatches are a color tool, not the first/top-level display setting.
+    // Keep them reachable after refresh/color controls, before Night Mode.
+    if let Some(preview) = rows.iter().position(|r| matches!(r, Row::ColorPreview { .. })) {
+        let preview = rows.remove(preview);
+        let position = rows.iter().position(|r| {
+            matches!(r, Row::Toggle { key, .. } if key == "disp-night-mode")
+        }).unwrap_or(rows.len());
+        rows.insert(position, preview);
+    }
+    rows.insert(0, brightness);
+    rows
+}
+
+fn interface_language_row(steam_system: bool) -> Row {
+    let lang = i18n::language();
+    let langs = i18n::Lang::ALL;
+    let lang_idx = langs.iter().position(|l| *l == lang).unwrap_or(0);
+    let (label, note) = if steam_system {
+        (bi("Preferred language", "首选语言"),
+            bi("Changes the Aurora interface only.", "仅更改 Aurora 界面语言。"))
+    } else {
+        (t!("Language"), "")
+    };
+    choice("gen-lang", label, note, lang.native_name().to_string(),
+        lang_idx == 0, lang_idx + 1 >= langs.len(),
+        menu_step(langs.map(i18n::Lang::native_name), Some(lang_idx), move |_, f, _, change| {
+            let next = langs[change.index(langs.len(), lang_idx)];
+            f.actions.push(Action::SetLanguage(next.code().into()));
+        }))
+}
+
+fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
     let acc_labels = accessibility::AccessibilityLabels::for_lang(i18n::language());
     let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
@@ -2499,11 +2720,10 @@ fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool) -> Vec<Row> {
         .min_by_key(|&(_, &v)| v.abs_diff(txt_pct))
         .map(|(i, _)| i)
         .unwrap_or(0);
-    vec![
-        choice(
+    let scale_choice = choice(
             "disp-acc-text-scale",
-            acc_labels.ui_text_scale,
-            t!("Accessibility"),
+            if steam_ui { bi("UI Scale", "UI 比例") } else { acc_labels.ui_text_scale },
+            if steam_ui { "" } else { t!("Accessibility") },
             format!("{txt_pct}%"),
             txt_idx == 0,
             txt_idx + 1 >= TEXT_SCALE_STEPS.len(),
@@ -2526,11 +2746,23 @@ fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool) -> Vec<Row> {
                     &bp.settings.accessibility_cfg,
                 );
             }),
-        ),
+        );
+    let scale_choice = if steam_ui {
+        use_wide_slider(
+            scale_choice,
+            WideSlider { kind: WideSliderKind::TextScale, steps: TEXT_SCALE_STEPS.len(), enabled: true },
+            txt_idx as f32 / (TEXT_SCALE_STEPS.len() - 1) as f32,
+        )
+    } else {
+        scale_choice
+    };
+    vec![
+        scale_choice,
         toggle(
             "disp-acc-high-contrast",
             acc_labels.high_contrast,
-            t!("Accessibility"),
+            if steam_ui { bi("Makes text and controls easier to distinguish.", "让文字和控件更容易分辨。") }
+            else { t!("Accessibility") },
             bp.settings.accessibility_cfg.high_contrast,
             act(|bp, f, ctx| {
                 bp.settings.accessibility_cfg.high_contrast =
@@ -2546,7 +2778,8 @@ fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool) -> Vec<Row> {
         toggle(
             "disp-acc-reduced-motion",
             acc_labels.reduced_motion,
-            t!("Accessibility"),
+            if steam_ui { bi("Reduces interface animations and transitions.", "减少界面动画和过渡。") }
+            else { t!("Accessibility") },
             reduced_motion,
             act(|bp, f, ctx| {
                 f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus;
@@ -2563,7 +2796,8 @@ fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool) -> Vec<Row> {
         choice(
             "disp-acc-colorblind",
             acc_labels.colorblind_filter,
-            t!("Accessibility"),
+            if steam_ui { bi("Changes how the display separates colors.", "调整颜色呈现，帮助区分颜色。") }
+            else { t!("Accessibility") },
             cb_mode.label(i18n::language()).to_string(),
             cb_idx == 0,
             cb_idx + 1 >= accessibility::ColorblindFilterMode::ALL.len(),
@@ -3988,9 +4222,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                     value: npu_summary.format_summary(locale),
                 });
             }
+            if steam_skin {
+                out.insert(0, interface_language_row(true));
+            }
             out
         }
-        ACCESSIBILITY => accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus),
+        ACCESSIBILITY => accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, steam_skin),
         DISPLAY => {
             ensure_display_color_loaded(&mut bp.settings, ctx);
             let _ = bp.settings.ensure_accessibility_loaded();
@@ -4381,7 +4618,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 ));
             }
             if !steam_skin {
-                out.extend(accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus));
+                out.extend(accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, false));
             }
             out.extend([
                 Row::Info {
@@ -4436,7 +4673,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                     }),
                 },
             ]);
-            out
+            if steam_skin { steam_display_rows(out, settings_brightness_row(bp, f.app.demo)) } else { out }
         }
         AUDIO => {
             if !bp.settings.audio_prefs_loaded {
@@ -5730,9 +5967,6 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
             out
         }
         _ => {
-            let lang = i18n::language();
-            let langs = i18n::Lang::ALL;
-            let lang_idx = langs.iter().position(|l| *l == lang).unwrap_or(0);
             let bp_scale = clamp_bp_scale(f.app.prefs.bigpicture_scale);
             let size_idx = nearest_f32_index(&SIZES, bp_scale);
             let scroll_speed = clamp_scroll_speed(flags.scroll_speed);
@@ -5787,18 +6021,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                         prefs.bigpicture_start_explicit = true;
                     }),
                 ),
-                choice(
-                    "gen-lang",
-                    t!("Language"),
-                    "",
-                    lang.native_name().to_string(),
-                    lang_idx == 0,
-                    lang_idx + 1 >= langs.len(),
-                    menu_step(langs.map(i18n::Lang::native_name), Some(lang_idx), move |_, f, _, change| {
-                        let next = langs[change.index(langs.len(), lang_idx)];
-                        f.actions.push(Action::SetLanguage(next.code().into()));
-                    }),
-                ),
+                interface_language_row(false),
                 choice(
                     "gen-scroll",
                     t!("Scroll speed"),
@@ -8145,7 +8368,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let q = child.painter().clone();
     let mut y = rows_top - pos;
     let mut picked: Option<Act> = None;
-    let mut picked_step: Option<(StepAct, i32)> = None;
+    let mut picked_step: Option<(StepAct, ChoiceChange)> = None;
     let mut first_row = None;
     let mut reveal = None;
     let mut rendered_rows: Vec<(Id, f32, f32)> = Vec::new();
@@ -8452,7 +8675,49 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     &mut picked, f.actions, hit.activated, (!enabled).then_some(note.as_str()), act,
                 );
             }
-            Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, step } => {
+            Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } => {
+                if steam_skin && let Some(slider) = wide_slider {
+                    let fraction = slider_fraction.unwrap_or(0.0);
+                    let height = settings_wide_slider_height(slider.kind, s);
+                    let r = Rect::from_min_size(pos2(x, y), vec2(width, height));
+                    y += height + row_gap;
+                    let (id, hit, shown) = register_row(
+                        bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r,
+                    );
+                    let track = paint_settings_wide_slider(
+                        &q, shown, slider, fraction, &label, &value, &note, hit.focused, s,
+                    );
+                    if slider.enabled && !skin_overlay {
+                        bp.settings.choice_ids.insert(id);
+                        if !at_start {
+                            bp.settings.choice_can_step_left.insert(id);
+                        }
+                        let touch = track.expand2(vec2(0.0, 10.0 * s)).intersect(shown).intersect(row_clip);
+                        let pick = if touch.is_positive() {
+                            let reply = child.interact(touch, id.with("settings-wide-range"), egui::Sense::click_and_drag());
+                            if reply.clicked() || reply.drag_stopped() {
+                                reply.interact_pointer_pos().and_then(|pos| {
+                                    let line = primitives::compute_sp_slider_geometry(track, fraction, s).track;
+                                    settings_wide_slider_index(pos.x, fraction, line, slider.steps)
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        // Apply once, on a directed click/release or a D-pad step.
+                        // A/Enter alone only gives row focus, never changes hardware.
+                        if let Some(index) = pick {
+                            picked_step = Some((step, ChoiceChange::Pick(index)));
+                        } else if let Some((target, delta)) = bp.settings.pending_step
+                            && target == id && (delta < 0 || !at_end)
+                        {
+                            picked_step = Some((step, ChoiceChange::Step(delta)));
+                        }
+                    }
+                    continue;
+                }
                 let predicted_focus =
                     steam_skin && bp.focus.current == Some(Id::unique(("bp-set-row", section, key.as_str())));
                 let choice_colors = |focused: bool| -> (Color32, Color32, Color32, Color32) {
@@ -8592,16 +8857,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 }
 
                 if left_clicked {
-                    picked_step = Some((step, -1));
+                    picked_step = Some((step, ChoiceChange::Step(-1)));
                 } else if right_clicked {
-                    picked_step = Some((step, 1));
+                    picked_step = Some((step, ChoiceChange::Step(1)));
                 } else if let Some((target_id, delta)) = bp.settings.pending_step
                     && target_id == id
                 {
-                    picked_step = Some((step, delta));
+                    picked_step = Some((step, ChoiceChange::Step(delta)));
                 } else if hit.activated {
                     // A / Enter wraps forward so single-button cycling still works.
-                    picked_step = Some((step, 2));
+                    picked_step = Some((step, ChoiceChange::Step(2)));
                 }
             }
             Row::Button { key, icon, label, danger, checked, act } => {
@@ -8748,7 +9013,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 ctx.request_repaint();
             }
         }
-        (_, Some((s_act, delta))) => (s_act.run)(bp, f, &ctx, ChoiceChange::Step(delta)),
+        (_, Some((s_act, change))) => (s_act.run)(bp, f, &ctx, change),
         (Some(Act::Effect(effect)), None) => effect(bp, f, &ctx),
         (None, None) => {}
     }
@@ -8816,12 +9081,59 @@ mod tests {
     fn w11_accessibility_moves_only_existing_real_effects() {
         let mut bp = BigPicture::default();
         bp.settings.accessibility_loaded = true; // isolated; never read home-state in this test.
-        let rows = accessibility_rows(&mut bp, false);
+        let rows = accessibility_rows(&mut bp, false, true);
         assert!(matches!(rows.as_slice(), [
-            Row::Choice { key: a, .. }, Row::Toggle { key: b, act: Act::Effect(_), .. },
+            Row::Choice { key: a, wide_slider: Some(WideSlider { kind: WideSliderKind::TextScale, .. }), .. }, Row::Toggle { key: b, act: Act::Effect(_), .. },
             Row::Toggle { key: c, act: Act::Effect(_), .. }, Row::Choice { key: d, .. },
         ] if a == "disp-acc-text-scale" && b == "disp-acc-high-contrast"
             && c == "disp-acc-reduced-motion" && d == "disp-acc-colorblind"));
+    }
+
+    #[test]
+    fn w14_settings_light_intent_never_guesses_or_clears_brightness() {
+        assert_eq!(settings_light_request(None, ChoiceChange::Step(1)), None);
+        assert_eq!(settings_light_request(Some(50), ChoiceChange::Step(1)), Some((55, false)));
+        assert_eq!(settings_light_request(Some(50), ChoiceChange::Step(-1)), Some((45, false)));
+        assert_eq!(settings_light_request(Some(5), ChoiceChange::Step(-1)), None);
+        assert_eq!(settings_light_request(Some(98), ChoiceChange::Step(1)), Some((100, false)));
+        assert_eq!(settings_light_request(Some(50), ChoiceChange::Pick(0)), Some((5, true)));
+        assert_eq!(settings_light_request(Some(50), ChoiceChange::Pick(95)), Some((100, true)));
+        assert_eq!(settings_light_request(Some(50), ChoiceChange::Pick(96)), None);
+        assert_eq!(settings_light_request(Some(50), ChoiceChange::Pick(45)), None);
+    }
+
+    #[test]
+    fn w14_wide_slider_maps_input_to_the_rendered_track_without_replaying_current_step() {
+        let rect = Rect::from_min_size(pos2(100.0, 200.0), vec2(1200.0, 176.0));
+        let (slider, icon) = settings_wide_slider_track(rect, WideSliderKind::TextScale, 1.9);
+        assert!(!icon && slider.width() > 1100.0 && rect.contains(slider.max));
+        let track = primitives::compute_sp_slider_geometry(slider, 0.4, 1.9).track;
+        assert_eq!(settings_wide_slider_index(track.left(), 0.4, track, 6), Some(0));
+        assert_eq!(settings_wide_slider_index(track.right(), 0.4, track, 6), Some(5));
+        assert_eq!(settings_wide_slider_index(track.left() + track.width() * 0.4, 0.4, track, 6), None);
+        assert_eq!(settings_wide_slider_index(f32::NAN, 0.4, track, 6), None);
+        assert_eq!(settings_wide_slider_index(track.center().x, 0.4, track, 0), None);
+        let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(65.0, 120.0));
+        let (small, icon) = settings_wide_slider_track(tiny, WideSliderKind::Brightness, 1.5);
+        assert!(!icon && small.is_positive() && tiny.contains(small.max));
+        assert!(settings_wide_slider_height(WideSliderKind::TextScale, 1.9) > 170.0);
+    }
+
+    #[test]
+    fn w14_display_projection_keeps_real_color_preview_and_legacy_choices() {
+        let rows = vec![
+            Row::ColorPreview { params: super::super::color_pass::DisplayColorParams::default(), hdr_bypass: true },
+            choice("disp-refresh-rate", "Refresh", "", "120 Hz".into(), false, true, step_act(|_, _, _, _| {})),
+            choice("disp-vibrancy", "Color", "", "1×".into(), false, false, step_act(|_, _, _, _| {})),
+            toggle("disp-night-mode", "Night", "", false, act(|_, _, _| {})),
+        ];
+        let projected = steam_display_rows(rows, Row::Info { label: "Brightness".into(), value: "47%".into() });
+        assert!(matches!(projected.as_slice(), [
+            Row::Info { label, .. }, Row::Choice { key: refresh, .. }, Row::Choice { key: color, .. },
+            Row::ColorPreview { hdr_bypass: true, .. }, Row::Toggle { key: night, .. },
+        ] if label == "Brightness" && refresh == "disp-refresh-rate" && color == "disp-vibrancy" && night == "disp-night-mode"));
+        assert!(matches!(interface_language_row(true), Row::Choice { key, step, .. }
+            if key == "gen-lang" && step.menu.is_some()));
     }
 
     #[test]

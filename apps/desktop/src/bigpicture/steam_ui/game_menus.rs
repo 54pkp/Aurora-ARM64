@@ -97,12 +97,19 @@ impl GamePropertiesTab {
         Id::unique(("sp-game-prop-tab", self))
     }
 
-    fn step(self, delta: isize) -> Self {
-        let len = Self::ALL.len() as isize;
-        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0) as isize;
-        let next = (idx + delta).rem_euclid(len) as usize;
-        Self::ALL[next]
+    fn step(self, tabs: &[Self], delta: isize) -> Self {
+        let Some(index) = tabs.iter().position(|&tab| tab == self) else { return Self::General };
+        let next = (index as isize + delta).rem_euclid(tabs.len() as isize) as usize;
+        tabs[next]
     }
+}
+
+fn visible_property_tabs(has_dlc: bool, has_workshop: bool) -> Vec<GamePropertiesTab> {
+    GamePropertiesTab::ALL.into_iter().filter(|tab| match tab {
+        GamePropertiesTab::Dlc => has_dlc,
+        GamePropertiesTab::Workshop => has_workshop,
+        _ => true,
+    }).collect()
 }
 
 /// Active submenu level inside the `⚙` Gear Context Menu (`BasicContextMenuModal`).
@@ -404,6 +411,65 @@ fn gear_row_icon(key: &'static str, checked: Option<bool>) -> Option<&'static st
     }
 }
 
+/// On a wide viewport keep the highlighted parent beside the active Manage panel.
+fn gear_manage_side_layout(
+    bounds: Rect, width: f32, row_h: f32, pad_y: f32, scale: f32,
+    parent_rows: usize, anchor: usize, child_rows: usize,
+) -> Option<(Rect, Rect)> {
+    let margin = 16.0 * scale;
+    let caption = 34.0 * scale;
+    let parent_h = row_h * parent_rows as f32 + 2.0 * pad_y;
+    if bounds.width() < 2.0 * width + 2.0 * margin
+        || bounds.height() < parent_h + caption + 2.0 * margin
+        || anchor >= parent_rows
+    {
+        return None;
+    }
+    let center = bounds.center();
+    let top = center.y - (parent_h - caption) * 0.5;
+    let parent = Rect::from_min_size(pos2(center.x - width, top), vec2(width, parent_h));
+    let child_h = (row_h * child_rows as f32 + 2.0 * pad_y).min(bounds.height() - 2.0 * margin);
+    let child_top = (top + pad_y + (anchor as f32 - 0.5) * row_h)
+        .clamp(bounds.top() + margin, (bounds.bottom() - margin - child_h).max(bounds.top() + margin));
+    let child = Rect::from_min_size(pos2(center.x, child_top), vec2(width, child_h));
+    Some((parent, child))
+}
+
+fn paint_gear_manage_parent(
+    ui: &Ui, bounds: Rect, rect: Rect, rows: &[GearMenuRowSpec], row_h: f32, pad_y: f32, s: f32,
+) {
+    let p = ui.painter().with_clip_rect(bounds.intersect(rect));
+    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_6);
+    p.rect_stroke(rect, cr, Stroke::new((1.0 * s).max(1.0), SpPalette::GREYNEUTRAL_8), egui::StrokeKind::Inside);
+    for (i, row) in rows.iter().enumerate() {
+        let cell = Rect::from_min_size(
+            pos2(rect.left(), rect.top() + pad_y + i as f32 * row_h), vec2(rect.width(), row_h),
+        );
+        let manage = row.key == "manage";
+        if manage {
+            p.rect_filled(cell, CornerRadius::ZERO, SpPalette::FOCUS_BG);
+        }
+        let ink = if manage { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_12 };
+        paint::line(
+            &p, pos2(cell.left() + 14.0 * s, cell.center().y), Align2::LEFT_CENTER,
+            &row.label, w::font(SpTypography::FIELD_LABEL * s), ink, (cell.width() - 48.0 * s).max(1.0),
+        );
+        if row.has_submenu {
+            p.text(
+                pos2(cell.right() - 14.0 * s, cell.center().y), Align2::RIGHT_CENTER,
+                icons::CARET_RIGHT, w::font(14.0 * s), ink,
+            );
+        }
+        if rows.get(i + 1).is_some_and(|next| matches!(next.key, "properties" | "cancel")) {
+            p.line_segment(
+                [pos2(cell.left(), cell.bottom() - 0.5), pos2(cell.right(), cell.bottom() - 0.5)],
+                Stroke::new(1.0, SpPalette::FIELD_SEPARATOR),
+            );
+        }
+    }
+}
+
 /// Authoritative SteamOS `⚙` Gear Context Menu renderer (drawn inside `drawer_screen`).
 /// Returns `(Option<GameGearAction>, close_menu)`.
 pub(crate) fn draw_gear_menu(
@@ -465,7 +531,14 @@ pub(crate) fn draw_gear_menu(
     let content_h = pad_y * 2.0 + (rows.len() as f32) * row_h;
     let max_card_h = (bounds.height() - caption_h - 32.0 * s).max(title_bar_h + row_h);
     let card_h = (title_bar_h + content_h).min(max_card_h);
-    let card_rect = Rect::from_center_size(bounds.center() + vec2(0.0, caption_h * 0.5), vec2(card_w, card_h));
+    let single_card = Rect::from_center_size(bounds.center() + vec2(0.0, caption_h * 0.5), vec2(card_w, card_h));
+    let parent_rows = (view == GearMenuView::Manage && !model.is_soundtrack)
+        .then(|| build_gear_menu_rows(model, GearMenuView::Root));
+    let side = parent_rows.as_ref().and_then(|root| {
+        let active = root.iter().position(|row| row.key == "manage")?;
+        gear_manage_side_layout(bounds, card_w, row_h, pad_y, s, root.len(), active, rows.len())
+    });
+    let card_rect = side.map_or(single_card, |(_, child)| child);
 
     let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
     let extent = if reduced_motion || !now.is_finite() || !state.opened_at.is_finite() {
@@ -483,21 +556,35 @@ pub(crate) fn draw_gear_menu(
         bounds,
         card_rect,
         extent,
-        (!external_title).then_some(header_title),
+        (!external_title && side.is_none()).then_some(header_title),
         s,
     );
     if modal_chrome.dismissed_outside {
+        if side.is_some_and(|(parent, _)| ui.input(|input| {
+            input.pointer.interact_pos().is_some_and(|pos| parent.contains(pos))
+        })) {
+            // The parent is not a second action list. A click in it acts as Back.
+            state.pending_dir = None;
+            state.pending_press = false;
+            state.pop_submenu();
+            ui.ctx().request_repaint();
+            return (None, false);
+        }
         return (None, true);
     }
-    if external_title {
+    let p = ui.painter().with_clip_rect(bounds);
+    if let (Some((parent, _)), Some(root)) = (side, parent_rows.as_ref()) {
+        paint_gear_manage_parent(ui, bounds, parent, root, row_h, pad_y, s);
         paint::line(
-            &ui.painter().with_clip_rect(bounds),
-            pos2(card_rect.center().x, card_rect.top() - caption_h * 0.5),
-            Align2::CENTER_CENTER,
-            header_title,
-            w::font(SpTypography::FIELD_LABEL * s),
-            SpPalette::HIGH_EMPHASIS,
-            card_rect.width(),
+            &p, pos2(parent.right(), parent.top() - 17.0 * s), Align2::CENTER_CENTER,
+            header_title, w::font(SpTypography::FIELD_LABEL * s),
+            SpPalette::HIGH_EMPHASIS, card_rect.width(),
+        );
+    } else if external_title {
+        paint::line(
+            &p, pos2(card_rect.center().x, card_rect.top() - caption_h * 0.5), Align2::CENTER_CENTER,
+            header_title, w::font(SpTypography::FIELD_LABEL * s),
+            SpPalette::HIGH_EMPHASIS, card_rect.width(),
         );
     }
 
@@ -570,7 +657,8 @@ pub(crate) fn draw_gear_menu(
 
         let cy = rect.center().y;
         let mut text_x = rect.left() + pad_x;
-        if let Some(icon) = gear_row_icon(row.key, row.checked) {
+        let flat_labels = !model.is_soundtrack && (view == GearMenuView::Root || side.is_some());
+        if let Some(icon) = (!flat_labels).then(|| gear_row_icon(row.key, row.checked)).flatten() {
             p.text(
                 pos2(text_x + 8.0 * s, cy),
                 Align2::CENTER_CENTER,
@@ -792,8 +880,11 @@ pub(crate) fn compute_properties_layout(viewport: Rect, scale: f32) -> Propertie
     }
     let s = primitives::sanitize_scale(scale);
     let preferred_nav = SpMetrics::PROPERTIES_NAV_WIDTH * s;
-    let max_nav = (viewport.width() * 0.20).max(0.0);
-    let nav_w = preferred_nav.min(max_nav).min((viewport.width() - 1.0).max(0.0));
+    // The scaled 240pt preference takes precedence over a nominal 20% cap,
+    // like CSS min-width. For truly compact viewports reserve the right pane
+    // at least 58% of the width so both columns remain operable.
+    let compact_limit = viewport.width() * 0.42;
+    let nav_w = preferred_nav.min(compact_limit).min((viewport.width() - 1.0).max(0.0));
     let divider_x = viewport.left() + nav_w;
     let nav_rect = Rect::from_min_max(viewport.min, pos2(divider_x, viewport.bottom()));
     let content_left = (divider_x + 1.0).min(viewport.right());
@@ -873,6 +964,7 @@ fn paint_properties_left_rail(
     layout: PropertiesModalLayout,
     (app_id, game_title): (AppId, &str),
     active_tab: GamePropertiesTab,
+    tabs: &[GamePropertiesTab],
     locked_tab: bool,
     s: f32,
 ) -> Option<GamePropertiesTab> {
@@ -911,7 +1003,7 @@ fn paint_properties_left_rail(
     let avail_h = rows.height();
     let floor = paint::MIN_HIT_TARGET_PX;
     let cap = (48.0 * s).max(floor);
-    let tabs = GamePropertiesTab::ALL;
+    if tabs.is_empty() { return None; }
     let row_h = (avail_h / tabs.len() as f32).clamp(floor, cap);
     let focused = (!locked_tab && !focus.by_pointer)
         .then(|| tabs.iter().position(|tab| Some(tab.id()) == focus.current))
@@ -935,7 +1027,7 @@ fn paint_properties_left_rail(
     let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
     let mut chosen: Option<GamePropertiesTab> = None;
 
-    for tab in tabs {
+    for &tab in tabs {
         let rect = Rect::from_min_size(
             pos2(layout.nav_rect.left(), y),
             vec2(layout.nav_rect.width(), row_h),
@@ -1565,26 +1657,46 @@ pub(crate) fn draw_properties(
         return orig_view.height();
     }
 
+    // A DLC tab must lead to real owned content, stored per-game DLC choices,
+    // or an already armed DLC confirmation. Workshop uses the same declared
+    // capability / known local evidence as the app's existing Workshop link.
+    let has_owned_dlc = f.app.state.apps.as_ref().is_some_and(|apps| {
+        apps.values().any(|app| app.is_dlc() && app.parent == Some(id))
+    });
+    let show_dlc = has_owned_dlc || bp.manage.dlc_plan.is_some()
+        || !snap.enabled_dlc.is_empty() || !snap.disabled_dlc.is_empty();
+    let show_workshop = owned.as_ref().is_some_and(|app| app.categories.contains(&30));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let show_workshop = show_workshop || bp.workshop.has(id);
+    let tabs = visible_property_tabs(show_dlc, show_workshop);
+    if !tabs.contains(&bp.manage.property_tab) {
+        bp.manage.property_tab = GamePropertiesTab::General;
+    }
+    if GamePropertiesTab::ALL.iter().any(|tab| !tabs.contains(tab) && Some(tab.id()) == bp.focus.current) {
+        bp.focus.current = Some(bp.manage.property_tab.id());
+    }
+
     // Shoulder / trigger tab stepping when no inline confirmation or OSK launch edit is open.
     if !has_inline_confirm && bp.manage.launch.is_none() {
         if f.lb || f.lt {
-            bp.manage.property_tab = bp.manage.property_tab.step(-1);
+            bp.manage.property_tab = bp.manage.property_tab.step(&tabs, -1);
             bp.focus.current = Some(bp.manage.property_tab.id());
             ui.ctx().request_repaint();
         } else if f.rb || f.rt {
-            bp.manage.property_tab = bp.manage.property_tab.step(1);
+            bp.manage.property_tab = bp.manage.property_tab.step(&tabs, 1);
             bp.focus.current = Some(bp.manage.property_tab.id());
             ui.ctx().request_repaint();
         }
     }
 
-    // Paint pinned 240px left rail (`Place::Bar`).
+    // Paint the capability-filtered pinned left rail (`Place::Bar`).
     if let Some(selected_tab) = paint_properties_left_rail(
         ui,
         &mut bp.focus,
         layout,
         (id, &name),
         bp.manage.property_tab,
+        &tabs,
         has_inline_confirm || bp.manage.launch.is_some(),
         s,
     ) {
@@ -1635,30 +1747,6 @@ pub(crate) fn draw_properties(
                 f.pad = orig_pad;
                 return (y - top).max(orig_view.height());
             }
-            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-            primitives::sp_section_header(ui.painter(), hdr, t!("General"), s);
-            y = hdr.bottom() + 4.0 * s;
-
-            let fav_id = Id::unique(("bp-manage-fav", id));
-            bp.preferred = Some(fav_id);
-            if primitives::sp_row_toggle(
-                ui,
-                &mut bp.focus,
-                fav_id,
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                clip,
-                t!("Favorite"),
-                None,
-                snap.favorite,
-                s,
-            )
-            .activated
-            {
-                with_library(f.app, f.actions, |lib, cx| lib.toggle_favorite(cx, id));
-                bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
-            }
-            y += row_h;
-
             if primitives::sp_row_toggle(
                 ui,
                 &mut bp.focus,
@@ -1678,80 +1766,6 @@ pub(crate) fn draw_properties(
             }
             y += row_h;
 
-            // Launch options row (supports active OSK draft).
-            let edit_id = Id::unique(("bp-launch-options", id));
-            let edit_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-            let current_opts = with_library(f.app, f.actions, |lib, _| {
-                lib.game_launch_options(id).to_owned()
-            })
-            .unwrap_or_default();
-            let editing = bp.manage.launch.is_some();
-            let val_preview = if editing {
-                None
-            } else if current_opts.is_empty() {
-                Some(t!("Keyboard"))
-            } else {
-                Some(current_opts.as_str())
-            };
-            let hit = primitives::sp_row_action(
-                ui,
-                &mut bp.focus,
-                edit_id,
-                edit_rect,
-                clip,
-                if editing { "" } else { t!("Launch options") },
-                None,
-                val_preview,
-                false,
-                s,
-            );
-            if let Some(draft) = &bp.manage.launch {
-                bp.osk.field_rect = Some(edit_rect);
-                let inner = Rect::from_min_max(
-                    pos2(edit_rect.left() + 14.0 * s, edit_rect.top() + 6.0 * s),
-                    pos2(edit_rect.right() - 14.0 * s, edit_rect.bottom() - 6.0 * s),
-                );
-                osk::paint_single_line_field(
-                    ui.painter(),
-                    inner,
-                    &draft.text,
-                    t!("Launch options"),
-                    w::font_semibold(18.0 * s),
-                    &f.t,
-                    f.now,
-                    true,
-                    bp.osk.caret,
-                    bp.osk.selected_all,
-                );
-            } else if hit.activated {
-                bp.osk.reset_focus();
-                bp.osk.sync_target(edit_id, &current_opts);
-                bp.manage.launch = Some(manage::LaunchEdit::new(
-                    id,
-                    f.app.state.steam_id,
-                    current_opts,
-                ));
-                ui.ctx().request_repaint();
-            }
-            y += row_h;
-
-            if let Some(notice) = remote_play::game_notice(
-                owned.as_ref().map_or(&[], |a| a.categories.as_slice()),
-            ) {
-                y += 8.0 * s;
-                y = paint::wrapped(
-                    ui.painter(),
-                    pos2(left, y),
-                    notice,
-                    w::font(SpTypography::ACTIVITY_META * s),
-                    SpPalette::GREYNEUTRAL_12,
-                    width,
-                    usize::MAX,
-                )
-                .bottom()
-                    + 12.0 * s;
-            }
-
             let target = if snap.language.is_empty() {
                 bp.manage.installed_language.as_deref()
             } else {
@@ -1768,7 +1782,7 @@ pub(crate) fn draw_properties(
                 lang_id,
                 Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                 clip,
-                t!("Game language"),
+                t!("Language"),
                 None,
                 Some(&status),
                 false,
@@ -2177,6 +2191,108 @@ pub(crate) fn draw_properties(
                 }
                 y += row_h;
             }
+
+
+            // Keep Aurora-specific options reachable without putting them ahead
+            // of the official overlay / language / cloud controls.
+            y += 14.0 * s;
+            let extra = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+            primitives::sp_section_header(ui.painter(), extra, t!("Options"), s);
+            y = extra.bottom() + 4.0 * s;
+
+            let fav_id = Id::unique(("bp-manage-fav", id));
+            if primitives::sp_row_toggle(
+                ui,
+                &mut bp.focus,
+                fav_id,
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip,
+                t!("Favorite"),
+                None,
+                snap.favorite,
+                s,
+            )
+            .activated
+            {
+                with_library(f.app, f.actions, |lib, cx| lib.toggle_favorite(cx, id));
+                bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+            }
+            y += row_h;
+
+            // Launch options row (supports active OSK draft).
+            let edit_id = Id::unique(("bp-launch-options", id));
+            let edit_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            let current_opts = with_library(f.app, f.actions, |lib, _| {
+                lib.game_launch_options(id).to_owned()
+            })
+            .unwrap_or_default();
+            let editing = bp.manage.launch.is_some();
+            let val_preview = if editing {
+                None
+            } else if current_opts.is_empty() {
+                Some(t!("Keyboard"))
+            } else {
+                Some(current_opts.as_str())
+            };
+            let hit = primitives::sp_row_action(
+                ui,
+                &mut bp.focus,
+                edit_id,
+                edit_rect,
+                clip,
+                if editing { "" } else { t!("Launch options") },
+                None,
+                val_preview,
+                false,
+                s,
+            );
+            if let Some(draft) = &bp.manage.launch {
+                bp.osk.field_rect = Some(edit_rect);
+                let inner = Rect::from_min_max(
+                    pos2(edit_rect.left() + 14.0 * s, edit_rect.top() + 6.0 * s),
+                    pos2(edit_rect.right() - 14.0 * s, edit_rect.bottom() - 6.0 * s),
+                );
+                osk::paint_single_line_field(
+                    ui.painter(),
+                    inner,
+                    &draft.text,
+                    t!("Launch options"),
+                    w::font_semibold(18.0 * s),
+                    &f.t,
+                    f.now,
+                    true,
+                    bp.osk.caret,
+                    bp.osk.selected_all,
+                );
+            } else if hit.activated {
+                bp.osk.reset_focus();
+                bp.osk.sync_target(edit_id, &current_opts);
+                bp.manage.launch = Some(manage::LaunchEdit::new(
+                    id,
+                    f.app.state.steam_id,
+                    current_opts,
+                ));
+                ui.ctx().request_repaint();
+            }
+            y += row_h;
+
+            if let Some(notice) = remote_play::game_notice(
+                owned.as_ref().map_or(&[], |a| a.categories.as_slice()),
+            ) {
+                y += 8.0 * s;
+                y = paint::wrapped(
+                    ui.painter(),
+                    pos2(left, y),
+                    notice,
+                    w::font(SpTypography::ACTIVITY_META * s),
+                    SpPalette::GREYNEUTRAL_12,
+                    width,
+                    usize::MAX,
+                )
+                .bottom()
+                    + 12.0 * s;
+            }
+
         }
         GamePropertiesTab::Compatibility => {
             // Relocated Launch Preview & Refresh Launch Preview live strictly here (NOT on Game Detail).
@@ -3716,6 +3832,45 @@ mod tests {
     }
 
     #[test]
+    fn w14_manage_keeps_parent_visible_but_only_registers_child_on_wide_screen() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let model = sample_game_gear_model(false, true);
+        let root = build_gear_menu_rows(&model, GearMenuView::Root);
+        let anchor = root.iter().position(|r| r.key == "manage").unwrap();
+        for (width, expect_side) in [(1280.0, true), (640.0, false)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 680.0));
+            let bounds = Rect::from_min_max(pos2(0.0, chrome::header_height(screen, 1.0)), screen.max);
+            let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, 1.0);
+            let parent = gear_manage_side_layout(
+                bounds, 360.0, row_h, 8.0, 1.0, root.len(), anchor,
+                build_gear_menu_rows(&model, GearMenuView::Manage).len(),
+            );
+            assert_eq!(parent.is_some(), expect_side);
+            if let Some((p, c)) = parent {
+                assert!(bounds.contains_rect(p) && bounds.contains_rect(c));
+                assert_eq!(p.right(), c.left());
+            }
+            let mut live = GameGearMenuState::new(440, 1.0);
+            let manage = gear_row_id(440, GearMenuView::Root, "manage", anchor);
+            live.push_submenu(GearMenuView::Manage, manage);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let (action, close) = draw_gear_menu(&mut live, ui, screen, 1.0, 2.0, 0.0, &model);
+                assert_eq!((action, close), (None, false));
+                assert!(!live.focus.exists(manage));
+                assert!(!live.focus.exists(gear_row_id(440, GearMenuView::Root, "favorite", 0)));
+                assert!(live.focus.exists(gear_row_id(440, GearMenuView::Manage, "hide", 0)));
+            });
+            out.textures_delta.clear();
+            let labels = collect_text_strings(&out.shapes);
+            assert_eq!(labels.iter().any(|l| l == t!("Add to Favorites")), expect_side);
+            assert!(!live.handle_press(Press::B, 2.1));
+            assert_eq!(live.view, GearMenuView::Root);
+            assert_eq!(live.focus.current, Some(manage));
+        }
+    }
+
+    #[test]
     fn w11_gear_root_remove_is_local_only_and_developer_is_capability_gated() {
         let mut model = sample_game_gear_model(false, true);
         model.local_collections.push(GearLocalCollectionRow {
@@ -3896,7 +4051,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 focus.current = Some(tab.id());
                 focus.begin(ui, None, true);
-                assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::General,
+                assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::General, &GamePropertiesTab::ALL,
                     false, 1.0), Some(tab));
             });
             out.textures_delta.clear();
@@ -3925,10 +4080,14 @@ mod tests {
         assert!(layout_1080.nav_rect.width() <= vp_1080.width() * 0.20 + 1e-4);
         assert!((layout_1080.content_rect.left() - 361.0).abs() < 1e-4);
 
-        // Narrower 1000px viewport clamps strictly to `<= 20%` (200px).
+        // At normal viewport widths the minimum wins over the nominal width cap.
         let vp_narrow = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 640.0));
         let layout_narrow = compute_properties_layout(vp_narrow, 1.0);
-        assert!((layout_narrow.nav_rect.width() - 200.0).abs() < 1e-4);
+        assert!((layout_narrow.nav_rect.width() - 240.0).abs() < 1e-4);
+        assert!((compute_properties_layout(vp_1080, 1.9).nav_rect.width() - 456.0).abs() < 1e-3);
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 220.0));
+        let layout_compact = compute_properties_layout(compact, 1.9);
+        assert!(layout_compact.content_rect.width() >= 360.0 * 0.58 - 1.01);
 
         // NaN & degenerate rect guards.
         let layout_nan = compute_properties_layout(Rect::NOTHING, f32::NAN);
@@ -3974,6 +4133,52 @@ mod tests {
     }
 
     #[test]
+    fn w14_properties_rail_only_registers_available_tabs_and_shoulders_wrap_them() {
+        let tabs = visible_property_tabs(false, false);
+        assert_eq!(tabs, [
+            GamePropertiesTab::General, GamePropertiesTab::Compatibility, GamePropertiesTab::Updates,
+            GamePropertiesTab::InstalledFiles, GamePropertiesTab::Betas, GamePropertiesTab::Controller,
+            GamePropertiesTab::GameRecording, GamePropertiesTab::Privacy, GamePropertiesTab::Customization,
+        ]);
+        assert_eq!(GamePropertiesTab::Controller.step(&tabs, 1), GamePropertiesTab::GameRecording);
+        assert_eq!(GamePropertiesTab::GameRecording.step(&tabs, -1), GamePropertiesTab::Controller);
+        assert_eq!(GamePropertiesTab::General.step(&tabs, -1), GamePropertiesTab::Customization);
+        assert_eq!(GamePropertiesTab::Dlc.step(&tabs, 1), GamePropertiesTab::General);
+        assert!(visible_property_tabs(true, false).contains(&GamePropertiesTab::Dlc));
+        assert!(!visible_property_tabs(true, false).contains(&GamePropertiesTab::Workshop));
+        assert!(!visible_property_tabs(false, true).contains(&GamePropertiesTab::Dlc));
+        assert!(visible_property_tabs(false, true).contains(&GamePropertiesTab::Workshop));
+        assert_eq!(visible_property_tabs(true, true), GamePropertiesTab::ALL);
+
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let layout = compute_properties_layout(
+            Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0)), 1.0,
+        );
+        let mut focus = Focus::default();
+        let mut frame = |s: &[GamePropertiesTab], dir, current| {
+            let mut selected = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(current);
+                focus.begin(ui, dir, false);
+                selected = paint_properties_left_rail(
+                    ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::Controller, s, false, 1.0,
+                );
+                for tab in GamePropertiesTab::ALL {
+                    assert_eq!(focus.exists(tab.id()), s.contains(&tab), "{tab:?}");
+                }
+                focus.end(&[GamePropertiesTab::General.id()], GamePropertiesTab::General.id());
+            }).textures_delta.clear();
+            selected
+        };
+        assert_eq!(frame(&tabs, None, GamePropertiesTab::Controller.id()), None);
+        assert_eq!(frame(&tabs, Some(Dir::Down), GamePropertiesTab::Controller.id()), Some(GamePropertiesTab::GameRecording));
+        assert_eq!(frame(&GamePropertiesTab::ALL, None, GamePropertiesTab::Controller.id()), None);
+        assert_eq!(frame(&GamePropertiesTab::ALL, Some(Dir::Down), GamePropertiesTab::Controller.id()), Some(GamePropertiesTab::Dlc));
+    }
+
+    #[test]
     fn properties_left_rail_preserves_hit_height_and_clicks_tail_at_compact_scales() {
         // Full-height geometry is unchanged when no rail scrolling is necessary.
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
@@ -3998,8 +4203,7 @@ mod tests {
                     |ui| {
                         focus.begin(ui, None, false);
                         let selected = paint_properties_left_rail(
-                            ui, focus, layout, (440, "TUNIC"), first, false, scale,
-                        );
+                            ui, focus, layout, (440, "TUNIC"), first, &GamePropertiesTab::ALL, false, scale,);
                         for tab in GamePropertiesTab::ALL {
                             let response = ui.ctx().read_response(tab.id()).unwrap_or_else(|| {
                                 panic!("missing hit rectangle at {scale} for {tab:?}")
@@ -4088,7 +4292,7 @@ mod tests {
                 focus.begin(ui, None, false);
                 // Deliver exactly the smoothed wheel sample the host would read.
                 ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = wheel);
-                let _ = paint_properties_left_rail(ui, focus, layout, (app_id, "Fixture"), GamePropertiesTab::General, false, 1.0);
+                let _ = paint_properties_left_rail(ui, focus, layout, (app_id, "Fixture"), GamePropertiesTab::General, &GamePropertiesTab::ALL, false, 1.0);
                 let id = ui.make_persistent_id(("sp-properties-rail-scroll", app_id));
                 let offset = ui.ctx().data(|d| d.get_temp::<PropertiesRailScroll>(id).unwrap().offset);
                 result = (offset, ui.input(|i| i.smooth_scroll_delta.y != 0.0));
@@ -4119,7 +4323,7 @@ mod tests {
                 screen_rect: Some(screen), time: Some(f64::from(frame_nr) / 60.0), events, ..Default::default()
             }, |ui| {
                 focus.begin(ui, dir, false);
-                selected = paint_properties_left_rail(ui, focus, layout, (440, "Fixture"), *active, false, 1.0);
+                selected = paint_properties_left_rail(ui, focus, layout, (440, "Fixture"), *active, &GamePropertiesTab::ALL, false, 1.0);
                 if let Some(tab) = selected { *active = tab; }
                 focus.end(&[active.id()], active.id());
                 last = ui.ctx().read_response(tail.id());
@@ -4167,10 +4371,9 @@ mod tests {
                     &mut focus,
                     layout,
                     (440, "TUNIC"),
-                    GamePropertiesTab::Compatibility,
+                    GamePropertiesTab::Compatibility, &GamePropertiesTab::ALL,
                     false,
-                    1.0,
-                );
+                    1.0,);
                 let (next_y, action) = paint_launch_preview_section(
                     ui,
                     &mut focus,

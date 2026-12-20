@@ -111,15 +111,16 @@ impl SteamRailTab {
         }
     }
 
-    fn icon(self) -> &'static str {
+    fn glyph(self) -> steam_skin_panels::QamRailGlyph {
+        use steam_skin_panels::QamRailGlyph as Glyph;
         match self {
-            Self::Notifications => icons::BELL,
-            Self::Friends => icons::USERS,
-            Self::Settings => icons::GEAR,
-            Self::Performance => icons::LIGHTNING,
-            Self::Help => icons::QUESTION,
+            Self::Notifications => Glyph::Notifications,
+            Self::Friends => Glyph::Friends,
+            Self::Settings => Glyph::Settings,
+            Self::Performance => Glyph::Performance,
+            Self::Help => Glyph::Help,
             #[cfg(target_os = "linux")]
-            Self::Decky => icons::PLUGS,
+            Self::Decky => Glyph::Decky,
         }
     }
 
@@ -1500,7 +1501,7 @@ fn draw_steam_header_and_rail(
         steam_skin_panels::paint_qam_rail_slot(
             &p,
             &slot,
-            tab.icon(),
+            tab.glyph(),
             tab == active_tab,
             hit.focused,
             s,
@@ -1850,12 +1851,15 @@ fn qa_notch_slider(
     value_text: &str,
     notch_count: usize,
     selected_notch: usize,
+    tick_labels: Option<&[&str]>,
 ) -> Option<usize> {
     let count = notch_count.max(2);
     let selected = selected_notch.min(count - 1);
     let s = rows.s;
     let steam_skin = is_steam_skin(rows.ui.ctx());
-    let rect = if steam_skin { steam_qam_field_rect(rows, 64.0) } else { rows.next_rect(80.0) };
+    let tick_labels = tick_labels.filter(|labels| labels.len() == count && (2..=8).contains(&count));
+    let height = if tick_labels.is_some() { 76.0 } else { 64.0 };
+    let rect = if steam_skin { steam_qam_field_rect(rows, height) } else { rows.next_rect(80.0) };
     let item = qa_id(key);
     rows.focus.mark_steppable(item);
     let (hit, bar) = if steam_skin {
@@ -1867,6 +1871,7 @@ fn qa_notch_slider(
             rows.ui.painter(),
             rect,
             None,
+            tick_labels,
             label,
             value_text,
             frac,
@@ -2065,6 +2070,7 @@ fn paint_steam_sp_slider_row(
     p: &egui::Painter,
     rect: Rect,
     glyph: Option<QamLevelGlyph<'_>>,
+    tick_labels: Option<&[&str]>,
     label: &str,
     value_text: &str,
     fraction: f32,
@@ -2098,7 +2104,8 @@ fn paint_steam_sp_slider_row(
     // and the ink track starts ~52pt from the pane edge. Keep the localized
     // label and reading; on a compact pane, preserve useful scrubbing width.
     let glyph = glyph.filter(|_| rect.width() >= 144.0 * s);
-    let y = rect.bottom() - 18.0 * s;
+    let tick_labels = tick_labels.filter(|labels| rect.width() >= 180.0 * s && (2..=8).contains(&labels.len()));
+    let y = rect.bottom() - if tick_labels.is_some() { 30.0 * s } else { 18.0 * s };
     let (left_pad, right_pad) = if let Some(g) = glyph {
         g.paint(p, pos2(rect.left() + pad + 12.0 * s, y), s, palette.text_secondary);
         (pad + 24.0 * s, pad - 12.0 * s)
@@ -2110,10 +2117,81 @@ fn paint_steam_sp_slider_row(
         vec2((rect.width() - left_pad - right_pad).max(1.0), track_h),
     );
     // A focused FIELD is dark grey. The white rail focus is not this surface.
-    primitives::paint_sp_slider_track(p, bar, fraction, None, focused, false, s);
-    // Map a touch to the painted knob-center travel, not its larger container.
+    primitives::paint_sp_slider_track(p, bar, fraction, tick_labels.map(|labels| labels.len() as u8), focused, false, s);
+    // Tick labels, the painted knob and touch mapping share these exact centers.
+    let track = primitives::compute_sp_slider_geometry(bar, fraction, s).track;
+    if let Some(labels) = tick_labels {
+        let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+        let step = track.width() / (labels.len() - 1) as f32;
+        let width = (step * 0.85).min(48.0 * s).max(1.0);
+        for (i, text) in labels.iter().enumerate() {
+            paint::line(
+                &p,
+                pos2(track.left() + i as f32 * step, track.bottom() + 7.0 * s),
+                Align2::CENTER_TOP,
+                text, w::font_medium(10.0 * s), palette.text_secondary, width,
+            );
+        }
+    }
     // Full-row hits and the existing host guards remain with the caller.
-    primitives::compute_sp_slider_geometry(bar, fraction, s).track
+    track
+}
+
+#[test]
+fn w14_qam_performance_labels_share_the_five_live_knob_positions() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(780.0, 520.0));
+    let palette = SteamSkinPalette::steam_deck_dark();
+    for s in [1.0_f32, 1.5] {
+        let row = Rect::from_min_size(pos2(50.0, 48.0), vec2(300.0 * s, 76.0 * s));
+        let names = ["Off", "1", "2", "3", "4"];
+        for selected in 0..names.len() {
+            let ctx = egui::Context::default();
+            let mut track = Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    track = paint_steam_sp_slider_row(
+                        ui.painter(), row, None, Some(&names), "Performance overlay level", "",
+                        selected as f32 / 4.0, true, s, &palette,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let texts: Vec<_> = out.shapes.iter().filter_map(|draw| match &draw.shape {
+                egui::Shape::Text(t) if names.contains(&t.galley.text()) => Some(t),
+                _ => None,
+            }).collect();
+            assert_eq!(texts.len(), 5);
+            let thumb = out.shapes.iter().find_map(|sh| match &sh.shape {
+                egui::Shape::Circle(c) if c.fill == Color32::WHITE && c.radius > 8.0 => Some(c.center),
+                _ => None,
+            }).expect("painted slider thumb");
+            let step = track.width() / 4.0;
+            for (i, name) in names.iter().enumerate() {
+                let text = texts.iter().find(|g| g.galley.text() == *name).unwrap();
+                let ink = Rect::from_min_size(text.pos, text.galley.size());
+                assert!(row.expand(0.001).contains_rect(ink));
+                let endpoint = track.left() + step * i as f32;
+                assert!((ink.center().x - endpoint).abs() < 0.01);
+                if i == selected {
+                    assert!((thumb.x - endpoint).abs() < 0.01);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn w14_qam_stock_routes_keep_the_qam_vertical_order_and_real_unique_ids() {
+    use SteamRailTab as Tab;
+    assert_eq!(&STEAM_RAIL_TABS[..5], &[Tab::Notifications, Tab::Friends, Tab::Settings, Tab::Performance, Tab::Help]);
+    for (i, tab) in STEAM_RAIL_TABS.iter().enumerate() {
+        assert!(STEAM_RAIL_TABS[..i].iter().all(|other| tab.tab_id() != other.tab_id()));
+    }
+    #[cfg(target_os = "linux")]
+    assert!(steam_rail_docks_last(STEAM_RAIL_TABS));
+    #[cfg(not(target_os = "linux"))]
+    assert!(!steam_rail_docks_last(STEAM_RAIL_TABS));
 }
 
 #[cfg(test)]
@@ -2134,7 +2212,7 @@ fn w09_qam_live_levels_paint_the_meter_icon_and_hit_the_visible_track() {
                     ..Default::default()
                 }, |ui| {
                     travel = paint_steam_sp_slider_row(ui.painter(), rect,
-                        QamLevelGlyph::for_host_level(key, icons::SPEAKER_X), key, &format!("{:.0}%", fraction * 100.0),
+                        QamLevelGlyph::for_host_level(key, icons::SPEAKER_X), None, key, &format!("{:.0}%", fraction * 100.0),
                         fraction, focused, s, &palette);
                 });
                 out.textures_delta.clear();
@@ -2497,6 +2575,7 @@ fn level(
             rows.ui.painter(),
             rect,
             QamLevelGlyph::for_host_level(key, icon),
+            None,
             label,
             &value,
             frac,
@@ -2819,6 +2898,7 @@ fn performance_rows(
         &vib_text,
         vib_notches,
         vib_idx,
+        None,
     ) {
         let next_vib = VIBRANCY_MIN + (VIBRANCY_MAX - VIBRANCY_MIN) * (next_idx as f32 / (vib_notches - 1) as f32);
         display_color.settings.set_vibrancy(next_vib);
@@ -2851,6 +2931,7 @@ fn performance_rows(
         &temp_text,
         temp_notches,
         temp_idx,
+        None,
     ) {
         let next_temp = DISPLAY_TEMP_STEPS_K[next_idx.min(temp_notches - 1)];
         display_color.settings.set_temperature_k(next_temp);

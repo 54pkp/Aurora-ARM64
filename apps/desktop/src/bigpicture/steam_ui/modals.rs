@@ -158,9 +158,9 @@ pub(crate) struct PowerModalModel {
     pub status_notes: Vec<String>,
 }
 
-/// Sleep, Shut Down, Restart | Desktop, Change Account, Restart Steam.
-/// Exiting Big Picture is a desktop-session option. Back lives in the
-/// existing B/footer route; it is not a row in this Steam skin.
+/// Keep the official presentation order without adding host permissions.
+/// On-device sessions still omit Exit, and Restart Steam is informational only.
+/// Cancel follows the same safe dismiss route as clicking outside the card.
 pub(crate) fn build_power_modal_rows(model: &PowerModalModel) -> Vec<PowerModalRowSpec> {
     let mut rows = Vec::new();
     if model.in_game {
@@ -197,36 +197,22 @@ pub(crate) fn build_power_modal_rows(model: &PowerModalModel) -> Vec<PowerModalR
         }
     }
 
-    for (key, icon, label, action, enabled) in [
-        ("leave", icons::DESKTOP, t!("Switch to Desktop"), PowerModalItemAction::SwitchToDesktop, true),
-        ("signout", icons::SIGN_OUT, t!("Change Account"), PowerModalItemAction::ChangeAccount, true),
-        // Aurora has no verified official Steam restart command. Never turn
-        // this into a power reboot, quit, sign-out or external-client request.
-        ("restart-steam", icons::REFRESH, t!("Restart Steam"), PowerModalItemAction::RestartSteamUnavailable, false),
-    ] {
+    let mut nav = |key: &str, icon: &'static str, label: &str, action: PowerModalItemAction, enabled: bool, divider_after: bool| {
         rows.push(PowerModalRowSpec {
-            id: menu_id(key),
-            icon,
-            label: label.to_owned(),
+            id: menu_id(key), icon, label: label.to_owned(),
             trailing_value: (!enabled).then(|| t!("Unavailable")),
-            enabled,
-            danger: false,
-            divider_after: false,
-            action,
+            enabled, danger: false, divider_after, action,
         });
-    }
+    };
+    nav("signout", icons::SIGN_OUT, t!("Change Account"), PowerModalItemAction::ChangeAccount, true, false);
     if model.show_exit_big_picture {
-        rows.push(PowerModalRowSpec {
-            id: menu_id("exit-big-picture"),
-            icon: icons::SIGN_OUT,
-            label: t!("Exit Big Picture Mode").to_owned(),
-            trailing_value: None,
-            enabled: true,
-            danger: false,
-            divider_after: false,
-            action: PowerModalItemAction::ExitBigPicture,
-        });
+        nav("exit-big-picture", icons::SIGN_OUT, t!("Exit Big Picture Mode"), PowerModalItemAction::ExitBigPicture, true, false);
     }
+    // No verified official Steam restart command: never translate this
+    // disabled row into a host reboot, quit, sign-out or external request.
+    nav("restart-steam", icons::REFRESH, t!("Restart Steam"), PowerModalItemAction::RestartSteamUnavailable, false, true);
+    nav("leave", icons::DESKTOP, t!("Switch to Desktop"), PowerModalItemAction::SwitchToDesktop, true, true);
+    nav("power-cancel", icons::BACK, t!("Cancel"), PowerModalItemAction::Back, true, false);
     rows
 }
 
@@ -240,6 +226,7 @@ fn paint_power_row(
     row: &PowerModalRowSpec,
     active: bool,
     s: f32,
+    flat_labels: bool,
 ) -> bool {
     let hit = row.enabled.then(|| focus.item(ui, row.id, rect, clip, Place::Page));
     let focused = hit.as_ref().is_some_and(|hit| hit.focused);
@@ -273,20 +260,25 @@ fn paint_power_row(
         } else {
             SpPalette::FOCUS_INK
         }
-    } else if row.danger {
+    } else if row.danger && !flat_labels {
         SpPalette::DESTRUCTIVE_RED
     } else {
         SpPalette::FIELD_LABEL
     };
     let pad_x = 16.0 * s;
     let cy = rect.center().y;
-    p.text(
-        pos2(rect.left() + pad_x + 8.0 * s, cy),
-        Align2::CENTER_CENTER,
-        row.icon,
-        w::font(16.0 * s),
-        ink,
-    );
+    let icon_w = if flat_labels {
+        0.0
+    } else {
+        p.text(
+            pos2(rect.left() + pad_x + 8.0 * s, cy),
+            Align2::CENTER_CENTER,
+            row.icon,
+            w::font(16.0 * s),
+            ink,
+        );
+        26.0 * s
+    };
     let trailing_w = if let Some(value) = row.trailing_value {
         let font = w::font(SpTypography::ACTIVITY_META * s);
         let width = p.layout_no_wrap(value.to_owned(), font.clone(), ink).size().x;
@@ -299,12 +291,12 @@ fn paint_power_row(
     };
     paint_line(
         &p,
-        rect.left() + pad_x + 26.0 * s,
+        rect.left() + pad_x + icon_w,
         cy,
         &row.label,
         w::font(SpTypography::FIELD_LABEL * s),
         ink,
-        (rect.width() - pad_x * 2.0 - 26.0 * s - trailing_w).max(1.0),
+        (rect.width() - pad_x * 2.0 - icon_w - trailing_w).max(1.0),
     );
     if row.divider_after {
         primitives::sp_gradient_divider(
@@ -338,13 +330,16 @@ fn draw_context_menu_modal(
     notes: &[String],
     rows: &[PowerModalRowSpec],
     default_id: Id,
+    launcher_power: bool,
 ) -> (Option<PowerModalItemAction>, bool) {
     let s = primitives::sanitize_scale(scale);
     if !primitives::rect_is_finite(screen) || rows.is_empty() {
         return (None, false);
     }
     let row_h = modal_button_height(s);
-    let header_h = 52.0 * s;
+    let external_title = launcher_power && screen.height() >= 152.0 * s;
+    let caption_h = if external_title { 34.0 * s } else { 0.0 };
+    let header_h = if external_title { 0.0 } else { 52.0 * s };
     let pad_y = 8.0 * s;
     let note_font = w::font(SpTypography::ACTIVITY_META * s);
     let card_w = (400.0 * s).clamp(
@@ -358,26 +353,26 @@ fn draw_context_menu_modal(
         .sum();
     let content_h = pad_y * 2.0 + notes_h + rows.len() as f32 * row_h;
     let card_h = header_h + content_h;
-    let card = centered_card(screen, card_w, card_h, s);
+    let card_span = Rect::from_min_max(pos2(screen.left(), screen.top() + caption_h), screen.max);
+    let card = centered_card(card_span, card_w, card_h, s);
 
     let chrome = primitives::sp_modal_shell(ui, screen, card, extent, None, s);
     let p = ui.painter().with_clip_rect(screen);
-    paint_line(
-        &p,
-        card.left() + 16.0 * s,
-        card.top() + header_h * 0.5,
-        title,
-        w::font_medium(18.0 * s),
-        SpPalette::FIELD_LABEL,
-        (card.width() - 32.0 * s).max(1.0),
-    );
-    p.line_segment(
-        [
-            pos2(card.left(), card.top() + header_h),
-            pos2(card.right(), card.top() + header_h),
-        ],
-        Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
-    );
+    if external_title {
+        p.text(
+            pos2(card.center().x, card.top() - caption_h * 0.5),
+            Align2::CENTER_CENTER, title, w::font_medium(18.0 * s), SpPalette::FIELD_LABEL,
+        );
+    } else {
+        paint_line(
+            &p, card.left() + 16.0 * s, card.top() + header_h * 0.5, title,
+            w::font_medium(18.0 * s), SpPalette::FIELD_LABEL, (card.width() - 32.0 * s).max(1.0),
+        );
+        p.line_segment(
+            [pos2(card.left(), card.top() + header_h), pos2(card.right(), card.top() + header_h)],
+            Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+        );
+    }
 
     let viewport = Rect::from_min_max(pos2(card.left(), card.top() + header_h), card.max);
     let clip = viewport.intersect(screen);
@@ -385,7 +380,7 @@ fn draw_context_menu_modal(
     let mut y = viewport.top() - offset + pad_y;
     for note in notes {
         let rect = paint_wrapped(
-            &p,
+            &p.with_clip_rect(clip),
             pos2(card.left() + 16.0 * s, y),
             note,
             note_font.clone(),
@@ -398,12 +393,20 @@ fn draw_context_menu_modal(
     let mut action = None;
     for row in rows {
         let rect = Rect::from_min_size(pos2(card.left(), y), vec2(card.width(), row_h));
-        if paint_power_row(ui, focus, clip, rect, row, active, s) {
+        if paint_power_row(ui, focus, clip, rect, row, active, s, launcher_power) {
             action = Some(row.action);
         }
         y += row_h;
     }
     focus.end(&[default_id], default_id);
+    if launcher_power && active && content_h > viewport.height() {
+        let before = scroll.target;
+        scroll.follow_drawer(focus, viewport, stick_delta.is_finite() && stick_delta != 0.0);
+        scroll.clamp(content_h, viewport.height());
+        if (before - scroll.target).abs() > 0.01 {
+            ui.ctx().request_repaint();
+        }
+    }
     let dismissed = active && chrome.dismissed_outside;
     (if dismissed { None } else { action }, dismissed)
 }
@@ -424,7 +427,7 @@ pub(crate) fn draw_power_modal(
     model: &PowerModalModel,
 ) -> (Option<PowerModalItemAction>, bool) {
     let rows = build_power_modal_rows(model);
-    draw_context_menu_modal(
+    let (action, dismissed) = draw_context_menu_modal(
         ui,
         focus,
         scroll,
@@ -437,7 +440,10 @@ pub(crate) fn draw_power_modal(
         &model.status_notes,
         &rows,
         menu_id("leave"),
-    )
+        !model.in_game,
+    );
+    // Cancel dismisses the launcher popup; it never becomes a host/review intent.
+    if action == Some(PowerModalItemAction::Back) { (None, true) } else { (action, dismissed) }
 }
 
 /// Read-only model for `View::SystemPower` diagnostic/action modal.
@@ -499,6 +505,7 @@ pub(crate) fn draw_system_power_modal(
         &model.notes,
         &rows,
         default_id,
+        false,
     )
 }
 
@@ -1384,11 +1391,15 @@ mod tests {
             ConfirmSystem(PowerAction::Sleep),
             ConfirmSystem(PowerAction::ShutDown),
             ConfirmSystem(PowerAction::Restart),
-            SwitchToDesktop, ChangeAccount, RestartSteamUnavailable,
+            ChangeAccount, RestartSteamUnavailable, SwitchToDesktop, Back,
         ]);
-        assert!(rows[2].divider_after && !rows[5].enabled);
+        assert!(rows[2].divider_after && rows[4].divider_after && !rows[4].enabled);
         let desktop = PowerModalModel { show_exit_big_picture: true, ..model.clone() };
-        assert_eq!(build_power_modal_rows(&desktop).last().unwrap().action, ExitBigPicture);
+        assert_eq!(build_power_modal_rows(&desktop).iter().map(|row| row.action).collect::<Vec<_>>(), [
+            ConfirmSystem(PowerAction::Sleep), ConfirmSystem(PowerAction::ShutDown),
+            ConfirmSystem(PowerAction::Restart), ChangeAccount, ExitBigPicture,
+            RestartSteamUnavailable, SwitchToDesktop, Back,
+        ]);
         let in_game = PowerModalModel { in_game: true, ..desktop };
         assert_eq!(build_power_modal_rows(&in_game).iter().map(|row| row.action).collect::<Vec<_>>(), [ReturnToGame]);
 
@@ -1396,8 +1407,8 @@ mod tests {
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let row_h = modal_button_height(1.0);
-        let top = screen().center().y - (52.0 + 16.0 + row_h * rows.len() as f32) * 0.5;
-        let point = pos2(screen().center().x, top + 60.0 + row_h * 5.5);
+        let top = screen().center().y + 17.0 - (16.0 + row_h * rows.len() as f32) * 0.5;
+        let point = pos2(screen().center().x, top + 8.0 + row_h * 4.5);
         let pointer = |pressed| egui::Event::PointerButton {
             pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
         };
@@ -1414,6 +1425,42 @@ mod tests {
             assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Text(text)
                 if text.galley.text() == t!("Restart Steam"))));
         }
+    }
+
+    #[test]
+    fn w14_power_cancel_can_be_reached_and_closes_without_an_action() {
+        use super::super::super::focus::Dir;
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 270.0));
+        let model = PowerModalModel {
+            in_game: false, power_supported: true, sleep_available: false,
+            shutdown_available: false, restart_available: true, show_exit_big_picture: false,
+            status_notes: vec![t!("Unavailable").to_owned()],
+        };
+        let mut frame = |dir, accept, active| {
+            let mut result = ((None, false), false, None);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, dir, accept, |_| false, false);
+                let intent = draw_power_modal(ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 0.0, active, &model);
+                let visible = ui.ctx().read_response(menu_id("power-cancel"))
+                    .is_some_and(|response| response.interact_rect.height() >= super::super::super::paint::MIN_HIT_TARGET_PX - 1e-3);
+                assert!(!focus.exists(menu_id("restart-steam")));
+                assert!(!focus.exists(menu_id("exit-big-picture")));
+                assert!(!focus.exists(power_row_id(PowerAction::Sleep)));
+                result = (intent, visible, focus.current);
+            });
+            out.textures_delta.clear();
+            result
+        };
+        assert_eq!(frame(None, false, true).2, Some(menu_id("leave")));
+        assert_eq!(frame(Some(Dir::Down), false, true).2, Some(menu_id("power-cancel")));
+        let laid_out = frame(None, false, true);
+        assert_eq!(laid_out.0, (None, false));
+        assert!(laid_out.1, "focused Cancel must be wholly reachable in the scrolled viewport");
+        assert_eq!(frame(None, true, false).0, (None, false));
+        assert_eq!(frame(None, true, true).0, (None, true));
     }
 
     #[test]

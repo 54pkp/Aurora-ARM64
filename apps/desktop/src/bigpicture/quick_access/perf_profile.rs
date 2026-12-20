@@ -21,7 +21,7 @@ use super::super::system::armada_power::{
 };
 use super::{
     DrawerRows, Frame, Step, game_name, paint, qa_button, qa_caption, qa_choice, qa_id, qa_tile,
-    qa_toggle, stepped,
+    qa_notch_slider, qa_toggle, stepped,
 };
 use client::perf_profile::{
     FpsLimit, LoadStatus, MAX_SHARPNESS, OverlayLevel, PerformanceProfile, PowerProfilePreset,
@@ -873,6 +873,20 @@ impl Panel {
             rows.note(t!("Launch a game to enable a per-game profile. Changes here apply to the global profile."));
         }
 
+        // Steam's five visual stops are the same live profile values.
+        // Resolve the scope after the per-game toggle, just like the other rows.
+        let steam_skin = super::is_steam_skin(rows.ui.ctx());
+        if steam_skin {
+            let overlay = self.store.active_profile(active_app).overlay_level;
+            let labels = [t!("Off"), "1", "2", "3", "4"];
+            if let Some(index) = qa_notch_slider(
+                rows, step, "perf-profile-overlay", icons::EYE, t!("Performance overlay level"),
+                overlay_level_label(overlay), OverlayLevel::ALL.len(), usize::from(overlay.as_u8()), Some(&labels),
+            ) && let Some(&next) = OverlayLevel::ALL.get(index)
+            {
+                changed |= self.store.update_active(active_app, |p| p.overlay_level = next);
+            }
+        }
         let profile = self.store.active_profile(active_app);
         let displayed_armada = profile
             .armada_power_profile
@@ -989,17 +1003,19 @@ impl Panel {
             ));
         }
 
-        let overlay_delta = qa_choice(
-            rows,
-            step,
-            qa_id("perf-profile-overlay"),
-            icons::EYE,
-            t!("Performance overlay level"),
-            overlay_level_label(profile.overlay_level),
-        );
-        if overlay_delta != 0 {
-            let next = stepped(&OverlayLevel::ALL, profile.overlay_level, overlay_delta);
-            changed |= self.store.update_active(active_app, |p| p.overlay_level = next);
+        if !steam_skin {
+            let overlay_delta = qa_choice(
+                rows,
+                step,
+                qa_id("perf-profile-overlay"),
+                icons::EYE,
+                t!("Performance overlay level"),
+                overlay_level_label(profile.overlay_level),
+            );
+            if overlay_delta != 0 {
+                let next = stepped(&OverlayLevel::ALL, profile.overlay_level, overlay_delta);
+                changed |= self.store.update_active(active_app, |p| p.overlay_level = next);
+            }
         }
         let hud_level = PerfOverlayLevel::from_profile_level(self.store.active_profile(active_app).overlay_level);
         rows.ui.ctx().data_mut(|d| {

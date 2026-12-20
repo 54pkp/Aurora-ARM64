@@ -136,11 +136,80 @@ pub fn compute_qam_live_rail_slots(rail_rect: Rect, tab_count: usize, scale: f32
         .collect()
 }
 
+/// Panel glyphs for real Steam QAM routes. Extensions never impersonate stock tabs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QamRailGlyph {
+    Notifications,
+    Friends,
+    Settings,
+    Performance,
+    Help,
+    #[cfg(target_os = "linux")]
+    Decky,
+}
+
+fn paint_qam_glyph(p: &Painter, center: egui::Pos2, size: f32, glyph: QamRailGlyph, ink: Color32, cut: Color32) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let u = size / 24.0;
+    let at = |x, y| center + egui::vec2(x, y) * u;
+    let polygon = |positions: Vec<egui::Pos2>, fill| {
+        p.add(egui::Shape::convex_polygon(positions, fill, Stroke::NONE));
+    };
+    match glyph {
+        QamRailGlyph::Notifications => {
+            p.circle_filled(at(0.0, -3.0), 6.0 * u, ink);
+            polygon(vec![at(-6.0, -3.0), at(6.0, -3.0), at(7.5, 4.0), at(-7.5, 4.0)], ink);
+            p.rect_filled(Rect::from_min_max(at(-8.5, 3.5), at(8.5, 6.0)), 1.0, ink);
+            p.circle_filled(at(0.0, 7.2), 2.1 * u, ink);
+        }
+        QamRailGlyph::Friends => {
+            p.circle_filled(at(-4.6, -4.4), 3.6 * u, ink);
+            p.circle_filled(at(5.3, -4.9), 3.2 * u, ink);
+            p.rect_filled(Rect::from_min_max(at(-10.0, 0.6), at(0.6, 7.8)), 2.0, ink);
+            p.rect_filled(Rect::from_min_max(at(2.1, -0.2), at(9.7, 7.1)), 2.0, ink);
+        }
+        QamRailGlyph::Settings => {
+            p.circle_filled(center, 8.1 * u, ink);
+            for tooth in 0..8 {
+                let theta = tooth as f32 * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = theta.sin_cos();
+                let normal = egui::vec2(cos, sin) * u;
+                let tangent = egui::vec2(-sin, cos) * u;
+                polygon(vec![
+                    center + normal * 6.9 - tangent * 2.7,
+                    center + normal * 10.0 - tangent * 1.9,
+                    center + normal * 10.0 + tangent * 1.9,
+                    center + normal * 6.9 + tangent * 2.7,
+                ], ink);
+            }
+            p.circle_filled(center, 3.2 * u, cut);
+        }
+        QamRailGlyph::Performance => {
+            p.circle_filled(center, 9.5 * u, ink);
+            polygon(vec![at(2.3, -7.2), at(-3.6, 1.6), at(3.4, 1.6)], cut);
+            polygon(vec![at(-1.8, 7.2), at(3.9, -1.8), at(-3.1, -1.8)], cut);
+        }
+        QamRailGlyph::Help => {
+            p.circle_filled(at(0.0, -1.1), 8.4 * u, ink);
+            polygon(vec![at(-2.5, 5.3), at(3.9, 5.3), at(-0.4, 10.0)], ink);
+            p.line(vec![at(-2.1, -3.7), at(-1.6, -5.0), at(1.2, -5.2), at(2.4, -4.2),
+                at(1.6, -2.7), at(0.0, -1.5), at(0.0, 0.1)], Stroke::new(1.4 * u, cut));
+            p.circle_filled(at(0.0, 2.5), 0.95 * u, cut);
+        }
+        #[cfg(target_os = "linux")]
+        QamRailGlyph::Decky => {
+            p.text(center, Align2::CENTER_CENTER, ui::icons::PLUGS, w::font(size), ink);
+        }
+    }
+}
+
 /// Selected rail uses white/20; keyboard focus inverts the entire row and enlarges the icon.
-pub fn paint_qam_rail_slot(
+pub(crate) fn paint_qam_rail_slot(
     painter: &Painter,
     slot: &QamLiveRailSlot,
-    icon: &str,
+    glyph: QamRailGlyph,
     active: bool,
     focused: bool,
     scale: f32,
@@ -159,13 +228,11 @@ pub fn paint_qam_rail_slot(
     } else {
         palette.text_secondary
     };
-    painter.text(
-        slot.rect.center(),
-        Align2::CENTER_CENTER,
-        icon,
-        w::font(24.0 * s * if focused { 1.1 } else { 1.0 }),
-        icon_color,
-    );
+    let size = (24.0 * s * if focused { 1.1 } else { 1.0 })
+        .min(slot.rect.width() * 0.82)
+        .min(slot.rect.height() * 0.91);
+    let cut = if focused { palette.focus_fill } else { palette.qam_rail_bg };
+    paint_qam_glyph(painter, slot.rect.center(), size, glyph, icon_color, cut);
 }
 
 /// Flat body fields do not use the rail's white focus or Aurora's bordered cards.
@@ -259,6 +326,29 @@ mod tests {
             }
             for pair in slots.windows(2) {
                 assert!(!rects_strictly_overlap(pair[0].rect, pair[1].rect));
+            }
+        }
+    }
+
+    #[test]
+    fn w14_qam_rail_stock_glyphs_are_bounded_shapes_instead_of_font_icons() {
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(820.0, 500.0));
+        for glyph in [QamRailGlyph::Notifications, QamRailGlyph::Friends, QamRailGlyph::Settings,
+            QamRailGlyph::Performance, QamRailGlyph::Help] {
+            for (size, scale) in [(vec2(90.0, 122.0), 1.9), (vec2(22.0, 21.0), 1.5)] {
+                let rect = Rect::from_min_size(pos2(180.0, 75.0), size);
+                let ctx = egui::Context::default();
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| paint_qam_rail_slot(ui.painter(), &QamLiveRailSlot { rect }, glyph, false, false, scale, &palette),
+                );
+                out.textures_delta.clear();
+                assert!(out.shapes.len() >= 2, "{glyph:?}");
+                for shape in &out.shapes {
+                    assert!(!matches!(shape.shape, egui::Shape::Text(_)), "{glyph:?}");
+                    assert!(rect.expand(0.01).contains_rect(shape.shape.visual_bounding_rect()), "{glyph:?}");
+                }
             }
         }
     }
