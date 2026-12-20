@@ -11887,7 +11887,8 @@ mod tests {
         assert_eq!(s[FRIENDS_CHAT].1, bi("Friends & Chat", "好友与聊天"));
         assert_eq!(s[SETTINGS_HOME].1, bi("Home", "主页"));
         assert_eq!(s[INTERFACE].1, bi("Interface", "界面"));
-        assert_eq!(s.len(), INTERFACE + 1);
+        assert_eq!(s[CLOUD_READOUT].1, bi("Cloud", "云"));
+        assert_eq!(s.len(), CLOUD_READOUT + 1);
     }
 
     #[test]
