@@ -886,25 +886,20 @@ impl Panel {
                 changed |= self.store.update_active(active_app, |p| p.overlay_level = next);
             }
         }
-        if overlay_first {
-            // No game can change the scope in this layout. Keep the global
-            // explanation, but do not place it ahead of the primary control.
-            profile_heading(rows, scope, true, &f.app.state);
-        }
         let profile = self.store.active_profile(active_app);
         let displayed_armada = profile
             .armada_power_profile
             .map(armada_from_preset)
             .unwrap_or(self.armada_profile);
 
-        let armada_delta = qa_choice(
-            rows,
-            step,
-            qa_id("perf-armada-profile"),
-            icons::LIGHTNING,
-            t!("Power"),
-            displayed_armada.label(i18n::language()),
-        );
+        let armada_label = displayed_armada.label(i18n::language());
+        let armada_delta = if overlay_first {
+            steam_global_armada_choice(rows, step, armada_label, |rows, shifted| {
+                profile_scope_context(rows, scope, true, &f.app.state, shifted);
+            })
+        } else {
+            armada_power_choice(rows, step, armada_label)
+        };
         if armada_delta != 0 {
             let next = stepped(&ArmadaPowerProfile::ALL, displayed_armada, armada_delta);
             if next != displayed_armada {
@@ -1123,11 +1118,51 @@ fn steam_home_overlay_first(steam_skin: bool, demo: bool, active_app: Option<App
     steam_skin && !demo && active_app.is_none()
 }
 
+fn armada_power_choice(rows: &mut DrawerRows<'_>, step: Step, value: &str) -> i32 {
+    qa_choice(rows, step, qa_id("perf-armada-profile"), icons::LIGHTNING, t!("Power"), value)
+}
+
+fn steam_global_armada_choice(
+    rows: &mut DrawerRows<'_>,
+    step: Step,
+    value: &str,
+    context: impl FnOnce(&mut DrawerRows<'_>, bool),
+) -> i32 {
+    if rows.span.span() < (320.0 * rows.s).max(356.0) {
+        // Keep the established reading order and density on small panes.
+        qa_caption(rows, t!("Performance profile"));
+        context(rows, false);
+        return armada_power_choice(rows, step, value);
+    }
+
+    // On wide SteamSkin Home, put the real cycling preset directly below
+    // the overlay control, behind a heading that explicitly says Global.
+    // Transfer space from the trailing explanatory gaps instead of shifting
+    // the unchanged FPS/refresh controls further down the screen.
+    rows.gap(16.0);
+    qa_caption(rows, &format!("{} · {}", t!("Performance profile"), t!("Global profile")));
+    let delta = armada_power_choice(rows, step, value);
+    context(rows, true);
+    delta
+}
+
 fn profile_heading(rows: &mut DrawerRows<'_>, scope: ProfileScope, no_game: bool, state: &client::State) {
     qa_caption(rows, t!("Performance profile"));
+    profile_scope_context(rows, scope, no_game, state, false);
+}
+
+fn profile_scope_context(
+    rows: &mut DrawerRows<'_>,
+    scope: ProfileScope,
+    no_game: bool,
+    state: &client::State,
+    shifted: bool,
+) {
     scope_row(rows, scope, state);
     if no_game {
+        if shifted { rows.gap(-6.0); } // Keep 4pt after the scope field.
         rows.note(t!("Launch a game to enable a per-game profile. Changes here apply to the global profile."));
+        if shifted { rows.gap(-10.0); } // Keep 6pt after the explanation.
     }
 }
 
@@ -1139,6 +1174,95 @@ fn w19_global_steam_performance_overlay_moves_above_profile_intro_only_without_a
     assert!(!steam_home_overlay_first(true, true, None));
     assert!(!steam_home_overlay_first(false, false, None));
     assert!(!steam_home_overlay_first(false, false, Some(70)));
+}
+
+#[cfg(test)]
+struct W28ProfileProbe {
+    result: i32,
+    chosen: egui::Rect,
+    readout: egui::Rect,
+    shapes: egui::FullOutput,
+    end: f32,
+}
+
+#[cfg(test)]
+fn w28_render_home_power(width: f32, key: &str, confirm: bool, active: bool, legacy: bool) -> W28ProfileProbe {
+    use super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+    let theme = ui::Theme::daylight();
+    let mut focus = Focus::default();
+    let mut result = 0;
+    let mut chosen = egui::Rect::NOTHING;
+    let mut readout = egui::Rect::NOTHING;
+    let mut end = 0.0;
+    let item = qa_id("perf-armada-profile");
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        focus.current = Some(qa_id(key));
+        focus.begin(ui, None, confirm && active);
+        let mut rows = DrawerRows {
+            ui, theme: &theme, focus: &mut focus, clip: screen,
+            span: egui::Rangef::new(1380.4, 1380.4 + width), y: 451.5, s: 1.495,
+            active, place: Place::Page, open_style: true,
+        };
+        let step = Step { item: None, delta: 0 };
+        let state = client::State::default();
+        let mut context = |rows: &mut DrawerRows<'_>, shifted| {
+            readout = egui::Rect::from_min_max(
+                pos2(rows.span.min, rows.y), pos2(rows.span.max, rows.y + 64.0 * rows.s),
+            );
+            profile_scope_context(rows, ProfileScope::Global, true, &state, shifted);
+        };
+        result = if legacy {
+            qa_caption(&mut rows, t!("Performance profile"));
+            context(&mut rows, false);
+            armada_power_choice(&mut rows, step, "Actual preset fixture")
+        } else {
+            steam_global_armada_choice(&mut rows, step, "Actual preset fixture", context)
+        };
+        end = rows.y;
+        assert!(rows.focus.exists(item));
+    });
+    out.textures_delta.clear();
+    if key == "perf-armada-profile" {
+        chosen = focus.focused().map_or(egui::Rect::NOTHING, |(r, _)| r);
+    }
+    W28ProfileProbe { result, chosen, readout, shapes: out, end }
+}
+
+#[cfg(test)]
+#[test]
+fn w28_wide_global_power_is_in_the_real_preset_slot_and_retains_the_actual_value() {
+    let p = w28_render_home_power(509.2, "perf-armada-profile", true, true, false);
+    let old = w28_render_home_power(509.2, "perf-armada-profile", true, true, true);
+    assert!((p.end - old.end).abs() < 0.03, "FPS/refresh start at the same y after both paths");
+    assert_eq!(p.result, 2, "the existing confirm still yields one cycle intent");
+    assert!((527.0..=532.0).contains(&p.chosen.top()));
+    assert!((564.0..=568.0).contains(&p.chosen.center().y));
+    assert!((p.chosen.bottom() - p.readout.top()).abs() < 0.03);
+    let scope = format!("{} · {}", t!("Performance profile"), t!("Global profile")).to_uppercase();
+    assert!(p.shapes.shapes.iter().any(|d| matches!(&d.shape,
+        egui::Shape::Text(t) if t.galley.text() == scope)));
+    assert!(p.shapes.shapes.iter().any(|d| matches!(&d.shape,
+        egui::Shape::Text(t) if t.galley.text().contains("Actual preset fixture") || t.galley.text().contains("Actual preset"))));
+    assert!(!p.shapes.shapes.iter().any(|d| matches!(&d.shape,
+        egui::Shape::Text(t) if t.galley.text() == "Basic View")));
+}
+
+#[cfg(test)]
+#[test]
+fn w28_global_power_keeps_compact_focus_order_and_never_confirms_the_wrong_row() {
+    let compact = w28_render_home_power(318.0, "perf-armada-profile", true, true, false);
+    assert_eq!(compact.result, 2);
+    assert!(compact.readout.bottom() < compact.chosen.top());
+    let idle = w28_render_home_power(509.2, "perf-profile-scope", true, true, false);
+    assert_eq!(idle.result, 0, "confirming scope cannot cycle a preset");
+    assert!(idle.readout.top() > 595.0, "the read-only scope trails the real selector on wide Home");
+    let inactive = w28_render_home_power(509.2, "perf-armada-profile", true, false, false);
+    assert_eq!(inactive.result, 0, "inactive/clipped input does not reach the receiver");
 }
 
 fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::State) {

@@ -48,7 +48,7 @@ const REMAINING: &[RailEntry] = &[
     Live(host::FRIENDS_CHAT),
     Live(host::DOWNLOADS),
     Live(host::CLOUD_READOUT),
-    Unavailable("Family", "家庭"),
+    Live(host::FAMILY_READOUT),
     Unavailable("Remote Play", "远程畅玩"),
     Live(host::SETTINGS_HOME),
     Live(host::LIBRARY),
@@ -206,7 +206,7 @@ mod tests {
         let gaps: Vec<_> = rail_entries().filter_map(RailEntry::unavailable_names)
             .map(|(en, _)| en).collect();
         assert_eq!(gaps, [
-            "Family", "Remote Play",
+            "Remote Play",
             #[cfg(not(target_os = "linux"))]
             "Compatibility",
             "Music", "Broadcast", "Voice",
@@ -237,21 +237,23 @@ mod tests {
     }
 
     #[test]
-    fn w22_cloud_readout_is_a_unique_live_tail_entry_and_other_gaps_stay_passive() {
+    fn readonly_family_and_cloud_are_unique_live_tail_entries_and_other_gaps_stay_passive() {
         let all: Vec<_> = rail_entries().collect();
-        for id in [host::FRIENDS_CHAT, host::SETTINGS_HOME, host::INTERFACE, host::CLOUD_READOUT] {
+        for id in [host::FRIENDS_CHAT, host::SETTINGS_HOME, host::INTERFACE, host::CLOUD_READOUT, host::FAMILY_READOUT] {
             assert_eq!(all.iter().filter(|entry| entry.section() == Some(id)).count(), 1);
         }
         let downloads = all.iter().position(|row| *row == Live(host::DOWNLOADS)).unwrap();
         assert_eq!(all[downloads + 1], Live(host::CLOUD_READOUT));
+        assert_eq!(all[downloads + 2], Live(host::FAMILY_READOUT));
         assert!(host::is_new_local_steam_category(host::CLOUD_READOUT));
-        for name in ["Family", "Remote Play", "Music", "Broadcast", "Voice"] {
+        assert!(host::is_new_local_steam_category(host::FAMILY_READOUT));
+        for name in ["Remote Play", "Music", "Broadcast", "Voice"] {
             let row = all.iter().find(|row| row.unavailable_names().is_some_and(|(en, _)| en == name))
                 .expect("explicit unsupported entry");
             assert_eq!(row.section(), None);
         }
         assert!(all.iter().all(|row| !row.unavailable_names()
-            .is_some_and(|(name,_)| matches!(name, "Friends & Chat" | "Home" | "Interface" | "Cloud"))));
+            .is_some_and(|(name,_)| matches!(name, "Friends & Chat" | "Home" | "Interface" | "Cloud" | "Family"))));
     }
 
     #[test]

@@ -884,7 +884,7 @@ pub struct SteamApp {
     last_manual_sleep_releasing: bool,
     pub(crate) _rt: tokio::runtime::Runtime,
     pub client: Client,
-    events: mpsc::Receiver<Event>,
+    events: mpsc::Receiver<(Event, Option<crate::bigpicture::FamilyReceiptStamp>)>,
     pub state: State,
     content_language: &'static str,
     pub local: LocalState,
@@ -1140,7 +1140,10 @@ impl SteamApp {
         let (tx, events) = mpsc::channel();
         let repaint = cc.egui_ctx.clone();
         let sink: client::Sink = Arc::new(move |e| {
-            let _ = tx.send(e);
+            // A drained FIFO can be older than it looks after suspension.
+            // Stamp the existing family receipt at enqueue, not on display.
+            let family_received = matches!(&e, Event::Family { .. }).then(crate::bigpicture::FamilyReceiptStamp::now);
+            let _ = tx.send((e, family_received));
             repaint.request_repaint_of(egui::ViewportId::ROOT);
             repaint.request_repaint_of(egui::ViewportId::from_hash_of("friends-window"));
         });
@@ -1669,7 +1672,7 @@ impl SteamApp {
             crate::launch_popup::expire_progress(self, now);
         }
         self.toasts.retain(|t| t.until > now);
-        while let Ok(e) = self.events.try_recv() {
+        while let Ok((e, family_received)) = self.events.try_recv() {
             if !content_reply_matches(&e, language) { continue; }
             let cancelling = self.login.cancelling;
             if !self.login.admit_event(&e) {
@@ -1742,6 +1745,7 @@ impl SteamApp {
             let was_online = self.state.online();
             let prev_steam_id = self.state.steam_id;
             self.state.apply(&e);
+            self.bigpicture.observe_settings_family(&self.state, &e, family_received);
             bump_state_revs(&e, prev_steam_id, &mut self.apps_rev, &mut self.player_games_rev);
             if client::STANDALONE_ARM {
                 self.launch_progress.observe(&e, self.state.launching);

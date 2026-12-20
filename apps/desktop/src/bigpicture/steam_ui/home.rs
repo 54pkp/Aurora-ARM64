@@ -1625,20 +1625,23 @@ fn paint_carousel_game_capsule(
             primitives::sp_capsule_card_with_placeholder(ui, rect, &urls, hit, style, s, placeholder)
         }
         HomeCapsuleArt::OdinPortrait => {
-            primitives::sp_capsule_card_with_placeholder(
-                ui, rect, &[capsule.as_str()], hit, style, s,
-                |p, shown| {
-                    // The primary normal cover lookup has already recorded its state.
-                    // A pending portrait must not start a competing header request.
-                    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
-                    if w::image_state(ui, &capsule) == w::ImageState::Missing
-                        && w::paint_portrait_header_fallback(ui, shown, &header, cr)
-                    {
-                        return;
-                    }
-                    placeholder(p, shown);
-                },
-            )
+            let paint_placeholder = |p: &Painter, shown| {
+                // The primary normal cover lookup has already recorded its state.
+                // A pending portrait must not start a competing header request.
+                let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+                if w::image_state(ui, &capsule) == w::ImageState::Missing
+                    && w::paint_portrait_header_fallback(ui, shown, &header, cr)
+                {
+                    return;
+                }
+                placeholder(p, shown);
+            };
+            let primary = [capsule.as_str()];
+            if !hit.focused && (0.0..=0.01).contains(&hit.glow) && (0.0..=0.01).contains(&style.glow_alpha) {
+                primitives::sp_capsule_card_odin_idle_portrait(ui, rect, &primary, hit, style, s, paint_placeholder)
+            } else {
+                primitives::sp_capsule_card_with_placeholder(ui, rect, &primary, hit, style, s, paint_placeholder)
+            }
         }
     }
 }
@@ -3673,6 +3676,100 @@ mod tests {
             let headers:Vec<_>=loader.calls.lock().unwrap().iter().filter(|u| u.starts_with(&loader.header)).cloned().collect();
             assert_eq!(headers.len(),1);
             assert_eq!(headers[0].contains("#sir-fit=contain,"),expected_contain);
+        }
+    }
+
+    #[test]
+    fn w28_ready_idle_odin_portrait_uses_single_pixel_keyline_without_touching_fallback() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let card_rect = Rect::from_min_size(pos2(900.0, 504.0), vec2(216.0, 324.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let card = &mut model.carousel[1];
+        card.app_id = 982_801;
+        let low = Color32::from_rgba_unmultiplied(6, 10, 14, 46);
+        let old = Color32::from_rgba_unmultiplied(6, 10, 14, 115);
+        for (phase, mode, focused, glow, wash, dpi, expected) in [
+            (1, HomeCapsuleArt::OdinPortrait, false, 0.0, 0.0, 1.0, true),
+            (1, HomeCapsuleArt::OdinPortrait, false, 0.0, 0.0, 2.0, true),
+            (1, HomeCapsuleArt::OdinPortrait, true, 0.0, 0.0, 1.0, false),
+            (1, HomeCapsuleArt::OdinPortrait, false, 0.35, 0.0, 1.0, false),
+            (1, HomeCapsuleArt::OdinPortrait, false, 0.0, 0.2, 1.0, false),
+            (0, HomeCapsuleArt::OdinPortrait, false, 0.0, 0.0, 1.0, false),
+            (2, HomeCapsuleArt::OdinPortrait, false, 0.0, 0.0, 1.0, false),
+            (1, HomeCapsuleArt::Portrait, false, 0.0, 0.0, 1.0, false),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(dpi);
+            let loader = Arc::new(W24PortraitLoader::new(card.app_id, phase));
+            ctx.add_texture_loader(loader.clone());
+            let hit = Hit { focused, activated: false, glow, response: None };
+            let mut shown = card_rect;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| shown = paint_carousel_game_capsule(
+                    ui, card_rect, card, mode, &hit,
+                    SpCapsuleStyle { glow_alpha: wash, ..Default::default() }, 1.5,
+                ),
+            );
+            out.textures_delta.clear();
+            let ppp = out.pixels_per_point;
+            assert!((ppp - dpi).abs() < 0.01, "expected physical DPI {dpi}, got {ppp}");
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let keylines: Vec<_> = shapes.iter().filter_map(|s| match s {
+                Shape::Rect(r) if r.rect == shown && [low, old].contains(&r.stroke.color) => {
+                    Some(r.stroke)
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(keylines.len(), 1, "one existing edge, no duplicate drawing");
+            assert_eq!(keylines[0].color, if expected { low } else { old });
+            assert!((keylines[0].width - if expected { (1.0 / ppp).min(1.5) } else { 1.5 }).abs() < 0.01);
+            let calls = loader.calls.lock().unwrap();
+            assert_eq!(calls.iter().filter(|u| u.starts_with(&loader.portrait)).count(), 1);
+            assert_eq!(calls.iter().filter(|u| u.starts_with(&loader.header)).count(), usize::from(phase == 2));
+        }
+    }
+
+    #[test]
+    fn w28_real_home_paints_quiet_edge_only_for_ready_idle_odin_portrait() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        model.carousel[1].app_id = 982_802;
+        let low = Color32::from_rgba_unmultiplied(6, 10, 14, 46);
+        for (odin, scroll, expect_edge) in [(true, 0.0, true), (true, 48.0, false), (false, 0.0, false)] {
+            let ctx = egui::Context::default();
+            ctx.add_texture_loader(Arc::new(W24PortraitLoader::new(model.carousel[1].app_id, 1)));
+            let mut bp = BigPicture::default();
+            let mut action = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.current = Some(model.carousel[0].focus_id);
+                    bp.focus.begin(ui, None, true);
+                    (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                        view, top: view.top() - scroll, scale: 1.5, now: 1.0,
+                        lb: false, rb: false, start: false, glyph_family: GlyphFamily::Xbox,
+                        reduced_motion: true, odin_recents: odin,
+                    }, &model);
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(action, Some(HomeAction::OpenGame(model.carousel[0].app_id)));
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let quiet: Vec<_> = shapes.iter().filter_map(|s| match s {
+                Shape::Rect(r) if r.stroke.color == low => Some(r.rect),
+                _ => None,
+            }).collect();
+            assert_eq!(quiet.len(), usize::from(expect_edge), "odin={odin} scroll={scroll}");
+            if let Some(rect) = quiet.first() {
+                let layout = compute_home_carousel_layout_with_gap(
+                    view, view.top(), model.carousel.len(), 0.0, 1.5, ODIN_RECENTS_CARD_GAP,
+                );
+                assert_eq!(*rect, layout.cards[1].rect);
+                assert_eq!(bp.focus.focused().unwrap().0, layout.cards[0].rect);
+            }
         }
     }
 

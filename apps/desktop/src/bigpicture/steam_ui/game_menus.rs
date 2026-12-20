@@ -1104,14 +1104,21 @@ fn paint_properties_left_rail(
     active_tab: GamePropertiesTab,
     tabs: &[GamePropertiesTab],
     locked_tab: bool,
-    s: f32,
+    (rail_scale, chrome_scale): (f32, f32),
 ) -> Option<GamePropertiesTab> {
+    let s = primitives::sanitize_scale(rail_scale);
+    let chrome_scale = primitives::sanitize_scale(chrome_scale);
+    // W26 calibrates the rail independently, but the live viewport starts
+    // after the shorter, unscaled host chrome. Offset only this pinned rail.
+    let native = s > chrome_scale;
+    let chrome_delta = (chrome::header_height(layout.nav_rect, s)
+        - chrome::header_height(layout.nav_rect, chrome_scale)).max(0.0);
     let p = ui.painter();
     p.rect_filled(layout.nav_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
 
     let nav_p = p.with_clip_rect(layout.nav_rect.intersect(p.clip_rect()));
-    let pad_x = (26.0 * s).min(layout.nav_rect.width() * 0.25);
-    let title_top = layout.nav_rect.top() + 10.0 * s;
+    let pad_x = ((if native { 28.0 } else { 26.0 }) * s).min(layout.nav_rect.width() * 0.25);
+    let title_top = layout.nav_rect.top() + chrome_delta + 10.0 * s;
     let title_max_w = (layout.nav_rect.width() - 2.0 * pad_x).max(1.0);
     let heading = if game_title.trim().is_empty() {
         t!("Properties")
@@ -1128,7 +1135,7 @@ fn paint_properties_left_rail(
         title_max_w,
     );
 
-    let rows_top = (layout.nav_rect.top() + 52.0 * s).min(layout.nav_rect.bottom());
+    let rows_top = (layout.nav_rect.top() + chrome_delta + 52.0 * s).min(layout.nav_rect.bottom());
     let rows_bottom = (layout.nav_rect.bottom() - 8.0 * s).max(rows_top);
     let rows = Rect::from_min_max(pos2(layout.nav_rect.left(), rows_top), pos2(layout.nav_rect.right(), rows_bottom));
     let avail_h = rows.height();
@@ -1901,7 +1908,7 @@ pub(crate) fn draw_properties(
         bp.manage.property_tab,
         &tabs,
         has_inline_confirm || bp.manage.launch.is_some(),
-        props_rail_scale,
+        (props_rail_scale, s),
     ) {
         bp.manage.property_tab = selected_tab;
         ui.ctx().request_repaint();
@@ -3884,6 +3891,51 @@ pub(crate) fn draw_properties(
 mod tests {
 
     #[test]
+    fn w28_odin_properties_rail_accounts_for_actual_chrome_height_without_smaller_targets() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        // The live detail chrome still reserves 72 physical pixels at 1.8;
+        // W26 calibrates only the rail to 1.9. The reference starts at ~175.
+        let viewport = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let layout = compute_properties_layout(viewport, 1.9);
+        let tabs = visible_property_tabs(false, false);
+        let observe = |chrome_scale| {
+            let mut focus = Focus::default();
+            let mut bounds = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                focus.current = Some(Id::unique("w28-fixture-right-pane"));
+                focus.begin(ui, None, false);
+                assert_eq!(paint_properties_left_rail(
+                    ui, &mut focus, layout, (42, "App title fixture"), GamePropertiesTab::General,
+                    &tabs, false, (1.9, chrome_scale),
+                ), None);
+                bounds = ui.ctx().read_response(GamePropertiesTab::General.id())
+                    .expect("the genuine General control is present").interact_rect;
+                assert!(!focus.exists(GamePropertiesTab::Dlc.id()) && !focus.exists(GamePropertiesTab::Workshop.id()));
+            });
+            out.textures_delta.clear();
+            let title = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "App title fixture" => Some(text.pos),
+                _ => None,
+            }).expect("title really painted");
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.fill == SpPalette::BLUE_8 && (rect.rect.top() - bounds.top()).abs() < 0.01)));
+            (bounds, title)
+        };
+        let (legacy, plain_title) = observe(1.9);
+        let (native, native_title) = observe(1.8);
+        assert!((legacy.top() - 170.8).abs() < 0.01);
+        assert!((native.top() - 174.8).abs() < 0.01);
+        assert!((native.bottom() - 254.6).abs() < 0.01);
+        assert!(native.height() >= paint::MIN_HIT_TARGET_PX);
+        assert!((legacy.height() - native.height()).abs() < 0.01);
+        assert!((native_title.x - plain_title.x - 3.8).abs() < 0.01);
+        assert!((native_title.y - plain_title.y - 4.0).abs() < 0.01);
+    }
+
+
+
+    #[test]
     fn w27_odin_gear_scrim_covers_reserved_header_without_overlap() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_max(pos2(20.0, 10.0), pos2(1940.0, 1014.0));
@@ -3968,7 +4020,7 @@ mod tests {
             focus.begin(ui, None, false);
             paint_properties_header_backdrop(ui.painter(), header, 1.9);
             paint_properties_left_rail(ui, &mut focus, layout, (42, "The Witness"), GamePropertiesTab::General,
-                &visible_property_tabs(false, false), false, 1.9);
+                &visible_property_tabs(false, false), false, (1.9, 1.9));
             let rail = ui.ctx().read_response(GamePropertiesTab::General.id()).expect("true General control");
             assert!(rail.interact_rect.height() >= paint::MIN_HIT_TARGET_PX);
         });
@@ -4397,7 +4449,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.current = Some(Id::unique("right properties pane"));
             focus.begin(ui, None, false);
-            assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::General, &tabs, false, 1.9), None);
+            assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::General, &tabs, false, (1.9, 1.9)), None);
             let first = ui.ctx().read_response(GamePropertiesTab::General.id()).unwrap().rect;
             assert!((first.top() - 174.8).abs() < 0.01);
             assert!((first.height() - 79.8).abs() < 0.01);
@@ -4904,7 +4956,7 @@ mod tests {
                 focus.current = Some(tab.id());
                 focus.begin(ui, None, true);
                 assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::General, &GamePropertiesTab::ALL,
-                    false, 1.0), Some(tab));
+                    false, (1.0, 1.0)), Some(tab));
             });
             out.textures_delta.clear();
             let labels = collect_text_strings(&out.shapes);
@@ -5015,7 +5067,7 @@ mod tests {
                 focus.current = Some(current);
                 focus.begin(ui, dir, false);
                 selected = paint_properties_left_rail(
-                    ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::Controller, s, false, 1.0,
+                    ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::Controller, s, false, (1.0, 1.0),
                 );
                 for tab in GamePropertiesTab::ALL {
                     assert_eq!(focus.exists(tab.id()), s.contains(&tab), "{tab:?}");
@@ -5055,7 +5107,7 @@ mod tests {
                     |ui| {
                         focus.begin(ui, None, false);
                         let selected = paint_properties_left_rail(
-                            ui, focus, layout, (440, "TUNIC"), first, &GamePropertiesTab::ALL, false, scale,);
+                            ui, focus, layout, (440, "TUNIC"), first, &GamePropertiesTab::ALL, false, (scale, scale),);
                         for tab in GamePropertiesTab::ALL {
                             let response = ui.ctx().read_response(tab.id()).unwrap_or_else(|| {
                                 panic!("missing hit rectangle at {scale} for {tab:?}")
@@ -5144,7 +5196,7 @@ mod tests {
                 focus.begin(ui, None, false);
                 // Deliver exactly the smoothed wheel sample the host would read.
                 ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = wheel);
-                let _ = paint_properties_left_rail(ui, focus, layout, (app_id, "Fixture"), GamePropertiesTab::General, &GamePropertiesTab::ALL, false, 1.0);
+                let _ = paint_properties_left_rail(ui, focus, layout, (app_id, "Fixture"), GamePropertiesTab::General, &GamePropertiesTab::ALL, false, (1.0, 1.0));
                 let id = ui.make_persistent_id(("sp-properties-rail-scroll", app_id));
                 let offset = ui.ctx().data(|d| d.get_temp::<PropertiesRailScroll>(id).unwrap().offset);
                 result = (offset, ui.input(|i| i.smooth_scroll_delta.y != 0.0));
@@ -5175,7 +5227,7 @@ mod tests {
                 screen_rect: Some(screen), time: Some(f64::from(frame_nr) / 60.0), events, ..Default::default()
             }, |ui| {
                 focus.begin(ui, dir, false);
-                selected = paint_properties_left_rail(ui, focus, layout, (440, "Fixture"), *active, &GamePropertiesTab::ALL, false, 1.0);
+                selected = paint_properties_left_rail(ui, focus, layout, (440, "Fixture"), *active, &GamePropertiesTab::ALL, false, (1.0, 1.0));
                 if let Some(tab) = selected { *active = tab; }
                 focus.end(&[active.id()], active.id());
                 last = ui.ctx().read_response(tail.id());
@@ -5225,7 +5277,7 @@ mod tests {
                     (440, "TUNIC"),
                     GamePropertiesTab::Compatibility, &GamePropertiesTab::ALL,
                     false,
-                    1.0,);
+                    (1.0, 1.0),);
                 let (next_y, action) = paint_launch_preview_section(
                     ui,
                     &mut focus,

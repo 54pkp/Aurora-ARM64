@@ -498,6 +498,9 @@ struct LibraryDrawInput<'a> {
     stick_scroll: f32,
     glyph_family: GlyphFamily,
     reduced_motion: bool,
+    /// Present only for the verified, uncovered Odin launcher gallery. Its
+    /// own accessibility choice is distinct from the Decky FPS ink flag.
+    odin_gallery_contrast: Option<bool>,
 }
 
 /// Authoritative SteamOS Game Mode Library renderer invoked from `screens::library_tab()`.
@@ -513,6 +516,15 @@ pub(crate) fn draw(
     let glyph_family = bp.active_glyph_family(pad_mode);
     let reduced_motion =
         f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
+    let covered = bp.in_game() || bp.menu.is_some() || bp.quick_access.is_some()
+        || bp.library_filter_drawer.is_some() || bp.game_gear_menu.is_some()
+        || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
+        || bp.pin_modal_open() || bp.osk_open() || bp.shortcut_picker.is_some()
+        || !ui.is_enabled() || ui.opacity() < 0.99;
+    let odin_gallery_contrast = odin_library_interface_contrast(
+        chrome::verified_odin_chrome_session(), covered, model,
+        || bp.settings.ensure_accessibility_loaded().high_contrast,
+    );
     draw_inner(
         bp,
         ui,
@@ -533,6 +545,7 @@ pub(crate) fn draw(
             stick_scroll: f.stick_scroll,
             glyph_family,
             reduced_motion,
+            odin_gallery_contrast,
         },
         model,
     )
@@ -555,7 +568,8 @@ fn draw_inner(
     } else {
         view.top()
     };
-    let high_contrast = is_high_contrast_ctx(ui.ctx());
+    let high_contrast = input.odin_gallery_contrast
+        .unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
     let scroll_y = (view.top() - top).max(0.0);
 
     bp.set_header_bg_opacity(DEFAULT_HEADER_BG_OPACITY);
@@ -843,6 +857,14 @@ fn add_backplate_mesh_row(mesh: &mut egui::Mesh, bounds: Rect, y: f32, ink: [Col
 
 fn ordinary_game_gallery(tab: LibraryTab) -> bool {
     matches!(tab, LibraryTab::GreatOnDeck | LibraryTab::AllGames | LibraryTab::Installed | LibraryTab::Favorites)
+}
+
+fn odin_library_interface_contrast(
+    verified_odin: bool, covered: bool, model: &LibraryModel, read: impl FnOnce() -> bool,
+) -> Option<bool> {
+    (verified_odin && !covered && ordinary_game_gallery(model.active_tab)
+        && model.active_filter_count == 0 && !model.search_open && model.search_query.is_empty())
+        .then(read)
 }
 
 fn show_recent_gallery(model: &LibraryModel) -> bool {
@@ -1314,6 +1336,10 @@ fn draw_capsule_grid(
         !is_high_contrast_ctx(ui.ctx()) && ui.opacity() >= 0.99,
         s,
     );
+    // A normal Odin gallery can show the whole real landscape Header when
+    // a portrait is missing. Modal, accessible and legacy art paths stay put.
+    let whole_header = input.odin_gallery_contrast == Some(false)
+        && bp.library_filter_drawer.is_none();
     // Pass 1: Paint ALL unfocused `2:3` capsules first.
     let mut focused_entry: Option<usize> = None;
     for (entry_idx, &(item_idx, rect, ref hit)) in visible_cells.iter().enumerate() {
@@ -1328,7 +1354,7 @@ fn draw_capsule_grid(
             rect,
             item,
             hit,
-            spread,
+            LibraryPosterPaint { spread, whole_header: whole_header && !item.soundtrack },
             SpCapsuleStyle {
                 glow_alpha: 0.0,
                 sheen_e: 0.0,
@@ -1361,7 +1387,7 @@ fn draw_capsule_grid(
             rect,
             item,
             hit,
-            spread,
+            LibraryPosterPaint { spread, whole_header: whole_header && !item.soundtrack },
             SpCapsuleStyle {
                 glow_alpha: if spread > 0.0 { 0.0 } else { 0.35 },
                 sheen_e: if spread > 0.0 { 1.0 } else { sheen_e },
@@ -1513,23 +1539,41 @@ fn paint_recent_date_strip(
     p.galley(top_left, galley, color);
 }
 
+struct LibraryPosterPaint {
+    spread: f32,
+    whole_header: bool,
+}
+
 fn paint_game_capsule(
     ui: &Ui,
     rect: Rect,
     item: &LibraryCapsuleItem,
     hit: &Hit,
-    spread: f32,
+    poster: LibraryPosterPaint,
     style: SpCapsuleStyle,
     s: f32,
 ) -> Rect {
     let cap_u = art::capsule(item.app_id);
     let header_u = art::header(item.app_id);
     let urls = [cap_u.as_str(), header_u.as_str()];
-    primitives::sp_capsule_card_with_art_spread(ui, rect, &urls, hit, style, s, spread, |p, shown| {
-        if spread == 0.0 {
+    let whole_header = poster.whole_header && poster.spread == 0.0;
+    let chain = if whole_header { &urls[..1] } else { &urls[..] };
+    primitives::sp_capsule_card_with_art_spread(
+        ui, rect, chain, hit, style, s, poster.spread, |p, shown| {
+            if poster.spread != 0.0 { return; }
+            // The capsule painter just looked up this exact portrait. A
+            // pending portrait keeps its title, never races the fallback.
+            if whole_header && shown.intersect(p.clip_rect()).is_positive()
+                && w::image_state(ui, &cap_u) == w::ImageState::Missing
+                && w::paint_portrait_header_fallback(
+                    ui, shown, &header_u, primitives::corner_radius(SpMetrics::RADIUS_SM * s),
+                )
+            {
+                return;
+            }
             paint_missing_game_title(p, shown, &item.title, s);
-        }
-    })
+        },
+    )
 }
 
 fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32) {
@@ -2890,6 +2934,186 @@ mod tests {
     }
 
     #[test]
+    fn w28_library_gallery_uses_real_interface_contrast_only_when_uncovered() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.games.clear();
+        let no_read = || panic!("covered or non-gallery paint must keep inherited contrast");
+        assert_eq!(odin_library_interface_contrast(false, false, &model, no_read), None);
+        assert_eq!(odin_library_interface_contrast(true, true, &model, no_read), None);
+        model.active_filter_count = 1;
+        assert_eq!(odin_library_interface_contrast(true, false, &model, no_read), None);
+        model.active_filter_count = 0;
+        model.active_tab = LibraryTab::NonSteam;
+        assert_eq!(odin_library_interface_contrast(true, false, &model, no_read), None);
+        model.active_tab = LibraryTab::AllGames;
+        for (covered, real_high, want_flat) in [
+            (false, false, false), (false, true, true), (true, false, true),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+            let mut bp = BigPicture::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                child.set_clip_rect(view);
+                bp.focus.begin(&child, None, false);
+                let mut input = base_draw_input(view, &theme);
+                input.scale = 1.8;
+                input.odin_gallery_contrast = odin_library_interface_contrast(
+                    true, covered, &model, || real_high,
+                );
+                let (_, action) = draw_inner(&mut bp, &child, input, &model);
+                assert_eq!(action, None);
+            });
+            out.textures_delta.clear();
+            let gutter = backplate_rgb_at(&out.shapes, pos2(8.0, 704.0));
+            if want_flat {
+                assert_eq!(gutter, [6, 10, 14]);
+            } else {
+                assert!((gutter[0] - 11).abs() <= 2 && (gutter[2] - 22).abs() <= 2, "{gutter:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn w28_library_portrait_only_uses_whole_header_after_real_missing() {
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        use std::sync::{Arc, Mutex, atomic::{AtomicU8, Ordering}};
+        struct Fixture {
+            portrait: String,
+            header: String,
+            phase: AtomicU8,
+            calls: Mutex<Vec<String>>,
+        }
+        impl TextureLoader for Fixture {
+            fn id(&self) -> &str { "w28-library-portrait-fixture" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                let url = w::parse_sized(uri).map_or(uri, |(url, ..)| url);
+                let phase = self.phase.load(Ordering::Relaxed);
+                if url == self.portrait.as_str() {
+                    self.calls.lock().unwrap().push(uri.to_owned());
+                    match phase {
+                        0 => Ok(TexturePoll::Pending { size: None }),
+                        1 => Ok(TexturePoll::Ready { texture: SizedTexture::new(
+                            egui::TextureId::User(281), vec2(360.0, 540.0),
+                        ) }),
+                        _ => Err(LoadError::Loading("HTTP 404 fixture portrait".into())),
+                    }
+                } else if url == self.header.as_str() {
+                    self.calls.lock().unwrap().push(uri.to_owned());
+                    if phase == 3 {
+                        Err(LoadError::Loading("HTTP 404 fixture header".into()))
+                    } else {
+                        Ok(TexturePoll::Ready { texture: SizedTexture::new(
+                            egui::TextureId::User(282), vec2(460.0, 215.0),
+                        ) })
+                    }
+                } else {
+                    Err(LoadError::NotSupported)
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let card = Rect::from_min_size(pos2(69.0, 743.0), vec2(255.0, 382.5));
+        let mut model = sample_model(LibraryTab::AllGames);
+        let mut item = model.games.remove(0);
+        item.app_id = 4_290_128;
+        item.title = "Actual fixture title".to_owned();
+        let loader = Arc::new(Fixture {
+            portrait: art::capsule(item.app_id), header: art::header(item.app_id),
+            phase: AtomicU8::new(0), calls: Mutex::new(Vec::new()),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let hit = Hit { focused: false, glow: 0.0, activated: false, response: None };
+        for (phase, preserve, header_mode, title) in [
+            (0, true, None, true), (1, true, None, false),
+            (2, true, Some(false), false), (3, true, Some(false), true),
+            (2, false, Some(true), false),
+        ] {
+            loader.phase.store(phase, Ordering::Relaxed);
+            loader.calls.lock().unwrap().clear();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                let shown = paint_game_capsule(
+                    ui, card, &item, &hit, LibraryPosterPaint { spread: 0.0, whole_header: preserve },
+                    SpCapsuleStyle::default(), 1.8,
+                );
+                assert_eq!(shown, card);
+            });
+            out.textures_delta.clear();
+            let calls = loader.calls.lock().unwrap();
+            let header: Vec<_> = calls.iter().filter_map(|uri| w::parse_sized(uri))
+                .filter_map(|(url, cover, ..)| (url == loader.header.as_str()).then_some(cover)).collect();
+            assert_eq!(header, header_mode.into_iter().collect::<Vec<_>>());
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            assert_eq!(shapes.iter().any(|shape| matches!(shape, Shape::Text(t)
+                if t.galley.text() == item.title)), title);
+            if phase == 2 && preserve {
+                let front = shapes.iter().find_map(|shape| match shape {
+                    Shape::Rect(rect) if rect.fill == Color32::WHITE && card.contains_rect(rect.rect)
+                        && rect.rect.width() > 250.0 => Some(rect.rect),
+                    _ => None,
+                }).expect("the real Header stays whole in the portrait");
+                assert!((front.width() - 255.0).abs() < 1.0);
+                assert!((front.height() - 255.0 * 215.0 / 460.0).abs() < 1.0);
+                assert!((798.0..=804.0).contains(&front.top()) && front.bottom() < 924.0);
+                let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+                let uv = |corner: Pos2| meshes.iter().any(|part| matches!(&part.primitive,
+                    egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == egui::TextureId::User(282)
+                        && mesh.vertices.iter().any(|v| v.color == Color32::WHITE && (v.uv - corner).length() < 0.016)));
+                assert!(uv(pos2(0.0, 0.0)) && uv(pos2(1.0, 1.0)));
+            }
+        }
+    }
+
+    #[test]
+    fn w28_library_appearance_does_not_move_recent_tiles_or_change_launch_target() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.sort_mode = LibrarySortMode::Recent;
+        let now = 1_797_739_200;
+        model.games[0].last_played_unix = Some(now - 86_400);
+        let item = &model.games[0];
+        let frame = |actual| {
+            let ctx = egui::Context::default();
+            let covers: Vec<_> = model.games.iter().map(|game| {
+                (game.app_id, FixtureArt::Missing, FixtureArt::Ready)
+            }).collect();
+            let (_art, _) = install_fixture_covers(&ctx, &covers);
+            let mut bp = BigPicture::default();
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                child.set_clip_rect(view);
+                bp.focus.current = Some(item.focus_id);
+                bp.focus.begin(&child, None, true);
+                let mut input = base_draw_input(view, &theme);
+                input.scale = 1.8;
+                input.wall_unix = Some(now);
+                input.odin_gallery_contrast = actual;
+                let (height, action) = draw_inner(&mut bp, &child, input, &model);
+                let tile = ctx.read_response(item.focus_id).expect("same registered tile").interact_rect;
+                result = Some((height, action, tile));
+            });
+            out.textures_delta.clear();
+            result.unwrap()
+        };
+        let old = frame(None);
+        let new = frame(Some(false));
+        assert_eq!(new, old);
+        assert_eq!(new.1, Some(LibraryAction::OpenGame(item.app_id)));
+        assert_eq!(model.sort_mode, LibrarySortMode::Recent);
+    }
+
+    #[test]
     fn w19_library_backplate_matches_official_neutral_gutters() {
         let screen = Rect::from_min_max(Pos2::ZERO, pos2(1920.0, 1008.0));
         let view = Rect::from_min_max(pos2(0.0, 72.0), screen.max);
@@ -3631,6 +3855,7 @@ mod tests {
             stick_scroll: 0.0,
             glyph_family: GlyphFamily::Xbox,
             reduced_motion: true,
+            odin_gallery_contrast: None,
         }
     }
 

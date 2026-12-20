@@ -566,6 +566,36 @@ pub(super) fn sp_capsule_card_with_art_spread(
     spread: f32,
     placeholder: impl FnOnce(&Painter, Rect),
 ) -> Rect {
+
+    paint_capsule_card(ui, rect, urls, hit, style, scale, spread, false, placeholder)
+}
+
+/// The ordinary Odin Home row uses a single physical-pixel edge on stable,
+/// already-loaded portrait art. The other surfaces keep the existing keyline.
+pub(super) fn sp_capsule_card_odin_idle_portrait(
+    ui: &Ui,
+    rect: Rect,
+    urls: &[&str],
+    hit: &Hit,
+    style: SpCapsuleStyle,
+    scale: f32,
+    placeholder: impl FnOnce(&Painter, Rect),
+) -> Rect {
+    paint_capsule_card(ui, rect, urls, hit, style, scale, 0.0, true, placeholder)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_capsule_card(
+    ui: &Ui,
+    rect: Rect,
+    urls: &[&str],
+    hit: &Hit,
+    style: SpCapsuleStyle,
+    scale: f32,
+    spread: f32,
+    quiet_idle_portrait: bool,
+    placeholder: impl FnOnce(&Painter, Rect),
+) -> Rect {
     if !rect_is_finite(rect) {
         return sanitize_rect(rect);
     }
@@ -617,16 +647,17 @@ pub(super) fn sp_capsule_card_with_art_spread(
         placeholder(p, shown);
     }
 
-    // 4. Subtle `1px` dark inner keyline (`rgba(6, 10, 14, 0.45)`) for bright-art edge definition.
-    p.rect_stroke(
-        shown,
-        cr,
-        Stroke::new(
-            (1.0 * s).max(1.0),
-            Color32::from_rgba_unmultiplied(6, 10, 14, 115),
-        ),
-        StrokeKind::Inside,
-    );
+    // 4. Match the lighter edge of stable Odin Home poster art without
+    // changing default/animation/placeholder edges on other calls.
+    let width = (1.0 * s).max(1.0);
+    let quiet_ppp = (quiet_idle_portrait && loaded).then(|| ui.ctx().pixels_per_point())
+        .filter(|p| p.is_finite() && *p > 0.0);
+    let edge = if let Some(ppp) = quiet_ppp {
+        Stroke::new(width.min(1.0 / ppp), Color32::from_rgba_unmultiplied(6, 10, 14, 46))
+    } else {
+        Stroke::new(width, Color32::from_rgba_unmultiplied(6, 10, 14, 115))
+    };
+    p.rect_stroke(shown, cr, edge, StrokeKind::Inside);
 
     // 5. Diagonal light sheen on focus entry (suppressed under reduced motion).
     if hit.focused && !reduced_motion && style.sheen_e.is_finite() {

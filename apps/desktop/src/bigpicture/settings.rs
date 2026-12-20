@@ -6,6 +6,8 @@
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod game_input;
 mod cloud_readout;
+mod family_readout;
+pub(crate) use family_readout::FamilyReceiptStamp;
 mod pad_details;
 mod pad_test;
 pub(super) use pad_test::input_test;
@@ -449,6 +451,7 @@ fn persist_display_color(settings: &SettingsState) {
 /// What Big Picture's settings remember while open (including cached probes).
 #[derive(Default)]
 pub struct SettingsState {
+    family_readout: family_readout::FamilyReadout,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) layout: super::screens::controller_layout::Picker,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -588,6 +591,12 @@ fn current_wake_epoch() -> u64 {
 }
 
 impl SettingsState {
+    pub(super) fn observe_family_event(
+        &mut self, state: &client::State, event: &client::Event, received: Option<FamilyReceiptStamp>,
+    ) {
+        self.family_readout.observe(state, event, received, FamilyReceiptStamp::now());
+    }
+
     pub(super) fn stop_input_test(&mut self) {
         self.input_test = None;
     }
@@ -841,10 +850,11 @@ pub(super) const FRIENDS_CHAT: usize = ACCESSIBILITY + 1;
 pub(super) const SETTINGS_HOME: usize = FRIENDS_CHAT + 1;
 pub(super) const INTERFACE: usize = SETTINGS_HOME + 1;
 pub(super) const CLOUD_READOUT: usize = INTERFACE + 1;
+pub(super) const FAMILY_READOUT: usize = CLOUD_READOUT + 1;
 
 /// These local projections are specific to the Steam-style category rail.
 fn is_new_local_steam_category(section: usize) -> bool {
-    matches!(section, FRIENDS_CHAT | SETTINGS_HOME | INTERFACE | CLOUD_READOUT)
+    matches!(section, FRIENDS_CHAT | SETTINGS_HOME | INTERFACE | CLOUD_READOUT | FAMILY_READOUT)
 }
 
 const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
@@ -1247,6 +1257,7 @@ pub(crate) fn section_to_steam_category(
         SETTINGS_HOME => C::Home,
         INTERFACE => C::Interface,
         CLOUD_READOUT => C::Cloud,
+        FAMILY_READOUT => C::Family,
         _ => C::General,
     }
 }
@@ -1702,6 +1713,7 @@ fn sections() -> Vec<(&'static str, &'static str)> {
     list.push((icons::HOUSE, bi("Home", "主页")));
     list.push((icons::MONITOR, bi("Interface", "界面")));
     list.push((icons::CLOUD_CHECK, bi("Cloud", "云")));
+    list.push((icons::USERS, bi("Family", "家庭")));
     list
 }
 
@@ -3598,6 +3610,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
         ],
         INTERFACE => local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll).into(),
         CLOUD_READOUT => cloud_readout::rows(flags.cloud),
+        FAMILY_READOUT => bp.settings.family_readout.rows(ctx, &f.app.state, FamilyReceiptStamp::now()),
         NOTIFICATIONS => {
             let [chat_popup, chat_preview] = local_chat_notification_rows(
                 flags.toast_messages, flags.hide_chat_previews,
@@ -7931,6 +7944,34 @@ fn settings_dropdown_box(rect: Rect, s: f32, cols: SettingsDropdownColumns) -> R
     )
 }
 
+fn steam_customization_intro_visible(
+    steam_launcher: bool, section: usize, themes_open: bool, key: &str,
+) -> bool {
+    steam_launcher && section == APPEARANCE && !themes_open && key == skin_dropdown::ROW_KEY
+}
+
+/// Use the reference launcher subsection spacing without presenting the
+/// reference's startup movies as an Aurora feature.
+fn paint_steam_customization_intro(
+    p: &Painter, origin: egui::Pos2, width: f32, scale: f32, title: &str, description: &str,
+) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    let label = steam_skin_settings::COLOR_SETTING_LABEL;
+    let muted = steam_skin_settings::COLOR_SETTING_SECONDARY;
+    let heading = layout_wrapped(p, title, w::font(16.0 * s), label, width, 2);
+    let note = layout_wrapped(p, description, w::font(12.0 * s), muted, width, 5);
+    let heading_y = origin.y + 7.0 * s;
+    let note_y = heading_y + heading.size().y + 11.0 * s;
+    let next_y = (note_y + note.size().y + 3.0 * s).max(origin.y + 58.0 * s);
+    let clip = Rect::from_min_max(origin, pos2(origin.x + width, next_y)).intersect(p.clip_rect());
+    if clip.is_positive() {
+        let p = p.with_clip_rect(clip);
+        p.galley(pos2(origin.x, heading_y), heading, label);
+        p.galley(pos2(origin.x, note_y), note, muted);
+    }
+    next_y
+}
+
 fn settings_compact_display_refresh(launcher_display: bool, listed_row: bool, key: &str) -> bool {
     launcher_display && listed_row && key == "disp-refresh-rate"
 }
@@ -9330,6 +9371,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     0.0
                 };
                 let slider_reserve = if slider_w > 0.0 { slider_w + 18.0 * s } else { 0.0 };
+                if steam_customization_intro_visible(steam_skin && steam_launcher, section,
+                    bp.settings.steam_theme_nav.is_open(), &key)
+                {
+                    // The original skin row remains the only item registered at
+                    // this position. The shared cursor includes the intro when scrolling.
+                    y = paint_steam_customization_intro(&q, pos2(x, y), width, control_scale,
+                        bi("Interface Appearance", "界面外观"),
+                        bi("Change Aurora's interface skin or choose a local theme.",
+                            "在这里切换界面皮肤，或选择 Aurora 的本机主题。"));
+                }
                 let skin_row = steam_skin && key == skin_dropdown::ROW_KEY && skin_dropdown_root(bp);
                 let position_row = steam_skin && key == osk_position_dropdown::ROW_KEY && osk_position_dropdown_root(bp);
                 let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
@@ -11880,7 +11931,7 @@ mod tests {
         let library = local_home_news_row(true, no_op(), false);
         assert!(matches!(home, Row::Toggle{key,on:false,enabled:true,..} if key=="lib-whats-new"));
         assert!(matches!(library, Row::Toggle{key,on:true,enabled:true,..} if key=="lib-whats-new"));
-        for section in [FRIENDS_CHAT, SETTINGS_HOME, INTERFACE, CLOUD_READOUT] {
+        for section in [FRIENDS_CHAT, SETTINGS_HOME, INTERFACE, CLOUD_READOUT, FAMILY_READOUT] {
             assert!(is_new_local_steam_category(section));
             assert!(section > ACCESSIBILITY);
         }
@@ -12307,6 +12358,81 @@ mod tests {
     }
 
     #[test]
+    fn w28_customization_intro_matches_reference_card_pitch_without_new_items() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let origin = pos2(510.0, 194.0);
+        let s = 430.0 / 240.0;
+        let title = "界面外观";
+        let note = "在这里切换界面皮肤，或选择 Aurora 的本机主题。";
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(view);
+            let cs = steam_settings_control_scale(s, true);
+            let next = paint_steam_customization_intro(&p, origin, 1357.0, cs, title, note);
+            let card_h = steam_field_height(34.0, 25.0, true, s);
+            assert!((next - 304.0).abs() < 1.5, "first card {next}");
+            assert!((next + card_h + steam_settings_card_gap(s) - 437.0).abs() < 1.5);
+        });
+        out.textures_delta.clear();
+        let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some((text.galley.job.text.as_str(), text.pos)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(texts.len(), 2, "only two text shapes; no fake action or preview");
+        assert_eq!(texts[0].0, title);
+        assert_eq!(texts[1].0, note);
+        assert!((texts[0].1.y - 207.3).abs() < 0.4 && texts[1].1.y > 255.0);
+        assert_eq!(texts[0].1.x, origin.x);
+        assert_eq!(texts[1].1.x, origin.x);
+    }
+
+    #[test]
+    fn w28_customization_intro_wraps_before_the_original_row_at_small_width() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+        let panel = Rect::from_min_max(pos2(205.0, 42.0), pos2(350.0, 274.0));
+        let title = "界面外观";
+        let note = "在这里切换界面皮肤，或选择 Aurora 的本机主题。";
+        let mut next = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(panel);
+            next = paint_steam_customization_intro(&p, panel.min, panel.width(), 1.4, title, note);
+            let outside = pos2(panel.left(), panel.bottom() + 8.0);
+            paint_steam_customization_intro(&p, outside, panel.width(), 1.4, "off screen", "off screen");
+        });
+        out.textures_delta.clear();
+        assert!(next > panel.top() + 58.0 * 1.4 && next < panel.bottom());
+        let mut seen = Vec::new();
+        for shape in &out.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                assert!(panel.contains_rect(shape.clip_rect));
+                assert!(shape.clip_rect.contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
+                if text.galley.job.text == note {
+                    assert!(text.galley.rows.len() > 1);
+                    assert!(!text.galley.elided, "the supported note fits at this width");
+                    assert!(text.pos.y + text.galley.size().y < next);
+                }
+                seen.push(text.galley.job.text.as_str());
+            }
+        }
+        assert_eq!(seen, [title, note]);
+    }
+
+    #[test]
+    fn w28_customization_intro_respects_skin_section_child_and_exact_row_key() {
+        let key = skin_dropdown::ROW_KEY;
+        assert!(steam_customization_intro_visible(true, APPEARANCE, false, key));
+        assert!(!steam_customization_intro_visible(false, APPEARANCE, false, key));
+        assert!(!steam_customization_intro_visible(true, APPEARANCE, true, key));
+        assert!(!steam_customization_intro_visible(true, SYSTEM, false, key));
+        for other in ["theme-default", "theme-reload", "osk-theme", "family-pin"] {
+            assert!(!steam_customization_intro_visible(true, APPEARANCE, false, other));
+        }
+    }
+
+    #[test]
     fn sections_constants_match_list_order() {
         let s = sections();
         assert_eq!(s[GENERAL].1, t!("General"));
@@ -12323,7 +12449,8 @@ mod tests {
         assert_eq!(s[SETTINGS_HOME].1, bi("Home", "主页"));
         assert_eq!(s[INTERFACE].1, bi("Interface", "界面"));
         assert_eq!(s[CLOUD_READOUT].1, bi("Cloud", "云"));
-        assert_eq!(s.len(), CLOUD_READOUT + 1);
+        assert_eq!(s[FAMILY_READOUT].1, bi("Family", "家庭"));
+        assert_eq!(s.len(), FAMILY_READOUT + 1);
     }
 
     #[test]
@@ -12782,6 +12909,7 @@ mod tests {
         assert_eq!(section_to_steam_category(ACCESSIBILITY), C::Accessibility);
         assert_eq!(section_to_steam_category(GAME_RECORDING), C::GameRecording);
         assert_eq!(section_to_steam_category(CLOUD_READOUT), C::Cloud);
+        assert_eq!(section_to_steam_category(FAMILY_READOUT), C::Family);
         #[cfg(target_os = "linux")]
         assert_eq!(section_to_steam_category(COMPATIBILITY), C::Compatibility);
     }

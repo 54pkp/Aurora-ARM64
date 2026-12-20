@@ -662,22 +662,9 @@ fn draw_inner(
         vec2(content_w, (44.0 * s).max(paint::MIN_HIT_TARGET_PX)),
     );
 
-    let tab_items: [SpTabItem<'_>; 4] = DetailTab::ALL.map(|tab| SpTabItem {
-        id: tab.id(),
-        label: tab.label(),
-        count: match tab {
-            DetailTab::Activity if !model.is_soundtrack && !model.friends_playing.is_empty() => {
-                Some(model.friends_playing.len())
-            }
-            DetailTab::YourStuff if !model.is_soundtrack && model.achievements_total > 0 => {
-                Some(model.achievements_unlocked)
-            }
-            _ => None,
-        },
-        unread_dot: matches!(tab, DetailTab::Activity)
-            && !model.is_soundtrack
-            && !model.activities.is_empty(),
-    });
+    let tab_items = detail_tab_items(
+        model, style.native_rail, i18n::language() == i18n::Lang::SimplifiedChinese,
+    );
 
     let compat_addon = detail_game_info_addon(model.compat_badge, model.is_soundtrack, style.native_rail);
     if let Some(idx) = detail_tab_strip(
@@ -712,6 +699,34 @@ fn draw_inner(
 
     let total_height = (panel_area.top() + panel_h - top + 36.0 * s).max(view.height());
     (total_height, action)
+}
+
+
+/// Only the small legacy presentation uses cached activity as an ornament.
+/// On the native rail a cached post or achievement is not an unread flag.
+/// The real counts still appear in the existing properties/content.
+fn detail_tab_items(
+    model: &GameDetailModel, native_rail: bool, simplified_chinese: bool,
+) -> [SpTabItem<'static>; 4] {
+    let reference = native_rail && !model.is_soundtrack;
+    DetailTab::ALL.map(|tab| SpTabItem {
+        id: tab.id(),
+        label: if reference && simplified_chinese && tab == DetailTab::Activity {
+            "活动"
+        } else {
+            tab.label()
+        },
+        count: match tab {
+            DetailTab::Activity if !reference && !model.is_soundtrack && !model.friends_playing.is_empty() => {
+                Some(model.friends_playing.len())
+            }
+            DetailTab::YourStuff if !reference && !model.is_soundtrack && model.achievements_total > 0 => {
+                Some(model.achievements_unlocked)
+            }
+            _ => None,
+        },
+        unread_dot: !reference && tab == DetailTab::Activity && !model.is_soundtrack && !model.activities.is_empty(),
+    })
 }
 
 /// Category-specific layout for the four detail tabs. First drop the optional
@@ -2309,6 +2324,65 @@ fn draw_game_info_tab(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn w28_odin_detail_tabs_hide_unverified_ornaments_and_keep_real_pointer_activation() {
+        use super::super::super::focus::Focus;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let strip = Rect::from_min_size(pos2(54.0, 696.0), vec2(1812.0, 79.2));
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.friends_playing = vec![DetailFriendPlaying { name: "Fixture".into(), in_game_now: true }];
+        model.achievements_unlocked = 1;
+        model.achievements_total = 2;
+        model.activities = vec![DetailActivityItem {
+            title: "Old activity fixture".into(), subtitle: String::new(), open_news_index: None,
+        }];
+        let tabs = detail_tab_items(&model, true, true);
+        let compact = detail_tab_items(&model, false, true);
+        assert_eq!(tabs.map(|tab| tab.id), DetailTab::ALL.map(DetailTab::id));
+        assert_eq!(tabs[0].label, "活动");
+        assert!(tabs.iter().all(|tab| tab.count.is_none() && !tab.unread_dot));
+        assert_eq!(detail_tab_items(&model, true, false)[0].label, DetailTab::Activity.label());
+        assert_eq!(compact[0].count, Some(1));
+        assert_eq!(compact[1].count, Some(1));
+        assert_eq!(model.friends_playing.len(), 1);
+        assert_eq!(inline_achievement_progress(model.achievements_unlocked, model.achievements_total), Some((1, 0.5)));
+        let badge = detail_game_info_addon(DetailCompatBadge::Verified, model.is_soundtrack, true).unwrap();
+        assert_eq!(badge.index, DetailTab::GameInfo.index());
+        let mut focus = Focus::default();
+        let frame = |focus: &mut Focus, time, events| {
+            let mut result = (None, Rect::NOTHING);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, false);
+                let style = DetailPaintStyle::for_frame(ui, 1.8, Some(false))
+                    .with_odin_rail(true, false, view, Some(false));
+                let live_addon = detail_game_info_addon(DetailCompatBadge::Verified, model.is_soundtrack, true);
+                result.0 = detail_tab_strip(ui, focus, strip, view, &tabs, 0, GlyphFamily::Keyboard, style, live_addon);
+                for tab in &tabs {
+                    let rect = ui.ctx().read_response(tab.id).expect("real tab hit").interact_rect;
+                    assert!(rect.width() >= paint::MIN_HIT_TARGET_PX && rect.height() >= paint::MIN_HIT_TARGET_PX);
+                }
+                result.1 = ui.ctx().read_response(DetailTab::YourStuff.id()).unwrap().interact_rect;
+                focus.end(&[DetailTab::Activity.id()], DetailTab::Activity.id());
+            });
+            out.textures_delta.clear();
+            result
+        };
+        let p = frame(&mut focus, 1.0, vec![]).1.center();
+        frame(&mut focus, 1.1, vec![egui::Event::PointerMoved(p)]);
+        let edge = |pressed| egui::Event::PointerButton {
+            pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(&mut focus, 1.2, vec![edge(true)]).0, None);
+        assert_eq!(frame(&mut focus, 1.3, vec![edge(false)]).0, Some(DetailTab::YourStuff.index()));
+    }
+
+
 
     #[test]
     fn w27_odin_detail_history_compacts_only_current_year_cn() {

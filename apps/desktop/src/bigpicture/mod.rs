@@ -48,6 +48,7 @@ mod screens;
 pub(crate) use screens::library_search::Query as LibraryQuery;
 pub(crate) mod search_rank;
 mod settings;
+pub(crate) use settings::FamilyReceiptStamp;
 mod shortcuts;
 pub(crate) mod steam_skin;
 pub(crate) mod steam_skin_modals;
@@ -970,6 +971,12 @@ impl BigPicture {
             return true;
         }
         false
+    }
+
+    pub(crate) fn observe_settings_family(
+        &mut self, state: &client::State, event: &client::Event, received: Option<FamilyReceiptStamp>,
+    ) {
+        self.settings.observe_family_event(state, event, received);
     }
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
