@@ -147,7 +147,29 @@ pub struct SizedLoader {
 
 static SHARED_SIZED_LOADER: OnceLock<Arc<SizedLoader>> = OnceLock::new();
 
+/// Read an already-decoded sized image without starting the pool, scheduling
+/// a decode, touching the bytes loader, or updating the cache's eviction age.
+/// The render pass must keep only its derived tiny value, not the image.
+pub(crate) fn with_existing_sized_image<T>(
+    uri: &str, read: impl FnOnce(&ColorImage) -> T,
+) -> Option<T> {
+    SHARED_SIZED_LOADER.get()?.with_ready_image(uri, read)
+}
+
 impl SizedLoader {
+    fn with_ready_image<T>(&self, uri: &str, read: impl FnOnce(&ColorImage) -> T) -> Option<T> {
+        let image = {
+            let entries = self.entries.lock().ok()?;
+            match entries.get(uri)? {
+                Entry::Ready(image, _) => Arc::clone(image),
+                _ => return None,
+            }
+        };
+        // Never hold the cache lock through a renderer callback. The borrowed
+        // image drops immediately after it; no new cache owner is retained.
+        Some(read(&image))
+    }
+
     /// Returns the process-wide shared [`SizedLoader`] worker pool and cache so
     /// secondary `egui::Context` instances (e.g. in-game layers or auxiliary
     /// windows) reuse the same decode worker threads and decoded cache.
@@ -646,6 +668,37 @@ mod tests {
         // Animations and non-HTTP URIs remain untouched.
         assert_eq!(inline_url("https://cdn.example/anim.gif", 900.0, 700.0, 1.0), "https://cdn.example/anim.gif");
         assert_eq!(inline_url("file:///tmp/x.png", 900.0, 700.0, 1.0), "file:///tmp/x.png");
+    }
+
+    #[test]
+    fn w25_ready_sized_query_does_not_queue_decode_refresh_age_or_pin_pixels() {
+        let at = Instant::now();
+        let decoded = Arc::new(ColorImage::new([2, 2], vec![egui::Color32::RED; 4]));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let map = HashMap::from([
+            ("ready".to_owned(), Entry::Ready(Arc::clone(&decoded), at)),
+            ("pending".to_owned(), Entry::Pending(Vec::new())),
+            ("failed".to_owned(), Entry::Failed("fixture".into(), at)),
+        ]);
+        let loader = SizedLoader {
+            entries: Arc::new(Mutex::new(map)), jobs: Mutex::new(tx), swept: Mutex::new(at),
+        };
+        let owners = Arc::strong_count(&decoded);
+        let first_pixel = loader.with_ready_image("ready", |image| {
+            assert!(loader.entries.try_lock().is_ok(), "callback must execute outside the map lock");
+            image.pixels[0]
+        });
+        assert_eq!(first_pixel, Some(egui::Color32::RED));
+        assert_eq!(Arc::strong_count(&decoded), owners);
+        for key in ["pending", "failed", "unknown"] {
+            assert_eq!(loader.with_ready_image::<usize>(key, |_| panic!("not already ready")), None);
+        }
+        let entries = loader.entries.lock().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(entries.get("ready"), Some(Entry::Ready(pixels, stamp)) if Arc::ptr_eq(pixels, &decoded) && *stamp == at));
+        assert!(matches!(entries.get("pending"), Some(Entry::Pending(waiters)) if waiters.is_empty()));
+        assert!(matches!(entries.get("failed"), Some(Entry::Failed(_, stamp)) if *stamp == at));
+        assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
     }
 
     #[test]

@@ -109,34 +109,84 @@ fn steam_status_card_height(text_height_px: f32, s: f32) -> f32 {
     }
 }
 
-fn draw_steam_status_card(
+fn steam_status_galley(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    width: f32,
+    lines: usize,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        font,
+        egui::Color32::PLACEHOLDER,
+        width.max(1.0),
+    );
+    job.wrap.max_rows = lines;
+    job.wrap.overflow_character = Some('…');
+    painter.layout_job(job)
+}
+
+/// Flat SteamSkin telemetry, never a switch. Keep the focus ID so a controller
+/// can scroll to the current reading; no selection consumes a device command.
+fn draw_steam_status_row(
     rows: &mut DrawerRows<'_>,
     key: &str,
-    text: &str,
-    max_rows: usize,
+    label: &str,
+    detail: &str,
+    max_detail_lines: usize,
     palette: &SteamSkinPalette,
 ) {
     let s = rows.s;
-    let max_width = (rows.span.span() - 24.0 * s).max(40.0);
-    let mut job = egui::text::LayoutJob::simple(
-        text.to_owned(),
-        w::font_medium(15.0 * s),
-        egui::Color32::PLACEHOLDER,
-        max_width,
-    );
-    job.wrap.max_rows = max_rows;
-    job.wrap.overflow_character = Some('…');
-    let galley = rows.ui.painter().layout_job(job);
-    let logical_h = steam_status_card_height(galley.size().y, s);
-    let rect = rows.next_rect(logical_h);
-    let (hit, steam_skin) = qa_tile(rows, qa_id(key), rect);
-    let fg = if steam_skin && hit.focused {
-        palette.focus_text
+    let width = rows.span.span();
+    let pad = (4.0 * s).min(width * 0.1).max(0.0);
+    let inner_width = (width - 2.0 * pad).max(1.0);
+    let p = rows.ui.painter();
+    let label_font = w::font_semibold(17.0 * s);
+    let detail_font = w::font_medium(15.0 * s);
+    let label_full = p.layout_no_wrap(label.to_owned(), label_font.clone(), egui::Color32::PLACEHOLDER);
+    let detail_full = p.layout_no_wrap(detail.to_owned(), detail_font.clone(), egui::Color32::PLACEHOLDER);
+    let inline = label_full.rows.len() == 1
+        && detail_full.rows.len() == 1
+        && label_full.size().x + detail_full.size().x + 12.0 * s <= inner_width;
+    let (label, detail) = if inline {
+        (label_full, detail_full)
     } else {
-        rows.theme.text
+        (
+            steam_status_galley(p, label, label_font, inner_width, 1),
+            steam_status_galley(p, detail, detail_font, inner_width, max_detail_lines),
+        )
     };
-    let text_y = (rect.center().y - galley.size().y * 0.5).max(rect.top() + 8.0 * s);
-    rows.ui.painter().galley(pos2(rect.left() + 12.0 * s, text_y), galley, fg);
+    let stack_gap = 3.0 * s;
+    let text_h = if inline {
+        label.size().y.max(detail.size().y)
+    } else {
+        label.size().y + stack_gap + detail.size().y
+    };
+    let rect = rows.next_rect(steam_status_card_height(text_h, s));
+    // QAM flat fields share a divider; don't advance by the legacy card gap.
+    rows.y = rect.bottom();
+    let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, qa_id(key), rect, clip, rows.place);
+    let visible = rect.intersect(rows.clip).intersect(rows.ui.clip_rect());
+    if !visible.is_positive() {
+        return;
+    }
+    let p = rows.ui.painter().with_clip_rect(visible);
+    super::super::steam_skin_panels::paint_qam_field_surface(&p, rect, hit.focused, s);
+    let detail_fg = if hit.focused { palette.text_primary } else { palette.text_secondary };
+    let left = rect.left() + pad;
+    let (label_pos, detail_pos) = if inline {
+        (
+            pos2(left, rect.center().y - label.size().y * 0.5),
+            pos2(rect.right() - pad - detail.size().x, rect.center().y - detail.size().y * 0.5),
+        )
+    } else {
+        let top = rect.center().y - text_h * 0.5;
+        (pos2(left, top), pos2(left, top + label.size().y + stack_gap))
+    };
+    p.galley(label_pos, label, palette.text_primary);
+    p.galley(detail_pos, detail, detail_fg);
 }
 
 // Quick Settings leads with the two real level controls when Steam does.
@@ -372,13 +422,14 @@ impl Panel {
         qa_caption(rows, t!("System"));
         // Read-only focus targets let the D-pad reveal each status even on
         // the game layer where no wheel or right-stick event is available.
-        for (key, text) in [
-            ("system-battery", format!("{} · {}", t!("Battery"), sys.battery_detail())),
-            ("system-wifi", format!("{} · {}", t!("Wi-Fi"), sys.wifi_detail())),
+        for (key, label, detail) in [
+            ("system-battery", t!("Battery"), sys.battery_detail()),
+            ("system-wifi", t!("Wi-Fi"), sys.wifi_detail()),
         ] {
             if is_steam_skin {
-                draw_steam_status_card(rows, key, &text, 3, &palette);
+                draw_steam_status_row(rows, key, label, &detail, 3, &palette);
             } else {
+                let text = format!("{label} · {detail}");
                 let rect = rows.next_rect(84.0);
                 let (hit, steam_skin) = qa_tile(rows, qa_id(key), rect);
                 let s = rows.s;
@@ -408,10 +459,10 @@ impl Panel {
                 ctx.request_repaint();
             }
         } else {
-            let text = format!("{} · {bt_detail}", t!("Bluetooth"));
             if is_steam_skin {
-                draw_steam_status_card(rows, "system-bluetooth", &text, 2, &palette);
+                draw_steam_status_row(rows, "system-bluetooth", t!("Bluetooth"), &bt_detail, 2, &palette);
             } else {
+                let text = format!("{} · {bt_detail}", t!("Bluetooth"));
                 let rect = rows.next_rect(64.0);
                 let (hit, steam_skin) = qa_tile(rows, qa_id("system-bluetooth"), rect);
                 let s = rows.s;
@@ -1008,6 +1059,100 @@ mod tests {
             radio_error_note(RadioError::SshSessionActive),
             Some(t!("Airplane mode blocked while SSH is active."))
         );
+    }
+
+    fn w25_label_shapes<'a>(
+        out: &'a egui::FullOutput,
+        text: &str,
+    ) -> Option<(&'a egui::epaint::TextShape, egui::Rect)> {
+        out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(g) if g.galley.text() == text => Some((g, shape.clip_rect)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn w25_qam_status_rows_are_flat_and_keep_real_level_and_connection_readbacks() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        let span = egui::Rangef::new(1380.0, 1890.0);
+        let theme = ui::Theme::daylight();
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let mut focus = super::super::super::focus::Focus::default();
+        let mut y = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: screen, span,
+                y: 565.0, s: 1.495, active: true,
+                place: super::super::super::focus::Place::Page, open_style: true,
+            };
+            draw_steam_status_row(&mut rows, "system-battery", "Battery", "100% · Fully charged · 34.0 °C", 3, &palette);
+            draw_steam_status_row(&mut rows, "system-wifi", "Wi-Fi", "Connected · Example (81%)", 3, &palette);
+            y = rows.y;
+        });
+        out.textures_delta.clear();
+        assert!(focus.exists(qa_id("system-battery")) && focus.exists(qa_id("system-wifi")));
+        assert!((y - (565.0 + 96.0 * 1.495)).abs() < 0.04);
+        assert!(!out.shapes.iter().any(|d| matches!(&d.shape,
+            egui::Shape::Rect(r) if r.fill == palette.value_pill_bg)));
+        let rule_count = out.shapes.iter().filter(|d| matches!(&d.shape,
+            egui::Shape::LineSegment { points, stroke } if
+                (points[1].x - points[0].x - span.span()).abs() < 0.02
+                && stroke.color == super::super::super::steam_skin::SpPalette::FIELD_SEPARATOR)).count();
+        assert_eq!(rule_count, 2);
+        for (label, detail) in [
+            ("Battery", "100% · Fully charged · 34.0 °C"),
+            ("Wi-Fi", "Connected · Example (81%)"),
+        ] {
+            let (title, clip) = w25_label_shapes(&out, label).expect("real localized control label");
+            let (value, detail_clip) = w25_label_shapes(&out, detail).expect("real readback, no emulated toggle");
+            let a = egui::Rect::from_min_size(title.pos, title.galley.size());
+            let b = egui::Rect::from_min_size(value.pos, value.galley.size());
+            assert!(!title.galley.elided && !value.galley.elided);
+            assert!((a.center().y - b.center().y).abs() < 0.01 && a.right() + 12.0 < b.left());
+            assert!(clip.contains_rect(a) && detail_clip.contains_rect(b));
+            assert_eq!(value.fallback_color, palette.text_secondary);
+        }
+    }
+
+    #[test]
+    fn w25_qam_status_stacks_on_narrow_panes_and_focus_does_not_activate_the_next_item() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(550.0, 410.0));
+        let span = egui::Rangef::new(312.0, 525.0);
+        let theme = ui::Theme::daylight();
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let page = super::super::super::focus::Place::Page;
+        let key = qa_id("system-wifi");
+        let mut focus = super::super::super::focus::Focus::default();
+        let detail = "Connected · A very long but genuine wireless network 99%";
+        let mut rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.current = Some(key);
+            focus.begin(ui, None, true);
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: screen, span,
+                y: 60.0, s: 1.25, active: true, place: page, open_style: true,
+            };
+            draw_steam_status_row(&mut rows, "system-wifi", "Wi-Fi", detail, 3, &palette);
+            rect = rows.focus.focused().expect("read-only row must still scroll into view").0;
+            let next = rows.next_rect(48.0);
+            assert!(!rows.focus.item(ui, qa_id("following-live-switch"), next, screen, page).activated);
+        });
+        out.textures_delta.clear();
+        let (title, _) = w25_label_shapes(&out, "Wi-Fi").expect("title");
+        let (value, clip) = w25_label_shapes(&out, detail).expect("full wrapped detail");
+        assert!(rect.height() > 60.0);
+        assert!((2..=3).contains(&value.galley.rows.len()) && !value.galley.elided);
+        assert_eq!(title.pos.x, value.pos.x);
+        assert!(title.pos.y + title.galley.size().y < value.pos.y);
+        assert!(clip.contains_rect(egui::Rect::from_min_size(value.pos, value.galley.size())));
+        assert!(out.shapes.iter().any(|d| matches!(&d.shape, egui::Shape::Rect(r) if
+            r.rect == rect && r.fill == super::super::super::steam_skin::SpPalette::GREYNEUTRAL_8)));
+        assert_eq!(value.fallback_color, palette.text_primary);
     }
 
     #[test]

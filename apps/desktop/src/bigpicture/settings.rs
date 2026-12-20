@@ -7935,6 +7935,7 @@ fn settings_dropdown_box(rect: Rect, s: f32, cols: SettingsDropdownColumns) -> R
 struct SettingsDropdownLayout {
     columns: SettingsDropdownColumns,
     paint_scale: f32,
+    theme_swatch_left: Option<f32>,
 }
 
 fn settings_dropdown_layout(width: f32, s: f32, preferred_width: f32) -> SettingsDropdownLayout {
@@ -7948,7 +7949,72 @@ fn settings_dropdown_layout(width: f32, s: f32, preferred_width: f32) -> Setting
     SettingsDropdownLayout {
         columns: settings_dropdown_columns(width, paint_scale, preferred_width),
         paint_scale,
+        theme_swatch_left: None,
     }
+}
+
+/// The official Keyboard theme row reserves a square and separate small
+/// gutter. Keep that space only when the longest real local theme label fits.
+fn settings_keyboard_theme_layout(
+    mut layout: SettingsDropdownLayout, longest_label: f32, launcher_theme_row: bool,
+) -> SettingsDropdownLayout {
+    if !launcher_theme_row || !longest_label.is_finite() {
+        return layout;
+    }
+    let s = layout.paint_scale;
+    let side = steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * s;
+    let gap = 10.0 * s;
+    let cols = &mut layout.columns;
+    let old_width = cols.selector_right - cols.selector_left;
+    // The same selector painter reserves 2×16px side padding, a 12px
+    // chevron, and 8px between ink and chevron.
+    let value_room = old_width - side - gap - 52.0 * s;
+    if value_room >= longest_label.max(86.0 * s) {
+        layout.theme_swatch_left = Some(cols.selector_right - side);
+        cols.selector_right -= side + gap;
+    }
+    layout
+}
+
+fn settings_keyboard_theme_swatch_rect(row: Rect, layout: SettingsDropdownLayout) -> Option<Rect> {
+    let left = layout.theme_swatch_left?;
+    let side = steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * layout.paint_scale;
+    let height = side.min(row.height());
+    Some(Rect::from_min_size(
+        pos2(row.left() + left, row.center().y - height * 0.5), vec2(side, height),
+    ))
+}
+
+/// A paint-only sample of the current keyboard colors. It is part of the
+/// theme row, not another focus target, preview action, or external purchase.
+fn paint_settings_keyboard_theme_swatch(
+    p: &Painter, rect: Rect, colors: super::steam_skin_osk::OskSkinColors, scale: f32,
+) {
+    if !rect.is_positive() {
+        return;
+    }
+    let p = p.with_clip_rect(rect);
+    let s = primitives::sanitize_scale(scale);
+    p.rect_filled(rect, paint::radius(2.0 * s), steam_skin_settings::COLOR_SETTING_SELECTOR);
+    let board = rect.shrink2(vec2(rect.width() * 0.08, rect.height() * 0.18));
+    p.rect_filled(board, paint::radius(2.0 * s), colors.shell_bg);
+    let key = |x0, y0, x1, y1, color| {
+        let xy = |x, y| board.min + board.size() * vec2(x, y);
+        let key = Rect::from_min_max(xy(x0, y0), xy(x1, y1));
+        let r = paint::radius(0.65 * s);
+        p.rect_filled(key, r, color);
+        p.rect_stroke(key, r, egui::Stroke::new((0.5 * s).min(key.height() * 0.18), colors.border_subtle),
+            egui::StrokeKind::Inside);
+    };
+    for y in [0.16, 0.41] {
+        for i in 0..5 {
+            let x = 0.085 + 0.17 * i as f32;
+            key(x, y, x + 0.13, y + 0.18, colors.key_idle);
+        }
+    }
+    key(0.085, 0.67, 0.215, 0.85, colors.key_modifier);
+    key(0.255, 0.67, 0.725, 0.85, colors.key_idle);
+    key(0.765, 0.67, 0.895, 0.85, colors.key_accent);
 }
 
 fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: &str, focused: bool, s: f32) {
@@ -9219,6 +9285,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
                 let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
                 let dropdown = skin_row || position_row || theme_row || listed_row;
+                let launcher_theme_row = theme_row && steam_launcher;
+                let label = if launcher_theme_row {
+                    bi("Current Keyboard Theme", "当前键盘主题").to_owned()
+                } else {
+                    label
+                };
                 let dropdown_layout = dropdown.then(|| {
                     let ink = if settings_dropdown_uses_compact_column(&key) {
                         let measure = |v: &str| paint::text_width(&q, v, w::font(16.0 * s));
@@ -9239,7 +9311,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     } else {
                         0.0
                     };
-                    settings_dropdown_layout(width, s, settings_dropdown_preferred_width(&key, ink, s))
+                    let layout = settings_dropdown_layout(width, s, settings_dropdown_preferred_width(&key, ink, s));
+                    if !launcher_theme_row {
+                        return layout;
+                    }
+                    let font = w::font(16.0 * layout.paint_scale);
+                    let lang = i18n::language();
+                    let longest = OskThemePreset::ALL.iter().map(|preset| {
+                        paint::text_width(&q, preset.display_name(lang), font.clone())
+                    }).fold(0.0, f32::max);
+                    settings_keyboard_theme_layout(layout, longest, launcher_theme_row)
                 });
                 let room = if let Some(layout) = dropdown_layout {
                     layout.columns.label_right - layout.columns.label_left
@@ -9281,6 +9362,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     let cols = layout.columns;
                     paint_settings_dropdown_box(&q, settings_dropdown_box(shown, layout.paint_scale, cols),
                         &value, hit.focused, layout.paint_scale);
+                    if let Some(preview) = settings_keyboard_theme_swatch_rect(shown, layout) {
+                        let colors = super::steam_skin_osk::OskSkinColors::for_preset(bp.settings.osk_prefs.theme);
+                        paint_settings_keyboard_theme_swatch(&q, preview, colors, layout.paint_scale);
+                    }
                     let x = shown.left() + cols.label_left;
                     let label_rect = Rect::from_min_max(
                         pos2(x, shown.top()),
@@ -11972,6 +12057,69 @@ mod tests {
         assert!(launcher.list.height() >= 0.76 * tiny.height() - 0.01);
         assert!(launcher.list.height() <= tiny.height());
         assert_eq!(steam_settings_heading_geometry(launcher, 4.0, true).1, 4.0);
+    }
+
+    #[test]
+    fn w25_keyboard_theme_keeps_label_and_selector_left_and_reserves_matching_swatch() {
+        let s = 430.0 / 240.0;
+        let row = Rect::from_min_size(pos2(510.0, 194.0), vec2(1357.0, 121.0));
+        let standard = settings_dropdown_layout(row.width(), s, steam_skin_settings::SETTINGS_SELECTOR_WIDTH);
+        let layout = settings_keyboard_theme_layout(standard, 242.0, true);
+        let old_box = settings_dropdown_box(row, standard.paint_scale, standard.columns);
+        let new_box = settings_dropdown_box(row, layout.paint_scale, layout.columns);
+        let preview = settings_keyboard_theme_swatch_rect(row, layout).unwrap();
+        assert_eq!(old_box.left(), new_box.left());
+        assert_eq!(layout.columns.label_right, standard.columns.label_right);
+        assert!((new_box.width() - 380.0).abs() < 0.4);
+        assert!((new_box.right() - 1749.0).abs() < 0.5);
+        assert!((preview.left() - 1768.0).abs() < 0.5);
+        assert!((preview.width() - 76.0).abs() < 0.3);
+        assert_eq!(preview.top(), new_box.top());
+        assert!(new_box.right() < preview.left() && row.contains_rect(preview));
+    }
+
+    #[test]
+    fn w25_keyboard_theme_swatch_uses_real_preset_colors_and_respects_clip() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let rect = Rect::from_min_size(pos2(1768.0, 217.0), vec2(76.0, 76.0));
+        let clip = rect.translate(vec2(0.0, 3.0)).intersect(rect);
+        let mut backgrounds = Vec::new();
+        for preset in OskThemePreset::ALL {
+            let colors = super::super::steam_skin_osk::OskSkinColors::for_preset(preset);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_settings_keyboard_theme_swatch(&ui.painter().with_clip_rect(clip), rect, colors, 1.9);
+            });
+            out.textures_delta.clear();
+            let shapes = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) => {
+                    assert_eq!(s.clip_rect, clip);
+                    assert!(rect.contains_rect(r.rect));
+                    Some(r)
+                }
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert!(shapes.iter().any(|r| r.fill == colors.shell_bg && r.rect != rect));
+            assert!(shapes.iter().any(|r| r.fill == colors.key_idle));
+            assert!(shapes.iter().any(|r| r.fill == colors.key_accent));
+            assert!(!backgrounds.contains(&colors.shell_bg));
+            backgrounds.push(colors.shell_bg);
+        }
+    }
+
+    #[test]
+    fn w25_keyboard_theme_does_not_sacrifice_long_labels_or_other_selectors() {
+        let s = 1.9;
+        let roomy = settings_dropdown_layout(1357.0, s / 1.06, steam_skin_settings::SETTINGS_SELECTOR_WIDTH);
+        let small = settings_dropdown_layout(360.0, s / 1.06, steam_skin_settings::SETTINGS_SELECTOR_WIDTH);
+        for (base, label, show_theme) in [
+            (roomy, 260.0, false), (small, 100.0, true), (roomy, 310.0, true), (roomy, f32::NAN, true),
+        ] {
+            let next = settings_keyboard_theme_layout(base, label, show_theme);
+            assert!(next.theme_swatch_left.is_none());
+            assert_eq!(next.columns.selector_right, base.columns.selector_right);
+            assert_eq!(next.columns.label_left, base.columns.label_left);
+        }
     }
 
     #[test]

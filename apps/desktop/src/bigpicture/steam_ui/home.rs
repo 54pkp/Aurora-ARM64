@@ -838,6 +838,35 @@ fn draw_inner(
     draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action)
 }
 
+/// Local geometry for the quiet Odin Home friends badge. Draw silhouettes
+/// in the existing icon slot so count width and navigation stay unchanged.
+fn paint_odin_home_friend_silhouettes(p: &Painter, slot: Rect, color: Color32) {
+    let at = |x, y| pos2(
+        slot.left() + x * slot.width(),
+        slot.top() + y * slot.height(),
+    );
+    let person = |center: f32, head_y: f32, shoulder: f32, hem: f32, half: f32| {
+        p.circle_filled(at(center, head_y), 0.141 * slot.width(), color);
+        let outline = vec![
+            at(center - half, hem),
+            at(center - half, shoulder + 0.22),
+            at(center - 0.91 * half, shoulder + 0.13),
+            at(center - 0.64 * half, shoulder + 0.052),
+            at(center - 0.29 * half, shoulder + 0.009),
+            at(center, shoulder),
+            at(center + 0.29 * half, shoulder + 0.009),
+            at(center + 0.64 * half, shoulder + 0.052),
+            at(center + 0.91 * half, shoulder + 0.13),
+            at(center + half, shoulder + 0.22),
+            at(center + half, hem),
+        ];
+        p.add(egui::Shape::convex_polygon(outline, color, Stroke::NONE));
+    };
+    // The shorter figure sits slightly above and to the right.
+    person(0.765, 0.221, 0.459, 0.839, 0.209);
+    person(0.263, 0.270, 0.527, 0.900, 0.238);
+}
+
 // Odin's normal populated Home has a quiet three-item legend. Stick to the
 // existing tab IDs, focus host and actions; the lower footer still advertises
 // shoulder switching when it applies.
@@ -851,6 +880,7 @@ fn draw_odin_home_tab_row(
     active: usize,
     family: GlyphFamily,
     scale: f32,
+    resting_badge: bool,
 ) -> Option<usize> {
     if !primitives::rect_is_finite(row) || tabs.is_empty() {
         return None;
@@ -934,14 +964,24 @@ fn draw_odin_home_tab_row(
             let badge = Rect::from_min_size(
                 pos2(right + addon_gap, cy - badge_h * 0.5), vec2(run.badge_w, badge_h),
             );
-            let badge_ink = Color32::from_rgb(183, 208, 190);
+            let reference = resting_badge && !hit.focused;
+            // Match the official idle icon's neutral ink. The real numeric
+            // count stays a little lighter for 4.62:1 contrast on the pill.
+            let badge_ink = if reference {
+                Color32::from_rgb(187, 190, 193)
+            } else {
+                Color32::from_rgb(183, 208, 190)
+            };
             p.rect_filled(
                 badge, primitives::corner_radius(badge_h * 0.5), Color32::from_rgb(30, 86, 50),
             );
-            p.text(
-                pos2(badge.left() + badge_pad + 0.5 * badge_icon_w, cy),
-                Align2::CENTER_CENTER, icons::USERS, w::font(18.0 * s), badge_ink,
-            );
+            let icon_center = pos2(badge.left() + badge_pad + 0.5 * badge_icon_w, cy);
+            if reference {
+                let icon = Rect::from_center_size(icon_center, vec2(badge_icon_w, badge_icon_w));
+                paint_odin_home_friend_silhouettes(p, icon, Color32::from_rgb(169, 171, 174));
+            } else {
+                p.text(icon_center, Align2::CENTER_CENTER, icons::USERS, w::font(18.0 * s), badge_ink);
+            }
             let count_x = badge.left() + badge_pad + badge_icon_w + badge_gap;
             let count_pos =
                 Align2::LEFT_CENTER.anchor_size(pos2(count_x, cy), count.size()).min;
@@ -983,10 +1023,14 @@ fn draw_lower_tabs(
     });
 
     let odin_tabs = input.odin_recents && model.installed_ready && !model.carousel.is_empty();
+    // Same first-screen, enabled state as the Odin resting carousel. Keep
+    // the old legend art on scroll, UI coverage and non-reference states.
+    let resting_badge =
+        ui.is_enabled() && !show_recents_heading(odin_tabs, model.installed_ready, view.top() - top);
     let activated = if odin_tabs {
         draw_odin_home_tab_row(
             ui, &mut bp.focus, tab_bar_rect, clip, &tab_items, model.active_tab.index(),
-            input.glyph_family, s,
+            input.glyph_family, s, resting_badge,
         )
     } else {
         primitives::sp_tab_bar(
@@ -3038,7 +3082,7 @@ mod tests {
             |ui| {
                 focus.begin(ui, None, false);
                 assert_eq!(draw_odin_home_tab_row(
-                    ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5,
+                    ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5, false,
                 ), None);
             },
         );
@@ -3078,7 +3122,7 @@ mod tests {
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
                 focus.begin(ui, None, false);
-                draw_odin_home_tab_row(ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5);
+                draw_odin_home_tab_row(ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5, true);
             },
         );
         out.textures_delta.clear();
@@ -3097,6 +3141,149 @@ mod tests {
         assert!(!odin_recents_enabled(high_dpi, f32::NAN, true, true, false, || false));
         assert!(!odin_recents_enabled(high_dpi, 2.0, true, true, true, || false));
         assert!(!odin_recents_enabled(high_dpi, 2.0, false, true, false, || false));
+    }
+
+#[test]
+    fn w25_resting_friend_badge_paints_filled_people_preserving_count_and_hit_geometry() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let row = Rect::from_min_size(pos2(450.0, 918.0), vec2(1020.0, 66.0));
+        let tabs = [
+            SpTabItem { id: HomeTab::WhatsNew.id(), label: "News", count: None, unread_dot: true },
+            SpTabItem { id: HomeTab::Friends.id(), label: "Friends", count: Some(1_240), unread_dot: false },
+            SpTabItem { id: HomeTab::Recommended.id(), label: "Recommended", count: None, unread_dot: false },
+        ];
+        let render = |resting, focused| {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                |ui| {
+                    if focused {
+                        focus.current = Some(HomeTab::Friends.id());
+                    }
+                    focus.begin(ui, None, focused);
+                    assert_eq!(
+                        draw_odin_home_tab_row(
+                            ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5, resting,
+                        ),
+                        focused.then_some(HomeTab::Friends.index()),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let hits: [Rect; 3] = std::array::from_fn(|i| {
+                ctx.read_response(tabs[i].id).expect("real tab").rect
+            });
+            (hits, out.shapes)
+        };
+        let (legacy_hits, legacy) = render(false, false);
+        let (resting_hits, resting) = render(true, false);
+        let (focused_hits, focused) = render(true, true);
+        assert_eq!(resting_hits, legacy_hits);
+        assert_eq!(resting_hits, focused_hits);
+        for hit in resting_hits {
+            assert!(row.contains_rect(hit) && hit.height() >= 44.0 && hit.width() >= 44.0);
+        }
+        let day = Color32::from_rgb(169, 171, 174);
+        let pill = Color32::from_rgb(30, 86, 50);
+        let visible_count = Color32::from_rgb(187, 190, 193);
+        for (shapes, has_figures) in [(&legacy, false), (&resting, true), (&focused, false)] {
+            let shapes = flatten_clipped_shapes(shapes);
+            let circle_heads: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+                Shape::Circle(c) if c.fill == day => Some(c),
+                _ => None,
+            }).collect();
+            let bodies: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+                Shape::Path(p) if p.fill == day => Some(p),
+                _ => None,
+            }).collect();
+            let capsule = shapes.iter().find_map(|shape| match shape {
+                Shape::Rect(r) if r.fill == pill => Some(r.rect),
+                _ => None,
+            }).expect("positive friend count badge");
+            let digits = shapes.iter().find_map(|shape| match shape {
+                Shape::Text(t) if t.galley.job.text == "1240" => Some(t),
+                _ => None,
+            }).expect("actual four-digit number");
+            let outline = shapes.iter().any(|shape| {
+                matches!(shape, Shape::Text(t) if t.galley.job.text == icons::USERS)
+            });
+            assert_eq!((circle_heads.len(), bodies.len(), outline),
+                if has_figures { (2, 2, false) } else { (0, 0, true) });
+            if has_figures {
+                assert_eq!(digits.fallback_color, visible_count);
+                let luminance = |c: Color32| {
+                    let linear = |d| {
+                        let d = f32::from(d) / 255.0;
+                        if d <= 0.04045 { d / 12.92 } else { ((d + 0.055) / 1.055).powf(2.4) }
+                    };
+                    0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+                };
+                assert!((luminance(visible_count) + 0.05) / (luminance(pill) + 0.05) >= 4.5);
+                let ink = circle_heads.iter().fold(Rect::NOTHING, |bounds, c| {
+                    bounds.union(Rect::from_center_size(c.center, vec2(c.radius, c.radius) * 2.0))
+                });
+                let ink = bodies.iter().flat_map(|p| &p.points).fold(ink, |bounds, &v| {
+                    bounds.union(Rect::from_min_max(v, v))
+                });
+                assert!(capsule.contains_rect(ink));
+                assert!((25.0..=27.1).contains(&ink.width()) && (21.0..=23.0).contains(&ink.height()), "{ink:?}");
+                assert!(ink.right() < digits.pos.x);
+            }
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Circle(c) if
+                c.fill == Color32::from_rgb(23, 125, 198))));
+        }
+    }
+
+    #[test]
+    fn w25_real_home_limits_badge_style_to_first_screen_keeps_real_count_and_shoulder_action() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let icon_ink = Color32::from_rgb(169, 171, 174);
+        for (odin, scroll, enabled, ready, populated, count, expect_figure) in [
+            (true, 0.0, true, true, true, 32, true),
+            (true, 48.0, true, true, true, 32, false),
+            (true, 0.0, false, true, true, 32, false),
+            (false, 0.0, true, true, true, 32, false),
+            (true, 0.0, true, false, true, 32, false),
+            (true, 0.0, true, true, false, 32, false),
+            (true, 0.0, true, true, true, 0, false),
+        ] {
+            let mut model = sample_home_model(HomeTab::WhatsNew);
+            model.installed_ready = ready;
+            model.online_friends_count = count;
+            if !populated {
+                model.carousel.clear();
+            }
+            let mut bp = BigPicture::default();
+            let ctx = egui::Context::default();
+            let mut action = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    if !enabled {
+                        ui.disable();
+                    }
+                    bp.focus.current = model.carousel.first().map(|c| c.focus_id);
+                    bp.focus.begin(ui, None, false);
+                    (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                        view, top: view.top() - scroll, scale: 1.5, now: 1.0,
+                        lb: false, rb: true, start: false,
+                        glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: odin,
+                    }, &model);
+                },
+            );
+            out.textures_delta.clear();
+            if enabled {
+                assert_eq!(action, Some(HomeAction::SelectTab(HomeTab::Friends)));
+            }
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let glyph = shapes.iter().filter(|s| matches!(s, Shape::Circle(c) if c.fill == icon_ink)).count();
+            assert_eq!(glyph, if expect_figure { 2 } else { 0 },
+                "odin={odin}, scroll={scroll}, enabled={enabled}, ready={ready}, populated={populated}, count={count}");
+            assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == "32")), count > 0);
+        }
     }
 
     #[test]

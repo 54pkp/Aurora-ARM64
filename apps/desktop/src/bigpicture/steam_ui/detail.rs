@@ -572,9 +572,8 @@ fn draw_inner(
     let hero_ui = detail_hero_ui(ui, view, layout.hero_rect, header_h);
     let behind_gear = !model.is_soundtrack
         && bp.game_gear_menu.as_ref().is_some_and(|gear| gear.app_id == model.app_id);
-    if let Some(soft_hero) = paint_hero_banner(&hero_ui, &layout, model, input.logo_anchor, behind_gear, clip, style) {
-        paint_detail_art_underlay(ui.painter(), layout.hero_rect, clip, soft_hero, style);
-    }
+    let body = paint_hero_banner(&hero_ui, &layout, model, input.logo_anchor, behind_gear, clip, style);
+    paint_detail_body_material(ui.painter(), layout.hero_rect, clip, body, style);
 
     // 3. One action row: primary CTA, optional Stop, metadata and two icon squares.
     let play_id = detail_play_id(model.app_id);
@@ -1244,14 +1243,23 @@ fn detail_logo_slot(
     (Rect::from_min_size(pos2(x, y), size), alignment)
 }
 
+const DETAIL_BODY_WASH_COLUMNS: usize = 6;
+type DetailWash = [Color32; DETAIL_BODY_WASH_COLUMNS];
+
+#[derive(Default)]
+struct DetailBodyMaterial {
+    texture: Option<egui::load::SizedTexture>,
+    wash: Option<DetailWash>,
+}
+
 fn paint_hero_banner(
     ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailModel,
     logo_anchor: Option<LibraryLogoAnchor>, behind_gear: bool, page_clip: Rect, style: DetailPaintStyle,
-) -> Option<egui::load::SizedTexture> {
+) -> DetailBodyMaterial {
     let DetailPaintStyle { scale: s, high_contrast, .. } = style;
     let hero_rect = layout.hero_rect;
     if !primitives::rect_is_finite(hero_rect) {
-        return None;
+        return DetailBodyMaterial::default();
     }
 
     let hero_url = crate::builtin::library::game_art_hero(model.app_id);
@@ -1270,8 +1278,7 @@ fn paint_hero_banner(
     let body_visible = detail_ambient_band(hero_rect, style).intersect(page_clip).is_positive();
     let wants_underlay = !model.is_soundtrack && !high_contrast && (hero_visible || body_visible);
     // The detail page and its Gear overlay share one bounded async variant of
-    // the artwork that actually drew. Pending or unavailable variants keep
-    // the previous dark fade, rather than showing a blank color under Play.
+    // the artwork that actually drew. Use the real soft texture when ready.
     let soft_hero = (wants_underlay || (behind_gear && hero_visible))
         .then(|| backdrop.and_then(|url| detail_soft_art_texture(ui, hero_rect, url, false)))
         .flatten();
@@ -1297,6 +1304,19 @@ fn paint_hero_banner(
     );
 
     let underlay = if wants_underlay { soft_hero } else { None };
+    let wash = if style.native_ambient && body_visible && !behind_gear && !high_contrast {
+        if !hero_ready {
+            // A previously drawn page/artwork cannot color a pending or missing Hero.
+            ui.ctx().data_mut(|data| data.remove::<DetailWashCache>(detail_wash_cache_id()));
+            None
+        } else if underlay.is_none() {
+            ready_detail_wash(ui, model.app_id, hero_rect, &hero_url)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // Protect the real art/body seam as soon as sharp Hero art is ready.
     // The optional ambient decode may be slow, unsupported, or local-only.
     // Neither it nor a cropped fallback header determines sharp Hero opacity.
@@ -1314,7 +1334,7 @@ fn paint_hero_banner(
     if !blurred_logo && !w::paint_contain(ui, slot, &logo_url, align) && !model.name.is_empty() {
         paint_hero_title(ui.painter(), layout.logo_rect, &model.name, s);
     }
-    underlay
+    DetailBodyMaterial { texture: underlay, wash }
 }
 
 /// The native reference retains the scenery down to the artwork/body seam.
@@ -1329,18 +1349,138 @@ fn detail_hero_edge_shade(hero: Rect, native_edge: bool) -> (Rect, Color32) {
 }
 
 fn detail_hero_cover_uv(art: egui::load::SizedTexture, rect: Rect) -> Option<Rect> {
-    if !primitives::rect_is_finite(rect) || !art.size.x.is_finite() || !art.size.y.is_finite()
-        || art.size.x <= 0.0 || art.size.y <= 0.0 {
+    detail_cover_uv(art.size, rect)
+}
+
+fn detail_cover_uv(image: egui::Vec2, rect: Rect) -> Option<Rect> {
+    if !primitives::rect_is_finite(rect) || !image.x.is_finite() || !image.y.is_finite()
+        || image.x <= 0.0 || image.y <= 0.0
+    {
         return None;
     }
-    let fit = rect.size() / art.size;
-    let uv = rect.size() / (art.size * fit.x.max(fit.y));
+    let fit = rect.size() / image;
+    let uv = rect.size() / (image * fit.x.max(fit.y));
     Some(Rect::from_center_size(pos2(0.5, 0.5), uv))
 }
 
 fn detail_ambient_band(hero: Rect, style: DetailPaintStyle) -> Rect {
     let height = if style.native_ambient { 330.0 } else { 222.0 };
     Rect::from_min_size(pos2(hero.left(), hero.bottom()), vec2(hero.width(), height * style.scale))
+}
+
+#[derive(Clone)]
+struct DetailWashCache {
+    app: AppId,
+    uri: String,
+    aspect_bucket: u32,
+    wash: DetailWash,
+}
+
+fn detail_wash_cache_id() -> Id {
+    Id::unique("sp-detail-current-body-wash")
+}
+
+/// One viewport-local value. The URI must be exactly the sized source used
+/// for the sharp Hero; never start a new decode when CPU pixels are gone.
+fn ready_detail_wash(ui: &Ui, app: AppId, hero: Rect, hero_url: &str) -> Option<DetailWash> {
+    let uri = w::sized_url(hero_url, hero.size() * ui.ctx().pixels_per_point(), true);
+    if uri == hero_url { return None; }
+    detail_cached_wash(ui.ctx(), app, hero, &uri, || {
+        crate::sized_images::with_existing_sized_image(&uri, |image| detail_sample_wash(image, hero)).flatten()
+    })
+}
+
+fn detail_cached_wash(
+    ctx: &egui::Context, app: AppId, hero: Rect, uri: &str, sample: impl FnOnce() -> Option<DetailWash>,
+) -> Option<DetailWash> {
+    if !primitives::rect_is_finite(hero) { return None; }
+    let aspect = hero.width() / hero.height();
+    if !aspect.is_finite() || aspect <= 0.0 { return None; }
+    let aspect_bucket = (aspect * 4096.0).round() as u32;
+    let slot = detail_wash_cache_id();
+    if let Some(wash) = ctx.data_mut(|data| {
+        let old = data.get_temp::<DetailWashCache>(slot)?;
+        if old.app == app && old.uri == uri && old.aspect_bucket == aspect_bucket {
+            Some(old.wash)
+        } else {
+            data.remove::<DetailWashCache>(slot);
+            None
+        }
+    }) { return Some(wash); }
+    let wash = sample()?;
+    ctx.data_mut(|data| data.insert_temp(slot, DetailWashCache { app, uri: uri.to_owned(), aspect_bucket, wash }));
+    Some(wash)
+}
+
+/// Six overlapping means across the lower visible crop. Sample a bounded
+/// grid (<=288 pixels total) of the existing raster, not a picture or copied
+/// capture. Transparent placeholders do not contribute a false color.
+fn detail_sample_wash(image: &egui::ColorImage, hero: Rect) -> Option<DetailWash> {
+    let [width, height] = image.size;
+    if width == 0 || height == 0 || width.checked_mul(height)? != image.pixels.len() {
+        return None;
+    }
+    let uv = detail_cover_uv(vec2(width as f32, height as f32), hero)?;
+    let mut wash = [Color32::TRANSPARENT; DETAIL_BODY_WASH_COLUMNS];
+    for (i, color) in wash.iter_mut().enumerate() {
+        let center = i as f32 / (DETAIL_BODY_WASH_COLUMNS - 1) as f32;
+        let left = (center - 0.22).max(0.0);
+        let right = (center + 0.22).min(1.0);
+        let mut channels = [0u32; 3];
+        let mut count = 0;
+        for iy in 0..6 {
+            let fy = 0.54 + ((iy as f32 + 0.5) / 6.0) * 0.44;
+            let y = ((uv.top() + uv.height() * fy).clamp(0.0, 1.0) * (height - 1) as f32).round() as usize;
+            for ix in 0..8 {
+                let fx = left + (right - left) * (ix as f32 + 0.5) / 8.0;
+                let x = ((uv.left() + uv.width() * fx).clamp(0.0, 1.0) * (width - 1) as f32).round() as usize;
+                let pixel = image.pixels[y * width + x];
+                if pixel.a() < 192 { continue; }
+                let [r, g, b, _] = pixel.to_srgba_unmultiplied();
+                channels[0] += u32::from(r);
+                channels[1] += u32::from(g);
+                channels[2] += u32::from(b);
+                count += 1;
+            }
+        }
+        if count == 0 { return None; }
+        let [r, g, b] = channels.map(|v| ((v + count / 2) / count) as u8);
+        *color = Color32::from_rgb(r, g, b);
+    }
+    Some(wash)
+}
+
+fn paint_detail_body_material(
+    p: &Painter, hero: Rect, page_clip: Rect, body: DetailBodyMaterial, style: DetailPaintStyle,
+) {
+    if let Some(art) = body.texture {
+        paint_detail_art_underlay(p, hero, page_clip, art, style);
+        return;
+    }
+    if !style.native_ambient || style.high_contrast { return; }
+    let Some(wash) = body.wash else { return; };
+    let band = detail_ambient_band(hero, style);
+    let clip = band.intersect(page_clip).intersect(p.clip_rect());
+    if !clip.is_positive() { return; }
+    let mut mesh = egui::Mesh::default();
+    let rows = [(0.0, 65), (0.42, 54), (0.84, 38), (1.0, 0)];
+    for (fy, alpha) in rows {
+        let y = band.top() + fy * band.height();
+        for (i, color) in wash.iter().enumerate() {
+            let x = band.left() + i as f32 / (DETAIL_BODY_WASH_COLUMNS - 1) as f32 * band.width();
+            mesh.colored_vertex(pos2(x, y), Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha));
+        }
+    }
+    let stride = DETAIL_BODY_WASH_COLUMNS as u32;
+    for y in 0..rows.len() as u32 - 1 {
+        for x in 0..stride - 1 {
+            let left = y * stride + x;
+            let below = left + stride;
+            mesh.add_triangle(left, left + 1, below);
+            mesh.add_triangle(left + 1, below + 1, below);
+        }
+    }
+    p.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
 }
 
 /// Ambient color behind the action/tabs, not a second copy of the visible hero.
@@ -2152,6 +2292,99 @@ mod tests {
     use super::*;
     use egui::Shape;
 
+    fn contrasting_detail_pixels() -> egui::ColorImage {
+        const WIDTH: usize = 72;
+        const HEIGHT: usize = 32;
+        let pixels = (0..WIDTH * HEIGHT).map(|n| {
+            if n / WIDTH < 8 {
+                Color32::WHITE
+            } else if n % WIDTH < WIDTH / 2 {
+                Color32::from_rgb(165, 50, 22)
+            } else {
+                Color32::from_rgb(22, 50, 165)
+            }
+        }).collect();
+        egui::ColorImage::new([WIDTH, HEIGHT], pixels)
+    }
+
+    #[test]
+    fn w25_detail_body_fallback_uses_only_current_decoded_crop_without_pinning_pixels() {
+        let ctx = egui::Context::default();
+        let hero = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 536.0));
+        let src = contrasting_detail_pixels();
+        let red = Color32::from_rgb(165, 50, 22);
+        let blue = Color32::from_rgb(22, 50, 165);
+        let pixels = detail_sample_wash(&src, hero).expect("opaque source");
+        assert_eq!(pixels.first(), Some(&red));
+        assert_eq!(pixels.last(), Some(&blue));
+        assert!(!pixels.contains(&Color32::WHITE), "band is from the same visible lower crop");
+        assert!(pixels[2].r() > pixels[3].r() && pixels[2].b() < pixels[3].b(),
+                "neighboring samples blend genuine colors, not fabricated stops");
+        let decoded = std::sync::Arc::new(src);
+        let count = std::sync::Arc::strong_count(&decoded);
+        let first = detail_cached_wash(&ctx, 41, hero, "one", || detail_sample_wash(&decoded, hero));
+        assert_eq!(first, Some(pixels));
+        assert_eq!(std::sync::Arc::strong_count(&decoded), count, "only the tiny colors survive");
+        assert_eq!(detail_cached_wash(&ctx, 41, hero.translate(vec2(0.0, -24.0)), "one",
+            || panic!("same app, exact source and crop should not resample")), first);
+        let narrower = Rect::from_min_size(hero.min, vec2(1600.0, hero.height()));
+        assert!(detail_cached_wash(&ctx, 41, narrower, "one", || None).is_none());
+        assert_eq!(detail_cached_wash(&ctx, 41, hero, "one", || Some(pixels)), first);
+        assert!(detail_cached_wash(&ctx, 42, hero, "one", || None).is_none(), "cannot reuse another app's pixels");
+        assert_eq!(detail_cached_wash(&ctx, 41, hero, "one", || Some(pixels)), first);
+        assert!(detail_cached_wash(&ctx, 41, hero, "different-sized-uri", || None).is_none());
+        let invisible = egui::ColorImage::new([4, 4], vec![Color32::TRANSPARENT; 16]);
+        assert!(detail_sample_wash(&invisible, hero).is_none());
+    }
+
+    #[test]
+    fn w25_detail_body_material_uses_real_wash_only_until_soft_texture_is_ready() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let hero = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 536.0));
+        let clip = Rect::from_min_max(pos2(20.0, 550.0), pos2(1900.0, 1004.0));
+        let decoded = contrasting_detail_pixels();
+        let wash = detail_sample_wash(&decoded, hero);
+        let soft = egui::load::SizedTexture::new(egui::TextureId::User(512), vec2(512.0, 200.0));
+        let frame = |when: f64, loaded: bool, contrast: Option<bool>, os: bool, supplied: bool| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(when),
+                ..Default::default() }, |ui| {
+                let style = DetailPaintStyle::for_frame(ui, 1.8, contrast)
+                    .with_odin_rail(os, false, view, contrast);
+                let material = DetailBodyMaterial { texture: loaded.then_some(soft), wash: supplied.then_some(wash).flatten() };
+                paint_detail_body_material(ui.painter(), hero, clip, material, style);
+            });
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|row| match row.shape {
+                Shape::Mesh(mesh) => Some((row.clip_rect, mesh)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let pending = frame(1.0, false, Some(false), true, true);
+        assert_eq!(pending.len(), 1, "a ready sharp source should not fall back to a flat black body");
+        let (used_clip, material) = &pending[0];
+        assert_eq!(*used_clip, clip);
+        assert_ne!(material.texture_id, soft.id);
+        assert_eq!(material.vertices.len(), 4 * DETAIL_BODY_WASH_COLUMNS);
+        assert!(material.is_valid());
+        assert!(material.vertices[0].color.r() > material.vertices[0].color.b());
+        let right = &material.vertices[DETAIL_BODY_WASH_COLUMNS - 1];
+        assert!(right.color.r() < right.color.b());
+        assert!(material.vertices.iter().any(|v| v.pos.y > 1004.0 && v.color.a() > 32));
+        assert_eq!(material.vertices.last().unwrap().color.a(), 0);
+        let ready = frame(1.1, true, Some(false), true, true);
+        assert_eq!(ready.len(), 1, "never paint both textures");
+        assert_eq!(ready[0].1.texture_id, soft.id);
+        for (i, (mode, odin, supplied)) in [
+            (Some(true), true, true), (None, true, true),
+            (Some(false), false, true), (Some(false), true, false),
+        ].into_iter().enumerate() {
+            assert!(frame(2.0 + i as f64, false, mode, odin, supplied).is_empty(),
+                "protected, other-platform and no-source frames must retain their old surface");
+        }
+    }
+
     #[test]
     fn w24_odin_detail_facts_hide_idle_cloud_and_show_only_account_history() {
         let ctx = egui::Context::default();
@@ -2575,7 +2808,8 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let child = super::super::super::menu::clipped_child(ui, layout.hero_rect, screen);
                 let style = DetailPaintStyle::for_frame(&child, 1.8, interface_high_contrast);
-                assert!(paint_hero_banner(&child, &layout, &model, None, false, view, style).is_none(),
+                let body = paint_hero_banner(&child, &layout, &model, None, false, view, style);
+                assert!(body.texture.is_none() && body.wash.is_none(),
                     "there is no soft texture in the fixture");
             });
             out.textures_delta.clear();
