@@ -2450,6 +2450,9 @@ fn sort_menu_viewport(bounds: Rect, screen: Rect, s: f32) -> (Rect, f32) {
 
 // Reference values are physical pixels of the o-35 1920x1080 sample.
 // Use viewport units, not a fixed screen/DPI or the runtime artwork.
+const SORT_PICKER_REFERENCE_PITCH: f32 = 91.2;
+const SORT_PICKER_REFERENCE_FIRST_BASELINE: f32 = 56.0;
+
 #[derive(Clone, Copy)]
 struct SortPickerReference {
     card: Rect,
@@ -2469,7 +2472,7 @@ fn sort_picker_reference(bounds: Rect, screen: Rect, s: f32, ppp: f32) -> Option
     // larger/smaller accessibility scales, and non-reference aspects alone.
     let unit = screen.width() / WIDE_GALLERY_REFERENCE_WIDTH;
     let full_height = screen.height() + chrome::footer_height(screen, s);
-    let row_h = 91.2 * unit;
+    let row_h = SORT_PICKER_REFERENCE_PITCH * unit;
     if !unit.is_finite() || unit <= 0.0 || !ppp.is_finite() || ppp <= 0.0
         || screen.width() * ppp < 1280.0
         // Rounded adjacent edges can lose a physical pixel. Use their minimum
@@ -2491,6 +2494,95 @@ fn sort_picker_reference(bounds: Rect, screen: Rect, s: f32, ppp: f32) -> Option
 }
 
 #[derive(Clone, Copy)]
+struct SortPickerRow {
+    rect: Rect,
+    ideal_top: f32,
+}
+
+impl SortPickerRow {
+    fn new(viewport: Rect, index: usize, row_h: f32, scroll: f32, reference: Option<SortPickerReference>) -> Self {
+        let top = viewport.top() + index as f32 * row_h - scroll;
+        let rect = if let Some(r) = reference {
+            let bottom = viewport.top() + (index + 1) as f32 * row_h - scroll;
+            Rect::from_min_max(pos2(viewport.left(), r.snap(top)), pos2(viewport.right(), r.snap(bottom)))
+        } else {
+            Rect::from_min_size(pos2(viewport.left(), top), vec2(viewport.width(), row_h))
+        };
+        Self { rect, ideal_top: top }
+    }
+}
+
+// A scoped approximation to the W41 measured typography, not a replacement
+// font, raster table, or locale override. Unmeasured script mixtures use the
+// existing single-run layout rather than being forced onto a Han grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortPickerReferenceLabel {
+    Han,
+    FriendsHan,
+    BrandHan { split: usize },
+}
+
+fn sort_picker_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
+}
+
+impl SortPickerReferenceLabel {
+    fn for_label(entry: SortMenuEntry, label: &str) -> Option<Self> {
+        let han = |s: &str| !s.is_empty() && s.chars().all(sort_picker_han);
+        if han(label) {
+            return Some(if entry == SortMenuEntry::FriendsPlaying { Self::FriendsHan } else { Self::Han });
+        }
+        let (prefix, suffix) = label.split_once(' ')?;
+        let known_brand = matches!(
+            (entry, prefix),
+            (SortMenuEntry::Metacritic, "Metacritic") | (SortMenuEntry::Mode(LibrarySortMode::ReviewScore), "Steam")
+        );
+        (known_brand && han(suffix)).then_some(Self::BrandHan { split: prefix.len() + 1 })
+    }
+
+    fn baseline(self, r: SortPickerReference, row: SortPickerRow) -> f32 {
+        let correction = if self == Self::FriendsHan { -0.4 } else { 0.0 };
+        r.snap(row.ideal_top + (SORT_PICKER_REFERENCE_FIRST_BASELINE + correction) * r.unit)
+    }
+
+    fn append(self, p: &Painter, job: &mut LayoutJob, label: &str, ink: Color32, unit: f32) {
+        let (han, size, advance) = match self {
+            Self::Han => (label, 30.4, 30.4),
+            Self::FriendsHan => (label, 29.4, 30.51),
+            Self::BrandHan { split } => {
+                // Preserve the translator's full UTF-8 string and space. epaint
+                // still shapes the Latin run with the installed proportional face.
+                let (brand, han) = label.split_at(split);
+                job.append(brand, 0.0, TextFormat {
+                    font_id: w::font(29.4 * unit),
+                    extra_letter_spacing: 0.53 * unit,
+                    color: ink,
+                    ..Default::default()
+                });
+                (han, 30.4, 30.4)
+            }
+        };
+        let font_id = w::font(size * unit);
+        let extra_letter_spacing = p.ctx().fonts_mut(|fonts| {
+            // This is a slight tracking correction for known monospaced Han
+            // fallback advances. Never squeeze proportional or missing glyphs.
+            if !fonts.has_glyphs(&font_id, han) {
+                return 0.0;
+            }
+            let (min, max) = han.chars().map(|c| fonts.glyph_width(&font_id, c))
+                .fold((f32::INFINITY, 0.0_f32), |(min, max), w| (min.min(w), max.max(w)));
+            let delta = advance * unit - 0.5 * (min + max);
+            if min > 0.0 && max - min <= 0.2 * unit && delta.abs() <= 1.5 * unit {
+                delta
+            } else {
+                0.0
+            }
+        });
+        job.append(han, 0.0, TextFormat { font_id, extra_letter_spacing, color: ink, ..Default::default() });
+    }
+}
+
+#[derive(Clone, Copy)]
 struct SortPickerText {
     side: f32,
     size: f32,
@@ -2498,42 +2590,95 @@ struct SortPickerText {
     badge_size: f32,
     badge_gap: f32,
     high_contrast: bool,
+    reference: Option<SortPickerReference>,
 }
 
 impl SortPickerText {
     fn new(s: f32, high_contrast: bool, reference: Option<SortPickerReference>) -> Self {
         Self {
-            side: reference.map_or(15.0 * s, |r| 26.0 * r.unit),
+            side: reference.map_or(15.0 * s, |r| 26.1 * r.unit),
             size: reference.map_or(if high_contrast { 18.0 * s } else { 17.0 * s }, |r| 30.5 * r.unit),
             lift: reference.map_or(0.0, |r| -1.5 * r.unit),
             badge_size: 13.0 * s,
             badge_gap: 10.0 * s,
             high_contrast,
+            reference,
         }
+    }
+
+    fn max_label_width(self, row: SortPickerRow) -> f32 {
+        (row.rect.width() - self.side * 2.0).max(1.0)
+    }
+
+    fn center_y(self, row: SortPickerRow) -> f32 {
+        row.rect.center().y + self.lift
+    }
+
+    fn layout_label(
+        self, p: &Painter, entry: SortMenuEntry, label: &str, row: SortPickerRow,
+        available: f32, ink: Color32,
+    ) -> (Pos2, std::sync::Arc<egui::Galley>) {
+        let reference = self.reference.and_then(|r| {
+            SortPickerReferenceLabel::for_label(entry, label).map(|style| (r, style))
+        });
+        let mut job = if let Some((r, style)) = reference {
+            let mut job = LayoutJob::default();
+            style.append(p, &mut job, label, ink, r.unit);
+            job.wrap.max_width = available;
+            job
+        } else {
+            LayoutJob::simple(label.to_owned(), w::font(self.size), ink, available)
+        };
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = p.layout_job(job);
+        let x = row.rect.left() + self.side;
+        let centered = self.center_y(row) - galley.size().y * 0.5;
+        let mut y = centered;
+        if let Some((r, style)) = reference
+            && !galley.elided
+            && let Some(line) = galley.rows.first()
+            && let Some(glyph) = line.glyphs.iter().find(|g| sort_picker_han(g.chr))
+        {
+            // Anchor the real shaped Han baseline, not the nominal galley center.
+            // Use the unrounded row pitch first, then snap once to output pixels.
+            let anchored = style.baseline(r, row) - (line.pos.y + glyph.pos.y);
+            if galley.mesh_bounds.is_positive()
+                && anchored + galley.mesh_bounds.top() >= row.rect.top()
+                && anchored + galley.mesh_bounds.bottom() <= row.rect.bottom()
+            {
+                y = anchored;
+            }
+        }
+        (pos2(x, y), galley)
     }
 }
 
-fn sort_picker_scroll_height(
-    ui: &Ui, viewport: Rect, row_h: f32, text: SortPickerText, reference: Option<SortPickerReference>,
-) -> f32 {
+fn sort_picker_scroll_height(ui: &Ui, viewport: Rect, row_h: f32, text: SortPickerText) -> f32 {
     let rows = SORT_MENU_ENTRIES.len() as f32;
     let content = row_h * rows;
     let visible = viewport.height();
     if (content - visible).abs() < 0.01 {
         return visible;
     }
-    if let (Some(r), Some(last)) = (reference, SORT_MENU_ENTRIES.last())
+    if let (Some(r), Some(&last)) = (text.reference, SORT_MENU_ENTRIES.last())
         && last.selectable().is_none() && visible < content
     {
         // Steam clips the last row's blank tail. Treat it as non-scrollable
         // only when its real localized label AND status still fit. If a future
         // capability enables this row, keep its full hit target scrollable.
         let p = ui.painter();
-        let label = p.layout_no_wrap(last.label().to_owned(), w::font(text.size), SpPalette::GREYNEUTRAL_12);
+        let row = SortPickerRow::new(viewport, SORT_MENU_ENTRIES.len() - 1, row_h, 0.0, text.reference);
         let badge = p.layout_no_wrap(t!("Unavailable").to_owned(), w::font(text.badge_size), SpPalette::GREYNEUTRAL_11);
-        let ink_bottom = (rows - 0.5) * row_h + text.lift
-            + 0.5 * label.size().y.max(badge.size().y) + 1.0 / r.pixels_per_point;
-        if ink_bottom <= visible {
+        let width = (text.max_label_width(row) - badge.size().x - text.badge_gap).max(1.0);
+        let (label_pos, label) = text.layout_label(p, last, last.label(), row, width, SpPalette::GREYNEUTRAL_12);
+        let label_bottom = label_pos.y + if label.mesh_bounds.is_positive() {
+            label.mesh_bounds.bottom()
+        } else {
+            label.size().y
+        };
+        let badge_bottom = text.center_y(row) + 0.5 * badge.size().y;
+        if label_bottom.max(badge_bottom) + 1.0 / r.pixels_per_point <= viewport.bottom() {
             return visible;
         }
     }
@@ -2561,9 +2706,10 @@ fn draw_reference_sort_picker_shell(ui: &Ui, bounds: Rect, card: Rect) -> bool {
 }
 
 fn draw_sort_picker_row(
-    ui: &Ui, focus: &mut Focus, entry: SortMenuEntry, rect: Rect, viewport: Rect,
+    ui: &Ui, focus: &mut Focus, entry: SortMenuEntry, row: SortPickerRow, viewport: Rect,
     current: LibrarySortMode, text: SortPickerText,
 ) -> Option<LibraryAction> {
+    let rect = row.rect;
     let selectable = entry.selectable();
     // Presentation-only entries may have stable IDs (for assertions), but
     // never register a hit area, focus target, click sound, or preference writer.
@@ -2586,8 +2732,8 @@ fn draw_sort_picker_row(
     };
 
     let side = text.side;
-    let max_text_w = (rect.width() - side * 2.0).max(1.0);
-    let cy = rect.center().y + text.lift;
+    let max_text_w = text.max_label_width(row);
+    let cy = text.center_y(row);
     let right = if selectable.is_none() { Some(t!("Unavailable")) }
         else if selectable == Some(current) && !focused { Some(icons::CHECK) }
         else { None };
@@ -2602,13 +2748,8 @@ fn draw_sort_picker_row(
         available = (available - galley.size().x - text.badge_gap).max(1.0);
         p.galley(pos2(rect.right() - side - galley.size().x, cy - galley.size().y * 0.5), galley, color);
     }
-    // Keep the installed product font/fallback. The mock's Windows faces are
-    // evidence for size and placement, not assets that belong in Aurora.
-    let mut job = LayoutJob::simple(label.to_owned(), w::font(text.size), ink, available);
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let galley = p.layout_job(job);
-    p.galley(pos2(rect.left() + side, cy - galley.size().y * 0.5), galley, ink);
+    let (label_pos, galley) = text.layout_label(&p, entry, label, row, available, ink);
+    p.galley(label_pos, galley, ink);
     if let Some(mode) = selectable
         && hit.is_some_and(|h| h.activated)
         && rect.intersect(viewport).is_positive()
@@ -2668,7 +2809,7 @@ fn draw_sort_menu(
         return (None, false);
     }
     let text = SortPickerText::new(s, high_contrast, reference);
-    let height = sort_picker_scroll_height(ui, viewport, row_h, text, reference);
+    let height = sort_picker_scroll_height(ui, viewport, row_h, text);
     // Flat titleless picker, unlike the other titled modal shells.
     ui.painter().with_clip_rect(viewport).rect_filled(viewport, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
     // A legacy unsupported preference already sorts alphabetically. Reflect that
@@ -2693,14 +2834,8 @@ fn draw_sort_menu(
 
     let mut action = None;
     for (i, entry) in SORT_MENU_ENTRIES.into_iter().enumerate() {
-        let top = viewport.top() + i as f32 * row_h - state.scroll.pos;
-        let rect = if let Some(r) = reference {
-            let bottom = viewport.top() + (i + 1) as f32 * row_h - state.scroll.pos;
-            Rect::from_min_max(pos2(viewport.left(), r.snap(top)), pos2(viewport.right(), r.snap(bottom)))
-        } else {
-            Rect::from_min_size(pos2(viewport.left(), top), vec2(viewport.width(), row_h))
-        };
-        action = action.or(draw_sort_picker_row(&body, &mut state.focus, entry, rect, viewport, current, text));
+        let row = SortPickerRow::new(viewport, i, row_h, state.scroll.pos, reference);
+        action = action.or(draw_sort_picker_row(&body, &mut state.focus, entry, row, viewport, current, text));
     }
     state.focus.end(&[active_id], active_id);
     menu::scroll_body(&body, &state.focus, &mut state.scroll, viewport, height, 0.0, true);
@@ -4651,7 +4786,9 @@ mod tests {
                 _ => None,
             };
             let labels: Vec<_> = shapes.iter().filter_map(|s| sizes(s, SortMenuEntry::Mode(LibrarySortMode::Title).label())).collect();
-            assert_eq!(labels, [if high { 18.0 * 1.8 } else { 30.5 }]);
+            let title_label = SortMenuEntry::Mode(LibrarySortMode::Title).label();
+            let reference_size = if title_label.chars().all(sort_picker_han) { 30.4 } else { 30.5 };
+            assert_eq!(labels, [if high { 18.0 * 1.8 } else { reference_size }]);
             assert_eq!(shapes.iter().filter_map(|s| sizes(s, t!("Unavailable"))).count(), 6);
         }
     }
@@ -4686,6 +4823,87 @@ mod tests {
         assert_eq!(frame(&mut state, vec![egui::Event::PointerMoved(scrim)]), (None, false));
         assert_eq!(frame(&mut state, vec![button(true)]), (None, false));
         assert_eq!(frame(&mut state, vec![button(false)]), (None, true));
+    }
+
+    #[test]
+    fn w42_sort_picker_keeps_physical_pitch_and_baseline_at_two_dpis() {
+        for (unit, ppp) in [(1.0_f32, 1.0_f32), (0.5, 2.0)] {
+            let screen = Rect::from_min_max(Pos2::ZERO, pos2(1920.0 * unit, 1008.0 * unit));
+            let r = sort_picker_reference(screen, screen, 1.8 * unit, ppp).unwrap();
+            let viewport = r.card;
+            let first = SortPickerRow::new(viewport, 0, r.row_h, 0.0, Some(r));
+            let last = SortPickerRow::new(viewport, 9, r.row_h, 0.0, Some(r));
+            assert_eq!((viewport.left() * ppp, viewport.top() * ppp), (695.0, 105.0));
+            assert_eq!((viewport.right() * ppp, viewport.bottom() * ppp), (1227.0, 1002.0));
+            assert_eq!(first.rect.bottom() * ppp, 196.0);
+            assert_eq!((last.rect.top() * ppp, last.rect.bottom() * ppp), (926.0, 1017.0));
+            assert_eq!(SortPickerReferenceLabel::Han.baseline(r, first) * ppp, 161.0);
+            assert_eq!(SortPickerReferenceLabel::Han.baseline(r, last) * ppp, 982.0);
+            for i in 1..SORT_MENU_ENTRIES.len() {
+                let a = SortPickerRow::new(viewport, i - 1, r.row_h, 0.0, Some(r));
+                let b = SortPickerRow::new(viewport, i, r.row_h, 0.0, Some(r));
+                assert_eq!(a.rect.bottom(), b.rect.top());
+                assert!(a.rect.height() >= paint::MIN_HIT_TARGET_PX);
+            }
+        }
+    }
+
+    #[test]
+    fn w42_sort_picker_shapes_localized_runs_without_replacing_or_resizing_fallbacks() {
+        let screen = Rect::from_min_max(Pos2::ZERO, pos2(1920.0, 1008.0));
+        let r = sort_picker_reference(screen, screen, 1.8, 1.0).unwrap();
+        let row = SortPickerRow::new(r.card, 9, r.row_h, 0.0, Some(r));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let title = SortMenuEntry::Mode(LibrarySortMode::Title);
+            let review = SortMenuEntry::Mode(LibrarySortMode::ReviewScore);
+            let ink = SpPalette::GREYNEUTRAL_12;
+            let cases = [
+                (title, "按字母顺序", 30.4, 1),
+                (SortMenuEntry::FriendsPlaying, "好友正在玩", 29.4, 1),
+                (review, "Steam 评测", 29.4, 2),
+                (SortMenuEntry::Metacritic, "Metacritic 分数", 29.4, 2),
+                (title, "アルファベット順", 30.5, 1),
+                (review, "Steam Reviews", 30.5, 1),
+            ];
+            let text = SortPickerText::new(1.8, false, Some(r));
+            for (entry, label, size, sections) in cases {
+                let (pos, galley) = text.layout_label(ui.painter(), entry, label, row, 440.0, ink);
+                assert!((pos.x - 721.1).abs() < 0.001);
+                assert_eq!(galley.job.text, label);
+                assert!(!galley.elided);
+                assert_eq!(galley.job.sections.len(), sections);
+                let fmt = &galley.job.sections[0].format;
+                assert!((fmt.font_id.size - size).abs() < 0.001);
+                assert_eq!(fmt.font_id, w::font(size));
+                assert_eq!(fmt.color, ink);
+                if sections == 2 {
+                    assert!((fmt.extra_letter_spacing - 0.53).abs() < 0.001);
+                    assert_eq!(galley.job.sections[1].format.font_id, w::font(30.4));
+                }
+            }
+            let fallback = SortPickerText::new(1.8, true, None);
+            let (_, galley) = fallback.layout_label(ui.painter(), review, "Steam 评测", row, 440.0, ink);
+            assert_eq!(galley.job.sections.len(), 1);
+            assert_eq!(galley.job.sections[0].format.font_id, w::font(18.0 * 1.8));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w42_sort_picker_clips_only_blank_tail_and_keeps_visible_status() {
+        let screen = Rect::from_min_max(Pos2::ZERO, pos2(1920.0, 1008.0));
+        let r = sort_picker_reference(screen, screen, 1.8, 1.0).unwrap();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let text = SortPickerText::new(1.8, false, Some(r));
+            assert_eq!(sort_picker_scroll_height(ui, r.card, r.row_h, text), r.card.height());
+            let shorter = Rect::from_min_max(r.card.min, pos2(r.card.right(), 975.0));
+            assert_eq!(sort_picker_scroll_height(ui, shorter, r.row_h, text), r.row_h * 10.0);
+            assert_eq!(SORT_MENU_ENTRIES.iter().filter(|e| e.selectable().is_some()).count(), 4);
+            assert!(SORT_MENU_ENTRIES.last().unwrap().selectable().is_none());
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

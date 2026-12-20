@@ -445,6 +445,15 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context) {
     let policy = nav_policy(app);
     let frame = ctx.cumulative_frame_nr();
     let focused = crate::bigpicture::handoff::focused(ctx);
+    let local_loading_ring = local_loading_ring_eligible(
+        &p.stage,
+        preparation,
+        app.state.launching == Some(app_id) && app.state.playing.is_none(),
+        focused
+            && !app.overlay.is_visible()
+            && !app.demo
+            && crate::bigpicture::is_steam_skin_ctx(ctx),
+    );
 
     let (moved, action) = {
         let Some(p) = app.launch_popup.as_mut() else { return };
@@ -461,9 +470,12 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context) {
             &app.prefs.theme,
             p,
             preparation,
-            s,
-            reduced_motion,
-            Some(p.focus.current),
+            ProgressPresentation {
+                scale: s,
+                reduced_motion,
+                focused_action: Some(p.focus.current),
+                local_loading_ring,
+            },
         );
         (moved, key_action.or(click_action))
     };
@@ -545,11 +557,139 @@ enum ProgressAction {
     Cancel,
 }
 
+#[derive(Clone, Copy)]
+struct ProgressPresentation {
+    scale: f32,
+    reduced_motion: bool,
+    focused_action: Option<ProgressAction>,
+    local_loading_ring: bool,
+}
+
+// Visual policy only. Pending requests, an actual handoff, and the Running/Failed
+// stages keep their existing presentation even if the previous launch used this card.
+fn local_loading_ring_eligible(
+    stage: &Stage,
+    preparation: Preparation,
+    owns_active_local_launch: bool,
+    foreground_steam_skin: bool,
+) -> bool {
+    matches!(stage, Stage::Launching)
+        && preparation == Preparation::Local
+        && owns_active_local_launch
+        && foreground_steam_skin
+}
+
+#[derive(Clone, Copy)]
+struct LoadingRingLayout {
+    center: egui::Pos2,
+    scale: f32,
+}
+
+impl LoadingRingLayout {
+    const OUTER_RADIUS: f32 = 114.0;
+    const INNER_RADIUS: f32 = 90.6;
+    const OUTER_STROKE: f32 = 6.4;
+    const INNER_STROKE: f32 = 6.3;
+
+    fn fit(field: egui::Rect, viewport: egui::Rect) -> Option<Self> {
+        let sizes = [field.width(), field.height(), viewport.width(), viewport.height()];
+        if !sizes.into_iter().all(|x| x.is_finite() && x > 0.0) {
+            return None;
+        }
+        let scale = (viewport.width() / 1920.0)
+            .min(viewport.height() / 1080.0)
+            .min(field.width() / 240.0)
+            .min(field.height() / 240.0);
+        let center = field.center() + scale * vec2(0.49, 0.50);
+        (center.x.is_finite() && center.y.is_finite()).then_some(Self { center, scale })
+    }
+
+    fn width(self, reference: f32) -> f32 {
+        reference * self.scale
+    }
+
+    fn arc(self, start_degrees: f32, length_degrees: f32) -> Vec<egui::Pos2> {
+        let segments = (length_degrees / 2.0).ceil().max(1.0) as usize;
+        (0..=segments)
+            .map(|i| {
+                let angle = (start_degrees + length_degrees * i as f32 / segments as f32)
+                    .to_radians();
+                let (y, x) = angle.sin_cos();
+                self.center + self.width(Self::OUTER_RADIUS) * vec2(x, y)
+            })
+            .collect()
+    }
+
+    fn mark_point(self, x: f32, y: f32) -> egui::Pos2 {
+        self.center + self.scale * vec2(x, y)
+    }
+}
+
+// The o-82 measurement supplies only the field and ring geometry/colors. This
+// draws an original Aurora A/rising-band mark, not the reference trademark.
+// Phase zero is a deliberate static frame; no time source, event or repaint loop.
+fn paint_local_loading_ring(
+    painter: &egui::Painter,
+    field: egui::Rect,
+    viewport: egui::Rect,
+) -> bool {
+    let Some(layout) = LoadingRingLayout::fit(field, viewport) else {
+        return false;
+    };
+    let painter = painter.with_clip_rect(field);
+    painter.rect_filled(field, CornerRadius::ZERO, Color32::BLACK);
+    painter.add(egui::Shape::line(
+        layout.arc(320.0, 63.0),
+        Stroke::new(layout.width(LoadingRingLayout::OUTER_STROKE), Color32::from_rgb(23, 25, 29)),
+    ));
+    painter.add(egui::Shape::line(
+        layout.arc(86.65, 233.10),
+        Stroke::new(layout.width(LoadingRingLayout::OUTER_STROKE), Color32::from_rgb(25, 159, 255)),
+    ));
+    painter.circle_stroke(
+        layout.center + layout.scale * vec2(-0.11, -0.02),
+        layout.width(LoadingRingLayout::INNER_RADIUS),
+        Stroke::new(layout.width(LoadingRingLayout::INNER_STROKE), Color32::WHITE),
+    );
+    let mark = |points: &[(f32, f32)], width: f32| {
+        painter.add(egui::Shape::line(
+            points.iter().map(|&(x, y)| layout.mark_point(x, y)).collect(),
+            Stroke::new(layout.width(width), Color32::WHITE),
+        ));
+    };
+    mark(&[(-44.0, 28.0), (-11.0, -33.0), (0.0, -45.0), (44.0, 28.0)], 7.0);
+    mark(&[(-22.0, 12.0), (22.0, 12.0)], 6.0);
+    mark(&[(-49.0, 37.0), (-28.0, 34.0), (0.0, 27.0), (26.0, 34.0), (48.0, 37.0)], 4.5);
+    true
+}
+
+fn show_local_loading_ring(ui: &mut egui::Ui, viewport: egui::Rect, scale: f32) -> bool {
+    let width = ui.available_width();
+    let height = (144.0 * scale).min(0.24 * viewport.height()).min(width);
+    // Do not push the real status and decision buttons below a very short card.
+    if !width.is_finite() || !height.is_finite() || width < 36.0 || height < 36.0 {
+        return false;
+    }
+    let (field, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    paint_local_loading_ring(ui.painter(), field, viewport)
+}
+
 #[cfg(test)]
 fn progress_card(
     ctx: &egui::Context, t: &ui::Theme, popup: &LaunchPopup, preparation: Preparation,
 ) -> Option<ProgressAction> {
-    progress_card_scaled(ctx, t, popup, preparation, 1.0, false, Some(popup.focus.current))
+    progress_card_scaled(
+        ctx,
+        t,
+        popup,
+        preparation,
+        ProgressPresentation {
+            scale: 1.0,
+            reduced_motion: false,
+            focused_action: Some(popup.focus.current),
+            local_loading_ring: false,
+        },
+    )
 }
 
 fn progress_card_scaled(
@@ -557,12 +697,12 @@ fn progress_card_scaled(
     t: &ui::Theme,
     popup: &LaunchPopup,
     preparation: Preparation,
-    s: f32,
-    reduced_motion: bool,
-    focused_action: Option<ProgressAction>,
+    presentation: ProgressPresentation,
 ) -> Option<ProgressAction> {
     use egui::PointerButton::Primary;
 
+    let ProgressPresentation { scale: s, reduced_motion, focused_action, local_loading_ring } =
+        presentation;
     let steam_skin = crate::bigpicture::is_steam_skin_ctx(ctx);
     let pal = steam_skin.then(SteamModalPalette::steam_deck);
     let steam_t = steam_skin.then(|| steam_surface_theme(t));
@@ -593,11 +733,19 @@ fn progress_card_scaled(
                 ui.set_width(width);
                 ui.add(egui::Label::new(w::text_bold(&popup.name, (18.0 * s).max(16.0), theme.text)).truncate());
                 ui.add_space(6.0 * s);
+                // The launcher beneath the existing non-modal progress card can
+                // still be navigated. Confine black paint to this card; do not
+                // hide actionable controls under a full-screen foreground layer.
+                let loading_ring_painted =
+                    local_loading_ring && show_local_loading_ring(ui, ctx.content_rect(), s);
+                if loading_ring_painted {
+                    ui.add_space(6.0 * s);
+                }
                 ui.horizontal_wrapped(|ui| {
                     if preparing {
                         if reduced_motion {
                             ui.label(w::text(icons::CLOCK, (16.0 * s).max(15.0), theme.accent));
-                        } else {
+                        } else if !loading_ring_painted {
                             ui.add(egui::Spinner::new().size((20.0 * s).max(18.0)).color(theme.accent));
                         }
                     } else {
@@ -801,6 +949,100 @@ mod tests {
                 let card = ctx.memory(|m| m.area_rect(id)).unwrap();
                 assert!(card.is_positive() && screen.contains_rect(card), "{card:?}");
             }
+        }
+    }
+
+    #[test]
+    fn w42_loading_ring_uses_o82_geometry_and_phase_zero() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let layout = LoadingRingLayout::fit(screen, screen).unwrap();
+        assert!((layout.center - egui::pos2(960.49, 540.50)).length() < 0.01);
+        assert_eq!(layout.width(LoadingRingLayout::OUTER_RADIUS), 114.0);
+        assert_eq!(layout.width(LoadingRingLayout::INNER_RADIUS), 90.6);
+        let points = layout.arc(86.65, 233.10);
+        let start = points[0] - layout.center;
+        let end = *points.last().unwrap() - layout.center;
+        assert!((start.y.atan2(start.x).to_degrees() - 86.65).abs() < 0.01);
+        assert!((end.y.atan2(end.x).to_degrees().rem_euclid(360.0) - 319.75).abs() < 0.01);
+    }
+
+    #[test]
+    fn w42_loading_ring_stays_inside_a_narrow_field() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let field = egui::Rect::from_min_size(egui::pos2(50.0, 50.0), vec2(240.0, 84.0));
+        let layout = LoadingRingLayout::fit(field, screen).unwrap();
+        let half_diameter = layout.width(LoadingRingLayout::OUTER_RADIUS + 3.2);
+        let bounds = egui::Rect::from_center_size(layout.center, vec2(2.0 * half_diameter, 2.0 * half_diameter));
+        assert!(field.contains_rect(bounds));
+        let empty = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(0.0, 0.0));
+        assert!(LoadingRingLayout::fit(empty, screen).is_none());
+    }
+
+    #[test]
+    fn w42_loading_ring_requires_matching_active_local_steam_skin_preparation() {
+        for (stage, expected_for_local) in [
+            (Stage::Launching, true),
+            (Stage::Running(2.0), false),
+            (Stage::Failed { message: "fixture".into(), preformatted: false }, false),
+        ] {
+            for prep in [Preparation::Pending, Preparation::Local, Preparation::Steam] {
+                for owns in [false, true] {
+                    for skin in [false, true] {
+                        assert_eq!(
+                            local_loading_ring_eligible(&stage, prep, owns, skin),
+                            expected_for_local && prep == Preparation::Local && owns && skin,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w42_loading_ring_is_drawn_by_the_existing_progress_card_without_stealing_focus() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font_medium(14.0), w::font_bold(17.0)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        ctx.data_mut(|d| {
+            use crate::bigpicture::steam_skin_switch::ActiveSkin;
+            d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+        });
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let theme = ui::Theme::default();
+        let popup = LaunchPopup::new(42, "Fixture".into(), 1.0);
+        for loading in [false, true] {
+            let mut painted = false;
+            for _ in 0..2 {
+                let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let out = ctx.run_ui(raw, |_| {
+                    assert_eq!(
+                        progress_card_scaled(
+                            &ctx,
+                            &theme,
+                            &popup,
+                            Preparation::Local,
+                            ProgressPresentation {
+                                scale: 1.0,
+                                reduced_motion: false,
+                                focused_action: Some(ProgressAction::Close),
+                                local_loading_ring: loading,
+                            },
+                        ),
+                        None,
+                    );
+                });
+                assert_eq!(out.viewport_output.len(), 1);
+                assert!(out.viewport_output.contains_key(&egui::ViewportId::ROOT));
+                assert!(ctx.memory(|m| m.focused()).is_none());
+                painted |= out.shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::Shape::Circle(c) if c.radius > 28.0 && c.stroke.color == Color32::WHITE)
+                });
+            }
+            assert_eq!(painted, loading);
         }
     }
 
