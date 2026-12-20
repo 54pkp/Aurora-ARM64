@@ -1056,6 +1056,10 @@ fn build_steam_media_items(
         .collect()
 }
 
+fn use_steam_media_loading_grid(same_scope: bool, pending: bool, failed: bool, error: Option<ShotError>) -> bool {
+    same_scope && pending && !failed && error.is_none()
+}
+
 /// Compute the Steam Game Mode 3-column 16:9 media gallery layout inside
 /// `stage_area`, ensuring header filter pills meet the `>= 44 px` ergonomic floor.
 fn layout_steam_media_stage(
@@ -2790,17 +2794,27 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             pos2(grid_layout.header_rect.right(), gallery_area.bottom() - 8.0 * scale),
         );
         let empty_hit = bp.focus.item(ui, shot_id, empty_rect, ui.clip_rect(), Place::Page);
-        let er = paint::radius(6.0 * scale);
-        p.rect_filled(empty_rect, er, steam_skin_views::STEAM_SURFACE_ELEVATED);
-        p.rect_stroke(
-            empty_rect,
-            er,
-            egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
-            egui::StrokeKind::Inside,
-        );
+        let show_loading_grid =
+            use_steam_media_loading_grid(same, bp.media.pending.is_some(), bp.media.failed, bp.media.shot_error);
+        if show_loading_grid {
+            steam_skin_views::paint_media_loading_grid(&p, empty_rect, empty_hit.focused);
+        } else {
+            // Keep the genuine empty, unreadable and failed states distinct
+            // from a loading screen. Do not introduce stand-in items or IDs.
+            let er = paint::radius(6.0 * scale);
+            p.rect_filled(empty_rect, er, steam_skin_views::STEAM_SURFACE_ELEVATED);
+            p.rect_stroke(
+                empty_rect,
+                er,
+                egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+            if empty_hit.focused {
+                steam_skin_views::paint_focus_glow_ring(&p, empty_rect, 6.0 * scale, scale);
+            }
+        }
         if empty_hit.focused {
             bp.focus.hide_ring();
-            steam_skin_views::paint_focus_glow_ring(&p, empty_rect, 6.0 * scale, scale);
         }
         if same && empty_hit.activated && !bp.focus.moved && (bp.media.failed || bp.media.shot_error.is_some()) {
             bp.media.refresh = true;
@@ -3659,6 +3673,17 @@ mod tests {
             .is_none()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn w43_media_black_loading_field_is_scoped_and_does_not_replace_empty_or_errors() {
+        assert!(use_steam_media_loading_grid(true, true, false, None));
+        assert!(!use_steam_media_loading_grid(false, true, false, None));
+        assert!(!use_steam_media_loading_grid(true, false, false, None));
+        assert!(!use_steam_media_loading_grid(true, true, true, None));
+        for error in [ShotError::Missing, ShotError::Corrupt] {
+            assert!(!use_steam_media_loading_grid(true, true, false, Some(error)));
+        }
     }
 
     #[test]

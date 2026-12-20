@@ -1385,6 +1385,70 @@ pub(crate) fn layout_media_gallery(
     }
 }
 
+// W41/o77 reference metrics at a 1920 px content width. Unlike actual media
+// rows, these bays indicate an in-progress read, not available items.
+const MEDIA_LOADING_ROWS: usize = 3;
+const MEDIA_LOADING_ALPHA: u8 = 68;
+
+#[derive(Clone, Debug)]
+struct MediaLoadingGrid {
+    clip: Rect,
+    tiles: [Rect; MEDIA_GRID_COLUMNS * MEDIA_LOADING_ROWS],
+    first_focus: Rect,
+    focus_width: f32,
+}
+
+fn layout_media_loading_grid(bounds: Rect) -> MediaLoadingGrid {
+    let clip = safe_rect(bounds.min, bounds.size());
+    let unit = clip.width() / 1920.0;
+    let tiles = std::array::from_fn(|index| {
+        let col = index % MEDIA_GRID_COLUMNS;
+        let row = index / MEDIA_GRID_COLUMNS;
+        let x = clip.left() + (49.0 + 615.0 * col as f32) * unit;
+        let y = clip.top() + 353.0 * row as f32 * unit;
+        safe_rect(pos2(x, y), vec2(592.0 * unit, 330.0 * unit))
+    });
+    let first = tiles[0];
+    // Relative to the first bay; the page still owns the sole loading-region
+    // focus. The bottom row and focus frame are clipped to the content area.
+    let first_focus = Rect::from_min_max(
+        first.min + vec2(-9.0 * unit, 7.0 * unit),
+        first.max + vec2(5.0 * unit, 24.0 * unit),
+    );
+    MediaLoadingGrid {
+        clip,
+        tiles,
+        first_focus,
+        focus_width: (3.0 * unit).max(1.0),
+    }
+}
+
+/// Paint the scoped SteamSkin loading field. The bays never register a focus
+/// ID, accept clicks, supply media names, or request media.
+pub(crate) fn paint_media_loading_grid(p: &Painter, bounds: Rect, focus_region: bool) {
+    let layout = layout_media_loading_grid(bounds);
+    let visible = layout.clip.intersect(p.clip_rect());
+    if !rect_is_finite(visible) || !visible.is_positive() {
+        return;
+    }
+
+    let p = p.with_clip_rect(visible);
+    p.rect_filled(layout.clip, CornerRadius::ZERO, STEAM_BG_DEEP);
+    for tile in layout.tiles {
+        if tile.intersects(visible) {
+            p.rect_filled(tile, CornerRadius::ZERO, Color32::BLACK);
+        }
+    }
+    if focus_region {
+        p.rect_stroke(
+            layout.first_focus,
+            CornerRadius::ZERO,
+            Stroke::new(layout.focus_width, Color32::from_white_alpha(MEDIA_LOADING_ALPHA)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
 /// Compute non-overlapping dropdown option rows directly beneath `filter_pill`.
 pub(crate) fn layout_media_filter_dropdown(
     filter_pill: Rect,
@@ -1452,7 +1516,13 @@ pub(crate) fn paint_filter_dropdown_pill(
     }
 }
 
-/// Paint one 16:9 media thumbnail tile with an optional decoded texture, active
+fn media_texture_is_drawable(rect: Rect, [w, h]: [usize; 2]) -> bool {
+    w > 0 && h > 0 && rect.width() > 1.0 && rect.height() > 1.0
+}
+
+/// Paint a 16:9 tile. Slot art without a usable texture uses a black matte.
+/// Keep real item captions, flags and input focus independent of texture delivery, with
+/// the same active
 /// selection highlight (`#1a9fff`), crisp `#ffffff` focus ring, and mandatory
 /// `"仅本地"` local-only badge.
 pub(crate) fn paint_media_tile_with_texture(
@@ -1468,17 +1538,16 @@ pub(crate) fn paint_media_tile_with_texture(
         return;
     }
     let s = clamp_scale(scale);
-    let rounding = 4.0 * s;
+    let texture = texture.filter(|(_, size)| media_texture_is_drawable(tile.rect, *size));
+    let (rounding, fill) = if texture.is_some() {
+        (4.0 * s, STEAM_SURFACE)
+    } else {
+        (0.0, Color32::BLACK)
+    };
     let r = paint::radius(rounding);
+    p.rect_filled(tile.rect, r, fill);
 
-    p.rect_filled(tile.rect, r, STEAM_SURFACE);
-
-    if let Some((tex_id, [w, h])) = texture
-        && w > 0
-        && h > 0
-        && tile.rect.width() > 1.0
-        && tile.rect.height() > 1.0
-    {
+    if let Some((tex_id, [w, h])) = texture {
         let k = (tile.rect.width() / w as f32).min(tile.rect.height() / h as f32);
         let dst = Rect::from_center_size(tile.rect.center(), vec2(w as f32 * k, h as f32 * k));
         let clipped = p.with_clip_rect(tile.rect.intersect(p.clip_rect()));
@@ -1872,6 +1941,51 @@ mod tests {
             .map(|b| ("bubble", b.bubble_rect))
             .collect();
         assert_pairwise_non_overlapping(&bubble_items);
+    }
+
+    #[test]
+    fn w43_media_loading_grid_reference_geometry_and_clip() {
+        let bounds = Rect::from_min_max(pos2(0.0, 109.0), pos2(1920.0, 1003.0));
+        let loading = layout_media_loading_grid(bounds);
+        assert_eq!(loading.clip, bounds);
+        assert_eq!(loading.tiles.len(), 9);
+        assert_eq!(MEDIA_GRID_COLUMNS, 3);
+        for (idx, tile) in loading.tiles.iter().enumerate() {
+            assert_eq!(tile.left(), [49.0, 664.0, 1279.0][idx % 3]);
+            assert_eq!(tile.top(), [109.0, 462.0, 815.0][idx / 3]);
+            assert_eq!(tile.width(), 592.0);
+            assert_eq!(tile.height(), 330.0);
+        }
+        assert_eq!(loading.tiles[8].intersect(bounds).bottom(), 1003.0);
+        assert_eq!(loading.first_focus, Rect::from_min_max(pos2(40.0, 116.0), pos2(646.0, 463.0)));
+        assert_eq!(loading.focus_width, 3.0);
+        assert_eq!(MEDIA_LOADING_ALPHA, 68);
+    }
+
+    #[test]
+    fn w43_media_loading_grid_scales_but_is_clipped_to_its_stage() {
+        let bounds = Rect::from_min_size(pos2(25.0, 90.0), vec2(960.0, 420.0));
+        let loading = layout_media_loading_grid(bounds);
+        assert_eq!(loading.tiles[0], Rect::from_min_size(pos2(49.5, 90.0), vec2(296.0, 165.0)));
+        assert_eq!(loading.tiles[1].left() - loading.tiles[0].right(), 11.5);
+        assert_eq!(loading.tiles[3].top() - loading.tiles[0].bottom(), 11.5);
+        assert_eq!(loading.tiles[8].intersect(loading.clip).bottom(), 510.0);
+        assert_eq!(loading.focus_width, 1.5);
+
+        let empty = layout_media_loading_grid(safe_rect(pos2(f32::NAN, 0.0), vec2(0.0, f32::NAN)));
+        assert!(!empty.clip.is_positive());
+        assert!(empty.tiles.iter().all(|tile| !tile.is_positive()));
+        assert!(rect_is_finite(empty.first_focus));
+    }
+
+    #[test]
+    fn w43_media_decoded_texture_overrides_placeholder() {
+        let tile = Rect::from_min_size(Pos2::ZERO, vec2(592.0, 330.0));
+        assert!(media_texture_is_drawable(tile, [1920, 1080]));
+        assert!(media_texture_is_drawable(tile, [100, 250]));
+        assert!(!media_texture_is_drawable(tile, [0, 1080]));
+        assert!(!media_texture_is_drawable(tile, [1920, 0]));
+        assert!(!media_texture_is_drawable(safe_rect(Pos2::ZERO, vec2(1.0, 330.0)), [1920, 1080]));
     }
 
     #[test]
