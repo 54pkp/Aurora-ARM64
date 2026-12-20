@@ -32,6 +32,13 @@ L05.09 有正式具名的双匿名账号回归；L10.08 同 App 双库卸载用�
 
 [`5c163ab5`](https://github.com/54pkp/Aurora-ARM64/commit/5c163ab571cbaed93ecb55c4ee3955ecf36ec285) 的 early5 在 ARM64 具名用例 14/14 通过（QA，05:10:11，退出 0；`--list` 14/14；ab_report 6 + ipc 7 + odin_sway 1），aarch64 check 退出 0（修 4 处 `.map(Vec::as_slice)` 后）、i18n 8/8、33 项 Python 守卫通过：w01-01 ipc 重连增量、w01-03 ab_report/tools 直出归档证据、w02-04 A05.02 测试。仍不签实机 1:1；G11 身份隔离未做。本节不改变任何表项、通过率或完整场景统计。
 
+W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交）的本地门禁与 ARM64 具名结果如下；均为 gate/具名证据，**不是视觉或 1:1 验收**（1:1 表数字等 Lane 08 正式 overlay 结果，暂不改）：
+
+- **W07**：aarch64 check 退出 0（54.2 s）、i18n 8/8、Python 33/33、overlay 自测 12/12；期望 108 条（aurora 102 + client 6），静态 102/102 + 6/6。QA `/tmp/w07-gate`：aurora 102 → **100 passed / 2 failed**（`w06_steam_osk_inset_uses_only_visible_preedit_and_keeps_targets_disjoint`、`w07_sort_draws_six_options_moves_focus_without_mutation_and_confirms`；稳定复现），client 6/6；合计 106 passed / 2 failed。覆盖 W06 五件（OSK geometry、G11 identity、QAM 六页、settings polish、detail/controller）+ W07 五补丁（OSK/G11 接线、库排序菜单、Launcher Guide、Power/SystemPower、官方差异 detail-controller-settings）。
+- **W08**：aarch64 check 退出 0（56.3 s）、i18n 8/8、Python 33/33、overlay 12/12；期望 120 条（aurora 114 + client 6），静态 114/114 + 6/6。QA `/tmp/w08-gate`：aurora 114 → **112 passed / 2 failed**（W07 两条已转 ok；新失败 `w08_steam_ime_paints_words_in_their_fixed_face_and_no_empty_hint` 的 epaint `TexturesDelta` Drop、`w08_short_properties_rail_reveals_dpad_tail_with_a_full_click_target` 测试时钟），client 6/6；合计 118 passed / 2 failed。W08 五补丁：OSK 词候选固定 28 面、库排序禁用行与导航、左菜单/弹窗、设置下拉窄宽、属性左轨滚轮/短轨。
+- **W09**：aarch64 check 退出 0（58.2 s）、i18n 8/8、Python 33/33、overlay 12/12；期望 130 条（aurora 124 + client 6），静态 124/124 + 6/6；**QA 130 条 gate 绿（lead 通报；以 QA 回执为准）**。W09 五补丁：OSK Shift 副标/动作提示 + osk clear、库五列/胶囊密度、QAM 暗色底面与电平轨命中、verified 评级归属 Steam Deck/Playable 琥珀色、属性轨测试时钟。
+- 以上不改变任何验收表项/通过率；未部署、未换包；W07–W09 已于 `5cb02734` 提交。官方 Steam 客户端实拍已采（`qa-4c845f02/official-steam-shots-1248/`，首批 34 张 1920×1080 zh-CN，截至 13:02 已 68 张）；overlay 首轮进行中（Lane 08）。
+
 ## 首次回填快照
 
 2026 年 12 月 17 日，118 个原场景共拆出 845 条。418 条通过、30 条失败、182 条受阻、212 条未测，另有 3 条上游明确不支持。小功能通过率为 **418/842（49.6%）**。同期完整场景为 **48/118（40.7%）**。这是双指标的起点，两个比例的差值不代表本轮新增进度。此快照保留历史值，最新统计见 README。

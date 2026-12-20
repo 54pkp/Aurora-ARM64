@@ -92,15 +92,17 @@ Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal 
 
 ## Steam official game-mode 1:1 acceptance
 
-**Definitions (from 2026-12-20).** Only an **official screenshot overlaid with a real Odin 3 screenshot for the same interface** counts. **Done** = in some round an official screenshot and an Odin 3 photo were overlaid and the pixel difference was ≤1%, verified by Dot; **Pending** = the overlay comparison has not been done yet; **Not done** = not implemented, or overlay difference >1%; **Suspected** = seen with a difference awaiting a ruling. Old-pack photos, spec excerpts, unit tests and CI are leads only and do not count as Done.
+**Definitions (from 2026-12-20).** Only an **official reference image overlaid with a real Odin 3 screenshot for the same interface** counts. An **official reference image** is a **1920x1080 zh-CN screenshot captured on the handheld while switched to the official Steam client (`gamescope-session-plus@steam`)** — same device, same language, ready for direct overlay; online material is interim reference only. **Done** = in some round an official reference image and an Odin 3 photo were overlaid and the pixel difference was ≤1%, verified by Dot; **Pending** = the overlay comparison has not been done yet; **Not done** = not implemented, or overlay difference >1%; **Suspected** = seen with a difference awaiting a ruling. Old-pack photos, spec excerpts, unit tests and CI are leads only and do not count as Done.
 
-**Pass criterion (overlay ≤1%).** For the same interface, the **official screenshot** and the **Odin 3 real screenshot** are overlaid (aligned at the same resolution and scale); the interface passes only if the **screen difference is ≤1%**. **>1% counts as failed/suspected**, with the difference % and the main difference areas recorded in the table. No interface has had an overlay measurement yet on day 1, so every "Latest diff%" is unmeasured and Done = 0.
+**Pass criterion (overlay ≤1%).** For the same interface, the **official reference image** (captured on the official Steam client) and the **Odin 3 real screenshot** are overlaid (aligned at the same resolution and scale); the interface passes only if the **screen difference is ≤1%**. **>1% counts as failed/suspected**, with the difference % and the main difference areas recorded in the table. No interface has had an overlay measurement yet in round 1, so every "Latest diff%" is unmeasured and Done = 0.
 
-| Day | Date | Total | Done | Pending | Not done | Suspected | Notes |
+| Round | Date | Total | Done | Pending | Not done | Suspected | Notes |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Day 1 | 2026-12-20 | 27 | 0 | 20 | 1 | 6 | No interface has had the overlay comparison yet (every "Latest diff%" is unmeasured). Suspected counts six interface items; OBS-001 and the CM TlsFailure are two cross-interface observations listed below and do not occupy one of the 27 items. |
+| Round 1 | 2026-12-20 | 27 | 0 | 20 | 1 | 6 | No interface has had the overlay comparison yet (every "Latest diff%" is unmeasured). Suspected counts six interface items; OBS-001 and the CM TlsFailure are two cross-interface observations listed below and do not occupy one of the 27 items. |
 
 **Counting rule.** Total 27 = Done 0 + Pending 20 + Not done 1 + Suspected 6; each interface is placed in exactly one class. The six suspected interface items are Top bar, Bottom bar prompt sets, Home, QAM Quick Settings, QAM Help and Power menu. The cross-interface/startup observations OBS-001 (EBUSY) and CM TlsFailure appear under Suspected observations below and are not counted in the 27.
+
+**Capture status (2026-12-20).** Official Steam client captures are in: `qa-4c845f02/official-steam-shots-1248/` (under `target/odin-dev/r5-logs/takeover-20261220/`) — **1920x1080 zh-CN** screenshots taken on the handheld while switched to the official Steam client (`gamescope-session-plus@steam`). The first batch has 34 images (home / up* / f* / tab / esc / leftmenu / library / allgames / sortmenu / grid-focus / detail etc.); by 13:02 the folder had grown to 68 images and capture is still continuing. **The first overlay round is in progress (Lane 08)**; until the formal diff% results land, the 27-item numbers stay unchanged (Done 0 / Pending 20 / Not done 1 / Suspected 6, every "Latest diff%" still "— (unmeasured)").
 
 **Interface checklist (27 items).** The original 28 names listed both "QAM Quick Settings" and "QAM Settings"; they are the same QAM gear page (source `SteamRailTab::Settings` → `Section::System`, page title "Settings"; the spec calls it "Quick Settings"), so they are merged into one item and the other 26 names are unchanged. The "Latest diff% / round" column records each round's current overlay value: "— (unmeasured)" when not measured yet, "pass" at ≤1%, and the diff% plus main difference areas when >1%.
 
@@ -144,14 +146,15 @@ Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal 
 
 **Rules**
 
-- A replication is approved only by checking **official screenshots** one-by-one against every interface; old-pack photos, spec excerpts, unit tests and CI are leads only.
+- A replication is approved only by checking **official reference images** one-by-one against every interface; an official reference image must be a **1920x1080 zh-CN screenshot captured on the handheld while switched to the official Steam client (`gamescope-session-plus@steam`)** (same device, same language, direct overlay); **online material is interim reference only**; old-pack photos, spec excerpts, unit tests and CI are leads only.
 - Use **real Odin 3 screenshots**, one for every interface (all 27 items photographed individually; no photo, no Done).
-- **Pass criterion = the official screenshot and the Odin 3 real screenshot for the same interface are overlaid and the screen difference is ≤1%**; >1% counts as failed/suspected, with the diff% and main difference areas recorded.
-- **Every interface keeps iterating**: one round is never the end. Each round Dot overlays the official screenshot and the Odin 3 real screenshot for every interface and reports the diff%; any interface not at ≤1% enters the next iteration (proposal / front-end design / code → new screenshot → new overlay) until it passes.
+- **Product trade-off**: where the official UI has no counterpart (Decky, custom themes, etc.), follow the principle **"design in the same style as official Steam"** and document it (do not keep Aurora's legacy design).
+- **Pass criterion = the official reference image and the Odin 3 real screenshot for the same interface are overlaid and the screen difference is ≤1%**; >1% counts as failed/suspected, with the diff% and main difference areas recorded.
+- **Every interface keeps iterating**: one round is never the end. Each round Dot overlays the official reference image and the Odin 3 real screenshot for every interface and reports the diff%; any interface not at ≤1% enters the next iteration (proposal / front-end design / code → new screenshot → new overlay) until it passes.
 - **Dot is responsible for checking, proposing solutions, front-end design and writing code**; QA only takes Odin 3 on-device screenshots and files evidence per interface.
-- **Update this table every round**: update it by day and increment the day (Day 1 = 2026-12-20), append a row and refresh each interface's "Latest diff% / round"; an interface that was not re-photographed keeps its previous verdict and is not promoted from an old photo.
+- **Update this table every round**: update it by round and increment the round number (Round 1), append a row and refresh each interface's "Latest diff% / round"; an interface that was not re-photographed keeps its previous verdict and is not promoted from an old photo.
 
-Evidence: W05 merge content, the [feature ledger](docs/odin3-features.zh-CN.md), and QA files `ab-31133c11-audit.md`, `ab-smoke-5c163ab5.md`, `ab-smoke-5c163ab5-r2.md`, `oldpack-audit-summary.md` under `target/odin-dev/r5-logs/takeover-20261220/qa-4c845f02/` (local evidence, not committed).
+Evidence: W05 merge content, the [feature ledger](docs/odin3-features.zh-CN.md), and QA files `ab-31133c11-audit.md`, `ab-smoke-5c163ab5.md`, `ab-smoke-5c163ab5-r2.md`, `oldpack-audit-summary.md` under `target/odin-dev/r5-logs/takeover-20261220/qa-4c845f02/` (local evidence, not committed). Official Steam client captures: `qa-4c845f02/official-steam-shots-1248/`; overlay tool and first dry-run: `overlay-diff-round1.md`.
 
 ## Module status
 
