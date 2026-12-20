@@ -320,6 +320,7 @@ pub struct QuickAccess {
     steam_mode: bool,
     pending_sound: Option<Cue>,
     friend_cache: FriendRowsCache,
+    notification_preferences_open: bool,
     night_mode: NightModeConfig,
     display_color: DisplayColorEngine,
     #[cfg(target_os = "linux")]
@@ -392,6 +393,7 @@ impl QuickAccess {
             steam_mode: false,
             pending_sound: None,
             friend_cache: FriendRowsCache::default(),
+            notification_preferences_open: false,
             night_mode: NightModeConfig::default(),
             display_color: DisplayColorEngine::default(),
             #[cfg(target_os = "linux")]
@@ -1199,7 +1201,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 }
                 performance_rows(&mut rows, bp, f, step, steam_skin, &palette, &mut drawer.display_color)
             }
-            Section::Notifications => notification_rows(&mut rows, bp, f, steam_skin, &palette),
+            Section::Notifications => notification_rows(
+                &mut rows, bp, f, steam_skin, &palette, &mut drawer.notification_preferences_open,
+            ),
             Section::Friends => friend_rows(&mut rows, bp, f, &mut drawer.friend_cache),
             #[cfg(target_os = "linux")]
             Section::Decky => {
@@ -3118,6 +3122,7 @@ fn performance_rows(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QamNoticeEffect {
+    TogglePreferences,
     MarkAll,
     ToggleDnd,
     ToggleChatToast,
@@ -3147,6 +3152,7 @@ fn qam_notice_effect(
         {
             QamNoticeEffect::MarkAll
         }
+        A::ToggleNotificationPreferences => QamNoticeEffect::TogglePreferences,
         A::ToggleDoNotDisturb => QamNoticeEffect::ToggleDnd,
         A::ToggleChatToasts => QamNoticeEffect::ToggleChatToast,
         A::ToggleHideChatPreviews => QamNoticeEffect::TogglePrivacy,
@@ -3180,6 +3186,7 @@ fn steam_notification_rows(
     rows: &mut DrawerRows<'_>,
     bp: &mut BigPicture,
     f: &mut Frame<'_>,
+    preferences_open: &mut bool,
 ) -> bool {
     use super::steam_ui::qam::activity::{self, NotificationRowItem, NotificationsModel};
     let shared = f.app.shared_flags();
@@ -3220,7 +3227,7 @@ fn steam_notification_rows(
     let scale = rows.s;
     let (next_y, action) = activity::draw_notifications(
         rows.ui, rows.focus, rows.clip, rows.span, rows.y, scale, rows.active, rows.place,
-        &model,
+        &model, *preferences_open,
         |ui, id, index, rect| {
             if let Some(notice) = data.and_then(|inbox| activity::matching_notice(
                 actor == state.steam_id, &inbox.items, id, index, |n| n.id,
@@ -3238,6 +3245,14 @@ fn steam_notification_rows(
         return false;
     };
     match effect {
+        QamNoticeEffect::TogglePreferences => {
+            // Disclosure only: this is drawer-local and never stores a
+            // preference, marks a notification or dispatches a client command.
+            *preferences_open = !*preferences_open;
+            play_sound(bp, f, Cue::Confirm);
+            rows.ui.ctx().request_repaint();
+            false
+        }
         QamNoticeEffect::MarkAll => {
             play_sound(bp, f, Cue::Confirm);
             if let Some(cmd) = f.app.state.mark_notification_read(None) {
@@ -3322,6 +3337,7 @@ fn m4_notifications_host_resolves_current_actor_index_permissions_and_summary() 
         assert_eq!(qam_notice_effect(actor, &state, false, A::OpenSummary(kind)), Some(QamNoticeEffect::Summary(expected)));
     }
     for (action, effect) in [
+        (A::ToggleNotificationPreferences, QamNoticeEffect::TogglePreferences),
         (A::ToggleDoNotDisturb, QamNoticeEffect::ToggleDnd),
         (A::ToggleChatToasts, QamNoticeEffect::ToggleChatToast),
         (A::ToggleHideChatPreviews, QamNoticeEffect::TogglePrivacy),
@@ -3351,9 +3367,10 @@ fn notification_rows(
     f: &mut Frame<'_>,
     steam_skin: bool,
     palette: &SteamSkinPalette,
+    preferences_open: &mut bool,
 ) -> bool {
     if steam_skin {
-        return steam_notification_rows(rows, bp, f);
+        return steam_notification_rows(rows, bp, f, preferences_open);
     }
     let unread = f.app.state.notifications.as_ref().map_or(0, |n| n.unread);
     rows.heading(&t!("{n} unread", n = unread));

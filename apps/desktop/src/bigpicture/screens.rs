@@ -3429,7 +3429,7 @@ pub(crate) fn build_game_detail_model(
 ) -> super::steam_ui::detail::GameDetailModel {
     use super::steam_ui::detail::{
         DetailAchievementItem, DetailActivityItem, DetailFriendPlaying, GameDetailModel,
-        PrimaryCtaKind,
+        PrimaryCtaKind, detail_cloud_needs_attention,
     };
 
     let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
@@ -3511,13 +3511,16 @@ pub(crate) fn build_game_detail_model(
         }
     };
 
+    let cloud_syncing = f.app.state.cloud_syncing.contains(&id);
+    let cloud_conflict = f.app.state.cloud.get(&id).is_some_and(|r| !r.conflicts.is_empty());
+    let online = f.app.state.online();
     let cloud_status = if soundtrack {
         "—".to_string()
-    } else if f.app.state.cloud_syncing.contains(&id) {
+    } else if cloud_syncing {
         t!("Syncing…").to_string()
-    } else if f.app.state.cloud.get(&id).is_some_and(|r| !r.conflicts.is_empty()) {
+    } else if cloud_conflict {
         t!("Cloud conflict").to_string()
-    } else if !f.app.state.online() {
+    } else if !online {
         t!("Offline").to_string()
     } else if installed.is_some() {
         t!("Up to date").to_string()
@@ -3717,7 +3720,9 @@ pub(crate) fn build_game_detail_model(
         active_tab: bp.steam_detail_tab,
         primary_cta,
         cloud_status,
+        cloud_requires_attention: detail_cloud_needs_attention(cloud_syncing, cloud_conflict, online),
         last_played,
+        last_played_unix: history.last,
         play_time,
         compat_badge,
         compat_summary,

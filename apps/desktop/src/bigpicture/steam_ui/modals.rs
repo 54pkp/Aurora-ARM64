@@ -12,7 +12,7 @@ use egui::{
 use i18n::t;
 use ui::{icons, widgets as w};
 
-use super::super::focus::{Focus, Place, Scroller};
+use super::super::focus::{Focus, Hit, Place, Scroller};
 use super::super::paint::GlyphFamily;
 use super::super::pin_modal::{KeypadCell, PinInputMode, PinModalPurpose};
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
@@ -617,6 +617,20 @@ pub(crate) fn draw_system_power_modal(
 const CONFIRM_CARD_WIDTH: f32 = 660.0;
 const CONFIRM_CARD_BORDER: f32 = 2.0;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfirmPresentation {
+    Standard,
+    Uninstall,
+}
+
+// o-57 bounds at the Odin reference scale (about 1.79 px/pt):
+// a 1254px shell, a 53px button gutter, and 76px-tall buttons.
+const UNINSTALL_CARD_WIDTH: f32 = 700.0;
+const UNINSTALL_BUTTON_GAP: f32 = 29.5;
+const UNINSTALL_BUTTON_HEIGHT: f32 = 42.0;
+const UNINSTALL_BUTTON_IDLE: Color32 = Color32::from_rgb(0x32, 0x37, 0x3d);
+const UNINSTALL_WARNING_INK: Color32 = Color32::from_rgb(0xff, 0xd1, 0x9c);
+
 fn confirm_card_width(screen: Rect, scale: f32) -> f32 {
     (CONFIRM_CARD_WIDTH * scale).min((screen.width() - 32.0 * scale).max(1.0))
 }
@@ -717,8 +731,11 @@ pub(crate) fn uninstall_confirm_spec(
     locked: bool,
 ) -> SpConfirmModalSpec {
     SpConfirmModalSpec {
-        title: t!("Uninstall {name}?", name = name),
-        body_lines: vec![t!("This deletes {size} from:", size = size), location],
+        title: t!("Uninstall").to_owned(),
+        body_lines: vec![
+            format!("{} {}", t!("Uninstall {name}?", name = name), t!("This deletes {size} from:", size = size)),
+            location,
+        ],
         warning_callout: Some(t!("Saves kept inside the game folder are deleted too. Steam Cloud saves aren't affected.").to_owned()),
         cancel_id: Id::unique(("bp-manage-uninst-cancel", id)),
         cancel_label: t!("Cancel").to_owned(),
@@ -768,6 +785,57 @@ impl SpConfirmOutcome {
     }
 }
 
+// The reference buttons are text-only. Keep the existing inverted Cancel
+// and red destructive focus, rather than treating the official confirm focus
+// as a reason to make the dangerous control primary on entry.
+#[allow(clippy::too_many_arguments)]
+fn paint_uninstall_button(
+    ui: &Ui, focus: &mut Focus, clip: Rect, rect: Rect, id: Id,
+    label: &str, destructive: bool, s: f32,
+) -> Hit {
+    let min_hit = super::super::paint::MIN_HIT_TARGET_PX;
+    let hit_rect = Rect::from_center_size(
+        rect.center(), vec2(rect.width().max(min_hit), rect.height().max(min_hit)),
+    );
+    let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+    if let Some(response) = hit.response.take() {
+        hit.response = Some(response.on_hover_cursor(egui::CursorIcon::PointingHand));
+    }
+    let p = ui.painter().with_clip_rect(clip);
+    let radius = CornerRadius::same((2.0 * s).round() as u8);
+    let (fill, ink) = if hit.focused {
+        focus.hide_ring();
+        if destructive {
+            (SpPalette::DESTRUCTIVE_RED, SpPalette::HIGH_EMPHASIS)
+        } else {
+            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+        }
+    } else {
+        (UNINSTALL_BUTTON_IDLE, SpPalette::FIELD_LABEL)
+    };
+    p.rect_filled(rect, radius, fill);
+    if hit.focused {
+        p.rect_stroke(
+            rect.expand(2.0 * s), radius,
+            Stroke::new(
+                (2.0 * s).max(1.5),
+                if destructive { SpPalette::FOCUS_BG } else { SpPalette::BLUE_8 },
+            ),
+            StrokeKind::Outside,
+        );
+    }
+    let p = p.with_clip_rect(rect.intersect(clip));
+    let mut job = LayoutJob::simple(
+        label.to_owned(), w::font_medium(SpTypography::FIELD_LABEL * s), ink,
+        (rect.width() - 12.0 * s).max(1.0),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    p.galley(Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min, galley, ink);
+    hit
+}
+
 /// Bottom Cancel/Confirm button pair shared by the `mod 2053` dialogs.
 /// Cancel is registered first and guaranteed as the default focus;
 /// destructive confirms use `SpButtonKind::Danger` (`#de3618` on focus).
@@ -785,43 +853,55 @@ fn paint_cancel_confirm_pair(
     destructive: bool,
     active: bool,
     s: f32,
+    presentation: ConfirmPresentation,
 ) -> SpConfirmOutcome {
-    let gap = (12.0 * s).min(area.width() * 0.25);
+    let gap = (match presentation {
+        ConfirmPresentation::Standard => 12.0,
+        ConfirmPresentation::Uninstall => UNINSTALL_BUTTON_GAP,
+    } * s).min(area.width() * 0.25);
     let btn_w = ((area.width() - gap) * 0.5).max(1.0);
     let cancel_rect = Rect::from_min_size(area.min, vec2(btn_w, area.height()));
     let confirm_rect = Rect::from_min_size(
         pos2(area.left() + btn_w + gap, area.top()),
         vec2(btn_w, area.height()),
     );
-    let cancel_hit = primitives::sp_button(
-        ui,
-        focus,
-        cancel_id,
-        cancel_rect,
-        clip,
-        None,
-        cancel_label,
-        SpButtonKind::Neutral,
-        None,
-        s,
-    );
-    let confirm_kind = if destructive {
-        SpButtonKind::Danger
+    let (cancel_hit, confirm_hit) = if presentation == ConfirmPresentation::Uninstall {
+        (
+            paint_uninstall_button(ui, focus, clip, cancel_rect, cancel_id, cancel_label, false, s),
+            paint_uninstall_button(ui, focus, clip, confirm_rect, confirm_id, confirm_label, destructive, s),
+        )
     } else {
-        SpButtonKind::Neutral
+        let cancel_hit = primitives::sp_button(
+            ui,
+            focus,
+            cancel_id,
+            cancel_rect,
+            clip,
+            None,
+            cancel_label,
+            SpButtonKind::Neutral,
+            None,
+            s,
+        );
+        let confirm_kind = if destructive {
+            SpButtonKind::Danger
+        } else {
+            SpButtonKind::Neutral
+        };
+        let confirm_hit = primitives::sp_button(
+            ui,
+            focus,
+            confirm_id,
+            confirm_rect,
+            clip,
+            confirm_icon,
+            confirm_label,
+            confirm_kind,
+            None,
+            s,
+        );
+        (cancel_hit, confirm_hit)
     };
-    let confirm_hit = primitives::sp_button(
-        ui,
-        focus,
-        confirm_id,
-        confirm_rect,
-        clip,
-        confirm_icon,
-        confirm_label,
-        confirm_kind,
-        None,
-        s,
-    );
     focus.end(&[cancel_id], cancel_id);
     let cancelled = active && cancel_hit.activated;
     let confirm_activated = active && !cancelled && confirm_hit.activated;
@@ -850,11 +930,55 @@ pub(crate) fn draw_confirm_modal(
     active: bool,
     spec: &SpConfirmModalSpec,
 ) -> SpConfirmOutcome {
+    draw_confirm_modal_with_style(
+        ui, focus, scroll, screen, scale, extent, stick_delta, active, spec,
+        ConfirmPresentation::Standard,
+    )
+}
+
+/// Uninstall is still an explicit review owned by the game menu. This entry
+/// point only selects the separate appearance observed in o-57.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_uninstall_confirm_modal(
+    ui: &mut Ui,
+    focus: &mut Focus,
+    scroll: &mut Scroller,
+    screen: Rect,
+    scale: f32,
+    extent: f32,
+    stick_delta: f32,
+    active: bool,
+    spec: &SpConfirmModalSpec,
+) -> SpConfirmOutcome {
+    draw_confirm_modal_with_style(
+        ui, focus, scroll, screen, scale, extent, stick_delta, active, spec,
+        ConfirmPresentation::Uninstall,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_confirm_modal_with_style(
+    ui: &mut Ui,
+    focus: &mut Focus,
+    scroll: &mut Scroller,
+    screen: Rect,
+    scale: f32,
+    extent: f32,
+    stick_delta: f32,
+    active: bool,
+    spec: &SpConfirmModalSpec,
+    presentation: ConfirmPresentation,
+) -> SpConfirmOutcome {
     let s = primitives::sanitize_scale(scale);
     if !primitives::rect_is_finite(screen) {
         return SpConfirmOutcome::dismissed(false);
     }
-    let card_w = confirm_card_width(screen, s);
+    let uninstall = presentation == ConfirmPresentation::Uninstall;
+    let card_w = if uninstall {
+        (UNINSTALL_CARD_WIDTH * s).min((screen.width() - 32.0 * s).max(1.0))
+    } else {
+        confirm_card_width(screen, s)
+    };
     // The owner's screen can exclude the footer. CSS vw/vh use the whole viewport.
     let css_pad = confirm_card_padding(ui.ctx().content_rect().size(), card_w, s);
     let pad_x = css_pad.x + CONFIRM_CARD_BORDER * s;
@@ -862,20 +986,40 @@ pub(crate) fn draw_confirm_modal(
     let inner_w = (card_w - pad_x * 2.0).max(1.0);
     let title_h = 30.0 * s;
     let body_font = w::font(SpTypography::FIELD_LABEL * s);
+    let body_gap = if uninstall { 4.0 } else { 6.0 } * s;
+    // Do not ellipsize the installed copy path or the warning. The existing
+    // review scroller remains available if the full disclosure needs more room.
+    let body_rows = if uninstall { usize::MAX } else { 4 };
     let body_h: f32 = spec
         .body_lines
         .iter()
-        .map(|line| wrapped_height(ui.painter(), line, body_font.clone(), inner_w, 4) + 6.0 * s)
+        .map(|line| wrapped_height(ui.painter(), line, body_font.clone(), inner_w, body_rows) + body_gap)
         .sum();
-    let warning_h = if spec.warning_callout.is_some() {
-        64.0 * s
+    let warning_h = spec.warning_callout.as_ref().map_or(0.0, |text| {
+        if uninstall {
+            5.0 * s + wrapped_height(ui.painter(), text, body_font.clone(), inner_w, body_rows)
+        } else {
+            64.0 * s
+        }
+    });
+    let button_gap_y = if uninstall { 26.0 } else { 20.0 } * s;
+    let btn_h = if uninstall {
+        (UNINSTALL_BUTTON_HEIGHT * s).max(super::super::paint::MIN_HIT_TARGET_PX)
     } else {
-        0.0
+        modal_button_height(s).max(48.0 * s)
     };
-    let btn_h = modal_button_height(s).max(48.0 * s);
-    let content_h = pad_y + title_h + 12.0 * s + body_h + warning_h + 20.0 * s + btn_h + pad_y;
+    let content_h = pad_y + title_h + 12.0 * s + body_h + warning_h + button_gap_y + btn_h + pad_y;
     let card = centered_card(screen, card_w, content_h, s);
 
+    if uninstall {
+        // Flat o-52/o-57 regions retain ~15% of their original brightness.
+        // Compose ~75% extra black with the shared 40% black scrim. This is
+        // dimming only, not a substitute for the official compositor blur.
+        let extent = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
+        ui.painter().with_clip_rect(screen).rect_filled(
+            screen, CornerRadius::ZERO, Color32::from_black_alpha((191.0 * extent).round() as u8),
+        );
+    }
     let chrome = primitives::sp_modal_dialog_shell(ui, screen, card, extent, s);
     let clip = card.intersect(screen);
     let offset = scroll_offset(scroll, stick_delta, content_h, card.height());
@@ -894,19 +1038,24 @@ pub(crate) fn draw_confirm_modal(
             body_font.clone(),
             SpPalette::FIELD_LABEL,
             inner_w,
-            4,
+            body_rows,
         );
-        y += rect.height() + 6.0 * s;
+        y += rect.height() + body_gap;
     }
     if let Some(warning) = &spec.warning_callout {
-        let rect = Rect::from_min_size(
-            pos2(card.left() + pad_x, y + 4.0 * s),
-            vec2(inner_w, 56.0 * s),
-        );
-        primitives::sp_warning_callout(&p, rect, warning, spec.destructive, s);
+        if uninstall {
+            let pos = pos2(card.left() + pad_x, y + 5.0 * s);
+            paint_wrapped(&p, pos, warning, body_font, UNINSTALL_WARNING_INK, inner_w, body_rows);
+        } else {
+            let rect = Rect::from_min_size(
+                pos2(card.left() + pad_x, y + 4.0 * s),
+                vec2(inner_w, 56.0 * s),
+            );
+            primitives::sp_warning_callout(&p, rect, warning, spec.destructive, s);
+        }
         y += warning_h;
     }
-    y += 20.0 * s;
+    y += button_gap_y;
     let buttons = Rect::from_min_size(pos2(card.left() + pad_x, y), vec2(inner_w, btn_h));
     let outcome = paint_cancel_confirm_pair(
         ui,
@@ -921,6 +1070,7 @@ pub(crate) fn draw_confirm_modal(
         spec.destructive,
         active,
         s,
+        presentation,
     );
     if active && chrome.dismissed_outside {
         // Dismissal is not an approval, even if the controller activated
@@ -1725,14 +1875,116 @@ mod tests {
         for (active, pressed) in [(false, true), (true, false), (true, true)] {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
                 focus.begin(ui, None, pressed);
-                let intent = draw_confirm_modal(ui, &mut focus, &mut scroll, screen(), 1.0, 1.0, 0.0, active, &spec);
+                let intent = draw_uninstall_confirm_modal(ui, &mut focus, &mut scroll, screen(), 1.0, 1.0, 0.0, active, &spec);
                 assert_eq!(focus.current, Some(spec.cancel_id));
                 assert!(!intent.confirm_activated);
                 assert_eq!(intent.cancel_activated, active && pressed);
             });
             out.textures_delta.clear();
             assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(rect)
-                if rect.fill == SpPalette::GREYNEUTRAL_2 && (rect.rect.width() - 660.0).abs() < 1.0)));
+                if rect.fill == SpPalette::GREYNEUTRAL_2 && (rect.rect.width() - UNINSTALL_CARD_WIDTH).abs() < 1.0)));
+        }
+    }
+
+    #[test]
+    fn w24_uninstall_paints_official_shape_without_changing_the_safe_default() {
+        let spec = uninstall_confirm_spec(42, "Fixture title", "72 MB", "games/fixture-copy".to_owned(), false);
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = 1.792_f32;
+        // Focus::end determines the initial ID after the first draw.
+        // Sample a second frame with that same ID actually being painted.
+        let mut out = None;
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let intent = draw_uninstall_confirm_modal(ui, &mut focus, &mut scroll, screen, s, 1.0, 0.0, true, &spec);
+                assert_eq!(focus.current, Some(spec.cancel_id));
+                assert!(!intent.cancel_activated && !intent.confirm_activated);
+            });
+            frame.textures_delta.clear();
+            out = Some(frame);
+        }
+        let out = out.unwrap();
+        let shapes = flat_shapes(&out);
+        assert_finite(&shapes);
+        let shell = shapes.iter().find_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.fill == SpPalette::GREYNEUTRAL_2 => Some(rect.rect),
+            _ => None,
+        }).expect("uninstall shell");
+        assert!((shell.width() - 1254.0).abs() < 2.0, "actual width {}", shell.width());
+        assert_eq!(shell.center(), screen.center());
+        let mut buttons = [SpPalette::FOCUS_BG, Color32::from_rgb(0x32, 0x37, 0x3d)].map(|color| {
+            shapes.iter().find_map(|shape| match shape {
+                egui::Shape::Rect(rect) if rect.fill == color && rect.rect.width() > 300.0 => Some(rect.rect),
+                _ => None,
+            }).expect("flat button")
+        });
+        buttons.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert!((buttons[1].left() - buttons[0].right() - 53.0).abs() < 2.0);
+        assert!((buttons[0].height() - 76.0).abs() < 2.0);
+        assert!((buttons[0].width() - buttons[1].width()).abs() < 0.01);
+        assert!((buttons[0].left() - shell.left() - 57.0).abs() < 2.0);
+        assert!(shell.contains_rect(buttons[0]) && shell.contains_rect(buttons[1]));
+        let texts: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.contains(&spec.title.to_uppercase().as_str()));
+        assert!(texts.iter().any(|t| t.contains("Fixture title") && t.contains("72 MB")));
+        assert!(texts.contains(&"games/fixture-copy"));
+        assert!(texts.contains(&spec.warning_callout.as_deref().unwrap()));
+        assert!(shapes.iter().all(|shape| !matches!(shape, egui::Shape::Rect(r)
+            if r.fill == SpPalette::GREYNEUTRAL_5)));
+        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+            if r.rect == screen && r.fill == Color32::from_black_alpha(191))));
+
+        // Moving the focus may show danger red but cannot accept automatically.
+        focus.current = Some(spec.confirm_id);
+        let mut moved = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let intent = draw_uninstall_confirm_modal(ui, &mut focus, &mut scroll, screen, s, 1.0, 0.0, true, &spec);
+            assert!(intent.confirm_focused && !intent.confirm_activated);
+        });
+        moved.textures_delta.clear();
+        assert!(flat_shapes(&moved).iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+            if r.fill == SpPalette::DESTRUCTIVE_RED)));
+    }
+
+    #[test]
+    fn w24_uninstall_narrow_scroller_can_reveal_focus_without_hiding_warning_text() {
+        let path = format!("fixture/copy/{}/last", "deep-folder/".repeat(40));
+        let spec = uninstall_confirm_spec(43, "Narrow fixture", "1 MB", path.clone(), false);
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 300.0));
+        for dy in [0.0, 2000.0, 0.0] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let intent = draw_uninstall_confirm_modal(ui, &mut focus, &mut scroll, screen, 1.2, 1.0, dy, true, &spec);
+                assert_eq!(focus.current, Some(spec.cancel_id));
+                assert!(!intent.confirm_activated);
+            });
+            out.textures_delta.clear();
+            let shapes = flat_shapes(&out);
+            assert_finite(&shapes);
+            if dy == 0.0 && scroll.pos == 0.0 {
+                assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
+                    if t.galley.job.text.as_str() == path && !t.galley.elided)));
+            }
+            if dy > 0.0 {
+                assert!(scroll.pos > 0.0);
+                assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
+                    if t.galley.job.text.as_str() == spec.warning_callout.as_deref().unwrap()
+                        && t.pos.y >= 0.0 && t.pos.y + t.galley.size().y <= screen.bottom())));
+                assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+                    if r.fill == SpPalette::FOCUS_BG && screen.contains_rect(r.rect)
+                        && r.rect.height() >= super::super::super::paint::MIN_HIT_TARGET_PX
+                        && r.rect.width() >= r.rect.height())));
+            }
         }
     }
 

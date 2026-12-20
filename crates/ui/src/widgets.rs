@@ -502,6 +502,50 @@ pub fn paint_contain(ui: &Ui, rect: Rect, url: &str, align: Align2) -> bool {
     true
 }
 
+fn portrait_header_art_rect(rect: Rect, texture: Vec2) -> Option<Rect> {
+    if !rect.is_positive() || !rect.width().is_finite() || !rect.height().is_finite()
+        || rect.width() >= rect.height()
+        || !texture.x.is_finite() || !texture.y.is_finite()
+        || texture.y <= 0.0 || texture.x < 1.45 * texture.y
+    {
+        return None;
+    }
+    let band = Rect::from_min_max(
+        pos2(rect.left(), rect.top() + rect.height() * 0.15),
+        pos2(rect.right(), rect.top() + rect.height() * 0.48),
+    );
+    let scale = (band.width() / texture.x).min(band.height() / texture.y);
+    Some(Align2::CENTER_CENTER.align_size_within_rect(texture * scale, band))
+}
+
+/// Draw a landscape fallback without chopping its title or art into a portrait
+/// crop. Keep the full sharp source in the upper band, with a muted surround
+/// drawn from the same loaded texture. Other viewports or source aspects keep
+/// the existing cover geometry. The caller decides when fallback is allowed.
+pub fn paint_portrait_header_fallback(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius) -> bool {
+    if !rect.is_positive() || !rect.width().is_finite() || !rect.height().is_finite() {
+        return false;
+    }
+    let (_, Some(texture)) = load(ui, url, rect.size(), false) else { return false };
+    let Some(uv) = cover_texture_uv(rect, texture.size) else { return false };
+    let Some(artwork) = portrait_header_art_rect(rect, texture.size) else {
+        paint_cover_texture(ui, rect, texture, radius);
+        return true;
+    };
+    let surround = Color32::from_rgb(109, 116, 126);
+    if let Some(taps) = cover_frost_taps(uv, rect, rect.width() * 0.05).filter(|_| ui.opacity() >= 0.99) {
+        for (sample, alpha) in taps {
+            egui::Image::from_texture(texture.clone()).uv(sample).corner_radius(radius)
+                .tint(surround.gamma_multiply(f32::from(alpha) / 255.0)).paint_at(ui, rect);
+        }
+    } else {
+        egui::Image::from_texture(texture.clone()).uv(uv).corner_radius(radius)
+            .tint(surround).paint_at(ui, rect);
+    }
+    egui::Image::from_texture(texture).paint_at(ui, artwork);
+    true
+}
+
 fn paint_contain_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, align: Align2) {
     if !rect.is_positive() || !texture.size.x.is_finite() || !texture.size.y.is_finite() || texture.size.x <= 0.0 || texture.size.y <= 0.0 {
         return;

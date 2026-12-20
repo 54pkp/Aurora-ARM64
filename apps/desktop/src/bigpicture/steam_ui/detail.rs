@@ -184,7 +184,12 @@ pub(crate) struct GameDetailModel {
     pub active_tab: DetailTab,
     pub primary_cta: PrimaryCtaKind,
     pub cloud_status: String,
+    /// Only live synchronization, a retained conflict or confirmed offline
+    /// needs a leading Cloud column on the full Steam-style action rail.
+    pub cloud_requires_attention: bool,
     pub last_played: String,
+    /// Uses the same account-scoped history that produces the relative label.
+    pub last_played_unix: Option<u64>,
     pub play_time: String,
     pub compat_badge: DetailCompatBadge,
     pub compat_summary: String,
@@ -599,7 +604,9 @@ fn draw_inner(
     }
 
     // Middle inline metadata on the same horizontal row.
-    paint_inline_metadata(ui.painter(), layout.stats_rect, model, s);
+    let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
+        .map(|d| d.as_secs());
+    paint_inline_metadata(ui.painter(), layout.stats_rect, model, style, now_unix);
 
     // Right-aligned `48×48px` icon-only squares (strictly ZERO text pills).
     if model.is_soundtrack {
@@ -673,11 +680,7 @@ fn draw_inner(
             && !model.activities.is_empty(),
     });
 
-    let compat_addon = (!model.is_soundtrack && model.compat_badge != DetailCompatBadge::Unknown)
-        .then(|| {
-            let (icon, _, color) = model.compat_badge.meta();
-            primitives::SpTabAddon { index: DetailTab::GameInfo.index(), icon, color }
-        });
+    let compat_addon = detail_game_info_addon(model.compat_badge, model.is_soundtrack, style.native_rail);
     if let Some(idx) = detail_tab_strip(
         ui,
         &mut bp.focus,
@@ -723,6 +726,60 @@ fn detail_tab_widths(available: f32, wanted: [f32; 4]) -> [f32; 4] {
     wanted.map(|w| floor + (w - floor).max(0.0) * factor)
 }
 
+fn detail_game_info_addon(status: DetailCompatBadge, soundtrack: bool, native_rail: bool) -> Option<SpTabAddon> {
+    (!soundtrack && (native_rail || status != DetailCompatBadge::Unknown)).then(|| {
+        let (icon, _, color) = status.meta();
+        SpTabAddon { index: DetailTab::GameInfo.index(), icon, color }
+    })
+}
+
+fn detail_status_badge_width(addon: &SpTabAddon, style: DetailPaintStyle) -> f32 {
+    if style.native_rail && matches!(addon.icon, icons::CHECK | icons::QUESTION) {
+        24.0 * style.scale
+    } else {
+        20.0 * style.scale
+    }
+}
+
+fn detail_paint_status_badge(
+    p: &Painter, center: Pos2, addon: &SpTabAddon, style: DetailPaintStyle, focused: bool,
+) {
+    let s = style.scale;
+    let ink = if focused { SpPalette::FOCUS_INK } else { addon.color };
+    if !style.native_rail || style.high_contrast {
+        p.text(center, Align2::CENTER_CENTER, addon.icon, w::font(15.0 * s), ink);
+        return;
+    }
+    match addon.icon {
+        icons::CHECK => {
+            let r = 9.25 * s;
+            let (disk, mark) = if focused {
+                (SpPalette::FOCUS_INK, SpPalette::FOCUS_BG)
+            } else {
+                (SpPalette::BLUE_8, SpPalette::FOCUS_INK)
+            };
+            p.circle_filled(center, r, disk);
+            let stroke = Stroke::new(2.5 * s, mark);
+            let joint = center + vec2(-0.12, 0.34) * r;
+            p.line_segment([center + vec2(-0.59, -0.03) * r, joint], stroke);
+            p.line_segment([joint, center + vec2(0.59, -0.41) * r], stroke);
+        }
+        icons::QUESTION => {
+            let r = 8.7 * s;
+            let stroke = Stroke::new(1.55 * s, ink);
+            for i in 0..12 {
+                let a = std::f32::consts::TAU * i as f32 / 12.0;
+                let b = a + 0.32;
+                p.line_segment([center + vec2(a.cos(), a.sin()) * r,
+                    center + vec2(b.cos(), b.sin()) * r], stroke);
+            }
+            p.text(center, Align2::CENTER_CENTER, "?", w::font_bold(10.0 * s), ink);
+        }
+        // These are actual metadata categories, not alternative Verified art.
+        _ => { p.text(center, Align2::CENTER_CENTER, addon.icon, w::font(15.0 * s), ink); }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detail_tab_strip(
     ui: &Ui, focus: &mut super::super::focus::Focus, strip: Rect, clip: Rect,
@@ -752,7 +809,7 @@ fn detail_tab_strip(
         let width = p.layout_no_wrap(tab.label.to_uppercase(), font.clone(), SpPalette::FIELD_LABEL).size().x;
         width + 2.0 * pad + count[i].as_ref().map_or(0.0, |(_, w)| w + inset)
             + if tab.unread_dot { 11.0 * s } else { 0.0 }
-            + if addon.as_ref().is_some_and(|a| a.index == i) { 20.0 * s } else { 0.0 }
+            + addon.as_ref().filter(|a| a.index == i).map_or(0.0, |a| detail_status_badge_width(a, style))
     });
     let glyph_h = 20.0 * s;
     let lb = glyphs::measure_glyph(&p, SteamGlyph::Lb, family, glyph_h, s);
@@ -805,8 +862,10 @@ fn detail_tab_strip(
         let pp = p.with_clip_rect(clipped.intersect(hit_rect));
         let side = pad.min(0.16 * width);
         let full = (width - 2.0 * side).max(1.0);
-        let badge = addon.as_ref().filter(|a| a.index == i && full >= (34.0 * s).min(wanted[i]));
-        let badge_w = badge.map_or(0.0, |_| 20.0 * s);
+        let badge = addon.as_ref().filter(|a| {
+            a.index == i && full >= (detail_status_badge_width(a, style) + 14.0 * s).min(wanted[i])
+        });
+        let badge_w = badge.map_or(0.0, |a| detail_status_badge_width(a, style));
         let dot = tab.unread_dot && full - badge_w >= 40.0 * s;
         let dot_w = if dot { 11.0 * s } else { 0.0 };
         let count = count[i].as_ref().filter(|(_, w)| full - badge_w - dot_w - w - inset >= 28.0 * s);
@@ -826,8 +885,8 @@ fn detail_tab_strip(
             tx += dot_w;
         }
         if let Some(badge) = badge {
-            pp.text(pos2(tx + 12.0 * s, y), Align2::CENTER_CENTER, badge.icon, w::font(15.0 * s),
-                if hit.focused { SpPalette::FOCUS_INK } else { badge.color });
+            let center = pos2(tx + (badge_w * 0.5) + 2.0 * s, y);
+            detail_paint_status_badge(&pp, center, badge, style, hit.focused);
         }
     }
     activated
@@ -1387,12 +1446,16 @@ fn paint_hero_title(p: &Painter, safe: Rect, title: &str, s: f32) -> Rect {
     bounds
 }
 
-fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel, s: f32) {
-    if !primitives::rect_is_finite(stats_rect) || stats_rect.width() < 60.0 * s {
-        return;
-    }
+/// The localization is for display only; never match the localized Cloud
+/// text or infer synchronization success from the presence of an install.
+pub(crate) fn detail_cloud_needs_attention(syncing: bool, conflict: bool, online: bool) -> bool {
+    syncing || conflict || !online
+}
 
-    let mut entries: Vec<(String, String, Option<f32>)> = Vec::with_capacity(5);
+fn detail_metadata_entries(
+    model: &GameDetailModel, native_rail: bool, now_unix: Option<u64>,
+) -> Vec<(String, String, Option<f32>)> {
+    let mut entries = Vec::with_capacity(4);
     if model.is_soundtrack {
         entries.push((
             t!("Soundtracks").to_uppercase(),
@@ -1404,19 +1467,18 @@ fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel,
             None,
         ));
     } else {
-        if !model.cloud_status.is_empty() {
+        if !model.cloud_status.is_empty() && (!native_rail || model.cloud_requires_attention) {
             entries.push((
                 t!("Steam Cloud").to_uppercase(),
                 model.cloud_status.clone(),
                 None,
             ));
         }
-        if !model.last_played.is_empty() {
-            entries.push((
-                t!("Last played").to_uppercase(),
-                model.last_played.clone(),
-                None,
-            ));
+        let date = model.last_played_unix
+            .filter(|&ts| native_rail && ts > 0 && now_unix.is_some_and(|current| ts <= current))
+            .map(ui::date);
+        if let Some(last) = date.or_else(|| (!model.last_played.is_empty()).then(|| model.last_played.clone())) {
+            entries.push((t!("Last played").to_uppercase(), last, None));
         }
         if !model.play_time.is_empty() {
             entries.push((
@@ -1434,14 +1496,27 @@ fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel,
         }
     }
 
-    if entries.is_empty() {
+    entries
+}
+
+fn paint_inline_metadata(
+    p: &Painter, stats_rect: Rect, model: &GameDetailModel, style: DetailPaintStyle, now_unix: Option<u64>,
+) {
+    let DetailPaintStyle { scale: s, native_rail, .. } = style;
+    if !primitives::rect_is_finite(stats_rect) || stats_rect.width() < 60.0 * s {
         return;
     }
+    let entries = detail_metadata_entries(model, native_rail, now_unix);
+    if entries.is_empty() { return; }
 
-    let label_font = w::font_bold(SpTypography::FIELD_DESC * s);
-    let value_font = w::font_semibold(SpTypography::ACTIVITY_META * s);
+    // The reference uses a separate 24px caption and ~30px fact value on
+    // the 1080p Odin rail. Keep existing compact widths/hit-testing behavior.
+    let label_font = w::font_bold(if native_rail { 13.5 } else { SpTypography::FIELD_DESC } * s);
+    let value_font = w::font_semibold(if native_rail { 17.0 } else { SpTypography::ACTIVITY_META } * s);
+    let label_ink = if native_rail { SpPalette::GREYNEUTRAL_12 } else { SpPalette::GREYNEUTRAL_11 };
+    let value_ink = if native_rail { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
     let col_gap = STATS_GAP_PX * s;
-    let label_y = stats_rect.center().y - 9.0 * s;
+    let label_y = stats_rect.center().y - (if native_rail { 13.0 } else { 9.0 }) * s;
     let value_y = stats_rect.center().y + 10.0 * s;
     let clipped = p.with_clip_rect(stats_rect.intersect(p.clip_rect()));
 
@@ -1466,7 +1541,7 @@ fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel,
             Align2::LEFT_CENTER,
             label,
             label_font.clone(),
-            SpPalette::GREYNEUTRAL_11,
+            label_ink,
             col_w,
         );
         let _ = paint::line(
@@ -1475,7 +1550,7 @@ fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel,
             Align2::LEFT_CENTER,
             value,
             value_font.clone(),
-            SpPalette::FIELD_LABEL,
+            value_ink,
             meter.map_or(col_w, |(_, value_w, _)| value_w),
         );
         if let Some((frac, _, track_w)) = meter {
@@ -2078,6 +2153,106 @@ mod tests {
     use egui::Shape;
 
     #[test]
+    fn w24_odin_detail_facts_hide_idle_cloud_and_show_only_account_history() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let stats = Rect::from_min_size(pos2(484.0, 566.6), vec2(1040.0, 90.9));
+        let mut model = sample_game_model(DetailTab::Activity);
+        let then = 1_767_225_599;
+        let now = 1_767_485_000;
+        model.cloud_status = "quiet-cloud-fixture".into();
+        model.last_played = "relative-history-fixture".into();
+        model.last_played_unix = Some(then);
+        model.play_time = "actual-play-time-fixture".into();
+        model.achievements_total = 0;
+        let paint = |model: &GameDetailModel, native| {
+            let mut frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let style = DetailPaintStyle::for_frame(ui, 1.8, Some(false))
+                    .with_odin_rail(native, false, view, Some(false));
+                paint_inline_metadata(ui.painter(), stats, model, style, Some(now));
+            });
+            frame.textures_delta.clear();
+            flatten_clipped_shapes(&frame.shapes).into_iter().filter_map(|s| match s {
+                Shape::Text(text) => Some((text.galley.job.text.clone(), text.pos,
+                    text.galley.job.sections[0].format.font_id.size)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let legacy = paint(&model, false);
+        assert!(legacy.iter().any(|r| r.0 == model.cloud_status));
+        assert!(legacy.iter().any(|r| r.0 == model.last_played));
+        let normal = paint(&model, true);
+        assert!(!normal.iter().any(|r| r.0 == model.cloud_status), "quiet install is not a verified sync");
+        let date = normal.iter().find(|r| r.0 == ui::date(then)).expect("account's real last-played date");
+        let played = normal.iter().find(|r| r.0 == model.play_time).expect("real play time");
+        assert!((date.1.x - stats.left()).abs() < 0.001 && date.1.x < played.1.x);
+        assert!(date.2 > 30.0 && date.2 < 31.0);
+        for (time, use_relative) in [(None, true), (Some(0), true), (Some(now + 1), true)] {
+            model.last_played_unix = time;
+            assert_eq!(paint(&model, true).iter().any(|r| r.0 == model.last_played), use_relative);
+        }
+        for (sync, conflict, online, status) in [
+            (true, false, true, "actual-sync-fixture"), (false, true, true, "actual-conflict-fixture"),
+            (false, false, false, "confirmed-offline-fixture"),
+        ] {
+            model.cloud_status = status.into();
+            model.cloud_requires_attention = detail_cloud_needs_attention(sync, conflict, online);
+            assert!(model.cloud_requires_attention);
+            let observed = paint(&model, true);
+            assert!((observed.iter().find(|r| r.0 == status).unwrap().1.x - stats.left()).abs() < 0.001);
+            assert!(observed.iter().any(|r| r.0 == model.play_time));
+        }
+        assert!(!detail_cloud_needs_attention(false, false, true));
+    }
+
+    #[test]
+    fn w24_odin_detail_compatibility_badge_keeps_real_states_without_new_focus() {
+        use super::super::super::focus::Focus;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let strip = Rect::from_min_size(pos2(54.0, 696.0), vec2(1812.0, 79.2));
+        let tabs = DetailTab::ALL.map(|tab| SpTabItem {
+            id: tab.id(), label: tab.label(), count: None, unread_dot: false,
+        });
+        for (idx, (status, native, hc, has_blue, has_question)) in [
+            (DetailCompatBadge::Verified, true, false, true, false),
+            (DetailCompatBadge::Playable, true, false, false, false),
+            (DetailCompatBadge::Unsupported, true, false, false, false),
+            (DetailCompatBadge::Unknown, true, false, false, true),
+            (DetailCompatBadge::Verified, true, true, false, false),
+            (DetailCompatBadge::Verified, false, false, false, false),
+            (DetailCompatBadge::Unknown, false, false, false, false),
+        ].into_iter().enumerate() {
+            let mut focus = Focus::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0 + idx as f64 * 0.1),
+                ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let style = DetailPaintStyle::for_frame(ui, 1.8, Some(hc))
+                    .with_odin_rail(native, false, view, Some(hc));
+                assert!(detail_game_info_addon(status, true, native).is_none(), "soundtrack remains passive");
+                let addon = detail_game_info_addon(status, false, style.native_rail);
+                assert_eq!(detail_tab_strip(ui, &mut focus, strip, view, &tabs, 0, GlyphFamily::Keyboard, style, addon), None);
+                for tab in &tabs {
+                    assert!(ui.ctx().read_response(tab.id).is_some(), "the same real tab must remain clickable");
+                }
+            });
+            out.textures_delta.clear();
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let blue_badge = shapes.iter().any(|s| matches!(s, Shape::Circle(c)
+                if c.fill == SpPalette::BLUE_8 && c.radius > 16.0 && (c.center.y - strip.center().y).abs() < 0.001));
+            assert_eq!(blue_badge, has_blue, "only the true native Verified state paints a blue seal");
+            assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Text(text) if text.galley.job.text == "?")),
+                has_question, "unknown must never look like verified");
+        }
+    }
+
+    #[test]
     fn w23_odin_detail_action_and_tab_band_match_measured_reference_without_moving_hero() {
         let screen = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
         let layout = detail_hero_layout(screen, 72.0, 72.0, false, false, 1.8, true);
@@ -2568,7 +2743,9 @@ mod tests {
             active_tab,
             primary_cta: PrimaryCtaKind::Play,
             cloud_status: "Up to date".into(),
+            cloud_requires_attention: false,
             last_played: "Today".into(),
+            last_played_unix: None,
             play_time: "42.5 hours".into(),
             compat_badge: DetailCompatBadge::Verified,
             compat_summary: "Runs great on SteamOS".into(),
@@ -2612,7 +2789,9 @@ mod tests {
             active_tab,
             primary_cta: PrimaryCtaKind::SoundtrackBrowse { downloaded },
             cloud_status: String::new(),
+            cloud_requires_attention: false,
             last_played: String::new(),
+            last_played_unix: None,
             play_time: String::new(),
             compat_badge: DetailCompatBadge::Unknown,
             compat_summary: String::new(),
@@ -2717,7 +2896,7 @@ mod tests {
                     },
                     |ui| {
                         let painter = ui.painter().with_clip_rect(parent_clip);
-                        paint_inline_metadata(&painter, stats, &model, s);
+                        paint_inline_metadata(&painter, stats, &model, DetailPaintStyle::for_frame(ui, s, None), None);
                     },
                 );
                 out.textures_delta.clear();
@@ -3126,7 +3305,7 @@ mod tests {
             model.achievements_unlocked = unlocked;
             model.achievements_total = total;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                paint_inline_metadata(ui.painter(), stats, &model, 1.0);
+                paint_inline_metadata(ui.painter(), stats, &model, DetailPaintStyle::for_frame(ui, 1.0, None), None);
             });
             out.textures_delta.clear();
             let shapes = flatten_clipped_shapes(&out.shapes);

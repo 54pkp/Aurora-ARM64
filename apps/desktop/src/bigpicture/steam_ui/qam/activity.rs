@@ -101,6 +101,7 @@ impl NotificationSummaryKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActivityAction {
+    ToggleNotificationPreferences,
     MarkAllRead,
     ToggleDoNotDisturb,
     ToggleChatToasts,
@@ -167,6 +168,10 @@ impl Rows<'_> {
 
     fn page_button_sized(&mut self, key: &str, title: &str, height: f32) -> bool {
         let rect = self.next(height);
+        self.button_at(key, title, None, None, rect)
+    }
+
+    fn button_at(&mut self, key: &str, title: &str, subtitle: Option<&str>, value: Option<&str>, rect: Rect) -> bool {
         primitives::sp_row_action(
             self.ui,
             self.focus,
@@ -174,8 +179,8 @@ impl Rows<'_> {
             rect,
             self.clip,
             title,
-            None,
-            None,
+            subtitle,
+            value,
             false,
             self.scale,
         )
@@ -332,6 +337,7 @@ pub(crate) fn draw_notifications(
     active: bool,
     place: Place,
     model: &NotificationsModel,
+    preferences_open: bool,
     mut paint_picture: impl FnMut(&Ui, u64, usize, Rect),
 ) -> (f32, Option<ActivityAction>) {
     use ActivityAction as A;
@@ -351,83 +357,58 @@ pub(crate) fn draw_notifications(
         active,
         place,
     };
+    let unread = t!("{n} unread", n = model.unread);
+    let mut summaries = [
+        ("friends", model.pending_friends, t!("{n} friend requests", n = model.pending_friends), K::FriendRequests),
+        ("gifts", model.pending_gifts, t!("{n} gifts waiting for you", n = model.pending_gifts), K::Gifts),
+        ("confirmations", model.confirmations,
+            t!("{n} confirmations waiting in the Steam Mobile app", n = model.confirmations), K::MobileConfirmations),
+    ].into_iter().filter(|(_, count, _, _)| model.service_available && *count > 0);
+
+    // Let the real activity surface lead. The auxiliary commands remain
+    // available from one clearly labeled control instead of claiming the
+    // first visible screen of a live inbox.
     let head = rows.next(36.0);
-    primitives::sp_section_header(
-        ui.painter(),
-        head,
-        &t!("{n} unread", n = model.unread),
-        rows.scale,
-    );
+    let s = rows.scale;
+    let (lead, settings) = if head.width() >= (250.0 * s).max(108.0) {
+        let width = (116.0 * s).min(head.width() * 0.46).max(44.0);
+        let split = head.right() - width;
+        (Rect::from_min_max(head.min, pos2(split - 6.0 * s, head.bottom())),
+         Rect::from_min_max(pos2(split, head.top()), head.max))
+    } else {
+        (head, rows.next(36.0))
+    };
     let mut action = None;
-    if model.service_available && model.can_mark_all && model.unread > 0 {
-        record(
-            &mut action,
-            rows.page_button("mark-all", t!("Mark all as read")),
-            A::MarkAllRead,
-        );
-    }
-    for (key, text, on, intent) in [
-        (
-            "notification-toasts",
-            t!("Do Not Disturb"),
-            model.do_not_disturb,
-            A::ToggleDoNotDisturb,
-        ),
-        (
-            "chat-toasts",
-            t!("New chat messages"),
-            model.toast_messages,
-            A::ToggleChatToasts,
-        ),
-        (
-            "hide-chat-previews",
-            t!("Hide chat previews"),
-            model.hide_chat_previews,
-            A::ToggleHideChatPreviews,
-        ),
-    ] {
-        record(&mut action, rows.toggle(key, text, on), intent);
+    if let Some((key, _, label, kind)) = summaries.next() {
+        record(&mut action, rows.button_at(key, &label, Some(&unread), None, lead), A::OpenSummary(kind));
+    } else {
+        primitives::sp_section_header(ui.painter(), lead, &unread, s);
     }
     record(
         &mut action,
-        rows.page_button("notifications-page", t!("Notifications")),
-        A::OpenNotificationsPage,
+        rows.button_at("notification-preferences", t!("Settings"), None, Some(if preferences_open { "−" } else { "+" }), settings),
+        A::ToggleNotificationPreferences,
     );
+    if preferences_open {
+        if model.service_available && model.can_mark_all && model.unread > 0 {
+            record(&mut action, rows.page_button("mark-all", t!("Mark all as read")), A::MarkAllRead);
+        }
+        for (key, text, on, intent) in [
+            ("notification-toasts", t!("Do Not Disturb"), model.do_not_disturb, A::ToggleDoNotDisturb),
+            ("chat-toasts", t!("New chat messages"), model.toast_messages, A::ToggleChatToasts),
+            ("hide-chat-previews", t!("Hide chat previews"), model.hide_chat_previews, A::ToggleHideChatPreviews),
+        ] {
+            record(&mut action, rows.toggle(key, text, on), intent);
+        }
+        record(&mut action, rows.page_button("notifications-page", t!("Notifications")), A::OpenNotificationsPage);
+    }
 
     if !model.service_available {
         rows.note(t!("Notifications unavailable"));
         return (rows.y, action);
     }
-    for (key, count, label, kind) in [
-        (
-            "gifts",
-            model.pending_gifts,
-            t!("{n} gifts waiting for you", n = model.pending_gifts),
-            K::Gifts,
-        ),
-        (
-            "friends",
-            model.pending_friends,
-            t!("{n} friend requests", n = model.pending_friends),
-            K::FriendRequests,
-        ),
-        (
-            "confirmations",
-            model.confirmations,
-            t!(
-                "{n} confirmations waiting in the Steam Mobile app",
-                n = model.confirmations
-            ),
-            K::MobileConfirmations,
-        ),
-    ] {
-        if count > 0 {
-            record(
-                &mut action,
-                rows.page_button(key, &label),
-                A::OpenSummary(kind),
-            );
-        }
+    for (key, _, label, kind) in summaries {
+        record(&mut action, rows.page_button(key, &label), A::OpenSummary(kind));
     }
 
     if model.items.is_empty() {
@@ -606,6 +587,15 @@ mod tests {
         target: Id,
         active: bool,
     ) -> (Option<ActivityAction>, egui::FullOutput, usize) {
+        notices_with_preferences(model, target, active, true)
+    }
+
+    fn notices_with_preferences(
+        model: &NotificationsModel,
+        target: Id,
+        active: bool,
+        preferences_open: bool,
+    ) -> (Option<ActivityAction>, egui::FullOutput, usize) {
         let pictures = std::cell::Cell::new(0);
         let (action, output) = run(target, active, |ui, focus, clip, span, active| {
             draw_notifications(
@@ -618,6 +608,7 @@ mod tests {
                 active,
                 Place::Page,
                 model,
+                preferences_open,
                 |_, id, index, rect| {
                     assert_eq!((id, index), (42, 0));
                     assert!(rect.is_positive());
@@ -626,6 +617,44 @@ mod tests {
             )
         });
         (action, output, pictures.get())
+    }
+
+    #[test]
+    fn w24_qam_notice_inbox_leads_with_true_summary_and_prefs_take_one_action() {
+        let mut model = fixture();
+        model.hide_chat_previews = false;
+        model.items[0].preview_text = "Visible notice fixture".to_owned();
+        model.pending_gifts = 0;
+        model.confirmations = 0;
+        let item = Id::unique(("bp-qa-notification", 42u64, 0usize));
+        let pref = qa_id("notification-preferences");
+        let control = qa_id("hide-chat-previews");
+
+        let (action, out, pictures) = notices_with_preferences(&model, item, true, false);
+        assert_eq!(action, Some(ActivityAction::OpenNotification { id: 42, index: 0 }));
+        assert_eq!(pictures, 1);
+        let notice_y = out.shapes.iter().find_map(|entry| match &entry.shape {
+            Shape::Text(t) if t.galley.job.text == "Visible notice fixture" => Some(t.pos.y),
+            _ => None,
+        }).expect("visible real notice");
+        assert!(notice_y < 68.0, "toolbar and real summary should share the first row: {notice_y}");
+        assert!(out.shapes.iter().any(|entry| has_text(&entry.shape, t!("Settings"))));
+        assert!(!out.shapes.iter().any(|entry| has_text(&entry.shape, t!("Hide chat previews"))));
+        assert_eq!(notices_with_preferences(&model, pref, true, false).0, Some(ActivityAction::ToggleNotificationPreferences));
+        assert_eq!(notices_with_preferences(&model, pref, false, false).0, None);
+        assert_eq!(notices_with_preferences(&model, control, true, false).0, None);
+        assert_eq!(notices_with_preferences(&model, qa_id("friends"), true, false).0,
+            Some(ActivityAction::OpenSummary(NotificationSummaryKind::FriendRequests)));
+
+        let (privacy, private, pictures) = notices_with_preferences(&model, control, true, true);
+        assert_eq!(privacy, Some(ActivityAction::ToggleHideChatPreviews));
+        assert_eq!(pictures, 0, "the normal privacy change still hides art this frame");
+        assert!(!private.shapes.iter().any(|entry| has_text(&entry.shape, "Visible notice fixture")));
+
+        model.service_available = false;
+        let (action, unavailable, pictures) = notices_with_preferences(&model, qa_id("friends"), true, false);
+        assert_eq!((action, pictures), (None, 0));
+        assert!(unavailable.shapes.iter().any(|entry| has_text(&entry.shape, t!("Notifications unavailable"))));
     }
 
     #[test]

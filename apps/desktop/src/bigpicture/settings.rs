@@ -8443,6 +8443,34 @@ fn steam_settings_layout(view: Rect, scale: f32) -> SteamSettingsLayout {
     }
 }
 
+/// The launcher reference leaves a small additional inset inside the legacy
+/// chrome bounds. Reserve it in the rail only: right cards are already aligned.
+fn steam_settings_paint_layout(view: Rect, scale: f32, launcher: bool) -> SteamSettingsLayout {
+    let mut layout = steam_settings_layout(view, scale);
+    if launcher && layout.list.is_positive() {
+        let s = primitives::sanitize_scale(scale);
+        let cap = layout.list.height() * 0.12;
+        let top = (2.5 * s).min(cap);
+        let bottom = (2.8 * s).min(cap);
+        layout.list = Rect::from_min_max(
+            layout.list.min + vec2(0.0, top), layout.list.max - vec2(0.0, bottom),
+        );
+    }
+    layout
+}
+
+fn steam_settings_heading_geometry(layout: SteamSettingsLayout, scale: f32, launcher: bool) -> (Rect, f32) {
+    let s = primitives::sanitize_scale(scale);
+    // In the R11 paired captures, heading ink is 7–9% narrower than
+    // the Steam reference. Keep the existing font family and column clip.
+    let rise = if launcher { 0.55 * s } else { 0.0 };
+    let ink_scale = if launcher { primitives::sanitize_scale(1.08 * s) } else { s };
+    let rect = Rect::from_min_size(
+        pos2(layout.content_x, layout.header_top - rise), vec2(layout.content_w, 38.0 * s),
+    );
+    (rect, ink_scale)
+}
+
 fn paint_steam_settings_columns(p: &egui::Painter, layout: SteamSettingsLayout) {
     p.rect_filled(layout.rail, CornerRadius::ZERO, steam_skin_settings::COLOR_RAIL_BG);
     // The two official surfaces meet directly; the horizontal group rules
@@ -8532,7 +8560,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let left = f.view.left() + f.pad;
     let top = f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;
     let p = ui.painter().clone();
-    let steam_layout = steam_skin.then(|| steam_settings_layout(f.view, s));
+    let steam_launcher = !bp.in_game();
+    let steam_layout = steam_skin.then(|| steam_settings_paint_layout(f.view, s, steam_launcher));
     let body_top = if let Some(layout) = steam_layout {
         paint_steam_settings_columns(&p, layout);
         layout.list.top()
@@ -8735,7 +8764,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 
     // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
     let rows_top = if let Some(layout) = steam_layout {
-        let header_rect = Rect::from_min_size(pos2(x, layout.header_top), vec2(width, 38.0 * s));
+        let (header_rect, title_scale) = steam_settings_heading_geometry(layout, s, steam_launcher);
         let active_title = match bp.settings.section {
             APPEARANCE if bp.settings.steam_theme_nav.is_open() => t!("Themes"),
             CONTROLLER if controller_calibration_active(bp) => controller_calibration_title(),
@@ -8743,7 +8772,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             APPEARANCE => t!("Customization"),
             i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
         };
-        steam_skin_settings::paint_settings_page_title(&p, header_rect, active_title, s);
+        steam_skin_settings::paint_settings_page_title(&p, header_rect, active_title, title_scale);
         layout.rows_top
     } else {
         body_top
@@ -11869,6 +11898,80 @@ mod tests {
                 assert!((value_shape.pos.x + value_shape.galley.size().x - value_clip.right()).abs() < 0.01);
             }
         }
+    }
+
+    #[test]
+    fn w24_settings_rail_inset_aligns_to_reference_without_moving_the_right_cards() {
+        let scale = 430.0 / 240.0;
+        let view = Rect::from_min_size(pos2(0.0, 72.0), vec2(1920.0, 936.0));
+        let old = steam_settings_layout(view, scale);
+        let layout = steam_settings_paint_layout(view, scale, true);
+        assert!((layout.list.top() - 76.0).abs() < 0.6);
+        assert!((layout.list.bottom() - 1003.0).abs() < 0.6);
+        assert!((layout.list.width() - 456.0).abs() < 1.0);
+        assert_eq!(layout.rail_scale, old.rail_scale);
+        assert_eq!(layout.rail, old.rail);
+        assert_eq!(layout.pane, old.pane);
+        assert_eq!((layout.content_x, layout.content_w, layout.rows_top),
+                   (old.content_x, old.content_w, old.rows_top));
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let hit_h = steam_skin_settings::scaled_rail_row_height(layout.rail_scale);
+        let row = Rect::from_min_size(layout.list.min, vec2(layout.list.width(), hit_h));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            steam_skin_settings::paint_settings_rail_row(
+                &ui.painter().with_clip_rect(layout.list), row,
+                steam_skin_settings::SteamSettingsCategory::System, i18n::Lang::SimplifiedChinese,
+                steam_skin_settings::SettingsRailRowState { selected: true, focused: true, launcher_reference_icons: true },
+                layout.rail_scale, view.width(),
+            );
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|q| q.clip_rect == layout.list && matches!(&q.shape,
+            egui::Shape::Rect(r) if r.fill == steam_skin_settings::COLOR_ACCENT
+                && r.rect.min == row.min && (r.rect.height() - hit_h).abs() < 0.01)));
+    }
+
+    #[test]
+    fn w24_settings_heading_uses_larger_ink_on_the_same_column_and_keeps_the_clip() {
+        let s = 430.0 / 240.0;
+        let view = Rect::from_min_size(pos2(0.0, 72.0), vec2(1920.0, 936.0));
+        let layout = steam_settings_paint_layout(view, s, true);
+        let (legacy, old_scale) = steam_settings_heading_geometry(layout, s, false);
+        let (header, title_scale) = steam_settings_heading_geometry(layout, s, true);
+        assert!((title_scale / old_scale - 1.08).abs() < 0.001);
+        assert!((header.size() - legacy.size()).length() < 0.01);
+        assert_eq!(header.left(), legacy.left());
+        assert!((legacy.top() - header.top() - 1.0).abs() < 0.1);
+        assert!(header.bottom() < layout.rows_top);
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let clip = header.shrink2(vec2(2.0, 0.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            steam_skin_settings::paint_settings_page_title(
+                &ui.painter().with_clip_rect(clip), header, "辅助功能", title_scale);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|q| q.clip_rect == clip
+            && matches!(&q.shape, egui::Shape::Text(t) if t.galley.job.text == "辅助功能"
+                && (t.galley.job.sections[0].format.font_id.size - super::super::steam_skin::SpTypography::PAGE_TITLE * title_scale).abs() < 0.01)));
+    }
+
+    #[test]
+    fn w24_settings_overlay_boundaries_and_tiny_launcher_remain_safe() {
+        let tiny = Rect::from_min_size(pos2(10.0, 7.0), vec2(96.0, 28.0));
+        let overlay = steam_settings_paint_layout(tiny, 3.2, false);
+        let launcher = steam_settings_paint_layout(tiny, 3.2, true);
+        assert_eq!(overlay.list, overlay.rail);
+        let (header, scale) = steam_settings_heading_geometry(overlay, 3.2, false);
+        assert_eq!(header.top(), overlay.header_top);
+        assert_eq!(scale, 3.2);
+        assert!(launcher.rail.contains_rect(launcher.list));
+        assert!(launcher.list.height() >= 0.76 * tiny.height() - 0.01);
+        assert!(launcher.list.height() <= tiny.height());
+        assert_eq!(steam_settings_heading_geometry(launcher, 4.0, true).1, 4.0);
     }
 
     #[test]

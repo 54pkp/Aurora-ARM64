@@ -448,6 +448,23 @@ enum HomeCaptionStyle {
     OdinFeatured(Rect),
 }
 
+#[derive(Clone, Copy)]
+enum HomeCapsuleArt {
+    Featured,
+    Portrait,
+    OdinPortrait,
+}
+
+fn home_capsule_art(featured: bool, tone: HomeAmbientTone) -> HomeCapsuleArt {
+    if featured {
+        HomeCapsuleArt::Featured
+    } else if tone == HomeAmbientTone::OdinResting {
+        HomeCapsuleArt::OdinPortrait
+    } else {
+        HomeCapsuleArt::Portrait
+    }
+}
+
 fn odin_recents_enabled(
     view: Rect, pixels_per_point: f32, odin_session: bool, pad_mode: bool, covered: bool,
     interface_high_contrast: impl FnOnce() -> bool,
@@ -736,7 +753,7 @@ fn draw_inner(
                 ui,
                 card_layout.rect,
                 card,
-                card_layout.is_featured_wide,
+                home_capsule_art(card_layout.is_featured_wide, ambient_tone),
                 hit,
                 SpCapsuleStyle {
                     glow_alpha: glow_t * max_glow,
@@ -779,7 +796,7 @@ fn draw_inner(
                 ui,
                 art_rect,
                 card,
-                card_layout.is_featured_wide,
+                home_capsule_art(card_layout.is_featured_wide, ambient_tone),
                 hit,
                 SpCapsuleStyle {
                     glow_alpha: glow_t * max_glow,
@@ -1462,7 +1479,7 @@ fn paint_carousel_game_capsule(
     ui: &Ui,
     rect: Rect,
     card: &HomeCarouselCard,
-    is_featured_wide: bool,
+    art_mode: HomeCapsuleArt,
     hit: &Hit,
     style: SpCapsuleStyle,
     s: f32,
@@ -1489,13 +1506,32 @@ fn paint_carousel_game_capsule(
     };
     let header = art::header(card.app_id);
     let capsule = art::capsule(card.app_id);
-    if is_featured_wide {
-        let hero = art::hero(card.app_id);
-        let urls = [header.as_str(), hero.as_str(), capsule.as_str()];
-        primitives::sp_capsule_card_with_placeholder(ui, rect, &urls, hit, style, s, placeholder)
-    } else {
-        let urls = [capsule.as_str(), header.as_str()];
-        primitives::sp_capsule_card_with_placeholder(ui, rect, &urls, hit, style, s, placeholder)
+    match art_mode {
+        HomeCapsuleArt::Featured => {
+            let hero = art::hero(card.app_id);
+            let urls = [header.as_str(), hero.as_str(), capsule.as_str()];
+            primitives::sp_capsule_card_with_placeholder(ui, rect, &urls, hit, style, s, placeholder)
+        }
+        HomeCapsuleArt::Portrait => {
+            let urls = [capsule.as_str(), header.as_str()];
+            primitives::sp_capsule_card_with_placeholder(ui, rect, &urls, hit, style, s, placeholder)
+        }
+        HomeCapsuleArt::OdinPortrait => {
+            primitives::sp_capsule_card_with_placeholder(
+                ui, rect, &[capsule.as_str()], hit, style, s,
+                |p, shown| {
+                    // The primary normal cover lookup has already recorded its state.
+                    // A pending portrait must not start a competing header request.
+                    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+                    if w::image_state(ui, &capsule) == w::ImageState::Missing
+                        && w::paint_portrait_header_fallback(ui, shown, &header, cr)
+                    {
+                        return;
+                    }
+                    placeholder(p, shown);
+                },
+            )
+        }
     }
 }
 
@@ -3127,6 +3163,177 @@ mod tests {
     }
 
 
+
+    use std::sync::Arc;
+
+    struct W24PortraitLoader {
+        portrait: String,
+        header: String,
+        hero: String,
+        phase: std::sync::atomic::AtomicU8,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl W24PortraitLoader {
+        fn new(app_id: AppId, phase: u8) -> Self {
+            Self {
+                portrait: art::capsule(app_id), header: art::header(app_id), hero: art::hero(app_id),
+                phase: std::sync::atomic::AtomicU8::new(phase),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl egui::load::TextureLoader for W24PortraitLoader {
+        fn id(&self) -> &str { "w24-home-portrait-fixture" }
+
+        fn load(
+            &self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: egui::load::SizeHint,
+        ) -> egui::load::TextureLoadResult {
+            use egui::load::{LoadError,SizedTexture,TexturePoll};
+            let phase=self.phase.load(std::sync::atomic::Ordering::Relaxed);
+            let ready=|id,size| Ok(TexturePoll::Ready { texture: SizedTexture {
+                id:egui::TextureId::User(id),size,
+            }});
+            if uri.starts_with(&self.portrait) {
+                self.calls.lock().unwrap().push(uri.into());
+                match phase {
+                    0 => Ok(TexturePoll::Pending { size: None }),
+                    1 => ready(710, vec2(360.0,540.0)),
+                    _ => Err(LoadError::Loading("HTTP 404 fixture portrait".into())),
+                }
+            } else if uri.starts_with(&self.header) {
+                self.calls.lock().unwrap().push(uri.into());
+                if phase == 3 { Err(LoadError::Loading("HTTP 404 fixture header".into())) }
+                else { ready(711,vec2(460.0,215.0)) }
+            } else if uri.starts_with(&self.hero) {
+                ready(712,vec2(380.0,202.0))
+            } else {
+                Err(LoadError::NotSupported)
+            }
+        }
+
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    #[test]
+    fn w24_portrait_header_preserves_complete_landscape_art_in_the_upper_band() {
+        let ctx = egui::Context::default();
+        let app_id = 982_701;
+        let url = art::header(app_id);
+        let loader = Arc::new(W24PortraitLoader::new(app_id, 2));
+        ctx.add_texture_loader(loader.clone());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let card = Rect::from_min_size(pos2(1704.0, 504.0), vec2(216.0, 324.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| assert!(w::paint_portrait_header_fallback(ui, card, &url, CornerRadius::same(3))),
+        );
+        out.textures_delta.clear();
+        let art = out.shapes.iter().find_map(|c| match &c.shape {
+            Shape::Rect(r) if r.fill == Color32::WHITE && card.contains_rect(r.rect)
+                && r.rect.width() > 100.0 => Some(r.rect),
+            _ => None,
+        }).expect("sharp front artwork bounds, before tessellator feathering");
+        let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let sharp: Vec<_> = meshes.iter().flat_map(|p| match &p.primitive {
+            egui::epaint::Primitive::Mesh(m) if m.texture_id == egui::TextureId::User(711) =>
+                m.vertices.iter().filter(|v| v.color == Color32::WHITE).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        }).collect();
+        let sharp_bounds = art;
+        assert!((sharp_bounds.width() - 216.0).abs() < 0.01, "{sharp_bounds:?}");
+        assert!((sharp_bounds.height() - 216.0 * 215.0 / 460.0).abs() <= 0.51, "{sharp_bounds:?}");
+        assert!((553.0..=558.5).contains(&sharp_bounds.top()));
+        assert!(sharp_bounds.bottom() < 660.0);
+        assert!(sharp.iter().any(|v| (v.uv - pos2(0.0,0.0)).length() < 0.016));
+        assert!(sharp.iter().any(|v| (v.uv - pos2(1.0,1.0)).length() < 0.016));
+        assert!(meshes.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+            if m.texture_id == egui::TextureId::User(711)
+                && m.vertices.iter().any(|v| v.pos.y > sharp_bounds.bottom()
+                    && v.color != Color32::WHITE))), "missing same-art surround");
+        let calls = loader.calls.lock().unwrap();
+        assert_eq!(calls.len(),1);
+        assert!(calls[0].contains("#sir-fit=contain,"));
+    }
+
+    #[test]
+    fn w24_odin_portrait_waits_for_missing_keeps_ready_primary_and_never_races_fallback() {
+        let ctx = egui::Context::default();
+        let app_id = 982_702;
+        let loader = Arc::new(W24PortraitLoader::new(app_id, 0));
+        ctx.add_texture_loader(loader.clone());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,1080.0));
+        let card = Rect::from_min_size(pos2(960.0, 504.0), vec2(216.0,324.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let c=&mut model.carousel[0];
+        c.app_id = app_id;
+        c.title = "Actual title fallback".into();
+        let hit=Hit { focused:false, activated:false, glow:0.0, response:None };
+        let caption = |shapes: &[egui::epaint::ClippedShape]| shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text == c.title));
+        for (phase, header, title) in [(0,false,true),(1,false,false),(2,true,false),(3,true,true)] {
+            loader.phase.store(phase, std::sync::atomic::Ordering::Relaxed);
+            loader.calls.lock().unwrap().clear();
+            let mut out=ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    assert_eq!(paint_carousel_game_capsule(
+                        ui,card,c,HomeCapsuleArt::OdinPortrait,&hit,SpCapsuleStyle::default(),1.5,
+                    ),card);
+                },
+            );
+            out.textures_delta.clear();
+            let calls=loader.calls.lock().unwrap();
+            assert_eq!(calls.iter().filter(|url| url.starts_with(&loader.header)).count(),usize::from(header));
+            assert_eq!(calls.iter().filter(|url| url.starts_with(&loader.portrait)).count(),1);
+            if header {
+                assert!(calls[1].contains("#sir-fit=contain,"), "fallback must keep original aspect: {:?}", *calls);
+            }
+            assert_eq!(caption(&out.shapes),title);
+        }
+    }
+
+    #[test]
+    fn w24_real_home_limits_fallback_to_its_resting_portrait_without_moving_a_navigation() {
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        let view=Rect::from_min_max(pos2(0.0,60.0),pos2(1920.0,1020.0));
+        for (odin, scroll, expected_contain) in [(true,0.0,true),(true,32.0,false),(false,0.0,false)] {
+            let ctx=egui::Context::default();
+            let mut model=sample_home_model(HomeTab::WhatsNew);
+            let c=&mut model.carousel[1];
+            c.app_id=982_703;
+            let app_id=c.app_id;
+            let game=c.focus_id;
+            let loader=Arc::new(W24PortraitLoader::new(app_id, 2));
+            ctx.add_texture_loader(loader.clone());
+            let mut bp=BigPicture::default();
+            let mut action=None;
+            let mut out=ctx.run_ui(
+                egui::RawInput { screen_rect:Some(screen), time:Some(1.0), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.current=Some(game);
+                    bp.focus.begin(ui,None,true);
+                    (_,action)=draw_inner(&mut bp,ui,HomeDrawInput {
+                        view,top:view.top()-scroll,scale:1.5,now:1.0,
+                        lb:false,rb:false,start:false,glyph_family:GlyphFamily::Xbox,
+                        reduced_motion:true,odin_recents:odin,
+                    },&model);
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(action,Some(HomeAction::OpenGame(app_id)));
+            let layout=if odin {compute_home_carousel_layout_with_gap(view,view.top()-scroll, model.carousel.len(),0.0,1.5,ODIN_RECENTS_CARD_GAP)}
+                else {compute_home_carousel_layout(view,view.top()-scroll,model.carousel.len(),0.0,1.5)};
+            assert_eq!(bp.focus.focused().unwrap().0, layout.cards[1].rect);
+            let headers:Vec<_>=loader.calls.lock().unwrap().iter().filter(|u| u.starts_with(&loader.header)).cloned().collect();
+            assert_eq!(headers.len(),1);
+            assert_eq!(headers[0].contains("#sir-fit=contain,"),expected_contain);
+        }
+    }
+
     #[test]
     fn w23_featured_caption_follows_the_painted_edge_and_fits_a_title_beyond_the_art() {
         let ctx = egui::Context::default();
@@ -3620,7 +3827,7 @@ mod tests {
                                     ui,
                                     rect,
                                     &card,
-                                    featured,
+                                    home_capsule_art(featured, HomeAmbientTone::Legacy),
                                     &hit,
                                     SpCapsuleStyle::default(),
                                     1.0,

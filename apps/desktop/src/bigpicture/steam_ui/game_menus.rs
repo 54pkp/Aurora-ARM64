@@ -1608,7 +1608,7 @@ pub(crate) fn draw_properties(
             let mut scroll = ctx.data(|d| d.get_temp::<Scroller>(uninstall_scroll_key)).unwrap_or_default();
             let mut modal_ui = menu::clipped_child(ui, screen, screen);
             let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-            let outcome = super::modals::draw_confirm_modal(
+            let outcome = super::modals::draw_uninstall_confirm_modal(
                 &mut modal_ui, &mut bp.focus, &mut scroll, screen, s, 1.0, f.stick_scroll - wheel, ready, &spec,
             );
             ctx.data_mut(|d| d.insert_temp(uninstall_scroll_key, scroll));
