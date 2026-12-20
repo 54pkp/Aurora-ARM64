@@ -3305,7 +3305,7 @@ impl BigPicture {
         }
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), view.bottom().max(screen.top())));
         if self.menu.is_some() {
-            menu::show(self, ui, &mut f, drawer_screen);
+            menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale);
         }
         if self.quick_access.is_some() {
             quick_access::show(self, ui, &mut f, drawer_screen);
@@ -3684,6 +3684,15 @@ impl BigPicture {
 
     fn top_bar(&mut self, ui: &mut Ui, f: &mut Frame, screen: Rect, h: f32, y_off: f32) {
         if self.is_steam_skin() {
+            if let Page::GameManage(id) = self.page()
+                && !crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, id)
+                && h.is_finite() && h > 0.0
+                && !ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
+            {
+                let band = Rect::from_min_size(screen.min, vec2(screen.width(), h.min(screen.height())));
+                steam_ui::game_menus::paint_properties_header_backdrop(ui.painter(), band, f.s);
+                self.set_header_bg_opacity(0.0);
+            }
             steam_ui::chrome::draw_top_bar(self, ui, f, screen);
             return;
         }

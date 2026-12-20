@@ -13,7 +13,7 @@
 //!     square, or Soundtrack-safe `Browse files` / `Store Page`).
 //!   - Middle inline metadata (`STEAM CLOUD`, `LAST PLAYED`, `PLAY TIME`, optional
 //!     `ACHIEVEMENTS`) on the same row (`gap: 20px`).
-//!   - Right `48×48px` icon-only squares (`[Controller, Info, Gear]` for games;
+//!   - Right `48×48px` icon-only squares (`[Controller, Gear]` for games;
 //!     `[Favorite, Gear]` for soundtracks) — zero Aurora 2-row 8–9 button wall,
 //!     zero `"Launch preview"` / `"Refresh launch preview without starting"` box.
 //! - Official lower 4-tab strip (`Activity`, `Your stuff`, `Community`, `Game Info`)
@@ -35,6 +35,9 @@ use super::primitives::{self, SpButtonKind, SpTabItem};
 
 const HEADER_FADE_SCROLL_PX: f32 = 140.0;
 const HERO_MIN_HEIGHT_PX: f32 = 336.0;
+// The official landscape reference places the action row after a 536px hero
+// on a 1920px canvas. Cap the old zoom-scaled preference, not the UI scale.
+const HERO_MAX_LANDSCAPE_WIDTH_RATIO: f32 = 67.0 / 240.0;
 const ACTION_ROW_PAD_Y_PX: f32 = 16.0;
 const ACTION_ICON_GAP_PX: f32 = 10.0;
 const STATS_GAP_PX: f32 = 20.0;
@@ -223,7 +226,7 @@ pub(crate) struct GameDetailHeroLayout {
     pub play_btn_rect: Rect,
     pub stop_btn_rect: Option<Rect>,
     pub stats_rect: Rect,
-    /// Strictly right-aligned `48×48px` icon-only squares (`[Controller, Info, Gear]` for games;
+    /// Strictly right-aligned `48×48px` icon-only squares (`[Controller, Gear]` for games;
     /// `[Favorite, Gear]` for soundtracks).
     pub icon_btn_rects: [Option<Rect>; 3],
 }
@@ -260,7 +263,12 @@ pub(crate) fn compute_detail_hero_layout(
     let hero_top = safe_top_y - safe_header_h;
     let max_hero_h = SpMetrics::DETAIL_HERO_HEIGHT * s;
     let min_hero_h = (HERO_MIN_HEIGHT_PX * s).min(max_hero_h);
-    let hero_h = (80.0 * s + safe_vp.width() * 0.20).clamp(min_hero_h, max_hero_h);
+    let preferred_hero_h = (80.0 * s + safe_vp.width() * 0.20).clamp(min_hero_h, max_hero_h);
+    let full_view_h = safe_vp.height() + 2.0 * safe_header_h;
+    let hero_h = preferred_hero_h
+        .min(safe_vp.width() * HERO_MAX_LANDSCAPE_WIDTH_RATIO)
+        .min(full_view_h * 0.5)
+        .max(1.0);
     let hero_rect = Rect::from_min_size(
         pos2(safe_vp.left(), hero_top),
         vec2(safe_vp.width(), hero_h),
@@ -312,26 +320,15 @@ pub(crate) fn compute_detail_hero_layout(
         None
     };
 
-    let icon_btn_rects = if is_soundtrack {
-        // Soundtracks strictly expose `[Favorite, Gear]` (ZERO Controller / Compatibility).
-        let gear_x = (inner_right - icon_side).max(inner_left);
-        let fav_x = (gear_x - icon_gap - icon_side).max(inner_left);
-        [
-            Some(Rect::from_min_size(pos2(fav_x, icon_y), vec2(icon_side, icon_side))),
-            Some(Rect::from_min_size(pos2(gear_x, icon_y), vec2(icon_side, icon_side))),
-            None,
-        ]
-    } else {
-        // Games strictly expose `[Controller, Info, Gear]` (48×48px icon-only squares).
-        let gear_x = (inner_right - icon_side).max(inner_left);
-        let info_x = (gear_x - icon_gap - icon_side).max(inner_left);
-        let ctrl_x = (info_x - icon_gap - icon_side).max(inner_left);
-        [
-            Some(Rect::from_min_size(pos2(ctrl_x, icon_y), vec2(icon_side, icon_side))),
-            Some(Rect::from_min_size(pos2(info_x, icon_y), vec2(icon_side, icon_side))),
-            Some(Rect::from_min_size(pos2(gear_x, icon_y), vec2(icon_side, icon_side))),
-        ]
-    };
+    // The native upper row has Controller + Gear (Favorite + Gear on a
+    // soundtrack). Game Info remains its own lower tab and focus target.
+    let gear_x = (inner_right - icon_side).max(inner_left);
+    let other_x = (gear_x - icon_gap - icon_side).max(inner_left);
+    let icon_btn_rects = [
+        Some(Rect::from_min_size(pos2(other_x, icon_y), vec2(icon_side, icon_side))),
+        Some(Rect::from_min_size(pos2(gear_x, icon_y), vec2(icon_side, icon_side))),
+        None,
+    ];
 
     let left_after_cta = stop_btn_rect.map_or(play_btn_rect.right(), |r| r.right());
     let right_before_icons = icon_btn_rects
@@ -383,7 +380,8 @@ pub(crate) fn detail_controller_id(id: AppId) -> Id {
     Id::unique(("bp-steam-detail-controller", id))
 }
 
-pub(crate) fn detail_info_id(id: AppId) -> Id {
+#[cfg(test)]
+fn detail_info_id(id: AppId) -> Id {
     Id::unique(("bp-steam-detail-info", id))
 }
 
@@ -443,9 +441,19 @@ pub(crate) fn draw(
     )
 }
 
+fn detail_hero_paint_clip(page_clip: Rect, view: Rect, hero: Rect, header_h: f32) -> Rect {
+    let top = (view.top() - header_h).max(page_clip.top() - header_h);
+    hero.intersect(Rect::from_min_max(pos2(page_clip.left(), top), page_clip.max))
+}
+
+fn detail_hero_ui(ui: &mut Ui, view: Rect, hero: Rect, header_h: f32) -> Ui {
+    let clip = detail_hero_paint_clip(ui.clip_rect(), view, hero, header_h);
+    super::super::menu::clipped_child(ui, hero, clip)
+}
+
 fn draw_inner(
     bp: &mut BigPicture,
-    ui: &Ui,
+    ui: &mut Ui,
     input: DetailDrawInput,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
@@ -492,7 +500,11 @@ fn draw_inner(
         .rect_filled(canvas_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
 
     // 2. Full-bleed Hero (`406px` max) + `75px` `.TopGradient` + smooth bottom blend + Logo.
-    paint_hero_banner(ui, &layout, model, input.logo_anchor, s);
+    // The scrolling page Ui is clipped below chrome. Paint the same hero
+    // texture and gradient through the reserved header strip only; keep
+    // all actions and the rest of the page in the original clipped Ui.
+    let hero_ui = detail_hero_ui(ui, view, layout.hero_rect, header_h);
+    paint_hero_banner(&hero_ui, &layout, model, input.logo_anchor, s);
 
     // 3. Strictly ONE horizontal Action Row: `[218×48px CTA] [Stop*] [Inline Metadata] [Icon Squares]`.
     let play_id = detail_play_id(model.app_id);
@@ -554,16 +566,7 @@ fn draw_inner(
                 action = Some(GameDetailAction::OpenController);
             }
         }
-        if let Some(info_rect) = layout.icon_btn_rects[1] {
-            let info_hit = detail_icon_button(
-                ui, &mut bp.focus, detail_info_id(model.app_id), info_rect, clip, icons::INFO,
-                t!("Game Info"), SpPalette::HIGH_EMPHASIS, s,
-            );
-            if info_hit.activated && action.is_none() {
-                action = Some(GameDetailAction::SelectTab(DetailTab::GameInfo));
-            }
-        }
-        if let Some(gear_rect) = layout.icon_btn_rects[2] {
+        if let Some(gear_rect) = layout.icon_btn_rects[1] {
             let gear_hit = detail_icon_button(
                 ui, &mut bp.focus, detail_gear_id(model.app_id), gear_rect, clip, icons::GEAR,
                 t!("Manage"), SpPalette::HIGH_EMPHASIS, s,
@@ -1970,16 +1973,53 @@ mod tests {
     }
 
     #[test]
-    fn action_row_has_strictly_one_row_four_controls_zero_nine_button_wall_and_zero_launch_preview() {
+    fn w17_detail_landscape_hero_matches_reference_and_keeps_native_two_squares() {
+        let clip = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let layout = compute_detail_hero_layout(clip, 72.0, 72.0, false, false, 1.8);
+        assert_eq!(layout.hero_rect.top(), 0.0);
+        assert!((layout.hero_rect.bottom() - 536.0).abs() < 1e-3);
+        assert!((layout.play_btn_rect.top() - 564.8).abs() < 1e-3);
+        assert_eq!(layout.icon_btn_rects.iter().flatten().count(), 2);
+        assert!(layout.stats_rect.right() < layout.icon_btn_rects[0].unwrap().left());
+        assert!(layout.stop_btn_rect.is_none());
+        let small = Rect::from_min_max(pos2(0.0, 45.0), pos2(640.0, 315.0));
+        let compact = compute_detail_hero_layout(small, 45.0, 45.0, true, true, 1.8);
+        assert!(compact.hero_rect.height() <= 180.0);
+        assert!(compact.stop_btn_rect.is_none());
+        assert_eq!(compact.icon_btn_rects.iter().flatten().count(), 2);
+    }
+
+    #[test]
+    fn w17_detail_hero_ui_extends_only_to_the_reserved_header() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(20.0, 72.0), pos2(1900.0, 1008.0));
+        let layout = compute_detail_hero_layout(view, 72.0, 72.0, false, false, 1.8);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut body = super::super::super::menu::clipped_child(ui, view, view);
+            let hero = detail_hero_ui(&mut body, view, layout.hero_rect, 72.0);
+            assert_eq!(body.clip_rect(), view);
+            assert_eq!(hero.clip_rect().top(), 0.0);
+            assert_eq!(hero.clip_rect().left(), view.left());
+            assert!(hero.clip_rect().bottom() < view.bottom());
+            hero.painter().rect_filled(layout.hero_rect, 0.0, Color32::GREEN);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.fill == Color32::GREEN && s.clip_rect.top() == 0.0 && s.clip_rect.left() == 20.0)));
+    }
+
+    #[test]
+    fn action_row_has_one_primary_and_two_icons_with_game_info_on_its_tab() {
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let layout = compute_detail_hero_layout(view, view.top(), 40.0, false, false, 1.0);
 
-        // (a) Strictly 4 focusable controls on ONE horizontal row: Play 218×48px + 3×48×48px icons.
+        // (a) Strictly 3 focusable controls on ONE horizontal row: Play 218×48px + 2×48×48px icons.
         assert!((layout.play_btn_rect.width() - SpMetrics::DETAIL_PLAY_MIN_WIDTH).abs() < 1e-3);
         assert!((layout.play_btn_rect.height() - SpMetrics::DETAIL_PLAY_HEIGHT).abs() < 1e-3);
         assert!(layout.stop_btn_rect.is_none());
         let icon_rects: Vec<Rect> = layout.icon_btn_rects.into_iter().flatten().collect();
-        assert_eq!(icon_rects.len(), 3, "idle game must have strictly 3 right icon squares");
+        assert_eq!(icon_rects.len(), 2, "idle game must have strictly two right icon squares");
         for r in &icon_rects {
             assert!((r.width() - SpMetrics::DETAIL_ICON_BTN_SIZE).abs() < 1e-3);
             assert!((r.height() - SpMetrics::DETAIL_ICON_BTN_SIZE).abs() < 1e-3);
@@ -1993,19 +2033,20 @@ mod tests {
         let mut bp = BigPicture::default();
         let (shapes, _) = run_detail_frame(&mut bp, &model, false, false, false, false);
 
-        // Verify all 4 canonical action-row focus IDs exist and zero Stop/Favorite IDs exist.
+        // Verify all three canonical action-row focus IDs exist and zero Stop/Favorite IDs exist.
         assert!(bp.focus.exists(detail_play_id(model.app_id)));
         assert!(bp.focus.exists(detail_controller_id(model.app_id)));
-        assert!(bp.focus.exists(detail_info_id(model.app_id)));
+        assert!(!bp.focus.exists(detail_info_id(model.app_id)));
+        assert!(bp.focus.exists(DetailTab::GameInfo.id()));
         assert!(bp.focus.exists(detail_gear_id(model.app_id)));
         assert!(!bp.focus.exists(detail_stop_id(model.app_id)));
         assert!(!bp.focus.exists(detail_favorite_id(model.app_id)));
 
-        // Verify each of the 4 action-row controls + Start button emit the right intent.
+        // Verify each of the three action-row controls + Start button emit the right intent.
         for (target_id, expected) in [
             (detail_play_id(model.app_id), GameDetailAction::PrimaryCta),
             (detail_controller_id(model.app_id), GameDetailAction::OpenController),
-            (detail_info_id(model.app_id), GameDetailAction::SelectTab(DetailTab::GameInfo)),
+            (DetailTab::GameInfo.id(), GameDetailAction::SelectTab(DetailTab::GameInfo)),
             (detail_gear_id(model.app_id), GameDetailAction::OpenGearMenu),
         ] {
             let mut bp_act = BigPicture::default();

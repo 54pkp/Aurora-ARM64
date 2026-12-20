@@ -837,6 +837,12 @@ pub(super) struct TestRequest {
     origin: TestOrigin,
 }
 
+impl TestRequest {
+    pub(super) fn display_name(&self) -> &str {
+        &self.display_name
+    }
+}
+
 fn activate_with(
     bp: &mut BigPicture,
     request: TestRequest,

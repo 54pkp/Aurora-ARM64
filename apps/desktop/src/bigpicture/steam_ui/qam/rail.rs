@@ -158,6 +158,46 @@ pub(crate) fn compute_qam_rail_slots<T: Copy>(
         .collect()
 }
 
+/// Align the four shared upper stock tabs and Help to the native Odin rail
+/// when there is space. The separation before Help is only empty rail:
+/// there is no media item, hitbox, paint slot, or navigation target.
+/// Preserve the optional Decky dock exactly, and fall back to the compact
+/// geometry if any of the five real stock hitboxes would collide.
+pub(crate) fn compute_native_qam_stock_slots<T: Copy>(
+    rail_rect: Rect,
+    tabs: &[T],
+    scale: f32,
+    dock_last: bool,
+) -> Vec<QamRailSlot<T>> {
+    const STOCK_COUNT: usize = 5;
+    // Same-device 1920x1080 o-67..o-72: approximately 121.5px per
+    // selected band, with a 90px rail. The body/UI scale is unchanged.
+    const NATIVE_SLOT_TO_RAIL_WIDTH: f32 = 121.5 / 90.0;
+
+    let mut slots = compute_qam_rail_slots(rail_rect, tabs, scale, dock_last);
+    if slots.len() != STOCK_COUNT + usize::from(dock_last) {
+        return slots;
+    }
+    let s = primitives::sanitize_scale(scale);
+    let pad = (8.0 * s).min(rail_rect.height() * 0.05);
+    let slot_h = (SpMetrics::QAM_RAIL_TAB_HEIGHT * s)
+        .max(rail_rect.width() * NATIVE_SLOT_TO_RAIL_WIDTH);
+    let top = rail_rect.center().y - 3.0 * slot_h;
+    let stock_bottom = top + 6.0 * slot_h;
+    let limit = slots.get(STOCK_COUNT).map_or(rail_rect.bottom() - pad, |dock| dock.rect.top());
+    if top < rail_rect.top() + pad || stock_bottom > limit {
+        return slots;
+    }
+    for (i, slot) in slots[..STOCK_COUNT].iter_mut().enumerate() {
+        let band = if i == STOCK_COUNT - 1 { i + 1 } else { i };
+        slot.rect = Rect::from_min_max(
+            pos2(rail_rect.left(), top + band as f32 * slot_h),
+            pos2(rail_rect.right(), top + (band + 1) as f32 * slot_h),
+        );
+    }
+    slots
+}
+
 /// Mirrored inner-left rail horizontal D-pad arbitration:
 /// - On rail (`prev_is_rail_tab`): `Dir::Right` requests content entry;
 ///   `begin_focus` uses the first actual page row, not geometric proximity.
@@ -481,6 +521,42 @@ mod tests {
                 assert!(slots.iter().all(|slot| qam.rail_rect.contains_rect(slot.rect)));
                 assert!(slots.windows(2).all(|pair| pair[0].rect.bottom() <= pair[1].rect.top()));
             }
+        }
+    }
+
+
+    #[test]
+    fn w17_qam_native_stock_bands_fit_reference_positions_without_a_sixth_stock_tab() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = 1.495;
+        let qam = compute_qam_layout(screen, s, 1.0, true);
+        let tabs = keys();
+        let slots = compute_native_qam_stock_slots(qam.rail_rect, &tabs, s, true);
+        let ordinary = compute_native_qam_stock_slots(qam.rail_rect, &tabs[..5], s, false);
+        assert_eq!(slots.iter().map(|slot| slot.tab).collect::<Vec<_>>(), tabs);
+        assert_eq!(ordinary.len(), 5);
+        assert_eq!(&slots[..5], ordinary.as_slice());
+        for (i, (top, bottom)) in [(177.0, 299.0), (298.0, 420.0),
+            (420.0, 542.0), (542.0, 664.0), (785.0, 906.0)].into_iter().enumerate()
+        {
+            assert!((slots[i].rect.top() - top).abs() <= 3.0, "stock slot {i} top: {:?}", slots[i].rect);
+            assert!((slots[i].rect.bottom() - bottom).abs() <= 3.0, "stock slot {i} bottom: {:?}", slots[i].rect);
+        }
+        let gap = pos2(qam.rail_rect.center().x, 724.0);
+        assert!(slots.iter().all(|slot| !slot.rect.contains(gap)));
+        assert_eq!(slots[5], compute_qam_rail_slots(qam.rail_rect, &tabs, s, true)[5]);
+    }
+
+    #[test]
+    fn w17_qam_compact_stock_rail_keeps_all_real_ids_and_decky_dock_without_overlap() {
+        let tabs = keys();
+        for height in [0.0, 60.0, 240.0, 525.0, 850.0] {
+            let rect = Rect::from_min_size(pos2(1260.0, 42.0), vec2(90.0, height));
+            let slots = compute_native_qam_stock_slots(rect, &tabs, 1.495, true);
+            let compact = compute_qam_rail_slots(rect, &tabs, 1.495, true);
+            assert_eq!(slots, compact);
+            assert!(slots.windows(2).all(|pair| pair[0].rect.bottom() <= pair[1].rect.top()));
+            assert!(slots.iter().all(|slot| rect.contains_rect(slot.rect)));
         }
     }
 

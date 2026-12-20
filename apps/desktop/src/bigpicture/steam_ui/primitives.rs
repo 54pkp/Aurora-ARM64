@@ -674,6 +674,28 @@ pub(crate) fn sp_tab_bar(
     sp_tab_bar_with_addon(ui, focus, rect, clip, tabs, active_idx, family, scale, None)
 }
 
+/// Library-only presentation from the measured Odin category strip. Keep
+/// standard tabs unchanged on Home, Settings and other pages.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sp_library_tab_bar(
+    ui: &Ui,
+    focus: &mut Focus,
+    rect: Rect,
+    clip: Rect,
+    tabs: &[SpTabItem<'_>],
+    active_idx: usize,
+    family: GlyphFamily,
+    scale: f32,
+) -> Option<usize> {
+    sp_tab_bar_impl(ui, focus, rect, clip, tabs, active_idx, family, scale, None, SpTabStyle::Library)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpTabStyle {
+    Standard,
+    Library,
+}
+
 /// A graphic attached to a single tab; it shares the tab's focus and pointer target.
 pub(crate) struct SpTabAddon {
     pub index: usize,
@@ -693,13 +715,34 @@ pub(crate) fn sp_tab_bar_with_addon(
     scale: f32,
     addon: Option<SpTabAddon>,
 ) -> Option<usize> {
+    sp_tab_bar_impl(ui, focus, rect, clip, tabs, active_idx, family, scale, addon, SpTabStyle::Standard)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sp_tab_bar_impl(
+    ui: &Ui,
+    focus: &mut Focus,
+    rect: Rect,
+    clip: Rect,
+    tabs: &[SpTabItem<'_>],
+    active_idx: usize,
+    family: GlyphFamily,
+    scale: f32,
+    addon: Option<SpTabAddon>,
+    style: SpTabStyle,
+) -> Option<usize> {
     if !rect_is_finite(rect) || tabs.is_empty() {
         return None;
     }
     let s = sanitize_scale(scale);
     let p = ui.painter();
     let high_contrast = is_high_contrast_ctx(ui.ctx());
-    let cr = corner_radius(SpMetrics::RADIUS_SM * s);
+    let library = style == SpTabStyle::Library;
+    let standard_h = (32.0 * s).min(rect.height()).max(26.0 * s);
+    let visual_h = if library { (36.0 * s).min(rect.height()) } else { standard_h };
+    let hit_h = visual_h.max(paint::MIN_HIT_TARGET_PX);
+    let cr = corner_radius(if library { visual_h * 0.5 } else { SpMetrics::RADIUS_SM * s });
+    let flank_style = if library { GlyphStyle::FooterLight } else { GlyphStyle::TabFlank };
 
     let lb_glyph = SteamGlyph::from_press(Press::Lb, family);
     let rb_glyph = SteamGlyph::from_press(Press::Rb, family);
@@ -712,7 +755,7 @@ pub(crate) fn sp_tab_bar_with_addon(
     let item_inner_gap = 6.0 * s;
     let dot_d = 5.0 * s;
     let addon_w = 15.0 * s;
-    let count_font = w::font_bold((11.0 * s).max(8.0));
+    let count_font = w::font_bold(((if library { 12.0 } else { 11.0 }) * s).max(8.0));
 
     struct MeasuredTab {
         label_w: f32,
@@ -767,13 +810,12 @@ pub(crate) fn sp_tab_bar_with_addon(
     };
     let total_w = flanks_total_w + tabs_sum_w * shrink + tabs_gaps_w;
     let start_x = (rect.center().x - total_w * 0.5).max(rect.left());
-    let cy = rect.center().y;
+    let below_center = if library { (4.0 * s).min((rect.height() - visual_h) * 0.25) } else { 0.0 };
+    let cy = rect.center().y + below_center;
 
     let lb_rect = Rect::from_min_size(pos2(start_x, cy - glyph_h * 0.5), vec2(lb_w, glyph_h));
-    glyphs::paint_glyph(p, lb_rect, lb_glyph, family, GlyphStyle::TabFlank, s);
+    glyphs::paint_glyph(p, lb_rect, lb_glyph, family, flank_style, s);
 
-    let visual_h = (32.0 * s).min(rect.height()).max(26.0 * s);
-    let hit_h = visual_h.max(paint::MIN_HIT_TARGET_PX);
     let mut x = lb_rect.right() + flank_gap;
     let mut activated = None;
 
@@ -826,10 +868,14 @@ pub(crate) fn sp_tab_bar_with_addon(
             SpPalette::FOCUS_INK
         } else if selected {
             SpPalette::HIGH_EMPHASIS
+        } else if library {
+            SpPalette::FIELD_LABEL
         } else {
             SpPalette::GREYNEUTRAL_11
         };
-        let count_color = if focused {
+        let count_color = if library {
+            if focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_11 }
+        } else if focused {
             SpPalette::FOCUS_INK.gamma_multiply(0.75)
         } else {
             SpPalette::LABEL_SUBTEXT
@@ -878,7 +924,7 @@ pub(crate) fn sp_tab_bar_with_addon(
     }
 
     let rb_rect = Rect::from_min_size(pos2(x, cy - glyph_h * 0.5), vec2(rb_w, glyph_h));
-    glyphs::paint_glyph(p, rb_rect, rb_glyph, family, GlyphStyle::TabFlank, s);
+    glyphs::paint_glyph(p, rb_rect, rb_glyph, family, flank_style, s);
 
     activated
 }
@@ -2789,6 +2835,50 @@ mod tests {
         );
         out_nan.textures_delta.clear();
         assert!(out_nan.shapes.is_empty());
+    }
+
+    #[test]
+    fn w17_library_tabs_match_capsule_geometry_keep_counts_and_leave_standard_style() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let rect = Rect::from_min_size(pos2(54.0, 72.0), vec2(1812.0, 104.4));
+        let ids = [Id::unique("w17-lib-all"), Id::unique("w17-lib-installed")];
+        let tabs = [
+            SpTabItem { id: ids[0], label: "All Games", count: Some(137), unread_dot: false },
+            SpTabItem { id: ids[1], label: "Installed", count: Some(29), unread_dot: false },
+        ];
+        for library in [true, false] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            focus.current = Some(ids[1]);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, true);
+                let found = if library {
+                    sp_library_tab_bar(ui, &mut focus, rect, screen, &tabs, 0, GlyphFamily::SteamDeck, 1.8)
+                } else {
+                    sp_tab_bar(ui, &mut focus, rect, screen, &tabs, 0, GlyphFamily::SteamDeck, 1.8)
+                };
+                assert_eq!(found, Some(1));
+                let hit = ui.ctx().read_response(ids[1]).expect("current tab target").interact_rect;
+                assert!(hit.height() >= paint::MIN_HIT_TARGET_PX && rect.contains_rect(hit));
+            });
+            out.textures_delta.clear();
+            let filled_tab = |fill| out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == fill && r.rect.height() > 55.0 && r.rect.width() > 80.0 => Some(r),
+                _ => None,
+            }).expect("tab capsule fill");
+            for fill in [SpPalette::SURFACE_TRANSLUCENT_15, SpPalette::FOCUS_BG] {
+                let tab = filled_tab(fill);
+                let expected_h = if library { 64.8 } else { 57.6 };
+                let expected_cy = if library { 131.4 } else { 124.2 };
+                let expected_r = if library { 32.0 } else { 4.0 };
+                assert!((tab.rect.height() - expected_h).abs() < 0.5);
+                assert!((tab.rect.center().y - expected_cy).abs() < 0.5);
+                assert!((f32::from(tab.corner_radius.nw) - expected_r).abs() <= 1.0);
+            }
+            for count in ["137", "29"] {
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == count)));
+            }
+        }
     }
 
     #[test]

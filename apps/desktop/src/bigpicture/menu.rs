@@ -665,6 +665,13 @@ fn gate_desktop_switch(bp: &mut BigPicture, actions: &mut Vec<Action>, now_secs:
 }
 
 pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
+    let scale = f.s;
+    show_with_picture_scale(bp, ui, f, screen, scale);
+}
+
+pub(super) fn show_with_picture_scale(
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, picture_scale: f32,
+) {
     let Some(mut menu) = bp.menu.take() else {
         return;
     };
@@ -745,7 +752,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             menu.draw_steam_main(ui, screen, s, e, now, active, is_ingame_drawer, &model)
                 .map(|target| map_main_menu_target(target, &f.app.state))
         } else {
-            show_steam_modal(bp, &mut menu, ui, f, screen, e, focused, active, download, ready, &power)
+            show_steam_modal(bp, &mut menu, ui, f, screen, picture_scale, e, focused, active, download, ready, &power)
         }
     } else {
         let (panel, outside) = drawer_panel_on_edge(ui, &t, screen, width, s, e, "bp-menu", DrawerEdge::Left);
@@ -1711,6 +1718,7 @@ fn show_steam_modal(
     ui: &mut Ui,
     f: &Frame<'_>,
     screen: Rect,
+    picture_scale: f32,
     e: f32,
     focused: bool,
     active: bool,
@@ -1747,6 +1755,7 @@ fn show_steam_modal(
                 &mut menu.scroll,
                 screen,
                 s,
+                picture_scale,
                 e,
                 stick_delta,
                 active,
@@ -3026,7 +3035,7 @@ mod power_tests {
                     // deliver A to the fallback Switch to Desktop / Return.
                     menu.focus.begin_drawer(ui, None, !can_restore, |_| false, false);
                     let (intent, dismissed) = steam_ui::modals::draw_power_modal(
-                        ui, &mut menu.focus, &mut menu.scroll, viewport, 1.0, 1.0, 0.0, true, &model,
+                        ui, &mut menu.focus, &mut menu.scroll, viewport, 1.0, 1.0, 1.0, 0.0, true, &model,
                     );
                     let expected = if can_restore { power_row_id(action) } else { menu_id("leave") };
                     assert_eq!(menu.focus.current, Some(expected));

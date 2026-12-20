@@ -10,7 +10,7 @@
 //!   and tail `GoToLibrary` (`2:3`) tile.
 //! - Keep artwork free of UI text; an unloaded capsule shows a clipped, single-line game name
 //!   instead. Unfocused cards have no label beneath. Two-pass paint draws the focused card last above neighbors
-//!   with `.CarouselCapsuleBackgroundGlow`, `1.04x` zoom, sheen, `.FocusRing`, and a
+//!   with `.CarouselCapsuleBackgroundGlow`, up to 1.04x zoom (1.025x on the Odin featured card), sheen, `.FocusRing`, and a
 //!   `52px` `.CarouselGameLabelWrapper` strictly beneath the focused game card only.
 //! - Centered lower 3-tab strip (`What's New` / `Friends` / `Recommended`) flanked by
 //!   vector `[LB]` / `[RB]` badges switching natively via `Frame::{lb, rb}` or activation.
@@ -41,6 +41,9 @@ const RECENTS_PORTRAIT_WIDTH: f32 = 144.0;
 const RECENTS_GUTTER_VW: f32 = 0.024;
 const LOWER_TABS_GAP: f32 = 8.0;
 const POPULATED_TAB_BOTTOM_PAD: f32 = 24.0;
+// At 1920x1080 the active wide capsule expands from about 695 x 325
+// to 711 x 333 in the Odin reference, versus 4% in the shared painter.
+const ODIN_FEATURED_ZOOM_BLEND: f32 = 0.625;
 
 // ---------- Lower 3-Tab Strip Model ----------
 
@@ -401,6 +404,24 @@ struct HomeDrawInput {
     start: bool,
     glyph_family: GlyphFamily,
     reduced_motion: bool,
+    odin_recents: bool,
+}
+
+fn odin_recents_enabled(
+    view: Rect, pixels_per_point: f32, odin_session: bool, pad_mode: bool, covered: bool,
+) -> bool {
+    // The compact guard is about the physical room available. Zoom and a
+    // high-DPI output can expose fewer egui points at the same panel size.
+    odin_session && pad_mode && !covered && primitives::rect_is_finite(view)
+        && pixels_per_point.is_finite() && pixels_per_point > 0.0
+        && view.width() * pixels_per_point >= 960.0 && view.height() * pixels_per_point >= 480.0
+}
+
+fn show_recents_heading(odin_recents: bool, ready: bool, scroll: f32) -> bool {
+    // Use the ordinary populated gamepad reference at the top of Home.
+    // Keep the heading during startup and when the user scrolls into the
+    // section; the official restart capture also has a heading.
+    !odin_recents || !ready || !scroll.is_finite() || scroll > 1.0
 }
 
 /// Authoritative SteamOS Game Mode Home Screen renderer invoked from `screens::home()`
@@ -416,6 +437,20 @@ pub(crate) fn draw(
     let glyph_family = bp.active_glyph_family(pad_mode);
     let reduced_motion =
         f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
+    let high_contrast = ui.ctx().data(|d| {
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
+    let odin_recents = odin_recents_enabled(
+        f.view,
+        ui.ctx().pixels_per_point(),
+        cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && super::super::is_odin_session_env(std::env::var_os("AURORA_ODIN_SESSION").as_deref()),
+        pad_mode,
+        high_contrast || bp.in_game() || bp.osk_open() || bp.menu.is_some()
+            || bp.quick_access.is_some() || bp.library_filter_drawer.is_some()
+            || bp.cloud_conflict.is_open() || bp.activate_product.is_open() || bp.pin_modal_open()
+            || bp.game_gear_menu.is_some(),
+    );
     draw_inner(
         bp,
         ui,
@@ -429,6 +464,7 @@ pub(crate) fn draw(
             start: f.start,
             glyph_family,
             reduced_motion,
+            odin_recents,
         },
         model,
     )
@@ -511,16 +547,19 @@ fn draw_inner(
     // 4. Recent Games Carousel (`460:215` first card, `2:3` rest, `12px` gap, `.FeaturedSeparator`, `GoToLibrary` tail).
     let carousel_scroll_x = bp.scroller("steam-home-carousel").pos;
 
-    // The Steam-only title leaves the Aurora "Recently played" heading alone.
-    paint::line(
-        ui.painter(),
-        layout.header_rect.left_center(),
-        Align2::LEFT_CENTER,
-        t!("Recent Games|home"),
-        w::font_bold(20.0 * s),
-        SpPalette::HIGH_EMPHASIS,
-        layout.header_rect.width(),
-    );
+    // The heading's space stays reserved. Not painting this label on the
+    // normal first screen cannot move the games or their hit areas.
+    if show_recents_heading(input.odin_recents, model.installed_ready, view.top() - top) {
+        paint::line(
+            ui.painter(),
+            layout.header_rect.left_center(),
+            Align2::LEFT_CENTER,
+            t!("Recent Games|home"),
+            w::font_bold(20.0 * s),
+            SpPalette::HIGH_EMPHASIS,
+            layout.header_rect.width(),
+        );
+    }
 
     let clip = ui.clip_rect();
     let extent = (layout.strip_rect.size(), layout.content_width);
@@ -649,8 +688,8 @@ fn draw_inner(
         }
     }
 
-    // Pass 2: Paint the FOCUSED card LAST above neighbors with glow, `1.04x` zoom, sheen, `.FocusRing`,
-    // and the `52px` `.CarouselGameLabelWrapper` strictly beneath the focused game card only.
+    // Pass 2: Paint the focused card last, with metadata strictly below it.
+    // Ordinary Odin Home narrows only the featured card's visual expansion.
     if let Some(entry_idx) = focused_entry {
         let (card_layout, focus_id, hit) = &registered[entry_idx];
         if card_layout.is_go_to_library {
@@ -668,9 +707,17 @@ fn draw_inner(
             } else {
                 ((input.now - bp.focus.changed_at) as f32 / 0.55).clamp(0.0, 1.0)
             };
+            let odin_featured = input.odin_recents && card_layout.is_featured_wide;
+            let art_rect = if odin_featured {
+                odin_featured_painter_rect(
+                    card_layout.rect, hit.glow, paint::is_reduced_motion_ctx(ui.ctx()),
+                )
+            } else {
+                card_layout.rect
+            };
             let shown = paint_carousel_game_capsule(
                 ui,
-                card_layout.rect,
+                art_rect,
                 card,
                 card_layout.is_featured_wide,
                 hit,
@@ -681,7 +728,11 @@ fn draw_inner(
                 },
                 s,
             );
-            bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+            if odin_featured && paint_odin_featured_focus(ui.painter(), shown, s) {
+                bp.focus.hide_ring();
+            } else {
+                bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+            }
 
             let label_t = if input.reduced_motion {
                 1.0
@@ -698,6 +749,7 @@ fn draw_inner(
                     card,
                     label_t,
                     s,
+                    input.odin_recents,
                 );
             }
         }
@@ -705,6 +757,120 @@ fn draw_inner(
 
     let tab_top = layout.label_band_rect.bottom() + LOWER_TABS_GAP * s;
     draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action)
+}
+
+// Odin's normal populated Home has a quiet three-item legend. Stick to the
+// existing tab IDs, focus host and actions; the lower footer still advertises
+// shoulder switching when it applies.
+#[allow(clippy::too_many_arguments)]
+fn draw_odin_home_tab_row(
+    ui: &Ui,
+    focus: &mut Focus,
+    row: Rect,
+    clip: Rect,
+    tabs: &[SpTabItem<'_>],
+    active: usize,
+    family: GlyphFamily,
+    scale: f32,
+) -> Option<usize> {
+    if !primitives::rect_is_finite(row) || tabs.is_empty() {
+        return None;
+    }
+    let s = primitives::sanitize_scale(scale);
+    let p = ui.painter().with_clip_rect(row.intersect(clip));
+    let p = &p;
+    let tab_gap = 31.0 * s;
+    let addon_gap = 10.0 * s;
+    let dot_d = 12.5 * s;
+    let badge_pad = 8.0 * s;
+    let badge_icon_w = 18.0 * s;
+    let badge_gap = 5.0 * s;
+    let badge_h = (27.0 * s).min(row.height());
+    let label_font = w::font_bold(16.0 * s);
+    let count_font = w::font_bold(14.0 * s);
+
+    struct TabRun {
+        label: std::sync::Arc<egui::Galley>,
+        count: Option<std::sync::Arc<egui::Galley>>,
+        badge_w: f32,
+        content_w: f32,
+    }
+    let runs: Vec<_> = tabs.iter().map(|tab| {
+        let label = p.layout_no_wrap(tab.label.to_string(), label_font.clone(), Color32::PLACEHOLDER);
+        let count = tab.count.filter(|&n| n > 0).map(|n| {
+            p.layout_no_wrap(n.to_string(), count_font.clone(), Color32::PLACEHOLDER)
+        });
+        let badge_w = count.as_ref().map_or(0.0, |g| {
+            2.0 * badge_pad + badge_icon_w + badge_gap + g.size().x
+        });
+        let content_w = label.size().x + if tab.unread_dot { addon_gap + dot_d } else { 0.0 }
+            + if badge_w > 0.0 { addon_gap + badge_w } else { 0.0 };
+        TabRun { label, count, badge_w, content_w }
+    }).collect();
+    let total_w = runs.iter().map(|r| r.content_w).sum::<f32>()
+        + tab_gap * (tabs.len().saturating_sub(1) as f32);
+    // Respect unusual translations and very high zoom. Do not clip away a
+    // tab/action to fit the ref; use the existing responsive painter then.
+    if total_w + 12.0 * s > row.width() {
+        return primitives::sp_tab_bar(ui, focus, row, clip, tabs, active, family, s);
+    }
+
+    let cy = row.center().y + 3.0 * s;
+    let mut x = row.center().x - total_w * 0.5;
+    let mut activated = None;
+    for (idx, (tab, run)) in tabs.iter().zip(runs).enumerate() {
+        let width = (run.content_w + 12.0 * s).max(paint::MIN_HIT_TARGET_PX);
+        let height = (44.0 * s).max(paint::MIN_HIT_TARGET_PX).min(row.height());
+        let target = Rect::from_center_size(
+            pos2(x + run.content_w * 0.5, cy), vec2(width, height),
+        ).intersect(row);
+        let hit = focus.item(ui, tab.id, target, clip.intersect(row), Place::Page);
+        if hit.activated {
+            activated = Some(idx);
+        }
+        if let Some(response) = hit.response {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        let ink = if hit.focused {
+            focus.hide_ring();
+            p.rect_filled(target, primitives::corner_radius(3.0 * s), SpPalette::FOCUS_BG);
+            SpPalette::FOCUS_INK
+        } else if idx == active {
+            SpPalette::GREYNEUTRAL_12
+        } else {
+            Color32::from_rgb(173, 181, 185)
+        };
+        let label_w = run.label.size().x;
+        let label_pos = Align2::LEFT_CENTER.anchor_size(pos2(x, cy), run.label.size()).min;
+        p.galley(label_pos, run.label, ink);
+        let mut right = x + label_w;
+        if tab.unread_dot {
+            right += addon_gap;
+            p.circle_filled(
+                pos2(right + dot_d * 0.5, cy),dot_d * 0.5, Color32::from_rgb(23, 125, 198),
+            );
+            right += dot_d;
+        }
+        if let Some(count) = run.count {
+            let badge = Rect::from_min_size(
+                pos2(right + addon_gap, cy - badge_h * 0.5), vec2(run.badge_w, badge_h),
+            );
+            let badge_ink = Color32::from_rgb(183, 208, 190);
+            p.rect_filled(
+                badge, primitives::corner_radius(badge_h * 0.5), Color32::from_rgb(30, 86, 50),
+            );
+            p.text(
+                pos2(badge.left() + badge_pad + 0.5 * badge_icon_w, cy),
+                Align2::CENTER_CENTER, icons::USERS, w::font(18.0 * s), badge_ink,
+            );
+            let count_x = badge.left() + badge_pad + badge_icon_w + badge_gap;
+            let count_pos =
+                Align2::LEFT_CENTER.anchor_size(pos2(count_x, cy), count.size()).min;
+            p.galley(count_pos, count, badge_ink);
+        }
+        x += run.content_w + tab_gap;
+    }
+    activated
 }
 
 fn draw_lower_tabs(
@@ -737,30 +903,36 @@ fn draw_lower_tabs(
         unread_dot: matches!(tab, HomeTab::WhatsNew) && model.show_whats_new && !model.news.is_empty(),
     });
 
-    if let Some(idx) = primitives::sp_tab_bar(
-        ui,
-        &mut bp.focus,
-        tab_bar_rect,
-        clip,
-        &tab_items,
-        model.active_tab.index(),
-        input.glyph_family,
-        s,
-    ) && action.is_none()
-    {
+    let odin_tabs = input.odin_recents && model.installed_ready && !model.carousel.is_empty();
+    let activated = if odin_tabs {
+        draw_odin_home_tab_row(
+            ui, &mut bp.focus, tab_bar_rect, clip, &tab_items, model.active_tab.index(),
+            input.glyph_family, s,
+        )
+    } else {
+        primitives::sp_tab_bar(
+            ui, &mut bp.focus, tab_bar_rect, clip, &tab_items, model.active_tab.index(),
+            input.glyph_family, s,
+        )
+    };
+    if let Some(idx) = activated && action.is_none() {
         action = Some(HomeAction::SelectTab(HomeTab::from_index(idx)));
     }
 
-    // Subtle hairline separating tab strip from active tab content.
-    let divider_rect = Rect::from_min_size(
-        pos2(content_left, tab_bar_rect.bottom() + 4.0 * s),
-        vec2(content_w, (1.0 * s).max(1.0)),
-    );
-    primitives::sp_gradient_divider(
-        ui.painter(),
-        divider_rect,
-        SpPalette::GREYNEUTRAL_8.gamma_multiply(0.65),
-    );
+    // The ordinary first screen does not show a hard rule below the legend.
+    // Keep the reserved divider space and show the previous divider when
+    // scrolling to the lower panel or using another presentation.
+    if !odin_tabs || view.top() - top > 1.0 {
+        let divider_rect = Rect::from_min_size(
+            pos2(content_left, tab_bar_rect.bottom() + 4.0 * s),
+            vec2(content_w, (1.0 * s).max(1.0)),
+        );
+        primitives::sp_gradient_divider(
+            ui.painter(),
+            divider_rect,
+            SpPalette::GREYNEUTRAL_8.gamma_multiply(0.65),
+        );
+    }
 
     // 6. Active Lower Tab Content Strip.
     let panel_top = home_lower_panel_top(tab_bar_rect.bottom(), s, !model.carousel.is_empty());
@@ -925,6 +1097,38 @@ fn paint_vertical_featured_separator(p: &Painter, rect: Rect) {
     p.add(mesh);
 }
 
+/// Pre-compensate the shared painter without changing the actual card/focus
+/// rect or the common 1.04x animation used elsewhere. Keep the same easing
+/// and preserve reduced motion/idle exactly.
+fn odin_featured_painter_rect(rect: Rect, glow: f32, reduced_motion: bool) -> Rect {
+    if !primitives::rect_is_finite(rect) || reduced_motion || !glow.is_finite() || glow <= 0.0 {
+        return rect;
+    }
+    let common = primitives::sp_capsule_card_rect(rect, glow, false);
+    let common_zoom = common.width() / rect.width();
+    if !common_zoom.is_finite() || common_zoom <= 1.0 {
+        return rect;
+    }
+    let reference_zoom = 1.0 + (common_zoom - 1.0) * ODIN_FEATURED_ZOOM_BLEND;
+    Rect::from_center_size(rect.center(), rect.size() * (reference_zoom / common_zoom))
+}
+
+fn paint_odin_featured_focus(p: &Painter, shown: Rect, s: f32) -> bool {
+    let clip = p.clip_rect().intersect(shown);
+    if !primitives::rect_is_finite(shown) || !clip.is_positive() {
+        return false;
+    }
+    // A visible focus keyline without the external white halo that
+    // obscures the gap between the wide and first portrait capsules.
+    p.with_clip_rect(clip).rect_stroke(
+        shown,
+        primitives::corner_radius(SpMetrics::RADIUS_SM * s),
+        Stroke::new((0.88 * s).max(1.0), Color32::from_white_alpha(190)),
+        StrokeKind::Inside,
+    );
+    true
+}
+
 fn paint_carousel_game_capsule(
     ui: &Ui,
     rect: Rect,
@@ -1037,6 +1241,7 @@ fn paint_focused_carousel_label(
     card: &HomeCarouselCard,
     alpha: f32,
     s: f32,
+    odin_recents: bool,
 ) {
     if !primitives::rect_is_finite(label_band_rect) || alpha <= 0.01 {
         return;
@@ -1055,8 +1260,9 @@ fn paint_focused_carousel_label(
         .max(min_label_w)
         .min((label_band_rect.right() - x).max(1.0));
 
-    // Row 1 (inside `label_band_rect`, `12px * s` top clearance below `1.04x` zoomed card edge).
-    let title_y = label_band_rect.top() + 12.0 * s + lift_y;
+    // Row 1 is the media title, independent of install/playback status.
+    let title_inset_y = if odin_recents { 8.0 } else { 12.0 };
+    let title_y = label_band_rect.top() + title_inset_y * s + lift_y;
     let (lead_icon, lead_color) = if card.running || (card.installed && !card.soundtrack) {
         (icons::PLAY, SpPalette::PLAY_GREEN)
     } else if card.soundtrack {
@@ -1065,26 +1271,45 @@ fn paint_focused_carousel_label(
         (icons::DOWNLOAD, SpPalette::BLUE_8)
     };
 
-    let icon_gap = 20.0 * s;
-    clipped.text(
-        pos2(x, title_y + 9.0 * s),
-        Align2::LEFT_CENTER,
-        lead_icon,
-        w::font(14.0 * s),
-        lead_color.gamma_multiply(alpha),
-    );
+    let inset = if odin_recents { 0.0 } else { 20.0 * s };
+    if !odin_recents {
+        clipped.text(
+            pos2(x, title_y + 9.0 * s),
+            Align2::LEFT_CENTER,
+            lead_icon,
+            w::font(14.0 * s),
+            lead_color.gamma_multiply(alpha),
+        );
+    }
     paint::line(
         &clipped,
-        pos2(x + icon_gap, title_y),
+        pos2(x + inset, title_y),
         Align2::LEFT_TOP,
         &card.title,
-        w::font_medium(SpTypography::MENU_ITEM * s),
+        if odin_recents {
+            w::font_bold(SpTypography::MENU_ITEM * s)
+        } else {
+            w::font_medium(SpTypography::MENU_ITEM * s)
+        },
         SpPalette::HIGH_EMPHASIS.gamma_multiply(alpha),
-        (max_w - icon_gap).max(1.0),
+        (max_w - inset).max(1.0),
     );
 
-    // Row 2: Friends playing in green, or secondary status metadata.
-    let meta_y = label_band_rect.top() + 34.0 * s + lift_y;
+    // Row 2 uses the existing install, play, soundtrack and friends state.
+    let meta_inset_y = if odin_recents { 30.0 } else { 34.0 };
+    let meta_y = label_band_rect.top() + meta_inset_y * s + lift_y;
+    let meta_inset = if odin_recents { 16.0 * s } else { 0.0 };
+    let meta_x = x + meta_inset;
+    let meta_w = (max_w - meta_inset).max(1.0);
+    if odin_recents {
+        clipped.text(
+            pos2(x, meta_y + 7.0 * s),
+            Align2::LEFT_CENTER,
+            lead_icon,
+            w::font(12.0 * s),
+            lead_color.gamma_multiply(alpha),
+        );
+    }
     if card.friends_playing > 0 {
         let friends_text = t!("Friends playing right now: {n}", n = card.friends_playing);
         let combined = if card.status_label.is_empty() {
@@ -1094,12 +1319,12 @@ fn paint_focused_carousel_label(
         };
         paint::line(
             &clipped,
-            pos2(x, meta_y),
+            pos2(meta_x, meta_y),
             Align2::LEFT_TOP,
             &combined,
             w::font(SpTypography::ACTIVITY_META * s),
             SpPalette::PLAY_GREEN.gamma_multiply(alpha),
-            max_w,
+            meta_w,
         );
     } else if !card.status_label.is_empty() {
         let meta_col = if card.running {
@@ -1109,12 +1334,12 @@ fn paint_focused_carousel_label(
         };
         paint::line(
             &clipped,
-            pos2(x, meta_y),
+            pos2(meta_x, meta_y),
             Align2::LEFT_TOP,
             &card.status_label,
             w::font(SpTypography::ACTIVITY_META * s),
             meta_col.gamma_multiply(alpha),
-            max_w,
+            meta_w,
         );
     }
 }
@@ -1898,6 +2123,240 @@ mod tests {
             && v.color == SpPalette::GREYNEUTRAL_2));
     }
 
+
+
+    #[test]
+    fn w17_odin_tabs_draw_reference_badges_from_live_fields_without_flanking_button_names() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let row = Rect::from_min_size(pos2(450.0, 918.0), vec2(1020.0, 66.0));
+        let tabs = [
+            SpTabItem { id: HomeTab::WhatsNew.id(), label: "News stream", count: None, unread_dot: true },
+            SpTabItem { id: HomeTab::Friends.id(), label: "Friends", count: Some(244), unread_dot: false },
+            SpTabItem { id: HomeTab::Recommended.id(), label: "Recommended", count: None, unread_dot: false },
+        ];
+        let mut focus = Focus::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                focus.begin(ui, None, false);
+                assert_eq!(draw_odin_home_tab_row(
+                    ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5,
+                ), None);
+            },
+        );
+        out.textures_delta.clear();
+        let shapes = flatten_clipped_shapes(&out.shapes);
+        let texts: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+            Shape::Text(x) => Some(x.galley.job.text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.contains(&"244") && texts.contains(&icons::USERS), "{texts:?}");
+        assert!(!texts.contains(&"LB") && !texts.contains(&"RB"), "{texts:?}");
+        assert!(shapes.iter().any(|shape| matches!(shape, Shape::Circle(dot)
+            if dot.fill == Color32::from_rgb(23, 125, 198) && (dot.radius * 2.0 - 18.75).abs() < 0.05
+                && (dot.center.y - 955.5).abs() < 0.05)));
+        assert!(shapes.iter().any(|shape| matches!(shape, Shape::Rect(badge)
+            if badge.fill == Color32::from_rgb(30, 86, 50) && row.contains_rect(badge.rect)
+                && (badge.rect.height() - 40.5).abs() < 0.05)));
+        for tab in &tabs {
+            let rect = ctx.read_response(tab.id).expect("click/tab target").rect;
+            assert!(row.contains_rect(rect));
+            assert!(rect.width() >= 44.0 && rect.height() >= 44.0);
+        }
+    }
+
+    #[test]
+    fn w17_odin_tabs_never_invent_a_friend_count_or_unread_mark() {
+        let ctx = egui::Context::default();
+        let row = Rect::from_min_size(pos2(100.0, 350.0), vec2(1100.0, 66.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut focus = Focus::default();
+        let tabs = [
+            SpTabItem { id: HomeTab::WhatsNew.id(), label: "News", count: None, unread_dot: false },
+            SpTabItem { id: HomeTab::Friends.id(), label: "Friends", count: Some(0), unread_dot: false },
+            SpTabItem { id: HomeTab::Recommended.id(), label: "Recommended", count: None, unread_dot: false },
+        ];
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                focus.begin(ui, None, false);
+                draw_odin_home_tab_row(ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5);
+            },
+        );
+        out.textures_delta.clear();
+        let shapes = flatten_clipped_shapes(&out.shapes);
+        assert!(!shapes.iter().any(|s| matches!(s, Shape::Text(t)
+            if t.galley.job.text == "0" || t.galley.job.text == icons::USERS)));
+        assert!(!shapes.iter().any(|s| matches!(s, Shape::Circle(t)
+            if t.fill == Color32::from_rgb(23, 125, 198))));
+    }
+
+    #[test]
+    fn w17_odin_home_reference_uses_physical_not_logical_viewport_room() {
+        let high_dpi = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 450.0));
+        assert!(!odin_recents_enabled(high_dpi, 1.0, true, true, false));
+        assert!(odin_recents_enabled(high_dpi, 2.0, true, true, false));
+        assert!(!odin_recents_enabled(high_dpi, f32::NAN, true, true, false));
+        assert!(!odin_recents_enabled(high_dpi, 2.0, true, true, true));
+        assert!(!odin_recents_enabled(high_dpi, 2.0, false, true, false));
+    }
+
+    #[test]
+    fn w17_odin_tab_pointer_and_shoulder_get_to_the_same_home_action() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let model = sample_home_model(HomeTab::WhatsNew);
+        bp.focus.current = Some(model.carousel[0].focus_id);
+        let mut step = |now: f64, events: Vec<egui::Event>, rb| {
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, time: Some(now), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, false);
+                (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                    view, top: view.top(), scale: 1.5, now, lb: false, rb, start: false,
+                    glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
+                }, &model);
+            });
+            out.textures_delta.clear();
+            action
+        };
+        assert_eq!(step(1.0, vec![], false), None);
+        let clicked = ctx.read_response(HomeTab::Friends.id()).expect("live Home tab").rect.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: clicked, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        step(1.1, vec![egui::Event::PointerMoved(clicked), button(true)], false);
+        assert_eq!(step(1.2, vec![button(false)], false), Some(HomeAction::SelectTab(HomeTab::Friends)));
+        assert_eq!(step(1.3, vec![], true), Some(HomeAction::SelectTab(HomeTab::Friends)));
+    }
+
+    #[test]
+    fn w16_odin_featured_paint_matches_the_observed_active_size_without_moving_the_hit_rect() {
+        let card = Rect::from_min_size(pos2(46.08, 504.0), vec2(324.0 * (460.0 / 215.0), 324.0));
+        assert_eq!(odin_featured_painter_rect(card, 0.0, false), card);
+        assert_eq!(odin_featured_painter_rect(card, 1.0, true), card);
+        assert_eq!(odin_featured_painter_rect(card, f32::NAN, false), card);
+        let tuned_input = odin_featured_painter_rect(card, 1.0, false);
+        let shown = primitives::sp_capsule_card_rect(tuned_input, 1.0, false);
+        let common = primitives::sp_capsule_card_rect(card, 1.0, false);
+        assert!((shown.width() / card.width() - 1.025).abs() < 1e-4);
+        assert!((common.width() / card.width() - 1.040).abs() < 1e-4);
+        assert!(shown.center().distance(card.center()) < 0.001);
+        assert!((shown.left() - 37.4).abs() < 0.1);
+        assert!((shown.top() - 500.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn w16_odin_caption_scope_keeps_startup_scrolled_and_other_modes() {
+        let view = Rect::from_min_size(pos2(0.0, 60.0), vec2(1920.0, 960.0));
+        assert!(odin_recents_enabled(view, 1.0, true, true, false));
+        assert!(!odin_recents_enabled(view, 1.0, true, true, true));
+        assert!(!odin_recents_enabled(view, 1.0, true, false, false));
+        assert!(!odin_recents_enabled(view, 1.0, false, true, false));
+        assert!(!odin_recents_enabled(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), 1.0, true, true, false));
+        assert!(!show_recents_heading(true, true, 0.0));
+        assert!(show_recents_heading(false, true, 0.0));
+        assert!(show_recents_heading(true, false, 0.0));
+        assert!(show_recents_heading(true, true, 65.0));
+    }
+
+    #[test]
+    fn w16_odin_metadata_has_a_clean_title_and_keeps_the_actual_status_on_line_two() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let band = Rect::from_min_max(pos2(46.0, 828.0), pos2(1874.0, 906.0));
+        let card_rect = Rect::from_min_max(pos2(46.0, 504.0), pos2(740.0, 828.0));
+        for (installed, running, soundtrack, icon) in [
+            (true, false, false, icons::PLAY),
+            (false, false, false, icons::DOWNLOAD),
+            (true, false, true, icons::SPEAKER_HIGH),
+            (true, true, false, icons::PLAY),
+        ] {
+            let card = HomeCarouselCard {
+                app_id: 1, focus_id: Id::unique("w16-fixture-app"), title: "Fixture game".into(),
+                status_label: "Actual status".into(), installed, running, soundtrack,
+                options_available: true, friends_playing: 0,
+            };
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| paint_focused_carousel_label(ui.painter(), band, card_rect, &card, 1.0, 1.5, true),
+            );
+            out.textures_delta.clear();
+            let texts: Vec<_> = out.shapes.iter().filter_map(|x|
+                if let Shape::Text(t) = &x.shape { Some((t, x.clip_rect)) } else { None }).collect();
+            let pick = |s| texts.iter().find(|(t, _)| t.galley.job.text == s).expect("text");
+            let (title, clip) = pick("Fixture game");
+            let (status, _) = pick("Actual status");
+            let (lead, _) = pick(icon);
+            assert!((title.pos.x - band.left()).abs() < 0.01);
+            assert!(lead.pos.y > title.pos.y && status.pos.y > title.pos.y);
+            assert!(lead.pos.x < status.pos.x);
+            assert_eq!(clip.intersect(band), *clip);
+        }
+    }
+
+    #[test]
+    fn w16_odin_featured_focus_is_visible_inside_the_art_and_does_not_expand_the_clip() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(pos2(45.0, 480.0), pos2(600.0, 950.0));
+        let art = Rect::from_min_max(pos2(37.0, 500.0), pos2(747.0, 832.0));
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 980.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(view), ..Default::default() },
+            |ui| {
+                let before = ui.painter().with_clip_rect(clip);
+                assert!(paint_odin_featured_focus(&before, art, 1.5));
+                assert!(!paint_odin_featured_focus(&before, art.translate(vec2(0.0, 1000.0)), 1.5));
+            },
+        );
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|clipped| match &clipped.shape {
+            Shape::Rect(stroke) => stroke.rect == art && stroke.stroke.width >= 1.0
+                && stroke.stroke.color.a() == 190 && clipped.clip_rect == clip.intersect(art),
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn w16_odin_home_draw_keeps_confirm_target_and_paints_the_observed_first_screen() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let model = sample_home_model(HomeTab::WhatsNew);
+        assert!(model.installed_ready);
+        let card = &model.carousel[0];
+        let expected = compute_home_carousel_layout(view, view.top(), model.carousel.len(), 0.0, 1.5);
+        let mut action = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.current = Some(card.focus_id);
+                bp.focus.begin(ui, None, true);
+                (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                    view, top: view.top(), scale: 1.5, now: 1.0, lb: false, rb: false,
+                    start: false, glyph_family: GlyphFamily::Xbox, reduced_motion: true,
+                    odin_recents: true,
+                }, &model);
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(action, Some(HomeAction::OpenGame(card.app_id)));
+        assert_eq!(ctx.read_response(card.focus_id).expect("live item").rect, expected.cards[0].rect);
+        let shapes = flatten_clipped_shapes(&output.shapes);
+        assert!(!shapes.iter().any(|shape| matches!(shape, Shape::Text(text)
+            if text.galley.job.text == t!("Recent Games|home"))));
+        assert!(shapes.iter().any(|shape| matches!(shape, Shape::Text(text)
+            if text.galley.job.text == card.title && text.pos.y >= expected.label_band_rect.top()
+               && (text.pos.x - expected.cards[0].rect.left()).abs() < 0.01)));
+    }
+
     #[test]
     fn w11_home_populated_first_screen_has_hero_clearance_and_keeps_tabs_above_footer() {
         for scale in [1.0, 1.5] {
@@ -1979,6 +2438,7 @@ mod tests {
                             start: false,
                             glyph_family: GlyphFamily::SteamDeck,
                             reduced_motion: true,
+                            odin_recents: false,
                         },
                         &model,
                     );
@@ -2321,6 +2781,7 @@ mod tests {
                         start: false,
                         glyph_family: GlyphFamily::SteamDeck,
                         reduced_motion,
+                        odin_recents: false,
                     },
                     &model,
                 );
@@ -2500,6 +2961,7 @@ mod tests {
                         (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
                             view: screen, top: 40.0, scale: 1.0, now: 0.0,
                             lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck, reduced_motion: true,
+                            odin_recents: false,
                         }, &model);
                     },
                 );
@@ -2559,6 +3021,7 @@ mod tests {
                             view, top: view.top(), scale: s, now: 3.0,
                             lb: false, rb: false, start: true,
                             glyph_family: GlyphFamily::SteamDeck, reduced_motion: true,
+                            odin_recents: false,
                         },
                         &model,
                     );
@@ -2642,6 +3105,7 @@ mod tests {
                         start: false,
                         glyph_family: GlyphFamily::SteamDeck,
                         reduced_motion: true,
+                        odin_recents: false,
                     },
                     &model,
                 );
@@ -2673,6 +3137,7 @@ mod tests {
                         start: false,
                         glyph_family: GlyphFamily::SteamDeck,
                         reduced_motion: true,
+                        odin_recents: false,
                     },
                     &model,
                 );
@@ -2777,6 +3242,7 @@ mod tests {
                                     start: false,
                                     glyph_family: GlyphFamily::SteamDeck,
                                     reduced_motion: true,
+                                    odin_recents: false,
                                 },
                                 &model,
                             );

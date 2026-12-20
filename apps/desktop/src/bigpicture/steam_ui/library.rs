@@ -643,7 +643,7 @@ fn draw_inner(
             unread_dot: false,
         })
         .collect();
-    if let Some(clicked_idx) = primitives::sp_tab_bar(
+    if let Some(clicked_idx) = primitives::sp_library_tab_bar(
         ui,
         &mut bp.focus,
         tab_bar_inner,
@@ -659,7 +659,9 @@ fn draw_inner(
         action = Some(LibraryAction::SelectTab(chosen));
     }
 
-    let mut y = tab_bar_full.bottom() + 4.0 * s;
+    let recent_group = show_recent_gallery(model);
+    let (before_recent, after_recent) = recent_gallery_padding(view, s, recent_group);
+    let y = tab_bar_full.bottom() + 4.0 * s + before_recent;
 
     // 4. Ultra-thin `.AppGridFilterHeader` hairline separator ONLY (ZERO Aurora 3-button toolbar pills!).
     let filter_header_h = FILTER_HEADER_HEIGHT_PX * s;
@@ -671,14 +673,14 @@ fn draw_inner(
     // ordinary grid. Keep the space and any non-default status; toggling a facet
     // should not move the cards or silently hide an active filter.
     let sort = effective_sort(model.sort_mode);
-    if show_recent_gallery(model) {
+    if recent_group {
         // Same-machine Steam's recent sort uses a leading group label.
         paint_recent_section_header(ui.painter(), filter_header_rect, s);
     } else if !ordinary_game_gallery(model.active_tab) || model.active_filter_count != 0 || sort != LibrarySortMode::Title {
         let status_text = format_filter_header_status(sort, model.active_filter_count);
         paint_filter_header(ui.painter(), filter_header_rect, &status_text, model.active_filter_count > 0, s);
     }
-    y = filter_header_rect.bottom() + 8.0 * s;
+    let mut y = filter_header_rect.bottom() + 8.0 * s + after_recent;
 
     // 5. Optional Inline SteamOS Search input ONLY while `search_open || !search_query.is_empty()`.
     if model.search_open || !model.search_query.is_empty() {
@@ -796,6 +798,17 @@ fn ordinary_game_gallery(tab: LibraryTab) -> bool {
 fn show_recent_gallery(model: &LibraryModel) -> bool {
     ordinary_game_gallery(model.active_tab) && effective_sort(model.sort_mode) == LibrarySortMode::Recent
         && model.active_filter_count == 0 && !model.search_open && model.search_query.is_empty()
+}
+
+fn recent_gallery_padding(view: Rect, s: f32, show_group: bool) -> (f32, f32) {
+    if !show_group {
+        return (0.0, 0.0);
+    }
+    // At the 1920 reference the recent group title is centered at y230 and
+    // the first row starts at y281. Leave the ordinary name/filter state
+    // alone, and taper the extra air in a tall-font, short viewport.
+    let room = (view.height() / 420.0).clamp(0.0, 1.0) * s;
+    (12.0 * room, 6.0 * room)
 }
 
 fn paint_recent_section_header(p: &Painter, rect: Rect, s: f32) {
@@ -2220,8 +2233,19 @@ fn sort_menu_viewport(bounds: Rect, screen: Rect, s: f32) -> (Rect, f32) {
     let top = (screen.top() + screen.height() * (105.0 / 1002.0))
         .max(bounds.top() + (8.0 * s).min(bounds.height() * 0.05))
         .min(bounds.bottom());
+    let rows = SORT_MENU_ENTRIES.len() as f32;
     let row = paint::row_height(50.5, s);
-    let height = (row * SORT_MENU_ENTRIES.len() as f32).min(bounds.bottom() - top);
+    let available = bounds.bottom() - top;
+    let fit = available / rows;
+    // A 1px-ish per-row correction on the 1920x1080 reference avoids a
+    // needless scrollbar caused by clipping only the last row's blank pad.
+    // A genuinely short viewport still scrolls with full-sized targets.
+    let row = if fit < row && fit >= paint::MIN_HIT_TARGET_PX && row - fit <= 0.9 * s {
+        fit
+    } else {
+        row
+    };
+    let height = (row * rows).min(available);
     (Rect::from_min_size(pos2(bounds.center().x - width * 0.5, top), vec2(width, height)), row)
 }
 
@@ -2300,7 +2324,7 @@ fn draw_sort_menu(
     if !card.is_positive() {
         return (None, false);
     }
-    let height = row_h * SORT_MENU_ENTRIES.len() as f32;
+    let content_height = row_h * SORT_MENU_ENTRIES.len() as f32;
     // The o-35 backdrop's channel intensities are roughly 15% of the prior
     // frame away from edges. Add black under the shell; do not fake Steam's blur.
     ui.painter().with_clip_rect(bounds).rect_filled(bounds, CornerRadius::ZERO,
@@ -2313,6 +2337,9 @@ fn draw_sort_menu(
     if !viewport.is_positive() {
         return (None, false);
     }
+    // Eliminate only the fractional-pixel residue of deriving row geometry
+    // and viewport height separately; never hide real content overflow.
+    let height = if (content_height - viewport.height()).abs() < 0.01 { viewport.height() } else { content_height };
     // Flat titleless picker, unlike the other titled modal shells.
     ui.painter().with_clip_rect(viewport).rect_filled(viewport, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
     // A legacy unsupported preference already sorts alphabetically. Reflect that
@@ -3420,8 +3447,12 @@ mod tests {
                 }
                 assert!((at(5).left() - first.left()).abs() < 0.5);
                 assert!((at(5).top() - first.top() - 362.0).abs() <= 2.0);
-                if let Some(y) = reference_top { assert!((first.top() - y).abs() < 0.5); }
-                reference_top = Some(first.top());
+                if let Some(y) = reference_top {
+                    let (before, after) = recent_gallery_padding(view, 1.0, show_recent_gallery(&model));
+                    assert!((first.top() - y - before - after).abs() < 0.5);
+                } else {
+                    reference_top = Some(first.top());
+                }
             });
             out.textures_delta.clear();
             let status = if sort == LibrarySortMode::Recent && filters == 0 {
@@ -3564,6 +3595,41 @@ mod tests {
         model.active_filter_count = 1;
         let ((_, _, filtered, _, _), _) = frame(&mut bp, &model, vec![]);
         assert_eq!(filtered, plain);
+    }
+
+    #[test]
+    fn w17_recent_gallery_padding_targets_big_view_without_shifting_name_or_filter() {
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let s = 1.8;
+        let (lead, tail) = recent_gallery_padding(view, s, true);
+        let plain = view.top() + (SpMetrics::LIBRARY_TAB_BAR_HEIGHT + 4.0) * s;
+        let title = plain + lead + FILTER_HEADER_HEIGHT_PX * s * 0.5;
+        let cover = plain + lead + FILTER_HEADER_HEIGHT_PX * s + 8.0 * s + tail;
+        assert!((title - 230.0).abs() < 1.0);
+        assert!((cover - 281.0).abs() < 1.0);
+        assert_eq!(recent_gallery_padding(view, s, false), (0.0, 0.0));
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 240.0));
+        let (a, b) = recent_gallery_padding(compact, s, true);
+        assert!(a + b > 0.0 && a + b < lead + tail);
+    }
+
+    #[test]
+    fn w17_sort_picker_fits_ten_full_rows_at_reference_and_scrolls_when_short() {
+        let layout = |w, height, s| {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, height));
+            let screen = Rect::from_min_max(screen.min, pos2(w, height - chrome::footer_height(screen, s)));
+            let bounds = Rect::from_min_max(pos2(0.0, chrome::header_height(screen, s)), screen.max);
+            sort_menu_viewport(bounds, screen, s)
+        };
+        let (wide, row) = layout(1920.0, 1080.0, 1.8);
+        assert!((wide.left() - 695.0).abs() < 2.0);
+        assert!((wide.top() - 105.0).abs() < 2.0);
+        assert!((wide.height() - row * 10.0).abs() < 0.01,
+            "at the reference all row pads fit, not just their labels");
+        assert!(row >= paint::MIN_HIT_TARGET_PX && (row - 91.0).abs() < 2.0);
+        let (small, row) = layout(640.0, 360.0, 1.3);
+        assert_eq!(row, paint::row_height(50.5, 1.3));
+        assert!(small.height() > row * 2.0 && small.height() < row * 10.0);
     }
 
     #[test]

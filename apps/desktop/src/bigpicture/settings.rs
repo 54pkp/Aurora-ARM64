@@ -470,6 +470,8 @@ pub struct SettingsState {
     bluetooth_transition_focus: Option<(Id, Option<usize>)>,
     controller_calibration_parent: Option<ControllerCalibrationParent>,
     controller_calibration_transition: Option<(Id, Option<usize>)>,
+    /// Local display-page disclosure only, not a persisted color setting.
+    display_color_expanded: bool,
     /// Installed themes (cached per visit).
     themes: Option<Vec<(Option<String>, String)>>,
     /// Cached storage probe (library free space + picture cache size).
@@ -2556,14 +2558,28 @@ fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale: f32) -> (
     let interior = (rect.width() - 2.0 * pad).max(0.0);
     // Compact windows should still get a real track, even when the icon cannot fit.
     let show_icon = kind == WideSliderKind::Brightness && interior >= 80.0 * s;
-    let icon_pad = if show_icon { 29.0 * s } else { 0.0 };
-    let x0 = rect.left() + pad + icon_pad;
-    let x1 = rect.right() - pad;
+    // The shared slider geometry already insets the track by one thumb
+    // radius (12px). Settings wants that inset once, not twice.
+    let x0 = rect.left() + if show_icon { 32.0 * s } else { 0.0 };
+    let x1 = rect.right();
     let y = rect.top() + if kind == WideSliderKind::Brightness { 50.0 * s } else { 54.0 * s };
     (
         Rect::from_min_max(pos2(x0, y - 14.0 * s), pos2(x1.max(x0), y + 14.0 * s)).intersect(rect),
         show_icon,
     )
+}
+
+fn paint_settings_sun(p: &Painter, center: egui::Pos2, s: f32, color: Color32) {
+    p.circle_filled(center, 4.0 * s, color);
+    let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+    for (x, y) in [
+        (-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0),
+        (-diagonal, -diagonal), (diagonal, -diagonal),
+        (-diagonal, diagonal), (diagonal, diagonal),
+    ] {
+        let d = vec2(x, y) * s;
+        p.line_segment([center + d * 6.2, center + d * 9.5], egui::Stroke::new(2.0 * s, color));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2597,8 +2613,7 @@ fn paint_settings_wide_slider(
         );
     }
     if show_icon {
-        p.text(pos2(left, track.center().y), Align2::LEFT_CENTER, icons::SPARKLE,
-            w::font(16.0 * s), label_color);
+        paint_settings_sun(&p, pos2(left + 9.5 * s, track.center().y), s, label_color);
     }
     if track.is_positive() {
         let mut track_p = p.with_clip_rect(rect);
@@ -2690,6 +2705,52 @@ fn steam_display_rows(mut rows: Vec<Row>, brightness: Row) -> Vec<Row> {
     }
     rows.insert(0, brightness);
     rows
+}
+
+const DISPLAY_COLOR_DISCLOSURE: &str = "disp-open-color-controls";
+
+fn display_color_group_member(row: &Row) -> bool {
+    match row {
+        Row::ColorPreview { .. } => true,
+        Row::Choice { key, .. } => matches!(key.as_str(),
+            "disp-color-preset" | "disp-vibrancy" | "disp-color-temp"),
+        Row::Button { key, .. } => key == "disp-color-reset",
+        _ => false,
+    }
+}
+
+fn toggle_display_color_disclosure(bp: &mut BigPicture, _: &mut Frame, _: &egui::Context) {
+    if bp.is_steam_skin() && bp.page() == Page::Settings
+        && bp.settings.section == DISPLAY && !bp.in_game()
+        && !settings_dropdown_open(bp)
+    {
+        bp.settings.display_color_expanded = !bp.settings.display_color_expanded;
+        // A direction queued for a disappearing color choice must not
+        // replay when that choice reappears.
+        bp.settings.pending_step = None;
+    }
+}
+
+fn steam_display_with_color_disclosure(rows: Vec<Row>, expanded: bool) -> Vec<Row> {
+    if !rows.iter().any(display_color_group_member) {
+        return rows;
+    }
+    let (colors, mut overview): (Vec<_>, Vec<_>) = rows.into_iter().partition(display_color_group_member);
+    let location = overview.iter().position(|r| {
+        matches!(r, Row::Choice { key, .. } if key == "disp-refresh-rate")
+    }).map_or(overview.len().min(1), |i| i + 1);
+    let label = if expanded { bi("Hide Display Color Controls", "收起显示颜色设置") }
+        else { bi("Adjust Display Colors", "调整显示器颜色") };
+    let entry = Row::Button {
+        key: DISPLAY_COLOR_DISCLOSURE.into(),
+        icon: icons::PAINT,
+        label: label.into(),
+        danger: false,
+        checked: false,
+        act: act(toggle_display_color_disclosure),
+    };
+    overview.splice(location..location, std::iter::once(entry).chain(colors.into_iter().filter(|_| expanded)));
+    overview
 }
 
 fn interface_language_row(steam_system: bool) -> Row {
@@ -4679,7 +4740,17 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                     }),
                 },
             ]);
-            if steam_skin { steam_display_rows(out, settings_brightness_row(bp, f.app.demo)) } else { out }
+            if steam_skin {
+                let overview = steam_display_rows(out, settings_brightness_row(bp, f.app.demo));
+                if bp.in_game() {
+                    // In-game settings keep their pre-existing controls and order.
+                    overview
+                } else {
+                    steam_display_with_color_disclosure(overview, bp.settings.display_color_expanded)
+                }
+            } else {
+                out
+            }
         }
         AUDIO => {
             if !bp.settings.audio_prefs_loaded {
@@ -6586,12 +6657,29 @@ fn show_wifi_modal(
     true
 }
 
+fn steam_controller_inventory_first(mut rows: Vec<Row>, calibration: Row) -> Vec<Row> {
+    // Controller root starts with the detected-count status and refresh.
+    // Test rows in between refresh and the first choice are already filtered
+    // by the detection/addressability path. Only change their presentation.
+    if matches!(rows.first(), Some(Row::Info { .. }))
+        && matches!(rows.get(1), Some(Row::Button { key, .. }) if key == "ctrl-refresh")
+        && let Some(first_choice) = rows.iter().position(|r| matches!(r, Row::Choice { .. }))
+    {
+        let refresh = rows.remove(1);
+        rows.insert(first_choice - 1, refresh);
+        rows.insert(first_choice, calibration);
+    } else {
+        rows.insert(0, calibration);
+    }
+    rows
+}
+
 fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool) -> Vec<Row> {
     if !steam_skin {
         return rows;
     }
     if controller_calibration_scope(bp) && !controller_calibration_active(bp) {
-        rows.insert(0, Row::Button {
+        return steam_controller_inventory_first(rows, Row::Button {
             key: CONTROLLER_CALIBRATION_ENTRY.into(),
             icon: icons::CONTROLLER,
             label: controller_calibration_title().into(),
@@ -6599,7 +6687,6 @@ fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool)
             checked: false,
             act: Act::OpenControllerCalibration,
         });
-        return rows;
     }
     if bp.settings.section == BLUETOOTH {
         rows.insert(0, Row::Button {
@@ -7635,7 +7722,7 @@ struct SettingsDropdownColumns {
 fn settings_dropdown_uses_compact_column(key: &str) -> bool {
     matches!(key,
         "disp-refresh-rate" | "disp-color-preset"
-        | "ctrl-global-virtual-target" | "ctrl-global-face-layout"
+        | "ctrl-global-virtual-target" | "ctrl-global-face-layout" | "ctrl-hints"
         | "appearance-interface-skin"
     )
 }
@@ -8018,6 +8105,79 @@ fn appearance_reload_theme_row() -> Row {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SettingsActionField {
+    title: Rect,
+    button: Rect,
+    icon: egui::Pos2,
+}
+
+fn settings_action_field(row: Rect, scale: f32) -> Option<SettingsActionField> {
+    let s = primitives::sanitize_scale(scale);
+    // Keep the existing single-column layout on narrow screens rather than
+    // leave room for neither a localized title nor a usable action label.
+    if !row.is_positive() || row.width() < 240.0 * s {
+        return None;
+    }
+    let pad = steam_skin_settings::settings_field_inset(row.width(), s);
+    let button_w = (160.0 * s).min(row.width() * 0.40);
+    let button_h = (40.0 * s).min(row.height());
+    let button = Rect::from_min_size(
+        pos2(row.right() - pad - button_w, row.center().y - button_h * 0.5),
+        vec2(button_w, button_h),
+    );
+    let title = Rect::from_min_max(
+        pos2(row.left() + pad + 32.0 * s, row.top()),
+        pos2(button.left() - 12.0 * s, row.bottom()),
+    );
+    title.is_positive().then_some(SettingsActionField {
+        title,
+        button,
+        icon: pos2(row.left() + pad + 12.0 * s, row.center().y),
+    })
+}
+
+fn controller_action_field<'a>(key: &str, label: &'a str, action: &'a Act) -> Option<(&'a str, &'static str)> {
+    if let Act::TestController(request) = action {
+        return Some((request.display_name(), bi("Test input", "测试输入")));
+    }
+    match key {
+        "ctrl-refresh" => Some((label, bi("Refresh", "刷新"))),
+        CONTROLLER_CALIBRATION_ENTRY => Some((label, bi("Open", "打开"))),
+        _ => None,
+    }
+}
+
+fn paint_settings_action_field(
+    p: &Painter, field: SettingsActionField, leading_icon: &str, title: &std::sync::Arc<egui::Galley>,
+    title_color: Color32, button: &str, focused: bool, s: f32,
+) {
+    if !title.job.text.is_empty() {
+        p.text(field.icon, Align2::CENTER_CENTER, leading_icon, w::font(24.0 * s), title_color);
+        p.with_clip_rect(field.title.intersect(p.clip_rect())).galley(
+            pos2(field.title.left(), field.title.center().y - title.size().y * 0.5),
+            title.clone(), title_color,
+        );
+    }
+    let (fill, ink) = if focused {
+        (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
+    } else {
+        (steam_skin_settings::COLOR_SETTING_SELECTOR, steam_skin_settings::COLOR_SETTING_LABEL)
+    };
+    let p = p.with_clip_rect(field.button.intersect(p.clip_rect()));
+    p.rect_filled(field.button, paint::radius(2.0 * s), fill);
+    paint::line(&p, field.button.center(), Align2::CENTER_CENTER, button, w::font(16.0 * s),
+        ink, (field.button.width() - 16.0 * s).max(0.0));
+}
+
+fn display_color_action_field<'a>(key: &str, label: &'a str) -> Option<&'a str> {
+    (key == DISPLAY_COLOR_DISCLOSURE).then_some(label)
+}
+
+fn steam_step_value_font(steam_skin: bool, scale: f32) -> egui::FontId {
+    if steam_skin { w::font(16.0 * scale) } else { w::font_medium(22.0 * scale) }
+}
+
 fn steam_settings_row_item(
     focus: &mut Focus, ui: &Ui, painter: &Painter, id: Id, rect: Rect, clip: Rect, scale: f32,
 ) -> Hit {
@@ -8387,6 +8547,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
     }
     let list_rows = settings_rows_for_skin(bp, list_rows, steam_skin);
+    let controller_inventory = steam_skin && controller_calibration_scope(bp) && !controller_calibration_active(bp);
     check_storage_return_row(bp, &list_rows);
     let section = bp.settings.section;
     let pos = bp.scroller("rows").pos;
@@ -8453,9 +8614,23 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
     };
 
-    for row in list_rows {
+    for (index, row) in list_rows.into_iter().enumerate() {
         match row {
             Row::Info { label, value } => {
+                if controller_inventory && index == 0 {
+                    // Section heading, not a fake focus stop or another device.
+                    let h = 30.0 * s;
+                    let title = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                    let ink = steam_skin_settings::COLOR_SETTING_LABEL;
+                    let muted = steam_skin_settings::COLOR_SETTING_SECONDARY;
+                    let text = q.with_clip_rect(title.intersect(row_clip));
+                    paint::line(&text, pos2(title.left(), title.center().y), Align2::LEFT_CENTER,
+                        &label, field_label_font.clone(), ink, title.width() * 0.8);
+                    paint::line(&text, pos2(title.right(), title.center().y), Align2::RIGHT_CENTER,
+                        &value, field_note_font.clone(), muted, title.width() * 0.15);
+                    y += h + row_gap;
+                    continue;
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 // Read-only status rows must be reachable with a controller too.
                 if matches!(section, SYSTEM | LIBRARY | STORAGE) {
@@ -8763,7 +8938,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 };
                 let (mut label_col, mut note_col, mut val_col, mut faint_col) = choice_colors(predicted_focus);
                 let val_max = choice_value_max_width(width, s);
-                let mut val_g = layout_wrapped(&q, &value, w::font_medium(22.0 * s), val_col, val_max, 1);
+                let val_font = steam_step_value_font(steam_skin, s);
+                let value_ink = |active| if steam_skin {
+                    if at_start && at_end { steam_skin_settings::COLOR_SETTING_SECONDARY }
+                    else { steam_skin_settings::COLOR_SETTING_LABEL }
+                } else { active };
+                let mut val_g = layout_wrapped(&q, &value, val_font.clone(), value_ink(val_col), val_max, 1);
                 let val_w = val_g.size().x.min(val_max);
                 let slider_w = if steam_skin && slider_fraction.is_some() {
                     (120.0 * s).min((width * 0.22).max(64.0 * s))
@@ -8821,7 +9001,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     note_col = nc;
                     val_col = vc;
                     faint_col = fc;
-                    val_g = layout_wrapped(&q, &value, w::font_medium(22.0 * s), val_col, val_max, 1);
+                    val_g = layout_wrapped(&q, &value, val_font, value_ink(val_col), val_max, 1);
                     label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
                     note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
                 }
@@ -8873,7 +9053,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let right_col = if at_end { faint_col } else { val_col };
                 q.text(right_arrow, Align2::CENTER_CENTER, icons::CARET_RIGHT, w::font(20.0 * s), right_col);
                 let vr = Align2::RIGHT_CENTER.anchor_size(pos2(val_right_x, shown.center().y), val_g.size());
-                q.galley(vr.min, val_g, val_col);
+                q.galley(vr.min, val_g, value_ink(val_col));
                 let left_arrow = pos2(left_arrow_x, shown.center().y);
                 let left_col = if at_start { faint_col } else { val_col };
                 q.text(left_arrow, Align2::CENTER_CENTER, icons::CARET_LEFT, w::font(20.0 * s), left_col);
@@ -8926,6 +9106,32 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 } else {
                     f.t.text
                 };
+                let affordance: Option<(&str, &str)> = if controller_inventory {
+                    controller_action_field(&key, &label, &act)
+                } else if steam_skin && section == DISPLAY {
+                    display_color_action_field(&key, &label).map(|button| ("", button))
+                } else {
+                    None
+                };
+                if let Some((title, button)) = affordance
+                    && let Some(field) = settings_action_field(
+                        Rect::from_min_size(pos2(x, y), vec2(width, 64.0 * s)), s,
+                    )
+                {
+                    let label_g = layout_wrapped(&q, title, field_label_font.clone(), c, field.title.width(), 2);
+                    let h = (label_g.size().y + 24.0 * s).max(64.0 * s)
+                        .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                    let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                    y += h + row_gap;
+                    let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                    if let Some(field) = settings_action_field(shown, s) {
+                        paint_settings_action_field(&q, field, icon, &label_g, c, button, hit.focused, s);
+                    }
+                    // The right button is paint only; the existing row owns
+                    // the one semantic focus, click and activation path.
+                    route_settings_action(&mut picked, f.actions, hit.activated, None, act);
+                    continue;
+                }
                 let room = (width - 48.0 * s - 48.0 * s - if checked { 42.0 * s } else { 12.0 * s }).max(80.0);
                 let label_g = layout_wrapped(&q, &label, field_label_font.clone(), c, room, 2);
                 let h = field_height(label_g.size().y, 0.0, false);
@@ -9183,6 +9389,166 @@ mod tests {
         ] if label == "Brightness" && refresh == "disp-refresh-rate" && color == "disp-vibrancy" && night == "disp-night-mode"));
         assert!(matches!(interface_language_row(true), Row::Choice { key, step, .. }
             if key == "gen-lang" && step.menu.is_some()));
+    }
+
+    #[test]
+    fn w16_settings_slider_geometry_uses_one_thumb_inset_and_does_not_move_the_endpoints() {
+        let bright = Rect::from_min_size(pos2(510.0, 194.0), vec2(1357.0, 140.0));
+        let access = Rect::from_min_size(pos2(510.0, 194.0), vec2(1357.0, 176.0));
+        for (r, kind, x, y) in [
+            (bright, WideSliderKind::Brightness, 593.6, 289.0),
+            (access, WideSliderKind::TextScale, 532.8, 296.6),
+        ] {
+            let (field, has_icon) = settings_wide_slider_track(r, kind, 1.9);
+            assert_eq!(has_icon, kind == WideSliderKind::Brightness);
+            let geometry = primitives::compute_sp_slider_geometry(field, 0.4, 1.9);
+            assert!((geometry.track.left() - x).abs() < 0.01);
+            assert!((geometry.track.right() - 1844.2).abs() < 0.01);
+            assert!((geometry.track.center().y - y).abs() < 0.01);
+            assert_eq!(settings_wide_slider_index(geometry.track.left(), 0.4, geometry.track, 6), Some(0));
+            assert_eq!(settings_wide_slider_index(geometry.track.right(), 0.4, geometry.track, 6), Some(5));
+        }
+    }
+
+    #[test]
+    fn w16_brightness_paints_a_sun_without_borrowing_a_font_glyph() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(510.0, 194.0), vec2(1357.0, 140.0));
+        let center = pos2(550.85, 289.0);
+        let mut result = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))), ..Default::default() }, |ui| {
+            let slider = WideSlider { kind: WideSliderKind::Brightness, steps: 96, enabled: true };
+            paint_settings_wide_slider(ui.painter(), rect, slider, 0.47, "Brightness", "47%", "", false, 1.9);
+        });
+        result.textures_delta.clear();
+        let rays = result.shapes.iter().filter(|s| matches!(&s.shape,
+            egui::Shape::LineSegment { points, .. } if (points[0] - center).length() < 13.0));
+        assert_eq!(rays.count(), 8);
+        assert!(result.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c)
+            if (c.center - center).length() < 0.1 && (c.radius - 7.6).abs() < 0.01)));
+    }
+
+    #[test]
+    fn w16_controller_actions_are_compact_and_paint_once_without_covering_device_names() {
+        let ctx = egui::Context::default();
+        let row = Rect::from_min_size(pos2(510.0, 262.0), vec2(1357.0, 122.0));
+        let f = settings_action_field(row, 1.9).unwrap();
+        assert!((f.button.left() - 1540.2).abs() < 0.01);
+        assert!((f.button.top() - 285.0).abs() < 0.01);
+        assert!((f.button.width() - 304.0).abs() < 0.01);
+        assert!(f.title.right() < f.button.left());
+        assert!(settings_action_field(Rect::from_min_size(row.min, vec2(220.0, 60.0)), 1.0).is_none());
+        let mut result = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            let title = p.layout_no_wrap("Test controller".into(), w::font(16.0 * 1.9), Color32::WHITE);
+            paint_settings_action_field(p, f, "G", &title, Color32::WHITE, "Test input", false, 1.9);
+        });
+        result.textures_delta.clear();
+        assert_eq!(result.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == f.button && r.fill == Color32::from_rgb(68,70,77))).count(), 1);
+        assert!(result.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.job.text == "Test controller" && s.clip_rect.right() < f.button.left())));
+        assert!((steam_step_value_font(true, 1.9).size - 30.4).abs() < 0.01);
+        assert!((steam_step_value_font(false, 1.9).size - 41.8).abs() < 0.01);
+    }
+
+    #[test]
+    fn w16_inventory_precedes_calibration_with_exact_existing_row_identity_and_no_synthetic_pad() {
+        let refresh = || Row::Button {
+            key: "ctrl-refresh".into(), icon: "", label: "Refresh".into(),
+            danger: false, checked: false, act: Act::OpenControllerCalibration,
+        };
+        let calibration = || Row::Button {
+            key: CONTROLLER_CALIBRATION_ENTRY.into(), icon: "", label: "Calibrate".into(),
+            danger: false, checked: false, act: Act::OpenControllerCalibration,
+        };
+        let test = Row::Button {
+            key: "ctrl-test-fixture".into(), icon: "", label: "Existing read-only input".into(),
+            danger: false, checked: false, act: Act::OpenControllerCalibration,
+        };
+        let choice = || choice("ctrl-hints", "Hints", "", "Auto".into(), false, false, step_act(|_,_,_,_|{}));
+        let h = |n:&str| Row::Info { label: "Connected".into(), value: n.into() };
+        let a = steam_controller_inventory_first(vec![h("1"), refresh(), test, choice()], calibration());
+        assert!(matches!(a.as_slice(), [Row::Info { value, .. }, Row::Button { key: device, .. },
+            Row::Button { key: refresh, .. }, Row::Button { key: calibration, act: Act::OpenControllerCalibration, .. },
+            Row::Choice { key: hints, .. }] if value == "1" && device == "ctrl-test-fixture"
+            && refresh == "ctrl-refresh" && calibration == CONTROLLER_CALIBRATION_ENTRY && hints == "ctrl-hints"));
+        let a = steam_controller_inventory_first(vec![h("0"), refresh(), choice()], calibration());
+        assert_eq!(a.len(), 4);
+        assert!(matches!(a.first(), Some(Row::Info { value, .. }) if value == "0"));
+        assert!(matches!(a.get(2), Some(Row::Button { key, .. }) if key == CONTROLLER_CALIBRATION_ENTRY));
+    }
+
+    #[test]
+    fn w17_display_collapsed_root_shows_real_brightness_refresh_night_and_dock() {
+        let rows = w17_sample_display_rows();
+        let view = steam_display_with_color_disclosure(rows, false);
+        assert_eq!(w17_read_display_order(&view), [
+            "Brightness", "disp-refresh-rate", DISPLAY_COLOR_DISCLOSURE, "disp-night-mode", "disp-dock-scaling", "HDR",
+        ]);
+        assert!(matches!(&view[2], Row::Button {label, act:Act::Effect(_), danger:false, ..}
+            if label == bi("Adjust Display Colors", "调整显示器颜色")));
+        assert!(!view.iter().any(display_color_group_member));
+    }
+
+    #[test]
+    fn w17_expanded_display_has_every_real_original_color_control_no_placeholders() {
+        let view = steam_display_with_color_disclosure(w17_sample_display_rows(), true);
+        assert_eq!(w17_read_display_order(&view), [
+            "Brightness", "disp-refresh-rate", DISPLAY_COLOR_DISCLOSURE, "disp-color-preset", "disp-vibrancy",
+            "disp-color-temp", "preview", "disp-color-reset", "disp-night-mode", "disp-dock-scaling", "HDR",
+        ]);
+        assert!(matches!(&view[2], Row::Button {label,..}
+            if label == bi("Hide Display Color Controls", "收起显示颜色设置")));
+        assert!(matches!(&view[6], Row::ColorPreview { hdr_bypass:true,.. }));
+        let empty = steam_display_with_color_disclosure(vec![Row::Info {
+            label:"Unavailable".into(), value:"".into()
+        }], false);
+        assert_eq!(w17_read_display_order(&empty), ["Unavailable"]);
+    }
+
+    fn w17_sample_display_rows() -> Vec<Row> {
+        let var = |key| choice(key, "sample", "", "x".into(), false, false, step_act(|_,_,_,_|{}));
+        steam_display_rows(vec![
+            Row::ColorPreview { params: super::super::color_pass::DisplayColorParams::default(), hdr_bypass: true },
+            var("disp-refresh-rate"), var("disp-color-preset"), var("disp-vibrancy"), var("disp-color-temp"),
+            toggle("disp-night-mode", "Night", "", false, act(|_,_,_|{})),
+            var("disp-dock-scaling"),
+            Row::Info { label:"HDR".into(), value:"active".into() },
+            Row::Button { key:"disp-color-reset".into(), icon:"", label:"Reset".into(),
+                checked:false, danger:false, act:act(|_,_,_|{}) },
+        ], Row::Info { label:"Brightness".into(), value:"47%".into() })
+    }
+
+    fn w17_read_display_order(rows: &[Row]) -> Vec<&str> {
+        rows.iter().map(|row| match row {
+            Row::Button {key,..} | Row::Choice {key,..} | Row::Toggle {key,..} => key.as_str(),
+            Row::Info{label,..} => label.as_str(),
+            Row::ColorPreview{..} => "preview",
+            _ => "other",
+        }).collect()
+    }
+
+    #[test]
+    fn w17_display_adjustment_has_only_the_compact_real_action_ink() {
+        let ctx = egui::Context::default();
+        let row = Rect::from_min_size(pos2(510.0, 445.0), vec2(1357.0, 121.0));
+        let f = settings_action_field(row, 1.9).unwrap();
+        let caption = "Adjust Display Colors";
+        assert_eq!(display_color_action_field(DISPLAY_COLOR_DISCLOSURE, caption), Some(caption));
+        assert_eq!(display_color_action_field("disp-color-reset", "Reset"), None);
+        let mut result = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            let empty = p.layout_no_wrap(String::new(), w::font(16.0 * 1.9), Color32::WHITE);
+            paint_settings_action_field(p, f, "G", &empty, Color32::WHITE, caption, false, 1.9);
+        });
+        result.textures_delta.clear();
+        let texts:Vec<_> = result.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if !t.galley.job.text.is_empty() => Some(t.galley.job.text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(texts, [caption]);
+        assert!(result.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(shape)
+            if shape.rect == f.button && shape.fill == Color32::from_rgb(68,70,77))));
     }
 
     #[test]

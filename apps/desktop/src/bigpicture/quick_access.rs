@@ -7,6 +7,7 @@ use super::menu::{
     game_name, paint_vertical_scroll_fades, running_game, scroll_body,
 };
 use super::nav_sound::{self, Cue};
+use super::steam_skin::SpMetrics;
 use super::steam_skin_panels::{self, SteamSkinPalette};
 use super::steam_ui::{primitives, qam::rail};
 use super::steam_ui::qam::quick_settings::{self, QuickSettingsNavigation};
@@ -852,10 +853,29 @@ fn initial_focus_candidates(section: Section, help_active: bool, playing: Option
     ids
 }
 
+/// Refit the shared title/rows inset to the local horizontal geometry. Keep
+/// the same short-pane cap (and normal UI scale) when the rail is compressed.
+fn steam_qam_content_pad(content_width: f32, ui_scale: f32) -> f32 {
+    let nominal_body = SpMetrics::QAM_TOTAL_WIDTH - SpMetrics::QAM_RAIL_WIDTH;
+    let horizontal_scale = (content_width / nominal_body).max(ui_scale);
+    (steam_skin_panels::QAM_CONTENT_PAD_X * horizontal_scale).min(content_width * 0.12)
+}
+
 /// Paint the Steam QAM scrim/panel and report only clicks outside the panel.
-fn draw_steam_qam_panel(ui: &Ui, layout: rail::QamLayout, palette: &SteamSkinPalette, s: f32, extent: f32) -> bool {
+fn draw_steam_qam_panel(
+    ui: &Ui,
+    layout: rail::QamLayout,
+    palette: &SteamSkinPalette,
+    s: f32,
+    extent: f32,
+    is_ingame: bool,
+) -> bool {
     let p = ui.painter().with_clip_rect(layout.bounds);
-    p.rect_filled(layout.bounds, 0.0, Color32::from_rgba_unmultiplied(6, 10, 14, (184.0 * extent) as u8));
+    // The launcher's covered page already has ambient color and is disabled.
+    // Use a near-black neutral veil rather than adding a second blue tint.
+    // The in-game backdrop is a different surface, so keep its existing veil.
+    let [r, g, b] = if is_ingame { [6, 10, 14] } else { [3, 3, 3] };
+    p.rect_filled(layout.bounds, 0.0, Color32::from_rgba_unmultiplied(r, g, b, (184.0 * extent) as u8));
     paint::shadow(&p, layout.panel_rect, 0.0, s, extent, Color32::from_black_alpha(200));
     p.rect_filled(layout.content_pane, 0.0, palette.qam_panel_bg);
     p.rect_filled(layout.rail_rect, 0.0, palette.qam_rail_bg);
@@ -911,7 +931,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         return;
     }
     let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
-        let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e);
+        let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e, drawer_surface);
         (layout.panel_rect, clicked, layout.content_pane)
     } else {
         let (panel, clicked) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
@@ -942,7 +962,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         active && !drawer.pending.cancelled_output && drawer.controls.ready(ui.ctx())
     } else { active };
     let pad = if steam_skin {
-        (steam_skin_panels::QAM_CONTENT_PAD_X * s).min(content_pane.width() * 0.12)
+        steam_qam_content_pad(content_pane.width(), s)
     } else {
         (32.0 * s).min(width * 0.1)
     };
@@ -1458,6 +1478,21 @@ fn steam_rail_docks_last(rail_tabs: &[SteamRailTab]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn steam_qam_rail_slots(
+    rail_rect: Rect,
+    tabs: &[SteamRailTab],
+    scale: f32,
+) -> Vec<rail::QamRailSlot<SteamRailTab>> {
+    let dock_last = steam_rail_docks_last(tabs);
+    if tabs.len() == 5 + usize::from(dock_last) && tabs.get(4) == Some(&SteamRailTab::Help) {
+        // The caller supplies the canonical notification/friends/settings/
+        // performance/help order, optionally followed by the separate dock.
+        rail::compute_native_qam_stock_slots(rail_rect, tabs, scale, dock_last)
+    } else {
+        rail::compute_qam_rail_slots(rail_rect, tabs, scale, dock_last)
+    }
+}
+
 fn draw_steam_header_and_rail(
     rail_tabs: &[SteamRailTab],
     active_tab: SteamRailTab,
@@ -1473,7 +1508,7 @@ fn draw_steam_header_and_rail(
 ) -> Option<SteamRailTab> {
     let p = ui.painter().with_clip_rect(content_pane.union(rail_rect).intersect(ui.clip_rect()));
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
-    let pad_x = (steam_skin_panels::QAM_CONTENT_PAD_X * s).min(content_pane.width() * 0.12);
+    let pad_x = steam_qam_content_pad(content_pane.width(), s);
 
     draw_steam_qam_title(&p, header_rect, pad_x, active_tab.title(), s, palette);
     p.line_segment(
@@ -1485,7 +1520,7 @@ fn draw_steam_header_and_rail(
     );
 
     let (notifications, friend_messages) = badges;
-    let slots = rail::compute_qam_rail_slots(rail_rect, rail_tabs, s, steam_rail_docks_last(rail_tabs));
+    let slots = steam_qam_rail_slots(rail_rect, rail_tabs, s);
     let mut clicked = None;
     for rail::QamRailSlot { tab, rect } in slots {
         let slot = steam_skin_panels::QamLiveRailSlot { rect };
@@ -4205,7 +4240,9 @@ fn w06_qam_cold_open_keeps_top_row_visible_then_right_enters_without_activation(
 #[cfg(test)]
 #[test]
 fn w06_qam_draws_each_localized_title_once_without_close() {
-    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    // The nominal-width branch keeps the original 16pt inset. Calibrated
+    // wide and compact widths are covered independently below.
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
     let layout = rail::compute_qam_layout(screen, 1.0, 1.0, true);
     let ctx = egui::Context::default();
     for tab in STEAM_RAIL_TABS.iter().copied() {
@@ -4321,7 +4358,7 @@ fn m4_second_slice_real_rail_hover_does_not_switch_but_click_still_selects_frien
     let selection = SteamRailTab::Friends;
     let ids: Vec<_> = tabs.iter().map(|tab| tab.tab_id()).collect();
     let palette = SteamSkinPalette::steam_deck_dark();
-    let slot = rail::compute_qam_rail_slots(layout.rail_rect, tabs, 1.0, steam_rail_docks_last(tabs))
+    let slot = steam_qam_rail_slots(layout.rail_rect, tabs, 1.0)
         .into_iter().find(|slot| slot.tab == selection).unwrap();
     let pos = slot.rect.center();
     let draw = |focus: &mut Focus, time: f64, events: Vec<egui::Event>| {
@@ -4383,7 +4420,7 @@ fn steam_qam_old_close_area_is_inert_and_scrim_still_dismisses() {
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), focused: true, time: Some(time), events, ..Default::default() },
                 |ui| {
-                    let clicked = draw_steam_qam_panel(ui, layout, &palette, 1.0, 1.0);
+                    let clicked = draw_steam_qam_panel(ui, layout, &palette, 1.0, 1.0, in_game);
                     outside_clicked |= clicked;
                     if clicked {
                         drawer.dismiss_outside(time, super::handoff::focused(ui.ctx()), false);
@@ -4444,9 +4481,8 @@ fn w15_qam_real_rail_click_uses_widened_panel_not_the_scrim() {
     focus.current = Some(current.tab_id());
     let ids: Vec<_> = STEAM_RAIL_TABS.iter().map(|tab| tab.tab_id()).collect();
     let pal = SteamSkinPalette::steam_deck_dark();
-    let row_y = rail::compute_qam_rail_slots(
-        qam.rail_rect, STEAM_RAIL_TABS, s, steam_rail_docks_last(STEAM_RAIL_TABS),
-    ).into_iter().find(|slot| slot.tab == wanted).unwrap().rect.center().y;
+    let row_y = steam_qam_rail_slots(qam.rail_rect, STEAM_RAIL_TABS, s)
+        .into_iter().find(|slot| slot.tab == wanted).unwrap().rect.center().y;
     // x=1305 is a real rail slot after the correction, but was scrim before.
     let rail_point = pos2(1305.0, row_y);
     let out_point = pos2(1230.0, row_y);
@@ -4456,7 +4492,7 @@ fn w15_qam_real_rail_click_uses_widened_panel_not_the_scrim() {
             screen_rect: Some(screen), focused: true, time: Some(time), events,
             ..Default::default()
         }, |ui| {
-            let outside = draw_steam_qam_panel(ui, qam, &pal, s, 1.0);
+            let outside = draw_steam_qam_panel(ui, qam, &pal, s, 1.0, true);
             let mut clip = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
             rail::begin_focus(&clip, &mut focus, rail::RailInput {
                 visible_tabs: &ids, active_tab: current.tab_id(), decky_subpage: false,
@@ -4481,6 +4517,120 @@ fn w15_qam_real_rail_click_uses_widened_panel_not_the_scrim() {
     frame(1.06, vec![egui::Event::PointerMoved(out_point)]);
     assert_eq!(frame(1.08, vec![button(out_point, true)]), (false, None));
     assert_eq!(frame(1.10, vec![button(out_point, false)]), (true, None));
+}
+
+#[cfg(test)]
+#[test]
+fn w16_qam_title_and_body_insets_follow_local_width_without_breaking_compact_clips() {
+    use super::steam_ui::chrome;
+
+    let title_tab = SteamRailTab::Help;
+    let title_text = title_tab.title().to_uppercase();
+    let palette = SteamSkinPalette::steam_deck_dark();
+    for (width, s, expected) in [(1920.0, 1.495, 30.4), (960.0, 1.0, 16.0), (220.0, 2.0, 20.48276)] {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 1080.0));
+        let launcher = Rect::from_min_max(
+            screen.min, pos2(screen.right(), screen.bottom() - chrome::footer_height(screen, s)),
+        );
+        let qam = rail::compute_qam_layout(launcher, s, 1.0, false);
+        let pad = steam_qam_content_pad(qam.content_pane.width(), s);
+        assert!((pad - expected).abs() < 0.01, "{pad} != {expected}");
+        assert!(2.0 * pad < qam.content_pane.width());
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut clip = clipped_child(ui, qam.panel_rect, qam.bounds.intersect(qam.panel_rect));
+            focus.begin(&clip, None, false);
+            draw_steam_header_and_rail(
+                STEAM_RAIL_TABS, title_tab, &mut focus, &mut clip, s, qam.content_pane,
+                qam.header_rect, qam.rail_rect, true, &palette, (0, 0),
+            );
+        });
+        out.textures_delta.clear();
+        let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == title_text => Some((text, shape.clip_rect)),
+            _ => None,
+        }).expect("a real heading");
+        let ink = Rect::from_min_size(text.pos, text.galley.size());
+        assert!((ink.left() - qam.content_pane.left() - expected).abs() < 0.01);
+        assert!(ink.right() <= qam.content_pane.right() - pad + 0.5);
+        assert!(clip.intersect(qam.header_rect).expand(0.5).contains_rect(ink));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w16_qam_neutralizes_only_the_launcher_scrim_without_changing_extent_or_panels() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let s = 1.495;
+    for ingame in [false, true] {
+        for (extent, alpha) in [(0.5, 92), (1.0, 184)] {
+            let color = if ingame {
+                Color32::from_rgba_unmultiplied(6, 10, 14, alpha)
+            } else {
+                Color32::from_rgba_unmultiplied(3, 3, 3, alpha)
+            };
+            let qam = rail::compute_qam_layout(screen, s, extent, ingame);
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert!(!draw_steam_qam_panel(ui, qam, &palette, s, extent, ingame));
+            });
+            out.textures_delta.clear();
+            let rects: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) => Some((rect.rect, rect.fill, shape.clip_rect)),
+                _ => None,
+            }).collect();
+            assert!(rects.contains(&(qam.bounds, color, qam.bounds)));
+            assert!(rects.contains(&(qam.rail_rect, palette.qam_rail_bg, qam.bounds)));
+            assert!(rects.contains(&(qam.content_pane, palette.qam_panel_bg, qam.bounds)));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w17_qam_support_gap_cannot_activate_a_tab_and_dpad_down_still_reaches_help() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let s = 1.495;
+    let qam = rail::compute_qam_layout(screen, s, 1.0, true);
+    let ctx = egui::Context::default();
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let initial = SteamRailTab::Performance;
+    let active = initial.tab_id();
+    let ids: Vec<_> = STEAM_RAIL_TABS.iter().map(|tab| tab.tab_id()).collect();
+    let mut focus = Focus::default();
+    focus.current = Some(active);
+    let gap = pos2(qam.rail_rect.center().x, 724.0);
+
+    let mut frame = |time, dir, events| {
+        let mut clicked = None;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, time: Some(time), events,
+            ..Default::default()
+        }, |ui| {
+            let _ = draw_steam_qam_panel(ui, qam, &palette, s, 1.0, true);
+            let mut clip = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
+            rail::begin_focus(&clip, &mut focus, rail::RailInput {
+                visible_tabs: &ids, active_tab: active, decky_subpage: false, dir,
+                pressed: false, active: true,
+            });
+            clicked = draw_steam_header_and_rail(
+                STEAM_RAIL_TABS, initial, &mut focus, &mut clip, s, qam.content_pane,
+                qam.header_rect, qam.rail_rect, true, &palette, (0, 0),
+            );
+            focus.end(&[active], active);
+        });
+        out.textures_delta.clear();
+        (clicked, focus.current)
+    };
+    let button = |pressed| egui::Event::PointerButton {
+        pos: gap, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    frame(1.0, None, vec![egui::Event::PointerMoved(gap)]);
+    frame(1.02, None, vec![button(true)]);
+    assert_eq!(frame(1.04, None, vec![button(false)]), (None, Some(active)));
+    assert_eq!(frame(1.06, Some(Dir::Down), Vec::new()), (None, Some(SteamRailTab::Help.tab_id())));
 }
 
 #[cfg(test)]

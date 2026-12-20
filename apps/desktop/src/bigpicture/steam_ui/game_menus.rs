@@ -433,9 +433,20 @@ fn gear_manage_side_layout(
     let core = children.len().min(3);
     let core_gaps = (0..core.saturating_sub(1)).filter(|&i| gear_gap_after(children, i, GearMenuView::Manage)).count();
     let min_child_h = list.body_height(core, core_gaps);
-    let child_top = (anchor_y - 0.5 * list.row_h).clamp(bounds.top() + list.margin, bottom - min_child_h);
-    let child_h = list.body_height(children.len(), gear_group_count(children, GearMenuView::Manage)).min(bottom - child_top);
+    // The native Manage child begins half a row above the highlighted
+    // parent plus the small outer-list optical baseline offset.
+    let child_top = (anchor_y - 0.5 * list.row_h - list.center_bias)
+        .clamp(bounds.top() + list.margin, bottom - min_child_h);
+    // Match the native three-row aperture rather than making a seven-row
+    // popup for Aurora extras. All rows are still in the same scroll content.
+    let child_h = min_child_h.min(bottom - child_top);
     Some((parent, Rect::from_min_size(pos2(parent.right(), child_top), vec2(list.width, child_h))))
+}
+
+fn paint_gear_context_chevron(p: &egui::Painter, cell: Rect, s: f32) {
+    let at = pos2(cell.right() - 13.0 * s, cell.center().y);
+    p.line(vec![at + vec2(-2.0 * s, -4.0 * s), at + vec2(2.0 * s, 0.0),
+        at + vec2(-2.0 * s, 4.0 * s)], Stroke::new((1.4 * s).max(1.0), SpPalette::GREYNEUTRAL_11));
 }
 
 fn paint_gear_manage_parent(
@@ -456,10 +467,7 @@ fn paint_gear_manage_parent(
             &row.label, w::font(SpTypography::FIELD_LABEL * s), ink, (cell.width() - 48.0 * s).max(1.0),
         );
         if row.has_submenu {
-            p.text(
-                pos2(cell.right() - 10.0 * s, cell.center().y), Align2::RIGHT_CENTER,
-                icons::CARET_RIGHT, w::font(14.0 * s), SpPalette::GREYNEUTRAL_11,
-            );
+            paint_gear_context_chevron(&p, cell, s);
         }
         top += list.row_h;
         if gear_gap_after(rows, i, GearMenuView::Root) {
@@ -668,13 +676,12 @@ pub(crate) fn draw_gear_menu(
 
         let mut trailing_w = 0.0;
         if row.has_submenu {
-            p.text(
-                pos2(rect.right() - pad_x, cy),
-                Align2::RIGHT_CENTER,
-                icons::CARET_RIGHT,
-                w::font(14.0 * s),
-                ink,
-            );
+            if flat {
+                paint_gear_context_chevron(p, rect, s);
+            } else {
+                p.text(pos2(rect.right() - pad_x, cy), Align2::RIGHT_CENTER,
+                    icons::CARET_RIGHT, w::font(14.0 * s), ink);
+            }
             trailing_w = 22.0 * s;
         } else if let Some(checked) = row.checked
             && row.key == "local_collection"
@@ -697,15 +704,25 @@ pub(crate) fn draw_gear_menu(
             trailing_w = 22.0 * s;
         }
 
-        let max_w = (rect.right() - pad_x - trailing_w - text_x).max(1.0);
         let local_scope = row.key == "private";
-        if local_scope {
+        let inline_scope = local_scope && flat && rect.width() >= 240.0 * s;
+        let scope_font = w::font(12.0 * s);
+        if inline_scope {
+            let scope = t!("Local only");
+            let scope_w = p.layout_no_wrap(scope.to_owned(), scope_font.clone(), ink).size().x.min(rect.width() * 0.28);
+            let scope_ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_11 };
+            paint::line(p, pos2(rect.right() - pad_x, cy), Align2::RIGHT_CENTER,
+                scope, scope_font.clone(), scope_ink, scope_w.max(1.0));
+            trailing_w += scope_w + 10.0 * s;
+        }
+        let max_w = (rect.right() - pad_x - trailing_w - text_x).max(1.0);
+        if local_scope && !inline_scope {
             paint::line(p, pos2(text_x, cy + 10.0 * s), Align2::LEFT_CENTER,
-                t!("Local only"), w::font(12.0 * s), ink, max_w);
+                t!("Local only"), scope_font, ink, max_w);
         }
         paint::line(
             p,
-            pos2(text_x, if local_scope { cy - 8.0 * s } else { cy }),
+            pos2(text_x, if local_scope && !inline_scope { cy - 8.0 * s } else { cy }),
             Align2::LEFT_CENTER,
             &row.label,
             if hit.focused {
@@ -892,6 +909,16 @@ pub(crate) fn compute_properties_layout(viewport: Rect, scale: f32) -> Propertie
     }
 }
 
+/// Extend the two solid panes under the Properties top bar, without adding
+/// pointer targets or changing the common chrome painter.
+pub(crate) fn paint_properties_header_backdrop(p: &egui::Painter, band: Rect, s: f32) {
+    if !primitives::rect_is_finite(band) { return; }
+    let layout = compute_properties_layout(band, s);
+    let p = p.with_clip_rect(band);
+    p.rect_filled(band, CornerRadius::ZERO, SpPalette::PROPERTIES_CONTENT_BG);
+    p.rect_filled(layout.nav_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
+}
+
 /// Only report positive per-game capture for an exact, identified app.
 fn recording_status_for_app(state: &super::super::system::recording::RecordingState, id: AppId) -> Option<&'static str> {
     use super::super::system::recording::RecordingState;
@@ -1048,7 +1075,7 @@ fn paint_properties_left_rail(
             );
         }
         if active {
-            let accent = Rect::from_min_size(rect.min, vec2((2.0 * s).max(2.0), rect.height()));
+            let accent = Rect::from_min_size(rect.min, vec2((1.6 * s).max(2.0), rect.height()));
             nav_p.rect_filled(accent, CornerRadius::ZERO, SpPalette::BLUE_8);
         }
         let ink = if emphasized { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
@@ -1090,7 +1117,7 @@ fn paint_property_language(
     let value_w = (rect.width() * 0.35).max((96.0 * s).min(value_max * 0.62)).min(value_max);
     let center = pos2(rect.right() - pad - value_w * 0.5, rect.center().y);
     let well = Rect::from_center_size(center, vec2(value_w, (40.0 * s).min(rect.height() - 2.0 * s)));
-    p.rect_filled(well, primitives::corner_radius(2.0 * s), Color32::from_rgb(0x41, 0x44, 0x4b));
+    p.rect_filled(well, primitives::corner_radius(2.0 * s), Color32::from_rgb(0x44, 0x46, 0x4d));
     if hit.focused {
         focus.hide_ring();
         p.rect_stroke(rect, primitives::corner_radius(2.0 * s), Stroke::new((1.5 * s).max(1.0), SpPalette::FOCUS_BG), egui::StrokeKind::Inside);
@@ -3872,7 +3899,7 @@ mod tests {
         let children = build_gear_menu_rows(&model, GearMenuView::Manage);
         let i = root.iter().position(|r| r.key == "manage").unwrap();
         let (parent, child) = gear_manage_side_layout(bounds, list, &root, i, &children).unwrap();
-        assert!((child.top() - (parent.top() + (i as f32 - 0.5) * list.row_h)).abs() < 1e-3);
+        assert!((child.top() - (parent.top() + (i as f32 - 0.5) * list.row_h - list.center_bias)).abs() < 1e-3);
         assert!(child.height() < children.len() as f32 * list.row_h);
         let mut state = GameGearMenuState::new(model.app_id, 0.0);
         let root_focus = gear_row_id(model.app_id, GearMenuView::Root, "manage", i);
@@ -3941,8 +3968,112 @@ mod tests {
             out.textures_delta.clear();
             assert!(collect_text_strings(&out.shapes).iter().any(|label| label == "English"));
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
-                if rect.fill == Color32::from_rgb(0x41, 0x44, 0x4b) && (rect.rect.width() - 308.0).abs() < 1e-3)));
+                if rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d) && (rect.rect.width() - 308.0).abs() < 1e-3)));
         }
+    }
+
+    #[test]
+    fn w16_manage_default_aperture_shows_only_three_complete_core_rows() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut model = sample_game_gear_model(false, true);
+        model.local_collections.clear();
+        model.can_manage_controller_defaults = false;
+        let scale = 1.8;
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
+        let bounds = Rect::from_min_max(pos2(0.0, 72.0), viewport.max);
+        let list = super::super::modals::FlatContextList::new(bounds, scale);
+        let parent = build_gear_menu_rows(&model, GearMenuView::Root);
+        let children = build_gear_menu_rows(&model, GearMenuView::Manage);
+        let anchor = parent.iter().position(|row| row.key == "manage").unwrap();
+        let (_, child) = gear_manage_side_layout(bounds, list, &parent, anchor, &children).unwrap();
+        assert_eq!(&children[..3].iter().map(|row| row.key).collect::<Vec<_>>(), &["hide", "private", "uninstall"]);
+        assert!(children.iter().any(|row| row.key == "move"));
+        assert!((child.width() - 504.0).abs() < 1e-3);
+        assert!((child.height() - (3.0 * list.row_h + list.gap)).abs() < 1e-3);
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        state.push_submenu(GearMenuView::Manage, gear_row_id(model.app_id, GearMenuView::Root, "manage", anchor));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            assert_eq!(draw_gear_menu(&mut state, ui, viewport, scale, 1.0, 0.0, &model), (None, false));
+            for key in ["hide", "private", "uninstall"] {
+                let id = gear_row_id(model.app_id, GearMenuView::Manage, key, 0);
+                assert!(ui.ctx().read_response(id).is_some_and(|r| r.interact_rect.height() >= list.row_h - 1e-3));
+            }
+            let browse = gear_row_id(model.app_id, GearMenuView::Manage, "browse", 0);
+            assert!(ui.ctx().read_response(browse).is_none_or(|r| r.interact_rect.height() < 1e-3));
+        });
+        out.textures_delta.clear();
+        assert_eq!(out.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+            if rect.fill == Color32::from_white_alpha(76) && rect.rect.height() > 18.0
+            && (rect.rect.width() - 3.0).abs() < 1e-3 && rect.rect.right() < child.right())).count(), 1);
+    }
+
+    #[test]
+    fn w16_properties_header_paints_the_same_rail_boundary_without_action_targets() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let header = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 72.0));
+        let body = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let layout = compute_properties_layout(body, 1.8);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_properties_header_backdrop(ui.painter(), header, 1.8);
+        });
+        out.textures_delta.clear();
+        let expected = Rect::from_min_max(header.min, pos2(layout.nav_rect.right(), header.bottom()));
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+            if r.rect == expected && r.fill == SpPalette::PROPERTIES_NAV_BG)));
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+            if r.rect == header && r.fill == SpPalette::PROPERTIES_CONTENT_BG)));
+    }
+
+    #[test]
+    fn w16_gear_uses_flat_chevrons_without_changing_active_manage_key() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let model = sample_game_gear_model(false, true);
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        let id = gear_row_id(model.app_id, GearMenuView::Root, "manage", 0);
+        state.focus.current = Some(id);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            assert_eq!(draw_gear_menu(&mut state, ui, viewport, 1.8, 1.0, 0.0, &model), (None, false));
+            assert_eq!(state.focus.current, Some(id));
+            assert!(state.focus.exists(id));
+        });
+        out.textures_delta.clear();
+        assert!(collect_text_strings(&out.shapes).iter().all(|text| text != icons::CARET_RIGHT));
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.points.len() == 3)));
+    }
+
+    #[test]
+    fn w17_manage_keeps_local_privacy_visible_inline_and_one_scrollbar() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let model = sample_game_gear_model(false, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
+        let bounds = Rect::from_min_max(pos2(0.0, 72.0), screen.max);
+        let root = build_gear_menu_rows(&model, GearMenuView::Root);
+        let idx = root.iter().position(|row| row.key == "manage").unwrap();
+        let (_, child) = gear_manage_side_layout(bounds, super::super::modals::FlatContextList::new(bounds, 1.8),
+            &root, idx, &build_gear_menu_rows(&model, GearMenuView::Manage)).unwrap();
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        state.push_submenu(GearMenuView::Manage, gear_row_id(model.app_id, GearMenuView::Root, "manage", idx));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert_eq!(draw_gear_menu(&mut state, ui, screen, 1.8, 1.0, 0.0, &model), (None, false));
+            assert!(state.focus.exists(gear_row_id(model.app_id, GearMenuView::Manage, "private", 1)));
+        });
+        out.textures_delta.clear();
+        let lookup = |label| out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        }).unwrap();
+        let title = lookup(t!("Mark as private"));
+        let scope = lookup(t!("Local only"));
+        assert!((title.y - scope.y).abs() < 0.01 && scope.x > title.x + 100.0);
+        let indicators = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect.width() >= 2.0 && r.rect.width() <= 3.1 && r.rect.height() > 25.0
+                && r.rect.left() > child.right() - 11.0 && child.contains_rect(r.rect))).count();
+        assert_eq!(indicators, 1, "the child uses exactly one shared scrolling affordance");
     }
 
     #[test]

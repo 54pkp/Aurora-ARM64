@@ -913,6 +913,15 @@ pub(crate) fn is_chrome_opaque(
     matches!(page, Page::Settings | Page::GameManage(_)) || drawer_open || modal_open || high_contrast
 }
 
+fn properties_header_owns_fill(
+    page: &Page, drawer_open: bool, modal_open: bool, high_contrast: bool,
+    focus_in_bar: bool, bg_opacity: f32,
+) -> bool {
+    matches!(page, Page::GameManage(_))
+        && !drawer_open && !modal_open && !high_contrast && !focus_in_bar
+        && bg_opacity.is_finite() && bg_opacity <= 0.001
+}
+
 /// Build the pure contextual SteamOS footer prompt list for M3/M2 screens (testable headlessly).
 fn steam_page_footer_prompts(
     page: &Page,
@@ -1123,14 +1132,16 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         || bp.activate_product.is_open()
         || bp.pin_modal_open()
         || bp.game_gear_menu.is_some();
-    let opaque = is_chrome_opaque(&bp.page(), drawer_open, modal_open, high_contrast);
-
     let focus_in_bar = search_hit.focused || dl_focused || bell_hit.focused || av_hit.focused;
     let bg_opacity = if focus_in_bar {
         1.0
     } else {
         (bp.header_bg_opacity / super::super::DEFAULT_HEADER_BG_OPACITY).clamp(0.0, 1.0)
     };
+
+    let page = bp.page();
+    let opaque = is_chrome_opaque(&page, drawer_open, modal_open, high_contrast)
+        && !properties_header_owns_fill(&page, drawer_open, modal_open, high_contrast, focus_in_bar, bg_opacity);
 
     let unread = f
         .app
@@ -2419,4 +2430,19 @@ mod tests {
         let props_presses: Vec<Press> = props.iter().map(|(p, _)| *p).collect();
         assert_eq!(props_presses, vec![Press::A, Press::B]);
     }
+    #[test]
+    fn w17_properties_background_only_replaces_opaque_bar_in_its_normal_state() {
+        let game = Page::GameManage(440);
+        assert!(properties_header_owns_fill(&game, false, false, false, false, 0.0));
+        for (drawer, modal, contrast, focus, fade) in [
+            (true, false, false, false, 0.0), (false, true, false, false, 0.0),
+            (false, false, true, false, 0.0), (false, false, false, true, 0.0),
+            (false, false, false, false, 1.0), (false, false, false, false, f32::NAN),
+        ] {
+            assert!(!properties_header_owns_fill(&game, drawer, modal, contrast, focus, fade));
+        }
+        assert!(!properties_header_owns_fill(&Page::Settings, false, false, false, false, 0.0));
+        assert!(!properties_header_owns_fill(&Page::Game(440), false, false, false, false, 0.0));
+    }
+
 }
