@@ -8512,6 +8512,18 @@ fn steam_controller_heading_rect(origin: egui::Pos2, width: f32, scale: f32, adv
     Rect::from_min_size(origin + vec2(0.0, before * s), vec2(width, height * s))
 }
 
+fn steam_controller_advanced_heading_rect(
+    origin: egui::Pos2, width: f32, scale: f32, visible_device_cards: usize,
+) -> Rect {
+    if visible_device_cards < 2 {
+        // No placeholder for unavailable devices: the preceding card gap
+        // already separates a short inventory from the heading.
+        Rect::from_min_size(origin, vec2(width, 23.0 * primitives::sanitize_scale(scale)))
+    } else {
+        steam_controller_heading_rect(origin, width, scale, true)
+    }
+}
+
 fn steam_controller_advanced_heading(controller_inventory: bool, key: &str) -> bool {
     controller_inventory && key == CONTROLLER_CALIBRATION_ENTRY
 }
@@ -8525,10 +8537,13 @@ fn paint_steam_controller_heading(
     }
     let p = p.with_clip_rect(clip);
     let title_width = rect.width() * if count.is_some() { 0.8 } else { 1.0 };
-    paint::line(&p, pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, title,
+    // The connected-list heading ink was 4px too high in the 1080p capture.
+    // Keep the matching card and scroll bounds fixed.
+    let ink_y = rect.center().y + if count.is_some() { 2.0 * scale } else { 0.0 };
+    paint::line(&p, pos2(rect.left(), ink_y), Align2::LEFT_CENTER, title,
         w::font(16.0 * scale), steam_skin_settings::COLOR_SETTING_LABEL, title_width);
     if let Some((value, font)) = count {
-        paint::line(&p, pos2(rect.right(), rect.center().y), Align2::RIGHT_CENTER, value,
+        paint::line(&p, pos2(rect.right(), ink_y), Align2::RIGHT_CENTER, value,
             font, steam_skin_settings::COLOR_SETTING_SECONDARY, rect.width() * 0.15);
     }
 }
@@ -8996,6 +9011,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     }
     let list_rows = settings_rows_for_skin(bp, list_rows, steam_skin);
     let controller_inventory = steam_skin && controller_calibration_scope(bp) && !controller_calibration_active(bp);
+    let visible_controller_cards = if controller_inventory {
+        // Count the actual rows the renderer has, not the detected total,
+        // which may include devices that cannot receive a test button.
+        list_rows.iter()
+            .filter(|row| matches!(row, Row::Button { act: Act::TestController(_), .. }))
+            .take(2)
+            .count()
+    } else {
+        0
+    };
     check_storage_return_row(bp, &list_rows);
     let section = bp.settings.section;
     let pos = bp.scroller("rows").pos;
@@ -9610,7 +9635,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 if steam_controller_advanced_heading(controller_inventory, &key) {
                     // Advance the normal scroll cursor before registering the
                     // original action, never adding a focus stop or a second button.
-                    let heading = steam_controller_heading_rect(pos2(x, y), width, control_scale, true);
+                    let heading = steam_controller_advanced_heading_rect(
+                        pos2(x, y), width, control_scale, visible_controller_cards,
+                    );
                     paint_steam_controller_heading(&q, heading, bi("Advanced Settings", "高级设置"),
                         None, control_scale);
                     y = heading.bottom();
@@ -12539,6 +12566,62 @@ mod tests {
             settings_wide_slider_row_height(WideSliderKind::TextScale, 1.9, false),
             settings_wide_slider_height(WideSliderKind::TextScale, 1.9),
         );
+    }
+
+    #[test]
+    fn w30_controller_compact_heading_uses_rendered_inventory_without_losing_calibration() {
+        let s = 430.0 / 240.0;
+        let cs = steam_settings_control_scale(s, true);
+        let width = 1357.0;
+        let inventory = steam_controller_heading_rect(pos2(510.0, 194.0), width, cs, false);
+        let row_gap = steam_settings_card_gap(s);
+        let first = inventory.bottom() + row_gap;
+        let pitch = settings_action_card_height(0.0, cs) + row_gap;
+        assert!((first - 262.0).abs() < 0.6, "R14 first card must not move");
+        for (cards, expected) in [(0, 439.0), (1, 572.0), (2, 764.0), (3, 897.0)] {
+            let cursor = first + (cards + 1) as f32 * pitch;
+            let origin = pos2(510.0, cursor);
+            let heading = steam_controller_advanced_heading_rect(origin, width, cs, cards);
+            let full = steam_controller_heading_rect(origin, width, cs, true);
+            assert!((heading.bottom() - expected).abs() < 1.0, "cards={cards}, {heading:?}");
+            if cards < 2 {
+                assert_eq!(heading.top(), cursor);
+                assert!(full.bottom() - heading.bottom() > 58.0);
+            } else {
+                assert_eq!(heading, full);
+            }
+            let action_row = Rect::from_min_size(pos2(510.0, heading.bottom()),
+                vec2(width, settings_action_card_height(0.0, cs)));
+            let button = settings_action_field(action_row, cs).unwrap().button;
+            assert!(action_row.contains_rect(button) && button.top() > heading.bottom());
+        }
+    }
+
+    #[test]
+    fn w30_controller_inventory_ink_moves_and_short_group_still_paints_clipped_text() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+        let pane = Rect::from_min_max(pos2(205.0, 70.0), pos2(630.0, 299.0));
+        let s = 1.08;
+        let inv = steam_controller_heading_rect(pos2(210.0, 77.0), 395.0, s, false);
+        let group = steam_controller_advanced_heading_rect(pos2(210.0, 227.0), 395.0, s, 1);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(pane);
+            paint_steam_controller_heading(&p, inv, "已连接的控制器", Some(("1", w::font(12.0 * s))), s);
+            paint_steam_controller_heading(&p, group, "高级设置", None, s);
+        });
+        let text = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some((t.galley.job.text.clone(),
+                t.galley.rect.translate(t.pos.to_vec2()), s.clip_rect)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        out.textures_delta.clear();
+        assert_eq!(text.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["已连接的控制器", "1", "高级设置"]);
+        assert!((text[0].1.center().y - inv.center().y - 2.0 * s).abs() < 0.8);
+        assert!((text[1].1.center().y - inv.center().y - 2.0 * s).abs() < 0.8);
+        assert!((text[2].1.center().y - group.center().y).abs() < 0.8);
+        assert!(text.iter().all(|(_, bounds, clip)| pane.contains_rect(*clip) && clip.contains_rect(*bounds)));
     }
 
     #[test]

@@ -1004,9 +1004,65 @@ fn detail_primary_cta_button(
     let (icon, label, kind, progress) = resolve_primary_cta(model);
     if !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Play) {
         detail_installed_play_button(ui, focus, id, rect, clip, &label, style)
+    } else if !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Install)
+        && style.native_ambient && !style.high_contrast
+    {
+        detail_native_install_button(ui, focus, id, rect, clip, &label, style.scale)
     } else {
         primitives::sp_button(ui, focus, id, rect, clip, icon, &label, kind, progress, style.scale)
     }
+}
+
+
+/// The ordinary Odin install CTA keeps its action and hit target. Its focused
+/// shell is flat blue with the glyph and label in the leading action slots.
+fn detail_native_install_button(
+    ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
+    label: &str, scale: f32,
+) -> super::super::focus::Hit {
+    use super::super::focus::{Hit, Place};
+    if !primitives::rect_is_finite(rect) {
+        return Hit { focused: false, activated: false, glow: 0.0, response: None };
+    }
+    let s = primitives::sanitize_scale(scale);
+    let hit_rect = Rect::from_center_size(rect.center(), vec2(
+        rect.width().max(paint::MIN_HIT_TARGET_PX),
+        rect.height().max(paint::MIN_HIT_TARGET_PX),
+    ));
+    let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+    hit.response = hit.response.map(|r| r.on_hover_cursor(egui::CursorIcon::PointingHand));
+    let p = ui.painter();
+    let radius = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    if hit.focused {
+        focus.hide_ring();
+        p.rect_filled(rect, radius, SpPalette::BLUE_8);
+    } else {
+        // We have a focused official reference. Keep the established idle face.
+        primitives::sp_horizontal_gradient(p, rect, radius, SpPalette::INSTALL_GRADIENT_START,
+            SpPalette::INSTALL_GRADIENT_END);
+    }
+
+    let p = p.with_clip_rect(rect.intersect(clip).intersect(p.clip_rect()));
+    let pad = (18.0 * s).min(rect.width() * 0.14);
+    let ico_w = (23.0 * s).min(rect.width() * 0.20);
+    let ico_h = (22.0 * s).min(rect.height() * 0.52);
+    let logo = Rect::from_min_size(
+        pos2(rect.left() + pad, rect.center().y - ico_h * 0.5 - s),
+        vec2(ico_w, ico_h),
+    );
+    let at = |x, y| pos2(logo.left() + x * ico_w, logo.top() + y * ico_h);
+    let ink = SpPalette::HIGH_EMPHASIS;
+    let line = Stroke::new((3.1 * s).min(ico_w * 0.20).max(1.0), ink);
+    p.line_segment([at(0.50, 0.02), at(0.50, 0.55)], line);
+    p.line_segment([at(0.24, 0.36), at(0.50, 0.62)], line);
+    p.line_segment([at(0.76, 0.36), at(0.50, 0.62)], line);
+    for (x0, y0, x1, y1) in [(0.0, 0.68, 0.15, 1.0), (0.85, 0.68, 1.0, 1.0), (0.0, 0.84, 1.0, 1.0)] {
+        p.rect_filled(Rect::from_min_max(at(x0, y0), at(x1, y1)), CornerRadius::ZERO, ink);
+    }
+    let label_x = logo.right() + (18.0 * s).min(rect.width() * 0.12);
+    let _ = paint::line(&p, pos2(label_x, rect.center().y), Align2::LEFT_CENTER, label,
+        w::font((SpTypography::PLAY_BUTTON - 3.0) * s), ink, (rect.right() - pad - label_x).max(1.0));
+    hit
 }
 
 const DETAIL_PLAY_IDLE_FACE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 34);
@@ -2339,6 +2395,76 @@ fn draw_game_info_tab(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn w30_odin_install_has_a_solid_focused_face_and_unchanged_real_action_target() {
+        use super::super::super::focus::Focus;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let rect = Rect::from_min_size(pos2(54.0, 566.6), vec2(399.6, 90.9));
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.primary_cta = PrimaryCtaKind::Install;
+        let id = detail_play_id(model.app_id);
+        let draw = |model: &GameDetailModel, native, contrast, press| {
+            let mut focus = Focus::default();
+            let mut activated = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(id);
+                focus.begin(ui, None, press);
+                let style = DetailPaintStyle::for_frame(ui, 1.8, Some(contrast))
+                    .with_odin_rail(native, model.is_soundtrack, view, Some(contrast));
+                let hit = detail_primary_cta_button(ui, &mut focus, id, rect, view, model, style);
+                assert!(hit.focused);
+                let response = ui.ctx().read_response(id).expect("same real primary target");
+                assert_eq!(response.interact_rect, rect);
+                activated = hit.activated;
+            });
+            out.textures_delta.clear();
+            let mut fill = false;
+            let mut white_outline = false;
+            let mut label_x = None;
+            let mut progress_clip = None;
+            let label = resolve_primary_cta(model).1;
+            for shape in &out.shapes {
+                match &shape.shape {
+                    egui::Shape::Rect(r) => {
+                        if r.rect == rect && r.fill == SpPalette::BLUE_8 {
+                            let painted = shape.clip_rect.intersect(rect);
+                            fill |= painted == rect;
+                            if painted.is_positive() && painted != rect {
+                                progress_clip = Some(painted.width() / rect.width());
+                            }
+                        }
+                        white_outline |= r.stroke.width > 0.0 && r.stroke.color == SpPalette::FOCUS_BG
+                            && r.rect.contains_rect(rect);
+                    }
+                    egui::Shape::Text(t) if t.galley.job.text == label => label_x = Some(t.pos.x),
+                    _ => {}
+                }
+            }
+            (fill, white_outline, label_x, activated, progress_clip)
+        };
+        let regular = draw(&model, true, false, true);
+        assert!(regular.0 && !regular.1 && regular.3);
+        assert!((regular.2.unwrap() - 160.2).abs() < 0.1);
+        let high_contrast = draw(&model, true, true, false);
+        assert!(!high_contrast.0 && high_contrast.1 && !high_contrast.3);
+        let other = draw(&model, false, false, false);
+        assert!(!other.0 && other.1);
+        model.primary_cta = PrimaryCtaKind::Update;
+        assert!(!draw(&model, true, false, false).0, "do not restyle an update");
+        model.primary_cta = PrimaryCtaKind::Downloading { progress: 0.4, label: "Fixture download".into() };
+        let progress = draw(&model, true, false, false);
+        assert!(!progress.0 && (progress.4.unwrap() - 0.4).abs() < 0.01,
+            "existing download fill is clipped to the real progress");
+        model.is_soundtrack = true;
+        model.primary_cta = PrimaryCtaKind::SoundtrackBrowse { downloaded: false };
+        assert!(!draw(&model, true, false, false).0, "soundtrack must never gain Install");
+    }
+
+
 
     #[test]
     fn w29_odin_detail_top_veil_extends_only_for_an_uncovered_ready_product_hero() {

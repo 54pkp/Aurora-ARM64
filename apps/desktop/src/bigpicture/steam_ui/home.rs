@@ -46,10 +46,10 @@ const FEATURED_SEPARATOR_HEIGHT_RATIO: f32 = 230.0 / 258.0;
 // Same-handheld Steam's Home strip uses the mid-size portrait preset, not
 // the 172-point upper preset. Other pages and the user's zoom do not change.
 const RECENTS_PORTRAIT_WIDTH: f32 = 144.0;
-// The same unselected artwork in the official Odin capture and Aurora
-// drifts by another 4.5 output pixels over two gaps at the reference
-// scale. Keep the existing card dimensions; widen only the inter-card gap.
-const ODIN_RECENTS_CARD_GAP: f32 = 13.5;
+// R14 still drifts a further 2–4 output pixels across the later
+// portraits. Add half a logical point per gap without resizing artwork
+// or moving the first card, vertical bands, or non-Odin presentation.
+const ODIN_RECENTS_CARD_GAP: f32 = 14.0;
 const RECENTS_GUTTER_VW: f32 = 0.024;
 const LOWER_TABS_GAP: f32 = 8.0;
 const POPULATED_TAB_BOTTOM_PAD: f32 = 24.0;
@@ -2919,22 +2919,52 @@ mod tests {
         for i in 0..odin.cards.len() {
             let a = legacy.cards[i].rect;
             let b = odin.cards[i].rect;
-            assert!((b.left() - a.left() - 2.25 * i as f32).abs() < 0.005);
+            assert!((b.left() - a.left() - 3.0 * i as f32).abs() < 0.005);
             assert!((a.width() - b.width()).abs() < 0.005);
             assert_eq!(a.y_range(), b.y_range());
         }
         for pair in odin.cards.windows(2) {
-            assert!((pair[1].rect.left() - pair[0].rect.right() - 20.25).abs() < 0.005);
+            assert!((pair[1].rect.left() - pair[0].rect.right() - 21.0).abs() < 0.005);
         }
-        assert!((odin.content_width - legacy.content_width - 13.5).abs() < 0.005);
+        assert!((odin.content_width - legacy.content_width - 18.0).abs() < 0.005);
         assert!((odin.featured_separator.unwrap().center().x
-            - legacy.featured_separator.unwrap().center().x - 1.125).abs() < 0.005);
+            - legacy.featured_separator.unwrap().center().x - 1.5).abs() < 0.005);
         let right_gap = (view.right() - odin.gutter) - odin.cards.last().unwrap().rect.right();
         let tail = compute_home_carousel_layout_with_gap(
             view, view.top(), 6, -right_gap, 1.5, ODIN_RECENTS_CARD_GAP,
         );
         assert!(tail.cards.last().unwrap().is_go_to_library);
         assert!((tail.cards.last().unwrap().rect.right() - (view.right() - odin.gutter)).abs() < 0.005);
+    }
+
+    #[test]
+    fn w30_odin_recents_pitch_fits_r14_measured_starts_without_resizing_art() {
+        let view = Rect::from_min_size(pos2(0.0, 60.0), vec2(1920.0, 960.0));
+        let previous = compute_home_carousel_layout_with_gap(view, view.top(), 6, 0.0, 1.5, 13.5);
+        let tuned = compute_home_carousel_layout_with_gap(
+            view, view.top(), 6, 0.0, 1.5, ODIN_RECENTS_CARD_GAP,
+        );
+        assert_eq!(tuned.cards[0], previous.cards[0]);
+        assert_eq!(tuned.strip_rect, previous.strip_rect);
+        assert_eq!(tuned.label_band_rect, previous.label_band_rect);
+        // R14 / official o-00 pixel transitions for slots 2–5. Project only
+        // the change in pitch, not the nominal card origin or rasterization.
+        for (idx, observed_px, official_px) in [
+            (2, 993.0, 995.0),
+            (3, 1228.0, 1231.0),
+            (4, 1464.0, 1467.0),
+            (5, 1699.0, 1703.0),
+        ] {
+            let before = previous.cards[idx].rect;
+            let after = tuned.cards[idx].rect;
+            let delta = after.left() - before.left();
+            assert!((delta - 0.75 * idx as f32).abs() < 0.005);
+            assert!((observed_px + delta - official_px).abs() <= 1.0);
+            assert_eq!(before.y_range(), after.y_range());
+            assert!((before.width() - after.width()).abs() < 0.005);
+        }
+        assert!((tuned.content_width - previous.content_width - 4.5).abs() < 0.005);
+        assert!((tuned.card_gap - 21.0).abs() < 0.005);
     }
 
     #[test]
@@ -2963,7 +2993,7 @@ mod tests {
             output.textures_delta.clear();
             assert_eq!(action, Some(HomeAction::OpenGame(card.app_id)));
             let layout = compute_home_carousel_layout(view, view.top(), model.carousel.len(), 0.0, 1.5);
-            let expected = layout.cards[2].rect.translate(vec2(if measured { 4.5 } else { 0.0 }, 0.0));
+            let expected = layout.cards[2].rect.translate(vec2(if measured { 6.0 } else { 0.0 }, 0.0));
             assert_eq!(bp.focus.current, Some(card.focus_id));
             let (actual, place) = bp.focus.focused().expect("current-frame target");
             assert_eq!(place, Place::Page);

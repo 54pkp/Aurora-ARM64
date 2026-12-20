@@ -501,6 +501,8 @@ struct LibraryDrawInput<'a> {
     /// Present only for the verified, uncovered Odin launcher gallery. Its
     /// own accessibility choice is distinct from the Decky FPS ink flag.
     odin_gallery_contrast: Option<bool>,
+    /// Separate production path for a settled, disabled sort background.
+    odin_sort_backdrop_contrast: Option<bool>,
 }
 
 /// Authoritative SteamOS Game Mode Library renderer invoked from `screens::library_tab()`.
@@ -516,13 +518,19 @@ pub(crate) fn draw(
     let glyph_family = bp.active_glyph_family(pad_mode);
     let reduced_motion =
         f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
-    let covered = bp.in_game() || bp.menu.is_some() || bp.quick_access.is_some()
-        || bp.library_filter_drawer.is_some() || bp.game_gear_menu.is_some()
-        || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
-        || bp.pin_modal_open() || bp.osk_open() || bp.shortcut_picker.is_some()
+    let other_overlay = bp.in_game() || bp.menu.is_some() || bp.quick_access.is_some()
+        || bp.game_gear_menu.is_some() || bp.cloud_conflict.is_open()
+        || bp.activate_product.is_open() || bp.pin_modal_open() || bp.osk_open()
+        || bp.shortcut_picker.is_some() || bp.launch_dialog;
+    let covered = other_overlay || bp.library_filter_drawer.is_some()
         || !ui.is_enabled() || ui.opacity() < 0.99;
+    let verified_odin = chrome::verified_odin_chrome_session();
+    let sort_open = bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu);
     let odin_gallery_contrast = odin_library_interface_contrast(
-        chrome::verified_odin_chrome_session(), covered, model,
+        verified_odin, covered, model, || bp.settings.ensure_accessibility_loaded().high_contrast,
+    );
+    let odin_sort_backdrop_contrast = odin_library_disabled_sort_contrast(
+        verified_odin, sort_open, other_overlay, ui, model,
         || bp.settings.ensure_accessibility_loaded().high_contrast,
     );
     draw_inner(
@@ -546,6 +554,7 @@ pub(crate) fn draw(
             glyph_family,
             reduced_motion,
             odin_gallery_contrast,
+            odin_sort_backdrop_contrast,
         },
         model,
     )
@@ -865,6 +874,22 @@ fn odin_library_interface_contrast(
     (verified_odin && !covered && ordinary_game_gallery(model.active_tab)
         && model.active_filter_count == 0 && !model.search_open && model.search_query.is_empty())
         .then(read)
+}
+
+fn odin_library_disabled_sort_contrast(
+    verified_odin: bool, sort_open: bool, other_overlay: bool, ui: &Ui,
+    model: &LibraryModel, read: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let disabled_alpha = ui.visuals().disabled_alpha();
+    let opacity = ui.opacity();
+    // The real host disables the entire background. Compare with the
+    // disabled alpha rather than requiring an interactive, opaque painter.
+    let settled_disabled = !ui.is_enabled() && ui.is_visible()
+        && (0.0..=1.0).contains(&disabled_alpha) && disabled_alpha > 0.0
+        && (disabled_alpha * 0.99..=disabled_alpha + 0.001).contains(&opacity);
+    odin_library_interface_contrast(
+        verified_odin, other_overlay || !sort_open || !settled_disabled, model, read,
+    )
 }
 
 fn show_recent_gallery(model: &LibraryModel) -> bool {
@@ -1331,11 +1356,13 @@ fn draw_capsule_grid(
         bp.focus.moved = true;
     }
 
-    let mut backdrop = SortBackdropSoftening::new(
-        bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu),
-        !is_high_contrast_ctx(ui.ctx()) && ui.opacity() >= 0.99,
-        s,
+    let sort_open = bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu);
+    let dimmed_sort_backdrop = sort_open && input.odin_sort_backdrop_contrast == Some(false);
+    let may_soften = input.odin_sort_backdrop_contrast.map_or_else(
+        || !is_high_contrast_ctx(ui.ctx()) && ui.opacity() >= 0.99,
+        |high_contrast| !high_contrast,
     );
+    let mut backdrop = SortBackdropSoftening::new(sort_open, may_soften, s);
     // A normal Odin gallery can show the whole real landscape Header when
     // a portrait is missing. Modal, accessible and legacy art paths stay put.
     let whole_header = input.odin_gallery_contrast == Some(false)
@@ -1354,7 +1381,9 @@ fn draw_capsule_grid(
             rect,
             item,
             hit,
-            LibraryPosterPaint { spread, whole_header: whole_header && !item.soundtrack },
+            LibraryPosterPaint {
+                spread, whole_header: whole_header && !item.soundtrack, dimmed_sort_backdrop,
+            },
             SpCapsuleStyle {
                 glow_alpha: 0.0,
                 sheen_e: 0.0,
@@ -1387,7 +1416,9 @@ fn draw_capsule_grid(
             rect,
             item,
             hit,
-            LibraryPosterPaint { spread, whole_header: whole_header && !item.soundtrack },
+            LibraryPosterPaint {
+                spread, whole_header: whole_header && !item.soundtrack, dimmed_sort_backdrop,
+            },
             SpCapsuleStyle {
                 glow_alpha: if spread > 0.0 { 0.0 } else { 0.35 },
                 sheen_e: if spread > 0.0 { 1.0 } else { sheen_e },
@@ -1542,6 +1573,7 @@ fn paint_recent_date_strip(
 struct LibraryPosterPaint {
     spread: f32,
     whole_header: bool,
+    dimmed_sort_backdrop: bool,
 }
 
 fn paint_game_capsule(
@@ -1574,11 +1606,15 @@ fn paint_game_capsule(
         }
         paint_missing_game_title(p, shown, &item.title, s);
     };
-    if whole_header && !hit.focused && hit.glow == 0.0 {
+    if poster.dimmed_sort_backdrop && poster.spread > 0.0 {
+        primitives::sp_capsule_card_for_dimmed_library_sort(
+            ui, rect, chain, hit, style, s, poster.spread, placeholder,
+        )
+    } else if whole_header && !hit.focused && hit.glow == 0.0 {
         // Official o-34 ordinary posters have no heavy interior rim. Reuse
         // the single-physical-pixel edge; the shared painter still requires
         // a ready portrait, so pending/placeholder/fallback art keeps its edge.
-        primitives::sp_capsule_card_odin_idle_portrait(ui, rect, chain, hit, style, s, placeholder)
+        primitives::sp_capsule_card_odin_library_idle_portrait(ui, rect, chain, hit, style, s, placeholder)
     } else {
         primitives::sp_capsule_card_with_art_spread(
             ui, rect, chain, hit, style, s, poster.spread, placeholder,
@@ -2944,6 +2980,132 @@ mod tests {
     }
 
     #[test]
+    fn w30_library_idle_edge_does_not_inherit_home_rgb_tint() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let card = Rect::from_min_size(pos2(69.0, 281.0), vec2(255.0, 382.5));
+        let mut model = sample_model(LibraryTab::AllGames);
+        let mut game = model.games.remove(0);
+        game.app_id = 4_290_130;
+        let real_cover = art::capsule(game.app_id);
+        let hit = Hit { focused: false, glow: 0.0, activated: false, response: None };
+        for home in [false, true] {
+            let ctx = egui::Context::default();
+            let (texture, _waiting) = install_fixture_covers(
+                &ctx, &[(game.app_id, FixtureArt::Ready, FixtureArt::Missing)],
+            );
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                let shown = if home {
+                    primitives::sp_capsule_card_odin_idle_portrait(
+                        ui, card, &[real_cover.as_str()], &hit, SpCapsuleStyle::default(), 1.8, |_, _| {},
+                    )
+                } else {
+                    paint_game_capsule(
+                        ui, card, &game, &hit,
+                        LibraryPosterPaint { spread: 0.0, whole_header: true, dimmed_sort_backdrop: false },
+                        SpCapsuleStyle::default(), 1.8,
+                    )
+                };
+                assert_eq!(shown, card);
+            });
+            out.textures_delta.clear();
+            let layers = flatten_clipped_shapes(&out.shapes);
+            assert!(layers.iter().any(|shape| matches!(shape, Shape::Rect(r)
+                if r.stroke.color == Color32::from_rgba_unmultiplied(6, 10, 14, 46))));
+            let expected = if home { Color32::from_gray(230) } else { Color32::WHITE };
+            let other = if home { Color32::WHITE } else { Color32::from_gray(230) };
+            let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let mut found_right = false;
+            for part in meshes {
+                if let egui::epaint::Primitive::Mesh(mesh) = part.primitive && mesh.texture_id == texture.id() {
+                    found_right |= mesh.vertices.iter().any(|vertex| vertex.color == expected);
+                    assert!(!mesh.vertices.iter().any(|vertex| vertex.color == other));
+                }
+            }
+            assert!(found_right);
+        }
+    }
+
+    #[test]
+    fn w30_library_sort_blur_reaches_the_disabled_host_and_keeps_focus_and_target() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.games.truncate(1);
+        model.games[0].app_id = 4_290_131;
+        let game = &model.games[0];
+        let ctx = egui::Context::default();
+        let (texture, _waiting) = install_fixture_covers(
+            &ctx, &[(game.app_id, FixtureArt::Ready, FixtureArt::Missing)],
+        );
+        // This is intentionally kept true, as when bright FPS ink owns it.
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(game.focus_id);
+
+        let frame = |bp: &mut BigPicture, menu: u8, verified: bool, other: bool, fade: f32, real_high: bool| {
+            bp.library_filter_drawer = match menu {
+                1 => Some(LibraryFilterDrawerState::sort_menu(0.0)),
+                2 => Some(LibraryFilterDrawerState::new(0.0)),
+                _ => None,
+            };
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut child = paint::faded(ui, view, fade);
+                child.set_clip_rect(view);
+                // Simulate a queued A; the real host pauses on modal entry.
+                bp.focus.begin(&child, None, true);
+                if menu != 0 {
+                    child.disable();
+                    bp.focus.pause_frame();
+                    assert!(!child.is_enabled());
+                    assert!((child.opacity() - fade * child.visuals().disabled_alpha()).abs() < 0.001);
+                }
+                let mut input = base_draw_input(view, &theme);
+                input.scale = 1.8;
+                input.odin_sort_backdrop_contrast = odin_library_disabled_sort_contrast(
+                    verified, menu == 1, other, &child, &model, || real_high,
+                );
+                let (_, action) = draw_inner(bp, &child, input, &model);
+                let region = child.ctx().read_response(game.focus_id).expect("same registered capsule").interact_rect;
+                result = Some((action, region));
+            });
+            out.textures_delta.clear();
+            let (action, target) = result.expect("same one-card library");
+            let visible: Vec<_> = flatten_clipped_shapes(&out.shapes).into_iter()
+                .filter(|shape| shape.texture_id() == texture.id()).collect();
+            let alpha = visible.iter().rev().fold(1.0_f32, |remaining, shape| {
+                let Shape::Rect(rect) = shape else { panic!("poster must stay a rounded textured rect") };
+                remaining * (1.0 - f32::from(rect.fill.a()) / 255.0)
+            });
+            (action, target, visible.len(), 1.0 - alpha)
+        };
+
+        let (_, reference, 1, _) = frame(&mut bp, 0, true, false, 1.0, false) else {
+            panic!("opening gallery uses one sharp texture");
+        };
+        for (menu, verified, other, fade, real_high, taps) in [
+            (1, true, false, 1.0, false, 9),
+            (1, true, false, 1.0, true, 1),
+            (1, false, false, 1.0, false, 1),
+            (1, true, true, 1.0, false, 1),
+            (1, true, false, 0.6, false, 1),
+            (2, true, false, 1.0, false, 1),
+        ] {
+            let (action, target, count, aggregate_alpha) = frame(&mut bp, menu, verified, other, fade, real_high);
+            assert_eq!(action, None);
+            assert_eq!(bp.focus.current, Some(game.focus_id));
+            assert_eq!(target, reference);
+            assert_eq!(count, taps);
+            assert!((aggregate_alpha - fade * 0.5).abs() < 0.012);
+        }
+        let (action, target, taps, _) = frame(&mut bp, 0, true, false, 1.0, false);
+        assert_eq!(action, Some(LibraryAction::OpenGame(game.app_id)));
+        assert_eq!((target, taps), (reference, 1));
+    }
+
+    #[test]
     fn w29_library_idle_loaded_portrait_uses_one_quiet_physical_pixel() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let card = Rect::from_min_size(pos2(69.0, 281.0), vec2(255.0, 382.5));
@@ -2970,7 +3132,7 @@ mod tests {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     ui.set_clip_rect(screen);
                     let shown = paint_game_capsule(
-                        ui, card, &game, &hit, LibraryPosterPaint { spread: 0.0, whole_header: gallery },
+                        ui, card, &game, &hit, LibraryPosterPaint { spread: 0.0, whole_header: gallery, dimmed_sort_backdrop: false },
                         SpCapsuleStyle::default(), 1.8,
                     );
                     assert_eq!(shown, primitives::sp_capsule_card_rect(
@@ -3106,7 +3268,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 ui.set_clip_rect(screen);
                 let shown = paint_game_capsule(
-                    ui, card, &item, &hit, LibraryPosterPaint { spread: 0.0, whole_header: preserve },
+                    ui, card, &item, &hit, LibraryPosterPaint { spread: 0.0, whole_header: preserve, dimmed_sort_backdrop: false },
                     SpCapsuleStyle::default(), 1.8,
                 );
                 assert_eq!(shown, card);
@@ -3921,6 +4083,7 @@ mod tests {
             glyph_family: GlyphFamily::Xbox,
             reduced_motion: true,
             odin_gallery_contrast: None,
+            odin_sort_backdrop_contrast: None,
         }
     }
 

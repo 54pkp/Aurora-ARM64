@@ -511,6 +511,30 @@ fn draw_context_menu_modal(
     (if dismissed { None } else { action }, dismissed)
 }
 
+
+/// The flat launcher list has a local calibrated picture scale. The header
+/// reservation is still governed separately by the actual current page scale.
+fn launcher_power_picture_scale(
+    screen: Rect, picture_scale: f32, pixels_per_point: f32, in_game: bool, verified_odin: bool,
+) -> Option<f32> {
+    if in_game {
+        return None;
+    }
+    let s = primitives::sanitize_scale(picture_scale);
+    let can_calibrate = verified_odin && primitives::rect_is_finite(screen)
+        && pixels_per_point.is_finite() && pixels_per_point > 0.0
+        && screen.width() * pixels_per_point >= 960.0 && screen.height() * pixels_per_point >= 450.0
+        && screen.width() >= 760.0 * s && screen.height() >= 480.0 * s;
+    // Prefer the 532px reference aperture at 1920px, but never enlarge a
+    // user/device picture scale that already reaches that relative width.
+    let reference_floor = screen.width() * (1.9 / 1920.0);
+    Some(if can_calibrate {
+        primitives::sanitize_scale(s.max(reference_floor.min(1.06 * s)))
+    } else {
+        s
+    })
+}
+
 /// Render the centered SteamOS `Power` modal (`BasicContextMenuModal`).
 /// Returns `(Option<PowerModalItemAction>, dismissed_outside)`. Default
 /// focus is the non-destructive desktop review / return-to-game row.
@@ -527,7 +551,31 @@ pub(crate) fn draw_power_modal(
     active: bool,
     model: &PowerModalModel,
 ) -> (Option<PowerModalItemAction>, bool) {
+    draw_power_modal_for_odin(
+        ui, focus, scroll, screen, page_scale, picture_scale, extent, stick_delta, active, model,
+        super::chrome::verified_odin_chrome_session(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_power_modal_for_odin(
+    ui: &mut Ui,
+    focus: &mut Focus,
+    scroll: &mut Scroller,
+    screen: Rect,
+    page_scale: f32,
+    picture_scale: f32,
+    extent: f32,
+    stick_delta: f32,
+    active: bool,
+    model: &PowerModalModel,
+    verified_odin: bool,
+) -> (Option<PowerModalItemAction>, bool) {
     let rows = build_power_modal_rows(model);
+    let launcher_scale = launcher_power_picture_scale(
+        screen, picture_scale, ui.ctx().pixels_per_point(), model.in_game,
+        verified_odin,
+    );
     let (action, dismissed) = draw_context_menu_modal(
         ui,
         focus,
@@ -541,7 +589,7 @@ pub(crate) fn draw_power_modal(
         &model.status_notes,
         &rows,
         menu_id("leave"),
-        (!model.in_game).then_some(picture_scale),
+        launcher_scale,
     );
     // Cancel dismisses the launcher popup; it never becomes a host/review intent.
     if action == Some(PowerModalItemAction::Back) { (None, true) } else { (action, dismissed) }
@@ -1599,6 +1647,59 @@ pub(crate) fn draw_pin_modal(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn w30_odin_launcher_power_uses_reference_aperture_without_changing_actions() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let model = PowerModalModel {
+            in_game: false, power_supported: true, sleep_available: true, shutdown_available: true,
+            restart_available: true, show_exit_big_picture: false, status_notes: Vec::new(),
+        };
+        let rows = build_power_modal_rows(&model);
+        assert_eq!(rows.len(), 7);
+        let disabled_restart = menu_id("restart-steam");
+        assert!(!rows.iter().find(|r| r.id == disabled_restart).unwrap().enabled);
+        assert_eq!(launcher_power_picture_scale(compact, 1.8, 1.0, false, true), Some(1.8));
+        assert_eq!(launcher_power_picture_scale(screen, 1.8, 1.0, true, true), None);
+        assert_eq!(launcher_power_picture_scale(screen, 1.9, 1.0, false, true), Some(1.9));
+        let draw = |verified, press| {
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut outcome = (None, false);
+            let mut sleep = Rect::NOTHING;
+            let mut cancel = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(power_row_id(PowerAction::Sleep));
+                focus.begin(ui, None, press);
+                outcome = draw_power_modal_for_odin(
+                    ui, &mut focus, &mut scroll, screen, 1.8, 1.8, 1.0, 0.0, true, &model, verified,
+                );
+                sleep = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().interact_rect;
+                assert!(ui.ctx().read_response(disabled_restart).is_none());
+                cancel = ui.ctx().read_response(menu_id("power-cancel")).is_some();
+            });
+            out.textures_delta.clear();
+            let pane = out.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6 && r.rect.height() > 400.0 => Some(r.rect),
+                _ => None,
+            }).expect("actual shell");
+            (pane, sleep, outcome, cancel)
+        };
+        let (old, old_row, idle, old_cancel) = draw(false, false);
+        let (native, native_row, selected, native_cancel) = draw(true, true);
+        assert!((old.width() - 504.0).abs() < 0.01);
+        assert!((native.width() - 532.0).abs() < 0.01);
+        assert!((old_row.height() - 86.4).abs() < 0.01);
+        assert!((native_row.height() - 91.2).abs() < 0.01);
+        assert!(old_cancel && native_cancel);
+        assert_eq!(idle, (None, false));
+        assert_eq!(selected, (Some(PowerModalItemAction::ConfirmSystem(PowerAction::Sleep)), false));
+    }
+
+
     use super::*;
 
     fn screen() -> Rect {
@@ -1705,7 +1806,7 @@ mod tests {
         };
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
-            assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, viewport, 1.9, 1.9, 1.0, 0.0, true, &model), (None, false));
+            assert_eq!(draw_power_modal_for_odin(ui, &mut focus, &mut scroll, viewport, 1.9, 1.9, 1.0, 0.0, true, &model, false), (None, false));
             assert_eq!(focus.current, Some(menu_id("leave")));
             assert!(!focus.exists(menu_id("restart-steam")));
             let initial = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
@@ -1736,7 +1837,7 @@ mod tests {
         let mut scroll = Scroller::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
-            assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, viewport, page_scale, picture_scale, 1.0, 0.0, true, &model), (None, false));
+            assert_eq!(draw_power_modal_for_odin(ui, &mut focus, &mut scroll, viewport, page_scale, picture_scale, 1.0, 0.0, true, &model, false), (None, false));
             assert_eq!(focus.current, Some(menu_id("leave")));
             assert!(!focus.exists(menu_id("exit-big-picture")));
             assert!(!focus.exists(menu_id("restart-steam")));
@@ -1785,7 +1886,7 @@ mod tests {
         };
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
-            let action = draw_power_modal(ui, &mut focus, &mut scroll, viewport, 1.9, 1.9, 1.0, 0.0, true, &model);
+            let action = draw_power_modal_for_odin(ui, &mut focus, &mut scroll, viewport, 1.9, 1.9, 1.0, 0.0, true, &model, false);
             assert_eq!(action, (None, false));
             assert_eq!(focus.current, Some(menu_id("leave")));
             assert!(!focus.exists(menu_id("restart-steam")));

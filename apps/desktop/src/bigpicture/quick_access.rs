@@ -1940,6 +1940,11 @@ fn qa_notch_slider(
             hit.focused,
             s,
             &palette,
+            if key == "perf-profile-overlay" {
+                QamSliderRail::Overlay
+            } else {
+                QamSliderRail::Standard
+            },
         );
         (hit, bar)
     } else {
@@ -2199,6 +2204,13 @@ impl<'a> QamLevelGlyph<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum QamSliderRail {
+    Standard,
+    KnownHostLevel,
+    Overlay,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_steam_sp_slider_row(
     p: &egui::Painter,
@@ -2211,6 +2223,7 @@ fn paint_steam_sp_slider_row(
     focused: bool,
     s: f32,
     palette: &SteamSkinPalette,
+    rail: QamSliderRail,
 ) -> Rect {
     let fg = palette.text_primary;
     let val_fg = if focused { palette.text_primary } else { palette.text_secondary };
@@ -2250,8 +2263,22 @@ fn paint_steam_sp_slider_row(
     } else {
         (18.0 * s).max(halo_extent)
     };
-    let (left_pad, right_pad) = if let Some(g) = glyph {
+    if let Some(g) = glyph {
         g.paint(p, pos2(rect.left() + pad + 12.0 * s, y), s, palette.text_secondary);
+    }
+    let full_rail = rect.width() >= (320.0 * s).max(356.0)
+        && match rail {
+            QamSliderRail::KnownHostLevel => glyph.is_some(),
+            QamSliderRail::Overlay => tick_labels.is_some_and(|labels| labels.len() == 5),
+            QamSliderRail::Standard => false,
+        };
+    let (left_pad, right_pad) = if full_rail {
+        // Odin o-67: x1439..1895 with the real leading glyph; o-70:
+        // x1382..1895 without it. These are the ends of the ink, not
+        // the two touch/knob centers. Keep the full-row hit unchanged.
+        let left = if glyph.is_some() { 44.5 } else { 14.0 };
+        (left * slider_s, 10.0 * slider_s)
+    } else if glyph.is_some() {
         (pad + 24.0 * s, pad - 12.0 * s)
     } else {
         (pad, pad)
@@ -2261,19 +2288,34 @@ fn paint_steam_sp_slider_row(
         vec2((rect.width() - left_pad - right_pad).max(1.0), track_h),
     );
     // A focused FIELD is dark grey. The white rail focus is not this surface.
-    primitives::paint_sp_slider_track(p, bar, fraction, tick_labels.map(|labels| labels.len() as u8), focused, false, slider_s);
+    // The native overlay has labels, not separate upright tick strokes.
+    let track = if full_rail {
+        primitives::paint_sp_slider_full_track(p, bar, fraction, focused, slider_s)
+    } else {
+        primitives::paint_sp_slider_track(
+            p, bar, fraction, tick_labels.map(|labels| labels.len() as u8), focused, false, slider_s,
+        );
+        primitives::compute_sp_slider_geometry(bar, fraction, slider_s).track
+    };
     // Tick labels, the painted knob and touch mapping share these exact centers.
-    let track = primitives::compute_sp_slider_geometry(bar, fraction, slider_s).track;
     if let Some(labels) = tick_labels {
         let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
         let step = track.width() / (labels.len() - 1) as f32;
         let width = (step * 0.85).min(48.0 * s).max(1.0);
+        let label_s = if full_rail { slider_s } else { s };
+        let font = w::font_medium(10.0 * label_s);
+        let label_y = if full_rail {
+            let line_h = p.fonts_mut(|fonts| fonts.row_height(&font));
+            (track.bottom() + 9.0 * slider_s).min(rect.bottom() - s - line_h)
+        } else {
+            track.bottom() + 7.0 * slider_s
+        };
         for (i, text) in labels.iter().enumerate() {
             paint::line(
                 &p,
-                pos2(track.left() + i as f32 * step, track.bottom() + 7.0 * slider_s),
+                pos2(track.left() + i as f32 * step, label_y),
                 Align2::CENTER_TOP,
-                text, w::font_medium(10.0 * s), palette.text_secondary, width,
+                text, font.clone(), palette.text_secondary, width,
             );
         }
     }
@@ -2296,7 +2338,7 @@ fn w14_qam_performance_labels_share_the_five_live_knob_positions() {
                 |ui| {
                     track = paint_steam_sp_slider_row(
                         ui.painter(), row, None, Some(&names), "Performance overlay level", "",
-                        selected as f32 / 4.0, true, s, &palette,
+                        selected as f32 / 4.0, true, s, &palette, QamSliderRail::Standard,
                     );
                 },
             );
@@ -2357,7 +2399,7 @@ fn w09_qam_live_levels_paint_the_meter_icon_and_hit_the_visible_track() {
                 }, |ui| {
                     travel = paint_steam_sp_slider_row(ui.painter(), rect,
                         QamLevelGlyph::for_host_level(key, icons::SPEAKER_X), None, key, &format!("{:.0}%", fraction * 100.0),
-                        fraction, focused, s, &palette);
+                        fraction, focused, s, &palette, QamSliderRail::Standard);
                 });
                 out.textures_delta.clear();
                 let track = out.shapes.iter().find_map(|s| match &s.shape {
@@ -2406,7 +2448,10 @@ fn w22_qam_native_slider_geometry_keeps_click_and_label_centers() {
                 let ctx = egui::Context::default();
                 let mut travel = Rect::NOTHING;
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                    travel = paint_steam_sp_slider_row(ui.painter(), row, glyph, ticks, "Level", "47%", fraction, focused, s, &palette);
+                    travel = paint_steam_sp_slider_row(
+                        ui.painter(), row, glyph, ticks, "Level", "47%", fraction, focused, s, &palette,
+                        QamSliderRail::Standard,
+                    );
                 });
                 out.textures_delta.clear();
                 let painted = out.shapes.iter().find_map(|draw| match &draw.shape {
@@ -2443,6 +2488,232 @@ fn w22_qam_native_slider_geometry_keeps_click_and_label_centers() {
             }
         }
     }
+}
+
+#[cfg(test)]
+fn w30_qam_slider_shapes(
+    rect: Rect,
+    glyph: Option<QamLevelGlyph<'_>>,
+    labels: Option<&[&str]>,
+    fraction: f32,
+    rail: QamSliderRail,
+    high_contrast: bool,
+) -> (Rect, egui::FullOutput) {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
+    let mut travel = Rect::NOTHING;
+    let mut out = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0))),
+        ..Default::default()
+    }, |ui| {
+        travel = paint_steam_sp_slider_row(
+            ui.painter(), rect, glyph, labels, "Actual level", &format!("{:.0}%", fraction * 100.0),
+            fraction, high_contrast, 1.495, &SteamSkinPalette::steam_deck_dark(), rail,
+        );
+    });
+    out.textures_delta.clear();
+    (travel, out)
+}
+
+#[test]
+fn w30_qam_device_rail_paints_outer_endcaps_without_lying_about_the_thumb() {
+    use super::steam_skin::SpPalette;
+    use egui::Shape;
+
+    let row = Rect::from_min_size(pos2(1356.48, 232.0), vec2(557.04, 64.0 * 1.495));
+    for (key, fraction, expected_x) in [
+        ("volume", 0.0_f32, 1461.4),
+        ("brightness", 0.47, 1654.7),
+        ("volume", 1.0, 1872.7),
+    ] {
+        for contrast in [false, true] {
+            let (travel, out) = w30_qam_slider_shapes(
+                row, QamLevelGlyph::for_host_level(key, icons::SPEAKER_X), None, fraction,
+                QamSliderRail::KnownHostLevel, contrast,
+            );
+            let mut tracks = out.shapes.iter().filter_map(|d| match &d.shape {
+                Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED => Some(r.rect),
+                _ => None,
+            });
+            let ink = tracks.next().expect("unfilled outer rail");
+            assert!(tracks.next().is_none(), "never double-paint the translucent rail");
+            assert!((ink.left() - 1439.0).abs() < 0.6 && (ink.right() - 1895.0).abs() < 0.6, "{ink:?}");
+            assert_eq!(ink.y_range(), travel.y_range());
+            let thumb = out.shapes.iter().find_map(|d| match &d.shape {
+                Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG => Some(c),
+                _ => None,
+            }).expect("white thumb");
+            assert!((travel.left() - ink.left() - thumb.radius).abs() < 0.01);
+            assert!((ink.right() - travel.right() - thumb.radius).abs() < 0.01);
+            assert!((thumb.center.x - expected_x).abs() < 0.8, "{thumb:?}");
+            assert!(((thumb.center.x - travel.left()) / travel.width() - fraction).abs() < 0.001);
+            let blue = out.shapes.iter().find_map(|d| match &d.shape {
+                Shape::Rect(r) if r.fill == SpPalette::BLUE_8 => Some(r.rect),
+                _ => None,
+            });
+            match (fraction, blue) {
+                (0.0, None) => {}
+                (1.0, Some(r)) => assert_eq!(r, ink),
+                (v, Some(r)) if v > 0.0 && v < 1.0 => {
+                    assert_eq!(r.left(), ink.left());
+                    assert!((r.right() - thumb.center.x).abs() < 0.01);
+                }
+                _ => panic!("incorrect active fill at {fraction}"),
+            }
+            assert!(out.shapes.iter().any(|d| matches!(&d.shape, Shape::Text(t)
+                if t.galley.text() == format!("{:.0}%", fraction * 100.0))));
+            if contrast {
+                assert!(out.shapes.iter().any(|d| matches!(&d.shape, Shape::Circle(c)
+                    if c.stroke.color == SpPalette::FOCUS_INK && c.center == thumb.center)));
+            }
+        }
+    }
+
+    let compact = Rect::from_min_size(row.min, vec2(300.0 * 1.495, row.height()));
+    for (view, rail) in [(row, QamSliderRail::Standard), (compact, QamSliderRail::KnownHostLevel)] {
+        let (travel, out) = w30_qam_slider_shapes(
+            view, QamLevelGlyph::for_host_level("volume", icons::SPEAKER_X), None, 0.47,
+            rail, false,
+        );
+        assert!(out.shapes.iter().any(|d| matches!(&d.shape, Shape::Rect(r)
+            if r.fill == SpPalette::SLIDER_TRACK_UNFILLED && r.rect == travel)));
+    }
+}
+
+#[test]
+fn w30_qam_wide_overlay_keeps_the_five_real_labels_at_thumb_centers() {
+    use super::steam_skin::SpPalette;
+    use egui::Shape;
+
+    let names = ["Off", "1", "2", "3", "4"];
+    for (width, wide) in [(557.04, true), (300.0 * 1.495, false)] {
+        let row = Rect::from_min_size(pos2(1356.48, 344.0), vec2(width, 76.0 * 1.495));
+        for (i, selected) in names.iter().enumerate() {
+            let fraction = i as f32 * 0.25;
+            let (travel, out) = w30_qam_slider_shapes(
+                row, None, Some(&names), fraction, QamSliderRail::Overlay, false,
+            );
+            let ink = out.shapes.iter().find_map(|d| match &d.shape {
+                Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED => Some(r.rect),
+                _ => None,
+            }).unwrap();
+            let thumb = out.shapes.iter().find_map(|d| match &d.shape {
+                Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG => Some(c.center),
+                _ => None,
+            }).unwrap();
+            if wide {
+                assert!((ink.left() - 1382.5).abs() < 0.6 && (ink.right() - 1895.0).abs() < 0.6);
+                assert!(travel.left() > ink.left() && travel.right() < ink.right());
+            } else {
+                assert_eq!(ink, travel);
+            }
+            let marks = out.shapes.iter().filter(|d| matches!(&d.shape, Shape::LineSegment { points, .. }
+                if (points[0].x - points[1].x).abs() < 0.001
+                    && points[0].y > travel.bottom() && points[1].y > points[0].y)).count();
+            assert_eq!(marks, if wide { 0 } else { 5 });
+            for (j, name) in names.iter().enumerate() {
+                let g = out.shapes.iter().find_map(|d| match &d.shape {
+                    Shape::Text(t) if t.galley.text() == *name => Some(t),
+                    _ => None,
+                }).unwrap();
+                let bounds = Rect::from_min_size(g.pos, g.galley.size());
+                let x = travel.left() + j as f32 * 0.25 * travel.width();
+                assert!((bounds.center().x - x).abs() < 0.02);
+                assert!(row.expand(0.01).contains_rect(bounds), "unclipped profile label {name}: {bounds:?}");
+                if name == selected {
+                    assert!((thumb.x - x).abs() < 0.02);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn w30_qam_slider_input_frame(
+    ctx: &egui::Context,
+    focus: &mut Focus,
+    key: &str,
+    events: Vec<egui::Event>,
+    clip_active: bool,
+    writable: bool,
+    minimum: u8,
+    step: Step,
+) -> (Option<usize>, f32) {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let theme = Theme::daylight();
+    let s = 1.495;
+    let bleed = s * steam_skin_panels::QAM_CONTENT_PAD_X;
+    let mut result = (None, 0.0);
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+        focus.begin(ui, None, false);
+        let mut rows = DrawerRows {
+            ui, theme: &theme, focus, clip: screen, span: Rangef::new(1356.48 + bleed, 1913.52 - bleed),
+            y: 232.0, s, active: clip_active, place: Place::Page, open_style: is_steam_skin(ctx),
+        };
+        let change = if key == "perf-profile-overlay" {
+            qa_notch_slider(&mut rows, step, key, icons::EYE, "Overlay level", "3",
+                5, 3, Some(&["Off", "1", "2", "3", "4"]))
+        } else {
+            level(&mut rows, step, key, icons::SPEAKER_X, "Actual level", Some(52), minimum, writable)
+                .map(usize::from)
+        };
+        result = (change, rows.y);
+    });
+    out.textures_delta.clear();
+    result
+}
+
+#[test]
+fn w30_qam_tap_drag_and_controller_follow_center_travel_not_ink_bounds() {
+    use super::steam_skin_switch::ActiveSkin;
+    use egui::{Event, Modifiers, PointerButton};
+
+    let set = |skin| {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+        ctx
+    };
+    let btn = |x, pressed| Event::PointerButton {
+        pos: pos2(x, 269.0), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    let no_step = Step { item: None, delta: 0 };
+    for (key, minimum) in [("volume", 0_u8), ("brightness", 5)] {
+        let ctx = set(ActiveSkin::SteamGameMode);
+        let mut focus = Focus::default();
+        let mut run = |events, active, writable, step| {
+            w30_qam_slider_input_frame(&ctx, &mut focus, key, events, active, writable, minimum, step)
+        };
+        assert_eq!(run(vec![], true, true, no_step).0, None);
+        let left = run(vec![Event::PointerMoved(pos2(1440.0, 269.0)), btn(1440.0, true)], true, true, no_step);
+        assert_eq!(left.0, Some(usize::from(minimum)));
+        assert!((left.1 - (232.0 + 64.0 * 1.495)).abs() < 0.01, "following controls must not move");
+        assert_eq!(run(vec![Event::PointerMoved(pos2(1564.2, 269.0))], true, true, no_step).0, Some(25));
+        assert_eq!(run(vec![Event::PointerMoved(pos2(1894.0, 269.0))], true, true, no_step).0, Some(100));
+        assert_eq!(run(vec![], false, true, no_step).0, None, "inactive row is not actionable");
+        assert_eq!(run(vec![], true, false, no_step).0, None, "read-only level is not actionable");
+        let _ = run(vec![btn(1894.0, false), Event::PointerGone], true, true, no_step);
+        assert_eq!(run(vec![], true, true, Step { item: Some(qa_id(key)), delta: 1 }).0, Some(57));
+    }
+
+    let overlay = set(ActiveSkin::SteamGameMode);
+    let mut focus = Focus::default();
+    let key = "perf-profile-overlay";
+    let _ = w30_qam_slider_input_frame(&overlay, &mut focus, key, vec![], true, true, 0, no_step);
+    let tap = vec![Event::PointerMoved(pos2(1462.5, 269.0)), btn(1462.5, true)];
+    let (changed, y) = w30_qam_slider_input_frame(&overlay, &mut focus, key, tap, true, true, 0, no_step);
+    assert_eq!(changed, Some(0), "left half interval still selects the real Off notch");
+    assert!((y - (232.0 + 76.0 * 1.495)).abs() < 0.01, "following controls must not move");
+
+    let old_skin = set(ActiveSkin::AuroraDefault);
+    let mut focus = Focus::default();
+    let _ = w30_qam_slider_input_frame(&old_skin, &mut focus, "volume", vec![], true, true, 0, no_step);
+    let tap = vec![Event::PointerMoved(pos2(1521.0, 269.0)), btn(1521.0, true)];
+    let (changed, y) = w30_qam_slider_input_frame(&old_skin, &mut focus, "volume", tap, true, true, 0, no_step);
+    assert_eq!(changed, Some(25), "AuroraDefault keeps its previous width and percent mapping");
+    assert!((y - (232.0 + 88.0 * 1.495)).abs() < 0.01);
 }
 
 fn default_qam_footer(avail_h: f32, s: f32) -> f32 {
@@ -2777,10 +3048,16 @@ fn level(
         let focused = hit.as_ref().is_some_and(|h| h.focused);
         let palette = SteamSkinPalette::steam_deck_dark();
         let frac = f32::from(current.unwrap_or(0).min(100)) / 100.0;
+        let glyph = QamLevelGlyph::for_host_level(key, icon);
+        let rail = if current.is_some() && glyph.is_some() {
+            QamSliderRail::KnownHostLevel
+        } else {
+            QamSliderRail::Standard
+        };
         let bar = paint_steam_sp_slider_row(
             rows.ui.painter(),
             rect,
-            QamLevelGlyph::for_host_level(key, icon),
+            glyph,
             None,
             label,
             &value,
@@ -2788,6 +3065,7 @@ fn level(
             focused,
             s,
             &palette,
+            rail,
         );
         (hit, bar)
     } else {

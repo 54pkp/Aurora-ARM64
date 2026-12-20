@@ -367,7 +367,14 @@ pub fn paint_cover_first(ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadiu
 // so each opaque sample contributes its normalized weight, not nine
 // near-transparent draws that change the backdrop's total opacity.
 fn cover_frost_taps(uv: Rect, rect: Rect, spread: f32) -> Option<[(Rect, u8); 9]> {
+    cover_frost_taps_at_opacity(uv, rect, spread, 1.0)
+}
+
+fn cover_frost_taps_at_opacity(
+    uv: Rect, rect: Rect, spread: f32, opacity: f32,
+) -> Option<[(Rect, u8); 9]> {
     if !spread.is_finite() || spread <= 0.0 || !rect.is_positive() || !uv.is_positive()
+        || !(0.0..=1.0).contains(&opacity) || opacity == 0.0
         || !rect.width().is_finite() || !rect.height().is_finite()
         || !uv.width().is_finite() || !uv.height().is_finite()
     {
@@ -387,7 +394,15 @@ fn cover_frost_taps(uv: Rect, rect: Rect, spread: f32) -> Option<[(Rect, u8); 9]
         let weight = axis[x] * axis[y];
         total += weight;
         let shift = vec2((x as f32 - 1.0) * step.x, (y as f32 - 1.0) * step.y);
-        let alpha = ((255 * weight + total / 2) / total) as u8;
+        let alpha = if opacity == 1.0 {
+            ((255 * weight + total / 2) / total) as u8
+        } else {
+            // Painter attenuates EACH tap by opacity. Compensate for the
+            // later taps' source-over so an opaque poster's aggregate alpha
+            // is still opacity, not nine layered copies of the same dimming.
+            let behind_later_taps = 16.0 - opacity * f32::from(16 - total);
+            (255.0 * f32::from(weight) / behind_later_taps).round() as u8
+        };
         (uv.translate(shift), alpha)
     }))
 }
@@ -409,9 +424,54 @@ pub fn paint_soft_cover_first(ui: &Ui, rect: Rect, urls: &[&str], radius: Corner
     true
 }
 
+/// Paint the same-sized cover as a weighted backdrop on an already-disabled Ui.
+/// The caller owns input suppression. Keep the painter's existing dimming,
+/// visibility and clip, without an extra image request or an offscreen texture.
+pub fn paint_soft_cover_first_on_disabled_backdrop(
+    ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadius, spread: f32,
+) -> bool {
+    let Some(texture) = cover_texture_first(ui, rect, urls) else { return false };
+    let Some(uv) = cover_texture_uv(rect, texture.size) else { return true };
+    if !ui.is_enabled() && ui.is_visible()
+        && let Some(taps) = cover_frost_taps_at_opacity(uv, rect, spread, ui.opacity())
+    {
+        for (sample, alpha) in taps {
+            egui::Image::from_texture(texture.clone()).uv(sample).corner_radius(radius)
+                .tint(Color32::from_white_alpha(alpha)).paint_at(ui, rect);
+        }
+    } else {
+        paint_cover_texture(ui, rect, texture, radius);
+    }
+    true
+}
+
 #[cfg(test)]
 mod cover_frost_tests {
     use super::*;
+
+    #[test]
+    fn w30_disabled_cover_frost_preserves_total_opacity_and_kernel_weights() {
+        let rect = Rect::from_min_size(pos2(69.0, 281.0), vec2(255.0, 382.5));
+        let crop = cover_texture_uv(rect, vec2(400.0, 600.0)).unwrap();
+        let full = cover_frost_taps(crop, rect, 9.0).unwrap();
+        assert_eq!(cover_frost_taps_at_opacity(crop, rect, 9.0, 1.0), Some(full));
+        for m in [0.25_f32, 0.5, 0.85] {
+            let taps = cover_frost_taps_at_opacity(crop, rect, 9.0, m).unwrap();
+            let mut remaining = 1.0_f32;
+            for (((uv, alpha), (old_uv, _)), weight) in taps.into_iter().zip(full)
+                .zip([1.0, 2.0, 1.0, 2.0, 4.0, 2.0, 1.0, 2.0, 1.0]).rev()
+            {
+                assert_eq!(uv, old_uv);
+                let alpha = f32::from(Color32::from_white_alpha(alpha).gamma_multiply(m).a()) / 255.0;
+                assert!((alpha * remaining - m * weight / 16.0).abs() < 0.004);
+                remaining *= 1.0 - alpha;
+            }
+            assert!((1.0 - remaining - m).abs() < 0.008);
+        }
+        for invalid in [0.0, -1.0, 1.1, f32::NAN] {
+            assert!(cover_frost_taps_at_opacity(crop, rect, 9.0, invalid).is_none());
+        }
+    }
 
     #[test]
     fn w18_cover_frost_kernel_is_bounded_and_normalized_on_the_same_crop() {

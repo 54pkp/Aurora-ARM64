@@ -172,8 +172,34 @@ pub(crate) fn paint_sp_slider_track(
     on_light_bg: bool,
     scale: f32,
 ) {
+    paint_sp_slider(p, rect, fraction, notch_count, focused, on_light_bg, scale, false);
+}
+
+/// Paint the rail across its full outer bounds, as on the wide QAM, but
+/// return the inset center-to-center thumb travel for input and labels.
+pub(crate) fn paint_sp_slider_full_track(
+    p: &Painter,
+    rect: Rect,
+    fraction: f32,
+    focused: bool,
+    scale: f32,
+) -> Rect {
+    paint_sp_slider(p, rect, fraction, None, focused, false, scale, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_sp_slider(
+    p: &Painter,
+    rect: Rect,
+    fraction: f32,
+    notch_count: Option<u8>,
+    focused: bool,
+    on_light_bg: bool,
+    scale: f32,
+    full_track: bool,
+) -> Rect {
     if !rect_is_finite(rect) {
-        return;
+        return Rect::NOTHING;
     }
     let s = sanitize_scale(scale);
     let frac = if fraction.is_finite() {
@@ -192,9 +218,25 @@ pub(crate) fn paint_sp_slider_track(
     };
 
     if geom.track.width() > 0.0 && geom.track.height() > 0.0 {
-        p.rect_filled(geom.track, track_cr, unfilled_color);
+        let ink = if full_track {
+            Rect::from_min_max(
+                pos2(rect.left(), geom.track.top()),
+                pos2(rect.right(), geom.track.bottom()),
+            )
+        } else {
+            geom.track
+        };
+        p.rect_filled(ink, track_cr, unfilled_color);
         if geom.active_fill.width() > 0.5 {
-            p.rect_filled(geom.active_fill, track_cr, SpPalette::BLUE_8);
+            // With a full rail, the solid fill starts at its visible cap.
+            // The thumb still tracks the true fraction over the inset travel.
+            let filled = if full_track {
+                let end = if frac == 1.0 { ink.right() } else { geom.handle_center.x };
+                Rect::from_min_max(ink.min, pos2(end, ink.bottom()))
+            } else {
+                geom.active_fill
+            };
+            p.rect_filled(filled, track_cr, SpPalette::BLUE_8);
         }
     }
 
@@ -251,6 +293,7 @@ pub(crate) fn paint_sp_slider_track(
             Stroke::new((1.0 * s).max(1.0), rim_color),
         );
     }
+    geom.track
 }
 
 /// Compute a right-aligned, vertically centered `38x22px` (`SpMetrics::TOGGLE_WIDTH x TOGGLE_HEIGHT`)
@@ -567,7 +610,7 @@ pub(super) fn sp_capsule_card_with_art_spread(
     placeholder: impl FnOnce(&Painter, Rect),
 ) -> Rect {
 
-    paint_capsule_card(ui, rect, urls, hit, style, scale, spread, false, placeholder)
+    paint_capsule_card(ui, rect, urls, hit, style, scale, spread, CapsuleArtTreatment::Standard, placeholder)
 }
 
 /// The ordinary Odin Home row uses a single physical-pixel edge on stable,
@@ -581,7 +624,45 @@ pub(super) fn sp_capsule_card_odin_idle_portrait(
     scale: f32,
     placeholder: impl FnOnce(&Painter, Rect),
 ) -> Rect {
-    paint_capsule_card(ui, rect, urls, hit, style, scale, 0.0, true, placeholder)
+    paint_capsule_card(ui, rect, urls, hit, style, scale, 0.0, CapsuleArtTreatment::OdinHomeIdle, placeholder)
+}
+
+/// Same light edge as Odin Home, but Library covers keep their original RGB.
+pub(super) fn sp_capsule_card_odin_library_idle_portrait(
+    ui: &Ui,
+    rect: Rect,
+    urls: &[&str],
+    hit: &Hit,
+    style: SpCapsuleStyle,
+    scale: f32,
+    placeholder: impl FnOnce(&Painter, Rect),
+) -> Rect {
+    paint_capsule_card(ui, rect, urls, hit, style, scale, 0.0, CapsuleArtTreatment::OdinLibraryIdle, placeholder)
+}
+
+/// Library sort chooser: draw within the host's already-disabled background.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sp_capsule_card_for_dimmed_library_sort(
+    ui: &Ui,
+    rect: Rect,
+    urls: &[&str],
+    hit: &Hit,
+    style: SpCapsuleStyle,
+    scale: f32,
+    spread: f32,
+    placeholder: impl FnOnce(&Painter, Rect),
+) -> Rect {
+    paint_capsule_card(
+        ui, rect, urls, hit, style, scale, spread, CapsuleArtTreatment::DimmedLibrarySort, placeholder,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum CapsuleArtTreatment {
+    Standard,
+    OdinHomeIdle,
+    OdinLibraryIdle,
+    DimmedLibrarySort,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -593,7 +674,7 @@ fn paint_capsule_card(
     style: SpCapsuleStyle,
     scale: f32,
     spread: f32,
-    quiet_idle_portrait: bool,
+    treatment: CapsuleArtTreatment,
     placeholder: impl FnOnce(&Painter, Rect),
 ) -> Rect {
     if !rect_is_finite(rect) {
@@ -636,14 +717,16 @@ fn paint_capsule_card(
     p.add(drop.as_shape(shown, cr));
 
     // 3. Capsule artwork or its gradient placeholder, never both.
-    let loaded = !urls.is_empty() && if spread > 0.0 {
-        w::paint_soft_cover_first(ui, shown, urls, cr, spread)
-    } else if quiet_idle_portrait {
-        // Same artwork and crop. The stock Odin Home idle portrait uses
-        // 90% gamma-space RGB, not 90% opacity over the home background.
-        w::paint_tinted_cover_first(ui, shown, urls, cr, Color32::from_gray(230))
-    } else {
-        w::paint_cover_first(ui, shown, urls, cr)
+    let loaded = !urls.is_empty() && match treatment {
+        CapsuleArtTreatment::DimmedLibrarySort => {
+            w::paint_soft_cover_first_on_disabled_backdrop(ui, shown, urls, cr, spread)
+        }
+        CapsuleArtTreatment::OdinHomeIdle => {
+            // Odin Home idle uses 90% gamma-space RGB, not 90% opacity.
+            w::paint_tinted_cover_first(ui, shown, urls, cr, Color32::from_gray(230))
+        }
+        _ if spread > 0.0 => w::paint_soft_cover_first(ui, shown, urls, cr, spread),
+        _ => w::paint_cover_first(ui, shown, urls, cr),
     };
     if !loaded {
         p.rect_filled(shown, cr, SpPalette::GREYNEUTRAL_6);
@@ -651,9 +734,11 @@ fn paint_capsule_card(
         placeholder(p, shown);
     }
 
-    // 4. Match the lighter edge of stable Odin Home poster art without
+    // 4. Match the lighter edge of stable Odin poster art without
     // changing default/animation/placeholder edges on other calls.
     let width = (1.0 * s).max(1.0);
+    let quiet_idle_portrait = matches!(treatment,
+        CapsuleArtTreatment::OdinHomeIdle | CapsuleArtTreatment::OdinLibraryIdle);
     let quiet_ppp = (quiet_idle_portrait && loaded).then(|| ui.ctx().pixels_per_point())
         .filter(|p| p.is_finite() && *p > 0.0);
     let edge = if let Some(ppp) = quiet_ppp {
