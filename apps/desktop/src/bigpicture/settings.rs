@@ -2591,12 +2591,39 @@ fn settings_wide_slider_index(x: f32, fraction: f32, track: Rect, steps: usize) 
     (desired != current).then_some(desired)
 }
 
+const TEXT_SCALE_STEPS: [u8; 6] = [100, 110, 120, 130, 140, 150];
+
 fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f32 {
     let logical = match kind {
         WideSliderKind::Brightness => 74.0,
         WideSliderKind::TextScale => 92.0,
     };
     logical * primitives::sanitize_scale(scale)
+}
+
+fn settings_wide_slider_row_height(kind: WideSliderKind, scale: f32, steam_launcher: bool) -> f32 {
+    let base = settings_wide_slider_height(kind, scale);
+    if steam_launcher && kind == WideSliderKind::TextScale {
+        base + 0.9 * primitives::sanitize_scale(scale)
+    } else {
+        base
+    }
+}
+
+/// Draw the reference marker at Aurora's actual default step. Unlike Steam's
+/// pictured value, Aurora's default is the left endpoint; the painter is
+/// not a reset button and never changes the selectable range.
+fn settings_text_scale_default_marker(card: Rect, field: Rect, scale: f32) -> Option<[egui::Pos2; 3]> {
+    let s = primitives::sanitize_scale(scale);
+    let default = TEXT_SCALE_STEPS.iter()
+        .position(|&pct| pct == accessibility::DEFAULT_UI_TEXT_SCALE_PCT)?;
+    let guide = primitives::compute_sp_slider_geometry(field, default as f32 / (TEXT_SCALE_STEPS.len() - 1) as f32, s);
+    if !guide.track.is_positive() {
+        return None;
+    }
+    let tip = guide.handle_center - vec2(0.0, guide.handle_radius + 0.5 * s);
+    let points = [tip + vec2(-6.1 * s, -6.3 * s), tip + vec2(6.1 * s, -6.3 * s), tip];
+    points.iter().all(|&point| card.contains(point)).then_some(points)
 }
 
 fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale: f32) -> (Rect, bool) {
@@ -2632,7 +2659,7 @@ fn paint_settings_sun(p: &Painter, center: egui::Pos2, s: f32, color: Color32) {
 #[allow(clippy::too_many_arguments)]
 fn paint_settings_wide_slider(
     p: &Painter, rect: Rect, slider: WideSlider, fraction: f32,
-    label: &str, value: &str, note: &str, focused: bool, scale: f32,
+    label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
 ) -> Rect {
     let s = primitives::sanitize_scale(scale);
     let (track, show_icon) = settings_wide_slider_track(rect, slider.kind, s);
@@ -2672,12 +2699,23 @@ fn paint_settings_wide_slider(
         );
     }
     if slider.kind == WideSliderKind::TextScale {
-        let y = rect.bottom() - 9.0 * s;
+        if steam_launcher && slider.enabled
+            && let Some(points) = settings_text_scale_default_marker(rect, track, s)
+        {
+            p.add(egui::Shape::convex_polygon(points.into(),
+                steam_skin_settings::COLOR_TEXT_SECONDARY, egui::Stroke::NONE));
+        }
+        let (bottom_pad, font) = if steam_launcher {
+            (11.6, w::font_semibold(10.75 * s))
+        } else {
+            (9.0, w::font(11.0 * s))
+        };
+        let y = rect.bottom() - bottom_pad * s;
         for (align, x, label) in [
             (Align2::LEFT_BOTTOM, left, bi("Smaller text", "更小的字体")),
             (Align2::RIGHT_BOTTOM, right, bi("Larger text", "更大的字体")),
         ] {
-            paint::line(&p, pos2(x, y), align, label, w::font(11.0 * s),
+            paint::line(&p, pos2(x, y), align, label, font.clone(),
                 steam_skin_settings::COLOR_TEXT_PRIMARY, inner * 0.48);
         }
     }
@@ -2850,7 +2888,6 @@ fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool)
         .iter()
         .position(|m| *m == cb_mode)
         .unwrap_or(0);
-    const TEXT_SCALE_STEPS: [u8; 6] = [100, 110, 120, 130, 140, 150];
     let txt_pct = accessibility::clamp_ui_text_scale_pct(bp.settings.accessibility_cfg.ui_text_scale_pct);
     let txt_idx = TEXT_SCALE_STEPS
         .iter()
@@ -9301,7 +9338,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } => {
                 if steam_skin && let Some(slider) = wide_slider {
                     let fraction = slider_fraction.unwrap_or(0.0);
-                    let height = settings_wide_slider_height(slider.kind, control_scale);
+                    let height = settings_wide_slider_row_height(slider.kind, control_scale, steam_launcher);
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, height));
                     y += height + row_gap;
                     let (id, hit, shown) = register_row(
@@ -9309,6 +9346,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     );
                     let track = paint_settings_wide_slider(
                         &q, shown, slider, fraction, &label, &value, &note, hit.focused, control_scale,
+                        steam_launcher,
                     );
                     if slider.enabled && !skin_overlay {
                         bp.settings.choice_ids.insert(id);
@@ -9888,7 +9926,7 @@ mod tests {
         let center = pos2(550.85, 289.0);
         let mut result = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))), ..Default::default() }, |ui| {
             let slider = WideSlider { kind: WideSliderKind::Brightness, steps: 96, enabled: true };
-            paint_settings_wide_slider(ui.painter(), rect, slider, 0.47, "Brightness", "47%", "", false, 1.9);
+            paint_settings_wide_slider(ui.painter(), rect, slider, 0.47, "Brightness", "47%", "", false, 1.9, true);
         });
         result.textures_delta.clear();
         let rays = result.shapes.iter().filter(|s| matches!(&s.shape,
@@ -12430,6 +12468,77 @@ mod tests {
         for other in ["theme-default", "theme-reload", "osk-theme", "family-pin"] {
             assert!(!steam_customization_intro_visible(true, APPEARANCE, false, other));
         }
+    }
+
+    #[test]
+    fn w29_text_scale_default_marker_and_card_fit_actual_settings_ruler() {
+        let s = 430.0 / 240.0;
+        let cs = steam_settings_control_scale(s, true);
+        let h = settings_wide_slider_row_height(WideSliderKind::TextScale, cs, true);
+        let card = Rect::from_min_size(pos2(510.0, 194.0), vec2(1357.0, h));
+        assert!((card.bottom() - 370.0).abs() < 0.6);
+        assert!((card.bottom() + steam_settings_card_gap(s) - 382.0).abs() < 0.6);
+        let (field, _) = settings_wide_slider_track(card, WideSliderKind::TextScale, cs);
+        let [a, b, tip] = settings_text_scale_default_marker(card, field, cs).unwrap();
+        let line = primitives::compute_sp_slider_geometry(field, 0.6, cs).track;
+        assert_eq!(TEXT_SCALE_STEPS[0], accessibility::DEFAULT_UI_TEXT_SCALE_PCT);
+        assert!((tip.x - line.left()).abs() < 0.01);
+        assert!((tip.y - 273.0).abs() < 0.5 && (a.y - 261.0).abs() < 0.5);
+        assert!((b.x - a.x - 23.0).abs() < 0.5);
+        assert_eq!(settings_wide_slider_index(tip.x, 0.6, line, TEXT_SCALE_STEPS.len()), Some(0));
+        assert_eq!(settings_wide_slider_index(tip.x, 0.0, line, TEXT_SCALE_STEPS.len()), None);
+    }
+
+    #[test]
+    fn w29_text_scale_default_marker_is_paint_only_and_legend_moves_within_the_card() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let k = WideSliderKind::TextScale;
+        let scale = 1.9;
+        let slider = WideSlider { kind: k, steps: TEXT_SCALE_STEPS.len(), enabled: true };
+        let draw = |launcher| ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let h = settings_wide_slider_row_height(k, scale, launcher);
+            let card = Rect::from_min_size(pos2(510.0, 194.0), vec2(1357.0, h));
+            let field = paint_settings_wide_slider(ui.painter(), card, slider, 0.6, "UI 比例",
+                "130%", "", false, scale, launcher);
+            let (old_field, _) = settings_wide_slider_track(card, k, scale);
+            assert_eq!(field, old_field, "decorative marker cannot change the pointer mapping");
+        });
+        let mut new = draw(true);
+        let mut legacy = draw(false);
+        let triangle_count = |output: &egui::FullOutput| output.shapes.iter().filter(|s|
+            matches!(&s.shape, egui::Shape::Path(p) if p.points.len() == 3
+                && p.fill == steam_skin_settings::COLOR_TEXT_SECONDARY && p.points[2].y < 274.0
+                && p.points[2].x < 534.0 && s.clip_rect.contains(p.points[2]))).count();
+        let legend_top = |output: &egui::FullOutput| output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == bi("Smaller text", "更小的字体") => Some(t.pos.y),
+            _ => None,
+        }).unwrap();
+        let observed = (triangle_count(&new), triangle_count(&legacy),
+            legend_top(&new), legend_top(&legacy));
+        new.textures_delta.clear();
+        legacy.textures_delta.clear();
+        assert_eq!(observed.0, 1);
+        assert_eq!(observed.1, 0);
+        assert!(observed.2 + 2.0 < observed.3);
+    }
+
+    #[test]
+    fn w29_text_scale_marker_does_not_affect_brightness_or_squeeze_into_tiny_cards() {
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(20.0, 90.0));
+        let (field, _) = settings_wide_slider_track(narrow, WideSliderKind::TextScale, 1.9);
+        assert!(settings_text_scale_default_marker(narrow, field, 1.9).is_none());
+        for launcher in [true, false] {
+            assert_eq!(
+                settings_wide_slider_row_height(WideSliderKind::Brightness, 1.9, launcher),
+                settings_wide_slider_height(WideSliderKind::Brightness, 1.9),
+            );
+        }
+        assert_eq!(
+            settings_wide_slider_row_height(WideSliderKind::TextScale, 1.9, false),
+            settings_wide_slider_height(WideSliderKind::TextScale, 1.9),
+        );
     }
 
     #[test]

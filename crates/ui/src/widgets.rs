@@ -341,6 +341,19 @@ fn cover_texture_first(ui: &Ui, rect: Rect, urls: &[&str]) -> Option<egui::load:
     None
 }
 
+
+/// Paint the same cover crop and sized texture with a caller-selected tint.
+/// Keeps the default painter and placeholder behavior untouched.
+pub fn paint_tinted_cover_first(
+    ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadius, tint: Color32,
+) -> bool {
+    let Some(texture) = cover_texture_first(ui, rect, urls) else { return false };
+    if let Some(uv) = cover_texture_uv(rect, texture.size) {
+        egui::Image::from_texture(texture).uv(uv).corner_radius(radius).tint(tint).paint_at(ui, rect);
+    }
+    true
+}
+
 /// Draw the first of `urls` that exists, covering `rect`. A later URL is only
 /// fetched once the earlier ones failed for good, not while they're still
 /// loading, so a fallback never competes with the image it stands in for.

@@ -230,6 +230,60 @@ fn quick_settings_level_front(
     (front && light, front && output)
 }
 
+/// Odin's wide Quick Settings separates the two real levels with a larger
+/// section break. Borrow the space from the existing intra-audio and trailing
+/// gaps so the status/wireless block starts at exactly the same position.
+struct FrontLevelRhythm {
+    native_pair: bool,
+}
+
+impl FrontLevelRhythm {
+    fn new(rows: &DrawerRows<'_>, brightness_front: bool, volume_front: bool) -> Self {
+        Self {
+            native_pair: rows.open_style
+                && brightness_front
+                && volume_front
+                && rows.span.span() >= (320.0 * rows.s).max(356.0),
+        }
+    }
+
+    fn after_brightness(&self, rows: &mut DrawerRows<'_>) {
+        rows.gap(if self.native_pair { 38.0 } else { 14.0 });
+    }
+
+    fn audio_heading(&self, rows: &mut DrawerRows<'_>, palette: &SteamSkinPalette) {
+        if !self.native_pair {
+            qa_caption(rows, t!("Audio"));
+            return;
+        }
+        let rect = rows.next_rect(26.0);
+        // Wide native layout transfers this 10pt gap above the heading.
+        rows.y = rect.bottom();
+        let visible = rect.intersect(rows.clip).intersect(rows.ui.clip_rect());
+        if !visible.is_positive() {
+            return;
+        }
+        let p = rows.ui.painter().with_clip_rect(visible);
+        let high_contrast = rows.ui.ctx().data(|data| {
+            data.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+        });
+        let color = if high_contrast {
+            palette.text_primary
+        } else {
+            // Native o-67 audio section ink, not a new system state.
+            egui::Color32::from_rgb(183, 185, 187)
+        };
+        paint::line(&p, rect.left_center(), Align2::LEFT_CENTER, t!("Audio"),
+            w::font_bold(19.5 * rows.s), color, rect.width());
+    }
+
+    fn after_volume(&self, rows: &mut DrawerRows<'_>) {
+        if !self.native_pair {
+            rows.gap(14.0);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
@@ -407,6 +461,7 @@ impl Panel {
             controls.light.is_some(),
             controls.current.is_some(),
         );
+        let rhythm = FrontLevelRhythm::new(rows, brightness_first, volume_first);
         let volume_icon = if sys.volume_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
         let volume_intent = |rows: &mut DrawerRows<'_>| {
             level(rows, step, "volume", volume_icon, t!("Volume"), volume, 0, sys.can_set_volume)
@@ -438,16 +493,16 @@ impl Panel {
                 bp.system.set_light(key, value.clamp(5, 100), &ctx);
                 ctx.request_repaint();
             }
-            rows.gap(14.0);
+            rhythm.after_brightness(rows);
         }
         if volume_first && let Some(output) = &controls.current {
-            qa_caption(rows, t!("Audio"));
+            rhythm.audio_heading(rows, &palette);
             if let Some(value) = volume_intent(rows) {
                 play_sound(bp, f, Cue::FocusMove);
                 bp.system.set_levels(output, Some(value.min(100)), false, &ctx);
                 ctx.request_repaint();
             }
-            rows.gap(14.0);
+            rhythm.after_volume(rows);
         }
         qa_caption(rows, t!("System"));
         // Read-only focus targets let the D-pad reveal each status even on
@@ -748,6 +803,88 @@ mod tests {
     fn output(index: u32) -> Output {
         Output { target: Target::Pulse { name: format!("sink_{index}"), index }, label: "Headphones".into() }
     }
+    struct W29AudioProbe {
+        before: f32,
+        volume: egui::Rect,
+        system_y: f32,
+        output: egui::FullOutput,
+    }
+
+    fn w29_render_front_levels(width: f32, both_sources: bool, high_contrast: bool) -> W29AudioProbe {
+        use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+            data.insert_temp(egui::Id::unique("aurora_decky_live_high_contrast"), high_contrast);
+        });
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        let theme = ui::Theme::daylight();
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let mut focus = Focus::default();
+        let (mut before, mut volume, mut system_y) = (0.0, egui::Rect::NOTHING, 0.0);
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: screen,
+                span: egui::Rangef::new(1380.4, 1380.4 + width), y: 224.51, s: 1.495,
+                active: true, place: Place::Page, open_style: true,
+            };
+            let rhythm = FrontLevelRhythm::new(&rows, both_sources, true);
+            // Exercise the same physical 64pt level row allocation. No device method runs.
+            let _ = super::super::steam_qam_field_rect(&mut rows, 64.0);
+            rhythm.after_brightness(&mut rows);
+            before = rows.y;
+            rhythm.audio_heading(&mut rows, &palette);
+            volume = super::super::steam_qam_field_rect(&mut rows, 64.0);
+            rhythm.after_volume(&mut rows);
+            system_y = rows.y;
+        });
+        output.textures_delta.clear();
+        W29AudioProbe { before, volume, system_y, output }
+    }
+
+    #[test]
+    fn w29_wide_audio_section_and_real_volume_align_without_shifting_the_system_block() {
+        let before = w29_render_front_levels(509.2, false, false);
+        let after = w29_render_front_levels(509.2, true, false);
+        assert!((after.before - before.before - 24.0 * 1.495).abs() < 0.03);
+        assert!((after.volume.top() - before.volume.top() - 14.0 * 1.495).abs() < 0.03);
+        assert!((after.volume.height() - before.volume.height()).abs() < 0.03);
+        assert!((after.system_y - before.system_y).abs() < 0.03);
+        assert!((414.0..=418.0).contains(&after.volume.top()));
+    }
+
+    #[test]
+    fn w29_audio_caption_preserves_compact_fallback_and_high_contrast() {
+        let compact = w29_render_front_levels(318.0, true, false);
+        let one_source = w29_render_front_levels(318.0, false, false);
+        assert!((compact.before - one_source.before).abs() < 0.03);
+        assert_eq!(compact.volume, one_source.volume);
+        assert_eq!(compact.system_y, one_source.system_y);
+
+        for high_contrast in [false, true] {
+            let wide = w29_render_front_levels(509.2, true, high_contrast);
+            let (title, clip) = w29_label_shapes(&wide.output, t!("Audio")).expect("real native section heading");
+            let galley = egui::Rect::from_min_size(title.pos, title.galley.size());
+            assert!(clip.contains_rect(galley));
+            assert!(galley.center().y < wide.volume.top());
+            let color = if high_contrast { SteamSkinPalette::steam_deck_dark().text_primary }
+                else { egui::Color32::from_rgb(183, 185, 187) };
+            assert_eq!(title.fallback_color, color);
+        }
+    }
+
+    fn w29_label_shapes<'a>(
+        out: &'a egui::FullOutput,
+        text: &str,
+    ) -> Option<(&'a egui::epaint::TextShape, egui::Rect)> {
+        out.shapes.iter().find_map(|d| match &d.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some((t, d.clip_rect)),
+            _ => None,
+        })
+    }
+
     #[test]
     fn w10_qam_front_levels_require_steam_and_a_real_host_source() {
         for (light, output) in [(true, true), (true, false), (false, true), (false, false)] {

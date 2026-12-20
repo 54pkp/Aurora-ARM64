@@ -638,6 +638,10 @@ fn paint_capsule_card(
     // 3. Capsule artwork or its gradient placeholder, never both.
     let loaded = !urls.is_empty() && if spread > 0.0 {
         w::paint_soft_cover_first(ui, shown, urls, cr, spread)
+    } else if quiet_idle_portrait {
+        // Same artwork and crop. The stock Odin Home idle portrait uses
+        // 90% gamma-space RGB, not 90% opacity over the home background.
+        w::paint_tinted_cover_first(ui, shown, urls, cr, Color32::from_gray(230))
     } else {
         w::paint_cover_first(ui, shown, urls, cr)
     };

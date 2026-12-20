@@ -3680,6 +3680,91 @@ mod tests {
     }
 
     #[test]
+    fn w29_idle_odin_portrait_scales_opaque_art_ink_without_touching_focus_or_fallback() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let card_rect = Rect::from_min_size(pos2(940.0, 504.0), vec2(216.0, 324.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let card = &mut model.carousel[1];
+        card.app_id = 982_901;
+        let subdued = Color32::from_gray(230);
+        for (phase, mode, focused, glow, expect_color, texture_id) in [
+            (1, HomeCapsuleArt::OdinPortrait, false, 0.0, subdued, 710),
+            (1, HomeCapsuleArt::OdinPortrait, true, 0.0, Color32::WHITE, 710),
+            (1, HomeCapsuleArt::OdinPortrait, false, 0.4, Color32::WHITE, 710),
+            (1, HomeCapsuleArt::Portrait, false, 0.0, Color32::WHITE, 710),
+            (2, HomeCapsuleArt::OdinPortrait, false, 0.0, Color32::WHITE, 711),
+        ] {
+            let ctx = egui::Context::default();
+            let loader = Arc::new(W24PortraitLoader::new(card.app_id, phase));
+            ctx.add_texture_loader(loader.clone());
+            let hit = Hit { focused, activated: false, glow, response: None };
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    paint_carousel_game_capsule(
+                        ui, card_rect, card, mode, &hit, SpCapsuleStyle::default(), 1.5,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let prim = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let opaque: Vec<_> = prim.iter().flat_map(|p| match &p.primitive {
+                egui::epaint::Primitive::Mesh(m) if m.texture_id == egui::TextureId::User(texture_id) => {
+                    m.vertices.iter().filter(|v| v.color.a() == 255).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            }).collect();
+            assert!(opaque.iter().any(|v| v.color == expect_color), "phase={phase} focused={focused} glow={glow}");
+            assert!(!opaque.iter().any(|v| v.color == if expect_color == subdued { Color32::WHITE } else { subdued }));
+            if phase == 1 && glow == 0.0 {
+                let uv = opaque.iter().fold(Rect::NOTHING, |r, v| r.union(Rect::from_min_max(v.uv, v.uv)));
+                assert!(uv.left() < 0.02 && uv.top() < 0.02 && uv.right() > 0.98 && uv.bottom() > 0.98);
+            }
+            let calls = loader.calls.lock().unwrap();
+            assert_eq!(calls.iter().filter(|u| u.starts_with(&loader.portrait)).count(), 1);
+            assert_eq!(calls.iter().filter(|u| u.starts_with(&loader.header)).count(), usize::from(phase == 2));
+        }
+    }
+
+    #[test]
+    fn w29_real_home_dims_only_ready_idle_portrait_without_changing_a() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0),pos2(1920.0, 1020.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        model.carousel[1].app_id = 982_902;
+        for (odin, scroll, target, expected) in [
+            (true, 0.0, 0, Color32::from_gray(230)),
+            (true, 0.0, 1, Color32::WHITE),
+            (true, 40.0, 0, Color32::WHITE),
+            (false, 0.0, 0, Color32::WHITE),
+        ] {
+            let mut bp = BigPicture::default();
+            let ctx = egui::Context::default();
+            ctx.add_texture_loader(Arc::new(W24PortraitLoader::new(model.carousel[1].app_id, 1)));
+            let mut action = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.current = Some(model.carousel[target].focus_id);
+                    bp.focus.begin(ui, None, true);
+                    (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                        view, top: view.top() - scroll, scale: 1.5, now: 1.0,
+                        lb: false, rb: false, start: false, glyph_family: GlyphFamily::Xbox,
+                        reduced_motion: true, odin_recents: odin,
+                    }, &model);
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(action, Some(HomeAction::OpenGame(model.carousel[target].app_id)));
+            let prim = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let expected_pixels = prim.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                if m.texture_id == egui::TextureId::User(710) && m.vertices.iter().any(|v| v.color == expected)));
+            assert!(expected_pixels, "odin={odin} scroll={scroll} target={target}");
+        }
+    }
+
+    #[test]
     fn w28_ready_idle_odin_portrait_uses_single_pixel_keyline_without_touching_fallback() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let card_rect = Rect::from_min_size(pos2(900.0, 504.0), vec2(216.0, 324.0));

@@ -1310,13 +1310,8 @@ fn paint_hero_banner(
         );
     }
 
-    // Layer 1: `.TopGradient` (`75px`, `rgba(0,0,0,0.5) -> transparent`) behind transparent Top Bar.
-    primitives::sp_vertical_gradient(
-        ui.painter(),
-        layout.top_gradient_rect,
-        SpPalette::BAR_TRANSLUCENT_BG,
-        Color32::TRANSPARENT,
-    );
+    // Layer 1: artwork-only top veil behind the transparent chrome.
+    paint_detail_top_veil(ui.painter(), layout, style, &hero_url, hero_ready, behind_gear);
 
     let underlay = if wants_underlay { soft_hero } else { None };
     let wash = if style.native_ambient && body_visible && !behind_gear && !high_contrast {
@@ -1350,6 +1345,26 @@ fn paint_hero_banner(
         paint_hero_title(ui.painter(), layout.logo_rect, &model.name, s);
     }
     DetailBodyMaterial { texture: underlay, wash }
+}
+
+
+/// Calibrate the existing 75pt reference veil only over the real native Hero.
+/// Do not rescale the artwork, recolor the viewport, or change the fallback,
+/// focus/readability overlay, and modal paths.
+fn paint_detail_top_veil(
+    p: &Painter, layout: &GameDetailHeroLayout, style: DetailPaintStyle,
+    hero_url: &str, hero_ready: bool, behind_gear: bool,
+) {
+    let mut rect = layout.top_gradient_rect;
+    if style.native_ambient && !style.high_contrast && hero_ready && !behind_gear
+        && !hero_url.starts_with("file://")
+        && primitives::rect_is_finite(rect) && primitives::rect_is_finite(layout.hero_rect)
+    {
+        // Match the local 1.9/1.8 reference calibration without moving the Hero
+        // seam or depending on a fixed pixel coordinate or a game's colors.
+        rect.max.y = (rect.top() + rect.height() * (19.0 / 18.0)).min(layout.hero_rect.bottom());
+    }
+    primitives::sp_vertical_gradient(p, rect, SpPalette::BAR_TRANSLUCENT_BG, Color32::TRANSPARENT);
 }
 
 /// The native reference retains the scenery down to the artwork/body seam.
@@ -2324,6 +2339,56 @@ fn draw_game_info_tab(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn w29_odin_detail_top_veil_extends_only_for_an_uncovered_ready_product_hero() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let layout = detail_hero_layout(view, view.top(), 72.0, false, false, 1.8, true);
+        let origin = layout.hero_rect.top();
+        let observe = |native, contrast, covered, path, ready, behind_gear, sample: &GameDetailHeroLayout| {
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let style = DetailPaintStyle::for_frame(ui, 1.8, Some(contrast)).with_odin_rail(
+                    native, false, view, if covered { None } else { Some(contrast) },
+                );
+                paint_detail_top_veil(ui.painter(), sample, style, path, ready, behind_gear);
+            });
+            frame.textures_delta.clear();
+            let meshes = frame.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(meshes.len(), 1, "one native or legacy gradient, never both");
+            let mesh = &meshes[0];
+            assert_eq!(mesh.vertices.len(), 4);
+            assert_eq!(mesh.indices.len(), 6);
+            assert_eq!(mesh.vertices[0].color, SpPalette::BAR_TRANSLUCENT_BG);
+            assert_eq!(mesh.vertices[2].color, Color32::TRANSPARENT);
+            assert_eq!(mesh.vertices[0].pos, sample.top_gradient_rect.min);
+            assert_eq!(mesh.vertices[1].pos.x, sample.top_gradient_rect.right());
+            assert!(mesh.vertices[2].pos.y <= sample.hero_rect.bottom());
+            mesh.vertices[2].pos.y
+        };
+        let remote = "https://example.invalid/hero.png";
+        assert!((observe(true, false, false, remote, true, false, &layout) - origin - 142.5).abs() < 0.01);
+        for (native, hc, covered, url, ready, gear) in [
+            (false, false, false, remote, true, false),
+            (true, true, false, remote, true, false),
+            (true, false, true, remote, true, false),
+            (true, false, false, remote, false, false),
+            (true, false, false, remote, true, true),
+            (true, false, false, "file:///user-art/hero.png", true, false),
+        ] {
+            assert!((observe(native, hc, covered, url, ready, gear, &layout) - origin - 135.0).abs() < 0.01);
+        }
+        let mut short = layout;
+        short.hero_rect.max.y = origin + 28.0;
+        short.top_gradient_rect.max.y = short.hero_rect.bottom();
+        assert_eq!(observe(true, false, false, remote, true, false, &short), short.hero_rect.bottom());
+    }
+
+
 
     #[test]
     fn w28_odin_detail_tabs_hide_unverified_ornaments_and_keep_real_pointer_activation() {

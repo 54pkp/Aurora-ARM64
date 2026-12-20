@@ -1558,22 +1558,32 @@ fn paint_game_capsule(
     let urls = [cap_u.as_str(), header_u.as_str()];
     let whole_header = poster.whole_header && poster.spread == 0.0;
     let chain = if whole_header { &urls[..1] } else { &urls[..] };
-    primitives::sp_capsule_card_with_art_spread(
-        ui, rect, chain, hit, style, s, poster.spread, |p, shown| {
-            if poster.spread != 0.0 { return; }
-            // The capsule painter just looked up this exact portrait. A
-            // pending portrait keeps its title, never races the fallback.
-            if whole_header && shown.intersect(p.clip_rect()).is_positive()
-                && w::image_state(ui, &cap_u) == w::ImageState::Missing
-                && w::paint_portrait_header_fallback(
-                    ui, shown, &header_u, primitives::corner_radius(SpMetrics::RADIUS_SM * s),
-                )
-            {
-                return;
-            }
-            paint_missing_game_title(p, shown, &item.title, s);
-        },
-    )
+    let placeholder = |p: &Painter, shown: Rect| {
+        if poster.spread != 0.0 {
+            return;
+        }
+        // The capsule painter just looked up this exact portrait. A
+        // pending portrait keeps its title, never races the fallback.
+        if whole_header && shown.intersect(p.clip_rect()).is_positive()
+            && w::image_state(ui, &cap_u) == w::ImageState::Missing
+            && w::paint_portrait_header_fallback(
+                ui, shown, &header_u, primitives::corner_radius(SpMetrics::RADIUS_SM * s),
+            )
+        {
+            return;
+        }
+        paint_missing_game_title(p, shown, &item.title, s);
+    };
+    if whole_header && !hit.focused && hit.glow == 0.0 {
+        // Official o-34 ordinary posters have no heavy interior rim. Reuse
+        // the single-physical-pixel edge; the shared painter still requires
+        // a ready portrait, so pending/placeholder/fallback art keeps its edge.
+        primitives::sp_capsule_card_odin_idle_portrait(ui, rect, chain, hit, style, s, placeholder)
+    } else {
+        primitives::sp_capsule_card_with_art_spread(
+            ui, rect, chain, hit, style, s, poster.spread, placeholder,
+        )
+    }
 }
 
 fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32) {
@@ -2931,6 +2941,61 @@ mod tests {
             }
         }
         value.expect("backplate must cover the measured viewport sample").map(|c| c.round() as i32)
+    }
+
+    #[test]
+    fn w29_library_idle_loaded_portrait_uses_one_quiet_physical_pixel() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let card = Rect::from_min_size(pos2(69.0, 281.0), vec2(255.0, 382.5));
+        let mut model = sample_model(LibraryTab::AllGames);
+        let mut game = model.games.remove(0);
+        game.app_id = 4_290_129;
+        let quiet = Color32::from_rgba_unmultiplied(6, 10, 14, 46);
+        let standard = Color32::from_rgba_unmultiplied(6, 10, 14, 115);
+        use FixtureArt::{Missing, PendingThenReady, Ready};
+        for (gallery, focused, glow, primary, header, expected_ink) in [
+            (true, false, 0.0, Ready, Missing, quiet),
+            (true, true, 0.7, Ready, Missing, standard),
+            (true, false, 0.2, Ready, Missing, standard),
+            (true, false, 0.0, PendingThenReady, Ready, standard),
+            (true, false, 0.0, Missing, Ready, standard),
+            (false, false, 0.0, Ready, Missing, standard),
+        ] {
+            for requested_ppp in [1.0, 2.0] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(requested_ppp);
+                let (_cover, _waiting) = install_fixture_covers(&ctx, &[(game.app_id, primary, header)]);
+                let hit = Hit { focused, glow, activated: false, response: None };
+                let mut expected_width = 0.0;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    ui.set_clip_rect(screen);
+                    let shown = paint_game_capsule(
+                        ui, card, &game, &hit, LibraryPosterPaint { spread: 0.0, whole_header: gallery },
+                        SpCapsuleStyle::default(), 1.8,
+                    );
+                    assert_eq!(shown, primitives::sp_capsule_card_rect(
+                        card, glow, paint::is_reduced_motion_ctx(ui.ctx()),
+                    ));
+                    expected_width = if expected_ink == quiet {
+                        (1.0_f32 / ui.ctx().pixels_per_point()).min(1.8)
+                    } else {
+                        1.8
+                    };
+                });
+                out.textures_delta.clear();
+                let edges: Vec<_> = flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|shape| {
+                    match shape {
+                        Shape::Rect(r) if r.stroke.color == quiet || r.stroke.color == standard => {
+                            Some(r.stroke)
+                        }
+                        _ => None,
+                    }
+                }).collect();
+                assert_eq!(edges.len(), 1);
+                assert_eq!(edges[0].color, expected_ink);
+                assert!((edges[0].width - expected_width).abs() < 0.001);
+            }
+        }
     }
 
     #[test]
