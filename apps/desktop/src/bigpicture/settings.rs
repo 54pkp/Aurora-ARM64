@@ -8425,6 +8425,36 @@ fn settings_action_field(row: Rect, scale: f32) -> Option<SettingsActionField> {
     })
 }
 
+// The launcher inventory has one heading above the detected devices, and a
+// second above the real calibration/configuration actions. These are paint
+// only: the list, count, and action/scroll identity come from the existing rows.
+fn steam_controller_heading_rect(origin: egui::Pos2, width: f32, scale: f32, advanced: bool) -> Rect {
+    let s = primitives::sanitize_scale(scale);
+    let (before, height) = if advanced { (25.0, 29.0) } else { (0.0, 30.0) };
+    Rect::from_min_size(origin + vec2(0.0, before * s), vec2(width, height * s))
+}
+
+fn steam_controller_advanced_heading(controller_inventory: bool, key: &str) -> bool {
+    controller_inventory && key == CONTROLLER_CALIBRATION_ENTRY
+}
+
+fn paint_steam_controller_heading(
+    p: &Painter, rect: Rect, title: &str, count: Option<(&str, egui::FontId)>, scale: f32,
+) {
+    let clip = rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let p = p.with_clip_rect(clip);
+    let title_width = rect.width() * if count.is_some() { 0.8 } else { 1.0 };
+    paint::line(&p, pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, title,
+        w::font(16.0 * scale), steam_skin_settings::COLOR_SETTING_LABEL, title_width);
+    if let Some((value, font)) = count {
+        paint::line(&p, pos2(rect.right(), rect.center().y), Align2::RIGHT_CENTER, value,
+            font, steam_skin_settings::COLOR_SETTING_SECONDARY, rect.width() * 0.15);
+    }
+}
+
 fn controller_action_field<'a>(key: &str, label: &'a str, action: &'a Act) -> Option<(&'a str, &'static str)> {
     if let Act::TestController(request) = action {
         return Some((request.display_name(), bi("Test input", "测试输入")));
@@ -8966,17 +8996,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             }
             Row::Info { label, value } => {
                 if controller_inventory && index == 0 {
-                    // Section heading, not a fake focus stop or another device.
-                    let h = 30.0 * s;
-                    let title = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                    let ink = steam_skin_settings::COLOR_SETTING_LABEL;
-                    let muted = steam_skin_settings::COLOR_SETTING_SECONDARY;
-                    let text = q.with_clip_rect(title.intersect(row_clip));
-                    paint::line(&text, pos2(title.left(), title.center().y), Align2::LEFT_CENTER,
-                        &label, field_label_font.clone(), ink, title.width() * 0.8);
-                    paint::line(&text, pos2(title.right(), title.center().y), Align2::RIGHT_CENTER,
-                        &value, field_note_font.clone(), muted, title.width() * 0.15);
-                    y += h + row_gap;
+                    let title = steam_controller_heading_rect(pos2(x, y), width, control_scale, false);
+                    paint_steam_controller_heading(&q, title, &label,
+                        Some((&value, field_note_font.clone())), control_scale);
+                    y = title.bottom() + row_gap;
                     continue;
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9495,6 +9518,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 } else {
                     f.t.text
                 };
+                if steam_controller_advanced_heading(controller_inventory, &key) {
+                    // Advance the normal scroll cursor before registering the
+                    // original action, never adding a focus stop or a second button.
+                    let heading = steam_controller_heading_rect(pos2(x, y), width, control_scale, true);
+                    paint_steam_controller_heading(&q, heading, bi("Advanced Settings", "高级设置"),
+                        None, control_scale);
+                    y = heading.bottom();
+                }
                 let affordance: Option<(&str, &str)> = if controller_inventory {
                     controller_action_field(&key, &label, &act)
                 } else if steam_skin && section == DISPLAY {
@@ -12209,6 +12240,70 @@ mod tests {
         }
         assert_eq!(settings_dropdown_note_gap(false, 1.0), 6.0);
         assert!(settings_display_refresh_row_height(10.0, None, 0.5) >= 44.0);
+    }
+
+    #[test]
+    fn w27_controller_headings_follow_real_inventory_count_and_reference_pitch() {
+        let s = 430.0 / 240.0;
+        let cs = steam_settings_control_scale(s, true);
+        let width = 1357.0;
+        let inventory = steam_controller_heading_rect(pos2(510.0, 194.0), width, cs, false);
+        let gap = steam_settings_card_gap(s);
+        let first_card = inventory.bottom() + gap;
+        let pitch = settings_action_card_height(0.0, cs) + gap;
+        assert!((first_card - 262.0).abs() < 0.6);
+        assert!((pitch - 133.0).abs() < 0.6);
+        for (pads, expected) in [(0, 498.0), (1, 631.0), (2, 764.0), (3, 897.0)] {
+            // The refresh row remains one real action even with no detected pads.
+            let y = first_card + (pads + 1) as f32 * pitch;
+            let h = steam_controller_heading_rect(pos2(510.0, y), width, cs, true);
+            assert!(h.top() > y && h.width() == width);
+            assert!((h.bottom() - expected).abs() < 1.0, "pads={pads}, {h:?}");
+        }
+    }
+
+    #[test]
+    fn w27_controller_headings_paint_the_real_count_and_clip_with_the_pane() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+        let clip = Rect::from_min_max(pos2(204.0, 40.0), pos2(620.0, 260.0));
+        let count = "7";
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(clip);
+            let inventory = steam_controller_heading_rect(pos2(210.0, 42.0), 395.0, 1.0, false);
+            let advanced = steam_controller_heading_rect(pos2(210.0, 176.0), 395.0, 1.0, true);
+            let outside = steam_controller_heading_rect(pos2(210.0, 270.0), 395.0, 1.0, true);
+            paint_steam_controller_heading(&p, inventory, "已连接的控制器", Some((count, w::font(12.0))), 1.0);
+            if advanced.is_positive() {
+                paint_steam_controller_heading(&p, advanced, "高级设置", None, 1.0);
+            }
+            paint_steam_controller_heading(&p, outside, "off screen", None, 1.0);
+        });
+        out.textures_delta.clear();
+        let mut found = Vec::new();
+        for shape in &out.shapes {
+            let egui::Shape::Text(text) = &shape.shape else { continue; };
+            match text.galley.job.text.as_str() {
+                "off screen" => panic!("an off-screen heading should not paint"),
+                "已连接的控制器" | "高级设置" | "7" => {
+                    assert!(clip.contains_rect(shape.clip_rect));
+                    assert!(shape.clip_rect.contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
+                    found.push(text.galley.job.text.as_str());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(found, ["已连接的控制器", count, "高级设置"]);
+    }
+
+    #[test]
+    fn w27_controller_advanced_heading_cannot_escape_its_one_existing_entry() {
+        assert!(steam_controller_advanced_heading(true, CONTROLLER_CALIBRATION_ENTRY));
+        assert!(!steam_controller_advanced_heading(false, CONTROLLER_CALIBRATION_ENTRY));
+        for key in ["ctrl-test-fixture", "ctrl-refresh", "ctrl-advanced", "ctrl-back-calibration-test", "osk-theme"] {
+            assert!(!steam_controller_advanced_heading(true, key), "key={key}");
+        }
     }
 
     #[test]

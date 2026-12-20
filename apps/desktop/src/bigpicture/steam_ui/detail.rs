@@ -1592,6 +1592,27 @@ pub(crate) fn detail_cloud_needs_attention(syncing: bool, conflict: bool, online
     syncing || conflict || !online
 }
 
+
+/// The native zh-CN rail omits the year only when it is the same UTC
+/// calendar year. Preserve the established full date for older history and
+/// all other locales; future/unknown history follows the existing fallback.
+fn detail_last_played_date(
+    unix: u64, native: bool, now: Option<u64>, simplified_chinese: bool,
+) -> Option<String> {
+    let now = now.filter(|&now| native && unix > 0 && unix <= now)?;
+    if simplified_chinese {
+        let (year, month, day) = ui::calendar_date(unix);
+        if year == ui::calendar_date(now).0 {
+            return Some(format!("{month}月{day}日"));
+        }
+    }
+    Some(ui::date(unix))
+}
+
+fn detail_last_played_label(native: bool, simplified_chinese: bool) -> &'static str {
+    if native && simplified_chinese { "最后运行日期" } else { t!("Last played") }
+}
+
 fn detail_metadata_entries(
     model: &GameDetailModel, native_rail: bool, now_unix: Option<u64>,
 ) -> Vec<(String, String, Option<f32>)> {
@@ -1614,11 +1635,10 @@ fn detail_metadata_entries(
                 None,
             ));
         }
-        let date = model.last_played_unix
-            .filter(|&ts| native_rail && ts > 0 && now_unix.is_some_and(|current| ts <= current))
-            .map(ui::date);
+        let zh = i18n::language() == i18n::Lang::SimplifiedChinese;
+        let date = model.last_played_unix.and_then(|ts| detail_last_played_date(ts, native_rail, now_unix, zh));
         if let Some(last) = date.or_else(|| (!model.last_played.is_empty()).then(|| model.last_played.clone())) {
-            entries.push((t!("Last played").to_uppercase(), last, None));
+            entries.push((detail_last_played_label(native_rail, zh).to_uppercase(), last, None));
         }
         if !model.play_time.is_empty() {
             entries.push((
@@ -2289,6 +2309,26 @@ fn draw_game_info_tab(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn w27_odin_detail_history_compacts_only_current_year_cn() {
+        let last = 1_797_465_600; // 2026-12-17 00:00 UTC
+        let now = last + 3 * 86_400;
+        assert_eq!(ui::calendar_date(last), (2026, 12, 17));
+        assert_eq!(detail_last_played_date(last, true, Some(now), true).as_deref(), Some("12月17日"));
+        assert_eq!(detail_last_played_label(true, true), "最后运行日期");
+        assert_eq!(detail_last_played_date(last, true, Some(now), false), Some(ui::date(last)));
+        let previous = 1_767_225_599; // 2025-12-31 23:59 UTC
+        assert_eq!(detail_last_played_date(previous, true, Some(now), true), Some(ui::date(previous)));
+        assert_eq!(detail_last_played_date(last, false, Some(now), true), None);
+        assert_eq!(detail_last_played_date(now + 1, true, Some(now), true), None);
+        assert_eq!(detail_last_played_date(0, true, Some(now), true), None);
+        assert_eq!(detail_last_played_date(last, true, None, true), None);
+        assert_eq!(detail_last_played_label(false, true), t!("Last played"));
+        assert_eq!(detail_last_played_label(true, false), t!("Last played"));
+    }
+
+
     use super::*;
     use egui::Shape;
 

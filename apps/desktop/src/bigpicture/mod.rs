@@ -3325,6 +3325,11 @@ impl BigPicture {
             let gear_scale = steam_ui::game_menus::launcher_detail_panel_scale(
                 drawer_screen, s, ui.ctx().pixels_per_point(), detail_launcher_gear,
             );
+            if detail_launcher_gear {
+                steam_ui::game_menus::paint_launcher_detail_gear_header(
+                    self, ui, drawer_screen, gear_scale, now, &gear,
+                );
+            }
             let (action, close) = steam_ui::game_menus::draw_gear_menu(
                 &mut gear,
                 ui,

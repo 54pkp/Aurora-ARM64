@@ -485,6 +485,76 @@ fn paint_gear_manage_parent(
 
 /// Authoritative SteamOS `⚙` Gear Context Menu renderer (drawn inside `drawer_screen`).
 /// Returns `(Option<GameGearAction>, close_menu)`.
+
+/// Shared by the modal body and its paint-only header strip. Keep the body's
+/// layout and outside-click rectangles below the same header boundary.
+fn gear_menu_bounds(screen: Rect, s: f32) -> Rect {
+    let header_h = chrome::header_height(screen, s);
+    Rect::from_min_max(
+        pos2(screen.left(), (screen.top() + header_h).min(screen.bottom())),
+        screen.max,
+    )
+}
+
+fn gear_open_extent(now: f64, opened_at: f64, reduced_motion: bool) -> (f32, bool) {
+    if reduced_motion || !now.is_finite() || !opened_at.is_finite() {
+        (1.0, false)
+    } else {
+        let raw = ((now - opened_at).max(0.0) as f32 / 0.22).clamp(0.0, 1.0);
+        (focus::ease(raw), raw < 1.0)
+    }
+}
+
+fn paint_gear_header_scrim(p: &egui::Painter, screen: Rect, body: Rect, extent: f32) {
+    if !primitives::rect_is_finite(screen) || !primitives::rect_is_finite(body) || !extent.is_finite() {
+        return;
+    }
+    let band = Rect::from_min_max(screen.min, pos2(screen.right(), body.top()))
+        .intersect(screen)
+        .intersect(p.clip_rect());
+    let alpha = (212.0 * extent.clamp(0.0, 1.0)).round() as u8;
+    if band.is_positive() && alpha > 0 {
+        // The blocked header in the native capture is dimmer than the body.
+        // This layer contains no hit target and cannot overlap a menu row.
+        p.with_clip_rect(band).rect_filled(band, CornerRadius::ZERO, Color32::from_black_alpha(alpha));
+    }
+}
+
+pub(crate) fn paint_launcher_detail_gear_header(
+    bp: &mut super::super::BigPicture, ui: &Ui, screen: Rect, scale: f32, now: f64,
+    state: &GameGearMenuState,
+) {
+    paint_launcher_detail_gear_header_if_verified(
+        bp, ui, screen, scale, now, state, chrome::verified_odin_chrome_session(),
+    );
+}
+
+fn paint_launcher_detail_gear_header_if_verified(
+    bp: &mut super::super::BigPicture, ui: &Ui, screen: Rect, scale: f32, now: f64,
+    state: &GameGearMenuState, verified_odin: bool,
+) {
+    let s = primitives::sanitize_scale(scale);
+    if !verified_odin
+        || !matches!(state.view, GearMenuView::Root | GearMenuView::Manage)
+        || !primitives::rect_is_finite(screen)
+        || screen.width() < 760.0 * s
+        || screen.height() < 480.0 * s
+        || bp.menu.is_some()
+        || bp.quick_access.is_some()
+        || bp.library_filter_drawer.is_some()
+        || bp.cloud_conflict.is_open()
+        || bp.activate_product.is_open()
+        || bp.pin_modal_open()
+        || bp.osk_open()
+        || bp.shortcut_picker.is_some()
+        || bp.settings.ensure_accessibility_loaded().high_contrast
+    {
+        return;
+    }
+    let extent = gear_open_extent(now, state.opened_at, paint::is_reduced_motion_ctx(ui.ctx())).0;
+    paint_gear_header_scrim(ui.painter(), screen, gear_menu_bounds(screen, s), extent);
+}
+
 pub(crate) fn draw_gear_menu(
     state: &mut GameGearMenuState,
     ui: &mut Ui,
@@ -506,11 +576,7 @@ pub(crate) fn draw_gear_menu(
         state.pop_submenu();
     }
 
-    let header_h = chrome::header_height(screen, s);
-    let bounds = Rect::from_min_max(
-        pos2(screen.left(), (screen.top() + header_h).min(screen.bottom())),
-        screen.max,
-    );
+    let bounds = gear_menu_bounds(screen, s);
     if !primitives::rect_is_finite(bounds) {
         return (None, false);
     }
@@ -561,16 +627,10 @@ pub(crate) fn draw_gear_menu(
         Rect::from_center_size(bounds.center(), vec2(card_w, (title_bar_h + content_h).min(max_card_h)))
     };
 
-    let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
-    let extent = if reduced_motion || !now.is_finite() || !state.opened_at.is_finite() {
-        1.0
-    } else {
-        let raw = ((now - state.opened_at).max(0.0) as f32 / 0.22).clamp(0.0, 1.0);
-        if raw < 1.0 {
-            ui.ctx().request_repaint();
-        }
-        focus::ease(raw)
-    };
+    let (extent, animating) = gear_open_extent(now, state.opened_at, paint::is_reduced_motion_ctx(ui.ctx()));
+    if animating {
+        ui.ctx().request_repaint();
+    }
 
     let modal_chrome = if flat {
         flat_context_shell(ui, bounds, bounds, card_rect, extent)
@@ -3822,6 +3882,36 @@ pub(crate) fn draw_properties(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn w27_odin_gear_scrim_covers_reserved_header_without_overlap() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(pos2(20.0, 10.0), pos2(1940.0, 1014.0));
+        let body = gear_menu_bounds(screen, 1.9);
+        let band = Rect::from_min_max(screen.min, pos2(screen.right(), body.top()));
+        assert!((band.height() - 76.0).abs() < 0.01);
+        let render = |extent| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_gear_header_scrim(ui.painter(), screen, body, extent);
+            });
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Rect(rect) if rect.fill.r() == 0 && rect.fill.g() == 0 && rect.fill.b() == 0
+                    && rect.fill.a() > 0 && rect.fill.a() < 255 =>
+                    Some((rect.rect, shape.clip_rect, rect.fill.a())),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let (phase, animating) = gear_open_extent(1.11, 1.0, false);
+        assert!(animating && phase > 0.0 && phase < 1.0);
+        assert_eq!(render(phase), vec![(band, band, (212.0 * phase).round() as u8)]);
+        assert_eq!(render(gear_open_extent(1.0, 1.0, false).0), vec![]);
+        assert_eq!(render(gear_open_extent(1.0, 1.0, true).0), vec![(band, band, 212)]);
+        assert_eq!(render(f32::NAN), vec![]);
+        assert!(!band.intersect(body).is_positive());
+    }
+
+
     use super::*;
 
     #[test]

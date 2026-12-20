@@ -446,6 +446,7 @@ enum HomeCaptionStyle {
     Legacy,
     Odin,
     OdinFeatured(Rect),
+    OdinPortrait(Rect),
 }
 
 #[derive(Clone, Copy)]
@@ -819,8 +820,12 @@ fn draw_inner(
                     .clamp(0.0, 1.0)
             };
             if label_t > 0.01 {
-                let caption = if odin_featured && !show_heading && ui.is_enabled() {
-                    HomeCaptionStyle::OdinFeatured(shown)
+                let caption = if ambient_tone == HomeAmbientTone::OdinResting {
+                    if odin_featured {
+                        HomeCaptionStyle::OdinFeatured(shown)
+                    } else {
+                        HomeCaptionStyle::OdinPortrait(shown)
+                    }
                 } else if input.odin_recents {
                     HomeCaptionStyle::Odin
                 } else {
@@ -1724,9 +1729,30 @@ fn featured_caption_gutter(
     (width > 1.0).then_some((writable, x, width))
 }
 
+
+fn portrait_caption_gutter(
+    band: Rect,
+    clip: Rect,
+    card_rect: Rect,
+    shown: Rect,
+    s: f32,
+) -> Option<(Rect, f32, f32)> {
+    if !primitives::rect_is_finite(shown) || !clip.contains_rect(shown) || shown.width() >= shown.height() {
+        return None;
+    }
+    let writable = band.intersect(clip);
+    if !primitives::rect_is_finite(writable) {
+        return None;
+    }
+    let x = (shown.left() + 3.0 * s).max(writable.left());
+    let width = card_rect.width().max(240.0 * s).min(writable.right() - x);
+    // Leave the previous readable anchor for a cropped/tight trailing tile.
+    (width >= 96.0 * s).then_some((writable, x, width))
+}
+
 /// Paint the focused game's title and real status underneath its artwork.
-/// The band always limits the height; only the fully visible Odin feature
-/// uses additional horizontal room in the existing Home gutter.
+/// The band always limits the height. A fully visible resting Odin card
+/// may anchor to its painted edge within the existing Home gutter.
 fn paint_focused_carousel_label(
     p: &Painter,
     label_band_rect: Rect,
@@ -1745,8 +1771,13 @@ fn paint_focused_carousel_label(
             featured_caption_gutter(label_band_rect, p.clip_rect(), card_rect, shown, s),
         _ => None,
     };
+    let portrait = match style {
+        HomeCaptionStyle::OdinPortrait(shown) =>
+            portrait_caption_gutter(label_band_rect, p.clip_rect(), card_rect, shown, s),
+        _ => None,
+    };
     let lift_y = (1.0 - alpha) * 4.0 * s;
-    let (clip, x, max_w) = featured.unwrap_or_else(|| {
+    let (clip, x, max_w) = featured.or(portrait).unwrap_or_else(|| {
         let band = label_band_rect;
         let min_label_w = 240.0 * s;
         let x = card_rect.left().clamp(band.left(), (band.right() - min_label_w).max(band.left()));
@@ -1796,10 +1827,10 @@ fn paint_focused_carousel_label(
     let meta_inset = if odin_recents { 16.0 * s } else { 0.0 };
     let meta_x = x + meta_inset;
     let meta_w = (max_w - meta_inset).max(1.0);
-    if featured.is_some() && lead_icon == icons::PLAY {
+    if (featured.is_some() || portrait.is_some()) && lead_icon == icons::PLAY {
         // A real playable/running game uses the solid compact play mark
         // on the status line. Download and soundtrack glyphs stay truthful.
-        let y = meta_y + 13.0 * s;
+        let y = meta_y + (if featured.is_some() { 13.0 } else { 9.5 }) * s;
         let x = x + 1.4 * s;
         clipped.add(egui::Shape::convex_polygon(
             vec![pos2(x,y-5.0*s), pos2(x+8.7*s,y), pos2(x,y+5.0*s)],
@@ -3642,6 +3673,115 @@ mod tests {
             let headers:Vec<_>=loader.calls.lock().unwrap().iter().filter(|u| u.starts_with(&loader.header)).cloned().collect();
             assert_eq!(headers.len(),1);
             assert_eq!(headers[0].contains("#sir-fit=contain,"),expected_contain);
+        }
+    }
+
+    #[test]
+    fn w27_focused_odin_portrait_caption_follows_visible_art_and_only_marks_real_play() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let band = Rect::from_min_max(pos2(39.0, 838.0), pos2(1881.0, 922.0));
+        let card_rect = Rect::from_min_size(pos2(1000.0, 505.0), vec2(216.0, 324.0));
+        let painted = Rect::from_min_size(pos2(993.0, 497.0), vec2(230.0, 340.0));
+        let art_title = "Portrait caption";
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let card = &mut model.carousel[1];
+        card.title = art_title.into();
+        card.status_label = "Actual play status".into();
+        card.friends_playing = 0;
+        for (running, installed, soundtrack, crop, ref_style, expected_icon, triangle) in [
+            (false, true, false, false, true, icons::PLAY, true),
+            (true, false, false, false, true, icons::PLAY, true),
+            (false, false, false, false, true, icons::DOWNLOAD, false),
+            (false, true, true, false, true, icons::SPEAKER_HIGH, false),
+            (false, true, false, true, true, icons::PLAY, false),
+            (false, true, false, false, false, icons::PLAY, false),
+        ] {
+            card.running = running;
+            card.installed = installed;
+            card.soundtrack = soundtrack;
+            let shown = if crop { painted.translate(vec2(804.0, 0.0)) } else { painted };
+            let actual = if crop { card_rect.translate(vec2(804.0, 0.0)) } else { card_rect };
+            let style = if ref_style { HomeCaptionStyle::OdinPortrait(shown) } else { HomeCaptionStyle::Odin };
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| paint_focused_carousel_label(ui.painter(), band, actual, card, 1.0, 1.5, style),
+            );
+            out.textures_delta.clear();
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let title = shapes.iter().find_map(|s| match s {
+                Shape::Text(t) if t.galley.job.text == art_title => Some(t),
+                _ => None,
+            }).unwrap();
+            if ref_style && !crop {
+                assert!((title.pos.x - (painted.left() + 4.5)).abs() < 0.6, "{title:?}");
+            } else if !crop {
+                assert!((title.pos.x - card_rect.left()).abs() < 0.6);
+            } else {
+                assert!((title.pos.x - (band.right() - 360.0)).abs() < 0.6);
+            }
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Text(t) if
+                t.galley.job.text == card.status_label)));
+            let paths: Vec<_> = shapes.iter().filter_map(|s| match s {
+                Shape::Path(p) if p.fill == SpPalette::PLAY_GREEN && p.points.len() == 3 => Some(p),
+                _ => None,
+            }).collect();
+            assert_eq!(paths.len(), usize::from(triangle));
+            if let Some(path) = paths.first() {
+                let center_y = band.top() + (30.0 + 9.5) * 1.5;
+                assert_eq!(path.points[0].y, center_y - 7.5);
+                assert_eq!(path.points[1].y, center_y);
+                assert_eq!(path.points[2].y, center_y + 7.5);
+                assert!(path.points.iter().all(|p| band.contains(*p)));
+            }
+            let existing = shapes.iter().any(|s| matches!(s, Shape::Text(t) if
+                t.galley.job.text == expected_icon));
+            assert_eq!(existing, !triangle);
+        }
+    }
+
+    #[test]
+    fn w27_real_home_uses_portrait_status_only_on_resting_odin_and_keeps_a_launch_target() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let card = &mut model.carousel[1];
+        card.installed = true;
+        card.running = false;
+        card.soundtrack = false;
+        let target = card.focus_id;
+        let app = card.app_id;
+        for (odin, scroll, expected) in [(true, 0.0, true), (true, 36.0, false), (false, 0.0, false)] {
+            let mut bp = BigPicture::default();
+            let ctx = egui::Context::default();
+            let mut action = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.current = Some(target);
+                    bp.focus.begin(ui, None, true);
+                    (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                        view, top: view.top() - scroll, scale: 1.5, now: 1.0,
+                        lb: false, rb: false, start: false, glyph_family: GlyphFamily::Xbox,
+                        reduced_motion: true, odin_recents: odin,
+                    }, &model);
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(action, Some(HomeAction::OpenGame(app)));
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let count = shapes.iter().filter(|s| matches!(s, Shape::Path(p) if
+                p.fill == SpPalette::PLAY_GREEN && p.points.len() == 3)).count();
+            assert_eq!(count, usize::from(expected), "odin={odin} scroll={scroll}");
+            let layout = if odin {
+                compute_home_carousel_layout_with_gap(
+                    view, view.top() - scroll, model.carousel.len(), 0.0, 1.5, ODIN_RECENTS_CARD_GAP,
+                )
+            } else {
+                compute_home_carousel_layout(view, view.top() - scroll, model.carousel.len(), 0.0, 1.5)
+            };
+            assert_eq!(bp.focus.focused().unwrap().0, layout.cards[1].rect);
         }
     }
 

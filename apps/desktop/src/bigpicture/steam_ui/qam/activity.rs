@@ -135,7 +135,6 @@ enum PreviewKind {
 }
 
 struct Preview<'a> {
-    kind: PreviewKind,
     title: &'a str,
     meta: &'a str,
     status_color: Color32,
@@ -152,6 +151,10 @@ struct Rows<'a> {
     scale: f32,
     active: bool,
     place: Place,
+}
+
+fn wide_notice_timeline(span: Rangef, scale: f32) -> bool {
+    span.span() >= (320.0 * scale).max(320.0)
 }
 
 impl Rows<'_> {
@@ -215,21 +218,31 @@ impl Rows<'_> {
     fn preview(
         &mut self,
         id: Id,
-        height: f32,
+        kind: PreviewKind,
         text: Option<Preview<'_>>,
         paint_image: impl FnOnce(&Ui, Rect),
     ) -> bool {
-        let rect = self.next(height);
+        let s = self.scale;
+        let friend = kind == PreviewKind::Friend;
+        let timeline = !friend && wide_notice_timeline(self.span, s);
+        // Geometry belongs to the row, not to the preview's privacy state.
+        let mut rect = self.next(if friend { 56.0 } else if timeline { 89.0 } else { 72.0 });
+        let viewport = self.ui.clip_rect();
+        if timeline {
+            // The native timeline starts 20px after the rail, closer than
+            // Friends and ordinary fields. Never extend it into the rail.
+            let bleed = 7.0 * s;
+            rect.min.x = (rect.left() - bleed).max(viewport.left()).min(rect.left());
+            rect.max.x = (rect.right() + bleed).min(viewport.right()).max(rect.right());
+        }
         let hit = self.focus.item(self.ui, id, rect, self.clip, self.place);
-        let visible = rect.intersect(self.ui.clip_rect());
+        let visible = rect.intersect(viewport);
         if visible.is_positive() {
-            let s = self.scale;
             let p = self.ui.painter().with_clip_rect(visible);
             if hit.focused {
                 self.focus.hide_ring();
                 p.rect_filled(rect, CornerRadius::same(2), SpPalette::GREYNEUTRAL_8);
             }
-            let friend = text.as_ref().is_some_and(|text| text.kind == PreviewKind::Friend);
             if !friend {
                 p.line_segment(
                     [pos2(rect.left(), rect.bottom()), rect.right_bottom()],
@@ -243,6 +256,8 @@ impl Rows<'_> {
                 let (size, leading) = if friend {
                     ((39.0 * s).min(rect.height() - 8.0 * s).min(rect.width() * 0.28).max(1.0),
                      (2.0 * s).min(rect.width() * 0.04))
+                } else if timeline {
+                    ((55.5 * s).min(rect.height() - 10.0 * s).min(rect.width() * 0.24).max(1.0), 0.0)
                 } else {
                     ((46.0 * s).min(rect.height() - 10.0 * s).max(1.0), 11.0 * s)
                 };
@@ -261,9 +276,9 @@ impl Rows<'_> {
                     p.rect_filled(strip, 0.0, text.status_color);
                     strip.right() + 7.5 * s
                 } else {
-                    thumb.right() + 10.0 * s
+                    thumb.right() + if timeline { 19.5 * s } else { 10.0 * s }
                 };
-                let right = rect.right() - 11.0 * s;
+                let right = rect.right() - if timeline { 3.0 * s } else { 11.0 * s };
                 let label_right = if text.unread_count > 0 {
                     let count = if text.unread_count > 99 {
                         "99+".to_owned()
@@ -298,18 +313,24 @@ impl Rows<'_> {
                         text.status_color, title_w,
                     );
                 } else {
-                    paint::wrapped(
+                    let title = paint::wrapped(
                         &p,
-                        pos2(left, rect.top() + 7.0 * s),
+                        pos2(left, rect.top() + if timeline { 13.0 * s } else { 7.0 * s }),
                         text.title,
                         w::font_medium(SpTypography::FIELD_LABEL * s),
                         SpPalette::HIGH_EMPHASIS,
                         title_w,
                         2,
                     );
+                    let bottom = rect.bottom() - 7.0 * s;
+                    let age_y = if timeline {
+                        (rect.top() + 67.0 * s).max(title.bottom() + 22.0 * s).min(bottom)
+                    } else {
+                        bottom
+                    };
                     paint::line(
                         &p,
-                        pos2(left, rect.bottom() - 7.0 * s),
+                        pos2(left, age_y),
                         Align2::LEFT_BOTTOM,
                         text.meta,
                         w::font(SpTypography::ACTIVITY_META * s),
@@ -368,7 +389,10 @@ pub(crate) fn draw_notifications(
     // Let the real activity surface lead. The auxiliary commands remain
     // available from one clearly labeled control instead of claiming the
     // first visible screen of a live inbox.
-    let head = rows.next(36.0);
+    let first_summary = summaries.next();
+    // The count-only toolbar can follow the native ~45px entry without
+    // undersizing the real Settings target. Two-line summaries keep their room.
+    let head = rows.next(if first_summary.is_none() && wide_notice_timeline(span, rows.scale) { 30.0 } else { 36.0 });
     let s = rows.scale;
     let (lead, settings) = if head.width() >= (250.0 * s).max(108.0) {
         let width = (116.0 * s).min(head.width() * 0.46).max(44.0);
@@ -379,7 +403,7 @@ pub(crate) fn draw_notifications(
         (head, rows.next(36.0))
     };
     let mut action = None;
-    if let Some((key, _, label, kind)) = summaries.next() {
+    if let Some((key, _, label, kind)) = first_summary {
         record(&mut action, rows.button_at(key, &label, Some(&unread), None, lead), A::OpenSummary(kind));
     } else {
         primitives::sp_section_header(ui.painter(), lead, &unread, s);
@@ -422,9 +446,8 @@ pub(crate) fn draw_notifications(
         let masked = model.hide_chat_previews && item.is_chat;
         let hit = rows.preview(
             Id::unique(("bp-qa-notification", item.id, item.index)),
-            72.0,
+            PreviewKind::Notice,
             can_paint_previews.then_some(Preview {
-                kind: PreviewKind::Notice,
                 title: if masked {
                     t!("New chat messages")
                 } else {
@@ -502,9 +525,8 @@ pub(crate) fn draw_friends(
     for friend in &model.friends {
         let hit = rows.preview(
             Id::unique(("bp-qa-friend", friend.steam_id)),
-            56.0,
+            PreviewKind::Friend,
             Some(Preview {
-                kind: PreviewKind::Friend,
                 title: &friend.display_name,
                 meta: &friend.status_text,
                 status_color: friend.status_color,
@@ -827,6 +849,116 @@ mod tests {
                 .iter()
                 .any(|item| has_text(&item.shape, REDACTED))
         );
+    }
+
+    type W27NoticeProbe = (f32, Option<ActivityAction>, egui::FullOutput, Vec<(u64, usize, Rect)>);
+
+    fn w27_notice_probe(
+        model: &NotificationsModel,
+        span: Rangef,
+        target: Id,
+        confirm: bool,
+        preferences: bool,
+    ) -> W27NoticeProbe {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let body = Rect::from_min_max(pos2(1350.4, 216.0), pos2(1920.0, 1006.0));
+        let mut pictures = Vec::new();
+        let mut state = (0.0, None);
+        let mut focus = Focus::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.set_clip_rect(body);
+            focus.current = Some(target);
+            focus.begin(ui, None, confirm);
+            state = draw_notifications(
+                ui, &mut focus, body, span, 224.51, 1.495, true, Place::Page, model, preferences,
+                |_, id, index, rect| pictures.push((id, index, rect)),
+            );
+        });
+        out.textures_delta.clear();
+        (state.0, state.1, out, pictures)
+    }
+
+    fn w27_live_notice_fixture() -> NotificationsModel {
+        let mut m = fixture();
+        m.pending_friends = 0;
+        m.pending_gifts = 0;
+        m.confirmations = 0;
+        m.hide_chat_previews = false;
+        m.items[0].is_chat = true;
+        m.items[0].preview_text = MOCK_CHAT.into();
+        m.items[0].age_label = "17 hours ago fixture".into();
+        let mut next = m.items[0].clone();
+        next.id = 77;
+        next.index = 1;
+        next.is_chat = false;
+        next.read = true;
+        next.preview_text = "A deliberately longer second notice title to exercise the real two-line wrap without covering its time".into();
+        next.age_label = "4 days ago fixture".into();
+        m.items.push(next);
+        m
+    }
+
+    #[test]
+    fn w27_notice_timeline_matches_wide_media_pitch_without_faking_content() {
+        let m = w27_live_notice_fixture();
+        let first = Id::unique(("bp-qa-notification", 42u64, 0usize));
+        let second = Id::unique(("bp-qa-notification", 77u64, 1usize));
+        let span = Rangef::new(1380.4, 1889.6);
+        let (end, action, out, pictures) = w27_notice_probe(&m, span, second, true, false);
+        assert_eq!(action, Some(ActivityAction::OpenNotification { id: 77, index: 1 }));
+        assert_eq!(pictures.len(), 2);
+        assert_eq!((pictures[0].0, pictures[0].1, pictures[1].0, pictures[1].1), (42, 0, 77, 1));
+        let a = pictures[0].2;
+        let b = pictures[1].2;
+        assert!((82.0..=84.0).contains(&a.width()) && (82.0..=84.0).contains(&a.height()));
+        assert!((132.0..=134.0).contains(&(b.top() - a.top())));
+        assert!((1369.0..=1372.0).contains(&a.left()) && (292.0..=297.0).contains(&a.top()));
+        assert!((534.0..=538.0).contains(&end));
+        assert_eq!(w27_notice_probe(&m, span, first, true, false).1,
+            Some(ActivityAction::OpenNotification { id: 42, index: 0 }));
+        for item in &m.items {
+            let title = out.shapes.iter().find_map(|d| match &d.shape {
+                Shape::Text(t) if t.galley.text() == item.preview_text => Some(t),
+                _ => None,
+            }).expect("the actual item title stays visible");
+            let age = out.shapes.iter().find_map(|d| match &d.shape {
+                Shape::Text(t) if t.galley.text() == item.age_label => Some(t),
+                _ => None,
+            }).expect("the actual displayed age stays visible");
+            assert!((1480.0..=1485.0).contains(&title.pos.x));
+            assert!(title.pos.y + title.galley.size().y <= age.pos.y + 0.5);
+        }
+    }
+
+    #[test]
+    fn w27_notice_timeline_privacy_preserves_geometry_and_compact_fallback() {
+        let mut m = w27_live_notice_fixture();
+        let first = Id::unique(("bp-qa-notification", 42u64, 0usize));
+        let wide = Rangef::new(1380.4, 1889.6);
+        let (normal_end, _, _, actual) = w27_notice_probe(&m, wide, first, false, true);
+        let (private_end, change, frame, pictures) = w27_notice_probe(&m, wide, qa_id("hide-chat-previews"), true, true);
+        assert_eq!(change, Some(ActivityAction::ToggleHideChatPreviews));
+        assert!((private_end - normal_end).abs() < 0.02);
+        assert!(pictures.is_empty(), "no stale picture callbacks while enabling privacy");
+        assert!(!frame.shapes.iter().any(|item| has_text(&item.shape, MOCK_CHAT)));
+        assert!((82.0..=84.0).contains(&actual[0].2.width()));
+
+        m.hide_chat_previews = true;
+        let (masked_end, _, masked, media) = w27_notice_probe(&m, wide, first, false, true);
+        assert!((masked_end - normal_end).abs() < 0.02);
+        assert_eq!(media, vec![actual[1]], "only the genuine non-private attachment is returned");
+        assert!(!masked.shapes.iter().any(|item| has_text(&item.shape, MOCK_CHAT)));
+        assert!(masked.shapes.iter().any(|item| has_text(&item.shape, icons::CHATS)));
+
+        m.hide_chat_previews = false;
+        let narrow = Rangef::new(1420.0, 1738.0);
+        let (_, action, _, compact) = w27_notice_probe(&m, narrow, first, true, false);
+        assert_eq!(action, Some(ActivityAction::OpenNotification { id: 42, index: 0 }));
+        assert!((compact[0].2.width() - 46.0 * 1.495).abs() < 0.02);
+        assert!((compact[1].2.top() - compact[0].2.top() - 72.0 * 1.495).abs() < 0.02);
+        assert!((compact[0].2.left() - narrow.min - 11.0 * 1.495).abs() < 0.02);
     }
 
     #[test]
