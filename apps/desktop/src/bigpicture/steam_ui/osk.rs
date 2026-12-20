@@ -87,8 +87,18 @@ pub(crate) fn paint_host_cap(
         p.rect_stroke(rect, radius, Stroke::new((2.0 * s).max(1.5), colors.key_accent), StrokeKind::Inside);
     }
     if let Some(label) = cap.secondary_label {
-        p.text(pos2(rect.left() + 6.0 * s, rect.top() + 4.0 * s),
-            Align2::LEFT_TOP, label, w::font_medium((11.0 * s).clamp(9.0, 14.0)), secondary_ink);
+        // Only a dual-legend character key has a shifted symbol. Auxiliary
+        // captions (IME/action hints, for example) keep their own styling.
+        let shifted_symbol = matches!(cap.kind, SteamOskKeyKind::Character)
+            && cap.label.chars().count() == 1
+            && label.chars().count() == 1
+            && label != cap.label;
+        let (x, align, size) = if shifted_symbol {
+            (rect.right() - 6.0 * s, Align2::RIGHT_TOP, 14.0 * s)
+        } else {
+            (rect.left() + 6.0 * s, Align2::LEFT_TOP, (11.0 * s).clamp(9.0, 14.0))
+        };
+        p.text(pos2(x, rect.top() + 4.0 * s), align, label, w::font_medium(size), secondary_ink);
     }
     let family = family.filter(|family| *family != GlyphFamily::Keyboard);
     let mut badge_w = 0.0;
@@ -179,6 +189,62 @@ mod tests {
             egui::Shape::Text(s) => s.galley.text() == target,
             egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, target)),
             _ => false,
+        }
+    }
+
+    #[test]
+    fn w09_steam_osk_shift_legend_is_upper_right_at_14pt_and_action_hint_stays_left() {
+        fn painted_text(shape: &egui::Shape, target: &str) -> Option<(Rect, f32)> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == target => Some((
+                    Rect::from_min_size(t.pos, t.galley.size()),
+                    t.galley.job.sections.first()?.format.font_id.size,
+                )),
+                egui::Shape::Vec(children) => children.iter().find_map(|s| painted_text(s, target)),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        for family in [w::font_medium(14.0).family, w::font_semibold(20.0).family] {
+            fonts.families.insert(family, proportional.clone());
+        }
+        ctx.set_fonts(fonts);
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let colors = OskSkinColors::default();
+        for (s, focused) in [(1.0, false), (1.0, true), (1.25, false)] {
+            let key = Rect::from_min_size(pos2(100.0, 200.0), vec2(64.0 * s, 44.0 * s));
+            let action = key.translate(vec2(120.0, 0.0));
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(viewport), ..Default::default() },
+                |ui| {
+                    for (rect, cap) in [
+                        (key, SteamOskHostKey {
+                            label: "1", secondary_label: Some("!"), badge: None,
+                            kind: SteamOskKeyKind::Character,
+                        }),
+                        (action, SteamOskHostKey {
+                            label: "Go", secondary_label: Some("Hint"), badge: None,
+                            kind: SteamOskKeyKind::Modifier,
+                        }),
+                    ] {
+                        paint_host_cap(ui.painter(), rect, cap, &colors, focused, false, None, false, s);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            let painted = |name: &str| {
+                out.shapes.iter().find_map(|v| painted_text(&v.shape, name)).expect("painted legend")
+            };
+            let (main, _) = painted("1");
+            let (shift, shift_size) = painted("!");
+            let (hint, hint_size) = painted("Hint");
+            assert_eq!(shift_size, 14.0 * s);
+            assert!((shift.right() - (key.right() - 6.0 * s)).abs() <= 1.0);
+            assert!(key.contains_rect(shift) && shift.left() > main.right() && shift.top() < main.top());
+            assert_eq!(hint_size, (11.0 * s).clamp(9.0, 14.0));
+            assert!((hint.left() - (action.left() + 6.0 * s)).abs() <= 1.0 && action.contains_rect(hint));
         }
     }
 

@@ -951,13 +951,13 @@ pub(crate) fn disabled_toggle_toast(note: &str) -> String {
     }
 }
 
-/// Steam Game Mode left category rail width (`sp.css` 280px, clamped cleanly on narrow screens).
+/// PagedSettingsDialog (sp.css 91371): use the 20vw column, with a 240 logical
+/// px minimum. On very narrow/high-zoom windows, preserve the detail pane.
 pub(crate) fn steam_rail_width(total_w: f32, s: f32) -> f32 {
     let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
     let total_w = if total_w.is_finite() && total_w > 0.0 { total_w } else { 0.0 };
-    let target = steam_skin_settings::RAIL_WIDTH * s;
-    let max_w = (total_w * 0.34).max(0.0);
-    target.min(max_w)
+    // total_w is already in viewport points: only the CSS px minimum scales.
+    (total_w * 0.20).max(steam_skin_settings::MIN_RAIL_WIDTH * s).min(total_w * 0.34)
 }
 
 const SIZES: [f32; 5] = [0.85, 1.0, 1.15, 1.3, 1.5];
@@ -1475,6 +1475,12 @@ pub(crate) fn compute_row_height(label_h: f32, note_h: f32, has_note: bool, s: f
         18.0 * s + label_h + 18.0 * s
     };
     content_h.max(min_h)
+}
+
+/// The Steam Field.Classic skin uses 10 logical px of vertical padding.
+fn steam_field_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 {
+    let content = label_h + if has_note { 6.0 * s + note_h } else { 0.0 };
+    (20.0 * s + content).max(48.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
 }
 
 /// Preserve gamepad focus inside the right-hand settings pane across value,
@@ -7353,11 +7359,37 @@ fn route_listed_setting_row(
     }
 }
 
-/// Steam selectors reserve a 180px box, capping it only to fit a narrow row.
+/// Positions relative to the row's left edge. Measurement and painting must share these:
+/// a fixed 100px text floor used to paint labels over the selector in narrow content panes.
+#[derive(Clone, Copy, Debug)]
+struct SettingsDropdownColumns {
+    label_left: f32,
+    label_right: f32,
+    selector_left: f32,
+    selector_right: f32,
+}
+
+fn settings_dropdown_columns(width: f32, s: f32) -> SettingsDropdownColumns {
+    let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let inset = (24.0 * s).min(width * 0.12);
+    let selector_right = width - inset;
+    let selector_left = selector_right - (180.0 * s).min(width * 0.55);
+    SettingsDropdownColumns {
+        label_left: inset,
+        label_right: (selector_left - 12.0 * s).max(inset),
+        selector_left,
+        selector_right,
+    }
+}
+
 fn settings_dropdown_box(rect: Rect, s: f32) -> Rect {
-    let right = rect.right() - (24.0 * s).min(rect.width() * 0.12);
-    let width = (180.0 * s).min((rect.width() * 0.55).max(0.0));
-    Rect::from_center_size(pos2(right - width * 0.5, rect.center().y), vec2(width, (38.0 * s).min(rect.height())))
+    let cols = settings_dropdown_columns(rect.width(), s);
+    let h = (38.0 * s).min(rect.height());
+    Rect::from_min_max(
+        pos2(rect.left() + cols.selector_left, rect.center().y - h * 0.5),
+        pos2(rect.left() + cols.selector_right, rect.center().y + h * 0.5),
+    )
 }
 
 fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: &str, focused: bool, s: f32) {
@@ -7372,7 +7404,7 @@ fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: &str, focus
     let edge = (12.0 * s).min(rect.width() * 0.25);
     paint::line(
         &p, pos2(rect.left() + edge, rect.center().y), Align2::LEFT_CENTER,
-        value, w::font_medium(18.0 * s), ink, (rect.width() - 3.0 * edge - 14.0 * s).max(1.0),
+        value, w::font(16.0 * s), ink, (rect.width() - 3.0 * edge - 14.0 * s).max(1.0),
     );
     p.text(pos2(rect.right() - edge, rect.center().y), Align2::CENTER_CENTER, icons::CARET_DOWN, w::font(16.0 * s), ink);
 }
@@ -7739,7 +7771,7 @@ fn steam_settings_layout(view: Rect, scale: f32) -> SteamSettingsLayout {
         list,
         content_x: pane.left() + gutter,
         content_w: (pane.width() - 2.0 * gutter).max(0.0).min(steam_skin_settings::MAX_CONTENT_WIDTH * s),
-        header_top: view.top() + 16.0 * s,
+        header_top: view.top() + 24.0 * s,
     }
 }
 
@@ -7760,12 +7792,12 @@ fn paint_steam_settings_columns(p: &egui::Painter, layout: SteamSettingsLayout, 
 }
 
 fn paint_unavailable_settings_category(
-    p: &egui::Painter, rect: Rect, names: (&str, &str), s: f32,
+    p: &egui::Painter, rect: Rect, names: (&str, &str), s: f32, viewport_w: f32,
 ) {
     if !rect.is_positive() || !rect.intersects(p.clip_rect()) {
         return;
     }
-    let x = rect.left() + (42.0 * s).min(rect.width() * 0.2);
+    let (_, x, _) = steam_skin_settings::rail_label_metrics(rect, viewport_w, s, false);
     let width = (rect.right() - x - 12.0 * s).max(1.0);
     paint::line(
         p, pos2(x, rect.center().y - 7.0 * s), Align2::LEFT_CENTER,
@@ -7898,7 +7930,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     } else {
         (64.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
     };
-    let nav_gap = if steam_skin { 4.0 * s } else { 6.0 * s };
+    let nav_gap = if steam_skin { 0.0 } else { 6.0 * s };
     let nav_area = steam_layout.map_or_else(|| Rect::from_min_max(
         pos2(left - 8.0 * s, body_top - 6.0 * s),
         pos2(left + nav_w + 8.0 * s, f.view.bottom() - 6.0 * s),
@@ -7944,7 +7976,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         if let Some((a, b)) = nav_reveal {
             nsc.reveal(a, b, nav_view, 16.0 * s);
         }
-        nsc.clamp(order.len() as f32 * (nav_h + nav_gap), nav_view);
+        let tail_pad = if steam_skin { 40.0 * s } else { 0.0 };
+        nsc.clamp(order.len() as f32 * (nav_h + nav_gap) + tail_pad, nav_view);
         if opening || reduced_motion {
             nsc.pos = nsc.target;
         }
@@ -7961,7 +7994,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         let r = Rect::from_min_size(pos2(nav_left, body_top + row_y - nav_pos), vec2(nav_w, nav_h));
         let Some(i) = entry.section() else {
             if let Some(names) = entry.unavailable_names() {
-                paint_unavailable_settings_category(&np, r, names, s);
+                paint_unavailable_settings_category(&np, r, names, s, f.view.width());
             }
             continue; // truthful visual label; no navigation ID or action
         };
@@ -7992,6 +8025,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 i18n::language(),
                 on,
                 hit.focused,
+                s,
+                f.view.width(),
             );
         } else {
             let fill = if on {
@@ -8065,6 +8100,15 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let mut reveal = None;
     let mut rendered_rows: Vec<(Id, f32, f32)> = Vec::new();
     let row_top = y;
+    // CSS separates adjacent Steam fields with a hairline, not a band of empty
+    // space. AuroraDefault retains its original card spacing and type sizes.
+    let row_gap = if steam_skin { 0.0 } else { 10.0 * s };
+    let field_label_font = if steam_skin { w::font(16.0 * s) } else { w::font_semibold(22.0 * s) };
+    let field_note_font = w::font(if steam_skin { 12.0 * s } else { 17.5 * s });
+    let field_height = |label_h, note_h, has_note| {
+        if steam_skin { steam_field_height(label_h, note_h, has_note, s) }
+        else { compute_row_height(label_h, note_h, has_note, s) }
+    };
 
     bp.settings.choice_ids.clear();
     bp.settings.choice_can_step_left.clear();
@@ -8129,7 +8173,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                         ((g.size().y + 20.0 * s).max(76.0 * s), Some(g))
                     };
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                    y += h + 10.0 * s;
+                    y += h + row_gap;
                     let bounds = (id, r.top() - row_top, r.bottom() - row_top);
                     let row_idx = rendered_rows.len();
                     rendered_rows.push(bounds);
@@ -8173,7 +8217,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                             &q,
                             &label,
                             w::font_semibold(16.0 * s),
-                            steam_skin_settings::COLOR_SETTING_LABEL,
+                            steam_skin_settings::COLOR_INFO_LABEL,
                             inner_w,
                             2,
                         );
@@ -8181,7 +8225,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                             &q,
                             &value,
                             val_font,
-                            steam_skin_settings::COLOR_SETTING_VALUE,
+                            steam_skin_settings::COLOR_INFO_VALUE,
                             inner_w,
                             3,
                         );
@@ -8189,25 +8233,25 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                         let val_h = val_g.size().y;
                         let h = steam_wrapped_info_row_height(label_h, val_h, s);
                         let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                        y += h + 10.0 * s;
+                        y += h + row_gap;
                         steam_skin_settings::paint_settings_flat_row(&q, r, false);
                         let gap = 6.0 * s;
                         let top_y = r.center().y - (label_h + gap + val_h) * 0.5;
                         q.galley(
                             pos2(r.left() + pad_x, top_y),
                             label_g,
-                            steam_skin_settings::COLOR_SETTING_LABEL,
+                            steam_skin_settings::COLOR_INFO_LABEL,
                         );
                         q.galley(
                             pos2(r.left() + pad_x, top_y + label_h + gap),
                             val_g,
-                            steam_skin_settings::COLOR_SETTING_VALUE,
+                            steam_skin_settings::COLOR_INFO_VALUE,
                         );
                     } else {
                         let h = (steam_skin_settings::STANDARD_ROW_HEIGHT * s)
                             .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
                         let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                        y += h + 10.0 * s;
+                        y += h + row_gap;
                         steam_skin_settings::paint_settings_value_row(&q, r, &label, None, &value, false);
                     }
                     continue;
@@ -8218,7 +8262,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let val_g = layout_wrapped(&q, &value, w::font_medium(21.0 * s), info_val_col, (width * 0.42 - 24.0 * s).max(60.0), 3);
                 let h = (label_g.size().y.max(val_g.size().y) + 32.0 * s).max(76.0 * s);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                y += h + 10.0 * s;
+                y += h + row_gap;
                 q.rect_filled(r, info_rad, info_bg);
                 q.galley(pos2(r.left() + 24.0 * s, r.center().y - label_g.size().y * 0.5), label_g, info_label_col);
                 let vr = Align2::RIGHT_CENTER.anchor_size(pos2(r.right() - 24.0 * s, r.center().y), val_g.size());
@@ -8227,7 +8271,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             Row::StorageBar { label, detail, segments } => {
                 let h = (110.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                y += h + 10.0 * s;
+                y += h + row_gap;
                 let (lbl_col, dim_col) = if steam_skin {
                     steam_skin_settings::paint_settings_flat_row(&q, r, false);
                     (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
@@ -8264,7 +8308,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             Row::ColorPreview { params, hdr_bypass } => {
                 let h = (76.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                y += h + 10.0 * s;
+                y += h + row_gap;
                 if steam_skin {
                     steam_skin_settings::paint_settings_flat_row(&q, r, false);
                 } else {
@@ -8284,15 +8328,18 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     (if enabled { f.t.text } else { f.t.text_faint }, f.t.text_dim)
                 };
                 let room = (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0);
-                let label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
-                let note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), note_col, room, 3));
-                let h = compute_row_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some(), s);
+                let label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
+                let note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
+                let h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                y += h + 10.0 * s;
+                y += h + row_gap;
                 let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
                 let text_x = shown.left() + 24.0 * s;
                 let right = shown.right() - 24.0 * s;
-                let track = Rect::from_center_size(pos2(right - 34.0 * s, shown.center().y), vec2(68.0 * s, 36.0 * s));
+                let (track_w, track_h) = if steam_skin { (38.0, 22.0) } else { (68.0, 36.0) };
+                let track = Rect::from_center_size(
+                    pos2(right - track_w * s * 0.5, shown.center().y), vec2(track_w * s, track_h * s),
+                );
                 if steam_skin {
                     let switch_secs = if reduced_motion { 0.0 } else { SpMotion::TOGGLE_SECS };
                     let anim_t = child
@@ -8355,17 +8402,18 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
                 let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
                 let dropdown = skin_row || position_row || theme_row || listed_row;
-                let controls_w = if dropdown {
-                    (180.0 * s).min(width * 0.55) + 12.0 * s
+                let dropdown_columns = dropdown.then(|| settings_dropdown_columns(width, s));
+                let room = if let Some(cols) = dropdown_columns {
+                    cols.label_right - cols.label_left
                 } else {
-                    10.0 * s + 18.0 * s + val_w + 18.0 * s + 18.0 * s + slider_reserve
+                    let controls_w = 10.0 * s + 18.0 * s + val_w + 18.0 * s + 18.0 * s + slider_reserve;
+                    (width - 48.0 * s - controls_w).max(100.0 * s)
                 };
-                let room = (width - 48.0 * s - controls_w).max(100.0 * s);
-                let mut label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
-                let mut note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), note_col, room, 3));
-                let h = compute_row_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some(), s);
+                let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
+                let mut note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
+                let h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                y += h + 10.0 * s;
+                y += h + row_gap;
                 let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
                 if steam_skin && hit.focused != predicted_focus {
                     let (lc, nc, vc, fc) = choice_colors(hit.focused);
@@ -8374,20 +8422,29 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     val_col = vc;
                     faint_col = fc;
                     val_g = layout_wrapped(&q, &value, w::font_medium(22.0 * s), val_col, val_max, 1);
-                    label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
-                    note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), note_col, room, 3));
+                    label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
+                    note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
                 }
                 let text_x = shown.left() + 24.0 * s;
                 let right = shown.right() - 24.0 * s;
 
-                if dropdown {
+                if let Some(cols) = dropdown_columns {
                     paint_settings_dropdown_box(&q, settings_dropdown_box(shown, s), &value, hit.focused, s);
-                    let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
-                    let label_y = shown.center().y - total_h * 0.5;
-                    let label_h = label_g.size().y;
-                    q.galley(pos2(text_x, label_y), label_g, label_col);
-                    if let Some(note) = note_g {
-                        q.galley(pos2(text_x, label_y + label_h + 6.0 * s), note, note_col);
+                    let x = shown.left() + cols.label_left;
+                    let label_rect = Rect::from_min_max(
+                        pos2(x, shown.top()),
+                        pos2(shown.left() + cols.label_right, shown.bottom()),
+                    );
+                    if label_rect.is_positive() {
+                        // Even a single ellipsis/glyph may exceed an extremely narrow wrap budget.
+                        let lp = q.with_clip_rect(label_rect.intersect(q.clip_rect()));
+                        let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
+                        let label_y = shown.center().y - total_h * 0.5;
+                        let label_h = label_g.size().y;
+                        lp.galley(pos2(x, label_y), label_g, label_col);
+                        if let Some(note) = note_g {
+                            lp.galley(pos2(x, label_y + label_h + 6.0 * s), note, note_col);
+                        }
                     }
                     let visible = r.intersect(row_clip).is_positive();
                     if listed_row {
@@ -8465,10 +8522,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     f.t.text
                 };
                 let room = (width - 48.0 * s - 48.0 * s - if checked { 42.0 * s } else { 12.0 * s }).max(80.0);
-                let label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), c, room, 2);
-                let h = compute_row_height(label_g.size().y, 0.0, false, s);
+                let label_g = layout_wrapped(&q, &label, field_label_font.clone(), c, room, 2);
+                let h = field_height(label_g.size().y, 0.0, false);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                y += h + 10.0 * s;
+                y += h + row_gap;
                 let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
                 let text_x = shown.left() + 24.0 * s;
                 let right = shown.right() - 24.0 * s;
@@ -8495,7 +8552,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     if skin_overlay || settings_dropdown_open(bp) {
         return f.view.height();
     }
-    let height = y - row_top;
+    let height = y - row_top + if steam_skin { 60.0 * s } else { 0.0 };
     let view = area.height() - 8.0 * s;
     let wheel = if ui.rect_contains_pointer(area) {
         ui.input(|i| i.smooth_scroll_delta.y)
@@ -8608,13 +8665,15 @@ mod tests {
 
 
     #[test]
+    // Historical CI selector refers to the old fixed split. Keep running it;
+    // the measured contract is 20vw (256 at 1280), not a frozen 280px.
     fn steam_settings_title_is_rail_local_and_actual_split_is_280() {
         let view = Rect::from_min_size(pos2(30.0, 40.0), vec2(1280.0, 640.0));
         let layout = steam_settings_layout(view, 1.0);
-        assert_eq!(layout.rail.width(), 280.0);
+        assert_eq!(layout.rail.width(), 256.0);
         assert_eq!(layout.rail.right(), layout.pane.left());
         assert_eq!(layout.list.top(), view.top() + 40.0);
-        assert_eq!(layout.header_top, view.top() + 16.0);
+        assert_eq!(layout.header_top, view.top() + 24.0);
         assert!(layout.content_x > layout.rail.right());
         let narrow = steam_settings_layout(Rect::from_min_size(view.min, vec2(600.0, 500.0)), 1.5);
         assert!(narrow.rail.width() <= 600.0 * 0.34 && narrow.content_w > 0.0);
@@ -8625,7 +8684,7 @@ mod tests {
             |ui| {
                 paint_steam_settings_columns(ui.painter(), layout, "Test Settings", 1.0);
                 let row = Rect::from_min_size(layout.list.min, vec2(layout.rail.width(), 52.0));
-                paint_unavailable_settings_category(ui.painter(), row, ("Cloud", "云"), 1.0);
+                paint_unavailable_settings_category(ui.painter(), row, ("Cloud", "云"), 1.0, view.width());
             },
         );
         out.textures_delta.clear();
@@ -8640,6 +8699,60 @@ mod tests {
         assert!(out.shapes.iter().any(|shape| matches!(
             &shape.shape, egui::Shape::Text(text) if text.galley.job.text == marker && layout.list.contains(text.pos)
         )));
+    }
+
+    #[test]
+    fn w06_steam_field_density_preserves_wrapped_notes_and_aurora_default_size() {
+        assert_eq!(steam_field_height(20.0, 0.0, false, 1.0), 48.0);
+        assert_eq!(steam_field_height(40.0, 48.0, true, 1.0), 114.0);
+        assert_eq!(steam_field_height(30.0, 36.0, true, 1.5), 105.0);
+        assert!(steam_field_height(12.0, 0.0, false, 0.65) >= 44.0);
+        assert_eq!(compute_row_height(20.0, 0.0, false, 1.0), 76.0);
+        assert_eq!(compute_row_height(20.0, 12.0, true, 1.0), 98.0);
+    }
+
+    #[test]
+    fn w06_settings_split_gutter_and_selector_follow_logical_viewport_not_double_scale() {
+        for (logical, scale, expected_rail, gutter) in [
+            (1000.0, 1.0, 240.0, 28.0), (1280.0, 1.0, 256.0, 35.84),
+            (1280.0, 1.5, 256.0, 35.84), (1600.0, 1.0, 320.0, 64.0),
+        ] {
+            let view = Rect::from_min_size(pos2(13.0, 40.0), vec2(logical * scale, 720.0 * scale));
+            let layout = steam_settings_layout(view, scale);
+            assert!((layout.rail.width() / scale - expected_rail).abs() < 0.001);
+            assert_eq!(layout.rail.right(), layout.pane.left());
+            assert!(((layout.content_x - layout.pane.left()) / scale - gutter).abs() < 0.001);
+            assert!(layout.content_w <= 1100.0 * scale);
+            let row = Rect::from_min_size(pos2(layout.content_x, layout.list.top()),
+                vec2(layout.content_w, 52.0 * scale));
+            let selector = settings_dropdown_box(row, scale);
+            assert!((selector.width() / scale - 180.0).abs() < 0.001);
+            assert!(row.contains(selector.min) && row.contains(selector.max));
+        }
+        assert_eq!(steam_rail_width(f32::NAN, 1.0), 0.0);
+        assert_eq!(steam_rail_width(1280.0, f32::NAN), 256.0);
+    }
+
+    #[test]
+    fn w08_dropdown_label_never_crosses_selector_at_narrow_width_or_zoom() {
+        for scale in [0.65, 1.0, 1.5, 2.0] {
+            for logical_width in [0.0, 16.0, 120.0, 200.0, 240.0, 320.0, 720.0] {
+                let width = logical_width * scale;
+                let c = settings_dropdown_columns(width, scale);
+                assert!(0.0 <= c.label_left && c.label_left <= c.label_right);
+                assert!(c.label_right <= c.selector_left && c.selector_left <= c.selector_right);
+                assert!(c.selector_right <= width);
+                if logical_width >= 120.0 {
+                    assert!(c.selector_left - c.label_right >= 12.0 * scale - 0.001);
+                }
+                let target = (180.0 * scale).min(width * 0.55);
+                assert!((c.selector_right - c.selector_left - target).abs() < 0.001);
+            }
+        }
+        // 240px: the old fixed 100px text minimum painted through the selector at x=84.
+        let c = settings_dropdown_columns(240.0, 1.0);
+        assert_eq!((c.label_left, c.label_right, c.selector_left), (24.0, 72.0, 84.0));
+        assert_eq!(settings_dropdown_columns(f32::NAN, 1.0).selector_right, 0.0);
     }
 
     #[test]
@@ -10661,8 +10774,9 @@ mod tests {
 
     #[test]
     fn steam_rail_width_uses_280px_and_clamps_on_narrow_viewports() {
-        assert_eq!(steam_rail_width(1280.0, 1.0), 280.0);
-        assert_eq!(steam_rail_width(1920.0, 1.0), 280.0);
+        // Keep the pre-W06 CI selector, not its obsolete fixed-width assumption.
+        assert_eq!(steam_rail_width(1280.0, 1.0), 256.0);
+        assert_eq!(steam_rail_width(1920.0, 1.0), 384.0);
         assert!(steam_rail_width(600.0, 1.0) <= 600.0 * 0.34 + 1e-3);
     }
 

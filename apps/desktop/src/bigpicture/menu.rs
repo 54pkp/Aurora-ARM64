@@ -253,12 +253,23 @@ impl RunningWindowMenu {
     }
 }
 
+// Steam Power lists host actions directly; AuroraDefault uses a System power
+// entry. Keep the Steam status page's opener separate from the current row:
+// the status page can temporarily offer only Back while a request is pending.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SteamPowerOrigin {
+    #[default]
+    None,
+    InlineConfirmation,
+    Status(PowerAction),
+}
+
 pub struct Menu {
     pad_target: Option<Id>,
     key_down: Option<(egui::Key, f64)>,
     key_requested: bool,
     reviewed: Option<Review>,
-    steam_system_from_power: bool,
+    steam_power_origin: SteamPowerOrigin,
     cancelled: bool,
     parent_focus: Option<Id>,
     navigated: bool,
@@ -299,7 +310,7 @@ impl Menu {
             key_down: None,
             key_requested: false,
             reviewed: None,
-            steam_system_from_power: false,
+            steam_power_origin: SteamPowerOrigin::None,
             cancelled: false,
             parent_focus: None,
             navigated: false,
@@ -338,7 +349,11 @@ impl Menu {
         self.key_down = None;
         self.key_requested = false;
         self.reviewed = None;
-        self.steam_system_from_power = false;
+        if !matches!(self.steam_power_origin, SteamPowerOrigin::Status(_))
+            || !matches!(view, View::SystemPower | View::ConfirmSystem(_))
+        {
+            self.steam_power_origin = SteamPowerOrigin::None;
+        }
         self.stop_from_running_menu = matches!(
             (self.view, view), (View::RunningGame(a), View::ConfirmStop(b)) if a == b
         );
@@ -356,7 +371,29 @@ impl Menu {
     fn open_action_view(&mut self, view: View, steam_skin: bool) {
         let from_power = steam_skin && self.view == View::Power && matches!(view, View::ConfirmSystem(_));
         self.set_view(view);
-        self.steam_system_from_power = from_power;
+        if from_power {
+            self.steam_power_origin = SteamPowerOrigin::InlineConfirmation;
+        }
+    }
+
+    /// A reviewed activation enters the existing status page, even if the
+    /// queue refuses because the capability or request generation has expired.
+    /// Refresh capability information in that case, never retry the action.
+    fn submit_system_request(
+        &mut self,
+        action: PowerAction,
+        enqueue: impl FnOnce(PowerAction) -> bool,
+        refresh: impl FnOnce(),
+    ) {
+        let from_inline = self.steam_power_origin == SteamPowerOrigin::InlineConfirmation;
+        if !enqueue(action) {
+            refresh();
+        }
+        self.set_view(View::SystemPower);
+        if from_inline {
+            self.steam_power_origin = SteamPowerOrigin::Status(action);
+        }
+        self.focus.current = Some(power_row_id(action));
     }
 
     /// Reduce the current view to its parent and the row that opened it.
@@ -369,10 +406,21 @@ impl Menu {
                 (View::RunningGame(id), Some(menu_id("stop")))
             }
             View::ConfirmSystem(action) => {
-                let parent = if self.steam_system_from_power { View::Power } else { default_parent };
+                let parent = if self.steam_power_origin == SteamPowerOrigin::InlineConfirmation {
+                    View::Power
+                } else {
+                    default_parent
+                };
                 (parent, Some(power_row_id(action)))
             }
-            View::SystemPower => (default_parent, Some(menu_id("system"))),
+            View::SystemPower => {
+                let row = match self.steam_power_origin {
+                    SteamPowerOrigin::Status(action) => power_row_id(action),
+                    // The AuroraDefault parent has a System power entry.
+                    _ => menu_id("system"),
+                };
+                (default_parent, Some(row))
+            }
             _ => (default_parent, None),
         };
         self.set_view(parent);
@@ -542,6 +590,16 @@ impl Menu {
     }
 
     pub fn input(&mut self, presses: &[(Press, bool)], now: f64) -> Outcome {
+        self.input_with_guide_exit(presses, now, true)
+    }
+
+    pub(super) fn input_steam_launcher(&mut self, presses: &[(Press, bool)], now: f64) {
+        // STEAM is Back on this launcher drawer. Steam+X is a different
+        // event (ToggleOsk) and this menu owns no text target.
+        let _ = self.input_with_guide_exit(presses, now, false);
+    }
+
+    fn input_with_guide_exit(&mut self, presses: &[(Press, bool)], now: f64, guide_exit: bool) -> Outcome {
         if self.closing.is_some() {
             return Outcome::None;
         }
@@ -562,7 +620,7 @@ impl Menu {
                     super::nav_sound::play(super::nav_sound::Cue::Confirm, self.nav_sounds);
                 }
                 Press::Scroll(delta) => self.stick += f32::from(*delta),
-                Press::Guide if self.view == View::Main && !self.cancelled
+                Press::Guide if guide_exit && self.view == View::Main && !self.cancelled
                     && !presses.iter().any(|(key, _)| matches!(key, Press::B | Press::Start)) => {
                     super::nav_sound::play(super::nav_sound::Cue::Back, self.nav_sounds);
                     return Outcome::LeaveBigPicture;
@@ -616,6 +674,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     // Don't leave a Steam-only view (or its parent pointer) on AuroraDefault.
     if !steam_skin {
         menu.stop_from_running_menu = false;
+        menu.steam_power_origin = SteamPowerOrigin::None;
     }
     if matches!(menu.view, View::RunningGame(id) if !steam_skin || f.app.state.playing != Some(id)) {
         menu.set_view(View::Main);
@@ -799,17 +858,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             ui.ctx().request_repaint();
         }
         Some(MenuAction::System(action)) => {
-            if !bp.power.perform(action) {
-                // The snapshot changed between review and dispatch, or a
-                // request is already in flight. Never execute a stale confirm;
-                // refresh the page instead.
-                bp.power.probe();
-            }
-            // Keep focus on the action row while the request is pending and
-            // after its result arrives; backing out to Power restores the
-            // System power entry.
-            menu.set_view(View::SystemPower);
-            menu.focus.current = Some(power_row_id(action));
+            menu.submit_system_request(action, |kind| bp.power.perform(kind), || bp.power.probe());
             ui.ctx().request_repaint();
         }
         Some(MenuAction::Tab(tab)) => {
@@ -1613,6 +1662,43 @@ fn map_main_menu_target(
     }
 }
 
+fn steam_power_model(
+    in_game: bool,
+    power: &PowerStatus,
+    show_exit_big_picture: bool,
+) -> steam_ui::modals::PowerModalModel {
+    // Reuse the confirmation capability gate: no in-flight, unavailable,
+    // or indeterminate request can become a focusable host action.
+    let host_available = |action| power.confirm_availability(action).is_some_and(Availability::is_available);
+    let mut notes = Vec::new();
+    if in_game {
+        notes.push(
+            t!("Session and desktop controls are available from the launcher after the game closes.")
+                .to_owned(),
+        );
+    } else if power.indeterminate.is_some() {
+        notes.push(t!(
+            "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
+        ).to_owned());
+    } else if power.in_flight.is_some() {
+        notes.push(
+            t!("The request may still be sent and complete even if you leave this page; do not send it again.")
+                .to_owned(),
+        );
+    } else if power.supported && (power.loading || power.capabilities.is_none()) {
+        notes.push(t!("Checking what system power actions are available…").to_owned());
+    }
+    steam_ui::modals::PowerModalModel {
+        in_game,
+        power_supported: power.supported,
+        sleep_available: host_available(PowerAction::Sleep),
+        shutdown_available: host_available(PowerAction::ShutDown),
+        restart_available: host_available(PowerAction::Restart),
+        show_exit_big_picture,
+        status_notes: notes,
+    }
+}
+
 /// SteamGameMode modal wiring (M4-W6): painting lives in
 /// `steam_ui::modals`; this caller keeps the safety state machine
 /// (`Review`/`ready`, `capture_pad`, `gate_desktop_switch`, PowerMonitor)
@@ -1633,7 +1719,7 @@ fn show_steam_modal(
     power: &PowerStatus,
 ) -> Option<MenuAction> {
     use steam_ui::modals::{
-        PowerModalItemAction, PowerModalModel, SpConfirmModalSpec, SystemPowerModalModel,
+        PowerModalItemAction, SpConfirmModalSpec, SystemPowerModalModel,
     };
 
     let (s, now) = (f.s, f.now);
@@ -1648,53 +1734,13 @@ fn show_steam_modal(
     };
     let stick_delta = std::mem::take(&mut menu.stick) * 44.0 * s - wheel;
 
-    // Host actions are only offered inline when the PowerMonitor snapshot
-    // is settled: never while loading, in flight, or indeterminate (a sent
-    // request whose outcome is unknown must not be repeatable).
-    let host_available = |action: PowerAction| {
-        power.supported
-            && !power.loading
-            && power.in_flight.is_none()
-            && power.indeterminate.is_none()
-            && power.capabilities.as_ref().is_some_and(|caps| {
-                effective_availability(action, caps.actions[action.index()]).is_available()
-            })
-    };
-    let power_notes = |in_game: bool| {
-        let mut notes = Vec::new();
-        if in_game {
-            notes.push(
-                t!("Session and desktop controls are available from the launcher after the game closes.")
-                    .to_owned(),
-            );
-        } else if power.indeterminate.is_some() {
-            notes.push(t!(
-                "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
-            ).to_owned());
-        } else if power.in_flight.is_some() {
-            notes.push(
-                t!("The request may still be sent and complete even if you leave this page; do not send it again.")
-                    .to_owned(),
-            );
-        } else if power.supported && (power.loading || power.capabilities.is_none()) {
-            notes.push(t!("Checking what system power actions are available…").to_owned());
-        }
-        notes
-    };
-
     let (action, dismissed_outside) = match menu.view {
         View::Power => {
-            let model = PowerModalModel {
-                in_game: bp.in_game(),
-                power_supported: power.supported,
-                sleep_available: host_available(PowerAction::Sleep),
-                shutdown_available: host_available(PowerAction::ShutDown),
-                restart_available: host_available(PowerAction::Restart),
-                show_exit_big_picture: std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
-                    && !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.eq_ignore_ascii_case("gamescope"))
-                    && std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1"),
-                status_notes: power_notes(bp.in_game()),
-            };
+            let show_exit_big_picture = std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+                && !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.eq_ignore_ascii_case("gamescope"))
+                && std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1");
+            let model = steam_power_model(bp.in_game(), power, show_exit_big_picture);
+            let prior_focus = menu.focus.current;
             let (item, dismissed) = steam_ui::modals::draw_power_modal(
                 ui,
                 &mut menu.focus,
@@ -1706,6 +1752,12 @@ fn show_steam_modal(
                 active,
                 &model,
             );
+            // Focus::end falls back to the safe, existing leave row when the
+            // opener is no longer selectable. Do not steer the same A press
+            // into the fallback; repaint after the renderer has reassigned it.
+            if prior_focus != menu.focus.current {
+                ui.ctx().request_repaint();
+            }
             let action = item.and_then(|item| match item {
                 // Direct host rows still pass through the ConfirmSystem
                 // review page; nothing executes from the Power modal.
@@ -2713,7 +2765,68 @@ mod power_tests {
     }
 
     #[test]
-    fn guide_release_from_launcher_only_opens_cancel_focused_question() {
+    fn steam_launcher_menu_draws_and_returns_to_parent_only_on_b_or_guide() {
+        use steam_ui::main_menu::{MainMenuModel, MainMenuRoute};
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font_medium(18.0), w::font_semibold(21.0), w::font_bold(23.0)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), screen.bottom() - 40.0));
+        let origin = Id::unique("fixture-home-tile");
+        let model = MainMenuModel {
+            active_route: MainMenuRoute::Home,
+            running_game: None,
+            online_friends: 0,
+            active_downloads: 0,
+        };
+        let paint = |menu: &mut Menu, now| {
+            let Some((extent, _)) = drawer_position(
+                now, menu.opened, menu.closing, SpMotion::MAIN_MENU_SLIDE_SECS, false,
+            ) else {
+                return false;
+            };
+            let active = menu.closing.is_none();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert_eq!(menu.draw_steam_main(ui, drawer_screen, 1.0, extent, now, active, false, &model), None);
+            });
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty());
+            true
+        };
+        for input in [(Press::Guide, false), (Press::B, false), (Press::Guide, true), (Press::B, true)] {
+            let mut menu = Menu::new(0.0);
+            menu.nav_sounds = false;
+            menu.capture_parent_focus(Some(origin));
+            assert!(paint(&mut menu, 1.0));
+            assert_eq!(menu.back_label(), t!("Close"));
+
+            for chord_or_x in [Press::ToggleOsk, Press::X] {
+                menu.input_steam_launcher(&[(chord_or_x, false)], 1.1);
+                assert!(menu.closing.is_none());
+                assert_eq!(menu.view, View::Main);
+                assert!(paint(&mut menu, 1.2));
+            }
+
+            menu.input_steam_launcher(&[input], 2.0);
+            assert_eq!(menu.view, View::Main, "must not open exit confirmation");
+            assert_eq!(menu.closing, Some(2.0));
+            menu.input_steam_launcher(&[(Press::A, false), input], 2.03);
+            assert!(!menu.press && menu.dir.is_none());
+            assert_eq!(menu.take_navigation(false), (None, false));
+            assert!(paint(&mut menu, 2.06));
+            assert!(!paint(&mut menu, 2.5));
+            let mut focus = None;
+            menu.restore_parent_focus(&mut focus);
+            assert_eq!(focus, Some(origin));
+        }
+    }
+
+    #[test]
+    fn legacy_guide_release_still_opens_cancel_focused_question() {
         let mut menu = Menu::new(0.0);
         assert!(menu.input(&[(Press::Guide, false)], 1.0) == Outcome::LeaveBigPicture);
         menu.ask_leave();
@@ -2789,6 +2902,140 @@ mod power_tests {
             assert!(ids.insert(view.confirm_id().unwrap()), "each system action needs its own confirm id");
         }
         assert_eq!(ids.len(), POWER_ACTIONS.len());
+    }
+
+    #[test]
+    fn w07_fake_power_queue_accept_or_expire_restores_each_skins_power_origin() {
+        for steam in [true, false] {
+            for action in [PowerAction::Sleep, PowerAction::Restart, PowerAction::ShutDown] {
+                for queued in [true, false] {
+                    let mut menu = Menu::new(0.0);
+                    menu.nav_sounds = false;
+                    menu.set_view(if steam { View::Power } else { View::SystemPower });
+                    let view = View::ConfirmSystem(action);
+                    menu.open_action_view(view, steam);
+                    assert_eq!(menu.focus.current, Some(menu_id("cancel")));
+                    assert!(!menu.review(review_for(view), false));
+                    assert!(menu.review(review_for(view), false));
+                    menu.focus.current = view.confirm_id();
+                    assert!(menu.capture_pad(Press::A));
+
+                    let sent = std::cell::Cell::new(0);
+                    let probes = std::cell::Cell::new(0);
+                    menu.submit_system_request(action, |kind| {
+                        assert_eq!(kind, action);
+                        sent.set(sent.get() + 1);
+                        queued
+                    }, || probes.set(probes.get() + 1));
+
+                    assert_eq!(menu.view, View::SystemPower);
+                    assert_eq!(menu.focus.current, Some(power_row_id(action)));
+                    assert!(!menu.release_pad(Some(Duration::from_millis(20))));
+                    // In a pending/expired status render, Back may be the only
+                    // focusable row. The enclosing Power opener is not Back.
+                    menu.focus.current = Some(View::SystemPower.default_item());
+                    assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
+                    assert_eq!(menu.view, View::Power);
+                    let expected = if steam { power_row_id(action) } else { menu_id("system") };
+                    assert_eq!(menu.focus.current, Some(expected));
+                    assert!(menu.cancelled && menu.closing.is_none());
+                    assert_eq!(sent.get(), 1, "Back must not enqueue again");
+                    assert_eq!(probes.get(), if queued { 0 } else { 1 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w07_status_origin_survives_blur_and_nested_confirm_cancel() {
+        let mut menu = Menu::new(0.0);
+        menu.nav_sounds = false;
+        let opener = PowerAction::Restart;
+        let another = PowerAction::Sleep;
+        menu.set_view(View::Power);
+        menu.open_action_view(View::ConfirmSystem(opener), true);
+        menu.submit_system_request(opener, |_| true, || panic!("unexpected refresh"));
+        menu.blur();
+        assert_eq!(menu.view, View::SystemPower);
+        assert_eq!(menu.focus.current, Some(menu_id("back")));
+
+        menu.open_action_view(View::ConfirmSystem(another), true);
+        assert!(!menu.review(review_for(View::ConfirmSystem(another)), false));
+        assert!(menu.review(review_for(View::ConfirmSystem(another)), false));
+        assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
+        assert_eq!(menu.view, View::SystemPower);
+        assert_eq!(menu.focus.current, Some(power_row_id(another)));
+        assert!(menu.input(&[(Press::B, false)], 2.0) == Outcome::None);
+        assert_eq!(menu.view, View::Power);
+        assert_eq!(menu.focus.current, Some(power_row_id(opener)));
+    }
+
+    fn w07_power_back_snapshots() -> Vec<(PowerStatus, bool, bool)> {
+        use super::super::system::power::Capabilities;
+        let action = PowerAction::Restart;
+        let ready = PowerStatus {
+            supported: true,
+            capabilities: Some(Capabilities { actions: [Availability::Ready; POWER_ACTIONS.len()] }),
+            outcome: Some(PowerOutcome::Accepted(action)),
+            ..Default::default()
+        };
+        let mut blocked = ready.clone();
+        blocked.capabilities.as_mut().unwrap().actions[action.index()] = Availability::Blocked(Blocked::Inhibited);
+        blocked.outcome = Some(PowerOutcome::Failed(action, Failure::Blocked(Blocked::Inhibited)));
+        vec![
+            (ready.clone(), false, true),
+            (PowerStatus { in_flight: Some(action), outcome: None, ..ready.clone() }, false, false),
+            (PowerStatus { loading: true, outcome: None, ..ready.clone() }, false, false),
+            (PowerStatus { indeterminate: Some(action), outcome: Some(PowerOutcome::Unknown(action)), ..ready.clone() }, false, false),
+            (blocked, false, false),
+            (PowerStatus::default(), false, false),
+            (ready, true, false),
+        ]
+    }
+
+    #[test]
+    fn w07_steam_power_back_candidate_is_focusable_only_with_a_fresh_capability() {
+        let action = PowerAction::Restart;
+        for (status, in_game, can_restore) in w07_power_back_snapshots() {
+            let model = steam_power_model(in_game, &status, false);
+            let rows = steam_ui::modals::build_power_modal_rows(&model);
+            assert!(!rows.iter().any(|row| row.id == menu_id("system")));
+            assert!(rows.iter().any(|row| row.id == menu_id("leave") && row.enabled));
+            assert_eq!(rows.iter().any(|row| row.id == power_row_id(action) && row.enabled), can_restore);
+        }
+    }
+
+    #[test]
+    fn w07_steam_power_back_resolves_registered_focus_without_activating_fallback() {
+        let action = PowerAction::Restart;
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for (status, in_game, can_restore) in w07_power_back_snapshots() {
+            let mut menu = Menu::new(0.0);
+            menu.nav_sounds = false;
+            menu.set_view(View::Power);
+            menu.open_action_view(View::ConfirmSystem(action), true);
+            menu.submit_system_request(action, |_| true, || panic!("unexpected refresh"));
+            assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
+
+            let ctx = egui::Context::default();
+            let model = steam_power_model(in_game, &status, false);
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(viewport), ..Default::default() },
+                |ui| {
+                    // Even if availability disappears on an A frame, do not
+                    // deliver A to the fallback Switch to Desktop / Return.
+                    menu.focus.begin_drawer(ui, None, !can_restore, |_| false, false);
+                    let (intent, dismissed) = steam_ui::modals::draw_power_modal(
+                        ui, &mut menu.focus, &mut menu.scroll, viewport, 1.0, 1.0, 0.0, true, &model,
+                    );
+                    let expected = if can_restore { power_row_id(action) } else { menu_id("leave") };
+                    assert_eq!(menu.focus.current, Some(expected));
+                    assert!(menu.focus.exists(expected) && !menu.focus.exists(menu_id("system")));
+                    assert!(intent.is_none() && !dismissed);
+                },
+            );
+            out.textures_delta.clear();
+        }
     }
 
     #[test]

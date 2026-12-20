@@ -539,6 +539,26 @@ mod tests {
     }
 
     #[test]
+    fn w06_qam_pw_play_is_a_live_idle_row_not_a_permanent_fixture_or_game_owner() {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
+            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
+        let (mut focus, mut gate) = (Focus::default(), Gate::default());
+        let test_player = [stream("43", "pw-play", None, 100)];
+        let row = select(None, pulse(&test_player)).expect("identified idle stream").row_id();
+        assert!(draw(&ctx, &mut focus, &mut gate, None, pulse(&test_player), 0, vec![]).is_none());
+        assert!(focus.exists(row), "real published stream is not name-filtered");
+        assert!(draw(&ctx, &mut focus, &mut gate, None, pulse(&[]), 0, vec![]).is_none());
+        assert!(!focus.exists(row), "absent publication does not draw a fixture");
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), pulse(&test_player), 0, vec![]).is_none());
+        assert!(!focus.exists(row), "an unrelated stream is not the active game's volume");
+        let game = [test_player[0].clone(), stream("44", "Synthetic game", Some(42), 35)];
+        let game_row = select(Some(42), pulse(&game)).expect("identified game").row_id();
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), pulse(&game), 0, vec![]).is_none());
+        assert!(focus.exists(game_row) && !focus.exists(row));
+    }
+
+    #[test]
     fn qam_per_app_volume_old_level_sends_game_pad_or_release_to_the_other_stream() {
         let playing = [stream("41", "Synthetic game", Some(42), 26)];
         let replacement = [stream("88", "Synthetic chat", None, 47)];

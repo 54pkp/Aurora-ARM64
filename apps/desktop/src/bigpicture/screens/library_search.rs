@@ -62,6 +62,7 @@ impl LibrarySortMode {
         Self::ReviewScore,
     ];
 
+    #[cfg(test)]
     pub(crate) fn next(self) -> Self {
         let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
         Self::ALL[(idx + 1) % Self::ALL.len()]

@@ -10,13 +10,13 @@
 //!   `RemotePlay` (read-only notice, zero dead streaming buttons), `Collections`
 //!   (2×2 collage grid, zero VDF mutation), `NonSteam`, `Soundtracks`.
 //! - **ZERO Aurora 3-button toolbar pills** (`[A-Z]`, `[Search games]`, `[Filter & Sort]`)
-//!   above the grid — only the ultra-thin `.AppGridFilterHeader` hairline separator
+//!   above the grid — a non-default sort or active filters retain the thin separator
 //!   (`1px` `FILTER_LINE` rules + centered `12px bold uppercase` status) plus an inline
 //!   SteamOS search bar strictly while `search_open || !search_query.is_empty()`.
 //! - Gamepad shortcuts: `LB`/`RB` step visible tabs, `X` toggles the `348px` right
 //!   Slide-Over Filter & Sort Drawer (`LibraryFilterDrawerState` / `draw_filter_drawer`),
-//!   `Y` opens inline Search + OSK, `☰` (`f.start`) cycles `LibrarySortMode`.
-//! - Two-pass `2:3` vertical cover grid (`5–6` cols @ `1280px` logical width, `2px` radius,
+//!   `Y` opens inline Search + OSK; the host sends `☰` to the separate Sort By dialog.
+//! - Two-pass `2:3` vertical cover grid (5 cols at the Valve reference width of 1280, 2px radius,
 //!   `1.04x` focus zoom + 4-stage `.FocusRing` + sheen + minimal `16px` pure-vector
 //!   bottom-right badges). No text over painted cover art; an empty poster shows its title.
 
@@ -42,8 +42,12 @@ use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 use super::chrome;
 use super::primitives::{self, SpButtonKind, SpCapsuleStyle, SpTabItem};
 
-const TARGET_CARD_WIDTH_PX: f32 = 188.0;
-const GRID_GAP_PX: f32 = 14.0;
+// Reference: the 1280x800 Valve software-library (EN/ZH) and verified-library images.
+// These are the portrait gallery's edges, NOT the tabs' page gutter or the shortcut action grid.
+const LIBRARY_REFERENCE_WIDTH: f32 = 1280.0;
+const GALLERY_GUTTER: f32 = 48.0;
+const GALLERY_COLUMN_GAP: f32 = 47.0;
+const GALLERY_ROW_GAP_PER_CARD_WIDTH: f32 = 63.0 / 200.0;
 const FILTER_HEADER_HEIGHT_PX: f32 = 28.0;
 const INLINE_SEARCH_HEIGHT_PX: f32 = 48.0;
 const MAX_VISIBLE_DRAWER_TAGS: usize = 12;
@@ -262,7 +266,6 @@ pub(crate) enum LibraryAction {
     OpenSearch,
     CloseSearch,
     UpdateSearchQuery(String),
-    CycleSort,
     SetSort(LibrarySortMode),
     ToggleDeckFilter(DeckFilter),
     ToggleControllerFull,
@@ -271,12 +274,19 @@ pub(crate) enum LibraryAction {
     ClearFilters,
 }
 
-/// Dedicated overlay state for the `X` SteamOS Slide-Over Filter & Sort Drawer
-/// (owned by `BigPicture::library_filter_drawer`, synced with `FocusArbitratorState`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryOverlayView {
+    Filters,
+    Sort,
+}
+
+/// State for the exclusive Library overlay slot: `X` opens Filters, `☰` opens Sort.
+/// Each instance has its own focus and scroll; the library grid remains paused.
 pub(crate) struct LibraryFilterDrawerState {
     pub focus: Focus,
     pub scroll: Scroller,
     pub opened_at: f64,
+    view: LibraryOverlayView,
     dir: Option<Dir>,
     press: bool,
 }
@@ -289,16 +299,32 @@ impl LibraryFilterDrawerState {
             focus,
             scroll: Scroller::default(),
             opened_at: if now.is_finite() { now } else { 0.0 },
+            view: LibraryOverlayView::Filters,
             dir: None,
             press: false,
         }
     }
 
-    /// Handle overlay-exclusive controller/keyboard presses (`B` or `X` returns `true` to close).
+    pub(crate) fn sort_menu(now: f64) -> Self {
+        Self { view: LibraryOverlayView::Sort, focus: Focus::default(), ..Self::new(now) }
+    }
+
+    pub(crate) fn is_sort_menu(&self) -> bool {
+        self.view == LibraryOverlayView::Sort
+    }
+
+    pub(crate) fn cancels(&self, press: Press) -> bool {
+        matches!(press, Press::B)
+            || if self.is_sort_menu() { matches!(press, Press::Start) } else { matches!(press, Press::X) }
+    }
+
+    /// Handle overlay-exclusive controller/keyboard presses and report cancellation.
     pub(crate) fn handle_press(&mut self, press: Press, now: f64) -> bool {
         let _ = now;
+        if self.cancels(press) {
+            return true;
+        }
         match press {
-            Press::B | Press::X => true,
             Press::Move(dir) => {
                 self.dir = Some(dir);
                 false
@@ -322,37 +348,47 @@ pub(crate) struct LibraryGridMetrics {
     pub gutter: f32,
     pub cols: usize,
     pub gap: f32,
+    pub row_gap: f32,
     pub card_w: f32,
     pub card_h: f32,
 }
 
-/// Compute responsive SteamOS `2:3` Library cover grid geometry (`5–6` cols @ `1280px`, `12–16px` gap).
+/// Use five near-200x300 capsules at the 1280px Valve reference width. The
+/// per-axis gaps are deliberately different; a single 14px gap packed the art
+/// too tightly. Smaller screens and larger UI zoom can still reduce the count.
 pub(crate) fn compute_library_grid_metrics(viewport: Rect, scale: f32) -> LibraryGridMetrics {
     let s = primitives::sanitize_scale(scale);
-    let safe_vp = if primitives::rect_is_finite(viewport) {
-        viewport
-    } else {
-        Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))
-    };
-
-    let gutter = (safe_vp.width() * SpMetrics::PAGE_GUTTER_VW)
-        .clamp(12.0 * s, (safe_vp.width() * 0.08).max(12.0 * s));
-    let avail_w = (safe_vp.width() - 2.0 * gutter).max(64.0 * s);
-    let gap = GRID_GAP_PX * s;
-    let target_w = TARGET_CARD_WIDTH_PX * s;
-
-    let raw_cols = ((avail_w + gap) / (target_w + gap)).floor() as usize;
-    let cols = raw_cols.clamp(1, 10);
-    let total_gap = gap * (cols.saturating_sub(1) as f32);
-    let card_w = ((avail_w - total_gap) / cols as f32).max(48.0 * s);
-    let card_h = card_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT;
-
+    let width = if primitives::rect_is_finite(viewport) { viewport.width().max(1.0) }
+        else { LIBRARY_REFERENCE_WIDTH };
+    let spacing = (width / LIBRARY_REFERENCE_WIDTH).min(s);
+    let gutter = GALLERY_GUTTER * spacing;
+    let gap = GALLERY_COLUMN_GAP * spacing;
+    let available = (width - 2.0 * gutter).max(1.0);
+    // The upper size budget (not a fixed width) leaves room around the 200px
+    // reference so a one-pixel resize doesn't repack the reference five columns.
+    let max_card_w = 212.0 * s;
+    let cols = (((available + gap) / (max_card_w + gap)).ceil() as usize).clamp(1, 10);
+    let card_w = ((available - gap * (cols - 1) as f32) / cols as f32).max(1.0);
     LibraryGridMetrics {
-        gutter,
-        cols,
-        gap,
-        card_w,
-        card_h,
+        gutter, cols, gap, row_gap: card_w * GALLERY_ROW_GAP_PER_CARD_WIDTH,
+        card_w, card_h: card_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT,
+    }
+}
+
+fn library_page_gutter(width: f32, scale: f32) -> f32 {
+    (width * SpMetrics::PAGE_GUTTER_VW).clamp(12.0 * scale, (width * 0.08).max(12.0 * scale))
+}
+
+// Non-Steam cards include an action footer: keep their prior density and hit geometry.
+// The official references are ordinary game galleries, not shortcut management screens.
+fn shortcut_grid_metrics(view: Rect, s: f32) -> LibraryGridMetrics {
+    let gutter = library_page_gutter(view.width(), s);
+    let available = (view.width() - 2.0 * gutter).max(64.0 * s);
+    let gap = 14.0 * s;
+    let cols = (((available + gap) / (188.0 * s + gap)).floor() as usize).clamp(1, 10);
+    let card_w = ((available - gap * (cols - 1) as f32) / cols as f32).max(48.0 * s);
+    LibraryGridMetrics {
+        gutter, cols, gap, row_gap: gap, card_w, card_h: card_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT,
     }
 }
 
@@ -446,7 +482,6 @@ struct LibraryDrawInput<'a> {
     rb: bool,
     lt: bool,
     rt: bool,
-    start: bool,
     stick_scroll: f32,
     glyph_family: GlyphFamily,
     reduced_motion: bool,
@@ -480,7 +515,6 @@ pub(crate) fn draw(
             rb: f.rb,
             lt: f.lt,
             rt: f.rt,
-            start: f.start,
             stick_scroll: f.stick_scroll,
             glyph_family,
             reduced_motion,
@@ -536,7 +570,7 @@ fn draw_inner(
         .position(|&t| t == model.active_tab)
         .unwrap_or(0);
 
-    // 2. Gamepad shortcuts (`LB`/`RB` step visible tabs, `X` Filter Drawer, `Y` Search, `☰` Sort).
+    // 2. Page shortcuts; the host owns `☰` before the grid receives input.
     let mut action: Option<LibraryAction> = None;
     if !model.search_open {
         if input.lb && !input.rb {
@@ -553,14 +587,19 @@ fn draw_inner(
             action = Some(LibraryAction::ToggleFilterDrawer);
         } else if input.y {
             action = Some(LibraryAction::OpenSearch);
-        } else if input.start {
-            action = Some(LibraryAction::CycleSort);
         }
     }
 
-    let metrics = compute_library_grid_metrics(view, s);
-    let content_left = view.left() + metrics.gutter;
-    let content_w = (view.width() - 2.0 * metrics.gutter).max(1.0);
+    let metrics = if model.active_tab == LibraryTab::NonSteam {
+        shortcut_grid_metrics(view, s)
+    } else {
+        compute_library_grid_metrics(view, s)
+    };
+    let cover_left = view.left() + metrics.gutter;
+    let cover_width = (view.width() - 2.0 * metrics.gutter).max(1.0);
+    let page_gutter = library_page_gutter(view.width(), s);
+    let content_left = view.left() + page_gutter;
+    let content_w = (view.width() - 2.0 * page_gutter).max(1.0);
     let clip = ui.clip_rect();
 
     // 3. `58px` Top Category Tab Bar flanked by `[LB]` / `[RB]` (`mod 62645`).
@@ -612,14 +651,15 @@ fn draw_inner(
         pos2(content_left, y),
         vec2(content_w, filter_header_h),
     );
-    let status_text = format_filter_header_status(model.sort_mode, model.active_filter_count);
-    paint_filter_header(
-        ui.painter(),
-        filter_header_rect,
-        &status_text,
-        model.active_filter_count > 0,
-        s,
-    );
+    // Both Valve gallery variants leave this strip clear for an unfiltered,
+    // ordinary grid. Keep the space and any non-default status; toggling a facet
+    // should not move the cards or silently hide an active filter.
+    let game_gallery = matches!(model.active_tab,
+        LibraryTab::GreatOnDeck | LibraryTab::AllGames | LibraryTab::Installed | LibraryTab::Favorites);
+    if !game_gallery || model.active_filter_count != 0 || effective_sort(model.sort_mode) != LibrarySortMode::Title {
+        let status_text = format_filter_header_status(effective_sort(model.sort_mode), model.active_filter_count);
+        paint_filter_header(ui.painter(), filter_header_rect, &status_text, model.active_filter_count > 0, s);
+    }
     y = filter_header_rect.bottom() + 8.0 * s;
 
     // 5. Optional Inline SteamOS Search input ONLY while `search_open || !search_query.is_empty()`.
@@ -666,9 +706,9 @@ fn draw_inner(
                 let (bottom, grid_action) = draw_capsule_grid(
                     bp,
                     ui,
-                    content_left,
+                    cover_left,
                     grid_top,
-                    content_w,
+                    cover_width,
                     clip,
                     &input,
                     &metrics,
@@ -710,9 +750,9 @@ fn draw_inner(
         | LibraryTab::Soundtracks => draw_capsule_grid(
             bp,
             ui,
-            content_left,
+            cover_left,
             y,
-            content_w,
+            cover_width,
             clip,
             &input,
             &metrics,
@@ -1053,7 +1093,7 @@ fn draw_capsule_grid(
     let cols = metrics.cols;
     let gap = metrics.gap;
     let card_size = vec2(metrics.card_w, metrics.card_h);
-    let row_h = card_size.y + gap;
+    let row_h = card_size.y + metrics.row_gap;
 
     let ids: Vec<Id> = model.games.iter().map(|g| g.focus_id).collect();
     let jump = trigger_page_target(bp, input, model.search_open, cols, row_h, &ids);
@@ -1169,7 +1209,7 @@ fn draw_capsule_grid(
     }
 
     let rows = model.games.len().div_ceil(cols);
-    let bottom = top + rows as f32 * row_h;
+    let bottom = top + (rows - 1) as f32 * row_h + card_size.y;
     (bottom, action)
 }
 
@@ -1889,12 +1929,159 @@ fn draw_empty_state(
     (bottom, action)
 }
 
+// ---------- `☰` Library Sort Menu ----------
+
+// Use the reference order here without changing the independent X drawer's order.
+const SORT_MENU_MODES: [LibrarySortMode; 6] = [
+    LibrarySortMode::Title,
+    LibrarySortMode::Recent,
+    LibrarySortMode::Playtime,
+    LibrarySortMode::ReleaseDate,
+    LibrarySortMode::Size,
+    LibrarySortMode::ReviewScore,
+];
+
+fn sort_menu_label(mode: LibrarySortMode) -> &'static str {
+    match mode {
+        LibrarySortMode::Title => t!("Alphabetical"),
+        LibrarySortMode::Recent => t!("Recently played"),
+        LibrarySortMode::Playtime => t!("Playtime"),
+        LibrarySortMode::ReleaseDate => t!("Release date"),
+        LibrarySortMode::Size => t!("Disk size"),
+        LibrarySortMode::ReviewScore => mode.localized_label(),
+    }
+}
+
+fn sort_menu_id(mode: LibrarySortMode) -> Id {
+    drawer_sort_id(mode).with("bp-steam-lib-sort-dialog")
+}
+
+// The current Steam library feed supplies neither release timestamps nor review
+// scores (see LibrarySortRow::sort_key). Keep these rows visible, never actionable.
+// Enable either only when that real key is wired, not from a title-sort tie-break.
+fn sort_available(mode: LibrarySortMode) -> bool {
+    !matches!(mode, LibrarySortMode::ReleaseDate | LibrarySortMode::ReviewScore)
+}
+
+pub(crate) fn effective_sort(stored: LibrarySortMode) -> LibrarySortMode {
+    if sort_available(stored) { stored } else { LibrarySortMode::Title }
+}
+
+/// Only explicit, supported choices may reach the preference write/sync path.
+pub(crate) fn set_supported_sort(slot: &mut LibrarySortMode, requested: LibrarySortMode) -> bool {
+    if !sort_available(requested) {
+        return false;
+    }
+    *slot = requested;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sort_choice(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+    title: &str, mode: LibrarySortMode, current: LibrarySortMode, scale: f32,
+) -> Option<LibraryAction> {
+    if !sort_available(mode) {
+        // Paint ONLY: no egui hit area, pointer cursor, controller focus, or click sound.
+        let mut p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+        p.multiply_opacity(0.7);
+        primitives::sp_row_info(&p, rect, title, t!("Unavailable"), scale);
+        return None;
+    }
+    let hit = primitives::sp_row_action(ui, focus, id, rect, clip, title, None,
+        (effective_sort(current) == mode).then_some(icons::CHECK), false, scale);
+    (hit.activated && rect.intersect(clip).is_positive()).then_some(LibraryAction::SetSort(mode))
+}
+
+fn draw_sort_menu(
+    state: &mut LibraryFilterDrawerState,
+    ui: &mut Ui,
+    screen: Rect,
+    scale: f32,
+    current: LibrarySortMode,
+) -> (Option<LibraryAction>, bool) {
+    if !primitives::rect_is_finite(screen) {
+        return (None, false);
+    }
+    let s = primitives::sanitize_scale(scale);
+    let bounds = Rect::from_min_max(
+        pos2(screen.left(), (screen.top() + chrome::header_height(screen, s)).min(screen.bottom())),
+        screen.max,
+    ).intersect(ui.clip_rect());
+    if !bounds.is_positive() {
+        return (None, false);
+    }
+
+    let inset = (16.0 * s).min(bounds.width().min(bounds.height()) * 0.08);
+    let room = bounds.shrink(inset);
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
+    let height = row_h * SORT_MENU_MODES.len() as f32;
+    let card = Rect::from_center_size(room.center(),
+        vec2((360.0 * s).min(room.width()), (48.0 * s + height).min(room.height())));
+    let shell = primitives::sp_modal_shell(ui, bounds, card, 1.0, Some(t!("Sort by")), s);
+    if shell.dismissed_outside {
+        return (None, true);
+    }
+    let viewport = shell.content_rect.intersect(bounds);
+    if !viewport.is_positive() {
+        return (None, false);
+    }
+    // A legacy unsupported preference already sorts alphabetically. Reflect that
+    // without changing the preference on open, cancel, or controller navigation.
+    let current = effective_sort(current);
+    let active_id = sort_menu_id(current);
+    let opening = state.focus.current.is_none();
+    if opening {
+        // First paint exposes the checked choice even on short screens.
+        state.focus.current = Some(active_id);
+        let idx = SORT_MENU_MODES.iter().position(|&mode| mode == current).unwrap_or(0);
+        let top = idx as f32 * row_h;
+        state.scroll.reveal(top, top + row_h, viewport.height(), 0.0);
+        state.scroll.clamp(height, viewport.height());
+        state.scroll.pos = state.scroll.target;
+    }
+    let dir = state.dir.take().filter(|dir| matches!(dir, Dir::Up | Dir::Down));
+    let can_activate = std::mem::take(&mut state.press);
+    let body = menu::clipped_child(ui, viewport, viewport);
+    state.focus.begin_drawer(&body, dir, can_activate && !opening && dir.is_none(), |_| false, true);
+    state.scroll.clamp(height, viewport.height());
+
+    let mut action = None;
+    for (i, mode) in SORT_MENU_MODES.into_iter().enumerate() {
+        let rect = Rect::from_min_size(pos2(viewport.left(), viewport.top()
+            + i as f32 * row_h - state.scroll.pos), vec2(viewport.width(), row_h));
+        let row = draw_sort_choice(&body, &mut state.focus, sort_menu_id(mode), rect, viewport,
+            sort_menu_label(mode), mode, current, s);
+        action = action.or(row);
+    }
+    state.focus.end(&[active_id], active_id);
+    menu::scroll_body(&body, &state.focus, &mut state.scroll, viewport, height, 0.0, true);
+    let selected = action.is_some();
+    (action, selected)
+}
+
+/// Draw the host's currently active Library overlay and return a pure intent.
+pub(crate) fn draw_library_overlay(
+    state: &mut LibraryFilterDrawerState,
+    ui: &mut Ui,
+    screen: Rect,
+    scale: f32,
+    now: f64,
+    model: &LibraryModel,
+) -> (Option<LibraryAction>, bool) {
+    if state.is_sort_menu() {
+        draw_sort_menu(state, ui, screen, scale, model.sort_mode)
+    } else {
+        draw_filter_drawer(state, ui, screen, scale, now, 0.0, model)
+    }
+}
+
 // ---------- 348px Right Slide-Over Library Filter & Sort Drawer ----------
 
 /// Authoritative SteamOS `348px` Right Slide-Over Library Filter & Sort Drawer renderer
 /// (drawn inside `drawer_screen` above Library when `bp.library_filter_drawer.is_some()`).
 /// Returns `(Option<LibraryAction>, close_drawer)`.
-pub(crate) fn draw_filter_drawer(
+fn draw_filter_drawer(
     state: &mut LibraryFilterDrawerState,
     ui: &mut Ui,
     screen: Rect,
@@ -2101,24 +2288,9 @@ pub(crate) fn draw_filter_drawer(
 
     for mode in LibrarySortMode::ALL {
         let row_rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-        let selected = model.sort_mode == mode;
-        if primitives::sp_row_action(
-            &body_ui,
-            &mut state.focus,
-            drawer_sort_id(mode),
-            row_rect,
-            body_clip,
-            mode.localized_label(),
-            None,
-            selected.then_some(icons::CHECK),
-            false,
-            s,
-        )
-        .activated
-            && action.is_none()
-        {
-            action = Some(LibraryAction::SetSort(mode));
-        }
+        let row = draw_sort_choice(&body_ui, &mut state.focus, drawer_sort_id(mode),
+            row_rect, body_clip, mode.localized_label(), mode, model.sort_mode, s);
+        action = action.or(row);
         y = row_rect.bottom();
     }
     y += sec_gap;
@@ -2327,7 +2499,7 @@ mod tests {
         let width = view.width() - 2.0 * metrics.gutter;
         let card = |idx: usize| Rect::from_min_size(
             pos2(left + (idx % metrics.cols) as f32 * (metrics.card_w + metrics.gap),
-                top + (idx / metrics.cols) as f32 * (metrics.card_h + metrics.gap)),
+                top + (idx / metrics.cols) as f32 * (metrics.card_h + metrics.row_gap)),
             vec2(metrics.card_w, metrics.card_h),
         );
         let frame = |bp: &mut BigPicture, dir: Option<Dir>, activate: bool| {
@@ -2399,7 +2571,7 @@ mod tests {
             }
         }).collect();
         model.counts.all_games = model.games.len();
-        (model, m.cols, m.card_h + m.gap)
+        (model, m.cols, m.card_h + m.row_gap)
     }
 
     fn multirow_frame(
@@ -2765,7 +2937,6 @@ mod tests {
             rb: false,
             lt: false,
             rt: false,
-            start: false,
             stick_scroll: 0.0,
             glyph_family: GlyphFamily::Xbox,
             reduced_motion: true,
@@ -2845,7 +3016,9 @@ mod tests {
             (ratio_720 - (2.0 / 3.0)).abs() < 1e-4,
             "expected strict 2:3 ratio, got {ratio_720}"
         );
-        assert!((12.0..=16.0).contains(&m_720.gap));
+        assert_eq!(m_720.cols, 5);
+        assert!((m_720.gap - 47.0).abs() <= 1.0);
+        assert!((m_720.row_gap - 63.0).abs() <= 1.0);
 
         let vp_1080 = Rect::from_min_size(pos2(0.0, 60.0), vec2(1920.0, 960.0));
         let m_1080 = compute_library_grid_metrics(vp_1080, 1.5);
@@ -2894,12 +3067,9 @@ mod tests {
             );
         }
 
-        // Verify .AppGridFilterHeader status is painted cleanly.
+        // The ordinary gallery keeps its spacing, not a permanent sort label.
         let expected_status = format_filter_header_status(LibrarySortMode::Title, 0);
-        assert!(
-            text_shapes.iter().any(|(_, txt)| txt == &expected_status),
-            "expected filter header status `{expected_status}` to be rendered"
-        );
+        assert!(!text_shapes.iter().any(|(_, txt)| txt == &expected_status));
 
         // INSTANT-FAIL REDLINE 2: ZERO Shape::Text inside ANY game capsule rect.
         let grid_top = vp_720.top()
@@ -2914,7 +3084,7 @@ mod tests {
             let cap_rect = Rect::from_min_size(
                 pos2(
                     left + col as f32 * (m_720.card_w + m_720.gap),
-                    grid_top + row as f32 * (m_720.card_h + m_720.gap),
+                    grid_top + row as f32 * (m_720.card_h + m_720.row_gap),
                 ),
                 vec2(m_720.card_w, m_720.card_h),
             );
@@ -2928,7 +3098,329 @@ mod tests {
     }
 
     #[test]
-    fn lb_rb_x_y_start_shortcuts_and_filter_drawer_lifecycle() {
+    fn w09_library_official_gallery_positions_match_real_widgets_and_preserve_status() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1280.0, 741.0));
+        let theme = Theme::default();
+        let (mut model, _, _) = multirow_fixture(view);
+        model.games.truncate(10);
+        model.counts.all_games = model.games.len();
+        let cards = model.games.iter().map(|g| (g.app_id, FixtureArt::Ready, FixtureArt::Missing))
+            .collect::<Vec<_>>();
+        let (_textures, _) = install_fixture_covers(&ctx, &cards);
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(model.games[0].focus_id);
+        let mut reference_top: Option<f32> = None;
+        for (sort, filters, show_status) in [(LibrarySortMode::Title, 0, false),
+            (LibrarySortMode::Recent, 0, true), (LibrarySortMode::Title, 2, true)] {
+            model.sort_mode = sort;
+            model.active_filter_count = filters;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                child.set_clip_rect(view);
+                bp.focus.begin(&child, None, false);
+                draw_inner(&mut bp, &child, base_draw_input(view, &theme), &model);
+                // Read THIS frame, not after egui exchanges previous/current passes.
+                let at = |i: usize| child.ctx().read_response(model.games[i].focus_id).unwrap().interact_rect;
+                let first = at(0);
+                for (i, x) in [48.0, 294.0, 541.0, 787.0, 1034.0].into_iter().enumerate() {
+                    let r = at(i);
+                    assert!((r.left() - x).abs() <= 2.0 && (r.width() - 200.0).abs() <= 2.0,
+                        "official (unzoomed hit box) column {i}: {r:?}");
+                    assert!((r.height() - 300.0).abs() <= 2.0);
+                }
+                assert!((at(5).left() - first.left()).abs() < 0.5);
+                assert!((at(5).top() - first.top() - 362.0).abs() <= 2.0);
+                if let Some(y) = reference_top { assert!((first.top() - y).abs() < 0.5); }
+                reference_top = Some(first.top());
+            });
+            out.textures_delta.clear();
+            let status = format_filter_header_status(sort, filters);
+            let labels = flatten_clipped_shapes(&out.shapes);
+            assert_eq!(labels.iter().any(|sh| matches!(sh, Shape::Text(t) if t.galley.text() == status.as_str())),
+                show_status, "status visibility for {sort:?}/{filters}");
+        }
+    }
+
+    #[test]
+    fn w09_library_capsule_density_resizes_without_repacking_shortcut_actions() {
+        let rect = |w| Rect::from_min_size(Pos2::ZERO, vec2(w, 800.0));
+        let base = compute_library_grid_metrics(rect(1280.0), 1.0);
+        for w in [1279.0, 1280.0, 1281.0] {
+            assert_eq!(compute_library_grid_metrics(rect(w), 1.0).cols, 5);
+        }
+        let hidpi = compute_library_grid_metrics(rect(1920.0), 1.5);
+        assert_eq!(hidpi.cols, 5);
+        for (a, b) in [(hidpi.gutter, base.gutter), (hidpi.card_w, base.card_w),
+            (hidpi.gap, base.gap), (hidpi.row_gap, base.row_gap)] {
+            assert!((a / 1.5 - b).abs() < 0.05);
+        }
+        let small = compute_library_grid_metrics(rect(640.0), 1.3);
+        assert!((1..5).contains(&small.cols));
+        assert!((2.0 * small.gutter + small.cols as f32 * small.card_w
+            + (small.cols - 1) as f32 * small.gap - 640.0).abs() < 0.05);
+        let shortcut = shortcut_grid_metrics(rect(1280.0), 1.0);
+        assert_eq!((shortcut.cols, shortcut.gap, shortcut.row_gap), (6, 14.0, 14.0));
+    }
+
+    type SortFrame = (Option<LibraryAction>, bool, Vec<Shape>);
+
+    fn w07_sort_frame(
+        ctx: &egui::Context, state: &mut LibraryFilterDrawerState, screen: Rect,
+        scale: f32, model: &LibraryModel, events: Vec<egui::Event>,
+    ) -> SortFrame {
+        sort_frame_observe(ctx, state, screen, scale, model, events, |_, _| {})
+    }
+
+    fn sort_frame_observe(
+        ctx: &egui::Context, state: &mut LibraryFilterDrawerState, screen: Rect,
+        scale: f32, model: &LibraryModel, events: Vec<egui::Event>,
+        mut observe: impl FnMut(&Ui, &LibraryFilterDrawerState),
+    ) -> SortFrame {
+        let drawer_screen = Rect::from_min_max(
+            screen.min, pos2(screen.right(), screen.bottom() - chrome::footer_height(screen, scale)),
+        );
+        let mut result = (None, false);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            let now = ui.input(|input| input.time);
+            result = draw_library_overlay(state, ui, drawer_screen, scale, now, model);
+            observe(ui, state);
+        });
+        out.textures_delta.clear();
+        (result.0, result.1, flatten_clipped_shapes(&out.shapes))
+    }
+
+    #[test]
+    fn w07_sort_draws_six_options_moves_focus_without_mutation_and_confirms() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.sort_mode = LibrarySortMode::Recent;
+        let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+        let (action, close, shapes) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        assert_eq!((action, close), (None, false));
+        let labels: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+            Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect();
+        assert_eq!(labels.iter().filter(|&&s| s == icons::CHECK).count(), 1);
+        assert!(labels.contains(&t!("Sort by")));
+        let actual: Vec<_> = labels.iter().copied()
+            .filter(|label| SORT_MENU_MODES.iter().any(|&m| *label == sort_menu_label(m))).collect();
+        let expected: Vec<_> = SORT_MENU_MODES.map(sort_menu_label).into_iter().collect();
+        assert_eq!(actual, expected);
+        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Recent)));
+        // Even with confirm present, movement alone must not silently commit a new sort.
+        assert!(!state.handle_press(Press::Move(Dir::Down), 0.1));
+        assert!(!state.handle_press(Press::A, 0.1));
+        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        assert_eq!((action, close), (None, false));
+        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Playtime)));
+        assert_eq!(model.sort_mode, LibrarySortMode::Recent);
+        assert!(!state.handle_press(Press::A, 0.2));
+        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        assert_eq!((action, close), (Some(LibraryAction::SetSort(LibrarySortMode::Playtime)), true));
+
+        let mut compact = LibraryFilterDrawerState::sort_menu(0.0);
+        model.sort_mode = LibrarySortMode::Size; // last selectable row; must scroll at 1.3x
+        let selected = sort_menu_id(LibrarySortMode::Size);
+        let small = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        // Keep the large -> small transition. At end_pass egui swaps its widget
+        // maps; a post-frame read_response may describe the old 1280x720 layout.
+        let mut geometry = None;
+        let (action, close, _) = sort_frame_observe(&ctx, &mut compact, small, 1.3, &model, vec![], |ui, state| {
+            let full = state.focus.focused().expect("current frame focus registration").0;
+            let hit = ui.ctx().read_response(selected).expect("current compact hit area").interact_rect;
+            geometry = Some((full, hit));
+        });
+        assert_eq!((action, close), (None, false));
+        assert_eq!(compact.focus.current, Some(selected));
+        assert!(compact.scroll.pos > 0.0, "checked choice needs initial reveal on compact layouts");
+        let (full, hit) = geometry.unwrap();
+        assert!(hit.is_positive() && small.contains_rect(hit), "compact click region: {hit:?}");
+        // The whole row, not a barely visible sliver, must have scrolled into view.
+        assert!(hit.expand(0.5).contains_rect(full), "full row {full:?} vs compact hit area {hit:?}");
+        assert!(!compact.handle_press(Press::A, 0.3));
+        let (action, close, _) = w07_sort_frame(&ctx, &mut compact, small, 1.3, &model, vec![]);
+        assert_eq!((action, close), (Some(LibraryAction::SetSort(LibrarySortMode::Size)), true));
+    }
+
+    #[test]
+    fn w08_sort_disabled_rows_ignore_real_pointer_and_pad_in_both_overlays() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1600.0));
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.sort_mode = LibrarySortMode::Playtime;
+        for modal in [true, false] {
+            let ctx = egui::Context::default();
+            // This is the real fully-open drawer, not a fabricated sort-row rectangle.
+            let mut state = if modal { LibraryFilterDrawerState::sort_menu(-2.0) }
+                else { LibraryFilterDrawerState::new(-2.0) };
+            let (_, _, shapes) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+            assert_eq!(shapes.iter().filter(|s| matches!(s, Shape::Text(t) if t.galley.text() == t!("Unavailable"))).count(), 2);
+            for mode in [LibrarySortMode::ReleaseDate, LibrarySortMode::ReviewScore] {
+                let id = if modal { sort_menu_id(mode) } else { drawer_sort_id(mode) };
+                let label = if modal { sort_menu_label(mode) } else { mode.localized_label() };
+                let point = shapes.iter().find_map(|s| match s {
+                    Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                    _ => None,
+                }).expect("disabled row visibly labeled");
+                assert!(screen.contains(point));
+                assert!(!state.focus.exists(id));
+                assert!(ctx.read_response(id).is_none(), "paint-only row has no widget");
+                for event in [egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                    pos: point, pressed: true, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }, egui::Event::PointerButton {
+                    pos: point, pressed: false, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }] {
+                    let (act, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![event]);
+                    assert_eq!((act, close), (None, false));
+                    assert_ne!(state.focus.current, Some(id));
+                }
+                // Even a stale focus id plus A cannot generate a write or close the overlay.
+                state.focus.current = Some(id);
+                assert!(!state.handle_press(Press::A, 0.2));
+                let (act, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+                assert_eq!((act, close), (None, false));
+                assert_ne!(state.focus.current, Some(id));
+            }
+        }
+    }
+
+    #[test]
+    fn w08_sort_navigation_skips_unavailable_and_preserves_legacy_preference() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.sort_mode = LibrarySortMode::ReviewScore;
+        let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+        let (act, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        assert_eq!((act, close), (None, false));
+        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Title)));
+        for (dir, expected) in [(Dir::Up, LibrarySortMode::Size), (Dir::Up, LibrarySortMode::Playtime),
+            (Dir::Down, LibrarySortMode::Size), (Dir::Down, LibrarySortMode::Title),
+            (Dir::Down, LibrarySortMode::Recent)] {
+            assert!(!state.handle_press(Press::Move(dir), 0.1));
+            let (act, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+            assert_eq!((act, close), (None, false));
+            assert_eq!(state.focus.current, Some(sort_menu_id(expected)));
+        }
+        assert!(state.handle_press(Press::B, 0.2));
+        assert_eq!(model.sort_mode, LibrarySortMode::ReviewScore);
+        let mut stored = LibrarySortMode::Recent;
+        for invalid in [LibrarySortMode::ReviewScore, LibrarySortMode::ReleaseDate] {
+            assert_eq!(effective_sort(invalid), LibrarySortMode::Title);
+            assert!(!set_supported_sort(&mut stored, invalid));
+            assert_eq!(stored, LibrarySortMode::Recent, "rejected writes must preserve the preference");
+        }
+        for valid in [LibrarySortMode::Title, LibrarySortMode::Recent, LibrarySortMode::Playtime, LibrarySortMode::Size] {
+            assert_eq!(effective_sort(valid), valid);
+            assert!(set_supported_sort(&mut stored, valid));
+            assert_eq!(stored, valid);
+        }
+    }
+
+    #[test]
+    fn w07_sort_pointer_selects_only_on_release_and_scrim_cancels() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let model = sample_model(LibraryTab::AllGames);
+        let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let _ = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        let id = sort_menu_id(LibrarySortMode::Size);
+        let row = ctx.read_response(id).expect("real sort choice").rect.center();
+        for events in [vec![egui::Event::PointerMoved(row)], vec![btn(row, true)]] {
+            let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, events);
+            assert_eq!((action, close), (None, false));
+        }
+        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![btn(row, false)]);
+        assert_eq!((action, close), (Some(LibraryAction::SetSort(LibrarySortMode::Size)), true));
+
+        let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+        let scrim = pos2(50.0, 110.0);
+        for events in [vec![egui::Event::PointerMoved(scrim)], vec![btn(scrim, true)]] {
+            let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, events);
+            assert_eq!((action, close), (None, false));
+        }
+        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![btn(scrim, false)]);
+        assert_eq!((action, close), (None, true));
+        assert_eq!(model.sort_mode, LibrarySortMode::Title);
+    }
+
+    #[test]
+    fn w07_sort_cancel_restores_same_card_and_commit_reveals_same_app_after_reorder() {
+        use super::super::super::{Page, Tab, steam_skin_switch::ActiveSkin};
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let (mut model, cols, stride) = multirow_fixture(view);
+        let cards = model.games.iter().map(|item| (item.app_id, FixtureArt::Missing, FixtureArt::Missing))
+            .collect::<Vec<_>>();
+        let (_cover, _) = install_fixture_covers(&ctx, &cards);
+        let i = cols * 6 + 1;
+        let app_id = model.games[i].app_id;
+        let id = model.games[i].focus_id;
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.tab = Tab::Library;
+        bp.stack.clear();
+        bp.focus.current = Some(id);
+        let offset = stride * 6.0 + 18.0;
+        bp.scroller("page").pos = offset;
+        bp.scroller("page").target = offset;
+        let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let original_rect = bp.focus.focused().unwrap().0;
+        let source = Page::Tab(Tab::Library);
+        let opening = [(Press::A, false), (Press::Start, false)];
+        assert!(bp.consume_library_sort_open(&source, &opening, 1.0));
+        bp.focus.pause_frame();
+        let state = bp.library_filter_drawer.as_mut().unwrap();
+        let (action, close, _) = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
+        assert_eq!((action, close), (None, false), "opening A must not confirm");
+        assert!(state.handle_press(Press::B, 2.0));
+        bp.close_library_filter_drawer();
+        let (returned, _, action) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        assert_eq!(returned, offset);
+        assert!(action.is_none());
+        assert_eq!(bp.focus.current, Some(id));
+        assert_eq!(bp.focus.focused().unwrap().0, original_rect);
+
+        assert!(bp.consume_library_sort_open(&source, &[(Press::Start, false)], 3.0));
+        bp.focus.pause_frame();
+        let state = bp.library_filter_drawer.as_mut().unwrap();
+        let _ = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
+        assert!(!state.handle_press(Press::Move(Dir::Down), 3.1));
+        let _ = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
+        assert!(!state.handle_press(Press::A, 3.2));
+        let (action, close, _) = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
+        assert!(close);
+        let Some(LibraryAction::SetSort(LibrarySortMode::Recent)) = action else { panic!("explicit SetSort expected") };
+        bp.close_library_filter_drawer();
+        // Fixture for the rebuilt Recent model: the same AppId moved six rows.
+        // The production SetSort handler already persists the mode and builds that model.
+        model.sort_mode = LibrarySortMode::Recent;
+        model.games.rotate_left(i);
+        assert_eq!(model.games[0].app_id, app_id);
+        let (_, _, blocked) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        assert!(blocked.is_none(), "never open a hidden/virtual card during reposition");
+        for _ in 0..90 {
+            let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+            if bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(view).is_positive()) {
+                break;
+            }
+        }
+        assert_eq!(bp.focus.current, Some(id));
+        assert!(bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(view).is_positive()));
+        let (_, _, confirm) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        assert_eq!(confirm, Some(LibraryAction::OpenGame(app_id)));
+    }
+
+    #[test]
+    fn lb_rb_x_y_shortcuts_and_filter_drawer_lifecycle() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let vp = Rect::from_min_size(pos2(0.0, 40.0), vec2(1280.0, 640.0));
@@ -2969,10 +3461,6 @@ mod tests {
         assert_eq!(
             run_shortcut(Box::new(|i| i.y = true)),
             Some(LibraryAction::OpenSearch)
-        );
-        assert_eq!(
-            run_shortcut(Box::new(|i| i.start = true)),
-            Some(LibraryAction::CycleSort)
         );
 
         // Slide-over 348px Filter Drawer lifecycle: B & X close, A toggles focused Deck Verified.

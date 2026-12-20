@@ -3,7 +3,7 @@
 
 use super::paint;
 use super::steam_skin::SpPalette;
-use egui::{Align2, Color32, Painter, Rect, Stroke, StrokeKind, pos2};
+use egui::{Align2, Color32, Painter, Rect, Stroke, pos2};
 #[cfg(test)]
 use egui::vec2;
 use ui::widgets as w;
@@ -18,8 +18,6 @@ pub const QAM_CONTENT_PAD_X: f32 = 16.0;
 /// Live Steam Game Mode (`sp.css` `--tab-height: 64px`) height of each vertical icon rail tab.
 #[cfg(test)]
 pub const QAM_LIVE_TAB_HEIGHT: f32 = 64.0;
-/// Width of the active-tab vertical accent indicator bar on the QAM rail.
-pub const QAM_RAIL_INDICATOR_WIDTH: f32 = 3.0;
 
 // ── SteamOS / Steam Deck Game Mode palette ────────────────────────────────────
 
@@ -52,9 +50,10 @@ impl SteamSkinPalette {
     /// Exact Steam Game Mode (`sp.css`) cool neutral-grey palette (single-source `SpPalette`).
     pub const fn steam_deck_dark() -> Self {
         Self {
-            qam_panel_bg: SpPalette::GREYNEUTRAL_6,
+            // The neutral base is continuous behind the rail and the body.
+            qam_panel_bg: SpPalette::GREYNEUTRAL_2,
             qam_rail_bg: SpPalette::GREYNEUTRAL_2,
-            qam_rail_divider: SpPalette::GREYNEUTRAL_8,
+            qam_rail_divider: SpPalette::FIELD_SEPARATOR,
             focus_fill: SpPalette::FOCUS_BG,
             focus_text: SpPalette::FOCUS_INK,
             focus_subtext: SpPalette::GREYNEUTRAL_8,
@@ -65,7 +64,7 @@ impl SteamSkinPalette {
             divider_hairline: SpPalette::GREYNEUTRAL_8,
             track_off: SpPalette::GREYNEUTRAL_9,
             value_pill_bg: SpPalette::GREYNEUTRAL_7,
-            active_rail_bg: SpPalette::GREYNEUTRAL_6,
+            active_rail_bg: SpPalette::SURFACE_TRANSLUCENT_20,
         }
     }
 }
@@ -92,35 +91,25 @@ pub fn paint_qam_section_header(
     rect: Rect,
     title: &str,
     scale: f32,
-    palette: &SteamSkinPalette,
+    _palette: &SteamSkinPalette,
 ) {
     if !rect_is_finite(rect) || rect.width() <= 0.5 || rect.height() <= 0.5 {
         return;
     }
     let s = sanitize_scale(scale);
-    paint::line(
-        painter,
-        pos2(rect.left(), rect.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        w::font_semibold(12.5 * s),
-        palette.text_section,
-        rect.width().max(1.0),
-    );
+    super::steam_ui::primitives::sp_section_header(painter, rect, title, s);
     let hairline_y = (rect.bottom() - 1.0 * s).max(rect.top());
     painter.line_segment(
         [pos2(rect.left(), hairline_y), pos2(rect.right(), hairline_y)],
-        Stroke::new(1.0 * s, palette.divider_hairline),
+        Stroke::new(1.0 * s, SpPalette::FIELD_SEPARATOR),
     );
 }
 
-/// Hitbox & active-bar geometry for a single vertical icon button in the live
+/// Hitbox geometry for a single vertical icon button in the live
 /// 6-tab (`64px` per tab) Steam Game Mode QAM right icon rail.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QamLiveRailSlot {
     pub rect: Rect,
-    /// `3px`-wide `#1a9fff` vertical active indicator bar flush with the right edge of `rect`.
-    pub indicator_rect: Rect,
 }
 
 /// Computes `tab_count` non-overlapping `64px`-tall vertical icon rail slots
@@ -137,24 +126,17 @@ pub fn compute_qam_live_rail_slots(rail_rect: Rect, tab_count: usize, scale: f32
     let top_pad = (8.0 * s).min(rail_h * 0.05);
     let usable_h = (rail_h - top_pad * 2.0).max(0.0);
     let tab_h = (QAM_LIVE_TAB_HEIGHT * s).min(usable_h / tab_count as f32);
-    let indicator_w = (QAM_RAIL_INDICATOR_WIDTH * s).min(rail_w * 0.25);
 
     (0..tab_count)
         .map(|i| {
             let y = rail_rect.top() + top_pad + i as f32 * tab_h;
             let rect = Rect::from_min_size(pos2(rail_rect.left(), y), vec2(rail_w, tab_h));
-            let inset = (tab_h * 0.16).min(10.0 * s);
-            let indicator_rect = Rect::from_min_max(
-                pos2(rect.right() - indicator_w, rect.top() + inset),
-                pos2(rect.right(), rect.bottom() - inset),
-            );
-            QamLiveRailSlot { rect, indicator_rect }
+            QamLiveRailSlot { rect }
         })
         .collect()
 }
 
-/// Paints a single live QAM right-edge vertical icon rail button (`#0e141b` base,
-/// `#1a9fff` `3px` right active bar, `#ffffff`/`#0e141b` focus fill).
+/// Selected rail uses white/20; keyboard focus inverts the entire row and enlarges the icon.
 pub fn paint_qam_rail_slot(
     painter: &Painter,
     slot: &QamLiveRailSlot,
@@ -170,9 +152,6 @@ pub fn paint_qam_rail_slot(
     } else if active {
         painter.rect_filled(slot.rect, 0.0, palette.active_rail_bg);
     }
-    if active {
-        painter.rect_filled(slot.indicator_rect, paint::radius(1.5 * s), palette.accent_blue);
-    }
     let icon_color = if focused {
         palette.focus_text
     } else if active {
@@ -184,13 +163,25 @@ pub fn paint_qam_rail_slot(
         slot.rect.center(),
         Align2::CENTER_CENTER,
         icon,
-        w::font(21.0 * s),
+        w::font(24.0 * s * if focused { 1.1 } else { 1.0 }),
         icon_color,
     );
 }
 
+/// Flat body fields do not use the rail's white focus or Aurora's bordered cards.
+pub fn paint_qam_field_surface(p: &Painter, rect: Rect, focused: bool, scale: f32) {
+    if focused {
+        p.rect_filled(rect, 0.0, SpPalette::GREYNEUTRAL_8);
+    }
+    let stroke = Stroke::new(sanitize_scale(scale), SpPalette::FIELD_SEPARATOR);
+    p.line_segment(
+        [pos2(rect.left(), rect.bottom() - stroke.width * 0.5), pos2(rect.right(), rect.bottom() - stroke.width * 0.5)],
+        stroke,
+    );
+}
+
 /// Paints a Steam Game Mode QAM action/navigation row with crisp `#ffffff`/`#0e141b`
-/// focus inversion and subtle `#2d323d` idle surface.
+/// rail distinction: body fields use a dark focus fill and a single separator.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_qam_action_row(
     painter: &Painter,
@@ -204,21 +195,16 @@ pub fn paint_qam_action_row(
     palette: &SteamSkinPalette,
 ) {
     let s = sanitize_scale(scale);
-    let bg = if focused { palette.focus_fill } else { palette.value_pill_bg };
-    let r = paint::radius(4.0 * s);
-    painter.rect_filled(row_rect, r, bg);
-    if !focused {
-        painter.rect_stroke(row_rect, r, Stroke::new(1.0 * s, palette.divider_hairline), StrokeKind::Inside);
-    }
-    let pad_x = 12.0 * s;
+    paint_qam_field_surface(painter, row_rect, focused, s);
+    let pad_x = 16.0 * s;
     let fg = if focused {
-        if danger { Color32::from_rgb(0xc6, 0x28, 0x28) } else { palette.focus_text }
+        if danger { Color32::from_rgb(0xff, 0x9f, 0x96) } else { palette.text_primary }
     } else if danger {
         Color32::from_rgb(0xff, 0x73, 0x61)
     } else {
         palette.text_primary
     };
-    let val_fg = if focused { palette.focus_subtext } else { palette.text_secondary };
+    let val_fg = if focused { palette.text_primary } else { palette.text_secondary };
     painter.text(pos2(row_rect.left() + pad_x, row_rect.center().y), Align2::LEFT_CENTER, icon, w::font(19.0 * s), fg);
     let value_w = if value.is_empty() {
         0.0
@@ -266,7 +252,6 @@ mod tests {
             assert_eq!(slots.len(), 6);
             for slot in &slots {
                 assert!(rect_is_finite(slot.rect));
-                assert!(rect_is_finite(slot.indicator_rect));
                 assert!(slot.rect.left() >= rail.left() - 0.01);
                 assert!(slot.rect.right() <= rail.right() + 0.01);
                 assert!(slot.rect.top() >= rail.top() - 0.01);
@@ -279,9 +264,21 @@ mod tests {
     }
 
     #[test]
+    fn w09_qam_rail_and_pane_share_the_official_dark_surface() {
+        // Valve's JPEG samples the empty pane and rail as (13,20,28) after decoding.
+        // Use the theme's nominal CSS colour, not the JPEG's one-channel quantization.
+        let palette = SteamSkinPalette::steam_deck_dark();
+        assert_eq!(palette.qam_rail_bg, Color32::from_rgb(14, 20, 27));
+        assert_eq!(palette.qam_panel_bg, palette.qam_rail_bg);
+        assert_eq!(palette.qam_rail_divider, SpPalette::FIELD_SEPARATOR);
+        assert_ne!(palette.active_rail_bg, palette.qam_rail_bg);
+        assert_ne!(palette.focus_fill, palette.qam_panel_bg);
+    }
+
+    #[test]
     fn panels_palette_wcag_contrast_and_active_rail_differentiation() {
         let p = SteamSkinPalette::steam_deck_dark();
-        assert_eq!(p.active_rail_bg, p.qam_panel_bg);
+        assert_eq!(p.active_rail_bg, SpPalette::SURFACE_TRANSLUCENT_20);
         assert!(wcag_contrast_ratio(p.qam_panel_bg, p.text_primary) >= 14.0);
         assert!(wcag_contrast_ratio(p.qam_panel_bg, p.text_secondary) >= 4.5);
         assert!(wcag_contrast_ratio(p.qam_panel_bg, p.text_section) >= 4.5);
@@ -302,7 +299,6 @@ mod tests {
             assert_eq!(slots.len(), 6);
             for slot in &slots {
                 assert!(rect_is_finite(slot.rect));
-                assert!(rect_is_finite(slot.indicator_rect));
                 assert!(valid_rail.contains_rect(slot.rect));
             }
             for pair in slots.windows(2) {

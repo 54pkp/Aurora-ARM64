@@ -2130,7 +2130,8 @@ fn steam_detail_compat_badge(app: Option<&model::OwnedApp>) -> super::steam_ui::
         Some(3) => DetailCompatBadge::Verified,
         Some(2) => DetailCompatBadge::Playable,
         Some(1) => DetailCompatBadge::Unsupported,
-        _ if app.is_some_and(runs_here) => DetailCompatBadge::NativeLinux,
+        // The library launch filter also accepts Proton and OS-neutral depots.
+        // Neither those nor a Linux executable establish a Steam Deck rating.
         _ => DetailCompatBadge::Unknown,
     }
 }
@@ -2466,7 +2467,9 @@ pub(crate) fn build_library_model(
         });
     }
 
-    let sort_mode = steam_filter.sort_mode;
+    // Legacy release/score preferences have no source data. Show the actual
+    // alphabetical ordering without rewriting the stored selection on read.
+    let sort_mode = super::steam_ui::library::effective_sort(steam_filter.sort_mode);
     raw_games.sort_by(|a, b| sort_mode.cmp_entries(&a.sort_key(), &b.sort_key()));
     if !query.is_empty() {
         library_search::rank_filtered_entries(&bp.library_query, &mut raw_games, |r| {
@@ -2606,20 +2609,11 @@ pub(crate) fn apply_library_action(
         LibraryAction::UpdateSearchQuery(q) => {
             bp.library_query = q;
         }
-        LibraryAction::CycleSort => {
-            let next = view.steam_filter.sort_mode.next();
-            view.steam_filter.sort_mode = next;
-            sync_bp_sort_from_steam(bp, next);
-            dirty_view = true;
-            f.actions.push(Action::Toast(t!(
-                "Sorted by {mode}",
-                mode = next.localized_label()
-            )));
-        }
         LibraryAction::SetSort(mode) => {
-            view.steam_filter.sort_mode = mode;
-            sync_bp_sort_from_steam(bp, mode);
-            dirty_view = true;
+            if super::steam_ui::library::set_supported_sort(&mut view.steam_filter.sort_mode, mode) {
+                sync_bp_sort_from_steam(bp, mode);
+                dirty_view = true;
+            }
         }
         LibraryAction::ToggleDeckFilter(df) => {
             match df {
@@ -3179,6 +3173,25 @@ mod library_tests {
         assert_eq!(library_title(&names, &Query::new("Sample"), true), Some("Train Sample"));
         assert_eq!(library_title(&["Unknown", "Local"], &Query::new(""), false), Some("Local"));
         assert_eq!(library_title(&["", " "], &Query::new(""), true), None);
+    }
+
+    #[test]
+    fn detail_badge_requires_an_official_rating_not_a_runnable_executable() {
+        use super::super::steam_ui::detail::DetailCompatBadge as Badge;
+        assert_eq!(steam_detail_compat_badge(None), Badge::Unknown);
+        for os in ["windows", "linux", ""] {
+            for (deck, expected) in [(0, Badge::Unknown), (1, Badge::Unsupported),
+                (2, Badge::Playable), (3, Badge::Verified), (7, Badge::Unknown)] {
+                let game = model::OwnedApp {
+                    deck,
+                    launch: vec![model::LaunchOption {
+                        executable: "Game".into(), os_list: os.into(), ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                assert_eq!(steam_detail_compat_badge(Some(&game)), expected);
+            }
+        }
     }
 
     #[test]
@@ -3963,9 +3976,9 @@ pub(crate) fn build_gear_menu_model(
             .filter(|(k, set)| !k.starts_with('\0') && set.contains(&id))
             .map(|(k, _)| k)
             .collect();
-        (fav, hid, lib.game_is_private(id), cols)
+        (fav, hid, Some(lib.game_is_private(id)), cols)
     })
-    .unwrap_or((false, false, false, Vec::new()));
+    .unwrap_or((false, false, None, Vec::new()));
 
     let can_move_install = !is_soundtrack && installed && f.app.local.libraries.len() > 1;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4001,7 +4014,7 @@ pub(crate) fn build_gear_menu_model(
         installed,
         favorite,
         hidden,
-        private,
+        private: private.filter(|_| !f.app.demo && id != 0),
         can_open_controller: !is_soundtrack && !f.app.demo && id != 0,
         can_manage_controller_defaults: cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && !is_soundtrack && !f.app.demo && id != 0
@@ -4982,7 +4995,7 @@ fn controller_overview_from_snapshot(
         app_id: id, game_title: name,
         steam_input_preference: ControllerInputPreference::from_override(override_mode),
         virtual_target_label, observed, layout_name: t!("Unavailable"),
-        can_edit: false, can_view: false, rumble_enabled: false, quick: None,
+        can_edit: false, can_view: false, can_open_input: false, rumble_enabled: false, quick: None,
     })
 }
 
@@ -5015,11 +5028,8 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (can_edit, can_view, target, quick) = (false, false, None::<String>, None);
-    bp.preferred = bp.preferred.or(Some(if can_edit {
-        controller::choose_layout_id(id)
-    } else {
-        controller::settings_id(id)
-    }));
+    bp.preferred = bp.preferred.or(Some(controller::overview_entry_focus(id, can_edit, can_view)));
+    let can_open_input = !f.app.demo && id != 0;
 
     let layout_name = if can_edit || can_view {
         match client::app_binding(id) {
@@ -5050,13 +5060,13 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         app_id: id,
         game_title: f.app.state.app_name(id).unwrap_or(t!("Controller")),
         steam_input_preference: ControllerInputPreference::from_override(client::app_controller(id)),
-        virtual_target_label: target.as_deref(), observed, layout_name, can_edit, can_view,
+        virtual_target_label: target.as_deref(), observed, layout_name, can_edit, can_view, can_open_input,
         rumble_enabled: client::controller_settings().calibration.rumble_enabled, quick,
     };
     let (height, action) = controller::draw_controller_overview(ui, &mut bp.focus, f.view, top, f.s, &model);
     match action {
         Some(Intent::OpenControllerSettings) => controller_settings_navigation(bp, f.now),
-        Some(Intent::OpenSteamInput) if !f.app.demo && id != 0 => {
+        Some(Intent::OpenSteamInput) if can_open_input => {
             bp.manage.property_tab = super::steam_ui::game_menus::GamePropertiesTab::Controller;
             bp.open(Page::GameManage(id), f.now);
         }

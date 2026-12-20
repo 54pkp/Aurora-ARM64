@@ -507,11 +507,21 @@ pub(crate) fn draw_system_power_modal(
 // ---------------------------------------------------------------------------
 
 const CONFIRM_CARD_WIDTH: f32 = 660.0;
-const CONFIRM_CARD_PAD: f32 = 24.0;
 const CONFIRM_CARD_BORDER: f32 = 2.0;
 
 fn confirm_card_width(screen: Rect, scale: f32) -> f32 {
     (CONFIRM_CARD_WIDTH * scale).min((screen.width() - 32.0 * scale).max(1.0))
+}
+
+/// mod 2053: padding: calc(12px + 2.25vh) 2.8vw. Viewport units are
+/// already in painter coordinates; only the fixed CSS pixel term is scaled.
+fn confirm_card_padding(viewport: Vec2, width: f32, scale: f32) -> Vec2 {
+    // Keep room for two controls and their gutter when the viewport is very narrow.
+    let max_x = ((width - (2.0 * CONFIRM_CARD_BORDER + 100.0) * scale) * 0.5).max(0.0);
+    vec2(
+        (viewport.x * SpMetrics::PAGE_GUTTER_VW).clamp(0.0, max_x),
+        12.0 * scale + 0.0225 * viewport.y.max(0.0),
+    )
 }
 
 fn confirm_heading_job(title: &str, width: f32, scale: f32) -> LayoutJob {
@@ -543,15 +553,20 @@ pub(crate) fn draw_handoff_modal(
     cancel: &str,
     confirm: &str,
 ) -> egui::ModalResponse<(egui::Response, egui::Response)> {
-    let width = (confirm_card_width(ctx.content_rect(), 1.0)
-        - 2.0 * (CONFIRM_CARD_PAD + CONFIRM_CARD_BORDER)).max(1.0);
+    let viewport = ctx.content_rect();
+    let card_w = confirm_card_width(viewport, 1.0);
+    let pad = confirm_card_padding(viewport.size(), card_w, 1.0);
+    // egui::Frame stores integer margins. Subtract the *applied* margin
+    // rather than a fractional ideal so the outer box stays 660 points.
+    let margin = egui::Margin::symmetric(pad.x.round() as i8, pad.y.round() as i8);
+    let width = (card_w - 2.0 * (f32::from(margin.left) + CONFIRM_CARD_BORDER)).max(1.0);
     egui::Modal::new(id)
         .backdrop_color(SpPalette::MODAL_SCRIM_40)
         .frame(egui::Frame::new()
             .fill(SpPalette::GREYNEUTRAL_2)
             .stroke(Stroke::new(CONFIRM_CARD_BORDER, SpPalette::GREYNEUTRAL_6))
             .corner_radius(CornerRadius::same(2))
-            .inner_margin(egui::Margin::same(CONFIRM_CARD_PAD as i8)))
+            .inner_margin(margin))
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.label(confirm_heading_job(title, width, 1.0));
@@ -663,7 +678,7 @@ fn paint_cancel_confirm_pair(
     active: bool,
     s: f32,
 ) -> SpConfirmOutcome {
-    let gap = 12.0 * s;
+    let gap = (12.0 * s).min(area.width() * 0.25);
     let btn_w = ((area.width() - gap) * 0.5).max(1.0);
     let cancel_rect = Rect::from_min_size(area.min, vec2(btn_w, area.height()));
     let confirm_rect = Rect::from_min_size(
@@ -731,9 +746,12 @@ pub(crate) fn draw_confirm_modal(
     if !primitives::rect_is_finite(screen) {
         return SpConfirmOutcome::dismissed(false);
     }
-    let pad = CONFIRM_CARD_PAD * s;
     let card_w = confirm_card_width(screen, s);
-    let inner_w = (card_w - pad * 2.0).max(1.0);
+    // The owner's screen can exclude the footer. CSS vw/vh use the whole viewport.
+    let css_pad = confirm_card_padding(ui.ctx().content_rect().size(), card_w, s);
+    let pad_x = css_pad.x + CONFIRM_CARD_BORDER * s;
+    let pad_y = css_pad.y + CONFIRM_CARD_BORDER * s;
+    let inner_w = (card_w - pad_x * 2.0).max(1.0);
     let title_h = 30.0 * s;
     let body_font = w::font(SpTypography::FIELD_LABEL * s);
     let body_h: f32 = spec
@@ -747,23 +765,23 @@ pub(crate) fn draw_confirm_modal(
         0.0
     };
     let btn_h = modal_button_height(s).max(48.0 * s);
-    let content_h = pad + title_h + 12.0 * s + body_h + warning_h + 20.0 * s + btn_h + pad;
+    let content_h = pad_y + title_h + 12.0 * s + body_h + warning_h + 20.0 * s + btn_h + pad_y;
     let card = centered_card(screen, card_w, content_h, s);
 
     let chrome = primitives::sp_modal_dialog_shell(ui, screen, card, extent, s);
     let clip = card.intersect(screen);
     let offset = scroll_offset(scroll, stick_delta, content_h, card.height());
     let p = ui.painter().with_clip_rect(clip);
-    let mut y = card.top() - offset + pad;
+    let mut y = card.top() - offset + pad_y;
 
     let galley = p.layout_job(confirm_heading_job(&spec.title, inner_w, s));
-    p.galley(pos2(card.left() + pad, y), galley, SpPalette::HIGH_EMPHASIS);
+    p.galley(pos2(card.left() + pad_x, y), galley, SpPalette::HIGH_EMPHASIS);
     y += title_h + 12.0 * s;
 
     for line in &spec.body_lines {
         let rect = paint_wrapped(
             &p,
-            pos2(card.left() + pad, y),
+            pos2(card.left() + pad_x, y),
             line,
             body_font.clone(),
             SpPalette::FIELD_LABEL,
@@ -774,14 +792,14 @@ pub(crate) fn draw_confirm_modal(
     }
     if let Some(warning) = &spec.warning_callout {
         let rect = Rect::from_min_size(
-            pos2(card.left() + pad, y + 4.0 * s),
+            pos2(card.left() + pad_x, y + 4.0 * s),
             vec2(inner_w, 56.0 * s),
         );
         primitives::sp_warning_callout(&p, rect, warning, spec.destructive, s);
         y += warning_h;
     }
     y += 20.0 * s;
-    let buttons = Rect::from_min_size(pos2(card.left() + pad, y), vec2(inner_w, btn_h));
+    let buttons = Rect::from_min_size(pos2(card.left() + pad_x, y), vec2(inner_w, btn_h));
     let outcome = paint_cancel_confirm_pair(
         ui,
         focus,
@@ -1445,6 +1463,8 @@ mod tests {
                 if rect.fill == SpPalette::GREYNEUTRAL_2 && (rect.rect.width() - 660.0).abs() < 3.0));
         }
         assert!(found_shell);
+        let shell_left = screen().center().x - 330.0;
+        assert!((cancel.left() - shell_left - 38.0).abs() <= 1.0, "2px border + rounded 2.8vw");
         let point = cancel.center();
         let pointer = |pressed| egui::Event::PointerButton {
             pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
@@ -1514,6 +1534,12 @@ mod tests {
         });
         let shell = shell.expect("660px #0e141b dialog shell painted");
         assert!((shell.rect.width() - 660.0).abs() < 0.5);
+        let header = shapes.iter().find_map(|shape| match shape {
+            egui::Shape::Text(t) if t.galley.job.text == "QUIT AURORA?" => Some(t.pos),
+            _ => None,
+        }).expect("centered shell contains the actual heading");
+        assert!((header.x - shell.rect.left() - 37.84).abs() <= 1.0);
+        assert!((header.y - shell.rect.top() - 32.0).abs() <= 1.0);
         // The canonical M4 shell emits its dark fill and the inside border
         // as two primitives. Check the border at the same geometry.
         assert!(shapes.iter().any(|shape| matches!(shape,

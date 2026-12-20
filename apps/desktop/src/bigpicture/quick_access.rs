@@ -127,9 +127,9 @@ impl SteamRailTab {
         match self {
             Self::Notifications => t!("Notifications"),
             Self::Friends => t!("Friends"),
-            Self::Settings => t!("Settings"),
+            Self::Settings => t!("Quick Settings"),
             Self::Performance => t!("Performance"),
-            Self::Help => t!("Support"),
+            Self::Help => t!("Help"),
             #[cfg(target_os = "linux")]
             Self::Decky => t!("Decky"),
         }
@@ -802,6 +802,17 @@ fn begin_quick_access_focus(
     (previous, step)
 }
 
+fn initial_host_focus_candidates(
+    section: Section, help_active: bool, playing: Option<AppId>, steam_tab: Option<SteamRailTab>,
+) -> Vec<Id> {
+    // Decide only the fallback. Focus::end preserves an existing live control,
+    // a protected Decky subpage default and its same-scene fallback take precedence.
+    if let Some(tab) = steam_tab && playing.is_none() {
+        return vec![tab.tab_id()];
+    }
+    initial_focus_candidates(section, help_active, playing)
+}
+
 fn initial_focus_candidates(section: Section, help_active: bool, playing: Option<AppId>) -> Vec<Id> {
     let mut ids = Vec::with_capacity(7);
     if let Some(id) = playing {
@@ -1225,7 +1236,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let initial_assigned = if let Some(target) = fallback_focus {
         section.focus.end(&[target], target)
     } else {
-        let candidates = initial_focus_candidates(active_section, help_active, playing);
+        let candidates = initial_host_focus_candidates(
+            active_section, help_active, playing, steam_skin.then_some(active_steam_tab),
+        );
         let fallback_tab = if steam_skin { active_steam_tab.tab_id() } else { qa_tab_id(active_section) };
         section.focus.end(&candidates, fallback_tab)
     };
@@ -1420,19 +1433,22 @@ fn draw_steam_header_and_rail(
     palette: &SteamSkinPalette,
     badges: (usize, usize),
 ) -> Option<SteamRailTab> {
-    let p = ui.painter().with_clip_rect(content_pane.union(rail_rect));
+    let p = ui.painter().with_clip_rect(content_pane.union(rail_rect).intersect(ui.clip_rect()));
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
     let pad_x = (steam_skin_panels::QAM_CONTENT_PAD_X * s).min(content_pane.width() * 0.12);
 
-    paint::line(
-        &p,
-        pos2(header_rect.left() + pad_x, header_rect.center().y),
-        Align2::LEFT_CENTER,
-        active_tab.title(),
-        w::font_bold(20.0 * s),
-        palette.text_primary,
-        (header_rect.width() - 2.0 * pad_x).max(1.0),
-    );
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&active_tab.title().to_uppercase(), 0.0, egui::text::TextFormat {
+        font_id: w::font_bold(16.0 * s), extra_letter_spacing: s,
+        color: palette.text_primary, ..Default::default()
+    });
+    job.wrap.max_width = (header_rect.width() - 2.0 * pad_x).max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let title = p.with_clip_rect(header_rect.intersect(p.clip_rect()));
+    let galley = title.layout_job(job);
+    title.galley(header_rect.min + vec2(pad_x, 6.0 * s), galley, palette.text_primary);
     p.line_segment(
         [
             pos2(header_rect.left() + pad_x, header_rect.bottom()),
@@ -1442,20 +1458,14 @@ fn draw_steam_header_and_rail(
     );
 
     let (notifications, friend_messages) = badges;
-    let slots = rail::compute_qam_rail_slots(rail_rect, rail_tabs, s);
+    #[cfg(target_os = "linux")]
+    let dock_last = rail_tabs.last() == Some(&SteamRailTab::Decky);
+    #[cfg(not(target_os = "linux"))]
+    let dock_last = false;
+    let slots = rail::compute_qam_rail_slots(rail_rect, rail_tabs, s, dock_last);
     let mut clicked = None;
     for rail::QamRailSlot { tab, rect } in slots {
-        // Keep the existing palette, badges and icon painter; there is one
-        // source of slot geometry. The accent faces the content pane.
-        let indicator_w = (steam_skin_panels::QAM_RAIL_INDICATOR_WIDTH * s).min(rect.width() * 0.25);
-        let inset = (rect.height() * 0.16).min(10.0 * s);
-        let slot = steam_skin_panels::QamLiveRailSlot {
-            rect,
-            indicator_rect: Rect::from_min_max(
-                pos2(rect.right() - indicator_w, rect.top() + inset),
-                pos2(rect.right(), rect.bottom() - inset),
-            ),
-        };
+        let slot = steam_skin_panels::QamLiveRailSlot { rect };
         // Short viewports shrink slots. Keep the hit rects disjoint rather
         // than acquiring the adjacent tab's pixels to force a larger target.
         let hit = focus.item(ui, tab.tab_id(), slot.rect, clip, Place::Bar);
@@ -1609,6 +1619,13 @@ fn stepped<T: Copy + PartialEq>(choices: &[T], value: T, delta: i32) -> T {
     choices[settings::step_index(choices.len(), index, delta, delta > 1)]
 }
 
+fn steam_qam_field_rect(rows: &mut DrawerRows<'_>, height: f32) -> Rect {
+    let rect = rows.next_rect(height);
+    rows.y = rect.bottom();
+    let bleed = steam_skin_panels::QAM_CONTENT_PAD_X * rows.s;
+    Rect::from_min_max(pos2(rect.left() - bleed, rect.top()), pos2(rect.right() + bleed, rect.bottom()))
+}
+
 pub(super) fn qa_caption(rows: &mut DrawerRows<'_>, title: &str) {
     if is_steam_skin(rows.ui.ctx()) {
         let palette = SteamSkinPalette::steam_deck_dark();
@@ -1641,7 +1658,7 @@ fn quick_settings_navigation(rows: &mut DrawerRows<'_>, target: QuickSettingsNav
         QuickSettingsNavigation::OpenGeneralSettings => ("settings", icons::GEAR, t!("Settings"), settings::GENERAL),
     };
     let confirmed = if is_steam_skin(rows.ui.ctx()) {
-        let rect = rows.next_rect(48.0);
+        let rect = steam_qam_field_rect(rows, 48.0);
         quick_settings::draw_navigation(
             rows.ui, rows.focus, rect, rows.clip, rows.s, rows.active, rows.place, target,
         ) == Some(target)
@@ -1710,7 +1727,7 @@ pub(super) fn qa_button(
         return rows.button(id, icon, label, value, danger);
     }
     let palette = SteamSkinPalette::steam_deck_dark();
-    let rect = rows.next_rect(48.0);
+    let rect = steam_qam_field_rect(rows, 48.0);
     let clip = if rows.active { rows.clip } else { Rect::NOTHING };
     let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
     steam_skin_panels::paint_qam_action_row(
@@ -1739,7 +1756,7 @@ fn qa_choice(
     let formatted = format!("{}  {value}  {}", icons::CARET_LEFT, icons::CARET_RIGHT);
     let (rect, activated) = if is_steam_skin(rows.ui.ctx()) {
         let palette = SteamSkinPalette::steam_deck_dark();
-        let rect = rows.next_rect(48.0);
+        let rect = steam_qam_field_rect(rows, 48.0);
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
         steam_skin_panels::paint_qam_action_row(
@@ -1777,7 +1794,7 @@ fn qa_toggle(
 ) -> Option<bool> {
     let (rect, activated) = if is_steam_skin(rows.ui.ctx()) {
         let palette = SteamSkinPalette::steam_deck_dark();
-        let rect = rows.next_rect(48.0);
+        let rect = steam_qam_field_rect(rows, 48.0);
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
         paint_steam_sp_toggle_row(rows.ui.painter(), rect, label, on, hit.focused, rows.s, &palette);
@@ -1816,7 +1833,7 @@ fn qa_notch_slider(
     let selected = selected_notch.min(count - 1);
     let s = rows.s;
     let steam_skin = is_steam_skin(rows.ui.ctx());
-    let rect = rows.next_rect(if steam_skin { 64.0 } else { 80.0 });
+    let rect = if steam_skin { steam_qam_field_rect(rows, 64.0) } else { rows.next_rect(80.0) };
     let item = qa_id(key);
     rows.focus.mark_steppable(item);
     let (hit, bar) = if steam_skin {
@@ -1827,6 +1844,7 @@ fn qa_notch_slider(
         let bar = paint_steam_sp_slider_row(
             rows.ui.painter(),
             rect,
+            None,
             label,
             value_text,
             frac,
@@ -1912,7 +1930,7 @@ fn toggle_row(
     if !steam_skin {
         return rows.button(id, icon, label, toggle_value(on), false);
     }
-    let rect = rows.next_rect(48.0);
+    let rect = steam_qam_field_rect(rows, 48.0);
     let clip = if rows.active { rows.clip } else { Rect::NOTHING };
     let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
     paint_steam_sp_toggle_row(rows.ui.painter(), rect, label, on, hit.focused, rows.s, palette);
@@ -1928,10 +1946,9 @@ fn paint_steam_sp_toggle_row(
     s: f32,
     palette: &SteamSkinPalette,
 ) {
-    let bg = if focused { palette.focus_fill } else { palette.value_pill_bg };
-    let fg = if focused { palette.focus_text } else { palette.text_primary };
-    p.rect_filled(rect, paint::radius(4.0 * s), bg);
-    let pad = 12.0 * s;
+    let fg = palette.text_primary;
+    steam_skin_panels::paint_qam_field_surface(p, rect, focused, s);
+    let pad = 16.0 * s;
     let inner = Rect::from_min_max(pos2(rect.left() + pad, rect.top()), pos2(rect.right() - pad, rect.bottom()));
     let pill = primitives::toggle_track_rect(inner, s);
     let label_max_w = (pill.left() - inner.left() - 10.0 * s).max(20.0);
@@ -1947,10 +1964,47 @@ fn paint_steam_sp_toggle_row(
     primitives::sp_toggle(p, pill, on, focused, if on { 1.0 } else { 0.0 }, s);
 }
 
+#[derive(Clone, Copy)]
+enum QamLevelGlyph<'a> {
+    Brightness,
+    Audio(&'a str),
+}
+
+impl<'a> QamLevelGlyph<'a> {
+    fn for_host_level(key: &str, audio_icon: &'a str) -> Option<Self> {
+        match key {
+            "brightness" => Some(Self::Brightness),
+            "volume" => Some(Self::Audio(audio_icon)),
+            _ => None,
+        }
+    }
+
+    fn paint(self, p: &egui::Painter, at: egui::Pos2, s: f32, color: Color32) {
+        match self {
+            Self::Brightness => {
+                p.circle_filled(at, 4.5 * s, color);
+                for i in 0..8 {
+                    let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+                    let (sin, cos) = angle.sin_cos();
+                    let dir = vec2(cos, sin);
+                    p.line_segment(
+                        [at + dir * (7.0 * s), at + dir * (10.5 * s)],
+                        Stroke::new(2.0 * s, color),
+                    );
+                }
+            }
+            Self::Audio(icon) => {
+                p.text(at, Align2::CENTER_CENTER, icon, w::font(22.0 * s), color);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_steam_sp_slider_row(
     p: &egui::Painter,
     rect: Rect,
+    glyph: Option<QamLevelGlyph<'_>>,
     label: &str,
     value_text: &str,
     fraction: f32,
@@ -1958,11 +2012,10 @@ fn paint_steam_sp_slider_row(
     s: f32,
     palette: &SteamSkinPalette,
 ) -> Rect {
-    let bg = if focused { palette.focus_fill } else { palette.value_pill_bg };
-    let fg = if focused { palette.focus_text } else { palette.text_primary };
-    let val_fg = if focused { palette.focus_subtext } else { palette.text_secondary };
-    p.rect_filled(rect, paint::radius(4.0 * s), bg);
-    let pad = 12.0 * s;
+    let fg = palette.text_primary;
+    let val_fg = if focused { palette.text_primary } else { palette.text_secondary };
+    steam_skin_panels::paint_qam_field_surface(p, rect, focused, s);
+    let pad = 16.0 * s;
     let header_y = rect.top() + 20.0 * s;
     paint::line(
         p,
@@ -1981,12 +2034,71 @@ fn paint_steam_sp_slider_row(
         val_fg,
     );
     let track_h = (6.0 * s).max(4.0);
+    // At the native 300-point pane Valve's leading glyph is centered ~28pt
+    // and the ink track starts ~52pt from the pane edge. Keep the localized
+    // label and reading; on a compact pane, preserve useful scrubbing width.
+    let glyph = glyph.filter(|_| rect.width() >= 144.0 * s);
+    let y = rect.bottom() - 18.0 * s;
+    let (left_pad, right_pad) = if let Some(g) = glyph {
+        g.paint(p, pos2(rect.left() + pad + 12.0 * s, y), s, palette.text_secondary);
+        (pad + 24.0 * s, pad - 12.0 * s)
+    } else {
+        (pad, pad)
+    };
     let bar = Rect::from_min_size(
-        pos2(rect.left() + pad, rect.bottom() - 18.0 * s - track_h * 0.5),
-        vec2((rect.width() - pad * 2.0).max(1.0), track_h),
+        pos2(rect.left() + left_pad, y - track_h * 0.5),
+        vec2((rect.width() - left_pad - right_pad).max(1.0), track_h),
     );
-    primitives::paint_sp_slider_track(p, bar, fraction.clamp(0.0, 1.0), None, focused, focused, s);
-    bar
+    // A focused FIELD is dark grey. The white rail focus is not this surface.
+    primitives::paint_sp_slider_track(p, bar, fraction, None, focused, false, s);
+    // Map a touch to the painted knob-center travel, not its larger container.
+    // Full-row hits and the existing host guards remain with the caller.
+    primitives::compute_sp_slider_geometry(bar, fraction, s).track
+}
+
+#[cfg(test)]
+#[test]
+fn w09_qam_live_levels_paint_the_meter_icon_and_hit_the_visible_track() {
+    use super::steam_skin::SpPalette;
+
+    let palette = SteamSkinPalette::steam_deck_dark();
+    assert!(QamLevelGlyph::for_host_level("other", icons::SPEAKER_X).is_none());
+    for (width, s) in [(300.0_f32, 1.0_f32), (300.0, 1.5), (120.0, 1.0)] {
+        for key in ["brightness", "volume"] {
+            for (fraction, focused) in [(0.0_f32, false), (0.5, true), (1.0, true)] {
+                let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(width * s, 64.0 * s));
+                let ctx = egui::Context::default();
+                let mut travel = Rect::NOTHING;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(680.0, 320.0))),
+                    ..Default::default()
+                }, |ui| {
+                    travel = paint_steam_sp_slider_row(ui.painter(), rect,
+                        QamLevelGlyph::for_host_level(key, icons::SPEAKER_X), key, &format!("{:.0}%", fraction * 100.0),
+                        fraction, focused, s, &palette);
+                });
+                out.textures_delta.clear();
+                let track = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED => Some(r.rect),
+                    _ => None,
+                }).expect("light track on a dark field, even when focused");
+                let handle = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Circle(c) if c.fill == Color32::WHITE && c.radius > 6.0 => Some(c.center),
+                    _ => None,
+                }).expect("white handle");
+                let sun = out.shapes.iter().any(|sh| matches!(&sh.shape,
+                    egui::Shape::Circle(c) if c.fill == palette.text_secondary && (c.radius - 4.5*s).abs() < 0.01));
+                let audio = out.shapes.iter().any(|sh| matches!(&sh.shape,
+                    egui::Shape::Text(t) if t.galley.text() == icons::SPEAKER_X));
+                let wide = width >= 144.0;
+                assert_eq!((sun, audio), (wide && key == "brightness", wide && key == "volume"));
+                assert_eq!(travel, track, "the caller must map touches to the painted travel");
+                assert!(((handle.x - travel.left()) / travel.width() - fraction).abs() < 0.001);
+                assert!((track.left() - rect.left() - (if wide { 52.0 } else { 28.0 }) * s).abs() < 0.01);
+                assert!((rect.right() - track.right() - (if wide { 16.0 } else { 28.0 }) * s).abs() < 0.01);
+            }
+        }
+    }
 }
 
 fn default_qam_footer(avail_h: f32, s: f32) -> f32 {
@@ -2309,7 +2421,7 @@ fn level(
 ) -> Option<u8> {
     let s = rows.s;
     let steam_skin = is_steam_skin(rows.ui.ctx());
-    let rect = rows.next_rect(if steam_skin { 64.0 } else { 80.0 });
+    let rect = if steam_skin { steam_qam_field_rect(rows, 64.0) } else { rows.next_rect(80.0) };
     let item = qa_id(key);
     if writable {
         rows.focus.mark_steppable(item);
@@ -2324,6 +2436,7 @@ fn level(
         let bar = paint_steam_sp_slider_row(
             rows.ui.painter(),
             rect,
+            QamLevelGlyph::for_host_level(key, icon),
             label,
             &value,
             frac,
@@ -3894,6 +4007,97 @@ fn steam_qam_banner_top_gives_12s_clearance_below_header() {
 
 #[cfg(test)]
 #[test]
+fn w06_qam_cold_open_keeps_top_row_visible_then_right_enters_without_activation() {
+    use super::steam_skin_switch::ActiveSkin;
+    let ctx = egui::Context::default();
+    ctx.data_mut(|data| data.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+    let s = 1.3;
+    let layout = rail::compute_qam_layout(full, s, 1.0, true);
+    let p = SteamSkinPalette::steam_deck_dark();
+    let theme = Theme::daylight();
+    let tab = SteamRailTab::Settings;
+    let ids: Vec<_> = STEAM_RAIL_TABS.iter().map(|tab| tab.tab_id()).collect();
+    let (mut focus, mut scroll) = (Focus::default(), Scroller::default());
+    let refresh = qa_id("system-refresh");
+    let label = t!("Refresh devices");
+    for (i, dir) in [None, None, Some(Dir::Right)].into_iter().enumerate() {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(full), time: Some(i as f64 + 1.0), ..Default::default()
+        }, |ui| {
+            let mut head = clipped_child(ui, layout.panel_rect, layout.bounds);
+            begin_quick_access_focus(&head, &mut focus, true, rail::RailInput {
+                visible_tabs: &ids, active_tab: tab.tab_id(), decky_subpage: false, dir,
+                pressed: false, active: true,
+            });
+            assert!(draw_steam_header_and_rail(
+                STEAM_RAIL_TABS, tab, &mut focus, &mut head, s, layout.content_pane,
+                layout.header_rect, layout.rail_rect, true, &p, (0, 0),
+            ).is_none());
+            let body = clipped_child(ui, layout.viewport, layout.viewport);
+            let start = qam_banner_top(layout.viewport.top(), layout.viewport.bottom(), s, true) + 6.0 * s;
+            let mut rows = DrawerRows { ui: &body, theme: &theme, focus: &mut focus, clip: layout.viewport,
+                span: Rangef::new(layout.viewport.left() + 16.0*s, layout.viewport.right() - 16.0*s),
+                y: start - scroll.pos, s, active: true, place: Place::Page, open_style: true };
+            assert!(!qa_button(&mut rows, refresh, icons::GEAR, label, "", false));
+            rows.gap(650.0);
+            assert!(!qa_button(&mut rows, qa_id("brightness"), icons::SPARKLE, t!("Brightness"), "", false));
+            let height = rows.y - start + scroll.pos;
+            let candidates = initial_host_focus_candidates(Section::System, false, None, Some(tab));
+            focus.end(&candidates, tab.tab_id());
+            scroll_body(&body, &focus, &mut scroll, layout.viewport, height, 0.0, true);
+        });
+        assert_eq!(focus.current, Some(if dir.is_some() { refresh } else { tab.tab_id() }));
+        assert_eq!(scroll.target, 0.0);
+        let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some((text, shape.clip_rect)),
+            _ => None,
+        }).expect("real Refresh devices label");
+        let ink = Rect::from_min_size(text.pos, text.galley.size());
+        assert!(clip.intersect(layout.viewport).expand(0.5).contains_rect(ink));
+        assert!(ink.top() > layout.header_rect.bottom());
+        out.textures_delta.clear();
+    }
+    assert!(initial_host_focus_candidates(Section::System, false, None, None).contains(&qa_id("brightness")));
+}
+
+#[cfg(test)]
+#[test]
+fn w06_qam_draws_each_localized_title_once_without_close() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let layout = rail::compute_qam_layout(screen, 1.0, 1.0, true);
+    let ctx = egui::Context::default();
+    for tab in STEAM_RAIL_TABS.iter().copied() {
+        let mut focus = Focus::default();
+        focus.current = Some(tab.tab_id());
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut head = clipped_child(ui, layout.panel_rect, layout.bounds);
+            focus.begin(&head, None, false);
+            assert!(draw_steam_header_and_rail(STEAM_RAIL_TABS, tab, &mut focus, &mut head,
+                1.0, layout.content_pane, layout.header_rect, layout.rail_rect,
+                true, &SteamSkinPalette::steam_deck_dark(), (0, 0)).is_none());
+        });
+        let title = tab.title().to_uppercase();
+        let mut seen = 0;
+        for shape in &out.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                assert_ne!(text.galley.text(), icons::X);
+                if text.galley.text() == title.as_str() {
+                    seen += 1;
+                    assert!((text.pos.x - layout.header_rect.left() - 16.0).abs() < 0.1);
+                    assert!((text.pos.y - layout.header_rect.top() - 6.0).abs() < 0.1);
+                    assert!(shape.clip_rect.contains_rect(Rect::from_min_size(text.pos, text.galley.size())));
+                }
+            }
+        }
+        assert_eq!(seen, 1, "one real page heading");
+        assert!(!focus.exists(qa_id("close")));
+        out.textures_delta.clear();
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn m4_second_slice_host_right_enters_first_real_row_and_scrolls_then_left_returns() {
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
     let layout = rail::compute_qam_layout(screen, 1.0, 1.0, true);
@@ -3974,7 +4178,7 @@ fn m4_second_slice_real_rail_hover_does_not_switch_but_click_still_selects_frien
     let selection = SteamRailTab::Friends;
     let ids: Vec<_> = tabs.iter().map(|tab| tab.tab_id()).collect();
     let palette = SteamSkinPalette::steam_deck_dark();
-    let slot = rail::compute_qam_rail_slots(layout.rail_rect, tabs, 1.0)
+    let slot = rail::compute_qam_rail_slots(layout.rail_rect, tabs, 1.0, false)
         .into_iter().find(|slot| slot.tab == selection).unwrap();
     let pos = slot.rect.center();
     let draw = |focus: &mut Focus, time: f64, events: Vec<egui::Event>| {
@@ -4060,7 +4264,7 @@ fn steam_qam_old_close_area_is_inert_and_scrim_still_dismisses() {
             let painted = |label: &str| out.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
             });
-            assert!(painted(current.title()), "the real Steam header must render");
+            assert!(painted(&current.title().to_uppercase()), "the real Steam header must render");
             assert!(!painted(icons::X), "Steam QAM must not paint a Close glyph");
             assert!(ctx.read_response(qa_id("close")).is_none(), "no Close hitbox");
             let panel_clicked = ctx.read_response(qa_id("panel")).is_some_and(|r| r.clicked());

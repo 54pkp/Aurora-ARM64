@@ -190,7 +190,7 @@ pub(crate) fn draw_help(
     primitives::sp_section_header(
         &body,
         Rect::from_min_max(start, pos2(end_x, start_y + header_h)),
-        t!("Support"),
+        t!("STEAM Shortcuts"),
         s,
     );
     let mut y = start_y + header_h;

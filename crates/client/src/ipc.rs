@@ -12,6 +12,7 @@
 #[path = "../../steamclient/src/protocol.rs"]
 pub mod protocol;
 
+use crate::text_request::{TextRequestKey, TextRequests};
 use model::AppId;
 use net::Connection;
 use protocol::{Achievement, GameEvent, Reply, Request, Stat, Stats};
@@ -37,8 +38,45 @@ pub struct Server {
 /// One running launch: its game and the events waiting for its next Poll.
 struct Slot {
     app_id: AppId,
-    events: std::collections::VecDeque<GameEvent>,
-    notify: Arc<tokio::sync::Notify>,
+    events: std::collections::VecDeque<(u128, GameEvent)>,
+    text: TextRequests<(u128, GameEvent)>,
+    next_event: u128,
+    // Every polling process rechecks its own mailbox; subscribing under the slot
+    // lock prevents losing a targeted completion between checking and waiting.
+    notify: tokio::sync::watch::Sender<()>,
+}
+
+impl Slot {
+    fn new(app_id: AppId) -> Self {
+        Self {
+            app_id, events: Default::default(), text: Default::default(), next_event: 0,
+            notify: tokio::sync::watch::channel(()).0,
+        }
+    }
+
+    fn push_launch_event(&mut self, event: GameEvent) -> bool {
+        // Keyboard completions must go through the current process-bound mailbox.
+        if self.events.len() >= 4096 || matches!(event,
+            GameEvent::GamepadTextInputDismissed { .. } | GameEvent::FloatingGamepadTextInputDismissed { .. })
+        {
+            return false;
+        }
+        self.events.push_back((self.next_event, event));
+        self.next_event += 1;
+        self.notify.send_replace(());
+        true
+    }
+
+    fn take_events(&mut self, launch: &str, pid: u32) -> Vec<GameEvent> {
+        let targeted = self.text.take_ready(self.app_id, launch, pid);
+        let mut events: Vec<_> = self.events.drain(..).collect();
+        if !targeted.is_empty() {
+            events.extend(targeted);
+            // Preserve the pre-existing order between keyboard/overlay callbacks.
+            events.sort_unstable_by_key(|(order, _)| *order);
+        }
+        events.into_iter().map(|(_, event)| event).collect()
+    }
 }
 
 type Tokens = Arc<Mutex<HashMap<String, Slot>>>;
@@ -145,7 +183,7 @@ impl Server {
     /// A new token for a game about to start.
     pub fn register(&self, app_id: AppId) -> String {
         let token = random_hex();
-        self.tokens.lock().unwrap().insert(token.clone(), Slot { app_id, events: Default::default(), notify: Arc::default() });
+        self.tokens.lock().unwrap().insert(token.clone(), Slot::new(app_id));
         token
     }
 
@@ -158,20 +196,36 @@ impl Server {
     /// Queue an event for every running copy of `app_id`.
     pub fn push(&self, app_id: AppId, event: GameEvent) {
         for slot in self.tokens.lock().unwrap().values_mut().filter(|s| s.app_id == app_id) {
-            if slot.events.len() < 4096 {
-                slot.events.push_back(event.clone());
-            }
-            slot.notify.notify_one();
+            slot.push_launch_event(event.clone());
         }
     }
 
     /// Queue an event for one launch only.
     pub fn push_to(&self, token: &str, event: GameEvent) {
         if let Some(slot) = self.tokens.lock().unwrap().get_mut(token) {
-            if slot.events.len() < 4096 {
-                slot.events.push_back(event);
-            }
-            slot.notify.notify_one();
+            slot.push_launch_event(event);
+        }
+    }
+
+    pub(crate) fn begin_text(&self, key: TextRequestKey, floating: bool) -> bool {
+        let mut slots = self.tokens.lock().unwrap();
+        let Some(slot) = slots.get_mut(&key.token).filter(|slot| slot.app_id == key.app_id) else {
+            return false;
+        };
+        slot.text.begin(key, floating)
+    }
+
+    pub(crate) fn dismiss_text(&self, key: &TextRequestKey) -> bool {
+        self.tokens.lock().unwrap().get_mut(&key.token)
+            .is_some_and(|slot| slot.app_id == key.app_id && slot.text.dismiss(key))
+    }
+
+    pub(crate) fn complete_text(&self, key: &TextRequestKey, floating: bool, event: GameEvent) {
+        if let Some(slot) = self.tokens.lock().unwrap().get_mut(&key.token)
+            && slot.app_id == key.app_id && slot.text.complete(key, floating, (slot.next_event, event))
+        {
+            slot.next_event += 1;
+            slot.notify.send_replace(());
         }
     }
 
@@ -180,10 +234,7 @@ impl Server {
     pub(crate) fn try_join(&self, token: &str, app: AppId, event: GameEvent) -> bool {
         let Ok(mut tokens) = self.tokens.lock() else { return false };
         let Some(slot) = tokens.get_mut(token) else { return false };
-        if slot.app_id != app || slot.events.len() >= 4096 { return false; }
-        slot.events.push_back(event);
-        slot.notify.notify_one();
-        true
+        slot.app_id == app && slot.push_launch_event(event)
     }
 
     /// Games running right now (for routing Steam's pushes).
@@ -277,7 +328,7 @@ where
             let app_id = tokens.lock().unwrap().get(&env.token).map(|s| s.app_id);
             match app_id {
                 None => Reply::Err { message: "unknown launch".into() },
-                Some(_) if matches!(env.req, Request::Poll) => Reply::Events { events: poll(&tokens, &env.token).await },
+                Some(_) if matches!(env.req, Request::Poll) => Reply::Events { events: poll(&tokens, &env.token, env.pid).await },
                 Some(app_id) => {
                     let is_hello = matches!(env.req, Request::Hello);
                     let pid = env.pid;
@@ -317,18 +368,19 @@ where
 }
 
 /// Hand over queued events, waiting up to 20 s for the first one.
-async fn poll(tokens: &Tokens, token: &str) -> Vec<GameEvent> {
+async fn poll(tokens: &Tokens, token: &str, pid: u32) -> Vec<GameEvent> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
-        let notify = {
+        let mut wake = {
             let mut t = tokens.lock().unwrap();
             let Some(slot) = t.get_mut(token) else { return Vec::new() };
-            if !slot.events.is_empty() {
-                return slot.events.drain(..).collect();
+            let events = slot.take_events(token, pid);
+            if !events.is_empty() {
+                return events;
             }
-            slot.notify.clone()
+            slot.notify.subscribe()
         };
-        if tokio::time::timeout_at(deadline, notify.notified()).await.is_err() {
+        if !matches!(tokio::time::timeout_at(deadline, wake.changed()).await, Ok(Ok(()))) {
             return Vec::new();
         }
     }
@@ -1619,42 +1671,29 @@ mod tests {
     }
 
     #[test]
-    fn push_to_unicasts_text_input_and_push_broadcasts_overlay_activated() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let (server, _rx) = rt.block_on(async { Server::start() });
-        let tok_a = server.register(553420);
-        let tok_b = server.register(553420);
-        let tok_other = server.register(480);
+    fn g11_scoped_keyboard_mailbox_preserves_launch_wide_overlay_events() {
+        let slots = HashMap::from([
+            (String::from("fixture-a"), Slot::new(1)),
+            (String::from("fixture-b"), Slot::new(1)),
+            (String::from("fixture-c"), Slot::new(2)),
+        ]);
+        let server = Server { name: String::new(), tokens: Arc::new(Mutex::new(slots)), task: None };
+        let source = TextRequestKey { app_id: 1, token: "fixture-a".into(), pid: 10, request_id: 1 };
+        assert!(server.begin_text(source.clone(), true));
+        server.complete_text(&source, true, GameEvent::FloatingGamepadTextInputDismissed { request_id: 1 });
+        server.push(1, GameEvent::GameOverlayActivated { active: true, user_initiated: true, app_id: 1 });
 
-        server.push_to(
-            &tok_a,
-            GameEvent::GamepadTextInputDismissed {
-                request_id: 7,
-                app_id: 553420,
-                submitted: true,
-                text: "你好".into(),
-            },
-        );
-        {
-            let map = server.tokens.lock().unwrap();
-            assert_eq!(map.get(&tok_a).unwrap().events.len(), 1);
-            assert!(map.get(&tok_b).unwrap().events.is_empty());
-            assert!(map.get(&tok_other).unwrap().events.is_empty());
-        }
-
-        server.push(
-            553420,
-            GameEvent::GameOverlayActivated {
-                active: true,
-                user_initiated: true,
-                app_id: 553420,
-            },
-        );
-        {
-            let map = server.tokens.lock().unwrap();
-            assert_eq!(map.get(&tok_a).unwrap().events.len(), 2);
-            assert_eq!(map.get(&tok_b).unwrap().events.len(), 1);
-            assert!(map.get(&tok_other).unwrap().events.is_empty());
-        }
+        let mut slots = server.tokens.lock().unwrap();
+        assert_eq!(slots["fixture-a"].events.len(), 1);
+        assert_eq!(slots["fixture-b"].events.len(), 1);
+        assert!(slots["fixture-c"].events.is_empty());
+        assert!(slots.get_mut("fixture-b").unwrap().text.take_ready(1, "fixture-b", 10).is_empty());
+        let slot = slots.get_mut("fixture-a").unwrap();
+        assert!(slot.text.take_ready(1, "fixture-a", 11).is_empty());
+        assert!(matches!(slot.take_events("fixture-a", 10).as_slice(), [
+            GameEvent::FloatingGamepadTextInputDismissed { request_id: 1 },
+            GameEvent::GameOverlayActivated { active: true, .. },
+        ]));
+        assert!(slot.take_events("fixture-a", 10).is_empty());
     }
 }

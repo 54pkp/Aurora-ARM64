@@ -5,7 +5,7 @@
 //!
 //! Controls: D-pad/stick or arrows move, A/Enter selects, B/Esc goes back,
 //! LB/RB (Q/E, PageUp/PageDown, Tab) switch tabs, Start (M/F1) opens the
-//! menu, Guide opens the menu and, pressed again there, leaves Big Picture.
+//! menu; in the Steam skin, pressing Guide again closes the launcher drawer.
 
 pub(crate) mod activate_product;
 mod chat_drafts;
@@ -463,7 +463,7 @@ pub struct BigPicture {
     pub(crate) steam_detail_tab: steam_ui::detail::DetailTab,
     /// Active `⚙` Gear Context Menu overlay on Game Detail (synced with `FocusArbitratorState`).
     pub(crate) game_gear_menu: Option<steam_ui::game_menus::GameGearMenuState>,
-    /// Active `X` Slide-Over Filter & Sort Drawer overlay on Library (synced with `FocusArbitratorState`).
+    /// Exclusive Steam Library overlay: `X` Filter Drawer or `☰` Sort By dialog.
     pub(crate) library_filter_drawer: Option<steam_ui::library::LibraryFilterDrawerState>,
     /// Cached ambient blurred hero backdrop URI for SteamOS Home (released on leaving Home).
     pub(crate) home_backdrop: Option<String>,
@@ -719,6 +719,20 @@ impl BigPicture {
                 Some(steam_ui::library::LibraryFilterDrawerState::new(now));
             self.apply_focus_event(focus_arbitrator::FocusEvent::OpenModal);
         }
+    }
+
+    /// Consume the Library `☰` opening frame before the base grid gets any A/D-pad,
+    /// LB/RB or pointer actions. The overlay begins reading the existing sort on paint.
+    fn consume_library_sort_open(&mut self, page: &Page, presses: &[(Press, bool)], now: f64) -> bool {
+        if *page != Page::Tab(Tab::Library) || self.library_search_open || !self.should_route_start_to_page(page)
+            || !presses.iter().any(|(press, _)| matches!(press, Press::Start))
+            || presses.iter().any(|(press, _)| matches!(press, Press::Guide | Press::QuickAccess))
+        {
+            return false;
+        }
+        self.library_filter_drawer = Some(steam_ui::library::LibraryFilterDrawerState::sort_menu(now));
+        self.apply_focus_event(focus_arbitrator::FocusEvent::OpenModal);
+        true
     }
 
     pub(crate) fn close_m3_overlays(&mut self) {
@@ -2721,6 +2735,7 @@ impl BigPicture {
             (false, false, false, false, false, false, false);
         let mut stick_scroll = 0.0f32;
         let mut osk_input = osk::OskInput::default();
+        let steam_launcher = !self.in_game() && self.is_steam_skin();
         if let Some(m) = &mut self.menu {
             if presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
                 self.open_quick_access(&ctx, quick_access::Section::System, now);
@@ -2740,9 +2755,10 @@ impl BigPicture {
                         _ => {}
                     }
                 }
-                if m.input(&presses, now) == menu::Outcome::LeaveBigPicture {
-                    // Guide is emitted on release, without a hold duration.
-                    // A long press must not take the launcher out of Big Picture.
+                if steam_launcher {
+                    m.input_steam_launcher(&presses, now);
+                } else if m.input(&presses, now) == menu::Outcome::LeaveBigPicture {
+                    // Legacy skin only: leave still requires an explicit confirmation.
                     m.ask_leave();
                     ctx.request_repaint();
                 }
@@ -2805,7 +2821,7 @@ impl BigPicture {
                             Press::A => {
                                 nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
                             }
-                            Press::B | Press::X => {
+                            cancel if drawer.cancels(*cancel) => {
                                 nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
                             }
                             _ => {}
@@ -2840,6 +2856,9 @@ impl BigPicture {
                     _ => osk_input.handle_press(p, from_keys),
                 }
             }
+        } else if self.consume_library_sort_open(&page, &presses, now) {
+            nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+            ctx.request_repaint();
         } else {
             for (p, from_keys) in presses {
                 match p {
@@ -3314,13 +3333,12 @@ impl BigPicture {
         }
         if let Some(mut drawer) = self.library_filter_drawer.take() {
             let lib_model = screens::build_library_model(self, ui, &mut f);
-            let (action, close) = steam_ui::library::draw_filter_drawer(
+            let (action, close) = steam_ui::library::draw_library_overlay(
                 &mut drawer,
                 ui,
                 drawer_screen,
                 s,
                 now,
-                0.0,
                 &lib_model,
             );
             if close {
@@ -5747,6 +5765,44 @@ mod layout_tests {
         assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Home)));
         assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Library)));
         assert!(!bp.should_route_start_to_page(&Page::Game(570)));
+    }
+
+    #[test]
+    fn w07_library_start_is_exclusive_and_never_opens_a_sort_dialog_in_aurora_default() {
+        use focus_arbitrator::ForegroundLayer;
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Library;
+        bp.stack.clear();
+        let page = Page::Tab(Tab::Library);
+        let source = Id::unique(("bp-lib", 570u32));
+        let start = [(Press::Start, false)];
+        bp.focus.current = Some(source);
+        bp.library_sort = LibrarySort::Playtime;
+
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
+        assert!(!bp.consume_library_sort_open(&page, &start, 1.0));
+        assert!(bp.library_filter_drawer.is_none());
+
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        assert!(!bp.consume_library_sort_open(&Page::Game(570), &start, 2.0));
+        assert!(!bp.consume_library_sort_open(&page, &[start[0], (Press::Guide, false)], 2.0));
+        bp.library_search_open = true;
+        assert!(!bp.consume_library_sort_open(&page, &start, 2.0));
+        bp.library_search_open = false;
+        bp.toggle_library_filter_drawer(2.0);
+        assert!(!bp.consume_library_sort_open(&page, &start, 3.0));
+        assert!(!bp.library_filter_drawer.as_ref().unwrap().is_sort_menu());
+        bp.close_library_filter_drawer();
+
+        assert!(bp.consume_library_sort_open(&page, &start, 4.0));
+        assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::ModalDialog);
+        assert_eq!(bp.focus.current, Some(source));
+        assert_eq!(bp.library_sort, LibrarySort::Playtime);
+        assert!(bp.library_filter_drawer.as_mut().unwrap().handle_press(Press::Start, 4.1));
+        bp.close_library_filter_drawer();
+        assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::LauncherBase);
+        assert_eq!(bp.focus.current, Some(source));
+        assert_eq!(bp.library_sort, LibrarySort::Playtime);
     }
 
     #[test]

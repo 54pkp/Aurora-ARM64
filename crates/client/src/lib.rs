@@ -17,6 +17,7 @@ pub mod hub;
 pub mod read_cache;
 pub mod ingame;
 pub mod ipc;
+pub mod text_request;
 pub use launch::STANDALONE_ARM;
 pub use launch::armada_session;
 pub use launch::device_emulation;
@@ -485,9 +486,7 @@ pub enum Command {
     /// Reply to a game's `ISteamUtils::ShowGamepadTextInput` or
     /// `ShowFloatingGamepadTextInput` request (`714` / `738`).
     TextInputReply {
-        token: String,
-        request_id: u64,
-        app_id: AppId,
+        key: text_request::TextRequestKey,
         floating: bool,
         submitted: bool,
         text: String,
@@ -541,10 +540,9 @@ impl std::fmt::Debug for Command {
             Command::StopGame { app_id } => f.debug_struct("StopGame").field("app_id", app_id).finish(),
             Command::AttachGame { app_id, install_dir } => f.debug_struct("AttachGame").field("app_id", app_id).field("install_dir", install_dir).finish(),
             Command::JoinRunningGame { app_id, friend, connect } => f.debug_struct("JoinRunningGame").field("app_id", app_id).field("friend", friend).field("connect", connect).finish(),
-            Command::TextInputReply { request_id, app_id, floating, submitted, text, .. } => f
+            Command::TextInputReply { key, floating, submitted, text } => f
                 .debug_struct("TextInputReply")
-                .field("request_id", request_id)
-                .field("app_id", app_id)
+                .field("key", key)
                 .field("floating", floating)
                 .field("submitted", submitted)
                 .field("text_len", &text.len())

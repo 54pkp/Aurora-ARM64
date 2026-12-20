@@ -3513,14 +3513,14 @@ async fn online(
                     let lobby = lobby_of(&token.connect);
                     st.ipc.push(token.app_id, crate::ipc::protocol::GameEvent::JoinRequested { lobby, friend: token.friend, connect: token.connect });
                 }
-                Some(Command::TextInputReply { token, request_id, app_id, floating, submitted, text }) => {
+                Some(Command::TextInputReply { key, floating, submitted, text }) => {
                     let result = crate::ingame::TextInputResult {
-                        app_id,
+                        app_id: key.app_id,
                         floating,
                         submitted,
                         text,
                     };
-                    st.ipc.push_to(&token, result.into_ipc_event(request_id));
+                    st.ipc.complete_text(&key, floating, result.into_ipc_event(key.request_id));
                 }
                 Some(Command::OverlayActivated { app_id, active, user_initiated }) => {
                     st.ipc.push(
@@ -7472,12 +7472,18 @@ impl Online {
                 existing_text,
                 rect,
             } => {
+                let floating = kind == crate::ipc::protocol::TextInputKind::Floating;
+                let key = crate::text_request::TextRequestKey { app_id, token: token.clone(), pid, request_id };
+                if !self.ipc.begin_text(key, floating) {
+                    let _ = reply.send(Reply::Err { message: "text request is not current".into() });
+                    return;
+                }
                 _sink(Event::GameTextInputOpen {
                     app_id,
                     token,
                     pid,
                     request_id,
-                    floating: kind == crate::ipc::protocol::TextInputKind::Floating,
+                    floating,
                     password: input_mode == 1,
                     multiline: line_mode == 1,
                     description,
@@ -7488,12 +7494,10 @@ impl Online {
                 let _ = reply.send(Reply::Ok);
             }
             Request::TextInputDismiss { request_id } => {
-                _sink(Event::GameTextInputDismiss {
-                    app_id,
-                    token,
-                    pid,
-                    request_id,
-                });
+                let key = crate::text_request::TextRequestKey { app_id, token: token.clone(), pid, request_id };
+                if self.ipc.dismiss_text(&key) {
+                    _sink(Event::GameTextInputDismiss { app_id, token, pid, request_id });
+                }
                 let _ = reply.send(Reply::Ok);
             }
             Request::GameInvite { friend, connect } => {

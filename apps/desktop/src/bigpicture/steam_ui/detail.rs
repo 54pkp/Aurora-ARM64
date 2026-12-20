@@ -121,7 +121,6 @@ pub(crate) enum DetailCompatBadge {
     Verified,
     Playable,
     Unsupported,
-    NativeLinux,
     Unknown,
 }
 
@@ -131,7 +130,6 @@ impl DetailCompatBadge {
             Self::Verified => (icons::CHECK, t!("Deck Verified"), SpPalette::PLAY_GREEN),
             Self::Playable => (icons::INFO, t!("Deck Playable"), SpPalette::AMBER),
             Self::Unsupported => (icons::WARNING, t!("Unsupported"), SpPalette::DESTRUCTIVE_RED),
-            Self::NativeLinux => (icons::LINUX, t!("Linux Native"), SpPalette::BLUE_8),
             Self::Unknown => (icons::QUESTION, t!("Unknown"), SpPalette::GREYNEUTRAL_11),
         }
     }
@@ -531,43 +529,18 @@ fn draw_inner(
     // Right-aligned `48×48px` icon-only squares (strictly ZERO text pills).
     if model.is_soundtrack {
         if let Some(fav_rect) = layout.icon_btn_rects[0] {
-            let fav_hit = primitives::sp_button(
-                ui,
-                &mut bp.focus,
-                detail_favorite_id(model.app_id),
-                fav_rect,
-                clip,
-                Some(icons::STAR),
-                "",
-                SpButtonKind::IconSquare,
-                None,
-                s,
+            let fav_hit = detail_icon_button(
+                ui, &mut bp.focus, detail_favorite_id(model.app_id), fav_rect, clip, icons::STAR,
+                if model.favorite { t!("Remove from Favorites") } else { t!("Add to Favorites") }, if model.favorite { SpPalette::AMBER } else { SpPalette::HIGH_EMPHASIS }, s,
             );
-            if model.favorite && !fav_hit.focused {
-                ui.painter().text(
-                    fav_rect.center(),
-                    Align2::CENTER_CENTER,
-                    icons::STAR,
-                    w::font(22.0 * s),
-                    SpPalette::AMBER,
-                );
-            }
             if fav_hit.activated && action.is_none() {
                 action = Some(GameDetailAction::ToggleFavorite);
             }
         }
         if let Some(gear_rect) = layout.icon_btn_rects[1] {
-            let gear_hit = primitives::sp_button(
-                ui,
-                &mut bp.focus,
-                detail_gear_id(model.app_id),
-                gear_rect,
-                clip,
-                Some(icons::GEAR),
-                "",
-                SpButtonKind::IconSquare,
-                None,
-                s,
+            let gear_hit = detail_icon_button(
+                ui, &mut bp.focus, detail_gear_id(model.app_id), gear_rect, clip, icons::GEAR,
+                t!("Manage"), SpPalette::HIGH_EMPHASIS, s,
             );
             if gear_hit.activated && action.is_none() {
                 action = Some(GameDetailAction::OpenGearMenu);
@@ -575,51 +548,27 @@ fn draw_inner(
         }
     } else {
         if let Some(ctrl_rect) = layout.icon_btn_rects[0] {
-            let ctrl_hit = primitives::sp_button(
-                ui,
-                &mut bp.focus,
-                detail_controller_id(model.app_id),
-                ctrl_rect,
-                clip,
-                Some(icons::CONTROLLER),
-                "",
-                SpButtonKind::IconSquare,
-                None,
-                s,
+            let ctrl_hit = detail_icon_button(
+                ui, &mut bp.focus, detail_controller_id(model.app_id), ctrl_rect, clip, icons::CONTROLLER,
+                t!("Controller layout"), SpPalette::HIGH_EMPHASIS, s,
             );
             if ctrl_hit.activated && action.is_none() {
                 action = Some(GameDetailAction::OpenController);
             }
         }
         if let Some(info_rect) = layout.icon_btn_rects[1] {
-            let info_hit = primitives::sp_button(
-                ui,
-                &mut bp.focus,
-                detail_info_id(model.app_id),
-                info_rect,
-                clip,
-                Some(icons::INFO),
-                "",
-                SpButtonKind::IconSquare,
-                None,
-                s,
+            let info_hit = detail_icon_button(
+                ui, &mut bp.focus, detail_info_id(model.app_id), info_rect, clip, icons::INFO,
+                t!("Game Info"), SpPalette::HIGH_EMPHASIS, s,
             );
             if info_hit.activated && action.is_none() {
                 action = Some(GameDetailAction::SelectTab(DetailTab::GameInfo));
             }
         }
         if let Some(gear_rect) = layout.icon_btn_rects[2] {
-            let gear_hit = primitives::sp_button(
-                ui,
-                &mut bp.focus,
-                detail_gear_id(model.app_id),
-                gear_rect,
-                clip,
-                Some(icons::GEAR),
-                "",
-                SpButtonKind::IconSquare,
-                None,
-                s,
+            let gear_hit = detail_icon_button(
+                ui, &mut bp.focus, detail_gear_id(model.app_id), gear_rect, clip, icons::GEAR,
+                t!("Manage"), SpPalette::HIGH_EMPHASIS, s,
             );
             if gear_hit.activated && action.is_none() {
                 action = Some(GameDetailAction::OpenGearMenu);
@@ -808,6 +757,24 @@ fn resolve_primary_cta(model: &GameDetailModel) -> (Option<&'static str>, String
     }
 }
 
+/// Keep these exact glyph metrics local to the game action strip; the
+/// 40px controller toolbar and the AuroraDefault button renderer are separate.
+fn detail_icon_button(
+    ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
+    icon: &str, hint: &str, normal_ink: Color32, s: f32,
+) -> super::super::focus::Hit {
+    let mut hit = primitives::sp_button(ui, focus, id, rect, clip, None, "", SpButtonKind::IconSquare, None, s);
+    let size = if icon == icons::CONTROLLER { 30.0 } else { 24.0 };
+    let ink = if hit.focused { SpPalette::FOCUS_INK } else { normal_ink };
+    ui.painter().with_clip_rect(ui.clip_rect().intersect(clip).intersect(rect)).text(
+        rect.center(), Align2::CENTER_CENTER, icon, w::font(size * s), ink,
+    );
+    if let Some(response) = hit.response.take() {
+        hit.response = Some(response.on_hover_text(hint));
+    }
+    hit
+}
+
 fn paint_hero_banner(ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailModel, s: f32) {
     let hero_rect = layout.hero_rect;
     if !primitives::rect_is_finite(hero_rect) {
@@ -862,19 +829,23 @@ fn paint_hero_banner(ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailM
     if !w::paint_contain(ui, layout.logo_rect, &logo_url, Align2::LEFT_BOTTOM)
         && !model.name.is_empty()
     {
-        let title_size = (SpTypography::PAGE_TITLE * 1.85 * s).clamp(24.0 * s, 44.0 * s);
-        let max_w = layout.logo_rect.width().max(64.0 * s);
-        let title_y = (layout.logo_rect.bottom() - title_size * 1.35).max(layout.logo_rect.top());
-        let _ = paint::wrapped(
-            ui.painter(),
-            pos2(layout.logo_rect.left(), title_y),
-            &model.name,
-            w::font_bold(title_size),
-            SpPalette::HIGH_EMPHASIS,
-            max_w,
-            2,
-        );
+        paint_hero_title(ui.painter(), layout.logo_rect, &model.name, s);
     }
+}
+
+/// Anchor the measured galley, not a one-line font estimate: a wrapped
+/// title must remain in the same bottom-left safe area as transparent artwork.
+fn paint_hero_title(p: &Painter, safe: Rect, title: &str, s: f32) -> Rect {
+    let size = (SpTypography::PAGE_TITLE * 1.85 * s).clamp(24.0 * s, 44.0 * s);
+    let ink = SpPalette::HIGH_EMPHASIS;
+    let mut job = egui::text::LayoutJob::simple(title.to_owned(), w::font_bold(size), ink, safe.width().max(1.0));
+    job.wrap.max_rows = 2;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    let bounds = Align2::LEFT_BOTTOM.anchor_size(safe.left_bottom(), galley.size());
+    p.with_clip_rect(safe.intersect(p.clip_rect())).galley(bounds.min, galley, ink);
+    bounds
 }
 
 fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel, s: f32) {
@@ -882,7 +853,7 @@ fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel,
         return;
     }
 
-    let mut entries: Vec<(String, String, Color32)> = Vec::with_capacity(5);
+    let mut entries: Vec<(String, String, Option<f32>)> = Vec::with_capacity(5);
     if model.is_soundtrack {
         entries.push((
             t!("Soundtracks").to_uppercase(),
@@ -891,39 +862,37 @@ fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel,
             } else {
                 model.developer_publisher.clone()
             },
-            SpPalette::FIELD_LABEL,
+            None,
         ));
     } else {
         if !model.cloud_status.is_empty() {
             entries.push((
                 t!("Steam Cloud").to_uppercase(),
                 model.cloud_status.clone(),
-                SpPalette::FIELD_LABEL,
+                None,
             ));
         }
         if !model.last_played.is_empty() {
             entries.push((
                 t!("Last played").to_uppercase(),
                 model.last_played.clone(),
-                SpPalette::FIELD_LABEL,
+                None,
             ));
         }
         if !model.play_time.is_empty() {
             entries.push((
                 t!("Play time").to_uppercase(),
                 model.play_time.clone(),
-                SpPalette::FIELD_LABEL,
+                None,
             ));
         }
-        if model.achievements_total > 0 {
-            let unlocked = model.achievements_unlocked.min(model.achievements_total);
+        if let Some((unlocked, fraction)) = inline_achievement_progress(model.achievements_unlocked, model.achievements_total) {
             entries.push((
                 t!("Achievements").to_uppercase(),
                 format!("{unlocked}/{}", model.achievements_total),
-                SpPalette::FIELD_LABEL,
+                Some(fraction),
             ));
         }
-
     }
 
     if entries.is_empty() {
@@ -938,7 +907,7 @@ fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel,
     let clipped = p.with_clip_rect(stats_rect.intersect(p.clip_rect()));
 
     let mut x = stats_rect.left();
-    for (label, value, value_color) in &entries {
+    for (label, value, progress) in &entries {
         let remaining = stats_rect.right() - x;
         if remaining < 56.0 * s {
             break;
@@ -947,7 +916,10 @@ fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel,
         let vw = paint::text_width(p, value, value_font.clone());
         let hi = (180.0 * s).min(remaining);
         let lo = (64.0 * s).min(hi);
-        let col_w = lw.max(vw).clamp(lo, hi);
+        let desired = if progress.is_some() { vw.ceil() + 72.0 * s + 1.0 } else { vw };
+        let col_w = lw.max(desired).clamp(lo, hi);
+        let meter = progress.and_then(|frac| inline_progress_columns(vw, col_w, s)
+            .map(|(value_w, track_w)| (frac, value_w, track_w)));
 
         let _ = paint::line(
             &clipped,
@@ -964,11 +936,44 @@ fn paint_inline_metadata(p: &Painter, stats_rect: Rect, model: &GameDetailModel,
             Align2::LEFT_CENTER,
             value,
             value_font.clone(),
-            *value_color,
-            col_w,
+            SpPalette::FIELD_LABEL,
+            meter.map_or(col_w, |(_, value_w, _)| value_w),
         );
+        if let Some((frac, _, track_w)) = meter {
+            let h = (4.0 * s).min(stats_rect.height() * 0.25);
+            let track = Rect::from_min_size(pos2(x + col_w - track_w, value_y - h * 0.5), vec2(track_w, h));
+            let round = primitives::corner_radius(h * 0.5);
+            clipped.rect_filled(track, round, SpPalette::GREYNEUTRAL_8);
+            if frac > 0.0 {
+                let fill = Rect::from_min_size(track.min, vec2(track.width() * frac, h));
+                let color = if frac >= 1.0 { SpPalette::PLAY_GREEN } else { SpPalette::BLUE_8 };
+                clipped.rect_filled(fill, primitives::corner_radius(h.min(fill.width()) * 0.5), color);
+            }
+        }
         x += col_w + col_gap;
     }
+}
+
+/// Unknown / absent achievements are not modeled as a zero-percent bar.
+fn inline_achievement_progress(unlocked: usize, total: usize) -> Option<(usize, f32)> {
+    if total == 0 {
+        return None;
+    }
+    let unlocked = unlocked.min(total);
+    Some((unlocked, unlocked as f32 / total as f32))
+}
+
+/// Keep the count readable first. If the current column can't fit both,
+/// leave the existing count-only presentation instead of clipping the bar.
+fn inline_progress_columns(value_width: f32, column_width: f32, s: f32) -> Option<(f32, f32)> {
+    if !value_width.is_finite() || !column_width.is_finite() || !s.is_finite()
+        || value_width < 0.0 || column_width <= 0.0 || s <= 0.0
+    {
+        return None;
+    }
+    let value_w = value_width.ceil() + 1.0;
+    let track_w = (column_width - value_w - 8.0 * s).min(64.0 * s);
+    (track_w >= 32.0 * s).then_some((value_w, track_w))
 }
 
 // ---------- Lower 4 Tab Content Renderers ----------
@@ -1759,6 +1764,23 @@ mod tests {
     }
 
     #[test]
+    fn multiline_fallback_title_stays_inside_the_hero_safe_area() {
+        let ctx = egui::Context::default();
+        let safe = Rect::from_min_size(pos2(18.0, 10.0), vec2(180.0, 180.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let one = paint_hero_title(ui.painter(), safe, "Game", 1.0);
+            let two = paint_hero_title(ui.painter(), safe, "First\nSecond", 1.0);
+            assert!(two.height() > one.height());
+            for r in [one, two] {
+                assert!(safe.contains_rect(r));
+                assert!((r.bottom() - safe.bottom()).abs() < 0.001);
+                assert!((r.left() - safe.left()).abs() < 0.001);
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
     fn hero_is_406px_behind_header_and_scroll_fades_top_bar() {
         let vp_1280 = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let layout_1280 = compute_detail_hero_layout(vp_1280, 40.0, 40.0, false, false, 1.0);
@@ -1897,6 +1919,79 @@ mod tests {
                     "forbidden Launch Preview text found on tab {tab:?}: {:?}",
                     ts.galley.job.text
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn w07_inline_achievement_counts_never_invent_progress() {
+        assert_eq!(inline_achievement_progress(2, 0), None);
+        assert_eq!(inline_achievement_progress(0, 2), Some((0, 0.0)));
+        assert_eq!(inline_achievement_progress(1, 2), Some((1, 0.5)));
+        assert_eq!(inline_achievement_progress(10, 2), Some((2, 1.0)));
+    }
+
+    #[test]
+    fn w07_inline_progress_keeps_the_count_readable_at_compact_width() {
+        assert_eq!(inline_progress_columns(24.1, 65.99, 1.0), None);
+        assert_eq!(inline_progress_columns(24.1, 66.0, 1.0), Some((26.0, 32.0)));
+        assert_eq!(inline_progress_columns(24.1, 160.0, 1.0), Some((26.0, 64.0)));
+        assert_eq!(inline_progress_columns(35.5, 96.99, 1.5), None);
+        assert_eq!(inline_progress_columns(35.5, 97.0, 1.5), Some((37.0, 48.0)));
+        assert_eq!(inline_progress_columns(f32::NAN, 100.0, 1.0), None);
+        assert_eq!(inline_progress_columns(25.0, 100.0, 0.0), None);
+    }
+
+    #[test]
+    fn w07_detail_actions_paint_achievement_fill_only_when_it_fits() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 180.0));
+        for (unlocked, total, width, is_soundtrack, expected) in [
+            (1, 2, 120.0, false, Some(0.5)),
+            (0, 2, 120.0, false, Some(0.0)),
+            (8, 2, 120.0, false, Some(1.0)),
+            (150, 200, 60.0, false, None),
+            (5, 0, 120.0, false, None),
+            (1, 2, 120.0, true, None),
+        ] {
+            let stats = Rect::from_min_size(pos2(32.0, 48.0), vec2(width, 48.0));
+            let mut model = sample_game_model(DetailTab::Activity);
+            model.cloud_status.clear();
+            model.last_played.clear();
+            model.play_time.clear();
+            model.is_soundtrack = is_soundtrack;
+            model.achievements_unlocked = unlocked;
+            model.achievements_total = total;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_inline_metadata(ui.painter(), stats, &model, 1.0);
+            });
+            out.textures_delta.clear();
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let rectangles = |color| shapes.iter().filter_map(move |shape| match shape {
+                Shape::Rect(r) if r.fill == color => Some(r.rect),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let tracks = rectangles(SpPalette::GREYNEUTRAL_8);
+            let blue = rectangles(SpPalette::BLUE_8);
+            let green = rectangles(SpPalette::PLAY_GREEN);
+            assert_eq!(tracks.len(), expected.is_some() as usize);
+            if total > 0 && !is_soundtrack {
+                let count = format!("{}/{}", unlocked.min(total), total);
+                assert!(shapes.iter().any(|shape| matches!(shape,
+                    Shape::Text(text) if text.galley.text() == count.as_str())));
+            }
+            if let Some(frac) = expected {
+                let track = tracks[0];
+                assert!(stats.contains_rect(track));
+                let fills = if frac == 1.0 { &green } else { &blue };
+                assert_eq!(fills.len(), (frac > 0.0) as usize);
+                if let [fill] = fills.as_slice() {
+                    assert_eq!(fill.min, track.min);
+                    assert!((fill.width() - track.width() * frac).abs() < 0.001);
+                }
+            } else {
+                assert!(blue.is_empty() && green.is_empty());
             }
         }
     }

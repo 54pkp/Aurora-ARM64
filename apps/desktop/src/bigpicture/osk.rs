@@ -1623,6 +1623,108 @@ pub fn dock_at_top(state: &OskState, screen: Rect) -> bool {
     }
 }
 
+// Steam reference measurements are at 1x, in logical points. Apply host scale
+// and the independent OSK preference once each.
+#[derive(Clone, Copy)]
+struct SteamOskGeometry {
+    total: f32,
+    key: f32,
+    utility: f32,
+    row_gap: f32,
+    top: f32,
+    bottom: f32,
+    candidate_ink: f32,
+    candidate_hit: f32,
+    scale: f32,
+}
+
+impl SteamOskGeometry {
+    fn measure(s: f32, state: &OskState) -> Self {
+        let k = (if s.is_finite() && s > 0.0 { s } else { 1.0 }) * state.prefs.scale_factor();
+        let key = (44.0 * k).max(paint::MIN_HIT_TARGET_PX);
+        let composing = state.pinyin_enabled && !state.pinyin.is_empty();
+        let candidate_ink = if composing { 28.0 * k } else { 0.0 };
+        let candidate_hit = if composing { key } else { 0.0 };
+        // Buy 16 additional hit points out of the ordinary 19 points of
+        // vertical gutters, not out of a neighbouring cap. At small zoom,
+        // allow the panel to grow rather than reducing an active hit target.
+        let gutters = (19.0 * k - (candidate_hit - candidate_ink)).max(3.0 * k);
+        let top = gutters * (3.0 / 19.0);
+        let bottom = gutters * (2.0 / 19.0);
+        let row_gap = (gutters - top - bottom) / 4.0;
+        let utility = if state.master_bar { key } else { 0.0 };
+        let total = 5.0 * key + gutters + candidate_hit
+            + if state.master_bar { utility + row_gap * 1.2 } else { 0.0 };
+        Self { total, key, utility, row_gap, top, bottom, candidate_ink, candidate_hit, scale: k }
+    }
+
+    fn panel(self, screen: Rect, top: bool) -> Rect {
+        let width = screen.width().min(1280.0 * self.scale);
+        Rect::from_min_size(
+            pos2(screen.center().x - width * 0.5, if top { screen.top() } else { screen.bottom() - self.total }),
+            vec2(width, self.total),
+        )
+    }
+
+    fn candidate_face(self, hit: Rect) -> Rect {
+        // The candidate uses the hit cell's entire width. Rebuilding both x
+        // edges from its rounded f32 midpoint can put one edge outside it.
+        let y = hit.center().y;
+        let half_height = self.candidate_ink * 0.5;
+        Rect::from_min_max(
+            pos2(hit.left(), y - half_height),
+            pos2(hit.right(), y + half_height),
+        )
+    }
+}
+
+// The proportions refer to the entire key row (not the remaining flex space).
+// Preserve the existing semantic caps and all of their IDs. A narrow physical
+// half key still owns its full target; if a viewport cannot fit n targets,
+// divide its actual width instead of extending into an adjacent hit cell.
+fn steam_osk_cells(left: f32, y: f32, width: f32, height: f32, gap: f32,
+                   weights: &[f32], fixed: &[(usize, f32)]) -> Vec<Rect> {
+    let n = weights.len();
+    if n == 0 { return vec![]; }
+    let gap = gap.min((width / (2 * n) as f32).max(0.0));
+    let avail = (width - gap * (n - 1) as f32).max(0.0);
+    let floor = paint::MIN_HIT_TARGET_PX.min(avail / n as f32);
+    let spare = (avail - floor * n as f32).max(0.0);
+    let mut extra = vec![0.0; n];
+    let mut locked = vec![false; n];
+    for &(i, fraction) in fixed {
+        locked[i] = true;
+        extra[i] = (fraction * width - floor).max(0.0);
+    }
+    let requested: f32 = extra.iter().sum();
+    let fixed_ratio = if requested > spare { spare / requested } else { 1.0 };
+    let mut rest = avail - extra.iter().map(|v| v * fixed_ratio).sum::<f32>()
+        - locked.iter().filter(|&&v| v).count() as f32 * floor;
+    let mut flex: Vec<usize> = (0..n).filter(|&i| !locked[i]).collect();
+    let mut widths = vec![floor; n];
+    for (i, w) in widths.iter_mut().enumerate() {
+        if locked[i] { *w += extra[i] * fixed_ratio; }
+    }
+    // Ordinary caps share the remainder by their original flex weights.
+    while !flex.is_empty() {
+        let sum: f32 = flex.iter().map(|&i| weights[i]).sum();
+        if let Some(p) = flex.iter().position(|&i| rest * weights[i] / sum < floor) {
+            flex.swap_remove(p);
+            rest -= floor;
+        } else {
+            for &i in &flex { widths[i] = rest * weights[i] / sum; }
+            break;
+        }
+    }
+    let mut x = left;
+    widths.iter().enumerate().map(|(i, &w)| {
+        let right = if i + 1 == n { left + width } else { x + w };
+        let r = Rect::from_min_max(pos2(x, y), pos2(right.max(x), y + height));
+        x = right + gap;
+        r
+    }).collect()
+}
+
 fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f32, f32) {
     let scale_mul = state.prefs.scale_factor();
     let eff_s = s * scale_mul;
@@ -1723,9 +1825,17 @@ fn wrap_focus_target(caps: &[(Id, Rect)], current: Option<Id>, dir: Dir) -> Opti
     target.filter(|&id| id != cur_id)
 }
 
-/// Height occupied by [`draw_overlay`] at the bottom of `screen`.
+/// Explicit first-frame measurement for hosts (e.g. standalone game OSK)
+/// outside the Big Picture frame guard, including before any OSK has painted.
+pub(super) fn overlay_height_for_ctx(ctx: &egui::Context, screen: Rect, s: f32, state: &OskState) -> f32 {
+    if is_steam_skin(ctx) { SteamOskGeometry::measure(s, state).total }
+    else { overlay_metrics(screen, s, state).0 }
+}
+
+/// Compatibility entry point for existing Big Picture frame callers.
 pub fn overlay_height(screen: Rect, s: f32, state: &OskState) -> f32 {
-    overlay_metrics(screen, s, state).0
+    if super::FRAME_STEAM_SKIN.with(std::cell::Cell::get) { SteamOskGeometry::measure(s, state).total }
+    else { overlay_metrics(screen, s, state).0 }
 }
 
 fn first_char(s: &str) -> char {
@@ -1857,12 +1967,11 @@ pub fn draw_overlay(
         return Vec::new();
     }
     let steam_progress = steam_skin.then(|| overlay_slide_progress(state, ui.ctx(), now));
-    let steam_metrics = steam_skin.then(|| overlay_metrics(screen, s, state));
+    let steam_metrics = steam_skin.then(|| SteamOskGeometry::measure(s, state));
     let dock_top_before_input = steam_skin.then(|| dock_at_top(state, screen));
     let armed = steam_progress.is_none_or(|progress| {
-        let panel_h = steam_metrics.expect("Steam metrics for Steam progress").0;
-        let top = if dock_top_before_input == Some(true) { screen.top() } else { screen.bottom() - panel_h };
-        let resting_panel = Rect::from_min_size(pos2(screen.left(), top), vec2(screen.width(), panel_h));
+        let resting_panel = steam_metrics.expect("Steam metrics for Steam progress")
+            .panel(screen, dock_top_before_input == Some(true));
         progress >= 1.0 && ui.is_enabled()
             && resting_panel.intersect(screen).intersect(ui.clip_rect()).is_positive()
     });
@@ -1951,14 +2060,18 @@ pub fn draw_overlay(
         None
     };
 
-    let (panel_h, key_h, master_h, gap, pad_y) = steam_metrics.unwrap_or_else(|| overlay_metrics(screen, s, state));
+    let (panel_h, key_h, master_h, gap, pad_y) = steam_metrics
+        .map(|g| (g.total, g.key, g.utility, g.row_gap, g.top))
+        .unwrap_or_else(|| overlay_metrics(screen, s, state));
     let progress = steam_progress.unwrap_or_else(|| overlay_slide_progress(state, ui.ctx(), now));
     if progress < 1.0 {
         ui.ctx().request_repaint();
     }
     let offset = panel_h * (1.0 - progress);
     let dock_top = dock_top_before_input.unwrap_or_else(|| dock_at_top(state, screen));
-    let panel = if dock_top {
+    let panel = if let Some(g) = steam_metrics {
+        g.panel(screen, dock_top).translate(vec2(0.0, if dock_top { -offset } else { offset }))
+    } else if dock_top {
         Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + panel_h))
             .translate(vec2(0.0, -offset))
     } else {
@@ -1979,7 +2092,7 @@ pub fn draw_overlay(
                 panel_ui.disable();
             }
             draw_panel(
-                state, panel_ui, t, s, screen, panel, dock_top, key_h, master_h, gap, pad_y,
+                state, panel_ui, t, s, screen, panel, dock_top, key_h, master_h, gap, pad_y, steam_metrics,
                 now, go_label, input, shortcut, armed,
             )
         })
@@ -2025,18 +2138,25 @@ fn draw_panel(
     master_h: f32,
     gap: f32,
     pad_y: f32,
+    steam_metrics: Option<SteamOskGeometry>,
     now: f64,
     go_label: &str,
     input: OskInput,
     mut shortcut: Option<OverlayAction>,
     armed: bool,
 ) -> Vec<OverlayAction> {
-    let grid_w = (panel.width() - (28.0 * s).clamp(16.0, 48.0))
-        .min(1680.0 * s)
-        .max(0.0);
-    let grid_left = panel.center().x - grid_w * 0.5;
+    let (grid_left, grid_w, bottom_pad, gap_x) = if let Some(g) = steam_metrics {
+        (panel.left() + g.scale, (panel.width() - 4.0 * g.scale).max(0.0), g.bottom, 3.0 * g.scale)
+    } else {
+        let w = (panel.width() - (28.0 * s).clamp(16.0, 48.0)).min(1680.0 * s).max(0.0);
+        (panel.center().x - w * 0.5, w, pad_y, gap)
+    };
+    let row = |y: f32, h: f32, w: &[f32], fixed: &[(usize, f32)]| {
+        if steam_metrics.is_some() { steam_osk_cells(grid_left, y, grid_w, h, gap_x, w, fixed) }
+        else { row_rects(grid_left, y, grid_w, h, gap_x, w) }
+    };
     let keys_top = panel.top() + pad_y;
-    let keys_rect = Rect::from_min_max(pos2(grid_left, keys_top), pos2(grid_left + grid_w, panel.bottom() - pad_y));
+    let keys_rect = Rect::from_min_max(pos2(grid_left, keys_top), pos2(grid_left + grid_w, panel.bottom() - bottom_pad));
 
     let p = ui.painter().with_clip_rect(screen);
     let steam_skin = is_steam_skin(ui.ctx());
@@ -2117,9 +2237,12 @@ fn draw_panel(
     let mut pointer_down_cap: Option<Id> = None;
     let mut y = keys_top;
 
-    // Reserve a stable row even before typing, so key locations don't jump.
-    if state.pinyin_enabled {
-        let cells = row_rects(grid_left, y, grid_w, master_h, gap, &[2.2, 0.76, 1.35, 1.35, 1.35, 1.35, 1.35, 0.76]);
+    // AuroraDefault keeps its stable hint row. Steam opens the strip only for real preedit.
+    if state.pinyin_enabled && steam_metrics.is_none_or(|g| g.candidate_hit > 0.0) {
+        let hit_h = steam_metrics.map_or(master_h, |g| g.candidate_hit);
+        let hit_cells = row(y, hit_h, &[2.2, 0.76, 1.35, 1.35, 1.35, 1.35, 1.35, 0.76],
+                            &[(0, 0.24), (1, 0.05), (7, 0.05)]);
+        let cells: Vec<_> = hit_cells.iter().map(|&r| steam_metrics.map_or(r, |g| g.candidate_face(r))).collect();
         let raw = state.pinyin.preedit();
         let page = if raw.is_empty() {
             t!("Pinyin · v = ü").to_owned()
@@ -2160,28 +2283,9 @@ fn draw_panel(
         p.with_clip_rect(cells[0]).galley(pos2(x, cells[0].center().y - size.y * 0.5), galley, color);
         if raw.is_empty() {
             let guide = cells[1].union(cells[7]);
-            if steam_skin {
-                let swap = super::input::swapped_ab();
-                let back_label = if state.local_draft { t!("Cancel") } else { t!("Hide") };
-                let go = state.local_draft.then_some(go_label);
-                if !steam_osk::paint_host_hints(&p, guide, &osk_colors, Some(steam_osk_family()), swap, go, back_label, s) {
-                    // The same mapping is required when vector hints don't
-                    // fit; never leave an obsolete B hint when A and B are swapped.
-                    let mut hint = format!(
-                        "Y {}    LB / RB {}    X {}    {} {}",
-                        t!("Space"), t!("Move cursor"), t!("Delete"), if swap { "A" } else { "B" }, back_label
-                    );
-                    if let Some(go) = go {
-                        hint.push_str(&format!("    R2 {go}"));
-                    }
-                    p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint,
-                        w::font((15.0 * s).clamp(10.0, 20.0)), osk_colors.key_secondary_text);
-                }
-            } else {
-                let hint = aurora_default_pinyin_hint(state.local_draft, go_label, super::input::swapped_ab());
-                let hint_col = if steam_skin { osk_colors.key_secondary_text } else { t.text_dim };
-                p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint, w::font((17.0 * s).clamp(11.0, 22.0)), hint_col);
-            }
+            let hint = aurora_default_pinyin_hint(state.local_draft, go_label, super::input::swapped_ab());
+            p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint,
+                w::font((17.0 * s).clamp(11.0, 22.0)), t.text_dim);
         } else {
             const SLOT_NUMS: [&str; 5] = ["1", "2", "3", "4", "5"];
             for i in 1..8 {
@@ -2196,14 +2300,14 @@ fn draw_panel(
                     _ => continue,
                 };
                 let id = Id::unique(("bp-osk-pinyin", i));
-                let rect = cells[i];
-                let (hit, down) = paint_key_cap(state, &panel_ui, t, &osk_colors, custom_palette, s, panel, id, rect, label, sec, None, style, now);
+                let rect = hit_cells[i];
+                let (hit, down) = paint_key_cap_with_face(state, &panel_ui, t, &osk_colors, custom_palette, s, panel, id, rect, cells[i], label, sec, None, style, now);
                 if hit { op_triggered = Some((id, op)); }
                 if down { pointer_down_cap = Some(id); }
                 caps.push(RenderedCap { id, rect, op, secondary_op: None, secondary_label: None, extended_base: None });
             }
         }
-        y += master_h + gap * 1.2;
+        y += hit_h + if steam_metrics.is_some() { 0.0 } else { gap * 1.2 };
     }
 
     // Optional Master-Keyboard utility / F1..F12 bar.
@@ -2220,7 +2324,7 @@ fn draw_panel(
             y,
             grid_w,
             master_h,
-            gap,
+            gap_x,
             now,
             &mut caps,
             &mut op_triggered,
@@ -2267,9 +2371,9 @@ fn draw_panel(
     let home_id = if emoji_mode {
         // Curated 4x8 tofu-safe Emoji / Emoticon grid (>= 44px cells).
         let weights = [1.0_f32; 8];
-        for (ri, row) in EMOJI_GRID.iter().enumerate() {
-            let rects = row_rects(grid_left, y, grid_w, key_h, gap, &weights);
-            for (ci, &item) in row.iter().enumerate() {
+        for (ri, emoji_row) in EMOJI_GRID.iter().enumerate() {
+            let rects = row(y, key_h, &weights, &[]);
+            for (ci, &item) in emoji_row.iter().enumerate() {
                 push_cap(
                     Id::unique(("bp-osk-emoji", ri, ci)),
                     rects[ci],
@@ -2289,7 +2393,7 @@ fn draw_panel(
         // Row 0: 13 dual-legend number/symbol keys + X Backspace (weight 2.2)
         let r0 = if cyrillic { &RU_ROW0 } else { &EN_ROW0 };
         let w0: Vec<f32> = std::iter::repeat_n(1.0, 13).chain(std::iter::once(2.2)).collect();
-        let x0 = row_rects(grid_left, y, grid_w, key_h, gap, &w0);
+        let x0 = row(y, key_h, &w0, &[(13, 0.117)]);
         for (ci, (lo, hi)) in r0.iter().enumerate() {
             let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
             let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
@@ -2314,7 +2418,7 @@ fn draw_panel(
         let mut w1 = Vec::with_capacity(14);
         w1.push(1.5);
         w1.extend(r1.iter().map(|k| k.2));
-        let x1 = row_rects(grid_left, y, grid_w, key_h, gap, &w1);
+        let x1 = row(y, key_h, &w1, &[(0, 0.07), (13, 0.082)]);
         push_cap(
             Id::unique(("bp-osk-k", 1usize, 0usize)),
             x1[0],
@@ -2341,7 +2445,7 @@ fn draw_panel(
         w2.push(1.8);
         w2.extend(std::iter::repeat_n(1.0, 11));
         w2.push(2.4);
-        let x2 = row_rects(grid_left, y, grid_w, key_h, gap, &w2);
+        let x2 = row(y, key_h, &w2, &[(0, 0.094), (12, 0.117)]);
         push_cap(
             Id::unique(("bp-osk-k", 2usize, 0usize)),
             x2[0],
@@ -2383,7 +2487,7 @@ fn draw_panel(
         w3.push(2.6);
         w3.extend(std::iter::repeat_n(1.0, 10));
         w3.push(2.6);
-        let x3 = row_rects(grid_left, y, grid_w, key_h, gap, &w3);
+        let x3 = row(y, key_h, &w3, &[(0, 0.14), (11, 0.14)]);
         let shift_style = if shift && !caps_lock {
             CapStyle::OneShotShift
         } else if shift {
@@ -2407,7 +2511,7 @@ fn draw_panel(
 
     // Row 4: Fn (1.2) + EN/RU (1.2) + Emoji (1.3) + Space (4.9, Y) + Left (1.1, LB) + Right (1.1, RB) + Paste (2.1) + Hide (2.3, B)
     let w4 = [1.2, 1.2, 1.3, 4.9, 1.1, 1.1, 2.1, 2.3];
-    let x4 = row_rects(grid_left, y, grid_w, key_h, gap, &w4);
+    let x4 = row(y, key_h, &w4, &[(0, 0.082), (1, 0.082), (2, 0.07), (4, 0.07), (5, 0.07), (6, 0.094), (7, 0.117)]);
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 0usize)),
         x4[0],
@@ -3099,10 +3203,32 @@ fn paint_key_cap(
     style: CapStyle,
     now: f64,
 ) -> (bool, bool) {
+    paint_key_cap_with_face(state, ui, t, osk_colors, custom_palette, s, clip, id, rect, rect,
+                            primary, secondary, badge, style, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_key_cap_with_face(
+    state: &mut OskState,
+    ui: &Ui,
+    t: &Theme,
+    osk_colors: &OskSkinColors,
+    custom_palette: bool,
+    s: f32,
+    clip: Rect,
+    id: Id,
+    hit_rect: Rect,
+    rect: Rect,
+    primary: &str,
+    secondary: Option<&str>,
+    badge: Option<&str>,
+    style: CapStyle,
+    now: f64,
+) -> (bool, bool) {
     let steam_skin = is_steam_skin(ui.ctx());
     let key_clip = clip.intersect(ui.clip_rect());
-    let visible_and_armed = !steam_skin || (ui.is_enabled() && rect.intersect(key_clip).is_positive());
-    let hit = state.focus.item(ui, id, rect, key_clip, Place::Page);
+    let visible_and_armed = !steam_skin || (ui.is_enabled() && hit_rect.intersect(key_clip).is_positive());
+    let hit = state.focus.item(ui, id, hit_rect, key_clip, Place::Page);
     let activated = visible_and_armed && hit.activated;
     let ptr_down = visible_and_armed && ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on());
     let reduced_motion = is_reduced_motion(ui.ctx(), state);
@@ -3125,7 +3251,11 @@ fn paint_key_cap(
     if pop.is_some() {
         ui.ctx().request_repaint();
     }
-    let shown = if reduced_motion {
+    // Only a Steam IME cap owns a larger hit rectangle than its ink face.
+    // Color and outline still communicate focus/touch; a key-pop must not
+    // stretch or shrink the fixed candidate strip or paint into the gutters.
+    let fixed_ime_face = steam_skin && hit_rect != rect;
+    let shown = if reduced_motion || fixed_ime_face {
         rect
     } else {
         paint::grow(rect, 1.0 + 0.03 * hit.glow - bump)
@@ -6059,6 +6189,176 @@ mod tests {
                 default_colors.key_accent
             ) >= 6.5
         );
+    }
+
+    #[test]
+    fn w06_steam_osk_inset_uses_only_visible_preedit_and_keeps_targets_disjoint() {
+        let screen = Rect::from_min_size(pos2(17.0, 9.0), vec2(1280.0, 720.0));
+        let mut state = OskState::default();
+        state.apply_preferences(OskPreferences::default());
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
+            super::super::steam_skin_switch::ActiveSkin::SteamGameMode));
+        let en = SteamOskGeometry::measure(1.0, &state);
+        assert!((en.total - 239.0).abs() < 0.001);
+        assert_eq!(overlay_height_for_ctx(&ctx, screen, 1.0, &state), en.total);
+        state.pinyin_enabled = true;
+        assert_eq!(SteamOskGeometry::measure(1.0, &state).candidate_hit, 0.0);
+        assert_eq!(SteamOskGeometry::measure(1.0, &state).total, en.total);
+        state.pinyin.push('n');
+        let zh = SteamOskGeometry::measure(1.0, &state);
+        assert!((zh.total - 267.0).abs() < 0.001);
+        assert_eq!((zh.candidate_ink, zh.candidate_hit, zh.key), (28.0, 44.0, 44.0));
+        for top in [true, false] {
+            let panel = zh.panel(screen, top);
+            let y = panel.top() + zh.top;
+            let cells = steam_osk_cells(panel.left(), y, panel.width(), zh.candidate_hit, 3.0,
+                &[2.2, 0.76, 1.35, 1.35, 1.35, 1.35, 1.35, 0.76], &[(0, 0.24), (1, 0.05), (7, 0.05)]);
+            let first_key_y = y + zh.candidate_hit;
+            for hit in cells.iter().copied() {
+                let face = zh.candidate_face(hit);
+                assert!(hit.width() >= 44.0 && hit.height() == 44.0 && face.height() == 28.0);
+                assert_eq!((face.left(), face.right()), (hit.left(), hit.right()));
+                assert!(hit.contains_rect(face), "candidate face {face:?} escapes {hit:?}");
+                assert!(hit.bottom() <= first_key_y, "candidate hit {hit:?} overlaps first key row at {first_key_y}");
+            }
+            assert!(cells.windows(2).all(|v| v[0].right() < v[1].left()));
+            assert!((first_key_y + 5.0 * zh.key + 4.0 * zh.row_gap
+                + zh.bottom - panel.bottom()).abs() < 0.001);
+        }
+        state.pinyin.clear();
+        assert_eq!(SteamOskGeometry::measure(1.0, &state).total, en.total);
+        let legacy = egui::Context::default();
+        assert_eq!(overlay_height_for_ctx(&legacy, screen, 0.9, &state),
+                   overlay_metrics(screen, 0.9, &state).0);
+    }
+
+    #[test]
+    fn w08_steam_ime_paints_words_in_their_fixed_face_and_no_empty_hint() {
+        fn labels(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Vec(children) => {
+                    for child in children { labels(child, clip, out); }
+                }
+                egui::Shape::Text(text) if clip.contains(text.pos + 0.5 * text.galley.size()) => {
+                    out.push((text.galley.job.text.clone(), clip));
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = m5_steam_context();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        for family in [w::font_medium(12.0).family, w::font_semibold(12.0).family, w::font_bold(12.0).family] {
+            fonts.families.insert(family, proportional.clone());
+        }
+        ctx.set_fonts(fonts);
+        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+            enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+            ..Default::default()
+        }));
+        let mut state = OskState::local_draft();
+        state.nav_sounds = false;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let sample = |state: &mut OskState, at: f64| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(at), ..Default::default() }, |ui| {
+                let actions = draw_overlay(state, ui, &Theme::default(), 1.0, screen, at, "Done", OskInput::default());
+                assert!(actions.is_empty());
+            });
+            out.textures_delta.clear();
+            let mut painted = Vec::new();
+            for c in &out.shapes { labels(&c.shape, c.clip_rect, &mut painted); }
+            painted
+        };
+        let first = Id::unique(("bp-osk-pinyin", 2usize));
+        let _ = sample(&mut state, 1.0);
+        state.allow_pinyin(true);
+        let guide = aurora_default_pinyin_hint(true, "Done", super::super::input::swapped_ab());
+        let empty = sample(&mut state, 1.25);
+        assert!(empty.iter().any(|(s, _)| s == "Done"), "require a visible keyboard");
+        assert!(!empty.iter().any(|(s, _)| s == t!("Pinyin · v = ü") || s == &guide));
+        assert!(!state.last_caps.iter().any(|(id, _)| *id == first));
+
+        preedit(&mut state, "nihao");
+        let expected = state.pinyin.candidates()[0].to_owned();
+        let _ = sample(&mut state, 1.4);
+        state.focus.current = Some(first);
+        // Sample the middle of a normal key pop. The word and its clip may
+        // not shrink into the 28pt face or bleed into its extra touch margin.
+        state.key_pop = Some((first, 1.5));
+        let live = sample(&mut state, 1.57);
+        let hit = state.last_caps.iter().find(|(id, _)| *id == first).unwrap().1;
+        let clip = live.iter().find(|(s, _)| s == &expected).expect("engine candidate painted").1;
+        assert_eq!(clip, SteamOskGeometry::measure(1.0, &state).candidate_face(hit));
+        assert_eq!((clip.height(), hit.height()), (28.0, 44.0));
+
+        state.cancel_preedit();
+        preedit(&mut state, "fps"); // nonempty spelling, no dictionary result
+        let unmatched = sample(&mut state, 1.8);
+        assert!(unmatched.iter().any(|(s, _)| s == "fps"));
+        assert!(!state.last_caps.iter().any(|(id, _)| *id == first));
+        state.cancel_preedit();
+        let empty_again = sample(&mut state, 2.0);
+        assert!(!empty_again.iter().any(|(s, _)| s == &expected || s == "fps" || s == &guide || s == t!("Pinyin · v = ü")));
+    }
+
+    #[test]
+    fn w06_steam_osk_scale_master_modifier_width_and_wide_centering() {
+        let mut state = OskState::default();
+        let mut prev = 0.0;
+        let screen = Rect::from_min_size(pos2(17.0, 7.0), vec2(1920.0, 1080.0));
+        for pct in [75, 100, 125] {
+            state.apply_preferences(OskPreferences { scale_pct: pct, ..Default::default() });
+            state.master_bar = true;
+            let g = SteamOskGeometry::measure(1.0, &state);
+            assert!(g.total > prev && g.key >= 44.0 && g.utility >= 44.0);
+            prev = g.total;
+            let p = g.panel(screen, false);
+            assert_eq!(p.center().x, screen.center().x);
+            assert_eq!(p.bottom(), screen.bottom());
+        }
+        let row = steam_osk_cells(0.0, 0.0, 1276.0, 44.0, 3.0,
+            &[1.0; 13], &[(0, 0.094), (12, 0.117)]);
+        assert!((row[0].width() - 1276.0 * 0.094).abs() < 0.001);
+        assert!((row[12].width() - 1276.0 * 0.117).abs() < 0.001);
+        assert_eq!(row[12].right(), 1276.0);
+    }
+
+    #[test]
+    fn w06_steam_osk_candidate_click_outside_the_28_point_face_commits_once() {
+        let ctx = m5_steam_context();
+        let mut state = OskState::local_draft();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let cap = Id::unique(("bp-osk-pinyin", 2usize));
+        for t in [1.0, 1.2] {
+            m5_run_real_overlay(&ctx, &mut state, t, OskInput::default(), true);
+        }
+        assert!(!state.last_caps.iter().any(|(id, _)| *id == cap));
+        preedit(&mut state, "nihao");
+        let expected = state.pinyin.candidates()[0].to_string();
+        m5_run_real_overlay(&ctx, &mut state, 1.24, OskInput::default(), true);
+        let hit = state.last_caps.iter().find(|(id, _)| *id == cap).unwrap().1;
+        let pos = pos2(hit.center().x, hit.top() + 3.0);
+        assert!(hit.contains(pos) && !SteamOskGeometry::measure(1.0, &state).candidate_face(hit).contains(pos));
+        let mut text = String::new();
+        for (at, pressed) in [(1.30, true), (1.36, false)] {
+            let mut actions = Vec::new();
+            let events = vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }];
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(at), events,
+                ..Default::default() }, |ui| {
+                actions.extend(draw_overlay(&mut state, ui, &Theme::default(), 1.0, screen, at, "Done", OskInput::default()));
+            });
+            out.textures_delta.clear();
+            for action in actions {
+                assert_ne!(action, OverlayAction::Submit);
+                let _ = apply_overlay_action(&mut state, &mut text, action, None, false);
+            }
+        }
+        assert_eq!(text, expected);
+        assert!(!state.composing());
     }
 
     #[test]

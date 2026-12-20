@@ -1195,6 +1195,8 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         } else {
             t!("Back")
         }
+    } else if bp.library_filter_drawer.as_ref().is_some_and(|drawer| drawer.is_sort_menu()) {
+        t!("Cancel")
     } else if let Some(menu) = &bp.menu {
         menu.back_label()
     } else if drawer_open || osk_open {

@@ -1965,20 +1965,25 @@ impl SteamApp {
                     };
                     if !opened {
                         self.client.send(Command::TextInputReply {
-                            token: token.clone(),
-                            request_id: *request_id,
-                            app_id: *app_id,
+                            key: client::text_request::TextRequestKey {
+                                app_id: *app_id, token: token.clone(), pid: *pid, request_id: *request_id,
+                            },
                             floating: *floating,
                             submitted: false,
                             text: existing_text.clone(),
                         });
                     }
                 }
-                Event::GameTextInputDismiss { request_id, .. } => {
+                Event::GameTextInputDismiss { app_id, token, pid, request_id } => {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    crate::bigpicture::odin::dismiss_game_keyboard_request(self, *request_id);
+                    crate::bigpicture::odin::dismiss_game_keyboard_request(
+                        self,
+                        &client::text_request::TextRequestKey {
+                            app_id: *app_id, token: token.clone(), pid: *pid, request_id: *request_id,
+                        },
+                    );
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    let _ = request_id;
+                    let _ = (app_id, token, pid, request_id);
                 }
                 Event::AchievementUnlocks { app_id, since, achievements } => {
                     if popups.steam {

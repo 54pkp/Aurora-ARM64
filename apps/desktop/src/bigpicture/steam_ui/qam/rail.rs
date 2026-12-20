@@ -40,7 +40,7 @@ pub(crate) struct QamRailSlot<T> {
 ///   panel occupies `screen.top() + header_h .. screen.bottom()`.
 /// - In-game (`is_ingame_drawer == true`): `screen` is the full game
 ///   surface, so the panel occupies
-///   `screen.top() .. screen.bottom() - footer_h`, leaving the bottom
+///   `screen.top() + header_h .. screen.bottom() - footer_h`, leaving the bottom
 ///   strip to the single global `chrome::draw_footer_bar`.
 ///
 /// `extent` is the slide-in fraction (`0` = fully off the right edge,
@@ -61,7 +61,7 @@ pub(crate) fn compute_qam_layout(
     };
     let (top, bottom) = if is_ingame_drawer {
         (
-            screen.top(),
+            screen.top() + chrome::header_height(screen, s),
             screen.bottom() - chrome::footer_height(screen, s),
         )
     } else {
@@ -113,6 +113,7 @@ pub(crate) fn compute_qam_rail_slots<T: Copy>(
     rail_rect: Rect,
     tabs: &[T],
     scale: f32,
+    dock_last: bool,
 ) -> Vec<QamRailSlot<T>> {
     if tabs.is_empty() || !primitives::rect_is_finite(rail_rect) {
         return Vec::new();
@@ -128,7 +129,11 @@ pub(crate) fn compute_qam_rail_slots<T: Copy>(
             rect: Rect::from_min_size(
                 pos2(
                     rail_rect.left(),
-                    rail_rect.top() + top_pad + i as f32 * slot_h,
+                    if dock_last && i + 1 == tabs.len() {
+                        rail_rect.bottom() - top_pad - slot_h
+                    } else {
+                        rail_rect.top() + top_pad + i as f32 * slot_h
+                    },
                 ),
                 egui::vec2(rail_rect.width(), slot_h),
             ),
@@ -328,7 +333,7 @@ mod tests {
                                 active: true,
                             },
                         );
-                        for slot in compute_qam_rail_slots(layout.rail_rect, tabs, 1.0) {
+                        for slot in compute_qam_rail_slots(layout.rail_rect, tabs, 1.0, false) {
                             let _ = self.focus.item(ui, slot.tab, slot.rect, screen, Place::Bar);
                         }
                         if mode != Content::Empty {
@@ -367,10 +372,11 @@ mod tests {
         assert_eq!(layout.header_rect.height(), 44.0);
         assert_eq!(layout.rail_rect.right(), layout.content_pane.left());
         let ingame = compute_qam_layout(screen, 1.0, 1.0, true);
+        assert_eq!(ingame.panel_rect, layout.panel_rect);
         assert_eq!(ingame.rail_rect.bottom(), 680.0);
 
         let tabs = keys();
-        let visible = compute_qam_rail_slots(layout.rail_rect, &tabs[..5], 1.0);
+        let visible = compute_qam_rail_slots(layout.rail_rect, &tabs[..5], 1.0, false);
         assert_eq!(
             visible.iter().map(|slot| slot.tab).collect::<Vec<_>>(),
             tabs[..5]
@@ -381,8 +387,16 @@ mod tests {
                 .all(|slot| layout.rail_rect.contains_rect(slot.rect))
         );
         assert!(!visible.iter().any(|slot| slot.tab == tabs[5]));
-        let dedicated = compute_qam_rail_slots(layout.rail_rect, &tabs, 1.0);
+        let dedicated = compute_qam_rail_slots(layout.rail_rect, &tabs, 1.0, true);
         assert_eq!(dedicated.last().unwrap().tab, tabs[5]);
+        assert_eq!(dedicated[5].rect.bottom(), layout.rail_rect.bottom() - 8.0);
+        assert_eq!(dedicated[4].rect, visible[4].rect);
+        for h in [0.0, 48.0, 240.0, 344.0, 640.0] {
+            let rail = Rect::from_min_size(pos2(0.0, 40.0), vec2(48.0, h));
+            let slots = compute_qam_rail_slots(rail, &tabs, 1.0, true);
+            assert!(slots.windows(2).all(|p| p[0].rect.bottom() <= p[1].rect.top() + 0.001));
+            assert!(slots.iter().all(|slot| rail.expand(0.001).contains_rect(slot.rect)));
+        }
     }
 
     #[test]

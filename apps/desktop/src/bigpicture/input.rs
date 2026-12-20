@@ -701,8 +701,7 @@ impl HeldDirections {
         if changed != 0 {
             for bit in TRACKED_BUTTONS {
                 if changed & bit != 0 {
-                    let pressed = sample.buttons & bit != 0;
-                    if let Some(p) = self.update_button(bit, pressed, swap) {
+                    if let Some(p) = self.update_button(bit, sample.buttons, swap) {
                         out.push(p);
                     }
                 }
@@ -838,15 +837,21 @@ impl HeldDirections {
         u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn update_button(&mut self, bit: u16, pressed: bool, swap: bool) -> Option<Press> {
+    fn update_button(&mut self, bit: u16, buttons: u16, swap: bool) -> Option<Press> {
+        let pressed = buttons & bit != 0;
         let now = Instant::now();
         let now_ms = self.chord_now_ms(now);
         if bit == BTN_GUIDE {
             let _ = self.chords.on_button(GamepadButton::Guide, pressed, now_ms);
             if pressed {
                 self.guide_down = true;
-                self.guide_chorded = false;
-                self.guide_sheet_deadline = Some(now + CHORD_SHEET_HOLD_DELAY);
+                // Guide overlapping an already-down X is not a bare STEAM tap.
+                // X was already delivered on its down edge; do not guess a
+                // second shortcut from that older press. A new X edge below
+                // still produces exactly one ToggleOsk when Guide leads.
+                let follows_held_x = self.prev_buttons & buttons & BTN_X != 0;
+                self.guide_chorded = follows_held_x;
+                self.guide_sheet_deadline = (!follows_held_x).then_some(now + CHORD_SHEET_HOLD_DELAY);
                 self.guide_sheet_shown = false;
                 self.guide_b_deadline = None;
                 return None;
@@ -1916,6 +1921,42 @@ mod tests {
         for key in [Key::Space, Key::Q, Key::E, Key::X, Key::Y, Key::M, Key::W, Key::A, Key::S, Key::D] {
             assert!(!map.iter().any(|(k, _)| *k == key), "{key:?} must type, not act");
         }
+    }
+
+    #[test]
+    fn launcher_guide_x_keeps_chords_out_of_plain_menu_input() {
+        let run = |samples: &[u16]| {
+            let mut pad = HeldDirections::default();
+            let mut out = Vec::new();
+            for &buttons in samples {
+                pad.update_sample_with_swap(
+                    &client::LauncherPadSample { id: 1, buttons, ..Default::default() },
+                    &mut out,
+                    false,
+                );
+            }
+            out
+        };
+        assert_eq!(run(&[BTN_GUIDE, 0]), [Press::Guide]);
+        assert_eq!(run(&[BTN_B, 0]), [Press::B]);
+        assert_eq!(run(&[BTN_X, 0]), [Press::X]);
+
+        let both = BTN_GUIDE | BTN_X;
+        for samples in [
+            [BTN_GUIDE, both, BTN_X, 0],
+            [BTN_GUIDE, both, BTN_GUIDE, 0],
+            [both, both, BTN_X, 0],
+            [both, both, BTN_GUIDE, 0],
+            [both, both, both, 0],
+        ] {
+            assert_eq!(run(&samples), [Press::ToggleOsk]);
+        }
+        // An X that was already reported cannot produce a second action, and
+        // releasing this Guide must not trigger a bare menu navigation.
+        assert_eq!(run(&[BTN_X, both, BTN_GUIDE, 0]), [Press::X]);
+        assert_eq!(run(&[BTN_X, both, BTN_X, 0, BTN_GUIDE, 0]), [Press::X, Press::Guide]);
+        // No overlap: two independent actions remain independent.
+        assert_eq!(run(&[BTN_X, 0, BTN_GUIDE, 0]), [Press::X, Press::Guide]);
     }
 
     #[test]

@@ -16,12 +16,12 @@ use super::steam_skin::SpPalette;
 // Exact SteamOS / Steam Deck Game Mode Visual Tokens (single-source SpPalette)
 // ---------------------------------------------------------------------------
 
-/// Left category rail background (`#171d25`, `sp.css` `--color-greyneutral-4`).
-pub const COLOR_RAIL_BG: Color32 = SpPalette::GREYNEUTRAL_4;
+/// Settings and Properties share PagedSettingsDialog's nav column (#2b2d33).
+pub const COLOR_RAIL_BG: Color32 = SpPalette::PROPERTIES_NAV_BG;
 /// 1px divider between category rail and content pane (`#3d4450`, `sp.css` `--color-greyneutral-8`).
 pub const COLOR_DIVIDER: Color32 = SpPalette::GREYNEUTRAL_8;
-/// Right scrollable content pane background (`#141a21`, `sp.css` `--color-greyneutral-3`).
-pub const COLOR_CONTENT_BG: Color32 = SpPalette::GREYNEUTRAL_3;
+/// PagedSettingsDialog's content column (#1a1c21).
+pub const COLOR_CONTENT_BG: Color32 = SpPalette::PROPERTIES_CONTENT_BG;
 /// Active D-pad focus pill background (`#ffffff`, `sp.css` `--color-accent-contrast`).
 pub const COLOR_FOCUS_PILL: Color32 = SpPalette::FOCUS_BG;
 /// Primary text color on white focus pill (`#0e141b`, `sp.css` `--color-greyneutral-2`).
@@ -42,12 +42,15 @@ pub const COLOR_RAIL_ACTIVE_IDLE: Color32 = SpPalette::GREYNEUTRAL_6;
 pub(super) const COLOR_SETTING_LABEL: Color32 = SpPalette::HIGH_EMPHASIS;
 pub(super) const COLOR_SETTING_SECONDARY: Color32 = SpPalette::GREYNEUTRAL_12;
 pub(super) const COLOR_SETTING_VALUE: Color32 = SpPalette::BLUE_10;
+// Read-only Field values are not links or choices (Settings reference §8, Info Row).
+pub(super) const COLOR_INFO_LABEL: Color32 = SpPalette::GREYNEUTRAL_12;
+pub(super) const COLOR_INFO_VALUE: Color32 = SpPalette::HIGH_EMPHASIS;
 pub(super) const COLOR_SETTING_DANGER: Color32 = Color32::from_rgb(0xff, 0xa1, 0x92);
 const COLOR_SETTING_FOCUS: Color32 = SpPalette::GREYNEUTRAL_8;
-const COLOR_SETTING_SEPARATOR: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 31);
+const COLOR_SETTING_SEPARATOR: Color32 = SpPalette::FIELD_SEPARATOR;
 
-/// Exact SteamOS left category rail width in logical pixels (`sp.css` 280px).
-pub const RAIL_WIDTH: f32 = 280.0;
+/// Lower CSS bound of the responsive left category rail (sp.css module 91371).
+pub const MIN_RAIL_WIDTH: f32 = 240.0;
 /// Maximum logical width of the right content column (`sp.css` 1100px).
 pub const MAX_CONTENT_WIDTH: f32 = 1100.0;
 /// Exact SteamOS standard settings row height in logical pixels.
@@ -58,7 +61,8 @@ pub const MIN_TOUCH_TARGET_PX: f32 = 44.0;
 /// Compute scaled SteamOS settings rail row height enforcing the `>= 44.0px` touch target floor.
 pub fn scaled_rail_row_height(s: f32) -> f32 {
     let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-    (STANDARD_ROW_HEIGHT * s).max(MIN_TOUCH_TARGET_PX)
+    // PageListItem: 22px line box plus 10px padding on each side.
+    (42.0 * s).max(MIN_TOUCH_TARGET_PX)
 }
 
 #[inline]
@@ -200,11 +204,18 @@ impl SteamSettingsCategory {
 // 2. SteamOS egui 0.37 Painting Helpers
 // ---------------------------------------------------------------------------
 
-/// Paint a single category row in the left SteamOS rail.
-///
-/// Focused rows fade from 40% white to transparent; the selected row left
-/// behind when focus moves to the content pane uses 22%. Both retain the
-/// thin left selection mark and light ink. Other rows are transparent.
+/// PageListItem contents scale around 12% horizontally, but not the hit area.
+/// CSS viewport units use the full page width, not the rail width or physical DPI.
+pub(super) fn rail_label_metrics(rect: Rect, viewport_w: f32, s: f32, hot: bool) -> (f32, f32, f32) {
+    let inset = (12.0 * s + 0.014 * viewport_w.max(0.0)).min(rect.width() * 0.22);
+    let origin = rect.width() * 0.12;
+    let zoom = if hot { 1.1 } else { 1.0 };
+    let x = |offset: f32| rect.left() + origin + (offset - origin) * zoom;
+    (x(inset), x(inset + 36.0 * s), s * zoom)
+}
+
+/// Focused rows fade from 40% Steam blue to transparent; active rows use 22%.
+/// Only glyphs and text grow. Keep the existing pointer and controller rectangle.
 pub fn paint_settings_rail_row(
     painter: &Painter,
     rect: Rect,
@@ -212,14 +223,16 @@ pub fn paint_settings_rail_row(
     lang: Lang,
     selected: bool,
     focused: bool,
+    scale: f32,
+    viewport_w: f32,
 ) {
     if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
 
-    let s = scale_from_height(rect.height(), STANDARD_ROW_HEIGHT);
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     if selected || focused {
-        let shade = Color32::from_white_alpha(if focused { 102 } else { 56 });
+        let shade = if focused { SpPalette::ACTIVE_TAB_BLUE_40 } else { SpPalette::ACTIVE_TAB_BLUE_22 };
         let mut gradient = egui::Mesh::default();
         gradient.colored_vertex(rect.left_top(), shade);
         gradient.colored_vertex(rect.right_top(), Color32::TRANSPARENT);
@@ -228,43 +241,39 @@ pub fn paint_settings_rail_row(
         gradient.add_triangle(0, 1, 2);
         gradient.add_triangle(0, 2, 3);
         painter.add(egui::Shape::mesh(gradient));
+    }
 
-        let indicator = Rect::from_min_size(
-            pos2(rect.left(), rect.top() + 8.0 * s),
-            vec2((2.0 * s).min(rect.width()), (rect.height() - 16.0 * s).max(0.0)),
-        );
+    // .Active still has the 22% fade in the content pane. Only :focus has the
+    // 2px left border; a second pointer on the rail misstates gamepad focus.
+    if focused {
+        let indicator = Rect::from_min_size(rect.min, vec2((2.0 * s).min(rect.width()), rect.height()));
         if indicator.is_positive() {
             painter.rect_filled(indicator, CornerRadius::ZERO, COLOR_ACCENT);
         }
     }
 
     let (icon_color, text_color) = if focused || selected {
-        (COLOR_SETTING_LABEL, COLOR_SETTING_LABEL)
+        (Color32::WHITE, Color32::WHITE)
     } else {
-        (COLOR_TEXT_SECONDARY, COLOR_TEXT_PRIMARY)
+        (COLOR_TEXT_PRIMARY, COLOR_TEXT_PRIMARY)
     };
 
     let center_y = rect.center().y;
-    let icon_x = rect.left() + 14.0 * s;
-    let text_x = rect.left() + 42.0 * s;
+    let (icon_x, text_x, ink_scale) = rail_label_metrics(rect, viewport_w, s, selected || focused);
 
     if rect.width() > 36.0 * s {
         painter.text(
             pos2(icon_x, center_y),
             Align2::LEFT_CENTER,
             category.icon(),
-            w::font(18.0 * s),
+            w::font(20.0 * ink_scale),
             icon_color,
         );
     }
 
     let max_text_w = (rect.right() - text_x - 10.0 * s).max(0.0);
     if max_text_w > 4.0 {
-        let font = if focused || selected {
-            w::font_semibold(16.0 * s)
-        } else {
-            w::font(16.0 * s)
-        };
+        let font = w::font(16.0 * ink_scale);
         paint::line(
             painter,
             pos2(text_x, center_y),
@@ -370,9 +379,9 @@ pub fn paint_settings_value_row(
 
     let s = scale_from_height(rect.height(), STANDARD_ROW_HEIGHT);
     paint_settings_flat_row(painter, rect, focused);
-    let label_color = COLOR_SETTING_LABEL;
+    let label_color = COLOR_INFO_LABEL;
     let desc_color = COLOR_SETTING_SECONDARY;
-    let value_color = if focused { COLOR_SETTING_LABEL } else { COLOR_SETTING_VALUE };
+    let value_color = COLOR_INFO_VALUE;
 
     let pad_x = 16.0 * s;
     let inner_left = rect.left() + pad_x;
@@ -533,7 +542,7 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter();
-            paint_settings_rail_row(p, Rect::from_min_size(pos2(12.0, 16.0), vec2(256.0, 44.0)), SteamSettingsCategory::Display, Lang::English, true, true);
+            paint_settings_rail_row(p, Rect::from_min_size(pos2(12.0, 16.0), vec2(256.0, 44.0)), SteamSettingsCategory::Display, Lang::English, true, true, 1.0, 1280.0);
             paint_settings_section_header_scaled(p, Rect::from_min_size(pos2(300.0, 20.0), vec2(600.0, 48.0)), "Display", Some("HDR and scaling"), 1.0);
             paint_settings_value_row(p, Rect::from_min_size(pos2(300.0, 80.0), vec2(600.0, 52.0)), "Refresh", Some("Panel Hz"), "120 Hz", false);
             paint_storage_breakdown_bar(p, Rect::from_min_size(pos2(300.0, 140.0), vec2(600.0, 16.0)), &[(0.4, COLOR_ACCENT), (0.2, COLOR_TEXT_SECONDARY)]);
@@ -561,7 +570,7 @@ mod tests {
                 for (index, rect) in rail.into_iter().enumerate() {
                     paint_settings_rail_row(
                         &painter, rect, SteamSettingsCategory::Display, Lang::English,
-                        index != 2, index == 1,
+                        index != 2, index == 1, 1.0, screen.width(),
                     );
                 }
                 paint_settings_value_row(&painter, idle, "Idle label", None, "120 Hz", false);
@@ -588,12 +597,15 @@ mod tests {
         for (rect, opacity) in [(rail[0], 56), (rail[1], 102)] {
             let mesh = mesh_for(rect).expect("active rail row uses a fade mesh");
             assert_eq!(mesh.vertices.len(), 4);
+            let expected_blue = Color32::from_rgba_unmultiplied(26, 159, 255, opacity);
+            assert_eq!(mesh.vertices[0].color, expected_blue);
             assert_eq!(mesh.vertices[0].color.a(), opacity);
             assert_eq!(mesh.vertices[3].color.a(), opacity);
             assert_eq!(mesh.vertices[1].color.a(), 0);
             assert_eq!(mesh.vertices[2].color.a(), 0);
-            let marker = Rect::from_min_size(pos2(rect.left(), rect.top() + 8.0), vec2(2.0, 36.0));
-            assert!(has_rect(marker, Some(COLOR_ACCENT)));
+            let marker = Rect::from_min_size(rect.min, vec2(2.0, rect.height()));
+            assert_eq!(has_rect(marker, Some(COLOR_ACCENT)), rect == rail[1],
+                "the focus border must leave the rail when focus moves into the active page");
             assert!(!has_rect(rect, None), "active rail must not cover the fade with a pill");
         }
         assert!(!has_rect(rail[2], None) && mesh_for(rail[2]).is_none());
@@ -615,8 +627,30 @@ mod tests {
                 _ => None,
             }).expect("real settings painter must emit every label and value");
             assert!(wcag_contrast_ratio(text.fallback_color, bg) >= 4.5, "{label}");
+            if label.ends_with("Hz") {
+                assert_eq!(text.fallback_color, Color32::WHITE, "read-only values are not blue links");
+            } else if label.ends_with("label") {
+                assert_eq!(text.fallback_color, Color32::from_rgb(0xb8, 0xbc, 0xbf));
+            }
         }
         assert!(wcag_contrast_ratio(COLOR_SETTING_DANGER, COLOR_SETTING_FOCUS) >= 4.5);
+    }
+
+    #[test]
+    fn w06_settings_rail_ink_uses_viewport_spacing_and_scales_about_twelve_percent() {
+        let row = Rect::from_min_size(pos2(13.0, 60.0), vec2(256.0, 44.0));
+        let (idle_icon, idle_text, idle_scale) = rail_label_metrics(row, 1280.0, 1.0, false);
+        let (hot_icon, hot_text, hot_scale) = rail_label_metrics(row, 1280.0, 1.0, true);
+        let pivot = row.left() + 0.12 * row.width();
+        assert!((idle_icon - row.left() - 29.92).abs() < 0.001);
+        assert!((idle_text - idle_icon - 36.0).abs() < 0.001);
+        assert!((hot_icon - pivot - (idle_icon - pivot) * 1.1).abs() < 0.001);
+        assert!((hot_text - pivot - (idle_text - pivot) * 1.1).abs() < 0.001);
+        assert_eq!((idle_scale, hot_scale), (1.0, 1.1));
+        assert_eq!(scaled_rail_row_height(1.0), 44.0);
+        assert_eq!(scaled_rail_row_height(1.5), 63.0);
+        assert_eq!(COLOR_RAIL_BG, Color32::from_rgb(43, 45, 51));
+        assert_eq!(COLOR_CONTENT_BG, Color32::from_rgb(26, 28, 33));
     }
 
     #[test]
@@ -631,7 +665,7 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
         let mut out_100 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter();
-            paint_settings_rail_row(p, Rect::from_min_size(pos2(12.0, 16.0), vec2(256.0, 52.0)), SteamSettingsCategory::Display, Lang::English, true, false);
+            paint_settings_rail_row(p, Rect::from_min_size(pos2(12.0, 16.0), vec2(256.0, 52.0)), SteamSettingsCategory::Display, Lang::English, true, false, 1.0, 1280.0);
             paint_settings_value_row(p, Rect::from_min_size(pos2(300.0, 80.0), vec2(600.0, 52.0)), "Refresh", Some("Panel Hz"), "120 Hz", true);
             paint_storage_breakdown_bar(p, Rect::from_min_size(pos2(300.0, 150.0), vec2(600.0, 16.0)), &[(0.5, COLOR_ACCENT), (0.25, COLOR_TEXT_SECONDARY)]);
         });
@@ -639,7 +673,7 @@ mod tests {
 
         let mut out_150 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter();
-            paint_settings_rail_row(p, Rect::from_min_size(pos2(18.0, 24.0), vec2(384.0, 78.0)), SteamSettingsCategory::Display, Lang::English, true, false);
+            paint_settings_rail_row(p, Rect::from_min_size(pos2(18.0, 24.0), vec2(384.0, 78.0)), SteamSettingsCategory::Display, Lang::English, true, false, 1.5, 1920.0);
             paint_settings_value_row(p, Rect::from_min_size(pos2(450.0, 120.0), vec2(900.0, 78.0)), "Refresh", Some("Panel Hz"), "120 Hz", true);
             paint_storage_breakdown_bar(p, Rect::from_min_size(pos2(450.0, 225.0), vec2(900.0, 24.0)), &[(0.5, COLOR_ACCENT), (0.25, COLOR_TEXT_SECONDARY)]);
         });

@@ -109,19 +109,21 @@ pub(crate) enum CompatTier {
 }
 
 impl CompatTier {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::DeckVerified => i18n::t!("Deck · Verified"),
-            Self::Playable => i18n::t!("Odin 3 / Deck · Playable"),
+    /// The report supplied by the store is scoped to Steam Deck, not local Odin 3 QA.
+    pub(crate) fn label(self) -> String {
+        let rating = match self {
+            Self::DeckVerified => i18n::t!("Verified"),
+            Self::Playable => i18n::t!("Playable"),
             Self::Unsupported => i18n::t!("Unsupported"),
-            Self::Unknown => i18n::t!("Compatibility unknown"),
-        }
+            Self::Unknown => i18n::t!("Unknown"),
+        };
+        format!("{}: {rating}", i18n::t!("Steam Deck"))
     }
 
     pub(crate) const fn badge_accent(self) -> Color32 {
         match self {
             Self::DeckVerified => STEAM_STORE_PALETTE.price_green,
-            Self::Playable => STEAM_STORE_PALETTE.accent,
+            Self::Playable => SpPalette::AMBER,
             Self::Unsupported | Self::Unknown => STEAM_STORE_PALETTE.text_muted,
         }
     }
@@ -487,7 +489,7 @@ pub(crate) fn paint_discovery_card(
         );
     }
 
-    // Odin 3 / Deck compatibility pill.
+    // Official Deck rating only. Runtime compatibility on this device is a separate signal.
     if rect_is_valid(layout.compat_pill) {
         let cr = paint::radius(layout.compat_pill.height() * 0.5);
         p.rect_filled(layout.compat_pill, cr, pal.surface_raised);
@@ -501,7 +503,7 @@ pub(crate) fn paint_discovery_card(
             p,
             layout.compat_pill.center(),
             Align2::CENTER_CENTER,
-            spec.compat.label(),
+            &spec.compat.label(),
             w::font_semibold(13.0 * s),
             spec.compat.badge_accent(),
             (layout.compat_pill.width() - 14.0 * s).max(1.0),
@@ -1284,6 +1286,52 @@ mod tests {
         assert_eq!(STEAM_STORE_PALETTE.accent, Color32::from_rgb(0x1a, 0x9f, 0xff));
         assert_eq!(STEAM_STORE_PALETTE.price_green, Color32::from_rgb(0x59, 0xbf, 0x40));
         assert_eq!(STEAM_STORE_PALETTE.discount_bg, Color32::from_rgb(0x5c, 0x7e, 0x10));
+    }
+
+    #[test]
+    fn w09_discovery_deck_ratings_never_claim_odin_compatibility() {
+        use CompatTier::{DeckVerified, Playable, Unknown, Unsupported};
+        let tiers = [DeckVerified, Playable, Unsupported, Unknown];
+        for (lang, expected) in [
+            (i18n::Lang::English, ["Verified", "Playable", "Unsupported", "Unknown"]),
+            (i18n::Lang::SimplifiedChinese, ["已通过验证", "可玩", "不支持", "未知"]),
+        ] {
+            crate::builtin::with_language(lang, || {
+                for (tier, rating) in tiers.into_iter().zip(expected) {
+                    assert_eq!(tier.label(), format!("Steam Deck: {rating}"));
+                }
+            });
+        }
+        assert_eq!(DeckVerified.badge_accent(), SpPalette::PLAY_GREEN);
+        assert_eq!(Playable.badge_accent(), SpPalette::AMBER);
+        assert_eq!(Unsupported.badge_accent(), STEAM_STORE_PALETTE.text_muted);
+        assert_eq!(Unknown.badge_accent(), STEAM_STORE_PALETTE.text_muted);
+    }
+
+    #[test]
+    fn w09_discovery_paints_playable_as_an_amber_deck_rating() {
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+            let layout = compute_discovery_layout(screen, 1.0);
+            let spec = DiscoveryQueueCardSpec {
+                queue_index: 1, queue_total: 1, title: "Fixture", tags: &[],
+                price_label: "", original_price_label: None, discount_percent: None,
+                compat: CompatTier::Playable, focused_action: None, wishlisted: false,
+            };
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| paint_discovery_card(ui.painter(), &layout, &spec, 1.0),
+            );
+            out.textures_delta.clear();
+            let text = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Steam Deck: Playable" => Some(t),
+                _ => None,
+            }).expect("real card must paint the official rating in its own name");
+            assert_eq!(text.fallback_color, SpPalette::AMBER);
+            assert!(layout.compat_pill.contains_rect(text.visual_bounding_rect()));
+        });
     }
 
     #[test]

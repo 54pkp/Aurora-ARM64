@@ -56,21 +56,17 @@ pub(crate) struct Frame {
     pub probe_label: Option<&'static str>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FloatingWindowRequest {
-    pub pid: u32,
-    pub request_id: u64,
-}
+pub(crate) use client::text_request::TextRequestKey;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct KeyboardTarget {
     pub owner: Owner,
-    pub floating: Option<FloatingWindowRequest>,
+    pub floating: Option<TextRequestKey>,
 }
 
 pub(crate) enum Message {
     Configure([u32; 2]),
-    FloatingPlacement { request: FloatingWindowRequest, placement: Option<FloatingPlacement> },
+    FloatingPlacement { request: TextRequestKey, placement: Option<FloatingPlacement> },
     /// A queued layout was superseded before commit. No frame callback is due.
     Redraw,
     Ready,
@@ -151,8 +147,9 @@ impl Host {
         };
         std::thread::Builder::new().name("odin-layer".into()).spawn(move || {
             let mut state = state;
+            let has_keyboard = keyboard.is_some();
             if let Err(e) = worker(&mut state, socket, receiver, keyboard, warm, passive, allow_scanout_bypass) {
-                if keyboard.is_some() {
+                if has_keyboard {
                     eprintln!("aurora-layer: private game keyboard unavailable");
                 } else {
                     eprintln!("aurora-layer: {e}");
@@ -411,14 +408,14 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, &'static str> fo
 // Only a live Steamworks floating keyboard with a verifiable native target
 // refreshes geometry. The guard uses read-only IPC on the same compositor.
 struct FloatingRefresh {
-    request: FloatingWindowRequest,
+    request: TextRequestKey,
     configured: Option<[u32; 2]>,
     current: Option<FloatingPlacement>,
     refresh_at: Instant,
 }
 
 impl FloatingRefresh {
-    fn new(request: FloatingWindowRequest) -> Self {
+    fn new(request: TextRequestKey) -> Self {
         Self { request, configured: None, current: None, refresh_at: Instant::now() }
     }
 
@@ -437,7 +434,7 @@ impl FloatingRefresh {
             return None;
         }
         self.current = placement;
-        Some(Message::FloatingPlacement { request: self.request, placement })
+        Some(Message::FloatingPlacement { request: self.request.clone(), placement })
     }
 
     fn poll_timeout(&self) -> Option<i32> {
@@ -467,14 +464,14 @@ fn worker(
         return Ok(());
     }
     let policy = SurfaceInputPolicy::for_mode(passive, keyboard.is_some());
-    let (target, conn) = if let Some(request) = keyboard {
+    let (target, conn) = if let Some(request) = &keyboard {
         Guard::connect(request.owner)?
     } else {
         (None, Connection::connect_to_env()?)
     };
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let q = queue.handle();
-    let floating = keyboard.and_then(|request| request.floating)
+    let floating = keyboard.as_ref().and_then(|request| request.floating.as_ref())
         .filter(|req| target.as_ref().is_some_and(|t| t.can_locate_floating(req.pid)));
     if floating.is_some()
         && let Some(global) = globals.contents().with_list(|list| {
@@ -500,7 +497,7 @@ fn worker(
         state.closed = false;
         state.size = None;
         state.exact_size = None;
-        let mut placement = floating.map(FloatingRefresh::new);
+        let mut placement = floating.cloned().map(FloatingRefresh::new);
         state.seat = Default::default();
         let seat = if policy.bind_seat { seat::bind(&globals, &q) } else { None };
         if target.is_some() {
@@ -990,7 +987,7 @@ fn mark_teardown(stage: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveBatchAction, FloatingPlacement, FloatingRefresh, FloatingWindowRequest, Frame, Message,
+        ActiveBatchAction, FloatingPlacement, FloatingRefresh, TextRequestKey, Frame, Message,
         ParkedOutcome, SurfaceInputPolicy, TeardownPlan, Work,
         classify_active_batch, fold_parked_work, passive_toast_suppressed_for_scanout,
     };
@@ -1008,13 +1005,13 @@ mod tests {
 
     #[test]
     fn g11_03_layer_retires_unmatched_or_stale_floating_geometry() {
-        let request = FloatingWindowRequest { pid: 42, request_id: 7 };
+        let request = TextRequestKey { app_id: 1, token: "sample".into(), pid: 42, request_id: 7 };
         let known = FloatingPlacement {
             output_size_px: [1920, 1080],
             window_origin_px: [240, 570],
             window_size_px: [1440, 480],
         };
-        let mut refresh = FloatingRefresh::new(request);
+        let mut refresh = FloatingRefresh::new(request.clone());
         assert!(refresh.update(Some([1920, 1079]), || Some(known)).is_none());
         assert!(matches!(
             refresh.update(Some([1920, 1080]), || Some(known)),

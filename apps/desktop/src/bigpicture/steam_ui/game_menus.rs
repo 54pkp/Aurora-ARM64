@@ -216,7 +216,8 @@ pub(crate) struct GameGearMenuModel {
     pub installed: bool,
     pub favorite: bool,
     pub hidden: bool,
-    pub private: bool,
+    /// None if the local privacy backend cannot accept this action.
+    pub private: Option<bool>,
     pub can_open_controller: bool,
     pub can_manage_controller_defaults: bool,
     pub can_move_install: bool,
@@ -391,9 +392,11 @@ pub(crate) fn build_gear_menu_rows(
             hide.checked = Some(model.hidden);
             rows.push(hide);
 
-            let mut privacy = gear_row("private", if model.private { t!("Unmark as private") } else { t!("Mark as private") });
-            privacy.checked = Some(model.private);
-            rows.push(privacy);
+            if let Some(private) = model.private {
+                let mut privacy = gear_row("private", if private { t!("Unmark as private") } else { t!("Mark as private") });
+                privacy.checked = Some(private);
+                rows.push(privacy);
+            }
 
             if model.installed {
                 rows.push(gear_row("browse", t!("Browse local files")));
@@ -645,9 +648,14 @@ pub(crate) fn draw_gear_menu(
         }
 
         let max_w = (rect.right() - pad_x - trailing_w - text_x).max(1.0);
+        let local_scope = row.key == "private";
+        if local_scope {
+            paint::line(p, pos2(text_x, cy + 10.0 * s), Align2::LEFT_CENTER,
+                t!("Local only"), w::font(12.0 * s), ink, max_w);
+        }
         paint::line(
             p,
-            pos2(text_x, cy),
+            pos2(text_x, if local_scope { cy - 8.0 * s } else { cy }),
             Align2::LEFT_CENTER,
             &row.label,
             if hit.focused {
@@ -828,6 +836,16 @@ pub(crate) fn compute_properties_layout(viewport: Rect, scale: f32) -> Propertie
     }
 }
 
+/// Only report positive per-game capture for an exact, identified app.
+fn recording_status_for_app(state: &super::super::system::recording::RecordingState, id: AppId) -> Option<&'static str> {
+    use super::super::system::recording::RecordingState;
+    match state {
+        RecordingState::Unavailable { reason } => Some(*reason),
+        RecordingState::Recording { app_id: Some(app), .. } if *app == id && id != 0 => Some(t!("Recording")),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PropertiesDropdownKind {
     AutoUpdate,
@@ -849,13 +867,42 @@ enum LaunchPreviewAction {
     RefreshPreview,
 }
 
+// The page scroller follows Place::Page only. Keep the pinned rail's own offset,
+// otherwise its 11 minimum-size targets cannot be reached on a short viewport.
+#[derive(Clone, Copy, Default)]
+struct PropertiesRailScroll {
+    offset: f32,
+    anchor: Option<usize>,
+    height: f32,
+    row_h: f32,
+}
+
+impl PropertiesRailScroll {
+    fn update(&mut self, anchor: usize, rows: usize, row_h: f32, height: f32, wheel: f32) -> f32 {
+        let limit = (rows as f32 * row_h - height).max(0.0);
+        if wheel != 0.0 && wheel.is_finite() {
+            self.offset -= wheel;
+        } else if self.anchor != Some(anchor) || self.height != height || self.row_h != row_h {
+            // Reveal just enough to show the selected tab. If even one row does
+            // not fit, align its top; do not reduce its logical hit target.
+            let top = anchor as f32 * row_h;
+            self.offset = self.offset.clamp((top + row_h.min(height) - height).max(0.0), top);
+        }
+        self.anchor = Some(anchor);
+        self.height = height;
+        self.row_h = row_h;
+        self.offset = self.offset.clamp(0.0, limit);
+        self.offset
+    }
+}
+
 /// Paint the left `240px` navigation rail (`#2b2d33`) of the 2-column Properties Modal.
 /// Returns `Some(tab)` if the user selected a tab this frame.
 fn paint_properties_left_rail(
     ui: &Ui,
     focus: &mut Focus,
     layout: PropertiesModalLayout,
-    game_title: &str,
+    (app_id, game_title): (AppId, &str),
     active_tab: GamePropertiesTab,
     locked_tab: bool,
     s: f32,
@@ -889,21 +936,43 @@ fn paint_properties_left_rail(
         title_max_w,
     );
 
-    let mut y = title_top + 36.0 * s;
-    let avail_h = (layout.nav_rect.bottom() - y - 8.0 * s).max(1.0);
+    let rows_top = (title_top + 36.0 * s).min(layout.nav_rect.bottom());
+    let rows_bottom = (layout.nav_rect.bottom() - 8.0 * s).max(rows_top);
+    let rows = Rect::from_min_max(pos2(layout.nav_rect.left(), rows_top), pos2(layout.nav_rect.right(), rows_bottom));
+    let avail_h = rows.height();
     let floor = paint::MIN_HIT_TARGET_PX;
     let cap = (48.0 * s).max(floor);
-    let ideal_row_h = (avail_h / GamePropertiesTab::ALL.len() as f32).clamp(floor, cap);
+    let tabs = GamePropertiesTab::ALL;
+    let row_h = (avail_h / tabs.len() as f32).clamp(floor, cap);
+    let focused = (!locked_tab && !focus.by_pointer)
+        .then(|| tabs.iter().position(|tab| Some(tab.id()) == focus.current))
+        .flatten();
+    let anchor = focused.unwrap_or_else(|| tabs.iter().position(|tab| *tab == active_tab).unwrap_or(0));
+    let clip = rows.intersect(nav_p.clip_rect());
+    // The host page samples this same wheel delta after drawing. Consume only
+    // vertical input over an overflowing rail, leaving right-pane scrolling alone.
+    let wheel = if !locked_tab && floor * tabs.len() as f32 > avail_h && ui.rect_contains_pointer(clip) {
+        ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta.y))
+    } else {
+        0.0
+    };
+    let scroll_id = ui.make_persistent_id(("sp-properties-rail-scroll", app_id));
+    let offset = ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<PropertiesRailScroll>(scroll_id).update(anchor, tabs.len(), row_h, avail_h, wheel)
+    });
+    let mut y = rows_top - offset;
+    // Neither the pointer nor a scrolling row may cover the fixed game title.
+    let nav_p = nav_p.with_clip_rect(clip);
     let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
     let mut chosen: Option<GamePropertiesTab> = None;
 
-    for tab in GamePropertiesTab::ALL {
+    for tab in tabs {
         let rect = Rect::from_min_size(
             pos2(layout.nav_rect.left(), y),
-            vec2(layout.nav_rect.width(), ideal_row_h),
+            vec2(layout.nav_rect.width(), row_h),
         );
         let tab_id = tab.id();
-        let hit = focus.item(ui, tab_id, rect, layout.nav_rect, Place::Bar);
+        let hit = focus.item(ui, tab_id, rect, clip, Place::Bar);
         if hit.focused {
             focus.hide_ring();
         }
@@ -983,7 +1052,7 @@ fn paint_properties_left_rail(
         if !locked_tab && (hit.activated || (hit.focused && !focus.by_pointer && active_tab != tab)) {
             chosen = Some(tab);
         }
-        y += ideal_row_h;
+        y += row_h;
     }
 
     chosen
@@ -1545,7 +1614,7 @@ pub(crate) fn draw_properties(
         ui,
         &mut bp.focus,
         layout,
-        &name,
+        (id, &name),
         bp.manage.property_tab,
         has_inline_confirm || bp.manage.launch.is_some(),
         s,
@@ -3371,27 +3440,31 @@ pub(crate) fn draw_properties(
             y += row_h;
         }
         GamePropertiesTab::GameRecording => {
-            use super::super::system::recording::{RecordingManager, RecordingMode, RecordingState};
-            let status = {
+            use super::super::system::recording::{RecordingManager, RecordingMode};
+            let (mode, state) = {
                 let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-                match manager.state() {
-                    RecordingState::Unavailable { reason } => reason,
-                    RecordingState::Recording { app_id: Some(recorded), .. } if recorded == id => t!("Recording"),
-                    _ => match manager.config().mode {
-                        RecordingMode::Off => t!("Off"),
-                        RecordingMode::Manual => t!("Manual"),
-                        RecordingMode::Background => t!("Background"),
-                    },
-                }
+                (manager.config().mode, manager.state())
+            };
+            // Configuration is global. A recording of another (or unknown)
+            // game is not evidence that this app is being captured.
+            let mode_label = match mode {
+                RecordingMode::Off => t!("Off"),
+                RecordingMode::Manual => t!("Manual"),
+                RecordingMode::Background => t!("Background"),
             };
             let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
             primitives::sp_section_header(ui.painter(), hdr, t!("Game Recording"), s);
             y = hdr.bottom() + 4.0 * s;
+            if let Some(status) = recording_status_for_app(&state, id) {
+                primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    t!("Game Recording"), status, s);
+                y += row_h;
+            }
             let settings_id = Id::unique(("bp-game-recording-settings", id));
             bp.preferred = Some(settings_id);
             if primitives::sp_row_action(
                 ui, &mut bp.focus, settings_id, Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                clip, t!("Game Recording settings"), Some(icons::GEAR), Some(status), false, s,
+                clip, t!("Game Recording settings"), Some(t!("Global settings")), Some(mode_label), false, s,
             ).activated {
                 bp.open_settings_at(super::super::settings::GAME_RECORDING, f.now);
             }
@@ -3468,15 +3541,20 @@ pub(crate) fn draw_properties(
             }
             y += row_h;
 
-            let private = with_library(f.app, f.actions, |lib, _| lib.game_is_private(id)).unwrap_or(false);
-            let private_id = Id::unique(("bp-game-private", id));
-            if primitives::sp_row_toggle(
-                ui, &mut bp.focus, private_id,
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                clip, t!("Mark as private"), Some(t!("Aurora only. Steam account privacy is unchanged.")), private, s,
-            ).activated && !f.app.demo {
-                with_library(f.app, f.actions, |lib, _| lib.toggle_game_private(id));
-                bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+            let private = if f.app.demo || id == 0 { None } else {
+                with_library(f.app, f.actions, |lib, _| lib.game_is_private(id))
+            };
+            let privacy_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            if let Some(private) = private {
+                if primitives::sp_row_toggle(
+                    ui, &mut bp.focus, Id::unique(("bp-game-private", id)), privacy_rect,
+                    clip, t!("Mark as private"), Some(t!("Aurora only. Steam account privacy is unchanged.")), private, s,
+                ).activated {
+                    with_library(f.app, f.actions, |lib, _| lib.toggle_game_private(id));
+                    bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+                }
+            } else {
+                primitives::sp_row_info(ui.painter(), privacy_rect, t!("Mark as private"), t!("Unavailable"), s);
             }
             y += row_h;
 
@@ -3551,7 +3629,7 @@ mod tests {
             installed,
             favorite: false,
             hidden: false,
-            private: false,
+            private: Some(false),
             can_open_controller: true,
             can_manage_controller_defaults: true,
             can_move_install: installed,
@@ -3669,6 +3747,27 @@ mod tests {
     }
 
     #[test]
+    fn privacy_and_recording_rows_require_their_own_backend_evidence() {
+        use super::super::super::system::recording::RecordingState as State;
+        let mut game = sample_game_gear_model(false, true);
+        for private in [None, Some(false), Some(true)] {
+            game.private = private;
+            let rows = build_gear_menu_rows(&game, GearMenuView::Manage);
+            let row = rows.iter().find(|r| r.key == "private");
+            assert_eq!(row.is_some(), private.is_some());
+            assert_eq!(row.and_then(|r| r.checked), private);
+        }
+        for (source, target, expected) in [(None, 440, None), (Some(1), 440, None),
+            (Some(0), 0, None), (Some(440), 440, Some(t!("Recording")))] {
+            let state = State::Recording { started_unix_secs: 1, app_id: source };
+            assert_eq!(recording_status_for_app(&state, target), expected);
+        }
+        assert_eq!(recording_status_for_app(&State::Unavailable { reason: "fixture" }, 440), Some("fixture"));
+        assert_eq!(recording_status_for_app(&State::Saving, 440), None);
+        assert_eq!(recording_status_for_app(&State::Idle, 440), None);
+    }
+
+    #[test]
     fn game_manage_draws_and_activates_privacy_controller_and_developer_routes() {
         let ctx = egui::Context::default();
         paint::set_reduced_motion_ctx(&ctx, true);
@@ -3694,7 +3793,9 @@ mod tests {
                 actual = action;
             });
             out.textures_delta.clear();
-            assert!(collect_text_strings(&out.shapes).iter().any(|s| s == label));
+            let labels = collect_text_strings(&out.shapes);
+            assert!(labels.iter().any(|s| s == label));
+            assert!(labels.iter().any(|s| s == t!("Local only")));
             assert_eq!(actual, expected);
             if key == "developer" {
                 assert_eq!(state.view, GearMenuView::Developer);
@@ -3718,7 +3819,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 focus.current = Some(tab.id());
                 focus.begin(ui, None, true);
-                assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, "Fixture", GamePropertiesTab::General,
+                assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::General,
                     false, 1.0), Some(tab));
             });
             out.textures_delta.clear();
@@ -3797,7 +3898,7 @@ mod tests {
 
     #[test]
     fn properties_left_rail_preserves_hit_height_and_clicks_tail_at_compact_scales() {
-        // Keep every row in view: short-screen rail scrolling is a separate concern.
+        // Full-height geometry is unchanged when no rail scrolling is necessary.
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let first = GamePropertiesTab::General;
@@ -3820,7 +3921,7 @@ mod tests {
                     |ui| {
                         focus.begin(ui, None, false);
                         let selected = paint_properties_left_rail(
-                            ui, focus, layout, "TUNIC", first, false, scale,
+                            ui, focus, layout, (440, "TUNIC"), first, false, scale,
                         );
                         for tab in GamePropertiesTab::ALL {
                             let response = ui.ctx().read_response(tab.id()).unwrap_or_else(|| {
@@ -3869,6 +3970,106 @@ mod tests {
     }
 
     #[test]
+    fn w08_properties_rail_reveal_resize_and_wheel_do_not_fight() {
+        let mut state = PropertiesRailScroll::default();
+        // A 298px list cannot show all eleven 44px tabs at once.
+        assert_eq!(state.update(0, 11, 44.0, 298.0, 0.0), 0.0);
+        assert_eq!(state.update(10, 11, 44.0, 298.0, 0.0), 186.0);
+        assert_eq!(state.update(10, 11, 44.0, 240.0, 0.0), 244.0);
+        assert_eq!(state.update(10, 11, 44.0, 240.0, 100.0), 144.0);
+        assert_eq!(state.update(10, 11, 44.0, 240.0, 0.0), 144.0); // no idle snap-back
+        assert_eq!(state.update(0, 11, 44.0, 240.0, 0.0), 0.0);
+        assert_eq!(state.update(10, 11, 44.0, 30.0, 0.0), 440.0);
+        assert_eq!(state.update(10, 11, 44.0, 600.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn w08_properties_rail_keeps_visible_rows_still_and_clamps_both_wheel_edges() {
+        let mut state = PropertiesRailScroll::default();
+        assert_eq!(state.update(0, 11, 44.0, 298.0, -88.0), 88.0);
+        // Rows two and three are already fully visible. Changing focus there
+        // should not recenter the rail or cover the game title.
+        assert_eq!(state.update(2, 11, 44.0, 298.0, 0.0), 88.0);
+        assert_eq!(state.update(3, 11, 44.0, 298.0, 0.0), 88.0);
+        assert_eq!(state.update(3, 11, 44.0, 298.0, -10_000.0), 186.0);
+        assert_eq!(state.update(3, 11, 44.0, 298.0, 10_000.0), 0.0);
+    }
+
+    #[test]
+    fn w08_properties_wheel_over_the_rail_does_not_scroll_another_app_or_the_right_pane() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0));
+        let layout = compute_properties_layout(Rect::from_min_max(pos2(0.0, 22.0), pos2(900.0, 378.0)), 1.0);
+        let mut focus = Focus::default();
+        let inside = layout.nav_rect.center();
+        let outside = layout.content_rect.center();
+        let frame = |focus: &mut Focus, tick, app_id, pos, wheel| {
+            let mut result = (0.0, false);
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(tick), events: vec![egui::Event::PointerMoved(pos)], ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, false);
+                // Deliver exactly the smoothed wheel sample the host would read.
+                ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = wheel);
+                let _ = paint_properties_left_rail(ui, focus, layout, (app_id, "Fixture"), GamePropertiesTab::General, false, 1.0);
+                let id = ui.make_persistent_id(("sp-properties-rail-scroll", app_id));
+                let offset = ui.ctx().data(|d| d.get_temp::<PropertiesRailScroll>(id).unwrap().offset);
+                result = (offset, ui.input(|i| i.smooth_scroll_delta.y != 0.0));
+                focus.end(&[GamePropertiesTab::General.id()], GamePropertiesTab::General.id());
+            }).textures_delta.clear();
+            result
+        };
+        let _ = frame(&mut focus, 1.0, 440, inside, 0.0);
+        assert_eq!(frame(&mut focus, 2.0, 440, inside, -96.0), (96.0, false));
+        assert_eq!(frame(&mut focus, 3.0, 440, inside, 0.0), (96.0, false));
+        assert_eq!(frame(&mut focus, 4.0, 441, outside, -96.0), (0.0, true));
+        assert_eq!(frame(&mut focus, 5.0, 440, outside, -96.0), (96.0, true));
+    }
+
+    #[test]
+    fn w08_short_properties_rail_reveals_dpad_tail_with_a_full_click_target() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0));
+        let layout = compute_properties_layout(Rect::from_min_max(pos2(0.0, 22.0), pos2(900.0, 378.0)), 1.0);
+        let mut focus = Focus::default();
+        let mut active = GamePropertiesTab::General;
+        let tail = GamePropertiesTab::Customization;
+        let frame = |focus: &mut Focus, active: &mut GamePropertiesTab, frame_nr: u32, dir, events| {
+            let (mut selected, mut last) = (None, None);
+            ctx.run_ui(egui::RawInput {
+                // RawInput::time is in seconds. Adjacent 60 Hz frames model a tap, not a one-second hold.
+                screen_rect: Some(screen), time: Some(f64::from(frame_nr) / 60.0), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, dir, false);
+                selected = paint_properties_left_rail(ui, focus, layout, (440, "Fixture"), *active, false, 1.0);
+                if let Some(tab) = selected { *active = tab; }
+                focus.end(&[active.id()], active.id());
+                last = ui.ctx().read_response(tail.id());
+            }).textures_delta.clear();
+            (selected, last)
+        };
+        assert!(frame(&mut focus, &mut active, 1, None, vec![]).1.is_none());
+        for (index, expected) in GamePropertiesTab::ALL.into_iter().enumerate().skip(1) {
+            assert_eq!(frame(&mut focus, &mut active, index as u32 + 1, Some(Dir::Down), vec![]).0, Some(expected));
+        }
+        let response = frame(&mut focus, &mut active, 12, None, vec![]).1.expect("focused tail must be on-screen");
+        assert!((response.interact_rect.height() - paint::MIN_HIT_TARGET_PX).abs() < 1e-3);
+        assert!((response.interact_rect.bottom() - (layout.nav_rect.bottom() - 8.0)).abs() < 1e-3);
+        let pos = response.interact_rect.center();
+        let button = |pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }];
+        let (selected, pressed) = frame(&mut focus, &mut active, 13, None, button(true));
+        assert_eq!(selected, None, "a press alone must not activate the tab");
+        assert!(pressed.expect("visible tail on press").is_pointer_button_down_on());
+        let (selected, response) = frame(&mut focus, &mut active, 14, None, button(false));
+        assert!(response.expect("visible tail on release").clicked_by(egui::PointerButton::Primary));
+        assert_eq!(selected, Some(tail));
+        assert_eq!(focus.current, Some(tail.id()));
+    }
+
+    #[test]
     fn properties_compatibility_hosts_launch_preview_cleanly_and_soundtrack_is_readonly() {
         let ctx = egui::Context::default();
         paint::set_reduced_motion_ctx(&ctx, true);
@@ -3888,7 +4089,7 @@ mod tests {
                     ui,
                     &mut focus,
                     layout,
-                    "TUNIC",
+                    (440, "TUNIC"),
                     GamePropertiesTab::Compatibility,
                     false,
                     1.0,

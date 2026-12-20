@@ -315,11 +315,33 @@ fn running_game_entry(running: &MainMenuRunningGame, opened: bool) -> MainMenuRo
     }
 }
 
+#[derive(Clone, Copy)]
+enum MenuPane {
+    Root,
+    RunningControls,
+}
+
+impl MenuPane {
+    fn row_insets(self, width: f32, scale: f32) -> (f32, f32) {
+        match self {
+            // mod 64617: --menu-item-padding: 3px 50px 3px 30px.
+            // Collapse the gutters only when an unusually narrow drawer would crowd the icon/label.
+            Self::Root => {
+                let unit = scale.min((width - 64.0 * scale).max(0.0) / 80.0);
+                (30.0 * unit, 50.0 * unit)
+            }
+            // AppRunningControls is a separate panel, not a mod 64617 root row.
+            Self::RunningControls => (20.0 * scale, 16.0 * scale),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_menu_row(
     ui: &Ui,
     focus: Option<&mut Focus>,
     row: &MainMenuRow,
+    pane: MenuPane,
     rect: Rect,
     body_clip: Rect,
     s: f32,
@@ -419,8 +441,7 @@ fn paint_menu_row(
         SpPalette::GREYNEUTRAL_11
     };
 
-    let pad_left = 20.0 * s;
-    let pad_right = 16.0 * s;
+    let (pad_left, pad_right) = pane.row_insets(rect.width(), s);
     let cy = rect.center().y;
 
     let icon_cx = rect.left() + pad_left + 10.0 * s;
@@ -524,7 +545,7 @@ pub(crate) fn draw(
         let entry = running_game_entry(running, running_panel);
         let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
         if paint_menu_row(
-            &body_ui, (!running_panel).then_some(&mut *focus), &entry,
+            &body_ui, (!running_panel).then_some(&mut *focus), &entry, MenuPane::Root,
             rect, body_clip, s, active, running.icon_uri.as_deref(),
         ) {
             activated = Some(entry.target);
@@ -538,7 +559,7 @@ pub(crate) fn draw(
     for (idx, row) in idle_rows.iter().enumerate() {
         let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
         if paint_menu_row(
-            &body_ui, (!running_panel).then_some(&mut *focus), row, rect, body_clip, s, active, None,
+            &body_ui, (!running_panel).then_some(&mut *focus), row, MenuPane::Root, rect, body_clip, s, active, None,
         ) {
             activated = Some(row.target);
         }
@@ -565,7 +586,7 @@ pub(crate) fn draw(
         let mut y = anchor - scroll_pos;
         for row in &rows {
             let rect = Rect::from_min_size(pos2(right.left(), y), vec2(right.width(), row_h));
-            if paint_menu_row(&right_ui, Some(&mut *focus), row, rect, clip, s, active, None) {
+            if paint_menu_row(&right_ui, Some(&mut *focus), row, MenuPane::RunningControls, rect, clip, s, active, None) {
                 activated = Some(row.target);
             }
             y += row_h + row_gap;
@@ -834,6 +855,7 @@ mod tests {
 
         let shapes = collect_shapes(&out1.shapes);
         let mut saw_media = false;
+        let mut saw_friends_badge = false;
         for shape in &shapes {
             if let egui::Shape::Text(text) = shape {
                 let s = text.galley.job.text.trim();
@@ -846,6 +868,12 @@ mod tests {
                 );
                 if s == t!("Media") {
                     saw_media = true;
+                    assert!((text.pos.x - 60.0).abs() <= 1.0, "30px left inset, then icon/gap");
+                }
+                if s == "4" {
+                    saw_friends_badge = true;
+                    let right = text.pos.x + text.galley.size().x;
+                    assert!((right - 190.0).abs() <= 1.0, "badge ends 50px from the root edge");
                 }
                 assert!(
                     text.pos.y >= 40.0 - 1e-3 && text.pos.y <= 680.0 + 1e-3,
@@ -854,6 +882,7 @@ mod tests {
                 );
             }
         }
+        assert!(saw_friends_badge, "online friends count must still be painted");
         assert!(saw_media, "Left Steam Main Menu must render `Media` item");
 
         // Frame 2: `A` press on focused `home` activates `Tab::Home`.

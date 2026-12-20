@@ -1058,10 +1058,12 @@ extern "C" fn ut_is_on_steam_deck(_t: This) -> bool {
 /// When `submitted` is `false`, `original_text` is preserved untouched and `m_bSubmitted = false`.
 pub(crate) fn finish_gamepad_text_input(request_id: u64, app_id: u32, submitted: bool, entered: Option<&str>) {
     let mut g = lock();
-    if request_id != 0 && g.gamepad_text.modal_request_id.is_some_and(|cur| cur != request_id) {
+    if !g.gamepad_text.active || request_id == 0 || g.gamepad_text.modal_request_id != Some(request_id)
+        || app_id == 0 || app_id != g.app_id()
+    {
         return;
     }
-    let resolved_app_id = if app_id != 0 { app_id } else { g.app_id() };
+    let resolved_app_id = app_id;
     let (ok, len) = g.gamepad_text.complete_modal(submitted, entered);
     g.post(cb::GAMEPAD_TEXT_INPUT_DISMISSED, state::gamepad_text_input_dismissed(ok, len, resolved_app_id));
 }
@@ -1072,7 +1074,7 @@ pub(crate) fn finish_floating_gamepad_text_input(request_id: u64) -> bool {
     if !g.gamepad_text.floating_active {
         return false;
     }
-    if request_id != 0 && g.gamepad_text.floating_request_id.is_some_and(|cur| cur != request_id) {
+    if request_id == 0 || g.gamepad_text.floating_request_id != Some(request_id) {
         return false;
     }
     g.gamepad_text.floating_active = false;
@@ -1213,11 +1215,9 @@ extern "C" fn ut_show_floating_gamepad_text_input(
 }
 
 extern "C" fn ut_dismiss_floating_gamepad_text_input(_t: This) -> bool {
-    let req_id = lock().gamepad_text.floating_request_id;
-    let dismissed = finish_floating_gamepad_text_input(0);
-    if dismissed
-        && let Some(request_id) = req_id
-        && crate::ipc::target().is_some()
+    let Some(request_id) = lock().gamepad_text.floating_request_id else { return false };
+    let dismissed = finish_floating_gamepad_text_input(request_id);
+    if dismissed && crate::ipc::target().is_some()
     {
         std::thread::spawn(move || {
             let _ = crate::ipc::request(Request::TextInputDismiss { request_id });

@@ -3,7 +3,7 @@
 //! outside the short-lived layer. An SDL background event alone never grants
 //! us ownership of the buttons that still belong to the game.
 use super::{BigPicture, Device, Frame, Page, PictureSurface, Playback, Press, SteamApp, Tab, input, menu, quick_access};
-use crate::odin_layer::{self, FloatingWindowRequest, Host, KeyboardTarget, Message};
+use crate::odin_layer::{self, TextRequestKey, Host, KeyboardTarget, Message};
 use egui::{Context, Pos2, Rect, Vec2, ViewportId};
 use extensions::Action;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
@@ -499,10 +499,7 @@ impl Drawer {
         let mut warm_pool = None;
         let has_swaysock = std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
         let owner = steamworks_keyboard_owner(&req, has_swaysock);
-        let floating = (req.floating && req.rect.is_some()).then_some(FloatingWindowRequest {
-            pid: req.pid,
-            request_id: req.request_id,
-        });
+        let floating = (req.floating && req.rect.is_some()).then(|| req.key());
         let keyboard = owner.map(|owner| KeyboardTarget { owner, floating });
         let mut drawer = Self::open(main, app, Press::ToggleOsk, keyboard, false, bridge_owned, &mut warm_pool)?;
         if owner.is_none() {
@@ -568,7 +565,7 @@ impl Drawer {
                 let host = if warm {
                     Host::open_warm(main.clone(), trace)?
                 } else {
-                    Host::open(main.clone(), keyboard, trace)?
+                    Host::open(main.clone(), keyboard.clone(), trace)?
                 };
                 let ctx = Context::default();
                 egui_extras::install_image_loaders(&ctx);
@@ -623,7 +620,7 @@ impl Drawer {
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
             pending_since: None,
-            editor: keyboard.map(|_| game_keyboard::Editor::new()),
+            editor: keyboard.as_ref().map(|_| game_keyboard::Editor::new()),
             sheet: Box::new(BigPicture::game_drawer()),
             keyboard_focus: None,
             keyboard_owner: keyboard.map(|_| (app.state.steam_id, app.state.phase == client::state::Phase::LoggedIn)),
@@ -676,7 +673,7 @@ impl Drawer {
                     );
                 }
                 Ok(Message::FloatingPlacement { request, placement }) => {
-                    if self.editor.as_mut().is_some_and(|editor| editor.set_floating_placement(request, placement)) {
+                    if self.editor.as_mut().is_some_and(|editor| editor.set_floating_placement(&request, placement)) {
                         self.damage.reset();
                         self.dirty = true;
                     }
@@ -1566,9 +1563,7 @@ impl ToastOverlay {
 
 fn send_steamworks_text_reply(client: &client::Client, reply: game_keyboard::SteamworksTextReply) {
     client.send(client::Command::TextInputReply {
-        token: reply.token,
-        request_id: reply.request_id,
-        app_id: reply.app_id,
+        key: reply.key,
         floating: reply.floating,
         submitted: reply.submitted,
         text: reply.text,
@@ -1635,14 +1630,14 @@ pub(crate) fn open_game_keyboard_for_request(
     }
 }
 
-pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, request_id: u64) {
+pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, key: &TextRequestKey) {
     let matched = app
         .bigpicture
         .odin
         .drawer
         .as_ref()
         .and_then(|d| d.editor.as_ref())
-        .is_some_and(|ed| ed.matches_steamworks_request(request_id));
+        .is_some_and(|ed| ed.matches_steamworks_request(key));
     if !matched {
         return;
     }
@@ -2874,9 +2869,9 @@ mod tests {
             rect: None,
         });
         let reply = forced.close(None).expect("forced close must emit cancel reply");
-        assert_eq!(reply.token, "tok-drawer-forced");
-        assert_eq!(reply.request_id, 901);
-        assert_eq!(reply.app_id, 553420);
+        assert_eq!(reply.key.token, "tok-drawer-forced");
+        assert_eq!(reply.key.request_id, 901);
+        assert_eq!(reply.key.app_id, 553420);
         assert!(!reply.floating);
         assert!(!reply.submitted);
         assert_eq!(reply.text, "Fox");
@@ -2900,7 +2895,7 @@ mod tests {
         let sub = prev.editor.as_mut().and_then(game_keyboard::Editor::take_submission);
         assert!(sub.is_none());
         let superseded_reply = prev.close(sub).expect("superseded close must emit cancel reply");
-        assert_eq!(superseded_reply.request_id, 902);
+        assert_eq!(superseded_reply.key.request_id, 902);
         assert!(superseded_reply.floating);
         assert!(!superseded_reply.submitted);
 
@@ -2938,7 +2933,7 @@ mod tests {
         }));
         menu.close_for_account_change();
         assert_eq!(menu.pending_text_replies.len(), 1);
-        assert_eq!(menu.pending_text_replies[0].request_id, 904);
+        assert_eq!(menu.pending_text_replies[0].key.request_id, 904);
         assert!(!menu.pending_text_replies[0].submitted);
         assert_eq!(menu.pending_text_replies[0].text, "Seed");
 
@@ -2957,7 +2952,7 @@ mod tests {
         }));
         menu.invalidate_input(true);
         assert_eq!(menu.pending_text_replies.len(), 2);
-        assert_eq!(menu.pending_text_replies[1].request_id, 905);
+        assert_eq!(menu.pending_text_replies[1].key.request_id, 905);
         assert!(menu.pending_text_replies[1].floating);
         assert!(!menu.pending_text_replies[1].submitted);
     }
