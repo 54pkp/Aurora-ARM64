@@ -2448,9 +2448,121 @@ fn sort_menu_viewport(bounds: Rect, screen: Rect, s: f32) -> (Rect, f32) {
     (Rect::from_min_size(pos2(bounds.center().x - width * 0.5, top), vec2(width, height)), row)
 }
 
+// Reference values are physical pixels of the o-35 1920x1080 sample.
+// Use viewport units, not a fixed screen/DPI or the runtime artwork.
+#[derive(Clone, Copy)]
+struct SortPickerReference {
+    card: Rect,
+    row_h: f32,
+    unit: f32,
+    pixels_per_point: f32,
+}
+
+impl SortPickerReference {
+    fn snap(self, value: f32) -> f32 {
+        (value * self.pixels_per_point).round() / self.pixels_per_point
+    }
+}
+
+fn sort_picker_reference(bounds: Rect, screen: Rect, s: f32, ppp: f32) -> Option<SortPickerReference> {
+    // The host screen already excludes the real footer. Leave compact clips,
+    // larger/smaller accessibility scales, and non-reference aspects alone.
+    let unit = screen.width() / WIDE_GALLERY_REFERENCE_WIDTH;
+    let full_height = screen.height() + chrome::footer_height(screen, s);
+    let row_h = 91.2 * unit;
+    if !unit.is_finite() || unit <= 0.0 || !ppp.is_finite() || ppp <= 0.0
+        || screen.width() * ppp < 1280.0
+        // Rounded adjacent edges can lose a physical pixel. Use their minimum
+        // logical gap, not just the unsnapped ideal row, to honor the hit floor.
+        || (row_h * ppp).floor() / ppp < paint::MIN_HIT_TARGET_PX
+        || (full_height / unit - 1080.0).abs() > 24.0
+        || (s / unit - 1.8).abs() > 0.12
+    {
+        return None;
+    }
+    let physical = |p: Pos2| pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp);
+    let card = Rect::from_min_max(
+        physical(screen.min + vec2(695.0, 105.0) * unit),
+        physical(screen.min + vec2(1227.0, 1002.0) * unit),
+    );
+    (card.is_positive() && bounds.contains_rect(card)).then_some(SortPickerReference {
+        card, row_h, unit, pixels_per_point: ppp,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct SortPickerText {
+    side: f32,
+    size: f32,
+    lift: f32,
+    badge_size: f32,
+    badge_gap: f32,
+    high_contrast: bool,
+}
+
+impl SortPickerText {
+    fn new(s: f32, high_contrast: bool, reference: Option<SortPickerReference>) -> Self {
+        Self {
+            side: reference.map_or(15.0 * s, |r| 26.0 * r.unit),
+            size: reference.map_or(if high_contrast { 18.0 * s } else { 17.0 * s }, |r| 30.5 * r.unit),
+            lift: reference.map_or(0.0, |r| -1.5 * r.unit),
+            badge_size: 13.0 * s,
+            badge_gap: 10.0 * s,
+            high_contrast,
+        }
+    }
+}
+
+fn sort_picker_scroll_height(
+    ui: &Ui, viewport: Rect, row_h: f32, text: SortPickerText, reference: Option<SortPickerReference>,
+) -> f32 {
+    let rows = SORT_MENU_ENTRIES.len() as f32;
+    let content = row_h * rows;
+    let visible = viewport.height();
+    if (content - visible).abs() < 0.01 {
+        return visible;
+    }
+    if let (Some(r), Some(last)) = (reference, SORT_MENU_ENTRIES.last())
+        && last.selectable().is_none() && visible < content
+    {
+        // Steam clips the last row's blank tail. Treat it as non-scrollable
+        // only when its real localized label AND status still fit. If a future
+        // capability enables this row, keep its full hit target scrollable.
+        let p = ui.painter();
+        let label = p.layout_no_wrap(last.label().to_owned(), w::font(text.size), SpPalette::GREYNEUTRAL_12);
+        let badge = p.layout_no_wrap(t!("Unavailable").to_owned(), w::font(text.badge_size), SpPalette::GREYNEUTRAL_11);
+        let ink_bottom = (rows - 0.5) * row_h + text.lift
+            + 0.5 * label.size().y.max(badge.size().y) + 1.0 / r.pixels_per_point;
+        if ink_bottom <= visible {
+            return visible;
+        }
+    }
+    content
+}
+
+fn draw_reference_sort_picker_shell(ui: &Ui, bounds: Rect, card: Rect) -> bool {
+    // One black layer (~85% from o-34 -> o-35). Unlike a titled modal, this
+    // picker has no extra drop shadow/border. Keep click-on-release on the four
+    // disjoint outside strips, not a click catcher across the list.
+    ui.painter().with_clip_rect(bounds).rect_filled(bounds, CornerRadius::ZERO, Color32::from_black_alpha(217));
+    let outer = [
+        Rect::from_min_max(bounds.min, pos2(bounds.right(), card.top())),
+        Rect::from_min_max(pos2(bounds.left(), card.bottom()), bounds.max),
+        Rect::from_min_max(pos2(bounds.left(), card.top()), pos2(card.left(), card.bottom())),
+        Rect::from_min_max(pos2(card.right(), card.top()), pos2(bounds.right(), card.bottom())),
+    ];
+    let mut dismissed = false;
+    for (i, strip) in outer.into_iter().enumerate() {
+        if strip.is_positive() {
+            dismissed |= ui.interact(strip, Id::unique(("bp-steam-lib-sort-outside", i)), egui::Sense::click()).clicked();
+        }
+    }
+    dismissed
+}
+
 fn draw_sort_picker_row(
     ui: &Ui, focus: &mut Focus, entry: SortMenuEntry, rect: Rect, viewport: Rect,
-    current: LibrarySortMode, s: f32,
+    current: LibrarySortMode, text: SortPickerText,
 ) -> Option<LibraryAction> {
     let selectable = entry.selectable();
     // Presentation-only entries may have stable IDs (for assertions), but
@@ -2463,7 +2575,6 @@ fn draw_sort_picker_row(
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     }
     let p = ui.painter().with_clip_rect(rect.intersect(viewport));
-    let high_contrast = is_high_contrast_ctx(ui.ctx());
     let ink = if focused {
         focus.hide_ring();
         p.rect_filled(rect, CornerRadius::ZERO, SpPalette::HIGH_EMPHASIS);
@@ -2474,27 +2585,26 @@ fn draw_sort_picker_row(
         SpPalette::GREYNEUTRAL_12
     };
 
-    let side = 15.0 * s;
+    let side = text.side;
     let max_text_w = (rect.width() - side * 2.0).max(1.0);
-    let cy = rect.center().y;
+    let cy = rect.center().y + text.lift;
     let right = if selectable.is_none() { Some(t!("Unavailable")) }
         else if selectable == Some(current) && !focused { Some(icons::CHECK) }
         else { None };
     let mut available = max_text_w;
     if let Some(badge) = right {
-        let color = if selectable.is_some() { ink } else if high_contrast {
+        let color = if selectable.is_some() { ink } else if text.high_contrast {
             SpPalette::GREYNEUTRAL_12
         } else {
             SpPalette::GREYNEUTRAL_11
         };
-        let galley = p.layout_no_wrap(badge.to_owned(), w::font(13.0 * s), color);
-        available = (available - galley.size().x - 10.0 * s).max(1.0);
+        let galley = p.layout_no_wrap(badge.to_owned(), w::font(text.badge_size), color);
+        available = (available - galley.size().x - text.badge_gap).max(1.0);
         p.galley(pos2(rect.right() - side - galley.size().x, cy - galley.size().y * 0.5), galley, color);
     }
-    // Eight same-title CJK rows in o-35 have about 0.943x the ink width of
-    // the R9 chooser. Adjust this layer only, not the hit rows or global font.
-    let label_size = if high_contrast { 18.0 } else { 17.0 };
-    let mut job = LayoutJob::simple(label.to_owned(), w::font(label_size * s), ink, available);
+    // Keep the installed product font/fallback. The mock's Windows faces are
+    // evidence for size and placement, not assets that belong in Aurora.
+    let mut job = LayoutJob::simple(label.to_owned(), w::font(text.size), ink, available);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = p.layout_job(job);
@@ -2514,6 +2624,7 @@ fn draw_sort_menu(
     screen: Rect,
     scale: f32,
     current: LibrarySortMode,
+    verified_odin: bool,
 ) -> (Option<LibraryAction>, bool) {
     if !primitives::rect_is_finite(screen) {
         return (None, false);
@@ -2527,27 +2638,37 @@ fn draw_sort_menu(
         return (None, false);
     }
 
-    let (card, row_h) = sort_menu_viewport(bounds, screen, s);
+    let high_contrast = is_high_contrast_ctx(ui.ctx());
+    let reference = if verified_odin && !high_contrast {
+        sort_picker_reference(bounds, screen, s, ui.ctx().pixels_per_point())
+    } else {
+        None
+    };
+    let (card, row_h) = if let Some(r) = reference { (r.card, r.row_h) }
+        else { sort_menu_viewport(bounds, screen, s) };
     if !card.is_positive() {
         return (None, false);
     }
-    let content_height = row_h * SORT_MENU_ENTRIES.len() as f32;
-    // The o-35 backdrop's channel intensities are roughly 15% of the prior
-    // frame away from edges. Add black under the shell. The gallery softens
-    // its existing cover textures separately; there is no full-frame readback.
-    ui.painter().with_clip_rect(bounds).rect_filled(bounds, CornerRadius::ZERO,
-        Color32::from_black_alpha(191));
-    let shell = primitives::sp_modal_shell(ui, bounds, card, 1.0, None, s);
-    if shell.dismissed_outside {
-        return (None, true);
-    }
-    let viewport = shell.content_rect.intersect(bounds);
+    let viewport = if reference.is_some() {
+        if draw_reference_sort_picker_shell(ui, bounds, card) {
+            return (None, true);
+        }
+        card
+    } else {
+        // Preserve the existing accessible/compact/non-Odin modal and scrim.
+        ui.painter().with_clip_rect(bounds).rect_filled(bounds, CornerRadius::ZERO,
+            Color32::from_black_alpha(191));
+        let shell = primitives::sp_modal_shell(ui, bounds, card, 1.0, None, s);
+        if shell.dismissed_outside {
+            return (None, true);
+        }
+        shell.content_rect.intersect(bounds)
+    };
     if !viewport.is_positive() {
         return (None, false);
     }
-    // Eliminate only the fractional-pixel residue of deriving row geometry
-    // and viewport height separately; never hide real content overflow.
-    let height = if (content_height - viewport.height()).abs() < 0.01 { viewport.height() } else { content_height };
+    let text = SortPickerText::new(s, high_contrast, reference);
+    let height = sort_picker_scroll_height(ui, viewport, row_h, text, reference);
     // Flat titleless picker, unlike the other titled modal shells.
     ui.painter().with_clip_rect(viewport).rect_filled(viewport, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
     // A legacy unsupported preference already sorts alphabetically. Reflect that
@@ -2572,9 +2693,14 @@ fn draw_sort_menu(
 
     let mut action = None;
     for (i, entry) in SORT_MENU_ENTRIES.into_iter().enumerate() {
-        let rect = Rect::from_min_size(pos2(viewport.left(), viewport.top()
-            + i as f32 * row_h - state.scroll.pos), vec2(viewport.width(), row_h));
-        action = action.or(draw_sort_picker_row(&body, &mut state.focus, entry, rect, viewport, current, s));
+        let top = viewport.top() + i as f32 * row_h - state.scroll.pos;
+        let rect = if let Some(r) = reference {
+            let bottom = viewport.top() + (i + 1) as f32 * row_h - state.scroll.pos;
+            Rect::from_min_max(pos2(viewport.left(), r.snap(top)), pos2(viewport.right(), r.snap(bottom)))
+        } else {
+            Rect::from_min_size(pos2(viewport.left(), top), vec2(viewport.width(), row_h))
+        };
+        action = action.or(draw_sort_picker_row(&body, &mut state.focus, entry, rect, viewport, current, text));
     }
     state.focus.end(&[active_id], active_id);
     menu::scroll_body(&body, &state.focus, &mut state.scroll, viewport, height, 0.0, true);
@@ -2592,7 +2718,7 @@ pub(crate) fn draw_library_overlay(
     model: &LibraryModel,
 ) -> (Option<LibraryAction>, bool) {
     if state.is_sort_menu() {
-        draw_sort_menu(state, ui, screen, scale, model.sort_mode)
+        draw_sort_menu(state, ui, screen, scale, model.sort_mode, chrome::verified_odin_chrome_session())
     } else {
         draw_filter_drawer(state, ui, screen, scale, now, 0.0, model)
     }
@@ -4459,6 +4585,107 @@ mod tests {
         let (small, row) = layout(640.0, 360.0, 1.3);
         assert_eq!(row, paint::row_height(50.5, 1.3));
         assert!(small.height() > row * 2.0 && small.height() < row * 10.0);
+    }
+
+    #[test]
+    fn w33_sort_picker_reference_scales_physical_geometry_and_preserves_other_layouts() {
+        let candidate = |full: Rect, scale, ppp, clipped| {
+            let screen = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - chrome::footer_height(full, scale)));
+            let bounds = Rect::from_min_max(pos2(screen.left(), screen.top() + chrome::header_height(screen, scale)), screen.max)
+                .intersect(clipped);
+            sort_picker_reference(bounds, screen, scale, ppp)
+        };
+        let wide = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let r = candidate(wide, 1.8, 1.0, wide).unwrap();
+        assert_eq!(r.card, Rect::from_min_max(pos2(695.0, 105.0), pos2(1227.0, 1002.0)));
+        assert!((r.row_h - 91.2).abs() < 0.001);
+        let scaled = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let r2 = candidate(scaled, 1.2, 1.5, scaled).unwrap();
+        assert!((r2.card.left() * 1.5 - r.card.left()).abs() < 0.01);
+        assert!((r2.card.bottom() * 1.5 - r.card.bottom()).abs() < 0.01);
+        assert!((r2.row_h * 1.5 - r.row_h).abs() < 0.001);
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        assert!(candidate(compact, 1.3, 1.0, compact).is_none());
+        let near_hit_floor = Rect::from_min_size(Pos2::ZERO, vec2(930.0, 523.125));
+        assert!(candidate(near_hit_floor, 0.871875, 1.39, near_hit_floor).is_none(),
+            "a snapped 61px row at 1.39ppp would fall below 44 logical points");
+        assert!(candidate(wide, 2.1, 1.0, wide).is_none(), "do not override user enlarging the UI");
+        assert!(candidate(wide, 1.8, f32::NAN, wide).is_none());
+        assert!(candidate(wide, 1.8, 1.0, wide.shrink(140.0)).is_none(), "do not paint outside a real clip");
+    }
+
+    #[test]
+    fn w33_sort_picker_reference_draws_flat_card_and_applies_normal_ink_only() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let drawer = Rect::from_min_max(screen.min, pos2(1920.0, 1008.0));
+        let card = Rect::from_min_max(pos2(695.0, 105.0), pos2(1227.0, 1002.0));
+        for high in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high));
+            let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert_eq!(draw_sort_menu(&mut state, ui, drawer, 1.8, LibrarySortMode::Title, true), (None, false));
+                let title = sort_menu_id(LibrarySortMode::Title);
+                assert_eq!(state.focus.current, Some(title));
+                for entry in SORT_MENU_ENTRIES {
+                    assert_eq!(state.focus.exists(entry.id()), entry.selectable().is_some());
+                    assert_eq!(ui.ctx().read_response(entry.id()).is_some(), entry.selectable().is_some());
+                }
+            });
+            out.textures_delta.clear();
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                if r.rect == card && r.fill == SpPalette::GREYNEUTRAL_6)), !high);
+            if !high {
+                assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                    if r.rect == Rect::from_min_max(pos2(695.0, 105.0), pos2(1227.0, 196.0))
+                        && r.fill == SpPalette::HIGH_EMPHASIS)));
+                assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                    if r.fill == Color32::from_black_alpha(217))));
+                assert!(!shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                    if r.fill == Color32::from_white_alpha(76))), "clipping only blank tail draws no scrollbar");
+                assert_eq!(state.scroll.pos, 0.0);
+            }
+            let sizes = |shape: &Shape, label| match shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.galley.job.sections[0].format.font_id.size),
+                _ => None,
+            };
+            let labels: Vec<_> = shapes.iter().filter_map(|s| sizes(s, SortMenuEntry::Mode(LibrarySortMode::Title).label())).collect();
+            assert_eq!(labels, [if high { 18.0 * 1.8 } else { 30.5 }]);
+            assert_eq!(shapes.iter().filter_map(|s| sizes(s, t!("Unavailable"))).count(), 6);
+        }
+    }
+
+    #[test]
+    fn w33_sort_picker_reference_respects_true_navigation_and_outside_release() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let drawer = Rect::from_min_max(screen.min, pos2(1920.0, 1008.0));
+        let frame = |state: &mut LibraryFilterDrawerState, events| {
+            let mut result = (None, false);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                result = draw_sort_menu(state, ui, drawer, 1.8, LibrarySortMode::Title, true);
+            });
+            out.textures_delta.clear();
+            result
+        };
+        let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+        assert_eq!(frame(&mut state, vec![]), (None, false));
+        assert!(!state.handle_press(Press::Move(Dir::Down), 0.1));
+        assert!(!state.handle_press(Press::A, 0.1));
+        assert_eq!(frame(&mut state, vec![]), (None, false));
+        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Playtime)));
+        assert!(!state.handle_press(Press::A, 0.2));
+        assert_eq!(frame(&mut state, vec![]), (Some(LibraryAction::SetSort(LibrarySortMode::Playtime)), true));
+
+        let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+        let scrim = pos2(50.0, 110.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: scrim, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(&mut state, vec![egui::Event::PointerMoved(scrim)]), (None, false));
+        assert_eq!(frame(&mut state, vec![button(true)]), (None, false));
+        assert_eq!(frame(&mut state, vec![button(false)]), (None, true));
     }
 
     #[test]
