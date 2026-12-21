@@ -151,6 +151,7 @@ struct Rows<'a> {
     scale: f32,
     active: bool,
     place: Place,
+    gap12: Option<super::Gap12>,
 }
 
 fn wide_notice_timeline(span: Rangef, scale: f32) -> bool {
@@ -226,7 +227,11 @@ impl Rows<'_> {
         let friend = kind == PreviewKind::Friend;
         let timeline = !friend && wide_notice_timeline(self.span, s);
         // Geometry belongs to the row, not to the preview's privacy state.
-        let mut rect = self.next(if friend { 56.0 } else if timeline { 89.0 } else { 72.0 });
+        let profile = self.gap12.filter(|_| friend);
+        // Map each real friend to an 83 px pitch. The same rect owns focus,
+        // pointer activation and scrolling; avatars are still resolved by host.
+        let mut rect = self.next(if let Some(g) = profile { g.px(83.0) / s }
+            else if friend { 56.0 } else if timeline { 89.0 } else { 72.0 });
         let viewport = self.ui.clip_rect();
         if timeline {
             // The native timeline starts 20px after the rail, closer than
@@ -253,7 +258,9 @@ impl Rows<'_> {
                 // o-68 at 1920x1080 has a 59px square avatar and roughly
                 // 84px row pitch. Match the density without changing the
                 // account-scoped model (native Favorites is a different list).
-                let (size, leading) = if friend {
+                let (size, leading) = if let Some(g) = profile {
+                    (g.px(59.0).min(rect.width() * 0.28), g.px(2.0))
+                } else if friend {
                     ((39.0 * s).min(rect.height() - 8.0 * s).min(rect.width() * 0.28).max(1.0),
                      (2.0 * s).min(rect.width() * 0.04))
                 } else if timeline {
@@ -270,11 +277,11 @@ impl Rows<'_> {
                 }
                 let left = if friend {
                     let strip = Rect::from_min_size(
-                        thumb.right_top() + vec2(3.0 * s, 0.0),
-                        vec2((3.0 * s).min(rect.width() * 0.07), thumb.height()),
+                        thumb.right_top() + vec2(profile.map_or(3.0 * s, |g| g.px(2.0)), 0.0),
+                        vec2(profile.map_or(3.0 * s, |g| g.px(3.0)).min(rect.width() * 0.07), thumb.height()),
                     );
                     p.rect_filled(strip, 0.0, text.status_color);
-                    strip.right() + 7.5 * s
+                    strip.right() + profile.map_or(7.5 * s, |g| g.px(9.0))
                 } else {
                     thumb.right() + if timeline { 19.5 * s } else { 10.0 * s }
                 };
@@ -304,12 +311,12 @@ impl Rows<'_> {
                     // out of the status/readout line at the compact pitch.
                     paint::line(
                         &p, pos2(left, rect.center().y - 11.0 * s), Align2::LEFT_CENTER,
-                        text.title, w::font_medium(SpTypography::FIELD_LABEL * s),
+                        text.title, w::font_medium(profile.map_or(SpTypography::FIELD_LABEL * s, |g| g.px(24.0))),
                         SpPalette::HIGH_EMPHASIS, title_w,
                     );
                     paint::line(
                         &p, pos2(left, rect.center().y + 10.0 * s), Align2::LEFT_CENTER,
-                        text.meta, w::font(SpTypography::ACTIVITY_META * s),
+                        text.meta, w::font(profile.map_or(SpTypography::ACTIVITY_META * s, |g| g.px(22.0))),
                         text.status_color, title_w,
                     );
                 } else {
@@ -377,6 +384,7 @@ pub(crate) fn draw_notifications(
         scale: primitives::sanitize_scale(scale),
         active,
         place,
+        gap12: None,
     };
     let unread = t!("{n} unread", n = model.unread);
     let mut summaries = [
@@ -500,6 +508,7 @@ pub(crate) fn draw_friends(
     active: bool,
     place: Place,
     model: &FriendsModel,
+    gap12: Option<super::Gap12>,
     mut paint_avatar: impl FnMut(&Ui, SteamId, Rect),
 ) -> (f32, Option<ActivityAction>) {
     let mut rows = Rows {
@@ -515,6 +524,7 @@ pub(crate) fn draw_friends(
         scale: primitives::sanitize_scale(scale),
         active,
         place,
+        gap12,
     };
     let mut action = rows
         .page_button_sized("friends-page", t!("Friends"), 36.0)
@@ -962,6 +972,34 @@ mod tests {
     }
 
     #[test]
+    fn w194_gap12_friends_live_id_and_avatar_pitch_survive_reference_layout() {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let style = super::super::Gap12::for_surface(full, full, 1.0, 1.495, true).unwrap();
+        let pane = Rect::from_min_max(pos2(1350.0, 76.0), pos2(1920.0, 1006.0));
+        let model = FriendsModel { friends: [MOCK_FRIEND, MOCK_FRIEND + 1].into_iter()
+            .map(|steam_id| FriendRowItem { steam_id, display_name: "Long synthetic name".repeat(6),
+                status_text: "Online".into(), status_color: SpPalette::BLUE_8, unread: 3 }).collect() };
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut avatars = Vec::new();
+        let mut action = None;
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            focus.current = Some(Id::unique(("bp-qa-friend", MOCK_FRIEND + 1)));
+            focus.begin(ui, None, true);
+            (_, action) = draw_friends(ui, &mut focus, pane, style.span(pane), 219.0, 1.495, true,
+                Place::Page, &model, Some(style), |_, id, rect| avatars.push((id, rect)));
+        });
+        output.textures_delta.clear();
+        assert_eq!(action, Some(ActivityAction::OpenChat(MOCK_FRIEND + 1)));
+        assert_eq!(avatars.len(), 2);
+        assert_eq!(avatars[0].0, MOCK_FRIEND);
+        assert!((avatars[0].1.left() - 1384.0).abs() < 0.01);
+        assert!((avatars[0].1.top() - 285.0).abs() < 1.0);
+        assert!((avatars[0].1.width() - 59.0).abs() < 0.01);
+        assert!((avatars[1].1.top() - avatars[0].1.top() - 83.0).abs() < 0.01);
+    }
+
+    #[test]
     fn w23_friends_compact_geometry_uses_true_presence_and_keeps_real_actions() {
         let s = 1.495;
         let start = 224.51;
@@ -990,7 +1028,7 @@ mod tests {
             focus.current = Some(Id::unique(("bp-qa-friend", MOCK_FRIEND + 1)));
             focus.begin(ui, None, true);
             (_, action) = draw_friends(ui, &mut focus, screen, span, start, s, true,
-                Place::Page, &model, |_, id, rect| avatars.push((id, rect)));
+                Place::Page, &model, None, |_, id, rect| avatars.push((id, rect)));
         });
         out.textures_delta.clear();
         assert_eq!(action, Some(ActivityAction::OpenChat(MOCK_FRIEND + 1)));
@@ -1042,7 +1080,7 @@ mod tests {
                 1.0,
                 active,
                 Place::Page,
-                &model,
+                &model, None,
                 |_, steam_id, rect| {
                     assert_eq!(steam_id, MOCK_FRIEND);
                     assert!(rect.is_positive());

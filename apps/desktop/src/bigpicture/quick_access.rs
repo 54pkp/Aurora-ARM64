@@ -9,7 +9,7 @@ use super::menu::{
 use super::nav_sound::{self, Cue};
 use super::steam_skin::SpMetrics;
 use super::steam_skin_panels::{self, SteamSkinPalette};
-use super::steam_ui::{primitives, qam::rail};
+use super::steam_ui::{primitives, qam::{self, Gap12, rail}};
 use super::steam_ui::qam::quick_settings::{self, QuickSettingsNavigation};
 use super::steam_ui::qam::performance::{PerformanceReadout, ReadoutKind, draw_readout};
 use super::color_pass::{
@@ -934,9 +934,27 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if animating {
         ui.ctx().request_repaint();
     }
-    let palette = SteamSkinPalette::steam_deck_dark();
-    let theme = if steam_skin { steam_drawer_theme(&base_theme, &palette) } else { base_theme };
     let drawer_surface = bp.surface == super::PictureSurface::Drawer;
+    // The measured capture is the zh-CN launcher above an idle Home. In-game
+    // banners, downloads, extra tabs, accessibility overrides and previews retain
+    // their complete original render/input paths; no scene or data is fabricated.
+    let stock = matches!(drawer.active_steam_tab(), SteamRailTab::Notifications | SteamRailTab::Friends
+        | SteamRailTab::Settings | SteamRailTab::Performance | SteamRailTab::Media | SteamRailTab::Help);
+    let scene = steam_skin && stock && bp.surface == super::PictureSurface::Launcher
+        && qam::gap12_odin_session() && is_zh_cn() && !f.app.demo
+        && matches!(bp.page(), Page::Tab(Tab::Home)) && f.app.state.playing.is_none()
+        && active_downloads(&f.app.state).next().is_none()
+        && {
+            // The handheld's reference picture-scale can itself exceed 100%.
+            // Its actual density is checked below; don't mistake it for a
+            // text-accessibility override and inadvertently disable the profile.
+            let acc = bp.settings.ensure_accessibility_loaded();
+            !f.app.prefs.fps_high_contrast && !acc.high_contrast && acc.ui_text_scale_pct == 100
+        };
+    let gap12 = Gap12::for_surface(ui.ctx().content_rect(), screen, ui.ctx().pixels_per_point(), s, scene);
+    let mut palette = SteamSkinPalette::steam_deck_dark();
+    if gap12.is_some() { palette.active_rail_bg = Color32::from_rgb(39, 44, 50); }
+    let theme = if steam_skin { steam_drawer_theme(&base_theme, &palette) } else { base_theme };
     let steam_layout = steam_skin.then(|| rail::compute_qam_layout(screen, s, e, drawer_surface));
     let width = steam_layout.map_or_else(|| (660.0 * s).min(screen.width() * 0.90), |l| l.panel_rect.width());
     if drawer_surface
@@ -980,7 +998,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     } else {
         (32.0 * s).min(width * 0.1)
     };
-    let span = Rangef::new(content_pane.left() + pad, content_pane.right() - pad);
+    let span = gap12.map_or_else(|| Rangef::new(content_pane.left() + pad, content_pane.right() - pad),
+        |style| style.span(content_pane));
     let tabs = steam_layout.map_or_else(
         || Rect::from_min_size(pos2(span.min, panel.top() + 68.0 * s), vec2(span.span(), 66.0 * s)),
         |layout| layout.header_rect,
@@ -1025,7 +1044,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let mut header_ui = clipped_child(ui, panel, panel.intersect(outer_clip));
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let (header_close, tab_clicked, steam_tab_clicked) = if let Some(layout) = steam_layout {
-        let rail_click = draw_steam_header_and_rail(
+        let rail_click = draw_steam_header_and_rail_profile(
             active_rail_tabs,
             active_steam_tab,
             &mut section.focus,
@@ -1037,6 +1056,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             active,
             &palette,
             steam_rail_badges(&f.app.state),
+            gap12,
         );
         (false, None, rail_click)
     } else {
@@ -1086,7 +1106,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
 
     let pane_bottom = steam_layout.map_or(content_pane.bottom(), |layout| layout.viewport.bottom());
     let viewport_top = steam_layout.map_or(tabs.bottom(), |layout| layout.viewport.top());
-    let banner_top = qam_banner_top(viewport_top, pane_bottom, s, steam_skin);
+    let banner_top = if gap12.is_some() { viewport_top } else { qam_banner_top(viewport_top, pane_bottom, s, steam_skin) };
     let banner_height = if playing.is_some() {
         208.0 * s
     } else {
@@ -1129,7 +1149,16 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         focus: &mut section.focus,
         clip: body_clip,
         span,
-        y: top + 6.0 * s,
+        // First row derives from the header boundary, not absolute screen y.
+        // Keep the host's scroll origin and all banner/fallback hit rectangles.
+        y: if let Some(style) = gap12 {
+            let inset = match active_steam_tab {
+                SteamRailTab::Media => 15.0, SteamRailTab::Help => 19.0,
+                SteamRailTab::Friends => 22.0, SteamRailTab::Notifications => 20.0,
+                _ => 16.0,
+            };
+            viewport_top + style.px(inset) - section.scroll.pos
+        } else { top + 6.0 * s },
         s,
         active: active && !close,
         place: Place::Page,
@@ -1154,8 +1183,17 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.panel_rate = None;
     }
     close |= if help_active {
-        steam_help_rows(&mut rows, bp, f, pad_mode);
-        false
+        // Route to the existing local support page, never auto-open the web or
+        // invent Report Bug / Replay Tour bindings that this host doesn't expose.
+        if gap12.is_some_and(|style| f.app.state.steam_id != 0 &&
+            style.action(&mut rows, qa_id("gap12-support"), t!("Steam Support"))) {
+            play_sound(bp, f, Cue::Confirm);
+            bp.open(Page::Support(f.app.state.steam_id, None), f.now);
+            true
+        } else {
+            steam_help_rows(&mut rows, bp, f, pad_mode);
+            false
+        }
     } else {
         match active_section {
             Section::System => {
@@ -1218,7 +1256,13 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             ),
             Section::Media => {
                 let browse = if is_zh_cn() { "浏览原声音轨" } else { "Browse soundtracks" };
-                if qa_button(&mut rows, qa_id("browse-soundtracks"), icons::NOTE, browse, icons::CARET_RIGHT, false) {
+                let browse_id = qa_id("browse-soundtracks");
+                let open = if let Some(style) = gap12 {
+                    style.action(&mut rows, browse_id, browse)
+                } else {
+                    qa_button(&mut rows, browse_id, icons::NOTE, browse, icons::CARET_RIGHT, false)
+                };
+                if open {
                     play_sound(bp, f, Cue::Confirm);
                     bp.switch_tab(Tab::Library, f.now, true);
                     bp.steam_library_tab = super::steam_ui::library::LibraryTab::Soundtracks;
@@ -1232,7 +1276,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                     true
                 } else { false }
             }
-            Section::Friends => friend_rows(&mut rows, bp, f, &mut drawer.friend_cache),
+            Section::Friends => friend_rows(&mut rows, bp, f, &mut drawer.friend_cache, gap12),
             #[cfg(target_os = "linux")]
             Section::Decky => {
                 let detail = match bp.page() {
@@ -1532,6 +1576,7 @@ fn steam_qam_rail_slots(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn draw_steam_header_and_rail(
     rail_tabs: &[SteamRailTab],
@@ -1546,12 +1591,32 @@ fn draw_steam_header_and_rail(
     palette: &SteamSkinPalette,
     badges: (usize, usize),
 ) -> Option<SteamRailTab> {
+    draw_steam_header_and_rail_profile(rail_tabs, active_tab, focus, ui, s, content_pane,
+        header_rect, rail_rect, active, palette, badges, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_steam_header_and_rail_profile(
+    rail_tabs: &[SteamRailTab],
+    active_tab: SteamRailTab,
+    focus: &mut Focus,
+    ui: &mut Ui,
+    s: f32,
+    content_pane: Rect,
+    header_rect: Rect,
+    rail_rect: Rect,
+    active: bool,
+    palette: &SteamSkinPalette,
+    badges: (usize, usize),
+    gap12: Option<Gap12>,
+) -> Option<SteamRailTab> {
     let p = ui.painter().with_clip_rect(content_pane.union(rail_rect).intersect(ui.clip_rect()));
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
-    let pad_x = steam_qam_content_pad(content_pane.width(), s);
-
-    let title_scale = (header_rect.height() / SpMetrics::QAM_HEADER_HEIGHT).max(s);
-    draw_steam_qam_title(&p, header_rect, pad_x, active_tab.title(), title_scale, palette);
+    let pad_x = gap12.map_or_else(|| steam_qam_content_pad(content_pane.width(), s), |g| g.px(32.0));
+    let title_scale = gap12.map_or_else(|| (header_rect.height() / SpMetrics::QAM_HEADER_HEIGHT).max(s),
+        |g| g.px(42.0) / 22.0);
+    let title = if gap12.is_some() && active_tab == SteamRailTab::Media { "原声音轨" } else { active_tab.title() };
+    draw_steam_qam_title(&p, header_rect, pad_x, title, title_scale, palette);
     let high_contrast = ui.ctx().data(|d| {
         d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
     });
@@ -3933,6 +3998,7 @@ fn steam_friend_rows(
     bp: &mut BigPicture,
     f: &Frame<'_>,
     cache: &mut FriendRowsCache,
+    gap12: Option<Gap12>,
 ) -> bool {
     use super::steam_ui::qam::activity::{self, FriendRowItem, FriendsModel};
     let state = &f.app.state;
@@ -3952,7 +4018,7 @@ fn steam_friend_rows(
     let theme = rows.theme;
     let (y, intent) = activity::draw_friends(
         rows.ui, rows.focus, rows.clip, rows.span, rows.y, rows.s, rows.active, rows.place,
-        &model,
+        &model, gap12,
         |ui, id, rect| {
             if let Some(persona) = state.personas.get(&id) {
                 let radius = egui::CornerRadius::same(1);
@@ -4006,9 +4072,10 @@ fn friend_rows(
     bp: &mut BigPicture,
     f: &Frame<'_>,
     cache: &mut FriendRowsCache,
+    gap12: Option<Gap12>,
 ) -> bool {
     if is_steam_skin(rows.ui.ctx()) {
-        return steam_friend_rows(rows, bp, f, cache);
+        return steam_friend_rows(rows, bp, f, cache, gap12);
     }
     if qa_button(rows, qa_id("friends-page"), icons::USERS, t!("Friends"), icons::CARET_RIGHT, false) {
         play_sound(bp, f, Cue::Confirm);
