@@ -85,7 +85,24 @@ pub(super) struct GuideCard {
     pub example: Text,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Illustration {
+    Controller,
+    CommandTypes,
+    BindingList,
+    MouseClick,
+}
+
 impl GuidePage {
+    pub(super) fn illustration(self) -> Illustration {
+        match self {
+            Input | PerGame => Illustration::Controller,
+            Commands => Illustration::CommandTypes,
+            Bindings => Illustration::BindingList,
+            Review => Illustration::MouseClick,
+        }
+    }
+
     pub fn number(self) -> usize {
         match self {
             Input => 1,
@@ -213,6 +230,22 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w195_gap3_guide_illustrations_and_copy_follow_the_real_five_page_sequence() {
+        use Illustration::*;
+        let mut next = Some(Panel::GUIDE);
+        for (idx, expected) in [Controller, CommandTypes, BindingList, Controller, MouseClick].into_iter().enumerate() {
+            let Some(panel @ Panel::Guide(page)) = next else { panic!("guide ended early") };
+            assert_eq!((page.number(), page.illustration()), (idx + 1, expected));
+            let card = page.card();
+            for (en, zh) in [card.title, card.body, card.example] {
+                assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            }
+            next = panel.next();
+        }
+        assert!(next.is_none());
+    }
+
     #[test]
     fn w183_guide_all_five_pages_advance_back_and_finish() {
         let mut p = Panel::GUIDE;

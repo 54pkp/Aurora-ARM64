@@ -512,7 +512,9 @@ pub(crate) fn draw(
         // Home's rich layout, like the W20 chrome, follows actual UI contrast.
         || bp.settings.ensure_accessibility_loaded().high_contrast,
     );
-    draw_inner(
+    let show_large_art = f.app.prefs.bp_home_large_art
+        || super::super::settings::gap7_unit(bp, ui.ctx(), f).is_none();
+    draw_inner_with_art(
         bp,
         ui,
         HomeDrawInput {
@@ -528,14 +530,21 @@ pub(crate) fn draw(
             odin_recents,
         },
         model,
+        show_large_art,
     )
 }
 
-fn draw_inner(
+#[cfg(test)]
+fn draw_inner(bp: &mut BigPicture, ui: &Ui, input: HomeDrawInput, model: &HomeModel) -> (f32, Option<HomeAction>) {
+    draw_inner_with_art(bp, ui, input, model, true)
+}
+
+fn draw_inner_with_art(
     bp: &mut BigPicture,
     ui: &Ui,
     input: HomeDrawInput,
     model: &HomeModel,
+    show_large_art: bool,
 ) -> (f32, Option<HomeAction>) {
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
@@ -613,12 +622,12 @@ fn draw_inner(
     } else {
         HomeAmbientTone::Legacy
     };
-    let backdrop_uri = paint_home_ambient(
-        ui, hero_rect, &[&hero_url, &header_url], focus_wash, ambient_tone,
-    );
+    let backdrop_uri = if show_large_art {
+        paint_home_ambient(ui, hero_rect, &[&hero_url, &header_url], focus_wash, ambient_tone)
+    } else { None };
     // The first focused wide title owns this Hero; an empty, idle, lower-tab or
     // high-contrast view must retain the existing ambient layer.
-    if input.odin_recents && focused_game_idx == Some(0) && ui.is_enabled()
+    if show_large_art && input.odin_recents && focused_game_idx == Some(0) && ui.is_enabled()
         && let Some(unit) = super::gap5_picker::unit(bp,ui,view,s) {
         paint_gap5_featured_hero(ui,hero_rect,&hero_url,unit);
     }

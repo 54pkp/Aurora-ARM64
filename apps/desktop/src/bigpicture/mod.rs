@@ -18,6 +18,7 @@ pub(crate) mod handoff;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod collections;
 pub(crate) mod game_language;
+pub(crate) mod gap8;
 mod identity;
 pub(crate) mod input;
 pub mod login;
@@ -392,6 +393,8 @@ pub struct BigPicture {
     pub(crate) queued: Vec<Press>,
     handoff_tap: Option<std::time::Instant>,
     pointer_hint: Option<Press>,
+    // An actual page-local F-key edge, not a connected keyboard or mouse move.
+    gap6_keyboard_active: bool,
     support_pending: Option<((SteamId, Option<AppId>), u64)>,
     pub(crate) store_handoff: Option<(StoreHandoff, u64)>,
     pub(crate) market_requested: Option<SteamId>,
@@ -1249,6 +1252,7 @@ impl BigPicture {
     }
 
     pub fn leave(&mut self, ctx: &egui::Context) {
+        self.gap6_keyboard_active = false;
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         {
             self.settings.layout_view.reset();
@@ -2458,6 +2462,21 @@ impl BigPicture {
         true
     }
 
+    fn gap6_keyboard_edge(&mut self) {
+        self.device = Device::Keyboard;
+        self.gap6_keyboard_active = true;
+    }
+
+    fn gap6_keyboard_hints(&self, pref: ButtonHintMode) -> bool {
+        self.device == Device::Keyboard && match pref {
+            ButtonHintMode::Controller => false,
+            ButtonHintMode::Keyboard => true,
+            // Auto normally remains gamepad-first on Odin. Only a real contextual F-key
+            // selects this rail, never attaching a keyboard, a timer, or a pointer click.
+            ButtonHintMode::Auto => self.gap6_keyboard_active,
+        }
+    }
+
     pub(crate) fn effective_pad_mode(&self, pref: ButtonHintMode) -> bool {
         if self.is_steam_skin() {
             return steam_ui::glyphs::effective_steam_pad_mode(
@@ -2603,6 +2622,7 @@ impl BigPicture {
         let mut presses: Vec<_> = keys.into_iter().map(|p| (p, true)).collect();
         presses.extend(self.queued.drain(..).map(|p| (p, false)));
         if let Some(&(_, keyboard)) = presses.last() {
+            if !keyboard { self.gap6_keyboard_active = false; }
             self.device = if keyboard { Device::Keyboard } else { Device::Pad };
         }
         presses.extend(self.pointer_hint.take().map(|press| (press, false)));
@@ -2738,7 +2758,7 @@ impl BigPicture {
         if !typing && self.should_route_start_to_page(&page) && handoff::focused(&ctx) {
             for &(key, press) in Self::footer_bindings(&page) {
                 if input::take_footer_key(&ctx, key) {
-                    self.device = Device::Keyboard;
+                    self.gap6_keyboard_edge();
                     presses.push((press, true));
                 }
             }
@@ -3379,7 +3399,20 @@ impl BigPicture {
             quick_access::show(self, ui, &mut f, drawer_screen);
         }
         if let Some(mut gear) = self.game_gear_menu.take() {
-            let gear_model = screens::build_gear_menu_model(self, &mut f, gear.app_id);
+            let mut gear_model = screens::build_gear_menu_model(self, &mut f, gear.app_id);
+            let keyboard = self.gap6_keyboard_hints(f.app.prefs.bigpicture_hints);
+            let gap6_page = match self.page() {
+                Page::Game(id) => id == gear.app_id,
+                Page::Tab(Tab::Library) => !self.library_search_open
+                    && self.steam_library_tab == steam_ui::library::LibraryTab::AllGames,
+                Page::Tab(Tab::Home) => true,
+                _ => false,
+            };
+            if gap6_page && !gear_model.is_soundtrack && gear.view == steam_ui::game_menus::GearMenuView::Root
+                && steam_ui::chrome::gap6_keyboard_unit(self, ui, screen, s, keyboard).is_some()
+            {
+                gear_model.gap6_keyboard_play = Some(gear_model.installed && screens::gap6_can_play(self, &mut f, gear.app_id));
+            }
             let detail_launcher_gear = self.is_steam_skin()
                 && matches!(self.page(), Page::Game(id) if id == gear.app_id)
                 && !self.in_game() && !gear_model.is_soundtrack;

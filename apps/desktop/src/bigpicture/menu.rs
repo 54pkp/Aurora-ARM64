@@ -339,6 +339,10 @@ impl Menu {
         }
     }
 
+    pub(super) fn gap6_main_root(&self) -> bool {
+        self.view == View::Main && self.closing.is_none()
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn on_home(&self) -> bool {
         self.view == View::Main && self.closing.is_none() && self.focus.current == Some(menu_id("home"))

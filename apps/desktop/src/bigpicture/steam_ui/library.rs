@@ -31,6 +31,7 @@ use model::{AppId, art};
 use ui::{Theme, icons, widgets as w};
 
 use super::super::focus::{Dir, Focus, Hit, Place, Scroller, ease};
+use super::super::gap8::CollectionGrid;
 use super::super::input::Press;
 use super::super::menu;
 use super::super::osk;
@@ -520,7 +521,7 @@ fn drawer_clear_filters_id() -> Id {
     Id::unique("bp-steam-lib-drawer-clear")
 }
 
-fn collection_card_id(key: &CollectionKey) -> Id {
+pub(super) fn collection_card_id(key: &CollectionKey) -> Id {
     Id::unique(("bp-steam-lib-collection-v2", key))
 }
 
@@ -553,6 +554,8 @@ struct LibraryDrawInput<'a> {
     /// Present only for the verified, uncovered Odin launcher gallery. Its
     /// own accessibility choice is distinct from the Decky FPS ink flag.
     odin_gallery_contrast: Option<bool>,
+    gap14_unit: Option<f32>,
+    gap8_grid: Option<CollectionGrid>,
     /// Separate production path for a settled, disabled sort background.
     odin_sort_backdrop_contrast: Option<bool>,
 }
@@ -562,6 +565,15 @@ struct LibraryDrawInput<'a> {
 fn options_card(model: &LibraryModel, focused: Option<Id>) -> Option<AppId> {
     let focused = focused?;
     model.games.iter().find(|item| item.focus_id == focused).map(|item| item.app_id)
+}
+
+// Per-paint handoff: the footer must not invent an app from an old grid, toolbar,
+// collection or offscreen card. An empty focus is a valid grid with no F9 slot.
+pub(super) fn gap6_footer_card(ui: &Ui, focus: Option<Id>) -> Option<Option<AppId>> {
+    let stamp = ui.ctx().cumulative_frame_nr();
+    ui.data(|d| d.get_temp::<(u64, Option<Id>, Option<AppId>)>(Id::unique("w195-gap6-grid")))
+        .filter(|(frame, owner, _)| *frame == stamp && *owner == focus)
+        .map(|(_, _, card)| card)
 }
 
 /// Authoritative SteamOS Game Mode Library renderer invoked from `screens::library_tab()`.
@@ -588,14 +600,28 @@ pub(crate) fn draw(
     let odin_gallery_contrast = odin_library_interface_contrast(
         verified_odin, covered, model, || bp.settings.ensure_accessibility_loaded().high_contrast,
     );
+    let gap8_grid = if model.active_tab == LibraryTab::Collections && !model.search_open
+        && model.search_query.is_empty() && model.drilled_collection.is_none() && !model.collections.is_empty()
+        && model.active_filter_count == 0 && effective_sort(model.sort_mode) == LibrarySortMode::Title
+    {
+        super::super::settings::gap8_shell_unit(bp, ui, f.view, f.s, verified_odin && !covered)
+            .and_then(|u| CollectionGrid::fit(u, f.view.width()))
+    } else { None };
     let odin_sort_backdrop_contrast = odin_library_disabled_sort_contrast(
         verified_odin, sort_open, other_overlay, ui, model,
         || bp.settings.ensure_accessibility_loaded().high_contrast,
     );
+    let gap14_candidate = verified_odin && !covered && !f.app.demo && bp.is_steam_skin()
+        && model.active_filter_count == 0 && !model.search_open && model.search_query.is_empty()
+        && model.drilled_collection.is_none() && matches!(model.active_tab, LibraryTab::Collections
+            | LibraryTab::AllGames | LibraryTab::Installed | LibraryTab::Favorites)
+        && matches!(effective_sort(model.sort_mode), LibrarySortMode::Title | LibrarySortMode::Recent);
+    let gap14_unit = super::gap14::reference(ui.ctx().content_rect(), ui.ctx().pixels_per_point(), f.s,
+        gap14_candidate && !bp.settings.ensure_accessibility_loaded().high_contrast && !is_high_contrast_ctx(ui.ctx()));
     let options = if !covered && !model.search_open && super::super::handoff::focused(ui.ctx())
         && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9)
     {
-        bp.device = super::super::input::Device::Keyboard;
+        bp.gap6_keyboard_edge();
         bp.focus.focused().filter(|(r, _)| r.intersect(ui.clip_rect()).is_positive())
             .and_then(|_| options_card(model, bp.focus.current))
     } else {
@@ -622,16 +648,50 @@ pub(crate) fn draw(
             glyph_family,
             reduced_motion,
             odin_gallery_contrast,
+            gap14_unit,
+            gap8_grid,
             odin_sort_backdrop_contrast,
         },
         model,
     );
+    if verified_odin && bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints) {
+        let key = Id::unique("w195-gap6-grid");
+        if !covered && !model.search_open && !model.loading_library
+            && model.active_tab == LibraryTab::AllGames && model.drilled_collection.is_none()
+            && super::super::handoff::focused(ui.ctx())
+        {
+            let owner = bp.focus.current;
+            let card = bp.focus.focused().filter(|(rect,_)| rect.intersect(ui.clip_rect()).is_positive())
+                .and_then(|_| options_card(model, owner));
+            let stamp = ui.ctx().cumulative_frame_nr();
+            ui.data_mut(|d| d.insert_temp(key,(stamp, owner, card)));
+        } else {
+            ui.data_mut(|d| d.remove::<(u64, Option<Id>, Option<AppId>)>(key));
+        }
+    }
+    // Consult the verified current-account copy pool only for the focused game; never walk all
+    // games to resolve copies. Offline/demo/ambiguous records yield *no badge*, not a guessed zero.
+    if !covered && !f.app.demo && f.app.prefs.bp_library_copy_counts
+        && let Some(u) = super::super::settings::gap7_unit(bp, ui.ctx(), f)
+        && let Some(id) = options_card(model, bp.focus.current)
+        && let Some((tile, _)) = bp.focus.focused()
+        && tile.intersect(ui.clip_rect()).is_positive()
+        && let Some((_, total)) = client::family::inspect(&f.app.state, id).copy_counts()
+    {
+        let label = format!("{} ×{total}", icons::USERS);
+        let font = w::font_semibold(20.0*u);
+        let w = (paint::text_width(ui.painter(), &label, font.clone())+20.0*u).min(tile.width());
+        let badge = Rect::from_min_size(tile.min+vec2(6.0*u, 6.0*u), vec2(w, 36.0*u));
+        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(tile));
+        p.rect_filled(badge, primitives::corner_radius(3.0*u), Color32::from_black_alpha(205));
+        paint::line(&p, badge.center(), Align2::CENTER_CENTER, &label, font, Color32::WHITE, w);
+    }
     (height, action.or_else(|| options.map(LibraryAction::GameOptions)))
 }
 
 fn draw_inner(
     bp: &mut BigPicture,
-    ui: &Ui,
+    ui: &mut Ui,
     input: LibraryDrawInput<'_>,
     model: &LibraryModel,
 ) -> (f32, Option<LibraryAction>) {
@@ -691,9 +751,12 @@ fn draw_inner(
     let clip = ui.clip_rect();
 
     // 3. `58px` Top Category Tab Bar flanked by `[LB]` / `[RB]` (`mod 62645`).
-    let tab_bar_h = (SpMetrics::LIBRARY_TAB_BAR_HEIGHT * s).max(paint::MIN_HIT_TARGET_PX);
-    let tab_bar_full = Rect::from_min_size(pos2(view.left(), top), vec2(view.width(), tab_bar_h));
-    paint_library_backplate(ui.painter(), view, tab_bar_full, high_contrast, s);
+    let tab_bar_h = input.gap14_unit.map_or(SpMetrics::LIBRARY_TAB_BAR_HEIGHT * s, |u| 110.0 * u)
+        .max(paint::MIN_HIT_TARGET_PX);
+    let tab_top = if input.gap8_grid.is_some() { view.top() } else { top };
+    let tab_bar_full = Rect::from_min_size(pos2(view.left(), tab_top), vec2(view.width(), tab_bar_h));
+    let (shown_tabs, body_clip) = super::gap14::strip(tab_bar_full, view, clip, input.gap14_unit);
+    paint_library_backplate(ui.painter(), view, shown_tabs, high_contrast, s);
     if high_contrast && scroll_y > 4.0 * s {
         let p = ui.painter();
         let drop = Shadow {
@@ -706,7 +769,7 @@ fn draw_inner(
         p.rect_filled(tab_bar_full, CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
     }
 
-    let tab_bar_inner = Rect::from_min_size(pos2(content_left, top), vec2(content_w, tab_bar_h));
+    let tab_bar_inner = Rect::from_min_size(pos2(content_left, shown_tabs.top()), vec2(content_w, tab_bar_h));
     let tab_items: Vec<SpTabItem<'_>> = visible_tabs
         .iter()
         .map(|&tab| SpTabItem {
@@ -732,6 +795,16 @@ fn draw_inner(
         action = Some(LibraryAction::SelectTab(chosen));
     }
 
+    // Hit registration, cover painting and focus reveals share the exact same body viewport.
+    let mut child;
+    let ui = if input.gap14_unit.is_some() {
+        child = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+        child.set_clip_rect(body_clip);
+        &mut child
+    } else { ui };
+    let clip = ui.clip_rect();
+    let collection_reference = input.gap14_unit.filter(|_| model.active_tab == LibraryTab::Collections
+        && model.drilled_collection.is_none() && !model.collections.is_empty());
     let recent_group = show_recent_gallery(model);
     let (before_recent, after_recent) = recent_gallery_padding(view, s, recent_group);
     let y = tab_bar_full.bottom() + 4.0 * s + before_recent;
@@ -749,7 +822,8 @@ fn draw_inner(
     if recent_group {
         // Same-machine Steam's recent sort uses a leading group label.
         paint_recent_section_header(ui.painter(), filter_header_rect, high_contrast, s);
-    } else if !ordinary_game_gallery(model.active_tab) || model.active_filter_count != 0 || sort != LibrarySortMode::Title {
+    } else if collection_reference.is_none() && input.gap8_grid.is_none()
+        && (!ordinary_game_gallery(model.active_tab) || model.active_filter_count != 0 || sort != LibrarySortMode::Title) {
         let status_text = format_filter_header_status(sort, model.active_filter_count);
         paint_filter_header(ui.painter(), filter_header_rect, &status_text, model.active_filter_count > 0, s);
     }
@@ -809,10 +883,22 @@ fn draw_inner(
                     s,
                 );
                 (bottom, crumb_action.or(grid_action))
+            } else if let Some(u) = collection_reference {
+                super::gap14::collections(bp, ui, view, tab_bar_full.bottom() + 31.0*u, clip, model, u, s)
+            } else if let Some(g) = input.gap8_grid {
+                // Chrome is stationary; only the real card rows scroll. Use the same clip
+                // for focus registration and paint so covered cards cannot intercept the tabs.
+                let y_clip = g.clip_start(view.top(), tab_bar_full.bottom());
+                let clip = clip.intersect(Rect::from_min_max(pos2(view.left(), y_clip), view.max));
+                let mut grid_ui = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                grid_ui.set_clip_rect(clip);
+                draw_collections_grid(bp, &grid_ui, view, view.left() + g.inset, g.body_start(top),
+                    view.width() - 2.0 * g.inset, clip, model, input.reduced_motion, s, Some(g))
             } else {
                 draw_collections_grid(
                     bp,
                     ui,
+                    view,
                     content_left,
                     y,
                     content_w,
@@ -820,6 +906,7 @@ fn draw_inner(
                     model,
                     input.reduced_motion,
                     s,
+                    None,
                 )
             }
         }
@@ -1505,8 +1592,12 @@ fn draw_capsule_grid(
                 let focus_date_h = date_h * (shown.width() / card_size.x);
                 paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s);
             }
-            // Keep the focus outline around the actual artwork, not around the date.
-            bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+            // Keep the focus outline around the actual artwork, not around the date or over the pinned tabs.
+            if input.gap14_unit.is_some() {
+                bp.focus.ring_around_clipped(shown, SpMetrics::RADIUS_SM * s, clip);
+            } else {
+                bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+            }
         } else {
             // The still-focused grid item is obscured, not reassigned.
             bp.focus.hide_ring();
@@ -1890,6 +1981,7 @@ fn draw_collection_breadcrumb(
 fn draw_collections_grid(
     bp: &mut BigPicture,
     ui: &Ui,
+    view: Rect,
     left: f32,
     mut y: f32,
     width: f32,
@@ -1897,16 +1989,17 @@ fn draw_collections_grid(
     model: &LibraryModel,
     reduced_motion: bool,
     s: f32,
+    reference: Option<CollectionGrid>,
 ) -> (f32, Option<LibraryAction>) {
     let mut action = None;
 
     if model.can_manage_local_collections {
         let label = t!("Local collections");
-        let btn_w = (paint::text_width(ui.painter(), label, w::font_semibold(14.0 * s)) + 56.0 * s)
-            .max(180.0 * s)
-            .min(width);
+        let natural = paint::text_width(ui.painter(), label, w::font_semibold(14.0 * s)) + 56.0 * s;
+        let side_slot = reference.and_then(|g| g.manager_slot(width, natural));
+        let (offset, btn_w) = side_slot.unwrap_or((0.0, natural.max(180.0 * s).min(width)));
         let btn_h = paint::row_height(44.0, s);
-        let btn_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
+        let btn_rect = Rect::from_min_size(pos2(left + offset, y), vec2(btn_w, btn_h));
         let hit = primitives::sp_button(
             ui,
             &mut bp.focus,
@@ -1922,7 +2015,9 @@ fn draw_collections_grid(
         if hit.activated {
             action = Some(LibraryAction::OpenLocalCollectionsManager);
         }
-        y = btn_rect.bottom() + 14.0 * s;
+        if side_slot.is_none() {
+            y = btn_rect.bottom() + 14.0 * s;
+        }
     }
 
     if model.collections.is_empty() {
@@ -1930,12 +2025,17 @@ fn draw_collections_grid(
         return (bottom, action.or(empty_action));
     }
 
-    let gap = 16.0 * s;
-    let target_w = 280.0 * s;
-    let cols = (((width + gap) / (target_w + gap)).floor() as usize).clamp(1, 5);
-    let card_w = ((width - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0 * s);
-    let collage_h = (card_w * 0.68).max(120.0 * s);
-    let meta_h = 56.0 * s;
+    let (gap, cols, card_w, collage_h, meta_h) = if let Some(g) = reference {
+        // Preserve a separate label/count/ownership band instead of compositing
+        // names into cover art. The live, possibly missing, collage remains a 2x2.
+        (g.gap, CollectionGrid::COLS, g.side, g.side - g.meta, g.meta)
+    } else {
+        let gap = 16.0 * s;
+        let target_w = 280.0 * s;
+        let cols = (((width + gap) / (target_w + gap)).floor() as usize).clamp(1, 5);
+        let card_w = ((width - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0 * s);
+        (gap, cols, card_w, (card_w * 0.68).max(120.0 * s), 56.0 * s)
+    };
     let card_h = collage_h + meta_h;
     let row_h = card_h + gap;
     let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
@@ -1965,7 +2065,24 @@ fn draw_collections_grid(
         }
     }
 
-    // Two-pass collage paint so the focused collection card elevates cleanly above neighbors.
+    // The moving first row dims only where its *actual* live collage crosses the viewport edge.
+    // Retain the original IDs, hit bounds and two-pass stacking; do not darken an unscrolled card.
+    let gap7_u = if ui.is_enabled() && ui.opacity() >= 0.99 {
+        super::super::settings::gap7_view_unit(bp, ui.ctx(), view, s)
+    } else { None };
+    let shade = |shown: Rect| {
+        let Some(height) = gap7_u.and_then(|u| super::super::settings::gap7::top_shade(
+            shown.top(), shown.bottom(), clip.top(), u)) else { return; };
+        let bounds = Rect::from_min_max(pos2(shown.left(), clip.top()),pos2(shown.right(),clip.top()+height));
+        let mut mesh = egui::Mesh::default();
+        let dark = Color32::from_black_alpha(115);
+        mesh.colored_vertex(bounds.left_top(), dark);
+        mesh.colored_vertex(bounds.right_top(), dark);
+        mesh.colored_vertex(bounds.right_bottom(), Color32::TRANSPARENT);
+        mesh.colored_vertex(bounds.left_bottom(), Color32::TRANSPARENT);
+        mesh.add_triangle(0, 1, 2); mesh.add_triangle(0, 2, 3);
+        ui.painter().with_clip_rect(clip.intersect(shown)).add(egui::Shape::mesh(mesh));
+    };
     let mut focused_idx = None;
     for (entry_idx, &(col_idx, rect, ref hit)) in cells.iter().enumerate() {
         if hit.focused {
@@ -1973,7 +2090,8 @@ fn draw_collections_grid(
             continue;
         }
         let card = &model.collections[col_idx];
-        paint_collection_collage_card(ui, rect, card, hit, collage_h / card_h, cr, reduced_motion, s);
+        let shown = paint_collection_collage_card(ui, rect, card, hit, collage_h / card_h, cr, reduced_motion, s);
+        shade(shown);
     }
     if let Some(entry_idx) = focused_idx {
         let (col_idx, rect, ref hit) = cells[entry_idx];
@@ -1988,7 +2106,12 @@ fn draw_collections_grid(
             reduced_motion,
             s,
         );
-        bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+        shade(shown);
+        if reference.is_some() {
+            bp.focus.ring_around_clipped(shown, SpMetrics::RADIUS_SM * s, clip);
+        } else {
+            bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+        }
     }
 
     let rows = model.collections.len().div_ceil(cols);
@@ -3517,7 +3640,7 @@ mod tests {
                 input.odin_sort_backdrop_contrast = odin_library_disabled_sort_contrast(
                     verified, menu == 1, other, &child, &model, || real_high,
                 );
-                let (_, action) = draw_inner(bp, &child, input, &model);
+                let (_, action) = draw_inner(bp, &mut child, input, &model);
                 let region = child.ctx().read_response(game.focus_id).expect("same registered capsule").interact_rect;
                 result = Some((action, region));
             });
@@ -3641,7 +3764,7 @@ mod tests {
                 input.odin_gallery_contrast = odin_library_interface_contrast(
                     true, covered, &model, || real_high,
                 );
-                let (_, action) = draw_inner(&mut bp, &child, input, &model);
+                let (_, action) = draw_inner(&mut bp, &mut child, input, &model);
                 assert_eq!(action, None);
             });
             out.textures_delta.clear();
@@ -3776,7 +3899,7 @@ mod tests {
                 input.scale = 1.8;
                 input.wall_unix = Some(now);
                 input.odin_gallery_contrast = actual;
-                let (height, action) = draw_inner(&mut bp, &child, input, &model);
+                let (height, action) = draw_inner(&mut bp, &mut child, input, &model);
                 let tile = ctx.read_response(item.focus_id).expect("same registered tile").interact_rect;
                 result = Some((height, action, tile));
             });
@@ -3882,7 +4005,7 @@ mod tests {
                     let mut input = base_draw_input(view, &theme);
                     input.scale = 1.8;
                     input.wall_unix = Some(now);
-                    let (height, action) = draw_inner(bp, &child, input, &model);
+                    let (height, action) = draw_inner(bp, &mut child, input, &model);
                     let target = ctx.read_response(item.focus_id).expect("card focus response").interact_rect;
                     result = Some((height, action, target));
                 });
@@ -4194,7 +4317,7 @@ mod tests {
             let mut input = base_draw_input(view, &theme);
             input.top -= saved;
             input.stick_scroll = stick;
-            let (height, action) = draw_inner(bp, &child, input, model);
+            let (height, action) = draw_inner(bp, &mut child, input, model);
             // Same pure Scroller/Focus boundaries as BigPicture::frame.
             // Egui supplies deterministic predicted time; no compositor is involved.
             let wheel = if child.rect_contains_pointer(view) { child.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
@@ -4463,6 +4586,26 @@ mod tests {
     }
 
     #[test]
+    fn w195_gap6_footer_never_uses_an_unpainted_or_previous_owner() {
+        let ctx = egui::Context::default();
+        let owner = Some(Id::unique("gap6-test-game"));
+        let other = Some(Id::unique("gap6-test-tab"));
+        for step in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                if step == 0 {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    ui.data_mut(|d| d.insert_temp(Id::unique("w195-gap6-grid"),(frame, owner, Some(440_u32))));
+                    assert_eq!(gap6_footer_card(ui,owner),Some(Some(440)));
+                    assert_eq!(gap6_footer_card(ui,other),None);
+                } else {
+                    assert_eq!(gap6_footer_card(ui,owner),None);
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w181_library_options_uses_only_the_focused_game_card() {
         let model = sample_model(LibraryTab::AllGames);
         let item = &model.games[1];
@@ -4543,6 +4686,8 @@ mod tests {
             glyph_family: GlyphFamily::Xbox,
             reduced_motion: true,
             odin_gallery_contrast: None,
+            gap14_unit: None,
+            gap8_grid: None,
             odin_sort_backdrop_contrast: None,
         }
     }
@@ -4648,7 +4793,7 @@ mod tests {
             |ui| {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(vp_720));
                 child.set_clip_rect(vp_720);
-                let _ = draw_inner(&mut bp, &child, base_draw_input(vp_720, &theme), &model);
+                let _ = draw_inner(&mut bp, &mut child, base_draw_input(vp_720, &theme), &model);
             },
         );
         out.textures_delta.clear();
@@ -4724,7 +4869,7 @@ mod tests {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
                 child.set_clip_rect(view);
                 bp.focus.begin(&child, None, false);
-                draw_inner(&mut bp, &child, base_draw_input(view, &theme), &model);
+                draw_inner(&mut bp, &mut child, base_draw_input(view, &theme), &model);
                 // Read THIS frame, not after egui exchanges previous/current passes.
                 let at = |i: usize| child.ctx().read_response(model.games[i].focus_id).unwrap().interact_rect;
                 let first = at(0);
@@ -5554,6 +5699,41 @@ mod tests {
             _ => false,
         });
         assert!(has_348_panel, "expected 348px right slide-over Filter Drawer panel");
+    }
+
+    #[test]
+    fn w195_gap8_collection_focus_and_manager_follow_live_rows_on_ten_scrolls() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1003.0));
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::Collections);
+        model.can_manage_local_collections = false;
+        model.collections = (0..44).map(|n| LibraryCollectionCard {
+            key: CollectionKey::AccountStatic { owner: 7, id: format!("test-{n}") },
+            name: format!("Collection {n}"), count: n, read_only_steam: true,
+            collage_apps: Vec::new(),
+        }).collect();
+        model.counts.collections = model.collections.len();
+        let manager = Id::unique("bp-steam-lib-manage-local-collections");
+        for row in 0..=10 {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let key = collection_card_id(&model.collections[row * CollectionGrid::COLS].key);
+            bp.focus.current = Some(key);
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut input = base_draw_input(view, &theme);
+                input.scale = 1.8;
+                input.top = view.top() - row as f32 * 393.36;
+                input.gap8_grid = CollectionGrid::fit(1.0, view.width());
+                let (extent, action) = draw_inner(&mut bp, ui, input, &model);
+                assert!(extent > 4000.0 && action.is_none());
+                let (r, _) = bp.focus.focused().expect("live collection target");
+                assert!((r.top() - 217.0).abs() < 0.01);
+                assert!((r.left() - 54.0).abs() < 0.01 && (r.width() - 351.0).abs() < 0.01);
+                assert!(bp.focus.exists(key) && !bp.focus.exists(manager));
+                assert!(options_card(&model, Some(key)).is_none());
+            });
+        }
     }
 
     #[test]

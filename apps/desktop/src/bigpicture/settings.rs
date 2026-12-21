@@ -8,6 +8,8 @@ pub(super) mod game_input;
 mod cloud_readout;
 mod family_readout;
 mod gap1a;
+mod gap3;
+pub(super) mod gap7;
 pub(crate) use family_readout::FamilyReceiptStamp;
 mod pad_details;
 mod pad_test;
@@ -3107,11 +3109,29 @@ fn local_home_news_row(on: bool, action: Act, home_scope: bool) -> Row {
     toggle("lib-whats-new", t!("Show What's new"), note, on, action)
 }
 
+// One physical-screen predicate for the hidden gallery, product sheet and setting rows.
+pub(super) fn gap7_view_unit(bp: &mut BigPicture, ctx: &egui::Context, view: Rect, scale: f32) -> Option<f32> {
+    let verified = bp.is_steam_skin() && !bp.in_game() && super::steam_ui::chrome::verified_odin_chrome_session();
+    gap1a::Reference::detect(ctx.content_rect(), view, scale, ctx.pixels_per_point(), verified, || {
+        let cfg = bp.settings.ensure_accessibility_loaded();
+        !cfg.high_contrast && cfg.ui_text_scale_pct == 100 &&
+            !ctx.data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
+    }).map(|r| r.unit)
+}
+
+pub(super) fn gap7_unit(bp: &mut BigPicture, ctx: &egui::Context, f: &Frame) -> Option<f32> {
+    gap7_view_unit(bp, ctx, f.view, f.s)
+}
+
 fn library_product_row() -> Row {
     Row::Button {
         key: "library-activate".into(), icon: icons::KEY, label: t!("Activate a product…").into(),
         danger: false, checked: false,
-        act: act(|bp, f, ctx| bp.open_activate_product(f.app.state.steam_id, ctx.cumulative_frame_nr())),
+        act: act(|bp, f, ctx| {
+            let open_keyboard = gap7_unit(bp, ctx, f).is_some();
+            bp.open_activate_product(f.app.state.steam_id, ctx.cumulative_frame_nr());
+            if open_keyboard { bp.activate_product.defer_gap7_osk(); }
+        }),
     }
 }
 
@@ -3755,8 +3775,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                     value: super::remote_play::SETTINGS_SHORT_STATUS.into(),
                 },
             ];
-            out.push(action_row("library-activate", icons::KEY, t!("Activate a product…"),
-                act(|bp, f, ctx| bp.open_activate_product(f.app.state.steam_id, ctx.cumulative_frame_nr()))));
+            out.push(library_product_row());
             let rows = crate::offline_ui::pending_save_rows(&f.app.state, &f.app.local);
             if !rows.is_empty() {
                 out.push(Row::Info { label: t!("Pending cloud saves").into(), value: rows.len().to_string() });
@@ -7574,6 +7593,8 @@ const CONTROLLER_CALIBRATION_ENTRY: &str = "ctrl-open-calibration-test";
 const CONTROLLER_CALIBRATION_BACK: &str = "ctrl-back-calibration-test";
 
 struct ControllerCalibrationParent {
+    // The hub and wizard never own input together. A guide can suspend a hub overview.
+    return_hub: Option<ControllerHub>,
     panel: ControllerPanel,
     row_index: Option<usize>,
     scroll: f32,
@@ -7732,7 +7753,7 @@ fn open_controller_panel(bp: &mut BigPicture, panel: ControllerPanel) -> bool {
     let row_index = bp.settings.last_row_index;
     let sc = bp.scroller("rows");
     let (scroll, scroll_target) = (sc.pos, sc.target);
-    bp.settings.controller_calibration_parent = Some(ControllerCalibrationParent { panel, row_index, scroll, scroll_target });
+    bp.settings.controller_calibration_parent = Some(ControllerCalibrationParent { return_hub: None, panel, row_index, scroll, scroll_target });
     focus_controller_panel(bp, panel);
     true
 }
@@ -7742,13 +7763,34 @@ fn close_controller_calibration(bp: &mut BigPicture) -> bool {
         return false;
     }
     let Some(parent) = bp.settings.controller_calibration_parent.take() else { return false };
-    let row = controller_calibration_row_id(panel_entry(parent.panel));
+    let row = if let Some(hub) = parent.return_hub {
+        bp.settings.controller_hub = Some(hub);
+        controller_calibration_row_id(gap3::HUB_GUIDE)
+    } else {
+        controller_calibration_row_id(panel_entry(parent.panel))
+    };
     bp.settings.controller_calibration_transition = Some((row, parent.row_index));
     bp.settings.rows_paused = Some(row);
     let sc = bp.scroller("rows");
     sc.pos = parent.scroll;
     sc.target = parent.scroll_target;
     true
+}
+
+fn open_hub_guide(bp: &mut BigPicture) -> bool {
+    if !controller_calibration_scope(bp) || bp.settings.input_test.is_some()
+        || bp.settings.controller_calibration_parent.is_some()
+        || !bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
+        return false;
+    }
+    let hub = bp.settings.controller_hub.take();
+    if open_controller_panel(bp, ControllerPanel::GUIDE) {
+        bp.settings.controller_calibration_parent.as_mut().expect("opened guide").return_hub = hub;
+        true
+    } else {
+        bp.settings.controller_hub = hub;
+        false
+    }
 }
 
 fn apply_controller_calibration_transition(bp: &mut BigPicture) {
@@ -7857,6 +7899,15 @@ fn back_hub(bp: &mut BigPicture) -> bool {
     true
 }
 
+fn hub_family_toggle(profile: HubProfile, cfg: &client::ControllerSettings) -> Row {
+    match profile {
+        HubProfile::SteamOs => controller_toggle("ctrl-hub-gyro", bi("Gyroscope (global)", "陀螺仪（全局）"),
+            cfg.calibration.gyro_enabled, |c| &mut c.calibration.gyro_enabled),
+        HubProfile::Xbox => controller_toggle("ctrl-hub-xbox", bi("Steam Input for Xbox controllers", "为 Xbox 控制器启用 Steam 输入"),
+            cfg.families.xbox, |c| &mut c.families.xbox),
+    }
+}
+
 fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads::templates::ControllerTemplateId,
     cfg: &client::ControllerSettings) -> Vec<Row> {
     use client::pads::templates::ControllerTemplateId;
@@ -7880,6 +7931,9 @@ fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads::templates
                 act(|bp, _, _| enter_hub_pane(bp, HubPane::Layout))));
             rows.push(hub_button(HUB_QUICK, hub_title(HubPane::Quick),
                 act(|bp, _, _| enter_hub_pane(bp, HubPane::Quick))));
+            // Keep the same help target if zoom or contrast changes mid-guide.
+            rows.push(hub_button(gap3::HUB_GUIDE, panel_title(ControllerPanel::GUIDE),
+                act(|bp, _, _| { open_hub_guide(bp); })));
         }
         HubPane::Layout => {
             // Preview only: a global Settings page has no app ID, so never write a per-game template.
@@ -7916,16 +7970,7 @@ fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads::templates
                     "快速设置更改全局控制器配置，不更改单个游戏的布局。").into() });
         }
         HubPane::Quick => {
-            match profile {
-                HubProfile::SteamOs => {
-                    rows.push(controller_toggle("ctrl-hub-gyro", bi("Gyroscope (global)", "陀螺仪（全局）"),
-                        cfg.calibration.gyro_enabled, |c| &mut c.calibration.gyro_enabled));
-                }
-                HubProfile::Xbox => {
-                    rows.push(controller_toggle("ctrl-hub-xbox", bi("Steam Input for Xbox controllers", "为 Xbox 控制器启用 Steam 输入"),
-                        cfg.families.xbox, |c| &mut c.families.xbox));
-                }
-            }
+            rows.push(hub_family_toggle(profile, cfg));
             rows.push(controller_toggle("ctrl-hub-rumble", bi("Vibration (global)", "振动（全局）"),
                 cfg.calibration.rumble_enabled, |c| &mut c.calibration.rumble_enabled));
             rows.push(deadzone("ctrl-hub-deadzone", bi("Left stick deadzone (global)", "左摇杆死区（全局）"),
@@ -8406,6 +8451,95 @@ struct ListedChoiceOrigin {
     options: ChoiceOptions,
 }
 
+/// Identify genuine host settings by section and stable ID, never localized titles.
+fn gap4_menu(section: usize, id: Id) -> Option<super::steam_ui::gap5_geometry::Menu> {
+    use super::steam_ui::gap5_geometry::Menu;
+    [(SYSTEM, "gen-lang", Menu::Language), (DISPLAY, "disp-resolution", Menu::Resolution),
+        (DISPLAY, "disp-max-game-resolution", Menu::Resolution)].into_iter()
+        .find(|(s, key, _)| section == *s && id == Id::unique(("bp-set-row", *s, *key)))
+        .map(|(_, _, menu)| menu)
+}
+
+/// The reference's color launcher precedes the resolution group; move the actual
+/// action, not a synthetic lookalike. Expanded color controls travel together.
+fn gap4_display_order(rows: &mut Vec<Row>) {
+    if !rows.iter().any(|r| matches!(r, Row::Toggle { key, .. } if key == "disp-auto-resolution"))
+        || !rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE)) {
+        return;
+    }
+    let (colors, mut rest): (Vec<_>, _) = std::mem::take(rows).into_iter().partition(|r|
+        matches!(r, Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE) || display_color_group_member(r));
+    let at = rest.iter().position(|r| matches!(r, Row::Toggle { key, .. } if key == "disp-auto-resolution")).unwrap();
+    rest.splice(at..at, colors);
+    *rows = rest;
+}
+
+#[cfg(test)]
+mod w195_gap4_settings {
+    use super::*;
+    use super::super::steam_ui::gap5_geometry::Menu;
+    #[test]
+    fn w195_gap4_sheet_is_scoped_to_live_ids() {
+        let id = |s, key| Id::unique(("bp-set-row", s, key));
+        assert_eq!(gap4_menu(SYSTEM,id(SYSTEM,"gen-lang")),Some(Menu::Language));
+        assert_eq!(gap4_menu(DISPLAY,id(DISPLAY,"disp-resolution")),Some(Menu::Resolution));
+        assert_eq!(gap4_menu(DISPLAY,id(DISPLAY,"disp-max-game-resolution")),Some(Menu::Resolution));
+        assert_eq!(gap4_menu(GENERAL,id(GENERAL,"gen-lang")),None);
+        assert_eq!(gap4_menu(DISPLAY,id(SYSTEM,"gen-lang")),None);
+        assert_eq!(gap4_menu(DISPLAY,id(DISPLAY,"disp-refresh-rate")),None);
+    }
+
+    #[test]
+    fn w195_gap4_color_moves_as_a_group_without_unlocking_manual_resolution() {
+        let mut rows: Vec<_> = display_resolution_rows(crate::app::DisplayResolutionPrefs {
+            automatic:true,..Default::default()
+        }).into_iter().collect();
+        rows.push(hub_button(DISPLAY_COLOR_DISCLOSURE,"Color",act(|_,_,_| {})));
+        rows.push(hub_button("disp-color-reset","Reset",act(|_,_,_| {})));
+        gap4_display_order(&mut rows);
+        assert_eq!(rows.len(),5);
+        assert!(matches!(&rows[0],Row::Button{key,..} if key==DISPLAY_COLOR_DISCLOSURE));
+        assert!(matches!(&rows[1],Row::Button{key,..} if key=="disp-color-reset"));
+        assert!(matches!(&rows[2],Row::Toggle{key,..} if key=="disp-auto-resolution"));
+        assert!(matches!(&rows[3],Row::Info{..}));
+        assert!(matches!(&rows[4],Row::Choice{key,..} if key=="disp-max-game-resolution"));
+    }
+
+    #[test]
+    fn w195_gap4_sheet_exact_pick_cancel_and_changed_source() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1920.0,1080.0));
+        let mut sheet=ListedDropdown::default();
+        let row=Id::unique(("bp-set-row", DISPLAY, "disp-max-game-resolution"));
+        let mut drive=|open:bool, target:Option<usize>, revision:u8| {
+            let mut result=None;
+            let _=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()},|ui| {
+                let step=keyed_menu_step(["a","b","c"].into_iter().map(|s|(format!("{revision}:{s}"),s.into())),
+                    Some(0),|_,_,_,_|panic!("fixture must not change settings"));
+                let origin=ListedChoiceOrigin{section:DISPLAY,row,title:"Fixture".into(),value:"a".into(),
+                    options:step.menu.clone().unwrap()};
+                sheet.route_row(&ctx,origin,step,open);
+                if let Some(i)=target && let Some((_,at))=&sheet.opened {
+                    sheet.focus.current=Some(row.with(("gap4-options",*at)).with(i));
+                }
+                let input=SkinDropdownFrame{confirm:target.is_some(),..Default::default()};
+                result=sheet.draw(ui,screen,1.8,&input,Some(1.0)).map(|(s,id,pick)|{
+                    assert_eq!((s,id),(DISPLAY,row)); pick.map(|(_,index)|index)
+                });
+            });
+            result
+        };
+        assert_eq!(drive(true,None,0),None);
+        assert_eq!(drive(false,None,0),None);
+        assert_eq!(drive(false,Some(2),0),Some(Some(2)));
+        assert_eq!(drive(true,None,0),None);
+        assert_eq!(drive(false,None,0),None);
+        assert_eq!(drive(false,Some(3),0),Some(None)); // explicit Cancel
+        assert_eq!(drive(true,None,0),None);
+        assert_eq!(drive(false,Some(1),1),Some(None)); // changed option identities
+    }
+}
+
 #[derive(Default)]
 struct ListedDropdown {
     opened: Option<(ListedChoiceOrigin, u64)>,
@@ -8453,7 +8587,7 @@ impl ListedDropdown {
     }
 
     fn draw(
-        &mut self, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame,
+        &mut self, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame, gap4_unit: Option<f32>,
     ) -> Option<(usize, Id, Option<(StepAct, usize)>)> {
         let (origin, opened_frame) = self.opened.as_ref()?;
         let ctx = ui.ctx();
@@ -8479,7 +8613,23 @@ impl ListedDropdown {
         if origin.options.selected.is_none() && self.focus.current.is_none() {
             self.focus.current = Some(Id::unique(("sp-dropdown-opt", origin.title.as_str(), 0usize)));
         }
-        match primitives::sp_dropdown_overlay(ui, &mut self.focus, screen, &origin.title, &names, selected, s) {
+        let outcome = if let Some((menu, unit)) = gap4_menu(origin.section, origin.row).zip(gap4_unit) {
+            // Only explicit picks from the fresh authoritative option snapshot may reach the backend.
+            // The final row is a dismissal, never an out-of-range display or language preference.
+            let cancel = t!("Cancel");
+            let mut visible = names.clone();
+            visible.push(&cancel);
+            let sheet_id = origin.row.with(("gap4-options", *opened_frame));
+            match super::steam_ui::gap5_picker::show(ui, &mut self.focus, screen, sheet_id, menu,
+                &visible, origin.options.selected, unit, s) {
+                primitives::SpDropdownOutcome::Selected(index) if index == names.len() =>
+                    primitives::SpDropdownOutcome::Cancelled,
+                outcome => outcome,
+            }
+        } else {
+            primitives::sp_dropdown_overlay(ui, &mut self.focus, screen, &origin.title, &names, selected, s)
+        };
+        match outcome {
             primitives::SpDropdownOutcome::Open => None,
             primitives::SpDropdownOutcome::Cancelled => self.close(ctx).map(|(section, row)| (section, row, None)),
             primitives::SpDropdownOutcome::Selected(index) => {
@@ -8967,7 +9117,11 @@ pub(super) fn draw_settings_dropdown(
 ) -> bool {
     if listed_dropdown_root(bp) && bp.settings.listed_dropdown.is_open() {
         draw_cancel_footer(bp);
-        if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, screen, f.s, input) {
+        let reference = if bp.settings.listed_dropdown.opened.as_ref()
+            .is_some_and(|(origin, _)| gap4_menu(origin.section, origin.row).is_some()) {
+            super::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, f.s)
+        } else { None };
+        if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, screen, f.s, input, reference) {
             restore_listed_choice(bp, section, row);
             if let Some((step, index)) = pick {
                 (step.run)(bp, f, ui.ctx(), ChoiceChange::Pick(index));
@@ -9281,6 +9435,26 @@ fn route_settings_action(
     }
 }
 
+/// Shared by the reference-only settings, family shell and collection rail.
+fn settings_shell_reference(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32, eligible: bool) -> Option<gap1a::Reference> {
+    gap1a::Reference::detect(ui.ctx().content_rect(), view, scale, ui.ctx().pixels_per_point(), eligible, || {
+        let cfg = bp.settings.ensure_accessibility_loaded();
+        !cfg.high_contrast && cfg.ui_text_scale_pct == 100
+            && !ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
+    })
+}
+
+pub(super) fn gap8_shell_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32, eligible: bool) -> Option<f32> {
+    settings_shell_reference(bp, ui, view, scale, eligible).map(|r| r.unit)
+}
+
+fn gap8_download_key(row: &Row) -> &str {
+    match row {
+        Row::Choice { key, .. } | Row::Button { key, .. } | Row::Toggle { key, .. } => key,
+        _ => "",
+    }
+}
+
 /// Reference CSS strokes in Steam Settings, not a change to app zoom.
 /// The same-device R8 ratio is consistent between the 430 / 456 rail and
 /// 449x72 / 475x76 standard selectors. Body glyphs and platform actions
@@ -9454,13 +9628,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         top + 68.0 * s
     };
 
-    let reference = gap1a::Reference::detect(ui.ctx().content_rect(), f.view, s, ui.ctx().pixels_per_point(),
-        steam_skin && steam_launcher && super::steam_ui::chrome::verified_odin_chrome_session(),
-        || {
-            let cfg = bp.settings.ensure_accessibility_loaded();
-            !cfg.high_contrast && cfg.ui_text_scale_pct == 100
-                && !ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
-        });
+    let reference = settings_shell_reference(bp, ui, f.view, s,
+        steam_skin && steam_launcher && super::steam_ui::chrome::verified_odin_chrome_session());
+    if let Some(reference) = reference && gap3::show(bp, ui, f, reference) {
+        return f.view.height();
+    }
+    if reference.is_none() { gap3::restore_legacy_focus(bp); }
     let mut list = sections();
     if reference.is_some() {
         list.push((icons::MONITOR, bi("Remote Play", "远程畅玩")));
@@ -9668,10 +9841,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 
     // Read section *after* processing the rail hit, so drawing and input agree on the same frame.
     let gap_group = gap1a::Group::for_section(bp.settings.section).filter(|_| reference.is_some());
-    let gap_style = reference.filter(|_| gap_group.is_some());
+    let gap7_screen = reference.is_some() && matches!(bp.settings.section, SETTINGS_HOME | LIBRARY);
+    let gap8_downloads = reference.is_some() && bp.settings.section == DOWNLOADS;
+    let gap_style = reference.filter(|_| gap_group.is_some() || gap7_screen || gap8_downloads);
     let (x, width) = gap_style.zip(steam_layout).map_or((x, width),
         |(style, layout)| style.columns(f.view, layout.pane));
-    let header_scrolls = gap_style.is_some() && bp.settings.section == FAMILY_READOUT;
+    let header_scrolls = gap_style.is_some() && matches!(bp.settings.section, FAMILY_READOUT | DOWNLOADS);
     // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
     let rows_top = if let Some(layout) = steam_layout {
         let (header_rect, title_scale) = steam_settings_heading_geometry(layout, s, steam_launcher);
@@ -9702,11 +9877,63 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         && super::steam_ui::gap2_settings_display(f.view, s)
         && !bp.settings.ensure_accessibility_loaded().high_contrast;
     let mut list_rows = rows(bp, f, ui.ctx(), steam_skin);
+    if reference.is_some() && bp.settings.section == DISPLAY {
+        gap4_display_order(&mut list_rows);
+    }
+    if gap7_screen {
+        if bp.settings.section == SETTINGS_HOME {
+            // Preserve the real store/news/manager closures and the account guard on Hidden Games.
+            list_rows.insert(0, toggle("gap7-home-art", bi("Large artwork mode", "大型艺术作品模式"),
+                bi("Show a large game artwork backdrop on Home.", "在主页显示大型游戏背景图。"),
+                f.app.prefs.bp_home_large_art, act(|_, f, _| f.app.prefs.bp_home_large_art = !f.app.prefs.bp_home_large_art)));
+            if let Some(Row::Toggle { note, .. }) = list_rows.iter_mut()
+                .find(|r| matches!(r, Row::Toggle { key, .. } if key == "home-store-recs")) { note.clear(); }
+            if let Some(i) = list_rows.iter().position(|r| matches!(r, Row::Toggle { key, .. } if key == "lib-whats-new")) {
+                // Update filtering and visibility are distinct. Keep the existing visibility switch reachable.
+                let visibility = list_rows.remove(i);
+                list_rows.insert(i, toggle("gap7-news-updates", bi("Only show product updates in What's New",
+                    "仅在“新情报速递”中显示产品更新"), "", f.app.prefs.bp_home_updates_only,
+                    act(|_, f, _| f.app.prefs.bp_home_updates_only = !f.app.prefs.bp_home_updates_only)));
+                list_rows.push(visibility);
+            }
+        } else if let Some(i) = list_rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == "library-activate")) {
+            let product = list_rows.remove(i);
+            let more_id = Id::unique("bp-gap7-library-more");
+            let expanded = ui.ctx().data(|d| d.get_temp::<bool>(more_id).unwrap_or(false));
+            let more = action_row("gap7-library-more", if expanded { icons::CARET_DOWN } else { icons::CARET_RIGHT },
+                bi("Other library settings", "其他库设置"), act(move |_, _, ctx| {
+                    ctx.data_mut(|d| d.insert_temp(more_id, !expanded));
+                }));
+            let mut primary = vec![
+                toggle("gap7-deck-badges", bi("Steam Deck compatibility information", "Steam Deck 兼容性信息"), "",
+                    f.app.prefs.bp_library_deck_badges, act(|bp, f, _| {
+                        f.app.prefs.bp_library_deck_badges = !f.app.prefs.bp_library_deck_badges;
+                        bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+                    })),
+                toggle("gap7-family-copies", bi("Steam Families copy counts", "Steam 家庭库副本数量"),
+                    bi("Show verified copies for the focused game.", "为焦点游戏显示已核实的副本数。"), f.app.prefs.bp_library_copy_counts,
+                    act(|_, f, _| f.app.prefs.bp_library_copy_counts = !f.app.prefs.bp_library_copy_counts)),
+                product, more,
+            ];
+            if expanded { primary.append(&mut list_rows); }
+            list_rows = primary;
+        }
+    }
     if gap2 {
         if bp.settings.section == SYSTEM {
             list_rows.insert(1.min(list_rows.len()), gap2_timezone_row(bp.settings.gap2_clock_zone));
         } else if bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
             list_rows.push(gap2_hub_help_row());
+        }
+    }
+    if reference.is_some() && bp.settings.section == CONTROLLER
+        && bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
+        // Tab -> Help -> layout follows the observed focus order, using W194's real Help page.
+        if let (Some(help), Some(layout)) = (list_rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == GAP2_HUB_HELP)),
+            list_rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == HUB_LAYOUT)))
+            && help > layout {
+            let help = list_rows.remove(help);
+            list_rows.insert(layout, help);
         }
     }
     if bp.in_game() {
@@ -9720,7 +9947,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             *row = Row::Info { label: std::mem::take(label), value: t!("Available in the launcher").into() };
         }
     }
-    let list_rows = settings_rows_for_skin(bp, list_rows, steam_skin);
+    let mut list_rows = settings_rows_for_skin(bp, list_rows, steam_skin);
+    if gap8_downloads {
+        list_rows.sort_by_key(|r| super::gap8::download_rank(gap8_download_key(r)));
+    }
     let list_rows = if let Some(group) = gap_group {
         group.project(list_rows, bp.settings.gap1a_closed[group as usize])
     } else { list_rows };
@@ -9792,7 +10022,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         let hit = if gap_group.is_some_and(|group| group.key() == key) {
             bp.focus.item(child, id, r, row_clip, Place::Bar)
         } else if steam_skin {
-            steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip, s, gap2)
+            steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip, s, gap2 || gap7_screen)
         } else {
             bp.focus.item(child, id, r, row_clip, Place::Bar)
         };
@@ -9817,6 +10047,35 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     };
 
     for (index, row) in list_rows.into_iter().enumerate() {
+        // A group title is neither a second tab stop nor an action. Height is part of the real scroll extent.
+        if gap7_screen && let Some(style) = gap_style {
+            let group = match &row {
+                Row::Toggle { key, .. } if section == SETTINGS_HOME && key == "gap7-news-updates" =>
+                    Some(bi("What's New", "新情报速递")),
+                Row::Button { key, .. } if section == LIBRARY && key == "library-activate" =>
+                    Some(bi("Add a game", "添加游戏")),
+                _ => None,
+            };
+            if let Some(title) = group {
+                let h = 103.0 * style.unit;
+                paint::line(&q, pos2(x, y + h * 0.62), Align2::LEFT_CENTER, title,
+                    w::font_bold(33.0 * style.unit), Color32::WHITE, width);
+                y += h;
+            }
+        }
+        if let Some(style) = gap_style.filter(|_| gap8_downloads) {
+            let title = match gap8_download_key(&row) {
+                "dl-auto-updates" => Some(bi("Game updates", "游戏更新")),
+                "dl-shader-precache" => Some(bi("Shader pre-caching", "着色器预缓存")),
+                _ => None,
+            };
+            if let Some(title) = title {
+                let h = 67.0 * style.unit;
+                paint::line(&q, pos2(x, y + h * 0.55), Align2::LEFT_CENTER, title,
+                    w::font_bold(31.0 * style.unit), steam_skin_settings::COLOR_SETTING_LABEL, width);
+                y += h;
+            }
+        }
         match row {
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             Row::SystemGroupHeading { title } => {
@@ -10057,7 +10316,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0)
                 };
                 let label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
-                let note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
+                let show_note = !note.is_empty() && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
+                let note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
                 let h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + row_gap;
@@ -10105,6 +10365,43 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 );
             }
             Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } => {
+                if let Some(style) = reference && section == CONTROLLER && key == "ctrl-hub-profile"
+                    && let Some(menu) = step.menu.as_ref() && menu.entries.len() == 2 {
+                    // A single genuine profile selector: left/right change the preview,
+                    // Enter cycles it, and touch selects the exact segment. No hardware writes.
+                    let u = style.unit;
+                    let band = Rect::from_min_size(pos2(x, y), vec2(width, 74.0*u));
+                    let (id, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, band);
+                    let selected = menu.selected.unwrap_or(0).min(1);
+                    let mut pick = None;
+                    let chip_w = (band.width()*0.42).min(334.0*u);
+                    for (i, (_, label)) in menu.entries.iter().enumerate() {
+                        let start = band.center().x + (i as f32-1.0)*(chip_w+10.0*u) + 5.0*u;
+                        let chip = Rect::from_min_size(pos2(start, band.top()+6.0*u), vec2(chip_w, band.height()-12.0*u));
+                        let chosen = i == selected;
+                        let fill = if chosen && hit.focused { Color32::WHITE } else if chosen { Color32::from_rgb(61,68,80) }
+                            else { Color32::from_rgb(27,31,39) };
+                        let ink = if chosen && hit.focused { Color32::from_rgb(14,20,27) } else { Color32::WHITE };
+                        q.rect_filled(chip, paint::radius(chip.height()*0.5), fill);
+                        paint::line(&q.with_clip_rect(chip.intersect(row_clip)), chip.center(), Align2::CENTER_CENTER,
+                            label, w::font_semibold(27.0*u), ink, (chip.width()-20.0*u).max(1.0));
+                        if let Some(pos) = child.input(|input| input.pointer.primary_released()
+                            .then(|| input.pointer.interact_pos()).flatten())
+                            && chip.intersect(row_clip).contains(pos) && hit.activated { pick = Some(i); }
+                    }
+                    if !skin_overlay {
+                        bp.settings.choice_ids.insert(id);
+                        if selected > 0 { bp.settings.choice_can_step_left.insert(id); }
+                        if let Some((target, delta)) = bp.settings.pending_step && target == id {
+                            pick = Some(if delta > 0 { 1 } else { 0 });
+                        } else if hit.activated && pick.is_none() && !child.input(|i| i.pointer.primary_released()) {
+                            pick = Some(1-selected);
+                        }
+                        if let Some(i) = pick && i != selected { picked_step = Some((step, ChoiceChange::Pick(i))); }
+                    }
+                    y = band.bottom() + row_gap;
+                    continue;
+                }
                 if steam_skin && let Some(slider) = wide_slider {
                     let fraction = slider_fraction.unwrap_or(0.0);
                     let height = settings_wide_slider_row_height(slider.kind, control_scale, steam_launcher);
@@ -10400,6 +10697,32 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 }
             }
             Row::Button { key, icon, label, danger, checked, act } => {
+                if gap7_screen && let Some(style) = gap_style
+                    && matches!(key.as_str(), "manage-hidden-games" | "library-activate") {
+                    let u = style.unit;
+                    let h = (122.0 * u).max(paint::MIN_HIT_TARGET_PX);
+                    let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                    let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                    let (pad, cw, ch) = gap7::action(width, h, u);
+                    let button = Rect::from_center_size(pos2(r.right()-pad-cw/2.0, r.center().y), vec2(cw,ch));
+                    let hidden = key == "manage-hidden-games";
+                    let cta = if hidden { t!("Manage") } else { bi("Add a game", "添加游戏") };
+                    let title = if hidden {
+                        let owner = f.app.state.steam_id;
+                        let n = super::screens::with_library(f.app, f.actions, |lib, cx|
+                            lib.managed_hidden(owner, cx.state.steam_id).map(|set| set.len())).flatten();
+                        n.map(|n| format!("{} · {n}", t!("Hidden Games"))).unwrap_or_else(|| label.clone())
+                    } else { label };
+                    paint::line(&q, pos2(r.left()+26.0*u,r.center().y), Align2::LEFT_CENTER, &title,
+                        w::font_medium(30.0*u), Color32::WHITE, (button.left()-r.left()-52.0*u).max(1.0));
+                    q.rect_filled(button, paint::radius(4.0*u),
+                        if hit.focused { Color32::WHITE } else { Color32::from_rgb(68,70,77) });
+                    paint::line(&q, button.center(), Align2::CENTER_CENTER, cta, w::font_medium(28.0*u),
+                        if hit.focused { Color32::from_rgb(14,20,27) } else { Color32::WHITE }, button.width()-12.0*u);
+                    route_settings_action(&mut picked, f.actions, hit.activated, None, act);
+                    y = r.bottom()+row_gap;
+                    continue;
+                }
                 if let Some((style, group)) = gap_style.zip(gap_group).filter(|(_, group)| group.key() == key) {
                     let h = (82.0 * style.unit).max(paint::MIN_HIT_TARGET_PX);
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
@@ -10426,7 +10749,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                         None, control_scale);
                     y = heading.bottom();
                 }
-                let affordance: Option<(&str, &str)> = if controller_inventory {
+                let affordance: Option<(&str, &str)> = if controller_inventory && reference.is_some() && key == HUB_ENTRY {
+                    // The real global route previews templates; do not promise a desktop editor.
+                    Some((bi("Button layout", "按键布局"), bi("View", "查看")))
+                } else if controller_inventory {
                     controller_action_field(&key, &label, &act)
                 } else if steam_skin && section == DISPLAY {
                     display_color_action_field(&key, &label).map(|button| ("", button))
@@ -11212,7 +11538,7 @@ mod tests {
                         Some(0), |_, _, _, _| panic!("no real preference sink in the offscreen fixture"),
                     );
                     route_listed_setting_row(bp, &ctx, source, title, labels[0], true, activated, action);
-                    if let Some((section, id, result)) = bp.settings.listed_dropdown.draw(ui, screen, 1.0, &route) {
+                    if let Some((section, id, result)) = bp.settings.listed_dropdown.draw(ui, screen, 1.0, &route, None) {
                         restore_listed_choice(bp, section, id);
                         picked = result.map(|(_, index)| index);
                     }

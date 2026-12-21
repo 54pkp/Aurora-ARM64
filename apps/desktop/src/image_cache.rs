@@ -99,6 +99,9 @@ pub struct ImageCache {
     generation: Arc<AtomicU64>,
 }
 
+/// Private, cache-only view of existing legitimate artwork. A miss must never reach HTTP.
+pub(crate) const CACHED_ART_PREFIX: &str = "aurora-cached-art:";
+
 /// Where pictures are kept: `<cache dir>/images`.
 pub fn dir() -> PathBuf {
     if let Some(root) = client::store::preview_root() {
@@ -292,7 +295,10 @@ impl BytesLoader for ImageCache {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
-        if !(uri.starts_with("https://") || uri.starts_with("http://")) {
+        let cached = uri.strip_prefix(CACHED_ART_PREFIX);
+        let source = cached.unwrap_or(uri);
+        let cache_only = cached.is_some();
+        if !(source.starts_with("https://") || source.starts_with("http://")) {
             return Err(LoadError::NotSupported);
         }
         let (trusted_cdn, load_epoch) = {
@@ -322,7 +328,7 @@ impl BytesLoader for ImageCache {
             if expired_failed {
                 map.remove(uri);
             }
-            let parsed = match validate_image_url(uri) {
+            let parsed = match validate_image_url(source) {
                 Ok(u) => u,
                 Err(err) => {
                     tracing::warn!("image_cache: blocked image URL {uri}: {err}");
@@ -341,7 +347,7 @@ impl BytesLoader for ImageCache {
         };
         let (uri, ctx) = (uri.to_string(), ctx.clone());
         let cache_dir = self.dir.clone();
-        let path = self.dir.join(Self::key(&uri));
+        let path = self.dir.join(Self::key(source));
         let http = if trusted_cdn { self.trusted_http.clone() } else { self.http.clone() };
         let (slots, entries, generation, rt_handle) = (
             self.slots.clone(),
@@ -374,7 +380,7 @@ impl BytesLoader for ImageCache {
             let disk = tokio::task::spawn_blocking(move || {
                 if let Ok(bytes) = std::fs::read(&probe_path) {
                     let meta = read_meta(&probe_path);
-                    if age(&probe_path).is_some_and(|a| a < FRESH_FOR) {
+                    if cache_only || age(&probe_path).is_some_and(|a| a < FRESH_FOR) {
                         DiskHit::Fresh(bytes, meta.mime)
                     } else {
                         DiskHit::Stale(bytes, meta)
@@ -405,6 +411,10 @@ impl BytesLoader for ImageCache {
                     let mime = meta.mime.clone();
                     done(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now()));
                     (true, meta)
+                }
+                DiskHit::Miss if cache_only => {
+                    done(Entry::Failed { err: "Artwork not in local cache".into(), at: std::time::Instant::now(), disk_cached: false });
+                    return;
                 }
                 DiskHit::Miss => (false, Meta::default()),
             };

@@ -52,6 +52,8 @@ struct Session {
     result: Option<Result<Vec<String>, String>>,
     focused: ModalControl,
     osk_open: bool,
+    gap7_deferred_osk: bool,
+    gap7_entry: bool,
     opened_frame: u64,
 }
 
@@ -64,6 +66,8 @@ impl Session {
             result: None,
             focused: ModalControl::KeyField,
             osk_open: false,
+            gap7_deferred_osk: false,
+            gap7_entry: false,
             opened_frame: frame,
         }
     }
@@ -78,6 +82,19 @@ impl Session {
             && online
             && !demo
             && self.armed(frame)
+    }
+
+    fn can_retry_entry(&self) -> bool {
+        self.gap7_entry && !self.busy && matches!(self.result.as_ref(), Some(Err(_)))
+    }
+
+    // Retry always means "edit"; it must never silently resubmit the old key.
+    fn retry_entry(&mut self) -> bool {
+        if !self.can_retry_entry() { return false }
+        self.result = None;
+        self.focused = ModalControl::KeyField;
+        self.osk_open = true;
+        true
     }
 
     fn move_focus(&mut self, dir: Dir) {
@@ -131,6 +148,7 @@ impl Session {
                         }
                     }
                     ModalControl::Activate => {
+                        if self.retry_entry() { return ModalOutcome::OpenOsk; }
                         if self.can_submit(online, demo, frame) {
                             ModalOutcome::Submit
                         } else {
@@ -186,6 +204,17 @@ impl ActivateProductModal {
         if let Some(mut s) = self.session.take() {
             s.key.clear();
         }
+    }
+
+    pub(super) fn defer_gap7_osk(&mut self) {
+        if let Some(s) = self.session.as_mut() { s.gap7_entry = true; s.gap7_deferred_osk = true; }
+    }
+
+    fn open_deferred_osk(&mut self, frame: u64) -> bool {
+        let Some(s) = self.session.as_mut() else { return false };
+        if !s.gap7_deferred_osk || !s.armed(frame) { return false }
+        s.gap7_deferred_osk = false;
+        self.open_osk()
     }
 
     pub(crate) fn open_osk(&mut self) -> bool {
@@ -246,6 +275,8 @@ impl ActivateProductModal {
             s.result = Some(result.clone());
             if result.is_ok() {
                 s.focused = ModalControl::Cancel;
+            } else if s.gap7_entry {
+                s.focused = ModalControl::Activate; // the explicit "Retry" editor action
             }
         }
     }
@@ -340,6 +371,8 @@ pub(crate) fn show(
     let window_focused = handoff::focused(ui.ctx()) && !bp.launch_dialog && !f.app.exiting;
     let nav_sounds = bp.nav_sound_policy(f.app);
 
+    if window_focused && bp.activate_product.open_deferred_osk(frame) { bp.osk.reset_focus(); }
+    let reference = super::settings::gap7_unit(bp, ui.ctx(), f);
     let mut outcome = ModalOutcome::None;
     if window_focused && !bp.activate_product.osk_open() {
         for &(press, from_keys) in presses {
@@ -387,6 +420,7 @@ pub(crate) fn show(
         ui.ctx().request_repaint();
     }
     let can_submit = session.can_submit(online, demo, frame);
+    let retry = session.can_retry_entry();
     let busy = session.busy;
     let osk_is_open = session.osk_open && !busy;
     let focused = session.focused;
@@ -419,27 +453,35 @@ pub(crate) fn show(
 
     // Measure card geometry.
     let max_card_w = (screen.width() - 2.0 * f.pad).max(320.0 * s);
-    let card_w = max_card_w.min(720.0 * s);
-    let inner_pad = 28.0 * s;
+    // Only use the compact sheet when the docked keyboard leaves room for all real controls.
+    let compact = reference.filter(|&u| osk_is_open && avail_rect.height() >= 530.0*u
+        && (screen.height()-osk_h) >= 530.0*u && result_clone.is_none() && online && !demo && !busy);
+    let card_w = compact.map_or_else(|| max_card_w.min(720.0*s),
+        |u| super::settings::gap7::modal_width(max_card_w, u));
+    let inner_pad = compact.map_or(28.0*s, |u| 54.0*u);
     let inner_w = (card_w - inner_pad * 2.0).max(200.0 * s);
 
-    let header_h = 56.0 * s;
-    let subtitle_h = 46.0 * s;
-    let field_h = (56.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let header_h = compact.map_or(56.0*s, |u| 87.0*u);
+    let subtitle_h = compact.map_or(46.0*s, |_| 0.0);
+    let before_field = compact.map_or(10.0*s, |_| 0.0);
+    let after_field = compact.map_or(14.0*s, |u| 14.0*u);
+    let field_h = compact.map_or(56.0*s, |u| 76.0*u).max(paint::MIN_HIT_TARGET_PX);
     let status_h = compute_status_height(&result_clone, online, demo, busy, &key_text, s);
-    let btn_h = (52.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let btn_h = compact.map_or(52.0*s, |u| 76.0*u).max(paint::MIN_HIT_TARGET_PX);
     let total_h = (inner_pad * 2.0
         + header_h
         + subtitle_h
-        + 10.0 * s
+        + before_field
         + field_h
-        + 14.0 * s
+        + after_field
         + status_h
-        + 16.0 * s
+        + compact.map_or(16.0*s, |u| 17.0*u)
         + btn_h)
         .min((avail_rect.height() - 28.0 * s).max(260.0 * s));
 
-    let card = Rect::from_center_size(avail_rect.center(), vec2(card_w, total_h));
+    let center_y = compact.map_or(avail_rect.center().y, |u|
+        (avail_rect.bottom() - 89.0*u - total_h*0.5).max(avail_rect.top()+total_h*0.5));
+    let card = Rect::from_center_size(pos2(avail_rect.center().x,center_y), vec2(card_w, total_h));
     let card_r = paint::radius(if steam_skin { 8.0 * s } else { 18.0 * s });
 
     // Card surface & border.
@@ -461,42 +503,49 @@ pub(crate) fn show(
     let error_fg = if steam_skin { palette.destructive_accent } else { t.danger };
     let success_fg = if steam_skin { Color32::from_rgb(0x59, 0xbf, 0x40) } else { t.play };
 
-    // Header: key icon + title.
-    p.text(
-        pos2(left_x, y + header_h * 0.5),
-        Align2::LEFT_CENTER,
-        icons::KEY,
-        w::font(30.0 * s),
-        accent,
-    );
-    paint::line(
-        &p,
-        pos2(left_x + 42.0 * s, y + header_h * 0.5),
-        Align2::LEFT_CENTER,
-        t!("Activate a product on Steam"),
-        w::font_bold(24.0 * s),
-        header_fg,
-        (inner_w - 42.0 * s).max(40.0),
-    );
+    // Keep ordinary layouts intact; the compact key sheet has a single title and live input.
+    if compact.is_some() {
+        paint::line(&p, pos2(left_x,y+header_h*0.38), Align2::LEFT_CENTER,
+            super::settings::bi("Enter your product code", "输入您的产品代码"), w::font_bold(24.0*s), header_fg, inner_w);
+    } else {
+        p.text(
+            pos2(left_x, y + header_h * 0.5),
+            Align2::LEFT_CENTER,
+            icons::KEY,
+            w::font(30.0 * s),
+            accent,
+        );
+        paint::line(
+            &p,
+            pos2(left_x + 42.0 * s, y + header_h * 0.5),
+            Align2::LEFT_CENTER,
+            if retry { super::settings::bi("Product activation failed", "产品激活失败") } else { t!("Activate a product on Steam") },
+            w::font_bold(24.0 * s),
+            header_fg,
+            (inner_w - 42.0 * s).max(40.0),
+        );
+    }
     y += header_h;
 
     // Subtitle.
-    paint::wrapped(
-        &p,
-        pos2(left_x, y),
-        t!("Enter a product key from a retail box, a bundle or a gift email."),
-        w::font(16.0 * s),
-        body_fg,
-        inner_w,
-        2,
-    );
-    y += subtitle_h + 10.0 * s;
+    if compact.is_none() {
+        paint::wrapped(
+            &p,
+            pos2(left_x, y),
+            t!("Enter a product key from a retail box, a bundle or a gift email."),
+            w::font(16.0 * s),
+            body_fg,
+            inner_w,
+            2,
+        );
+    }
+    y += subtitle_h + before_field;
 
     // Key input field.
     let field_rect = Rect::from_min_size(pos2(left_x, y), vec2(inner_w, field_h));
     let field_r = paint::radius(if steam_skin { 4.0 * s } else { 10.0 * s });
     let field_focused = focused == ModalControl::KeyField;
-    let field_bg = if steam_skin {
+    let field_bg = if compact.is_some() { Color32::WHITE } else if steam_skin {
         palette.warning_surface
     } else {
         t.surface
@@ -533,8 +582,8 @@ pub(crate) fn show(
     );
     let mut field_theme = t.clone();
     if steam_skin {
-        field_theme.text = palette.header_text;
-        field_theme.text_faint = palette.disabled_text;
+        field_theme.text = if compact.is_some() { Color32::from_rgb(14,20,27) } else { palette.header_text };
+        field_theme.text_faint = if compact.is_some() { Color32::from_rgb(85,89,93) } else { palette.disabled_text };
         field_theme.accent = palette.accent_blue;
     }
     osk::paint_single_line_field(
@@ -565,7 +614,7 @@ pub(crate) fn show(
         }
     }
 
-    y += field_h + 14.0 * s;
+    y += field_h + after_field;
 
     // Inline status / validation / result area.
     if status_h > 0.0 {
@@ -653,13 +702,13 @@ pub(crate) fn show(
 
     // Action buttons row pinned near the bottom of the card.
     let btn_y = (card.bottom() - inner_pad - btn_h).max(y + 8.0 * s);
-    let btn_gap = 14.0 * s;
+    let btn_gap = compact.map_or(14.0*s, |u| 53.0*u);
     let btn_w = ((inner_w - btn_gap) * 0.5).max(110.0 * s);
 
     let act_rect = Rect::from_min_size(pos2(left_x, btn_y), vec2(btn_w, btn_h));
     let cancel_rect = Rect::from_min_size(pos2(left_x + btn_w + btn_gap, btn_y), vec2(btn_w, btn_h));
 
-    let act_label = if busy { t!("Activating…") } else { t!("Activate") };
+    let act_label = if retry { super::settings::bi("Retry", "重试") } else if busy { t!("Activating…") } else { t!("Activate") };
     let cancel_label = if is_activated { t!("Close") } else { t!("Cancel") };
 
     let act_focused = focused == ModalControl::Activate && !osk_is_open;
@@ -674,7 +723,7 @@ pub(crate) fn show(
         act_label,
         true,
         act_focused,
-        can_submit,
+        can_submit || retry,
         s,
     );
     paint_modal_button(
@@ -699,8 +748,13 @@ pub(crate) fn show(
                 sess.focused = ModalControl::Activate;
             }
         }
-        if act_resp.clicked() && can_submit {
-            pointer_submit = true;
+        if act_resp.clicked() && armed {
+            if retry {
+                if bp.activate_product.session.as_mut().is_some_and(Session::retry_entry) {
+                    bp.osk.reset_focus();
+                    ui.ctx().request_repaint();
+                }
+            } else if can_submit { pointer_submit = true; }
         }
 
         let cancel_resp = ui.interact(cancel_rect, cancel_btn_id(), Sense::click());
@@ -842,6 +896,30 @@ mod tests {
         assert!(!modal.is_open());
         assert!(rx.try_recv().is_err());
         let _ = client;
+    }
+
+    #[test]
+    fn w195_gap7_deferred_keyboard_does_not_redeem_or_reopen_after_back() {
+        let (client, mut rx) = fake_client();
+        let mut modal = ActivateProductModal::default();
+        modal.open(7, 10);
+        modal.defer_gap7_osk();
+        assert!(!modal.open_deferred_osk(10));
+        assert!(modal.open_deferred_osk(11));
+        assert!(!modal.submit_with(&client, true, false, 11)); // empty input
+        modal.key_mut().unwrap().push_str("SIMULATED");
+        modal.on_osk_submit();
+        assert!(!modal.open_deferred_osk(12));
+        assert_eq!(modal.session.as_ref().unwrap().focused, ModalControl::Activate);
+        assert!(rx.try_recv().is_err());
+        modal.on_key_activated(&Err("simulated rejection".into()));
+        assert!(matches!(modal.session.as_ref().unwrap().result, Some(Err(_))));
+        assert_eq!(modal.handle_press(Press::A, false, true, false, 14), ModalOutcome::OpenOsk);
+        assert!(modal.osk_open());
+        assert!(modal.session.as_ref().unwrap().result.is_none());
+        assert!(rx.try_recv().is_err()); // the real error -> Retry action only edits
+        modal.close();
+        assert!(modal.key_mut().is_none());
     }
 
     #[test]

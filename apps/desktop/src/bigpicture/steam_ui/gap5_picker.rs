@@ -1,4 +1,4 @@
-//! The two Gap5 pickers share a measured, centered option sheet. Ids and labels come from
+//! Measured centered option sheets for controller, compatibility and settings. IDs and labels come from
 //! the live caller, not from a captured game, user or tool installation.
 use super::{chrome, gap5_geometry::{self, Menu}, primitives::{self, SpDropdownOutcome}};
 use crate::bigpicture::{BigPicture, focus::{Focus, Place}, paint};
@@ -10,6 +10,17 @@ pub(crate) fn unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32) -> Opti
     if !verified { return None; }
     let contrast = bp.settings.ensure_accessibility_loaded().high_contrast;
     gap5_geometry::reference_unit(view.width(), view.height(), ui.ctx().pixels_per_point(), scale, true, contrast)
+}
+
+/// The Gap4 sheet and controller board share the narrower SteamOS 16:9 profile.
+/// In particular, a live contrast override or enlarged accessibility text uses the old UI.
+pub(crate) fn gap4_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32) -> Option<f32> {
+    let u = unit(bp, ui, view, scale)?;
+    let screen = ui.ctx().content_rect();
+    let live_contrast = ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+    (!live_contrast && bp.settings.ensure_accessibility_loaded().ui_text_scale_pct == 100
+        && screen.is_finite() && (screen.width() - view.width()).abs() <= 2.0*u
+        && (screen.height()/u - 1080.0).abs() <= 24.0).then_some(u)
 }
 
 #[allow(clippy::too_many_arguments)]

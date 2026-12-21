@@ -311,7 +311,23 @@ impl Extension for Settings {
         if page == "bp-family-management" {
             // Reuse the account-bound FamilyGroups view and its confirmations,
             // not the desktop settings rail or a second family state machine.
+            use crate::bigpicture::gap8::{FAMILY_HEADER_TAG, FamilyHeader};
+            let header = ui.stack().info.tags.get_any(FAMILY_HEADER_TAG)
+                .and_then(|v| v.downcast_ref::<FamilyHeader>()).copied();
             egui::ScrollArea::vertical().id_salt("bp-family-body").show(ui, |ui| {
+                if let Some(h) = header {
+                    // This passive public header scrolls out with the same form.
+                    // Never reserve a fixed overlay above native inputs/confirmation.
+                    let (banner, _) = ui.allocate_exact_size(vec2(ui.available_width(), h.height), Sense::hover());
+                    let p = ui.painter_at(banner);
+                    let chinese = i18n::language() == i18n::Lang::SimplifiedChinese;
+                    let account = if chinese { "帐户明细" } else { t!("Account details") };
+                    let family = if chinese { "家庭管理" } else { t!("Family management") };
+                    p.text(banner.min + vec2(0.0,h.account_y), egui::Align2::LEFT_TOP,
+                        account, w::font_bold(33.0 * h.unit), t.text_dim);
+                    p.text(banner.min + vec2(0.0,h.title_y), egui::Align2::LEFT_TOP,
+                        family, w::font_bold(42.0 * h.unit), t.text);
+                }
                 self.acct.family(ui, &t, ctx);
             });
             return;

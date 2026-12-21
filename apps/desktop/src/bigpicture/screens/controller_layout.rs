@@ -858,6 +858,88 @@ impl R5Edit {
     }
 }
 
+/// Semantic gamepad clusters; unsupported analog triggers are not binding targets.
+/// Every cell represents one existing Aurora R5 command and returns its original edit.
+fn gap4_r5_cell(button: R5Button) -> (usize, usize) {
+    use R5Button::*;
+    match button {
+        LB => (0,0), L3 => (0,1), Up => (0,2), Left => (0,3), Right => (0,4),
+        Down => (0,5), Back => (0,6), Unbound => (1,6),
+        RB => (2,0), R3 => (2,1), Y => (2,2), X => (2,3), B => (2,4),
+        A => (2,5), Start => (2,6),
+    }
+}
+
+fn gap4_r5_rect(board: Rect, unit: f32, button: R5Button) -> Rect {
+    let (col, row) = gap4_r5_cell(button);
+    let col_width = board.width()*0.255;
+    let x = board.left() + (board.width()-col_width)*0.5*col as f32;
+    Rect::from_min_size(pos2(x, board.top()+row as f32*68.0*unit), vec2(col_width, 60.0*unit))
+}
+
+/// Draw our own abstract controller diagram from primitives. No vendor art,
+/// sampled pixels or clickable placeholders; actual actions live in the side columns.
+fn gap4_r5_legend(ui: &Ui, board: Rect, unit: f32) {
+    use egui::{Align2, Color32, Stroke, StrokeKind};
+    let p = ui.painter().with_clip_rect(board.intersect(ui.clip_rect()));
+    let center = pos2(board.center().x, board.top()+197.0*unit);
+    let body = Rect::from_center_size(center, vec2(board.width()*0.37,208.0*unit));
+    let outline = Color32::from_rgb(103,113,127);
+    p.rect_stroke(body, paint::radius(52.0*unit), Stroke::new(2.0*unit,outline), StrokeKind::Inside);
+    let ink = Color32::from_rgb(207,214,223);
+    let left = pos2(body.left()+body.width()*0.24,center.y);
+    let right = pos2(body.right()-body.width()*0.24,center.y);
+    for (offset,mark) in [(vec2(0.0,-24.0),"Y"),(vec2(-24.0,0.0),"X"),(vec2(24.0,0.0),"B"),(vec2(0.0,24.0),"A")] {
+        let c = right+offset*unit;
+        p.circle_stroke(c,12.0*unit,Stroke::new(1.5*unit,outline));
+        p.text(c,Align2::CENTER_CENTER,mark,w::font(16.0*unit),ink);
+    }
+    p.line_segment([left-vec2(26.0*unit,0.0),left+vec2(26.0*unit,0.0)],Stroke::new(8.0*unit,outline));
+    p.line_segment([left-vec2(0.0,26.0*unit),left+vec2(0.0,26.0*unit)],Stroke::new(8.0*unit,outline));
+    let label = zh("LT / RT: not bindable", "LT / RT：不支持绑定");
+    paint::line(&p,pos2(center.x,body.bottom()+32.0*unit),Align2::CENTER_CENTER,label,
+        w::font(21.0*unit),ink,body.width());
+}
+
+#[cfg(test)]
+mod w195_gap4_r5 {
+    use super::*;
+    #[test]
+    fn w195_gap4_board_maps_all_real_commands_once_and_separates_hits() {
+        let board=Rect::from_min_size(pos2(85.0,47.0),vec2(1390.0,468.0));
+        let mut rects=Vec::new();
+        for button in R5Button::ALL {
+            let rect=gap4_r5_rect(board,1.0,button);
+            assert!(board.contains_rect(rect) && rect.is_positive());
+            assert!(rects.iter().all(|other| !rect.intersects(*other)));
+            rects.push(rect);
+        }
+        assert_eq!(rects.len(),15);
+        assert_eq!(gap4_r5_cell(R5Button::LB),(0,0));
+        assert_eq!(gap4_r5_cell(R5Button::RB),(2,0));
+        assert_eq!(gap4_r5_cell(R5Button::Unbound),(1,6));
+    }
+    #[test]
+    fn w195_gap4_board_preserves_primary_and_secondary_binding_actions() {
+        let program=r5_effective(&GameControllerConfig::default());
+        for page in [R5Page::Main,R5Page::Sub] {
+            let rows=r5_rows(page,program);
+            assert_eq!(rows.len(),R5Button::ALL.len());
+            for (b,(_,selected,edit)) in R5Button::ALL.iter().zip(rows) {
+                let mut p=program;
+                edit.apply(&mut p);
+                if page==R5Page::Main {
+                    assert_eq!((p.main,p.sub),(*b,program.sub));
+                    assert_eq!(!selected.is_empty(),*b==program.main);
+                } else {
+                    assert_eq!((p.main,p.sub),(program.main,*b));
+                    assert_eq!(!selected.is_empty(),*b==program.sub);
+                }
+            }
+        }
+    }
+}
+
 fn r5_press_label(v: R5Press) -> &'static str {
     match v {
         R5Press::Regular => zh("Regular press", "普通按压"),
@@ -1086,6 +1168,51 @@ fn r5_timeline_ui(ui: &Ui, area: Rect, s: f32, p: R5Program) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gap4Touch { Mode, Sensitivity }
+
+const GAP4_TOUCH_PERCENT: [u16; 8] = [25,50,75,100,125,150,175,200];
+
+fn gap4_touch_binding(layout: &GameControllerLayout) -> Option<templates::InputBinding> {
+    layout.effective_bindings().into_iter().find(|b| b.source == templates::InputSource::RightTrackpad)
+}
+
+fn gap4_touch_selected(layout: &GameControllerLayout, page: Gap4Touch) -> Option<usize> {
+    use templates::{BindingMode as M, InputSource as Source};
+    let b = gap4_touch_binding(layout)?;
+    match page {
+        Gap4Touch::Sensitivity => GAP4_TOUCH_PERCENT.iter().position(|p|
+            Some(*p)==b.sensitivity_percent.or(layout.trackpad_sensitivity_percent).or(Some(100))),
+        Gap4Touch::Mode => match b.mode {
+            M::Disabled => Some(0), M::AsMouse => Some(1), other =>
+                layout.template_id.template().binding_for(Source::RightTrackpad)
+                    .filter(|base| base.mode==other).map(|_|2),
+        },
+    }
+}
+
+/// Apply only the reviewed field of this game's right pad. Preserve clicks, other bindings,
+/// layout name, sensitivity/mode and other games. Corrupt files never enter this transaction.
+fn gap4_touch_change(store: &mut templates::GameControllerLayoutStore, id: AppId,
+    expected: &GameControllerLayout, page: Gap4Touch, i: usize) -> Result<bool,()> {
+    use templates::{BindingMode as M, InputSource as Source};
+    let mut layout=store.layout_for(id);
+    if id==0 || &layout!=expected { return Err(()); }
+    let mut binding=gap4_touch_binding(&layout).ok_or(())?;
+    let old=binding.clone();
+    match page {
+        Gap4Touch::Mode => binding.mode=match i {
+            0=>M::Disabled,1=>M::AsMouse,2=>layout.template_id.template().binding_for(Source::RightTrackpad)
+                .ok_or(())?.mode,_=>return Err(()),
+        },
+        Gap4Touch::Sensitivity => binding.sensitivity_percent=Some(*GAP4_TOUCH_PERCENT.get(i).ok_or(())?),
+    }
+    if old==binding || gap4_touch_selected(expected,page)==Some(i) { return Ok(false); }
+    layout.set_binding_override(binding);
+    store.set_layout(layout).map_err(|_|())?;
+    Ok(true)
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum View {
     #[default]
@@ -1095,6 +1222,7 @@ enum View {
     Templates,
     TemplatePreview(ControllerTemplateId),
     R5(R5Page),
+    Gap4RightPad(Gap4Touch),
     GyroIntro,
     GyroChoices,
     Preview,
@@ -1173,6 +1301,11 @@ pub(in crate::bigpicture) struct Picker {
     r5_save_failed: bool,
     gyro_from_overview: bool,
     restore_gyro_focus: bool,
+    // Restore the exact R5 field/gear on return from this epoch-scoped editor.
+    gap4_restore_r5_gear: Option<bool>,
+    gap4_touch_source: Option<GameControllerLayout>,
+    gap4_touch_return: Option<Gap4Touch>,
+    gap4_touch_failed: bool,
 }
 
 impl Picker {
@@ -1291,6 +1424,13 @@ impl Picker {
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
         if self.view == View::Closed {
             return false;
+        }
+        if let View::Gap4RightPad(page) = self.view {
+            self.gap4_touch_source=None;
+            self.gap4_touch_return=Some(page);
+            self.gap4_touch_failed=false;
+            self.switch(View::Browse);
+            return true;
         }
         if matches!(self.view, View::GyroIntro | View::GyroChoices) {
             self.return_to_entry = self.gyro_from_overview;
@@ -1757,8 +1897,48 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let width = f.view.width() - 2.0 * f.pad;
     let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, step - 6.0 * s));
     let epoch = picker.epoch;
-    let ready = picker.displayed.replace(epoch) == Some(epoch) && !bp.focus.moved;
+    let first_view_frame = picker.displayed.replace(epoch) != Some(epoch);
+    let ready = !first_view_frame && !bp.focus.moved;
     let key = |slot: usize| Id::unique(("bp-local-layout", scope.owner, id, scope.opened, epoch, slot));
+    if let View::Gap4RightPad(page) = picker.view {
+        use crate::bigpicture::steam_ui::{gap5_geometry::Menu, gap5_picker, primitives::SpDropdownOutcome};
+        let screen=f.view;
+        let was_failed=picker.gap4_touch_failed;
+        if let Some(unit)=gap5_picker::gap4_unit(bp,ui,screen,s)
+            && let Some(source)=picker.gap4_touch_source.as_ref() {
+            let mut names:Vec<String>=match page {
+                Gap4Touch::Mode=>[zh("None","无"),zh("As mouse","作鼠标用"),zh("Use template mode","使用模板行为")]
+                    .into_iter().map(str::to_owned).collect(),
+                Gap4Touch::Sensitivity=>GAP4_TOUCH_PERCENT.iter().map(|p|format!("{p}%")).collect(),
+            };
+            let cancel=names.len(); names.push(t!("Cancel").into());
+            let labels:Vec<_>=names.iter().map(String::as_str).collect();
+            let response=gap5_picker::show(ui,&mut bp.focus,screen,key(1),Menu::Resolution,&labels,
+                gap4_touch_selected(source,page),unit,s);
+            if picker.gap4_touch_failed {
+                paint::line(ui.painter(),screen.left_top()+vec2(14.0*unit,6.0*unit),egui::Align2::LEFT_TOP,
+                    zh("Settings changed or could not be saved. Go back and reopen.",
+                       "设置已更改或无法保存，请返回后重开。"),w::font(22.0*unit),egui::Color32::WHITE,
+                    (screen.width()-28.0*unit).max(1.0));
+            }
+            match response {
+                SpDropdownOutcome::Cancelled=>{ picker.back(); }
+                SpDropdownOutcome::Selected(i) if ready && i==cancel=>{picker.back();}
+                SpDropdownOutcome::Selected(i) if ready && !picker.gap4_touch_failed=>{
+                    let result=(|| {
+                        let mut store=load_template_snapshot_for_write(templates::load_store).map_err(|_|())?;
+                        if gap4_touch_change(&mut store,id,source,page,i)? { templates::save_store(&store).map_err(|_|())?; }
+                        Ok::<(),()>(())
+                    })();
+                    if result.is_ok() { picker.back(); } else { picker.gap4_touch_failed=true; }
+                }
+                _=>{}
+            }
+        } else { picker.back(); }
+        if !ready || before!=picker.epoch || was_failed!=picker.gap4_touch_failed { ui.ctx().request_repaint(); }
+        bp.settings.layout=picker;
+        return Some(screen.height());
+    }
     if matches!(picker.view, View::GyroIntro | View::GyroChoices) {
         use crate::bigpicture::steam_ui::{gap5_geometry::Menu, gap5_picker, primitives::{self, SpButtonKind, SpDropdownOutcome}};
         let screen = f.view;
@@ -1884,9 +2064,44 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 if picker.r5_save_failed {
                     note(ui, f, &mut y, zh("Could not save; the previous binding is unchanged.", "保存失败，原有绑定未改变。"));
                 }
+                let grid = if matches!(page, R5Page::Main | R5Page::Sub) {
+                    crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, s).map(|u| {
+                        let w = width.min(1390.0*u);
+                        let board = Rect::from_min_size(pos2(f.view.center().x-w*0.5,y),vec2(w,468.0*u));
+                        gap4_r5_legend(ui, board, u);
+                        y = board.bottom()+8.0*u;
+                        (board,u)
+                    })
+                } else { None };
+                if grid.is_some() {
+                    let selected = if page == R5Page::Main { program.main } else { program.sub };
+                    if let Some(index) = R5Button::ALL.iter().position(|b| *b == selected) {
+                        bp.preferred=Some(key(index+1));
+                        if first_view_frame { bp.focus.current=bp.preferred; }
+                    }
+                }
                 for (i, (label, value, edit)) in r5_rows(page, program).into_iter().enumerate() {
-                    let hit = compact_row(bp, ui, f, key(i + 1), rect(y), icons::CONTROLLER, label, &value);
-                    y += step;
+                    let hit = if let Some((board, u)) = grid
+                        && let (R5Edit::Main(button) | R5Edit::Sub(button)) = edit {
+                        let control = gap4_r5_rect(board, u, button);
+                        let hit = bp.focus.item(ui, key(i+1), control, ui.clip_rect(), Place::Page);
+                        let selected = !value.is_empty();
+                        let ink = if hit.focused { egui::Color32::from_rgb(14,20,27) } else { egui::Color32::WHITE };
+                        let bg = if hit.focused { egui::Color32::WHITE } else if selected { egui::Color32::from_rgb(53,72,92) }
+                            else { egui::Color32::from_rgb(48,55,66) };
+                        let qp = ui.painter().with_clip_rect(control.intersect(ui.clip_rect()));
+                        qp.rect_filled(control, paint::radius(3.0*u), bg);
+                        if hit.focused { bp.focus.hide_ring(); }
+                        paint::line(&qp, control.center(), egui::Align2::CENTER_CENTER, label,
+                            w::font_medium(26.0*u),ink,(control.width()-74.0*u).max(1.0));
+                        if selected { qp.text(pos2(control.right()-14.0*u,control.center().y),egui::Align2::RIGHT_CENTER,
+                            icons::CHECK,w::font(22.0*u),ink); }
+                        hit
+                    } else {
+                        let hit = compact_row(bp, ui, f, key(i + 1), rect(y), icons::CONTROLLER, label, &value);
+                        y += step;
+                        hit
+                    };
                     if ready && hit.activated {
                         picker.r5_save_failed = false;
                         if let R5Edit::Open(next) = edit { picker.switch(View::R5(next)); }
@@ -1927,9 +2142,50 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let active_target = game_input::virtual_target(id);
                 let target_row_value = game_input::virtual_target_row_value(id);
                 let active_face = game_input::virtual_face_layout(id);
-                let (tpl_store, _) = templates::load_store();
+                let (tpl_store, tpl_status) = templates::load_store();
                 let active_tpl_layout = tpl_store.layout_for(id);
                 let cfg = controller_config(id);
+                if matches!(tpl_status,templates::LayoutLoadStatus::Loaded | templates::LayoutLoadStatus::Missing)
+                    && let Some(u)=crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp,ui,f.view,s)
+                    && let Some(pad)=gap4_touch_binding(&active_tpl_layout) {
+                    note(ui,f,&mut y,zh("Right trackpad – local layout preference, not device settings.",
+                        "右触控板：仅编辑本地布局偏好，不更改设备设置。"));
+                    let sensitivity=pad.sensitivity_percent.or(active_tpl_layout.trackpad_sensitivity_percent).unwrap_or(100);
+                    let mode=match pad.mode {
+                        templates::BindingMode::Disabled=>zh("None","无").to_owned(),
+                        templates::BindingMode::AsMouse=>zh("As mouse","作鼠标用").to_owned(),
+                        templates::BindingMode::JoystickCamera=>zh("Joystick camera","摇杆镜头").to_owned(),
+                        templates::BindingMode::DirectionalPad=>zh("Directional pad","方向键").to_owned(),
+                        templates::BindingMode::ScrollWheel=>zh("Scroll wheel","滚轮").to_owned(),
+                        templates::BindingMode::GameNativeDefault=>zh("Game default","游戏默认").to_owned(),
+                        _=>zh("Custom layout behavior","自定义布局行为").to_owned(),
+                    };
+                    for (page,tag,title,value) in [
+                        (Gap4Touch::Mode,"gap4-right-pad",zh("Right trackpad behavior","右触控板行为"),mode),
+                        (Gap4Touch::Sensitivity,"gap4-pad-sens",zh("Right trackpad sensitivity","右触控板灵敏度"),format!("{sensitivity}%")),
+                    ] {
+                        let id=stage2_key(tag); let row=rect(y);
+                        if picker.gap4_touch_return==Some(page) { bp.focus.current=Some(id); picker.gap4_touch_return=None; }
+                        let hit=compact_row(bp,ui,f,id,row,icons::CONTROLLER,title,&value);
+                        if page==Gap4Touch::Sensitivity {
+                            let track=Rect::from_min_size(pos2(row.left()+30.0*u,row.bottom()-10.0*u),vec2(row.width()-60.0*u,4.0*u));
+                            let fraction=(f32::from(sensitivity)/200.0).clamp(0.0,1.0);
+                            let p=ui.painter().with_clip_rect(row.intersect(ui.clip_rect()));
+                            p.rect_filled(track,1,egui::Color32::from_rgb(77,84,95));
+                            p.rect_filled(Rect::from_min_size(track.min,vec2(track.width()*fraction,track.height())),
+                                1,egui::Color32::from_rgb(48,153,215));
+                        }
+                        y+=step;
+                        if ready && hit.activated {
+                            picker.gap4_touch_source=Some(active_tpl_layout.clone());
+                            picker.gap4_touch_failed=false;
+                            picker.switch(View::Gap4RightPad(page));
+                            ui.ctx().request_repaint();
+                            bp.settings.layout=picker;
+                            return Some(y-top+64.0*s); // don't pass the opening input to another control
+                        }
+                    }
+                }
                 if let Some(origin) = read_only_scope.as_ref() {
                     // The preceding editor read already initialized its store.
                     // get(id) on the loaded records never manufactures defaults.
@@ -2137,6 +2393,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         (list_rect, None)
                     };
 
+                    let paddle_unit = if picker.steam_section == ControllerBindingSection::BackPaddles {
+                        crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, s)
+                    } else { None };
                     let mut focused_row_action = None;
                     for (idx, (row_spec, action)) in section_rows.into_iter().enumerate() {
                         let row_rect = layout.binding_row_rect(rows_rect, idx);
@@ -2149,6 +2408,50 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 picker.steam_section.index(),
                                 idx,
                             ));
+                        let gear_id = row_id.with("gap4-gear");
+                        let pair = if let (SteamRowAction::CycleBackPaddle(slot), Some(u)) = (action, paddle_unit) {
+                            let band = layout.binding_row_rect(rows_rect, slot/2);
+                            crate::bigpicture::steam_ui::gap5_geometry::gap4_paddle_span(band.width(),u,slot)
+                                .map(|(x,w,gear)| (slot,band,u,x,w,gear))
+                        } else { None };
+                        if matches!(action,SteamRowAction::CycleBackPaddle(3))
+                            && let Some(gear) = picker.gap4_restore_r5_gear.take() {
+                            bp.focus.current = Some(if gear && pair.is_some() { gear_id } else { row_id });
+                        }
+                        if let Some((slot,band,u,x,w,gear)) = pair {
+                            let cell = Rect::from_min_size(pos2(band.left()+x,band.top()),vec2(w,band.height()));
+                            let field = Rect::from_min_max(cell.min,pos2(gear.map_or(cell.right(),|g|band.left()+g-5.0*u),cell.bottom()));
+                            let clip = rows_rect.intersect(ui.clip_rect());
+                            let hit = bp.focus.item(ui,row_id,field,clip,Place::Page);
+                            let text = format!("{}   {}",row_spec.input_glyph,row_spec.mapped_action);
+                            let paint_control = |r:Rect,focused:bool,text:&str| {
+                                let p = ui.painter().with_clip_rect(clip.intersect(r));
+                                let (fill,ink) = if focused { (egui::Color32::WHITE,egui::Color32::from_rgb(14,20,27)) }
+                                    else { (egui::Color32::from_rgb(52,57,67),egui::Color32::WHITE) };
+                                p.rect_filled(r,paint::radius(3.0*u),fill);
+                                paint::line(&p,r.center(),egui::Align2::CENTER_CENTER,text,w::font_medium(25.0*u),
+                                    ink,(r.width()-18.0*u).max(1.0));
+                            };
+                            paint_control(field,hit.focused,&text);
+                            if let Some(response)=hit.response { response.on_hover_text(&row_spec.input_label); }
+                            let gear_hit = gear.map(|g| {
+                                let r=Rect::from_min_max(pos2(band.left()+g,cell.top()),cell.max);
+                                let h=bp.focus.item(ui,gear_id,r,clip,Place::Page);
+                                paint_control(r,h.focused,icons::GEAR);
+                                if let Some(res)=h.response { res.on_hover_text(zh("Edit R5 commands","编辑 R5 指令")); }
+                                (h.focused,h.activated)
+                            }).unwrap_or((false,false));
+                            if hit.focused || gear_hit.0 { bp.focus.hide_ring(); focused_row_action=Some(action); }
+                            if ready && (hit.activated || gear_hit.1) {
+                                if slot==3 {
+                                    picker.r5_save_failed=false;
+                                    picker.gap4_restore_r5_gear=Some(gear_hit.1);
+                                    picker.switch(View::R5(if gear_hit.1 { R5Page::Menu } else { R5Page::Main }));
+                                } else { update_controller_config(id, |c| c.back_paddles.cycle(slot)); }
+                                ui.ctx().request_repaint();
+                            }
+                            continue;
+                        }
                         if matches!(action, SteamRowAction::CycleGyroBehavior) && picker.restore_gyro_focus {
                             bp.focus.current = Some(row_id);
                             picker.restore_gyro_focus = false;
@@ -2747,7 +3050,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     note(ui, f, &mut y, &line);
                 }
             }
-            View::Closed | View::Verified | View::GyroIntro | View::GyroChoices => {}
+            View::Closed | View::Verified | View::GyroIntro | View::GyroChoices | View::Gap4RightPad(_) => {}
         }
     }
     // The visible Back row, like B, must retire a queued verification before
@@ -2788,6 +3091,41 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 mod tests {
     use super::*;
 
+    #[test]
+    fn w195_gap4_touch_edits_only_reviewed_game_and_preserves_click_and_other_fields() {
+        use templates::{BindingMode,GameControllerLayoutStore,InputBinding,InputSource};
+        let mut store=GameControllerLayoutStore::default();
+        let mut layout=store.layout_for(42);
+        layout.custom_name=Some("Local fixture".to_owned());
+        layout.set_binding_override(InputBinding::new(InputSource::RightTrackpad,BindingMode::AsMouse,Some("click"),Some(125)));
+        store.set_layout(layout.clone()).unwrap();
+        let other=store.layout_for(77);
+        store.set_layout(other.clone()).unwrap();
+        assert_eq!(gap4_touch_change(&mut store,42,&layout,Gap4Touch::Mode,0),Ok(true));
+        let next=store.layout_for(42);
+        let b=gap4_touch_binding(&next).unwrap();
+        assert_eq!(b.mode,BindingMode::Disabled);
+        assert_eq!((b.click_action.as_deref(),b.sensitivity_percent),(Some("click"),Some(125)));
+        assert_eq!(next.custom_name,layout.custom_name);
+        assert_eq!(gap4_touch_change(&mut store,42,&layout,Gap4Touch::Sensitivity,7),Err(()));
+        assert_eq!(gap4_touch_change(&mut store,42,&next,Gap4Touch::Sensitivity,7),Ok(true));
+        assert_eq!(gap4_touch_binding(&store.layout_for(42)).unwrap().sensitivity_percent,Some(200));
+        assert_eq!(store.layout_for(77),other);
+    }
+    #[test]
+    fn w195_gap4_touch_cancel_invalid_index_and_same_value_never_create_layout() {
+        let mut store=templates::GameControllerLayoutStore::default();
+        let layout=store.layout_for(42);
+        assert!(gap4_touch_change(&mut store,0,&layout,Gap4Touch::Mode,0).is_err());
+        assert!(gap4_touch_change(&mut store,42,&layout,Gap4Touch::Mode,3).is_err());
+        assert!(gap4_touch_change(&mut store,42,&layout,Gap4Touch::Sensitivity,8).is_err());
+        let i=gap4_touch_selected(&layout,Gap4Touch::Mode).unwrap();
+        assert_eq!(gap4_touch_change(&mut store,42,&layout,Gap4Touch::Mode,i),Ok(false));
+        assert!(store.get(42).is_none());
+        let mut picker=Picker::default(); picker.gap4_touch_source=Some(layout);
+        picker.switch(View::Gap4RightPad(Gap4Touch::Mode));
+        assert!(picker.back() && picker.view==View::Browse && picker.gap4_touch_source.is_none());
+    }
     #[test]
     fn w194_gyro_cancel_and_failed_write_preserve_per_game_state() {
         let mut store = GameControllerConfigStore::default();

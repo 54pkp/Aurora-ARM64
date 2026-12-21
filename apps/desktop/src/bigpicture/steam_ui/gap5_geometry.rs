@@ -1,7 +1,7 @@
 //! Gap5 public geometry, in 1920-wide design pixels. No snapshot assets or platform I/O.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Menu { Gyro, Proton }
+pub(crate) enum Menu { Gyro, Proton, Language, Resolution }
 
 /// Only the measured launcher envelope. Accessibility and non-reference hosts keep the old path.
 pub(crate) fn reference_unit(w: f32, h: f32, ppp: f32, scale: f32, verified: bool, accessible: bool) -> Option<f32> {
@@ -15,14 +15,26 @@ pub(crate) fn reference_unit(w: f32, h: f32, ppp: f32, scale: f32, verified: boo
 }
 
 impl Menu {
-    pub(crate) fn width(self) -> f32 { match self { Self::Gyro => 532.0, Self::Proton => 613.0 } }
+    pub(crate) fn width(self) -> f32 { match self { Self::Gyro => 532.0, Self::Proton => 613.0, Self::Language => 728.0, Self::Resolution => 532.0 } }
     pub(crate) fn height(self, i: usize, n: usize) -> f32 {
         match self {
             Self::Gyro if i > 0 && i + 1 < n => 114.0,
             Self::Gyro => 96.0,
             Self::Proton => 91.4,
+            Self::Language | Self::Resolution => 92.0,
         }
     }
+}
+
+/// Two rear-paddle pairs in physical order, in the available binding pane.
+/// Returns (left, width, optional gear-left) relative to the row, in UI points.
+pub(crate) fn gap4_paddle_span(width: f32, u: f32, slot: usize) -> Option<(f32, f32, Option<f32>)> {
+    if slot > 3 || !width.is_finite() || !u.is_finite() || u <= 0.0 || width < 760.0*u { return None; }
+    let gap = 12.0*u;
+    let half = (width-gap)*0.5;
+    let x = (slot%2) as f32*(half+gap);
+    let gear = (slot == 3).then_some(x+half-72.0*u);
+    Some((x, half, gear))
 }
 
 /// Keep the focused option visible on entry/navigation. Wheel scroll is independent until focus moves.
@@ -37,6 +49,21 @@ pub(crate) fn scroll(last: Option<(usize, f32)>, index: usize, a: f32, b: f32, v
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w195_gap4_sheet_width_rows_and_paired_control_clearance() {
+        assert_eq!(Menu::Language.width(),728.0);
+        assert_eq!(Menu::Resolution.width(),532.0);
+        assert_eq!(Menu::Language.height(12,28),Menu::Resolution.height(1,2));
+        let (left,half,_) = gap4_paddle_span(1000.0,1.0,0).unwrap();
+        let (right,other,gear) = gap4_paddle_span(1000.0,1.0,3).unwrap();
+        assert!(left+half < right && right+other <= 1000.0);
+        assert!(gear.unwrap()-right >= 200.0 && right+other-gear.unwrap() >= 44.0);
+        assert_eq!(gap4_paddle_span(760.0,1.0,2).unwrap().0,left);
+        assert_eq!(gap4_paddle_span(390.0,0.5,3).unwrap().2,Some(354.0));
+        assert_eq!(gap4_paddle_span(700.0,1.0,2),None);
+        assert_eq!(gap4_paddle_span(1000.0,1.0,4),None);
+        assert_eq!(gap4_paddle_span(f32::NAN,1.0,3),None);
+    }
     #[test]
     fn w194_gap5_reference_gate_is_physical_and_accessibility_safe() {
         assert_eq!(reference_unit(1920., 924., 1., 1.8, true, false), Some(1.));

@@ -1444,6 +1444,7 @@
 "Watch game" = "观看游戏"
 "Opens their Steam broadcast" = "打开对方的 Steam 实况直播"
 "View game info" = "查看游戏信息"
+"View full game" = "查看完整游戏"
 "Add nickname…" = "添加昵称…"
 "Remove nickname" = "移除昵称"
 "Remove from Favorites" = "从最爱中移除"
@@ -4513,3 +4514,4 @@
 "Cloud saves keep your progress consistent across devices." = "Steam 云会保存信息，以便您在不同设备上保持进度一致。"
 "Keep {game} saves in Steam Cloud" = "将 {game} 的游戏存档保存于 Steam 云"
 "Advanced users may enter their launch options here." = "高级用户可以选择输入对启动选项的修改。"
+"Family management" = "家庭管理"

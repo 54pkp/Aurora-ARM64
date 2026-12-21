@@ -1630,6 +1630,157 @@ fn paint_footer_chrome_for_home(
     hit_rects
 }
 
+// Geometry in design pixels (1920 × 1080). Only the live keyboard rail uses it.
+// Keep this data independent of egui so hit and paint geometry have one source.
+mod gap6_reference {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Key { Menu, Filter, Sort, Options, Select, Back }
+
+    pub(super) fn unit(width: f32, height: f32, ppp: f32, eligible: bool) -> Option<f32> {
+        if !eligible || ![width, height, ppp].iter().all(|v| v.is_finite() && *v > 0.0) {
+            return None;
+        }
+        let aspect = width / height;
+        ((1.70..=1.86).contains(&aspect)
+            && (1728.0..=2112.0).contains(&(width * ppp))
+            && (972.0..=1188.0).contains(&(height * ppp))).then_some(width / 1920.0)
+    }
+
+    // (key, cap left, cap width, label left, last interactive x). Options never takes
+    // an empty slot: when focus is not on a game the library controls move right.
+    pub(super) fn slots(library: bool, options: bool) -> Vec<(Key, f32, f32, f32, f32)> {
+        use Key::*;
+        // Shift+Tab is already Previous Tab in Aurora. Advertise the real Home/Menu
+        // binding rather than stealing that chord just to match the screenshot.
+        let mut slots = vec![(Menu, 50.0, 100.0, 166.0, 270.0)];
+        if library {
+            let shift = if options { 0.0 } else { 152.0 };
+            slots.push((Filter, 983.0 + shift, 58.0, 1057.0 + shift, 1170.0 + shift));
+            slots.push((Sort, 1182.0 + shift, 59.0, 1256.0 + shift, 1392.0 + shift));
+        }
+        if options { slots.push((Options, 1405.0, 59.0, 1480.0, 1545.0)); }
+        slots.extend([(Select, 1558.0, 90.0, 1664.0, 1729.0),
+                      (Back, 1741.0, 68.0, 1824.0, 1886.0)]);
+        slots
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn w195_gap6_native_room_is_physical_and_strict() {
+            assert_eq!(unit(768.0,432.0,2.5,true), Some(0.4));
+            assert_eq!(unit(1920.0,1080.0,1.0,true), Some(1.0));
+            for (w,h,p,e) in [(1920.0,1080.0,1.0,false),(1280.0,720.0,1.0,true),
+                (1920.0,980.0,1.0,true),(1920.0,1080.0,f32::NAN,true)] {
+                assert_eq!(unit(w,h,p,e),None);
+            }
+        }
+        #[test]
+        fn w195_gap6_library_f9_tracks_focus_without_a_dead_slot() {
+            let full = slots(true,true);
+            let empty = slots(true,false);
+            assert_eq!(full.iter().map(|s| s.0).collect::<Vec<_>>(),
+                [Key::Menu,Key::Filter,Key::Sort,Key::Options,Key::Select,Key::Back]);
+            assert_eq!(full[1].1,983.0);
+            assert_eq!(empty[1].1,1135.0);
+            assert!(!empty.iter().any(|s| s.0==Key::Options));
+            assert_eq!(full.last(),empty.last());
+        }
+        #[test]
+        fn w195_gap6_home_detail_have_no_sort_and_all_hits_are_disjoint() {
+            for options in [false,true] {
+                let home = slots(false,options);
+                assert!(!home.iter().any(|s| matches!(s.0,Key::Filter|Key::Sort)));
+                for lib in [false,true] {
+                    let r = slots(lib,options);
+                    assert!(r.windows(2).all(|p| p[0].4 < p[1].1));
+                    assert!(r.iter().all(|s| s.1+s.2<s.3 && s.3<s.4 && s.4<=1920.0));
+                }
+            }
+        }
+    }
+}
+
+
+/// Physical-room gate shared by the semantic footer and its keyboard-only F9 menu.
+/// The fixed-width labels are from the Chinese reference; other locales keep the
+/// normal adaptive legend, including longer keys, accessibility and controller glyphs.
+pub(in crate::bigpicture) fn gap6_keyboard_unit(bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, keyboard: bool) -> Option<f32> {
+    let eligible = verified_odin_chrome_session() && keyboard && !bp.in_game() && bp.is_steam_skin()
+        && !bp.launch_dialog && bp.menu.as_ref().is_none_or(|m| m.gap6_main_root()) && bp.quick_access.is_none()
+        && bp.library_filter_drawer.is_none() && !bp.cloud_conflict.is_open()
+        && !bp.activate_product.is_open() && !bp.pin_modal_open() && !bp.osk_open()
+        && bp.shortcut_picker.is_none() && ui.is_enabled()
+        && i18n::language() == i18n::Lang::SimplifiedChinese
+        && !bp.settings.ensure_accessibility_loaded().high_contrast;
+    let u = gap6_reference::unit(screen.width(), screen.height(), ui.ctx().pixels_per_point(), eligible)?;
+    // Large text zoom or an undersized band must not squeeze live targets.
+    (scale.is_finite() && (59.0..=98.0).contains(&(footer_height(screen, scale)/u))).then_some(u)
+}
+
+fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect,
+    page: &Page) -> bool {
+    use gap6_reference::Key;
+    // Overlay owners still receive A/B/Guide from their existing input paths;
+    // they must never reveal the covered grid's options or sort action.
+    let overlay = if let Some(gear) = &bp.game_gear_menu {
+        if !gear.gap6_legend { return false; }
+        true
+    } else { bp.menu.is_some() };
+    let home = matches!(page, Page::Tab(Tab::Home));
+    let library = matches!(page, Page::Tab(Tab::Library));
+    if !(home || library || matches!(page, Page::Game(_))) { return false; }
+    let keyboard = bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints);
+    let Some(u) = gap6_keyboard_unit(bp, ui, screen, f.s, keyboard) else { return false; };
+    let bar_h = footer_height(screen, f.s);
+    let mut card = None;
+    let options = if overlay { false } else if home {
+        match bp.steam_home_navigation.footer(&bp.focus) {
+            HomeFooter::Carousel { options } => options,
+            HomeFooter::LowerTabs => return false,
+        }
+    } else if library {
+        if bp.library_search_open || bp.steam_library_tab != super::library::LibraryTab::AllGames { return false; }
+        let Some(painted) = super::library::gap6_footer_card(ui, bp.focus.current) else { return false; };
+        card = painted;
+        card.is_some()
+    } else { true };
+    let bar = Rect::from_min_max(pos2(screen.left(),screen.bottom()-bar_h), screen.max);
+    let p = ui.painter().with_clip_rect(bar);
+    let odin = Some(if home { OdinChrome::Home } else if library { OdinChrome::Library } else { OdinChrome::Detail });
+    paint_footer_chrome_for_home(&p, bar, &[], GlyphFamily::Keyboard, f.s, overlay, home && !overlay, if overlay { None } else { odin });
+    let cy = bar.bottom() - 37.5 * u;
+    let x = |v| screen.left() + v * u;
+    let last = bp.flash.filter(|(_, at)| (0.0..0.3).contains(&(f.now - at))).map(|(press,_)| press);
+    for (key,l,kw,tx,r) in gap6_reference::slots(library && !overlay, options) {
+        let (cap,label,press) = match key {
+            Key::Menu => ("Home", t!("Menu"), Some(Press::Guide)),
+            Key::Filter => ("F3", "筛选条件", Some(Press::X)), // This measured rail is zh-CN only.
+            Key::Sort => ("F4", "排序方式：", Some(Press::Start)),
+            Key::Options => ("F9", t!("Options"), (!library).then_some(Press::Start)),
+            Key::Select => ("Enter", t!("Select"), Some(Press::A)),
+            Key::Back => ("Esc", t!("Back"), Some(Press::B)),
+        };
+        let key_rect = Rect::from_min_size(pos2(x(l),cy-22.5*u), vec2(kw*u,45.0*u));
+        let hit = Rect::from_min_max(pos2(x(l),bar.top()),pos2(x(r),bar.bottom()));
+        let resp = ui.interact(hit, Id::unique(("w195-gap6-footer",cap)), Sense::click());
+        let active = resp.is_pointer_button_down_on() || (press.is_some() && last==press);
+        let ink = Color32::from_rgb(35,38,46);
+        p.rect_filled(key_rect, primitives::corner_radius(5.0*u),
+            if active { Color32::from_rgb(180,210,237) } else { Color32::WHITE });
+        p.text(key_rect.center(), Align2::CENTER_CENTER, cap, w::font(29.0*u), ink);
+        p.with_clip_rect(hit).text(pos2(x(tx),cy), Align2::LEFT_CENTER, label,
+            w::font(29.0*u), Color32::WHITE);
+        if resp.clicked() {
+            if let Some(press) = press { bp.pointer_hint = Some(press); }
+            else if let Some(id) = card { bp.open_game_gear_menu(id, f.now); }
+            ui.ctx().request_repaint();
+        }
+    }
+    true
+}
+
 /// Stateful Bottom Action Bar entry point called from `BigPicture::hint_bar()` when `self.is_steam_skin()`.
 /// Builds contextual prompts per screen (ignoring Aurora raw text `left` strings so 0 keyboard strings leak).
 pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect) {
@@ -1668,6 +1819,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     };
 
     let page = bp.page();
+    if draw_gap6_keyboard_footer(bp, ui, f, screen, &page) { return; }
     let hints = steam_page_footer_prompts(
         &page,
         drawer_open,

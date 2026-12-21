@@ -182,6 +182,7 @@ pub(crate) struct GameDetailModel {
     pub app_id: AppId,
     pub name: String,
     pub is_soundtrack: bool,
+    pub full_game: Option<(AppId, String)>,
     pub favorite: bool,
     pub active_tab: DetailTab,
     pub primary_cta: PrimaryCtaKind,
@@ -221,6 +222,7 @@ pub(crate) enum GameDetailAction {
     OpenProperties,
     OpenCompatibilityDetails,
     OpenStorePage,
+    OpenFullGameStore,
     OpenSupport,
     OpenMedia,
     OpenStoreShot(usize),
@@ -692,7 +694,14 @@ fn draw_inner(
 
     let gap2 = style.native_ambient && super::gap2_wide(view, s)
         && matches!(model.active_tab, DetailTab::Activity | DetailTab::Community);
-    let (tab_bar_rect, body_clip) = gap2_strip_and_clip(flow_strip, clip, view, gap2);
+    let (mut tab_bar_rect, mut body_clip) = gap2_strip_and_clip(flow_strip, clip, view, gap2);
+    if model.active_tab == DetailTab::Activity && model.full_game.is_some() && flow_strip.top() < view.top()
+        && let Some(u) = super::gap14::reference(ui.ctx().content_rect(), ui.ctx().pixels_per_point(), s, gap2)
+    {
+        // The hero's natural strip keeps its original height. Only the docked band uses 110 design units.
+        tab_bar_rect.max.y = tab_bar_rect.top() + 110.0*u;
+        body_clip = clip.intersect(Rect::from_min_max(pos2(view.left(),tab_bar_rect.bottom()),view.max));
+    }
     if gap2 && tab_bar_rect.top() > flow_strip.top() {
         let band = Rect::from_min_max(pos2(view.left(), tab_bar_rect.top()), pos2(view.right(), tab_bar_rect.bottom()));
         ui.painter().rect_filled(band, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
@@ -1987,6 +1996,15 @@ fn draw_activity_tab(
         return (y - area.top(), None);
     }
 
+    // The gap14 activity states came from a real demo's detail tab, not the community news reader.
+    // Without a known full-game relationship, keep the prior activity layout unchanged.
+    let unit = super::gap14::reference(ui.ctx().content_rect(), ui.ctx().pixels_per_point(), s, gap2);
+    if let (Some((parent, name)), Some(u)) = (&model.full_game, unit) {
+        let (h, open) = super::gap14::full_game(bp, ui, area, clip, model.app_id, *parent, name, u);
+        y += h + 28.0*u;
+        if open { action = Some(GameDetailAction::OpenFullGameStore); }
+    }
+
     // Friends playing section.
     if !model.friends_playing.is_empty() {
         primitives::sp_section_header(
@@ -2043,6 +2061,14 @@ fn draw_activity_tab(
     }
 
     for (idx, item) in model.activities.iter().take(8).enumerate() {
+        if let Some(u) = unit.filter(|_| model.full_game.is_some()) {
+            let id = item.open_news_index.map(|_| Id::unique(("bp-steam-detail-activity-post",model.app_id,idx)));
+            let (h, open) = super::gap14::activity_entry(bp, ui, Rect::from_min_size(pos2(left,y),area.size()),
+                clip, &item.title, &item.subtitle, id, item.image.as_deref(), u);
+            if open && action.is_none() { action = item.open_news_index.map(GameDetailAction::OpenNewsPost); }
+            y += h;
+            continue;
+        }
         let sub = (!item.subtitle.is_empty()).then_some(item.subtitle.as_str());
         if let Some(news_idx) = item.open_news_index {
             if gap2 && let Some(url) = item.image.as_deref().filter(|url| !url.is_empty()) {
@@ -2732,6 +2758,29 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(result, Some(GameDetailAction::OpenStoreShot(5)));
+    }
+
+    #[test]
+    fn w195_gap14_demo_card_and_real_post_keep_separate_focus_and_actions() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.,1080.));
+        let area = Rect::from_min_size(pos2(54.,200.),vec2(1812.,1.));
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.full_game = Some((142,"Parent fixture".into()));
+        model.activities[0].open_news_index = Some(9);
+        for (id, action) in [
+            (Id::unique(("w195-full-game-store",model.app_id,142u32)),GameDetailAction::OpenFullGameStore),
+            (Id::unique(("bp-steam-detail-activity-post",model.app_id,0usize)),GameDetailAction::OpenNewsPost(9)),
+        ] {
+            let mut actual = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(view), ..Default::default() }, |ui| {
+                bp.focus.current=Some(id);bp.focus.begin(ui,None,true);
+                actual=draw_activity_tab(&mut bp,ui,area,Rect::NOTHING,&model,1.8,true).1;
+            });
+            out.textures_delta.clear();
+            assert_eq!(actual,Some(action));
+        }
     }
 
     #[test]
@@ -3522,6 +3571,7 @@ mod tests {
         GameDetailModel {
             app_id: 1145360,
             name: "Hades".into(),
+            full_game: None,
             is_soundtrack: false,
             favorite: false,
             active_tab,
@@ -3569,6 +3619,7 @@ mod tests {
         GameDetailModel {
             app_id: 1234560,
             name: "Hollow Knight Original Soundtrack".into(),
+            full_game: None,
             is_soundtrack: true,
             favorite: true,
             active_tab,

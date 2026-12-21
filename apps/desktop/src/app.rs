@@ -184,6 +184,15 @@ pub struct Prefs {
     /// Local Home choice; owned Play Next titles are not store recommendations.
     #[serde(default = "yes")]
     pub bp_home_store_recommendations: bool,
+    /// Local visual controls; older saves keep their existing hero and compatibility badges.
+    #[serde(default = "yes")]
+    pub bp_home_large_art: bool,
+    #[serde(default = "yes")]
+    pub bp_library_deck_badges: bool,
+    #[serde(default)]
+    pub bp_home_updates_only: bool,
+    #[serde(default)]
+    pub bp_library_copy_counts: bool,
     /// Open an account- and session-scoped screenshot manager at game exit.
     #[serde(default)]
     pub bp_manage_screenshots_after_game: bool,
@@ -355,6 +364,10 @@ impl Default for Prefs {
             bigpicture_scale: 1.0,
             bigpicture_library: 0,
             bp_home_store_recommendations: true,
+            bp_home_large_art: true,
+            bp_library_deck_badges: true,
+            bp_home_updates_only: false,
+            bp_library_copy_counts: false,
             bp_manage_screenshots_after_game: false,
             bigpicture_swap_ab: false,
             bigpicture_instant_menus: false,
@@ -5159,6 +5172,18 @@ mod tests {
         let prefs = Prefs { steam_profile_ui: true, ..Prefs::default() };
         let json = serde_json::to_string(&prefs).unwrap();
         assert!(serde_json::from_str::<Prefs>(&json).unwrap().steam_profile_ui);
+    }
+
+    #[test]
+    fn w195_gap7_presentation_preferences_preserve_old_saves() {
+        let mut prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(prefs.bp_home_large_art && prefs.bp_library_deck_badges);
+        assert!(!prefs.bp_home_updates_only && !prefs.bp_library_copy_counts);
+        prefs.bp_home_large_art = false; prefs.bp_library_deck_badges = false;
+        prefs.bp_home_updates_only = true; prefs.bp_library_copy_counts = true;
+        let back: Prefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert!(!back.bp_home_large_art && !back.bp_library_deck_badges);
+        assert!(back.bp_home_updates_only && back.bp_library_copy_counts);
     }
 
     #[test]

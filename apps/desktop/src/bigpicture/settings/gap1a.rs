@@ -1,7 +1,7 @@
 //! Reference-only settings disclosures. The content is projected from live host rows;
 //! opening a group changes no preference, family state, or streaming configuration.
 use super::{
-    FAMILY_READOUT, GAME_RECORDING, OVERLAY, REMOTE_READOUT, Row, act, action_row, bi,
+    DOWNLOADS, FAMILY_READOUT, GAME_RECORDING, OVERLAY, REMOTE_READOUT, Row, act, action_row, bi,
     layout_wrapped, paint, steam_theme_nav::RailEntry, w,
 };
 use egui::{Align2, Color32, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
@@ -53,10 +53,10 @@ impl Reference {
 
     pub fn heading(self, p: &Painter, rect: Rect, text: &str, section: usize, scroll: f32) -> f32 {
         let u = self.unit;
-        // In Family the heading belongs to the moving roster. The other three retain
+        // Family and Downloads move the heading with the body. Other pages retain
         // the heading band; scrolled cards and their hit targets are clipped below it.
         let y = rect.top() + 67.0 * u
-            - if section == FAMILY_READOUT {
+            - if matches!(section, FAMILY_READOUT | DOWNLOADS) {
                 scroll
             } else {
                 0.0
@@ -548,6 +548,7 @@ mod tests {
         };
         let start = capture(FAMILY_READOUT, 0.0);
         assert!((capture(FAMILY_READOUT, 25.0) - (start - 25.0)).abs() < 0.01);
+        assert!((capture(DOWNLOADS, 25.0) - (start - 25.0)).abs() < 0.01);
         for section in [GAME_RECORDING, OVERLAY, REMOTE_READOUT] {
             assert!((capture(section, 25.0) - start).abs() < 0.01);
         }

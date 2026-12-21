@@ -133,6 +133,7 @@ pub(crate) struct GameGearMenuState {
     pending_dir: Option<Dir>,
     pending_press: bool,
     root_return_focus: Option<Id>,
+    pub(super) gap6_legend: bool,
 }
 
 impl GameGearMenuState {
@@ -146,6 +147,7 @@ impl GameGearMenuState {
             pending_dir: None,
             pending_press: false,
             root_return_focus: None,
+            gap6_legend: false,
         }
     }
 
@@ -206,6 +208,8 @@ pub(crate) struct GearLocalCollectionRow {
 /// Read-only context model for the `⚙` Gear Context Menu.
 #[derive(Clone, Debug)]
 pub(crate) struct GameGearMenuModel {
+    /// Verified gap6 keyboard root only. Some(true) is a live, playable local copy.
+    pub gap6_keyboard_play: Option<bool>,
     pub app_id: AppId,
     pub title: String,
     pub is_soundtrack: bool,
@@ -229,6 +233,7 @@ pub(crate) struct GameGearMenuModel {
 /// Pure user intent emitted by [`draw_gear_menu`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum GameGearAction {
+    PlayReadyCopy(AppId),
     ToggleFavorite(AppId),
     ToggleLocalCollection { app_id: AppId, group_key: u64, member: bool },
     OpenLocalCollectionsManager(AppId),
@@ -284,7 +289,11 @@ pub(crate) fn build_gear_menu_rows(
 
     match view {
         GearMenuView::Root => {
-            let mut rows = vec![favorite];
+            let mut rows = Vec::new();
+            if model.gap6_keyboard_play == Some(true) && model.installed {
+                rows.push(gear_row("play_ready", t!("Play")));
+            }
+            rows.push(favorite);
             // Steam rows have a read-only overview. Local shelves remain editable.
             let can_edit_collections = model.can_manage_local_collections;
             if can_edit_collections || !model.steam_static_rows.is_empty() || !model.steam_read_only_collections.is_empty() {
@@ -618,7 +627,18 @@ pub(crate) fn draw_gear_menu(
     let view = state.view;
     let rows = build_gear_menu_rows(model, view);
     use super::modals::{FlatContextList, flat_context_shell, paint_flat_context_caption, paint_flat_context_gap};
-    let list = FlatContextList::new(bounds, s);
+    let mut list = FlatContextList::new(bounds, s);
+    let gap6_root = model.gap6_keyboard_play.is_some() && !model.is_soundtrack && view == GearMenuView::Root;
+    state.gap6_legend = gap6_root;
+    if gap6_root {
+        // The three F9 captures share one centered square panel, not three bitmap menus.
+        // Height remains derived from actual rows (including optional account actions).
+        let unit = screen.width() / 1920.0;
+        list.width = (532.0 * unit).min(bounds.width() - 2.0 * list.margin);
+        list.row_h = (91.5 * unit).max(paint::MIN_HIT_TARGET_PX);
+        list.gap = 4.0 * unit;
+        list.center_bias = 8.0 * unit;
+    }
     let header_title: &str = match view {
         GearMenuView::Root => {
             if model.title.trim().is_empty() {
@@ -733,7 +753,10 @@ pub(crate) fn draw_gear_menu(
 
         let p = body_ui.painter();
         let readonly_row = row.key == "steam_collection_readonly";
-        let bg = if hit.focused {
+        let primary = gap6_root && row.key == "play_ready";
+        let bg = if primary {
+            if hit.focused { Color32::from_rgb(89,191,64) } else { Color32::from_rgb(63,140,49) }
+        } else if hit.focused {
             if row.danger && !flat {
                 SpPalette::DESTRUCTIVE_RED
             } else {
@@ -748,7 +771,7 @@ pub(crate) fn draw_gear_menu(
             p.rect_filled(rect, CornerRadius::ZERO, bg);
         }
 
-        let ink = if hit.focused {
+        let ink = if primary { Color32::WHITE } else if hit.focused {
             if row.danger && !flat {
                 SpPalette::HIGH_EMPHASIS
             } else {
@@ -852,6 +875,10 @@ pub(crate) fn draw_gear_menu(
 
         if hit.activated {
             match row.key {
+                "play_ready" if model.gap6_keyboard_play == Some(true) && model.installed && !model.is_soundtrack => {
+                    emitted_action = Some(GameGearAction::PlayReadyCopy(model.app_id));
+                    close_menu = true;
+                }
                 "back" => {
                     pop_submenu = true;
                 }
@@ -4592,6 +4619,7 @@ mod tests {
 
     fn sample_game_gear_model(is_soundtrack: bool, installed: bool) -> GameGearMenuModel {
         GameGearMenuModel {
+            gap6_keyboard_play: None,
             app_id: if is_soundtrack { 9900 } else { 440 },
             title: if is_soundtrack {
                 "Portal 2 Soundtrack".to_owned()
@@ -4619,6 +4647,52 @@ mod tests {
             steam_static_rows: vec![],
             steam_read_only_collections: vec!["Valve Classics".to_owned()],
         }
+    }
+
+    #[test]
+    fn w195_gap6_play_is_first_only_on_the_verified_playable_game() {
+        for (soundtrack, installed, mode, expected) in [
+            (false,true,Some(true),true), (false,true,None,false),
+            (false,true,Some(false),false), (false,false,Some(true),false),
+            (true,true,Some(true),false),
+        ] {
+            let mut model = sample_game_gear_model(soundtrack, installed);
+            model.gap6_keyboard_play = mode;
+            let rows = build_gear_menu_rows(&model, GearMenuView::Root);
+            assert_eq!(rows[0].key == "play_ready", expected);
+            assert_eq!(rows.iter().filter(|r| r.key == "play_ready").count(), usize::from(expected));
+            if !soundtrack {
+                assert_eq!(rows.last().unwrap().key, "cancel");
+                assert_eq!(rows.iter().find(|r| r.key == "favorite").unwrap().checked, Some(false));
+            }
+            assert!(!build_gear_menu_rows(&model, GearMenuView::Manage).iter().any(|r| r.key == "play_ready"));
+        }
+    }
+
+    #[test]
+    fn w195_gap6_f9_root_focus_activation_and_cancel_keep_the_app_id() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx,true);
+        let mut model = sample_game_gear_model(false,true);
+        model.gap6_keyboard_play = Some(true);
+        let mut state = GameGearMenuState::new(model.app_id,0.0);
+        let screen = Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1004.0));
+        let play = gear_row_id(model.app_id,GearMenuView::Root,"play_ready",0);
+        for step in 0..3 {
+            if step == 2 { assert!(!state.handle_press(Press::A,1.2)); }
+            let mut action = (None,false);
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(1.0+step as f64*0.1),
+                ..Default::default()},|ui|{
+                action = draw_gear_menu(&mut state,ui,screen,1.8,1.0+step as f64*0.1,0.0,&model);
+                let hit = ui.ctx().read_response(play).expect("measured Play row").rect;
+                assert!((hit.width()-532.0).abs()<0.1 && (hit.height()-91.5).abs()<0.1);
+            });
+            out.textures_delta.clear();
+            assert_eq!(state.focus.current,Some(play));
+            if step < 2 { assert_eq!(action,(None,false)); }
+            else { assert_eq!(action,(Some(GameGearAction::PlayReadyCopy(model.app_id)),true)); }
+        }
+        assert!(state.handle_press(Press::B,2.0));
     }
 
     #[test]

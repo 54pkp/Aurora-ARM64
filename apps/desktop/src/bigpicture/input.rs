@@ -1415,6 +1415,24 @@ pub(super) fn take_footer_key(ctx: &egui::Context, target: Key) -> bool {
 
 #[cfg(test)]
 #[test]
+fn w195_gap6_auto_requires_a_real_f_edge_and_returns_to_pad() {
+    use super::BigPicture;
+    let mut bp = BigPicture::default();
+    assert!(!bp.gap6_keyboard_hints(ButtonHintMode::Auto));
+    bp.gap6_keyboard_edge();
+    assert!(bp.gap6_keyboard_hints(ButtonHintMode::Auto));
+    assert!(!bp.gap6_keyboard_hints(ButtonHintMode::Controller));
+    bp.queued.push(Press::A);
+    let _ = bp.drain_presses(Vec::new(),1.0);
+    assert!(!bp.gap6_keyboard_hints(ButtonHintMode::Auto));
+    // Ordinary keyboard navigation does not reactivate the reference mode.
+    let _ = bp.drain_presses(vec![Press::B],2.0);
+    assert!(!bp.gap6_keyboard_hints(ButtonHintMode::Auto));
+    assert!(bp.gap6_keyboard_hints(ButtonHintMode::Keyboard));
+}
+
+#[cfg(test)]
+#[test]
 fn w181_footer_bindings_are_contextual() {
     use super::{BigPicture, Page, Tab};
     assert_eq!(BigPicture::footer_bindings(&Page::Tab(Tab::Library)), &[(Key::F3, Press::X), (Key::F4, Press::Start)]);

@@ -172,6 +172,7 @@ fn paint_steam_viewport_bg(ui: &Ui, f: &Frame, top: f32) -> bool {
 
 fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: model::SteamId) -> f32 {
     use super::steam_ui::primitives::{sp_row_action, sp_row_info};
+    let reference = super::settings::gap7_unit(bp, ui.ctx(), f);
     let mut y = top;
     heading(ui, f, &mut y, t!("Hidden Games"));
     let rows = if !f.app.demo && owner != 0 && owner == f.app.state.steam_id {
@@ -199,14 +200,43 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
         y += h;
     }
     let mut restore = None;
-    for (i, (name, id)) in rows.unwrap_or_default().into_iter().enumerate() {
-        let focus_id = Id::unique(("bp-restore-hidden", owner, id));
-        if i == 0 { bp.preferred = Some(focus_id); }
-        if sp_row_action(ui, &mut bp.focus, focus_id, rect(y), clip, &name, None,
-            Some(super::settings::bi("Unhide", "取消隐藏")), false, f.s).activated {
-            restore = Some(id);
+    let rows = rows.unwrap_or_default();
+    if let Some(u) = reference.filter(|_| !rows.is_empty()) {
+        // Live account data only: never fill empty slots with captured titles, counts, or art.
+        let inset = 66.0*u;
+        let grid = super::settings::gap7::CardGrid::hidden(f.view.width()-2.0*inset, u);
+        let count = rows.len();
+        let action = super::settings::bi("Unhide", "取消隐藏");
+        let start_top = y + 33.0*u;
+        for (i, (name, id)) in rows.into_iter().enumerate() {
+            let focus_id = Id::unique(("bp-restore-hidden", owner, id));
+            if i == 0 { bp.preferred = Some(focus_id); }
+            let (dx, dy) = grid.at(i);
+            let art = Rect::from_min_size(pos2(f.view.left()+inset+dx, start_top+dy), vec2(grid.width, grid.art_h));
+            let card = Rect::from_min_size(art.min, vec2(grid.width, grid.art_h+67.0*u));
+            let hit = bp.focus.item(ui, focus_id, card, clip, Place::Page);
+            if hit.activated { restore = Some(id); }
+            if card.intersects(clip) {
+                let urls = [art::capsule(id), art::header(id)];
+                paint::art_tile(ui, &f.t, art, &[&urls[0], &urls[1]], &name, &hit, f.s, 1.0);
+                if hit.focused { bp.focus.ring_around_clipped(card, 3.0*u, clip); }
+                paint::line(ui.painter(),pos2(card.left(),art.bottom()+4.0*u), Align2::LEFT_TOP,
+                    &name, w::font_medium(24.0*u),Color32::WHITE,grid.width);
+                paint::line(ui.painter(),pos2(card.left(),art.bottom()+35.0*u), Align2::LEFT_TOP,
+                    action, w::font(20.0*u),Color32::from_rgb(184,188,191),grid.width);
+            }
         }
-        y += h;
+        y = start_top + count.div_ceil(grid.columns) as f32*grid.row_pitch;
+    } else {
+        for (i, (name, id)) in rows.into_iter().enumerate() {
+            let focus_id = Id::unique(("bp-restore-hidden", owner, id));
+            if i == 0 { bp.preferred = Some(focus_id); }
+            if sp_row_action(ui, &mut bp.focus, focus_id, rect(y), clip, &name, None,
+                Some(super::settings::bi("Unhide", "取消隐藏")), false, f.s).activated {
+                restore = Some(id);
+            }
+            y += h;
+        }
     }
     if let Some(id) = restore {
         if !f.app.demo && with_library(f.app, f.actions, |lib, cx| lib.restore_managed_hidden(cx, owner, id)) == Some(true) {
@@ -984,6 +1014,7 @@ fn home_row(
 fn build_home_model(
     bp: &BigPicture,
     f: &mut Frame,
+    updates_only: bool,
     installed: Option<&InstalledRows>,
     recent: &[(AppId, String, u64)],
     hidden: &std::collections::BTreeSet<AppId>,
@@ -1091,8 +1122,7 @@ fn build_home_model(
         let (posts, loading) =
             with_library(f.app, f.actions, |lib, _| lib.whats_new_posts(&ids)).unwrap_or_default();
         let now_ts = now_unix();
-        let cards = posts
-            .into_iter()
+        let cards = super::settings::gap7::visible_news(posts, updates_only, |(_, _, e)| e.kind.is_update())
             .take(12)
             .map(|(app_id, post_index, e)| {
                 let game = f.app.state.app_name(app_id).unwrap_or_default().to_string();
@@ -1307,7 +1337,8 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     if bp.is_steam_skin() {
         // Steam Home uses the Options menu, not the Aurora shelf's Y shortcut.
         bp.home_manage = None;
-        let model = build_home_model(bp, f, installed, &recent, &hidden);
+        let updates_only = f.app.prefs.bp_home_updates_only && super::settings::gap7_unit(bp, ui.ctx(), f).is_some();
+        let model = build_home_model(bp, f, updates_only, installed, &recent, &hidden);
         let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, &model);
         if let Some(act) = action {
             apply_home_action(bp, f, act);
@@ -2256,6 +2287,7 @@ pub(crate) fn build_library_model(
     use std::collections::{BTreeSet, HashMap};
 
     let owner = f.app.state.steam_id;
+    let draw_deck_badges = f.app.prefs.bp_library_deck_badges || super::settings::gap7_unit(bp, ui.ctx(), f).is_none();
     let (view_key, view) = load_library_view(bp, ui, owner);
     let steam_filter = view.steam_filter.clone();
     ui.ctx().data_mut(|d| d.insert_temp(view_key, view));
@@ -2503,7 +2535,7 @@ pub(crate) fn build_library_model(
                 running: f.app.state.playing == Some(e.app_id),
                 soundtrack,
                 last_played_unix: played.last,
-                deck_badge: if soundtrack {
+                deck_badge: if soundtrack || !draw_deck_badges {
                     super::steam_ui::library::CapsuleDeckBadge::None
                 } else {
                     steam_capsule_deck_badge(deck)
@@ -3592,6 +3624,8 @@ pub(crate) fn build_game_detail_model(
     let last_played = history.last_label();
 
     let owned_app = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id));
+    let full_game = owned_app.and_then(|app| super::steam_ui::gap14::demo_parent(&app.kind, id, app.parent))
+        .and_then(|p| f.app.state.app_name(p).filter(|s| !s.trim().is_empty()).map(|n| (p, n.to_owned())));
     let compat_badge = steam_detail_compat_badge(owned_app);
     let compat_summary = if soundtrack {
         t!("Soundtracks are downloaded in Steam. Aurora only browses their files.").to_string()
@@ -3768,6 +3802,7 @@ pub(crate) fn build_game_detail_model(
     GameDetailModel {
         app_id: id,
         name,
+        full_game,
         is_soundtrack: soundtrack,
         favorite,
         active_tab: bp.steam_detail_tab,
@@ -3930,6 +3965,12 @@ pub(crate) fn apply_game_detail_action(
                 bp.open(Page::GameManage(id), f.now);
             }
         }
+        GameDetailAction::OpenFullGameStore => {
+            if !f.app.demo && let Some(parent) = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id))
+                .and_then(|app| super::steam_ui::gap14::demo_parent(&app.kind, id, app.parent)) {
+                bp.open(Page::StoreApp(parent), f.now);
+            }
+        }
         GameDetailAction::OpenStorePage => {
             bp.open(Page::StoreApp(id), f.now);
         }
@@ -4075,6 +4116,7 @@ pub(crate) fn build_gear_menu_model(
         && !f.app.exiting && f.app.state.account != "demo" && model::account_id(f.app.state.steam_id) != 0
         && f.app.state.phase == client::state::Phase::LoggedIn;
     GameGearMenuModel {
+        gap6_keyboard_play: None,
         app_id: id,
         title,
         is_soundtrack,
@@ -4095,6 +4137,18 @@ pub(crate) fn build_gear_menu_model(
     }
 }
 
+/// A menu entry labelled Play must never fall through to Install, Update, Stop
+/// or Cancel. Resolve with the same live-copy policy used on the detail page.
+pub(crate) fn gap6_can_play(bp: &mut BigPicture, f: &mut Frame, id: AppId) -> bool {
+    if id == 0 || bp.in_game() || f.app.demo || f.app.exiting || f.app.state.playing.is_some()
+        || f.app.state.launching.is_some() || is_soundtrack_app(&f.app.state, &f.app.local, id) {
+        return false;
+    }
+    let Some(copy) = bp.installation(f.app, id).cloned() else { return false; };
+    with_library(f.app, f.actions, |lib,cx| lib.action_for_copy(cx,id,Some(&copy)))
+        .is_some_and(|action| reconcile_detail_download_action(action, &f.app.state, id) == MainAction::Play)
+}
+
 pub(crate) fn apply_gear_menu_action(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -4104,6 +4158,11 @@ pub(crate) fn apply_gear_menu_action(
     use super::steam_ui::game_menus::{GameGearAction, GamePropertiesTab};
 
     match action {
+        GameGearAction::PlayReadyCopy(id) => {
+            if gap6_can_play(bp, f, id) {
+                apply_game_detail_action(bp, ui, f, id, super::steam_ui::detail::GameDetailAction::PrimaryCta);
+            }
+        }
         GameGearAction::ToggleFavorite(id) => {
             let is_fav = with_library(f.app, f.actions, |lib, _| lib.is_favorite(id)).unwrap_or(false);
             toggle_favorite_with_feedback(bp, f, id, is_fav);
@@ -10094,7 +10153,16 @@ fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Op
     } else {
         ui.painter().rect_filled(area, paint::radius(14.0 * f.s), f.t.bg);
     }
-    let content_area = if page == "inventory" {
+    let family_shell = if page == "bp-family-management" {
+        let eligible = steam_skin && !bp.in_game() && !bp.pin_modal_open() && ui.is_enabled()
+            && super::steam_ui::chrome::verified_odin_chrome_session();
+        super::settings::gap8_shell_unit(bp, ui, f.view, f.s, eligible)
+            .and_then(|u| super::gap8::family_header(u, f.view.width(), f.view.height()))
+    } else { None };
+    let content_area = if let Some(h) = family_shell {
+        Rect::from_min_max(pos2((f.view.left() + h.inset).max(area.left()), f.view.top()),
+            pos2((f.view.right() - h.inset).min(area.right()), area.bottom()))
+    } else if page == "inventory" {
         let strip_h = embedded_inventory_controls(bp, ui, f, area, arg);
         Rect::from_min_max(
             pos2(area.left(), (area.top() + strip_h).min(area.bottom())),
@@ -10103,7 +10171,11 @@ fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Op
     } else {
         area
     };
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content_area).layout(egui::Layout::top_down(egui::Align::Min)));
+    let mut builder = egui::UiBuilder::new().max_rect(content_area).layout(egui::Layout::top_down(egui::Align::Min));
+    if let Some(h) = family_shell {
+        builder = builder.ui_stack_info(egui::UiStackInfo::default().with_tag_value(super::gap8::FAMILY_HEADER_TAG, h));
+    }
+    let mut child = ui.new_child(builder);
     child.set_clip_rect(content_area.intersect(ui.clip_rect()));
     let app = &mut *f.app;
     let env = extensions::Env { state: &app.state, local: &app.local, theme: &f.t, zoom: app.prefs.zoom, client: &app.client, actions: f.actions };
