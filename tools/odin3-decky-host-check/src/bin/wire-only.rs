@@ -15,6 +15,12 @@ mod inventory {
     }
 }
 include!(concat!(env!("OUT_DIR"), "/redaction_module.rs"));
+mod grants {
+    pub(crate) fn is_npu_plugin(name: &str) -> bool {
+        name.eq_ignore_ascii_case("Odin3 NPU Power")
+            || name.to_ascii_lowercase().contains("npu")
+    }
+}
 #[path = "../loader.rs"]
 mod loader;
 use loader::standard::{self, Access, Approval};
