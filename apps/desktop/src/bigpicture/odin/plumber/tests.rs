@@ -426,3 +426,131 @@ fn wave1a_hot_target_must_have_a_real_virtual_gamepad_endpoint() {
     s.targets = vec![PAD.into(), "/other/device".into()];
     assert!(!s.usable_targets());
 }
+
+#[test]
+fn w2a_x_before_guide_is_buffered_but_a_stale_press_is_not() {
+    let mut gate = Gate::default();
+    let t = Instant::now();
+    assert_eq!(gate.target_x_shadow(true, t), Step::Ignore);
+    assert_eq!(gate.target_x_shadow(false, t + Duration::from_millis(8)), Step::Ignore);
+    let guide = t + Duration::from_millis(45);
+    assert_eq!(gate.profile_event_with_target_x("ui_guide", 1.0, guide, Some(false)), Step::Acquire);
+    assert_eq!(gate.captured_keyboard(guide + Duration::from_millis(15)), Some(Key::Keyboard));
+    assert_eq!(gate.profile_event("ui_guide", 0.0, guide + Duration::from_millis(20)), Step::Ignore);
+    assert_eq!(gate.due(guide + Duration::from_millis(140)), Step::Ignore);
+
+    let mut stale = Gate::default();
+    assert_eq!(stale.target_x_shadow(true, t), Step::Ignore);
+    let late = t + Duration::from_millis(121);
+    assert_eq!(stale.profile_event_with_target_x("ui_guide", 1.0, late, Some(true)), Step::Acquire);
+    assert_eq!(stale.captured_keyboard(late + Duration::from_millis(5)), None);
+}
+
+#[test]
+fn w2a_simultaneous_guide_first_uses_snapshot_and_emits_only_after_ack() {
+    let mut gate = Gate::default();
+    let t = Instant::now();
+    // The Guide message wins the select; the X down event is not yet read.
+    assert_eq!(gate.profile_event_with_target_x("ui_guide", 1.0, t, Some(true)), Step::Acquire);
+    assert_eq!(gate.captured_keyboard(t + Duration::from_millis(10)), Some(Key::Keyboard));
+    assert_eq!(gate.target_x_shadow(true, t + Duration::from_millis(11)), Step::Ignore);
+    assert_eq!(gate.profile_event("ui_osk", 1.0, t + Duration::from_millis(12)), Step::Ignore);
+    assert_eq!(gate.captured_keyboard(t + Duration::from_millis(13)), None);
+}
+
+#[test]
+fn w2a_guide_then_rtt_x_from_the_virtual_queue_beats_the_plain_menu() {
+    let mut gate = Gate::default();
+    let t = Instant::now();
+    assert_eq!(gate.profile_event_with_target_x("ui_guide", 1.0, t, Some(false)), Step::Acquire);
+    // X landed on the virtual pad during the RTT; Lease polls it after ACK.
+    assert_eq!(gate.captured_keyboard(t + Duration::from_millis(22)), None);
+    assert_eq!(gate.target_x_shadow(true, t + Duration::from_millis(23)), Step::Key(Key::Keyboard));
+    assert_eq!(gate.profile_event("ui_action", 1.0, t + Duration::from_millis(24)), Step::Ignore);
+    assert_eq!(gate.profile_event("ui_guide", 0.0, t + Duration::from_millis(25)), Step::Ignore);
+    assert_eq!(gate.due(t + Duration::from_millis(160)), Step::Ignore);
+}
+
+#[test]
+fn w2a_guide_then_dbus_x_after_intercept_keeps_existing_route() {
+    let mut gate = Gate::default();
+    let t = Instant::now();
+    assert_eq!(gate.profile_event_with_target_x("ui_guide", 1.0, t, None), Step::Acquire);
+    assert_eq!(gate.captured_keyboard(t + Duration::from_millis(5)), None);
+    assert_eq!(gate.profile_event("ui_action", 1.0, t + Duration::from_millis(15)), Step::Key(Key::Keyboard));
+    assert_eq!(gate.target_x_shadow(true, t + Duration::from_millis(17)), Step::Ignore);
+    assert_eq!(gate.profile_event("ui_action", 1.0, t + Duration::from_millis(19)), Step::Ignore);
+}
+
+#[test]
+fn w2a_plain_guide_still_opens_at_the_existing_menu_deadline() {
+    use crate::bigpicture::quick_access::chord_bridge::GUIDE_CHORD_WINDOW;
+    let mut gate = Gate::default();
+    let t = Instant::now();
+    assert_eq!(gate.profile_event_with_target_x("ui_guide", 1.0, t, Some(false)), Step::Acquire);
+    assert_eq!(gate.captured_keyboard(t + Duration::from_millis(5)), None);
+    let release = t + Duration::from_millis(40);
+    assert_eq!(gate.profile_event("ui_guide", 0.0, release), Step::Ignore);
+    assert_eq!(gate.due(release + GUIDE_CHORD_WINDOW - Duration::from_millis(1)), Step::Ignore);
+    assert_eq!(gate.due(release + GUIDE_CHORD_WINDOW), Step::Key(Key::Guide));
+}
+
+#[test]
+fn w2a_plain_x_does_not_capture_or_arm_a_timer() {
+    let mut gate = Gate::default();
+    let t = Instant::now();
+    for down in [true, true, false] {
+        assert_eq!(gate.target_x_shadow(down, t), Step::Ignore);
+        assert!(!gate.is_captured());
+        assert_eq!(gate.held_mask(), 0);
+        assert_eq!(gate.deadline(), None);
+    }
+    assert_eq!(gate.profile_event("ui_action", 1.0, t), Step::Ignore);
+    assert_eq!(gate.captured_keyboard(t), None);
+}
+
+#[test]
+fn w2a_evdev_btn_y_and_repeats_are_not_an_x_edge() {
+    use crate::bigpicture::odin::target_evdev::{BTN_X, x_edge};
+    assert_eq!(BTN_X, 0x133);
+    assert_eq!(x_edge(1, 0x133, 1), Some(true));
+    assert_eq!(x_edge(1, 0x133, 0), Some(false));
+    assert_eq!(x_edge(1, 0x133, 2), None);
+    assert_eq!(x_edge(3, 0x133, 1), None);
+    let mut gate = Gate::default();
+    let t = Instant::now();
+    if let Some(down) = x_edge(1, 0x134, 1) {
+        gate.target_x_shadow(down, t);
+    }
+    assert_eq!(x_edge(1, 0x134, 1), None);
+    assert_eq!(x_edge(1, 0x134, 0), None);
+    assert_eq!(gate.profile_event_with_target_x("ui_guide", 1.0, t, Some(false)), Step::Acquire);
+    assert_eq!(gate.captured_keyboard(t + Duration::from_millis(5)), None);
+}
+
+#[test]
+fn w2a_reopened_shadow_does_not_replay_a_previous_generation() {
+    let mut gate = Gate::default();
+    let t = Instant::now();
+    assert_eq!(gate.target_x_shadow(true, t), Step::Ignore);
+    gate.invalidate();
+    gate.reset_target_x(true); // The replacement is already held on open.
+    let guide = t + Duration::from_millis(20);
+    assert_eq!(gate.profile_event_with_target_x("ui_guide", 1.0, guide, Some(true)), Step::Acquire);
+    assert_eq!(gate.captured_keyboard(guide + Duration::from_millis(5)), None);
+}
+
+#[test]
+fn w2a_shadow_x_inside_the_guide_release_window_beats_the_menu_once() {
+    use crate::bigpicture::quick_access::chord_bridge::GUIDE_CHORD_WINDOW;
+    let mut gate = Gate::default();
+    let t = Instant::now();
+    assert_eq!(gate.profile_event_with_target_x("ui_guide", 1.0, t, None), Step::Acquire);
+    assert_eq!(gate.captured_keyboard(t + Duration::from_millis(8)), None);
+    let release = t + Duration::from_millis(20);
+    assert_eq!(gate.profile_event("ui_guide", 0.0, release), Step::Ignore);
+    let x = release + Duration::from_millis(10);
+    assert_eq!(gate.target_x_shadow(true, x), Step::Key(Key::Keyboard));
+    assert_eq!(gate.profile_event("ui_osk", 1.0, x + Duration::from_millis(2)), Step::Ignore);
+    assert_eq!(gate.due(release + GUIDE_CHORD_WINDOW), Step::Ignore);
+}

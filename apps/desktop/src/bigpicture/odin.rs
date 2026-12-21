@@ -20,6 +20,7 @@ use crate::odin_sway::text_target::Owner;
 pub(crate) mod language_probe;
 mod pinyin_probe;
 mod plumber;
+mod target_evdev;
 
 const BRIDGE_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 /// Target pixels-per-point for the in-game Odin layer (1280×720 logical over

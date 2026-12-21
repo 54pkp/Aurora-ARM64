@@ -64,10 +64,30 @@ fn panel_hz(data: &Value) -> Option<String> {
 
 fn parse(data: &Value, virtual_output: bool) -> Option<View> {
     let single = powered_output(data, virtual_output)?;
-    let r: Record = serde_json::from_value(single.get("aurora_before_menu")?.clone()).ok()?;
+    let evidence = single.get("aurora_before_menu")?;
+    let r: Record = serde_json::from_value(evidence.clone()).ok()?;
     if r.version != 1 || r.frames > 120 || r.direct > r.frames || r.hardware > r.frames || r.zero_copy > r.direct.min(r.hardware)
     {
         return None;
+    }
+    // A tagged Xwayland report must satisfy the strict join; do not fall
+    // back to the legacy counters if that independent proof is absent or bad.
+    if let Some(per_frame) = evidence.get("xwayland_per_frame") {
+        if virtual_output {
+            return None;
+        }
+        let confirmed = r.hardware == r.frames
+            && r.direct == r.frames
+            && r.zero_copy == r.frames
+            && mode_refresh_mhz(single).is_some_and(|mhz| {
+                super::ab_report::xwayland_report_frames(&per_frame.to_string(), mhz)
+                    == Some(u64::from(r.frames))
+            });
+        return Some(if confirmed {
+            View::Output { frames: r.frames, confirmed: r.frames }
+        } else {
+            View::Incomplete
+        });
     }
     Some(if virtual_output {
         if r.hardware > 0 || r.zero_copy > 0 {
@@ -355,6 +375,20 @@ mod tests {
         assert_eq!(parse(&d, false), None);
         d[0]["aurora_before_menu"]["hardware"] = json!(1);
         assert_eq!(parse(&d, true), None);
+    }
+
+    #[test]
+    fn tagged_xwayland_refuses_to_fall_back_to_zero_copy_counters() {
+        let mut data = json!([{"name":"DSI-1","active":true,"power":true,
+            "current_mode":{"refresh":120000},"aurora_before_menu":{
+            "version":1,"frames":6,"hardware":6,"direct":6,"zero_copy":6,
+            "xwayland_per_frame":{"schema":1,"alignment":{"state":"aligned","matched":6}}
+        }}]);
+        assert_eq!(parse(&data, false), Some(View::Incomplete));
+        data[0]["aurora_before_menu"]["xwayland_per_frame"] = Value::Null;
+        assert_eq!(parse(&data, false), Some(View::Incomplete));
+        data[0]["aurora_before_menu"].as_object_mut().unwrap().remove("xwayland_per_frame");
+        assert_eq!(parse(&data, false), Some(View::Output { frames: 6, confirmed: 6 }));
     }
 
     #[test]

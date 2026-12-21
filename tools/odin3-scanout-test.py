@@ -17,6 +17,7 @@ import re
 import runpy
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -2753,6 +2754,284 @@ def check_panel(args):
         )
 
 
+# A separate, read-only validation lane. The old trial can start a compositor;
+# this mode must never call those paths or open the primary DRM device node.
+XWL_STATE = Path("/sys/kernel/debug/dri/1/state")
+XWL_CONNECTOR = "DSI-1"
+XWL_POLL_NS = 4_000_000
+XWL_GAP_NS = 8_000_000
+XWL_LIMIT = 1024 * 1024
+XWL_ODIN_FLIP = re.compile(
+    rb"\bOdin flip (\d{1,10}) (\d{1,19}) (\d{1,10}) (\d{1,10}) (\d{1,10}) (\d{1,10})\s*$"
+)
+
+
+def xwl_uint(value, bits=32, *, zero=False):
+    return type(value) is int and (0 if zero else 1) <= value < (1 << bits)
+
+
+def xwl_window(xid, hz):
+    def query(kind):
+        data = subprocess.run(
+            ["swaymsg", "-r", "-t", kind], stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=2, check=True,
+        ).stdout
+        require(len(data) <= 4 * XWL_LIMIT, "oversized Sway IPC reply")
+        return json.loads(data)
+
+    tree = query("get_tree")
+    outputs = [o for o in query("get_outputs") if o.get("name") == XWL_CONNECTOR]
+    require(len(outputs) == 1 and outputs[0].get("active") is True
+            and outputs[0].get("power") is True, "DSI-1 is not uniquely active")
+    refresh = (outputs[0].get("current_mode") or {}).get("refresh")
+    require(xwl_uint(refresh) and abs(refresh - hz * 1000) <= 500,
+            "DSI-1 refresh does not match --hz")
+    matches = []
+    stack = [(tree, None)]
+    while stack:
+        node, on_output = stack.pop()
+        if node.get("type") == "output":
+            on_output = node.get("name")
+        if node.get("window") == xid:
+            matches.append((node, on_output))
+        for group in ("nodes", "floating_nodes"):
+            stack.extend((child, on_output) for child in node.get(group, ()))
+    require(len(matches) == 1, "XID is not unique in the Sway tree")
+    node, output = matches[0]
+    require(output == XWL_CONNECTOR and node.get("shell") == "xwayland"
+            and node.get("visible") is True and node.get("focused") is True
+            and type(node.get("fullscreen_mode")) is int and node["fullscreen_mode"] == 1
+            and xwl_uint(node.get("id"), 63) and xwl_uint(node.get("pid")),
+            "XID is not the focused fullscreen Xwayland window on DSI-1")
+    return {"xid": xid, "container": node["id"], "pid": node["pid"],
+            "output": output, "refresh_mhz": refresh}
+
+
+def xwl_plane_state(data):
+    """Read the atomic DRM debugfs state without acquiring a DRM client FD."""
+    blocks = []
+    current = None
+    for line in data.splitlines():
+        m = re.fullmatch(r"([a-z_]+)\[(\d{1,10})\]: (.+)", line)
+        if m:
+            kind, number, name = m.groups()
+            current = {}
+            blocks.append((kind, int(number), name, current))
+        elif current is not None and line.startswith(("\t", " ")):
+            key, sep, val = line.strip().partition("=")
+            if sep and key in ("crtc", "fb", "active", "enable"):
+                require(key not in current, "ambiguous atomic DRM state")
+                current[key] = val
+        elif line and not line[0].isspace():
+            # Driver-private sections need not use the core object format.
+            current = None
+    connectors = [p for kind, _, name, p in blocks
+                  if kind == "connector" and name == XWL_CONNECTOR]
+    require(len(connectors) == 1, "DSI-1 connector absent from atomic DRM state")
+    crtcs = [(i, p) for kind, i, name, p in blocks
+             if kind == "crtc" and name == connectors[0].get("crtc")]
+    require(len(crtcs) == 1 and xwl_uint(crtcs[0][0])
+            and crtcs[0][1].get("active") == "1" and crtcs[0][1].get("enable") == "1",
+            "DSI-1 CRTC is not active in atomic DRM state")
+    plane_ids = set()
+    active = []
+    for kind, ident, _, p in blocks:
+        if kind != "plane":
+            continue
+        fb_id = p.get("fb", "")
+        require(xwl_uint(ident) and ident not in plane_ids and "crtc" in p
+                and re.fullmatch(r"\d{1,10}", fb_id), "incomplete or duplicate KMS plane")
+        plane_ids.add(ident)
+        fb_id = int(fb_id)
+        if p["crtc"] == connectors[0]["crtc"]:
+            require(xwl_uint(fb_id), "plane attached without a valid framebuffer")
+            active.append((ident, fb_id))
+    # Debugfs has no portable plane-type field; the independent CRTC primary
+    # completion trace must identify this same sole plane before it is verified.
+    plane, fb = active[0] if len(active) == 1 else (None, None)
+    return {"crtc": crtcs[0][0], "plane_count": len(active),
+            "primary_plane_id": plane, "primary_fb_id": fb}
+
+
+def xwl_open_readonly(path):
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), "capture input is not a regular file")
+        return os.fdopen(fd, "rb", buffering=0)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def xwl_read(stream, limit):
+    chunks = []
+    while limit:
+        data = stream.read(limit)
+        if not data:
+            break
+        chunks.append(data)
+        limit -= len(data)
+    return b"".join(chunks)
+
+
+def xwl_appended(stream, start):
+    end = os.fstat(stream.fileno()).st_size
+    require(start <= end <= start + XWL_LIMIT, "trace truncated or too large")
+    stream.seek(max(0, start - 1))
+    data = xwl_read(stream, end - max(0, start - 1))
+    require(len(data) == end - max(0, start - 1), "trace changed while reading")
+    if start:
+        if data[:1] != b"\n":
+            data = data.partition(b"\n")[2]
+        else:
+            data = data[1:]
+    # Only complete emitted records count. Losing a required edge record
+    # leaves the join unconfirmed; never interpret a partial line as a frame.
+    return data.split(b"\n")[:-1]
+
+
+def xwl_capture(args, evidence):
+    evidence["target_before"] = xwl_window(args.xwayland_xid, args.hz)
+    with xwl_open_readonly(args.xwayland_feedback) as client, \
+            xwl_open_readonly(args.xwayland_flip_log) as kms, \
+            xwl_open_readonly(XWL_STATE) as state:
+        offsets = [os.fstat(s.fileno()).st_size for s in (client, kms)]
+        deadline = time.monotonic_ns()
+        for _ in range(args.xwayland_samples):
+            left = deadline - time.monotonic_ns()
+            if left > 0:
+                time.sleep(left / 1_000_000_000)
+            before = time.monotonic_ns()
+            state.seek(0)
+            raw = xwl_read(state, XWL_LIMIT + 1)
+            after = time.monotonic_ns()
+            require(len(raw) <= XWL_LIMIT, "oversized atomic DRM snapshot")
+            evidence["snapshots"].append({
+                "begin_ns": before, "end_ns": after, **xwl_plane_state(raw.decode()),
+            })
+            deadline += XWL_POLL_NS
+
+        # Receive buffered completions without adding them to the measured window.
+        time.sleep(2 / args.hz)
+        low = evidence["snapshots"][0]["end_ns"]
+        high = evidence["snapshots"][-1]["begin_ns"]
+        panel_crtc = evidence["snapshots"][0]["crtc"]
+        for line in xwl_appended(client, offsets[0]):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            require(isinstance(row, dict) and xwl_uint(row.get("xid"))
+                    and row["xid"] == args.xwayland_xid
+                    and row.get("output") == XWL_CONNECTOR
+                    and row.get("clock") == "CLOCK_MONOTONIC",
+                    "feedback source is not the specified XID / DSI-1 / CLOCK_MONOTONIC")
+            if row.get("state") == "discarded":
+                evidence["discarded"] += 1
+                continue
+            require(row.get("state") == "presented"
+                    and xwl_uint(row.get("seq"), 63, zero=True)
+                    and xwl_uint(row.get("present_ns"), 63)
+                    and xwl_uint(row.get("flags"), zero=True), "invalid wp_presentation row")
+            stamp = row["present_ns"]
+            if low < stamp < high:
+                evidence["feedback"].append({
+                    k: row[k] for k in ("xid", "output", "clock", "seq", "present_ns", "flags")
+                })
+        for line in xwl_appended(kms, offsets[1]):
+            match = XWL_ODIN_FLIP.search(line)
+            if match:
+                seq, stamp, crtc, plane, fb, _ = map(int, match.groups())
+                if crtc == panel_crtc and low < stamp < high:
+                    evidence["vblanks"].append({
+                        "seq": seq, "vblank_ns": stamp, "crtc": crtc,
+                        "plane_id": plane, "fb_id": fb,
+                    })
+    evidence["target_after"] = xwl_window(args.xwayland_xid, args.hz)
+
+
+def xwl_alignment(e):
+    def verdict(state, expected=0, matched=0):
+        return {"state": state, "matched": matched, "expected": expected,
+                "alignment_rate": matched / expected if expected else None}
+
+    a, b = e["target_before"], e["target_after"]
+    if e["capture_error"] is not None:
+        return verdict("unavailable")
+    if not a or a != b:
+        return verdict("window-changed")
+    rows, frames, flips = e["snapshots"], e["feedback"], e["vblanks"]
+    if (not 3 <= len(rows) <= 120
+            or any(s["end_ns"] < s["begin_ns"] or s["end_ns"] - s["begin_ns"] >= XWL_GAP_NS
+                   for s in rows)
+            or any(not prev["end_ns"] < cur["begin_ns"]
+                   or cur["end_ns"] - prev["begin_ns"] >= XWL_GAP_NS
+                   for prev, cur in zip(rows, rows[1:]))):
+        return verdict("undersampled")
+    if (any(s["plane_count"] != 1 or not xwl_uint(s["primary_plane_id"])
+            or not xwl_uint(s["primary_fb_id"]) for s in rows)
+            or len({(s["crtc"], s["primary_plane_id"]) for s in rows}) != 1):
+        return verdict("not-single-primary-plane")
+    changes = [(prev, cur) for prev, cur in zip(rows, rows[1:])
+               if prev["primary_fb_id"] != cur["primary_fb_id"]]
+    expected = max(len(frames), len(flips), len(changes))
+    if not changes:
+        return verdict("no-fb-flips", expected)
+    if len(frames) < 3 or len(flips) < 3:
+        return verdict("missing-timed-feedback-or-vblank", expected)
+    if e["discarded"] or any(f["flags"] & 15 != 15 for f in frames):
+        return verdict("feedback-not-hardware-zero-copy", expected)
+    mhz = a["refresh_mhz"]
+    # DRM microsecond timestamps are authoritative only when the feedback and
+    # the actual monotonic snapshot window also agree. No clock-offset fitting.
+    if any(not xwl_uint(f["seq"], zero=True) or f["vblank_ns"] % 1000 != 0
+           or f["crtc"] != rows[0]["crtc"] or f["plane_id"] != rows[0]["primary_plane_id"]
+           or not xwl_uint(f["fb_id"]) for f in flips) or any(
+               (cur["seq"] - prev["seq"]) & 0xffffffff != 1
+               or not 800_000_000_000 <= (cur["vblank_ns"] - prev["vblank_ns"]) * mhz
+               <= 1_200_000_000_000 for prev, cur in zip(flips, flips[1:])):
+        return verdict("vblank-timebase-or-cadence", expected)
+    if any(cur["present_ns"] <= prev["present_ns"] or cur["seq"] != prev["seq"] + 1
+           for prev, cur in zip(frames, frames[1:])):
+        return verdict("feedback-timebase-or-sequence", expected)
+    client = {(f["seq"] & 0xffffffff, f["present_ns"]) for f in frames}
+    counts = Counter()
+    for prev, cur in changes:
+        candidates = [v for v in flips if prev["begin_ns"] <= v["vblank_ns"] <= cur["end_ns"]]
+        if len(candidates) == 1:
+            v = candidates[0]
+            key = (v["seq"], v["vblank_ns"])
+            if v["fb_id"] == cur["primary_fb_id"] and key in client:
+                counts[key] += 1
+    matched = sum(count == 1 for count in counts.values())
+    verified = matched == len(changes) == len(frames) == len(flips) and matched >= 3
+    return verdict("aligned" if verified else "unconfirmed", expected, matched)
+
+
+def xwayland_per_frame(args):
+    evidence = {"schema": 1, "target_before": None, "target_after": None,
+                "capture_error": None, "discarded": 0, "snapshots": [], "feedback": [], "vblanks": []}
+    try:
+        require(sys.platform.startswith("linux") and os.geteuid() != 0,
+                "read-only Xwayland capture requires a non-root Linux Sway session")
+        xwl_capture(args, evidence)
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, AttributeError, TypeError) as err:
+        evidence["capture_error"] = str(err)
+    evidence["alignment"] = xwl_alignment(evidence)
+    frames = evidence["feedback"]
+    hz = args.hz if evidence["target_before"] else None
+    print(json.dumps({
+        "name": args.compositor, "lab": args.lab, "scope": "panel",
+        "report": {"hz": hz, "measured": {
+            "submitted": len(frames) + evidence["discarded"], "presented": len(frames),
+            "zero_copy": sum(bool(f["flags"] & ZERO_COPY) for f in frames),
+            "discarded": evidence["discarded"],
+        }},
+        "scanout": {"scope": "panel", "physical": {}}, "xwayland_per_frame": evidence,
+    }))
+    return 0
+
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
@@ -2849,10 +3128,36 @@ def main():
         action="store_true",
         help="match DRM completions, only for the private Sway panel lab",
     )
+    p.add_argument("--xwayland-xid", type=lambda value: int(value, 0),
+                   help="target fullscreen Xwayland XID (decimal or 0x...)")
+    p.add_argument("--xwayland-feedback", type=Path,
+                   help="already-running, per-XID wp_presentation NDJSON producer log")
+    p.add_argument("--xwayland-flip-log", type=Path,
+                   help="already-running Sway DRM Odin flip trace, read only")
+    p.add_argument("--xwayland-samples", type=int,
+                   help="number of 4 ms read-only atomic-state samples (3..120, default 120)")
     group = p.add_mutually_exclusive_group(required=True)
     for name in ("rehearse", "panel", "client", "headless"):
         group.add_argument("--" + name, action="store_true")
+    group.add_argument("--xwayland-per-frame", action="store_true",
+                       help="observe the existing Sway/DSI-1 session; never start a trial")
     args = p.parse_args()
+    xwl_inputs = (args.xwayland_xid, args.xwayland_feedback,
+                  args.xwayland_flip_log, args.xwayland_samples)
+    if args.xwayland_per_frame:
+        if (args.compositor not in ("sway", "sway-vk")
+                or not xwl_uint(args.xwayland_xid)
+                or args.xwayland_feedback is None or args.xwayland_flip_log is None
+                or args.xwayland_samples is not None and not 3 <= args.xwayland_samples <= 120):
+            p.error("Xwayland capture needs Sway, XID, both live trace files and 3..120 samples")
+        keep = {"root", "compositor", "lab", "hz", "xwayland_per_frame", "xwayland_xid",
+                "xwayland_feedback", "xwayland_flip_log", "xwayland_samples"}
+        if any(v for k, v in vars(args).items() if k not in keep):
+            p.error("--xwayland-per-frame is incompatible with legacy trial options")
+        args.xwayland_samples = 120 if args.xwayland_samples is None else args.xwayland_samples
+        return xwayland_per_frame(args)
+    if any(v is not None for v in xwl_inputs):
+        p.error("Xwayland capture arguments require --xwayland-per-frame")
     require(os.geteuid() != 0, "run unprivileged")
     require(
         not args.flips

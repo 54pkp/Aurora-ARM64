@@ -1608,15 +1608,38 @@ fn ingest_scanout_trial(
     let pacing = report.get("pacing").and_then(json::Json::as_object);
     let phase_stats = summarize_phases(phases, pacing);
 
-    let full_verified = physical
-        .and_then(|p| p.get("full"))
-        .and_then(json::Json::as_object)
-        .is_some_and(|ev| {
-            physical_evidence_verified(
-                ev,
-                phases.and_then(|ps| ps.get("full")).and_then(json::Json::as_object),
-            )
-        });
+    let xwayland = obj.get("xwayland_per_frame").map(|ev| {
+        verify_xwayland_frames(ev).and_then(|proof| {
+            let hz = if proof.refresh_mhz < 100_000 { 60 } else { 120 };
+            if matches!(compositor.as_str(), "sway" | "sway-vk")
+                && scope == Scope::Panel
+                && proof.frames == presented
+                && submitted == presented
+                && zero_copy == presented
+                && discarded == 0
+                && timed_out == 0
+                && output_hz == Some(hz)
+                && fps == Some(hz)
+                && phases.is_none()
+            {
+                Ok(proof)
+            } else {
+                Err("report-scope-or-totals")
+            }
+        })
+    });
+    let full_verified = match &xwayland {
+        Some(proof) => proof.is_ok(),
+        None => physical
+            .and_then(|p| p.get("full"))
+            .and_then(json::Json::as_object)
+            .is_some_and(|ev| {
+                physical_evidence_verified(
+                    ev,
+                    phases.and_then(|ps| ps.get("full")).and_then(json::Json::as_object),
+                )
+            }),
+    };
     let resumed_verified = physical
         .and_then(|p| p.get("resumed"))
         .and_then(json::Json::as_object)
@@ -1659,6 +1682,9 @@ fn ingest_scanout_trial(
     };
 
     let mut row_warnings = Vec::new();
+    if let Some(Err(reason)) = xwayland {
+        row_warnings.push(format!("Xwayland per-frame scanout not verified: {reason}"));
+    }
     let (cpu_pct, pss_mib) = extract_scanout_resources(obj, &mut row_warnings);
     if scope == Scope::Virtual && zero_copy > 0 {
         row_warnings.push(
@@ -3315,6 +3341,202 @@ fn physical_evidence_verified(
         && flip_trace_covers_phase(trace, presented, samples.len() as u64)
 }
 
+type XwaylandObject = BTreeMap<String, json::Json>;
+
+#[derive(Debug, PartialEq, Eq)]
+struct XwaylandTarget {
+    xid: u32,
+    pid: u32,
+    container: u64,
+    refresh_mhz: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct XwaylandFrameProof {
+    frames: u64,
+    refresh_mhz: u32,
+}
+
+fn xwl_u64(obj: &XwaylandObject, key: &str) -> Option<u64> {
+    obj.get(key)?.as_u64()
+}
+
+fn xwl_id(obj: &XwaylandObject, key: &str) -> Option<u32> {
+    opt_u32(obj.get(key)).filter(|&v| v != 0)
+}
+
+fn xwl_target(obj: &XwaylandObject, key: &str) -> Option<XwaylandTarget> {
+    let obj = obj.get(key)?.as_object()?;
+    if obj.get("output")?.as_str()? != "DSI-1" {
+        return None;
+    }
+    Some(XwaylandTarget {
+        xid: xwl_id(obj, "xid")?,
+        pid: xwl_id(obj, "pid")?,
+        container: xwl_u64(obj, "container").filter(|&v| v != 0)?,
+        refresh_mhz: xwl_id(obj, "refresh_mhz")
+            .filter(|m| (59_500..=60_500).contains(m) || (119_500..=120_500).contains(m))?,
+    })
+}
+
+struct XwaylandPlane {
+    begin: u64,
+    end: u64,
+    crtc: u32,
+    plane: u32,
+    fb: u32,
+}
+
+struct XwaylandVblank {
+    seq: u32,
+    at: u64,
+    fb: u32,
+}
+
+fn xwl_array<'a>(obj: &'a XwaylandObject, key: &str) -> Option<&'a [json::Json]> {
+    obj.get(key)?.as_array()
+}
+
+/// Recompute the complete three-way join. The Python "alignment" object is
+/// diagnostic only and neither that summary nor ZERO_COPY can certify a run.
+fn verify_xwayland_frames(value: &json::Json) -> Result<XwaylandFrameProof, &'static str> {
+    const GAP: u64 = 8_000_000;
+    let ev = value.as_object().ok_or("invalid-schema")?;
+    if xwl_u64(ev, "schema") != Some(1) {
+        return Err("invalid-schema");
+    }
+    if !matches!(ev.get("capture_error"), Some(json::Json::Null)) {
+        return Err("unavailable");
+    }
+    let target = xwl_target(ev, "target_before").ok_or("window-changed")?;
+    if xwl_target(ev, "target_after").as_ref() != Some(&target) {
+        return Err("window-changed");
+    }
+
+    let samples = xwl_array(ev, "snapshots").ok_or("invalid-snapshots")?;
+    if !(3..=120).contains(&samples.len()) {
+        return Err("undersampled");
+    }
+    let mut rows = Vec::with_capacity(samples.len());
+    for sample in samples {
+        let r = sample.as_object().ok_or("invalid-snapshots")?;
+        let begin = xwl_u64(r, "begin_ns").filter(|&v| v != 0).ok_or("invalid-snapshots")?;
+        let end = xwl_u64(r, "end_ns").ok_or("invalid-snapshots")?;
+        if !(begin..begin.saturating_add(GAP)).contains(&end) {
+            return Err("undersampled");
+        }
+        if xwl_u64(r, "plane_count") != Some(1) {
+            return Err("not-single-primary-plane");
+        }
+        rows.push(XwaylandPlane {
+            begin,
+            end,
+            crtc: xwl_id(r, "crtc").ok_or("not-single-primary-plane")?,
+            plane: xwl_id(r, "primary_plane_id").ok_or("not-single-primary-plane")?,
+            fb: xwl_id(r, "primary_fb_id").ok_or("not-single-primary-plane")?,
+        });
+    }
+    if rows.windows(2).any(|p| p[1].begin <= p[0].end || p[1].end - p[0].begin >= GAP) {
+        return Err("undersampled");
+    }
+    let first = &rows[0];
+    if rows.iter().any(|p| (p.crtc, p.plane) != (first.crtc, first.plane)) {
+        return Err("not-single-primary-plane");
+    }
+    let changes: Vec<_> = rows.windows(2).filter(|p| p[0].fb != p[1].fb).collect();
+    if changes.is_empty() {
+        return Err("no-fb-flips");
+    }
+    let window = |at: u64| first.end < at && at < rows[rows.len() - 1].begin;
+
+    let frames = xwl_array(ev, "feedback").ok_or("invalid-feedback")?;
+    let completions = xwl_array(ev, "vblanks").ok_or("invalid-vblank")?;
+    if frames.len() < 3 || completions.len() < 3 {
+        return Err("missing-timed-feedback-or-vblank");
+    }
+    if frames.len() > 120 || completions.len() > 120 {
+        return Err("invalid-frame-count");
+    }
+    if xwl_u64(ev, "discarded") != Some(0) {
+        return Err("feedback-not-hardware-zero-copy");
+    }
+    let mut client_keys = BTreeSet::new();
+    let mut last: Option<(u64, u64)> = None;
+    for frame in frames {
+        let f = frame.as_object().ok_or("invalid-feedback")?;
+        let seq = xwl_u64(f, "seq").ok_or("invalid-feedback")?;
+        let at = xwl_u64(f, "present_ns").filter(|&v| window(v)).ok_or("invalid-feedback")?;
+        let flags = opt_u32(f.get("flags")).ok_or("invalid-feedback")?;
+        if xwl_id(f, "xid") != Some(target.xid)
+            || f.get("output").and_then(json::Json::as_str) != Some("DSI-1")
+            || f.get("clock").and_then(json::Json::as_str) != Some("CLOCK_MONOTONIC")
+        {
+            return Err("feedback-surface-or-clock");
+        }
+        if flags & 15 != 15 {
+            return Err("feedback-not-hardware-zero-copy");
+        }
+        if last.is_some_and(|(prev_seq, prev_at)| seq != prev_seq + 1 || at <= prev_at) {
+            return Err("feedback-timebase-or-sequence");
+        }
+        client_keys.insert((seq as u32, at));
+        last = Some((seq, at));
+    }
+
+    let mut flips: Vec<XwaylandVblank> = Vec::with_capacity(completions.len());
+    let mhz = u64::from(target.refresh_mhz);
+    for completion in completions {
+        let v = completion.as_object().ok_or("invalid-vblank")?;
+        let seq = opt_u32(v.get("seq")).ok_or("invalid-vblank")?;
+        let at = xwl_u64(v, "vblank_ns")
+            .filter(|&v| window(v) && v % 1000 == 0)
+            .ok_or("vblank-timebase-or-cadence")?;
+        let fb = xwl_id(v, "fb_id").ok_or("invalid-vblank")?;
+        if xwl_id(v, "crtc") != Some(first.crtc) || xwl_id(v, "plane_id") != Some(first.plane)
+            || flips.last().is_some_and(|p| {
+                p.seq.wrapping_add(1) != seq
+                    || !at.checked_sub(p.at).is_some_and(|delta| {
+                        (800_000_000_000..=1_200_000_000_000)
+                            .contains(&delta.saturating_mul(mhz))
+                    })
+            })
+        {
+            return Err("vblank-timebase-or-cadence");
+        }
+        flips.push(XwaylandVblank { seq, at, fb });
+    }
+
+    let mut matched = BTreeSet::new();
+    for pair in changes.iter() {
+        let mut possible = flips.iter().filter(|v| pair[0].begin <= v.at && v.at <= pair[1].end);
+        let candidate = possible.next().ok_or("unconfirmed")?;
+        let key = (candidate.seq, candidate.at);
+        // A competing (including non-client) vblank makes this edge ambiguous.
+        if possible.next().is_some()
+            || candidate.fb != pair[1].fb
+            || !client_keys.contains(&key)
+            || !matched.insert(key)
+        {
+            return Err("unconfirmed");
+        }
+    }
+    if matched.len() != flips.len() || matched.len() != client_keys.len() {
+        return Err("unconfirmed");
+    }
+    Ok(XwaylandFrameProof {
+        frames: matched.len() as u64,
+        refresh_mhz: target.refresh_mhz,
+    })
+}
+
+/// Used by the read-only feedback view when a tagged per-frame payload is
+/// present. Older compositor counters alone are not a per-frame proof.
+pub(super) fn xwayland_report_frames(raw: &str, refresh_mhz: u32) -> Option<u64> {
+    let proof = verify_xwayland_frames(&json::parse(raw).ok()?).ok()?;
+    (proof.refresh_mhz == refresh_mhz).then_some(proof.frames)
+}
+
+
 fn parse_scope(raw: Option<&str>) -> Result<Scope, ReportError> {
     match raw {
         Some("panel") => Ok(Scope::Panel),
@@ -4483,6 +4705,104 @@ fn format_flip_alignment_json(summary: &FlipAlignmentSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn xwayland_trial_fixture() -> json::Json {
+        let target = json::parse(
+            r#"{"xid":42,"container":98,"pid":730,"output":"DSI-1","refresh_mhz":120000}"#,
+        ).unwrap();
+        let snapshots = (0..=9).map(|i| {
+            let start = 100_000_000 + i * 4_000_000;
+            let fb = [40, 40, 41, 41, 42, 42, 43, 43, 43, 43][i as usize];
+            format!(r#"{{"begin_ns":{start},"end_ns":{},"crtc":118,"plane_count":1,"primary_plane_id":47,"primary_fb_id":{fb}}}"#, start + 200_000)
+        }).collect::<Vec<_>>().join(",");
+        // Use a 32-bit KMS wrap without resetting the 64-bit Wayland sequence.
+        let mut frames = Vec::new();
+        let mut vblanks = Vec::new();
+        for (i, at) in [105_000_000, 113_333_000, 121_666_000].into_iter().enumerate() {
+            let seq = u64::from(u32::MAX) - 1 + i as u64;
+            let kseq = seq as u32;
+            let fb = 41 + i;
+            frames.push(format!(r#"{{"xid":42,"output":"DSI-1","clock":"CLOCK_MONOTONIC","seq":{seq},"present_ns":{at},"flags":15}}"#));
+            vblanks.push(format!(r#"{{"seq":{kseq},"vblank_ns":{at},"crtc":118,"plane_id":47,"fb_id":{fb}}}"#));
+        }
+        let mut evidence = json::parse(&format!(
+            r#"{{"schema":1,"capture_error":null,"discarded":0,"snapshots":[{snapshots}],"feedback":[{}],"vblanks":[{}],"alignment":{{"state":"aligned"}}}}"#,
+            frames.join(","), vblanks.join(",")
+        )).unwrap();
+        let json::Json::Object(fields) = &mut evidence else { unreachable!() };
+        fields.insert("target_before".into(), target.clone());
+        fields.insert("target_after".into(), target);
+        let mut trial = json::parse(
+            r#"{"name":"sway","scope":"panel","report":{"hz":120,"measured":{"submitted":3,"presented":3,"zero_copy":3,"discarded":0}},"scanout":{"scope":"panel","physical":{}}}"#,
+        ).unwrap();
+        let json::Json::Object(fields) = &mut trial else { unreachable!() };
+        fields.insert("xwayland_per_frame".into(), evidence);
+        trial
+    }
+
+    fn xwayland_trial_evidence_mut(doc: &mut json::Json) -> &mut XwaylandObject {
+        let json::Json::Object(fields) = doc else { unreachable!() };
+        let Some(json::Json::Object(ev)) = fields.get_mut("xwayland_per_frame") else { unreachable!() };
+        ev
+    }
+
+    fn set_xwayland_row(ev: &mut XwaylandObject, table: &str, i: usize, key: &str, value: i64) {
+        let Some(json::Json::Array(rows)) = ev.get_mut(table) else { unreachable!() };
+        let json::Json::Object(row) = &mut rows[i] else { unreachable!() };
+        row.insert(key.into(), json::Json::Int(value));
+    }
+
+    #[test]
+    fn xwayland_verified_at_120hz_only_with_unique_triple_join() {
+        let trial = xwayland_trial_fixture();
+        let e = trial.as_object().unwrap().get("xwayland_per_frame").unwrap();
+        assert_eq!(verify_xwayland_frames(e), Ok(XwaylandFrameProof { frames: 3, refresh_mhz: 120_000 }));
+        let mut records = Vec::new();
+        ingest_scanout_trial(trial.as_object().unwrap(), &mut records).unwrap();
+        assert_eq!(records[0].path, PresentationPath::VerifiedDirectScanout);
+    }
+
+    #[test]
+    fn xwayland_zero_copy_does_not_allow_multiple_planes_or_static_fb() {
+        let mut trial = xwayland_trial_fixture();
+        set_xwayland_row(xwayland_trial_evidence_mut(&mut trial), "snapshots", 3, "plane_count", 2);
+        let e = trial.as_object().unwrap().get("xwayland_per_frame").unwrap();
+        assert_eq!(verify_xwayland_frames(e), Err("not-single-primary-plane"));
+        let mut records = Vec::new();
+        ingest_scanout_trial(trial.as_object().unwrap(), &mut records).unwrap();
+        assert_eq!(records[0].path, PresentationPath::GpuComposite);
+
+        let mut trial = xwayland_trial_fixture();
+        let evidence = xwayland_trial_evidence_mut(&mut trial);
+        for i in 0..10 {
+            set_xwayland_row(evidence, "snapshots", i, "primary_fb_id", 40);
+        }
+        let e = trial.as_object().unwrap().get("xwayland_per_frame").unwrap();
+        assert_eq!(verify_xwayland_frames(e), Err("no-fb-flips"));
+    }
+
+    #[test]
+    fn xwayland_warns_on_sample_gap_clock_drift_or_conflicting_vblank() {
+        let mut trial = xwayland_trial_fixture();
+        set_xwayland_row(xwayland_trial_evidence_mut(&mut trial), "snapshots", 3, "end_ns", 120_000_000);
+        let e = trial.as_object().unwrap().get("xwayland_per_frame").unwrap();
+        assert_eq!(verify_xwayland_frames(e), Err("undersampled"));
+
+        let mut trial = xwayland_trial_fixture();
+        set_xwayland_row(xwayland_trial_evidence_mut(&mut trial), "vblanks", 1, "vblank_ns", 117_000_000);
+        let e = trial.as_object().unwrap().get("xwayland_per_frame").unwrap();
+        assert_eq!(verify_xwayland_frames(e), Err("vblank-timebase-or-cadence"));
+
+        let mut trial = xwayland_trial_fixture();
+        set_xwayland_row(xwayland_trial_evidence_mut(&mut trial), "feedback", 1, "present_ns", 113_433_000);
+        let e = trial.as_object().unwrap().get("xwayland_per_frame").unwrap();
+        assert_eq!(verify_xwayland_frames(e), Err("unconfirmed"));
+
+        let mut trial = xwayland_trial_fixture();
+        set_xwayland_row(xwayland_trial_evidence_mut(&mut trial), "vblanks", 1, "seq", 0);
+        let e = trial.as_object().unwrap().get("xwayland_per_frame").unwrap();
+        assert_eq!(verify_xwayland_frames(e), Err("vblank-timebase-or-cadence"));
+    }
 
     fn scanout_trial_json(
         scope: &str,

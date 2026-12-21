@@ -6,7 +6,8 @@ use super::{
         TargetSwitchGuard, build_set_target_devices_argv_from_slice,
         build_set_target_devices_argv_preserving_xb360, read_previous_target_or_default,
     },
-    gate::{Gate, Step},
+    gate::{Gate, Key, Step},
+    target_evdev::{Sample, TargetEvdev, TargetKind},
 };
 use futures_util::{
     StreamExt,
@@ -38,6 +39,9 @@ const PATH: &str = "/usr/share/inputplumber/profiles/default.yaml";
 const STOCK_FILE: &str = "f73795f5292f21ea183add122d88dbdf02dfd2f3f7df8227f5b72fc5da92df40";
 const STOCK_MAP: &str = "600cf1092f475ed9155b3868bd5f1c72f6431d29a2ede98ea60fcf2478ea7efb";
 const ON: u32 = 3; // GamepadOnly, never intercept the keyboard or mouse.
+const TARGET_PAD_PREFIX: &str = "/org/shadowblip/InputPlumber/devices/target/gamepad";
+const SHADOW_RETRY_DELAY: Duration = Duration::from_millis(100);
+const SHADOW_RETRY_COUNT: u8 = 3;
 pub(super) const MAPPED: u8 = 201;
 pub(super) const ACK: u8 = 202;
 pub(super) const CLOSED: u8 = 203;
@@ -691,6 +695,14 @@ fn apply_acquire_command(
     gate.acquire(now)
 }
 
+async fn send_key(channel: &mut UnixStream, key: Key) -> Result<()> {
+    timeout(Duration::from_secs(1), channel.write_u8(key as u8)).await??;
+    if matches!(key, Key::Guide | Key::Keyboard) {
+        eprintln!("aurora-menu-input: emitted Key::{key:?}");
+    }
+    Ok(())
+}
+
 impl Lease {
     pub(super) async fn new(bus: Connection, tag: &str) -> Result<Self> {
         if !stock_disk() {
@@ -791,6 +803,7 @@ impl Lease {
         for _ in 0..12 {
             let now = self.current().await?;
             if self.owns(&now) && now.mode == 0 {
+                eprintln!("aurora-menu-input: armed AuroraMenu-{}", self.tag);
                 return Ok(());
             }
             sleep(Duration::from_millis(35)).await;
@@ -934,6 +947,52 @@ impl Lease {
         Ok(())
     }
 
+    async fn find_target_evdev(&self) -> Option<TargetEvdev> {
+        // The private-bus mocks must not inspect the host's input devices.
+        #[cfg(test)]
+        if self.mock {
+            return None;
+        }
+        let state = self.current().await.ok()?;
+        if !self.owns(&state) || !state.usable_targets() || (state.mode != 0 && !(self.owns_mode && state.mode == ON)) {
+            return None;
+        }
+        let pad_paths = state.targets.iter().filter(|path| {
+            path.strip_prefix(TARGET_PAD_PREFIX)
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        });
+        let types = try_join_all(
+            pad_paths.map(|path| read_property(&self.bus, &self.unique, path, TARGET, "DeviceType")),
+        )
+        .await
+        .ok()?;
+        // Make sure neither the owner nor its target list changed while
+        // collecting the per-target types. Never use a stale cached path.
+        let mut current_paths = Vec::<String>::try_from(
+            read_property(&self.bus, &self.unique, DEVICE, COMPOSITE, "TargetDevices")
+                .await
+                .ok()?,
+        )
+        .ok()?;
+        current_paths.sort_unstable();
+        if current_paths != state.targets || owner(&self.bus).await.ok()? != self.unique {
+            return None;
+        }
+        let kinds: Vec<_> = types
+            .into_iter()
+            .filter_map(|value| String::try_from(value).ok())
+            .filter_map(|kind| TargetKind::from_dbus_type(&kind))
+            .collect();
+        TargetEvdev::discover(&kinds)
+    }
+
+    async fn reopen_target_evdev(&self, gate: &mut Gate) -> Option<TargetEvdev> {
+        gate.reset_target_x(false);
+        let pad = timeout(Duration::from_millis(250), self.find_target_evdev()).await.ok()??;
+        gate.reset_target_x(pad.is_btn_x_held().ok()?);
+        Some(pad)
+    }
+
     pub(super) async fn run(&mut self, mut channel: UnixStream) -> Result<()> {
         let bus = self.bus.clone();
         let device = Proxy::new(&bus, self.unique.clone(), self.original.dbus[0].clone(), EVENT).await?;
@@ -943,6 +1002,9 @@ impl Lease {
         let mut changes = d.receive_signal_with_args("NameOwnerChanged", &[(0, BUS)]).await?;
         timeout(Duration::from_secs(3), self.arm()).await??;
         let mut gate = Gate::default();
+        let mut target_pad = self.reopen_target_evdev(&mut gate).await;
+        let mut shadow_retry = None::<(Instant, u8)>;
+        let mut guide_logged_down = false;
         let mut paused = false;
         let mut retiring = false;
         let mut needs_rebind = false;
@@ -958,6 +1020,9 @@ impl Lease {
                     let body = sig.body();
                     let (_name, _old_owner, new_owner): (&str, &str, &str) = body.deserialize()?;
                     gate.invalidate();
+                    target_pad = None;
+                    shadow_retry = None;
+                    guide_logged_down = false;
                     self.owns_mode = false;
                     if new_owner.is_empty() {
                         // Service stopped (e.g. systemctl restart or sleep bounce);
@@ -984,6 +1049,9 @@ impl Lease {
                             Ok(Ok(fresh_events)) => {
                                 events = fresh_events;
                                 needs_rebind = false;
+                                if !paused {
+                                    target_pad = self.reopen_target_evdev(&mut gate).await;
+                                }
                                 eprintln!("aurora-menu-input: rebound to restarted InputPlumber ({new_owner})");
                             }
                             Ok(Err(e)) => {
@@ -1008,6 +1076,9 @@ impl Lease {
                             continue;
                         }
                         gate.invalidate();
+                        target_pad = None;
+                        shadow_retry = None;
+                        guide_logged_down = false;
                         paused = command == PAUSE;
                         // Use the existing lease exclusively when healthy; on RESYNC
                         // after an InputPlumber restart or target refresh, cleanly rebind
@@ -1050,6 +1121,9 @@ impl Lease {
                             channel.write_u8(INVALIDATED).await?;
                             Ok::<_, Box<dyn std::error::Error>>(())
                         }).await??;
+                        if !paused {
+                            target_pad = self.reopen_target_evdev(&mut gate).await;
+                        }
                         continue;
                     }
                     Ok(MAPPED)=>{gate.mapped();continue;}
@@ -1068,6 +1142,45 @@ impl Lease {
                         None=>std::future::pending::<()>().await,
                     }
                 }=>gate.due(Instant::now()),
+                _ = async {
+                    match shadow_retry {
+                        Some((at, _)) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let remaining = shadow_retry.take().map_or(0, |(_, n)| n - 1);
+                    target_pad = self.reopen_target_evdev(&mut gate).await;
+                    if target_pad.is_none() && remaining > 0 {
+                        shadow_retry = Some((Instant::now() + SHADOW_RETRY_DELAY, remaining));
+                    }
+                    continue;
+                }
+                sample = async {
+                    match target_pad.as_mut() {
+                        Some(pad) => pad.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => match sample {
+                    Ok(Sample::X(pressed)) if !paused && !needs_rebind && !retiring => {
+                        // X during the mode-0→3 RTT is buffered by the kernel.
+                        // This arm cannot emit until the Acquire await below
+                        // completes and the daemon confirms mode 3.
+                        gate.target_x_shadow(pressed, Instant::now())
+                    }
+                    Ok(Sample::Baseline(held)) => {
+                        gate.reset_target_x(held);
+                        Step::Ignore
+                    }
+                    Ok(Sample::X(_)) => Step::Ignore,
+                    Err(_) => {
+                        // ENODEV and unreadable/replaced targets are optional,
+                        // not failures of the verified dbus0 controller lease.
+                        target_pad = None;
+                        gate.reset_target_x(false);
+                        shadow_retry = Some((Instant::now() + SHADOW_RETRY_DELAY, SHADOW_RETRY_COUNT));
+                        Step::Ignore
+                    }
+                },
                 m=events.next()=>{
                     let m=m.ok_or("event stream ended")?;
                     let header = m.header();
@@ -1082,22 +1195,42 @@ impl Lease {
                         gate.discard(action, value);
                         continue;
                     }
-                    gate.profile_event(action,value,Instant::now())
+                    let now = Instant::now();
+                    let mut snapshot = None;
+                    if action == "ui_guide" && (0.0..=1.0).contains(&value) {
+                        let down = value >= 0.5;
+                        if down != guide_logged_down {
+                            guide_logged_down = down;
+                            eprintln!("aurora-menu-input: ui_guide {}", if down { "down" } else { "up" });
+                        }
+                        if down && let Some(pad) = target_pad.as_ref() {
+                            match pad.is_btn_x_held() {
+                                Ok(held) => snapshot = Some(held),
+                                Err(_) => {
+                                    target_pad = None;
+                                    gate.reset_target_x(false);
+                                    shadow_retry = Some((now + SHADOW_RETRY_DELAY, SHADOW_RETRY_COUNT));
+                                }
+                            }
+                        }
+                    }
+                    gate.profile_event_with_target_x(action, value, now, snapshot)
                 },
             };
             match step {
                 Step::Ignore => {}
                 Step::Acquire => {
                     timeout(Duration::from_secs(1), self.capture(true, Some(&mut channel))).await??;
+                    eprintln!("aurora-menu-input: InterceptMode=3 confirmed");
                     if let Some(key) = gate.captured_keyboard(Instant::now()) {
-                        timeout(Duration::from_secs(1), channel.write_u8(key as u8)).await??;
+                        send_key(&mut channel, key).await?;
                     }
                 }
                 Step::Release => {
                     timeout(Duration::from_secs(1), self.capture(false, None)).await??;
                     timeout(Duration::from_secs(1), channel.write_u8(RELEASED)).await??;
                 }
-                Step::Key(key) => timeout(Duration::from_secs(1), channel.write_u8(key as u8)).await??,
+                Step::Key(key) => send_key(&mut channel, key).await?,
                 Step::Abort => return Err("menu did not respond or emergency return requested".into()),
             }
         }

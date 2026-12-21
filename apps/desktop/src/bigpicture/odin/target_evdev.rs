@@ -1,0 +1,324 @@
+//! Optional read-only shadow of one InputPlumber virtual gamepad output.
+//! Never open an InputPlumber source, remap buttons, or claim the input device.
+use std::{
+    collections::VecDeque,
+    fs::{self, File, OpenOptions},
+    io,
+    mem::{MaybeUninit, size_of, size_of_val},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+};
+use tokio::io::{Interest, unix::AsyncFd};
+
+const EV_KEY: u16 = 1;
+const EV_SYN: u16 = 0;
+const SYN_REPORT: u16 = 0;
+const SYN_DROPPED: u16 = 3;
+pub(super) const BTN_X: u16 = 0x133;
+const BTN_SOUTH: u16 = 0x130;
+const IOC_EVDEV: u32 = b'E' as u32;
+const WORD_BITS: usize = libc::c_ulong::BITS as usize;
+type KeyMap = [libc::c_ulong; 0x300 / WORD_BITS];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TargetKind {
+    Xb360,
+    XboxSeries,
+    DeckUhid,
+}
+
+impl TargetKind {
+    pub(super) fn from_dbus_type(kind: &str) -> Option<Self> {
+        Some(match kind {
+            "xb360" => Self::Xb360,
+            "xbox-series" => Self::XboxSeries,
+            "deck-uhid" => Self::DeckUhid,
+            // Stock hid-playstation reports DualSense Square as BTN_WEST
+            // and Triangle as BTN_NORTH. Do not infer X from 0x133 there;
+            // a lone DS5 remains on dbus0, with no alternative key read.
+            _ => return None,
+        })
+    }
+
+    fn matches(self, input: &Path, id: [u16; 4], name: &str, phys: &str) -> bool {
+        if phys.starts_with("aurora-vpad/") {
+            return false;
+        }
+        match self {
+            Self::Xb360 => {
+                input.starts_with("/sys/devices/virtual/input")
+                    && id == [3, 0x045e, 0x028e, 1]
+                    && name == "Microsoft X-Box 360 pad"
+                    && phys.is_empty()
+            }
+            Self::XboxSeries => {
+                input.starts_with("/sys/devices/virtual/input")
+                    && id == [3, 0x045e, 0x0b12, 1]
+                    && name == "Microsoft Xbox Series S|X Controller"
+                    && phys.is_empty()
+            }
+            Self::DeckUhid => {
+                input.starts_with("/sys/devices/virtual/misc/uhid")
+                    && matches!(id, [3, 0x28de, 0x12f0 | 0x1205, _])
+                    && matches!(
+                        name,
+                        "Generic Steam Controller" | "Steam Controller" | "Steam Deck"
+                    )
+            }
+        }
+    }
+}
+
+fn numbered(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn sysfs_has_key(bitmap: &str, code: u16) -> bool {
+    let bit = usize::from(code);
+    bitmap
+        .split_ascii_whitespace()
+        .rev()
+        .nth(bit / WORD_BITS)
+        .and_then(|word| libc::c_ulong::from_str_radix(word, 16).ok())
+        .is_some_and(|word| word & (1 << (bit % WORD_BITS)) != 0)
+}
+
+struct Candidate {
+    class: PathBuf,
+    event: PathBuf,
+    inode: u64,
+    dev: u64,
+    rdev: u64,
+}
+
+impl Candidate {
+    fn inspect(kind: TargetKind, class: &Path) -> Option<Self> {
+        let event_name = class.file_name()?.to_str()?;
+        if !numbered(event_name, "event") {
+            return None;
+        }
+        let event = fs::canonicalize(class).ok()?;
+        let input = event.parent()?;
+        if event.file_name()?.to_str()? != event_name
+            || !numbered(input.file_name()?.to_str()?, "input")
+            || !(input.starts_with("/sys/devices/virtual/input")
+                || input.starts_with("/sys/devices/virtual/misc/uhid"))
+        {
+            return None;
+        }
+        let hex =
+            |key| u16::from_str_radix(fs::read_to_string(input.join(key)).ok()?.trim(), 16).ok();
+        let id = [
+            hex("id/bustype")?,
+            hex("id/vendor")?,
+            hex("id/product")?,
+            hex("id/version")?,
+        ];
+        let name = fs::read_to_string(input.join("name")).ok()?;
+        let phys = fs::read_to_string(input.join("phys")).ok()?;
+        let keys = fs::read_to_string(input.join("capabilities/key")).ok()?;
+        if !kind.matches(input, id, name.trim(), phys.trim())
+            || !sysfs_has_key(&keys, BTN_X)
+            || !sysfs_has_key(&keys, BTN_SOUTH)
+        {
+            return None;
+        }
+        // Bind the class/event path to the expected character-device number
+        // before any open; re-check its generation on the opened descriptor.
+        let numbers = fs::read_to_string(event.join("dev")).ok()?;
+        let (major, minor) = numbers.trim().split_once(':')?;
+        let rdev = libc::makedev(major.parse().ok()?, minor.parse().ok()?);
+        let identity = fs::metadata(&event).ok()?;
+        Some(Self {
+            class: class.to_path_buf(),
+            event,
+            inode: identity.ino(),
+            dev: identity.dev(),
+            rdev,
+        })
+    }
+
+    fn same_generation(&self) -> bool {
+        fs::canonicalize(&self.class).is_ok_and(|p| p == self.event)
+            && fs::metadata(&self.event).is_ok_and(|m| m.ino() == self.inode && m.dev() == self.dev)
+    }
+
+    fn open(self) -> Option<TargetEvdev> {
+        let path = Path::new("/dev/input").join(self.class.file_name()?);
+        let valid = |m: &fs::Metadata| m.file_type().is_char_device() && m.rdev() == self.rdev;
+        if !self.same_generation() || !valid(&fs::symlink_metadata(&path).ok()?) {
+            return None;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        if !valid(&file.metadata().ok()?) || !self.same_generation() {
+            return None;
+        }
+        // Validate key support again on the actual descriptor, not just sysfs.
+        if !key_bit(&read_bitmap(&file, 0x20 + u32::from(EV_KEY)).ok()?, BTN_X) {
+            return None;
+        }
+        // SAFETY: the owned std::fs::File has a stable, live descriptor for
+        // the lifetime of AsyncFd and is never swapped or manually closed.
+        let fd = unsafe { AsyncFd::register_with_interest(file, Interest::READABLE) }.ok()?;
+        Some(TargetEvdev {
+            fd,
+            pending: VecDeque::new(),
+            dropping: false,
+        })
+    }
+}
+
+pub(super) enum Sample {
+    X(bool),
+    Baseline(bool),
+}
+
+pub(super) struct TargetEvdev {
+    fd: AsyncFd<File>,
+    pending: VecDeque<Sample>,
+    dropping: bool,
+}
+
+impl TargetEvdev {
+    pub(super) fn discover(kinds: &[TargetKind]) -> Option<Self> {
+        if kinds.is_empty() {
+            return None;
+        }
+        let mut classes = Vec::new();
+        for entry in fs::read_dir("/sys/class/input").ok()? {
+            if classes.len() == 256 {
+                return None; // Do not declare a unique match on a partial scan.
+            }
+            classes.push(entry.ok()?.path());
+        }
+        // D-Bus v0.83 exposes types, not devnodes: pair only a unique virtual
+        // sysfs identity with a unique active target of that type. Prefer the
+        // XB360 compatibility output where two targets mirror the same pad.
+        for kind in [
+            TargetKind::Xb360,
+            TargetKind::XboxSeries,
+            TargetKind::DeckUhid,
+        ] {
+            if kinds.iter().filter(|&&active| active == kind).count() != 1 {
+                continue;
+            }
+            let mut matches = classes
+                .iter()
+                .filter_map(|path| Candidate::inspect(kind, path));
+            if let Some(first) = matches.next()
+                && matches.next().is_none()
+                && let Some(pad) = first.open()
+            {
+                return Some(pad);
+            }
+        }
+        None
+    }
+
+    pub(super) fn is_btn_x_held(&self) -> io::Result<bool> {
+        Ok(key_bit(&read_bitmap(self.fd.get_ref(), 0x18)?, BTN_X))
+    }
+
+    pub(super) async fn next(&mut self) -> io::Result<Sample> {
+        loop {
+            if let Some(sample) = self.pending.pop_front() {
+                return Ok(sample);
+            }
+            let result = {
+                let mut guard = self.fd.readable().await?;
+                guard.try_io(|fd| read_batch(fd.get_ref(), &mut self.dropping, &mut self.pending))
+            };
+            match result {
+                Ok(Err(e)) if e.kind() != io::ErrorKind::Interrupted => return Err(e),
+                Ok(_) if self.pending.is_empty() => {
+                    // A stick/motion burst must not starve the other branches.
+                    tokio::task::yield_now().await;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn key_bit(bits: &KeyMap, code: u16) -> bool {
+    let bit = usize::from(code);
+    bits[bit / WORD_BITS] & (1 << (bit % WORD_BITS)) != 0
+}
+
+fn read_bitmap(file: &File, request: u32) -> io::Result<KeyMap> {
+    let mut bits: KeyMap = [0; 0x300 / WORD_BITS];
+    // EVIOCGKEY and EVIOCGBIT are read ioctls. _IOR encodes the exact buffer size.
+    // SAFETY: the fd is live and the kernel can only write into this bitmap.
+    let ret = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            libc::_IOR::<KeyMap>(IOC_EVDEV, request),
+            bits.as_mut_ptr(),
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(bits)
+    }
+}
+
+pub(super) fn x_edge(kind: u16, code: u16, value: i32) -> Option<bool> {
+    match (kind, code, value) {
+        (EV_KEY, BTN_X, 0) => Some(false),
+        (EV_KEY, BTN_X, 1) => Some(true),
+        _ => None,
+    }
+}
+
+fn read_batch(file: &File, dropping: &mut bool, pending: &mut VecDeque<Sample>) -> io::Result<()> {
+    let mut batch = [const { MaybeUninit::<libc::input_event>::uninit() }; 32];
+    // SAFETY: batch is writable aligned storage for exactly 32 input_event records.
+    let bytes = unsafe {
+        libc::read(
+            file.as_raw_fd(),
+            batch.as_mut_ptr().cast(),
+            size_of_val(&batch),
+        )
+    };
+    if bytes < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let bytes = bytes as usize;
+    let record_size = size_of::<libc::input_event>();
+    if bytes == 0 || bytes > size_of_val(&batch) || bytes % record_size != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "virtual input stream ended",
+        ));
+    }
+    for record in &batch[..bytes / record_size] {
+        // SAFETY: the nonblocking read returned a complete kernel event here.
+        let event = unsafe { record.assume_init_ref() };
+        if (event.type_, event.code) == (EV_SYN, SYN_DROPPED) {
+            *dropping = true;
+            pending.clear();
+            pending.push_back(Sample::Baseline(false));
+        } else if *dropping {
+            if (event.type_, event.code) == (EV_SYN, SYN_REPORT) {
+                *dropping = false;
+                let held = key_bit(&read_bitmap(file, 0x18)?, BTN_X);
+                pending.push_back(Sample::Baseline(held));
+                // The snapshot includes later events already in the kernel
+                // buffer. Do not replay their potentially stale transitions.
+                break;
+            }
+        } else if let Some(pressed) = x_edge(event.type_, event.code, event.value) {
+            pending.push_back(Sample::X(pressed));
+        }
+    }
+    Ok(())
+}

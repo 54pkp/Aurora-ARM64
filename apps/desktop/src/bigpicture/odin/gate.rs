@@ -115,6 +115,8 @@ pub(super) struct Gate {
     pending_guide: Option<Instant>,
     direct_keyboard_pending: bool,
     direct_keyboard_until: Option<Instant>,
+    target_x_held: bool,
+    last_target_x_down: Option<Instant>,
 }
 
 impl Gate {
@@ -171,6 +173,60 @@ impl Gate {
         self.pending_guide = None;
         self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
         self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now)
+    }
+
+    /// Drop edges from an old fd/generation without interpreting a
+    /// baseline held state as a new chord partner.
+    pub fn reset_target_x(&mut self, held: bool) {
+        self.target_x_held = held;
+        self.last_target_x_down = None;
+    }
+
+    /// An X edge on the virtual pass-through pad does not own capture. Only
+    /// a verified Guide request may join a shadow X to an overlay chord.
+    pub fn target_x_shadow(&mut self, down: bool, now: Instant) -> Step {
+        if self.target_x_held == down {
+            return Step::Ignore;
+        }
+        self.target_x_held = down;
+        if !down {
+            return Step::Ignore;
+        }
+        self.last_target_x_down = Some(now);
+        let guide_pending = self.held & Key::Guide.mask() != 0
+            || self.pending_guide.is_some_and(|deadline| now < deadline);
+        if !self.captured || self.draining || self.guide_chord || !guide_pending {
+            return Step::Ignore;
+        }
+        self.guide_chord = true;
+        self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
+        self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now)
+    }
+
+    /// Let a fresh pre-press or an as-yet unread held edge win over the
+    /// plain menu, but defer the keyboard to the InterceptMode=3 ACK.
+    pub fn profile_event_with_target_x(
+        &mut self,
+        action: &str,
+        value: f64,
+        now: Instant,
+        snapshot: Option<bool>,
+    ) -> Step {
+        let step = self.profile_event(action, value, now);
+        if action != "ui_guide" || step != Step::Acquire {
+            return step;
+        }
+        let recent = self.last_target_x_down.is_some_and(|at| {
+            now.checked_duration_since(at).is_some_and(|age| age <= GUIDE_CHORD_WINDOW)
+        });
+        // A known long-running X hold is not a fresh pre-press. EVIOCGKEY
+        // only fills the ordering gap where its edge has not arrived yet.
+        if recent || (snapshot == Some(true) && !self.target_x_held) {
+            self.guide_chord = true;
+            self.direct_keyboard_pending = true;
+            self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
+        }
+        step
     }
 
     /// Called only after the worker confirms that the gamepad is captured.
