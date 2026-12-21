@@ -9,7 +9,7 @@
 3. [渲染器](../apps/desktop/src/bigpicture/quick_access/decky/renderer.rs)与[虚拟屏](../packaging/odin3/decky/start-host)为当前打开的页面建立独立子进程。依赖系统的 Bubblewrap、GTK 4 Broadway、WebKitGTK 6.0、Python 3 GI 和 D-Bus 工具。进程内无真实桌面总线、手柄、显卡、网络、用户目录或登录密钥。插件自身的已安装 Python 后端仍由外部 Decky Loader 管理。此隔离范围仅覆盖新开的前端。
 4. [Rust 宿主](../apps/desktop/src/bigpicture/quick_access/decky/host.rs)接收因内容变化产生的 PNG 帧，在 Aurora 界面内绘制。WebKit 不参与游戏画面合成。关闭或换页时撤销该页面的请求，释放订阅和子进程。每次重新打开页面都使用新的临时存储。持久化 localStorage 和常驻插件钩子未实现。
 5. [后端连接](../apps/desktop/src/bigpicture/quick_access/decky/loader/standard.rs)由 Rust 管理。协议参考 [Decky Loader 3.3.1 前端](https://github.com/SteamDeckHomebrew/decky-loader/blob/v3.3.1/frontend/src/plugin-loader.tsx)及[消息路由](https://github.com/SteamDeckHomebrew/decky-loader/blob/v3.3.1/backend/decky_loader/wsrouter.py)。仅允许当前插件自己的方法和位置参数，凭据、原生确认和隔离测试开关均不由插件指定。经核实的读取才可自动发出。可能改变状态的请求需要核对具体方法和参数，取消、过期或断线不会重试。Odin3 NPU Power 0.1.1 只允许无参数的 `get_npu_status`，写入继续禁用。
-6. [游戏上下文](../apps/desktop/src/bigpicture/quick_access/decky/context.rs)仅共享可见的库项目与可信导入记录。登录身份、游戏路径和非空启动命令不进入页面。输入框与[手柄拼音](odin3-web-input.zh-CN.md)之间用按页面递增的请求号绑定。密码等受保护字段不接入此通道。
+6. [游戏上下文](../apps/desktop/src/bigpicture/quick_access/decky/context.rs)仅共享可见的库项目与可信导入记录。登录身份、游戏路径和非空启动命令不进入页面。输入框与[手柄拼音](archive/odin3-web-input.zh-CN.md)之间用按页面递增的请求号绑定。密码等受保护字段不接入此通道。
 
 ## 2026-12-15 掌机隔离测试
 

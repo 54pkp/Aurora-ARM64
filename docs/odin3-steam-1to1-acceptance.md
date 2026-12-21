@@ -4,6 +4,14 @@ Moved from the README on 2026-12-21; the README keeps only the short status. 简
 
 ## Steam official game-mode 1:1 acceptance
 
+**Effective 22 Dec: hybrid acceptance.** Compare like-for-like component hierarchy and geometry, materials and colour, controller focus routes and the back stack. Finish with a blind visual check on the actual Odin 3 screen using **only the gamepad**. Store, Community, Market and Workshop are out of scope; AuroraDefault must not regress. Raw RGB differences (including the old 1–2% thresholds) may explain a mismatch but no longer decide acceptance. Historical overlay totals do not convert into current passes.
+
+[Device results and their limits](odin3-2026-12-21-progress.zh-CN.md#wave-1-6) distinguish handheld passes, fixed-but-unverified work and boundaries. Cross-column navigation in settings/properties, soundtrack covers/layout and selected QAM details still need Wave 6 on-device checks. Offline screenshots and unit tests cannot close them.
+
+## Historical: pre-22 Dec overlay rounds and 27-item register
+
+The rules and counts below are retained to explain earlier measurements, not as current release gates.
+
 **Baseline snapshot: 2026-12-21, 23:41 UTC+8.** W201 had merged at `80b26fab`; ARM64 CI [50835442514](https://github.com/54pkp/Aurora-ARM64/actions/runs/50835442514) was `in_progress`. The deployed QA candidate was still `.aurora-qa-7677afc8-2338`, from `7677afc8` (CI [50829372194](https://github.com/54pkp/Aurora-ARM64/actions/runs/50829372194): `success`). Six W201 group E patches were awaiting pre-merge review. No new formal acceptance result was recorded.
 
 **22:55 update (W13a).** The seven F4 sort rows and the F3 entry diagnostic use the separate gap QA metric, not a new formal 1:1 acceptance round. The 27 statuses below remain unchanged. [QA and CI details](odin3-2026-12-21-progress.zh-CN.md).

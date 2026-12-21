@@ -1,8 +1,8 @@
 # Odin 3 游戏内快捷菜单与 Decky 兼容性调研
 
-**当前实现见[原装插件宿主](odin3-decky-host.zh-CN.md)。** 已退役逐插件手写面板。以下保留早期原型的调研、测量与已知风险，旧界面和写入操作不再进入当前构建。
+**当前实现见[原装插件宿主](../odin3-decky-host.zh-CN.md)。** 已退役逐插件手写面板。以下保留早期原型的调研、测量与已知风险，旧界面和写入操作不再进入当前构建。
 
-2026-12-15 早期记录。**需要分别验证菜单能否显示、输入能否独占和插件能否完成操作。** 本文核对公开文档、上游源码、本地 Aurora 实现及此前只读记录的九份插件清单和源代码。没有通过本轮调研操作掌机或调用插件。完整进度以[实机验收表](odin3-game-mode.zh-CN.md)为准。
+2026-12-15 早期记录。**需要分别验证菜单能否显示、输入能否独占和插件能否完成操作。** 本文核对公开文档、上游源码、本地 Aurora 实现及此前只读记录的九份插件清单和源代码。没有通过本轮调研操作掌机或调用插件。完整进度以[实机验收表](../odin3-game-mode.zh-CN.md)为准。
 
 ## 公开证据
 
@@ -15,9 +15,9 @@
 
 ## 本地实现核对
 
-- [手柄输入](../apps/desktop/src/bigpicture/input.rs)已将专用键、Guide+A 和 F2 映射至快捷访问，包含组合键抑制和边沿测试。[大屏界面](../apps/desktop/src/bigpicture/mod.rs)路由按键并绘制[快捷抽屉](../apps/desktop/src/bigpicture/quick_access.rs)，含系统、性能、通知、好友和受限制的 Decky 入口。
-- [游戏事件](../apps/desktop/src/app.rs)、[叠加窗口](../apps/desktop/src/overlay.rs)和[游戏内绘制](../apps/desktop/src/ingame.rs)另有处理路径。Linux 前台探测使用 Hyprland 或 X11 窗口与进程归属信息。检查这些入口时未见把大屏 Decky 抽屉直接接到游戏内绘制的完整路径。全屏游戏、非 Steam 快捷方式、外置显示和休眠后焦点归还仍需验证。
-- [Decky 菜单](../apps/desktop/src/bigpicture/quick_access/decky.rs)限定专用 ARM64 Linux 会话。[清单](../apps/desktop/src/bigpicture/quick_access/decky/inventory.rs)区分磁盘安装与 Loader 返回情况。[传输](../apps/desktop/src/bigpicture/quick_access/decky/loader.rs)按需独占连接，认证前后检查进程，限制请求类型、超时和消息大小，用请求 ID 匹配并确认响应。目前仅有清单与指定版本 [NPU 状态读取](https://github.com/54pkp/Aurora-ARM64/blob/d3abcf98f6ea4bf2ccba6dbcd3aee1e876ab319f/apps/desktop/src/bigpicture/quick_access/decky/npu.rs)的代码路径。进程名检查未覆盖 steamhost，也不足以证明没有官方库或其他前端。连接前仍需验证会话归属。
+- [手柄输入](../../apps/desktop/src/bigpicture/input.rs)已将专用键、Guide+A 和 F2 映射至快捷访问，包含组合键抑制和边沿测试。[大屏界面](../../apps/desktop/src/bigpicture/mod.rs)路由按键并绘制[快捷抽屉](../../apps/desktop/src/bigpicture/quick_access.rs)，含系统、性能、通知、好友和受限制的 Decky 入口。
+- [游戏事件](../../apps/desktop/src/app.rs)、[叠加窗口](../../apps/desktop/src/overlay.rs)和[游戏内绘制](../../apps/desktop/src/ingame.rs)另有处理路径。Linux 前台探测使用 Hyprland 或 X11 窗口与进程归属信息。检查这些入口时未见把大屏 Decky 抽屉直接接到游戏内绘制的完整路径。全屏游戏、非 Steam 快捷方式、外置显示和休眠后焦点归还仍需验证。
+- [Decky 菜单](../../apps/desktop/src/bigpicture/quick_access/decky.rs)限定专用 ARM64 Linux 会话。[清单](../../apps/desktop/src/bigpicture/quick_access/decky/inventory.rs)区分磁盘安装与 Loader 返回情况。[传输](../../apps/desktop/src/bigpicture/quick_access/decky/loader.rs)按需独占连接，认证前后检查进程，限制请求类型、超时和消息大小，用请求 ID 匹配并确认响应。目前仅有清单与指定版本 [NPU 状态读取](https://github.com/54pkp/Aurora-ARM64/blob/d3abcf98f6ea4bf2ccba6dbcd3aee1e876ab319f/apps/desktop/src/bigpicture/quick_access/decky/npu.rs)的代码路径。进程名检查未覆盖 steamhost，也不足以证明没有官方库或其他前端。连接前仍需验证会话归属。
 - 此前只读快照观察到官方 Steam 未运行时 Loader 进程仍存在。安装清单均为 API 1，其中六项要求 root。进程存在、插件安装、后端加载、实际功能生效是四项独立证据。本轮未把任何插件标为实机通过。
 
 ## 九个插件的能力和缺口
@@ -58,8 +58,8 @@
 
 ### 客户端与会话
 
-- 审计时 [Decky 入口](../apps/desktop/src/bigpicture/quick_access/decky.rs) 用架构和专用会话标记判断可见性，[Loader 通道](../apps/desktop/src/bigpicture/quick_access/decky/loader.rs)使用本机连接。这两处没有依赖 X11 窗口。仍需验证在没有 Steam 网页前端的会话下 Loader 能否持续运行、加载九项并独占连接。
-- 旧版主窗口登记使用 Xlib/XCB 句柄和 `STEAM_GAME` 等属性，旧版[启动代码](../crates/client/src/launch.rs)还按 Gamescope 环境决定是否创建独立的 systemd scope。迁移后应分别追踪游戏实例、启动器及其子窗口、当前输出与键盘焦点。[Wayland 激活代码](../apps/desktop/src/wayland_activate.rs)处理托盘激活令牌，无法据此证明可从全屏游戏呼出快捷菜单。需验证 KWin 窗口激活和焦点归还，并与[手柄路由](odin3-input-research.zh-CN.md)及[中文输入](odin3-keyboard-research.zh-CN.md)共同测试。
+- 审计时 [Decky 入口](../../apps/desktop/src/bigpicture/quick_access/decky.rs) 用架构和专用会话标记判断可见性，[Loader 通道](../../apps/desktop/src/bigpicture/quick_access/decky/loader.rs)使用本机连接。这两处没有依赖 X11 窗口。仍需验证在没有 Steam 网页前端的会话下 Loader 能否持续运行、加载九项并独占连接。
+- 旧版主窗口登记使用 Xlib/XCB 句柄和 `STEAM_GAME` 等属性，旧版[启动代码](../../crates/client/src/launch.rs)还按 Gamescope 环境决定是否创建独立的 systemd scope。迁移后应分别追踪游戏实例、启动器及其子窗口、当前输出与键盘焦点。[Wayland 激活代码](../../apps/desktop/src/wayland_activate.rs)处理托盘激活令牌，无法据此证明可从全屏游戏呼出快捷菜单。需验证 KWin 窗口激活和焦点归还，并与[手柄路由](odin3-input-research.zh-CN.md)及[中文输入](odin3-keyboard-research.zh-CN.md)共同测试。
 - 由 Aurora 提供当前游戏、详情页、显示模式、可见事件、对话框、通知和本地库操作。保持游戏标识与进程归属分离。非 Steam 快捷方式要核对 `STEAM_COMPAT_APP_ID` 和 `SteamGameId` 高 32 位，不能只看值为零的 `SteamAppId`，也不能再要求先取得 XID。
 
 ### 九项依赖与迁移目标
@@ -94,13 +94,13 @@
 
 [保存程序](https://github.com/54pkp/Aurora-ARM64/blob/d3abcf98f6ea4bf2ccba6dbcd3aee1e876ab319f/apps/desktop/src/bigpicture/quick_access/decky/lsfg/apply_profile.py) 在重新确认 Loader 的实际版本后，由普通用户以隔离 Python 运行。核对本机 main.py、package.json、live_settings.py 的 SHA-256，检查 Vulkan 注册路径。不执行插件主程序。只运行已核对的配置合并代码，替换其文件读取，不调用迁移或维护。对照读取时的摘要，先暂存和检查，再按顺序发布两处运行缓存和持久配置。失败时尝试恢复，检测到其他程序的新内容则停止覆盖，并提示复核。逐文件替换无法保证突然掉电或不遵守锁的外部写入下的多文件原子性。修改范围仅限指定分组和受全局继承影响的缓存。旧格式不自动转换。已保存不等于游戏已应用。
 
-掌机隔离测试只挂载已核对的三份插件程序文件及合成样本。9 项[继承、版本和故障用例](../tools/test_odin3_lsfg.py)通过。另用与 GUI 相同的 Python 参数和标准输入校验 17 个字段、三份文件、旧摘要拒绝、全局继承与温控拒绝。五组虚拟输出各完成 13 个步骤，覆盖打开、样本失效、720p 改 810p、审阅、取消和重开。重开显示 720p，测试前后样本文件及修改时间未变。真实游戏运行时和 Loader 的连通保存仍待验证。回退可以使用 31b964d 的只读界面，已主动保存的设置需另行从原插件调整或按组恢复。
+掌机隔离测试只挂载已核对的三份插件程序文件及合成样本。9 项继承、版本和故障用例（历史脚本 `tools/test_odin3_lsfg.py`，当前基线不含该文件）通过。另用与 GUI 相同的 Python 参数和标准输入校验 17 个字段、三份文件、旧摘要拒绝、全局继承与温控拒绝。五组虚拟输出各完成 13 个步骤，覆盖打开、样本失效、720p 改 810p、审阅、取消和重开。重开显示 720p，测试前后样本文件及修改时间未变。真实游戏运行时和 Loader 的连通保存仍待验证。回退可以使用 31b964d 的只读界面，已主动保存的设置需另行从原插件调整或按组恢复。
 
 专用会话用插件清单中的 DISABLE_LSFG_SGSR 隔离合成器、客户端和辅助页面。只对游戏命令恢复登录时的原值，包括未设置和空串的区别，保留游戏专属启动参数。未改全局 Vulkan 清单、Steam 启动选项、Vela 配置或自动 HDR。
 
 ### 原生 Vulkan 游戏窗口与补帧
 
-在 Odin 3 上使用 [Vulkan 虚拟输出脚本](../tools/odin3-layer-test.py)。内置 vkcube 指定 Wayland 后端，测试应用编号 999901。程序校验已激活的 1.0.4-motion862.research.2 配套运行库，按清单逐项检查本地库、着色器、模型数据，隔离环境中只读挂载。使用临时图层清单、模拟配置和全新 D-Bus。不载入真实游戏文件、DLL 或账户，不接触实体会话、手柄与 DRM 主设备。
+在 Odin 3 上使用 [Vulkan 虚拟输出脚本](../../tools/odin3-layer-test.py)。内置 vkcube 指定 Wayland 后端，测试应用编号 999901。程序校验已激活的 1.0.4-motion862.research.2 配套运行库，按清单逐项检查本地库、着色器、模型数据，隔离环境中只读挂载。使用临时图层清单、模拟配置和全新 D-Bus。不载入真实游戏文件、DLL 或账户，不接触实体会话、手柄与 DRM 主设备。
 
 - 三组基本组合为 Sway GLES 120 Hz、Sway Vulkan 120 Hz、KWin 60 Hz。每组分别测试关闭图层、图层直通、单独 SGSR、单独 Odin 2 倍补帧和两者同时启用，另在 Sway GLES 60 Hz 测试两种补帧组合。17 轮各请求 180 帧，均正常退出。关闭图层时进程未映射该库，其他模式均映射，合成器均未映射。无驱动错误或软件渲染日志。
 - 开启 SGSR 后，图层上报 1280×720 输入，Wayland 新建 DMA-BUF 为 1920×1080。使用 Odin 的 r38_h1 时每轮都记录到 354 次带缓冲的 surface 提交。程序结束时队列可能尚未清空。VK_GOOGLE_display_timing 不可用，本次应用没有逐帧请求 wp_presentation，不用提交次数推断实际显示帧数。
@@ -134,7 +134,7 @@
 
 [原生面板](https://github.com/54pkp/Aurora-ARM64/blob/d3abcf98f6ea4bf2ccba6dbcd3aee1e876ab319f/apps/desktop/src/bigpicture/quick_access/decky/turnip.rs)由 Armada Control 和 LSFG-VK + SGSR 两个入口共用。[Mesa 的说明](https://docs.mesa3d.org/drivers/freedreno.html)说明 Turnip 能在 sysmem 和 GMEM 之间动态选择。面板管理的是已保存的选择，驱动实际采取的路径仍需另行验证。
 
-- [Rust 读取与启动](../crates/client/src/odin_turnip.rs)仅取 TU_DEBUG。按本机 armada_game_tweaks.py 的规则，将 /etc 的全局值浅合并到出厂值，存在 games 键时替换整张逐游戏表。游戏被禁用时继承全局值。独立 ARM64 会话在已识别游戏与快捷方式的子进程中应用，显式启动参数优先。启动器与合成器不注入。其他环境变量、FEX 设定、时钟和 HDR 有各自的适配任务。直接复用 armada-game-launch 还可能触发控制器修复和进程调度，因此此处未调用。
+- [Rust 读取与启动](../../crates/client/src/odin_turnip.rs)仅取 TU_DEBUG。按本机 armada_game_tweaks.py 的规则，将 /etc 的全局值浅合并到出厂值，存在 games 键时替换整张逐游戏表。游戏被禁用时继承全局值。独立 ARM64 会话在已识别游戏与快捷方式的子进程中应用，显式启动参数优先。启动器与合成器不注入。其他环境变量、FEX 设定、时钟和 HDR 有各自的适配任务。直接复用 armada-game-launch 还可能触发控制器修复和进程调度，因此此处未调用。
 - 目标为单一运行中的游戏，其次是无游戏运行时的库详情页。多游戏、无标识的快捷方式或没有目标时不编辑。自动选择移除 sysmem 和 gmem，保留其他标志和次序。若全局强制了渲染路径，单独选择自动时保留明确覆盖。与全局标志完全相同时才清除冗余的游戏覆盖。
 - [Loader 写入](https://github.com/54pkp/Aurora-ARM64/blob/d3abcf98f6ea4bf2ccba6dbcd3aee1e876ab319f/apps/desktop/src/bigpicture/quick_access/decky/loader/turnip.rs)经用户确认后才执行。核对 Armada Control 0.1.0、API 1、安装清单、模块散列、活动后端、目标与磁盘旧值。按 [Loader 3.3.1](https://github.com/SteamDeckHomebrew/decky-loader/blob/v3.3.1/backend/decky_loader/loader.py#L224-L233)的参数约定调用 patch_tweaks。已查本机空列表分支只读。再次确认当前模式和标志未改变后，仅提交 games 下当前 ID 的 env.TU_DEBUG，检查回包和磁盘。插件没有跨 RPC 的条件写接口，两次请求之间依然存在并发修改窗口。无法核实时不自动重发，也不擅自恢复。要回退，重新选择原有路径，在下次启动时生效。
 - 原生 NPU 页仍只能查看状态。Turnip 的虚拟测试只使用模拟配置和独立进程内的测试服务。正式 Loader、真实配置和真实游戏单独验收。

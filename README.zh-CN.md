@@ -10,45 +10,43 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式：登录、选游戏、启动、呼出游戏内菜单和休眠恢复。主界面使用 Rust 和 egui；游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-21 23:41（北京时间）** · [最新进展](#最新进展) · [整体进度](#整体进度) · [1:1 验收](#steam-官方游戏模式-11-验收表) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-22 Wave 6 快照** · [最新进展](#最新进展) · [整体进度](#整体进度) · [1:1 验收](#steam-官方游戏模式-11-验收表) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 ## 最新进展
 
-**快照：2026-12-21 23:41（北京时间）**
+截至 `2b4ea523`，Wave 1A–6 共 44 路已合入，本地四项门禁通过；[ARM64 CI 50881543266](https://github.com/54pkp/Aurora-ARM64/actions/runs/50881543266) 在交接时仍运行。这是 12 月 22 日 QA 快照，不是发布或新一轮实测。
 
-W201 已合入主线 `80b26fab`，ARM64 CI [50835442514](https://github.com/54pkp/Aurora-ARM64/actions/runs/50835442514) 当时为 `in_progress`。实机已部署的 QA 候选是 `.aurora-qa-7677afc8-2338`，对应 `7677afc8`（CI [50829372194](https://github.com/54pkp/Aurora-ARM64/actions/runs/50829372194)：`success`）。W201 E 组 6 份补丁待预审。
+**奥丁 3 实机：**此前八项失败中，跨页和静置直出（各 60/60）、200 帧 Vulkan 正常退出、游戏退出回首页、切回恢复全屏、连续两次注销重登，共六项已通过。菜单键和 Guide+X 已挂接，仍待真手按键。另有连续睡眠唤醒、逐帧呈现反馈两项修复，待 Wave 6 实机复测。
 
-| 方向 | 截至 23:41 的结果 |
-| --- | --- |
-| 主线与 ARM64 CI | 截至快照，W201 合入版本与实机部署候选并非同一版本；CI 和部署都不计为画面验收通过。 |
-| 掌机 QA | W10/W11/W12 分别评分 77/7/26 个目标，均无新过 2%。W13a 在 `c70579cc` 上测得 F4 排序七个对应焦点行差异 **4.3241%–4.6089%**；F3 筛选入口差异 **57.1400%**，因状态不同仅作诊断。 |
-| 覆盖与验收 | **269 已拍 / 27 NA / 3 无效 / 238 未拍**。历史 ≤2% 共 **7/269**，均为纯游戏画面；本轮**新增 0**，Aurora UI 仍为 0。离线 mock 仍为 **535/537 ≤2% + 2 NA**。另列的 27 项 1:1 正式计数未变：已完成 0 / 待测 20 / 未完成 1 / 疑似 6。 |
+**纯手柄实屏盲测：**首页、主菜单、库与筛选、详情与属性、OSK、QAM、媒体、设置等已测状态通过；左右跨栏焦点、原声带封面排版和部分 QAM 细节仍待回测。内屏 HDR 回落 SDR，NPU 控件保持只读。
 
-[当日进展：CI、候选和 QA 证据](docs/odin3-2026-12-21-progress.zh-CN.md) · 此前记录：[English](docs/odin3-progress-history.md) / [简体中文](docs/odin3-progress-history.zh-CN.md)
+[文档索引](docs/README.md) · [完整 QA 账本与边界](docs/odin3-2026-12-21-progress.zh-CN.md#wave-1-6) · [此前进展](docs/odin3-progress-history.zh-CN.md)
 
 ## 整体进度
 
 下面两张计数表由 `tools/odin3-progress.py` 从[场景清单](docs/odin3-game-mode.zh-CN.md)与[小功能明细](docs/odin3-features.zh-CN.md)生成，衡量验证覆盖率，不代表发布。运行 `python tools/odin3-progress.py` 同步两种语言；加 `--check` 只校验。
 
+以下功能计数跨多个构建，只证明逐条列明的范围（含隔离回环）；它不是 Wave 6 实机通过率。待真按的 G10 两项仍保留末次失败状态。
+
 <!-- odin3-progress:begin -->
 
 ### 小功能验收
 
-**小功能验收通过 611/842（72.6%）。** 9 项失败，194 项受阻，28 项未测。另有 3 项明确不支持，单独列出。
+**小功能验收通过 628/842（74.6%）。** 2 项失败，197 项受阻，15 项未测。另有 3 项明确不支持，单独列出。
 
 | 模块 | 计入范围 | 通过 | 失败 | 受阻 | 未测 | 排除 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 构建、会话与回退 | 41 | 37 | 1 | 3 | 0 | 0 |
-| Wayland、直出与 HDR | 108 | 92 | 4 | 7 | 5 | 0 |
+| 构建、会话与回退 | 41 | 38 | 0 | 3 | 0 | 0 |
+| Wayland、直出与 HDR | 108 | 98 | 0 | 8 | 2 | 0 |
 | 账号、离线与中文 | 84 | 77 | 0 | 7 | 0 | 0 |
 | 首页、游戏库与安装 | 97 | 82 | 0 | 15 | 0 | 0 |
-| 游戏启动、叠加层与云存档 | 112 | 84 | 1 | 23 | 4 | 3 |
-| 手柄与游戏内键盘 | 40 | 25 | 2 | 9 | 4 | 0 |
-| 系统、性能与休眠 | 82 | 65 | 0 | 15 | 2 | 0 |
+| 游戏启动、叠加层与云存档 | 112 | 89 | 0 | 23 | 0 | 3 |
+| 手柄与游戏内键盘 | 40 | 29 | 2 | 9 | 0 | 0 |
+| 系统、性能与休眠 | 82 | 66 | 0 | 15 | 1 | 0 |
 | 商店、社交与社区 | 79 | 67 | 0 | 12 | 0 | 0 |
 | Decky Loader 与界面宿主 | 40 | 35 | 0 | 5 | 0 | 0 |
-| 插件功能与跨插件配合 | 159 | 47 | 1 | 98 | 13 | 0 |
-| **合计** | 842 | 611 | 9 | 194 | 28 | 3 |
+| 插件功能与跨插件配合 | 159 | 47 | 0 | 100 | 12 | 0 |
+| **合计** | 842 | 628 | 2 | 197 | 15 | 3 |
 
 [逐项证据](docs/odin3-features.zh-CN.md)按历次构建的最新已知结果回填。范围内每项等权，设置保存与游戏内生效分别计数。原场景结论独立保留。
 
@@ -76,29 +74,27 @@ W201 已合入主线 `80b26fab`，ARM64 CI [50835442514](https://github.com/54pk
 
 ## Steam 官方游戏模式 1:1 验收表
 
-**正式状态：27 项 — 已完成 0 · 待测 20 · 未完成 1 · 疑似 6。** 只认「官方参考图（奥丁 3 运行官方 Steam 客户端现场截取的 1920×1080 zh-CN 图）× 奥丁 3 实拍」同界面叠图；差异 ≤1% 才算通过。
+对同一状态核对组件树、几何、材质与配色、手柄焦点路由和返回栈，最后在奥丁 3 实屏上只用手柄做视觉盲测。排除商店、社区、市场、创意工坊；AuroraDefault 必须零回归。旧的原始 RGB ≤1%–2% 只用于诊断，不再决定验收；历史 overlay 计数不能换算为当前通过数。
 
-**第 16 轮（2026-12-21）未测新的 overlay 对。** 最近一次测量是第 15 轮（2026-12-20，候选 `c5512adf`）：常规 23 对 0 通过；同游戏 The Witness 严格 0/±0 8/8 未通过。27 项状态自第 1 轮以来未变。
-
-完整轮次表、27 项逐项清单、规则与依据：**[English ledger](docs/odin3-steam-1to1-acceptance.md) · [中文台账](docs/odin3-steam-1to1-acceptance.zh-CN.md)**。
+[中文台账](docs/odin3-steam-1to1-acceptance.zh-CN.md) · [English ledger](docs/odin3-steam-1to1-acceptance.md)
 
 ## 各模块进展
 
-[开发分支](https://github.com/54pkp/Aurora-ARM64/tree/codex/linux-arm64)以 Odin 3 为目标设备。各模块的详细测试记录（简中）见链接。
+[开发分支](https://github.com/54pkp/Aurora-ARM64/tree/codex/linux-arm64)以 Odin 3 为目标设备。下表链接为专题参考和早期模块测量；最新实机结论以本页上方的有日期 QA 账本为准。
 
 | 模块 | 状态 |
 | --- | --- |
 | [构建与会话](docs/odin3-wayland.zh-CN.md) | 标准 Sway 冷启动进入 120 Hz 中文界面；切换会话曾有黑屏历史。 |
-| [显示与原生直出](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | Sway Vulkan：菜单前 149/149 帧直出，打开时 0/105，关闭后 213/213。 |
+| [显示与原生直出](docs/archive/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | Sway Vulkan：菜单前 149/149 帧直出，打开时 0/105，关闭后 213/213。 |
 | [自动 HDR 与补帧](docs/odin3-hdr.zh-CN.md) | 虚拟输出声明 PQ 输入；LSFG + SGSR 同时启用时可打开插件并归还焦点。 |
-| [账号与中文](docs/odin3-keyboard-research.zh-CN.md) | 扫码登录；离线拼音搜索与翻页可用。 |
+| [账号与中文](docs/archive/odin3-keyboard-research.zh-CN.md) | 扫码登录；离线拼音搜索与翻页可用。 |
 | [游戏库与存储](docs/odin3-library.zh-CN.md) | 实机验证存储页、Btrfs 库选择与原声带分离。 |
 | [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | VVVVVV 与 TUNIC 进入标题并干净退出；Proton 列表可用。 |
 | [官方 Steam 启动](crates/client/src/launch/steam_watch.rs) | 交接确认框已验证（D02）；旧退出保护 D07 已并入。 |
 | [Windows 游戏兼容组件](crates/steamclient/src/lib.rs) | 32/64 位组件通过 33 项离线测试；ARM64 包未含；新增[离线校验工具](tools/odin3-guest-pair.py)。 |
-| [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | 中文手柄模板与只读陀螺仪诊断已验证；游戏内输入可用。 |
+| [手柄与输入](docs/archive/odin3-pad-progress.zh-CN.md) | 中文手柄模板与只读陀螺仪诊断已验证；游戏内输入可用。 |
 | [系统与休眠](docs/odin3-resume.zh-CN.md) | 电源菜单、QAM 音频/性能、P05 休眠恢复已并入。 |
-| [云存档](docs/odin3-cloud-chat.zh-CN.md) | 待传存档会复核；查看待传列表不触发上传。 |
+| [云存档](docs/archive/odin3-cloud-chat.zh-CN.md) | 待传存档会复核；查看待传列表不触发上传。 |
 | [商店与社区](docs/odin3-core-coverage.zh-CN.md) | 价格中文化、拼音搜索；好友、新闻、直播列表可加载。 |
 | [Decky Loader](docs/odin3-decky-host.zh-CN.md) | 提示抑制、始终允许、逐项撤销已验证；NPU Power 保持只读。 |
 | [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | Wine Cellar 只读桥与 4 个 FEX 工具已验证；写入禁用。 |
@@ -120,7 +116,7 @@ cd Aurora-Linux-aarch64 &&
 
 - 退出演示后，运行 `./launch-aurora --no-auto-login` 选择账号。直接运行 `./launch-aurora` 会按已保存的登录设置正式启动。未指定或保存有效语言时才默认使用简体中文。独立会话、合成器与控制器守护的要求见[Wayland 部署说明](docs/odin3-wayland.zh-CN.md)。基础 CI 产物与测试使用的掌机整包分开提供依赖，构建不会改写默认会话。
 - 控制器使用系统 SDL3，只有独立实体会话才启用 InputPlumber 手柄守护。X11 需要 `libxkbcommon-x11.so.0`。游戏内网页助手使用 WebKitGTK 4.1 或 4.0。Decky 插件界面另用隔离的 GTK 4 与 WebKitGTK 6.0，[运行依赖](docs/odin3-decky-host.zh-CN.md)和[拼音许可](apps/desktop/src/bigpicture/pinyin/NOTICE.txt)可独立核对。
-- ARM64 构建不打包或自动查找 `steamhost`。Aurora 直接处理登录与游戏库。确有官方组件要求的游戏须说明原因，逐次确认后才能切换官方界面。详见[启动策略](docs/odin3-launch-research.zh-CN.md)。
+- ARM64 构建不打包或自动查找 `steamhost`。Aurora 直接处理登录与游戏库。确有官方组件要求的游戏须说明原因，逐次确认后才能切换官方界面。详见[启动策略](docs/archive/odin3-launch-research.zh-CN.md)。
 
 ## 上游项目
 

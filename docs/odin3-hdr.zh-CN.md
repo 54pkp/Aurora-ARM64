@@ -2,7 +2,7 @@
 
 对应[游戏模式清单](odin3-game-mode.zh-CN.md)的 W06、W21，也可复核 W08、W15 和 S03。**当前只能确认无特效下的内屏直出。自动 HDR、补帧、直出三者同帧生效仍待实测。**
 
-2026-12-15 的[内屏记录](odin3-compositors.zh-CN.md#内屏色彩能力与原生直出)显示 DSI-1 缺少标准连接器属性 `HDR_OUTPUT_METADATA`，但 3 个主平面和 5 个叠加平面具备匹配的色彩管线。两条路径要分别保留。不能为得到 HDR 标记强制切换输出、覆盖色彩配置、修改屏幕亮度或关闭已有自动 HDR。
+2026-12-15 的[内屏记录](archive/odin3-compositors.zh-CN.md#内屏色彩能力与原生直出)显示 DSI-1 缺少标准连接器属性 `HDR_OUTPUT_METADATA`，但 3 个主平面和 5 个叠加平面具备匹配的色彩管线。两条路径要分别保留。不能为得到 HDR 标记强制切换输出、覆盖色彩配置、修改屏幕亮度或关闭已有自动 HDR。
 
 ## 如何读结果
 
@@ -87,7 +87,7 @@ swaymsg -s "$SWAYSOCK" -t get_outputs -r | python3 -B tools/odin3-hdr-report.py 
 
 `--observations` 仅接收与上面三帧样本同结构的单个稳定区间，限 DSI-1、固定 60 或 120 Hz。现有探针和匿名摘要无法生成整份逐帧观察。真实 `scope=panel` 需要额外的同次提交取证，尤其是生效的 COLOR_PIPELINE、两个操作的 BYPASS、DATA 对应表摘要及连接器信令。不能从属性能力、期望值、CPU 生成表或单独的 TEST_ONLY 填入这些字段。报告器检查输入间的一致性，无法为采样来源背书。
 
-- `source` 允许 sdr-gamma22-native、hdr10 或 unknown，`path` 允许 plane、compositor、off 或 unknown。只有输入色域已经按面板原生色域解释、Gamma 2.2 且符合[本地模型](odin3-compositors.zh-CN.md#自动-hdr-离线模型)参数的 SDR 游戏才选第一种。默认 sRGB surface 不能据此推断已做原生色域映射。
+- `source` 允许 sdr-gamma22-native、hdr10 或 unknown，`path` 允许 plane、compositor、off 或 unknown。只有输入色域已经按面板原生色域解释、Gamma 2.2 且符合[本地模型](archive/odin3-compositors.zh-CN.md#自动-hdr-离线模型)参数的 SDR 游戏才选第一种。默认 sRGB surface 不能据此推断已做原生色域映射。
 - `feedback` 依次为 wp_presentation 的序号、单调时钟纳秒、标记位。`flip` 依次为完成翻页序号、同一时钟纳秒、CRTC、主平面、FB、请求旋转掩码。两者的序号与时间须完全相等。`direct` 来自合成器对这段的实际决策，缺失用 null。直出还需要硬件时钟、硬件完成、零拷贝三位齐全。
 - `planes` 为同一刷新期的稳定平面快照。沿用[原有检查](../tools/odin3-scanout-test.py)核对裁剪、覆盖范围、FB、方向、混合、多主平面和叠加。1920×1080 横屏缓冲由主平面做四分之一转，历史实测掩码 8。预旋转缓冲为 1080×1920，历史 Wayland transform 3，翻页请求旋转 0 对应 KMS 恒等掩码 1。区间至少有 3 次匹配和 2 个 FB，平面、格式与 modifier 均稳定，才给出主平面吻合。短样本无法替代完整稳态和恢复测试。
 - `color.flip` 须独立来自同次生效提交，不能只抄目标帧的序号。校验非零管线、两个操作都未旁路、同一管线和同一已知表。`lut_sha256` 是 257 点一维表接 17³ 三维表共 82,720 字节的小端 drm_color_lut32 摘要。本工具仅识别 Aurora 的 uniform 和 neutral 两份参考表。其他增益、亮度、白点和第三方表保留未验证。HDR10 内容若命中此 SDR 表则提示 `possible-double-mapping`。

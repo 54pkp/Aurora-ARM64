@@ -1,8 +1,18 @@
 # 进展记录
 
-此前逐日进展记录，2026-12-21 自 README 移出，保留备查。最新状态见 [README](../README.zh-CN.md) 与 [2026-12-21 进展](odin3-2026-12-21-progress.zh-CN.md)；1:1 完整台账见[这里](odin3-steam-1to1-acceptance.zh-CN.md)。
+此前逐日进展记录，2026-12-21 自 README 移出，保留备查。最新状态见 [README](../README.zh-CN.md) 与 [12 月 21–22 日进展](odin3-2026-12-21-progress.zh-CN.md)；1:1 完整台账见[这里](odin3-steam-1to1-acceptance.zh-CN.md)。
 
 English: [odin3-progress-history.md](odin3-progress-history.md)
+
+## 2026-12-22 · Wave 1A–6
+
+截至 `2b4ea523`，Wave 1A–6 共 44 路已合入，本地四项门禁通过；[ARM64 CI 50881543266](https://github.com/54pkp/Aurora-ARM64/actions/runs/50881543266) 在交接时仍运行。这是 12 月 22 日 QA 快照，不是发布或新一轮实测。
+
+**奥丁 3 实机：**此前八项失败中，跨页和静置直出（各 60/60）、200 帧 Vulkan 正常退出、游戏退出回首页、切回恢复全屏、连续两次注销重登，共六项已通过。菜单键和 Guide+X 已挂接，仍待真手按键。另有连续睡眠唤醒、逐帧呈现反馈两项修复，待 Wave 6 实机复测。
+
+**纯手柄实屏盲测：**首页、主菜单、库与筛选、详情与属性、OSK、QAM、媒体、设置等已测状态通过；左右跨栏焦点、原声带封面排版和部分 QAM 细节仍待回测。内屏 HDR 回落 SDR，NPU 控件保持只读。
+
+[完整实机账本与保留项](odin3-2026-12-21-progress.zh-CN.md#wave-1-6) · [混合验收口径](odin3-steam-1to1-acceptance.zh-CN.md)
 
 ## 2026-12-21 23:41（北京时间）快照
 
@@ -34,14 +44,14 @@ W194B 至 W200 已合入主线（`7f15c854`）；实机已部署 W198 候选。W
 
 **尚未覆盖的范围**　独立桌面窗口和「设置 → 界面」只在 ARM64 隔离离屏会话验证，不是实体屏结果。本轮未验真实 Wi-Fi；Steam 游戏模式的 1:1 视觉对照留到第三阶段。下方验收数字仍是已有清单快照，不是本轮 CI 的统计。
 
-**12 月 19 日收尾**　[`a4fc1a34` 的正式 ARM64 验证](https://github.com/54pkp/Aurora-ARM64/actions/runs/50478438626)已逐名通过成就通知与独立成就列表快照的回归，仅新增测试，未更新掌机。实体机上，《VVVVVV》从标题正常退出后，原 Aurora 会话自动回前台；历史请求注意标记的失败变体未触发。目标窗抓帧和同名诱饵拒绝在 ARM64 私域通过，不等于实体座席。详见[交接与剩余条件](odin3-2026-12-19-handoff.zh-CN.md)。
+**12 月 19 日收尾**　[`a4fc1a34` 的正式 ARM64 验证](https://github.com/54pkp/Aurora-ARM64/actions/runs/50478438626)已逐名通过成就通知与独立成就列表快照的回归，仅新增测试，未更新掌机。实体机上，《VVVVVV》从标题正常退出后，原 Aurora 会话自动回前台；历史请求注意标记的失败变体未触发。目标窗抓帧和同名诱饵拒绝在 ARM64 私域通过，不等于实体座席。详见[交接与剩余条件](archive/odin3-2026-12-19-handoff.zh-CN.md)。
 
 **Aurora v3.1 · 12 月 19 日 21:39（北京时间）**　[第一批](https://github.com/54pkp/Aurora-ARM64/actions/runs/50488072039)在 ARM64 上通过了 Guide 组合键、Decky 重连与窗口恢复测试。[第二、三批合并构建](https://github.com/54pkp/Aurora-ARM64/actions/runs/50489203561)也已通过 CI，包含 Sway 启动重试、讨论区导航和媒体分页修复，等待掌机验证。
 
 **12 月 20 日增量 · 04:05（北京时间）**　[`315172ef`](https://github.com/54pkp/Aurora-ARM64/commit/315172ef21fd317361c22dd916fcc353b65ac95a) 把排行榜下载失败与合法空榜、空页分开：失败不再清空上次有效总数，也不会发出可用的条目句柄。[`20d85eb6`](https://github.com/54pkp/Aurora-ARM64/commit/20d85eb681f0e88de9212a8d5bcbbe0412339462) 修正 Steam 皮肤下详情页窄宽内联元数据的 clamp 边界和属性左轨在紧凑缩放下的命中高度，并移除 Steam QAM 的专用关闭叉号，AuroraDefault 保留原关闭入口。Windows 本地与 ARM64 具名回归、aarch64 check、i18n 及 33 项 Python 守卫通过。未部署掌机，真实 Steam、实体屏与实体按键验收仍未完成。
 
-**12 月 20 日 G10/G11 组 · 04:10（北京时间）**　[`2391b390`](https://github.com/54pkp/Aurora-ARM64/commit/2391b3909fef25e3804591b8a31af0fd3f622330) 修复左菜单中 Guide+X 被吞、捕获释放后迟到退场重开键盘、替代层首帧前失败未走 RETIRE→RESYNC、双 Aurora 实例回焦，以及 Steamworks 浮动键盘按已验证游戏窗口与真实缩放定位并在 150% 缩放下避让字段和草稿栏。ARM64 具名用例 19/19、合并预演 aarch64 check、i18n 8/8 与 33 项 Python 守卫通过。测试在掌机只运行独立二进制，未换包，未签实体 Guide+X、手柄或 1:1；`4c845f02` 与 `5e44f113` 的补记见[交接](odin3-2026-12-19-handoff.zh-CN.md)。
+**12 月 20 日 G10/G11 组 · 04:10（北京时间）**　[`2391b390`](https://github.com/54pkp/Aurora-ARM64/commit/2391b3909fef25e3804591b8a31af0fd3f622330) 修复左菜单中 Guide+X 被吞、捕获释放后迟到退场重开键盘、替代层首帧前失败未走 RETIRE→RESYNC、双 Aurora 实例回焦，以及 Steamworks 浮动键盘按已验证游戏窗口与真实缩放定位并在 150% 缩放下避让字段和草稿栏。ARM64 具名用例 19/19、合并预演 aarch64 check、i18n 8/8 与 33 项 Python 守卫通过。测试在掌机只运行独立二进制，未换包，未签实体 Guide+X、手柄或 1:1；`4c845f02` 与 `5e44f113` 的补记见[交接](archive/odin3-2026-12-19-handoff.zh-CN.md)。
 
-**12 月 20 日 W05 与 early5 · 05:15（北京时间）**　[`8115a7ab`](https://github.com/54pkp/Aurora-ARM64/commit/8115a7ab54b69133ec96375ea63c068d4a5e14e3) 补齐 Steam 模式的 Home、弹窗与电源、左菜单二级、设置、详情与控制器及 OSK。ARM64 具名用例 62/62 通过（QA v4，05:04:01，退出 0；v1 56/62 → v3 61/62 → v4 62/62；修复链为 7 处 `TexturesDelta` clear、4 个 locale 各补 22 个缺键、handoff 弹窗测试时钟），aarch64 check 退出 0、i18n 8/8、33 项 Python 守卫与静态 62/62 通过。[`5c163ab5`](https://github.com/54pkp/Aurora-ARM64/commit/5c163ab571cbaed93ecb55c4ee3955ecf36ec285) 合入 w01-01 的 IPC 重连增量、w01-03 的直出归档证据与 w02-04 的 A05.02 测试：ARM64 具名用例 14/14（QA，05:10:11，退出 0），aarch64 check 退出 0、i18n 8/8、33 项 Python 守卫通过（检查前修了 4 处 `.map(Vec::as_slice)`）。`31133c11` 的 A/B 实机烟测整体通过：切换、看门狗自动回退、A 状态未变。仍不签实机 1:1；G11 请求身份隔离未做；audit 新发现 A-02（QAM「刷新设备」首行半截裁切）与 A-03（多出「单应用音量」行）仍待处理，不计入通过项。详见[交接](odin3-2026-12-19-handoff.zh-CN.md)。
+**12 月 20 日 W05 与 early5 · 05:15（北京时间）**　[`8115a7ab`](https://github.com/54pkp/Aurora-ARM64/commit/8115a7ab54b69133ec96375ea63c068d4a5e14e3) 补齐 Steam 模式的 Home、弹窗与电源、左菜单二级、设置、详情与控制器及 OSK。ARM64 具名用例 62/62 通过（QA v4，05:04:01，退出 0；v1 56/62 → v3 61/62 → v4 62/62；修复链为 7 处 `TexturesDelta` clear、4 个 locale 各补 22 个缺键、handoff 弹窗测试时钟），aarch64 check 退出 0、i18n 8/8、33 项 Python 守卫与静态 62/62 通过。[`5c163ab5`](https://github.com/54pkp/Aurora-ARM64/commit/5c163ab571cbaed93ecb55c4ee3955ecf36ec285) 合入 w01-01 的 IPC 重连增量、w01-03 的直出归档证据与 w02-04 的 A05.02 测试：ARM64 具名用例 14/14（QA，05:10:11，退出 0），aarch64 check 退出 0、i18n 8/8、33 项 Python 守卫通过（检查前修了 4 处 `.map(Vec::as_slice)`）。`31133c11` 的 A/B 实机烟测整体通过：切换、看门狗自动回退、A 状态未变。仍不签实机 1:1；G11 请求身份隔离未做；audit 新发现 A-02（QAM「刷新设备」首行半截裁切）与 A-03（多出「单应用音量」行）仍待处理，不计入通过项。详见[交接](archive/odin3-2026-12-19-handoff.zh-CN.md)。
 
 **12 月 21 日 · 17:42（北京时间）**　[`bf373a54`](https://github.com/54pkp/Aurora-ARM64/commit/bf373a5445a4332a04d6c9d4943e2de6220be501) 合入 W177 桥接 P0（PICS 本地化、库计数/排序、BP 启动弹窗、时长/presence），[Linux ARM64 CI](https://github.com/54pkp/Aurora-ARM64/actions/runs/50765212475) 通过并部署到掌机 QA 候选。离线 gap 场景 mock 在 W170 冻结 broad non-art 2% 口径下达到 **535/537**，仍余 gap16-20、gap16-21。掌机 QA W1–W5 累计 244 有效（31 NA、3 invalid、259 未拍），**0 个 Aurora UI 的 gap 过 2%**。六个 P1 桥接包已合并为候选，但被独立审计拦下，未合 main；四个 P2 包仍为候选。详见[12 月 21 日进展](odin3-2026-12-21-progress.zh-CN.md)。

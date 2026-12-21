@@ -1,6 +1,6 @@
 # 从点击游玩到返回游戏库
 
-2026-12-15。先研究 Armada Linux 现有 Gamescope 会话作为基线。最终实现采用[独立 Wayland 会话](odin3-wayland.zh-CN.md)，不依赖 Gamescope。每次扩展功能先确定公开行为和可观察事实，记录本机差异，再写 Rust 并在隔离环境复现，最后做实机对照。[验收清单](odin3-game-mode.zh-CN.md)区分实现、CI 通过和实机通过。
+2026-12-15。先研究 Armada Linux 现有 Gamescope 会话作为基线。最终实现采用[独立 Wayland 会话](../odin3-wayland.zh-CN.md)，不依赖 Gamescope。每次扩展功能先确定公开行为和可观察事实，记录本机差异，再写 Rust 并在隔离环境复现，最后做实机对照。[验收清单](../odin3-game-mode.zh-CN.md)区分实现、CI 通过和实机通过。
 
 ## 证据边界
 
@@ -13,12 +13,12 @@
 | 阶段 | 已知机制 | Aurora 已有实现及下一项验证 |
 | --- | --- | --- |
 | 会话启动 | Armada 的 gamescope-session-plus 以 `--steam` 和多个 Xwayland 运行合成器，默认会话脚本把客户端设为游戏手柄界面。主客户端退出会影响整个会话 | 仅一次性会话覆盖启动命令。主窗口由 Aurora 持有，应用崩溃、手柄退出还原和默认会话恢复分开验证 |
-| 建立库与选择程序 | 已有安装清单描述游戏、目录和本地选项。Linux 版与 Windows 版进入不同执行环境。[Proton](https://github.com/ValveSoftware/Proton)提供 Wine 和配套组件，[兼容说明](https://partner.steamgames.com/doc/steamdeck/proton)记录适用范围 | [linux::plan 和 Plan::command](../crates/client/src/launch.rs)核对可执行文件、显式选择、兼容工具架构和运行环境。先检查缺文件、缺工具、挂载失效。不能把这些错误误报为需要完整 Steam |
-| 启动前 | [Steam Cloud](https://partner.steamgames.com/doc/features/cloud)描述会话前后同步。Auto-Cloud 文件规则和游戏主动调用的 Remote Storage 是两条不同路径 | [session.rs](../crates/client/src/session.rs) 的 launch_cloud! 先看账号、运行方式、游戏云配置和禁用状态，再由 [cloud::sync](../crates/client/src/cloud.rs)判定差异。需实测已禁用、离线重连、文件冲突、用户取消以及两种系统下的路径匹配 |
+| 建立库与选择程序 | 已有安装清单描述游戏、目录和本地选项。Linux 版与 Windows 版进入不同执行环境。[Proton](https://github.com/ValveSoftware/Proton)提供 Wine 和配套组件，[兼容说明](https://partner.steamgames.com/doc/steamdeck/proton)记录适用范围 | [linux::plan 和 Plan::command](../../crates/client/src/launch.rs)核对可执行文件、显式选择、兼容工具架构和运行环境。先检查缺文件、缺工具、挂载失效。不能把这些错误误报为需要完整 Steam |
+| 启动前 | [Steam Cloud](https://partner.steamgames.com/doc/features/cloud)描述会话前后同步。Auto-Cloud 文件规则和游戏主动调用的 Remote Storage 是两条不同路径 | [session.rs](../../crates/client/src/session.rs) 的 launch_cloud! 先看账号、运行方式、游戏云配置和禁用状态，再由 [cloud::sync](../../crates/client/src/cloud.rs)判定差异。需实测已禁用、离线重连、文件冲突、用户取消以及两种系统下的路径匹配 |
 | 创建进程 | [Gamescope 的 GetAppIdFromPid](https://github.com/ValveSoftware/gamescope/blob/3.17.0/src/Utils/Process.cpp#L666-L804)优先识别进程的 cgroup 名称，再查父进程链。单独设置环境变量不能保证合成器识别 | 仅在 Aurora 主会话为有明确 ID 的游戏创建用户级临时 scope。保留启动参数、环境、工作目录和进程组。游戏和其子进程共享分组，桌面、无 ID 启动和系统工具不受影响 |
 | 游戏出图 | [窗口归属](https://github.com/ValveSoftware/gamescope/blob/3.17.0/src/steamcompmgr.cpp#L6043-L6086)由 PID 等线索判断。[主窗口标记](https://github.com/ValveSoftware/gamescope/blob/3.17.0/src/steamcompmgr.cpp#L5818-L5864)与 [769 的含义](https://github.com/ValveSoftware/gamescope/blob/3.17.0/src/steamcompmgr.cpp#L1319-L1323)说明怎样识别游戏模式主界面 | 仅作历史对照。最终会话由 eframe 取得并验证原生 Wayland 句柄，不设置 Gamescope 属性，也不依据窗口标题标记游戏 |
 | 窗口切换 | [选择逻辑](https://github.com/ValveSoftware/gamescope/blob/3.17.0/src/steamcompmgr.cpp#L4357-L4428)区分指定窗口和候选应用。[候选窗口列表](https://github.com/ValveSoftware/gamescope/blob/3.17.0/src/steamcompmgr.cpp#L5183-L5208)按窗口、应用、进程三元组发布。焦点请求不代表焦点已经转移 | 本机只有主 Xwayland 根窗口返回候选列表，当前主界面为 769。新会话改由 KWin 管理活动窗口，核实窗口、游戏 ID 和进程归属。启动器交给主程序、子窗口、多显示器、崩溃退出均需另测 |
-| 调菜单 | Gamescope 独立处理覆盖窗口和输入焦点。[Steamworks Overlay](https://partner.steamgames.com/doc/features/overlay)还允许游戏收到界面激活通知。通知能让游戏自行暂停，系统菜单弹出不保证暂停 | [游戏内绘制](../apps/desktop/src/overlay.rs)和[大屏主菜单](../apps/desktop/src/bigpicture/mod.rs)是不同入口。需分别实现菜单绘制、手柄路由、游戏恢复、界面激活通知。ARM64 Vulkan 层也不能直接视为 x86 图形路径可用 |
+| 调菜单 | Gamescope 独立处理覆盖窗口和输入焦点。[Steamworks Overlay](https://partner.steamgames.com/doc/features/overlay)还允许游戏收到界面激活通知。通知能让游戏自行暂停，系统菜单弹出不保证暂停 | [游戏内绘制](../../apps/desktop/src/overlay.rs)和[大屏主菜单](../../apps/desktop/src/bigpicture/mod.rs)是不同入口。需分别实现菜单绘制、手柄路由、游戏恢复、界面激活通知。ARM64 Vulkan 层也不能直接视为 x86 图形路径可用 |
 | 结束游戏 | 进程退出、分组清空、窗口关闭和云上传完成可以发生在不同时间。[动态云同步](https://partner.steamgames.com/doc/features/cloud#dynamic_cloud_sync)还要求游戏适配休眠期间的变化 | GameStopped 触发返回和重新扫描，退出同步由 session.rs 处理。单独验收崩溃、启动器先退出、子进程残留、存档占用和跨设备冲突。不能因首个窗口关闭就上传或清理无关进程 |
 
 ## 两类实机样本
@@ -29,7 +29,7 @@
 
 ## 翻译层图形样例
 
-2026-12-15。在 Odin 3 上使用同一份[自制图形样例源码](../tools/odin3-translation-sample.c)，[沙箱入口](../tools/odin3-compat-test.py)只开放渲染节点、只读 CPU 拓扑、系统文件和指定的独立运行工具。独立临时目录、空前缀、无网络、无系统总线、无游戏目录、无用户输入。Wayland 组禁用 Xwayland。用 Sway IPC 按样例窗口标题核对窗口类型、焦点和尺寸，退出后再检查窗口数。启动到首次采样的时间含前缀初始化，每 120 毫秒观察一次，只用于诊断。
+2026-12-15。在 Odin 3 上使用同一份[自制图形样例源码](../../tools/odin3-translation-sample.c)，[沙箱入口](../../tools/odin3-compat-test.py)只开放渲染节点、只读 CPU 拓扑、系统文件和指定的独立运行工具。独立临时目录、空前缀、无网络、无系统总线、无游戏目录、无用户输入。Wayland 组禁用 Xwayland。用 Sway IPC 按样例窗口标题核对窗口类型、焦点和尺寸，退出后再检查窗口数。启动到首次采样的时间含前缀初始化，每 120 毫秒观察一次，只用于诊断。
 
 | Win64 GUI 样例 | Sway GLES2 | Sway Vulkan | 观察到的驱动 |
 | --- | --- | --- | --- |

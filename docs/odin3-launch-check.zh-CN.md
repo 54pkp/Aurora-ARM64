@@ -11,7 +11,7 @@
 
 机身上的 Proton 11 ARM64 和 GE-Proton 11-7 aarch64 都声明依赖工具 4185400，找到了 `SteamLinuxRuntime_4-arm64/_v2-entry-point`。只在选中并且清单有此声明时才使用该入口。现有逐游戏映射和其他工具按各自配置解析。没有清单依赖的自定义工具仍按原方式直接执行。不会为了测试更换工具、修改 FEX 配置或写入 Steam 偏好。
 
-[逐游戏显示策略](../crates/client/src/launch/odin_display.rs)仍会检查独立 Wayland 会话、具体 SDL 库或 Proton 驱动和用户环境变量。Linux 入口在 ARM64 上仍需指令翻译。能执行、原生 Wayland 窗口和屏幕直接扫描输出是三项独立检查。已有[图形样例](odin3-launch-research.zh-CN.md#翻译层图形样例)不能证明正式游戏已通过。
+[逐游戏显示策略](../crates/client/src/launch/odin_display.rs)仍会检查独立 Wayland 会话、具体 SDL 库或 Proton 驱动和用户环境变量。Linux 入口在 ARM64 上仍需指令翻译。能执行、原生 Wayland 窗口和屏幕直接扫描输出是三项独立检查。已有[图形样例](archive/odin3-launch-research.zh-CN.md#翻译层图形样例)不能证明正式游戏已通过。
 
 ## 启动和失败处理
 

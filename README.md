@@ -10,45 +10,43 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**: sign in, pick a game, launch it, use the in-game menu and resume. The interface is Rust + egui; games use native Wayland, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 21 Dec 2026, 15:41 UTC** · [Latest progress](#latest-progress) · [Overall progress](#overall-progress) · [1:1 acceptance](#steam-official-game-mode-11-acceptance) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream](#upstream-overview)
+**Development preview · 22 Dec 2026 Wave 6 snapshot** · [Latest progress](#latest-progress) · [Overall progress](#overall-progress) · [1:1 acceptance](#steam-official-game-mode-11-acceptance) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream](#upstream-overview)
 
 ## Latest progress
 
-**Snapshot: 2026-12-21, 23:41 UTC+8**
+At `2b4ea523`, all 44 Wave 1A–6 lanes were merged and four local checks had passed. [ARM64 CI 50881543266](https://github.com/54pkp/Aurora-ARM64/actions/runs/50881543266) was still running at the cutoff. This is a 22 Dec QA handoff, not a release or a new hardware run.
 
-W201 had merged at `80b26fab`; ARM64 CI [50835442514](https://github.com/54pkp/Aurora-ARM64/actions/runs/50835442514) was `in_progress`. The deployed QA candidate was still `.aurora-qa-7677afc8-2338`, from `7677afc8` (CI [50829372194](https://github.com/54pkp/Aurora-ARM64/actions/runs/50829372194): `success`). Six W201 group E patches were awaiting pre-merge review.
+**On Odin 3:** Six of the final eight failures passed retest: cross-page and idle direct scanout (60/60 each), 200 Vulkan frames with a clean exit, return to Home after exit, full-screen refocus, and two logout/relogin cycles. The menu guard is attached, but the physical Menu and Guide+X presses remain unverified. Two other fixes, repeated suspend/wake and per-frame presentation feedback, still need Wave 6 device results.
 
-| Track | Result at 23:41 UTC+8 |
-| --- | --- |
-| Main and ARM64 CI | The merged W201 changes and the deployed candidate were different builds at the cutoff. Neither CI nor deployment counts as a visual pass. |
-| On-device QA | W10/W11/W12 scored 77/7/26 targets; none met 2%. W13a on `c70579cc`: seven matched F4 sort rows differed by **4.3241–4.6089%**; the F3 filter entry differed by **57.1400%** in a different state (diagnostic only). |
-| Coverage and acceptance | **269 captured / 27 NA / 3 invalid / 238 not captured**. Historical ≤2%: **7/269**, all game-only frames; **0 new passes**, still 0 Aurora UI passes. Offline mocks remain **535/537 ≤2% + 2 NA**. The separate 27-item 1:1 ledger is unchanged: 0 done / 20 pending / 1 not done / 6 suspected. |
+**Gamepad-only blind checks:** Home, main menu, library/search filters, game detail and properties, OSK, QAM, media and settings passed in the tested states. Cross-column focus, soundtrack art/layout and selected QAM details still need a handheld retest. The Odin 3 panel falls back to SDR; the NPU control remains read-only.
 
-[Daily report: CI, candidates and QA evidence](docs/odin3-2026-12-21-progress.zh-CN.md) · Earlier notes: [English](docs/odin3-progress-history.md) / [简体中文](docs/odin3-progress-history.zh-CN.md)
+[Documentation index](docs/README.md) · [Full QA ledger and boundaries (简体中文)](docs/odin3-2026-12-21-progress.zh-CN.md#wave-1-6) · [Progress history](docs/odin3-progress-history.md)
 
 ## Overall progress
 
 The two counters below are generated from the [scenario checklist](docs/odin3-game-mode.zh-CN.md) and the [feature ledger](docs/odin3-features.zh-CN.md) by `tools/odin3-progress.py`; they measure verification coverage, not a release. Run `python tools/odin3-progress.py` to refresh both languages, or add `--check` for a read-only check.
 
+These are cross-build ledger counts, including explicitly scoped loopback checks, not a Wave 6 handheld pass rate. The two G10 physical-button checks retain their last failed verdict until retested.
+
 <!-- odin3-progress:begin -->
 
 ### Feature acceptance
 
-**Feature checks passed: 611/842 (72.6%).** 9 failed, 194 blocked, 28 untested. 3 unsupported checks are excluded.
+**Feature checks passed: 628/842 (74.6%).** 2 failed, 197 blocked, 15 untested. 3 unsupported checks are excluded.
 
 | Module | In scope | Passed | Failed | Blocked | Untested | Excluded |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Builds, sessions and rollback | 41 | 37 | 1 | 3 | 0 | 0 |
-| Wayland, direct scanout and HDR | 108 | 92 | 4 | 7 | 5 | 0 |
+| Builds, sessions and rollback | 41 | 38 | 0 | 3 | 0 | 0 |
+| Wayland, direct scanout and HDR | 108 | 98 | 0 | 8 | 2 | 0 |
 | Accounts, offline mode and Chinese support | 84 | 77 | 0 | 7 | 0 | 0 |
 | Home, library and installation | 97 | 82 | 0 | 15 | 0 | 0 |
-| Game launch, overlay and cloud saves | 112 | 84 | 1 | 23 | 4 | 3 |
-| Controllers and in-game keyboard | 40 | 25 | 2 | 9 | 4 | 0 |
-| System controls, performance and suspend | 82 | 65 | 0 | 15 | 2 | 0 |
+| Game launch, overlay and cloud saves | 112 | 89 | 0 | 23 | 0 | 3 |
+| Controllers and in-game keyboard | 40 | 29 | 2 | 9 | 0 | 0 |
+| System controls, performance and suspend | 82 | 66 | 0 | 15 | 1 | 0 |
 | Store, social features and community | 79 | 67 | 0 | 12 | 0 | 0 |
 | Decky Loader and plugin UI host | 40 | 35 | 0 | 5 | 0 | 0 |
-| Plugin features and interoperability | 159 | 47 | 1 | 98 | 13 | 0 |
-| **Total** | 842 | 611 | 9 | 194 | 28 | 3 |
+| Plugin features and interoperability | 159 | 47 | 0 | 100 | 12 | 0 |
+| **Total** | 842 | 628 | 2 | 197 | 15 | 3 |
 
 [Feature evidence](docs/odin3-features.zh-CN.md) tracks the latest documented result across builds. Each in-scope check counts once. A saved setting and its effect in a running game are separate checks. Scenario verdicts remain independent.
 
@@ -76,29 +74,27 @@ Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal 
 
 ## Steam official game-mode 1:1 acceptance
 
-**Formal status: 27 items — Done 0 · Pending 20 · Not done 1 · Suspected 6.** Only an official reference image (1920×1080 zh-CN, captured on Odin 3 running the official Steam client) overlaid with a real Odin 3 screenshot of the same interface counts; pass = ≤1% screen difference.
+Compare like-for-like component hierarchy and geometry, materials and colour, controller focus routes and the back stack. Finish with a blind visual check on the actual Odin 3 screen using **only the gamepad**. Store, Community, Market and Workshop are out of scope; AuroraDefault must not regress. Raw RGB differences (including the old 1–2% thresholds) may explain a mismatch but no longer decide acceptance. Historical overlay totals do not convert into current passes.
 
-**Round 16 (2026-12-21) measured no new overlay pairs.** The last measurement is Round 15 (2026-12-20, candidate `c5512adf`): 23 regular pairs, 0 passed; same-game The Witness strict 0/±0 8/8 failed. The 27-item status is unchanged since Round 1.
-
-Full round table, per-interface checklist, rules and evidence: **[English ledger](docs/odin3-steam-1to1-acceptance.md) · [中文台账](docs/odin3-steam-1to1-acceptance.zh-CN.md)**.
+[English ledger](docs/odin3-steam-1to1-acceptance.md) · [中文台账](docs/odin3-steam-1to1-acceptance.zh-CN.md)
 
 ## Module status
 
-The [development branch](https://github.com/54pkp/Aurora-ARM64/tree/codex/linux-arm64) targets Odin 3. Detailed test notes (Simplified Chinese) are linked from each module.
+The [development branch](https://github.com/54pkp/Aurora-ARM64/tree/codex/linux-arm64) targets Odin 3. The links below are technical references and earlier module measurements; use the dated ledger above for the latest QA verdicts.
 
 | Module | Status |
 | --- | --- |
 | [Builds and sessions](docs/odin3-wayland.zh-CN.md) | Cold boot into Chinese Aurora at 120 Hz works; session switching had black-screen history. |
-| [Direct scanout](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | Sway Vulkan: 149/149 frames direct before the menu, 0/105 open, 213/213 after close. |
+| [Direct scanout](docs/archive/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | Sway Vulkan: 149/149 frames direct before the menu, 0/105 open, 213/213 after close. |
 | [Auto HDR and frame generation](docs/odin3-hdr.zh-CN.md) | PQ input advertised on virtual outputs; LSFG + SGSR menu returned focus. |
-| [Accounts and language](docs/odin3-keyboard-research.zh-CN.md) | QR sign-in; offline Pinyin search with paging works. |
+| [Accounts and language](docs/archive/odin3-keyboard-research.zh-CN.md) | QR sign-in; offline Pinyin search with paging works. |
 | [Library and storage](docs/odin3-library.zh-CN.md) | Storage page, Btrfs library selection and soundtrack separation verified on device. |
 | [Launching games](docs/odin3-launch-check.zh-CN.md) | VVVVVV and TUNIC reached titles and exited cleanly; Proton list live. |
 | [Official Steam handoff](crates/client/src/launch/steam_watch.rs) | Handoff modal verified (D02); stale-exit guard D07 integrated. |
 | [Windows game components](crates/steamclient/src/lib.rs) | 32/64-bit components passed 33 offline tests; not in the ARM64 release; an [offline verifier](tools/odin3-guest-pair.py) checks pairs. |
-| [Controllers and input](docs/odin3-pad-progress.zh-CN.md) | Chinese templates and read-only gyro diagnostics verified; in-game input works. |
+| [Controllers and input](docs/archive/odin3-pad-progress.zh-CN.md) | Chinese templates and read-only gyro diagnostics verified; in-game input works. |
 | [System controls and suspend](docs/odin3-resume.zh-CN.md) | Power menu, QAM audio/performance and P05 suspend/wake merged. |
-| [Cloud saves](docs/odin3-cloud-chat.zh-CN.md) | Pending saves are re-checked; viewing pending never starts an upload. |
+| [Cloud saves](docs/archive/odin3-cloud-chat.zh-CN.md) | Pending saves are re-checked; viewing pending never starts an upload. |
 | [Store and community](docs/odin3-core-coverage.zh-CN.md) | Localized price labels, Pinyin search; friends, news and broadcast load. |
 | [Decky Loader](docs/odin3-decky-host.zh-CN.md) | Prompt suppression, allow-once and revocation verified; NPU Power stays read-only. |
 | [Plugin compatibility](docs/odin3-decky-compat.zh-CN.md) | Wine Cellar read-only bridge and 4 FEX tools verified; write disabled. |
@@ -120,7 +116,7 @@ Together, `--demo --no-local --no-auto-login` use temporary preferences, skip sa
 
 - Quit the demo. To choose an account, run `./launch-aurora --no-auto-login`. The regular `./launch-aurora` uses your saved login preferences. The launcher falls back to Simplified Chinese if no language was selected. See the [Wayland deployment guide](docs/odin3-wayland.zh-CN.md) for session, compositor and controller requirements. The base CI build and the handheld test bundle ship different dependencies. Building either leaves the default session unchanged.
 - Aurora uses system SDL3 and enables the InputPlumber controller guard only in a standalone physical session. X11 requires `libxkbcommon-x11.so.0`. The in-game web helper uses WebKitGTK 4.1 or 4.0. Decky runs separately in an isolated GTK 4 and WebKitGTK 6.0 host. See the [runtime notes](docs/odin3-decky-host.zh-CN.md) and [Pinyin licenses](apps/desktop/src/bigpicture/pinyin/NOTICE.txt).
-- The ARM64 package neither bundles nor automatically looks up `steamhost`. Aurora handles login and the library directly. When a game requires official components, Aurora explains why and asks before opening Steam. See the [launch policy](docs/odin3-launch-research.zh-CN.md).
+- The ARM64 package neither bundles nor automatically looks up `steamhost`. Aurora handles login and the library directly. When a game requires official components, Aurora explains why and asks before opening Steam. See the [launch policy](docs/archive/odin3-launch-research.zh-CN.md).
 
 ## Upstream overview
 

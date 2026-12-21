@@ -1,11 +1,11 @@
 # WebKit 与 Decky 的手柄输入
 
-开发中。[WebInput](../apps/desktop/src/bigpicture/web_input.rs) 给每个 Web 视图维护一份临时草稿，复用 [Aurora 屏幕键盘](../apps/desktop/src/bigpicture/osk.rs)和[离线拼音词库](../apps/desktop/src/bigpicture/pinyin.rs)。标准 Decky 前端保留自己的输入框和事件处理逻辑。Rust 侧不依赖插件名称，不调用插件后端，不启动 Steam。
+开发中。[WebInput](../../apps/desktop/src/bigpicture/web_input.rs) 给每个 Web 视图维护一份临时草稿，复用 [Aurora 屏幕键盘](../../apps/desktop/src/bigpicture/osk.rs)和[离线拼音词库](../../apps/desktop/src/bigpicture/pinyin.rs)。标准 Decky 前端保留自己的输入框和事件处理逻辑。Rust 侧不依赖插件名称，不调用插件后端，不启动 Steam。
 
 | 入口 | 起点 | 用户确认 | 取消 |
 | --- | --- | --- | --- |
 | WebKit 普通单行输入框 | 读取当前值、光标或选区 | 原输入框校验通过后，以完整新值替换，允许清空 | 销毁副本，原值不变 |
-| [原生游戏键盘](../apps/desktop/src/bigpicture/odin/game_keyboard.rs) | Guide + X 打开空草稿 | 向已激活的 Wayland 文本目标插入非空文字 | 放弃插入 |
+| [原生游戏键盘](../../apps/desktop/src/bigpicture/odin/game_keyboard.rs) | Guide + X 打开空草稿 | 向已激活的 Wayland 文本目标插入非空文字 | 放弃插入 |
 
 Web 输入不经游戏的 Wayland 输入法通道，不合成系统按键，也不提供 Steamworks 键盘回调。两种入口使用独立的键盘状态，同一时刻只允许一个入口接收手柄。
 
@@ -69,4 +69,4 @@ if editor.is_open() {
 
 ## 2026-12-17 内屏补测（c009c82）
 
-**A06、N01、D03**　正式会话实播商店预告片，Esc 返回原卡片后音频流释放。Vela 面板关闭后 WebKit 页面与网络进程退出。只复制主程序的独立离线副本能打开演示库，商店提示离线不可用。该副本未发起实际网页请求，不能据此判定在线网页故障恢复通过。 详见[测试记录与待复测清单](odin3-game-mode.zh-CN.md#待测清单与执行顺序)。
+**A06、N01、D03**　正式会话实播商店预告片，Esc 返回原卡片后音频流释放。Vela 面板关闭后 WebKit 页面与网络进程退出。只复制主程序的独立离线副本能打开演示库，商店提示离线不可用。该副本未发起实际网页请求，不能据此判定在线网页故障恢复通过。 详见[测试记录与待复测清单](../odin3-game-mode.zh-CN.md#待测清单与执行顺序)。

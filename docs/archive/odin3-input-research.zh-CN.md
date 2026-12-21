@@ -16,10 +16,10 @@
 
 - Armada 软件包为 InputPlumber 0.83.0、SDL3 3.4.20、terra-gamescope 3.17.0 系列。`org.shadowblip.InputPlumber` 的 `CompositeDevice0` 当时名为 AYN Odin 3，`InterceptMode=0`，目标为 `deck-uhid`、`xb360`、`keyboard`、`mouse`。`DbusDevices` 指向的接口声明了 `InputEvent` 和 `TouchEvent`。此时枚举到两个手柄目标，是否导致游戏双输入仍需实测。
 - 系统文件 `/usr/share/inputplumber/devices/50-ayn_odin3.yaml` 声明实体手柄、背键和 IMU。其 `capability_maps/rsinput_type1.yaml` 将 BTN_BACK 映射为 QuickAccess，将 BTN_Z、BTN_C 映射为左右背键。D-Bus 能力表包含 Guide、QuickAccess、陀螺仪和加速度计。能力声明无法证明方向、死区、震动、背键或传感器数据可用。
-- [Rust 手柄监护进程](../apps/desktop/src/odin_controller.rs)使用 pidfd、退出信号和 D-Bus 比对主程序、服务实例、设备名称和目标列表，按需临时增加 Xbox 360，退出时只对仍然匹配的集合尝试还原。已打开输入设备文件不等于 SDL 已识别可用手柄。原先基于窗口标题和 X11 属性的探测已从新会话移除。
-- [pads.rs](../crates/client/src/pads.rs) 的 Linux `read_loop` 开启 SDL3 后台接收和 Deck HIDAPI，初始化失败时回退到 evdev/js。`run_sdl_linux` 可驱动 [vpad_linux.rs](../crates/client/src/vpad_linux.rs) 的 uinput 手柄和震动回传，按 `aurora-vpad/` 标记排除自己的虚拟设备。这无法直接排除 InputPlumber 映射出的第二个同源设备。
-- [大屏输入](../apps/desktop/src/bigpicture/input.rs)在单独松开 Guide 时发菜单事件，Guide + A 或独立 misc 键发快捷菜单，Guide + X 发键盘事件。[handle_pad_press](../apps/desktop/src/bigpicture/mod.rs) 在窗口失焦且游戏运行时忽略 Guide。窗口内快捷键能用，仍须单独验证游戏内唤起。
-- [input_config.rs](../crates/client/src/input_config.rs) 的 `inspect_local` 与 `binding_document` 读取布局。[动作实现](../crates/steamclient/src/input.rs)基线中的 `activate_set` 切换时未清空旧层，`activate_layer` 仅改指定句柄。`Bindings::active` 以整个 source 合并，局部覆盖待测。该 crate 的单测通过也不能证明 ARM64 游戏已接入动作 API，须核对[构建产物](../.github/workflows/linux-arm64.yml)和实际启动路径。
+- [Rust 手柄监护进程](../../apps/desktop/src/odin_controller.rs)使用 pidfd、退出信号和 D-Bus 比对主程序、服务实例、设备名称和目标列表，按需临时增加 Xbox 360，退出时只对仍然匹配的集合尝试还原。已打开输入设备文件不等于 SDL 已识别可用手柄。原先基于窗口标题和 X11 属性的探测已从新会话移除。
+- [pads.rs](../../crates/client/src/pads.rs) 的 Linux `read_loop` 开启 SDL3 后台接收和 Deck HIDAPI，初始化失败时回退到 evdev/js。`run_sdl_linux` 可驱动 [vpad_linux.rs](../../crates/client/src/vpad_linux.rs) 的 uinput 手柄和震动回传，按 `aurora-vpad/` 标记排除自己的虚拟设备。这无法直接排除 InputPlumber 映射出的第二个同源设备。
+- [大屏输入](../../apps/desktop/src/bigpicture/input.rs)在单独松开 Guide 时发菜单事件，Guide + A 或独立 misc 键发快捷菜单，Guide + X 发键盘事件。[handle_pad_press](../../apps/desktop/src/bigpicture/mod.rs) 在窗口失焦且游戏运行时忽略 Guide。窗口内快捷键能用，仍须单独验证游戏内唤起。
+- [input_config.rs](../../crates/client/src/input_config.rs) 的 `inspect_local` 与 `binding_document` 读取布局。[动作实现](../../crates/steamclient/src/input.rs)基线中的 `activate_set` 切换时未清空旧层，`activate_layer` 仅改指定句柄。`Bindings::active` 以整个 source 合并，局部覆盖待测。该 crate 的单测通过也不能证明 ARM64 游戏已接入动作 API，须核对[构建产物](../../.github/workflows/linux-arm64.yml)和实际启动路径。
 
 ## 游戏内按钮恢复
 

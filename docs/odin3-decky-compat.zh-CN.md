@@ -21,7 +21,7 @@ python -B tools/odin3-decky-audit.py target/odin-dev/decky-samples --verify-nine
 
 ## 直接发现
 
-九份样本的第 1–17 行均通过窗口里的 Decky 初始化对象尝试 `connect(2, manifest.name)`，抛错后尝试版本 1。这里记录的是前端连接版本。[早期调研](odin3-decky-research.zh-CN.md)中的安装清单 API 字段需单独核对。每个插件按自身方法名去重后共 164 个，另有 1 个跨插件方法与 3 处 Loader 直接路由调用。DFL 共 47 个顶层成员、61 条不同访问路径，包含枚举、样式、路由、函数和控件。
+九份样本的第 1–17 行均通过窗口里的 Decky 初始化对象尝试 `connect(2, manifest.name)`，抛错后尝试版本 1。这里记录的是前端连接版本。[早期调研](archive/odin3-decky-research.zh-CN.md)中的安装清单 API 字段需单独核对。每个插件按自身方法名去重后共 164 个，另有 1 个跨插件方法与 3 处 Loader 直接路由调用。DFL 共 47 个顶层成员、61 条不同访问路径，包含枚举、样式、路由、函数和控件。
 
 | 清单名称 | 文件与 SHA-256 前缀 | 本插件 RPC | DFL 路径 | 界面及宿主依赖举例 |
 |---|---|---:|---:|---|
@@ -52,7 +52,7 @@ python -B tools/odin3-decky-audit.py target/odin-dev/decky-samples --verify-nine
 | Emulation 654–727、768–869，Store 658–731、772–873 | get_catalog、get_status，另有 check_updates(false)。每秒刷新状态 | 目录与状态版本相同，jobs、pending、reload 均为空。禁止真实更新检查、重载、重启、安装和自动改快捷方式。 |
 | Wine Cellar 28063–28143 | 首屏仅 Manage，无插件 RPC | 保持模拟通知连接至卸载，管理页另测。连接失败应能退出，不允许实际访问本机端口。 |
 | Clash 5444–5509、5531–5589、5876–5879 | get_version 先传 core 再传 plugin，另取 get_config、get_subscription_list、get_dashboard_list、get_ip。默认 5 秒后 check_update | 两个版本为非空测试字符串，核心关闭，无订阅、无外部访问。阻断本地 HTTP、流式请求、更新、WebDAV 及导入页可能自动调用的 set_external_status。 |
-| LSFG 210–246、1372–1402 | get_panel_state(0)。挂载和可见状态变化先刷新，可见时每秒尝试刷新 | [旧调研](odin3-decky-research.zh-CN.md)指出读取可能伴随维护或配置写入，仅模拟。清理可能经 flushSlider 保存，不能透传。有效游戏时另连 Armada Control 调 patch_tweaks，即使传空数组也不放行。 |
+| LSFG 210–246、1372–1402 | get_panel_state(0)。挂载和可见状态变化先刷新，可见时每秒尝试刷新 | [旧调研](archive/odin3-decky-research.zh-CN.md)指出读取可能伴随维护或配置写入，仅模拟。清理可能经 flushSlider 保存，不能透传。有效游戏时另连 Armada Control 调 patch_tweaks，即使传空数组也不放行。 |
 | NPU 26–35、85–141 | 仅 get_npu_status，可见时读取，单次超时 6 秒，结束后再等 1 秒 | **只读**。拒绝 set_npu_profile 和 set_vela_service_enabled。隐藏停止续排，超时或错误可返回。 |
 | Tech Collections 69–146 | 首屏无调用，预览检查账号与库对象后才取 dataset | 无账号时应报告不可用。不得伪造身份。集合对象能直接新增、保存和修改应用，无写 RPC 也须隔离。 |
 | Vela 5211–5249、5610–5619、5684–5719、5803–5846、5890–5934、6065–6134 | 无游戏时 get_settings、update_state(true)。系统页另有 npu_update_status(false)、check_npu_update(3600) | 保留插件自身的 ok/data 包装。有效游戏可触发 game_state、自动修复、修改启动参数/分辨率。禁止修复、安装、更新、报告外发和 NPU 写入。 |

@@ -2,7 +2,7 @@
 
 [中文进度](../README.zh-CN.md#整体进度) · [原始场景和测试记录](odin3-game-mode.zh-CN.md) · [待修复与复测](odin3-game-mode.zh-CN.md#待测清单与执行顺序)
 
-首版按截至 2026 年 12 月 17 日的记录回填，最近一轮构建为 `c009c82`。这是跨构建的最新已知结果，没有将旧证据视作新版复测。每个编号的前缀对应原清单中的一项，后缀标识可单独验证的结果。链接指向原场景所在章节或补测记录，按前缀查找对应场景。未测和受阻行的链接标明需求来源，不代表已执行。
+首版按截至 2026 年 12 月 17 日的记录回填（当时的构建为 `c009c82`）；本次有日期的更新见下方 Wave 1–6。这是跨构建的最新已知结果，没有将旧证据视作新版复测。每个编号的前缀对应原清单中的一项，后缀标识可单独验证的结果。链接指向原场景所在章节或补测记录，按前缀查找对应场景。未测和受阻行的链接标明需求来源，不代表已执行。
 
 - **通过**要求记录明确支持该结果。构建、虚拟屏、演示和隔离用例只证明名称限定的行为。设置保存、运行参数、真实输出分别验收。
 - **失败**表示执行后没有达到预期，包含已复现的间歇性异常。新失败覆盖早期成功，修复后须有对应复测才能转回通过。
@@ -14,9 +14,15 @@
 
 [构建](#构建会话与回退) · [显示](#wayland直出与-hdr) · [账号](#账号离线与中文) · [游戏库](#首页游戏库与安装) · [启动](#游戏启动与授权) · [手柄](#手柄与游戏内键盘) · [游戏内服务](#游戏内服务与云存档) · [系统](#系统性能与休眠) · [商店](#商店社交与社区) · [Decky](#decky-loader-与界面宿主) · [插件](#插件功能与跨插件配合)
 
+## 2026-12-22 · Wave 1–6 复核（`2b4ea523`）
+
+本次仅更新[有对应证据的编号](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)。阶段一最后八个失败项中六项实机通过，两项实体键待真按（保留末次失败状态，不因只读挂接清零）；Wine Cellar 独立服务为另列架构边界。原未测清单内，设备隔离回环只证明其命名边界，不等于联网成功；Decky 的 27 项是只读/非破坏性契约矩阵，不凭总数推断单项状态。
+
+S07.10 与 W08.05 仍等 Wave 6 实机复测，不因代码或单测转为通过。阶段二/三的纯手柄实屏与 [1:1 混合验收](odin3-steam-1to1-acceptance.zh-CN.md) 单独记账，不折算成小功能通过数。下方历次快照保留当时结论；逐行现状及条件优先。
+
 ## 2026-12-19 增量证据（不改验收状态）
 
-[收尾交接](odin3-2026-12-19-handoff.zh-CN.md)列出逐项证据边界。W11.02 已在实体屏确认普通退出恢复，但历史 urgent 变体未复现；A04.06 已有离屏桌面窗口归属及界面入口证据，实际桌面座席仍受阻。G10 的实体按键、G11 的实际游戏输入、W15 的实体持续直出均未销项。
+[收尾交接](archive/odin3-2026-12-19-handoff.zh-CN.md)列出逐项证据边界。W11.02 已在实体屏确认普通退出恢复，但历史 urgent 变体未复现；A04.06 已有离屏桌面窗口归属及界面入口证据，实际桌面座席仍受阻。G10 的实体按键、G11 的实际游戏输入、W15 的实体持续直出均未销项。
 
 L05.09 有正式具名的双匿名账号回归；L10.08 同 App 双库卸载用例曾在 ARM64 单独具名通过，正式常规过滤只编译该测试。G13.02 的新正式回归只证匿名成就通知与列表快照的隔离。G14.04、G15 的 Linux x64 私域结果不等于真实 Steam 或掌机。L08.14 早期 Windows 离线构建未产出 libtest。随后 [ARM64 正式运行](https://github.com/54pkp/Aurora-ARM64/actions/runs/50489203561)通过了新增的两帧取消优先级用例，实体退出提示仍待验证。本节不改变任何表项、通过率或完整场景统计。
 
@@ -73,7 +79,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | A04.06 | 独立桌面窗口归属 | 受阻 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) · 缺独立桌面对照 |
 | A04.07 | 独立桌面手柄持有者 | 受阻 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) · 缺独立桌面对照 |
 | A05.01 | 冷启动进入独立会话 | 通过 | [菜单](odin3-game-mode.zh-CN.md#2026-12-17-游戏内菜单与直出复测) |
-| A05.02 | 注销重进正常亮屏 | 失败 | [A05](odin3-game-mode.zh-CN.md#构建会话和恢复) · 曾发生面板初始化失败 |
+| A05.02 | 注销重进正常亮屏 | 通过 | [A05](odin3-game-mode.zh-CN.md#构建会话和恢复) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：连续两次注销重登后面板均正常亮起。 |
 | A05.03 | 移除一次性入口 | 通过 | [A05](odin3-game-mode.zh-CN.md#构建会话和恢复) |
 | A05.04 | 首次启动失败自动回退 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 隔离沙箱首次失败切 stock Sway，次次跳过私有回退 |
 | A05.05 | 连续失败不循环重启 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 连续 3 次失败触发 anti-boot-loop 并干净交回桌面回退 |
@@ -122,7 +128,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W06.04 | 色调映射输出 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 非 Gamescope 夜间模式 `3400K` SDR 暖色滤镜实屏生效且零 DPU 报错并还原 |
 | W06.05 | HDR图层兼容 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `DSI-1` `HDR: incapable` 且未装 `VK_LAYER_HDR_wsi`；隔离 `ENABLE_HDR_WSI=1` 启动无崩溃 |
 | W06.06 | 覆盖层按键坐标 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` 旋转屏 `1920x1002` Vulkan 覆盖层 4/4 点击坐标精确命中 |
-| W06.07 | 特效睡眠恢复 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W06.07 | 特效睡眠恢复 | 通过 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：本项有 Odin 3 实机通过记录。 |
 | W06.08 | 特效不可用时回退提示 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 隔离 `ENABLE_HDR_WSI=1` 下显示颜色页明确呈现 HDR 保护回退单位矩阵提示 |
 | W07.01 | 隔离GLES2旋转60Hz | 通过 | [W07](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W07.02 | 隔离GLES2旋转120Hz | 通过 | [W07](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -133,8 +139,8 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W08.01 | 普通横屏EGL硬件旋转直出 | 通过 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W08.02 | 预旋转EGL直出 | 通过 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W08.03 | 真实游戏旋转平面 | 通过 | [W03](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W08.04 | Xwayland逐帧直出 | 未测 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W08.05 | 呈现反馈与平面逐帧对齐 | 未测 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W08.04 | Xwayland逐帧直出 | 通过 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：全屏 vkcube 60/60 帧、plane=47。 |
+| W08.05 | 呈现反馈与平面逐帧对齐 | 未测 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：两种逐帧 QA 工具已交叉编译并部署，实机呈现/平面对齐待测。 |
 | W08.06 | 无法直出时解释原因 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` QAM 性能页清晰展示 `合成器: Wayland` 与 `直接扫描输出: GPU 合成 · 1080×1920` |
 | W09.01 | 各合成器同负载实体帧间隔 | 受阻 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · 独立 `--odin-kwin-telemetry` 不附着外部 `kwin_wayland` 会话且机内无 Sway `frame_time_ms` 基线 |
 | W09.02 | 各合成器稳态游戏资源占用 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` `kwin_wayland`+Aurora+`VVVVVV` 稳态资源（CPU 95.4% 单核当量、总 `VmRSS 1,149.5 MiB`） |
@@ -146,7 +152,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W10.04 | 隔离客户端异常退出 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W10.05 | 隔离监护进程异常退出 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W11.01 | 全屏游戏取得焦点 | 通过 | [W11](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W11.02 | 从首页启动后退出自动回前台 | 失败 | [焦点](odin3-game-mode.zh-CN.md#2026-12-17-焦点回归和独立菜单) · 请求注意标记导致空工作区 |
+| W11.02 | 从首页启动后退出自动回前台 | 通过 | [焦点](odin3-game-mode.zh-CN.md#2026-12-17-焦点回归和独立菜单) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：首页启动后退出已实机自动回到首页前台。 |
 | W11.03 | 从详情启动后退出自动回前台 | 通过 | [W11](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W12.01 | 游戏上方菜单显示 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W12.02 | 触摸返回关闭菜单 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -160,8 +166,8 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W14.04 | 菜单进程异常退出恢复输入 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 隔离终止 `controller-guard` 后 `InterceptMode=0`，`F2` 与游戏输入保持正常 |
 | W15.01 | 直出切换到菜单合成 | 通过 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W15.02 | 首次关闭菜单恢复直出 | 通过 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W15.03 | 跨页返回后稳定直出 | 失败 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 实测0/120 |
-| W15.04 | 静置游戏持续直出 | 失败 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 未打开菜单也出现合成 |
+| W15.03 | 跨页返回后稳定直出 | 通过 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：跨页返回后 60/60 帧直出。 |
+| W15.04 | 静置游戏持续直出 | 通过 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：静置时 60/60 帧直出。 |
 | W16.01 | 隔离Linux样例经FEX启动 | 通过 | [W16](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W16.02 | 隔离Windows样例经Proton启动 | 通过 | [W16](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W16.03 | SDL原生窗口样例 | 通过 | [W16](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -174,7 +180,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W17.06 | 重启后保留显示偏好 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | W17.07 | 逐游戏偏好传入Proton进程 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 TUNIC /proc/environ 实证收到完整 Aurora/Proton ARM64 参数 |
 | W17.08 | 跨接口输入转译 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 原生 Wayland（Aurora）与 XWayland（`VVVVVV`/`TUNIC`）输入均正常无卡键 |
-| W17.09 | 交换链清理 | 失败 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 记录过一次异常 |
+| W17.09 | 交换链清理 | 通过 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：Vulkan overlay 200 帧，退出码 0。 |
 | W17.10 | 双接口HDR | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · Wayland 与 XWayland 均实证 `DSI-1` `HDR: incapable`，Aurora 如实呈报 SDR |
 | W18.01 | 全屏遮挡后启动器空闲 | 通过 | [W18](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W18.02 | 菜单反复开关 | 通过 | [W18](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -194,7 +200,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W21.02 | XR30无特效直出 | 通过 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W21.03 | AR24无特效直出 | 通过 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W21.04 | 补帧与直出同时工作 | 未测 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W21.05 | 自动HDR与补帧同时工作 | 未测 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W21.05 | 自动HDR与补帧同时工作 | 受阻 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：内屏 DSI-1 无 HDR_OUTPUT_METADATA，只能回落 SDR。 |
 | W21.06 | 组合开启后保留掌机控制 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` `TUNIC` 同开 `60 FPS`+详细 HUD+`FSR`+锐度时游戏/覆盖层/QAM 控制均正常并还原 |
 | W22.01 | 能力回放简中提示 | 通过 | [W22](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W22.02 | 展开检测结果焦点跟随 | 通过 | [W22](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -454,7 +460,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G05.08 | 不同游戏配置隔离 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) · VVVVVV 设 `123` 与 Dementium II 隔离，还原后 4 份 Steam VDF 零改动 |
 | G06.01 | Xwayland手动切回后响应方向键 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | G06.02 | 切回后保留音频流 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
-| G06.03 | 切回后恢复全屏 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 仍占半屏 |
+| G06.03 | 切回后恢复全屏 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：切回恢复实屏 1920×1080 全屏。 |
 | G06.04 | 退出后回到原游戏详情 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | G06.05 | 多游戏间焦点切换 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `TUNIC`+`VVVVVV`+Aurora 多窗口焦点切换与干净退出零残留 |
 
@@ -491,17 +497,17 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G09.07 | 震动到达目标设备 | 受阻 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · Plasma 会话仅 `deck-uhid` `/dev/hidraw0`（无 `xb360`），`SDL_GetGamepads()==0` |
 | G09.08 | 陀螺仪输出 | 受阻 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 虚拟手柄无传感器 |
 | G09.09 | 关闭后恢复原始输入 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 还原 A/B 与普通灵敏度后页脚与实时遥测即刻恢复基线 |
-| G10.01 | 主菜单键稳定唤起 | 失败 | [焦点](odin3-game-mode.zh-CN.md#2026-12-17-焦点回归和独立菜单) · 短暂全屏漏检 |
+| G10.01 | 主菜单键稳定唤起 | 失败 | [焦点](odin3-game-mode.zh-CN.md#2026-12-17-焦点回归和独立菜单) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：菜单 guard 已只读挂接；待实体菜单键复测，不用 SSH 和弦替代。 |
 | G10.02 | 快捷菜单键唤起 | 通过 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G10.03 | Guide+A组合 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
-| G10.04 | Guide+X唤起键盘 | 失败 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 实际打开普通菜单 |
+| G10.04 | Guide+X唤起键盘 | 失败 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：菜单 guard 已只读挂接；待实体 Guide+X 确认，SSH 绕开 Source→Profile。 |
 | G10.05 | 连按去重 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G11.01 | 命名框调起键盘 | 受阻 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺游戏输入样本 |
 | G11.02 | 游戏内聊天框输入 | 受阻 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺游戏输入样本 |
-| G11.03 | 浮动键盘定位 | 未测 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G11.04 | 游戏接收中文候选 | 未测 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G11.05 | 完成事件回传 | 未测 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G11.06 | 取消保留原文 | 未测 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G11.03 | 浮动键盘定位 | 通过 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G11.03–G11.06 共 4/4；限回环，不推及任意真实游戏。 |
+| G11.04 | 游戏接收中文候选 | 通过 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G11.03–G11.06 共 4/4；限回环，不推及任意真实游戏。 |
+| G11.05 | 完成事件回传 | 通过 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G11.03–G11.06 共 4/4；限回环，不推及任意真实游戏。 |
+| G11.06 | 取消保留原文 | 通过 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G11.03–G11.06 共 4/4；限回环，不推及任意真实游戏。 |
 
 ## 游戏内服务与云存档
 
@@ -519,11 +525,11 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G12.10 | 置顶 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层 `📌` 置顶开关视觉状态切换与取消正常 |
 | G12.11 | 透明度调节 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层置顶透明度滑块下调与恢复正常 |
 | G13.01 | 已有成就详情百分比 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| G13.02 | 新解锁同步 | 未测 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G13.03 | 统计更新 | 未测 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G13.04 | 排行榜更新 | 未测 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G13.05 | DLC状态 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `管理 Toukiden 2` 只读准确列出 `DLC (13)` 名称、体积与开/关状态 |
-| G13.06 | 游戏库存更新 | 未测 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G13.02 | 新解锁同步 | 通过 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G13.02–G13.06 共 4/4；不等于线上 Steam 服务已复测。 |
+| G13.03 | 统计更新 | 通过 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G13.02–G13.06 共 4/4；不等于线上 Steam 服务已复测。 |
+| G13.04 | 排行榜更新 | 通过 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G13.02–G13.06 共 4/4；不等于线上 Steam 服务已复测。 |
+| G13.05 | DLC状态 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `管理 Toukiden 2` 只读准确列出 `DLC (13)` 名称、体积与开/关状态；[Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6) 另有本组 4/4 隔离回环，不代表逐项新增线上证据 |
+| G13.06 | 游戏库存更新 | 通过 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G13.02–G13.06 共 4/4；不等于线上 Steam 服务已复测。 |
 | G13.07 | 好友游戏状态回传 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` 叠加层与好友页实时展示 `游戏中 (39)` 标题与 Rich Presence 细状态 |
 | G14.01 | 大厅列表 | 受阻 | [G14](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺联机样本 |
 | G14.02 | 加入大厅 | 受阻 | [G14](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺联机样本 |
@@ -628,9 +634,9 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | S07.05 | 游戏不重复启动 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S07.06 | 恢复原游戏焦点 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S07.07 | 唤醒后键盘响应 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| S07.08 | 实体手柄回交 | 未测 | [S07](odin3-game-mode.zh-CN.md#系统与性能) |
+| S07.08 | 实体手柄回交 | 通过 | [S07](odin3-game-mode.zh-CN.md#系统与性能) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：实机休眠恢复后的实体手柄回交通过。 |
 | S07.09 | 扬声器听感 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · PipeWire `VVVVVV` 音频流 `ERR=0` 零欠载已核验，人耳主观听感与休眠后听感无法经 SSH 远程验收 |
-| S07.10 | 连续快速睡醒 | 未测 | [S07](odin3-game-mode.zh-CN.md#系统与性能) |
+| S07.10 | 连续快速睡醒 | 未测 | [S07](odin3-game-mode.zh-CN.md#系统与性能) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：连续第二次唤醒锁死已修并过单测，实机终验待定。 |
 | S07.11 | 下载中恢复 | 受阻 | [S07](odin3-game-mode.zh-CN.md#系统与性能) · 传输前403 |
 | S07.12 | 存档完整性 | 受阻 | [S07](odin3-game-mode.zh-CN.md#系统与性能) · 缺测试存档 |
 | S08.01 | 睡眠确认取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
@@ -852,7 +858,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P04b.05 | Armada Store · 重载应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P04b.06 | Armada Store · 切换应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P05a.01 | Wine Cellar · WineCellar原界面显示 | 通过 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P05a.02 | Wine Cellar · 工具管理服务连接 | 失败 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 原装 UI 正常绘制，明确提示独立端口后端受限（架构边界） |
+| P05a.02 | Wine Cellar · 工具管理服务连接 | 受阻 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：Wine Cellar 独立后端 127.0.0.1:8887 是架构边界，非八项失败之一。 |
 | P05a.03 | Wine Cellar · 读取设置 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
 | P05a.04 | Wine Cellar · 保存设置 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
 | P05a.05 | Wine Cellar · 可用版本列表 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
@@ -927,7 +933,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P09a.12 | Vela · 仅修复目标窗口 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P09b.01 | Vela · NPU就绪状态 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | P09b.02 | Vela · 自动功耗模式显示 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| P09b.03 | Vela · 功耗切换联动 | 未测 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09b.03 | Vela · 功耗切换联动 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：禁止写 /run/vela-npu/power/；只读契约不证明功耗切换。 |
 | P09b.04 | Vela · 冲突提示 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 实屏确认双帧生成冲突横幅（`LSFG-VK + SGSR / Vela`）与 NPU 只读保护提示 |
 | P09b.05 | Vela · 更新准备 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离副本 |
 | P09b.06 | Vela · 迁移 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离副本 |

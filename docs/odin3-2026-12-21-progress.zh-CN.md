@@ -1,4 +1,47 @@
-# Odin 3 / Aurora：2026-12-21 进展
+# Odin 3 / Aurora：2026-12-21 至 12-22 进展
+
+<a id="wave-1-6"></a>
+
+## 2026-12-22 · Wave 1A–6 合入与实机验收
+
+这是主线 `2b4ea523` 的交接快照（Wave 6 复测中）。实机判定来自本轮提供的 Odin 3 QA 记录，不是本页整理者重跑；这也不是现在的 CI、发布或部署状态。
+
+**工程基线。** 44 路 GPT-6.2 Astra / max 工作已合入，含 `settings/dropdowns.rs` 和 `steam_ui/library.rs` 的单测修复。本地四项门禁均绿；[ARM64 CI 50881543266](https://github.com/54pkp/Aurora-ARM64/actions/runs/50881543266) 在快照时仍运行。合入、单测与打包均不代替实机验收。
+
+### 阶段一：此前失败的 8 项
+
+| 实机结论 | 编号 | 观察 |
+| --- | --- | --- |
+| 通过 | W15.03 / W15.04 | 跨页返回后 60/60 帧直出；保持静置时另测 60/60 帧直出。 |
+| 通过 | W17.09 | Vulkan overlay 跑完 200 帧，退出码 0。 |
+| 通过 | W11.02 / G06.03 | 首页启动的游戏退出后自动回前台；切回游戏恢复 1920×1080 全屏。 |
+| 通过 | A05.02 | 连续两次注销再登录，面板均正常亮起。 |
+| 已挂接，待真按 | G10.01 / G10.04 | `aurora --odin-menu-guard` 显示 `armed AuroraMenu-*`，只读打开 `/dev/input/event10`，无 `EVIOCGRAB`。SSH `SendButtonChord` 不经过 InputPlumber 的 Source→Profile 路径，不能替代实体菜单键及 Guide+X 测试。 |
+
+以上是 **6/8 实机通过，2/8 待物理按键终验**。另列的 **P05a.02** 是架构边界：Wine Cellar 依赖独立的 `127.0.0.1:8887` 服务；它不是上述八项的一部分。
+
+### 阶段一：原 28 项未测的证据边界
+
+- **实机通过：**W06.07、S07.08；W08.04 用全屏 `vkcube` 观察到 60/60、`plane=47`。G11.03–G11.06 与 G13.02–G13.06 各有 **4/4 隔离回环**记录，证明各自测试路径，不代表联网服务逐条端到端通过。Decky 27 项能力与 NPU 只读契约矩阵通过，不含破坏性 root 写入。
+- **已合入、单测通过，尚无实机终验：**S07.10 第二次连续睡眠唤醒锁死在 `2b4ea523` 已修；W08.05 的 `odin3-planes --flip-trace` 和 `odin3-xwayland-present` 已交叉编译并部署待测。两项均不可记为掌机通过。
+- **硬件/红线：**W21.05：内屏 `DSI-1` 不提供 `HDR_OUTPUT_METADATA`，回落 SDR，不构成 HDR 实屏通过。P09b.03：不写 `/run/vela-npu/power/`；Decky 涉及破坏性 root 操作只做非破坏性契约验证。
+
+### 阶段二、三：实屏 + 纯手柄盲测
+
+| 结论 | 场景与界限 |
+| --- | --- |
+| 实机盲测通过：浏览/游戏 | 首页、左侧主菜单；库的全部游戏（首卡白框和封面）、已安装、F3 筛选、F4 排序；详情与活动滚动、齿轮菜单。 |
+| 实机盲测通过：属性/输入 | 属性五页：常规 BC-16、兼容、更新、测试版、控制器虚拟目标；控制器总览、OSK 与离线拼音。页面可用不等于每种跨栏焦点已复核。 |
+| 实机盲测通过：系统入口 | 好友与聊天、媒体截图和录屏、下载队列；QAM 快捷设置、性能、Decky v3.3.1（8/8+1，NPU 只读蓝框）；电源弹窗初始焦点为睡眠。 |
+| 实机盲测通过：八个设置域 | `clock_anchor.json`、LAVD、ManualGpuClock、`/run/vpower/*`、BC-09、蓝牙、PipeWire、安全 PIN。 |
+| 已修，待实机复测：slot-02 | 设置/属性纯手柄左右跨栏；展开复核 FamilyGroups、CloudRuntimeSummary、兼容页 device_emulation、BC-29。 |
+| 已修，待实机复测：slot-03 / slot-04 | 库原声带封面与排版；QAM 性能的 `none`、配置同步、`30 分钟`、`账号` 和 Decky 括号。 |
+
+**混合验收已生效。** 比较同状态的组件层级、几何与材质配色，核对焦点路由和返回栈，最后用实体屏、纯手柄盲测。排除商店、社区、市场和创意工坊；AuroraDefault 必须零回归。原始 RGB ≤1%–2% 可以帮助定位偏差，不再是硬门槛。历史像素统计不换算为当前通过数。[完整验收台账](odin3-steam-1to1-acceptance.zh-CN.md)
+
+**三条实机红线：**`ZERO_PANEL_DPU_ERRORS` 增量 0；289 份 Steam VDF 零改动；`/run/vela-npu/power/` 零写入。
+
+## 历史：2026-12-21 23:41 及此前
 
 截至 **2026-12-21 23:41（北京时间）**。本页记录 12 月 21 日的离线 gap 场景 mock、桥接 P0/P1/P2、CI/部署与掌机 QA。
 
@@ -181,4 +224,4 @@
 - **Gap**：`w191-gap16-web-NA-closeout.md`、`w191-pool-ranking.md`、`w170-artblock-final.md`、`w181-artblock-gap16-17.md`、`w182-verify-gap16-17.md`、`w183-artblock-gap16-22.md`、`w184-verify-gap16-22.md`、`w185-artblock-gap16-22.md`、`w188-artblock-gap16-20.md`、`w188-artblock-gap16-21.md`、`w191-artblock-gap16-20.md`、`w191-artblock-gap16-21.md`、`w186-gap16-20-attrib.md`、`w186-gap16-21-attrib.md`、`w188-mock-*.md`、`w189-mock-*.md`、`w190-mock-*.md`、`w191-mock-*.md`。
 - **桥接**：`w177-bridge-*.md`、`w181-bridge-*.md`、`w183-p1-merge-review.md`、`w183-p1-review.md`、`w185-p1-fix-*.md`、`w186-p1-fix-review.md`、`w186-p1-merge-v2-review.md`、`w186-p1-merged-v2.patch`、`w188-p1-v2-audit.md`、`w183-p2-*.md`、`w186-p2-review.md`、`w186-p2-merge-review.md`、`w186-p2-merged.patch`、`w188-p2-merged-v2.patch`、`w188-p2-merge-v2-review.md`。
 - **QA**：`w163-qa-w1-pilot.md`、`w164-qa-w2a.md`、`w165-qa-w2b.md`、`w174-qa-w3-attempt1.md`、`w175-qa-w3b.md`、`w181-qa-w4.md`、`w182-qa-w5.md`、`w184-qa-w6.md`、`w185-qa-w7.md`、`w185-qa-w7-bridge-bugs.md`、`w186-qa-w8.md`、`qa-bc-bridge-ledger.md`。
-- **相关文档**：[README](../README.md) · [README.zh-CN](../README.zh-CN.md) · [1:1 台账](odin3-steam-1to1-acceptance.zh-CN.md) · [进展记录](odin3-progress-history.zh-CN.md) · [2026-12-19 交接](odin3-2026-12-19-handoff.zh-CN.md) · [游戏模式清单](odin3-game-mode.zh-CN.md) · [小功能明细](odin3-features.zh-CN.md)。
+- **相关文档**：[README](../README.md) · [README.zh-CN](../README.zh-CN.md) · [1:1 台账](odin3-steam-1to1-acceptance.zh-CN.md) · [进展记录](odin3-progress-history.zh-CN.md) · [2026-12-19 交接](archive/odin3-2026-12-19-handoff.zh-CN.md) · [游戏模式清单](odin3-game-mode.zh-CN.md) · [小功能明细](odin3-features.zh-CN.md)。

@@ -1,6 +1,6 @@
 # Odin 3 的游戏窗口焦点
 
-2026-12-15，复测[启动研究](odin3-launch-research.zh-CN.md)中 Windows 控制台抢焦点的问题。
+2026-12-15，复测[启动研究](archive/odin3-launch-research.zh-CN.md)中 Windows 控制台抢焦点的问题。
 
 ## 为什么会分屏
 

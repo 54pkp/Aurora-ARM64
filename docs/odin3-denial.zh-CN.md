@@ -2,7 +2,7 @@
 
 2026-12-15，核对 [v0.7.1 发布说明](https://github.com/denialwm/denial/releases/tag/v0.7.1)、[源码提交 b71fe87](https://github.com/denialwm/denial/tree/b71fe87a53f8fdc8cec63164e7ea28a9a3faf182)、Fedora 44 AArch64 仓库元数据及本机显示能力。没有安装或执行 Denial。
 
-**结论**　Denial 有适合本机的预编译包，能作为原生 Wayland 合成器的候选。现阶段使用 [KWin 独立会话](odin3-wayland.zh-CN.md)作基线，与 Sway 等候选进行[同机对照](odin3-compositors.zh-CN.md)。Denial 值得做游戏直出、补帧和功耗对照，尚无证据表明它在 Odin 3 上更快，或能直接把 Aurora 设为唯一外壳。
+**结论**　Denial 有适合本机的预编译包，能作为原生 Wayland 合成器的候选。现阶段使用 [KWin 独立会话](odin3-wayland.zh-CN.md)作基线，与 Sway 等候选进行[同机对照](archive/odin3-compositors.zh-CN.md)。Denial 值得做游戏直出、补帧和功耗对照，尚无证据表明它在 Odin 3 上更快，或能直接把 Aurora 设为唯一外壳。
 
 ## 已核对的条件
 
@@ -14,7 +14,7 @@
 | 输出与同步 | 有 [DRM 初始化](https://github.com/denialwm/denial/blob/v0.7.1/compositor/src/bin/deniald/startup.rs#L200-L245)、[热插拔和恢复](https://github.com/denialwm/denial/blob/v0.7.1/compositor/src/bin/deniald/kms_pipeline.rs#L220-L285)、[刷新和 VRR](https://github.com/denialwm/denial/blob/v0.7.1/compositor/src/bin/deniald/kms_pipeline.rs#L679-L710)、[HDR](https://github.com/denialwm/denial/blob/v0.7.1/compositor/kms/src/kms_state.rs#L2602-L2630)和[显式同步能力检查](https://github.com/denialwm/denial/blob/v0.7.1/compositor/src/bin/deniald/wayland_frontend/startup.rs#L81-L94) | 取决于驱动和连接器，不能从功能表推断内屏可用。自动刷新率切换还取决于内容帧率和内核验证。需单独验证游戏、休眠和热插拔 |
 | 直出与覆盖层 | v0.7.1 发布说明和[实际平面测试逻辑](https://github.com/denialwm/denial/blob/v0.7.1/compositor/src/bin/deniald/output_scheduler/plane_probe.rs#L284-L365)显示已实现带条件的直出。有一份[早期设计说明](https://github.com/denialwm/denial/blob/v0.7.1/docs/direct_scanout.md)仍称未实现 | 需要检查窗口是否不透明并铺满屏幕、光标和菜单是否需要合成、格式和旋转是否通过驱动测试。捕获画面可能改变呈现路径。单看帧率无法确认直出 |
 | 横屏旋转 | 本机 DSI 物理方向为竖屏。只读 DRM 查询发现主平面公布 0、90、180、270 度旋转，两个活动平面的旋转值为 8，对应 rotate-270。[上游横屏案例](https://github.com/denialwm/denial/blob/v0.7.1/docs/direct_scanout_plan.md#L170-L184)涉及 RedMagic 和应用预旋转 | 仍需核对 Vulkan 的缓冲尺寸、格式、modifier 和变换能否与目标平面一起提交。旧 Xwayland 游戏、原生 Wayland 游戏和 Proton 各自验证 |
-| 帧生成与手柄 | [插件迁移审计](odin3-decky-research.zh-CN.md)已记录 LSFG 的专有输出表面和节奏分支。Denial 内置键盘、触控外壳和帧调度不能证明对这些接口兼容 | 必须验证输出尺寸、补帧、HDR、输入焦点和按键穿透。Denial 的前台性能策略还可能与现有功耗插件叠加 |
+| 帧生成与手柄 | [插件迁移审计](archive/odin3-decky-research.zh-CN.md)已记录 LSFG 的专有输出表面和节奏分支。Denial 内置键盘、触控外壳和帧调度不能证明对这些接口兼容 | 必须验证输出尺寸、补帧、HDR、输入焦点和按键穿透。Denial 的前台性能策略还可能与现有功耗插件叠加 |
 
 ## 能否关闭 Flutter 直接运行 Aurora
 
