@@ -4555,3 +4555,8 @@
 "Open the full library filter and sort controls." = "Abrir todos los controles de filtrado y orden de la biblioteca."
 "Steam Deck compatibility|library-filter" = "Compatibilidad con Steam Deck"
 "Use Steam Deck filters|library-filter" = "Usar los filtros de Steam Deck"
+"Selected game version" = "Versión del juego seleccionada"
+"These versions are provided by the developer and may be unstable." = "Estas versiones las proporciona el desarrollador y pueden ser inestables."
+"Name and description" = "Nombre y descripción"
+"Default public version" = "Versión pública predeterminada"
+"Download other updates while {name} is running?" = "¿Descargar otras actualizaciones mientras se ejecuta {name}?"

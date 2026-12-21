@@ -4525,3 +4525,9 @@
 "Open the full library filter and sort controls." = "打开完整的库筛选和排序选项。"
 "Steam Deck compatibility|library-filter" = "Steam Deck 兼容性："
 "Use Steam Deck filters|library-filter" = "使用 Steam Deck 验证结果筛选条件"
+
+"Selected game version" = "已选中的游戏版本"
+"These versions are provided by the developer and may be unstable." = "这些版本由开发者提供，运行可能不稳定。"
+"Name and description" = "名称及描述"
+"Default public version" = "默认公开版本"
+"Download other updates while {name} is running?" = "运行 {name} 时，是否下载其他更新？"

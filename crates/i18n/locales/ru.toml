@@ -4664,3 +4664,8 @@
 "Open the full library filter and sort controls." = "Открыть все параметры фильтрации и сортировки библиотеки."
 "Steam Deck compatibility|library-filter" = "Совместимость со Steam Deck"
 "Use Steam Deck filters|library-filter" = "Использовать фильтры Steam Deck"
+"Selected game version" = "Выбранная версия игры"
+"These versions are provided by the developer and may be unstable." = "Эти версии предоставляет разработчик, они могут быть нестабильными."
+"Name and description" = "Название и описание"
+"Default public version" = "Версия по умолчанию (публичная)"
+"Download other updates while {name} is running?" = "Загружать другие обновления во время работы {name}?"

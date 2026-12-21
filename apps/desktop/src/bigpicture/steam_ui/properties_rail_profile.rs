@@ -46,9 +46,81 @@ impl RailProfile {
     }
 }
 
+/// Vertical metrics of the data-driven wide Properties controls. Points are relative
+/// to the scrolling page origin, so the same bands are used for hit testing and paint.
+#[derive(Clone, Copy)]
+pub(crate) struct WideBody {
+    pub top: f32,
+    pub unit: f32,
+}
+
+impl WideBody {
+    pub fn title(self) -> f32 { self.top + 32.0 * self.unit }
+    pub fn first(self) -> f32 { self.top + 84.0 * self.unit }
+    pub fn version_header(self) -> (f32, f32) {
+        (self.first() + 60.0 * self.unit, 46.0 * self.unit)
+    }
+    pub fn versions_start(self) -> f32 {
+        let (y, h) = self.version_header();
+        y + h + 4.5 * self.unit
+    }
+    pub fn version_height(self, index: usize, floor: f32) -> f32 {
+        let lines = if index == 0 { 56.0 } else { 53.0 };
+        (lines * self.unit).max(floor)
+    }
+    /// Field caption, optional explanation, inset selector and bottom padding.
+    pub fn selector(self, y: f32, help: bool) -> (f32, f32, f32) {
+        let well_y = y + (if help { 66.0 } else { 38.0 }) * self.unit;
+        let well_h = (56.0 * self.unit).max(44.0);
+        (well_y, well_h, well_y + well_h + 12.0 * self.unit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::RailProfile::{self, Existing, OdinWide};
+
+    // Bands measured on the unmodified W10 reference; do not use the reference as a texture.
+    #[test]
+    fn w200_scaled_bands_match_reference_and_move_with_scroll() {
+        let a = super::WideBody { top: 72.4, unit: 1.9 };
+        let (y, h) = a.version_header();
+        let first = a.versions_start();
+        for (actual, expected) in [(a.first(), 232.0), (y, 346.0), (y + h, 433.0),
+            (first, 442.0), (first + a.version_height(0, 44.0), 548.0),
+            (first + a.version_height(0, 44.0) + a.version_height(1, 44.0), 648.0)] {
+            assert!((actual - expected).abs() < 1.5);
+        }
+        let (well, height, _) = a.selector(a.first(), false);
+        assert!((well - 304.0).abs() < 1.0 && (well + height - 410.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn w200_version_table_follows_scroll_unit_and_minimum_target() {
+        for u in [1.0, 1.5, 1.9] {
+            let a = super::WideBody { top: 76.0, unit: u };
+            let b = super::WideBody { top: -124.0, unit: u };
+            let (y, h) = a.version_header();
+            assert!(a.title() < a.first() && a.first() + 40.0 * u < y);
+            assert!((a.versions_start() - y - h - 4.5 * u).abs() < 0.001);
+            assert!((a.versions_start() - b.versions_start() - 200.0).abs() < 0.001);
+            assert!(a.version_height(0, 44.0) >= 44.0);
+        }
+        let a = super::WideBody { top: 0.0, unit: 0.5 };
+        assert_eq!(a.version_height(0, 44.0), 44.0);
+    }
+
+    #[test]
+    fn w200_update_cards_reserve_help_and_full_hit_height_without_overlap() {
+        for u in [0.75, 1.0, 1.9] {
+            let a = super::WideBody { top: 0.0, unit: u };
+            let (y0, h0, bottom0) = a.selector(a.first(), false);
+            let next = bottom0 + 28.0 * u;
+            let (y1, h1, bottom1) = a.selector(next, true);
+            assert!(h0 >= 44.0 && h1 == h0 && y0 + h0 < bottom0 && bottom0 < next);
+            assert!(y1 - next > y0 - a.first() && y1 + h1 < bottom1);
+        }
+    }
 
     #[test]
     fn w194_gap13_gate_requires_verified_normal_interface_wide_screen_and_body_room() {

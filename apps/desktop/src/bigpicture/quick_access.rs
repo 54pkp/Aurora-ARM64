@@ -1639,6 +1639,9 @@ fn draw_steam_header_and_rail_profile(
         );
     }
 
+    // Only the live rail painter gets this override. The body theme and the
+    // focus controller continue to receive their original palette and events.
+    let native_focus = gap12.is_some() && !high_contrast;
     let (notifications, friend_messages) = badges;
     let slots = steam_qam_rail_slots(rail_rect, rail_tabs, s);
     let mut clicked = None;
@@ -1653,6 +1656,7 @@ fn draw_steam_header_and_rail_profile(
         if hit.activated && tab != active_tab {
             clicked = Some(tab);
         }
+        let rail_palette = qam_selected_rail_palette(*palette, native_focus, tab == active_tab, hit.focused);
         steam_skin_panels::paint_qam_rail_slot(
             &p,
             &slot,
@@ -1660,7 +1664,7 @@ fn draw_steam_header_and_rail_profile(
             tab == active_tab,
             hit.focused,
             s,
-            palette,
+            &rail_palette,
         );
         let unread = match tab {
             SteamRailTab::Notifications => notifications,
@@ -1681,6 +1685,38 @@ fn draw_steam_header_and_rail_profile(
         }
     }
     clicked
+}
+
+/// On the native launcher rail the current tab keeps a charcoal selection
+/// with a white glyph even while it owns keyboard/controller focus. A focused
+/// *other* tab, e.g. during pointer navigation, keeps its distinct focus ink.
+fn qam_selected_rail_palette(
+    mut palette: SteamSkinPalette, native_focus: bool, selected: bool, focused: bool,
+) -> SteamSkinPalette {
+    if native_focus && selected && focused {
+        palette.focus_fill = palette.active_rail_bg;
+        palette.focus_text = Color32::WHITE;
+    }
+    palette
+}
+
+#[cfg(test)]
+#[test]
+fn w200_gap12_selected_rail_changes_only_native_focused_ink() {
+    let mut palette = SteamSkinPalette::steam_deck_dark();
+    palette.active_rail_bg = Color32::from_rgb(39, 44, 50);
+    for native in [false, true] {
+        for selected in [false, true] {
+            for focused in [false, true] {
+                let got = qam_selected_rail_palette(palette, native, selected, focused);
+                let expected = if native && selected && focused {
+                    SteamSkinPalette { focus_fill: Color32::from_rgb(39, 44, 50),
+                        focus_text: Color32::WHITE, ..palette }
+                } else { palette };
+                assert_eq!(got, expected);
+            }
+        }
+    }
 }
 
 fn live_banner(

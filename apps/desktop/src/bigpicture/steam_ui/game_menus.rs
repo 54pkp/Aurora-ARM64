@@ -27,7 +27,7 @@ use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::{BigPicture, Frame, Page, game_language, identity, manage, menu, osk, paint, remote_play};
 #[path = "properties_rail_profile.rs"]
 mod properties_rail_profile;
-use properties_rail_profile::RailProfile;
+use properties_rail_profile::{RailProfile, WideBody};
 
 use super::chrome;
 use super::primitives::{self, SpButtonKind, SpDropdownOutcome};
@@ -1328,6 +1328,98 @@ fn paint_properties_left_rail(
     chosen
 }
 
+fn wide_version_header(ui: &Ui, clip: Rect, x: f32, wdt: f32, form: WideBody) {
+    let p = ui.painter().with_clip_rect(clip);
+    let s = form.unit;
+    let intro = Rect::from_min_size(pos2(x, form.first()), vec2(wdt, 40.0 * s));
+    p.rect_filled(intro, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+    paint::line(&p, intro.left_top(), Align2::LEFT_TOP, t!("Selected game version"),
+        w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, wdt);
+    paint::line(&p, pos2(x, intro.bottom()), Align2::LEFT_BOTTOM,
+        t!("These versions are provided by the developer and may be unstable."),
+        w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_12, wdt);
+    let (top, height) = form.version_header();
+    let header = Rect::from_min_size(pos2(x, top), vec2(wdt, height));
+    p.rect_filled(header, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_8);
+    let font = w::font(SpTypography::FIELD_DESC * s);
+    paint::line(&p, pos2(x + 40.0 * s, header.center().y), Align2::LEFT_CENTER,
+        t!("Name and description"), font.clone(), SpPalette::FIELD_LABEL, wdt * 0.60);
+    paint::line(&p, pos2(header.right() - 8.0 * s, header.center().y), Align2::RIGHT_CENTER,
+        t!("Last updated"), font, SpPalette::GREYNEUTRAL_12, wdt * 0.27);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wide_version_row(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+    branch: &model::Branch, status: Option<&str>, selected: bool, index: usize, s: f32) -> bool {
+    let hit = focus.item(ui, id, rect, clip, Place::Page);
+    if let Some(resp) = hit.response { resp.on_hover_cursor(egui::CursorIcon::PointingHand); }
+    let p = ui.painter().with_clip_rect(clip.intersect(rect));
+    let alt = Color32::from_rgb(44, 48, 58);
+    p.rect_filled(rect, CornerRadius::ZERO, if index % 2 == 0 { alt } else { SpPalette::GREYNEUTRAL_6 });
+    let dot = pos2(rect.left() + 19.0 * s, rect.center().y);
+    p.circle_filled(dot, 6.0 * s, if selected { SpPalette::BLUE_8 } else { SpPalette::FIELD_LABEL });
+    if selected {
+        p.rect_filled(Rect::from_min_size(rect.min, vec2(2.0 * s, rect.height())),
+            CornerRadius::ZERO, SpPalette::BLUE_8);
+        p.circle_filled(dot, 3.0 * s, SpPalette::PROPERTIES_CONTENT_BG);
+    }
+    if hit.focused {
+        focus.hide_ring();
+        p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.5 * s, SpPalette::FOCUS_BG), egui::StrokeKind::Inside);
+    }
+    let x = rect.left() + 40.0 * s;
+    let max_text = (rect.width() * 0.71 - 40.0 * s).max(1.0);
+    let name = if branch.name == "public" { t!("Default public version") } else { &branch.name };
+    let sub = match (branch.description.is_empty(), status) {
+        (true, label) => label.unwrap_or_default().to_owned(),
+        (false, None) => branch.description.clone(),
+        (false, Some(label)) => format!("{} · {}", branch.description, label),
+    };
+    let cy = rect.center().y;
+    paint::line(&p, pos2(x, if sub.is_empty() { cy } else { cy - 9.0 * s }), Align2::LEFT_CENTER,
+        name, w::font_semibold(SpTypography::ACTIVITY_META * s), SpPalette::HIGH_EMPHASIS, max_text);
+    if !sub.is_empty() {
+        paint::line(&p, pos2(x, cy + 9.0 * s), Align2::LEFT_CENTER, &sub,
+            w::font(SpTypography::FIELD_DESC * s), SpPalette::FIELD_LABEL, max_text);
+    }
+    if branch.updated != 0 {
+        paint::line(&p, pos2(rect.right() - 9.0 * s, cy), Align2::RIGHT_CENTER, &ui::date(branch.updated),
+            w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_12, rect.width() * 0.26);
+    }
+    hit.activated
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wide_update_selector(ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, x: f32, y: f32, width: f32,
+    label: &str, help: Option<&str>, value: &str, form: WideBody) -> (bool, f32) {
+    let s = form.unit;
+    let (well_y, well_h, bottom) = form.selector(y, help.is_some());
+    let card = Rect::from_min_max(pos2(x, y), pos2(x + width, bottom));
+    let inset = 12.0 * s;
+    let well = Rect::from_min_max(pos2(x + inset, well_y), pos2(card.right() - inset, well_y + well_h));
+    let p = ui.painter().with_clip_rect(clip);
+    let hit = focus.item(ui, id, well, clip, Place::Page);
+    if let Some(resp) = hit.response { resp.on_hover_cursor(egui::CursorIcon::PointingHand); }
+    p.rect_filled(card, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+    paint::line(&p, pos2(x + inset, y + 19.0 * s), Align2::LEFT_CENTER, label,
+        w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, width - 2.0 * inset);
+    if let Some(help) = help {
+        paint::line(&p, pos2(x + inset, y + 50.0 * s), Align2::LEFT_CENTER, help,
+            w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_12, width - 2.0 * inset);
+    }
+    p.rect_filled(well, primitives::corner_radius(2.0 * s), Color32::from_rgb(68, 70, 77));
+    if hit.focused {
+        focus.hide_ring();
+        p.rect_stroke(well, primitives::corner_radius(2.0 * s), Stroke::new(1.5 * s, SpPalette::FOCUS_BG), egui::StrokeKind::Inside);
+    }
+    paint::line(&p, pos2(well.left() + 16.0 * s, well.center().y), Align2::LEFT_CENTER,
+        value, w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, well.width() - 52.0 * s);
+    let tip = pos2(well.right() - 20.0 * s, well.center().y);
+    p.add(egui::Shape::convex_polygon(vec![tip + vec2(-6.0*s,-3.0*s), tip + vec2(6.0*s,-3.0*s),
+        tip + vec2(0.0,4.0*s)], SpPalette::FIELD_LABEL, Stroke::NONE));
+    (hit.activated, bottom)
+}
+
 fn property_field_background(ui: &Ui, rect: Rect, clip: Rect, s: f32, fill: Color32) {
     ui.painter().with_clip_rect(clip).rect_filled(
         rect, primitives::corner_radius(2.0 * s), fill,
@@ -2146,19 +2238,24 @@ pub(crate) fn draw_properties(
         ui.ctx().request_repaint();
     }
     let compact = calibrated && !expanded;
-    let mut y = if compact { form.rect(Band::Title).top() }
+    let wide_fields = (profile == RailProfile::OdinWide && !f.app.demo && !secondary && owned.is_some()
+        && !op_busy && !launch_pending && !running && !has_inline_confirm
+        && matches!(active_tab, GamePropertiesTab::Updates | GamePropertiesTab::Betas))
+        .then_some(WideBody { top, unit: props_rail_scale });
+    let mut y = if let Some(fields) = wide_fields { fields.title() }
+        else if compact { form.rect(Band::Title).top() }
         else { top + if general_page { 32.0 * s } else { 20.0 * s } };
     paint::line(
         ui.painter(),
         pos2(left, y),
         Align2::LEFT_TOP,
         active_tab.label(),
-        w::font_bold(SpTypography::PAGE_TITLE * if compact { unit } else { s }),
+        w::font_bold(SpTypography::PAGE_TITLE * wide_fields.map_or(if compact { unit } else { s }, |b| b.unit)),
         SpPalette::HIGH_EMPHASIS,
         width,
     );
     y += 34.0 * s;
-    if !general_page {
+    if !general_page && wide_fields.is_none() {
         ui.painter().line_segment(
             [pos2(left, y), pos2(left + width, y)],
             Stroke::new(1.0, SpPalette::FIELD_SEPARATOR),
@@ -2931,49 +3028,65 @@ pub(crate) fn draw_properties(
             }
         }
         GamePropertiesTab::Updates => {
-            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-            primitives::sp_section_header(ui.painter(), hdr, t!("Updates"), s);
-            y = hdr.bottom() + 4.0 * s;
-
             let auto_id = Id::unique(("bp-manage-auto-upd", id));
+            let background_id = Id::unique(("bp-manage-bg-dl", id));
             bp.preferred = Some(auto_id);
-            if primitives::sp_row_action(
-                ui,
-                &mut bp.focus,
-                auto_id,
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                clip,
-                t!("Automatic updates"),
-                None,
-                Some(manage::auto_update_label(snap.auto_update)),
-                false,
-                s,
-            )
-            .activated
-            {
-                active_dropdown = Some(PropertiesDropdownKind::AutoUpdate);
-                ui.ctx().request_repaint();
-            }
-            y += row_h;
+            if let Some(fields) = wide_fields {
+                let (auto, bottom) = wide_update_selector(ui, &mut bp.focus, auto_id, clip, left,
+                    fields.first(), width, t!("Automatic updates"), None,
+                    manage::auto_update_label(snap.auto_update), fields);
+                let help = t!("Download other updates while {name} is running?", name = &name);
+                let (bg, bottom) = wide_update_selector(ui, &mut bp.focus, background_id, clip, left,
+                    bottom + 28.0 * fields.unit, width, t!("Background downloads"), Some(&help),
+                    manage::background_dl_label(snap.background), fields);
+                if auto || bg {
+                    active_dropdown = Some(if auto { PropertiesDropdownKind::AutoUpdate } else { PropertiesDropdownKind::BackgroundDownloads });
+                    ui.ctx().request_repaint();
+                }
+                y = bottom + 16.0 * fields.unit;
+            } else {
+                let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+                primitives::sp_section_header(ui.painter(), hdr, t!("Updates"), s);
+                y = hdr.bottom() + 4.0 * s;
 
-            if primitives::sp_row_action(
-                ui,
-                &mut bp.focus,
-                Id::unique(("bp-manage-bg-dl", id)),
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                clip,
-                t!("Background downloads"),
-                None,
-                Some(manage::background_dl_label(snap.background)),
-                false,
-                s,
-            )
-            .activated
-            {
-                active_dropdown = Some(PropertiesDropdownKind::BackgroundDownloads);
-                ui.ctx().request_repaint();
+                if primitives::sp_row_action(
+                    ui,
+                    &mut bp.focus,
+                    auto_id,
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    clip,
+                    t!("Automatic updates"),
+                    None,
+                    Some(manage::auto_update_label(snap.auto_update)),
+                    false,
+                    s,
+                )
+                .activated
+                {
+                    active_dropdown = Some(PropertiesDropdownKind::AutoUpdate);
+                    ui.ctx().request_repaint();
+                }
+                y += row_h;
+
+                if primitives::sp_row_action(
+                    ui,
+                    &mut bp.focus,
+                    background_id,
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    clip,
+                    t!("Background downloads"),
+                    None,
+                    Some(manage::background_dl_label(snap.background)),
+                    false,
+                    s,
+                )
+                .activated
+                {
+                    active_dropdown = Some(PropertiesDropdownKind::BackgroundDownloads);
+                    ui.ctx().request_repaint();
+                }
+                y += row_h;
             }
-            y += row_h;
 
             let build_summary = if bp.manage.installed_build.0 != 0 {
                 format!(
@@ -3445,9 +3558,11 @@ pub(crate) fn draw_properties(
             }
         }
         GamePropertiesTab::Betas => {
-            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-            primitives::sp_section_header(ui.painter(), hdr, t!("Game Versions & Betas"), s);
-            y = hdr.bottom() + 4.0 * s;
+            if wide_fields.is_none() {
+                let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+                primitives::sp_section_header(ui.painter(), hdr, t!("Game Versions & Betas"), s);
+                y = hdr.bottom() + 4.0 * s;
+            }
 
             if let Some(o) = &owned {
                 let installed_branch =
@@ -3473,7 +3588,11 @@ pub(crate) fn draw_properties(
                     let installed_branch = installed_branch.to_owned();
                     let chosen = chosen.to_owned();
                     let mut picked = false;
-                    for branch in &public_branches {
+                    if let Some(fields) = wide_fields {
+                        wide_version_header(ui, clip, left, width, fields);
+                        y = fields.versions_start();
+                    }
+                    for (index, &branch) in public_branches.iter().enumerate() {
                         let label = if branch.name == "public" {
                             t!("None (default version)").to_string()
                         } else if !branch.description.is_empty() {
@@ -3492,19 +3611,17 @@ pub(crate) fn draw_properties(
                         } else {
                             None
                         };
-                        if primitives::sp_row_action(
-                            ui,
-                            &mut bp.focus,
-                            Id::unique(("bp-manage-beta", id, &branch.name)),
-                            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                            clip,
-                            &label,
-                            None,
-                            status,
-                            false,
-                            s,
-                        )
-                        .activated
+                        let branch_id = Id::unique(("bp-manage-beta", id, &branch.name));
+                        let height = wide_fields.map_or(row_h, |fields| fields.version_height(index, paint::MIN_HIT_TARGET_PX));
+                        let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
+                        let activated = if let Some(fields) = wide_fields {
+                            wide_version_row(ui, &mut bp.focus, branch_id, rect, clip, branch,
+                                status, selected, index, fields.unit)
+                        } else {
+                            primitives::sp_row_action(ui, &mut bp.focus, branch_id, rect,
+                                clip, &label, None, status, false, s).activated
+                        };
+                        if activated
                             && !picked
                             && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
                         {
@@ -3512,7 +3629,7 @@ pub(crate) fn draw_properties(
                             let target = branch.name.clone();
                             with_library(f.app, f.actions, |lib, _| lib.set_game_branch(id, target));
                         }
-                        y += row_h;
+                        y += height;
                     }
 
                     if let (Some(g), Some(switch)) = (&installed, switch) {
@@ -4210,6 +4327,28 @@ pub(crate) fn draw_properties(
 mod tests {
 
     #[test]
+    fn w200_version_table_paints_real_metadata_and_retains_live_row_id() {
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+        let rect = Rect::from_min_size(pos2(30.0, 200.0), vec2(750.0, 60.0));
+        let id = Id::unique(("bp-manage-beta", 17_u32, "stable-team"));
+        let row = model::Branch { name: "stable-team".into(), description: "Release preview".into(),
+            updated: 1_582_934_400, ..Default::default() };
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            focus.current = Some(id);
+            focus.begin(ui, None, false);
+            assert!(!wide_version_row(ui, &mut focus, id, rect, clip, &row, None, true, 0, 1.0));
+            assert_eq!(ui.ctx().read_response(id).unwrap().rect, rect);
+        });
+        let labels: Vec<_> = out.shapes.iter().filter_map(|shape| {
+            if let egui::Shape::Text(text) = &shape.shape { Some(text.galley.job.text.as_str()) } else { None }
+        }).collect();
+        assert!(labels.contains(&"stable-team") && labels.contains(&"Release preview"));
+        assert!(labels.contains(&ui::date(row.updated).as_str()));
+    }
+
+    #[test]
     fn w194_gap13_seven_content_pages_keep_their_real_selected_rail() {
         use GamePropertiesTab::*;
         let ctx = egui::Context::default();
@@ -4240,7 +4379,8 @@ mod tests {
             let (other_x, base_size, other_ink) = typography(General.label());
             assert!(x < other_x && selected_size > base_size);
             assert_eq!((ink, other_ink), (SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_12));
-            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+            // Content, not the rail, owns the blue focus affordance.
+            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
                 if r.fill == SpPalette::BLUE_8 && (r.rect.top() - selected_bounds.top()).abs() < 0.1)));
         }
     }

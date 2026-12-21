@@ -364,6 +364,28 @@ impl Group {
     }
 }
 
+/// The read-only launcher destinations and disclosure rows are semantic, not
+/// properties of a particular density, font size or screen aspect. Never opt
+/// other desktop/overlay sessions into this standalone handset fallback.
+pub(super) fn has_semantic_rows(reference: bool, steam_launcher: bool, standalone_arm: bool) -> bool {
+    steam_launcher && (reference || standalone_arm)
+}
+
+#[test]
+fn w200_gap1a_same_semantics_without_reference_geometry() {
+    for reference in [false, true] {
+        for launcher in [false, true] {
+            for standalone in [false, true] {
+                let live = has_semantic_rows(reference, launcher, standalone);
+                assert_eq!(live, launcher && (reference || standalone));
+                let slot = reference_slot(RailEntry::Unavailable("Remote Play", ""), live);
+                assert_eq!(matches!(slot, RailEntry::Live(REMOTE_READOUT)), live);
+            }
+        }
+    }
+    assert!(remote_rows().iter().all(|r| matches!(r, Row::Info { .. })));
+}
+
 pub(super) fn reference_slot(entry: RailEntry, enabled: bool) -> RailEntry {
     if enabled && matches!(entry, RailEntry::Unavailable("Remote Play", _)) {
         RailEntry::Live(REMOTE_READOUT)

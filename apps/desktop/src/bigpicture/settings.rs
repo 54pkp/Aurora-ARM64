@@ -8019,6 +8019,21 @@ mod w183_controller_hub_tests {
     use client::pads::templates::ControllerTemplateId as Template;
 
     #[test]
+    fn w200_gap2_system_preserves_update_group_before_session_clock() {
+        let fact = |name: &str| Row::Info { label: name.into(), value: String::new() };
+        let mut rows = vec![fact("language"), Row::SystemGroupHeading { title: "updates" },
+            fact("policy"), fact("owner"), Row::SystemGroupHeading { title: "device" }, fact("battery")];
+        let slot = gap2_system_clock_slot(&rows);
+        assert_eq!(slot, 4);
+        rows.insert(slot, gap2_timezone_row(0));
+        assert!(matches!(&rows[3], Row::Info { label, .. } if label == "owner"));
+        assert!(matches!(&rows[4], Row::Choice { key, .. } if key == "sys-launcher-clock-zone"));
+        assert!(matches!(&rows[5], Row::SystemGroupHeading { title: "device" }));
+        assert_eq!(gap2_system_clock_slot(&[fact("language"), fact("other")]), 1);
+        assert_eq!(gap2_system_clock_slot(&[]), 0);
+    }
+
+    #[test]
     fn w194_gap2_clock_respects_system_half_hours_and_midnight() {
         assert_eq!(gap2_clock_at(0, 86_399), None);
         assert_eq!(gap2_clock_at(usize::MAX, 0), None);
@@ -9469,6 +9484,17 @@ impl SettingsState {
     }
 }
 
+/// Standalone ARM has two real groups: keep the update policy and owner together,
+/// then place the local clock before hardware diagnostics. No new system action.
+fn gap2_system_clock_slot(rows: &[Row]) -> usize {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if let Some((i, _)) = rows.iter().enumerate()
+        .filter(|(_, row)| matches!(row, Row::SystemGroupHeading { .. })).nth(1) {
+        return i;
+    }
+    1.min(rows.len())
+}
+
 fn gap2_timezone_row(current: usize) -> Row {
     let i = current.min(GAP2_CLOCK_ZONES.len() - 1);
     let labels = GAP2_CLOCK_ZONES.map(|(en, zh, _)| bi(en, zh));
@@ -9742,11 +9768,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         return f.view.height();
     }
     if reference.is_none() { gap3::restore_legacy_focus(bp); }
+    let semantic_rows = gap1a::has_semantic_rows(reference.is_some(), steam_skin && steam_launcher, client::STANDALONE_ARM);
     let mut list = sections();
-    if reference.is_some() {
+    if semantic_rows {
         list.push((icons::MONITOR, bi("Remote Play", "远程畅玩")));
     } else if bp.settings.section == REMOTE_READOUT {
-        // The notice was visible, then the screen/skin/contrast changed: don't
+        // The notice was visible, then the launcher/skin scope changed: don't
         // leave a hidden remote slot or a stale detail ID owning input.
         bp.settings.section = if steam_skin { FAMILY_READOUT } else { GENERAL };
         bp.focus.current = Some(nav_id(bp.settings.section));
@@ -9827,7 +9854,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     // section after painting, so position the rail before its first hit test.
     let opening = bp.focus.current.is_none();
     let order: Vec<_> = if steam_skin {
-        steam_theme_nav::rail_entries().map(|entry| gap1a::reference_slot(entry, reference.is_some())).collect()
+        steam_theme_nav::rail_entries().map(|entry| gap1a::reference_slot(entry, semantic_rows)).collect()
     } else {
         (0..list.len()).filter(|&section| section != ACCESSIBILITY && !is_new_local_steam_category(section))
             .map(steam_theme_nav::RailEntry::Live).collect()
@@ -9948,7 +9975,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     bp.preferred = Some(nav_id(bp.settings.section));
 
     // Read section *after* processing the rail hit, so drawing and input agree on the same frame.
-    let gap_group = gap1a::Group::for_section(bp.settings.section).filter(|_| reference.is_some());
+    let gap_group = gap1a::Group::for_section(bp.settings.section).filter(|_| semantic_rows);
     let gap7_screen = reference.is_some() && matches!(bp.settings.section, SETTINGS_HOME | LIBRARY);
     let gap8_downloads = reference.is_some() && bp.settings.section == DOWNLOADS;
     let gap19_security = reference.is_some() && bp.settings.section == SECURITY;
@@ -9956,7 +9983,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let gap_style = reference.filter(|_| gap_group.is_some() || gap7_screen || gap8_downloads || gap19_security || gap1b_cards);
     let (x, width) = gap_style.zip(steam_layout).map_or((x, width),
         |(style, layout)| style.columns(f.view, layout.pane));
-    let header_scrolls = gap_style.is_some() && gap1a::heading_scrolls(bp.settings.section);
+    let gap2_system = steam_skin && steam_launcher && bp.settings.section == SYSTEM
+        && super::steam_ui::gap2_settings_display(f.view, s)
+        && !bp.settings.ensure_accessibility_loaded().high_contrast;
+    let header_scrolls = gap2_system || (gap_style.is_some() && gap1a::heading_scrolls(bp.settings.section));
     // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
     let rows_top = if let Some(layout) = steam_layout {
         let (header_rect, title_scale) = steam_settings_heading_geometry(layout, s, steam_launcher);
@@ -9973,7 +10003,15 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             let pos = bp.scroller("rows").pos;
             style.heading(&p, pane, active_title, bp.settings.section, pos)
         } else {
-            steam_skin_settings::paint_settings_page_title(&p, header_rect, active_title, title_scale);
+            if gap2_system {
+                // Scroll the heading and rows in the same coordinates. Do not paint into the top bar.
+                let offset = bp.scroller("rows").pos;
+                let clip = Rect::from_min_max(pos2(x, f.view.top()), pos2(x + width, f.view.bottom()));
+                steam_skin_settings::paint_settings_page_title(&p.with_clip_rect(p.clip_rect().intersect(clip)),
+                    header_rect.translate(vec2(0.0, -offset)), active_title, title_scale);
+            } else {
+                steam_skin_settings::paint_settings_page_title(&p, header_rect, active_title, title_scale);
+            }
             layout.rows_top
         }
     } else {
@@ -10024,7 +10062,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     }
     if gap2 {
         if bp.settings.section == SYSTEM {
-            list_rows.insert(1.min(list_rows.len()), gap2_timezone_row(bp.settings.gap2_clock_zone));
+            let clock_slot = gap2_system_clock_slot(&list_rows);
+            list_rows.insert(clock_slot, gap2_timezone_row(bp.settings.gap2_clock_zone));
         } else if bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
             list_rows.push(gap2_hub_help_row());
         }
@@ -13958,6 +13997,23 @@ mod tests {
         assert!((text[1].1.center().y - inv.center().y - 2.0 * s).abs() < 0.8);
         assert!((text[2].1.center().y - group.center().y).abs() < 0.8);
         assert!(text.iter().all(|(_, bounds, clip)| pane.contains_rect(*clip) && clip.contains_rect(*bounds)));
+    }
+
+    #[test]
+    fn w199_home_library_store_and_recording_keep_distinct_navigation_targets() {
+        use super::steam_skin_settings::SteamSettingsCategory as C;
+        for reference in [false, true] {
+            let live: Vec<_> = steam_theme_nav::rail_entries()
+                .filter_map(|entry| gap1a::reference_slot(entry, reference).section())
+                .collect();
+            let home = live.iter().position(|&s| s == SETTINGS_HOME).unwrap();
+            assert_eq!(&live[home..home + 4], &[SETTINGS_HOME, LIBRARY, STORE_SETTINGS, ACCOUNT]);
+            assert_eq!(live.last(), Some(&GAME_RECORDING));
+            for (s, category) in [(LIBRARY, C::Library), (STORE_SETTINGS, C::Store), (GAME_RECORDING, C::GameRecording)] {
+                assert_eq!(live.iter().filter(|&&id| id == s).count(), 1);
+                assert_eq!(section_to_steam_category(s), category);
+            }
+        }
     }
 
     #[test]
