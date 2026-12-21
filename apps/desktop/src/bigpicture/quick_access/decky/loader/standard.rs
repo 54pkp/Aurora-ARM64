@@ -542,7 +542,7 @@ impl Identity {
                 p["name"] == self.name
                     && if self.api_version == 0 {
                         p["load_type"] == 0 || p["load_type"] == 1
-                    } else if self.api_version == 2 {
+                    } else if matches!(self.api_version, 2 | 3) {
                         p["load_type"] == 1 || p["load_type"] == 2
                     } else {
                         p["load_type"] == 1

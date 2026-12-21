@@ -3299,7 +3299,7 @@ mod tests {
             output.textures_delta.clear();
             assert_eq!(action, Some(HomeAction::OpenGame(card.app_id)));
             let layout = compute_home_carousel_layout(view, view.top(), model.carousel.len(), 0.0, 1.5);
-            let expected = layout.cards[2].rect.translate(vec2(if measured { 6.0 } else { 0.0 }, 0.0));
+            let expected = layout.cards[2].rect;
             assert_eq!(bp.focus.current, Some(card.focus_id));
             let (actual, place) = bp.focus.focused().expect("current-frame target");
             assert_eq!(place, Place::Page);

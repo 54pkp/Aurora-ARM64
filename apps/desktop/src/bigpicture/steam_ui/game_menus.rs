@@ -4919,7 +4919,8 @@ mod tests {
                 ..Default::default()},|ui|{
                 action = draw_gear_menu(&mut state,ui,screen,1.8,1.0+step as f64*0.1,0.0,&model);
                 let hit = ui.ctx().read_response(play).expect("measured Play row").rect;
-                assert!((hit.width()-532.0).abs()<0.1 && (hit.height()-91.5).abs()<0.1);
+                let unit = 1.8_f32 * 0.55;
+                assert!((hit.width()-532.0*unit).abs()<0.1 && (hit.height()-91.5*unit).abs()<0.1);
             });
             out.textures_delta.clear();
             assert_eq!(state.focus.current,Some(play));

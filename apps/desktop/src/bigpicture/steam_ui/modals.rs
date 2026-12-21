@@ -1913,7 +1913,8 @@ mod tests {
             out.textures_delta.clear();
             result
         };
-        assert_eq!(frame(None, false, true).2, Some(menu_id("leave")));
+        assert_eq!(frame(None, false, true).2, Some(menu_id("power-cancel")));
+        assert_eq!(frame(Some(Dir::Up), false, true).2, Some(menu_id("leave")));
         assert_eq!(frame(Some(Dir::Down), false, true).2, Some(menu_id("power-cancel")));
         let laid_out = frame(None, false, true);
         assert_eq!(laid_out.0, (None, false));

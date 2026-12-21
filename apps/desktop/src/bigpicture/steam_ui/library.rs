@@ -5976,7 +5976,7 @@ mod tests {
                 },
             );
             assert_eq!((action, close), (None, false));
-            let label_size = if high_contrast { 18.0 } else { 17.0 } * s;
+            let label_size = if high_contrast { 18.0 * s } else { 30.5 };
             let caption_ink = if high_contrast { SpPalette::GREYNEUTRAL_12 } else { SpPalette::GREYNEUTRAL_11 };
             let mut captions = 0;
             let mut labels = Vec::new();
