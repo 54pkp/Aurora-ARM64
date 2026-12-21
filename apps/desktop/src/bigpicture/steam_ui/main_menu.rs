@@ -162,8 +162,9 @@ pub(crate) fn compute_main_menu_layout(
     }
 }
 
-/// W12b g6-16/19 share the same measured idle launcher drawer. Keep desktop,
-/// game controls, custom zoom, and compact rooms on the adaptive CSS layout.
+/// Idle launcher layout in logical points. The picture scale already includes
+/// zoom and display scaling; physical pixel counts and device identity do not
+/// decide which geometry is shown.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IdleLauncherGrid {
     unit: f32,
@@ -171,24 +172,19 @@ pub(crate) struct IdleLauncherGrid {
 }
 
 impl IdleLauncherGrid {
-    pub(crate) fn measured(
-        full: Rect, drawer: Rect, ppp: f32, user_scale: f32, eligible: bool,
-    ) -> Option<Self> {
-        if !eligible || !primitives::rect_is_finite(full) || !primitives::rect_is_finite(drawer)
-            || !ppp.is_finite() || ppp <= 0.0 || !user_scale.is_finite()
-            || (user_scale - 1.0).abs() > 0.001
-            || (full.width() * ppp - 1920.0).abs() > 1.0
-            || (full.height() * ppp - 1080.0).abs() > 1.0
+    pub(crate) fn responsive(full: Rect, drawer: Rect, picture_scale: f32) -> Option<Self> {
+        if !primitives::rect_is_finite(full) || !primitives::rect_is_finite(drawer)
+            || !picture_scale.is_finite() || picture_scale <= 0.0
         {
             return None;
         }
-        let unit = full.width() / 1920.0;
-        if 91.2 * unit < paint::MIN_HIT_TARGET_PX {
-            return None;
-        }
-        let bounds = full.shrink2(vec2(0.0, 76.0 * unit));
-        // Never enlarge the caller's clip or steal footer input.
-        drawer.contains_rect(bounds).then_some(Self { unit, bounds })
+        let s = primitives::sanitize_scale(picture_scale);
+        let inset = 40.0 * s;
+        if full.height() <= 2.0 * inset { return None; }
+        let bounds = full.shrink2(vec2(0.0, inset)).intersect(drawer);
+        (primitives::rect_is_finite(bounds) && bounds.width() >= paint::MIN_HIT_TARGET_PX
+            && bounds.height() >= paint::row_height(SpMetrics::MAIN_MENU_ITEM_HEIGHT, s))
+            .then_some(Self { unit: s / 1.9, bounds })
     }
 }
 
@@ -301,18 +297,15 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
     add("controller", icons::CONTROLLER, t!("Controller settings"), Target::ControllerSettings(id), false);
     add("running-achievements", icons::TROPHY, t!("Achievements"), Target::Achievements(id), false);
     add("running-guides", icons::BOOKS, t!("Guides"), Target::Guides(id), false);
-    add("running-notes", icons::NOTE, t!("Notes"), Target::Notes(id), false);
+    if running.notes_available {
+        add("running-notes", icons::NOTE, t!("Notes"), Target::Notes(id), false);
+    }
     add("running-recording", icons::CAMERA, t!("Game Recording"), Target::GameRecording(id), false);
     add("game", icons::INFO, t!("View game details"), Target::GameDetails(id), false);
     if running.can_switch_windows {
         add("running-windows", icons::MONITOR, t!("Switch Windows"), Target::SwitchWindows(id), false);
     }
     add("stop", icons::STOP, t!("Exit game"), Target::ExitGame(id), true);
-    if !running.notes_available
-        && let Some(notes) = rows.iter_mut().find(|row| row.target == Target::Notes(id))
-    {
-        notes.badge = t!("Unavailable").to_owned();
-    }
     rows
 }
 
@@ -668,22 +661,26 @@ mod tests {
     }
 
     #[test]
-    fn w201_gap6_idle_geometry_requires_the_native_room_and_default_zoom() {
-        let full = Rect::from_min_size(pos2(10.0, 20.0), vec2(1920.0, 1080.0));
-        let drawer = Rect::from_min_max(full.min, full.max - vec2(0.0, 60.0));
-        let grid = IdleLauncherGrid::measured(full, drawer, 1.0, 1.0, true).unwrap();
-        assert_eq!(grid.bounds, full.shrink2(vec2(0.0, 76.0)));
-        assert!(IdleLauncherGrid::measured(full, drawer, 1.0, 1.0, false).is_none());
-        assert!(IdleLauncherGrid::measured(full, drawer, 1.0, 1.25, true).is_none());
-        assert!(IdleLauncherGrid::measured(full, drawer, 0.75, 1.0, true).is_none());
-        assert!(IdleLauncherGrid::measured(full, drawer.shrink(100.0), 1.0, 1.0, true).is_none());
+    fn s07_10_idle_geometry_respects_zoom_and_clip_across_viewports() {
+        for (w, h, scale) in [(1920.0, 1080.0, 1.9), (1280.0, 800.0, 1.25), (900.0, 600.0, 1.0)] {
+            let full = Rect::from_min_size(pos2(10.0, 20.0), vec2(w, h));
+            let inset = 40.0 * scale;
+            let drawer = Rect::from_min_max(full.min, full.max - vec2(0.0, inset * 0.75));
+            let grid = IdleLauncherGrid::responsive(full, drawer, scale).unwrap();
+            assert_eq!(grid.bounds, full.shrink2(vec2(0.0, inset)));
+            assert!(drawer.contains_rect(grid.bounds));
+            let cropped = drawer.shrink(100.0);
+            let grid = IdleLauncherGrid::responsive(full, cropped, scale).unwrap();
+            assert!(cropped.contains_rect(grid.bounds));
+            assert!(IdleLauncherGrid::responsive(full, drawer, f32::NAN).is_none());
+        }
     }
 
     #[test]
     fn w201_gap6_idle_draw_focuses_the_same_rect_it_paints() {
         let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let drawer = Rect::from_min_max(full.min, full.max - vec2(0.0, 60.0));
-        let grid = IdleLauncherGrid::measured(full, drawer, 1.0, 1.0, true);
+        let grid = IdleLauncherGrid::responsive(full, drawer, 1.9);
         let ctx = egui::Context::default();
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -822,6 +819,9 @@ mod tests {
             build_running_game_rows(r).into_iter().map(|r| r.target).collect::<Vec<_>>()
         };
         assert_eq!(targets(&running).as_slice(), &normal);
+        running.notes_available = false;
+        assert!(!targets(&running).contains(&Target::Notes(app)));
+        running.notes_available = true;
         running.in_game = false;
         assert_eq!(targets(&running).as_slice(), &normal[1..]);
         running.in_game = true;

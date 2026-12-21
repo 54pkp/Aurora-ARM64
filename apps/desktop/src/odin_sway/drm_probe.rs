@@ -297,6 +297,10 @@ fn is_card_name(name: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+pub(super) fn dsi1_card(connector: &str) -> Option<&str> {
+    connector.strip_suffix("-DSI-1").filter(|name| is_card_name(name))
+}
+
 fn discover_cards(sys_drm: &Path, dev_dri: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(sys_drm) else {
         return Vec::new();
@@ -507,7 +511,7 @@ fn panel_has_modes(sys_drm: &Path) -> bool {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !name.to_str().and_then(|n| n.strip_suffix("-DSI-1")).is_some_and(is_card_name) {
+        if name.to_str().and_then(dsi1_card).is_none() {
             continue;
         }
         let path = entry.path();
@@ -655,8 +659,10 @@ fn read_wake_display_status(sys_drm: &Path) -> WakeDisplayStatus {
             dpms,
         };
         if snap.is_internal_panel() {
-            let prefer_dsi1 = snap.name.ends_with("-DSI-1");
-            if out.internal_panel.is_none() || prefer_dsi1 {
+            // A stale disconnected card left after DP rebinding must not replace
+            // a live DSI-1 panel on another card, irrespective of enumeration order.
+            let rank = |p: &ConnectorStatus| (p.is_ready(),p.is_connected(),dsi1_card(&p.name).is_some());
+            if out.internal_panel.as_ref().is_none_or(|p|rank(&snap)>rank(p)) {
                 out.internal_panel = Some(snap);
             }
         } else if snap.is_connected() {
@@ -987,6 +993,19 @@ mod tests {
         fs::write(panel.join("status"), "disconnected").unwrap();
         assert!(!panel_has_modes(tmp.path()));
         assert_eq!(fs::read_to_string(panel.join("dpms")).unwrap(), "Off");
+    }
+
+    #[test]
+    fn rebinding_does_not_replace_live_panel_with_stale_duplicate() {
+        let tmp=tempfile::tempdir().unwrap();
+        for (card,status) in [("card2-DSI-1","connected"),("card8-DSI-1","disconnected")] {
+            let p=tmp.path().join(card); fs::create_dir(&p).unwrap();
+            fs::write(p.join("status"),status).unwrap();
+        }
+        let report=read_wake_display_status(tmp.path());
+        assert_eq!(report.internal_panel.unwrap().name,"card2-DSI-1");
+        assert_eq!(report.dpms_writes_performed,0);
+        assert!(dsi1_card("not-card7-DSI-1").is_none());
     }
 
     #[test]

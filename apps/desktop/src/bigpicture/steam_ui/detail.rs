@@ -453,7 +453,7 @@ struct DetailDrawInput {
     glyph_family: GlyphFamily,
     logo_anchor: Option<LibraryLogoAnchor>,
     interface_high_contrast: Option<bool>,
-    odin_launcher: bool,
+    steam_launcher: bool,
     store_shots: Vec<(usize, String)>,
 }
 
@@ -475,9 +475,9 @@ impl DetailPaintStyle {
         }
     }
 
-    fn with_odin_rail(mut self, odin_launcher: bool, soundtrack: bool, view: Rect, uncovered: Option<bool>) -> Self {
+    fn with_odin_rail(mut self, steam_launcher: bool, soundtrack: bool, view: Rect, uncovered: Option<bool>) -> Self {
         // Full layouts only: high zoom, narrow and short windows keep the old safe row.
-        self.native_rail = odin_launcher && !soundtrack && primitives::rect_is_finite(view)
+        self.native_rail = steam_launcher && !soundtrack && primitives::rect_is_finite(view)
             && view.width() >= 760.0 * self.scale && view.height() >= 330.0 * self.scale;
         // The geometry is stable behind a menu. Only the uncovered, ordinary
         // page adopts the longer ambient tint; W22's overlay/contrast fallback stays.
@@ -498,13 +498,13 @@ pub(crate) fn draw(
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let glyph_family = bp.active_glyph_family(pad_mode);
     let steam_surface = bp.is_steam_skin();
-    let odin_launcher = steam_surface && !bp.in_game();
+    let steam_launcher = steam_surface && !bp.in_game();
     let interface_high_contrast = super::chrome::launcher_detail_high_contrast(bp, ui, steam_surface);
     // The client has a real storefront gallery and a separate local media
     // library, but no public user-submission feed. Never relabel store media
     // as a community submission. Only ask the existing, age-filtered store
     // path while actually viewing the native Community tab.
-    let store_shots = if model.active_tab == DetailTab::Community && odin_launcher
+    let store_shots = if model.active_tab == DetailTab::Community && steam_launcher
         && !model.is_soundtrack && !f.app.demo && model.app_id != 0
         && interface_high_contrast == Some(false) && super::gap2_wide(f.view, f.s) {
         super::super::screens::with_store(f.app, f.actions, |st, cx| {
@@ -529,7 +529,7 @@ pub(crate) fn draw(
             glyph_family,
             logo_anchor,
             interface_high_contrast,
-            odin_launcher,
+            steam_launcher,
             store_shots,
         },
         model,
@@ -555,7 +555,7 @@ fn draw_inner(
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
     let style = DetailPaintStyle::for_frame(ui, s, input.interface_high_contrast)
-        .with_odin_rail(input.odin_launcher, model.is_soundtrack, view, input.interface_high_contrast);
+        .with_odin_rail(input.steam_launcher, model.is_soundtrack, view, input.interface_high_contrast);
     let top = input.top;
     let clip = ui.clip_rect();
 
@@ -3754,7 +3754,7 @@ mod tests {
                         glyph_family: GlyphFamily::SteamDeck,
                         logo_anchor: None,
                         interface_high_contrast: None,
-                        odin_launcher: false, store_shots: Vec::new(),
+                        steam_launcher: false, store_shots: Vec::new(),
                     },
                     model,
                 );
@@ -4261,7 +4261,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck,
                     logo_anchor: None,
                     interface_high_contrast: None,
-                    odin_launcher: false, store_shots: Vec::new(),
+                    steam_launcher: false, store_shots: Vec::new(),
                 }, &model).1;
             });
             out.textures_delta.clear();

@@ -59,7 +59,9 @@ pub(super) fn project(
         return DeviceOverview::default();
     }
 
-    let signal_recent = age < SIGNAL_TTL && cached.adapter.powered && !cached.adapter.hard_blocked;
+    let soft = crate::bigpicture::system::bluez_manager::find_bluetooth_rfkill(&cached.rfkill)
+        .is_some_and(|e| e.soft_blocked);
+    let signal_recent = age < SIGNAL_TTL && cached.adapter.powered && !cached.adapter.hard_blocked && !soft;
     let (mut paired, mut nearby, mut unknown) = (0, 0, 0);
     for device in &cached.devices {
         // BlueZ list-only rows default to paired=false. That alone is not a
@@ -265,6 +267,9 @@ mod tests {
         cache.1.adapter.hard_blocked = true;
         assert_eq!(project(Some(&cache), now).nearby, None);
         cache.1.adapter.hard_blocked = false;
+        cache.1.rfkill = crate::bigpicture::system::bluez_manager::parse_rfkill_list("0: hci0: Bluetooth\n\tSoft blocked: yes\n\tHard blocked: no");
+        assert_eq!(project(Some(&cache), now).nearby, None);
+        cache.1.rfkill.clear();
         cache.1.available = false;
         assert_eq!(project(Some(&cache), now), DeviceOverview::default());
         cache.1.available = true;

@@ -358,6 +358,8 @@ pub(crate) fn build_gear_menu_rows(
             }
             if model.can_open_controller {
                 rows.push(gear_row("controller", t!("Controller layout")));
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                rows.push(gear_row("device_preferences", t!("Device emulation preset")));
             }
             // Keep functional Aurora-specific operations after the core Steam actions.
             if model.installed && model.can_move_install {
@@ -590,17 +592,17 @@ pub(crate) fn paint_launcher_detail_gear_header(
     state: &GameGearMenuState,
 ) {
     let launcher = bp.is_steam_skin() && !bp.in_game();
-    paint_launcher_detail_gear_header_if_verified(
+    paint_launcher_detail_gear_header_if_eligible(
         bp, ui, screen, scale, now, state, launcher,
     );
 }
 
-fn paint_launcher_detail_gear_header_if_verified(
+fn paint_launcher_detail_gear_header_if_eligible(
     bp: &mut super::super::BigPicture, ui: &Ui, screen: Rect, scale: f32, now: f64,
-    state: &GameGearMenuState, verified_odin: bool,
+    state: &GameGearMenuState, steam_launcher: bool,
 ) {
     let s = primitives::sanitize_scale(scale);
-    if !verified_odin
+    if !steam_launcher
         || !matches!(state.view, GearMenuView::Root | GearMenuView::Manage)
         || !primitives::rect_is_finite(screen)
         || screen.width() < 760.0 * s
@@ -963,6 +965,10 @@ pub(crate) fn draw_gear_menu(
                     emitted_action = Some(GameGearAction::TogglePrivate(model.app_id));
                     close_menu = true;
                 }
+                "device_preferences" if !model.is_soundtrack && model.can_open_controller => {
+                    emitted_action = Some(GameGearAction::OpenProperties(model.app_id, GamePropertiesTab::Compatibility));
+                    close_menu = true;
+                }
                 "controller" => {
                     emitted_action = Some(GameGearAction::OpenControllerLayout(model.app_id));
                     close_menu = true;
@@ -1056,8 +1062,8 @@ pub(crate) fn launcher_detail_panel_scale(
     detail_panel_reference_scale(view, scale, ppp, on_launcher)
 }
 
-fn properties_header_allows_substrate(verified_odin: bool, inherited: bool, interface: Option<bool>) -> bool {
-    if verified_odin { interface == Some(false) } else { !inherited }
+fn properties_header_allows_substrate(steam_launcher: bool, inherited: bool, interface: Option<bool>) -> bool {
+    if steam_launcher { interface == Some(false) } else { !inherited }
 }
 
 /// In the Odin launcher, use exactly the ordinary/uncovered/true-interface
@@ -1066,13 +1072,13 @@ fn properties_header_allows_substrate(verified_odin: bool, inherited: bool, inte
 pub(crate) fn properties_header_panel_scale(
     bp: &mut BigPicture, ui: &Ui, view: Rect, s: f32,
 ) -> Option<f32> {
-    let verified_odin = bp.is_steam_skin() && !bp.in_game();
-    let inherited = if verified_odin { false } else {
+    let steam_launcher = bp.is_steam_skin() && !bp.in_game();
+    let inherited = if steam_launcher { false } else {
         ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
     };
-    let interface = chrome::launcher_detail_high_contrast(bp, ui, verified_odin);
-    properties_header_allows_substrate(verified_odin, inherited, interface).then(|| {
-        detail_panel_reference_scale(view, s, ui.ctx().pixels_per_point(), verified_odin && !bp.in_game())
+    let interface = chrome::launcher_detail_high_contrast(bp, ui, steam_launcher);
+    properties_header_allows_substrate(steam_launcher, inherited, interface).then(|| {
+        detail_panel_reference_scale(view, s, ui.ctx().pixels_per_point(), steam_launcher)
     })
 }
 
@@ -3900,11 +3906,14 @@ pub(crate) fn draw_properties(
                 let busy = op_busy || running || launch_pending || f.app.state.launching == Some(id);
                 let target = game_input::virtual_target(id);
                 let target_value = game_input::virtual_target_row_value(id);
-                let gyro = if target.is_motion_capable() { t!("Native gyro supported") } else { t!("No native gyro on this target") };
+                let gyro = game_input::target_capability_hint(target);
                 if primitives::sp_row_action(ui,&mut bp.focus,Id::unique(("properties-controller-target",id)),
                     Rect::from_min_size(pos2(left,y),vec2(width,row_h)),clip,t!("Virtual controller target"),
                     Some(gyro),Some(&target_value),false,s).activated && !busy {
-                    let _ = game_input::cycle_virtual_target_with_global(id,1);
+                    let before = game_input::per_game_virtual_target_override(id);
+                    if game_input::cycle_virtual_target_with_global(id,1) == before {
+                        f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
+                    }
                     ui.ctx().request_repaint();
                 }
                 y += row_h;
@@ -3912,11 +3921,18 @@ pub(crate) fn draw_properties(
                 let override_face = client::device_emulation::effective_policy(id).face_layout.is_some();
                 if primitives::sp_row_action(ui,&mut bp.focus,Id::unique(("properties-controller-face",id)),
                     Rect::from_min_size(pos2(left,y),vec2(width,row_h)),clip,t!("Controller button labels"),
-                    override_face.then(|| t!("Overridden in Compatibility")),Some(game_input::face_layout_label(face)),false,s).activated && !busy {
-                    let next = match face { FaceButtonLayout::XboxABXY => FaceButtonLayout::NintendoABXY,
-                        FaceButtonLayout::NintendoABXY => FaceButtonLayout::XboxABXY };
-                    game_input::set_virtual_face_layout(id,next);
-                    ui.ctx().request_repaint();
+                    override_face.then(|| t!("Overridden in Compatibility")),Some(game_input::effective_game_face_label(id)),false,s).activated && !busy {
+                    if override_face {
+                        bp.manage.property_tab = GamePropertiesTab::Compatibility;
+                        ui.ctx().request_repaint();
+                    } else {
+                        let next = match face { FaceButtonLayout::XboxABXY => FaceButtonLayout::NintendoABXY,
+                            FaceButtonLayout::NintendoABXY => FaceButtonLayout::XboxABXY };
+                        if !game_input::set_virtual_face_layout(id,next) {
+                            f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
+                        }
+                        ui.ctx().request_repaint();
+                    }
                 }
                 y += row_h;
             }
@@ -5039,7 +5055,9 @@ mod tests {
         let manage_keys: Vec<&str> = manage_rows.iter().map(|r| r.key).collect();
         assert_eq!(
             manage_keys,
-            vec!["hide", "private", "uninstall", "browse", "controller", "move", "choose_copy", "back"]
+            if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+                vec!["hide", "private", "uninstall", "browse", "controller", "device_preferences", "move", "choose_copy", "back"]
+            } else { vec!["hide", "private", "uninstall", "browse", "controller", "move", "choose_copy", "back"] }
         );
         assert!(manage_rows[2].danger);
 

@@ -826,6 +826,21 @@ pub(super) fn show_device_options(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fram
     }
 
     if !bp.is_steam_skin() { return; }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use crate::bigpicture::settings::game_input;
+        let value = game_input::virtual_target_row_value(id);
+        if runtime_row(bp, ui, f, Id::unique(("bp-manage-virtual-target", id)),
+            Rect::from_min_size(pos2(left,*y),vec2(width,row_h)), icons::CONTROLLER,
+            t!("Virtual controller target"), &value).activated && !busy {
+            let before = game_input::per_game_virtual_target_override(id);
+            if game_input::cycle_virtual_target_with_global(id,1) == before {
+                f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
+            }
+            ui.ctx().request_repaint();
+        }
+        *y += row_step;
+    }
     use device_emulation::FaceButtonLayout::{Nintendo, Xbox};
     let next_face = match policy.face_layout { None => Some(Xbox), Some(Xbox) => Some(Nintendo), Some(Nintendo) => None };
     let current_face = match policy.face_layout {

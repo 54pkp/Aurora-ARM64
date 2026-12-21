@@ -205,7 +205,13 @@ pub(in crate::bigpicture) fn execute_pulse(
         return false;
     };
     let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
-    fresh() && intent.visit.load(Ordering::Acquire) && command(&cmd.program, &args).is_some()
+    if !fresh() || !intent.visit.load(Ordering::Acquire) || command(&cmd.program, &args).is_none() || !fresh() { return false; }
+    let Some(raw) = command("pactl", &["list","sink-inputs"]) else { return false };
+    let observed = parse_pactl_list_sink_inputs(&raw);
+    let applied = requested.min(clamp_safe_volume_ceiling(ceiling));
+    intent.visit.load(Ordering::Acquire) && intent.binding.verified_stream(Publication {
+        backend: StreamBackend::PulseSinkInput, streams: &observed,
+    }).is_some_and(|stream| stream.volume_pct.abs_diff(applied) <= 1)
 }
 
 #[derive(Default)]
@@ -917,7 +923,7 @@ mod tests {
                     calls.push(format!("{command} {}", args.join(" ")));
                     if args == ["list", "sink-inputs"] {
                         live.set(live_after_read);
-                        read.clone()
+                        if calls.len() > 1 { read.as_ref().map(|s| s.replace("26%", "60%")) } else { read.clone() }
                     } else {
                         assert_eq!(command, "pactl");
                         assert_eq!(args, ["set-sink-input-volume", "41", "60%"]);
@@ -927,7 +933,7 @@ mod tests {
             );
             assert_eq!(good, expected_success);
             assert_eq!(calls[0], "pactl list sink-inputs");
-            assert_eq!(calls.len(), 1 + expected_writes, "{calls:?}");
+            assert_eq!(calls.len(), 1 + expected_writes + usize::from(expected_success), "{calls:?}");
         }
 
         // The queue was valid, but the drawer changed/closed while the worker

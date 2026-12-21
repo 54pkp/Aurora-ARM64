@@ -1,8 +1,8 @@
-//! Read-only Steam Family projection. No account requests, commands or disk cache.
+//! Account-scoped Steam Family receipt projection and refresh throttling. No disk cache.
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime};
 
-use client::family::{is_verified_member, viewer};
+use client::family::{status_matches_viewer, viewer};
 use client::{Event, State};
 use model::{AppId, Family, FamilyRole, FamilyStatus, SharedApp, SteamId};
 
@@ -11,6 +11,7 @@ use super::{Row};
 
 const MAX_AGE: Duration = Duration::from_secs(120);
 const MAX_TITLES: usize = 16;
+const MANUAL_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub(crate) struct FamilyReceiptStamp {
@@ -27,6 +28,7 @@ impl FamilyReceiptStamp {
 #[derive(Default)]
 pub(super) struct FamilyReadout {
     receipt: Option<Receipt>,
+    last_refresh: Option<(SteamId, Instant)>,
 }
 
 struct Receipt {
@@ -36,11 +38,13 @@ struct Receipt {
 }
 
 enum Snapshot {
-    NoFamily,
+    NoFamily { incoming: usize },
     Family {
         id: u64,
         name: String,
         roles: Vec<(bool, FamilyRole)>,
+        incoming: usize,
+        outgoing: Option<usize>,
         shared: Option<Catalog>,
     },
 }
@@ -60,6 +64,25 @@ fn remaining(received: FamilyReceiptStamp, now: FamilyReceiptStamp) -> Option<Du
 }
 
 impl FamilyReadout {
+    pub(super) fn manual_wait(&self, owner: SteamId, now: FamilyReceiptStamp) -> Option<Duration> {
+        let (who, at) = self.last_refresh?;
+        if who != owner { return None; }
+        MANUAL_RETRY.checked_sub(now.monotonic.saturating_duration_since(at)).filter(|d| !d.is_zero())
+    }
+
+    /// Dispatch a real LoadFamily only for the same online, non-demo account.
+    /// Passive redraws cannot flood a failed request; the user may retry sooner.
+    pub(super) fn begin_refresh(&mut self, state: &State, now: FamilyReceiptStamp, manual: bool) -> bool {
+        let Some(owner) = active_account(state) else { return false };
+        if !manual && self.current(state, now).is_some() { return false; }
+        let interval = if manual { MANUAL_RETRY } else { MAX_AGE };
+        if self.last_refresh.is_some_and(|(who, at)| who == owner && now.monotonic.saturating_duration_since(at) < interval) {
+            return false;
+        }
+        self.last_refresh = Some((owner, now.monotonic));
+        true
+    }
+
     // Only called by the app's ordered queue, which accepts Family events
     // from the existing per-connection LoginEvents sink before the app stamps
     // their enqueue time. A raw State.family value alone cannot authorize UI.
@@ -74,6 +97,7 @@ impl FamilyReadout {
                 | Event::FamilyAction(Ok(_)))
         {
             self.receipt = None;
+            self.last_refresh = None;
             return;
         }
         if let Event::Family { steam_id, result } = event
@@ -95,7 +119,20 @@ impl FamilyReadout {
             ctx.request_repaint_after(until_stale);
             return snapshot.rows();
         }
-        vec![info(t!("Family data"), t!("Not verified for this session"))]
+        if let Some((who, at)) = self.last_refresh
+            && Some(who) == active_account(state)
+            && let Some(left) = MAX_AGE.checked_sub(now.monotonic.saturating_duration_since(at))
+            && !left.is_zero() {
+            ctx.request_repaint_after(left);
+        }
+        let status = if active_account(state).is_none() {
+            t!("Connect to Steam to manage your family.")
+        } else if state.family.as_ref().is_some_and(Result::is_err) {
+            t!("Could not verify your Steam Family.")
+        } else {
+            t!("Not verified for this session")
+        };
+        vec![info(t!("Family data"), status)]
     }
 
     fn current(&mut self, state: &State, now: FamilyReceiptStamp) -> Option<(&Snapshot, Duration)> {
@@ -137,21 +174,12 @@ fn caption(text: &str) -> String {
 
 impl Snapshot {
     fn verified(me: SteamId, status: &FamilyStatus) -> Option<Self> {
-        if me == 0 || status.invites.iter().any(|i| i.family_id == 0 || i.inviter == me) {
+        if !status_matches_viewer(me, status) {
             return None;
         }
-        let Some(group) = &status.family else {
-            return (status.role == FamilyRole::Unknown).then_some(Self::NoFamily);
-        };
-        if group.id == 0 || !is_verified_member(group, status.role, me, me) {
-            return None;
-        }
-        let mut seen = BTreeSet::new();
-        if group.members.iter().any(|m| {
-            m.steam_id == 0 || m.role == FamilyRole::Unknown || !seen.insert(m.steam_id)
-        }) {
-            return None;
-        }
+        let incoming = status.invites.len();
+        let Some(group) = &status.family else { return Some(Self::NoFamily { incoming }); };
+        let seen: BTreeSet<_> = group.members.iter().map(|m| m.steam_id).collect();
         // The FamilyGroups roster here contains IDs/roles, not names. Do not
         // expose raw account IDs or pull names from another account's cache.
         let mut roles: Vec<_> = group.members.iter().map(|m| (m.steam_id == me, m.role)).collect();
@@ -160,26 +188,42 @@ impl Snapshot {
             id: group.id,
             name: caption(&group.name),
             roles,
+            incoming,
+            // Steam does not promise a child viewer the adult invitation list.
+            outgoing: (status.role == FamilyRole::Adult).then(|| {
+                let mut invitees = BTreeSet::new();
+                let valid = group.invites.iter().all(|(id, role)| *id != 0 && *role != FamilyRole::Unknown
+                    && !seen.contains(id) && invitees.insert(*id));
+                valid.then_some(invitees.len())
+            }).flatten(),
             shared: group.shared_available.then(|| Catalog::verified(group, &seen)),
         })
     }
 
     fn group_id(&self) -> Option<u64> {
         match self {
-            Self::NoFamily => None,
+            Self::NoFamily { .. } => None,
             Self::Family { id, .. } => Some(*id),
         }
     }
 
     fn rows(&self) -> Vec<Row> {
-        let Self::Family { name, roles, shared, .. } = self else {
-            return vec![info(t!("Steam Family"), t!("Not a member"))];
+        let (name, roles, shared, incoming, outgoing) = match self {
+            Self::Family { name, roles, shared, incoming, outgoing, .. } => (name, roles, shared, incoming, outgoing),
+            Self::NoFamily { incoming } => return vec![
+                info(t!("Steam Family"), t!("Not a member")),
+                info(t!("Incoming invitations"), incoming.to_string()),
+            ],
         };
         let mut rows = Vec::new();
         if !name.is_empty() {
             rows.push(info(t!("Steam Family"), name.as_str()));
         }
         rows.push(info(t!("Family members"), roles.len().to_string()));
+        rows.push(info(t!("Adult members"), roles.iter().filter(|(_, r)| *r == FamilyRole::Adult).count().to_string()));
+        rows.push(info(t!("Child members"), roles.iter().filter(|(_, r)| *r == FamilyRole::Child).count().to_string()));
+        rows.push(info(t!("Incoming invitations"), incoming.to_string()));
+        rows.push(info(t!("Outgoing invitations"), outgoing.map_or_else(|| t!("Unavailable").to_owned(), |n| n.to_string())));
         for (i, &(me, role)) in roles.iter().enumerate() {
             let label = if me {
                 t!("You").to_owned()
@@ -386,9 +430,41 @@ mod tests {
     }
 
     #[test]
+    fn w2b_family_refresh_is_online_owner_scoped_and_rate_limited() {
+        let now = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut p = FamilyReadout::default();
+        assert!(!p.begin_refresh(&state, now, true));
+        state.apply(&login(7));
+        state.apply(&Event::Link(Link::Online));
+        assert!(p.begin_refresh(&state, now, false));
+        assert_eq!(p.manual_wait(7, advance(now, Duration::from_secs(1))), Some(Duration::from_secs(4)));
+        assert!(p.manual_wait(8, now).is_none());
+        assert!(!p.begin_refresh(&state, advance(now, Duration::from_secs(1)), true));
+        assert!(p.begin_refresh(&state, advance(now, Duration::from_secs(5)), true));
+        state.apply(&login(8));
+        assert!(p.begin_refresh(&state, advance(now, Duration::from_secs(6)), false));
+    }
+
+    #[test]
+    fn w2b_roles_and_pending_counts_come_from_the_correct_collections() {
+        let mut s = fixture("Game", 7);
+        s.family.as_mut().unwrap().invites.push((19, FamilyRole::Child));
+        let rows = english(|| Snapshot::verified(7, &s).unwrap().rows());
+        for (label, value) in [("Adult members", "1"), ("Child members", "1"), ("Incoming invitations", "0"), ("Outgoing invitations", "1")] {
+            assert!(rows.contains(&(label.to_owned(), value.to_owned())));
+        }
+        let mut none = FamilyStatus::default();
+        none.invites.push(model::FamilyInvite { family_id: 32, inviter: 42, role: FamilyRole::Adult, ..Default::default() });
+        assert!(matches!(Snapshot::verified(7, &none), Some(Snapshot::NoFamily { incoming: 1 })));
+        none.invites.push(none.invites[0].clone());
+        assert!(Snapshot::verified(7, &none).is_none());
+    }
+
+    #[test]
     fn empty_incomplete_and_invalid_payloads_are_distinct() {
         let f = Snapshot::verified(7, &FamilyStatus::default()).unwrap();
-        assert!(matches!(f, Snapshot::NoFamily));
+        assert!(matches!(f, Snapshot::NoFamily { incoming: 0 }));
         assert!(english(|| f.rows()).iter().any(|(_, v)| v == "Not a member"));
         let mut status = fixture("Not visible", 7);
         status.family.as_mut().unwrap().shared_available = false;

@@ -477,6 +477,9 @@ pub async fn user_stats(conn: &Connection, app_id: AppId, steam_id: u64, languag
     let req = msg::GetUserStats { game_id: Some(app_id as u64), crc_stats: Some(0), schema_local_version: Some(-1), steam_id_for_user: Some(steam_id) };
     let reply = conn.request(EMSG_GET_USER_STATS, &req).await.map_err(|e| e.to_string())?;
     let r: msg::GetUserStatsResponse = reply.body().map_err(|e| e.to_string())?;
+    if r.game_id.is_some_and(|id| id != u64::from(app_id)) {
+        return Err("mismatched game in user stats response".into());
+    }
     let code = r.eresult.unwrap_or(2);
     if code != net::eresult::OK {
         return Err(net::eresult::describe(code, "user stats"));
@@ -532,6 +535,7 @@ pub fn parse_schema(schema: &vdf::Obj, app_id: AppId, language: &str) -> Stats {
                     min: num("min"),
                     max: num("max"),
                     increment_only: o.str("incrementonly") == Some("1"),
+                    avg_window: num("window").filter(|w| w.is_finite() && *w > 0.0),
                 });
             }
             4 | 5 => {
@@ -570,6 +574,22 @@ fn localized(v: &vdf::Value, language: &str) -> String {
 
 /// Save changed stats (achievement blocks included). Returns (EResult, new CRC).
 pub async fn store_stats(conn: &Connection, app_id: AppId, me: u64, stats: &[(u32, u32)], crc: u32, reset: bool) -> (i32, u32) {
+    let (result, crc, _) = store_checked(conn, app_id, me, stats, crc, reset).await;
+    (result, crc)
+}
+
+fn checked_store_result(app: AppId, previous: u32, r: msg::StoreUserStatsResponse) -> (i32, u32, Vec<(u32, u32)>) {
+    if r.game_id.is_some_and(|id| id != u64::from(app)) {
+        return (net::eresult::FAIL, previous, Vec::new());
+    }
+    let code = r.eresult.unwrap_or(net::eresult::FAIL);
+    let rejected = !r.stats_failed_validation.is_empty() || r.stats_out_of_date == Some(true);
+    let code = if code == net::eresult::OK && rejected { 8 /* InvalidParam */ } else { code };
+    let reverted = r.stats_failed_validation.iter().filter_map(|s| Some((s.stat_id?, s.stat_value?))).collect();
+    (code, r.crc_stats.unwrap_or(previous), reverted)
+}
+
+pub(super) async fn store_checked(conn: &Connection, app_id: AppId, me: u64, stats: &[(u32, u32)], crc: u32, reset: bool) -> (i32, u32, Vec<(u32, u32)>) {
     let req = msg::StoreUserStats2 {
         game_id: Some(app_id as u64),
         settor_steam_id: Some(me),
@@ -580,17 +600,18 @@ pub async fn store_stats(conn: &Connection, app_id: AppId, me: u64, stats: &[(u3
     };
     match conn.request(EMSG_STORE_USER_STATS2, &req).await {
         Ok(p) => match p.body::<msg::StoreUserStatsResponse>() {
-            Ok(r) => {
-                if !r.stats_failed_validation.is_empty() {
-                    tracing::warn!("app {app_id}: {} stat(s) failed validation", r.stats_failed_validation.len());
-                }
-                (r.eresult.unwrap_or(2), r.crc_stats.unwrap_or(crc))
-            }
-            Err(_) => (2, crc),
+            Ok(r) => checked_store_result(app_id, crc, r),
+            Err(_) => (net::eresult::FAIL, crc, Vec::new()),
         },
         Err(e) => {
             tracing::warn!("storing stats for {app_id}: {e}");
-            (3, crc)
+            // A server refusal or an ambiguous timeout isn't permission to replay a write.
+            let result = match e {
+                net::Error::EResult(code, _) if code != net::eresult::OK => code,
+                net::Error::Disconnected | net::Error::NoServers => 3,
+                _ => net::eresult::FAIL,
+            };
+            (result, crc, Vec::new())
         }
     }
 }
@@ -1291,7 +1312,7 @@ pub async fn lb_find(conn: &Connection, app_id: AppId, name: &str, create: bool,
         leaderboard_name: Some(name.to_string()),
     };
     match mms_request(conn, app_id, EMSG_LBS_FIND_OR_CREATE, &req).await.and_then(|p| p.body::<lbs::FindOrCreateResponse>()) {
-        Ok(r) if r.eresult.unwrap_or(2) == 1 && r.leaderboard_id.unwrap_or(0) != 0 => Reply::LbFound {
+        Ok(r) if r.eresult.unwrap_or(2) == 1 && r.leaderboard_id.unwrap_or(0) > 0 => Reply::LbFound {
             found: true,
             id: r.leaderboard_id(),
             count: r.leaderboard_entry_count(),
@@ -1299,10 +1320,9 @@ pub async fn lb_find(conn: &Connection, app_id: AppId, name: &str, create: bool,
             display: r.leaderboard_display_type(),
             name: r.leaderboard_name.unwrap_or_else(|| name.to_string()),
         },
-        other => {
-            tracing::info!("leaderboard {name}: {other:?}");
-            Reply::LbFound { found: false, id: 0, count: 0, sort: 0, display: 0, name: name.to_string() }
-        }
+        Ok(r) if r.eresult == Some(9) || (r.eresult == Some(net::eresult::OK) && r.leaderboard_id() == 0) =>
+            Reply::LbFound { found: false, id: 0, count: 0, sort: 0, display: 0, name: name.to_string() },
+        _ => Reply::Err { message: "leaderboard lookup unavailable".into() },
     }
 }
 
@@ -1354,12 +1374,18 @@ fn leaderboard_entries_reply(lb: i32, reply: net::Result<lbs::GetEntriesResponse
 }
 
 pub async fn lb_upload(conn: &Connection, app_id: AppId, lb: i32, method: i32, score: i32, details: &[i32]) -> Reply {
+    if app_id == 0 || lb <= 0 || !matches!(method, 1 | 2) || details.len() > 64 {
+        return Reply::LbUploaded { ok: false, changed: false, rank_new: 0, rank_prev: 0 };
+    }
     let req = lbs::SetScore { app_id: Some(app_id), leaderboard_id: Some(lb), score: Some(score), details: Some(details_bytes(details)), upload_score_method: Some(method) };
     match mms_request(conn, app_id, EMSG_LBS_SET_SCORE, &req).await.and_then(|p| p.body::<lbs::SetScoreResponse>()) {
-        Ok(r) => Reply::LbUploaded { ok: r.eresult.unwrap_or(2) == 1, changed: r.score_changed(), rank_new: r.global_rank_new(), rank_prev: r.global_rank_previous() },
+        Ok(r) if r.eresult == Some(net::eresult::OK) => Reply::LbUploaded {
+            ok: true, changed: r.score_changed(), rank_new: r.global_rank_new(), rank_prev: r.global_rank_previous(),
+        },
+        Ok(_) => Reply::LbUploaded { ok: false, changed: false, rank_new: 0, rank_prev: 0 },
         Err(e) => {
             tracing::info!("leaderboard {lb} upload: {e}");
-            Reply::LbUploaded { ok: false, changed: false, rank_new: 0, rank_prev: 0 }
+            Reply::Err { message: "leaderboard upload unavailable".into() }
         }
     }
 }
@@ -1592,6 +1618,63 @@ mod tests {
         let env = protocol::Envelope { token: "t".into(), pid: 1, req: Request::StoreStats { stats: vec![(4, 1)], crc: 9, reset: false } };
         let back: protocol::Envelope = serde_json::from_str(&serde_json::to_string(&env).unwrap()).unwrap();
         assert!(matches!(back.req, Request::StoreStats { crc: 9, .. }));
+    }
+
+    // Exercise the actual line framing and per-launch dispatch with synthetic CM
+    // replies. No socket, credentials, inventory writes or Steam services.
+    #[tokio::test]
+    async fn g13_game_write_replies_round_trip_over_in_memory_ipc() {
+        use protocol::{Envelope, InventoryOp, PropValue};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let tokens: Tokens = Arc::default();
+        let token = "g13-isolated-fixture";
+        tokens.lock().unwrap().insert(token.into(), Slot::new(730));
+        let operations = vec![
+            Request::StoreStats { stats: vec![(5, 8), (8, 3.5_f32.to_bits())], crc: 11, reset: false },
+            Request::LbUpload { lb: 13, method: 1, score: 27, details: vec![] },
+            Request::Inventory(InventoryOp::Drop { def: 5 }),
+            Request::Inventory(InventoryOp::Consume { item: 3, quantity: 1 }),
+            Request::Inventory(InventoryOp::Transfer { source: 3, quantity: 1, dest: u64::MAX }),
+            Request::Inventory(InventoryOp::Exchange { generate: 5, destroy: vec![(3, 1)] }),
+            Request::Inventory(InventoryOp::Modify(vec![(3, "label".into(), Some(PropValue::Str("fixture".into())))])),
+        ];
+        for requested in operations {
+            let expected_req = serde_json::to_value(&requested).unwrap();
+            let (mut client, server) = tokio::io::duplex(4096);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let job = tokio::spawn(serve_one(server, tokens.clone(), tx));
+            let mut wire = serde_json::to_vec(&Envelope { token: token.into(), pid: 17, req: requested }).unwrap();
+            wire.push(b'\n');
+            client.write_all(&wire).await.unwrap();
+            let call = rx.recv().await.unwrap();
+            assert_eq!((call.app_id, call.pid, call.token.as_str()), (730, 17, token));
+            assert_eq!(serde_json::to_value(&call.req).unwrap(), expected_req);
+            let reply = match call.req {
+                Request::StoreStats { .. } => Reply::Stored { eresult: 8, crc: 12, synced: false, reverted: vec![(5, 6)] },
+                Request::LbUpload { .. } => Reply::LbUploaded { ok: false, changed: false, rank_new: 0, rank_prev: 0 },
+                Request::Inventory(_) => Reply::Inventory { eresult: 8, items: vec![], ticket: vec![] },
+                _ => panic!("unexpected operation"),
+            };
+            let expected_reply = serde_json::to_value(&reply).unwrap();
+            call.reply.send(reply).unwrap();
+            let mut response = String::new();
+            BufReader::new(client).read_line(&mut response).await.unwrap();
+            let decoded: Reply = serde_json::from_str(&response).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), expected_reply);
+            job.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn store_validation_and_stale_schema_never_confirm_unlocks() {
+        for (app, stale, invalid, expected) in [(82, false, false, 1), (82, true, false, 8), (82, false, true, 8), (83, false, false, 2)] {
+            let reply = msg::StoreUserStatsResponse { game_id: Some(app), eresult: Some(1), crc_stats: Some(12),
+                stats_failed_validation: if invalid { vec![msg::StatValue { stat_id: Some(5), stat_value: Some(2) }] } else { vec![] },
+                stats_out_of_date: Some(stale) };
+            let (code, _, reverted) = checked_store_result(82, 11, reply);
+            assert_eq!(code, expected);
+            assert_eq!(reverted, if invalid { vec![(5, 2)] } else { vec![] });
+        }
     }
 
     #[test]

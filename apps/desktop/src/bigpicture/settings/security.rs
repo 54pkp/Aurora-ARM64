@@ -2,10 +2,39 @@
 use super::*;
 
 pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
-    let mut rows = bp.settings.family_readout.rows(ctx, &f.app.state, FamilyReceiptStamp::now());
-    if !bp.in_game() && !f.app.demo {
-        rows.insert(0, action_row("family-manage", icons::USERS, t!("Manage your Steam Family"),
-            act(|bp, f, _| bp.open(Page::Embedded("bp-family-management".into(), None), f.now))));
+    let now = FamilyReceiptStamp::now();
+    if f.app.demo || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings) {
+        return vec![Row::Info { label: t!("Family data").into(), value: t!("Unavailable").into() }];
+    }
+    if bp.in_game() {
+        return bp.settings.family_readout.rows(ctx, &f.app.state, now);
+    }
+    let account = client::family::viewer(&f.app.state).filter(|_| f.app.state.online());
+    if bp.settings.family_readout.begin_refresh(&f.app.state, now, false) {
+        f.app.client.send(Command::LoadFamily { language: i18n::language().steam_name().to_owned() });
+    }
+    let mut rows = bp.settings.family_readout.rows(ctx, &f.app.state, now);
+    // Neither navigation nor an explicit refresh is a management mutation.
+    rows.insert(0, action_row("family-manage", icons::USERS, t!("Manage your Steam Family"),
+        act(|bp, f, _| {
+            if !bp.in_game() && !f.app.demo && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings) {
+                bp.open(Page::Embedded("bp-family-management".into(), None), f.now);
+            }
+        })));
+    if let Some(owner) = account {
+        if let Some(wait) = bp.settings.family_readout.manual_wait(owner, now) {
+            ctx.request_repaint_after(wait);
+            rows.insert(1, Row::Info { label: t!("Refresh Steam Family").into(), value: t!("Refresh available shortly").into() });
+            return rows;
+        }
+        rows.insert(1, action_row("family-refresh", icons::REFRESH, t!("Refresh Steam Family"),
+            act(move |bp, f, _| {
+                if !bp.in_game() && !f.app.demo && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+                    && client::family::viewer(&f.app.state) == Some(owner)
+                    && bp.settings.family_readout.begin_refresh(&f.app.state, FamilyReceiptStamp::now(), true) {
+                    f.app.client.send(Command::LoadFamily { language: i18n::language().steam_name().to_owned() });
+                }
+            })));
     }
     rows
 }

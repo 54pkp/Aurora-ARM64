@@ -26,6 +26,202 @@ pub use review::{
     BackupEntry, BackupReceipt, ConflictChoice, RestoreOutcome, restore_from_backup,
 };
 
+/// Frontends can bind only to a live policy for one authenticated client/login.
+/// A clone contains no path, filename, save bytes, or authorization to transfer.
+#[derive(Clone)]
+pub struct CloudRuntimeView(pub(crate) std::sync::Weak<std::sync::Mutex<CloudRuntimeSummary>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudRunResult { Checked, Transferred, Conflicts, Failed, Changed }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackupInventory { #[default] Unchecked, Scanning, Verified(usize), Unavailable }
+
+#[derive(Clone, Debug, Default)]
+pub struct CloudRuntimeSummary {
+    pub owner: model::SteamId,
+    pub online: bool,
+    pub active: std::collections::BTreeSet<AppId>,
+    pub conflicts: std::collections::BTreeSet<AppId>,
+    // None is not zero: wait for the account-tagged queue confirmation.
+    pub pending: Option<std::collections::BTreeSet<AppId>>,
+    pub last: Option<(AppId, u64, CloudRunResult)>,
+    // A later no-op check is not the last successful transfer.
+    pub last_transfer: Option<(AppId, u64)>,
+    pub backups: BackupInventory,
+    pub backup_apps: std::collections::BTreeSet<AppId>,
+    pub(crate) awaiting_queue_owner: bool,
+}
+
+impl CloudRuntimeView {
+    pub fn snapshot(&self) -> Option<CloudRuntimeSummary> {
+        let cell = self.0.upgrade()?;
+        let summary = cell.lock().ok()?;
+        (summary.owner != 0).then(|| summary.clone())
+    }
+
+    pub fn same_login(&self, other: &Self) -> bool { self.0.ptr_eq(&other.0) }
+
+    /// Observe only events admitted by this client's login gate. File data and
+    /// errors stay in State; they are never copied into process-wide UI state.
+    pub(crate) fn observe(&self, before: &crate::State, event: &crate::Event) {
+        let Some(cell) = self.0.upgrade() else { return };
+        let Ok(mut s) = cell.lock() else { return };
+        use crate::{Event, Link};
+        if let Event::LoggedIn { steam_id, account } = event {
+            if *steam_id != 0 && s.owner == *steam_id && account != "demo" {
+                s.online = before.online();
+                s.active.clear();
+                s.conflicts.clear();
+                s.pending = None;
+                s.last = None;
+                s.last_transfer = None;
+                s.awaiting_queue_owner = false;
+            }
+            return
+        }
+        if before.steam_id != s.owner || s.owner == 0 ||
+            before.phase != crate::state::Phase::LoggedIn || before.account == "demo" { return }
+        match event {
+            Event::Link(link) => {
+                s.online = *link == Link::Online;
+                if !s.online { s.active.clear(); s.conflicts.clear(); }
+            }
+            Event::CloudPending(_) => { s.pending = None; s.awaiting_queue_owner = true; }
+            Event::CloudPendingOwned { owner, apps } if *owner == s.owner => {
+                // A successful engine read emits CloudPending first. A failed read
+                // emits only an empty ownership event; do not claim "zero pending".
+                s.pending = s.awaiting_queue_owner.then(|| apps.iter().copied()
+                    .filter(|id| *id != 0 && before.cloud_pending.contains(id)).collect());
+                s.awaiting_queue_owner = false;
+            }
+            Event::CloudSyncing { app_id } if before.online() && *app_id != 0 => {
+                s.online = true;
+                s.conflicts.remove(app_id);
+                s.active.insert(*app_id);
+            }
+            Event::CloudReport { report, .. } if before.online() && report.app_id != 0 => {
+                s.online = true;
+                s.active.remove(&report.app_id);
+                s.conflicts.remove(&report.app_id);
+                let result = if !report.errors.is_empty() { CloudRunResult::Failed }
+                    else if report.review_changed { CloudRunResult::Changed }
+                    else if !report.conflicts.is_empty() { CloudRunResult::Conflicts }
+                    else if report.downloaded != 0 || report.uploaded != 0 { CloudRunResult::Transferred }
+                    else { CloudRunResult::Checked };
+                if !report.conflicts.is_empty() { s.conflicts.insert(report.app_id); }
+                let finished = if report.finished == 0 { now() } else { report.finished };
+                if result == CloudRunResult::Transferred { s.last_transfer = Some((report.app_id, finished)); }
+                s.last = Some((report.app_id, finished, result));
+            }
+            _ => {}
+        }
+    }
+
+    /// Explicit background verification of Aurora's local rollback manifests;
+    /// never open live saves, official Steam settings or contact Steam.
+    pub fn refresh_backups(&self, done: impl FnOnce() + Send + 'static) {
+        let Some(cell) = self.0.upgrade() else { return };
+        let owner = {
+            let Ok(mut s) = cell.lock() else { return };
+            if s.owner == 0 || s.backups == BackupInventory::Scanning { return }
+            s.backups = BackupInventory::Scanning;
+            s.owner
+        };
+        let target = self.clone();
+        if std::thread::Builder::new().name("cloud-backup-inventory".into()).spawn(move || {
+            let result = verified_backups(owner, || target.0.strong_count() != 0);
+            if let Some(cell) = target.0.upgrade() && let Ok(mut s) = cell.lock()
+                && s.owner == owner {
+                s.backup_apps.clear();
+                s.backups = match result {
+                    Ok((count, ids)) => { s.backup_apps = ids; BackupInventory::Verified(count) }
+                    Err(_) => BackupInventory::Unavailable,
+                };
+            }
+            done();
+        }).is_err() && let Ok(mut s) = cell.lock() { s.backups = BackupInventory::Unavailable; }
+    }
+}
+
+#[cfg(test)]
+mod runtime_summary_tests {
+    use super::*;
+    use crate::{Event, Link, State};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn queue_needs_same_owner_and_paired_read_and_reports_preserve_real_outcome() {
+        let cell = Arc::new(Mutex::new(CloudRuntimeSummary { owner: 7, ..Default::default() }));
+        let view = CloudRuntimeView(Arc::downgrade(&cell));
+        let mut st = State::default();
+        st.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        st.apply(&Event::Link(Link::Online));
+        let pending = Event::CloudPending(vec![11, 0, 11]);
+        view.observe(&st, &pending);
+        st.apply(&pending);
+        view.observe(&st, &Event::CloudPendingOwned { owner: 8, apps: vec![11] });
+        assert!(view.snapshot().unwrap().pending.is_none());
+        view.observe(&st, &Event::CloudPendingOwned { owner: 7, apps: vec![0, 11, 12] });
+        assert_eq!(view.snapshot().unwrap().pending.unwrap(), [11].into_iter().collect());
+        // Failed read: an empty owner event without a preceding list.
+        view.observe(&st, &Event::CloudPendingOwned { owner: 7, apps: vec![] });
+        assert!(view.snapshot().unwrap().pending.is_none());
+        view.observe(&st, &Event::CloudSyncing { app_id: 11 });
+        assert!(view.snapshot().unwrap().active.contains(&11));
+        view.observe(&st, &Event::CloudReport { report: CloudReport {
+            app_id: 11, finished: 123, errors: vec![(String::new(), "failure".into())], ..Default::default()
+        }, held_launch: None });
+        let s = view.snapshot().unwrap();
+        assert_eq!(s.last, Some((11, 123, CloudRunResult::Failed)));
+        assert!(s.active.is_empty() && s.last_transfer.is_none());
+        for (finished, uploaded) in [(124, 1), (130, 0)] {
+            view.observe(&st, &Event::CloudReport { report: CloudReport {
+                app_id: 11, finished, uploaded, ..Default::default()
+            }, held_launch: None });
+        }
+        assert_eq!(view.snapshot().unwrap().last_transfer, Some((11, 124)));
+        assert_eq!(view.snapshot().unwrap().last, Some((11, 130, CloudRunResult::Checked)));
+        view.observe(&st, &Event::Link(Link::Offline));
+        st.apply(&Event::Link(Link::Offline));
+        view.observe(&st, &Event::CloudSyncing { app_id: 11 });
+        assert!(view.snapshot().unwrap().active.is_empty());
+        drop(cell);
+        assert!(view.snapshot().is_none());
+    }
+}
+
+fn verified_backups(owner: u64, active: impl Fn() -> bool) -> Result<(usize, std::collections::BTreeSet<AppId>), String> {
+    if owner == 0 { return Err("No active account".into()) }
+    let root = crate::store::local_data_dir().join("cloud-backups");
+    let meta = match std::fs::symlink_metadata(&root) {
+        Ok(meta) => meta, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Default::default())),
+        Err(e) => return Err(e.to_string()),
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() { return Err("Invalid backup root".into()) }
+    let mut count = 0;
+    let mut ids = std::collections::BTreeSet::new();
+    for app in std::fs::read_dir(&root).map_err(|e| e.to_string())? {
+        let app = app.map_err(|e| e.to_string())?;
+        let Ok(id) = app.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let meta = std::fs::symlink_metadata(app.path()).map_err(|e| e.to_string())?;
+        if id == 0 || !meta.is_dir() || is_symlink_or_reparse(&meta) { continue }
+        for entry in std::fs::read_dir(app.path()).map_err(|e| e.to_string())? {
+            if !active() { return Err("Login changed".into()) }
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry.file_name().to_string_lossy().starts_with("rollback-") { continue }
+            let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+            if !meta.is_dir() || is_symlink_or_reparse(&meta) { continue }
+            // Legacy unmanifested copies are not verifiable restore points.
+            match std::fs::symlink_metadata(entry.path().join(review::BACKUP_MANIFEST)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.to_string()), Ok(_) => {}
+            }
+            if BackupReceipt::load_scoped(&entry.path(), Some((owner, id)))?.is_some() { count += 1; ids.insert(id); }
+        }
+    }
+    Ok((count, ids))
+}
+
 /// What to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -908,23 +1104,25 @@ pub fn backups_dir(app_id: AppId) -> PathBuf {
 }
 
 /// Find the most recent verified atomic pre-overwrite rollback backup for `app_id`
-/// (scoped to `account` when `account != 0`).
+/// for the exact signed-in account; anonymous lookups never reveal backups.
 pub fn latest_backup(app_id: AppId, account: u64) -> Option<BackupReceipt> {
+    if app_id == 0 || account == 0 { return None }
     let base = backups_dir(app_id);
+    let top = std::fs::symlink_metadata(base.parent()?).ok()?;
+    if is_symlink_or_reparse(&top) || !top.is_dir() { return None }
+    let meta = std::fs::symlink_metadata(&base).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() { return None }
     let entries = std::fs::read_dir(&base).ok()?;
     let mut receipts: Vec<BackupReceipt> = entries
         .filter_map(|e| e.ok())
         .filter_map(|e| {
+            if !e.file_name().to_string_lossy().starts_with("rollback-") { return None }
             let path = e.path();
             let meta = std::fs::symlink_metadata(&path).ok()?;
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
                 return None;
             }
-            let receipt = BackupReceipt::load(&path).ok()?;
-            if account != 0 && receipt.account != account {
-                return None;
-            }
-            Some(receipt)
+            BackupReceipt::load_scoped(&path, Some((account, app_id))).ok().flatten()
         })
         .collect();
     receipts.sort_by(|a, b| {

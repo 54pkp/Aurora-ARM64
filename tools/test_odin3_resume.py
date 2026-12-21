@@ -516,6 +516,7 @@ async fn dynamic_keepalive_inhibitor_acquires_and_releases() {
     // 1. Dynamically acquire keep-alive block inhibitor ("idle:sleep", "Aurora", ..., "block").
     monitor.set_keepalive(KeepAliveRequest {
         active: true,
+        active_download: false,
         what: KeepAliveWhat::IdleAndSleep,
         reason: "Download or install active in Aurora".into(),
     });

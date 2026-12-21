@@ -201,6 +201,37 @@ fn album_file(root: &Path, app_id: model::AppId) -> Option<String> {
         .map(|url| url.to_string())
 }
 
+pub(super) type ArtRoot<'a> = (&'a Path, &'a Handle);
+
+/// Only explicitly named header art for this AppId. Never use another game's
+/// cover, a logo/icon or a directory/symlink masquerading as an image.
+fn game_header_file(root: &Path, app: model::AppId) -> Option<String> {
+    if app == 0 || !root.is_absolute() { return None; }
+    let root = root.canonicalize().ok()?;
+    let cache = root.join("appcache").join("librarycache").canonicalize().ok()?;
+    if !cache.starts_with(&root) { return None; }
+    let dir = cache.join(app.to_string());
+    let safe_dir = dir.symlink_metadata().is_ok_and(|m| m.file_type().is_dir())
+        && dir.canonicalize().is_ok_and(|path| path.starts_with(&cache));
+    for ext in ["jpg", "jpeg", "png", "webp"] {
+        let flat = cache.join(format!("{app}_header.{ext}"));
+        let nested = safe_dir.then(|| dir.join(format!("header.{ext}")));
+        for path in nested.into_iter().chain(std::iter::once(flat)) {
+            if !path.symlink_metadata().is_ok_and(|m| m.file_type().is_file() && m.len() <= 8*1024*1024) { continue; }
+            let Ok((w,h)) = image::image_dimensions(&path) else { continue };
+            if h > 0 && w >= h && w <= 8192 && h <= 4096 {
+                if let Ok(url) = reqwest::Url::from_file_path(&path) { return Some(url.to_string()); }
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn game_header(ui: &Ui, art: ArtRoot<'_>, id: model::AppId, rect: Rect) -> Option<String> {
+    if !rect.intersect(ui.clip_rect()).is_positive() { return None; }
+    resolve_local_art(ui, art, id, false)
+}
+
 pub(super) fn album_cover(
     ui: &Ui,
     scene: Reference<'_>,
@@ -213,8 +244,13 @@ pub(super) fn album_cover(
     {
         return None;
     }
+    resolve_local_art(ui, (scene.steam_root, scene.runtime), id, true)
+}
+
+fn resolve_local_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, album: bool) -> Option<String> {
+    if !root.is_absolute() || id == 0 { return None; }
     type Entry = (Instant, Option<String>);
-    let key = Id::new(("w196-gap15-album", scene.steam_root, id));
+    let key = Id::new(("aurora-library-local-art", root, id, album));
     if let Some((_, url)) = ui
         .data(|d| d.get_temp::<Entry>(key))
         .filter(|(when, _)| when.elapsed() < Duration::from_secs(180))
@@ -229,10 +265,10 @@ pub(super) fn album_cover(
     });
     let permit = throttle.try_acquire_owned().ok()?;
     ui.data_mut(|d| d.insert_temp(key, (Instant::now(), None::<String>)));
-    let root = scene.steam_root.to_owned();
+    let root = root.to_owned();
     let ctx = ui.ctx().clone();
-    scene.runtime.spawn_blocking(move || {
-        let url = album_file(&root, id);
+    runtime.spawn_blocking(move || {
+        let url = if album { album_file(&root, id) } else { game_header_file(&root, id) };
         ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), url)));
         drop(permit);
         ctx.request_repaint();
@@ -260,6 +296,19 @@ mod tests {
         }
     }
     use super::*;
+    #[test]
+    fn local_header_is_app_scoped_and_supports_both_cache_layouts() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("appcache/librarycache");
+        std::fs::create_dir_all(cache.join("42")).unwrap();
+        let image = image::RgbImage::new(460, 215);
+        image.save(cache.join("42/header.png")).unwrap();
+        assert!(game_header_file(temp.path(),42).unwrap().ends_with("/42/header.png"));
+        assert!(game_header_file(temp.path(),43).is_none());
+        image.save(cache.join("43_header.png")).unwrap();
+        assert!(game_header_file(temp.path(),43).unwrap().ends_with("/43_header.png"));
+        assert!(game_header_file(temp.path(),0).is_none());
+    }
     #[test]
     fn w196_gap15_album_lookup_is_app_scoped_square_and_unambiguous() {
         let tmp = tempfile::tempdir().unwrap();

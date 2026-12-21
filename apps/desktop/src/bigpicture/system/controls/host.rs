@@ -793,7 +793,12 @@ impl<E: Executor> Host<E> {
             return false;
         };
         let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
-        self.exec.command(&cmd.program, &args).is_some()
+        let Some(raw) = self.exec.command("pactl", &["list","cards"]) else { return false };
+        if !parse_pactl_list_cards_bluetooth(&raw).iter().any(|c| c.card_name == card_name
+            && c.profiles.iter().any(|p| p.name == profile_name && p.available)) { return false; }
+        self.exec.command(&cmd.program, &args).is_some() && self.exec.command("pactl", &["list","cards"])
+            .is_some_and(|raw| parse_pactl_list_cards_bluetooth(&raw).iter()
+                .any(|c| c.card_name == card_name && c.active_profile == profile_name))
     }
 
     fn read_wifi_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
@@ -924,14 +929,8 @@ impl<E: Executor> Host<E> {
             return false;
         };
         let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
-        if self.exec.command(&cmd.program, &args).is_some() {
-            return true;
-        }
-        if stream_id.bytes().all(|b| b.is_ascii_digit()) {
-            let flag = if muted { "1" } else { "0" };
-            return self.exec.command("wpctl", &["set-mute", stream_id, flag]).is_some();
-        }
-        false
+        // Pulse stream ids must never be retried as PipeWire graph ids.
+        self.exec.command(&cmd.program, &args).is_some()
     }
 
     fn write_mic_mute(&mut self, source_id: &str, muted: bool) -> bool {
@@ -947,16 +946,19 @@ impl<E: Executor> Host<E> {
     }
 
     fn write_default_source(&mut self, source_id: &str) -> bool {
-        if let Ok(cmd) = set_default_source(source_id) {
-            let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
-            if self.exec.command(&cmd.program, &args).is_some() {
-                return true;
-            }
+        let Ok(cmd) = set_default_source(source_id) else { return false };
+        if source_id.bytes().all(|b| b.is_ascii_digit()) {
+            let Some(raw) = self.exec.command("wpctl", &["status"]) else { return false };
+            let snap = parse_wpctl_status(&raw);
+            let Some(node) = snap.sources.iter().find(|n| n.id == source_id) else { return false };
+            return snap.matches_route(true, source_id, &node.friendly_name, false)
+                && self.exec.command("wpctl", &["set-default", source_id]).is_some()
+                && self.exec.command("wpctl", &["status"]).is_some_and(|raw|
+                    parse_wpctl_status(&raw).matches_route(true, source_id, &node.friendly_name, true));
         }
-        if !source_id.is_empty() && source_id.bytes().all(|b| b.is_ascii_digit()) {
-            return self.exec.command("wpctl", &["set-default", source_id]).is_some();
-        }
-        false
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        self.exec.command(&cmd.program, &args).is_some() && self.exec.command("pactl", &["get-default-source"])
+            .is_some_and(|name| name.trim() == source_id)
     }
 
     fn write_radio(&mut self, request: RadioRequest) -> bool {

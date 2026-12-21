@@ -19,14 +19,15 @@ pub(crate) struct NewsBands {
 impl NewsBands {
     pub(crate) fn fit(width: f32, unit: f32) -> Option<Self> {
         if !width.is_finite() || !unit.is_finite() || unit <= 0.0
-            || (width / unit - 1920.0).abs() > 2.0 {
+            || width <= 0.0 {
             return None;
         }
-        let side = 54.0 * unit;
+        let side = (54.0 * unit).min(width * 0.08);
+        let story_w = (570.0 * unit).min(width - 2.0*side);
         Some(Self {
             side, width: width - 2.0 * side, tab_h: 90.0 * unit, tab_gap: 25.0 * unit,
-            banner_h: 410.0 * unit, story_gap: 22.0 * unit, story_w: 570.0 * unit,
-            art_h: 320.0 * unit, meta_h: 58.0 * unit, date_h: 38.0 * unit, row_gap: 45.0 * unit,
+            banner_h: 410.0 * unit, story_gap: 22.0 * unit, story_w,
+            art_h: story_w * (320.0 / 570.0), meta_h: 58.0 * unit, date_h: 38.0 * unit, row_gap: 45.0 * unit,
         })
     }
 }
@@ -36,13 +37,12 @@ pub(crate) fn anchor(tab_top: f32, flow_top: f32, unit: f32) -> f32 {
     (tab_top - flow_top - 10.0 * unit).max(0.0)
 }
 
-/// In 16-01 only the first, selected installed game on the first recent page gets the
-/// subdued external border. Neither the date strip nor the other cards are restyled.
+/// Optional heading accent on entry to the installed/recent shelf. Cover focus is independent.
 pub(crate) fn installed_entry(unit: Option<f32>, screen_h: f32, shown_scroll: f32,
     installed_recent: bool, first_focused: bool, ordinary_text: bool) -> Option<f32> {
     unit.filter(|&u| installed_recent && first_focused && ordinary_text && u.is_finite()
         && u > 0.0 && shown_scroll.is_finite() && shown_scroll.abs() <= u
-        && (screen_h / u - 1080.0).abs() <= 24.0)
+        && screen_h.is_finite() && screen_h > 0.0)
 }
 
 #[cfg(test)]
@@ -63,14 +63,15 @@ mod tests {
             // Shifting the scrolling page must not change its absolute reveal target.
             assert_eq!(anchor(929.0*u-37.0, 76.0*u-37.0, u), 843.0*u);
         }
-        assert!(NewsBands::fit(900.0, 1.0).is_none());
+        assert!(NewsBands::fit(900.0, 1.0).is_some_and(|g| g.story_w <= g.width));
         assert!(NewsBands::fit(f32::NAN, 1.0).is_none());
     }
     #[test]
-    fn w196_gap16_installed_entry_rejects_nonreference_or_other_focus() {
+    fn installed_entry_accepts_responsive_height_and_rejects_invalid_or_other_focus() {
         assert_eq!(installed_entry(Some(0.5), 540.0, 0.0, true, true, true), Some(0.5));
+        assert_eq!(installed_entry(Some(1.0), 800.0, 0.0, true, true, true), Some(1.0));
         for (u,h,y,recent,first,text) in [
-            (None,1080.0,0.0,true,true,true),(Some(1.0),800.0,0.0,true,true,true),
+            (None,1080.0,0.0,true,true,true),(Some(1.0),f32::NAN,0.0,true,true,true),
             (Some(1.0),1080.0,12.0,true,true,true),(Some(1.0),1080.0,0.0,false,true,true),
             (Some(1.0),1080.0,0.0,true,false,true),(Some(1.0),1080.0,0.0,true,true,false),
         ] { assert_eq!(installed_entry(u,h,y,recent,first,text),None); }

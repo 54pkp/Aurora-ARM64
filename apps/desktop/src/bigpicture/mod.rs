@@ -2009,7 +2009,7 @@ impl BigPicture {
     // competing persistent copy of the display page's machine. Nothing changes on a stable probe.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn poll_dock_background(&mut self, rt: &tokio::runtime::Runtime, ctx: &egui::Context) {
-        use system::dock_profile::{DockStateMachine, apply_dock_plan_linux, probe_external_displays_linux};
+        use system::dock_profile::refresh_dock_linux;
         use std::time::{Duration, Instant};
         const INTERVAL: Duration = Duration::from_secs(5);
         if let Some(rx) = &self.dock_worker {
@@ -2029,14 +2029,7 @@ impl BigPicture {
         self.dock_worker = Some(rx);
         let wake = ctx.clone();
         rt.spawn_blocking(move || {
-            let probes = probe_external_displays_linux();
-            let mut dock = DockStateMachine::load_from_disk();
-            if let Some(plan) = dock.reconcile_hotplug(&probes) {
-                if let Err(err) = dock.save_to_disk() {
-                    tracing::warn!("dock transition could not be persisted: {err}");
-                }
-                apply_dock_plan_linux(&plan);
-            }
+            let _ = refresh_dock_linux();
             let _ = tx.send(());
             wake.request_repaint_of(egui::ViewportId::ROOT);
         });
@@ -2160,8 +2153,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     bp.guard_launcher(ctx, visible, &app.state);
     let playing = bp.playback != Playback::Idle;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if signed_in && !app.demo && !app.exiting && (bp.active || playing)
-        && !(visible && focused && !playing && matches!(bp.page(), Page::Settings)) {
+    if signed_in && !app.demo && !app.exiting && (bp.active || playing) {
         bp.poll_dock_background(&app._rt, ctx);
     }
     if !app.demo && (!focused || playing || !signed_in) {

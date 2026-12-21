@@ -76,7 +76,7 @@ pub(crate) fn draw_navigation(
         N::OpenControllerSettings => (
             "reorder-controllers",
             icons::CONTROLLER,
-            t!("Reorder controllers"),
+            t!("Controller settings"),
         ),
         N::OpenGeneralSettings => ("settings", icons::GEAR, t!("Settings")),
     };

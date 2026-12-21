@@ -25,7 +25,7 @@ const SELECTABLE_DEVICE_PRESETS: [DeviceEmulationPreset; 4] = [
     DeviceEmulationPreset::GenericLinuxHandheld,
 ];
 
-fn device_preset_label(preset: DeviceEmulationPreset) -> &'static str {
+pub(super) fn device_preset_label(preset: DeviceEmulationPreset) -> &'static str {
     match preset {
         DeviceEmulationPreset::NativeOdin3 => t!("Native Odin 3"),
         DeviceEmulationPreset::SteamDeckOled => t!("Steam Deck OLED"),
@@ -591,7 +591,10 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         if picker.draft.is_none() && row(bp, ui, f, y, visit.with("refresh"), icons::REFRESH, t!("Refresh"), "") {
             refresh = true;
         }
-        if picker.draft.is_none() && !refresh {
+        if picker.draft.is_none() && !refresh && has_app && !pending && !f.app.exiting
+            && f.app.state.playing != Some(id) {
+            // Other game-scoped entry points publish to this same hydrated policy store.
+            picker.emulation = device_emulation::effective_policy(id).preset;
             *y += 12.0 * f.s;
             heading(ui, f, y, t!("Device emulation preset"));
             note(
@@ -628,6 +631,18 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                     ui.ctx().request_repaint();
                 }
             }
+        }
+    }
+    if !editing && !refresh && has_app && !pending && !f.app.exiting
+        && f.app.state.playing != Some(id) && picker.draft.is_none() {
+        use crate::bigpicture::settings::game_input;
+        if row(bp, ui, f, y, visit.with("virtual-controller"), icons::CONTROLLER,
+            t!("Virtual controller target"), &game_input::virtual_target_row_value(id)) {
+            let before = game_input::per_game_virtual_target_override(id);
+            if game_input::cycle_virtual_target_with_global(id, 1) == before {
+                note(ui, f, y, t!("Could not save controller settings."));
+            }
+            ui.ctx().request_repaint();
         }
     }
     if refresh {

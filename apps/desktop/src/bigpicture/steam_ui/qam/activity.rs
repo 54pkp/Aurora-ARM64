@@ -386,7 +386,8 @@ pub(crate) fn draw_notifications(
         place,
         gap12: None,
     };
-    let unread = t!("{n} unread", n = model.unread);
+    let unread = if model.service_available { t!("{n} unread", n = model.unread) }
+        else { t!("Notifications").to_owned() };
     let mut summaries = [
         ("friends", model.pending_friends, t!("{n} friend requests", n = model.pending_friends), K::FriendRequests),
         ("gifts", model.pending_gifts, t!("{n} gifts waiting for you", n = model.pending_gifts), K::Gifts),
@@ -530,7 +531,8 @@ pub(crate) fn draw_friends(
         .page_button_sized("friends-page", t!("Friends"), 36.0)
         .then_some(ActivityAction::OpenFriendsPage);
     if model.friends.is_empty() {
-        rows.note(t!("No friends online"));
+        // An empty projection may also mean presence has not been received.
+        rows.note(t!("No friends to show"));
     }
     for friend in &model.friends {
         let hit = rows.preview(

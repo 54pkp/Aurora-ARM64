@@ -40,9 +40,10 @@ pub(crate) fn draw(ui: &Ui, rect: Rect, clip: Rect, scale: f32, model: &Performa
     );
 
     let size = SpTypography::ACTIVITY_META * s;
-    let value = &model.thermal_status;
+    let value = model.thermal_status.trim();
+    let value = if value.is_empty() { t!("Unavailable") } else { value };
     let fg = SpPalette::HIGH_EMPHASIS;
-    let combined = p.layout_no_wrap(value.clone(), w::font(size), fg);
+    let combined = p.layout_no_wrap(value.to_owned(), w::font(size), fg);
     let value_top = rect.top() + 27.0 * s;
     if combined.size().x <= width {
         p.galley(pos2(x, value_top), combined, fg);

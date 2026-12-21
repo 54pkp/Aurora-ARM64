@@ -151,7 +151,9 @@ impl Host {
             closed: false,
             size: None,
             exact_size: None,
-            placement_output: None,
+            watch_outputs: false,
+            placement_outputs: Vec::new(),
+            output_epoch: 0,
             clock_id: None,
             seat: Default::default(),
             text: None,
@@ -237,7 +239,9 @@ struct State {
     closed: bool,
     size: Option<[u32; 2]>,
     exact_size: Option<[u32; 2]>,
-    placement_output: Option<PlacementOutput>,
+    watch_outputs: bool,
+    placement_outputs: Vec<PlacementOutput>,
+    output_epoch: u64,
     clock_id: Option<u32>,
     seat: seat::Input,
     text: Option<text::Session>,
@@ -263,11 +267,23 @@ struct PlacementOutput {
 }
 
 impl PlacementOutput {
-    fn verified_name(&self) -> Option<&str> {
-        if self.entered && self.done && self.unambiguous && self.scale == Some(1) {
-            self.name.as_deref().filter(|name| !name.is_empty())
-        } else {
-            None
+    fn new(global: u32, output: wl_output::WlOutput) -> Self {
+        Self { global, output, name: None, scale: None, entered: false, done: false, unambiguous: true }
+    }
+}
+
+impl State {
+    fn entered_output_name(&self) -> Option<&str> {
+        let mut entered = self.placement_outputs.iter().filter(|o| o.entered);
+        let o = entered.next()?;
+        (entered.next().is_none() && o.unambiguous && o.done && o.scale.is_some_and(|s| s > 0))
+            .then(|| o.name.as_deref()).flatten().filter(|name| !name.is_empty())
+    }
+
+    fn bind_placement_output(&mut self, registry: &wl_registry::WlRegistry,
+        global: u32, version: u32, q: &QueueHandle<Self>) {
+        if self.watch_outputs && version >= 4 && !self.placement_outputs.iter().any(|o| o.global == global) {
+            self.placement_outputs.push(PlacementOutput::new(global, registry.bind(global, 4, q, ())));
         }
     }
 }
@@ -275,22 +291,23 @@ impl PlacementOutput {
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(
         state: &mut Self,
-        _: &wl_registry::WlRegistry,
+        registry: &wl_registry::WlRegistry,
         event: wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        q: &QueueHandle<Self>,
     ) {
-        if let Some(active) = &state.placement_output {
-            let changed = match event {
-                wl_registry::Event::Global { name, interface, .. } => interface == "wl_output" && name != active.global,
-                wl_registry::Event::GlobalRemove { name } => name == active.global,
-                _ => false,
-            };
-            if changed {
-                // This keyboard was allowed precise placement only on a single output.
-                state.placement_output = None;
+        match event {
+            wl_registry::Event::Global { name, interface, version, .. } if interface == "wl_output" => {
+                state.bind_placement_output(registry, name, version, q);
             }
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some(idx) = state.placement_outputs.iter().position(|o| o.global == name) {
+                    state.placement_outputs.remove(idx).output.release();
+                    state.output_epoch = state.output_epoch.wrapping_add(1);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -307,9 +324,10 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let Some(info) = state.placement_output.as_mut().filter(|p| p.output.id() == output.id()) else {
+        let Some(info) = state.placement_outputs.iter_mut().find(|p| p.output.id() == output.id()) else {
             return;
         };
+        state.output_epoch = state.output_epoch.wrapping_add(1);
         match event {
             wl_output::Event::Name { name } => {
                 info.unambiguous &= info.name.as_deref().is_none_or(|old| old == name.as_str());
@@ -335,11 +353,14 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let Some(info) = &mut state.placement_output else { return };
-        match event {
-            wl_surface::Event::Enter { output } => info.entered = output.id() == info.output.id(),
-            wl_surface::Event::Leave { output } if output.id() == info.output.id() => info.entered = false,
-            _ => {}
+        let (output, entered) = match event {
+            wl_surface::Event::Enter { output } => (output, true),
+            wl_surface::Event::Leave { output } => (output, false),
+            _ => return,
+        };
+        if let Some(info) = state.placement_outputs.iter_mut().find(|p| p.output.id() == output.id()) {
+            info.entered = entered;
+            state.output_epoch = state.output_epoch.wrapping_add(1);
         }
     }
 }
@@ -437,7 +458,11 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, &'static str> fo
     }
 }
 
-// Only a live Steamworks floating keyboard with a verifiable native target
+fn layout_field_available(status: text::Status, xwayland: bool) -> bool {
+    status == text::Status::Active || (xwayland && matches!(status, text::Status::Waiting | text::Status::Unsupported))
+}
+
+// Only a live Steamworks floating keyboard with a verifiable game target
 // refreshes geometry. The guard uses read-only IPC on the same compositor.
 struct FloatingRefresh {
     request: TextRequestKey,
@@ -505,18 +530,14 @@ fn worker(
     let q = queue.handle();
     let floating = keyboard.as_ref().and_then(|request| request.floating.as_ref())
         .filter(|req| target.as_ref().is_some_and(|t| t.can_locate_floating(req.pid)));
-    if floating.is_some()
-        && let Some(global) = globals.contents().with_list(|list| {
-            let mut outputs = list.iter().filter(|g| g.interface == "wl_output");
-            let only = outputs.next()?;
-            (only.version >= 4 && outputs.next().is_none()).then_some(only.name)
-        })
-    {
-        // Observe the layer's actual entered output without selecting or moving it.
-        let output = globals.registry().bind(global, 4, &q, ());
-        state.placement_output = Some(PlacementOutput {
-            global, output, name: None, scale: None, entered: false, done: false, unambiguous: true,
-        });
+    state.watch_outputs = floating.is_some();
+    if state.watch_outputs {
+        // Observe output enter/leave and later hotplug without changing surface placement.
+        let outputs = globals.contents().with_list(|list| list.iter().filter(|g| g.interface == "wl_output")
+            .map(|g| (g.name, g.version)).collect::<Vec<_>>());
+        for (global, version) in outputs {
+            state.bind_placement_output(&globals.registry(), global, version, &q);
+        }
     }
     let compositor: wl_compositor::WlCompositor = globals.bind(&q, 1..=5, ())?;
     let shell: ZwlrLayerShellV1 = globals.bind(&q, 1..=4, ())?;
@@ -533,6 +554,11 @@ fn worker(
         state.size = None;
         state.exact_size = None;
         let mut placement = floating.cloned().map(FloatingRefresh::new);
+        let mut placement_epoch = state.output_epoch;
+        for output in &mut state.placement_outputs { output.entered = false; }
+        // This controls geometry polling only. Commits retain their independent
+        // peer/field/focus verification and protected-input checks.
+        let xwayland = target.as_ref().is_some_and(Guard::floating_is_xwayland);
         state.seat = Default::default();
         let seat = if policy.bind_seat { seat::bind(&globals, &q) } else { None };
         if target.is_some() {
@@ -573,10 +599,13 @@ fn worker(
                 break 'active Ok(());
             }
             if let Some(refresh) = &mut placement {
-                let output = state.placement_output.as_ref().and_then(PlacementOutput::verified_name);
-                let configured = state.exact_size.filter(|_| {
-                    output.is_some() && state.text.as_ref().is_some_and(|s| s.status() == text::Status::Active)
-                });
+                if placement_epoch != state.output_epoch {
+                    placement_epoch = state.output_epoch;
+                    refresh.refresh_at = Instant::now();
+                }
+                let output = state.entered_output_name();
+                let configured = state.exact_size.filter(|_| output.is_some()
+                    && state.text.as_ref().is_some_and(|s| layout_field_available(s.status(), xwayland)));
                 let pid = refresh.request.pid;
                 if let Some(message) = refresh.update(configured, || target.as_ref()?.floating_placement(pid, output?)) {
                     state.send(message);
@@ -723,8 +752,9 @@ fn worker(
                     // Do not submit a frame still using geometry already revoked by
                     // a resize, a lost native field, or a changed Sway target.
                     let floating_configured = state.exact_size == Some(size)
-                        && state.placement_output.as_ref().and_then(PlacementOutput::verified_name).is_some()
-                        && state.text.as_ref().is_some_and(|s| s.status() == text::Status::Active);
+                        && placement_epoch == state.output_epoch
+                        && state.entered_output_name().is_some()
+                        && state.text.as_ref().is_some_and(|s| layout_field_available(s.status(), xwayland));
                     let stale_placement = frame.floating_placement.is_some()
                         && (!floating_configured
                             || frame.floating_placement != placement.as_ref().and_then(|p| p.current));
@@ -1048,12 +1078,25 @@ mod tests {
     }
 
     #[test]
+    fn w2c_xwayland_geometry_is_paint_only_and_never_available_to_protected_fields() {
+        use super::{layout_field_available, text::Status};
+        assert!(layout_field_available(Status::Active, false));
+        assert!(layout_field_available(Status::Waiting, true));
+        assert!(layout_field_available(Status::Unsupported, true));
+        assert!(!layout_field_available(Status::Waiting, false));
+        for blocked in [Status::Protected, Status::Lost, Status::Busy] {
+            assert!(!layout_field_available(blocked, false) && !layout_field_available(blocked, true));
+        }
+    }
+
+    #[test]
     fn g11_03_layer_retires_unmatched_or_stale_floating_geometry() {
         let request = TextRequestKey { app_id: 1, token: "sample".into(), pid: 42, request_id: 7 };
         let known = FloatingPlacement {
             output_size_px: [1920, 1080],
             window_origin_px: [240, 570],
             window_size_px: [1440, 480],
+            max_game_pixel_scale: 1,
         };
         let mut refresh = FloatingRefresh::new(request.clone());
         assert!(refresh.update(Some([1920, 1079]), || Some(known)).is_none());

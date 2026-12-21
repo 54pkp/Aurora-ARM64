@@ -94,16 +94,17 @@ const HTTP_REQUEST_COMPLETED: i32 = 2101;
 fn find(name: String, create: bool, sort: i32, display: i32) -> u64 {
     let call = lock().new_call();
     std::thread::spawn(move || {
-        let found = match crate::ipc::request(Request::LbFind { name, create, sort, display }) {
-            Some(Reply::LbFound { found: true, id, count, sort, display, name }) => {
+        let (found, failed) = match crate::ipc::request(Request::LbFind { name, create, sort, display }) {
+            Some(Reply::LbFound { found: true, id, count, sort, display, name }) if id > 0 => {
                 x().boards.insert(id as u64, (name, count, sort, display));
-                Some(id as u64)
+                (Some(id as u64), false)
             }
-            _ => None,
+            Some(Reply::LbFound { found: false, .. }) => (None, false),
+            _ => (None, true),
         };
         let mut b = Bytes::new(16);
         b.u64(0, found.unwrap_or(0)).u8(8, found.is_some() as u8);
-        lock().complete(call, LEADERBOARD_FIND_RESULT, b.0, false);
+        lock().complete(call, LEADERBOARD_FIND_RESULT, b.0, failed);
     });
     call
 }
@@ -175,7 +176,8 @@ extern "C" fn lb_download_users(_t: This, lb: u64, users: *const u64, n: i32) ->
 }
 /// LeaderboardEntry_t: user, global rank, score, detail count, UGC handle.
 extern "C" fn lb_entry(_t: This, set: u64, index: i32, out: *mut u8, details: *mut i32, max: i32) -> bool {
-    let Some(e) = x().entry_sets.get(&set).and_then(|s| s.get(index.max(0) as usize).cloned()) else { return false };
+    let Ok(index) = usize::try_from(index) else { return false };
+    let Some(e) = x().entry_sets.get(&set).and_then(|s| s.get(index).cloned()) else { return false };
     if !out.is_null() {
         let mut b = Bytes::new(32);
         b.u64(0, e.steam_id).i32(8, e.rank).i32(12, e.score).i32(16, e.details.len() as i32).u64(24, e.ugc);
@@ -189,18 +191,27 @@ extern "C" fn lb_entry(_t: This, set: u64, index: i32, out: *mut u8, details: *m
     true
 }
 extern "C" fn lb_upload(_t: This, lb: u64, method: i32, score: i32, details: *const i32, n: i32) -> u64 {
-    let details: Vec<i32> = slice(details.cast(), n.clamp(0, 64) as usize * 4).chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+    if i32::try_from(lb).ok().filter(|id| *id > 0).is_none() || !x().boards.contains_key(&lb)
+        || !matches!(method, 1 | 2) || !(0..=64).contains(&n) || (n > 0 && details.is_null()) { return 0; }
+    let details: Vec<i32> = slice(details.cast(), n as usize * 4).chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
     let call = lock().new_call();
     std::thread::spawn(move || {
-        let (ok, changed, new, prev) = match crate::ipc::request(Request::LbUpload { lb: lb as i32, method, score, details }) {
-            Some(Reply::LbUploaded { ok, changed, rank_new, rank_prev }) => (ok, changed, rank_new, rank_prev),
-            _ => (false, false, 0, 0),
-        };
-        let mut b = Bytes::new(32);
-        b.u8(0, ok as u8).u64(8, lb).i32(16, score).u8(20, changed as u8).i32(24, new).i32(28, prev);
-        lock().complete(call, LEADERBOARD_SCORE_UPLOADED, b.0, false);
+        let reply = crate::ipc::request(Request::LbUpload { lb: lb as i32, method, score, details });
+        let (body, failed) = upload_result(lb, score, reply);
+        lock().complete(call, LEADERBOARD_SCORE_UPLOADED, body, failed);
     });
     call
+}
+
+fn upload_result(lb: u64, score: i32, reply: Option<Reply>) -> (Vec<u8>, bool) {
+    let (ok, changed, new, prev, failed) = match reply {
+        Some(Reply::LbUploaded { ok: true, changed, rank_new, rank_prev }) => (true, changed, rank_new, rank_prev, false),
+        Some(Reply::LbUploaded { ok: false, .. }) => (false, false, 0, 0, false),
+        _ => (false, false, 0, 0, true),
+    };
+    let mut b = Bytes::new(32);
+    b.u8(0, ok as u8).u64(8, lb).i32(16, score).u8(20, changed as u8).i32(24, new).i32(28, prev);
+    (b.0, failed)
 }
 
 // ------------------------------------------- achievement percentages
@@ -673,6 +684,18 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(read(latest), (7002, 1, 901, [11, 4]));
         assert_eq!(read(old), (7001, 2, 687, [7, -4]), "failure and later pages must not retire the old entry handle");
+    }
+
+    #[test]
+    fn upload_callback_only_exposes_a_confirmed_rank() {
+        let reply = |ok| Reply::LbUploaded { ok, changed: true, rank_new: 2, rank_prev: 3 };
+        for (input, succeeds, io_failed) in [(Some(reply(true)), true, false), (Some(reply(false)), false, false), (None, false, true)] {
+            let wire = input.map(|r| serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap());
+            let (body, failed) = upload_result(73, 12, wire);
+            assert_eq!(failed, io_failed);
+            assert_eq!((body[0] != 0, body[20] != 0), (succeeds, succeeds));
+            assert_eq!(i32::from_le_bytes(body[24..28].try_into().unwrap()), if succeeds { 2 } else { 0 });
+        }
     }
 
     #[test]

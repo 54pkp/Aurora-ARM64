@@ -99,7 +99,8 @@ impl View {
         menu_id(match self {
             Self::Main => "home",
             Self::RunningGame(_) => "resume-game",
-            Self::Power | Self::SystemPower => "back",
+            Self::Power => "power-cancel",
+            Self::SystemPower => "back",
             _ => "cancel",
         })
     }
@@ -270,6 +271,8 @@ pub struct Menu {
     key_requested: bool,
     reviewed: Option<Review>,
     steam_power_origin: SteamPowerOrigin,
+    // Do not steal a user-selected row when the capability probe completes.
+    power_focus_touched: bool,
     cancelled: bool,
     parent_focus: Option<Id>,
     navigated: bool,
@@ -311,6 +314,7 @@ impl Menu {
             key_requested: false,
             reviewed: None,
             steam_power_origin: SteamPowerOrigin::None,
+            power_focus_touched: false,
             cancelled: false,
             parent_focus: None,
             navigated: false,
@@ -364,12 +368,22 @@ impl Menu {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.game_windows = RunningWindowMenu::default(); }
         self.view = view;
+        self.power_focus_touched = false;
         self.focus = Focus::default();
         self.focus.current = Some(view.default_item());
         self.scroll = Scroller::default();
         self.dir = None;
         self.press = false;
         self.stick = 0.0;
+    }
+
+    fn prepare_steam_power_focus(&mut self, model: &steam_ui::modals::PowerModalModel, dir: Option<Dir>, press: bool) {
+        self.power_focus_touched |= dir.is_some() || press || self.focus.by_pointer;
+        if !self.power_focus_touched
+            && (self.focus.current.is_none() || self.focus.current == Some(menu_id("power-cancel")))
+        {
+            self.focus.current = Some(model.entry_focus());
+        }
     }
 
     fn open_action_view(&mut self, view: View, steam_skin: bool) {
@@ -429,6 +443,7 @@ impl Menu {
         };
         self.set_view(parent);
         if let Some(id) = restore {
+            self.power_focus_touched = parent == View::Power;
             self.focus.current = Some(id);
         }
         true
@@ -762,14 +777,13 @@ pub(super) fn show_with_picture_scale(
         if matches!(menu.view, View::Main | View::RunningGame(_)) {
             let model = build_main_menu_model(bp, f.app, can_switch_windows);
             let is_ingame_drawer = bp.surface == super::PictureSurface::Drawer;
-            let eligible = menu.view == View::Main && bp.surface == super::PictureSurface::Launcher
-                && !f.app.demo && model.running_game.is_none()
-                && matches!(model.active_route, steam_ui::main_menu::MainMenuRoute::Home | steam_ui::main_menu::MainMenuRoute::Library)
-                && steam_ui::chrome::verified_odin_chrome_session()
-                && bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints);
-            let idle_grid = steam_ui::main_menu::IdleLauncherGrid::measured(
-                ui.max_rect(), screen, ui.ctx().pixels_per_point(), f.app.prefs.bigpicture_scale, eligible,
-            );
+            let idle_grid = if menu.view == View::Main && bp.surface == super::PictureSurface::Launcher
+                && model.running_game.is_none()
+            {
+                steam_ui::main_menu::IdleLauncherGrid::responsive(ui.max_rect(), screen, picture_scale)
+            } else {
+                None
+            };
             menu.draw_steam_main(ui, screen, s, e, now, active, is_ingame_drawer, &model, idle_grid)
                 .map(|target| map_main_menu_target(target, &f.app.state))
         } else {
@@ -790,6 +804,10 @@ pub(super) fn show_with_picture_scale(
         let body_clip = viewport.intersect(screen);
         let body_ui = clipped_child(ui, viewport, body_clip);
         let top = viewport.top() - menu.scroll.pos;
+        // AuroraDefault has its own real Back row, not the Steam Cancel ID.
+        if menu.view == View::Power && menu.focus.current == Some(menu_id("power-cancel")) {
+            menu.focus.current = Some(menu_id("back"));
+        }
         ui.input(|i| menu.keyboard(now, &i.raw.events));
         let (dir, press) = menu.take_navigation(active);
         let previous = menu.focus.current;
@@ -842,7 +860,7 @@ pub(super) fn show_with_picture_scale(
                 });
             }
         }
-        let default = menu.view.default_item();
+        let default = if menu.view == View::Power { menu_id("back") } else { menu.view.default_item() };
         menu.focus.end(&[default], default);
         scroll_body(
             &body_ui,
@@ -1769,6 +1787,7 @@ fn show_steam_modal(
                 && !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.eq_ignore_ascii_case("gamescope"))
                 && std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1");
             let model = steam_power_model(bp.in_game(), power, show_exit_big_picture);
+            menu.prepare_steam_power_focus(&model, dir, press);
             let prior_focus = menu.focus.current;
             let (item, dismissed) = steam_ui::modals::draw_power_modal(
                 ui,
@@ -1797,7 +1816,7 @@ fn show_steam_modal(
                 }
                 PowerModalItemAction::ChangeAccount => Some(MenuAction::View(View::ConfirmSignOut)),
                 PowerModalItemAction::ReturnToGame => Some(MenuAction::Leave),
-                PowerModalItemAction::RestartSteamUnavailable | PowerModalItemAction::Back => None,
+                PowerModalItemAction::Back => None,
             });
             (action, dismissed)
         }
@@ -2528,7 +2547,7 @@ fn offline_pad_reaches_settings_and_game_details() {
                 if let Some(picked) = picked {
                     assert!(action.replace(picked).is_none());
                 }
-                let home = menu.view.default_item();
+                let home = if menu.view == View::Power { menu_id("back") } else { menu.view.default_item() };
                 menu.focus.end(&[home], home);
             });
             action
@@ -2925,6 +2944,34 @@ mod power_tests {
         assert!(m.cancelled);
         let mut m = shown(View::ConfirmStop(42));
         assert!(m.review(STATE, true));
+    }
+
+    #[test]
+    fn s07_10_power_first_focus_promotes_only_an_untouched_launcher_cancel() {
+        use steam_ui::modals::PowerModalModel;
+        let loading = PowerModalModel {
+            in_game: false, power_supported: true, sleep_available: false,
+            shutdown_available: false, restart_available: false,
+            show_exit_big_picture: false, status_notes: Vec::new(),
+        };
+        let ready = PowerModalModel { sleep_available: true, ..loading.clone() };
+        let mut m = Menu::new(0.0);
+        m.set_view(View::Power);
+        m.prepare_steam_power_focus(&loading, None, false);
+        assert_eq!(m.focus.current, Some(menu_id("power-cancel")));
+        m.prepare_steam_power_focus(&ready, None, false);
+        assert_eq!(m.focus.current, Some(power_row_id(PowerAction::Sleep)));
+        m.open_action_view(View::ConfirmSystem(PowerAction::Sleep), true);
+        assert_eq!(m.focus.current, Some(menu_id("cancel")));
+        for (dir, press) in [(Some(Dir::Up), false), (None, true)] {
+            m.set_view(View::Power);
+            m.prepare_steam_power_focus(&loading, dir, press);
+            m.prepare_steam_power_focus(&ready, None, false);
+            assert_eq!(m.focus.current, Some(menu_id("power-cancel")));
+        }
+        m.set_view(View::Power);
+        m.prepare_steam_power_focus(&PowerModalModel { in_game: true, ..ready }, None, false);
+        assert_eq!(m.focus.current, Some(menu_id("leave")));
     }
 
     #[test]
@@ -3540,7 +3587,7 @@ mod power_tests {
         assert_eq!(frame(&mut menu, Some(Press::A)), Some(MainMenuTarget::ControllerSettings(app_id)));
 
         // Navigate to Exit and use its existing separate confirmation.
-        for _ in 0..6 {
+        for _ in 0..5 {
             assert_eq!(frame(&mut menu, Some(Press::Move(Dir::Down))), None);
         }
         assert_eq!(menu.focus.current, Some(menu_id("stop")));

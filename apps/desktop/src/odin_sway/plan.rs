@@ -4,31 +4,23 @@ use super::{Result, Settings};
 use std::{ffi::OsStr, fs, io, os::unix::fs::PermissionsExt, path::Path};
 
 fn dsi_panel_present(drm: &Path) -> io::Result<bool> {
-    let mut found = false;
-    for entry in fs::read_dir(drm)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_str().unwrap_or_default();
-        if name != "card1-DSI-1" {
-            continue;
+    for entry in fs::read_dir(drm)?.flatten() {
+        let name=entry.file_name();
+        let Some(card)=name.to_str().and_then(super::drm_probe::dsi1_card) else { continue; };
+        let path=entry.path();
+        if fs::read_to_string(path.join("status")).is_ok_and(|v|v.trim()=="connected")
+            && fs::read_to_string(path.join("modes")).is_ok_and(|v|v.lines().any(|m|m.trim()=="1080x1920"))
+            && fs::read_link(drm.join(card).join("device/driver"))
+                .is_ok_and(|d|d.file_name()==Some(OsStr::new("msm_dpu"))) {
+            return Ok(true);
         }
-        let path = entry.path();
-        let state = fs::read_to_string(path.join("status"))?;
-        found = state.trim() == "connected"
-            && fs::read_to_string(path.join("modes"))?
-                .lines()
-                .any(|v| v.trim() == "1080x1920");
     }
-    Ok(found)
+    Ok(false)
 }
 
 fn supported(board: &Path, drm: &Path, package: &Path) -> io::Result<bool> {
     let compatible = fs::read(board.join("compatible"))?;
     if !compatible.split(|v| *v == 0).any(|v| v == b"ayn,odin3") || !dsi_panel_present(drm)? {
-        return Ok(false);
-    }
-    let driver = fs::read_link(drm.join("card1/device/driver"))?;
-    if driver.file_name() != Some(OsStr::new("msm_dpu")) {
         return Ok(false);
     }
     let lab = package.join("libexec/sway-rotation");
@@ -213,6 +205,10 @@ mod tests {
             assert!(!check(), "{path}");
             fs::write(root.join(path), prev).unwrap();
         }
+        assert!(check());
+        // GPU card numbering can change after dock re-enumeration.
+        fs::rename(root.join("card1"),root.join("card7")).unwrap();
+        fs::rename(root.join("card1-DSI-1"),root.join("card7-DSI-1")).unwrap();
         assert!(check());
     }
 

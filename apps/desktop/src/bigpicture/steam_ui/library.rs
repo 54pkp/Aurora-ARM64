@@ -479,6 +479,16 @@ fn library_page_gutter(width: f32, scale: f32) -> f32 {
     (width * SpMetrics::PAGE_GUTTER_VW).clamp(12.0 * scale, (width * 0.08).max(12.0 * scale))
 }
 
+/// A shelf uses the same page origin as its labels, hit regions and painted cover.
+fn shelf_metrics(view: Rect, scale: f32) -> LibraryGridMetrics {
+    let mut m = compute_library_grid_metrics(view, scale);
+    m.gutter = library_page_gutter(view.width(), primitives::sanitize_scale(scale));
+    m.card_w = ((view.width() - 2.0*m.gutter - (m.cols-1) as f32*m.gap) / m.cols as f32).max(1.0);
+    m.card_h = m.card_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT;
+    m.row_gap = m.card_w * GALLERY_ROW_GAP_PER_CARD_WIDTH;
+    m
+}
+
 // Non-Steam cards include an action footer: keep their prior density and hit geometry.
 // The official references are ordinary game galleries, not shortcut management screens.
 fn shortcut_grid_metrics(view: Rect, s: f32) -> LibraryGridMetrics {
@@ -589,6 +599,7 @@ struct LibraryDrawInput<'a> {
     gallery_contrast: Option<bool>,
     strip_unit: Option<f32>,
     shelf: Option<gap15::Reference<'a>>,
+    game_art: Option<gap15::ArtRoot<'a>>,
     /// Separate production path for a settled, disabled sort background.
     sort_backdrop_contrast: Option<bool>,
 }
@@ -664,7 +675,7 @@ pub(crate) fn draw(
         super::gap14::reference(f.view, ui.ctx().pixels_per_point(), f.s, true)
     } else { responsive };
     let shelf = shelf_unit.filter(|_| album || gap15::candidate(model)).map(|u| gap15::Reference {
-        grid: gap15::shelf_grid(&compute_library_grid_metrics(f.view, f.s), u,
+        grid: gap15::shelf_grid(&shelf_metrics(f.view, f.s), u,
             model.active_tab == LibraryTab::Soundtracks),
         steam_root: &f.app.local.steam_root, runtime: f.app._rt.handle(),
     });
@@ -696,6 +707,7 @@ pub(crate) fn draw(
             gallery_contrast,
             strip_unit,
             shelf,
+            game_art: (!f.app.demo).then_some((&f.app.local.steam_root, f.app._rt.handle())),
             sort_backdrop_contrast,
         },
         model,
@@ -1536,6 +1548,12 @@ fn draw_capsule_grid(
     let date_h = recent_date_strip_height(metrics.card_w, metrics.row_gap);
     let timestamp = |idx: usize| recent_card_timestamp(model.games[idx].last_played_unix, recent_now);
 
+    // Focus::end assigns the default after this grid paints. On that first frame do not
+    // decorate the combined cover-and-caption hit box; the next frame draws the cover rim.
+    if bp.focus.current.is_none() && ui.is_enabled() && !model.search_open && bp.library_filter_drawer.is_none() {
+        bp.focus.hide_ring();
+        ui.ctx().request_repaint();
+    }
     let ids: Vec<Id> = model.games.iter().map(|g| g.focus_id).collect();
     let shelves = reference.map(|scene| {
         let day = today.map(|d| (d.year, d.month));
@@ -1680,7 +1698,7 @@ fn draw_capsule_grid(
         let item = &model.games[item_idx];
         let spread = backdrop.for_card(rect, clip);
         let shown = paint_shelf_or_capsule(
-            reference, ui, rect, item, hit,
+            reference, input.game_art, ui, rect, item, hit,
             LibraryPosterPaint {
                 spread, whole_header: whole_header && !item.soundtrack, dimmed_sort_backdrop,
             },
@@ -1712,7 +1730,7 @@ fn draw_capsule_grid(
         };
         let spread = backdrop.for_card(rect, clip);
         let shown = paint_shelf_or_capsule(
-            reference, ui, rect, item, hit,
+            reference, input.game_art, ui, rect, item, hit,
             LibraryPosterPaint {
                 spread, whole_header: whole_header && !item.soundtrack, dimmed_sort_backdrop,
             },
@@ -1729,16 +1747,11 @@ fn draw_capsule_grid(
                 let focus_date_h = date_h * (shown.width() / card_size.x);
                 paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s);
             }
-            // Keep the focus outline around the actual artwork, not around the date or over the pinned tabs.
-            if let Some(u) = gap16_installed_entry(bp, ui, input, model).filter(|_| item_idx == 0) {
-                ui.painter().with_clip_rect(clip).rect_stroke(shown.expand(3.0*u), CornerRadius::ZERO,
-                    Stroke::new(3.0*u, Color32::from_white_alpha(146)), StrokeKind::Outside);
-                bp.focus.hide_ring();
-            } else if input.strip_unit.is_some() || reference.is_some() {
-                bp.focus.ring_around_clipped(shown, SpMetrics::RADIUS_SM * s, clip);
-            } else {
-                bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
-            }
+            // Registration includes the clickable caption. Decoration is strictly inside
+            // the *painted* cover for every column, even when a newly focused card zooms.
+            paint_cover_focus(ui.painter(), shown, clip, s,
+                input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx())));
+            bp.focus.hide_ring();
         } else {
             // The still-focused grid item is obscured, not reassigned.
             bp.focus.hide_ring();
@@ -1762,6 +1775,17 @@ fn draw_capsule_grid(
 // The W10 row pitch already bounds both; keep the surplus as inter-row air.
 fn recent_date_strip_height(cover_width: f32, row_gap: f32) -> f32 {
     (cover_width * (45.0 / 255.0)).min(row_gap * 0.7).max(0.0)
+}
+
+fn paint_cover_focus(p: &Painter, shown: Rect, clip: Rect, scale: f32, high_contrast: bool) {
+    if !shown.is_positive() || !shown.is_finite() { return; }
+    let visible = shown.intersect(clip);
+    if !visible.is_positive() { return; }
+    let s = primitives::sanitize_scale(scale);
+    let width = ((if high_contrast { 3.0 } else { 2.0 }) * s)
+        .min(shown.width().min(shown.height()) * 0.5);
+    p.with_clip_rect(visible).rect_stroke(shown, primitives::corner_radius(SpMetrics::RADIUS_SM*s),
+        Stroke::new(width, SpPalette::FOCUS_BG), StrokeKind::Inside);
 }
 
 fn recent_date_strip_rect(cover: Rect, height: f32) -> Rect {
@@ -1888,7 +1912,7 @@ struct LibraryPosterPaint {
 
 #[allow(clippy::too_many_arguments)]
 fn paint_shelf_or_capsule(
-    scene: Option<gap15::Reference<'_>>, ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
+    scene: Option<gap15::Reference<'_>>, game_art: Option<gap15::ArtRoot<'_>>, ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
     poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, idle: bool,
 ) -> Rect {
     if let Some(scene) = scene.filter(|r| r.grid.album && item.soundtrack) {
@@ -1902,7 +1926,7 @@ fn paint_shelf_or_capsule(
             primitives::sp_capsule_card_with_art_spread(ui, rect, urls, hit, style, s, 0.0, placeholder)
         };
     }
-    paint_game_capsule_scoped(ui, rect, item, hit, poster, style, s, idle)
+    paint_game_capsule_scoped(ui, rect, item, hit, poster, style, s, idle, game_art)
 }
 
 #[cfg(test)]
@@ -1915,30 +1939,39 @@ fn paint_game_capsule(
     style: SpCapsuleStyle,
     s: f32,
 ) -> Rect {
-    paint_game_capsule_scoped(ui,rect,item,hit,poster,style,s,false)
+    paint_game_capsule_scoped(ui,rect,item,hit,poster,style,s,false,None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_game_capsule_scoped(ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
-    poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, gap5_idle: bool) -> Rect {
+    poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, gap5_idle: bool, game_art: Option<gap15::ArtRoot<'_>>) -> Rect {
     let cap_u = art::capsule(item.app_id);
     let header_u = art::header(item.app_id);
     let urls = [cap_u.as_str(), header_u.as_str()];
     let whole_header = poster.whole_header && poster.spread == 0.0;
-    let chain = if whole_header { &urls[..1] } else { &urls[..] };
+    // Keep the full Header composition (not a centered crop) on this path.
+    // The placeholder below resolves it independently of a pending portrait request.
+    let portrait = [cap_u.as_str()];
+    let chain: &[&str] = if whole_header { &portrait } else { &urls };
     let placeholder = |p: &Painter, shown: Rect| {
         if poster.spread != 0.0 {
             return;
         }
-        // The capsule painter just looked up this exact portrait. A
-        // pending portrait keeps its title, never races the fallback.
-        if whole_header && shown.intersect(p.clip_rect()).is_positive()
-            && w::image_state(ui, &cap_u) == w::ImageState::Missing
-            && w::paint_portrait_header_fallback(
-                ui, shown, &header_u, primitives::corner_radius(SpMetrics::RADIUS_SM * s),
-            )
-        {
-            return;
+        if !item.soundtrack && shown.intersect(p.clip_rect()).is_positive() {
+            let radius = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+            let draw = |source: &str| if whole_header {
+                w::paint_portrait_header_fallback(ui, shown, source, radius)
+            } else {
+                w::paint_cover_first(ui, shown, &[source], radius)
+            };
+            // The disk-only path cannot race the remote portrait. A cached header
+            // stays visible when the primary changes from Pending to Missing.
+            let sized = w::sized_url(&header_u, shown.size() * ui.ctx().pixels_per_point(), !whole_header);
+            let cached = format!("{}{sized}", crate::image_cache::CACHED_ART_PREFIX);
+            if draw(&cached) { return; }
+            if let Some(local) = game_art.and_then(|art| gap15::game_header(ui, art, item.app_id, shown))
+                && draw(&local) { return; }
+            if whole_header && w::image_state(ui, &cap_u) == w::ImageState::Missing && draw(&header_u) { return; }
         }
         paint_missing_game_title(p, shown, &item.title, s);
     };
@@ -4050,7 +4083,7 @@ mod tests {
     }
 
     #[test]
-    fn w28_library_portrait_only_uses_whole_header_after_real_missing() {
+    fn library_prefers_portrait_and_can_use_cached_whole_header_while_loading() {
         use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
         use std::sync::{Arc, Mutex, atomic::{AtomicU8, Ordering}};
         struct Fixture {
@@ -4062,6 +4095,8 @@ mod tests {
         impl TextureLoader for Fixture {
             fn id(&self) -> &str { "w28-library-portrait-fixture" }
             fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                let cache_only = uri.starts_with(crate::image_cache::CACHED_ART_PREFIX);
+                let uri = uri.strip_prefix(crate::image_cache::CACHED_ART_PREFIX).unwrap_or(uri);
                 let url = w::parse_sized(uri).map_or(uri, |(url, ..)| url);
                 let phase = self.phase.load(Ordering::Relaxed);
                 if url == self.portrait.as_str() {
@@ -4075,6 +4110,7 @@ mod tests {
                     }
                 } else if url == self.header.as_str() {
                     self.calls.lock().unwrap().push(uri.to_owned());
+                    if phase == 0 { assert!(cache_only, "don't race an online header request"); }
                     if phase == 3 {
                         Err(LoadError::Loading("HTTP 404 fixture header".into()))
                     } else {
@@ -4104,7 +4140,7 @@ mod tests {
         ctx.add_texture_loader(loader.clone());
         let hit = Hit { focused: false, glow: 0.0, activated: false, response: None };
         for (phase, preserve, header_mode, title) in [
-            (0, true, None, true), (1, true, None, false),
+            (0, true, Some(false), false), (1, true, None, false),
             (2, true, Some(false), false), (3, true, Some(false), true),
             (2, false, Some(true), false),
         ] {
@@ -4122,11 +4158,14 @@ mod tests {
             let calls = loader.calls.lock().unwrap();
             let header: Vec<_> = calls.iter().filter_map(|uri| w::parse_sized(uri))
                 .filter_map(|(url, cover, ..)| (url == loader.header.as_str()).then_some(cover)).collect();
-            assert_eq!(header, header_mode.into_iter().collect::<Vec<_>>());
+            // A disk miss may be followed by the normal header URL, but only
+            // once the portrait is definitively missing. Both must use the same fit.
+            assert_eq!(header.first().copied(), header_mode);
+            assert!(header.iter().all(|mode| Some(*mode) == header_mode));
             let shapes = flatten_clipped_shapes(&out.shapes);
             assert_eq!(shapes.iter().any(|shape| matches!(shape, Shape::Text(t)
                 if t.galley.text() == item.title)), title);
-            if phase == 2 && preserve {
+            if matches!(phase, 0 | 2) && preserve {
                 let front = shapes.iter().find_map(|shape| match shape {
                     Shape::Rect(rect) if rect.fill == Color32::WHITE && card.contains_rect(rect.rect)
                         && rect.rect.width() > 250.0 => Some(rect.rect),
@@ -4989,6 +5028,7 @@ mod tests {
             gallery_contrast: None,
             strip_unit: None,
             shelf: None,
+            game_art: None,
             sort_backdrop_contrast: None,
         }
     }
@@ -5325,6 +5365,27 @@ mod tests {
             assert_eq!(recent_card_timestamp(missing, Some(9)), None);
         }
         assert_eq!(recent_card_timestamp(Some(5), None), None);
+    }
+
+    #[test]
+    fn shelf_focus_border_uses_cover_origin_and_excludes_date_at_any_size() {
+        for (width, height, scale) in [(1280., 720., 1.), (1920., 1080., 1.8), (2560., 1440., 2.)] {
+            let view = Rect::from_min_size(pos2(13.,27.), vec2(width,height));
+            let m = shelf_metrics(view, scale);
+            let left = view.left() + library_page_gutter(width, scale);
+            assert!((view.left() + m.gutter - left).abs() < 0.001);
+            assert!((2.*m.gutter + m.cols as f32*m.card_w + (m.cols-1) as f32*m.gap - width).abs() < 0.01);
+            for col in 0..m.cols {
+                let cover = Rect::from_min_size(pos2(left + col as f32*(m.card_w+m.gap), 120.), vec2(m.card_w,m.card_h));
+                let date = recent_date_strip_rect(cover, 22.);
+                let ctx = egui::Context::default();
+                let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    paint_cover_focus(ui.painter(), cover, view, scale, false);
+                });
+                assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.rect == cover && r.stroke_kind == StrokeKind::Inside && s.clip_rect.bottom() <= date.top())));
+            }
+        }
     }
 
     #[test]

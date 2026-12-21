@@ -75,6 +75,7 @@ struct Res {
     status: i32,
     items: Vec<InvItem>,
     ticket: Vec<u8>,
+    app: u32,
     owner: u64,
     time: u32,
 }
@@ -86,7 +87,7 @@ struct Inv {
     defs: Option<Vec<(i32, Vec<(String, String)>)>>,
     loading_defs: bool,
     promo: Vec<i32>,
-    updates: HashMap<u64, Vec<(u64, String, Option<PropValue>)>>,
+    updates: HashMap<u64, ((u32, u64), Vec<(u64, String, Option<PropValue>)>)>,
 }
 
 static I: LazyLock<Mutex<Inv>> = LazyLock::new(|| Mutex::new(Inv { next: 1, ..Default::default() }));
@@ -96,34 +97,65 @@ fn inv() -> MutexGuard<'static, Inv> {
     I.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn me() -> u64 {
-    lock().me()
+fn scope() -> Option<(u32, u64)> {
+    let g = lock();
+    g.session.as_ref().map(|s| (s.app_id, s.steam_id)).filter(|(a, u)| *a != 0 && *u != 0)
 }
 
-/// Start `op`; the handle goes to `out` now, SteamInventoryResultReady_t follows.
+impl Inv {
+    fn scoped(&self, h: i32) -> Option<&Res> {
+        let key = scope()?;
+        self.results.get(&h).filter(|r| (r.app, r.owner) == key)
+    }
+
+    fn finish(&mut self, h: i32, expected: (u32, u64), reply: Option<Reply>) -> Option<i32> {
+        let r = self.results.get_mut(&h)?;
+        if r.status != PENDING || (r.app, r.owner) != expected { return None; }
+        match reply {
+            Some(Reply::Inventory { eresult: OK, items, ticket }) => {
+                r.status = OK;
+                r.items = items;
+                r.ticket = ticket;
+            }
+            Some(Reply::Inventory { eresult, .. }) if eresult != PENDING => r.status = eresult,
+            _ => r.status = FAIL,
+        }
+        r.time = now();
+        Some(r.status)
+    }
+}
+
 fn start(out: *mut i32, op: InventoryOp) -> bool {
+    let Some(key) = scope() else { return false };
+    start_scoped(out, op, key)
+}
+
+fn start_scoped(out: *mut i32, op: InventoryOp, key: (u32, u64)) -> bool {
+    if out.is_null() || scope() != Some(key) { return false; }
     let full = matches!(op, InventoryOp::All);
     let h = {
         let mut i = inv();
         let h = i.next;
-        i.next += 1;
-        i.results.insert(h, Res { status: PENDING, items: Vec::new(), ticket: Vec::new(), owner: 0, time: 0 });
+        let Some(next) = h.checked_add(1) else { return false };
+        i.next = next;
+        i.results.insert(h, Res { status: PENDING, items: Vec::new(), ticket: Vec::new(), app: key.0, owner: key.1, time: 0 });
         h
     };
     put(out, h);
     std::thread::spawn(move || {
-        let (status, items, ticket) = match crate::ipc::request(Request::Inventory(op)) {
-            Some(Reply::Inventory { eresult, items, ticket }) => (eresult, items, ticket),
-            _ => (FAIL, Vec::new(), Vec::new()),
-        };
-        crate::log!("inventory: result {h}: {status}, {} item(s)", items.len());
-        let owner = me();
-        if let Some(r) = inv().results.get_mut(&h) {
-            *r = Res { status, items, ticket, owner, time: now() };
+        if scope() != Some(key) { inv().results.remove(&h); return; }
+        let reply = crate::ipc::request(Request::Inventory(op));
+        // Hold locks in the documented order. A destroyed result never posts a late
+        // callback, and a retired account/game cannot deliver into its replacement.
+        let mut i = inv();
+        let mut g = lock();
+        if g.session.as_ref().map(|s| (s.app_id, s.steam_id)) != Some(key) {
+            i.results.remove(&h);
+            return;
         }
+        let Some(status) = i.finish(h, key, reply) else { return };
         let mut b = Bytes::new(8);
         b.i32(0, h).i32(4, status);
-        let mut g = lock();
         g.post(RESULT_READY, b.0);
         if full && status == OK {
             let mut b = Bytes::new(4);
@@ -136,11 +168,14 @@ fn start(out: *mut i32, op: InventoryOp) -> bool {
 
 /// A result made right away (nothing to ask Steam).
 fn ready(out: *mut i32, status: i32) -> bool {
+    if out.is_null() { return false; }
+    let Some((app, owner)) = scope() else { return false };
     let h = {
         let mut i = inv();
         let h = i.next;
-        i.next += 1;
-        i.results.insert(h, Res { status, items: Vec::new(), ticket: Vec::new(), owner: 0, time: now() });
+        let Some(next) = h.checked_add(1) else { return false };
+        i.next = next;
+        i.results.insert(h, Res { status, items: Vec::new(), ticket: Vec::new(), app, owner, time: now() });
         h
     };
     put(out, h);
@@ -151,13 +186,13 @@ fn ready(out: *mut i32, status: i32) -> bool {
 }
 
 extern "C" fn status(_t: This, h: i32) -> i32 {
-    inv().results.get(&h).map(|r| r.status).unwrap_or(FAIL)
+    inv().scoped(h).map(|r| r.status).unwrap_or(FAIL)
 }
 
 /// SteamItemDetails_t: id, definition, quantity, flags (16 bytes).
 extern "C" fn result_items(_t: This, h: i32, out: *mut u8, size: *mut u32) -> bool {
     let i = inv();
-    let Some(r) = i.results.get(&h).filter(|r| r.status == OK) else { return false };
+    let Some(r) = i.scoped(h).filter(|r| r.status == OK) else { return false };
     if size.is_null() {
         return false;
     }
@@ -207,7 +242,7 @@ fn property(props: &[(String, String)], name: *const c_char) -> Option<String> {
 extern "C" fn result_property(_t: This, h: i32, index: u32, name: *const c_char, buf: *mut c_char, size: *mut u32) -> bool {
     let Some(value) = ({
         let i = inv();
-        let Some(it) = i.results.get(&h).and_then(|r| r.items.get(index as usize)) else { return false };
+        let Some(it) = i.scoped(h).filter(|r| r.status == OK).and_then(|r| r.items.get(index as usize)) else { return false };
         property(&it.props, name)
     }) else {
         return false;
@@ -216,11 +251,11 @@ extern "C" fn result_property(_t: This, h: i32, index: u32, name: *const c_char,
 }
 
 extern "C" fn timestamp(_t: This, h: i32) -> u32 {
-    inv().results.get(&h).map(|r| r.time).unwrap_or(0)
+    inv().scoped(h).map(|r| r.time).unwrap_or(0)
 }
 
 extern "C" fn check_owner(_t: This, h: i32, steam_id: u64) -> bool {
-    inv().results.get(&h).is_some_and(|r| r.owner == steam_id)
+    inv().scoped(h).is_some_and(|r| r.status == OK && r.owner == steam_id)
 }
 
 extern "C" fn destroy(_t: This, h: i32) {
@@ -240,7 +275,7 @@ extern "C" fn items_by_id(_t: This, out: *mut i32, ids: *const u64, n: u32) -> b
 /// Steam's signed blob for this result (what the service returned).
 extern "C" fn serialize(_t: This, h: i32, buf: *mut u8, size: *mut u32) -> bool {
     let i = inv();
-    let Some(r) = i.results.get(&h).filter(|r| r.status == OK) else { return false };
+    let Some(r) = i.scoped(h).filter(|r| r.status == OK) else { return false };
     if size.is_null() {
         return false;
     }
@@ -294,7 +329,8 @@ extern "C" fn consume(_t: This, out: *mut i32, item: u64, quantity: u32) -> bool
 #[allow(clippy::too_many_arguments)]
 extern "C" fn exchange(_t: This, out: *mut i32, gen_defs: *const i32, _gen_qty: *const u32, gen_n: u32, destroy: *const u64, destroy_qty: *const u32, destroy_n: u32) -> bool {
     // Steam makes exactly one item per exchange.
-    if gen_defs.is_null() || gen_n != 1 {
+    if gen_defs.is_null() || gen_n != 1 || _gen_qty.is_null() || unsafe { _gen_qty.read_unaligned() } != 1
+        || destroy.is_null() || destroy_qty.is_null() || destroy_n == 0 {
         return false;
     }
     let generate = unsafe { gen_defs.read_unaligned() };
@@ -431,16 +467,18 @@ extern "C" fn request_prices(_t: This) -> u64 {
 
 extern "C" fn start_update(_t: This) -> u64 {
     let mut i = inv();
+    let Some(key) = scope() else { return 0 };
     let h = i.next as u64 | 1 << 32;
-    i.next += 1;
-    i.updates.insert(h, Vec::new());
+    let Some(next) = i.next.checked_add(1) else { return 0 };
+    i.next = next;
+    i.updates.insert(h, (key, Vec::new()));
     h
 }
 
 fn change(h: u64, item: u64, name: *const c_char, value: Option<PropValue>) -> bool {
     let name = unsafe { text(name) };
     match inv().updates.get_mut(&h) {
-        Some(list) if !name.is_empty() => {
+        Some((key, list)) if scope() == Some(*key) && item != 0 && !name.is_empty() => {
             list.push((item, name, value));
             true
         }
@@ -470,8 +508,9 @@ extern "C" fn set_float(_t: This, h: u64, item: u64, name: *const c_char, value:
 }
 
 extern "C" fn submit_update(_t: This, h: u64, out: *mut i32) -> bool {
-    let Some(list) = inv().updates.remove(&h) else { return false };
-    start(out, InventoryOp::Modify(list))
+    if out.is_null() { return false; }
+    let Some((key, list)) = inv().updates.remove(&h) else { return false };
+    start_scoped(out, InventoryOp::Modify(list), key)
 }
 
 #[cfg(test)]
@@ -479,7 +518,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_result_completes_once_within_its_original_scope() {
+        let key = (480, 9);
+        let mut i = Inv::default();
+        let pending = || Res { status: PENDING, items: vec![], ticket: vec![], app: key.0, owner: key.1, time: 0 };
+        let response = || Some(Reply::Inventory { eresult: OK, items: vec![InvItem { id: 12, ..Default::default() }], ticket: vec![] });
+        i.results.insert(1, pending());
+        assert_eq!(i.finish(1, (481, 9), response()), None);
+        assert_eq!(i.finish(1, (480, 10), response()), None);
+        assert_eq!(i.finish(1, key, response()), Some(OK));
+        assert_eq!(i.results[&1].items[0].id, 12);
+        assert_eq!(i.finish(1, key, response()), None);
+        i.results.remove(&1);
+        assert_eq!(i.finish(1, key, response()), None);
+        i.results.insert(2, pending());
+        let rejected = Some(Reply::Inventory { eresult: 8, items: vec![InvItem::default()], ticket: vec![1] });
+        assert_eq!(i.finish(2, key, rejected), Some(8));
+        assert!(i.results[&2].items.is_empty() && i.results[&2].ticket.is_empty());
+    }
+
+    #[test]
     fn results_and_properties() {
+        let _guard = crate::state::TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = lock().session.replace(crate::protocol::Session { app_id: 440, steam_id: 5, ..Default::default() });
         let h = 4242;
         inv().results.insert(
             h,
@@ -487,6 +548,7 @@ mod tests {
                 status: OK,
                 items: vec![InvItem { id: 9, def: 100, quantity: 2, flags: 1, props: vec![("origin".into(), "playtime".into()), ("itemdefid".into(), "100".into())] }],
                 ticket: vec![1, 2, 3],
+                app: 440,
                 owner: 5,
                 time: 1,
             },
@@ -510,5 +572,6 @@ mod tests {
         assert_eq!(s, 3);
         destroy(std::ptr::null_mut(), h);
         assert_eq!(status(std::ptr::null_mut(), h), FAIL);
+        lock().session = old;
     }
 }

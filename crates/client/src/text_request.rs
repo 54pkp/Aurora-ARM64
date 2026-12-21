@@ -204,6 +204,34 @@ mod tests {
     }
 
     #[test]
+    fn w2c_roundtrip_distinguishes_modal_cancel_and_floating_dismiss_for_one_process() {
+        use crate::ingame::{TextInputRequest, TextInputSession};
+        use crate::ipc::protocol::GameEvent;
+        let modal = key(42, "fixture", 10, 43);
+        let floating = key(42, "fixture", 10, 44);
+        let mut requests = TextRequests::default();
+        for (owner, is_floating) in [(&modal, false), (&floating, true)] {
+            assert!(requests.begin(owner.clone(), is_floating));
+            let mut session = TextInputSession::begin(TextInputRequest {
+                app_id: owner.app_id, floating: is_floating, password: false, multiline: false,
+                description: String::new(), max_chars: Some(2), original_text: "原文、unchanged".into(),
+            });
+            *session.draft_mut() = "discarded".into();
+            let cancelled = session.cancel();
+            assert_eq!(cancelled.text, "原文、unchanged"); // even when over the new edit limit
+            let event = cancelled.into_ipc_event(owner.request_id);
+            assert!(requests.complete(owner, is_floating, event));
+        }
+        assert!(requests.take_ready(42, "fixture", 11).is_empty());
+        assert!(matches!(&requests.take_ready(42, "fixture", 10)[..], [
+            GameEvent::GamepadTextInputDismissed { request_id: 43, app_id: 42, submitted: false, text },
+            GameEvent::FloatingGamepadTextInputDismissed { request_id: 44 },
+        ] if text.is_empty())); // cancellation is not a replacement string
+        assert!(requests.take_ready(42, "fixture", 10).is_empty());
+        assert!(!requests.dismiss(&modal) && !requests.dismiss(&floating));
+    }
+
+    #[test]
     fn g11_modal_and_floating_replies_keep_completion_order() {
         let a = key(1, "sample-a", 10, 1);
         let b = key(1, "sample-a", 10, 2);

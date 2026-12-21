@@ -1,6 +1,52 @@
 //! System, network, Bluetooth, audio and recording settings.
 use super::*;
 
+type Receipts = std::sync::Mutex<std::collections::VecDeque<Result<String, String>>>;
+static BT_RECEIPTS: Receipts = std::sync::Mutex::new(std::collections::VecDeque::new());
+static AUDIO_RECEIPTS: Receipts = std::sync::Mutex::new(std::collections::VecDeque::new());
+#[cfg(target_os = "linux")]
+static AUDIO_JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(target_os = "linux")]
+static BT_JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static VERIFIED_SINK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn receipt(queue: &Receipts, result: Result<String, String>) {
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() == 8 { q.pop_front(); }
+    q.push_back(result);
+}
+
+fn drain_receipts(f: &mut Frame, queue: &Receipts) -> bool {
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = !q.is_empty();
+    for item in q.drain(..) {
+        let msg = item.unwrap_or_else(|e| format!("{}: {}", t!("Action failed"), e));
+        let msg = msg.chars().filter(|c| !c.is_control()).take(200).collect::<String>();
+        f.actions.push(Action::Toast(msg));
+    }
+    changed
+}
+
+#[cfg(target_os = "linux")]
+async fn host_output(tool: &str, args: &[String]) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new(tool);
+    cmd.args(args).env("LC_ALL", "C").stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(4), cmd.output()).await
+        .map_err(|_| format!("{tool}: timed out"))?.map_err(|e| format!("{tool}: {e}"))?;
+    if !out.status.success() {
+        let detail: String = String::from_utf8_lossy(&out.stderr).trim().chars().take(120).collect();
+        return Err(format!("{tool}: {} {detail}", out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+async fn read_rfkill() -> Vec<bluez_manager::RfkillEntry> {
+    host_output("rfkill", &["list".into()]).await.ok()
+        .map(|s| bluez_manager::parse_rfkill_list(&s)).unwrap_or_default()
+}
+
+
 pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
     let screen = ctx.content_rect().size();
     if let Some(rx) = &bp.settings.hw_rx {
@@ -138,6 +184,16 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
 }
 
 pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    if drain_receipts(f, &AUDIO_RECEIPTS) {
+        bp.settings.audio_rx = None;
+        bp.settings.audio_snapshot = None;
+        if let Some(id) = VERIFIED_SINK.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let dock = bp.settings.dock_machine.get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
+            dock.set_preferred_audio_sink(id);
+            if let Err(e) = dock.save_to_disk() { f.actions.push(Action::Toast(e.to_string())); }
+        }
+    }
+    ctx.request_repaint_after(Duration::from_secs(1));
     if !bp.settings.audio_prefs_loaded {
         bp.settings.audio_prefs_loaded = true;
         bp.settings.audio_prefs = load_audio_prefs_from_disk();
@@ -161,7 +217,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         }
     }
     if bp.settings.audio_rx.is_none()
-        && bp.settings.audio_snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(5))
+        && bp.settings.audio_snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(2))
     {
         bp.settings.audio_rx = Some(start_audio_probe(f, ctx.clone()));
     }
@@ -224,45 +280,15 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             cur_idx + 1 >= sinks.len(),
             keyed_menu_step(sinks.iter().map(|sink| (sink.id.clone(), sink.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_idx), move |bp, f, _, change| {
                 let next_idx = change.index(sinks.len(), cur_idx);
-                bp.settings.audio_output_idx = next_idx;
                 let target_id = sinks[next_idx].id.clone();
-                let dock = bp
-                    .settings
-                    .dock_machine
-                    .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
-                dock.set_preferred_audio_sink(target_id.clone());
-                let _ = dock.save_to_disk();
-                spawn_wpctl_or_pactl(
-                    f,
-                    audio_mixer::set_default_sink(&target_id),
-                    Some(vec!["set-default".into(), target_id]),
-                );
+                audio_action(f, audio_mixer::set_default_sink(&target_id),
+                    Some(vec!["set-default".into(), target_id]), Some(sinks[next_idx].friendly_name.clone()));
                 bp.settings.audio_snapshot = None;
             }),
         ));
     } else {
-        let out_idx = bp.settings.audio_output_idx.min(AUDIO_OUTPUT_KINDS.len() - 1);
-        let out_kind = AUDIO_OUTPUT_KINDS[out_idx];
-        let out_label = match bp.sys_status.volume_percent {
-            Some(pct) if bp.sys_status.volume_muted => {
-                format!("{} ({} · {pct}%)", out_kind.display_name(zh), t!("Muted"))
-            }
-            Some(pct) => format!("{} ({pct}%)", out_kind.display_name(zh)),
-            None => out_kind.display_name(zh).to_string(),
-        };
-        out.push(choice(
-            "audio-output-device",
-            t!("Audio output"),
-            t!("Select preferred PipeWire output sink (Speakers, Headphones, HDMI/DP, Bluetooth, USB)."),
-            out_label,
-            out_idx == 0,
-            out_idx + 1 >= AUDIO_OUTPUT_KINDS.len(),
-            menu_step(AUDIO_OUTPUT_KINDS.map(|kind| kind.display_name(zh)), Some(out_idx), |bp, _, _, change| {
-                let cur = bp.settings.audio_output_idx.min(AUDIO_OUTPUT_KINDS.len() - 1);
-                bp.settings.audio_output_idx =
-                    change.index(AUDIO_OUTPUT_KINDS.len(), cur);
-            }),
-        ));
+        let supported = AUDIO_OUTPUT_KINDS.iter().map(|kind| kind.display_name(zh)).collect::<Vec<_>>().join(", ");
+        out.push(Row::Info { label: t!("Audio output").into(), value: format!("{} ({supported})", t!("Audio backend unavailable")) });
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -315,14 +341,10 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                 keyed_menu_step(profiles.iter().map(|profile| {
                     let label = if profile.description.is_empty() { profile.name.clone() } else { profile.description.clone() };
                     (format!("{card_name}:{}", profile.name), label)
-                }).collect::<Vec<_>>(), Some(cur_prof_idx), move |bp, f, ctx, change| {
+                }).collect::<Vec<_>>(), Some(cur_prof_idx), move |bp, f, _, change| {
                     let next_idx =
                         change.index(profiles.len(), cur_prof_idx);
                     let next_prof = profiles[next_idx].name.clone();
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    bp.system.set_bt_audio_profile(&card_name, &next_prof, ctx);
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    let _ = ctx;
                     spawn_wpctl_or_pactl(
                         f,
                         audio_mixer::set_card_profile(&card_name, &next_prof),
@@ -353,23 +375,16 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             cur_src.friendly_name.clone(),
             cur_src_idx == 0,
             cur_src_idx + 1 >= sources.len(),
-            keyed_menu_step(sources.iter().map(|source| (source.id.clone(), source.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_src_idx), move |bp, f, ctx, change| {
+            keyed_menu_step(sources.iter().map(|source| (source.id.clone(), source.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_src_idx), move |bp, f, _, change| {
                 let next_idx = change.index(sources.len(), cur_src_idx);
-                bp.settings.audio_input_idx = next_idx;
                 let target_id = sources[next_idx].id.clone();
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                bp.system.set_default_source(&target_id, ctx);
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                let _ = ctx;
-                spawn_wpctl_or_pactl(
-                    f,
-                    audio_mixer::set_default_source(&target_id),
-                    Some(vec!["set-default".into(), target_id]),
-                );
+                audio_action(f, audio_mixer::set_default_source(&target_id),
+                    Some(vec!["set-default".into(), target_id]), Some(sources[next_idx].friendly_name.clone()));
                 bp.settings.audio_snapshot = None;
             }),
         ));
     }
+    if let Some(default_source_id) = default_source_id {
     let mute_src_id = default_source_id.clone();
     out.push(toggle(
         "audio-mic-mute",
@@ -377,9 +392,8 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         t!("Mute the default capture microphone across games and voice chat."),
         bp.settings.audio_input_muted,
         act(move |bp, f, _| {
-            bp.settings.audio_input_muted = !bp.settings.audio_input_muted;
-            let muted = bp.settings.audio_input_muted;
-            let target = mute_src_id.unwrap_or_else(|| "@DEFAULT_AUDIO_SOURCE@".into());
+            let muted = !bp.settings.audio_input_muted;
+            let target = mute_src_id;
             spawn_wpctl_or_pactl(
                 f,
                 audio_mixer::set_source_mute(&target, muted),
@@ -410,8 +424,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             let next = AUDIO_GAIN_STEPS_PCT
                 [step_index(AUDIO_GAIN_STEPS_PCT.len(), idx, delta, delta > 1)];
             let clamped = next.min(audio_mixer::MAX_VOLUME_PCT);
-            bp.settings.audio_input_gain_pct = Some(clamped);
-            let target = gain_src_id.unwrap_or_else(|| "@DEFAULT_AUDIO_SOURCE@".into());
+            let target = gain_src_id;
             spawn_wpctl_or_pactl(
                 f,
                 audio_mixer::set_source_gain_clamped(&target, u16::from(clamped)),
@@ -419,6 +432,9 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             );
         }),
     ));
+    } else {
+        out.push(Row::Info { label: t!("Microphone input").into(), value: t!("No active microphone").into() });
+    }
     for stream in live_snap.streams.iter().take(4) {
         let stream_id = stream.id.clone();
         let cur_vol = stream.volume_pct.unwrap_or(100).min(safe_ceil);
@@ -454,12 +470,8 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             &format!("{} · {}", t!("Mute"), stream.friendly_name),
             t!("Mute or unmute this application audio stream."),
             stream_muted,
-            act(move |bp, f, ctx| {
+            act(move |bp, f, _| {
                 let next_muted = !stream_muted;
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                bp.system.set_stream_mute(&mute_stream_id, next_muted, ctx);
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                let _ = ctx;
                 spawn_wpctl_or_pactl(
                     f,
                     audio_mixer::set_stream_mute(&mute_stream_id, next_muted),
@@ -531,6 +543,11 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
 }
 
 pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    if drain_receipts(f, &BT_RECEIPTS) {
+        bp.settings.bt_cache = None;
+        bp.settings.bt_rx = None; // Discard snapshots queued before the action completed.
+    }
+    ctx.request_repaint_after(Duration::from_secs(2));
     let now = Instant::now();
     if bp.settings.bt_scan.as_ref().is_some_and(|s| !s.is_active()) {
         bp.settings.bt_scan = None;
@@ -582,10 +599,12 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
         toggle(
             "bt-power",
             t!("Bluetooth"),
-            if !snap.available {
-                t!("BlueZ adapter status unavailable on this host (hci* only; Wi-Fi is never touched).")
-            } else if adapter.hard_blocked {
+            if adapter.hard_blocked {
                 t!("Bluetooth adapter is hard-blocked.")
+            } else if bluez_manager::find_bluetooth_rfkill(&snap.rfkill).is_some_and(|e| e.soft_blocked) {
+                t!("Bluetooth is soft-blocked; turn it on to unblock this controller.")
+            } else if !snap.available {
+                t!("BlueZ adapter status unavailable on this host (hci* only; Wi-Fi is never touched).")
             } else {
                 t!("SSH-safe Bluetooth radio control (hci* only; Wi-Fi is never touched).")
             },
@@ -594,9 +613,9 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 if adapter.powered {
                     bp.settings.bt_scan = None;
                 }
-                if let Ok(cmds) = bluez_manager::build_set_adapter_power_cmds(!adapter.powered, &rfkill_for_toggle) {
-                    spawn_safe_bt_cmds(f, ctx.clone(), cmds, rfkill_for_toggle);
-                    bp.settings.bt_cache = None;
+                match bluez_manager::build_set_adapter_power_cmds(!adapter.powered, &rfkill_for_toggle) {
+                    Ok(cmds) => spawn_safe_bt_cmds(f, ctx.clone(), cmds, rfkill_for_toggle),
+                    Err(err) => f.actions.push(Action::Toast(err.to_string())),
                 }
             }),
         ),
@@ -634,7 +653,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     if snap.devices.is_empty() {
         out.push(Row::Info {
             label: t!("Bluetooth devices").into(),
-            value: t!("No paired devices").into(),
+            value: if snap.available { t!("No paired devices") } else { t!("Bluetooth unavailable") }.into(),
         });
     } else {
         for dev in snap.devices {
@@ -655,7 +674,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 label: format!("{} ({status_suffix})", dev.name),
                 danger: false,
                 checked: connected,
-                act: act(move |bp, f, ctx| {
+                act: act(move |_, f, ctx| {
                     let cmds = if !paired {
                         bluez_manager::build_pair_and_connect_cmds(&mac)
                     } else if connected {
@@ -663,9 +682,13 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                     } else {
                         bluez_manager::build_connect_cmd(&mac).map(|c| vec![c])
                     };
-                    if let Ok(list) = cmds {
-                        spawn_safe_bt_cmds(f, ctx.clone(), list, rfkill_copy);
-                        bp.settings.bt_cache = None;
+                    match cmds {
+                        Ok(mut list) => {
+                            // Pair/Connect is not blanket permission to trust future service requests.
+                            list.retain(|c| c.args.first().is_none_or(|v| v != "trust"));
+                            spawn_safe_bt_cmds(f, ctx.clone(), list, rfkill_copy);
+                        }
+                        Err(err) => f.actions.push(Action::Toast(err.to_string())),
                     }
                 }),
             });
@@ -902,15 +925,9 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
 }
 
 pub(super) fn game_recording_rows() -> Vec<Row> {
-    let (cfg, unavailable_reason) = {
-        let mgr = recording::RecordingManager::global()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let unavailable_reason = match mgr.state() {
-            recording::RecordingState::Unavailable { reason } => Some(reason),
-            _ => None,
-        };
-        (mgr.config().clone(), unavailable_reason)
+    let (cfg, recording_status) = {
+        let mut mgr = recording::RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+        (mgr.config().clone(), mgr.display_status())
     };
     let mode_idx = RECORDING_MODES
         .iter()
@@ -926,12 +943,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
     let storage_frac = f32::from(storage_gb.saturating_sub(1)) / 63.0;
 
     let mut out = Vec::new();
-    if let Some(reason) = unavailable_reason {
-        out.push(Row::Info {
-            label: t!("Game Recording").into(),
-            value: reason.into(),
-        });
-    }
+    out.push(Row::Info { label: t!("Game Recording").into(), value: recording_status });
     out.extend([
         choice(
             "rec-mode",
@@ -940,7 +952,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
             recording_mode_label(cfg.mode).to_string(),
             mode_idx == 0,
             mode_idx + 1 >= RECORDING_MODES.len(),
-            menu_step(RECORDING_MODES.map(recording_mode_label), Some(mode_idx), |_, _, _, change| {
+            menu_step(RECORDING_MODES.map(recording_mode_label), Some(mode_idx), |_, f, _, change| {
                 let mut mgr = recording::RecordingManager::global()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -949,7 +961,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
                      ChoiceChange::Step(delta) => step_recording_mode(next_cfg.mode, delta),
                      ChoiceChange::Pick(i) => RECORDING_MODES[i],
                  };
-                let _ = mgr.update_config(next_cfg);
+                if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
             }),
         ),
         slider_choice(
@@ -960,14 +972,14 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
             buf_min <= 5,
             buf_min >= 120,
             buf_frac,
-            step_act(|_, _, _, delta| {
+            step_act(|_, f, _, delta| {
                 let mut mgr = recording::RecordingManager::global()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let mut next_cfg = mgr.config().clone();
                 next_cfg.buffer_minutes =
                     step_recording_buffer_minutes(next_cfg.buffer_minutes, delta);
-                let _ = mgr.update_config(next_cfg);
+                if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
             }),
         ),
         choice(
@@ -977,7 +989,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
             recording_quality_label(cfg.quality).to_string(),
             qual_idx == 0,
             qual_idx + 1 >= RECORDING_QUALITIES.len(),
-            menu_step(RECORDING_QUALITIES.map(recording_quality_label), Some(qual_idx), |_, _, _, change| {
+            menu_step(RECORDING_QUALITIES.map(recording_quality_label), Some(qual_idx), |_, f, _, change| {
                 let mut mgr = recording::RecordingManager::global()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -986,7 +998,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
                      ChoiceChange::Step(delta) => step_recording_quality(next_cfg.quality, delta),
                      ChoiceChange::Pick(i) => RECORDING_QUALITIES[i],
                  };
-                let _ = mgr.update_config(next_cfg);
+                if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
             }),
         ),
         slider_choice(
@@ -997,14 +1009,14 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
             storage_gb <= 1,
             storage_gb >= 64,
             storage_frac,
-            step_act(|_, _, _, delta| {
+            step_act(|_, f, _, delta| {
                 let mut mgr = recording::RecordingManager::global()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let mut next_cfg = mgr.config().clone();
                 next_cfg.max_storage_gb =
                     step_recording_storage_gb(next_cfg.max_storage_gb, delta);
-                let _ = mgr.update_config(next_cfg);
+                if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
             }),
         ),
     ]);
@@ -1062,63 +1074,87 @@ pub(super) fn start_audio_probe(
     f: &Frame,
     ctx: egui::Context,
 ) -> std::sync::mpsc::Receiver<AudioProbeSnapshot> {
+
     let (tx, rx) = std::sync::mpsc::channel();
-    f.app._rt.spawn_blocking(move || {
-        #[cfg(target_os = "linux")]
-        let wpctl = std::process::Command::new("wpctl")
-            .arg("status")
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .map(|raw| audio_mixer::parse_wpctl_status(&raw))
-            .unwrap_or_default();
-        #[cfg(not(target_os = "linux"))]
-        let wpctl = audio_mixer::WpctlStatusSnapshot::default();
-
-        #[cfg(target_os = "linux")]
-        let bt_cards = std::process::Command::new("pactl")
-            .args(["list", "cards"])
-            .env("LC_ALL", "C")
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .map(|raw| audio_mixer::parse_pactl_list_cards_bluetooth(&raw))
-            .unwrap_or_default();
-        #[cfg(not(target_os = "linux"))]
-        let bt_cards = Vec::new();
-
+    #[cfg(target_os = "linux")]
+    f.app._rt.spawn(async move {
+        let status_args = ["status".into()];
+        let cards_args = ["list".into(), "cards".into()];
+        let (status, cards) = tokio::join!(
+            host_output("wpctl", &status_args),
+            host_output("pactl", &cards_args)
+        );
+        let wpctl = status.ok().map(|raw| audio_mixer::parse_wpctl_status(&raw)).unwrap_or_default();
+        let bt_cards = cards.ok().map(|raw| audio_mixer::parse_pactl_list_cards_bluetooth(&raw)).unwrap_or_default();
         let _ = tx.send(AudioProbeSnapshot { wpctl, bt_cards });
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
+    #[cfg(not(target_os = "linux"))]
+    { let _ = f; let _ = tx.send(AudioProbeSnapshot::default()); ctx.request_repaint(); }
     rx
 }
 
 pub(super) fn spawn_wpctl_or_pactl(f: &Frame, cmd: Result<audio_mixer::ArgvCommand, audio_mixer::AudioCommandError>, wpctl_args: Option<Vec<String>>) {
+
+    audio_action(f, cmd, wpctl_args, None);
+}
+
+fn audio_action(f: &Frame, cmd: Result<audio_mixer::ArgvCommand, audio_mixer::AudioCommandError>,
+    wpctl_args: Option<Vec<String>>, observed: Option<String>) {
     #[cfg(target_os = "linux")]
-    {
-        f.app._rt.spawn_blocking(move || {
-            if let Some(args) = wpctl_args {
-                let ok = std::process::Command::new("wpctl")
-                    .args(&args)
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if ok {
-                    return;
+    f.app._rt.spawn(async move {
+        let result: Result<String,String> = async {
+            let _writer = AUDIO_JOB.try_lock().map_err(|_| t!("Another audio change is pending").to_string())?;
+            let argv = cmd.map_err(|e| e.to_string())?;
+            let verb = argv.args.first().ok_or("Missing audio action")?.as_str();
+            let verify_route = matches!(verb, "set-default-sink" | "set-default-source");
+            let source = verb == "set-default-source";
+            if verify_route {
+                let id = argv.args.get(1).ok_or("Missing audio node")?;
+                let name = observed.as_deref().ok_or("Missing selected audio route")?;
+                let raw = host_output("wpctl", &["status".into()]).await?;
+                if !audio_mixer::parse_wpctl_status(&raw).matches_route(source, id, name, false) {
+                    return Err(t!("Audio device changed; select it again.").into());
+                }
+            } else if verb == "set-card-profile" {
+                let raw = host_output("pactl", &["list".into(), "cards".into()]).await?;
+                if !audio_mixer::parse_pactl_list_cards_bluetooth(&raw).iter().any(|c|
+                    c.card_name == argv.args[1] && c.profiles.iter().any(|p| p.available && p.name == argv.args[2])) {
+                    return Err(t!("Audio device changed; select it again.").into());
                 }
             }
-            if let Ok(argv) = cmd {
-                let _ = std::process::Command::new(&argv.program)
-                    .args(&argv.args)
-                    .status();
+            // These node ids are in WirePlumber's namespace, not Pulse indexes.
+            // Never repeat a failed/timed-out write using the same number in another backend.
+            if let Some(args) = wpctl_args {
+                host_output("wpctl", &args).await?;
+            } else { host_output(&argv.program, &argv.args).await?; }
+            if verify_route || verb == "set-card-profile" {
+                for attempt in 0..5 {
+                    let matches = if verify_route {
+                        let raw = host_output("wpctl", &["status".into()]).await?;
+                        audio_mixer::parse_wpctl_status(&raw).matches_route(source, &argv.args[1],
+                            observed.as_deref().unwrap_or(""), true)
+                    } else {
+                        let raw = host_output("pactl", &["list".into(), "cards".into()]).await?;
+                        audio_mixer::parse_pactl_list_cards_bluetooth(&raw).iter().any(|c|
+                            c.card_name == argv.args[1] && c.active_profile == argv.args[2])
+                    };
+                    if matches {
+                        if verify_route && !source {
+                            *VERIFIED_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(argv.args[1].clone());
+                        }
+                        return Ok(t!("Audio route updated").into());
+                    }
+                    if attempt != 4 { tokio::time::sleep(Duration::from_millis(150)).await; }
+                }
+                return Err(t!("Audio backend did not confirm the selected route.").into());
             }
-        });
-    }
+            Ok(t!("Audio command accepted").into())
+        }.await;
+        receipt(&AUDIO_RECEIPTS, result);
+    });
     #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (f, cmd, wpctl_args);
-    }
+    { let _ = (f, cmd, wpctl_args, observed); receipt(&AUDIO_RECEIPTS, Err(t!("Audio backend unavailable").into())); }
 }
 
 /// Strictly read-only hardware/battery/NPU telemetry probe (NEVER writes to `/run/vela-npu/power/`).
@@ -1407,129 +1443,97 @@ pub(super) fn start_bluetooth_probe(
     f: &Frame,
     ctx: egui::Context,
 ) -> std::sync::mpsc::Receiver<BluetoothProbeSnapshot> {
+
     let (tx, rx) = std::sync::mpsc::channel();
-    f.app._rt.spawn_blocking(move || {
-        #[cfg(target_os = "linux")]
-        let snap = {
-            let show_out = std::process::Command::new("bluetoothctl")
-                .arg("show")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok());
-            let mut adapter = show_out
-                .as_deref()
-                .and_then(bluez_manager::parse_bluetoothctl_show)
-                .unwrap_or_default();
-            let rfkill = std::process::Command::new("rfkill")
-                .arg("list")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|raw| bluez_manager::parse_rfkill_list(&raw))
-                .unwrap_or_default();
-            bluez_manager::apply_bluetooth_rfkill(&mut adapter, &rfkill);
-            let mut devices = std::process::Command::new("bluetoothctl")
-                .arg("devices")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|raw| bluez_manager::parse_bluetoothctl_devices(&raw))
-                .unwrap_or_default();
-            for dev in &mut devices {
-                if let Ok(out) = std::process::Command::new("bluetoothctl")
-                    .args(["info", &dev.mac])
-                    .output()
-                    && out.status.success()
-                    && let Ok(text) = String::from_utf8(out.stdout)
-                    && let Some(detailed) = bluez_manager::parse_bluetoothctl_info(&text)
-                {
-                    *dev = detailed;
-                }
-            }
-            devices.sort_by(bluez_manager::cmp_devices_for_game_mode);
-            BluetoothProbeSnapshot {
-                adapter,
-                rfkill,
-                devices,
-                available: show_out.is_some(),
-            }
+    #[cfg(target_os = "linux")]
+    f.app._rt.spawn(async move {
+        let rfkill = read_rfkill().await;
+        let adapter_name = bluez_manager::find_bluetooth_rfkill(&rfkill)
+            .map_or(bluez_manager::DEFAULT_ADAPTER, |entry| entry.name.as_str());
+        let observed = tokio::time::timeout(Duration::from_secs(4),
+            bluez_manager::native::snapshot(adapter_name)).await;
+        let (mut adapter, devices, available) = match observed {
+            Ok(Ok((adapter, devices))) => (adapter, devices, true),
+            _ => (Default::default(), vec![], false),
         };
-        #[cfg(not(target_os = "linux"))]
-        let snap = BluetoothProbeSnapshot::default();
-        let _ = tx.send(snap);
+        bluez_manager::apply_bluetooth_rfkill(&mut adapter, &rfkill);
+        let _ = tx.send(BluetoothProbeSnapshot { adapter, devices, rfkill, available });
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = f;
+        let _ = tx.send(BluetoothProbeSnapshot::default());
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
     rx
 }
 
-/// Spawn a strictly bounded 15s `bluetoothctl scan on` discovery task that auto-stops
+/// Start a per-connection native BlueZ discovery session that auto-stops
 /// on timer expiry or early `stop_flag` cancellation (strictly Bluetooth-only; never touches Wi-Fi/SSH).
 pub(super) fn start_bluetooth_scan(
     f: &Frame,
     ctx: egui::Context,
     stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+
     #[cfg(target_os = "linux")]
-    {
-        f.app._rt.spawn_blocking(move || {
-            use std::sync::atomic::Ordering;
-            let scan_on = bluez_manager::build_scan_cmd(true);
-            let scan_off = bluez_manager::build_scan_cmd(false);
-            if bluez_manager::validate_safe_radio_command(&scan_on, &[]).is_err()
-                || bluez_manager::validate_safe_radio_command(&scan_off, &[]).is_err()
-            {
-                stop_flag.store(true, Ordering::Release);
-                return;
-            }
-            let _ = std::process::Command::new(&scan_on.program)
-                .args(&scan_on.args)
-                .env("LC_ALL", "C")
-                .status();
-            let deadline = Instant::now() + Duration::from_secs(bluez_manager::SCAN_TIMEOUT_SECS);
-            while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            let _ = std::process::Command::new(&scan_off.program)
-                .args(&scan_off.args)
-                .env("LC_ALL", "C")
-                .status();
-            stop_flag.store(true, Ordering::Release);
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-        });
-    }
+    f.app._rt.spawn(async move {
+        let rfkill = read_rfkill().await;
+        let entry = bluez_manager::find_bluetooth_rfkill(&rfkill);
+        let result = if entry.is_some_and(|e| e.hard_blocked || e.soft_blocked) {
+            Err(t!("Bluetooth adapter is blocked").to_string())
+        } else {
+            let name = entry.map_or(bluez_manager::DEFAULT_ADAPTER, |e| e.name.as_str());
+            tokio::time::timeout(Duration::from_secs(bluez_manager::SCAN_TIMEOUT_SECS + 5),
+                bluez_manager::native::scan(name, stop_flag.clone())).await
+                .map_err(|_| t!("Bluetooth scan timed out").to_string()).and_then(|x| x)
+        };
+        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        receipt(&BT_RECEIPTS, result.map(|_| t!("Bluetooth scan ended").to_string()));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (f, ctx, stop_flag);
+        let _ = f; stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        receipt(&BT_RECEIPTS, Err(t!("Bluetooth unavailable").into())); ctx.request_repaint();
     }
 }
 
-/// Execute validated SSH-safe Bluetooth-only commands (`hci*` / `bluetoothctl` only; NEVER `wlan*` or `rfkill block all`).
+/// Translate validated hci-only actions to native BlueZ; revalidate any numeric rfkill index before writing.
 pub(super) fn spawn_safe_bt_cmds(
     f: &Frame,
     ctx: egui::Context,
     cmds: Vec<bluez_manager::ArgvCommand>,
     rfkill_entries: Vec<bluez_manager::RfkillEntry>,
 ) {
+
     #[cfg(target_os = "linux")]
-    {
-        f.app._rt.spawn_blocking(move || {
+    f.app._rt.spawn(async move {
+        let result = tokio::time::timeout(Duration::from_secs(45), async {
+            let _writer = BT_JOB.try_lock().map_err(|_| t!("Another Bluetooth change is pending").to_string())?;
+            let bus = zbus::Connection::system().await.map_err(|e| e.to_string())?;
+            let name = bluez_manager::find_bluetooth_rfkill(&rfkill_entries)
+                .map_or(bluez_manager::DEFAULT_ADAPTER, |entry| entry.name.as_str());
             for cmd in cmds {
-                if bluez_manager::validate_safe_radio_command(&cmd, &rfkill_entries).is_ok() {
-                    let _ = std::process::Command::new(&cmd.program)
-                        .args(&cmd.args)
-                        .status();
+                bluez_manager::validate_safe_radio_command(&cmd, &rfkill_entries).map_err(|e| e.to_string())?;
+                if cmd.program == "rfkill" {
+                    let current = read_rfkill().await;
+                    let same_controller = current.iter().any(|e| e.kind == bluez_manager::RfkillKind::Bluetooth
+                        && e.name == name && !e.hard_blocked && cmd.args == ["unblock".to_owned(), e.index.to_string()]);
+                    if !same_controller { return Err("Bluetooth rfkill target changed or is blocked".into()); }
+                    host_output("rfkill", &cmd.args).await?;
+                } else {
+                    bluez_manager::native::device_action(&bus, name, &cmd).await?;
                 }
             }
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-        });
-    }
+            Ok::<(),String>(())
+        }).await.map_err(|_| t!("Bluetooth operation timed out").to_string()).and_then(|x| x);
+        receipt(&BT_RECEIPTS, result.map(|_| t!("Bluetooth device state updated").to_string()));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
     #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (f, ctx, cmds, rfkill_entries);
-    }
+    { let _ = (f, cmds, rfkill_entries); receipt(&BT_RECEIPTS, Err(t!("Bluetooth unavailable").into())); ctx.request_repaint(); }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

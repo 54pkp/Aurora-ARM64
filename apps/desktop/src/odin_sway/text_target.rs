@@ -82,12 +82,16 @@ fn focused(tree: &Value, demo: bool) -> Option<View> {
     }
 }
 
-/// Pixel coordinates relative to the single output on which the layer is drawn.
+/// Layer configure units relative to the output actually entered by the surface.
+/// At output scale 1 these are also game-window pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FloatingPlacement {
     pub output_size_px: [u32; 2],
-    pub window_origin_px: [u32; 2],
+    pub window_origin_px: [i32; 2],
     pub window_size_px: [u32; 2],
+    /// Sway does not expose a guest's buffer scale. At HiDPI avoid the union
+    /// of possible logical/physical field positions rather than guess one.
+    pub max_game_pixel_scale: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,6 +113,20 @@ impl GeometryRect {
         (size[0] != 0 && size[1] != 0).then_some(Self { origin, size })
     }
 
+    /// Keep partially visible windows: a docked monitor may begin at a
+    /// negative global origin. Field coordinates are clipped at paint time.
+    fn visible_offset_in(self, outer: Self) -> Option<[i32; 2]> {
+        let mut offset = [0; 2];
+        for (axis, value) in offset.iter_mut().enumerate() {
+            let start = i64::from(self.origin[axis]) - i64::from(outer.origin[axis]);
+            if start >= i64::from(outer.size[axis]) || start + i64::from(self.size[axis]) <= 0 {
+                return None;
+            }
+            *value = i32::try_from(start).ok()?;
+        }
+        Some(offset)
+    }
+
     fn offset_in(self, outer: Self) -> Option<[u32; 2]> {
         let mut offset = [0; 2];
         for (axis, result) in offset.iter_mut().enumerate() {
@@ -122,18 +140,19 @@ impl GeometryRect {
     }
 }
 
-fn single_unscaled_output(outputs: &Value) -> Option<(&str, GeometryRect)> {
-    let mut active = outputs.as_array()?.iter().filter(|entry| entry["active"] == true);
-    let output = active.next()?;
-    if active.next().is_some()
-        || output["scale"].as_f64() != Some(1.0)
-        || output["power"] == false
-        || output["dpms"] == false
+fn named_output(outputs: &Value, name: &str) -> Option<(GeometryRect, f64)> {
+    // Multiple active outputs are normal for a dock. Only the surface's single
+    // entered wl_output can establish which Sway logical origin to subtract.
+    let mut matches = outputs.as_array()?.iter().filter(|o| o["name"].as_str() == Some(name));
+    let output = matches.next()?;
+    let scale = output["scale"].as_f64()?;
+    if name.is_empty() || matches.next().is_some() || output["active"] != true
+        || output["power"] == false || output["dpms"] == false
+        || !scale.is_finite() || !(1.0..=8.0).contains(&scale)
     {
         return None;
     }
-    let name = output["name"].as_str().filter(|s| !s.is_empty())?;
-    Some((name, GeometryRect::parse(&output["rect"])?))
+    Some((GeometryRect::parse(&output["rect"])?, scale))
 }
 
 fn floating_placement_from_tree(
@@ -171,24 +190,25 @@ fn floating_placement_from_tree(
             .find_map(|child| locate(child, window, output_name, output_rect, in_output))
     }
 
-    if initial.pid != request_pid || initial.shell != TargetShell::Wayland
+    if initial.pid != request_pid
         || focused(tree, false) != Some(initial)
     {
         return None;
     }
-    let (name, output_rect) = single_unscaled_output(before)?;
-    if name != layer_output || single_unscaled_output(after)? != (name, output_rect) {
+    let (output_rect, scale) = named_output(before, layer_output)?;
+    if named_output(after, layer_output)? != (output_rect, scale) {
         return None;
     }
-    let node = locate(tree, initial, name, output_rect, false)?;
+    let node = locate(tree, initial, layer_output, output_rect, false)?;
     let container = GeometryRect::parse(&node["rect"])?;
     // Sway's window_rect is relative to the container, excluding its decorations.
     let client = GeometryRect::parse(&node["window_rect"])?;
-    let geometry = GeometryRect::parse(&node["geometry"])?;
-    // Leave precise avoidance off for compositor resizing or a surface origin
-    // we cannot relate to the game's window-relative pixel coordinates.
-    if geometry.origin != [0, 0] || geometry.size != client.size {
-        return None;
+    // Sway's "geometry" is natural (requested) size, not the live client
+    // surface. A resized game does not acquire a different input origin.
+    // Current Sway reports window_rect.y=0 when a titlebar is present.
+    let mut client = client;
+    if client.origin[1] == 0 && let Some(title_height) = node["deco_rect"]["height"].as_u64() {
+        client.origin[1] = i32::try_from(title_height).ok()?;
     }
     let client_in_layout = GeometryRect {
         origin: [
@@ -200,8 +220,9 @@ fn floating_placement_from_tree(
     client_in_layout.offset_in(container)?;
     Some(FloatingPlacement {
         output_size_px: output_rect.size,
-        window_origin_px: client_in_layout.offset_in(output_rect)?,
+        window_origin_px: client_in_layout.visible_offset_in(output_rect)?,
         window_size_px: client.size,
+        max_game_pixel_scale: scale.ceil() as u32,
     })
 }
 
@@ -522,7 +543,11 @@ impl Guard {
     pub(crate) fn can_locate_floating(&self, pid: u32) -> bool {
         matches!(self.session.owner, Owner::Game(_))
             && self.initial.pid == pid
-            && self.initial.shell == TargetShell::Wayland
+    }
+
+    /// Rendering metadata only; this does not grant permission to deliver input.
+    pub(crate) fn floating_is_xwayland(&self) -> bool {
+        self.initial.shell == TargetShell::XWayland
     }
 
     pub(crate) fn floating_placement(&self, pid: u32, layer_output: &str) -> Option<FloatingPlacement> {
@@ -558,7 +583,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn g11_03_floating_placement_requires_same_window_and_single_unscaled_output() {
+    fn g11_03_floating_placement_requires_same_window_and_named_entered_output() {
         let panel = json!({"x":-640,"y":90,"width":1920,"height":1080});
         let window = json!({
             "id":17,"pid":123,"shell":"xdg_shell","type":"con","focused":true,"visible":true,
@@ -576,6 +601,7 @@ mod tests {
                 output_size_px: [1920, 1080],
                 window_origin_px: [240, 570],
                 window_size_px: [1440, 480],
+                max_game_pixel_scale: 1,
             })
         );
         assert_eq!(floating_placement_from_tree(target, 124, "fixture-panel", &tree, &outputs, &outputs), None);
@@ -589,13 +615,28 @@ mod tests {
         assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &stale, &outputs, &outputs), None);
         let mut ambiguous = tree.clone();
         ambiguous["nodes"][0]["nodes"][0]["geometry"]["width"] = json!(1280);
-        assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &ambiguous, &outputs, &outputs), None);
+        // Natural/requested size can differ after a tiling resize.
+        assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &ambiguous, &outputs, &outputs),
+                   floating_placement_from_tree(target, 123, "fixture-panel", &tree, &outputs, &outputs));
+        ambiguous["nodes"][0]["nodes"][0]["window_rect"]["width"] = json!(2500);
+        assert!(floating_placement_from_tree(target, 123, "fixture-panel", &ambiguous, &outputs, &outputs).is_none());
         let mut scaled = outputs.clone();
         scaled[0]["scale"] = json!(1.5);
         assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &tree, &outputs, &scaled), None);
         let mut second = outputs.clone();
         second.as_array_mut().unwrap().push(json!({"name":"other","active":true,"scale":1.0}));
-        assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &tree, &second, &second), None);
+        // The layer is on the named panel; an unrelated active output is harmless.
+        assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &tree, &second, &second),
+                   floating_placement_from_tree(target, 123, "fixture-panel", &tree, &outputs, &outputs));
+        let mut xtree = tree.clone();
+        xtree["nodes"][0]["nodes"][0]["shell"] = json!("xwayland");
+        let xview = focused(&xtree, false).unwrap();
+        let p = floating_placement_from_tree(xview, 123, "fixture-panel", &xtree, &scaled, &scaled).unwrap();
+        assert_eq!((p.window_origin_px, p.max_game_pixel_scale), ([240, 570], 2));
+        assert!(floating_placement_from_tree(xview, 124, "fixture-panel", &xtree, &scaled, &scaled).is_none());
+        assert!(floating_placement_from_tree(target, 123, "fixture-panel", &xtree, &scaled, &scaled).is_none());
+        second.as_array_mut().unwrap().push(outputs[0].clone());
+        assert!(floating_placement_from_tree(target, 123, "fixture-panel", &tree, &second, &second).is_none());
     }
 
     #[test]

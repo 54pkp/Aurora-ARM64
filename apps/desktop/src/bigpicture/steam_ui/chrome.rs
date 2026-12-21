@@ -148,11 +148,11 @@ enum PageChrome {
 
 impl PageChrome {
     fn for_page(
-        page: &Page, verified_odin: bool, covered: bool, screen: Rect, pixels_per_point: f32,
+        page: &Page, steam_skin: bool, covered: bool, screen: Rect, pixels_per_point: f32,
     ) -> Option<Self> {
         // The Steam skin owns this route. Layout is in logical points; output
         // density is only a validity check, never a device or resolution selector.
-        if !verified_odin || covered || !primitives::rect_is_finite(screen)
+        if !steam_skin || covered || !primitives::rect_is_finite(screen)
             || !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
             return None;
         }
@@ -171,10 +171,8 @@ impl PageChrome {
     }
 }
 
-pub(in crate::bigpicture) fn verified_odin_chrome_session() -> bool {
-    cfg!(all(target_os = "linux", target_arch = "aarch64"))
-        && super::super::is_odin_session_env(std::env::var_os("AURORA_ODIN_SESSION").as_deref())
-}
+// Temporary API for parallel callers that already check the active skin.
+pub(in crate::bigpicture) fn verified_odin_chrome_session() -> bool { true }
 
 /// Compute pure, strictly non-overlapping `40px` Top Bar layout with ZERO Aurora nav tabs
 /// and right status cluster strictly L→R:
@@ -1087,18 +1085,18 @@ fn use_home_chrome(bp: &BigPicture, high_contrast: bool) -> bool {
 }
 
 fn home_chrome_high_contrast(
-    verified_odin_home: bool, inherited: bool, interface: impl FnOnce() -> bool,
+    steam_home: bool, inherited: bool, interface: impl FnOnce() -> bool,
 ) -> bool {
-    if verified_odin_home { interface() } else { inherited }
+    if steam_home { interface() } else { inherited }
 }
 
 fn launcher_detail_interface_contrast(
     page: &Page,
-    verified_odin: bool,
+    steam_skin: bool,
     covered: bool,
     interface: impl FnOnce() -> bool,
 ) -> Option<bool> {
-    (verified_odin && !covered && matches!(page, Page::Game(_) | Page::GameManage(_)))
+    (steam_skin && !covered && matches!(page, Page::Game(_) | Page::GameManage(_)))
         .then(interface)
 }
 
@@ -1106,7 +1104,7 @@ fn launcher_detail_interface_contrast(
 /// merged Decky flag (which also includes the FPS-counter ink preference).
 /// Covered routes keep their legacy contrast and existing safety paint.
 pub(super) fn launcher_detail_high_contrast(
-    bp: &mut BigPicture, ui: &Ui, verified_odin: bool,
+    bp: &mut BigPicture, ui: &Ui, steam_skin: bool,
 ) -> Option<bool> {
     let page = bp.page();
     let properties_covered = if let Page::GameManage(app) = &page {
@@ -1134,30 +1132,25 @@ pub(super) fn launcher_detail_high_contrast(
         || bp.pin_modal_open()
         || bp.osk_open()
         || bp.shortcut_picker.is_some();
-    launcher_detail_interface_contrast(&page, verified_odin, covered, || {
+    launcher_detail_interface_contrast(&page, steam_skin && bp.is_steam_skin(), covered, || {
         bp.settings.ensure_accessibility_loaded().high_contrast
     })
 }
 
-fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, verified_odin: bool) -> bool {
-    if let Some(actual) = launcher_detail_high_contrast(bp, ui, verified_odin) {
+fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, steam_skin: bool) -> bool {
+    if let Some(actual) = launcher_detail_high_contrast(bp, ui, steam_skin) {
         return actual;
     }
     let inherited = ui.ctx().data(|d| {
         d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
     });
     // The Decky key also combines the separate FPS-counter green-ink switch.
-    // Only the real UI accessibility choice should mask the uncovered Odin
+    // Only the real UI accessibility choice should mask the uncovered Steam
     // Home chrome. Keep the existing fallback for other surfaces.
-    let odin_home = verified_odin && use_home_chrome(bp, false);
-    home_chrome_high_contrast(odin_home, inherited, || {
+    let steam_home = steam_skin && use_home_chrome(bp, false);
+    home_chrome_high_contrast(steam_home, inherited, || {
         bp.settings.ensure_accessibility_loaded().high_contrast
     })
-}
-
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn detail_uses_measured_radio(page: &Page, verified_odin: bool, in_game: bool) -> bool {
-    verified_odin && !in_game && matches!(page, Page::Game(_) | Page::GameManage(_))
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1180,8 +1173,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         .is_some_and(|m| m.is_recording());
     let bt_active = bp.sys_status.bluetooth_active();
     let battery_percent = bp.sys_status.battery_percent;
-    let verified_odin = bp.is_steam_skin();
-    let high_contrast = chrome_high_contrast(bp, ui, verified_odin);
+    let steam_skin = bp.is_steam_skin();
+    let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
     let home_edge_search = use_home_chrome(bp, high_contrast);
     let drawer_open = bp.quick_access.is_some()
         || bp.menu.is_some()
@@ -1195,7 +1188,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         && bp.library_filter_drawer.as_ref().is_some_and(|d| d.is_sort_menu())
         && super::library::w201_sort_chrome_unit(ui, screen, s).is_some();
     let odin = if sort_chrome { Some(PageChrome::Library) } else { PageChrome::for_page(
-        &route_page, verified_odin,
+        &route_page, steam_skin,
         drawer_open || modal_open || bp.osk_open() || high_contrast || bp.in_game()
             || bp.shortcut_picker.is_some() || super::super::settings::settings_dropdown_visible(bp),
         screen, ui.ctx().pixels_per_point(),
@@ -1243,13 +1236,15 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         bp.open_quick_access(&ui.ctx().clone(), quick_access::Section::Notifications, f.now);
     }
 
-    let av_hit = bp.focus.item(ui, top_avatar_id(), layout.avatar_rect, screen, Place::Bar);
-    if av_hit.focused {
-        bp.focus.hide_ring();
-    }
-    if av_hit.activated && f.app.state.steam_id != 0 {
-        bp.open(Page::Profile(f.app.state.steam_id), f.now);
-    }
+    // An anonymous avatar is a status icon, not a dead-end profile button.
+    let avatar_focused = if f.app.state.steam_id != 0 {
+        let hit = bp.focus.item(ui, top_avatar_id(), layout.avatar_rect, screen, Place::Bar);
+        if hit.focused { bp.focus.hide_ring(); }
+        if hit.activated { bp.open(Page::Profile(f.app.state.steam_id), f.now); }
+        hit.focused
+    } else {
+        false
+    };
 
     // Animate right-to-left white search expansion over `SpMotion::SEARCH_EXPAND_SECS` (`160ms`).
     let expand_secs = if paint::is_reduced_motion_ctx(ui.ctx()) {
@@ -1280,7 +1275,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         || bp.activate_product.is_open()
         || bp.pin_modal_open()
         || bp.game_gear_menu.is_some();
-    let focus_in_bar = search_hit.focused || dl_focused || bell_hit.focused || av_hit.focused;
+    let focus_in_bar = search_hit.focused || dl_focused || bell_hit.focused || avatar_focused;
     let bg_opacity = if focus_in_bar {
         1.0
     } else {
@@ -1288,7 +1283,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     };
 
     let page = bp.page();
-    let high_contrast = chrome_high_contrast(bp, ui, verified_odin);
+    let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
     let opaque = is_chrome_opaque(&page, drawer_open, modal_open, high_contrast)
         && !properties_header_owns_fill(&page, drawer_open, modal_open, high_contrast, focus_in_bar, bg_opacity);
     let odin = odin.filter(|o| *o != PageChrome::Home
@@ -1296,28 +1291,20 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
 
     let unread = f.app.state.notification_badge();
 
-    let legacy_online_strength = || if f.app.state.online() { 4 } else { 0 };
+    // A Steam login (including Ethernet) tells us nothing about the radio.
+    // Unknown stays unknown on pages and platforms without a measurement.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let wifi_strength = {
-        let health = &bp.sys_status.health;
-        let signal = health.wifi_details.signal;
-        if odin == Some(PageChrome::Home) || detail_uses_measured_radio(&route_page, verified_odin, bp.in_game()) {
-            // Reuse reported radio status through detail overlays as well.
-            // A signed-in Steam client is not proof of a full Wi-Fi signal.
-            measured_wifi_strength(signal, bp.sys_status.wifi_known_disconnected())
-        } else {
-            Some(signal.map(|pct| u16::from(pct).div_ceil(25).min(4) as u8)
-                .unwrap_or_else(legacy_online_strength))
-        }
-    };
+    let wifi_strength = measured_wifi_strength(
+        bp.sys_status.health.wifi_details.signal, bp.sys_status.wifi_known_disconnected(),
+    );
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let wifi_strength = Some(legacy_online_strength());
+    let wifi_strength = None;
 
     let me = f.app.state.me();
     let initials: String = me
         .and_then(|m| m.name.chars().find(|c| !c.is_whitespace()))
         .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "U".to_string());
+        .unwrap_or_default();
     let presence = if f.app.state.playing.is_some() || me.is_some_and(|m| m.in_game()) {
         UserPresence::InGame
     } else if let Some(m) = me {
@@ -1332,7 +1319,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         UserPresence::Offline
     };
 
-    let session_clock = (!bp.in_game() && !high_contrast && verified_odin_chrome_session())
+    let session_clock = (!bp.in_game() && !high_contrast && steam_skin)
         .then(|| bp.settings.gap2_session_clock()).flatten();
     let clock_text = if let Some(text) = session_clock.as_deref() {
         text
@@ -1362,7 +1349,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         clock_text,
         avatar_initials: &initials,
         presence,
-        avatar_focused: av_hit.focused,
+        avatar_focused,
         skip_avatar_fill: true,
     };
 
@@ -1383,11 +1370,13 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     paint_top_bar_chrome(&p, &paint_layout, &state, s, odin);
 
     // Paint real square 32×32px avatar texture (fallback to `#2d323d` square + initials when unloaded).
-    let avatar_url = model::art::avatar_full(me.and_then(|m| m.avatar_hash.as_deref()));
+    let avatar_url = me.and_then(|m| m.avatar_hash.as_deref())
+        .filter(|hash| !hash.is_empty() && !hash.bytes().all(|byte| byte == b'0'))
+        .map(|hash| model::art::avatar_full(Some(hash)));
     let av_rect = layout.avatar_rect;
     if av_rect.is_positive() {
         let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
-        if !w::paint_cover(ui, av_rect, &avatar_url, cr) {
+        if !avatar_url.as_deref().is_some_and(|url| w::paint_cover(ui, av_rect, url, cr)) {
             paint_avatar_fallback(&p, av_rect, &initials, s);
         }
         paint_avatar_presence_border(&p, av_rect, presence, s, odin.is_some());
@@ -1618,14 +1607,14 @@ mod gap6_reference {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Key { Menu, Filter, Sort, Options, Select, Back }
 
-    pub(super) fn unit(width: f32, height: f32, ppp: f32, eligible: bool) -> Option<f32> {
-        if !eligible || ![width, height, ppp].iter().all(|v| v.is_finite() && *v > 0.0) {
+    // The viewport and current font/row scale are logical points. A DPI,
+    // pixel count or a particular aspect ratio is not a device capability.
+    pub(super) fn unit(width: f32, bar_height: f32, min_target: f32) -> Option<f32> {
+        if ![width, bar_height, min_target].iter().all(|v| v.is_finite() && *v > 0.0) {
             return None;
         }
-        let aspect = width / height;
-        ((1.70..=1.86).contains(&aspect)
-            && (1728.0..=2112.0).contains(&(width * ppp))
-            && (972.0..=1188.0).contains(&(height * ppp))).then_some(width / 1920.0)
+        let u = (width / 1920.0).min(bar_height / 64.0);
+        (46.0 * u >= min_target).then_some(u)
     }
 
     // (key, cap left, cap width, label left, last interactive x). Options never takes
@@ -1646,17 +1635,48 @@ mod gap6_reference {
         slots
     }
 
+    type Slot = (Key, f32, f32, f32, f32);
+
+    // Keep the left menu anchored, the command cluster right aligned and all
+    // translated labels inside their own targets. Fall back to the regular
+    // adaptive legend if those two groups would overlap.
+    pub(super) fn fitted_slots(
+        library: bool, options: bool, width: f32, mut label_width: impl FnMut(Key) -> f32,
+    ) -> Option<Vec<Slot>> {
+        if !width.is_finite() || width <= 0.0 { return None; }
+        let mut slots = slots(library, options);
+        let mut shift = width - 1920.0;
+        for slot in slots.iter_mut().rev() {
+            let (key, left, cap, text, right) = *slot;
+            let measured = label_width(key);
+            if !measured.is_finite() || measured < 0.0 { return None; }
+            let grow = (measured + 2.0 - (right - text)).max(0.0);
+            if key == Key::Menu {
+                slot.4 += grow;
+            } else {
+                *slot = (key, left + shift - grow, cap, text + shift - grow, right + shift);
+                shift -= grow;
+            }
+        }
+        slots.windows(2).all(|p| p[0].4 + 4.0 <= p[1].1).then_some(slots)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         #[test]
-        fn w195_gap6_native_room_is_physical_and_strict() {
-            assert_eq!(unit(768.0,432.0,2.5,true), Some(0.4));
-            assert_eq!(unit(1920.0,1080.0,1.0,true), Some(1.0));
-            for (w,h,p,e) in [(1920.0,1080.0,1.0,false),(1280.0,720.0,1.0,true),
-                (1920.0,980.0,1.0,true),(1920.0,1080.0,f32::NAN,true)] {
-                assert_eq!(unit(w,h,p,e),None);
-            }
+        fn wave2b_keyboard_rail_uses_logical_room_and_translated_label_widths() {
+            assert_eq!(unit(1920.0, 64.0, 44.0), Some(1.0));
+            assert_eq!(unit(2560.0, 64.0, 44.0), Some(1.0));
+            assert_eq!(unit(640.0, 64.0, 44.0), None);
+            assert_eq!(unit(f32::NAN, 64.0, 44.0), None);
+            let short = fitted_slots(true, true, 1920.0, |_| 20.0).unwrap();
+            assert_eq!(short, slots(true, true));
+            let long = fitted_slots(true, true, 2100.0, |_| 170.0).unwrap();
+            assert!(long.windows(2).all(|p| p[0].4 < p[1].1));
+            assert!(long.iter().all(|s| s.4 - s.3 >= 170.0));
+            assert_eq!(long.last().unwrap().4, 2100.0 - 34.0);
+            assert!(fitted_slots(true, true, 1920.0, |_| 1000.0).is_none());
         }
         #[test]
         fn w195_gap6_library_f9_tracks_focus_without_a_dead_slot() {
@@ -1686,22 +1706,19 @@ mod gap6_reference {
 
 
 /// Logical layout gate shared by the semantic footer and its keyboard-only F9 menu.
-/// The fixed-width labels are from the Chinese reference; other locales keep the
-/// normal adaptive legend, including longer keys, accessibility and controller glyphs.
+/// Compute a readable logical unit; actual translated labels are measured before painting.
 pub(in crate::bigpicture) fn gap6_keyboard_unit(bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, keyboard: bool) -> Option<f32> {
     let eligible = keyboard && !bp.in_game() && bp.is_steam_skin()
         && !bp.launch_dialog && bp.menu.as_ref().is_none_or(|m| m.gap6_main_root()) && bp.quick_access.is_none()
         && bp.library_filter_drawer.is_none() && !bp.cloud_conflict.is_open()
         && !bp.activate_product.is_open() && !bp.pin_modal_open() && !bp.osk_open()
         && bp.shortcut_picker.is_none() && ui.is_enabled()
-        && i18n::language() == i18n::Lang::SimplifiedChinese
         && !bp.settings.ensure_accessibility_loaded().high_contrast;
     if !eligible || !primitives::rect_is_finite(screen) || !scale.is_finite() || scale <= 0.0 {
         return None;
     }
     // Use the adaptive legend when the fixed keyboard hints have no room.
-    let u = (screen.width() / 1920.0).min(footer_height(screen, scale) / 64.0);
-    (u * 46.0 >= paint::MIN_HIT_TARGET_PX).then_some(u)
+    gap6_reference::unit(screen.width(), footer_height(screen, scale), paint::MIN_HIT_TARGET_PX)
 }
 
 fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect,
@@ -1722,7 +1739,7 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     let profile = if sort {
         // Only a genuine keyboard edge/explicit keyboard preference gets keycaps;
         // the controller legend and other modals/OSK stay on their normal paths.
-        if !keyboard || !ui.is_enabled() || i18n::language() != i18n::Lang::SimplifiedChinese { return false; }
+        if !keyboard || !ui.is_enabled() { return false; }
         super::library::w201_sort_chrome_unit(ui, screen, f.s)
     } else { gap6_keyboard_unit(bp, ui, screen, f.s, keyboard) };
     let Some(u) = profile else { return false; };
@@ -1741,6 +1758,18 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     } else { true };
     let bar = Rect::from_min_max(pos2(screen.left(),screen.bottom()-bar_h), screen.max);
     let p = ui.painter().with_clip_rect(bar);
+    let command = |key| match key {
+            Key::Menu => ("Home", t!("Menu"), Some(Press::Guide)),
+            Key::Filter => ("F3", t!("Filters"), Some(Press::X)),
+            Key::Sort => ("F4", t!("Sort by"), Some(Press::Start)),
+            Key::Options => ("F9", t!("Options"), (!library).then_some(Press::Start)),
+            Key::Select => ("Enter", t!("Select"), Some(Press::A)),
+            Key::Back => ("Esc", t!("Back"), Some(Press::B)),
+        };
+    let Some(slots) = gap6_reference::fitted_slots(library && !overlay, options, bar.width() / u, |key| {
+        let label = command(key).1;
+        p.layout_no_wrap(label.to_owned(), w::font(29.0 * u), Color32::WHITE).size().x / u
+    }) else { return false; };
     let odin = Some(if home { PageChrome::Home } else if library { PageChrome::Library } else { PageChrome::Detail });
     if sort {
         // Measured bottom strip is near-neutral charcoal, not solid black.
@@ -1751,15 +1780,8 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     let cy = bar.bottom() - 37.5 * u;
     let x = |v| screen.left() + v * u;
     let last = bp.flash.filter(|(_, at)| (0.0..0.3).contains(&(f.now - at))).map(|(press,_)| press);
-    for (key,l,kw,tx,r) in gap6_reference::slots(library && !overlay, options) {
-        let (cap,label,press) = match key {
-            Key::Menu => ("Home", t!("Menu"), Some(Press::Guide)),
-            Key::Filter => ("F3", "筛选条件", Some(Press::X)), // This measured rail is zh-CN only.
-            Key::Sort => ("F4", "排序方式：", Some(Press::Start)),
-            Key::Options => ("F9", t!("Options"), (!library).then_some(Press::Start)),
-            Key::Select => ("Enter", t!("Select"), Some(Press::A)),
-            Key::Back => ("Esc", t!("Back"), Some(Press::B)),
-        };
+    for (key,l,kw,tx,r) in slots {
+        let (cap,label,press) = command(key);
         let key_rect = Rect::from_min_size(pos2(x(l),cy-22.5*u), vec2(kw*u,45.0*u));
         let hit = Rect::from_min_max(pos2(x(l),bar.top()),pos2(x(r),bar.bottom()));
         let resp = ui.interact(hit, Id::unique(("w195-gap6-footer",cap)), Sense::click());
@@ -1916,8 +1938,8 @@ pub(crate) fn draw_footer_items(
         })
         .collect();
 
-    let verified_odin = bp.is_steam_skin();
-    let high_contrast = chrome_high_contrast(bp, ui, verified_odin);
+    let steam_skin = bp.is_steam_skin();
+    let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
     let drawer_open = bp.quick_access.is_some()
         || bp.menu.is_some()
         || bp.library_filter_drawer.is_some();
@@ -1928,7 +1950,7 @@ pub(crate) fn draw_footer_items(
     let opaque = is_chrome_opaque(&bp.page(), drawer_open, modal_open, high_contrast);
 
     let odin = PageChrome::for_page(
-        &page, verified_odin,
+        &page, steam_skin,
         drawer_open || modal_open || bp.osk_open() || high_contrast || bp.in_game()
             || bp.shortcut_picker.is_some() || super::super::settings::settings_dropdown_visible(bp),
         screen, ui.ctx().pixels_per_point(),
@@ -2077,15 +2099,6 @@ mod tests {
 
     #[test]
     fn w26_detail_chrome_paints_only_measured_wifi_and_reuses_native_bell() {
-        for (route, verified, in_game, expected) in [
-            (Page::Game(440), true, false, true),
-            (Page::GameManage(440), true, false, true),
-            (Page::Settings, true, false, false),
-            (Page::Game(440), false, false, false),
-            (Page::Game(440), true, true, false),
-        ] {
-            assert_eq!(detail_uses_measured_radio(&route, verified, in_game), expected);
-        }
         assert_eq!(measured_wifi_strength(None, false), None);
         assert_eq!(measured_wifi_strength(Some(0), false), None);
         assert_eq!(measured_wifi_strength(Some(99), true), Some(0));

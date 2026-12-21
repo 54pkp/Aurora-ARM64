@@ -64,7 +64,7 @@ use super::super::focus::{Focus, Place};
 use super::super::paint;
 use super::super::steam_skin::{SpPalette, SpTypography};
 use super::super::steam_ui::primitives;
-use super::{STORAGE, bi};
+use super::STORAGE;
 
 pub(super) fn entry_key(root: &Path) -> String {
     use std::fmt::Write;
@@ -138,7 +138,7 @@ pub(super) fn draw(
             Align2::LEFT_BOTTOM, &view.summary, w::font(SpTypography::ACTIVITY_META * s), SpPalette::FIELD_LABEL);
         if view.games.is_empty() {
             let rect = row(y, 56.0);
-            primitives::sp_row_info(&painter, rect, bi("Installed games", "已安装游戏"), t!("None found"), s);
+            primitives::sp_row_info(&painter, rect, t!("Installed games"), t!("None found"), s);
             y = rect.bottom();
         }
         for (ordinal, game) in view.games.iter().enumerate() {
@@ -157,7 +157,7 @@ pub(super) fn draw(
         }
     } else {
         let rect = row(y, 60.0);
-        primitives::sp_row_info(&painter, rect, bi("Library details", "库详情"), t!("Unavailable"), s);
+        primitives::sp_row_info(&painter, rect, t!("Library details"), t!("Unavailable"), s);
         y = rect.bottom();
     }
     BodyResult { next_y: y, back: active && hit.activated }

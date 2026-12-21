@@ -411,6 +411,7 @@ struct Report {
     wifi_status: Option<String>,
     health: Health,
     clock: Option<(u64, String)>,
+    mixer_error: Option<bool>,
     audio_error: bool,
     light_error: bool,
     radio_error: RadioError,
@@ -897,8 +898,9 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
         let queued = job.mixer_queued_at.or(job.queued_at).unwrap_or(started);
         let deadline = queued + Duration::from_secs(2);
         let fresh = || running() && Instant::now() < deadline;
+        report.mixer_error = Some(true); // expired jobs cannot masquerade as success
         if fresh() {
-            let _ = match req {
+            let ok = match req {
                 MixerRequest::QamStreamVolume { intent, max_safe_volume_pct } => {
                     backend.begin(deadline.min(Instant::now() + Duration::from_millis(900)));
                     backend.set_qam_stream_volume(intent, *max_safe_volume_pct, &fresh)
@@ -917,6 +919,7 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
                     profile_name,
                 } => backend.set_bt_card_profile(card_name, profile_name),
             };
+            report.mixer_error = Some(!ok);
             if running() {
                 if matches!(req, MixerRequest::QamStreamVolume { .. }) {
                     // Give the already-existing published refresh its own budget.
@@ -1176,6 +1179,7 @@ impl State {
             }
         }
         if job.read_mixer || job.mixer.is_some() {
+            if let Some(error) = report.mixer_error { self.report.mixer_error = Some(error); }
             if let Some(mixer) = report.mixer {
                 self.report.mixer = Some(mixer);
             }
@@ -1280,7 +1284,7 @@ impl State {
         state.unavailable = self.unavailable;
         state.loading = self.refresh.last.is_none()
             || (self.audio_at.is_none() && (self.queued.read_audio || self.active.read_audio));
-        state.audio_error = self.report.audio_error;
+        state.audio_error = self.report.audio_error || self.report.mixer_error.unwrap_or(false);
         state.light_error = self.report.light_error;
         state.switching = self.switching();
         if let Some(r) = self.report.radios {

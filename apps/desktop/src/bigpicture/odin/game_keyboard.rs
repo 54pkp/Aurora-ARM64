@@ -18,7 +18,7 @@ use crate::odin_sway::text_target::FloatingPlacement;
 use client::ingame::{TextInputRequest, TextInputSession};
 use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
-use std::path::PathBuf;
+use std::{fmt, path::PathBuf};
 use std::time::SystemTime;
 use ui::{Theme, widgets as w};
 
@@ -30,7 +30,7 @@ const MAX_CHARS: usize = 1000;
 // expose zwp_text_input_v3 and switching to Wayland virtual-keyboard fallback.
 const FALLBACK_WAIT_SECS: f64 = 0.18;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SteamworksTextInputRequest {
     pub app_id: model::AppId,
     pub token: String,
@@ -53,7 +53,7 @@ impl SteamworksTextInputRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct SteamworksTextReply {
     pub key: TextRequestKey,
     pub floating: bool,
@@ -61,11 +61,33 @@ pub(super) struct SteamworksTextReply {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Submission {
     pub wayland_commit: Option<String>,
     pub virtual_keyboard_commit: Option<String>,
     pub steamworks_reply: Option<SteamworksTextReply>,
+}
+
+// Logging a local session must never disclose its launch token, description,
+// an in-flight composition, or either the original or submitted text.
+impl fmt::Debug for SteamworksTextInputRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SteamworksTextInputRequest").field("app_id", &self.app_id)
+            .field("request_id", &self.request_id).field("floating", &self.floating).finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for SteamworksTextReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SteamworksTextReply").field("key", &self.key)
+            .field("floating", &self.floating).field("submitted", &self.submitted).finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Submission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Submission").field("steamworks_reply", &self.steamworks_reply).finish_non_exhaustive()
+    }
 }
 
 struct SteamworksSession {
@@ -101,18 +123,25 @@ fn floating_field(
         return None;
     }
     let [right, bottom] = [left.checked_add(width)?, top.checked_add(height)?];
-    if right > placement.window_size_px[0] || bottom > placement.window_size_px[1] {
-        return None;
-    }
+    let [window_w, window_h] = placement.window_size_px;
     let [ox, oy] = placement.window_origin_px;
-    let [right, bottom] = [ox.checked_add(right)?, oy.checked_add(bottom)?];
-    if right > layer_w || bottom > layer_h {
+    if window_w == 0 || window_h == 0 || !(1..=8).contains(&placement.max_game_pixel_scale) {
         return None;
     }
-    Some(Rect::from_min_max(
-        screen.min + vec2(ox.checked_add(left)? as f32 / ppp, oy.checked_add(top)? as f32 / ppp),
-        screen.min + vec2(right as f32 / ppp, bottom as f32 / ppp),
-    ))
+    // An Xwayland client may be 1x on a HiDPI output; a native buffer may use
+    // the fractional scale or its integer ceiling. Steam supplies no scale.
+    // Bound all plausible positions INSIDE this same window. At 1x this is
+    // the exact rectangle, including offsets on monitors left of the origin.
+    let max_scale = f64::from(placement.max_game_pixel_scale);
+    let min_scale = 1.0_f64.max(f64::from(right) / f64::from(window_w))
+        .max(f64::from(bottom) / f64::from(window_h));
+    if min_scale > max_scale { return None; }
+    let min = vec2((f64::from(ox) + f64::from(left) / max_scale) as f32,
+                   (f64::from(oy) + f64::from(top) / max_scale) as f32);
+    let max = vec2((f64::from(ox) + f64::from(right) / min_scale) as f32,
+                   (f64::from(oy) + f64::from(bottom) / min_scale) as f32);
+    let field = Rect::from_min_max(screen.min + min / ppp, screen.min + max / ppp).intersect(screen);
+    (field.is_finite() && field.is_positive()).then_some(field)
 }
 
 fn xwayland_fallback_allowed() -> bool {
@@ -411,7 +440,7 @@ impl Editor {
     }
 
     pub(super) fn used_floating_placement(&self) -> Option<FloatingPlacement> {
-        if self.closed || self.status != Status::Active {
+        if self.closed || !(self.status == Status::Active || self.fallback) {
             return None;
         }
         self.osk.avoid_rect?;
@@ -472,7 +501,7 @@ impl Editor {
     }
 
     fn try_enable_fallback(&mut self, elapsed: f64, allowed: bool) -> bool {
-        if self.closed || self.fallback || !allowed {
+        if self.closed || self.fallback || self.is_password() || !allowed {
             return false;
         }
         let ready = match self.status {
@@ -501,13 +530,15 @@ impl Editor {
 
     fn sync_osk_preferences(&mut self, ctx: &egui::Context) {
         let prefs = self.prefs_cache.resolve(ctx);
-        let allow_pinyin = !self.is_password()
+        let allow_pinyin = !self.is_password() && self.status != Status::Protected
             && prefs.enabled_languages.contains(&OskInputLanguage::ZhCnPinyin);
-        self.osk.allow_pinyin(allow_pinyin);
+        // Install a changed language list before deciding whether this field
+        // can compose; otherwise enabling Pinyin live can consult yesterday's list.
         if self.prefs_cache.last_applied.as_ref() != Some(&prefs) {
             self.prefs_cache.last_applied = Some(prefs.clone());
             self.osk.apply_preferences(prefs);
         }
+        self.osk.allow_pinyin(allow_pinyin);
     }
 
     fn cancel(&mut self) {
@@ -776,6 +807,12 @@ impl Editor {
         if self.closed {
             return;
         }
+        if !screen.is_finite() || !screen.is_positive() || !s.is_finite() || s <= 0.0 {
+            // A transient empty layer configure must not replay a held action.
+            keys.clear();
+            self.osk.discard_presses();
+            return;
+        }
         self.sync_osk_preferences(ui.ctx());
         let steam_skin = is_steam_skin_ctx(ui.ctx());
         let skin = GameKeyboardSkin::resolve(steam_skin, self.osk.theme_preset, t);
@@ -853,20 +890,16 @@ impl Editor {
             92.0 * s
         };
         self.osk.avoid_rect = self.steamworks.as_ref()
-            .filter(|sw| sw.session.is_floating() && self.status == Status::Active)
-            .and_then(|sw| floating_field(sw.placement?, sw.rect?, screen, ui.ctx().pixels_per_point()))
-            .filter(|field| {
-                let room_top = field.top() - screen.top();
-                let room_bottom = screen.bottom() - field.bottom();
-                // The edit bar is visible alongside the keyboard and must avoid the field too.
-                room_top.max(room_bottom) >= osk_h + box_h
-            });
+            .filter(|sw| sw.session.is_floating() && (self.status == Status::Active || self.fallback))
+            .and_then(|sw| floating_field(sw.placement?, sw.rect?, screen, ui.ctx().pixels_per_point()));
+        // If neither side fits (large IME or centered field), choose the
+        // larger free region instead of reverting to a fixed obscuring side.
         let dock_top = osk::dock_at_top(&self.osk, screen);
         let box_ = if dock_top {
             let y0 = (screen.top() + osk_h).min(screen.bottom() - box_h).max(screen.top());
             Rect::from_min_max(pos2(screen.left(), y0), pos2(screen.right(), (y0 + box_h).min(screen.bottom())))
         } else {
-            let top = screen.bottom() - osk_h;
+            let top = (screen.bottom() - osk_h).clamp(screen.top(), screen.bottom());
             Rect::from_min_max(
                 pos2(screen.left(), (top - box_h).max(screen.top())),
                 pos2(screen.right(), top),
@@ -1062,7 +1095,7 @@ mod tests {
                 let mut editor = Editor::for_steamworks(request);
                 assert!(editor.set_floating_placement(&key, Some(FloatingPlacement {
                     output_size_px: [1920, 1080], window_origin_px: [0, 0],
-                    window_size_px: [1920, 1080],
+                    window_size_px: [1920, 1080], max_game_pixel_scale: 1,
                 })));
                 editor.change(Status::Active);
                 let draft = if multiline { "First line\nSecond line" } else { "Draft text" };
@@ -1112,7 +1145,7 @@ mod tests {
         let key = request.key();
         let mut editor = Editor::for_steamworks(request);
         assert!(editor.set_floating_placement(&key, Some(FloatingPlacement {
-            output_size_px: [1920, 1080], window_origin_px: [0, 0], window_size_px: [1920, 1080],
+            output_size_px: [1920, 1080], window_origin_px: [0, 0], window_size_px: [1920, 1080], max_game_pixel_scale: 1,
         })));
         editor.change(Status::Active);
         editor.osk.instant_menus = true;
@@ -1139,6 +1172,87 @@ mod tests {
                 && !r.rect.intersect(field).is_positive()
         }));
         assert!(editor.matches_steamworks_request(&key));
+    }
+
+    #[test]
+    fn w2c_floating_uses_entered_external_output_and_limits_dpi_uncertainty_to_window() {
+        let screen = Rect::from_min_size(pos2(5.0, 10.0), vec2(960.0, 540.0));
+        let placement = FloatingPlacement {
+            output_size_px: [1920, 1080], window_origin_px: [160, 90],
+            window_size_px: [1600, 900], max_game_pixel_scale: 2,
+        };
+        let field = floating_field(placement, (100, 800, 200, 80), screen, 2.0).unwrap();
+        // Lower bound is 2x client pixels; upper bound is a 1x X11 game.
+        assert_eq!(field, Rect::from_min_max(pos2(110.0, 255.0), pos2(235.0, 495.0)));
+        assert!(floating_field(placement, (0, 2400, 1, 1), screen, 2.0).is_none());
+        assert!(floating_field(placement, (0, 1, 2, 3), screen, 1.5).is_none());
+        let clipped = FloatingPlacement { window_origin_px: [-80, -40], max_game_pixel_scale: 1, ..placement };
+        assert_eq!(floating_field(clipped, (0, 0, 100, 80), screen, 2.0).unwrap(),
+                   Rect::from_min_max(screen.min, pos2(15.0, 30.0)));
+        assert!(floating_field(clipped, (0, 0, 10, 10), screen, 2.0).is_none());
+    }
+
+    #[test]
+    fn w2c_standalone_layer_candidates_page_without_submission_and_cancel_returns_original_once() {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+            enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+            ..Default::default()
+        }));
+        let original = "saved-原稿";
+        let req = SteamworksTextInputRequest {
+            app_id: 25, token: "private-token".into(), pid: 67, request_id: 125,
+            floating: false, password: false, multiline: false, description: "private-label".into(),
+            char_max: 32, existing_text: original.into(), rect: None,
+        };
+        for secret in [original, "private-token", "private-label"] {
+            assert!(!format!("{req:?}").contains(secret));
+        }
+        let key = req.key();
+        let mut editor = Editor::for_steamworks(req);
+        editor.osk.instant_menus = true;
+        editor.osk.nav_sounds = false;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let _ = w07_g11_draw(&ctx, &mut editor, screen, 1.0, vec![]);
+        for (i, (row, col)) in [(2usize, 2usize), (2, 6), (1, 8)].into_iter().enumerate() {
+            editor.osk.focus.current = Some(Id::unique(("bp-osk-k", row, col))); // s, h, i
+            let _ = w07_g11_draw(&ctx, &mut editor, screen, 1.4 + 0.2 * i as f64, vec![Press::A]);
+        }
+        assert_eq!(editor.osk.demo_composition(), Some(("shi", 1)));
+        let _ = w07_g11_draw(&ctx, &mut editor, screen, 2.0, vec![Press::Rb]);
+        assert_eq!(editor.osk.demo_composition(), Some(("shi", 2)));
+        assert_eq!(editor.draft, original);
+        let _ = w07_g11_draw(&ctx, &mut editor, screen, 2.2, vec![Press::Rt]);
+        assert!(editor.draft.len() > original.len() && !editor.osk.composing());
+        assert!(editor.take_submission().is_none());
+        // Cancel after a committed candidate and a fresh, uncommitted preedit.
+        editor.osk.focus.current = Some(Id::unique(("bp-osk-k", 3usize, 6usize)));
+        let _ = w07_g11_draw(&ctx, &mut editor, screen, 2.4, vec![Press::A]);
+        assert!(editor.osk.composing());
+        let reply = editor.cancel_steamworks_reply().unwrap();
+        assert!(reply.key == key && !reply.submitted && !reply.floating);
+        assert_eq!(reply.text, original);
+        assert!(!format!("{reply:?}").contains(original));
+        assert!(editor.draft.is_empty() && !editor.osk.composing());
+        assert!(editor.take_submission().is_none() && editor.cancel_steamworks_reply().is_none());
+    }
+
+    #[test]
+    fn w2c_live_languages_cannot_restore_preedit_on_a_protected_field() {
+        let ctx = egui::Context::default();
+        let mut ed = Editor::new();
+        let mut prefs = OskPreferences { enabled_languages: vec![OskInputLanguage::EnUsQwerty], ..Default::default() };
+        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone()));
+        ed.change(Status::Active);
+        ed.sync_osk_preferences(&ctx);
+        assert!(ed.osk.demo_composition().is_none());
+        prefs.enabled_languages.push(OskInputLanguage::ZhCnPinyin);
+        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone()));
+        ed.sync_osk_preferences(&ctx);
+        assert_eq!(ed.osk.demo_composition(), Some(("", 0)));
+        ed.change(Status::Protected);
+        ed.sync_osk_preferences(&ctx);
+        assert!(ed.osk.demo_composition().is_none() && !ed.can_edit());
     }
 
     #[test]
@@ -1175,7 +1289,7 @@ mod tests {
             let placement = FloatingPlacement {
                 output_size_px: [1920, 1080],
                 window_origin_px: origin,
-                window_size_px: size,
+                window_size_px: size, max_game_pixel_scale: 1,
             };
             assert!(!editor.set_floating_placement(&TextRequestKey { request_id: 10, ..request.clone() }, Some(placement)));
             assert_eq!(editor.used_floating_placement(), None);

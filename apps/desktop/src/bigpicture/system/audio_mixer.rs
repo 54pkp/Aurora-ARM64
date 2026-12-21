@@ -359,6 +359,32 @@ pub struct WpctlStatusSnapshot {
     pub streams: Vec<WpctlNodeEntry>,
 }
 
+
+#[cfg(any(test, target_os = "linux"))]
+impl WpctlStatusSnapshot {
+    /// A transient numeric id is valid only in the original role and with its observed name.
+    pub(crate) fn matches_route(&self, source: bool, id: &str, name: &str, default: bool) -> bool {
+        let rows = if source { &self.sources } else { &self.sinks };
+        let mut hits = rows.iter().filter(|r| r.id == id);
+        hits.next().is_some_and(|r| r.friendly_name == name && (!default || r.is_default)) && hits.next().is_none()
+    }
+}
+#[cfg(test)]
+#[test]
+fn route_receipt_rejects_reused_or_ambiguous_nodes() {
+    let row = WpctlNodeEntry { id: "31".into(), friendly_name: "Headphones".into(), volume_pct: None,
+        muted: false, is_default: false };
+    let mut snap = WpctlStatusSnapshot { sinks: vec![row.clone()], ..Default::default() };
+    assert!(snap.matches_route(false, "31", "Headphones", false));
+    assert!(!snap.matches_route(false, "31", "Headphones", true));
+    assert!(!snap.matches_route(true, "31", "Headphones", false));
+    assert!(!snap.matches_route(false, "31", "HDMI", false));
+    snap.sinks[0].is_default = true;
+    assert!(snap.matches_route(false, "31", "Headphones", true));
+    snap.sinks.push(row);
+    assert!(!snap.matches_route(false, "31", "Headphones", false));
+}
+
 /// Safely parse `wpctl status` output (Audio Sinks, Sources, and Streams).
 ///
 /// Handles Unicode box-drawing characters (`│`, `├`, `└`, `─`), localized

@@ -239,6 +239,8 @@ static CLIP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Default)]
 struct AsyncSaveStatus {
+    ring_pruned: usize,
+    ring_issue: Option<&'static str>,
     in_flight: usize,
     last_completed_clip: Option<PathBuf>,
     last_error: Option<&'static str>,
@@ -247,6 +249,7 @@ struct AsyncSaveStatus {
 
 #[cfg(target_os = "linux")]
 struct RingCapture {
+    limits: Arc<Mutex<(usize,u64)>>,
     stop_flag: Arc<AtomicBool>,
     quality: RecordingQuality,
     children: Vec<std::process::Child>,
@@ -707,9 +710,10 @@ pub(crate) fn prune_storage_quota(dir: &Path, max_bytes: u64) -> io::Result<usiz
         if total_bytes <= max_bytes {
             break;
         }
-        if fs::remove_file(&path).is_ok() {
-            total_bytes = total_bytes.saturating_sub(len);
-            pruned += 1;
+        match fs::remove_file(&path) {
+            Ok(()) => { total_bytes = total_bytes.saturating_sub(len); pruned += 1; }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => total_bytes = total_bytes.saturating_sub(len),
+            Err(e) => return Err(e),
         }
     }
     Ok(pruned)
@@ -750,8 +754,10 @@ pub(crate) fn prune_ring_segments(ring_dir: &Path, max_segments: usize) -> io::R
     let to_remove = segments.len() - max_segments;
     let mut pruned = 0usize;
     for (_, _, path) in segments.into_iter().take(to_remove) {
-        if fs::remove_file(&path).is_ok() {
-            pruned += 1;
+        match fs::remove_file(&path) {
+            Ok(()) => pruned += 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e),
         }
     }
     Ok(pruned)
@@ -799,9 +805,10 @@ pub(crate) fn prune_ring_storage_quota(ring_dir: &Path, max_bytes: u64) -> io::R
         if total_bytes <= max_bytes {
             break;
         }
-        if fs::remove_file(&path).is_ok() {
-            total_bytes = total_bytes.saturating_sub(len);
-            pruned += 1;
+        match fs::remove_file(&path) {
+            Ok(()) => { total_bytes = total_bytes.saturating_sub(len); pruned += 1; }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => total_bytes = total_bytes.saturating_sub(len),
+            Err(e) => return Err(e),
         }
     }
     Ok(pruned)
@@ -1044,56 +1051,75 @@ impl RecordingManager {
             self.stop_ring_capture();
             return;
         }
-        if let Some(ref dir) = self.recordings_dir {
-            let ring_dir = dir.join(RING_SUBDIR_NAME);
-            let _ = prune_ring_segments(&ring_dir, self.config.max_ring_segments());
-        }
 
         #[cfg(target_os = "linux")]
         {
-            if let Some(ref existing) = self.ring {
-                if existing.quality == self.config.quality {
+            let max_segments = self.config.max_ring_segments();
+            let max_bytes = self.config.max_storage_bytes();
+            if let Some(ref mut existing) = self.ring {
+                let same_segment_limit = existing.limits.lock().unwrap_or_else(|e| e.into_inner()).0 == max_segments;
+                if same_segment_limit && existing.quality == self.config.quality
+                    && existing.children.iter_mut().all(|c| matches!(c.try_wait(), Ok(None))) {
+                    *existing.limits.lock().unwrap_or_else(|e| e.into_inner()) = (max_segments, max_bytes);
                     return;
                 }
                 self.stop_ring_capture();
             }
             let caps = self.effective_caps();
-            let Some(recorder) = caps.recorder else {
-                return;
-            };
-            let Some(ref dir) = self.recordings_dir else {
-                return;
-            };
-            let ring_dir = dir.join(RING_SUBDIR_NAME);
-            if ensure_safe_directory(dir).is_err() || ensure_safe_directory(&ring_dir).is_err() {
-                return;
-            }
-            let max_segments = self.config.max_ring_segments();
-            let max_bytes = self.config.max_storage_bytes();
-            let _ = prune_ring_segments(&ring_dir, max_segments);
-            let _ = prune_ring_storage_quota(&ring_dir, max_bytes);
-
-            if let Ok(children) = spawn_linux_ring_recorder(
-                &recorder,
-                caps.ffmpeg.as_deref(),
-                &ring_dir,
-                self.config.quality,
-                max_segments,
-            ) {
+            let reason = caps.unavailable_reason_text();
+            let result = (|| {
+                let recorder = caps.recorder.as_ref().ok_or(reason)?;
+                let dir = self.recordings_dir.as_ref().ok_or("Local recording directory is unavailable")?;
+                let ring_dir = dir.join(RING_SUBDIR_NAME);
+                ensure_safe_directory(dir).and_then(|_| ensure_safe_directory(&ring_dir))
+                    .map_err(|_| "Unable to access the replay buffer directory")?;
+                let count = prune_ring_segments(&ring_dir, max_segments)
+                    .and_then(|a| prune_ring_storage_quota(&ring_dir, max_bytes).map(|b| a.saturating_add(b)))
+                    .map_err(|_| "Unable to clean the replay buffer quota")?;
+                let children = spawn_linux_ring_recorder(recorder, caps.ffmpeg.as_deref(), &ring_dir, self.config.quality, max_segments)?;
                 let stop_flag = Arc::new(AtomicBool::new(false));
-                spawn_ring_pruner(
-                    Arc::clone(&stop_flag),
-                    ring_dir,
-                    max_segments,
-                    max_bytes,
-                );
-                self.ring = Some(RingCapture {
-                    stop_flag,
-                    quality: self.config.quality,
-                    children,
-                });
+                let limits = Arc::new(Mutex::new((max_segments, max_bytes)));
+                let ring = RingCapture { stop_flag: stop_flag.clone(), quality: self.config.quality, limits: limits.clone(), children };
+                // If the pruning worker cannot start, drop the capture rather than run unbounded.
+                spawn_ring_pruner(stop_flag, ring_dir, limits, self.async_save.clone())
+                    .map_err(|_| "Unable to start replay buffer quota cleanup")?;
+                self.ring = Some(ring);
+                Ok::<usize, &'static str>(count)
+            })();
+            let mut info = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
+            match result {
+                Ok(count) => { info.ring_pruned = info.ring_pruned.saturating_add(count); info.ring_issue = None; }
+                Err(e) => info.ring_issue = Some(e),
             }
         }
+    }
+
+    /// Non-destructive inspection: do not consume the media gallery's save receipt.
+    pub(crate) fn display_status(&mut self) -> String {
+        let state = self.state();
+        let info = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lines = vec![match state {
+            RecordingState::Recording { .. } => i18n::t!("Recording").to_string(),
+            RecordingState::Saving => i18n::t!("Saving").to_string(),
+            RecordingState::Idle => i18n::t!("Idle").to_string(),
+            RecordingState::Unavailable { reason } => reason.to_string(),
+        }];
+        if let Some(err) = info.last_error { lines.push(err.to_string()); }
+        if self.config.mode == RecordingMode::Background {
+            if let Some(reason) = info.ring_issue { lines.push(reason.to_string()); }
+            #[cfg(target_os = "linux")]
+            if let Some(ring) = self.ring.as_mut() {
+                if ring.children.iter_mut().any(|c| !matches!(c.try_wait(), Ok(None))) {
+                    lines.push(i18n::t!("Replay capture stopped unexpectedly").to_string());
+                } else {
+                    lines.push(i18n::t!("Replay buffer active").to_string());
+                }
+            }
+            if info.ring_pruned > 0 {
+                lines.push(format!("{}: {}", i18n::t!("Replay segments cleaned"), info.ring_pruned));
+            }
+        }
+        lines.join(" · ")
     }
 
     /// Return the active recording configuration.
@@ -1181,7 +1207,9 @@ impl RecordingManager {
             self.active_output = None;
             self.active_staging = None;
             self.state = RecordingState::Idle;
-            Some(capture_exited_reason())
+            let reason = capture_exited_reason();
+            self.async_save.lock().unwrap_or_else(|e| e.into_inner()).last_error = Some(reason);
+            Some(reason)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1287,7 +1315,8 @@ impl RecordingManager {
             if ensure_safe_directory(dir).is_err() {
                 return Err("Unable to access local recordings directory");
             }
-            let _ = prune_storage_quota(dir, self.config.max_storage_bytes());
+            prune_storage_quota(dir, self.config.max_storage_bytes())
+                .map_err(|_| "Unable to clean the recording quota")?;
 
             let app_tag = app_id.unwrap_or(0);
             let out_path = unique_clip_path(dir, "aurora_clip", app_tag, now_unix_secs);
@@ -1415,11 +1444,10 @@ impl RecordingManager {
         let clamped_dur = duration_secs.clamp(1, 3600);
         let caps = self.effective_caps();
         let Some(ffmpeg) = caps.ffmpeg.clone() else {
-            let reason = caps.unavailable_reason_text();
             if caps.recorder.is_none() {
-                self.state = RecordingState::Unavailable { reason };
+                self.state = RecordingState::Unavailable { reason: caps.unavailable_reason_text() };
             }
-            return Err(reason);
+            return Err(i18n::t!("Clip export requires ffmpeg"));
         };
         let Some(ref dir) = self.recordings_dir else {
             return Err(unavailable_reason());
@@ -1431,7 +1459,8 @@ impl RecordingManager {
         // Prefer the newest rolling ring segments in `.ring/`, falling back to
         // the active staging/output clip if present.
         let ring_dir = dir.join(RING_SUBDIR_NAME);
-        let _ = prune_ring_segments(&ring_dir, self.config.max_ring_segments());
+        prune_ring_segments(&ring_dir, self.config.max_ring_segments())
+            .map_err(|_| "Unable to clean the replay buffer quota")?;
         let mut sources = select_recent_ring_segments(&ring_dir, clamped_dur);
         if sources.is_empty()
             && let Some(active) = self
@@ -1446,7 +1475,7 @@ impl RecordingManager {
             sources.push(active);
         }
         if sources.is_empty() {
-            return Err(caps.unavailable_reason_text());
+            return Err(i18n::t!("No replay segments have been recorded yet"));
         }
 
         let ts = now_unix_secs();
@@ -1517,7 +1546,7 @@ impl RecordingManager {
         let validated = validate_clip_source_no_symlinks(source)?;
         let caps = resolve_backend_caps();
         let Some(ffmpeg) = caps.ffmpeg else {
-            return Err(unavailable_reason());
+            return Err(i18n::t!("Clip export requires ffmpeg"));
         };
         let out_path = trimmed_output_path(&validated, range)?;
 
@@ -1662,7 +1691,10 @@ fn finalize_manual_recording_worker(
     };
 
     if let Some(ref dir) = recordings_dir {
-        let _ = prune_storage_quota(dir, max_bytes);
+        prune_storage_quota(dir, max_bytes).map_err(|_| "Recording finalized; storage quota cleanup failed")?;
+        if final_path.as_ref().is_some_and(|p| !is_valid_non_empty_file(p)) {
+            return Err("Recording exceeded the storage quota and was removed");
+        }
     }
     if had_child && final_path.is_none() {
         return Err("Recording produced no video data");
@@ -1742,35 +1774,37 @@ fn export_recent_clip_worker(
         let _ = fs::remove_file(out_path);
         return Err("Failed to export recent clip");
     }
-    let _ = prune_storage_quota(recordings_dir, max_bytes);
+    prune_storage_quota(recordings_dir, max_bytes).map_err(|_| "Clip exported; storage quota cleanup failed")?;
+    if !is_valid_non_empty_file(out_path) { return Err("Exported clip exceeded the storage quota and was removed"); }
     Ok(out_path.to_path_buf())
 }
 
 #[cfg(target_os = "linux")]
 fn spawn_ring_pruner(
+
     stop_flag: Arc<AtomicBool>,
     ring_dir: PathBuf,
-    max_segments: usize,
-    max_bytes: u64,
-) {
-    let _ = std::thread::Builder::new()
-        .name("aurora-rec-ring-prune".into())
-        .spawn(move || {
-            let tick = Duration::from_millis(200);
-            let prune_every_ticks = ((RING_SEGMENT_SECS as u64 * 1000) / 2 / 200).max(1);
-            let mut ticks = 0u64;
-            while !stop_flag.load(Ordering::Acquire) {
-                std::thread::sleep(tick);
-                if stop_flag.load(Ordering::Acquire) {
-                    break;
-                }
-                ticks += 1;
-                if ticks % prune_every_ticks == 0 {
-                    let _ = prune_ring_segments(&ring_dir, max_segments);
-                    let _ = prune_ring_storage_quota(&ring_dir, max_bytes);
-                }
+    limits: Arc<Mutex<(usize,u64)>>,
+    report: Arc<Mutex<AsyncSaveStatus>>,
+) -> io::Result<()> {
+    std::thread::Builder::new().name("aurora-rec-ring-prune".into()).spawn(move || {
+        let every = ((RING_SEGMENT_SECS as u64 * 1000) / 2 / 200).max(1);
+        let mut tick = 0u64;
+        while !stop_flag.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(200));
+            if stop_flag.load(Ordering::Acquire) { break; }
+            tick += 1;
+            if tick % every != 0 { continue; }
+            let (max_segments,max_bytes) = *limits.lock().unwrap_or_else(|e| e.into_inner());
+            let result = prune_ring_segments(&ring_dir, max_segments)
+                .and_then(|n| prune_ring_storage_quota(&ring_dir, max_bytes).map(|m| n.saturating_add(m)));
+            let mut r = report.lock().unwrap_or_else(|e| e.into_inner());
+            match result {
+                Ok(count) => { r.ring_pruned = r.ring_pruned.saturating_add(count); r.ring_issue = None; }
+                Err(_) => { r.ring_issue = Some("Unable to clean the replay buffer quota"); }
             }
-        });
+        }
+    }).map(|_| ())
 }
 
 #[cfg(target_os = "linux")]
@@ -1990,6 +2024,17 @@ fn stop_child_gracefully(child: &mut std::process::Child) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_inspection_does_not_consume_the_save_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = RecordingManager::new_for_test(dir.path().join("cfg.json"), dir.path().to_path_buf(),
+            BackendCaps::default());
+        { let mut s = mgr.async_save.lock().unwrap(); s.last_error = Some("export failed");
+          s.pending_delivery = Some(Err("export failed")); }
+        assert!(mgr.display_status().contains("export failed"));
+        assert_eq!(mgr.take_completed_save(), Some(Err("export failed")));
+    }
+
     use super::*;
 
     #[test]

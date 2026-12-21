@@ -99,27 +99,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     };
     if let Some(rx) = &bp.settings.dock_rx {
         match rx.try_recv() {
-            Ok((revision, persisted, probes)) => {
+            Ok((revision, persisted, _probes)) => {
                 if revision == bp.settings.dock_revision {
                     bp.settings.dock_machine = Some(persisted);
                 }
                 bp.settings.dock_probe_at = Some(Instant::now());
                 bp.settings.dock_rx = None;
-                let dock = bp
-                    .settings
-                    .dock_machine
-                    .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
-                if let Some(new_plan) = dock.reconcile_hotplug(&probes) {
-                    let _ = dock.save_to_disk();
-                    #[cfg(target_os = "linux")]
-                    {
-                        f.app._rt.spawn_blocking(move || {
-                            dock_profile::apply_dock_plan_linux(&new_plan);
-                        });
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    let _ = new_plan;
-                }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 bp.settings.dock_rx = None;
@@ -140,9 +125,15 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         .dock_machine
         .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
     let plan = dock.active_plan().clone();
+    #[cfg(target_os="linux")]
+    let receipt = dock_profile::dock_receipt();
+    #[cfg(target_os="linux")]
+    let requested = receipt.requested.clone().unwrap_or_else(||plan.clone());
+    #[cfg(not(target_os="linux"))]
+    let requested = plan.clone();
     let dock_scale_idx = dock_profile::ScalingMode::ALL
         .iter()
-        .position(|m| *m == plan.scaling)
+        .position(|m| *m == requested.scaling)
         .unwrap_or(0);
     let dock_summary = match &plan.mode_state {
         dock_profile::DockMode::Handheld => format!(
@@ -394,24 +385,26 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             "disp-dock-scaling",
             t!("Display Scaling Mode"),
             t!("Saved per display profile in dock-profiles.json (DSI-1 DPMS is never toggled)."),
-            dock_scaling_label(plan.scaling).to_string(),
+            dock_scaling_label(requested.scaling).to_string(),
             dock_scale_idx == 0,
             dock_scale_idx + 1 >= dock_profile::ScalingMode::ALL.len(),
-            menu_step(dock_profile::ScalingMode::ALL.iter().copied().map(dock_scaling_label), Some(dock_scale_idx), |bp, _, _, change| {
-                let dock = bp
-                    .settings
-                    .dock_machine
-                    .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
-                let cur = dock.active_plan().scaling;
-                let idx = dock_profile::ScalingMode::ALL
-                    .iter()
-                    .position(|m| *m == cur)
-                    .unwrap_or(0);
-                let next = dock_profile::ScalingMode::ALL
-                    [change.index(dock_profile::ScalingMode::ALL.len(), idx)];
-                dock.set_active_scaling(next);
-                if dock.save_to_disk().is_ok() {
-                    bp.settings.dock_revision = bp.settings.dock_revision.wrapping_add(1);
+            menu_step(dock_profile::ScalingMode::ALL.iter().copied().map(dock_scaling_label), Some(dock_scale_idx), {
+                let id = requested.connector_id.clone();
+                let cur = requested.scaling;
+                move |bp, f, ctx, change| {
+                    if f.app.demo { return; }
+                    let next = change.item(&dock_profile::ScalingMode::ALL,cur);
+                    #[cfg(target_os="linux")]
+                    if !f.app.demo && dock_profile::live_dock_session() {
+                        queue_external_edit(bp,f,ctx,dock_profile::DockEdit::Scale(id,next));
+                        return;
+                    }
+                    let _ = (&id,f,ctx);
+                    let dock=bp.settings.dock_machine.get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
+                    dock.set_active_scaling(next);
+                    if dock.save_to_disk().is_ok() {
+                        bp.settings.dock_revision=bp.settings.dock_revision.wrapping_add(1);
+                    }
                 }
             }),
         ),
@@ -433,6 +426,23 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             }),
         },
     ]);
+    #[cfg(target_os="linux")]
+    if !f.app.demo && dock_profile::live_dock_session() && !receipt.detail.is_empty() {
+        out.push(Row::Info {label:t!("External display apply status").into(), value:receipt.detail});
+        if !receipt.modes.is_empty() {
+            let mode = requested.display_mode;
+            let modes = receipt.modes;
+            let selected=modes.iter().position(|m|*m==mode);
+            let label=|m: dock_profile::DisplayMode| format!("{}x{} @ {} Hz",m.width,m.height,m.refresh_hz);
+            let entries=modes.iter().copied().map(label).collect::<Vec<_>>();
+            let id=requested.connector_id.clone();
+            out.push(choice("disp-dock-mode",t!("External display mode"),t!("Advertised connector modes"),
+                label(mode),selected==Some(0),selected==Some(modes.len()-1),
+                menu_step(entries,selected,move |bp,f,ctx,change| {
+                    queue_external_edit(bp,f,ctx,dock_profile::DockEdit::Mode(id,change.item(&modes,mode)));
+                })));
+        }
+    }
     if !bp.in_game() {
         out.splice(0..0, display_resolution_rows(f.app.prefs.display_resolution));
     }
@@ -777,19 +787,37 @@ pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRat
     }
 }
 
-/// Spawn a non-blocking read-only external DP/HDMI hotplug probe (`#[cfg(target_os = "linux")]`).
+#[cfg(target_os="linux")]
+fn queue_external_edit(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, edit: dock_profile::DockEdit) {
+    let (tx,rx)=std::sync::mpsc::channel();
+    bp.settings.dock_revision=bp.settings.dock_revision.wrapping_add(1);
+    let rev=bp.settings.dock_revision;
+    dock_profile::enqueue_dock_edit(edit);
+    bp.settings.dock_rx=Some(rx);
+    let ctx=ctx.clone();
+    f.app._rt.spawn_blocking(move ||{
+        let (dock,probes)=dock_profile::refresh_dock_linux();
+        let _=tx.send((rev,dock,probes));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+}
+
+/// Sample the serialized external DP/HDMI reconciliation worker (`#[cfg(target_os = "linux")]`).
 pub(super) fn start_dock_probe(
     f: &Frame,
     ctx: egui::Context,
     revision: u64,
 ) -> std::sync::mpsc::Receiver<(u64, dock_profile::DockStateMachine, Vec<dock_profile::ExternalDisplayProbe>)> {
     let (tx, rx) = std::sync::mpsc::channel();
+    let demo = f.app.demo;
     f.app._rt.spawn_blocking(move || {
         #[cfg(target_os = "linux")]
-        let probes = dock_profile::probe_external_displays_linux();
+        let (machine,probes) = if !demo && dock_profile::live_dock_session() {
+            dock_profile::refresh_dock_linux()
+        } else { (dock_profile::DockStateMachine::load_from_disk(),Vec::new()) };
         #[cfg(not(target_os = "linux"))]
-        let probes = Vec::new();
-        let _ = tx.send((revision, dock_profile::DockStateMachine::load_from_disk(), probes));
+        let (machine,probes) = { let _=demo; (dock_profile::DockStateMachine::load_from_disk(),Vec::new()) };
+        let _ = tx.send((revision,machine,probes));
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     rx

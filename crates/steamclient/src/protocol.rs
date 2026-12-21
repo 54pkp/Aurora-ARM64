@@ -427,6 +427,9 @@ pub enum Reply {
         /// False when kept locally offline or when the sync request failed.
         #[serde(default)]
         synced: bool,
+        /// Authoritative replacement values on validation rejection. Never populated by offline retry.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reverted: Vec<(u32, u32)>,
     },
     Players { count: Option<i32> },
     /// A session ticket, its CRC (its id with Steam) and ticket-list number.
@@ -542,6 +545,9 @@ pub struct Stat {
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub increment_only: bool,
+    /// Sliding history length, in the same unit as UpdateAvgRateStat's session length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_window: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

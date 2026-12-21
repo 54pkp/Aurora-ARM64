@@ -16,10 +16,31 @@ struct Gate {
     root_floor: u64,
     root_lifetime: Arc<()>,
     grants: HashMap<AppId, Arc<()>>,
+    runtime: Weak<Mutex<crate::cloud::CloudRuntimeSummary>>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Inbox(Arc<Mutex<Gate>>);
+
+impl crate::Client {
+    /// Accept an already-admitted desktop event only for the same live policy.
+    /// The readout handle itself cannot synthesize a cloud result.
+    pub fn observe_cloud_runtime(&self, view: &crate::cloud::CloudRuntimeView, owner: model::SteamId,
+        before: &crate::State, event: &crate::Event) {
+        if self.cloud_runtime_view(owner).is_some_and(|current| current.same_login(view)) {
+            view.observe(before, event);
+        }
+    }
+
+    /// Returns only a weak, readout-scoped handle. A previous login (even the
+    /// same Steam ID) cannot update or read its successor's snapshot.
+    pub fn cloud_runtime_view(&self, owner: model::SteamId) -> Option<crate::cloud::CloudRuntimeView> {
+        let crate::ClientTx::Engine(_, inbox) = &self.tx else { return None };
+        let g = inbox.lock();
+        (owner != 0 && g.account == Some(owner) && g.runtime.strong_count() != 0)
+            .then(|| crate::cloud::CloudRuntimeView(g.runtime.clone()))
+    }
+}
 
 impl Inbox {
     fn lock(&self) -> std::sync::MutexGuard<'_, Gate> {
@@ -36,7 +57,10 @@ impl Inbox {
         g.root_floor = 0;
         g.root_lifetime = Arc::default();
         g.grants.clear();
-        Policy { inbox: self.clone(), ..Default::default() }
+        if let Some(old) = g.runtime.upgrade() && let Ok(mut old) = old.lock() { *old = Default::default(); }
+        let runtime = Arc::new(Mutex::new(crate::cloud::CloudRuntimeSummary { owner: account, ..Default::default() }));
+        g.runtime = Arc::downgrade(&runtime);
+        Policy { inbox: self.clone(), _runtime: runtime, ..Default::default() }
     }
 
     pub(super) fn revision(&self) -> u64 {
@@ -62,6 +86,10 @@ impl Inbox {
         if g.root.as_deref() != root {
             g.root = root.map(std::path::Path::to_owned);
             g.root_floor = g.revision;
+            if let Some(runtime) = g.runtime.upgrade() && let Ok(mut summary) = runtime.lock() {
+                summary.active.clear();
+                summary.conflicts.clear();
+            }
             g.root_lifetime = Arc::default();
         }
         g.grants.retain(|id, grant| enabled && !disabled.contains(id) && Arc::weak_count(grant) > 0);
@@ -71,6 +99,7 @@ impl Inbox {
 
 #[derive(Default)]
 pub(super) struct Policy {
+    _runtime: Arc<Mutex<crate::cloud::CloudRuntimeSummary>>,
     inbox: Inbox,
     accepted: u64,
     enabled: bool,
@@ -99,6 +128,12 @@ impl Policy {
         // Keep offline choices and eligible running games, but retire every
         // transfer immediately, even if no successful reconnect ever follows.
         self.connection = Arc::default();
+        if let Ok(mut summary) = self._runtime.lock() {
+            summary.online = false;
+            summary.active.clear();
+            summary.conflicts.clear();
+            summary.awaiting_queue_owner = false;
+        }
     }
 
     pub(super) fn reconnect(&mut self) {
@@ -300,6 +335,20 @@ mod queued_regressions {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn readout_is_revoked_by_relogin_even_for_identical_steam_id() {
+        let q = Inbox::default();
+        let first = q.login(7);
+        let old = crate::cloud::CloudRuntimeView(Arc::downgrade(&first._runtime));
+        let next = q.login(7);
+        let current = crate::cloud::CloudRuntimeView(Arc::downgrade(&next._runtime));
+        assert!(!current.same_login(&old));
+        assert!(old.snapshot().is_none());
+        assert_eq!(current.snapshot().unwrap().owner, 7);
+        drop(next);
+        assert!(current.snapshot().is_none());
+    }
 
     #[test]
     fn only_an_accepted_root_change_revokes_manual_and_automatic_work() {

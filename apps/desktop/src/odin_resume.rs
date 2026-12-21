@@ -175,6 +175,8 @@ impl KeepAliveReceipt {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeepAliveRequest {
+    /// Actual download work only. A queued entry, paused transfer, or explicit sleep is false.
+    pub active_download: bool,
     pub active: bool,
     pub what: crate::bigpicture::system::display_ergonomics::KeepAliveWhat,
     pub reason: String,
@@ -252,6 +254,7 @@ mod live {
     /// delayed retries. The dedicated bus socket owns both match rules.
     pub(crate) struct Monitor {
         task: JoinHandle<()>,
+        download_task: Option<JoinHandle<()>>,
         pending: watch::Receiver<InputStamp>,
         quiesce_tx: watch::Sender<u64>,
         keepalive_tx: watch::Sender<KeepAliveRequest>,
@@ -324,6 +327,10 @@ mod live {
         /// For owners that must await completion before replacing a monitor.
         #[allow(dead_code)] // Retained for callers and tests awaiting monitor teardown before replacement.
         pub(crate) async fn shutdown(mut self) {
+            if let Some(task) = self.download_task.take() {
+                task.abort();
+                let _ = task.await;
+            }
             self.task.abort();
             let _ = (&mut self.task).await;
         }
@@ -331,6 +338,7 @@ mod live {
 
     impl Drop for Monitor {
         fn drop(&mut self) {
+            if let Some(task) = &self.download_task { task.abort(); }
             self.task.abort();
         }
     }
@@ -426,6 +434,12 @@ mod live {
         let (keepalive_tx, mut keepalive_rx) = watch::channel(KeepAliveRequest::default());
         let (receipt_tx, keepalive_receipt) = watch::channel(KeepAliveReceipt::Unavailable);
         let check_clock_jump = matches!(endpoint, Endpoint::System);
+        // Separate task: slow logind/KDE requests must not delay releasing an Armada FD.
+        // Private bus tests must never access the actual session bus.
+        let download_task = check_clock_jump.then(|| handle.spawn(download_lease_loop(
+            keepalive_rx.clone(), pending.clone(), crate::bigpicture::system::armada_power::acquire_download_mode,
+            Duration::from_secs(15),
+        )));
         let task = handle.spawn(async move {
             let mut state = State::default();
             let mut debouncer = WakeDebouncer::default();
@@ -581,12 +595,102 @@ mod live {
         });
         Monitor {
             task,
+            download_task,
             pending,
             quiesce_tx,
             keepalive_tx,
             keepalive_receipt,
             tracker: TransitionTracker::default(),
         }
+    }
+
+    async fn download_lease_loop<T, F, Fut>(
+        mut request: watch::Receiver<KeepAliveRequest>, mut power: watch::Receiver<InputStamp>,
+        mut acquire: F, retry: Duration,
+    ) where F: FnMut() -> Fut, Fut: std::future::Future<Output = Option<T>> {
+        let mut held: Option<T> = None;
+        let mut next_try = Instant::now();
+        loop {
+            let active = request.borrow_and_update().active_download;
+            let sleeping = matches!(power.borrow_and_update().action, Some(Action::PrepareForSleep | Action::MonitorLost));
+            if !active || sleeping {
+                drop(held.take());
+                next_try = Instant::now();
+            } else if held.is_none() {
+                // Either falling edge cancels even an in-flight or delayed acquisition.
+                tokio::select! {
+                    biased;
+                    change = request.changed() => { if change.is_err() { return; } },
+                    change = power.changed() => { if change.is_err() { return; } },
+                    fd = async {
+                        tokio::time::sleep_until(next_try).await;
+                        acquire().await
+                    } => {
+                        held = fd;
+                        next_try = Instant::now() + retry;
+                    }
+                }
+                continue;
+            }
+            tokio::select! {
+                change = request.changed() => if change.is_err() { return; },
+                change = power.changed() => if change.is_err() { return; },
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn download_lease_edges_own_exactly_one_mock_handle() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
+        struct MockFd(Arc<AtomicUsize>);
+        impl Drop for MockFd { fn drop(&mut self) { self.0.fetch_add(1, SeqCst); } }
+        async fn until(c: &AtomicUsize, n: usize) {
+            timeout(Duration::from_secs(2), async { while c.load(SeqCst) != n { tokio::task::yield_now().await; } }).await.unwrap();
+        }
+        let (tx, rx) = watch::channel(KeepAliveRequest::default());
+        let (ptx, prx) = watch::channel(InputStamp::default());
+        let starts = Arc::new(AtomicUsize::new(0));
+        let ends = Arc::new(AtomicUsize::new(0));
+        let (a, b) = (starts.clone(), ends.clone());
+        let worker = tokio::spawn(download_lease_loop(rx, prx, move || {
+            a.fetch_add(1, SeqCst); std::future::ready(Some(MockFd(b.clone())))
+        }, Duration::from_millis(1)));
+        tx.send_modify(|r| r.active_download = true); until(&starts, 1).await;
+        tx.send_modify(|r| r.active = true); // unrelated logind update: keep current FD.
+        tx.send_modify(|r| r.active_download = false); until(&ends, 1).await;
+        tx.send_modify(|r| r.active_download = true); until(&starts, 2).await;
+        ptx.send_modify(|s| s.invalidate(Action::PrepareForSleep)); until(&ends, 2).await;
+        ptx.send_modify(|s| s.invalidate(Action::Resume)); until(&starts, 3).await;
+        drop(tx);
+        worker.await.unwrap();
+        assert_eq!(ends.load(SeqCst), 3);
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn stopping_during_acquisition_cancels_and_never_installs_a_late_lease() {
+        use std::sync::{Arc,atomic::{AtomicUsize,Ordering::SeqCst}};
+        struct InFlight(Arc<AtomicUsize>);
+        impl Drop for InFlight { fn drop(&mut self) { self.0.fetch_add(1,SeqCst); } }
+        let (tx,rx)=watch::channel(KeepAliveRequest::default());
+        let (_ptx,prx)=watch::channel(InputStamp::default());
+        let (began,mut started)=tokio::sync::mpsc::unbounded_channel();
+        let ended=Arc::new(AtomicUsize::new(0));
+        let counter=ended.clone();
+        let worker=tokio::spawn(download_lease_loop(rx,prx,move || {
+            let signal=began.clone(); let cancelled=InFlight(counter.clone());
+            async move {
+                let _guard=cancelled; let _=signal.send(());
+                std::future::pending::<Option<()>>().await
+            }
+        },Duration::from_secs(1)));
+        tx.send_modify(|r|r.active_download=true);
+        timeout(Duration::from_secs(2),started.recv()).await.unwrap().unwrap();
+        tx.send_modify(|r|r.active_download=false);
+        timeout(Duration::from_secs(2),async {while ended.load(SeqCst)==0 {tokio::task::yield_now().await;}}).await.unwrap();
+        drop(tx); worker.await.unwrap();
+        assert_eq!(ended.load(SeqCst),1);
     }
 
     const INHIBIT_LIMIT: Duration = Duration::from_millis(500);
@@ -888,7 +992,9 @@ mod live {
                 }
                 return;
             }
-            if self.keepalive_applied.as_ref() == Some(req) && self.keepalive_inhibitor.is_some() {
+            if self.keepalive_inhibitor.is_some() && self.keepalive_applied.as_ref().is_some_and(|old| {
+                old.active == req.active && old.what == req.what && old.reason == req.reason
+            }) {
                 return;
             }
             let new_fd =

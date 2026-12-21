@@ -1648,3 +1648,19 @@ fn wifi_ssh_guard_blocks_switching_disconnecting_or_forgetting_active_wifi() {
     assert_eq!(err, RadioError::None);
     assert_eq!(host.forgets, 1);
 }
+
+#[test]
+fn a_removed_source_cannot_be_retried_as_a_pulse_index() {
+    let mut script = Script::default();
+    script.push("wpctl status", Some("Audio\n  Sources:\n"));
+    let mut host = script.host();
+    assert!(!Backend::set_default_source(&mut host, "17"));
+}
+
+#[test]
+fn a_named_source_write_is_not_a_confirmed_switch() {
+    let mut script = Script::default();
+    script.push("pactl set-default-source usb_mic", Some(""));
+    script.push("pactl get-default-source", Some("internal_mic"));
+    assert!(!Backend::set_default_source(&mut script.host(), "usb_mic"));
+}

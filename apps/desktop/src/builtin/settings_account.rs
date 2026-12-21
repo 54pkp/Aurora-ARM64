@@ -48,6 +48,7 @@ pub struct AccountPages {
     family_busy: bool,
     family_owner: SteamId,
     family_pending: bool,
+    family_entry_focus: bool,
     family_fresh: bool,
     family_cache: Option<std::sync::Arc<model::FamilyStatus>>,
     family_notice: Option<(bool, String)>,
@@ -73,6 +74,7 @@ impl Default for AccountPages {
             family_busy: false,
             family_owner: 0,
             family_pending: false,
+            family_entry_focus: false,
             family_fresh: false,
             family_cache: None,
             family_notice: None,
@@ -162,13 +164,19 @@ fn shared_game_ownership_label(
 }
 
 fn family_matches(me: SteamId, status: &model::FamilyStatus) -> bool {
-    if me == 0 || status.invites.iter().any(|i| i.family_id == 0 || i.inviter == me) {
-        return false;
+    client::family::status_matches_viewer(me, status)
+}
+
+// Only surface bounded, user-facing validation messages. Transport details
+// can contain Steam IDs and must not be reflected into the family screen.
+fn family_error_label(reason: &str) -> &'static str {
+    match reason {
+        "Family name cannot be empty" => t!("Family name cannot be empty"),
+        "Family name is too long (64 characters max)" => t!("Family name is too long (64 characters max)"),
+        "Invalid Steam ID" => t!("Invalid Steam ID"),
+        "Invalid family role" => t!("Invalid family role"),
+        _ => t!("Steam could not complete this family action."),
     }
-    let Some(group) = &status.family else { return status.role == FamilyRole::Unknown };
-    let mut own = group.members.iter().filter(|m| m.steam_id == me);
-    group.id != 0 && own.next().is_some_and(|m| m.role == status.role && m.role != FamilyRole::Unknown)
-        && own.next().is_none()
 }
 
 fn language() -> String {
@@ -499,6 +507,17 @@ impl AccountPages {
         self.family_create_name.clear();
     }
 
+    /// Re-entering from the BP back stack must not replay an old draft or
+    /// destructive confirmation. Do not cancel or resubmit a live operation.
+    pub(super) fn enter_family_management(&mut self) {
+        self.discard_family_edits();
+        self.family_entry_focus = true;
+        if !self.family_pending && !self.family_busy {
+            self.asked[3] = false;
+            self.family_fresh = false;
+        }
+    }
+
     fn open_family_confirm(&mut self, confirm: FamilyConfirm) {
         self.family_confirm = Some(confirm);
         self.family_confirm_fresh = true;
@@ -523,7 +542,7 @@ impl AccountPages {
     }
 
     fn request_family(&mut self, online: bool) -> bool {
-        if !online || self.family_owner == 0 || self.family_pending || self.asked[3] {
+        if !online || self.family_owner == 0 || self.family_busy || self.family_pending || self.asked[3] {
             return false;
         }
         self.family_pending = true;
@@ -643,7 +662,7 @@ impl AccountPages {
             Ok(FamilyActionDone::Removed) => (false, t!("Member removed from the family.").to_string()),
             Ok(FamilyActionDone::Left) => (false, t!("You left the Steam Family.").to_string()),
             Ok(FamilyActionDone::Deleted) => (false, t!("Steam Family deleted.").to_string()),
-            Err(_) => (true, t!("Steam could not complete this family action.").to_string()),
+            Err(reason) => (true, family_error_label(reason).to_string()),
         });
     }
 
@@ -932,9 +951,16 @@ impl AccountPages {
     }
 
     pub fn family(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        self.family_page(ui, t, ctx, false, false);
+    }
+
+    pub(super) fn family_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, embedded: bool, has_header: bool) {
         let me = family_owner(ctx.state);
         self.bind_family(me);
-        w::page_title(ui, t, t!("Family"), Some(t!("Steam Families: share your library and set limits for children.")));
+        if !has_header {
+            let title = if embedded { t!("Family management") } else { t!("Family") };
+            w::page_title(ui, t, title, Some(t!("Steam Families: share your library and set limits for children.")));
+        }
         if me == 0 {
             wrapped(ui, w::text(t!("Sign in to view your Steam Family."), 13.5, t.text_dim));
             return;
@@ -943,6 +969,21 @@ impl AccountPages {
         let online = ctx.state.online();
         if self.request_family(online) {
             ctx.send(Command::LoadFamily { language: language() });
+        }
+        if embedded && online && !self.family_pending && !self.family_busy {
+            ui.push_id("bp-family-safe-refresh", |ui| {
+                let refresh = w::button(ui, t, Some(icons::REFRESH), t!("Refresh Steam Family"), w::Kind::Secondary, w::Size::Md);
+                if std::mem::take(&mut self.family_entry_focus) && !self.family_invite_open
+                    && self.family_confirm.is_none() && !self.family_renaming {
+                    refresh.request_focus();
+                }
+                if refresh.clicked() {
+                    self.asked[3] = false;
+                    if self.request_family(online) {
+                        ctx.send(Command::LoadFamily { language: language() });
+                    }
+                }
+            });
         }
         let editable = online && self.family_fresh;
         if !editable {
@@ -955,16 +996,19 @@ impl AccountPages {
                 t!("Could not verify your Steam Family.")
             };
             wrapped(ui, w::text(label, 13.5, t.text_dim));
-            if online && !self.family_pending && w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked() {
+            if !embedded && online && !self.family_pending && w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked() {
                 self.asked[3] = false;
                 ui.ctx().request_repaint();
             }
         }
+        // The embedded page never presents a stale last-session roster as live,
+        // even read-only. The existing desktop read-only offline view is unchanged.
+        if embedded && !editable { return; }
         let Some(status) = self.family_cache.clone() else { return };
-        self.family_body(ui, t, ctx, me, &status, editable);
+        self.family_body(ui, t, ctx, me, &status, editable, embedded);
     }
 
-    fn family_body(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, me: SteamId, status: &model::FamilyStatus, editable: bool) {
+    fn family_body(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, me: SteamId, status: &model::FamilyStatus, editable: bool, embedded: bool) {
         if self.family_busy {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -1112,6 +1156,7 @@ impl AccountPages {
         }
 
         section(ui, t, t!("Members"));
+        if embedded { wrapped(ui, w::text(t!("Current member roles are read-only here."), 12.5, t.text_dim)); }
         for m in &family.members {
             let p = ctx.state.persona(m.steam_id);
             let name = if p.display_name().is_empty() { m.steam_id.to_string() } else { p.display_name() };
@@ -1276,6 +1321,28 @@ mod family_access_tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn w2b_report_validation_but_never_copy_transport_or_member_details() {
+        assert_eq!(family_error_label("Invalid family role"), t!("Invalid family role"));
+        assert_eq!(family_error_label("rpc 12345 for member 42"), t!("Steam could not complete this family action."));
+    }
+
+    #[test]
+    fn w2b_enter_management_discards_drafts_while_preserving_inflight_work() {
+        let mut page = AccountPages::default();
+        page.family_owner = 7;
+        page.family_invite_open = true;
+        page.family_busy = true;
+        page.asked[3] = true;
+        page.enter_family_management();
+        assert!(!page.family_invite_open && page.family_entry_focus);
+        assert!(page.family_busy && !page.request_family(true));
+        page.family_busy = false;
+        page.enter_family_management();
+        assert!(page.request_family(true));
+        assert!(!page.request_family(true));
     }
 
     #[test]

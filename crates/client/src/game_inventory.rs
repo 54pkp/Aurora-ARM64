@@ -75,7 +75,26 @@ fn now() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0)
 }
 
+/// Validate the requested shape only. The Inventory service remains authoritative
+/// for ownership, exchange rules, granted drops, and allowed item properties.
+fn valid_game_op(op: &InventoryOp) -> bool {
+    let valid_item = |id: u64| id != 0 && id != u64::MAX;
+    match op {
+        InventoryOp::Consume { item, quantity } => valid_item(*item) && *quantity > 0,
+        InventoryOp::Exchange { generate, destroy } => *generate > 0 && !destroy.is_empty()
+            && destroy.iter().all(|(id, qty)| valid_item(*id) && *qty > 0),
+        InventoryOp::Transfer { source, quantity, dest } => valid_item(*source) && *source != *dest && *quantity > 0,
+        InventoryOp::Drop { def } => *def > 0,
+        InventoryOp::Modify(rows) => !rows.is_empty() && rows.iter().all(|(id, name, val)| valid_item(*id)
+            && !name.is_empty() && !matches!(val, Some(PropValue::Float(f)) if !f.is_finite())),
+        _ => true,
+    }
+}
+
 pub async fn run(conn: &Connection, app_id: AppId, me: u64, op: InventoryOp) -> Reply {
+    if app_id == 0 || me == 0 || !valid_game_op(&op) {
+        return Reply::Inventory { eresult: 8, items: Vec::new(), ticket: Vec::new() };
+    }
     let all = || CInventoryGetInventoryRequest { appid: Some(app_id), steamid: Some(me) };
     match op {
         InventoryOp::All => reply(conn.call("Inventory.GetInventory#1", &all()).await),
@@ -90,7 +109,7 @@ pub async fn run(conn: &Connection, app_id: AppId, me: u64, op: InventoryOp) -> 
         InventoryOp::Consume { item, quantity } => reply(
             conn.call(
                 "Inventory.ConsumeItem#1",
-                &CInventoryConsumeItemRequest { appid: Some(app_id), itemid: Some(item), quantity: Some(quantity.max(1)), steamid: Some(me), ..Default::default() },
+                &CInventoryConsumeItemRequest { appid: Some(app_id), itemid: Some(item), quantity: Some(quantity), steamid: Some(me), ..Default::default() },
             )
             .await,
         ),
@@ -363,6 +382,23 @@ pub async fn item_defs(conn: &Connection, app_id: AppId, me: u64, refresh_token:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_mutations_preserve_the_requested_quantity_and_shape() {
+        for invalid in [InventoryOp::Consume { item: 9, quantity: 0 },
+            InventoryOp::Exchange { generate: 1, destroy: vec![] },
+            InventoryOp::Transfer { source: 7, quantity: 4, dest: 7 }, InventoryOp::Drop { def: 0 },
+            InventoryOp::Modify(vec![(7, "quality".into(), Some(PropValue::Float(f32::NAN)))])] {
+            assert!(!valid_game_op(&invalid));
+        }
+        for op in [InventoryOp::Consume { item: 9, quantity: 1 },
+            InventoryOp::Exchange { generate: 3, destroy: vec![(9, 2)] },
+            InventoryOp::Transfer { source: 7, quantity: 4, dest: u64::MAX }, InventoryOp::Drop { def: 17 },
+            InventoryOp::Modify(vec![(7, "label".into(), None)])] {
+            let wire = serde_json::to_vec(&op).unwrap();
+            assert!(valid_game_op(&serde_json::from_slice(&wire).unwrap()));
+        }
+    }
 
     #[test]
     fn definition_framing_preserves_utf8_properties() {

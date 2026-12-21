@@ -213,8 +213,59 @@ fn needs_steam(page: &str) -> bool {
     NEEDS_STEAM.contains(&page) || crate::builtin::hub::PAGES.contains(&page)
 }
 
+// The settings router has no State argument. Bind its read-only view on the
+// UI thread to this engine's actual login; no global "last account" fallback.
+thread_local! {
+    static CLOUD_VIEW: std::cell::RefCell<Option<client::cloud::CloudRuntimeView>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn cloud_view() -> Option<client::cloud::CloudRuntimeView> {
+    CLOUD_VIEW.with(|v| v.borrow().clone())
+}
+
+fn bind_cloud_event(app: &SteamApp, event: &Event) {
+    let owner = match event {
+        Event::LoggedIn { steam_id, account } if !app.demo && account != "demo" => Some(*steam_id),
+        Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginFailed(_) |
+        Event::LoginCancelled | Event::Connecting | Event::ConnectionError { .. } => None,
+        Event::CloudPending(_) | Event::CloudPendingOwned { .. } | Event::Link(_) |
+        Event::CloudSyncing { .. } | Event::CloudReport { .. }
+            if !app.demo && app.state.phase == client::state::Phase::LoggedIn && app.state.account != "demo"
+            => Some(app.state.steam_id),
+        _ => return,
+    };
+    let view = owner.and_then(|id| {
+        let fresh = app.client.cloud_runtime_view(id)?;
+        // Only a LoggedIn event may attach a different view. A delayed data
+        // event from a former login is not an identity establishment.
+        let existing = if matches!(event, Event::LoggedIn { .. }) { fresh }
+            else { cloud_view().filter(|bound| bound.same_login(&fresh))? };
+        app.client.observe_cloud_runtime(&existing, id, &app.state, event);
+        Some(existing)
+    });
+    CLOUD_VIEW.with(|v| v.replace(view));
+}
+
+/// Only a unique, fully scanned installed copy and a current owned Cloud
+/// game may be used from the account-wide overview. Never fall back to a path.
+pub(crate) fn cloud_review_install(state: &client::State, local: &local::LocalState, id: model::AppId)
+    -> Option<std::path::PathBuf> {
+    if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0 || state.account == "demo"
+        || !state.apps.as_ref()?.get(&id).is_some_and(|a| a.app_id == id && a.cloud.is_some()) { return None }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let games = { if !local.incomplete_scans.is_empty() { return None } &local.installations };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let games = &local.games;
+    let mut copies = games.iter().filter(|g| g.app_id == id);
+    let game = copies.next()?;
+    (copies.next().is_none() && game.state == model::InstallState::Installed && !game.install_dir.as_os_str().is_empty())
+        .then(|| game.install_dir.clone())
+}
+
 /// Called for every engine event, before the state snapshot changes.
 pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
+    bind_cloud_event(app, e);
     match e {
         Event::ConnectionError { account, message, offline_ready } => {
             // The client has already admitted the account-tagged error. Reuse the existing

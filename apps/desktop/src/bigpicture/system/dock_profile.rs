@@ -425,7 +425,7 @@ pub(crate) fn parse_sway_get_outputs_external(raw_json: &str) -> Vec<ExternalDis
             let w = u32::try_from(cm.get("width")?.as_u64()?).ok()?;
             let h = u32::try_from(cm.get("height")?.as_u64()?).ok()?;
             let mhz = u32::try_from(cm.get("refresh")?.as_u64()?).ok()?;
-            let hz = if mhz > 1000 { (mhz + 500) / 1000 } else { mhz };
+            let hz = if mhz > 1000 { mhz.saturating_add(500) / 1000 } else { mhz };
             let m = DisplayMode::new(w, h, hz);
             m.is_valid().then_some(m)
         });
@@ -454,7 +454,7 @@ pub(crate) fn build_sway_output_mode_cmd(plan: &ActiveOutputPlan) -> Option<Vec<
     let DockMode::Docked { connector_id } = &plan.mode_state else {
         return None;
     };
-    if !is_external_connector_name(connector_id) || !plan.display_mode.is_valid() {
+    if connector_id != &plan.connector_id || !is_external_connector_name(connector_id) || !plan.display_mode.is_valid() {
         return None;
     }
     let mode_arg = format!(
@@ -518,88 +518,356 @@ fn resolve_audio_sink<'a>(plan: &ActiveOutputPlan, snapshot: &'a super::audio_mi
     })
 }
 
-/// Read-only Linux probe combining `/sys/class/drm/card*-{DP,HDMI}*/status` and
-/// `swaymsg -t get_outputs -r`. Never writes to DRM sysfs or toggles DPMS.
-#[cfg(target_os = "linux")]
-pub(crate) fn probe_external_displays_linux() -> Vec<ExternalDisplayProbe> {
-    let mut by_name: BTreeMap<String, ExternalDisplayProbe> = BTreeMap::new();
-
-    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
-        for entry in entries.flatten() {
-            let Some(dir_name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let Some(connector_id) = parse_drm_connector_name(&dir_name) else {
-                continue;
-            };
-            let status_path = entry.path().join("status");
-            let connected = std::fs::read_to_string(&status_path)
-                .ok()
-                .is_some_and(|raw| parse_drm_status(&raw));
-            by_name.insert(
-                connector_id.clone(),
-                ExternalDisplayProbe {
-                    connector_id,
-                    connected,
-                    mode: None,
-                    hdr_active: false,
-                },
-            );
-        }
-    }
-
-    if let Ok(out) = std::process::Command::new("swaymsg")
-        .args(["-t", "get_outputs", "-r"])
-        .env("LC_ALL", "C")
-        .output()
-        && out.status.success()
-        && let Ok(text) = String::from_utf8(out.stdout)
-    {
-        for sway_probe in parse_sway_get_outputs_external(&text) {
-            let entry = by_name
-                .entry(sway_probe.connector_id.clone())
-                .or_insert_with(|| ExternalDisplayProbe {
-                    connector_id: sway_probe.connector_id.clone(),
-                    connected: sway_probe.connected,
-                    mode: sway_probe.mode,
-                    hdr_active: sway_probe.hdr_active,
-                });
-            entry.connected |= sway_probe.connected;
-            if sway_probe.mode.is_some() {
-                entry.mode = sway_probe.mode;
-            }
-            entry.hdr_active |= sway_probe.hdr_active;
-        }
-    }
-
-    by_name.into_values().collect()
+/// Sway only has a uniform output scale. Fit and Fill choose the limiting
+/// axis of Aurora's 1920x1080 canvas; never confuse wallpaper "stretch" with
+/// non-uniform application scaling.
+#[cfg(any(test,target_os="linux"))]
+fn output_scale(plan: &ActiveOutputPlan) -> Result<(f64, &'static str), String> {
+    let x = f64::from(plan.display_mode.width) / f64::from(HANDHELD_DEFAULT_WIDTH);
+    let y = f64::from(plan.display_mode.height) / f64::from(HANDHELD_DEFAULT_HEIGHT);
+    let (scale, filter) = match plan.scaling {
+        ScalingMode::Auto => (x.min(y).round().max(1.0), "smart"),
+        ScalingMode::Native => (1.0, "nearest"),
+        ScalingMode::Integer => (x.min(y).floor().max(1.0), "nearest"),
+        ScalingMode::Fit => (x.min(y), "linear"),
+        ScalingMode::Fill => (x.max(y), "linear"),
+        ScalingMode::Stretch if (x - y).abs() < f64::EPSILON => (x, "linear"),
+        ScalingMode::Stretch => return Err("Sway does not support non-uniform application stretching".into()),
+    };
+    Ok((scale, filter))
 }
 
-/// Apply an active dock plan on Linux (strictly DPMS-free and never touches `DSI-1`).
-#[cfg(target_os = "linux")]
-pub(crate) fn apply_dock_plan_linux(plan: &ActiveOutputPlan) {
-    debug_assert!(!ALLOW_USERLAND_DPMS_TOGGLE);
-    if let Some(args) = build_sway_output_mode_cmd(plan) {
-        let _ = std::process::Command::new("swaymsg")
-            .args(&args)
-            .env("LC_ALL", "C")
-            .status();
+#[cfg(any(test,target_os="linux"))]
+fn mode_from_json(value: &serde_json::Value) -> Option<(DisplayMode, u32)> {
+    let width = u32::try_from(value["width"].as_u64()?).ok()?;
+    let height = u32::try_from(value["height"].as_u64()?).ok()?;
+    let mhz = u32::try_from(value["refresh"].as_u64()?).ok()?;
+    let mode = DisplayMode::new(width,height,mhz.checked_add(500)? / 1000);
+    mode.is_valid().then_some((mode,mhz))
+}
+
+#[cfg(any(test,target_os="linux"))]
+fn named_output<'a>(outputs: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    outputs.as_array()?.iter().find(|o| o["name"].as_str() == Some(name))
+}
+
+#[cfg(any(test,target_os="linux"))]
+fn verify_mode_args(plan: &ActiveOutputPlan, output: &serde_json::Value)
+    -> Result<(Vec<String>,u32,f64),String> {
+    let mut args = build_sway_output_mode_cmd(plan).ok_or("invalid external connector or mode")?;
+    if output["name"].as_str() != Some(plan.connector_id.as_str()) { return Err("display identity changed".into()); }
+    let (scale,filter) = output_scale(plan)?;
+    let advertised = output["modes"].as_array().into_iter().flatten()
+        .filter_map(mode_from_json).filter(|(m,_)| m == &plan.display_mode);
+    let current = mode_from_json(&output["current_mode"]).filter(|(m,_)| m == &plan.display_mode);
+    let (_,mhz) = current.or_else(|| advertised.min_by_key(|(_,rate)| rate.abs_diff(plan.display_mode.refresh_hz*1000)))
+        .ok_or("requested mode is not advertised on this connector")?;
+    // Use the exact advertised millihertz (e.g. 59.940 rather than guessing 60).
+    *args.last_mut().unwrap() = format!("{}x{}@{}.{:03}Hz",plan.display_mode.width,plan.display_mode.height,mhz/1000,mhz%1000);
+    args.insert(3,"enable".into()); // selector already validated as external only
+    args.extend(["scale".into(),format!("{scale:.6}"),"scale_filter".into(),filter.into()]);
+    Ok((args,mhz,scale))
+}
+
+#[cfg(any(test,target_os="linux"))]
+fn ipc_ack(raw: &serde_json::Value) -> Result<(),String> {
+    let replies = raw.as_array().filter(|a| !a.is_empty()).ok_or("missing Sway command receipt")?;
+    for r in replies {
+        if r["success"].as_bool() != Some(true) {
+            let detail = r["error"].as_str().unwrap_or("Sway rejected output command");
+            return Err(detail.chars().filter(|c| !c.is_control()).take(240).collect());
+        }
     }
-    let snapshot = std::process::Command::new("wpctl").arg("status").env("LC_ALL", "C")
-        .output().ok().filter(|out| out.status.success())
-        .map(|out| super::audio_mixer::parse_wpctl_status(&String::from_utf8_lossy(&out.stdout)));
-    if let Some(wpctl_args) = snapshot.as_ref().and_then(|snap| resolve_audio_sink(plan, snap))
-        .and_then(build_wpctl_set_default_cmd) {
-        let _ = std::process::Command::new("wpctl")
-            .args(&wpctl_args)
-            .env("LC_ALL", "C")
-            .status();
+    Ok(())
+}
+
+#[cfg(target_os="linux")]
+fn command_output<S: AsRef<std::ffi::OsStr>>(tool: &str, args: &[S]) -> Result<String,String> {
+    // Called only on our blocking workers. Cancellation kills the subprocess,
+    // not just its waiter, so a wedged compositor cannot hold the controller.
+    let rt = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
+    let mut cmd = tokio::process::Command::new(tool);
+    cmd.args(args).env("LC_ALL","C").kill_on_drop(true);
+    let out = rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3),cmd.output()).await })
+        .map_err(|_| format!("{tool} timed out"))?.map_err(|e| format!("{tool}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("{tool}: {} {}",out.status,String::from_utf8_lossy(&out.stderr)
+            .chars().filter(|c| !c.is_control()).take(180).collect::<String>()));
     }
+    if out.stdout.len() > 2*1024*1024 { return Err(format!("{tool}: output too large")); }
+    String::from_utf8(out.stdout).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os="linux")]
+fn sway_outputs() -> Result<serde_json::Value,String> {
+    let v: serde_json::Value = serde_json::from_str(&command_output("swaymsg",&["-r","-t","get_outputs"])?)
+        .map_err(|e| e.to_string())?;
+    if !v.is_array() { return Err("invalid Sway output list".into()); }
+    Ok(v)
+}
+
+#[cfg(target_os="linux")]
+fn sway_cmd(args: &[String]) -> Result<(),String> {
+    let mut cli = vec!["-r".into()];
+    cli.extend_from_slice(args);
+    let v = serde_json::from_str(&command_output("swaymsg",&cli)?).map_err(|e| e.to_string())?;
+    ipc_ack(&v)
+}
+
+#[cfg(target_os="linux")]
+fn probe_with_outputs(outputs: Option<&serde_json::Value>) -> Vec<ExternalDisplayProbe> {
+    let mut probes = BTreeMap::new();
+    if let Some(outputs) = outputs {
+        for p in parse_sway_get_outputs_external(&outputs.to_string()) {
+            probes.insert(p.connector_id.clone(),p);
+        }
+    }
+    let mut statuses = BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().and_then(parse_drm_connector_name) else { continue; };
+            let Ok(raw) = std::fs::read_to_string(entry.path().join("status")) else { continue; };
+            if !matches!(raw.trim(),"connected"|"disconnected") { continue; }
+            // Multiple DRM cards can expose the same connector name.
+            *statuses.entry(name).or_insert(false) |= parse_drm_status(&raw);
+        }
+    }
+    for (name,connected) in statuses {
+        let p = probes.entry(name.clone()).or_insert(ExternalDisplayProbe {
+            connector_id: name, connected, mode: None, hdr_active: false,
+        });
+        p.connected = connected; // explicit physical disconnect beats stale Sway state
+    }
+    probes.into_values().collect()
+}
+
+#[cfg(target_os="linux")]
+fn apply_external(plan: &ActiveOutputPlan, before: &serde_json::Value) -> Result<(),String> {
+    let out = named_output(before,&plan.connector_id).ok_or("external connector not in Sway")?;
+    let (args,mhz,scale) = verify_mode_args(plan,out)?;
+    sway_cmd(&args)?;
+    let observed = sway_outputs()?;
+    let o = named_output(&observed,&plan.connector_id).ok_or("external connector detached during apply")?;
+    if o["active"].as_bool()!=Some(true) || mode_from_json(&o["current_mode"])!=Some((plan.display_mode,mhz))
+        || !o["scale"].as_f64().is_some_and(|actual| (actual-scale).abs()<=1.0/120.0) {
+        return Err("Sway mode/refresh/scale readback does not match the request".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os="linux")]
+fn focus_handheld() -> Result<(),String> {
+    // Never disable, reconfigure or power-cycle the panel. The private Sway
+    // session keeps DSI-1 alive while docked and handles workspace migration.
+    let transfer_error = sway_outputs().ok().and_then(|v| {
+        let active = v.as_array()?.iter().find(|o| o["focused"].as_bool()==Some(true))?;
+        if !active["name"].as_str().is_some_and(is_external_connector_name) { return None; }
+        // Preserve the foreground workspace if the cable is still connected
+        // but applying its profile failed. Never move unrelated workspaces.
+        sway_cmd(&["--","move","workspace","to","output",HANDHELD_CONNECTOR].map(String::from)).err()
+    });
+    // Always attempt focus, even when the preceding read or move failed.
+    sway_cmd(&["--".into(),"focus".into(),"output".into(),HANDHELD_CONNECTOR.into()])?;
+    let observed = sway_outputs()?;
+    let panel = named_output(&observed,HANDHELD_CONNECTOR).ok_or("DSI-1 unavailable")?;
+    if panel["active"].as_bool()!=Some(true) || panel["focused"].as_bool()!=Some(true) { return Err("DSI-1 focus not confirmed".into()); }
+    if let Some(e)=transfer_error { return Err(format!("DSI-1 focused; workspace could not be restored: {e}")); }
+    Ok(())
+}
+
+#[cfg(target_os="linux")]
+fn route_audio(plan: &ActiveOutputPlan) {
+    if let Ok(raw) = command_output("wpctl",&["status"]) {
+        let snap = super::audio_mixer::parse_wpctl_status(&raw);
+        if let Some(args) = resolve_audio_sink(plan,&snap).and_then(build_wpctl_set_default_cmd) {
+            if let Err(err) = command_output("wpctl",&args) { tracing::warn!("dock audio: {err}"); }
+        }
+    }
+}
+
+#[cfg(any(target_os="linux",test))]
+fn apply_route(plan: &ActiveOutputPlan, external: impl FnOnce() -> Result<(),String>,
+               fallback: impl FnOnce() -> Result<(),String>) -> (bool,String) {
+    if matches!(plan.mode_state,DockMode::Docked { .. }) {
+        match external() {
+            Ok(()) => return (true,format!("{}: {}x{}@{}Hz, {:?}",plan.connector_id,
+                plan.display_mode.width,plan.display_mode.height,plan.display_mode.refresh_hz,plan.scaling)),
+            Err(err) => return (false,match fallback() {
+                Ok(()) => format!("{err}; fallback: DSI-1 confirmed"),
+                Err(f) => format!("{err}; DSI-1 fallback failed: {f}"),
+            }),
+        }
+    }
+    match fallback() {
+        Ok(()) => (true,"DSI-1 confirmed".into()),
+        Err(e) => (false,format!("DSI-1 fallback failed: {e}")),
+    }
+}
+
+#[cfg(target_os="linux")]
+#[derive(Clone,Default)]
+pub(crate) struct DockReceipt {
+    pub requested: Option<ActiveOutputPlan>,
+    pub modes: Vec<DisplayMode>,
+    pub detail: String,
+}
+#[cfg(target_os="linux")]
+static RECEIPT: std::sync::Mutex<Option<DockReceipt>> = std::sync::Mutex::new(None);
+#[cfg(target_os="linux")]
+pub(crate) fn dock_receipt() -> DockReceipt {
+    RECEIPT.lock().unwrap_or_else(|e|e.into_inner()).clone().unwrap_or_default()
+}
+
+#[cfg(target_os="linux")]
+pub(crate) enum DockEdit { Scale(String,ScalingMode), Mode(String,DisplayMode) }
+
+#[cfg(target_os="linux")]
+static EDITS: std::sync::Mutex<Vec<DockEdit>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os="linux")]
+pub(crate) fn enqueue_dock_edit(edit: DockEdit) {
+    let mut edits=EDITS.lock().unwrap_or_else(|e|e.into_inner());
+    // Preserve the latest click per connector and setting, before handing it to a worker.
+    // Multiple workers may start out of order; never let an older edit win the race.
+    edits.retain(|old| !match (old,&edit) {
+        (DockEdit::Scale(a,_),DockEdit::Scale(b,_)) | (DockEdit::Mode(a,_),DockEdit::Mode(b,_)) => a==b,
+        _ => false,
+    });
+    edits.push(edit);
+}
+
+#[cfg(target_os="linux")]
+pub(crate) fn live_dock_session() -> bool {
+    std::env::var("AURORA_ODIN_SESSION").as_deref()==Ok("1")
+        && std::env::var_os("SWAYSOCK").is_some_and(|s| !s.is_empty())
+        && std::env::var("AURORA_SWAY_PID").ok().and_then(|s| s.parse::<u32>().ok()).is_some_and(|p|p>1)
+        && ["AURORA_WAYLAND_PROBE","AURORA_MENU_PROBE","AURORA_ISOLATED_PROBE"].iter().all(|k|std::env::var_os(k).is_none())
+}
+
+/// One writer serializes Settings, the background hotplug poll and user edits.
+/// Only a kernel/compositor-observed connection or an explicit edit can apply.
+#[cfg(target_os="linux")]
+pub(crate) fn refresh_dock_linux()
+    -> (DockStateMachine,Vec<ExternalDisplayProbe>) {
+    use std::time::{Duration,Instant};
+    static LAST: std::sync::Mutex<Option<(ActiveOutputPlan,bool,Instant)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e|e.into_inner());
+    if !live_dock_session() {
+        return (DockStateMachine::with_defaults(),Vec::new());
+    }
+    let edits=std::mem::take(&mut *EDITS.lock().unwrap_or_else(|e|e.into_inner()));
+    let desired_edit = !edits.is_empty();
+    let before = sway_outputs();
+    let probes = probe_with_outputs(before.as_ref().ok());
+    let previous = DockStateMachine::load_from_disk();
+    let mut dock = previous.clone();
+    dock.reconcile_hotplug(&probes);
+    let mut note = None;
+    for e in edits {
+        match e {
+            DockEdit::Scale(id,scale) if id == dock.active_plan.connector_id => dock.set_active_scaling(scale),
+            DockEdit::Mode(id,mode) if id == dock.active_plan.connector_id &&
+                matches!(dock.active_plan.mode_state,DockMode::Docked{..}) && mode.is_valid() => {
+                dock.active_plan.display_mode = mode;
+                if let Some(p)=dock.saved_profiles.get_mut(&id) { p.display_mode=mode; }
+            }
+            _ => note = Some("connector changed before applying preference"),
+        }
+    }
+    let plan = dock.active_plan.clone();
+    let is_external = matches!(plan.mode_state,DockMode::Docked { .. });
+    let was_external = matches!(previous.active_plan.mode_state,DockMode::Docked{..})
+        || last.as_ref().is_some_and(|(p,_,_)| matches!(p.mode_state,DockMode::Docked{..}));
+    let changed = last.as_ref().is_none_or(|(p,_,_)| p != &plan);
+    let retry = last.as_ref().is_some_and(|(_,ok,at)| !*ok && at.elapsed() >= Duration::from_secs(30));
+    let mut receipt = dock_receipt();
+    let drift = is_external && last.as_ref().is_some_and(|(p,ok,_)|p==&plan && *ok)
+        && !before.as_ref().ok().and_then(|v|named_output(v,&plan.connector_id)).is_some_and(|o| {
+            o["active"].as_bool()==Some(true) && mode_from_json(&o["current_mode"]).is_some_and(|(m,_)|m==plan.display_mode)
+                && output_scale(&plan).is_ok_and(|(wanted,_)|o["scale"].as_f64().is_some_and(|v|(v-wanted).abs()<=1.0/120.0))
+        });
+    let should_route = (is_external || was_external || retry) && (changed || desired_edit || retry || drift);
+    if should_route {
+        let (ok,detail) = apply_route(&plan,|| match &before {
+            Ok(outputs) => apply_external(&plan,outputs),
+            Err(e) => Err(e.clone()),
+        },focus_handheld);
+        *last = Some((plan.clone(),ok,Instant::now()));
+        receipt.detail = detail;
+        if !ok && is_external { dock.reconcile_hotplug(&[]); }
+        if ok || receipt.detail.ends_with("DSI-1 confirmed") { route_audio(dock.active_plan()); }
+    } else if is_external && last.as_ref().is_some_and(|(p,ok,_)| p==&plan && !*ok) {
+        dock.reconcile_hotplug(&[]); // retain the effective handheld plan until retry
+    } else if !is_external && changed {
+        *last = Some((plan.clone(),true,Instant::now()));
+        receipt.detail = "No external display".into();
+    }
+    if dock != previous && let Err(e) = dock.save_to_disk() {
+        receipt.detail.push_str(&format!("; profile not saved: {e}"));
+    }
+    receipt.requested=Some(plan.clone());
+    receipt.modes.clear();
+    if is_external && let Ok(all)=&before && let Some(o)=named_output(all,&plan.connector_id) {
+        for (mode,_) in o["modes"].as_array().into_iter().flatten().filter_map(mode_from_json) {
+            if !receipt.modes.contains(&mode) { receipt.modes.push(mode); }
+        }
+        receipt.modes.sort_by_key(|m|(m.width,m.height,m.refresh_hz));
+    }
+    if let Some(note)=note { receipt.detail.push_str(&format!("; {note}")); }
+    *RECEIPT.lock().unwrap_or_else(|e|e.into_inner())=Some(receipt);
+    (dock,probes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_mode_uses_advertised_millihertz_and_verified_scaling() {
+        let mut plan=ActiveOutputPlan::default_handheld();
+        plan.mode_state=DockMode::Docked{connector_id:"DP-1".into()};
+        plan.connector_id="DP-1".into();
+        plan.display_mode=DisplayMode::new(3840,2160,60);
+        let before=serde_json::json!({"name":"DP-1","modes":[{"width":3840,"height":2160,"refresh":59940}]});
+        for mode in ScalingMode::ALL {
+            plan.scaling=mode;
+            let (args,rate,scale)=verify_mode_args(&plan,&before).unwrap();
+            assert_eq!(rate,59940);
+            assert!(args.iter().any(|v|v=="3840x2160@59.940Hz"));
+            assert_eq!(scale,if mode==ScalingMode::Native {1.0} else {2.0});
+            assert!(!args.iter().any(|v|matches!(v.as_str(),"DSI-1"|"dpms"|"disable"|"power")));
+        }
+        plan.display_mode=DisplayMode::new(1920,1200,60);
+        plan.scaling=ScalingMode::Stretch;
+        assert!(output_scale(&plan).is_err());
+        plan.scaling=ScalingMode::Fit;
+        assert_eq!(output_scale(&plan).unwrap().0,1.0);
+        plan.scaling=ScalingMode::Fill;
+        assert!(output_scale(&plan).unwrap().0>1.0);
+        assert!(verify_mode_args(&plan,&before).is_err()); // not advertised
+    }
+
+    #[test]
+    fn failed_apply_and_detach_both_select_internal_without_power_commands() {
+        use std::cell::Cell;
+        let tries=Cell::new(0);
+        let fallback=|| {tries.set(tries.get()+1); Ok(())};
+        let mut d=DockStateMachine::with_defaults();
+        let plan=d.reconcile_hotplug(&[ExternalDisplayProbe{connector_id:"DP-1".into(),
+            connected:true,mode:Some(DisplayMode::EXTERNAL_1080P_60),hdr_active:false}]).unwrap();
+        assert!(apply_route(&plan,||Ok(()),fallback).0);
+        assert_eq!(tries.get(),0);
+        assert!(!apply_route(&plan,||Err("mode rejected".into()),fallback).0);
+        let handheld=d.reconcile_hotplug(&[]).unwrap();
+        assert!(apply_route(&handheld,||panic!("not external"),fallback).0);
+        assert_eq!(tries.get(),2);
+        assert!(!apply_route(&handheld,||panic!("not external"),||Err("offline".into())).0);
+        assert!(ipc_ack(&serde_json::json!([{"success":true}])).is_ok());
+        for raw in [serde_json::json!([]),serde_json::json!([{}]),
+                    serde_json::json!([{"success":true},{"success":false,"error":"unsupported"}])] {
+            assert!(ipc_ack(&raw).is_err());
+        }
+    }
 
     #[test]
     fn audio_routing_uses_only_unambiguous_live_sink_ids() {

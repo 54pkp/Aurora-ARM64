@@ -265,9 +265,10 @@ impl Extension for Settings {
              PageSpec::new("bp-family-management", "Steam Family", icons::USERS_THREE).hidden().order(1001)]
     }
 
-    fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
+    fn on_navigate(&mut self, page: &str, arg: Option<&str>) {
         use super::settings_account::AccountView;
         self.acct.web.clear();
+        if page == "bp-family-management" { self.acct.enter_family_management(); }
         match arg {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Some("about") => self.section = Section::About,
@@ -320,15 +321,21 @@ impl Extension for Settings {
                     // Never reserve a fixed overlay above native inputs/confirmation.
                     let (banner, _) = ui.allocate_exact_size(vec2(ui.available_width(), h.height), Sense::hover());
                     let p = ui.painter_at(banner);
-                    let chinese = i18n::language() == i18n::Lang::SimplifiedChinese;
-                    let account = if chinese { "帐户明细" } else { t!("Account details") };
-                    let family = if chinese { "家庭管理" } else { t!("Family management") };
+                    let account = t!("Account details");
+                    let family = t!("Family management");
                     p.text(banner.min + vec2(0.0,h.account_y), egui::Align2::LEFT_TOP,
                         account, w::font_bold(33.0 * h.unit), t.text_dim);
                     p.text(banner.min + vec2(0.0,h.title_y), egui::Align2::LEFT_TOP,
                         family, w::font_bold(42.0 * h.unit), t.text);
                 }
-                self.acct.family(ui, &t, ctx);
+                self.acct.family_page(ui, &t, ctx, true, header.is_some());
+                // Keep the active, native control visible while traversing a
+                // long roster. Never scroll the base form to a modal's widget.
+                if let Some(id) = ui.memory(|m| m.focused())
+                    && let Some(r) = ui.ctx().read_response(id)
+                    && r.layer_id == ui.layer_id() && r.gained_focus() {
+                    r.scroll_to_me(None);
+                }
             });
             return;
         }

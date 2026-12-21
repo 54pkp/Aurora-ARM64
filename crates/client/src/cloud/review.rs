@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 pub(super) const CHANGED: &str = "The saves changed while you were deciding. Check Steam Cloud again.";
 
-const BACKUP_MANIFEST: &str = "manifest.json";
+pub(super) const BACKUP_MANIFEST: &str = "manifest.json";
 const BACKUP_FILES_DIR: &str = "files";
 
 fn is_valid_sha1(s: &str) -> bool {
@@ -574,6 +574,11 @@ fn verify_no_symlink_components(root: &Path, rel: &Path) -> Result<PathBuf, Stri
 impl BackupReceipt {
     /// Load and validate a persisted backup manifest from disk for recovery.
     pub fn load(backup_dir: &Path) -> Result<Self, String> {
+        Self::load_scoped(backup_dir, None)?.ok_or_else(|| "Invalid backup receipt".to_owned())
+    }
+
+    /// Check account and app before reading or hashing any backed-up payload.
+    pub(super) fn load_scoped(backup_dir: &Path, scope: Option<(u64, u32)>) -> Result<Option<Self>, String> {
         let dir_meta = std::fs::symlink_metadata(backup_dir).map_err(|e| e.to_string())?;
         if super::is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
             return Err("backup directory is not a valid directory".into());
@@ -592,8 +597,9 @@ impl BackupReceipt {
         {
             return Err("backup manifest failed integrity checks".into());
         }
+        if scope.is_some_and(|who| who != (receipt.account, receipt.app_id)) { return Ok(None) }
         receipt.verify()?;
-        Ok(receipt)
+        Ok(Some(receipt))
     }
 
     /// Verify every backed-up file exists, is not a symlink, and matches its SHA-1 and byte size.
@@ -740,19 +746,38 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+// A restore may target different save roots for different games. Before
+// writing anything, reject changed or ambiguous destinations, including a
+// link or Windows reparse point above the immediate parent.
+fn validate_restore_target(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() || path.file_name().is_none()
+        || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("invalid restore target path".into())
+    }
+    for part in path.ancestors() {
+        match std::fs::symlink_metadata(part) {
+            Ok(m) if super::is_symlink_or_reparse(&m) ||
+                (part == path && !m.is_file()) || (part != path && !m.is_dir()) =>
+                return Err("invalid restore target or linked parent".into()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
 /// Cleanly restore every local save file recorded in `receipt` from the verified
 /// pre-overwrite backup without removing the backup itself.
 pub fn restore_from_backup(receipt: &BackupReceipt) -> Result<RestoreOutcome, String> {
-    receipt.verify()?;
+    // A stale selection or removed/changed manifest is not permission to
+    // restore an earlier set of paths, even when the payloads are intact.
+    let disk = BackupReceipt::load_scoped(&receipt.backup_dir, Some((receipt.account, receipt.app_id)))?;
+    if disk.as_ref() != Some(receipt) { return Err("backup changed; review it again".into()) }
+    let mut targets = BTreeSet::new();
     for entry in &receipt.entries {
-        if entry.original_path.parent().is_none() {
-            return Err("invalid restore target path".into());
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(&entry.original_path)
-            && (super::is_symlink_or_reparse(&meta) || meta.is_dir())
-        {
-            return Err("refusing to restore over symlink or directory".into());
-        }
+        validate_restore_target(&entry.original_path)?;
+        if !targets.insert(&entry.original_path) { return Err("duplicate restore target".into()) }
     }
     for entry in &receipt.entries {
         let src = receipt.backup_dir.join(&entry.backup_rel_path);
@@ -764,6 +789,7 @@ pub fn restore_from_backup(receipt: &BackupReceipt) -> Result<RestoreOutcome, St
                 entry.cloud_name
             ));
         }
+        validate_restore_target(&entry.original_path)?;
         atomic_write_file(&entry.original_path, &bytes)?;
     }
     Ok(RestoreOutcome {
@@ -1764,6 +1790,13 @@ mod cloud_policy {
 
         // 3) Clean restore from persisted disk backup restores exact pre-overwrite local saves.
         let reloaded = BackupReceipt::load(&expected_backup_dir).unwrap();
+        assert!(BackupReceipt::load_scoped(&expected_backup_dir, Some((18, 7))).unwrap().is_none());
+        assert!(BackupReceipt::load_scoped(&expected_backup_dir, Some((17, 8))).unwrap().is_none());
+        let mut stale = reloaded.clone();
+        stale.entries[0].original_path = saves_dir.join("unexpected.sav");
+        assert!(restore_from_backup(&stale).is_err());
+        assert!(!saves_dir.join("unexpected.sav").exists());
+        assert!(validate_restore_target(&saves_dir.join("../escaped.sav")).is_err());
         let restored = restore_from_backup(&reloaded).unwrap();
         assert_eq!(restored.restored_files, 2);
         assert_eq!(restored.backup_dir, expected_backup_dir);

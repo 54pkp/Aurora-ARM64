@@ -1764,6 +1764,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             }
             Err(oneshot::error::TryRecvError::Closed) => {
                 bp.media.pending_clip_op = None;
+                f.app.toast(f.now, t!("Clip export worker stopped unexpectedly"), "");
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -1795,11 +1797,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     if let Some((_, rx)) = &mut bp.media.pending_playback {
         match rx.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => {}
-            Ok(Ok(())) | Err(oneshot::error::TryRecvError::Closed) => {
+            Ok(Ok(())) => {
                 if let Some((return_focus, _)) = bp.media.pending_playback.take() {
                     bp.media.pending_focus = Some(return_focus);
                     restore_focus(&mut bp.focus, return_focus);
                 }
+                ui.ctx().request_repaint();
+            }
+            Err(oneshot::error::TryRecvError::Closed) => {
+                if let Some((return_focus, _)) = bp.media.pending_playback.take() {
+                    bp.media.pending_focus = Some(return_focus);
+                    restore_focus(&mut bp.focus, return_focus);
+                }
+                f.app.toast(f.now, t!("Clip playback worker stopped unexpectedly"), "");
                 ui.ctx().request_repaint();
             }
             Ok(Err(err_msg)) => {

@@ -7,7 +7,7 @@ use i18n::t;
 use super::super::focus::{Dir, Focus};
 use super::super::steam_skin_switch::ActiveSkin;
 use super::super::steam_ui::primitives::{self, SpDropdownOutcome};
-use super::{APPEARANCE, bi};
+use super::APPEARANCE;
 
 pub(super) const ROW_KEY: &str = "appearance-interface-skin";
 
@@ -16,7 +16,7 @@ pub(super) fn root_focus_id() -> Id {
 }
 
 fn title() -> &'static str {
-    bi("Interface Skin", "界面皮肤")
+    t!("Interface Skin")
 }
 
 fn option_label(skin: ActiveSkin) -> &'static str {

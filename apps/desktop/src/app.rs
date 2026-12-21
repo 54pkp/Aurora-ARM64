@@ -942,6 +942,8 @@ pub struct SteamApp {
     critical_battery_banner_secs: Option<u8>,
     pending_policy_sleep: bool,
     last_manual_sleep_releasing: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    last_download_mode_request: bool,
     pub(crate) _rt: tokio::runtime::Runtime,
     pub client: Client,
     events: mpsc::Receiver<(Event, Option<crate::bigpicture::FamilyReceiptStamp>)>,
@@ -1343,6 +1345,8 @@ impl SteamApp {
             critical_battery_banner_secs: None,
             pending_policy_sleep: false,
             last_manual_sleep_releasing: false,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            last_download_mode_request: false,
             _rt: rt,
             client,
             events,
@@ -2337,7 +2341,15 @@ impl SteamApp {
         let periodic_due = self
             .last_power_policy_tick
             .is_none_or(|prev| now.saturating_duration_since(prev) >= std::time::Duration::from_secs(1));
-        if !periodic_due && !rev_changed && !sleep_release_started {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let live_transfer = !manual_sleep_releasing && self.state.downloads.iter().any(|(id, row)| {
+            client::download::auto_guard::active_for_download_mode(row, self.state.download_held(*id))
+        });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let transfer_changed = std::mem::replace(&mut self.last_download_mode_request, live_transfer) != live_transfer;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let transfer_changed = false;
+        if !periodic_due && !rev_changed && !sleep_release_started && !transfer_changed {
             return;
         }
         self.last_power_policy_tick = Some(now);
@@ -2389,6 +2401,7 @@ impl SteamApp {
         if let Some(monitor) = &self.resume {
             monitor.set_keepalive(crate::odin_resume::KeepAliveRequest {
                 active: decision.active,
+                active_download: live_transfer,
                 what: decision.what,
                 reason: reason_str.to_owned(),
             });

@@ -30,9 +30,32 @@ pub fn blocked(previous: Option<&Release>, proposed: Option<&Release>) -> bool {
     }
 }
 
+/// Queue membership alone is not work. Only a live, unpaused install worker
+/// may hold the Armada low-power download lease (independent of idle policy).
+pub fn active_for_download_mode(status: &model::DownloadStatus, held: bool) -> bool {
+    use model::DownloadPhase::*;
+    !held && !status.paused && status.error.is_none()
+        && matches!(status.phase, Preparing | Checking | Downloading | Finishing)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_demand_excludes_queued_held_paused_verified_and_terminal_entries() {
+        use model::{DownloadPhase::*, DownloadStatus};
+        for phase in [Queued, Preparing, Checking, Downloading, Finishing, Verifying, Done, Failed] {
+            let mut row = DownloadStatus { phase, ..Default::default() };
+            assert_eq!(active_for_download_mode(&row, false), matches!(phase, Preparing | Checking | Downloading | Finishing));
+            assert!(!active_for_download_mode(&row, true));
+            row.paused = true;
+            assert!(!active_for_download_mode(&row, false));
+            row.paused = false;
+            row.error = Some("failed".into());
+            assert!(!active_for_download_mode(&row, false));
+        }
+    }
 
     fn branch(name: &str, build_id: u64) -> model::Branch {
         model::Branch { name: name.into(), build_id, ..Default::default() }

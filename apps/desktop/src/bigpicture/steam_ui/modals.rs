@@ -208,7 +208,6 @@ pub(crate) enum PowerModalItemAction {
     ConfirmSystem(PowerAction),
     SwitchToDesktop,
     ChangeAccount,
-    RestartSteamUnavailable,
     ExitBigPicture,
     ReturnToGame,
     Back,
@@ -238,8 +237,15 @@ pub(crate) struct PowerModalModel {
     pub status_notes: Vec<String>,
 }
 
-/// Keep the official presentation order without adding host permissions.
-/// On-device sessions still omit Exit, and Restart Steam is informational only.
+impl PowerModalModel {
+    pub(crate) fn entry_focus(&self) -> Id {
+        if self.in_game { menu_id("leave") }
+        else if self.power_supported && self.sleep_available { power_row_id(PowerAction::Sleep) }
+        else { menu_id("power-cancel") }
+    }
+}
+
+/// Keep the real host and session actions in presentation order.
 /// Cancel follows the same safe dismiss route as clicking outside the card.
 pub(crate) fn build_power_modal_rows(model: &PowerModalModel) -> Vec<PowerModalRowSpec> {
     let mut rows = Vec::new();
@@ -288,9 +294,6 @@ pub(crate) fn build_power_modal_rows(model: &PowerModalModel) -> Vec<PowerModalR
     if model.show_exit_big_picture {
         nav("exit-big-picture", icons::SIGN_OUT, t!("Exit Big Picture Mode"), PowerModalItemAction::ExitBigPicture, true, false);
     }
-    // No verified official Steam restart command: never translate this
-    // disabled row into a host reboot, quit, sign-out or external request.
-    nav("restart-steam", icons::REFRESH, t!("Restart Steam"), PowerModalItemAction::RestartSteamUnavailable, false, true);
     nav("leave", icons::DESKTOP, t!("Switch to Desktop"), PowerModalItemAction::SwitchToDesktop, true, true);
     nav("power-cancel", icons::BACK, t!("Cancel"), PowerModalItemAction::Back, true, false);
     rows
@@ -498,6 +501,12 @@ fn draw_context_menu_modal(
             y += list.gap;
         }
     }
+    // Capability loss must not select a positional neighbor (e.g. Change
+    // Account). Resolve the deterministic fallback after processing input,
+    // so a press on a disappearing item cannot activate the replacement.
+    if focus.current.is_some_and(|id| !focus.exists(id)) {
+        focus.current = None;
+    }
     focus.end(&[default_id], default_id);
     if launcher_scale.is_some() && active && content_h > viewport.height() {
         let before = scroll.target;
@@ -520,7 +529,7 @@ fn launcher_power_picture_scale(picture_scale: f32, in_game: bool) -> Option<f32
 
 /// Render the centered SteamOS `Power` modal (`BasicContextMenuModal`).
 /// Returns `(Option<PowerModalItemAction>, dismissed_outside)`. Default
-/// focus is Cancel on the launcher or the sole return-to-game row in a game.
+/// focus is Sleep if available, otherwise Cancel (Return to game in a game).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_power_modal(
     ui: &mut Ui,
@@ -535,6 +544,9 @@ pub(crate) fn draw_power_modal(
     model: &PowerModalModel,
 ) -> (Option<PowerModalItemAction>, bool) {
     let rows = build_power_modal_rows(model);
+    let default = if focus.current.is_none() { model.entry_focus() }
+        else if model.in_game { menu_id("leave") }
+        else { menu_id("power-cancel") };
     let launcher_scale = launcher_power_picture_scale(picture_scale, model.in_game);
     let (action, dismissed) = draw_context_menu_modal(
         ui,
@@ -548,7 +560,7 @@ pub(crate) fn draw_power_modal(
         t!("Power"),
         &model.status_notes,
         &rows,
-        if model.in_game { menu_id("leave") } else { menu_id("power-cancel") },
+        default,
         launcher_scale,
     );
     // Cancel dismisses the launcher popup; it never becomes a host/review intent.
@@ -1616,9 +1628,9 @@ mod tests {
             restart_available: true, show_exit_big_picture: false, status_notes: Vec::new(),
         };
         let rows = build_power_modal_rows(&model);
-        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.len(), 6);
         let disabled_restart = menu_id("restart-steam");
-        assert!(!rows.iter().find(|r| r.id == disabled_restart).unwrap().enabled);
+        assert!(rows.iter().all(|r| r.id != disabled_restart));
         assert_eq!(launcher_power_picture_scale(1.8, false), Some(1.8));
         assert_eq!(launcher_power_picture_scale(1.8, true), None);
         assert_eq!(launcher_power_picture_scale(1.9, false), Some(1.9));
@@ -1695,7 +1707,7 @@ mod tests {
     }
 
     #[test]
-    fn steam_power_draw_orders_official_rows_and_ignores_restart_steam_clicks() {
+    fn s07_10_power_lists_only_implemented_commands_and_defaults_to_sleep() {
         use PowerModalItemAction::*;
         let model = PowerModalModel {
             in_game: false,
@@ -1711,14 +1723,14 @@ mod tests {
             ConfirmSystem(PowerAction::Sleep),
             ConfirmSystem(PowerAction::ShutDown),
             ConfirmSystem(PowerAction::Restart),
-            ChangeAccount, RestartSteamUnavailable, SwitchToDesktop, Back,
+            ChangeAccount, SwitchToDesktop, Back,
         ]);
-        assert!(rows[2].divider_after && rows[4].divider_after && !rows[4].enabled);
+        assert!(rows[2].divider_after && rows[4].divider_after);
         let desktop = PowerModalModel { show_exit_big_picture: true, ..model.clone() };
         assert_eq!(build_power_modal_rows(&desktop).iter().map(|row| row.action).collect::<Vec<_>>(), [
             ConfirmSystem(PowerAction::Sleep), ConfirmSystem(PowerAction::ShutDown),
             ConfirmSystem(PowerAction::Restart), ChangeAccount, ExitBigPicture,
-            RestartSteamUnavailable, SwitchToDesktop, Back,
+            SwitchToDesktop, Back,
         ]);
         let in_game = PowerModalModel { in_game: true, ..desktop };
         assert_eq!(build_power_modal_rows(&in_game).iter().map(|row| row.action).collect::<Vec<_>>(), [ReturnToGame]);
@@ -1727,27 +1739,17 @@ mod tests {
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let screen = screen();
-        let bounds = Rect::from_min_max(pos2(screen.left(), screen.top() + super::super::chrome::header_height(screen, 1.0)), screen.max);
-        let list = FlatContextList::new(bounds, 1.0);
-        let card = list.centered(bounds, list.body_height(rows.len(), 3));
-        // Restart Steam is the fifth row with one preceding separator.
-        let point = pos2(screen.center().x, card.top() + list.row_h * 4.5 + list.gap);
-        let pointer = |pressed| egui::Event::PointerButton {
-            pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
-        };
-        for events in [vec![], vec![egui::Event::PointerMoved(point), pointer(true)], vec![pointer(false)]] {
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
-                focus.begin(ui, None, false);
-                let (action, dismissed) = draw_power_modal(ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 1.0, 0.0, true, &model);
-                assert_eq!(focus.current, Some(menu_id("power-cancel")));
-                assert!(!focus.exists(menu_id("restart-steam")));
-                assert!(action.is_none() && !dismissed);
-            });
-            out.textures_delta.clear();
-            assert_finite(&flat_shapes(&out));
-            assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Text(text)
-                if text.galley.text() == t!("Restart Steam"))));
-        }
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let result = draw_power_modal(ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 1.0, 0.0, true, &model);
+            assert_eq!(focus.current, Some(power_row_id(PowerAction::Sleep)));
+            assert!(!focus.exists(menu_id("restart-steam")));
+            assert_eq!(result, (None, false));
+        });
+        out.textures_delta.clear();
+        assert_finite(&flat_shapes(&out));
+        assert!(!flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+            if text.galley.text() == t!("Restart Steam"))));
     }
 
     #[test]
@@ -1764,7 +1766,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, viewport, 1.9, 1.9, 1.0, 0.0, true, &model), (None, false));
-            assert_eq!(focus.current, Some(menu_id("power-cancel")));
+            assert_eq!(focus.current, Some(power_row_id(PowerAction::Sleep)));
             assert!(!focus.exists(menu_id("restart-steam")));
             let initial = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
             assert!((initial.width() - CONFIRM_CARD_WIDTH * 1.9).abs() < 1e-3);
@@ -1776,7 +1778,7 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(flat_shapes(&out).iter().filter(|shape| matches!(shape, egui::Shape::Rect(rect)
             if rect.fill == Color32::BLACK && (rect.rect.width() - CONFIRM_CARD_WIDTH * 1.9).abs() < 1e-3
-                && (rect.rect.height() - 3.8).abs() < 1e-3)).count(), 3);
+                && (rect.rect.height() - 3.8).abs() < 1e-3)).count(), 2);
     }
 
     #[test]
@@ -1795,7 +1797,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, viewport, page_scale, picture_scale, 1.0, 0.0, true, &model), (None, false));
-            assert_eq!(focus.current, Some(menu_id("power-cancel")));
+            assert_eq!(focus.current, Some(power_row_id(PowerAction::Sleep)));
             assert!(!focus.exists(menu_id("exit-big-picture")));
             assert!(!focus.exists(menu_id("restart-steam")));
             let row = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
@@ -1845,10 +1847,13 @@ mod tests {
             focus.begin(ui, None, false);
             let action = draw_power_modal(ui, &mut focus, &mut scroll, viewport, 1.9, 1.9, 1.0, 0.0, true, &model);
             assert_eq!(action, (None, false));
-            assert_eq!(focus.current, Some(menu_id("power-cancel")));
+            assert_eq!(focus.current, Some(power_row_id(PowerAction::Sleep)));
             assert!(!focus.exists(menu_id("restart-steam")));
             let first = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
-            assert!((first.top() - 175.0).abs() < 0.5, "actual first row: {first:?}");
+            let bounds = Rect::from_min_max(pos2(viewport.left(), viewport.top() + super::super::chrome::header_height(viewport, 1.9)), viewport.max);
+            let list = FlatContextList::new(bounds, 1.9);
+            let expected = list.centered(bounds, list.body_height(build_power_modal_rows(&model).len(), 2));
+            assert!((first.top() - expected.top()).abs() < 0.5, "actual first row: {first:?}");
             assert!((first.width() - CONFIRM_CARD_WIDTH * 1.9).abs() < 1e-3);
         });
         out.textures_delta.clear();
@@ -1862,10 +1867,10 @@ mod tests {
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
         let row_rect = Rect::from_min_size(pos2(20.0, 45.0), vec2(215.0, 48.0));
         let row = PowerModalRowSpec {
-            id: menu_id("restart-steam"), icon: icons::REFRESH, label: "Restart Steam".into(),
+            id: power_row_id(PowerAction::Restart), icon: icons::REFRESH, label: "Restart".into(),
             trailing_value: Some("Unavailable because this session does not support restarting the desktop client"),
             enabled: false, danger: false, divider_after: false,
-            action: PowerModalItemAction::RestartSteamUnavailable,
+            action: PowerModalItemAction::ConfirmSystem(PowerAction::Restart),
         };
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
             focus.current = Some(row.id);

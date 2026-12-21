@@ -4896,7 +4896,7 @@ async fn online(
                     st.pump(sink, &dl_tx);
                 }
             }
-            Some(call) = ipc_rx.recv() => st.ipc_call(call, sink, chat_sink),
+            Some(call) = ipc_rx.recv() => st.ipc_call(call, sink, chat_sink, &mut achievement_reads),
             Some((app_id, update)) = exit_rx.recv() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut review = None;
@@ -7096,10 +7096,17 @@ impl Online {
     }
 
     /// A request from a game running with our steamclient DLL.
-    fn ipc_call(&mut self, call: crate::ipc::Call, _sink: &Sink, chat_sink: &Sink) {
+    fn ipc_call(&mut self, call: crate::ipc::Call, _sink: &Sink, chat_sink: &Sink, reads: &mut achievement_reads::Reads) {
         use crate::ipc::protocol::{Reply, Request};
         let crate::ipc::Call { app_id, token, pid, req, reply } = call;
         let (conn, me) = (self.conn.clone(), self.me);
+        // An IPC call may have been dequeued just as its launch ended. Do not
+        // send an old game's mutations over the current connection.
+        if matches!(&req, Request::StoreStats { .. } | Request::LbUpload { .. } | Request::Inventory(_))
+            && (me == 0 || !self.running.contains_key(&app_id) || self.launch_tokens.get(&app_id) != Some(&token)) {
+            let _ = reply.send(Reply::Err { message: "game session is no longer current".into() });
+            return;
+        }
         let mark_swap_loaded = |tok: String| {
             #[cfg(windows)]
             {
@@ -7131,7 +7138,7 @@ impl Online {
                 // so the game never believes offline stats/achievements were synced to Steam.
                 offline::store_offline(me, app_id, &stats, reset);
                 tracing::info!("game {app_id} queued {} stat(s) locally while offline (not synced to Steam)", stats.len());
-                let _ = reply.send(Reply::Stored { eresult: 3, crc, synced: false });
+                let _ = reply.send(Reply::Stored { eresult: 3, crc, synced: false, reverted: Vec::new() });
             }
             Request::Hello => {
                 tracing::info!("game {app_id} (pid {pid}) connected to Aurora's steamclient");
@@ -7175,10 +7182,40 @@ impl Online {
                 });
             }
             Request::StoreStats { stats, crc, reset } => {
+                let language = self.ipc_session(app_id).game_language;
                 tokio::spawn(async move {
-                    let (eresult, crc) = crate::ipc::store_stats(&conn, app_id, me, &stats, crc, reset).await;
+                    let (eresult, mut next_crc, mut reverted) = crate::ipc::store_checked(&conn, app_id, me, &stats, crc, reset).await;
                     tracing::info!("game {app_id} stored {} stat(s): result {eresult}", stats.len());
-                    let (stored_reply, queue_offline) = classify_store_stats_reply(eresult, crc);
+                    if eresult == net::eresult::OK {
+                        let mut cache = offline::load_stats(me, app_id);
+                        if let Some(saved) = cache.stats.as_mut().filter(|s| s.crc == crc) {
+                            apply_confirmed_values(saved, next_crc, &stats);
+                            offline::save_stats(me, app_id, &cache);
+                        } else {
+                            // No matching baseline: never apply this delta to a different
+                            // revision. Get the owner's authoritative snapshot instead.
+                            let old_cache_crc = cache.stats.as_ref().map(|s| s.crc);
+                            let (conn, language) = (conn.clone(), language.clone());
+                            tokio::spawn(async move {
+                                if let Ok(fresh) = crate::ipc::user_stats(&conn, app_id, me, &language).await
+                                    && fresh.crc == next_crc
+                                    && offline::load_stats(me, app_id).stats.as_ref().map(|s| s.crc) == old_cache_crc {
+                                    offline::remember_stats(me, app_id, &fresh);
+                                }
+                            });
+                        }
+                    } else if eresult == 8 {
+                        // Read the current owner's authoritative state; never retry a rejected write here.
+                        if let Ok(current) = crate::ipc::user_stats(&conn, app_id, me, &language).await {
+                            next_crc = current.crc;
+                            reverted = current.stats.iter().map(|s| (s.id, s.value)).collect();
+                            offline::remember_stats(me, app_id, &current);
+                        }
+                    }
+                    let (mut stored_reply, queue_offline) = classify_store_stats_reply(eresult, next_crc);
+                    if let Reply::Stored { reverted: rows, .. } = &mut stored_reply {
+                        *rows = reverted;
+                    }
                     if queue_offline {
                         // The connection dropped: cache locally for retry, but never
                         // rewrite the EResult to OK or claim it synced to Steam.
@@ -7192,7 +7229,14 @@ impl Online {
                     && self.running.contains_key(&app_id)
                     && self.launch_tokens.get(&app_id) == Some(&token)
                 {
-                    emit_stored_achievements(_sink, app_id, unlocks);
+                    if !unlocks.is_empty() {
+                        emit_stored_achievements(_sink, app_id, unlocks);
+                        // A toast is not proof for the library list. Publish a same-login
+                        // authoritative read using the same ordering as polls and game exit.
+                        let language = reads.language(app_id).unwrap_or_else(|| self.ipc_session(app_id).game_language);
+                        let ordered = reads.begin(app_id, &language, false, _sink);
+                        self.load_achievements(app_id, language, None, &ordered);
+                    }
                 }
                 let _ = reply.send(Reply::Ok);
             }
@@ -8133,7 +8177,34 @@ impl Online {
 fn classify_store_stats_reply(eresult: i32, crc: u32) -> (crate::ipc::protocol::Reply, bool) {
     let synced = eresult == net::eresult::OK;
     let queue_offline = eresult == 3;
-    (crate::ipc::protocol::Reply::Stored { eresult, crc, synced }, queue_offline)
+    (crate::ipc::protocol::Reply::Stored { eresult, crc, synced, reverted: Vec::new() }, queue_offline)
+}
+
+/// Reflect only a CM-confirmed batch in the existing same-owner cache. Leave
+/// pending offline changes separate, and never fabricate server unlock timestamps.
+fn apply_confirmed_values(saved: &mut crate::ipc::protocol::Stats, crc: u32, rows: &[(u32, u32)]) {
+    saved.crc = crc;
+    for s in &mut saved.stats {
+        if let Some(&(_, value)) = rows.iter().find(|r| r.0 == s.id) { s.value = value; }
+    }
+    for a in &mut saved.achievements {
+        if let Some(bits) = rows.iter().find(|r| r.0 == a.block).and_then(|r| r.1.checked_shr(a.bit)) {
+            a.unlocked = bits & 1 == 1;
+            if !a.unlocked { a.unlock_time = 0; }
+        }
+    }
+}
+
+#[test]
+fn confirmed_snapshot_updates_only_the_acked_stat_and_achievement_block() {
+    use crate::ipc::protocol::{Achievement, Stat, Stats};
+    let mut cache = Stats { crc: 3, stats: vec![Stat { id: 1, value: 4, ..Default::default() },
+        Stat { id: 2, value: 17, ..Default::default() }],
+        achievements: vec![Achievement { block: 1, bit: 0, ..Default::default() }] };
+    apply_confirmed_values(&mut cache, 9, &[(1, 1)]);
+    assert_eq!((cache.crc, cache.stats[0].value, cache.stats[1].value), (9, 1, 17));
+    assert!(cache.achievements[0].unlocked);
+    assert_eq!(cache.achievements[0].unlock_time, 0);
 }
 
 fn emit_stored_achievements(sink: &Sink, app_id: AppId, unlocks: Vec<crate::ipc::protocol::AchievementToast>) {
@@ -8586,17 +8657,17 @@ mod reorder_tests {
 
         let (ok_reply, ok_queue) = super::classify_store_stats_reply(net::eresult::OK, 42);
         assert!(!ok_queue);
-        assert!(matches!(ok_reply, Reply::Stored { eresult: 1, crc: 42, synced: true }));
+        assert!(matches!(ok_reply, Reply::Stored { eresult: 1, crc: 42, synced: true, .. }));
 
         // Connection loss (EResult 3) queues locally for retry, but stays unsynced & non-OK.
         let (no_conn_reply, no_conn_queue) = super::classify_store_stats_reply(3, 42);
         assert!(no_conn_queue);
-        assert!(matches!(no_conn_reply, Reply::Stored { eresult: 3, crc: 42, synced: false }));
+        assert!(matches!(no_conn_reply, Reply::Stored { eresult: 3, crc: 42, synced: false, .. }));
 
         // Server/validation failure (EResult 2) neither queues nor claims synced.
         let (fail_reply, fail_queue) = super::classify_store_stats_reply(net::eresult::FAIL, 42);
         assert!(!fail_queue);
-        assert!(matches!(fail_reply, Reply::Stored { eresult: 2, crc: 42, synced: false }));
+        assert!(matches!(fail_reply, Reply::Stored { eresult: 2, crc: 42, synced: false, .. }));
 
         // Capability boundaries distinguish local/offline, Aurora-direct, and official-client-only.
         assert_eq!(capability_boundary(InGameCapability::AchievementsAndStatsSync, false), CapabilityBoundary::LocalOnly);

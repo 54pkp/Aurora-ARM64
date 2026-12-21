@@ -194,7 +194,7 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
     let clip = ui.clip_rect();
     if rows.as_ref().is_none_or(Vec::is_empty) {
         let status = if rows.is_none() { t!("Unavailable") } else {
-            super::settings::bi("No hidden games", "没有已隐藏的游戏")
+            t!("No hidden games")
         };
         sp_row_info(ui.painter(), rect(y), t!("Hidden Games"), status, f.s);
         y += h;
@@ -206,7 +206,7 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
         let inset = 66.0*u;
         let grid = super::settings::gap7::CardGrid::hidden(f.view.width()-2.0*inset, u);
         let count = rows.len();
-        let action = super::settings::bi("Unhide", "取消隐藏");
+        let action = t!("Unhide");
         let start_top = y + 33.0*u;
         for (i, (name, id)) in rows.into_iter().enumerate() {
             let focus_id = Id::unique(("bp-restore-hidden", owner, id));
@@ -232,7 +232,7 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
             let focus_id = Id::unique(("bp-restore-hidden", owner, id));
             if i == 0 { bp.preferred = Some(focus_id); }
             if sp_row_action(ui, &mut bp.focus, focus_id, rect(y), clip, &name, None,
-                Some(super::settings::bi("Unhide", "取消隐藏")), false, f.s).activated {
+                Some(t!("Unhide")), false, f.s).activated {
                 restore = Some(id);
             }
             y += h;
@@ -5023,6 +5023,18 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         return y - top + 320.0 * s;
     }
     let Some(installed) = bp.installation(f.app, id) else {
+        if bp.is_steam_skin() && !bp.in_game() && !f.app.demo && !f.app.exiting && id != 0
+            && f.app.state.phase == client::state::Phase::LoggedIn
+            && f.app.state.steam_id != 0 && f.app.state.account != "demo"
+            && let Some(owned) = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id))
+                .filter(|a| a.app_id == id && !a.is_dlc()).cloned()
+        {
+            let width = f.view.width() - 2.0*f.pad;
+            let busy = f.app.state.playing == Some(id) || f.app.state.launching == Some(id)
+                || f.app.state.download_held(id);
+            super::manage::runtime_ui_show(bp, ui, f, id, None, Some(&owned), busy, &mut y, left, width, true);
+            return y - top + 24.0*s;
+        }
         empty(bp, ui, f, y, icons::WARNING, t!("Game is not installed"), "", None);
         return y - top + 320.0 * s;
     };
@@ -5207,7 +5219,7 @@ fn controller_overview_from_snapshot(
     draw_controller_overview(ui, focus, view, y, scale, &ControllerOverviewModel {
         app_id: id, game_title: name,
         steam_input_preference: ControllerInputPreference::from_override(override_mode),
-        virtual_target_label, virtual_face_label: None, virtual_target_hint: None, observed, layout_name: t!("Unavailable"),
+        virtual_target_label, virtual_face_label: None, virtual_target_hint: None, device_preset_label: None, observed, layout_name: t!("Unavailable"),
         can_edit: false, can_view: false, can_open_input: false, rumble_enabled: false, quick: None,
     })
 }
@@ -5238,7 +5250,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             can_edit.then(|| {
                 use super::settings::game_input;
                 let target = game_input::virtual_target(id);
-                let face = game_input::face_layout_label(game_input::virtual_face_layout(id));
+                let face = game_input::effective_game_face_label(id);
                 (game_input::virtual_target_row_value(id), face, game_input::target_capability_hint(target))
             }),
             can_edit.then(|| controller_layout::overview_summary(id)),
@@ -5274,13 +5286,18 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         let (seen, stable) = bp.settings.observe_controllers(bp.pads, ui.ctx());
         stable.then_some(seen)
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let device_preset_label = can_edit.then(|| runtime_choice::device_preset_label(
+        client::device_emulation::effective_policy(id).preset));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let device_preset_label = None;
     let model = ControllerOverviewModel {
         app_id: id,
         game_title: f.app.state.app_name(id).unwrap_or(t!("Controller")),
         steam_input_preference: ControllerInputPreference::from_override(client::app_controller(id)),
         virtual_target_label: target.as_ref().map(|t| t.0.as_str()),
         virtual_face_label: target.as_ref().map(|t| t.1),
-        virtual_target_hint: target.as_ref().map(|t| t.2),
+        virtual_target_hint: target.as_ref().map(|t| t.2), device_preset_label,
         observed, layout_name, can_edit, can_view, can_open_input,
         rumble_enabled: client::controller_settings().calibration.rumble_enabled, quick,
     };
@@ -5291,6 +5308,15 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         Some(Intent::CycleVirtualTarget | Intent::CycleFaceLayout) if can_edit && !bp.focus.moved
             && controller_layout::overview_interactive(bp, ui, f, id) => {
             use super::settings::game_input;
+            if f.app.state.playing == Some(id) || f.app.state.launching == Some(id) || f.app.state.download_held(id) {
+                f.actions.push(extensions::Action::Toast(t!("Game is busy").into()));
+                return height;
+            }
+            if action == Some(Intent::CycleFaceLayout) && client::device_emulation::effective_policy(id).face_layout.is_some() {
+                bp.manage.property_tab = super::steam_ui::game_menus::GamePropertiesTab::Compatibility;
+                bp.open(Page::GameManage(id), f.now);
+                return height;
+            }
             let saved = if action == Some(Intent::CycleVirtualTarget) {
                 let before = game_input::per_game_virtual_target_override(id);
                 game_input::cycle_virtual_target_with_global(id, 1) != before
@@ -5302,6 +5328,10 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
             }
             ui.ctx().request_repaint();
+        }
+        Some(Intent::OpenDevicePreferences) if can_edit => {
+            bp.manage.property_tab = super::steam_ui::game_menus::GamePropertiesTab::Compatibility;
+            bp.open(Page::GameManage(id), f.now);
         }
         Some(Intent::OpenSteamInput) if can_open_input => {
             bp.manage.property_tab = super::steam_ui::game_menus::GamePropertiesTab::Controller;
@@ -10261,8 +10291,7 @@ fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Op
         ui.painter().rect_filled(area, paint::radius(14.0 * f.s), f.t.bg);
     }
     let family_shell = if page == "bp-family-management" {
-        let eligible = steam_skin && !bp.in_game() && !bp.pin_modal_open() && ui.is_enabled()
-            && super::steam_ui::chrome::verified_odin_chrome_session();
+        let eligible = steam_skin && !bp.in_game() && !bp.pin_modal_open() && ui.is_enabled();
         super::settings::gap8_shell_unit(bp, ui, f.view, f.s, eligible)
             .and_then(|u| super::gap8::family_header(u, f.view.width(), f.view.height()))
     } else { None };

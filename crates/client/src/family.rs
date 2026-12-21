@@ -240,6 +240,20 @@ pub fn is_verified_member(group: &Family, viewer_role: FamilyRole, viewer_id: St
         && rows.next().is_none()
 }
 
+/// Validate a FamilyGroups reply before exposing roster rows or enabling account actions.
+/// Names and local persona caches never establish membership.
+pub fn status_matches_viewer(me: SteamId, status: &FamilyStatus) -> bool {
+    let mut invites = std::collections::BTreeSet::new();
+    if me == 0 || status.invites.iter().any(|i| i.family_id == 0 || i.inviter == 0 || i.inviter == me
+        || i.role == FamilyRole::Unknown || !invites.insert(i.family_id)) {
+        return false;
+    }
+    let Some(group) = &status.family else { return status.role == FamilyRole::Unknown };
+    let mut members = std::collections::BTreeSet::new();
+    group.id != 0 && is_verified_member(group, status.role, me, me)
+        && group.members.iter().all(|m| m.steam_id != 0 && m.role != FamilyRole::Unknown && members.insert(m.steam_id))
+}
+
 /// Returns `(viewer_id, group)` only when `state` is online, non-demo, and holds
 /// a self-consistent Steam Family snapshot with `shared_available == true`.
 pub fn verified_family(state: &State) -> Option<(SteamId, &Family)> {

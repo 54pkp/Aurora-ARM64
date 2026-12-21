@@ -12,7 +12,7 @@ use super::super::focus::{Focus, Place};
 use super::super::paint;
 use super::super::steam_skin::{SpPalette, SpTypography};
 use super::super::steam_ui::primitives;
-use super::{INTERNET, bi};
+use super::INTERNET;
 
 pub(super) const ENTRY_KEY: &str = "internet-network-details";
 const BACK_KEY: &str = "network-details-back";
@@ -238,7 +238,7 @@ pub(super) fn draw(
             pos2(row_width, y + paint::row_height(height, s)),
         )
     };
-    let title = bi("Cached network details", "已缓存的网络详情");
+    let title = t!("Cached network details");
     let first = row(start_y, 48.0);
     let back = primitives::sp_row_action(
         ui,

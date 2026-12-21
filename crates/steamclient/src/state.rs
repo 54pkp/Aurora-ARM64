@@ -49,6 +49,8 @@ pub struct StatEntry {
     pub value: u32,
     /// Value Steam has (last loaded or stored).
     pub stored: u32,
+    /// Amount of observed game time represented by this in-process AVGRATE.
+    pub avg_weight: f64,
 }
 
 pub struct AchEntry {
@@ -73,14 +75,20 @@ pub struct StatsState {
 impl StatsState {
     pub fn load(&mut self, s: &Stats) {
         self.loaded = true;
+        self.storing = false;
+        self.store_again = false;
+        self.reset = false;
         self.crc = s.crc;
-        self.stats = s.stats.iter().map(|d| StatEntry { def: d.clone(), value: d.value, stored: d.value }).collect();
+        self.stats = s.stats.iter().map(|d| StatEntry {
+            def: d.clone(), value: d.value, stored: d.value,
+            avg_weight: if d.kind == 3 && d.value != d.default { d.avg_window.unwrap_or(0.0) } else { 0.0 },
+        }).collect();
         self.achs = s.achievements.iter().map(|a| AchEntry { def: a.clone(), unlocked: a.unlocked, time: a.unlock_time, stored: a.unlocked }).collect();
         // Every achievement needs its block stat to set bits in.
         for a in &s.achievements {
             if !self.stats.iter().any(|x| x.def.id == a.block) {
                 let def = Stat { id: a.block, name: String::new(), kind: 4, ..Default::default() };
-                self.stats.push(StatEntry { def, value: 0, stored: 0 });
+                self.stats.push(StatEntry { def, value: 0, stored: 0, avg_weight: 0.0 });
             }
         }
         for a in s.achievements.iter().filter(|a| a.unlocked) {

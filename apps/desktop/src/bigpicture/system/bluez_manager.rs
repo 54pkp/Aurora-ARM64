@@ -844,6 +844,131 @@ pub fn cmp_devices_for_game_mode(a: &BluetoothDeviceInfo, b: &BluetoothDeviceInf
         .then_with(|| a.mac.cmp(&b.mac))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod native {
+    use super::*;
+    use zbus::{Connection, zvariant::{OwnedObjectPath, OwnedValue, Value}};
+
+    type Properties = HashMap<String, OwnedValue>;
+    type Objects = HashMap<OwnedObjectPath, HashMap<String, Properties>>;
+    const SERVICE: &str = "org.bluez";
+    const ADAPTER: &str = "org.bluez.Adapter1";
+    const DEVICE: &str = "org.bluez.Device1";
+    const PROPS: &str = "org.freedesktop.DBus.Properties";
+
+    async fn objects(bus: &Connection) -> Result<Objects, String> {
+        let reply = bus.call_method(Some(SERVICE), "/", Some("org.freedesktop.DBus.ObjectManager"),
+            "GetManagedObjects", &()).await.map_err(|e| e.to_string())?;
+        reply.body().deserialize().map_err(|e| e.to_string())
+    }
+
+    pub(super) fn hci_path(name: &str) -> Result<String, String> {
+        is_valid_hci_adapter(name).then(|| format!("/org/bluez/{name}"))
+            .ok_or_else(|| "Invalid Bluetooth controller".to_owned())
+    }
+
+    fn device_path(adapter: &str, mac: &str) -> Result<String, String> {
+        let mac = normalize_mac(mac).map_err(|e| e.to_string())?;
+        Ok(format!("{adapter}/dev_{}", mac.replace(':', "_")))
+    }
+
+    pub(crate) async fn snapshot(name: &str) -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>), String> {
+        let adapter = hci_path(name)?;
+        let bus = Connection::system().await.map_err(|e| e.to_string())?;
+        let all = objects(&bus).await?;
+        let adapter_props = all.iter().find(|(path, _)| path.as_str() == adapter.as_str())
+            .and_then(|(_, interfaces)| interfaces.get(ADAPTER)).ok_or("Bluetooth controller unavailable")?;
+        let flag = |p: &Properties, k: &str| p.get(k).and_then(|v| bool::try_from(v).ok());
+        let powered = flag(adapter_props, "Powered").ok_or("Cannot read Bluetooth power state")?;
+        let mut devices = Vec::new();
+        for (path, interfaces) in &all {
+            let Some(p) = interfaces.get(DEVICE) else { continue };
+            let Some(mac) = p.get("Address").and_then(|v| <&str>::try_from(v).ok()) else { continue };
+            if device_path(&adapter, mac).as_deref() != Ok(path.as_str()) { continue; }
+            let Some(paired) = flag(p, "Paired") else { continue };
+            let Some(connected) = flag(p, "Connected") else { continue };
+            let name = ["Alias","Name"].into_iter().find_map(|k| p.get(k).and_then(|v| <&str>::try_from(v).ok()))
+                .unwrap_or(mac).to_owned();
+            let battery_pct = interfaces.get("org.bluez.Battery1").and_then(|b| b.get("Percentage"))
+                .and_then(|v| u8::try_from(v).ok()).filter(|n| *n <= 100);
+            devices.push(BluetoothDeviceInfo { mac: mac.to_ascii_uppercase(), name, paired, connected,
+                rssi: p.get("RSSI").and_then(|v| i16::try_from(v).ok()), battery_pct });
+        }
+        devices.sort_by(cmp_devices_for_game_mode);
+        Ok((BluetoothAdapterState { powered, ..Default::default() }, devices))
+    }
+
+    async fn check_prop(bus: &Connection, path: &str, intf: &str, key: &str, want: bool) -> Result<(), String> {
+        for n in 0..4 {
+            let reply = bus.call_method(Some(SERVICE), path, Some(PROPS), "Get", &(intf, key)).await.map_err(|e| e.to_string())?;
+            let v: OwnedValue = reply.body().deserialize().map_err(|e| e.to_string())?;
+            if bool::try_from(&v).ok() == Some(want) { return Ok(()); }
+            if n != 3 { tokio::time::sleep(Duration::from_millis(120)).await; }
+        }
+        Err(format!("BlueZ did not confirm {key}={want}"))
+    }
+
+    // Strictly one validated write. Never fall back to a second writer on a D-Bus error.
+    pub(crate) async fn device_action(bus: &Connection, name: &str, cmd: &ArgvCommand) -> Result<(), String> {
+        validate_safe_radio_command(cmd, &[]).map_err(|e| e.to_string())?;
+        let adapter = hci_path(name)?;
+        if cmd.program != "bluetoothctl" || cmd.args.len() != 2 { return Err("Invalid Bluetooth operation".into()); }
+        let verb = cmd.args[0].as_str(); let arg = cmd.args[1].as_str();
+        if verb == "power" {
+            let enabled = arg == "on";
+            bus.call_method(Some(SERVICE), adapter.as_str(), Some(PROPS), "Set", &(ADAPTER, "Powered", Value::from(enabled)))
+                .await.map_err(|e| e.to_string())?;
+            return check_prop(bus, &adapter, ADAPTER, "Powered", enabled).await;
+        }
+        let path = device_path(&adapter, arg)?;
+        if verb == "remove" {
+            let target = OwnedObjectPath::try_from(path.as_str()).map_err(|e| e.to_string())?;
+            bus.call_method(Some(SERVICE), adapter.as_str(), Some(ADAPTER), "RemoveDevice", &(target,))
+                .await.map_err(|e| e.to_string())?;
+            return if objects(bus).await?.keys().any(|p| p.as_str() == path.as_str()) {
+                Err("BlueZ has not confirmed device removal".into())
+            } else { Ok(()) };
+        }
+        let (method, property, want) = match verb {
+            "pair" => ("Pair", "Paired", true),
+            "connect" => ("Connect", "Connected", true),
+            "disconnect" => ("Disconnect", "Connected", false),
+            _ => return Err("Unsupported Bluetooth operation".into()),
+        };
+        bus.call_method(Some(SERVICE), path.as_str(), Some(DEVICE), method, &()).await.map_err(|e| e.to_string())?;
+        check_prop(bus, &path, DEVICE, property, want).await
+    }
+
+    pub(crate) async fn scan(name: &str, stop: Arc<AtomicBool>) -> Result<(), String> {
+        let adapter = hci_path(name)?;
+        // Keep one unique bus sender for both discovery calls; closing the connection
+        // also releases only this application's discovery session.
+        let bus = Connection::system().await.map_err(|e| e.to_string())?;
+        if stop.load(AtomicOrdering::Acquire) { return Ok(()); }
+        bus.call_method(Some(SERVICE), adapter.as_str(), Some(ADAPTER), "StartDiscovery", &()).await.map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(SCAN_TIMEOUT_SECS);
+        while !stop.load(AtomicOrdering::Acquire) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        bus.call_method(Some(SERVICE), adapter.as_str(), Some(ADAPTER), "StopDiscovery", &()).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn only_hci_scoped_device_paths() {
+            assert_eq!(hci_path("hci1").unwrap(), "/org/bluez/hci1");
+            assert!(hci_path("phy0").is_err());
+            assert!(hci_path("hci0/other").is_err());
+            assert_eq!(device_path("/org/bluez/hci1","aa:bb:cc:dd:ee:ff").unwrap(),
+                "/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF");
+            assert!(device_path("/org/bluez/hci0","bad").is_err());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

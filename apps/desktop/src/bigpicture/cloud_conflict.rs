@@ -514,7 +514,7 @@ impl ReviewModal {
         drive: DriveLocation,
         frame: u64,
     ) {
-        if owner == 0 || !report_ready(&report) {
+        if owner == 0 || app_id == 0 || report.app_id != app_id || install_dir.as_os_str().is_empty() || !report_ready(&report) {
             return;
         }
         if self.session.as_ref().is_some_and(|s| {
@@ -1989,6 +1989,10 @@ mod tests {
         // Invalid reports never open a manual review.
         let mut invalid = ReviewModal::default();
         invalid.open_manual(0, 440, dir.clone(), report.clone(), DriveLocation::Internal, 1);
+        assert!(!invalid.is_open());
+        invalid.open_manual(owner, 441, dir.clone(), report.clone(), DriveLocation::Internal, 1);
+        assert!(!invalid.is_open());
+        invalid.open_manual(owner, 440, PathBuf::new(), report.clone(), DriveLocation::Internal, 1);
         assert!(!invalid.is_open());
         invalid.open_manual(owner, 440, dir.clone(), CloudReport::default(), DriveLocation::Internal, 1);
         assert!(!invalid.is_open());

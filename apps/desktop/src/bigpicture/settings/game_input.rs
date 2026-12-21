@@ -311,6 +311,15 @@ pub(in crate::bigpicture) fn face_layout_label(layout: FaceButtonLayout) -> &'st
     }
 }
 
+pub(in crate::bigpicture) fn effective_game_face_label(app_id: model::AppId) -> &'static str {
+    use client::device_emulation::FaceButtonLayout::{Xbox, Nintendo};
+    match client::device_emulation::effective_policy(app_id).face_layout {
+        Some(Xbox) => face_layout_label(FaceButtonLayout::XboxABXY),
+        Some(Nintendo) => face_layout_label(FaceButtonLayout::NintendoABXY),
+        None => face_layout_label(virtual_face_layout(app_id)),
+    }
+}
+
 /// A preference describes an emulated interface, not an observed physical sensor.
 pub(in crate::bigpicture) fn target_capability_hint(target: EmulatedDevice) -> &'static str {
     use crate::bigpicture::odin::controller_target::ArmadaControllerTarget;

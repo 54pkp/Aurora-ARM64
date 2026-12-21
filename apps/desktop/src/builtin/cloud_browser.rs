@@ -87,7 +87,7 @@ pub(crate) struct Selection {
 
 impl Browser {
     pub fn bind(&mut self, owner: u64, app: u32, dir: &Path, frame: u64, focused: bool) {
-        if owner == 0 || app == 0 {
+        if owner == 0 || app == 0 || dir.as_os_str().is_empty() {
             *self = Self::default();
             return;
         }
@@ -207,6 +207,14 @@ mod tests {
         b.open = true;
         b.selection = Some(Selection { names: vec!["prefix//one".into()], label: "one".into(), frame: 4 });
         b
+    }
+
+    #[test]
+    fn missing_install_clears_a_previous_destructive_selection() {
+        let mut b = selected();
+        b.bind(1, 10, Path::new(""), 5, true);
+        assert!(b.scope.is_none() && b.selection.is_none() && !b.open);
+        assert!(b.confirm(&sample(), 6).is_none());
     }
 
     #[test]

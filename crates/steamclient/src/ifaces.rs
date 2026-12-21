@@ -1570,12 +1570,26 @@ extern "C" fn st_update_avg(_t: This, name: *const c_char, count: f32, seconds: 
     let n = unsafe { text(name) };
     let mut g = lock();
     let Some(s) = g.stats.stat(&n) else { return false };
-    if s.def.kind != 3 || seconds <= 0.0 {
+    update_avg_sample(s, count, seconds)
+}
+
+fn update_avg_sample(s: &mut state::StatEntry, count: f32, seconds: f64) -> bool {
+    if s.def.kind != 3 || !count.is_finite() || !seconds.is_finite() || seconds <= 0.0 {
         return false;
     }
-    s.value = ((count as f64 / seconds) as f32).to_bits();
+    let window = s.def.avg_window.filter(|w| w.is_finite() && *w > 0.0);
+    let prior_weight = window.map_or(s.avg_weight, |w| s.avg_weight.min((w - seconds).max(0.0)));
+    let weight = prior_weight + seconds;
+    let previous = f32::from_bits(s.value);
+    let value = if prior_weight == 0.0 { (f64::from(count) / seconds) as f32 }
+        else { ((f64::from(previous) * prior_weight + f64::from(count)) / weight) as f32 };
+    if !weight.is_finite() || !value.is_finite() || !in_range(f64::from(value), s.def.min, s.def.max)
+        || (s.def.increment_only && value < previous) { return false; }
+    s.value = value.to_bits();
+    s.avg_weight = window.map_or(weight, |w| w.min(weight));
     true
 }
+
 extern "C" fn st_get_ach(_t: This, name: *const c_char, out: *mut bool) -> bool {
     let n = unsafe { text(name) };
     let g = lock();
@@ -1692,7 +1706,7 @@ fn apply_store_stats_reply(
     g.stats.storing = false;
     let mut unlocked_toasts = Vec::new();
     match reply {
-        Some(Reply::Stored { eresult, crc, synced: true }) if eresult == state::RESULT_OK => {
+        Some(Reply::Stored { eresult, crc, synced: true, ref reverted }) if eresult == state::RESULT_OK && reverted.is_empty() => {
             g.stats.crc = crc;
             for (id, v) in changes {
                 if let Some(s) = g.stats.stats.iter_mut().find(|s| s.def.id == *id) {
@@ -1702,7 +1716,8 @@ fn apply_store_stats_reply(
             let mut unlocked = Vec::new();
             for a in g.stats.achs.iter_mut() {
                 let Some((_, v)) = changes.iter().find(|(id, _)| *id == a.def.block) else { continue };
-                let on = (v >> a.def.bit) & 1 == 1;
+                let Some(bits) = v.checked_shr(a.def.bit) else { continue };
+                let on = bits & 1 == 1;
                 if on && !a.stored {
                     unlocked.push(a.def.name.clone());
                     let title = if a.def.display_name.is_empty() { &a.def.name } else { &a.def.display_name };
@@ -1719,6 +1734,28 @@ fn apply_store_stats_reply(
             }
             g.post(cb::USER_STATS_STORED, stats_stored(app, state::RESULT_OK));
         }
+        Some(Reply::Stored { eresult, crc, synced: false, reverted }) if !reverted.is_empty() => {
+            g.stats.crc = crc;
+            for (id, remote) in reverted {
+                if let Some(s) = g.stats.stats.iter_mut().find(|s| s.def.id == id) {
+                    // Preserve a newer game edit made while the rejected batch was in flight.
+                    let acked_input = changes.iter().find(|r| r.0 == id).map(|r| r.1).unwrap_or(s.stored);
+                    if s.value == acked_input {
+                        s.value = remote;
+                        s.avg_weight = s.def.avg_window.filter(|_| s.def.kind == 3 && remote != s.def.default).unwrap_or(0.0);
+                    }
+                    s.stored = remote;
+                    for a in g.stats.achs.iter_mut().filter(|a| a.def.block == id) {
+                        let Some(bits) = remote.checked_shr(a.def.bit) else { continue };
+                        a.stored = bits & 1 != 0;
+                        a.unlocked = s.value.checked_shr(a.def.bit).is_some_and(|v| v & 1 != 0);
+                        if !a.unlocked { a.time = 0; }
+                    }
+                }
+            }
+            let code = if eresult == state::RESULT_OK { state::RESULT_FAIL } else { eresult };
+            g.post(cb::USER_STATS_STORED, stats_stored(app, code));
+        }
         other => {
             crate::log!("storing stats did not sync to Steam: {other:?}");
             let code = match other {
@@ -1732,9 +1769,9 @@ fn apply_store_stats_reply(
 }
 
 fn store_stats() -> bool {
-    let (changes, crc, reset) = {
+    let (changes, crc, reset, scope) = {
         let mut g = lock();
-        if !g.stats.loaded {
+        if g.session.is_none() || !g.stats.loaded {
             return false;
         }
         if g.stats.storing {
@@ -1749,15 +1786,23 @@ fn store_stats() -> bool {
             return true;
         }
         g.stats.storing = true;
-        (changes, g.stats.crc, reset)
+        (changes, g.stats.crc, reset, (g.app_id(), g.me()))
     };
     crate::log!("storing {} stat(s)", changes.len());
     std::thread::spawn(move || {
         let reply = crate::ipc::request(Request::StoreStats { stats: changes.clone(), crc, reset });
         let (unlocked_toasts, again) = {
             let mut g = lock();
+            if g.session.is_none() || (g.app_id(), g.me()) != scope { return; }
+            if reset && !matches!(&reply, Some(Reply::Stored { eresult: state::RESULT_OK, synced: true, .. })
+                | Some(Reply::Stored { eresult: 8, .. })) { g.stats.reset = true; }
+            let confirmed = matches!(&reply, Some(Reply::Stored { eresult: state::RESULT_OK, synced: true, reverted, .. }) if reverted.is_empty());
             let toasts = apply_store_stats_reply(&mut g, &changes, reply);
-            let again = std::mem::take(&mut g.stats.store_again);
+            // A second call while the first is in flight may cover later edits.
+            // Never spontaneously resubmit the identical rejected/uncertain batch.
+            let waiting = std::mem::take(&mut g.stats.store_again);
+            let newer = g.stats.stats.iter().any(|s| s.value != s.stored && !changes.contains(&(s.def.id, s.value)));
+            let again = waiting && (confirmed || newer);
             (toasts, again)
         };
         if again {
@@ -1865,6 +1910,7 @@ extern "C" fn st_reset(_t: This, achievements_too: bool) -> bool {
     }
     for s in g.stats.stats.iter_mut().filter(|s| s.def.kind != 4) {
         s.value = s.def.default;
+        s.avg_weight = 0.0;
     }
     if achievements_too {
         for i in 0..g.stats.achs.len() {
@@ -2328,6 +2374,19 @@ mod tests {
     }
 
     #[test]
+    fn avgrate_accepts_valid_weighted_samples_and_preserves_value_on_error() {
+        let mut s = state::StatEntry { def: crate::protocol::Stat { kind: 3, avg_window: Some(10.0), ..Default::default() },
+            value: 0, stored: 0, avg_weight: 0.0 };
+        assert!(update_avg_sample(&mut s, 8.0, 2.0));
+        assert_eq!(f32::from_bits(s.value), 4.0);
+        assert!(update_avg_sample(&mut s, 4.0, 2.0));
+        assert_eq!(f32::from_bits(s.value), 3.0);
+        assert!(!update_avg_sample(&mut s, f32::NAN, 2.0));
+        assert!(!update_avg_sample(&mut s, 10.0, f64::INFINITY));
+        assert_eq!((f32::from_bits(s.value), s.avg_weight), (3.0, 4.0));
+    }
+
+    #[test]
     fn callback_layouts() {
         let a = achievement_stored(480, "ACH_WIN", 0, 0);
         assert_eq!(a.len(), 152);
@@ -2366,7 +2425,7 @@ mod tests {
         let toasts = apply_store_stats_reply(
             &mut g,
             &changes,
-            Some(Reply::Stored { eresult: state::RESULT_NO_CONNECTION, crc: 10, synced: false }),
+            Some(Reply::Stored { eresult: state::RESULT_NO_CONNECTION, crc: 10, synced: false, reverted: vec![] }),
         );
         assert!(toasts.is_empty());
         assert_eq!(g.stats.stats[0].stored, 3);
@@ -2379,7 +2438,7 @@ mod tests {
         let legacy_unsynced = apply_store_stats_reply(
             &mut g,
             &changes,
-            Some(Reply::Stored { eresult: state::RESULT_OK, crc: 10, synced: false }),
+            Some(Reply::Stored { eresult: state::RESULT_OK, crc: 10, synced: false, reverted: vec![] }),
         );
         assert!(legacy_unsynced.is_empty());
         assert!(!g.stats.achs[0].stored);
@@ -2390,7 +2449,7 @@ mod tests {
         let synced = apply_store_stats_reply(
             &mut g,
             &changes,
-            Some(Reply::Stored { eresult: state::RESULT_OK, crc: 11, synced: true }),
+            Some(Reply::Stored { eresult: state::RESULT_OK, crc: 11, synced: true, reverted: vec![] }),
         );
         assert_eq!(synced.len(), 1);
         assert_eq!(synced[0].title, "Winner");
@@ -2400,6 +2459,18 @@ mod tests {
         assert!(g.queue.iter().any(|(k, _)| *k == cb::USER_ACHIEVEMENT_STORED));
         let stored_cb = g.queue.iter().find(|(k, _)| *k == cb::USER_STATS_STORED).unwrap();
         assert_eq!(i32::from_le_bytes(stored_cb.1[8..12].try_into().unwrap()), state::RESULT_OK);
+        g.queue.clear();
+        // An authoritative rejection corrects the submitted value, but must not
+        // erase a newer local edit or present a second success/unlock callback.
+        g.stats.stats[0].value = 7;
+        g.stats.set_ach(0, false);
+        let rejected = Reply::Stored { eresult: 8, crc: 14, synced: false, reverted: vec![(1, 3), (21, 1)] };
+        let decoded = serde_json::from_slice(&serde_json::to_vec(&rejected).unwrap()).unwrap();
+        assert!(apply_store_stats_reply(&mut g, &[(1, 6), (21, 0)], Some(decoded)).is_empty());
+        assert_eq!((g.stats.stats[0].value, g.stats.stats[0].stored, g.stats.crc), (7, 3, 14));
+        assert!(g.stats.achs[0].stored && g.stats.achs[0].unlocked);
+        assert_eq!(g.queue.len(), 1);
+        assert_eq!(i32::from_le_bytes(g.queue[0].1[8..12].try_into().unwrap()), 8);
         g.queue.clear();
         g.session = None;
     }
