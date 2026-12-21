@@ -43,7 +43,7 @@ Write-Host ('Repo: {0}' -f $root)
 Write-Host ('1 STATIC: tracked + untracked Rust hygiene; new gap*.rs vs merge-base ({0}); forbidden power-write patterns; settings/power.rs exports' -f $(if ($BaseRef) { $BaseRef } else { 'upstream or codex/linux-arm64' }))
 Write-Host ('2 I18N: cargo ' + ($i18nArgs -join ' '))
 Write-Host ('3 DECKY: cargo ' + ($deckArgs -join ' '))
-Write-Host ('4 RESUME: materialize tools/test_odin3_resume.py fixture; cargo check --offline --lib --tests --target ' + $target + ' --manifest-path <temporary>/Cargo.toml')
+Write-Host ('4 RESUME: materialize tools/test_odin3_resume.py fixture; cargo check --offline --tests --target ' + $target + ' --manifest-path <temporary>/Cargo.toml')
 if ($ResumeWslDistro) { Write-Host "4b RUNTIME: wsl.exe --distribution $ResumeWslDistro --cd $root --exec python3 -B tools/test_odin3_resume.py" }
 else { Write-Host '4b RUNTIME: deferred (Linux loopback D-Bus; set -ResumeWslDistro to run locally)' }
 Write-Host ('5 WORKSPACE: ' + $(if ($SkipWorkspaceCheck) { 'SKIP (-SkipWorkspaceCheck)' } else { 'cargo ' + ($wsArgs -join ' ') }))
@@ -204,7 +204,7 @@ def cross_check(argv, *, cwd, check):
     if called or argv != expected or check is not True:
         raise RuntimeError("CI resume fixture changed; review Windows adapter before running")
     called.append(True)
-    cmd = ["cargo", "check", "--offline", "--lib", "--tests", "--target", arch, "--manifest-path", str(project/"Cargo.toml")]
+    cmd = ["cargo", "check", "--offline", "--tests", "--target", arch, "--manifest-path", str(project/"Cargo.toml")]
     # Isolated transient workspace; use the existing shared build cache if set.
     # The fixture's copied Cargo.lock is a seed, not the final scratch lockfile.
     print("Resume cross-check:", subprocess.list2cmdline(cmd), flush=True)

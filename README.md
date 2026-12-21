@@ -20,7 +20,7 @@ At `2b4ea523`, all 44 Wave 1A–6 lanes were merged and four local checks had pa
 
 **Gamepad-only blind checks:** Home, main menu, library/search filters, game detail and properties, OSK, QAM, media and settings passed in the tested states. Cross-column focus, soundtrack art/layout and selected QAM details still need a handheld retest. The Odin 3 panel falls back to SDR; the NPU control remains read-only.
 
-[Documentation index](docs/README.md) · [Full QA ledger and boundaries (简体中文)](docs/odin3-2026-12-21-progress.zh-CN.md#wave-1-6) · [Progress history](docs/odin3-progress-history.md)
+[Documentation index](docs/README.md) · [Full QA ledger and boundaries (简体中文)](docs/odin3-2026-12-21-progress.zh-CN.md#wave-1-6) · [Progress history](docs/odin3-progress-history.md) ([简体中文](docs/odin3-progress-history.zh-CN.md))
 
 ## Overall progress
 

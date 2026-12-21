@@ -20,7 +20,7 @@
 
 **纯手柄实屏盲测：**首页、主菜单、库与筛选、详情与属性、OSK、QAM、媒体、设置等已测状态通过；左右跨栏焦点、原声带封面排版和部分 QAM 细节仍待回测。内屏 HDR 回落 SDR，NPU 控件保持只读。
 
-[文档索引](docs/README.md) · [完整 QA 账本与边界](docs/odin3-2026-12-21-progress.zh-CN.md#wave-1-6) · [此前进展](docs/odin3-progress-history.zh-CN.md)
+[文档索引](docs/README.md) · [完整 QA 账本与边界](docs/odin3-2026-12-21-progress.zh-CN.md#wave-1-6) · [此前进展](docs/odin3-progress-history.zh-CN.md) ([English](docs/odin3-progress-history.md))
 
 ## 整体进度
 
