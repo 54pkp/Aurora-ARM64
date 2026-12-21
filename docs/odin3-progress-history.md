@@ -4,6 +4,10 @@ Earlier dated progress notes, moved from the README on 2026-12-21. For current s
 
 简体中文：[odin3-progress-history.zh-CN.md](odin3-progress-history.zh-CN.md)
 
+## 21 Dec 2026 · 23:41 UTC+8 snapshot
+
+W201 had merged at `80b26fab`; ARM64 CI [50835442514](https://github.com/54pkp/Aurora-ARM64/actions/runs/50835442514) was `in_progress`. The deployed QA candidate was still `.aurora-qa-7677afc8-2338`, from `7677afc8` (CI [50829372194](https://github.com/54pkp/Aurora-ARM64/actions/runs/50829372194): `success`). Six W201 group E patches were awaiting pre-merge review. QA counts did not change.
+
 ## 21 Dec 2026 · 22:55 UTC+8
 
 W194B through W200 are on main at `7f15c854`; the deployed QA candidate is W198. No new handheld UI frame met the 2% threshold in W10–W13a. See the [dated report](odin3-2026-12-21-progress.zh-CN.md) for candidates, CI and the distinction between scored sort rows and the filter diagnostic.

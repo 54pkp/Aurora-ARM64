@@ -5,6 +5,7 @@ use super::{
     layout_wrapped, paint, steam_theme_nav::RailEntry, w,
 };
 use egui::{Align2, Color32, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
+use i18n::t;
 use ui::icons;
 
 #[derive(Clone, Copy, Debug)]
@@ -157,7 +158,7 @@ impl Reference {
             let switch_center = pos2(r.right() - 64.0 * u, r.top() + 43.0 * u);
             let track = Rect::from_center_size(switch_center, vec2(74.0, 41.0) * u);
             paint::line(&p, pos2(r.left() + pad, switch_center.y), Align2::LEFT_CENTER,
-                bi("Enable Remote Play", "启用远程畅玩"), w::font(30.0 * u), Color32::from_rgb(220, 222, 223),
+                t!("Enable Remote Play"), w::font(30.0 * u), Color32::from_rgb(220, 222, 223),
                 (track.left() - r.left() - 2.0 * pad).max(1.0));
             p.rect_filled(track, paint::radius(21.0 * u), Color32::from_rgb(68, 70, 77));
             // Deliberately dimmer than an operable Steam switch.
@@ -179,7 +180,7 @@ impl Reference {
         let u = self.unit;
         let text = Color32::from_rgb(220, 222, 223);
         paint::line(p, pos2(row.left(), row.top() - 35.0 * u), Align2::LEFT_CENTER,
-            bi("Learn more", "了解更多"), w::font(30.0 * u), text, row.width());
+            t!("Learn more"), w::font(30.0 * u), text, row.width());
         if !row.intersects(p.clip_rect()) { return; }
         let p = p.with_clip_rect(row.intersect(p.clip_rect()));
         p.rect_filled(row, paint::radius(3.0 * u), if focused {
@@ -189,10 +190,10 @@ impl Reference {
             Color32::WHITE
         } else { Color32::from_rgb(68, 70, 77) });
         paint::line(&p, pos2(row.left() + 24.0 * u, row.center().y), Align2::LEFT_CENTER,
-            bi("Learn more about Remote Play", "了解更多有关远程畅玩的信息"), w::font(30.0 * u), text,
+            t!("Learn more about Remote Play"), w::font(30.0 * u), text,
             (button.left() - row.left() - 48.0 * u).max(1.0));
         // This is a local disclosure, not an external Steam FAQ or a streaming control.
-        let caption = if closed { bi("View details", "查看支持说明") } else { bi("Hide details", "收起支持说明") };
+        let caption = if closed { t!("View details") } else { t!("Hide details") };
         paint::line(&p, button.center(), Align2::CENTER_CENTER, caption, w::font_medium(29.0 * u),
             if focused { Color32::from_rgb(26, 28, 33) } else { text }, (button.width() - 12.0 * u).max(1.0));
     }

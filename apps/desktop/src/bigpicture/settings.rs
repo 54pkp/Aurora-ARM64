@@ -9646,9 +9646,8 @@ fn w201_security_summary(p: &Painter, at: egui::Pos2, width: f32, unit: f32,
     let right_room = (room * 0.40).max(1.0);
     let left_room = (room - right_room).max(1.0);
     let ink = if focused { Color32::WHITE } else { steam_skin_settings::COLOR_SETTING_SECONDARY };
-    let left = layout_wrapped(p, bi("Choose when to show the lock screen.",
-        "选择您希望何时看到锁屏界面出现。"), w::font(23.0 * unit), ink, left_room, usize::MAX);
-    let legend = format!("{} · {}  {}", value, bi("Local PIN settings", "本机 PIN 设置"),
+    let left = layout_wrapped(p, t!("Choose when to show the lock screen."), w::font(23.0 * unit), ink, left_room, usize::MAX);
+    let legend = format!("{} · {}  {}", value, t!("Local PIN settings"),
         if open { "−" } else { "+" });
     let right = layout_wrapped(p, &legend, w::font(23.0 * unit), ink, right_room, usize::MAX);
     let h = gap19_presentation::summary_height(unit, left.size().y.max(right.size().y));
@@ -10103,7 +10102,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             CONTROLLER if bp.settings.controller_hub.is_some() => hub_title(bp.settings.controller_hub.as_ref().unwrap().pane),
             CONTROLLER if controller_calibration_active(bp) => panel_title(current_controller_panel(bp).unwrap()),
             OVERLAY => bi("In Game", "游戏中"),
-            SECURITY if gap19_security => bi("Security", "安全性"),
+            SECURITY if gap19_security => t!("Security|gap19-title"),
             APPEARANCE => t!("Customization"),
             i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
         };
@@ -10302,7 +10301,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         if gap19_security && index == 0 && let Some(style) = gap_style {
             let h = 68.0 * style.unit;
             paint::line(&q, pos2(x, y + 0.45 * h), Align2::LEFT_CENTER,
-                bi("Lock screen", "锁屏界面"), w::font(30.0 * style.unit),
+                t!("Lock screen"), w::font(30.0 * style.unit),
                 steam_skin_settings::COLOR_SETTING_LABEL, width);
             y += h;
         }

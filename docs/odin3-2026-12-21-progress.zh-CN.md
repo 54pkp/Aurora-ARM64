@@ -1,6 +1,8 @@
 # Odin 3 / Aurora：2026-12-21 进展
 
-截至 **2026-12-21 22:55（北京时间）**。本页记录 12 月 21 日的离线 gap 场景 mock、桥接 P0/P1/P2、CI/部署与掌机 QA。
+截至 **2026-12-21 23:41（北京时间）**。本页记录 12 月 21 日的离线 gap 场景 mock、桥接 P0/P1/P2、CI/部署与掌机 QA。
+
+**23:41 基线快照。** W201 已合入主线 `80b26fab`，ARM64 CI [50835442514](https://github.com/54pkp/Aurora-ARM64/actions/runs/50835442514) 当时为 `in_progress`。实机已部署的 QA 候选是 `.aurora-qa-7677afc8-2338`，对应 `7677afc8`（CI [50829372194](https://github.com/54pkp/Aurora-ARM64/actions/runs/50829372194)：`success`）。W201 E 组 6 份补丁待预审。
 
 **本页不改 1:1 验收计数。** 当天没有新增记入 27 项正式验收的「官方参考图 × 奥丁 3 实拍」overlay 对，27 项正式仍为 已完成 0 / 待测 20 / 未完成 1 / 疑似 6；自动生成的[小功能台账](odin3-features.zh-CN.md)（611/842）与[场景清单](odin3-game-mode.zh-CN.md)（56/118）也未变。数字以本地证据目录 `target/odin-dev/r5-logs/takeover-20261220/`（下称 **T**，gitignored，本地证据不入库）为准；本页只写 T 内文件名，不链接 T 内文件。
 

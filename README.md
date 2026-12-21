@@ -10,17 +10,17 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**: sign in, pick a game, launch it, use the in-game menu and resume. The interface is Rust + egui; games use native Wayland, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 21 Dec 2026, 14:55 UTC** · [Latest progress](#latest-progress) · [Overall progress](#overall-progress) · [1:1 acceptance](#steam-official-game-mode-11-acceptance) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream](#upstream-overview)
+**Development preview · 21 Dec 2026, 15:41 UTC** · [Latest progress](#latest-progress) · [Overall progress](#overall-progress) · [1:1 acceptance](#steam-official-game-mode-11-acceptance) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream](#upstream-overview)
 
 ## Latest progress
 
-**2026-12-21 · 22:55 UTC+8**
+**Snapshot: 2026-12-21, 23:41 UTC+8**
 
-Main is at `7f15c854` (W200). The deployed QA candidate is the previous wave, `.aurora-qa-d6a1a7fd-2250`. Neither the deployment nor CI is a visual pass.
+W201 had merged at `80b26fab`; ARM64 CI [50835442514](https://github.com/54pkp/Aurora-ARM64/actions/runs/50835442514) was `in_progress`. The deployed QA candidate was still `.aurora-qa-7677afc8-2338`, from `7677afc8` (CI [50829372194](https://github.com/54pkp/Aurora-ARM64/actions/runs/50829372194): `success`). Six W201 group E patches were awaiting pre-merge review.
 
-| Track | Result at 22:55 UTC+8 |
+| Track | Result at 23:41 UTC+8 |
 | --- | --- |
-| Main and ARM64 CI | W194B (6 packs), W195B (6), W196 (11), W198 (5) and W200 (4 plus a settings-rail regression test) landed. Four CI runs succeeded; the W200 run was still in progress at the cutoff. |
+| Main and ARM64 CI | The merged W201 changes and the deployed candidate were different builds at the cutoff. Neither CI nor deployment counts as a visual pass. |
 | On-device QA | W10/W11/W12 scored 77/7/26 targets; none met 2%. W13a on `c70579cc`: seven matched F4 sort rows differed by **4.3241–4.6089%**; the F3 filter entry differed by **57.1400%** in a different state (diagnostic only). |
 | Coverage and acceptance | **269 captured / 27 NA / 3 invalid / 238 not captured**. Historical ≤2%: **7/269**, all game-only frames; **0 new passes**, still 0 Aurora UI passes. Offline mocks remain **535/537 ≤2% + 2 NA**. The separate 27-item 1:1 ledger is unchanged: 0 done / 20 pending / 1 not done / 6 suspected. |
 

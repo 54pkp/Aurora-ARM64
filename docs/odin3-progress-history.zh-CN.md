@@ -4,6 +4,10 @@
 
 English: [odin3-progress-history.md](odin3-progress-history.md)
 
+## 2026-12-21 23:41（北京时间）快照
+
+W201 已合入主线 `80b26fab`，ARM64 CI [50835442514](https://github.com/54pkp/Aurora-ARM64/actions/runs/50835442514) 当时为 `in_progress`。实机已部署的 QA 候选是 `.aurora-qa-7677afc8-2338`，对应 `7677afc8`（CI [50829372194](https://github.com/54pkp/Aurora-ARM64/actions/runs/50829372194)：`success`）。W201 E 组 6 份补丁待预审。QA 计数未变。
+
 ## 2026-12-21 22:55（北京时间）
 
 W194B 至 W200 已合入主线（`7f15c854`）；实机已部署 W198 候选。W10–W13a 无新增 Aurora UI 帧过 2%。各版本、CI、排序同焦点与筛选诊断分的区别见[当日进展](odin3-2026-12-21-progress.zh-CN.md)。

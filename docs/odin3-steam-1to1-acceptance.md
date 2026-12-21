@@ -4,6 +4,8 @@ Moved from the README on 2026-12-21; the README keeps only the short status. 简
 
 ## Steam official game-mode 1:1 acceptance
 
+**Baseline snapshot: 2026-12-21, 23:41 UTC+8.** W201 had merged at `80b26fab`; ARM64 CI [50835442514](https://github.com/54pkp/Aurora-ARM64/actions/runs/50835442514) was `in_progress`. The deployed QA candidate was still `.aurora-qa-7677afc8-2338`, from `7677afc8` (CI [50829372194](https://github.com/54pkp/Aurora-ARM64/actions/runs/50829372194): `success`). Six W201 group E patches were awaiting pre-merge review. No new formal acceptance result was recorded.
+
 **22:55 update (W13a).** The seven F4 sort rows and the F3 entry diagnostic use the separate gap QA metric, not a new formal 1:1 acceptance round. The 27 statuses below remain unchanged. [QA and CI details](odin3-2026-12-21-progress.zh-CN.md).
 
 **Definitions (from 2026-12-20).** Only an **official reference image overlaid with a real Odin 3 screenshot for the same interface** counts. An **official reference image** is a **1920x1080 zh-CN screenshot captured on the handheld while switched to the official Steam client (`gamescope-session-plus@steam`)** — same device, same language, ready for direct overlay; online material is interim reference only. **Done** = in some round an official reference image and an Odin 3 photo were overlaid and the pixel difference was ≤1%, verified by Dot; **Pending** = the overlay comparison has not been done yet; **Not done** = not implemented, or overlay difference >1%; **Suspected** = seen with a difference awaiting a ruling. Old-pack photos, spec excerpts, unit tests and CI are leads only and do not count as Done.

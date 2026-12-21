@@ -220,6 +220,28 @@ mod tests {
     }
 
     #[test]
+    fn w202_remote_play_disclosure_is_localized_in_every_catalog() {
+        let labels = [
+            ("Enable Remote Play", "启用远程畅玩"),
+            ("Learn more", "了解更多"),
+            ("Learn more about Remote Play", "了解更多有关远程畅玩的信息"),
+            ("View details", "查看支持说明"),
+            ("Hide details", "收起支持说明"),
+        ];
+        for lang in [Lang::SimplifiedChinese, Lang::Spanish, Lang::French, Lang::Russian] {
+            let catalog = table(lang).unwrap();
+            for (key, original_zh) in labels {
+                let label = catalog.get(key).copied().unwrap_or("");
+                assert!(!label.trim().is_empty() && label != key, "{lang:?}: {key}");
+                if lang == Lang::SimplifiedChinese {
+                    assert_eq!(label, original_zh);
+                }
+            }
+            assert_ne!(catalog["View details"], catalog["Hide details"], "{lang:?}");
+        }
+    }
+
+    #[test]
     fn locale_codes_round_trip() {
         for lang in Lang::ALL {
             assert_eq!(Lang::from_code(lang.code()), Some(lang));
@@ -332,6 +354,28 @@ mod tests {
         }
         wrong.sort();
         assert!(wrong.is_empty(), "placeholders differ:\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn w202_gap19_security_card_uses_translated_labels_in_every_locale() {
+        let labels = [
+            ("Security|gap19-title", "安全性"),
+            ("Lock screen", "锁屏界面"),
+            ("Choose when to show the lock screen.", "选择您希望何时看到锁屏界面出现。"),
+            ("Local PIN settings", "本机 PIN 设置"),
+        ];
+        let used = app_strings();
+        let zh = table(Lang::SimplifiedChinese).unwrap();
+        assert_eq!(strip_context(labels[0].0), "Security");
+        for (key, original_zh) in labels {
+            assert!(used.iter().any(|s| s == key), "unused gap19 key: {key}");
+            assert_eq!(zh.get(key).copied(), Some(original_zh));
+            for lang in Lang::ALL.into_iter().filter(|l| *l != Lang::English) {
+                let value = table(lang).unwrap().get(key).expect("missing gap19 label");
+                assert!(!value.trim().is_empty(), "empty {key} for {lang:?}");
+                assert_ne!(*value, strip_context(key), "English {key} for {lang:?}");
+            }
+        }
     }
 
     #[test]
