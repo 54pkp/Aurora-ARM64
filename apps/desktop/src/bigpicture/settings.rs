@@ -851,10 +851,11 @@ pub(super) const SETTINGS_HOME: usize = FRIENDS_CHAT + 1;
 pub(super) const INTERFACE: usize = SETTINGS_HOME + 1;
 pub(super) const CLOUD_READOUT: usize = INTERFACE + 1;
 pub(super) const FAMILY_READOUT: usize = CLOUD_READOUT + 1;
+pub(super) const STORE_SETTINGS: usize = FAMILY_READOUT + 1;
 
 /// These local projections are specific to the Steam-style category rail.
 fn is_new_local_steam_category(section: usize) -> bool {
-    matches!(section, FRIENDS_CHAT | SETTINGS_HOME | INTERFACE | CLOUD_READOUT | FAMILY_READOUT)
+    matches!(section, FRIENDS_CHAT | SETTINGS_HOME | INTERFACE | CLOUD_READOUT | FAMILY_READOUT | STORE_SETTINGS)
 }
 
 const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
@@ -1258,6 +1259,7 @@ pub(crate) fn section_to_steam_category(
         INTERFACE => C::Interface,
         CLOUD_READOUT => C::Cloud,
         FAMILY_READOUT => C::Family,
+        STORE_SETTINGS => C::Store,
         _ => C::General,
     }
 }
@@ -1714,6 +1716,7 @@ fn sections() -> Vec<(&'static str, &'static str)> {
     list.push((icons::MONITOR, bi("Interface", "界面")));
     list.push((icons::CLOUD_CHECK, bi("Cloud", "云")));
     list.push((icons::USERS, bi("Family", "家庭")));
+    list.push((icons::STORE, bi("Store", "商店")));
     list
 }
 
@@ -2802,6 +2805,63 @@ fn settings_brightness_row(bp: &BigPicture, demo: bool) -> Row {
     )
 }
 
+const RESOLUTION_PRESETS: [crate::app::ResolutionPreset; 6] = {
+    use crate::app::ResolutionPreset::*;
+    [Default, Hd, Wxga, FullHd, Qhd, Uhd]
+};
+
+fn resolution_label(preset: crate::app::ResolutionPreset, game: bool) -> &'static str {
+    use crate::app::ResolutionPreset::*;
+    match preset {
+        Default if game => bi("Default", "默认"),
+        Default => bi("Native", "原生"),
+        Hd => "1280 × 720",
+        Wxga => "1280 × 800",
+        FullHd => "1920 × 1080",
+        Qhd => "2560 × 1440",
+        Uhd => "3840 × 2160",
+    }
+}
+
+fn resolution_choice(prefs: crate::app::DisplayResolutionPrefs, game: bool) -> Row {
+    let current = if game { prefs.game_max } else { prefs.manual };
+    let idx = RESOLUTION_PRESETS.iter().position(|p| *p == current).unwrap_or(0);
+    let (key, title) = if game {
+        ("disp-max-game-resolution", bi("Maximum Game Resolution", "最大游戏分辨率"))
+    } else {
+        ("disp-resolution", bi("Resolution", "分辨率"))
+    };
+    choice(key, title, bi("Saved preference only; not applied to the display or games yet.",
+        "仅保存偏好，暂不应用到显示器或游戏。"), resolution_label(current, game).to_owned(),
+        idx == 0, idx + 1 == RESOLUTION_PRESETS.len(),
+        menu_step(RESOLUTION_PRESETS.map(|p| resolution_label(p, game)), Some(idx),
+            move |_, f, _, change| {
+                let prefs = &mut f.app.prefs.display_resolution;
+                if game {
+                    prefs.game_max = change.item(&RESOLUTION_PRESETS, prefs.game_max);
+                } else if !prefs.automatic {
+                    prefs.manual = change.item(&RESOLUTION_PRESETS, prefs.manual);
+                }
+            }))
+}
+
+fn display_resolution_rows(prefs: crate::app::DisplayResolutionPrefs) -> [Row; 3] {
+    [
+        toggle("disp-auto-resolution", bi("Automatically Set Resolution", "自动设置分辨率"),
+            bi("Turn off to select a saved display resolution.", "关闭后可选择要保存的显示分辨率。"),
+            prefs.automatic, act(|_, f, _| {
+                let pref = &mut f.app.prefs.display_resolution.automatic;
+                *pref = !*pref;
+            })),
+        if prefs.automatic {
+            Row::Info { label: bi("Resolution", "分辨率").into(), value: bi("Automatic", "自动").into() }
+        } else {
+            resolution_choice(prefs, false)
+        },
+        resolution_choice(prefs, true),
+    ]
+}
+
 fn steam_display_rows(mut rows: Vec<Row>, brightness: Row) -> Vec<Row> {
     // The swatches are a color tool, not the first/top-level display setting.
     // Keep them reachable after refresh/color controls, before Night Mode.
@@ -2862,13 +2922,32 @@ fn steam_display_with_color_disclosure(rows: Vec<Row>, expanded: bool) -> Vec<Ro
     overview
 }
 
+/// Idle dim/sleep are not display-off. Odin's zero-DPMS guard forbids exposing a fake timer.
+fn screen_off_idle_row() -> Row {
+    Row::Info {
+        label: bi("Idle time before screen turns off", "息屏前空闲时间").into(),
+        value: bi("Unavailable: this runtime supports dimming and system sleep only.", "不可用：此运行时仅支持调暗屏幕或系统休眠。").into(),
+    }
+}
+
+#[test]
+fn w181_screen_off_is_not_an_alias_for_system_sleep_or_dimming() {
+    let Row::Info { label, value } = screen_off_idle_row() else { panic!("No unsupported interactive timer") };
+    assert_eq!(label, bi("Idle time before screen turns off", "息屏前空闲时间"));
+    assert!(!value.is_empty());
+}
+
 fn interface_language_row(steam_system: bool) -> Row {
-    let lang = i18n::language();
+    let lang = if steam_system {
+        client::ipc::preferred_steam_ui_language().and_then(i18n::Lang::from_code).unwrap_or_else(i18n::language)
+    } else {
+        i18n::language()
+    };
     let langs = i18n::Lang::ALL;
     let lang_idx = langs.iter().position(|l| *l == lang).unwrap_or(0);
     let (label, note) = if steam_system {
         (bi("Preferred language", "首选语言"),
-            bi("Changes the Aurora interface only.", "仅更改 Aurora 界面语言。"))
+            bi("Sets the Aurora interface and Steam runtime language; individual game preferences take priority.", "设置 Aurora 界面和 Steam 运行时语言；单个游戏的语言偏好优先。"))
     } else {
         (t!("Language"), "")
     };
@@ -2876,6 +2955,10 @@ fn interface_language_row(steam_system: bool) -> Row {
         lang_idx == 0, lang_idx + 1 >= langs.len(),
         menu_step(langs.map(i18n::Lang::native_name), Some(lang_idx), move |_, f, _, change| {
             let next = langs[change.index(langs.len(), lang_idx)];
+            if steam_system {
+                f.app.prefs.steam_ui_language = Some(next.steam_name().to_owned());
+                client::ipc::set_preferred_steam_ui_language(Some(next.steam_name()));
+            }
             f.actions.push(Action::SetLanguage(next.code().into()));
         }))
 }
@@ -2994,6 +3077,10 @@ fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool)
             }),
         ),
     ]
+}
+
+fn action_row(key: &str, icon: &'static str, label: &str, action: Act) -> Row {
+    Row::Button { key: key.into(), icon, label: label.into(), danger: false, checked: false, act: action }
 }
 
 fn local_home_news_row(on: bool, action: Act, home_scope: bool) -> Row {
@@ -3617,6 +3704,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                     value: super::remote_play::SETTINGS_SHORT_STATUS.into(),
                 },
             ];
+            out.push(action_row("library-activate", icons::KEY, t!("Activate a product…"),
+                act(|bp, f, ctx| bp.open_activate_product(f.app.state.steam_id, ctx.cumulative_frame_nr()))));
             let rows = crate::offline_ui::pending_save_rows(&f.app.state, &f.app.local);
             if !rows.is_empty() {
                 out.push(Row::Info { label: t!("Pending cloud saves").into(), value: rows.len().to_string() });
@@ -3643,11 +3732,42 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
             flag(|x| &mut x.toast_messages), flag(|x| &mut x.hide_chat_previews),
         ).into(),
         SETTINGS_HOME => vec![
+            toggle("home-store-recs", bi("Personalized store content on Home", "在主页显示个性化商店内容"),
+                bi("Show store recommendations in Big Picture Home; owned Play Next games are unchanged.", "在大屏主页展示商店推荐；已拥有的接着玩游戏不受影响。"),
+                f.app.prefs.bp_home_store_recommendations,
+                act(|_, f, _| f.app.prefs.bp_home_store_recommendations = !f.app.prefs.bp_home_store_recommendations)),
             local_home_news_row(flags.show_whats_new, flag(|x| &mut x.show_whats_new), true),
         ],
         INTERFACE => local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll).into(),
-        CLOUD_READOUT => cloud_readout::rows(flags.cloud),
-        FAMILY_READOUT => bp.settings.family_readout.rows(ctx, &f.app.state, FamilyReceiptStamp::now()),
+        CLOUD_READOUT => cloud_readout::rows(flags.cloud, f.app.prefs.bp_manage_screenshots_after_game),
+        FAMILY_READOUT => {
+            let mut rows = bp.settings.family_readout.rows(ctx, &f.app.state, FamilyReceiptStamp::now());
+            if !bp.in_game() && !f.app.demo {
+                rows.insert(0, action_row("family-manage", icons::USERS, bi("Manage your Steam Family", "管理您的 Steam 家庭"),
+                    act(|bp, f, _| bp.open(Page::Embedded("bp-family-management".into(), None), f.now))));
+            }
+            rows
+        }
+        STORE_SETTINGS => {
+            let restricted = family_pin::RestrictedSurface::Store;
+            if bp.is_surface_pin_restricted(restricted) {
+                return vec![action_row("store-settings-unlock", icons::SHIELD, t!("Restricted by Family View PIN"),
+                    act(|bp, _, _| { bp.gate_pin_surface(family_pin::RestrictedSurface::Store); }))];
+            }
+            let entries = super::screens::with_store(f.app, f.actions, |store, _| store.bp_descriptor_rows());
+            match entries {
+                Some(entries) => entries.into_iter().map(|(id, label, on)| toggle(
+                    format!("store-content-{id}"), &i18n::tr_dyn(label),
+                    bi("Allow this kind of content in the Aurora store.", "在 Aurora 商店中显示此类内容。"), on,
+                    act(move |bp, f, _| {
+                        if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
+                            super::screens::with_store(f.app, f.actions, |store, _| store.bp_toggle_descriptor(id));
+                        }
+                    }))).collect(),
+                None => vec![Row::Info { label: bi("Store preferences", "商店偏好").into(),
+                    value: bi("Store extension unavailable", "商店扩展不可用").into() }],
+            }
+        }
         NOTIFICATIONS => {
             let [chat_popup, chat_preview] = local_chat_notification_rows(
                 flags.toast_messages, flags.hide_chat_previews,
@@ -4940,6 +5060,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                     }),
                 },
             ]);
+            if !bp.in_game() {
+                out.splice(0..0, display_resolution_rows(f.app.prefs.display_resolution));
+            }
             if steam_skin {
                 let overview = steam_display_rows(out, settings_brightness_row(bp, f.app.demo));
                 if bp.in_game() {
@@ -5783,6 +5906,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                     label: t!("Battery").into(),
                     value: format!("{pct}%"),
                 });
+            }
+            if bp.is_steam_skin() {
+                out.push(screen_off_idle_row());
             }
             // Wave 26 Contract 1 (A1): AC/Battery Auto-Sleep & Idle-Dim policy UI.
             {
@@ -9815,6 +9941,38 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn w181_display_resolution_rows_gate_manual_choice_but_keep_game_cap() {
+        use crate::app::{DisplayResolutionPrefs, ResolutionPreset};
+        let automatic = DisplayResolutionPrefs::default();
+        let rows = display_resolution_rows(automatic);
+        assert!(matches!(&rows[0], Row::Toggle { key, on: true, .. } if key == "disp-auto-resolution"));
+        assert!(matches!(&rows[1], Row::Info { value, .. } if value == bi("Automatic", "自动")));
+        assert!(matches!(&rows[2], Row::Choice { key, step, .. }
+            if key == "disp-max-game-resolution" && step.menu.as_ref().unwrap().selected == Some(0)));
+        let manual = DisplayResolutionPrefs { automatic: false, manual: ResolutionPreset::FullHd, ..automatic };
+        let rows = display_resolution_rows(manual);
+        assert!(matches!(&rows[1], Row::Choice { key, value, step, .. }
+            if key == "disp-resolution" && value == "1920 × 1080"
+            && step.menu.as_ref().unwrap().selected == Some(3)));
+    }
+
+    #[test]
+    fn w181_display_resolution_survives_prefs_round_trip_and_old_saves() {
+        use crate::app::{DisplayResolutionPrefs, Prefs, ResolutionPreset};
+        let mut prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.display_resolution, DisplayResolutionPrefs::default());
+        prefs.display_resolution = DisplayResolutionPrefs {
+            automatic: true, manual: ResolutionPreset::FullHd, game_max: ResolutionPreset::Wxga,
+        };
+        let saved = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(saved["display_resolution"]["manual"], "1920x1080");
+        assert_eq!(saved["display_resolution"]["game_max"], "1280x800");
+        let loaded: Prefs = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.display_resolution, prefs.display_resolution);
+    }
+
+
 
     #[test]
     // Historical CI selector refers to the old fixed split. Keep running it;
@@ -12625,6 +12783,15 @@ mod tests {
     }
 
     #[test]
+    fn w181_store_is_live_and_not_an_alias_for_general() {
+        use super::steam_skin_settings::SteamSettingsCategory;
+        assert_ne!(STORE_SETTINGS, FAMILY_READOUT);
+        assert_eq!(section_to_steam_category(STORE_SETTINGS), SteamSettingsCategory::Store);
+        assert!(is_new_local_steam_category(STORE_SETTINGS));
+        assert_eq!(sections()[STORE_SETTINGS].1, bi("Store", "商店"));
+    }
+
+    #[test]
     fn sections_constants_match_list_order() {
         let s = sections();
         assert_eq!(s[GENERAL].1, t!("General"));
@@ -12642,7 +12809,8 @@ mod tests {
         assert_eq!(s[INTERFACE].1, bi("Interface", "界面"));
         assert_eq!(s[CLOUD_READOUT].1, bi("Cloud", "云"));
         assert_eq!(s[FAMILY_READOUT].1, bi("Family", "家庭"));
-        assert_eq!(s.len(), FAMILY_READOUT + 1);
+        assert_eq!(s[STORE_SETTINGS].1, bi("Store", "商店"));
+        assert_eq!(s.len(), STORE_SETTINGS + 1);
     }
 
     #[test]

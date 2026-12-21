@@ -33,6 +33,38 @@ fn lcd_subpixel_enabled() -> bool {
     cfg!(target_os = "linux") && std::env::var("STEAMRS_LCD").as_deref() != Ok("0")
 }
 
+/// Stored requests, not an enumeration of modes the currently attached screen supports.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ResolutionPreset {
+    #[serde(rename = "1280x720")]
+    Hd,
+    #[serde(rename = "1280x800")]
+    Wxga,
+    #[serde(rename = "1920x1080")]
+    FullHd,
+    #[serde(rename = "2560x1440")]
+    Qhd,
+    #[serde(rename = "3840x2160")]
+    Uhd,
+    #[default]
+    #[serde(rename = "default", other)]
+    Default,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct DisplayResolutionPrefs {
+    pub automatic: bool,
+    pub manual: ResolutionPreset,
+    pub game_max: ResolutionPreset,
+}
+
+impl Default for DisplayResolutionPrefs {
+    fn default() -> Self {
+        Self { automatic: true, manual: ResolutionPreset::Default, game_max: ResolutionPreset::Default }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -56,6 +88,8 @@ pub struct Prefs {
     pub auto_login: Option<String>,
     /// Interface language code; `None` follows the system.
     pub language: Option<String>,
+    /// Explicit Steam runtime UI preference, distinct from Aurora-only locale overrides.
+    pub steam_ui_language: Option<String>,
     /// The first-launch language question was answered.
     pub language_asked: bool,
     pub close_to_tray: bool,
@@ -147,8 +181,15 @@ pub struct Prefs {
     /// Big Picture interface scale relative to its screen size.
     pub bigpicture_scale: f32,
     pub bigpicture_library: u8,
+    /// Local Home choice; owned Play Next titles are not store recommendations.
+    #[serde(default = "yes")]
+    pub bp_home_store_recommendations: bool,
+    /// Open an account- and session-scoped screenshot manager at game exit.
+    #[serde(default)]
+    pub bp_manage_screenshots_after_game: bool,
     pub bigpicture_swap_ab: bool,
     pub bigpicture_instant_menus: bool,
+    pub(crate) display_resolution: DisplayResolutionPrefs,
     pub bigpicture_repeat: u8,
     pub bigpicture_stick: u8,
     /// Which button glyphs Big Picture shows in its hint bar (Auto / Controller / Keyboard).
@@ -276,6 +317,7 @@ impl Default for Prefs {
             steam_profile_ui: false,
             auto_login: None,
             language: None,
+            steam_ui_language: None,
             language_asked: false,
             close_to_tray: true,
             ask_account: false,
@@ -312,8 +354,11 @@ impl Default for Prefs {
             bigpicture_start_explicit: false,
             bigpicture_scale: 1.0,
             bigpicture_library: 0,
+            bp_home_store_recommendations: true,
+            bp_manage_screenshots_after_game: false,
             bigpicture_swap_ab: false,
             bigpicture_instant_menus: false,
+            display_resolution: DisplayResolutionPrefs::default(),
             bigpicture_repeat: 1,
             bigpicture_stick: 1,
             bigpicture_hints: crate::bigpicture::ButtonHintMode::Auto,
@@ -1076,6 +1121,7 @@ impl SteamApp {
         let mut startup_scheduler = crate::bigpicture::startup_scheduler::StartupScheduler::new();
         let _ = startup_scheduler.poll_due_tasks(0);
         let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
+        client::ipc::set_preferred_steam_ui_language(prefs.steam_ui_language.as_deref());
         let cfg_dir = client::store::config_dir();
         // Defer synchronous bundled-theme sync and directory scanning to a background
         // task scheduled after first paint so frame 1 stays inside the 150ms boot budget.
@@ -1745,6 +1791,9 @@ impl SteamApp {
             self.bigpicture.before_decky_event(&e, &self.state);
             let was_online = self.state.online();
             let prev_steam_id = self.state.steam_id;
+            if matches!(&e, Event::GameLaunching { .. }) {
+                self.overlay.forget_ended_screenshot_launch();
+            }
             self.state.apply(&e);
             self.bigpicture.observe_settings_family(&self.state, &e, family_received);
             bump_state_revs(&e, prev_steam_id, &mut self.apps_rev, &mut self.player_games_rev);
@@ -1925,7 +1974,14 @@ impl SteamApp {
                     let renderer = self.overlay.ingame.as_ref().map(|s| s.conn.app_id);
                     crate::overlay::retire_game(self, ctx, *app_id);
                     if crate::overlay::accepts_stop(current, renderer, *app_id) {
+                        let permitted = self.prefs.bp_manage_screenshots_after_game && !self.demo
+                            && self.state.phase == client::state::Phase::LoggedIn;
+                        let show_gallery = self.overlay.finish_game_screenshots(
+                            *app_id, model::account_id(self.state.steam_id), permitted);
                         self.overlay.game_stopped(ctx);
+                        if show_gallery {
+                            self.bigpicture.open_post_game_screenshots(*app_id, now);
+                        }
                     }
                     self.reload_local_async(ctx);
                 }
@@ -5103,6 +5159,18 @@ mod tests {
         let prefs = Prefs { steam_profile_ui: true, ..Prefs::default() };
         let json = serde_json::to_string(&prefs).unwrap();
         assert!(serde_json::from_str::<Prefs>(&json).unwrap().steam_profile_ui);
+    }
+
+    #[test]
+    fn w181_home_store_defaults_on_and_roundtrips_off() {
+        let mut prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(prefs.bp_home_store_recommendations && Prefs::default().bp_home_store_recommendations);
+        assert!(!prefs.bp_manage_screenshots_after_game);
+        prefs.bp_manage_screenshots_after_game = true;
+        prefs.bp_home_store_recommendations = false;
+        let restored: Prefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert!(!restored.bp_home_store_recommendations);
+        assert!(restored.bp_manage_screenshots_after_game);
     }
 
     #[test]

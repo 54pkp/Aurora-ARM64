@@ -261,7 +261,8 @@ impl Extension for Settings {
     }
 
     fn pages(&self) -> Vec<PageSpec> {
-        vec![PageSpec::new("settings", "Settings", icons::GEAR).hidden().order(1000)]
+        vec![PageSpec::new("settings", "Settings", icons::GEAR).hidden().order(1000),
+             PageSpec::new("bp-family-management", "Steam Family", icons::USERS_THREE).hidden().order(1001)]
     }
 
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
@@ -305,8 +306,16 @@ impl Extension for Settings {
         self.controller.on_event(event);
     }
 
-    fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
+    fn page(&mut self, page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
+        if page == "bp-family-management" {
+            // Reuse the account-bound FamilyGroups view and its confirmations,
+            // not the desktop settings rail or a second family state machine.
+            egui::ScrollArea::vertical().id_salt("bp-family-body").show(ui, |ui| {
+                self.acct.family(ui, &t, ctx);
+            });
+            return;
+        }
         egui::Panel::left("settings-nav")
             .exact_size(240.0)
             .resizable(false)

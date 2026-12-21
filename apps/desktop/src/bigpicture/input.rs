@@ -1396,6 +1396,33 @@ pub fn key_map(typing: bool) -> Vec<(Key, Press)> {
     map
 }
 
+/// Read only an unmodified physical down edge. Repeats can't reopen menus.
+pub(super) fn take_footer_key(ctx: &egui::Context, target: Key) -> bool {
+    ctx.input_mut(|i| {
+        let mut pressed = false;
+        i.events.retain(|event| {
+            if let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event
+                && *key == target && *modifiers == Modifiers::NONE
+            {
+                pressed |= !*repeat;
+                return false;
+            }
+            true
+        });
+        pressed
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn w181_footer_bindings_are_contextual() {
+    use super::{BigPicture, Page, Tab};
+    assert_eq!(BigPicture::footer_bindings(&Page::Tab(Tab::Library)), &[(Key::F3, Press::X), (Key::F4, Press::Start)]);
+    assert_eq!(BigPicture::footer_bindings(&Page::Tab(Tab::Home)), &[(Key::F3, Press::Guide), (Key::F9, Press::Start)]);
+    assert_eq!(BigPicture::footer_bindings(&Page::Game(1)), &[(Key::F9, Press::Start)]);
+    assert!(BigPicture::footer_bindings(&Page::Settings).is_empty());
+}
+
 pub fn keyboard(ctx: &egui::Context, typing: bool) -> Vec<Press> {
     let mut out = Vec::new();
     ctx.input_mut(|i| {

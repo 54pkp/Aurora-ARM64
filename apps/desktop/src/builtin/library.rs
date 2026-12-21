@@ -271,6 +271,14 @@ pub(crate) struct ShortcutRow {
     pub(crate) custom_cover: Option<String>,
 }
 
+/// Read-only discovery metadata only; no executable, flags or launch handle escapes this helper.
+pub(crate) fn bp_discovered_shortcuts(input: Vec<(local::shortcuts::Shortcut, bool)>) -> Vec<(u32, String)> {
+    let mut seen = std::collections::HashSet::new();
+    input.into_iter().filter(|(s, new)| *new && !s.hidden && !s.name.trim().is_empty()
+        && (s.app_id == 0 || seen.insert(s.app_id)))
+        .map(|(s, _)| (s.app_id, s.display_name())).collect()
+}
+
 fn wait_for_shortcut(mut child: std::process::Child) {
     #[cfg(target_os = "linux")]
     let pgid = child.id() as i32;
@@ -727,6 +735,8 @@ pub struct Library {
     /// Steam's collections were read this session, so changes can go up.
     collections_loaded: bool,
     collections_saving: bool,
+    /// W185: show the local-only warning once while blocked changes remain.
+    static_cloud_write_notice_shown: bool,
     /// After a failed save, when to try again.
     collections_retry: Option<std::time::Instant>,
     through_steam: bool,
@@ -1461,7 +1471,11 @@ impl Library {
         let Some((_, base)) = &self.collections_base else { return };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let local = archive::account_delta_source(local, base);
-        let (save, delete) = client::collections::diff(base, &local);
+        let (save, delete, held) = client::collections::safe_cloud_diff(base, &local);
+        if held && !self.static_cloud_write_notice_shown {
+            ctx.toast(t!("Steam user collections are read-only to protect changes made on other devices."));
+        }
+        self.static_cloud_write_notice_shown = held;
         if save.is_empty() && delete.is_empty() {
             return;
         }
@@ -3468,6 +3482,11 @@ impl Library {
         self.egui.as_ref()?.input_for(egui::ViewportId::ROOT, |input| {
             input.raw.viewports.get(&egui::ViewportId::ROOT)?.monitor_size.map(|size| size * input.pixels_per_point())
         })
+    }
+
+    /// A delayed account-switch event must not expose the previous owner's count or rows.
+    pub(crate) fn bp_shortcut_count_for(&self, viewer: SteamId) -> Option<usize> {
+        (viewer != 0 && self.account == Some(viewer)).then(|| self.shortcut_count())
     }
 
     pub(crate) fn shortcut_count(&self) -> usize {
@@ -8243,6 +8262,84 @@ mod themed_library_tests {
     }
 
     #[test]
+    fn w181_discovery_hides_previous_account_during_switch() {
+        let mut lib = Library::default();
+        lib.account = Some(42);
+        assert_eq!(lib.bp_shortcut_count_for(42), Some(0));
+        assert_eq!(lib.bp_shortcut_count_for(43), None);
+        assert_eq!(lib.bp_shortcut_count_for(0), None);
+    }
+
+    #[test]
+    fn w181_shortcuts_discovery_lists_only_new_visible_metadata() {
+        let shortcut = |id, name: &str, hidden| local::shortcuts::Shortcut {
+            app_id: id, name: name.into(), hidden, exe: "never-dispatched".into(),
+            ..Default::default()
+        };
+        let rows = bp_discovered_shortcuts(vec![(shortcut(1,"Game",false),true),
+            (shortcut(1,"Duplicate",false),true),(shortcut(2,"Hidden",true),true),
+            (shortcut(3,"Already imported",false),false),(shortcut(4,"   ",false),true)]);
+        assert_eq!(rows, vec![(1, "Game".to_owned())]);
+    }
+
+    #[test]
+    fn w185_same_name_static_and_readonly_capabilities_follow_cloud_id_and_owner() {
+        let mut lib = Library::default();
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 42;
+        state.account = "fixture".into();
+        lib.account = Some(42);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { lib.collection_owner = Some(42); }
+        lib.collections_loaded = true;
+        lib.collections_base = Some((42, [("uc-a".into(), client::collections::Entry {
+            name: "shared".into(), games: [10].into_iter().collect(),
+        })].into_iter().collect()));
+        lib.collections = vec![
+            Collection { name: "shared".into(), steam_id: Some("uc-a".into()), games: [999].into_iter().collect() },
+            Collection { name: "shared".into(), steam_id: Some("uc-b".into()), games: [11].into_iter().collect() },
+            Collection { name: "shared".into(), steam_id: None, games: [12].into_iter().collect() },
+        ];
+        let rows = lib.bp_account_collection_rows(&state);
+        assert_eq!(rows.len(), 3);
+        // The final bool denotes confirmed provenance, never mutation permission.
+        assert!(rows[0].3 && !rows[1].3 && !rows[2].3);
+        assert_ne!(rows[0].0, rows[2].0);
+        assert_eq!(rows[0].2, [10].into_iter().collect());
+        assert_eq!(rows[1].2, [11].into_iter().collect());
+        assert_eq!(rows[2].0, lib.bp_account_collection_rows(&state)[2].0);
+        state.steam_id = 43;
+        assert!(lib.bp_account_collection_rows(&state).is_empty());
+    }
+
+    #[test]
+    fn w185_static_membership_snapshot_is_read_only_and_account_scoped() {
+        let mut library = Library::default();
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 42;
+        state.account = "A".into();
+        library.account = Some(42);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { library.collection_owner = Some(42); }
+        library.collections_loaded = true;
+        let entry = client::collections::Entry { name: "Cloud".into(), games: BTreeSet::new() };
+        let base = client::collections::Collections::from([("uc-1".into(), entry)]);
+        library.collections_base = Some((42, base.clone()));
+        // An older local edit must not appear as acknowledged account data.
+        library.collections.push(Collection { name: "Local only".into(), games: [10].into_iter().collect(), steam_id: Some("uc-1".into()) });
+        assert_eq!(library.bp_steam_static_rows(&state, 10), vec![("uc-1".into(), "Cloud".into(), false)]);
+        state.steam_id = 41;
+        assert!(library.bp_steam_static_rows(&state, 10).is_empty());
+        state.steam_id = 42;
+        state.account = "demo".into();
+        assert!(library.bp_steam_static_rows(&state, 10).is_empty());
+    }
+
+    #[test]
     fn steam_collections_button_opens_overview_and_drops_dragged_games() {
         use crate::theme_renderer::LibraryHost as _;
         let ctx = egui::Context::default();
@@ -8696,6 +8793,44 @@ impl Library {
 
     pub(crate) fn hidden_set(&self) -> BTreeSet<AppId> {
         self.hidden.clone()
+    }
+
+    /// Steam IDs identify signed-in static collection snapshots, for display only.
+    fn bp_collection_base(&self, state: &client::State) -> Option<&client::collections::Collections> {
+        if self.hide_collections || !self.collections_loaded || !state.online()
+            || state.phase != client::state::Phase::LoggedIn || state.account == "demo"
+            || state.steam_id == 0 || self.account != Some(state.steam_id) { return None; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !self.active_collection_account(state) { return None; }
+        self.collections_base.as_ref().filter(|(who, _)| *who == state.steam_id).map(|(_, base)| base)
+    }
+
+    pub(crate) fn bp_steam_static_rows(&self, state: &client::State, app: AppId) -> Vec<(String, String, bool)> {
+        let Some(base) = self.bp_collection_base(state) else { return vec![]; };
+        // Show the confirmed account snapshot, not a held local membership or name.
+        let mut rows: Vec<_> = base.iter().filter(|(key, _)| key.starts_with("uc-"))
+            .map(|(key, entry)| (key.clone(), entry.name.clone(), entry.games.contains(&app)))
+            .collect();
+        rows.sort_by_cached_key(|(key, name, _)| (name.to_lowercase(), key.clone()));
+        rows
+    }
+
+    /// Confirmed remote rows and separately scoped, held local rows. The boolean denotes
+    /// provenance only: neither kind is writable here. Never show a dirty mirror as a cloud acknowledgement.
+    pub(crate) fn bp_account_collection_rows(&mut self, state: &client::State) -> Vec<(String, String, BTreeSet<AppId>, bool)> {
+        let Some(base) = self.bp_collection_base(state) else { return Vec::new(); };
+        let mut rows: Vec<_> = base.iter().filter(|(id, _)| id.starts_with("uc-"))
+            .map(|(id, entry)| (id.clone(), entry.name.clone(), entry.games.clone(), true)).collect();
+        rows.sort_by_cached_key(|(id, name, _, _)| (name.to_lowercase(), id.clone()));
+        let confirmed: HashSet<_> = rows.iter().map(|(id, _, _, _)| id.clone()).collect();
+        for row in self.collections.iter_mut().filter(|row| !row.name.starts_with('\0')) {
+            if row.steam_id.as_deref().is_some_and(|id| id.trim().is_empty()) { row.steam_id = None; }
+            let id = row.steam_id.get_or_insert_with(client::collections::new_id);
+            if !confirmed.contains(id.as_str()) {
+                rows.push((id.clone(), row.name.clone(), row.games.clone(), false));
+            }
+        }
+        rows
     }
 
     pub(crate) fn collections_summary(&self) -> Vec<(String, BTreeSet<AppId>)> {

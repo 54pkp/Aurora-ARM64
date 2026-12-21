@@ -121,7 +121,12 @@ pub struct AppRuntimeConfig {
     /// `"Native"`, or `"1920x1080"`). Never written to Steam VDF files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution_override: Option<String>,
+    /// Fixed per-title resolutions default to external displays only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub apply_resolution_to_internal: bool,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 impl Default for AppRuntimeConfig {
     fn default() -> Self {
@@ -131,6 +136,7 @@ impl Default for AppRuntimeConfig {
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         }
     }
 }
@@ -141,6 +147,7 @@ impl AppRuntimeConfig {
             && !self.arm_guest_steamclient
             && !self.prefer_wayland_proton
             && self.resolution_override.is_none()
+            && !self.apply_resolution_to_internal
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -1146,6 +1153,24 @@ pub fn set_resolution_override(
     let mut cfg = get(app_id);
     cfg.resolution_override = sanitize_resolution_override(resolution.as_deref());
     save(app_id, cfg)
+}
+
+/// Persist the panel choice independently, including when the resolution is automatic.
+pub fn set_apply_resolution_to_internal(app_id: AppId, enabled: bool) -> std::io::Result<AppRuntimeConfig> {
+    let mut cfg = get(app_id);
+    cfg.apply_resolution_to_internal = enabled;
+    save(app_id, cfg)
+}
+
+#[test]
+fn w181_resolution_scope_is_local_and_legacy_defaults_to_external() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy: AppRuntimeConfig = serde_json::from_str(r#"{"resolution_override":"1600x900"}"#).unwrap();
+    assert!(!legacy.apply_resolution_to_internal);
+    let configured = AppRuntimeConfig { apply_resolution_to_internal: true, ..legacy };
+    save_to(dir.path(), 42, &configured).unwrap();
+    assert_eq!(load_from(dir.path(), 42), configured);
+    assert_eq!(load_from(dir.path(), 7), AppRuntimeConfig::default());
 }
 
 /// Reset only Aurora's local per-game compatibility tool override back to
@@ -2841,6 +2866,7 @@ mod tests {
             arm_guest_steamclient: true,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         save_to(&aurora_cfg, 1145360, &custom).unwrap();
         let file = config_path_in(&aurora_cfg, 1145360);
@@ -2884,6 +2910,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         assert_eq!(bad.sanitized().compat_tool, None);
     }
@@ -2910,6 +2937,7 @@ mod tests {
                     arm_guest_steamclient: false,
                     prefer_wayland_proton: false,
                     resolution_override: None,
+                    apply_resolution_to_internal: false,
                 },
             )
             .is_err()
@@ -2927,6 +2955,7 @@ mod tests {
             arm_guest_steamclient: true,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
 
         // 1a. ARM64 auto-activation: clean Windows x64 with verified sibling DLL pair
@@ -3161,6 +3190,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         let win_wc = resolve_runtime(
             &ResolveInput {
@@ -3194,6 +3224,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         let win_stale = resolve_runtime(
             &ResolveInput {
@@ -3241,6 +3272,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         let alias_res = resolve_runtime(
             &ResolveInput {
@@ -3277,6 +3309,7 @@ mod tests {
             arm_guest_steamclient: true,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         save_to(base, 570, &neighbor).unwrap();
         assert_eq!(load_from(base, 570), neighbor);
@@ -3342,6 +3375,7 @@ mod tests {
             arm_guest_steamclient: true,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         }
         .sanitized();
         assert_eq!(clean.schema, SCHEMA_VERSION);
@@ -3694,6 +3728,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         let cfg_b = AppRuntimeConfig {
             schema: SCHEMA_VERSION,
@@ -3701,6 +3736,7 @@ mod tests {
             arm_guest_steamclient: true,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         let shortcut_like = 0x8000_0010u32;
         save_to(base, 730, &cfg_a).unwrap();
@@ -4055,6 +4091,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: true,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         let cfg_b = AppRuntimeConfig {
             schema: SCHEMA_VERSION,
@@ -4062,6 +4099,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         save_to(&aurora_cfg, 553420, &cfg_a).unwrap();
         save_to(&aurora_cfg, 1145360, &cfg_b).unwrap();
@@ -4287,6 +4325,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: true,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         let cfg_b = AppRuntimeConfig {
             schema: SCHEMA_VERSION,
@@ -4294,6 +4333,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         save_to(&aurora_cfg, 553420, &cfg_a).unwrap();
         save_to(&aurora_cfg, 1145360, &cfg_b).unwrap();
@@ -4468,6 +4508,7 @@ mod tests {
                 arm_guest_steamclient: false,
                 prefer_wayland_proton: false,
                 resolution_override: None,
+                apply_resolution_to_internal: false,
             };
             let res = resolve_runtime(
                 &windows_input(BinaryKind::WindowsX64ViaProtonFex, &cfg, &tools),
@@ -4564,6 +4605,7 @@ mod tests {
             arm_guest_steamclient: true,
             prefer_wayland_proton: true,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         save_to(dir.path(), app_id, &initial).expect("save initial config");
         assert_eq!(load_from(dir.path(), app_id).compat_tool.as_deref(), Some("GE-Proton9-Removed"));

@@ -4502,3 +4502,8 @@
 "Custom background" = "自定义背景"
 "Custom logo" = "自定义徽标"
 "Aurora only. Steam account privacy is unchanged." = "仅限 Aurora。Steam 账号隐私不变。"
+"Maximum game resolution" = "最大游戏分辨率"
+"Apply to internal display" = "应用于内置显示器"
+"Native display resolution" = "原生显示分辨率"
+"Display preference could not be saved: {err}" = "无法保存显示偏好：{err}"
+"Requires Gamescope at launch" = "启动游戏时需要 Gamescope"

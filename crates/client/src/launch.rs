@@ -1412,6 +1412,213 @@ fn warn_if_user_wrapper_conflict(
     Some(conflict)
 }
 
+#[cfg(any(test, target_os = "linux"))]
+mod game_resolution {
+    use std::{
+        ffi::OsStr,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    #[derive(Default)]
+    pub(super) struct Outputs {
+        // For external-only policy, never guess the target when there are mixed or unknown outputs.
+        pub(super) external_only: bool,
+        // First advertised (preferred) mode only when there is exactly one enabled output.
+        pub(super) native: Option<(u16, u16)>,
+    }
+
+    fn dimensions(value: &str) -> Option<(u16, u16)> {
+        let (w, h) = value.split_once('x')?;
+        let dim = |s: &str| {
+            s.parse::<u16>().ok().filter(|n| {
+                (1..=16384).contains(n)
+                    && s.bytes().all(|b| b.is_ascii_digit())
+                    && !s.starts_with('0')
+            })
+        };
+        Some((dim(w)?, dim(h)?))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn active_outputs() -> Outputs {
+        let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+            return Outputs::default();
+        };
+        let mut active = Vec::new();
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some((_, port)) = name.to_str().and_then(|s| s.split_once('-')) else {
+                continue;
+            };
+            let read = |key| std::fs::read_to_string(e.path().join(key)).ok();
+            if !read("status").is_some_and(|s| s.trim() == "connected")
+                || !read("enabled").is_some_and(|s| s.trim() == "enabled")
+            {
+                continue;
+            }
+            let external = ["HDMI-", "DP-", "DVI-", "DVI-D-", "DVI-I-", "VGA-"]
+                .iter()
+                .any(|prefix| port.starts_with(*prefix));
+            let preferred = read("modes").and_then(|s| s.lines().next().and_then(dimensions));
+            active.push((external, preferred));
+        }
+        Outputs {
+            external_only: !active.is_empty() && active.iter().all(|item| item.0),
+            native: if active.len() == 1 { active[0].1 } else { None },
+        }
+    }
+
+    /// Wrap only this title's argv. Never transact a global xrandr or compositor mode.
+    pub(super) fn prepare(
+        cmd: Command,
+        selection: Option<&str>,
+        internal: bool,
+        player_wrapper: &[String],
+        outputs: impl FnOnce() -> Outputs,
+        compositor: impl FnOnce() -> Option<PathBuf>,
+    ) -> Command {
+        let Some(mode) = selection else { return cmd };
+        if mode == "Default"
+            || (mode != "Native" && dimensions(mode).is_none())
+            || player_wrapper
+                .iter()
+                .any(|w| Path::new(w).file_name() == Some(OsStr::new("gamescope")))
+            || Path::new(cmd.get_program()).file_name() == Some(OsStr::new("gamescope"))
+        {
+            return cmd;
+        }
+        let dims = if !internal || mode == "Native" {
+            let displays = outputs();
+            if !internal && !displays.external_only {
+                return cmd;
+            }
+            if mode == "Native" {
+                displays.native
+            } else {
+                dimensions(mode)
+            }
+        } else {
+            dimensions(mode)
+        };
+        let Some((w, h)) = dims else { return cmd };
+        let Some(program) = compositor() else {
+            return cmd;
+        };
+        let mut wrapped = Command::new(program);
+        wrapped
+            .args([
+                "-f",
+                "--expose-wayland",
+                "-w",
+                &w.to_string(),
+                "-h",
+                &h.to_string(),
+                "--",
+            ])
+            .arg(cmd.get_program())
+            .args(cmd.get_args());
+        if let Some(cwd) = cmd.get_current_dir() {
+            wrapped.current_dir(cwd);
+        }
+        for (k, v) in cmd.get_envs() {
+            if let Some(v) = v {
+                wrapped.env(k, v);
+            } else {
+                wrapped.env_remove(k);
+            }
+        }
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut wrapped, 0);
+        wrapped
+    }
+
+    #[test]
+    fn w181_resolution_prepares_real_game_argv_without_launching() {
+        let mut game = Command::new("path to/game");
+        game.arg("--arg with space")
+            .env("FIXTURE", "1")
+            .current_dir("game dir");
+        let cmd = prepare(
+            game,
+            Some("1920x1080"),
+            false,
+            &[],
+            || Outputs {
+                external_only: true,
+                native: None,
+            },
+            || Some("gamescope".into()),
+        );
+        assert_eq!(cmd.get_program(), "gamescope");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                "-f",
+                "--expose-wayland",
+                "-w",
+                "1920",
+                "-h",
+                "1080",
+                "--",
+                "path to/game",
+                "--arg with space"
+            ]
+        );
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("game dir")));
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "FIXTURE" && v == Some(OsStr::new("1")))
+        );
+    }
+
+    #[test]
+    fn w181_resolution_respects_internal_default_native_and_player_wrapper() {
+        let run = |mode, internal, external, w: &[String], present: bool| {
+            prepare(
+                Command::new("game"),
+                mode,
+                internal,
+                w,
+                || Outputs {
+                    external_only: external,
+                    native: Some((1600, 900)),
+                },
+                || present.then(|| PathBuf::from("gamescope")),
+            )
+        };
+        for (mode, internal, external, present) in [
+            (None, true, true, true),
+            (Some("Default"), true, true, true),
+            (Some("1280x720"), false, false, true),
+            (Some("1280x720"), true, true, false),
+            (Some("99999x1"), true, true, true),
+        ] {
+            assert_eq!(
+                run(mode, internal, external, &[], present).get_program(),
+                "game"
+            );
+        }
+        assert_eq!(
+            run(Some("1280x720"), true, false, &[], true).get_program(),
+            "gamescope"
+        );
+        assert_eq!(
+            run(
+                Some("1280x720"),
+                true,
+                false,
+                &["/usr/bin/gamescope".into()],
+                true
+            )
+            .get_program(),
+            "game"
+        );
+        let native = run(Some("Native"), false, true, &[], true);
+        assert!(native.get_args().any(|arg| arg == "1600"));
+    }
+}
+
 /// The finished game command: the player's variables and wrapper
 /// (`UserOptions::wrap`), then, for a native game under a path with a colon,
 /// the private mount that lets it start (see `colon`), which must come last:
@@ -1419,6 +1626,19 @@ fn warn_if_user_wrapper_conflict(
 fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_options: &str, cmd: Command) -> Command {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let _ = warn_if_user_wrapper_conflict(Some(app.app_id), opts, false);
+    #[cfg(target_os = "linux")]
+    let cmd = {
+        let cfg = runtime_config::get(app.app_id);
+        game_resolution::prepare(cmd, cfg.resolution_override.as_deref(), cfg.apply_resolution_to_internal,
+            &opts.wrapper, game_resolution::active_outputs, || {
+                let exe = Path::new("/usr/bin/gamescope");
+                use std::os::unix::fs::PermissionsExt;
+                if exe.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) { Some(exe.to_owned()) } else {
+                    tracing::warn!(app_id=app.app_id, "per-game resolution not applied: gamescope is unavailable");
+                    None
+                }
+            })
+    };
     let cmd = opts.wrap(cmd);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let cmd = odin_scope(cmd, Some(app.app_id));

@@ -52,6 +52,7 @@ const REMAINING: &[RailEntry] = &[
     Unavailable("Remote Play", "远程畅玩"),
     Live(host::SETTINGS_HOME),
     Live(host::LIBRARY),
+    Live(host::STORE_SETTINGS),
     Live(host::ACCOUNT),
     Live(host::OVERLAY),
     #[cfg(target_os = "linux")]

@@ -97,6 +97,32 @@ pub fn diff(base: &Collections, local: &Collections) -> (Vec<(String, Entry)>, V
     (save, delete)
 }
 
+/// W185 safety gate. The current upload accepts snapshots, not atomic member
+/// operations. Custom Steam collections (including unknown/dynamic keys) must
+/// stay read-only until the server's stale-version behavior is verified.
+/// Favorites and Hidden are separate, pre-existing system features.
+fn writable_system_key(id: &str) -> bool { matches!(id, "favorite" | "hidden") }
+
+/// Keep held changes out of the send/ack/retry cycle. Do not advance the base
+/// for held keys, and do not let one held collection block an unrelated favorite.
+pub fn safe_cloud_diff(base: &Collections, local: &Collections) -> (Vec<(String, Entry)>, Vec<String>, bool) {
+    let (mut save, delete) = diff(base, local);
+    let held = !delete.is_empty() || save.iter().any(|(id, _)| !writable_system_key(id));
+    save.retain(|(id, _)| writable_system_key(id));
+    // The two writable system rows can be updated, but never deleted.
+    (save, Vec::new(), held)
+}
+
+/// Authoritative transport boundary, including stale or directly queued commands.
+/// Reject a mixed unsafe command atomically; the normal planner splits it first.
+fn guard_cloud_upload(save: &[(String, Entry)], delete: &[String]) -> Result<(), String> {
+    if !delete.is_empty() || save.iter().any(|(id, _)| !writable_system_key(id)) {
+        Err("Steam user collections are read-only to protect changes made on other devices.".into())
+    } else {
+        Ok(())
+    }
+}
+
 /// The JSON Steam stores for a collection, keeping any fields Steam put in
 /// the old value that we don't know about.
 pub fn value(old: Option<&str>, id: &str, e: &Entry) -> String {
@@ -112,11 +138,15 @@ pub fn value(old: Option<&str>, id: &str, e: &Entry) -> String {
     Value::Object(map).to_string()
 }
 
-/// Write collections to Steam: `save` are created or replaced, `delete`
-/// removed. Reads the namespace first so each entry goes up with the
-/// version Steam expects.
+fn dynamic_value(value: &str) -> bool {
+    serde_json::from_str::<Value>(value).is_ok_and(|v| v.get("filterSpec").is_some())
+}
+
+/// Upload allowed system rows only. Verify every key before the first RPC.
 pub async fn save(conn: &Connection, save: &[(String, Entry)], delete: &[String]) -> Result<(), String> {
     use proto::webui::*;
+    guard_cloud_upload(save, delete)?;
+    if save.is_empty() && delete.is_empty() { return Ok(()); }
     let current: CCloudConfigStoreDownloadResponse = conn
         .call("CloudConfigStore.Download#1", &CCloudConfigStoreDownloadRequest { versions: vec![CCloudConfigStoreNamespaceVersion { enamespace: Some(NAMESPACE), version: Some(0) }] })
         .await
@@ -128,6 +158,9 @@ pub async fn save(conn: &Connection, save: &[(String, Entry)], delete: &[String]
     for (id, e) in save {
         let key = format!("user-collections.{id}");
         let old = known.get(key.as_str());
+        if old.is_some_and(|row| !row.is_deleted() && dynamic_value(row.value())) {
+            return Err("Steam collection became dynamic; refusing to replace its filter.".to_owned());
+        }
         entries.push(CCloudConfigStoreEntry {
             value: Some(value(old.filter(|o| !o.is_deleted()).map(|o| o.value()), id, e)),
             key: Some(key),
@@ -135,14 +168,6 @@ pub async fn save(conn: &Connection, save: &[(String, Entry)], delete: &[String]
             timestamp: Some(now),
             version: old.and_then(|o| o.version),
         });
-    }
-    for id in delete {
-        let key = format!("user-collections.{id}");
-        let Some(old) = known.get(key.as_str()) else { continue };
-        entries.push(CCloudConfigStoreEntry { key: Some(key), is_deleted: Some(true), value: None, timestamp: Some(now), version: old.version });
-    }
-    if entries.is_empty() {
-        return Ok(());
     }
     let req = CCloudConfigStoreUploadRequest { data: vec![CCloudConfigStoreNamespaceData { enamespace: Some(NAMESPACE), version: data.and_then(|d| d.version), entries, horizon: None }] };
     conn.call::<_, CCloudConfigStoreUploadResponse>("CloudConfigStore.Upload#1", &req).await.map_err(|e| e.to_string())?;
@@ -158,6 +183,69 @@ mod tests {
     }
     fn map(items: &[(&str, Entry)]) -> Collections {
         items.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+
+    // Apply precisely the accepted save plan to an in-memory remote (no I/O).
+    // A raw queued command is checked independently at the transport boundary.
+    fn w185_simulate(base: &Collections, local: &Collections, remote: &mut Collections) -> bool {
+        let (writes, deletes, held) = safe_cloud_diff(base, local);
+        guard_cloud_upload(&writes, &deletes).unwrap();
+        for (key, row) in writes { remote.insert(key, row); }
+        for key in deletes { remote.remove(&key); }
+        held
+    }
+
+    #[test]
+    fn w185_remote_member_added_is_not_overwritten() {
+        let base = map(&[("uc-a", e("Cloud", &[1]))]);
+        let local = map(&[("uc-a", e("Cloud", &[1, 2]))]);
+        let mut remote = map(&[("uc-a", e("Cloud", &[1, 9]))]);
+        let raw = diff(&base, &local);
+        assert!(guard_cloud_upload(&raw.0, &raw.1).is_err());
+        assert!(w185_simulate(&base, &local, &mut remote));
+        assert_eq!(remote["uc-a"].games, [1, 9].into_iter().collect());
+    }
+
+    #[test]
+    fn w185_remote_member_removed_is_not_resurrected() {
+        let base = map(&[("uc-a", e("Cloud", &[1, 2]))]);
+        let local = map(&[("uc-a", e("Cloud", &[1, 2, 5]))]);
+        let mut remote = map(&[("uc-a", e("Cloud", &[1]))]);
+        assert!(w185_simulate(&base, &local, &mut remote));
+        assert_eq!(remote["uc-a"].games, [1].into_iter().collect());
+    }
+
+    #[test]
+    fn w185_concurrent_static_changes_stay_held_without_blocking_system_rows() {
+        let base = map(&[("uc-a", e("Old", &[1, 2])), ("uc-gone", e("X", &[7])), ("favorite", e("", &[1]))]);
+        let local = map(&[("uc-a", e("Local", &[2, 3])), ("favorite", e("", &[1, 5]))]);
+        let mut remote = map(&[("uc-a", e("Remote", &[1, 8])), ("uc-gone", e("Renamed", &[7, 9])), ("favorite", e("", &[1]))]);
+        assert!(w185_simulate(&base, &local, &mut remote));
+        assert_eq!(remote["uc-a"], e("Remote", &[1, 8]));
+        assert_eq!(remote["uc-gone"], e("Renamed", &[7, 9]));
+        assert_eq!(remote["favorite"], e("", &[1, 5]));
+        let raw = diff(&base, &local);
+        assert!(guard_cloud_upload(&raw.0, &raw.1).is_err());
+        assert!(guard_cloud_upload(&[], &["hidden".into()]).is_err());
+    }
+
+    #[test]
+    fn w185_dynamic_and_unknown_cloud_keys_refuse_write_or_delete() {
+        // A formerly static key might now have filterSpec remotely. The gate
+        // rejects it before Download/Upload, so even an unobserved transition is safe.
+        assert!(dynamic_value(r#"{"filterSpec":{"tag":1},"extra":"kept"}"#));
+        for key in ["uc-switched", "unknown-future-format"] {
+            assert!(guard_cloud_upload(&[(key.into(), e("X", &[2]))], &[]).is_err());
+            assert!(guard_cloud_upload(&[], &[key.into()]).is_err());
+        }
+    }
+
+    #[test]
+    fn w181_dynamic_cloud_definition_is_protected() {
+        assert!(dynamic_value(r#"{"filterSpec":{"tag":3},"added":[]}"#));
+        assert!(dynamic_value(r#"{"filterSpec":{}}"#));
+        assert!(dynamic_value(r#"{"filterSpec":null}"#)); // same presence test as the Steam parser
+        assert!(!dynamic_value(r#"{"name":"A","added":[3]}"#));
     }
 
     #[test]

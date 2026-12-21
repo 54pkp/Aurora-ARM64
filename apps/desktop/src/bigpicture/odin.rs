@@ -1020,6 +1020,7 @@ impl Drawer {
                 quick_access::Section::Performance => "performance",
                 quick_access::Section::Notifications => "notifications",
                 quick_access::Section::Friends => "friends",
+                quick_access::Section::Media => "media",
                 quick_access::Section::Decky if probe => drawer.decky_label(),
                 quick_access::Section::Decky => "decky",
             })

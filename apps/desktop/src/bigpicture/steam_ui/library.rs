@@ -153,14 +153,39 @@ pub(crate) struct LibraryCapsuleItem {
     pub deck_badge: CapsuleDeckBadge,
 }
 
-/// Origin of a Library collection card (read-only Steam tag vs Aurora local Shelf vs ARM64 dynamic).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Source, active account, and durable collection id; the display name is never an identity.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum CollectionKey {
-    SteamTag(String),
+    AccountStatic { owner: model::SteamId, id: String },
+    /// A held local row is not an acknowledgement from Steam.
+    LocalStaticSnapshot { owner: model::SteamId, id: String },
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    LocalGroup(u64),
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    Dynamic(String),
+    LocalGroup { owner: model::SteamId, id: u64 },
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    AccountDynamic { owner: model::SteamId, id: String },
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    DeviceDynamic { owner: model::SteamId, id: String },
+}
+
+impl CollectionKey {
+    pub(crate) fn owner(&self) -> model::SteamId {
+        match self {
+            Self::AccountStatic { owner, .. } | Self::LocalStaticSnapshot { owner, .. } => *owner,
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            Self::LocalGroup { owner, .. } | Self::AccountDynamic { owner, .. }
+                | Self::DeviceDynamic { owner, .. } => *owner,
+        }
+    }
+
+    fn supports_edits(&self) -> bool {
+        match self {
+            Self::AccountStatic { .. } | Self::LocalStaticSnapshot { .. } => false,
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            Self::LocalGroup { .. } => true,
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            Self::AccountDynamic { .. } | Self::DeviceDynamic { .. } => false,
+        }
+    }
 }
 
 /// Read-only 2×2 collage card in the `Collections` tab.
@@ -172,6 +197,33 @@ pub(crate) struct LibraryCollectionCard {
     pub read_only_steam: bool,
     /// Up to 4 AppIds for the 2×2 cover collage thumbnail.
     pub collage_apps: Vec<AppId>,
+}
+
+/// Cards and their detail memberships are built from the same scoped key.
+#[derive(Default)]
+pub(crate) struct CollectionIndex {
+    pub cards: Vec<LibraryCollectionCard>,
+    pub members: std::collections::HashMap<CollectionKey, std::collections::BTreeSet<AppId>>,
+}
+
+impl CollectionIndex {
+    pub fn insert(&mut self, key: CollectionKey, name: String, members: std::collections::BTreeSet<AppId>, may_edit: bool) {
+        use std::collections::hash_map::Entry;
+        if let Entry::Vacant(entry) = self.members.entry(key.clone()) {
+            self.cards.push(LibraryCollectionCard {
+                read_only_steam: !(may_edit && key.supports_edits()),
+                key, name, count: members.len(),
+                collage_apps: members.iter().copied().take(4).collect(),
+            });
+            entry.insert(members);
+        }
+    }
+
+    pub fn resolve(&self, selected: Option<&(CollectionKey, String)>, owner: model::SteamId) -> Option<(CollectionKey, String)> {
+        let (key, _) = selected?;
+        if key.owner() != owner { return None; }
+        self.cards.iter().find(|card| &card.key == key).map(|card| (card.key.clone(), card.name.clone()))
+    }
 }
 
 /// Read-only `2:3` card for the `Non-Steam` tab.
@@ -262,6 +314,7 @@ pub(crate) struct LibraryModel {
 pub(crate) enum LibraryAction {
     SelectTab(LibraryTab),
     OpenGame(AppId),
+    GameOptions(AppId),
     OpenCollection(CollectionKey, String),
     ExitCollection,
     OpenLocalCollectionsManager,
@@ -468,13 +521,7 @@ fn drawer_clear_filters_id() -> Id {
 }
 
 fn collection_card_id(key: &CollectionKey) -> Id {
-    match key {
-        CollectionKey::SteamTag(name) => Id::unique(("bp-steam-lib-col-steam", name.as_str())),
-        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        CollectionKey::LocalGroup(group_id) => Id::unique(("bp-steam-lib-col-local", *group_id)),
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        CollectionKey::Dynamic(name) => Id::unique(("bp-steam-lib-col-dynamic", name.as_str())),
-    }
+    Id::unique(("bp-steam-lib-collection-v2", key))
 }
 
 #[inline]
@@ -510,6 +557,13 @@ struct LibraryDrawInput<'a> {
     odin_sort_backdrop_contrast: Option<bool>,
 }
 
+/// F9 never targets the first game as a fallback. Tabs, shortcuts and collection
+/// cards have their own focus IDs and must not open a different game's menu.
+fn options_card(model: &LibraryModel, focused: Option<Id>) -> Option<AppId> {
+    let focused = focused?;
+    model.games.iter().find(|item| item.focus_id == focused).map(|item| item.app_id)
+}
+
 /// Authoritative SteamOS Game Mode Library renderer invoked from `screens::library_tab()`.
 /// Returns `(total_content_height, Option<LibraryAction>)`.
 pub(crate) fn draw(
@@ -538,7 +592,16 @@ pub(crate) fn draw(
         verified_odin, sort_open, other_overlay, ui, model,
         || bp.settings.ensure_accessibility_loaded().high_contrast,
     );
-    draw_inner(
+    let options = if !covered && !model.search_open && super::super::handoff::focused(ui.ctx())
+        && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9)
+    {
+        bp.device = super::super::input::Device::Keyboard;
+        bp.focus.focused().filter(|(r, _)| r.intersect(ui.clip_rect()).is_positive())
+            .and_then(|_| options_card(model, bp.focus.current))
+    } else {
+        None
+    };
+    let (height, action) = draw_inner(
         bp,
         ui,
         LibraryDrawInput {
@@ -562,7 +625,8 @@ pub(crate) fn draw(
             odin_sort_backdrop_contrast,
         },
         model,
-    )
+    );
+    (height, action.or_else(|| options.map(LibraryAction::GameOptions)))
 }
 
 fn draw_inner(
@@ -2005,10 +2069,11 @@ fn paint_collection_collage_card(
     } else {
         match &card.key {
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-            CollectionKey::LocalGroup(_) => t!("Local"),
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            CollectionKey::Dynamic(_) => t!("Read-only"),
-            CollectionKey::SteamTag(_) => t!("Read-only"),
+            CollectionKey::LocalGroup { .. } => t!("Local"),
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            CollectionKey::DeviceDynamic { .. } | CollectionKey::AccountDynamic { .. } => t!("Read-only"),
+            CollectionKey::LocalStaticSnapshot { .. } => t!("Local"),
+            CollectionKey::AccountStatic { .. } => "Steam",
         }
     };
     paint::line(
@@ -3251,6 +3316,35 @@ fn draw_filter_drawer(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w185_collection_identity_scopes_card_focus_details_and_permissions() {
+        use super::{CollectionIndex, CollectionKey, collection_card_id};
+        let static_a = CollectionKey::AccountStatic { owner: 7, id: "uc-a".into() };
+        let static_b = CollectionKey::AccountStatic { owner: 7, id: "uc-b".into() };
+        let readonly = CollectionKey::DeviceDynamic { owner: 7, id: "uc-a".into() };
+        let other_source = CollectionKey::AccountDynamic { owner: 7, id: "uc-a".into() };
+        let shelf = CollectionKey::LocalGroup { owner: 7, id: 1 };
+        let pending = CollectionKey::LocalStaticSnapshot { owner: 7, id: "uc-a".into() };
+        let mut idx = CollectionIndex::default();
+        for (key, member, may_edit) in [(static_a.clone(), 3, true), (static_b.clone(), 4, false),
+            (readonly.clone(), 5, true), (other_source.clone(), 6, false), (shelf.clone(), 7, true), (pending.clone(), 8, true)] {
+            idx.insert(key, "same".into(), [member].into_iter().collect(), may_edit);
+        }
+        assert_eq!(idx.cards.len(), 6);
+        assert_eq!(idx.cards.iter().map(|c| collection_card_id(&c.key)).collect::<std::collections::HashSet<_>>().len(), 6);
+        assert_eq!(idx.cards.iter().map(|c| (!c.read_only_steam, c.collage_apps.clone())).collect::<Vec<_>>(),
+                   vec![(false, vec![3]), (false, vec![4]), (false, vec![5]), (false, vec![6]), (true, vec![7]), (false, vec![8])]);
+        for (key, member) in [(static_a, 3), (static_b, 4), (readonly, 5), (other_source, 6), (shelf, 7), (pending, 8)] {
+            let selected = (key.clone(), "old label".into());
+            let (detail_key, label) = idx.resolve(Some(&selected), 7).unwrap();
+            assert_eq!(label, "same");
+            assert_eq!(idx.members[&detail_key], [member].into_iter().collect());
+            assert!(idx.resolve(Some(&selected), 8).is_none());
+            let switched = CollectionKey::AccountStatic { owner: 8, id: "uc-a".into() };
+            assert_ne!(collection_card_id(&key), collection_card_id(&switched));
+        }
+    }
+
     use super::*;
     use super::super::super::remote_play;
 
@@ -4354,6 +4448,15 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn w181_library_options_uses_only_the_focused_game_card() {
+        let model = sample_model(LibraryTab::AllGames);
+        let item = &model.games[1];
+        assert_eq!(options_card(&model, Some(item.focus_id)), Some(item.app_id));
+        assert_eq!(options_card(&model, None), None);
+        assert_eq!(options_card(&model, Some(LibraryTab::AllGames.id())), None);
+    }
+
     fn sample_model(active_tab: LibraryTab) -> LibraryModel {
         LibraryModel {
             active_tab,
@@ -4380,14 +4483,14 @@ mod tests {
             games: sample_games(),
             collections: vec![
                 LibraryCollectionCard {
-                    key: CollectionKey::SteamTag("Favorites".into()),
+                    key: CollectionKey::AccountStatic { owner: 7, id: "uc-rpg".into() },
                     name: "Steam RPGs".into(),
                     count: 12,
                     read_only_steam: true,
                     collage_apps: vec![1091500, 1145360, 367520, 1245620],
                 },
                 LibraryCollectionCard {
-                    key: CollectionKey::LocalGroup(42),
+                    key: CollectionKey::LocalGroup { owner: 7, id: 42 },
                     name: "Handheld Picks".into(),
                     count: 5,
                     read_only_steam: false,
@@ -5474,7 +5577,7 @@ mod tests {
         // 1b. Drilled-in collection renders compact back breadcrumb + 2:3 game grid.
         let mut drilled_model = sample_model(LibraryTab::Collections);
         drilled_model.drilled_collection =
-            Some((CollectionKey::LocalGroup(42), "Handheld Picks".into()));
+            Some((CollectionKey::LocalGroup { owner: 7, id: 42 }, "Handheld Picks".into()));
         let mut bp_drilled = BigPicture::default();
         let mut out_drilled = ctx.run_ui(
             egui::RawInput {

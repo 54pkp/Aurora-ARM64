@@ -66,6 +66,7 @@ enum SteamRailTab {
     Friends,
     Settings,
     Performance,
+    Media,
     Help,
     #[cfg(target_os = "linux")]
     Decky,
@@ -76,6 +77,7 @@ const STEAM_RAIL_TABS: &[SteamRailTab] = &[
     SteamRailTab::Friends,
     SteamRailTab::Settings,
     SteamRailTab::Performance,
+    SteamRailTab::Media,
     SteamRailTab::Help,
     #[cfg(target_os = "linux")]
     SteamRailTab::Decky,
@@ -88,6 +90,7 @@ impl SteamRailTab {
             Section::Friends => Self::Friends,
             Section::System => Self::Settings,
             Section::Performance => Self::Performance,
+            Section::Media => Self::Media,
             #[cfg(target_os = "linux")]
             Section::Decky => Self::Decky,
         }
@@ -99,6 +102,7 @@ impl SteamRailTab {
             Self::Friends => Some(Section::Friends),
             Self::Settings => Some(Section::System),
             Self::Performance => Some(Section::Performance),
+            Self::Media => Some(Section::Media),
             Self::Help => None,
             #[cfg(target_os = "linux")]
             Self::Decky => Some(Section::Decky),
@@ -119,6 +123,7 @@ impl SteamRailTab {
             Self::Friends => Glyph::Friends,
             Self::Settings => Glyph::Settings,
             Self::Performance => Glyph::Performance,
+            Self::Media => Glyph::Media,
             Self::Help => Glyph::Help,
             #[cfg(target_os = "linux")]
             Self::Decky => Glyph::Decky,
@@ -131,6 +136,7 @@ impl SteamRailTab {
             Self::Friends => t!("Friends"),
             Self::Settings => t!("Quick Settings"),
             Self::Performance => t!("Performance"),
+            Self::Media => t!("Media"),
             Self::Help => t!("Help"),
             #[cfg(target_os = "linux")]
             Self::Decky => t!("Decky"),
@@ -237,6 +243,7 @@ pub enum Section {
     Performance,
     Notifications,
     Friends,
+    Media,
     #[cfg(target_os = "linux")]
     Decky,
 }
@@ -248,6 +255,7 @@ impl Section {
             Self::Performance => 1,
             Self::Notifications => 2,
             Self::Friends => 3,
+            Self::Media => SECTIONS.len(), // only on the Steam rail; keep legacy indices stable
             #[cfg(target_os = "linux")]
             Self::Decky => 4,
         }
@@ -255,6 +263,7 @@ impl Section {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Media => t!("Media"),
             Self::System => t!("System"),
             Self::Performance => t!("Performance"),
             Self::Notifications => t!("Notifications"),
@@ -270,6 +279,7 @@ impl Section {
             Self::Performance => icons::CHART_BAR,
             Self::Notifications => icons::BELL,
             Self::Friends => icons::USERS,
+            Self::Media => icons::NOTE,
             #[cfg(target_os = "linux")]
             Self::Decky => icons::PUZZLE,
         }
@@ -314,7 +324,7 @@ impl StopConfirmation {
 pub struct QuickAccess {
     pub section: Section,
     tabs: &'static [Section],
-    sections: [SectionState; SECTIONS.len()],
+    sections: [SectionState; SECTIONS.len() + 1],
     help_state: SectionState,
     help_active: bool,
     steam_mode: bool,
@@ -753,7 +763,7 @@ fn qa_help_tab_id() -> Id {
 }
 
 fn is_qa_tab(id: Id) -> bool {
-    id == qa_help_tab_id() || SECTIONS.iter().any(|&tab| qa_tab_id(tab) == id)
+    id == qa_help_tab_id() || id == qa_tab_id(Section::Media) || SECTIONS.iter().any(|&tab| qa_tab_id(tab) == id)
 }
 
 fn steam_drawer_theme(base: &Theme, palette: &SteamSkinPalette) -> Theme {
@@ -844,6 +854,7 @@ fn initial_focus_candidates(section: Section, help_active: bool, playing: Option
             ids.push(qa_id("mark-all"));
             ids.push(qa_id("notification-toasts"));
         }
+        Section::Media => ids.push(qa_id("browse-soundtracks")),
         Section::Friends => {
             ids.push(qa_id("friends-page"));
         }
@@ -901,6 +912,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let (base_theme, s, now) = (f.t.clone(), f.s, f.now);
     let steam_skin = is_steam_skin(ui.ctx());
     drawer.steam_mode = steam_skin;
+    if !steam_skin && drawer.section == Section::Media { drawer.select(Section::System); }
     if !steam_skin && drawer.help_active {
         drawer.help_active = false;
     }
@@ -1204,6 +1216,22 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             Section::Notifications => notification_rows(
                 &mut rows, bp, f, steam_skin, &palette, &mut drawer.notification_preferences_open,
             ),
+            Section::Media => {
+                let browse = if is_zh_cn() { "浏览原声音轨" } else { "Browse soundtracks" };
+                if qa_button(&mut rows, qa_id("browse-soundtracks"), icons::NOTE, browse, icons::CARET_RIGHT, false) {
+                    play_sound(bp, f, Cue::Confirm);
+                    bp.switch_tab(Tab::Library, f.now, true);
+                    bp.steam_library_tab = super::steam_ui::library::LibraryTab::Soundtracks;
+                    bp.steam_library_collection = None;
+                    bp.library_search_open = false;
+                    bp.library_query.clear();
+                    let scroll = bp.scroller("page");
+                    scroll.pos = 0.0;
+                    scroll.target = 0.0;
+                    bp.focus.current = Some(bp.steam_library_tab.id());
+                    true
+                } else { false }
+            }
             Section::Friends => friend_rows(&mut rows, bp, f, &mut drawer.friend_cache),
             #[cfg(target_os = "linux")]
             Section::Decky => {
@@ -1495,9 +1523,9 @@ fn steam_qam_rail_slots(
     scale: f32,
 ) -> Vec<rail::QamRailSlot<SteamRailTab>> {
     let dock_last = steam_rail_docks_last(tabs);
-    if tabs.len() == 5 + usize::from(dock_last) && tabs.get(4) == Some(&SteamRailTab::Help) {
+    if tabs.len() == 6 + usize::from(dock_last) && tabs.get(5) == Some(&SteamRailTab::Help) {
         // The caller supplies the canonical notification/friends/settings/
-        // performance/help order, optionally followed by the separate dock.
+        // performance/media/help order, optionally followed by the separate dock.
         rail::compute_native_qam_stock_slots(rail_rect, tabs, scale, dock_last)
     } else {
         rail::compute_qam_rail_slots(rail_rect, tabs, scale, dock_last)
@@ -2370,7 +2398,7 @@ fn w14_qam_performance_labels_share_the_five_live_knob_positions() {
 #[test]
 fn w14_qam_stock_routes_keep_the_qam_vertical_order_and_real_unique_ids() {
     use SteamRailTab as Tab;
-    assert_eq!(&STEAM_RAIL_TABS[..5], &[Tab::Notifications, Tab::Friends, Tab::Settings, Tab::Performance, Tab::Help]);
+    assert_eq!(&STEAM_RAIL_TABS[..6], &[Tab::Notifications, Tab::Friends, Tab::Settings, Tab::Performance, Tab::Media, Tab::Help]);
     for (i, tab) in STEAM_RAIL_TABS.iter().enumerate() {
         assert!(STEAM_RAIL_TABS[..i].iter().all(|other| tab.tab_id() != other.tab_id()));
     }
@@ -4509,13 +4537,15 @@ fn steam_qam_rail_navigates_all_tabs_including_help_and_queues_nav_sounds() {
     drawer.tabs = SECTIONS;
     assert_eq!(drawer.active_steam_tab(), SteamRailTab::Settings);
 
-    // RB moves Settings -> Performance -> Help, queuing TabSwitch sound.
+    // RB moves Settings -> Performance -> Media -> Help, queuing TabSwitch sound.
     drawer.input(&[(Press::Rb, false)], 1.0);
     assert_eq!(drawer.active_steam_tab(), SteamRailTab::Performance);
     assert_eq!(drawer.pending_sound, Some(Cue::TabSwitch));
     drawer.pending_sound = None;
 
     drawer.input(&[(Press::Rb, false)], 2.0);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Media);
+    drawer.input(&[(Press::Rb, false)], 2.5);
     assert_eq!(drawer.active_steam_tab(), SteamRailTab::Help);
     assert!(drawer.help_active);
     assert_eq!(drawer.pending_sound, Some(Cue::TabSwitch));
@@ -4523,11 +4553,11 @@ fn steam_qam_rail_navigates_all_tabs_including_help_and_queues_nav_sounds() {
     // Vertical Up/Down on the right icon rail steps between rail tabs when a rail tab is focused.
     drawer.help_state.focus.current = Some(qa_help_tab_id());
     drawer.input(&[(Press::Move(Dir::Up), false)], 3.0);
-    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Performance);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Media);
     assert!(!drawer.help_active);
     assert_eq!(
-        drawer.sections[Section::Performance.index()].focus.current,
-        Some(qa_tab_id(Section::Performance))
+        drawer.sections[Section::Media.index()].focus.current,
+        Some(qa_tab_id(Section::Media))
     );
 
     // Closing queues Back sound.
@@ -5054,7 +5084,7 @@ fn w16_qam_neutralizes_only_the_launcher_scrim_without_changing_extent_or_panels
 
 #[cfg(test)]
 #[test]
-fn w17_qam_support_gap_cannot_activate_a_tab_and_dpad_down_still_reaches_help() {
+fn w181_qam_media_fills_native_band_and_dpad_down_reaches_media() {
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
     let s = 1.495;
     let qam = rail::compute_qam_layout(screen, s, 1.0, true);
@@ -5091,10 +5121,12 @@ fn w17_qam_support_gap_cannot_activate_a_tab_and_dpad_down_still_reaches_help() 
     let button = |pressed| egui::Event::PointerButton {
         pos: gap, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
     };
+    frame(0.98, None, Vec::new());
+    assert_eq!(frame(0.99, Some(Dir::Down), Vec::new()).1, Some(SteamRailTab::Media.tab_id()));
     frame(1.0, None, vec![egui::Event::PointerMoved(gap)]);
     frame(1.02, None, vec![button(true)]);
-    assert_eq!(frame(1.04, None, vec![button(false)]), (None, Some(active)));
-    assert_eq!(frame(1.06, Some(Dir::Down), Vec::new()), (None, Some(SteamRailTab::Help.tab_id())));
+    assert_eq!(frame(1.04, None, vec![button(false)]).0, Some(SteamRailTab::Media));
+    assert_eq!(initial_focus_candidates(Section::Media, false, None), vec![qa_id("browse-soundtracks")]);
 }
 
 #[cfg(test)]

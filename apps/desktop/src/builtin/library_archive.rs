@@ -464,6 +464,15 @@ impl Library {
         merge_dynamic_records(self.device_collections.dynamic_view.iter().chain(acct.iter()))
     }
 
+    /// Do not merge account and device snapshots by display name or id for BP navigation.
+    /// An unkeyed legacy dynamic record has no safe drill-down identity; keep it in the archive view.
+    pub(crate) fn bp_dynamic_collection_sources(&self, state: &client::State) -> Vec<(bool, DynamicCollection)> {
+        if self.device_groups(state).is_none() { return Vec::new(); }
+        self.device_collections.dynamic_view.iter().map(|row| (false, row))
+            .chain(self.account_dynamic_collections(state).iter().map(|row| (true, row)))
+            .map(|(account, row)| (account, row.clone())).collect()
+    }
+
     pub(crate) fn visible_dynamic_collections_for(&self, state: &client::State) -> Vec<DynamicCollection> {
         if state.phase != client::state::Phase::LoggedIn
             || state.steam_id == 0

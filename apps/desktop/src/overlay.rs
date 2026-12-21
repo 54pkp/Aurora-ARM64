@@ -563,7 +563,8 @@ pub struct Overlay {
     screenshots: Vec<client::ingame::LocalScreenshot>,
     screenshots_dirty: bool,
     /// In-flight background screenshot encode/save tasks (off the UI thread).
-    screenshot_saves: Vec<(AppId, u32, tokio::sync::oneshot::Receiver<Result<std::path::PathBuf, String>>)>,
+    screenshot_saves: Vec<(AppId, u32, Option<Instant>, tokio::sync::oneshot::Receiver<Result<std::path::PathBuf, String>>)>,
+    post_game_shots: screenshot_receipts::PostGameShots,
     /// Strictly local screenshot capture receipts for the active session.
     screenshot_receipts: screenshot_receipts::ReceiptLog,
     /// Pending screenshot request from the overlay UI button, F12, or controller chord.
@@ -701,6 +702,7 @@ impl Overlay {
             screenshots: Vec::new(),
             screenshots_dirty: true,
             screenshot_saves: Vec::new(),
+            post_game_shots: Default::default(),
             screenshot_receipts: Default::default(),
             take_shot_requested: false,
             shot_pressed,
@@ -819,6 +821,8 @@ impl Overlay {
             self.game_window = 0;
             self.pressed.store(false, Ordering::Relaxed);
         }
+        // A new game (including a same-AppId relaunch) cannot inherit an old receipt.
+        self.post_game_shots = Default::default();
         self.game = (app_id != 0).then(|| (app_id, Instant::now()));
         self.achievement_notifications.start(app_id);
         self.asked = false;
@@ -917,6 +921,18 @@ impl Overlay {
             let _ = m.unregister(self.shot_hotkey);
             self.shot_registered = false;
         }
+    }
+
+    pub(crate) fn forget_ended_screenshot_launch(&mut self) {
+        self.post_game_shots.forget_ended();
+    }
+
+    pub(crate) fn finish_game_screenshots(&mut self, app: AppId, account: u32, permitted: bool) -> bool {
+        let launch = self.game.filter(|(running, _)| *running == app).map(|(_, since)| since);
+        let pending = launch.is_some() && self.screenshot_saves.iter().any(|(g, a, start, _)| {
+            *g == app && *a == account && *start == launch
+        });
+        self.post_game_shots.stopped(app, account, launch, pending, permitted, Instant::now())
     }
 
     pub fn game_stopped(&mut self, ctx: &egui::Context) {
@@ -1339,6 +1355,7 @@ impl Overlay {
         self.suspended = false;
         self.pressed.store(false, Ordering::Relaxed);
         self.screenshot_saves.clear();
+        self.post_game_shots = Default::default();
         self.screenshot_receipts.clear();
         self.screenshots.clear();
         self.screenshots_dirty = true;
@@ -1727,27 +1744,44 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     // already disconnected, associating gallery invalidation with the originating game.
     let now = ctx.input(|i| i.time);
     let mut completed_saves = Vec::new();
-    app.overlay.screenshot_saves.retain_mut(|(origin_app, origin_account, rx)| match rx.try_recv() {
+    app.overlay.screenshot_saves.retain_mut(|(origin_app, origin_account, launch, rx)| match rx.try_recv() {
         Ok(res) => {
-            completed_saves.push((*origin_app, *origin_account, res));
+            completed_saves.push((*origin_app, *origin_account, *launch, res));
             false
         }
         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => true,
         Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-            completed_saves.push((*origin_app, *origin_account, Err(t!("Screenshot save worker stopped.").into())));
+            completed_saves.push((*origin_app, *origin_account, *launch, Err(t!("Screenshot save worker stopped.").into())));
             false
         }
     });
     let current_account = model::account_id(app.state.steam_id);
-    for (origin_app, origin_account, saved) in completed_saves {
+    for (origin_app, origin_account, launch, saved) in completed_saves {
         let same_account = origin_account != 0 && origin_account == current_account;
+        let current = same_account && launch.is_some()
+            && app.overlay.game == launch.map(|start| (origin_app, start));
+        let idle = app.overlay.game.is_none() && app.state.playing.is_none()
+            && app.state.launching.is_none()
+            && !app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Launching));
+        let launcher_shot = same_account && idle && origin_app == 0 && launch.is_none();
         match saved {
             Ok(path) => {
                 tracing::info!("screenshot saved for app {origin_app}: {}", path.display());
-                if same_account {
+                let receipt_now = Instant::now();
+                let ended = app.overlay.post_game_shots.accepts_ended(origin_app, origin_account, launch,
+                    current_account, idle, receipt_now);
+                let late = ended && app.overlay.post_game_shots.late_saved(origin_app, origin_account, launch,
+                    current_account, idle, receipt_now);
+                if current && let Some(start) = launch {
+                    app.overlay.post_game_shots.record(origin_app, origin_account, start);
+                }
+                if current || ended || launcher_shot {
                     app.overlay.screenshot_receipts.record_saved(origin_app, origin_account, Some(path));
                 }
-                let current = same_account && app.overlay.game.is_some_and(|(id, _)| id == origin_app);
+                if late && app.prefs.bp_manage_screenshots_after_game && !app.demo
+                    && app.state.phase == client::state::Phase::LoggedIn {
+                    app.bigpicture.open_post_game_screenshots(origin_app, now);
+                }
                 app.overlay.screenshots_dirty |= current;
                 let source = if current {
                     String::new()
@@ -1756,16 +1790,16 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
                 } else {
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
                 };
-                if app.refresh_popups().screenshots {
+                if (current || late || launcher_shot) && app.refresh_popups().screenshots {
                     app.toast(now, t!("Screenshot saved"), source);
                 }
             }
             Err(e) => {
                 tracing::warn!("saving streamed screenshot failed: {e}");
-                if same_account {
+                if current || launcher_shot {
                     app.overlay.screenshot_receipts.record_failed(origin_app, origin_account, e.clone());
+                    app.toast(now, t!("Couldn't save screenshot"), e);
                 }
-                app.toast(now, t!("Couldn't save screenshot"), e);
             }
         }
     }
@@ -1924,6 +1958,9 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
         let now = ctx.input(|i| i.time);
         if ok {
             app.overlay.screenshots_dirty = true;
+            if let Some((_, since)) = app.overlay.game {
+                app.overlay.post_game_shots.record(origin_app, account_id, since);
+            }
             app.overlay.screenshot_receipts.record_saved(origin_app, account_id, None);
             if app.refresh_popups().screenshots {
                 app.toast(now, t!("Screenshot saved"), "");
@@ -1953,7 +1990,7 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
         #[cfg(not(target_os = "linux"))]
         let ctx_clone = ctx.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        app.overlay.screenshot_saves.push((app_id, account_id, rx));
+        app.overlay.screenshot_saves.push((app_id, account_id, app.overlay.game.filter(|(id, _)| *id == app_id).map(|(_, start)| start), rx));
         app._rt.spawn_blocking(move || {
             let res = screenshot_receipts::save_local_screenshot(
                 &steam_root,
@@ -1986,7 +2023,7 @@ fn spawn_wayland_screenshot_capture(app: &mut SteamApp, ctx: &egui::Context, app
     let steam_root = app.local.steam_root.clone();
     let wake = LinuxWake::new(ctx);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    app.overlay.screenshot_saves.push((app_id, account_id, rx));
+    app.overlay.screenshot_saves.push((app_id, account_id, app.overlay.game.filter(|(id, _)| *id == app_id).map(|(_, start)| start), rx));
     app._rt.spawn_blocking(move || {
         let res = screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, logged_in, demo)
             .map_err(|e| e.detail())

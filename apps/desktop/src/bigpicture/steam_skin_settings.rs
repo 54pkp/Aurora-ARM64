@@ -129,6 +129,7 @@ pub enum SteamSettingsCategory {
     Interface,
     Cloud,
     Family,
+    Store,
 }
 
 impl SteamSettingsCategory {
@@ -161,6 +162,7 @@ impl SteamSettingsCategory {
             Self::Interface => "Interface",
             Self::Cloud => "Cloud",
             Self::Family => "Family",
+            Self::Store => "Store",
         }
     }
 
@@ -193,6 +195,7 @@ impl SteamSettingsCategory {
             Self::Interface => "界面",
             Self::Cloud => "云",
             Self::Family => "家庭",
+            Self::Store => "商店",
         }
     }
 
@@ -233,6 +236,7 @@ impl SteamSettingsCategory {
             Self::Interface => icons::MONITOR,
             Self::Cloud => icons::CLOUD_CHECK,
             Self::Family => icons::USERS,
+            Self::Store => icons::STORE,
         }
     }
 }
@@ -829,6 +833,7 @@ mod tests {
             SteamSettingsCategory::Interface,
             SteamSettingsCategory::Cloud,
             SteamSettingsCategory::Family,
+            SteamSettingsCategory::Store,
         ];
         for cat in cats {
             assert!(!cat.icon().is_empty());

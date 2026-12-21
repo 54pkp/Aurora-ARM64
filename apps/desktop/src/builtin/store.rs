@@ -2545,6 +2545,18 @@ const DESCRIPTORS: &[(u32, &str)] = &[
 ];
 
 impl Store {
+    /// Big Picture shares the very same descriptor set used to filter store items.
+    pub(crate) fn bp_descriptor_rows(&self) -> Vec<(u32, &'static str, bool)> {
+        DESCRIPTORS.iter().map(|&(id, name)| (id, name, !self.hidden.contains(&id))).collect()
+    }
+
+    pub(crate) fn bp_toggle_descriptor(&mut self, id: u32) {
+        if DESCRIPTORS.iter().any(|&(allowed, _)| id == allowed) {
+            if !self.hidden.remove(&id) { self.hidden.insert(id); }
+            self.bump_cart_titles();
+        }
+    }
+
     /// True if the app's page should be gated by the user's content settings.
     fn details_mature(&mut self, id: AppId) -> bool {
         match self.safe(id) {
@@ -2685,6 +2697,24 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let store = super::Store::new(rt.handle().clone(), egui::Context::default());
         (rt, store)
+    }
+
+    #[test]
+    fn w181_store_filters_persist_and_ignore_unknown_descriptors() {
+        use extensions::Extension;
+        let (_rt, mut store) = offline_store();
+        let id = super::DESCRIPTORS[0].0;
+        store.hidden.clear();
+        store.bp_toggle_descriptor(id);
+        assert!(store.bp_descriptor_rows().iter().any(|&(key, _, shown)| key == id && !shown));
+        store.bp_toggle_descriptor(u32::MAX);
+        assert_eq!(store.hidden.len(), 1);
+        let saved = store.save().expect("store settings should serialize");
+        let (_rt2, mut restored) = offline_store();
+        restored.load(&saved);
+        assert!(restored.hidden.contains(&id));
+        restored.bp_toggle_descriptor(id);
+        assert!(restored.bp_descriptor_rows().iter().any(|&(key, _, shown)| key == id && shown));
     }
 
     #[test]

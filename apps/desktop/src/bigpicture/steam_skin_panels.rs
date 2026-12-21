@@ -143,6 +143,7 @@ pub(crate) enum QamRailGlyph {
     Friends,
     Settings,
     Performance,
+    Media,
     Help,
     #[cfg(target_os = "linux")]
     Decky,
@@ -191,6 +192,11 @@ fn paint_qam_glyph(p: &Painter, center: egui::Pos2, size: f32, glyph: QamRailGly
             polygon(vec![at(2.3, -7.2), at(-3.6, 1.6), at(3.4, 1.6)], cut);
             polygon(vec![at(-1.8, 7.2), at(3.9, -1.8), at(-3.1, -1.8)], cut);
         }
+        QamRailGlyph::Media => {
+            p.circle_filled(at(-4.2, 6.1), 3.4 * u, ink);
+            p.line_segment([at(-1.5, 5.8), at(-1.5, -8.1)], Stroke::new(2.4 * u, ink));
+            p.line_segment([at(-1.5, -8.1), at(6.0, -5.0)], Stroke::new(2.4 * u, ink));
+        }
         QamRailGlyph::Help => {
             p.circle_filled(at(0.0, -1.1), 8.4 * u, ink);
             polygon(vec![at(-2.5, 5.3), at(3.9, 5.3), at(-0.4, 10.0)], ink);
@@ -213,7 +219,7 @@ fn qam_rail_glyph_base_size(slot: Rect, glyph: QamRailGlyph, scale: f32) -> f32 
     // Native Odin's 90px rail has stock ink footprints from 35 to 41px
     // wide. Our normalized masks have different intrinsic sizes.
     let native_box = match glyph {
-        QamRailGlyph::Notifications | QamRailGlyph::Friends | QamRailGlyph::Help => 50.0,
+        QamRailGlyph::Notifications | QamRailGlyph::Friends | QamRailGlyph::Media | QamRailGlyph::Help => 50.0,
         QamRailGlyph::Settings => 45.6,
         QamRailGlyph::Performance => 48.0,
         #[cfg(target_os = "linux")]

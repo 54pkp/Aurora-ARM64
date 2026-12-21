@@ -1475,9 +1475,40 @@ fn game_language_prefers_user_then_mounted_and_never_rewrites_the_manifest() {
     }
 }
 
-/// Steam's own UI language setting, if the official client is installed.
+// Only an explicitly selected Big Picture preference overrides Steam's native default.
+// Never write the official client's registry/VDF or a game's mounted language.
+static PREFERRED_STEAM_UI_LANGUAGE: std::sync::RwLock<Option<&'static str>> = std::sync::RwLock::new(None);
+
+fn steam_ui_preference_key(raw: Option<&str>) -> Option<&'static str> {
+    let key = raw?;
+    crate::game_language::PLATFORM.iter().copied().find(|candidate| *candidate == key)
+}
+
+pub fn set_preferred_steam_ui_language(raw: Option<&str>) {
+    *PREFERRED_STEAM_UI_LANGUAGE.write().unwrap_or_else(|p| p.into_inner()) = steam_ui_preference_key(raw);
+}
+
+pub fn preferred_steam_ui_language() -> Option<&'static str> {
+    *PREFERRED_STEAM_UI_LANGUAGE.read().unwrap_or_else(|p| p.into_inner())
+}
+
+fn resolve_steam_ui_language(preferred: Option<&str>, native: impl FnOnce() -> Option<String>) -> Option<String> {
+    steam_ui_preference_key(preferred).map(str::to_owned).or_else(native)
+}
+
+/// UI language supplied to the Steam session and its game-language fallback.
 pub fn steam_ui_language() -> Option<String> {
-    crate::launch::reg_string("Software\\Valve\\Steam", "Language").filter(|l| !l.is_empty())
+    resolve_steam_ui_language(preferred_steam_ui_language(), || {
+        crate::launch::reg_string("Software\\Valve\\Steam", "Language").filter(|l| !l.is_empty())
+    })
+}
+
+#[test]
+fn w181_explicit_steam_language_is_validated_and_precedes_native_default() {
+    assert_eq!(resolve_steam_ui_language(Some("schinese"), || panic!("unneeded native read")).as_deref(), Some("schinese"));
+    for invalid in [None, Some(""), Some("zh-CN"), Some("../invalid")] {
+        assert_eq!(resolve_steam_ui_language(invalid, || Some("german".into())).as_deref(), Some("german"));
+    }
 }
 
 #[cfg(test)]

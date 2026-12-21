@@ -1564,10 +1564,21 @@ impl BigPicture {
         app.local.games.iter().find(|g| g.app_id == id)
     }
 
+    /// Only show verified captures in the idle, unlocked Big Picture launcher.
+    pub(crate) fn open_post_game_screenshots(&mut self, app_id: AppId, now: f64) {
+        if app_id != 0 && self.active && !self.in_game() && !self.pin_modal_open()
+            && !self.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Settings)
+            && !self.launch_dialog && self.menu.is_none() && self.quick_access.is_none()
+        {
+            self.open(Page::Embedded("screenshots".into(), Some(app_id.to_string())), now);
+        }
+    }
+
     /// Open a page on top of the current one.
     pub(crate) fn open(&mut self, page: Page, now: f64) {
         let gated_surface = match &page {
             Page::Settings => Some(system::family_pin::RestrictedSurface::Settings),
+            Page::Embedded(name, _) if name == "bp-family-management" => Some(system::family_pin::RestrictedSurface::Settings),
             Page::StoreApp(_)
             | Page::Cart
             | Page::Wishlist
@@ -2506,6 +2517,18 @@ impl BigPicture {
             }
     }
 
+    /// Steam's shortcuts are page-local, not aliases for global controller buttons.
+    /// F9 in Library is resolved against the visible card model by the Library renderer.
+    fn footer_bindings(page: &Page) -> &'static [(egui::Key, Press)] {
+        use egui::Key;
+        match page {
+            Page::Tab(Tab::Home) => &[(Key::F3, Press::Guide), (Key::F9, Press::Start)],
+            Page::Tab(Tab::Library) => &[(Key::F3, Press::X), (Key::F4, Press::Start)],
+            Page::Game(_) => &[(Key::F9, Press::Start)],
+            _ => &[],
+        }
+    }
+
     pub(crate) fn ensure_fullscreen(&mut self, ctx: &egui::Context, now: f64) {
         if self.in_game() {
             return;
@@ -2711,6 +2734,14 @@ impl BigPicture {
             self.drain_pad_and_keys(&ctx, typing)
         };
 
+        if !typing && self.should_route_start_to_page(&page) && handoff::focused(&ctx) {
+            for &(key, press) in Self::footer_bindings(&page) {
+                if input::take_footer_key(&ctx, key) {
+                    self.device = Device::Keyboard;
+                    presses.push((press, true));
+                }
+            }
+        }
         if settings::input_test(self, ui, &t, s, &presses, app.prefs.bigpicture_swap_ab) {
             return;
         }
@@ -5392,6 +5423,35 @@ mod layout_tests {
         bp.open_activate_product(11, 30);
         bp.enter(&ctx);
         assert!(!bp.activate_product.is_open());
+    }
+
+    #[test]
+    fn w181_family_management_and_postgame_gallery_use_guarded_bp_routes() {
+        use system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord};
+        let family = || Page::Embedded("bp-family-management".into(), None);
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        let home = bp.page();
+        bp.open(family(), 1.0);
+        assert_eq!(bp.page(), family());
+        bp.back(2.0);
+        assert_eq!(bp.page(), home);
+
+        bp.open_post_game_screenshots(7, 3.0);
+        assert_eq!(bp.page(), Page::Embedded("screenshots".into(), Some("7".into())));
+        bp.back(4.0);
+        bp.launch_dialog = true;
+        bp.open_post_game_screenshots(7, 5.0);
+        assert_eq!(bp.page(), home);
+        bp.launch_dialog = false;
+
+        let code = PinCode::from_digits("1234").unwrap();
+        let rec = PinLockRecord::with_salt(&code, "abcdef0123456789", LockScreenPolicy::default());
+        bp.pin_controller = Some(PinLockController::from_record(rec));
+        bp.open_post_game_screenshots(7, 6.0);
+        assert_eq!(bp.page(), home);
+        bp.open(family(), 7.0);
+        assert_eq!(bp.page(), home);
+        assert!(bp.pin_modal_open());
     }
 
     #[test]

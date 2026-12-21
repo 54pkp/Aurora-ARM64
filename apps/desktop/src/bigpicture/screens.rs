@@ -1175,7 +1175,7 @@ fn build_home_model(
             owned_play_next: true,
         });
     }
-    if let Some(recs) = f.app.state.store_recs.as_ref() {
+    if let Some(recs) = f.app.state.store_recs.as_ref().filter(|_| f.app.prefs.bp_home_store_recommendations) {
         let mut store_ids: Vec<AppId> = Vec::new();
         if let Some((_, ml_ids)) = recs.queues.iter().find(|(k, _)| k == "ml") {
             for &aid in ml_ids {
@@ -2203,7 +2203,7 @@ pub(crate) fn build_library_model(
     f: &mut Frame,
 ) -> super::steam_ui::library::LibraryModel {
     use super::steam_ui::library::{
-        CollectionKey, DeckFilter, LibraryCapsuleItem, LibraryCollectionCard, LibraryModel,
+        CollectionIndex, CollectionKey, DeckFilter, LibraryCapsuleItem, LibraryModel,
         LibraryShortcutItem, LibraryTab, LibraryTabCounts,
     };
     use std::collections::{BTreeSet, HashMap};
@@ -2215,35 +2215,18 @@ pub(crate) fn build_library_model(
 
     let folders = check_folders(ui, f.app);
     let installed_map = folders.ready.get();
-    let (favorites, hidden, steam_collections) = with_library(f.app, f.actions, |lib, _| {
-        (lib.favorites_set(), lib.hidden_set(), lib.collections_summary())
-    })
-    .unwrap_or_default();
+    let (favorites, hidden, steam_collections) = with_library(f.app, f.actions, |lib, ctx| {
+        (lib.favorites_set(), lib.hidden_set(), lib.bp_account_collection_rows(ctx.state))
+    }).unwrap_or_default();
 
-    // Build collections list (Steam read-only + ARM64 Aurora local Shelf + ARM64 dynamic).
-    let mut collections: Vec<LibraryCollectionCard> = Vec::new();
-    let mut collection_members: HashMap<String, BTreeSet<AppId>> = HashMap::new();
-    for (name, members) in steam_collections {
-        if name.starts_with('\0') {
-            continue;
-        }
-        let filtered: BTreeSet<AppId> = members
-            .into_iter()
-            .filter(|id| !hidden.contains(id))
-            .collect();
-        let collage_apps: Vec<AppId> = filtered.iter().copied().take(4).collect();
-        collections.push(LibraryCollectionCard {
-            key: CollectionKey::SteamTag(name.clone()),
-            name: name.clone(),
-            count: filtered.len(),
-            read_only_steam: true,
-            collage_apps,
-        });
-        collection_members.insert(name, filtered);
+    let mut collection_index = CollectionIndex::default();
+    for (id, name, members, confirmed) in steam_collections {
+        if members.is_empty() { continue; }
+        let filtered = members.into_iter().filter(|id| !hidden.contains(id)).collect();
+        let key = if confirmed { CollectionKey::AccountStatic { owner, id } }
+                  else { CollectionKey::LocalStaticSnapshot { owner, id } };
+        collection_index.insert(key, name, filtered, false);
     }
-
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let mut local_group_members: HashMap<u64, BTreeSet<AppId>> = HashMap::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !f.app.demo && owner != 0 {
         let mut local_sets: Vec<(String, BTreeSet<AppId>)> = Vec::new();
@@ -2252,57 +2235,36 @@ pub(crate) fn build_library_model(
         for (raw_key, set) in local_sets {
             if let Some(id_str) = raw_key.rsplit('/').next()
                 && let Ok(gid) = id_str.parse::<u64>()
-            {
-                sets_by_id.insert(gid, set);
-            }
+            { sets_by_id.insert(gid, set); }
         }
-        for (group_id, name, count, _) in bp.local_groups.local_collection_entries(owner, 0) {
-            let set = sets_by_id.remove(&group_id).unwrap_or_default();
-            let collage_apps: Vec<AppId> = set.iter().copied().take(4).collect();
-            collections.push(LibraryCollectionCard {
-                key: CollectionKey::LocalGroup(group_id),
-                name,
-                count,
-                read_only_steam: false,
-                collage_apps,
-            });
-            local_group_members.insert(group_id, set);
+        for (id, name, _, _) in bp.local_groups.local_collection_entries(owner, 0) {
+            let set = sets_by_id.remove(&id).unwrap_or_default().into_iter().filter(|app| !hidden.contains(app)).collect();
+            collection_index.insert(CollectionKey::LocalGroup { owner, id }, name, set, true);
         }
-    }
 
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let mut dynamic_members: HashMap<String, BTreeSet<AppId>> = HashMap::new();
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if !f.app.demo {
-        let dyn_cols = with_library(f.app, f.actions, |lib, ctx| {
-            lib.visible_dynamic_collections_for(ctx.state)
-        })
-        .unwrap_or_default();
-        for dc in dyn_cols {
-            let set: BTreeSet<AppId> = dc
-                .games
-                .into_iter()
-                .filter(|id| !hidden.contains(id))
-                .collect();
-            let collage_apps: Vec<AppId> = set.iter().copied().take(4).collect();
-            collections.push(LibraryCollectionCard {
-                key: CollectionKey::Dynamic(dc.id.clone()),
-                name: dc.name,
-                count: set.len(),
-                read_only_steam: true,
-                collage_apps,
-            });
-            dynamic_members.insert(dc.id, set);
+        let dyn_cols = with_library(f.app, f.actions, |lib, ctx| lib.bp_dynamic_collection_sources(ctx.state)).unwrap_or_default();
+        for (account, dc) in dyn_cols {
+            // ID-less legacy records still appear as inert gear memberships and in the archive;
+            // never route two such records to a single detail by display name.
+            if dc.id.trim().is_empty() { continue; }
+            let members = dc.games.into_iter().filter(|id| !hidden.contains(id)).collect();
+            let key = if account { CollectionKey::AccountDynamic { owner, id: dc.id } }
+                      else { CollectionKey::DeviceDynamic { owner, id: dc.id } };
+            collection_index.insert(key, dc.name, members, false);
         }
     }
+    let drilled = collection_index.resolve(bp.steam_library_collection.as_ref(), owner);
+    bp.steam_library_collection = drilled.clone(); // clear removed rows/account switches; refresh renamed titles
+    let CollectionIndex { cards: collections, members: collection_members } = collection_index;
 
     // Shortcuts & non-Steam count (run before borrowing `f.app.state` for `entries`).
     let active_tab = bp.steam_library_tab;
     let mut shortcuts = Vec::new();
-    let owner_visible = !f.app.demo && super::identity::viewer(&f.app.state).is_some();
-    let imported = if owner_visible {
-        with_library(f.app, f.actions, |lib, _| lib.shortcut_count()).unwrap_or_default()
-    } else { 0 };
+    let imported = if !f.app.demo && super::identity::viewer(&f.app.state).is_some() {
+        with_library(f.app, f.actions, |lib, _| lib.bp_shortcut_count_for(owner)).flatten()
+    } else { None };
+    let owner_visible = imported.is_some();
+    let imported = imported.unwrap_or(0);
     // Own-account, visible VDF entries, metadata only. Do not poll the filesystem
     // every frame; invalidate on account, root, imported count or a short TTL.
     type Discovered = (model::SteamId, std::path::PathBuf, usize, std::time::Instant, Vec<(u32,String)>);
@@ -2314,8 +2276,7 @@ pub(crate) fn build_library_model(
                 && when.elapsed() < std::time::Duration::from_secs(10));
         if let Some((_,_,_,_,rows)) = cached { rows } else {
             let rows: Vec<_> = with_library(f.app, f.actions, |lib, ctx| {
-                lib.steam_shortcuts(ctx).into_iter().filter(|(sc,new)| *new && !sc.hidden && !sc.name.trim().is_empty())
-                    .map(|(sc,_)| (sc.app_id,sc.display_name())).collect()
+                crate::builtin::library::bp_discovered_shortcuts(lib.steam_shortcuts(ctx))
             }).unwrap_or_default();
             ui.ctx().data_mut(|d| d.insert_temp(cache_id,(owner,root,imported,std::time::Instant::now(),rows.clone())));
             rows
@@ -2325,7 +2286,7 @@ pub(crate) fn build_library_model(
         Vec::new()
     };
     let non_steam_count = imported + discovered.len();
-    if active_tab == LibraryTab::NonSteam {
+    if owner_visible && active_tab == LibraryTab::NonSteam {
         let (rows, _) = super::shortcuts::matching_rows(bp, f);
         shortcuts = rows.into_iter().enumerate().map(|(index,row)| LibraryShortcutItem {
             index, needs_import: false, focus_id: row.key, name: row.name,
@@ -2381,7 +2342,6 @@ pub(crate) fn build_library_model(
         }
     }
     let mut raw_games = Vec::new();
-    let drilled = bp.steam_library_collection.clone();
 
     for e in &entries {
         if hidden.contains(&e.app_id) {
@@ -2434,22 +2394,8 @@ pub(crate) fn build_library_model(
                 game
                     && e.owned.is_some_and(|o| super::remote_play::has_remote_play(&o.categories))
             }
-            LibraryTab::Collections => match &drilled {
-                Some((CollectionKey::SteamTag(name), _)) => {
-                    collection_members.get(name).is_some_and(|s| s.contains(&e.app_id))
-                }
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some((CollectionKey::LocalGroup(gid), _)) => {
-                    local_group_members.get(gid).is_some_and(|s| s.contains(&e.app_id))
-                }
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some((CollectionKey::Dynamic(did), _)) => {
-                    dynamic_members.get(did).is_some_and(|s| s.contains(&e.app_id))
-                }
-                #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
-                Some((CollectionKey::LocalGroup(_), _)) => false,
-                None => false,
-            },
+            LibraryTab::Collections => drilled.as_ref().and_then(|(key, _)| collection_members.get(key))
+                .is_some_and(|members| members.contains(&e.app_id)),
             LibraryTab::NonSteam => false,
             LibraryTab::Soundtracks => soundtrack,
         };
@@ -2600,11 +2546,13 @@ pub(crate) fn apply_library_action(
                 );
             }
         }
+        LibraryAction::GameOptions(id) => bp.open_game_gear_menu(id, f.now),
         LibraryAction::OpenGame(id) => {
             bp.steam_detail_tab = super::steam_ui::detail::DetailTab::Activity;
             bp.open(Page::Game(id), f.now);
         }
         LibraryAction::OpenCollection(key, name) => {
+            if key.owner() != owner { return; }
             bp.steam_library_collection = Some((key, name));
             let sc = bp.scroller("page");
             sc.pos = 0.0;
@@ -4025,18 +3973,19 @@ pub(crate) fn build_gear_menu_model(
         .map(String::from)
         .or_else(|| bp.installation(f.app, id).map(|g| g.name.clone()))
         .unwrap_or_else(|| format!("App {id}"));
-    let (favorite, hidden, private, steam_read_only_collections) = with_library(f.app, f.actions, |lib, _| {
+    let (favorite, hidden, private, steam_read_only_collections, steam_static_rows) = with_library(f.app, f.actions, |lib, ctx| {
         let fav = lib.is_favorite(id);
         let hid = lib.hidden_set().contains(&id);
-        let cols: Vec<String> = lib
-            .collections_summary()
-            .into_iter()
-            .filter(|(k, set)| !k.starts_with('\0') && set.contains(&id))
-            .map(|(k, _)| k)
-            .collect();
-        (fav, hid, Some(lib.game_is_private(id)), cols)
+        let static_rows = lib.bp_steam_static_rows(ctx.state, id);
+        let mut readonly: Vec<_> = lib.bp_account_collection_rows(ctx.state).into_iter()
+            .filter(|(_, _, members, confirmed)| !*confirmed && members.contains(&id))
+            .map(|(_, name, _, _)| format!("{} · {}", name, t!("Local"))).collect();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        readonly.extend(lib.bp_dynamic_collection_sources(ctx.state).into_iter()
+            .filter(|(_, row)| row.games.contains(&id)).map(|(_, row)| row.name));
+        (fav, hid, Some(lib.game_is_private(id)), readonly, static_rows)
     })
-    .unwrap_or((false, false, None, Vec::new()));
+    .unwrap_or_default();
 
     let can_move_install = !is_soundtrack && installed && f.app.local.libraries.len() > 1;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4065,6 +4014,11 @@ pub(crate) fn build_gear_menu_model(
     let (can_manage_local_collections, local_collections): (bool, Vec<GearLocalCollectionRow>) =
         (false, Vec::new());
 
+    // Preview is valid with the default mapping; reset is only meaningful for an override.
+    let can_manage_controller_defaults = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && !is_soundtrack && !f.app.demo && id != 0
+        && !f.app.exiting && f.app.state.account != "demo" && model::account_id(f.app.state.steam_id) != 0
+        && f.app.state.phase == client::state::Phase::LoggedIn;
     GameGearMenuModel {
         app_id: id,
         title,
@@ -4074,15 +4028,14 @@ pub(crate) fn build_gear_menu_model(
         hidden,
         private: private.filter(|_| !f.app.demo && id != 0),
         can_open_controller: !is_soundtrack && !f.app.demo && id != 0,
-        can_manage_controller_defaults: cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && !is_soundtrack && !f.app.demo && id != 0
-            && !f.app.exiting && f.app.state.account != "demo" && model::account_id(f.app.state.steam_id) != 0
-            && f.app.state.phase == client::state::Phase::LoggedIn
-            && client::app_binding(id) != client::BindingChoice::Auto,
+        can_manage_controller_defaults,
+        can_reset_controller_defaults: can_manage_controller_defaults && client::app_binding(id) != client::BindingChoice::Auto,
         can_move_install,
         has_multiple_copies,
         can_manage_local_collections,
         local_collections,
+        steam_account: f.app.state.steam_id,
+        steam_static_rows,
         steam_read_only_collections,
     }
 }

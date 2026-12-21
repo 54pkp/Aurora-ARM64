@@ -1084,6 +1084,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: true,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         save_to(&aurora_cfg, 1145360, &other_cfg).unwrap();
 
@@ -1265,6 +1266,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: true,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         let cfg_b = AppRuntimeConfig {
             schema: SCHEMA_VERSION,
@@ -1272,6 +1274,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         };
         save_to(&aurora_cfg, 553420, &cfg_a).unwrap();
         save_to(&aurora_cfg, 1145360, &cfg_b).unwrap();

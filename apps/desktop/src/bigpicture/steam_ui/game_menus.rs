@@ -5,7 +5,7 @@
 //! - **`⚙` Gear Context Menu**: centered `BasicContextMenuModal` (`280px..=420px`, `#23262e`,
 //!   `1px #3d4450`, `rgba(0,0,0,0.40)` scrim) with `Root -> AddToCollection / Manage` submenu
 //!   stack (`B` pops submenu back to `Root` before closing), zero Steam VDF mutations (local
-//!   Aurora `Shelf` JSON only), and strict Soundtrack safety (Soundtracks NEVER emit `Play`,
+//!   Aurora shelves and account-scoped cloud static membership), and strict Soundtrack safety (Soundtracks NEVER emit `Play`,
 //!   `Uninstall`, `Move`, `Compatibility`, `Controller`, or `Properties…`).
 //! - **2-Column Game Properties Multi-Tab Modal**: a scaled `240px` `#2b2d33` left rail
 //!   abuts the `#1a1c21` right content pane with up to 11 capability-gated tabs
@@ -201,10 +201,13 @@ pub(crate) struct GameGearMenuModel {
     pub private: Option<bool>,
     pub can_open_controller: bool,
     pub can_manage_controller_defaults: bool,
+    pub can_reset_controller_defaults: bool,
     pub can_move_install: bool,
     pub has_multiple_copies: bool,
     pub can_manage_local_collections: bool,
     pub local_collections: Vec<GearLocalCollectionRow>,
+    pub steam_account: model::SteamId,
+    pub steam_static_rows: Vec<(String, String, bool)>,
     pub steam_read_only_collections: Vec<String>,
 }
 
@@ -235,6 +238,8 @@ pub(crate) struct GearMenuRowSpec {
     pub has_submenu: bool,
     pub danger: bool,
     pub checked: Option<bool>,
+    /// Stable focus identity only; no Steam mutation intent is representable.
+    steam_key: Option<String>,
     local_collection_intent: Option<(u64, bool)>,
 }
 
@@ -264,7 +269,13 @@ pub(crate) fn build_gear_menu_rows(
 
     match view {
         GearMenuView::Root => {
-            let mut rows = vec![favorite, gear_submenu("collections", t!("Add to collection"))];
+            let mut rows = vec![favorite];
+            // Steam rows have a read-only overview. Local shelves remain editable.
+            let can_edit_collections = model.can_manage_local_collections;
+            if can_edit_collections || !model.steam_static_rows.is_empty() || !model.steam_read_only_collections.is_empty() {
+                let label = if can_edit_collections { t!("Add to collection") } else { t!("Collections") };
+                rows.push(gear_submenu("collections", label));
+            }
             if can_remove_local_collection(model) {
                 rows.push(gear_submenu("remove_collections", t!("Remove from collection")));
             }
@@ -284,7 +295,13 @@ pub(crate) fn build_gear_menu_rows(
                 }
                 rows.push(gear_submenu("manage_local_collections", t!("Local collections")));
             }
-            // Steam collections remain read-only. Never write Steam VDFs.
+            for (id, name, member) in &model.steam_static_rows {
+                rows.push(GearMenuRowSpec {
+                    checked: Some(*member), steam_key: Some(id.clone()),
+                    ..gear_row("steam_collection_readonly", &format!("{name} - {}", t!("Read only")))
+                });
+            }
+            // Offline/device/filter-backed rows never mutate Steam VDFs or cloud rules.
             for name in &model.steam_read_only_collections {
                 let mut row = gear_row("steam_collection_readonly", &format!("{name} · {}", t!("Read only")));
                 row.checked = Some(true);
@@ -294,7 +311,7 @@ pub(crate) fn build_gear_menu_rows(
         }
         GearMenuView::RemoveFromCollection => {
             let mut rows = Vec::new();
-            if can_remove_local_collection(model) {
+            if model.can_manage_local_collections {
                 for col in model.local_collections.iter().filter(|col| col.is_member) {
                     rows.push(local_collection_row("remove_local_collection", col, false));
                 }
@@ -334,7 +351,8 @@ pub(crate) fn build_gear_menu_rows(
             let mut rows = Vec::new();
             if model.can_manage_controller_defaults {
                 // Existing app-specific path only; never invent a Steam-only destructive action.
-                rows.push(gear_row("controller", t!("Preview or reset controller layout")));
+                let label = if model.can_reset_controller_defaults { t!("Preview or reset controller layout") } else { t!("Controller layout") };
+                rows.push(gear_row("controller", label));
             }
             rows.push(gear_row("back", t!("Back")));
             rows
@@ -349,7 +367,7 @@ fn can_remove_local_collection(model: &GameGearMenuModel) -> bool {
 fn gear_row(key: &'static str, label: &str) -> GearMenuRowSpec {
     GearMenuRowSpec {
         key, label: label.to_owned(), has_submenu: false, danger: false, checked: None,
-        local_collection_intent: None,
+        steam_key: None, local_collection_intent: None,
     }
 }
 
@@ -381,6 +399,7 @@ fn gear_row_icon(key: &'static str, checked: Option<bool>) -> Option<&'static st
         "favorite" => Some(icons::STAR),
         "collections" | "remove_collections" | "manage_local_collections" => Some(icons::TAG),
         "local_collection" | "remove_local_collection" => Some(if checked == Some(true) { icons::CHECK } else { icons::TAG }),
+        "steam_static" => Some(if checked == Some(true) { icons::CHECK } else { icons::TAG }),
         "steam_collection_readonly" => Some(icons::LOCK),
         "manage" => Some(icons::SLIDERS),
         "browse" => Some(icons::FOLDER),
@@ -682,7 +701,9 @@ pub(crate) fn draw_gear_menu(
     let pad_x = 14.0 * s;
 
     for (idx, row) in rows.iter().enumerate() {
-        let id = gear_row_id(model.app_id, view, row.key, idx);
+        let id = if let Some(key) = &row.steam_key {
+            Id::unique(("sp-gear-static", model.steam_account, model.app_id, view as u8, key))
+        } else { gear_row_id(model.app_id, view, row.key, idx) };
         if first_id.is_none() {
             first_id = Some(id);
         }
@@ -1038,9 +1059,28 @@ fn recording_status_for_app(state: &super::super::system::recording::RecordingSt
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PropertiesDropdownKind {
+    Resolution,
     AutoUpdate,
     BackgroundDownloads,
     SteamInput,
+}
+
+fn resolution_choices(current: Option<&str>) -> Vec<&str> {
+    let mut choices = vec!["Default", "Native", "800x600", "960x540", "1280x720", "1280x800", "1600x900", "1920x1080", "2560x1440", "3840x2160"];
+    if let Some(mode) = current && !choices.contains(&mode) { choices.push(mode); }
+    choices
+}
+
+fn resolution_label(mode: &str) -> &str {
+    match mode { "Default" => t!("Default"), "Native" => t!("Native display resolution"), other => other }
+}
+
+#[test]
+fn w181_resolution_selection_preserves_custom_values_and_default() {
+    let options = resolution_choices(Some("1680x1050"));
+    assert_eq!(options.last(), Some(&"1680x1050"));
+    assert_eq!(options[0], "Default");
+    assert_eq!(resolution_choices(Some("1280x720")), resolution_choices(None));
 }
 
 /// Read-only visibility for shared chrome. Keep the chooser's interaction
@@ -1795,10 +1835,17 @@ pub(crate) fn draw_properties(
     if let Some(dd_kind) = active_dropdown {
         ui.painter()
             .rect_filled(layout.nav_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
-        let (dd_title, options, selected): (&str, [&str; 3], usize) = match dd_kind {
+        let resolution_cfg = (dd_kind == PropertiesDropdownKind::Resolution).then(|| client::runtime_config::get(id));
+        let resolution_value = resolution_cfg.as_ref().and_then(|cfg| cfg.resolution_override.as_deref());
+        let choices = if resolution_cfg.is_some() { resolution_choices(resolution_value) } else { Vec::new() };
+        let (dd_title, options, selected): (&str, Vec<&str>, usize) = match dd_kind {
+            PropertiesDropdownKind::Resolution => (
+                t!("Maximum game resolution"), choices.iter().map(|m| resolution_label(m)).collect(),
+                choices.iter().position(|&m| Some(m) == resolution_value).unwrap_or(0),
+            ),
             PropertiesDropdownKind::AutoUpdate => (
                 t!("Automatic updates"),
-                [
+                vec![
                     manage::auto_update_label(0),
                     manage::auto_update_label(1),
                     manage::auto_update_label(2),
@@ -1807,7 +1854,7 @@ pub(crate) fn draw_properties(
             ),
             PropertiesDropdownKind::BackgroundDownloads => (
                 t!("Background downloads"),
-                [
+                vec![
                     manage::background_dl_label(0),
                     manage::background_dl_label(1),
                     manage::background_dl_label(2),
@@ -1816,7 +1863,7 @@ pub(crate) fn draw_properties(
             ),
             PropertiesDropdownKind::SteamInput => (
                 t!("Steam Input"),
-                [
+                vec![
                     t!("Use the default settings"),
                     t!("Enable Steam Input"),
                     t!("Disable Steam Input"),
@@ -1837,6 +1884,12 @@ pub(crate) fn draw_properties(
             SpDropdownOutcome::Selected(idx) => {
                 let mode = (idx.min(2)) as u8;
                 match dd_kind {
+                    PropertiesDropdownKind::Resolution => {
+                        if let Some(&choice) = choices.get(idx)
+                            && let Err(err) = client::runtime_config::set_resolution_override(id, (choice != "Default").then(|| choice.to_owned())) {
+                            f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string())));
+                        }
+                    }
                     PropertiesDropdownKind::AutoUpdate => {
                         with_library(f.app, f.actions, |lib, _| lib.set_game_auto_update(id, mode));
                     }
@@ -1999,6 +2052,27 @@ pub(crate) fn draw_properties(
                 bp.open(Page::GameLanguage(id), f.now);
             }
             y += lang_h;
+
+            #[cfg(target_os = "linux")]
+            if !f.app.demo && id != 0 {
+                let cfg = client::runtime_config::get(id);
+                let value = resolution_label(cfg.resolution_override.as_deref().unwrap_or("Default"));
+                if primitives::sp_row_action(ui, &mut bp.focus, Id::unique(("bp-manage-resolution", id)),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, t!("Maximum game resolution"),
+                    Some(t!("Requires Gamescope at launch")), Some(value), false, s).activated {
+                    active_dropdown = Some(PropertiesDropdownKind::Resolution);
+                    ui.ctx().request_repaint();
+                }
+                y += row_h;
+                if primitives::sp_row_toggle(ui, &mut bp.focus, Id::unique(("bp-manage-resolution-internal", id)),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, t!("Apply to internal display"),
+                    None, cfg.apply_resolution_to_internal, s).activated {
+                    if let Err(err) = client::runtime_config::set_apply_resolution_to_internal(id, !cfg.apply_resolution_to_internal) {
+                        f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string())));
+                    }
+                }
+                y += row_h;
+            }
 
             // Steam Cloud section.
             if secondary {
@@ -4253,6 +4327,7 @@ mod tests {
             private: Some(false),
             can_open_controller: true,
             can_manage_controller_defaults: true,
+            can_reset_controller_defaults: true,
             can_move_install: installed,
             has_multiple_copies: installed,
             can_manage_local_collections: true,
@@ -4262,6 +4337,8 @@ mod tests {
                 count: 5,
                 is_member: true,
             }],
+            steam_account: 42,
+            steam_static_rows: vec![],
             steam_read_only_collections: vec!["Valve Classics".to_owned()],
         }
     }
@@ -4772,6 +4849,39 @@ mod tests {
             assert_eq!(live.view, GearMenuView::Root);
             assert_eq!(live.focus.current, Some(manage));
         }
+    }
+
+    #[test]
+    fn w181_gear_preview_and_read_only_memberships_have_no_mutation_intent() {
+        let mut model = sample_game_gear_model(false, true);
+        model.can_reset_controller_defaults = false;
+        model.can_manage_local_collections = false;
+        let rows = build_gear_menu_rows(&model, GearMenuView::Root);
+        assert!(rows.iter().any(|r| r.key == "developer"));
+        assert!(rows.iter().any(|r| r.key == "collections" && r.label == t!("Collections")));
+        assert!(!rows.iter().any(|r| r.key == "remove_collections"));
+        let dev = build_gear_menu_rows(&model, GearMenuView::Developer);
+        assert!(dev.iter().any(|r| r.key == "controller" && r.label == t!("Controller layout")));
+        let cols = build_gear_menu_rows(&model, GearMenuView::AddToCollection);
+        assert!(cols.iter().any(|r| r.key == "steam_collection_readonly" && r.local_collection_intent.is_none()));
+        model.steam_read_only_collections.clear();
+        assert!(!build_gear_menu_rows(&model, GearMenuView::Root).iter().any(|r| r.key == "collections"));
+    }
+
+    #[test]
+    fn w185_static_gear_rows_preserve_identity_but_have_no_write_or_remove_action() {
+        let mut model = sample_game_gear_model(false, true);
+        model.can_manage_local_collections = false;
+        model.steam_static_rows = vec![("uc-a".into(), "Same".into(), false), ("uc-b".into(), "Same".into(), true)];
+        let root = build_gear_menu_rows(&model, GearMenuView::Root);
+        assert!(root.iter().any(|r| r.key == "collections" && r.label == t!("Collections")));
+        assert!(!root.iter().any(|r| r.key == "remove_collections"));
+        let rows = build_gear_menu_rows(&model, GearMenuView::AddToCollection);
+        let static_rows: Vec<_> = rows.iter().filter_map(|r| r.steam_key.as_deref().map(|key| (key, r.checked, r.key))).collect();
+        assert_eq!(static_rows, [("uc-a", Some(false), "steam_collection_readonly"), ("uc-b", Some(true), "steam_collection_readonly")]);
+        assert!(rows.iter().all(|r| r.local_collection_intent.is_none()));
+        let rm = build_gear_menu_rows(&model, GearMenuView::RemoveFromCollection);
+        assert!(rm.iter().all(|r| r.steam_key.is_none() && r.local_collection_intent.is_none()));
     }
 
     #[test]

@@ -6,6 +6,145 @@ use std::path::{Component, Path, PathBuf};
 
 const MAX_RECEIPTS: usize = 16;
 
+/// At most one ended launch is retained, never historical screenshot paths.
+/// Long enough for a local PNG worker; fail closed for a stale/hung worker.
+const POST_GAME_SHOT_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+type ShotLaunch = (AppId, u32, std::time::Instant);
+
+#[derive(Default)]
+pub(super) struct PostGameShots {
+    saved: Option<ShotLaunch>,
+    /// Keep matching successful receipts for this ended launch; only the gallery request is consumed.
+    ended: Option<(ShotLaunch, std::time::Instant)>,
+    gallery_pending: bool,
+}
+
+impl PostGameShots {
+    pub(super) fn record(&mut self, game: AppId, account: u32, launch: std::time::Instant) {
+        if game != 0 && account != 0 { self.saved = Some((game, account, launch)); }
+    }
+
+    pub(super) fn forget_ended(&mut self) { self.ended = None; self.gallery_pending = false; }
+
+    /// Returns an immediate, one-shot gallery request, or arms only a real
+    /// in-flight worker tagged with this launch at the instant it stopped.
+    pub(super) fn stopped(&mut self, game: AppId, account: u32, launch: Option<std::time::Instant>,
+                          pending: bool, permitted: bool, now: std::time::Instant) -> bool {
+        let Some(start) = launch else { return false; }; // includes repeated stop after retirement
+        let key = (game, account, start);
+        let saved = self.saved.take() == Some(key);
+        let eligible = permitted && game != 0 && account != 0;
+        self.ended = (game != 0 && account != 0 && pending).then_some((key, now));
+        self.gallery_pending = eligible && pending && !saved;
+        eligible && saved
+    }
+
+    /// Identity admission for the bounded receipt log; unrelated workers cannot consume the gallery.
+    pub(super) fn accepts_ended(&mut self, game: AppId, owner: u32, launch: Option<std::time::Instant>,
+                                current_account: u32, idle: bool, now: std::time::Instant) -> bool {
+        let Some((key, ended)) = self.ended else { return false; };
+        if !idle || current_account != key.1 ||
+            !now.checked_duration_since(ended).is_some_and(|age| age <= POST_GAME_SHOT_GRACE) {
+            self.forget_ended();
+            return false;
+        }
+        Some(key) == launch.map(|start| (game, owner, start))
+    }
+
+    pub(super) fn late_saved(&mut self, game: AppId, owner: u32, launch: Option<std::time::Instant>,
+                             current_account: u32, idle: bool, now: std::time::Instant) -> bool {
+        self.accepts_ended(game, owner, launch, current_account, idle, now)
+            && std::mem::take(&mut self.gallery_pending)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w181_post_game_manager_requires_matching_account_game_launch_and_is_one_shot() {
+    let t = std::time::Instant::now();
+    for (g, a, l) in [(8, 1, Some(t)), (7, 2, Some(t)), (7, 1, None),
+                      (7, 1, Some(t + std::time::Duration::from_secs(1)))] {
+        let mut shots = PostGameShots::default();
+        shots.record(7, 1, t);
+        assert!(!shots.stopped(g, a, l, false, true, t));
+    }
+    let mut shots = PostGameShots::default();
+    shots.record(7, 1, t);
+    assert!(shots.stopped(7, 1, Some(t), false, true, t));
+    assert!(!shots.stopped(7, 1, Some(t), false, true, t));
+}
+
+#[cfg(test)]
+mod w185_post_game_screenshot_timing {
+    use super::{PostGameShots, POST_GAME_SHOT_GRACE};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn w186_receipt_admission_outlives_gallery_and_respects_ownership() {
+        let t = Instant::now();
+        for permitted in [false, true] {
+            let mut shots = PostGameShots::default();
+            assert!(!shots.stopped(7, 10, Some(t), true, permitted, t));
+            assert!(!shots.accepts_ended(8, 10, Some(t), 10, true, t));
+            assert!(shots.accepts_ended(7, 10, Some(t), 10, true, t));
+            assert_eq!(shots.late_saved(7, 10, Some(t), 10, true, t), permitted);
+            assert!(shots.accepts_ended(7, 10, Some(t), 10, true, t));
+            assert!(!shots.late_saved(7, 10, Some(t), 10, true, t));
+            assert!(!shots.accepts_ended(7, 10, Some(t), 11, true, t));
+            assert!(!shots.accepts_ended(7, 10, Some(t), 10, true, t));
+        }
+    }
+
+    #[test]
+    fn w185_save_then_stop_once_even_with_another_worker() {
+        let t = Instant::now();
+        let mut s = PostGameShots::default();
+        s.record(7, 10, t);
+        assert!(s.stopped(7, 10, Some(t), true, true, t));
+        assert!(!s.late_saved(7, 10, Some(t), 10, true, t));
+    }
+
+    #[test]
+    fn w185_stop_then_save_opens_once_and_ignores_unrelated_receipts() {
+        let t = Instant::now();
+        let mut s = PostGameShots::default();
+        assert!(!s.stopped(7, 10, Some(t), true, true, t));
+        assert!(!s.stopped(7, 10, None, false, true, t)); // duplicate stop, no rearm
+        assert!(!s.late_saved(8, 10, Some(t), 10, true, t));
+        assert!(!s.late_saved(7, 11, Some(t), 10, true, t));
+        assert!(!s.late_saved(7, 10, None, 10, true, t));
+        assert!(!s.late_saved(7, 10, Some(t + Duration::from_millis(1)), 10, true, t));
+        assert!(s.late_saved(7, 10, Some(t), 10, true, t + Duration::from_secs(1)));
+        assert!(!s.late_saved(7, 10, Some(t), 10, true, t + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn w185_account_change_relaunch_or_expiry_invalidates_wait() {
+        let t = Instant::now();
+        for (account, idle, elapsed) in [(11, true, Duration::ZERO), (10, false, Duration::ZERO),
+            (10, true, POST_GAME_SHOT_GRACE + Duration::from_millis(1))] {
+            let mut s = PostGameShots::default();
+            assert!(!s.stopped(7, 10, Some(t), true, true, t));
+            assert!(!s.late_saved(7, 10, Some(t), account, idle, t + elapsed));
+            assert!(!s.late_saved(7, 10, Some(t), 10, true, t + elapsed));
+        }
+        let mut s = PostGameShots::default();
+        s.stopped(7, 10, Some(t), true, true, t);
+        s.forget_ended(); // new GameLaunching even if it later cancels
+        assert!(!s.late_saved(7, 10, Some(t), 10, true, t));
+    }
+
+    #[test]
+    fn w185_no_pending_worker_or_disabled_option_never_arms() {
+        let t = Instant::now();
+        for (pending, permitted) in [(false, true), (true, false)] {
+            let mut s = PostGameShots::default();
+            assert!(!s.stopped(7, 10, Some(t), pending, permitted, t));
+            assert!(!s.late_saved(7, 10, Some(t), 10, true, t));
+        }
+    }
+}
+
 /// Capture receipts stay strictly local unless the user explicitly initiates an
 /// upload elsewhere. Capture never auto-uploads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

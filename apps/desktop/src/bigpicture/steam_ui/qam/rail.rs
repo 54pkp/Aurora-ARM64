@@ -175,24 +175,21 @@ pub(crate) fn compute_qam_rail_slots<T: Copy>(
         .collect()
 }
 
-/// Align the four shared upper stock tabs and Help to the native Odin rail
-/// when there is space. The separation before Help is only empty rail:
-/// there is no media item, hitbox, paint slot, or navigation target.
-/// Preserve the optional Decky dock exactly, and fall back to the compact
-/// geometry if any of the five real stock hitboxes would collide.
+/// Use the six measured Odin bands. A five-entry legacy slice reserves the
+/// Media band; the full route fills it without moving Help or the Decky dock.
 pub(crate) fn compute_native_qam_stock_slots<T: Copy>(
     rail_rect: Rect,
     tabs: &[T],
     scale: f32,
     dock_last: bool,
 ) -> Vec<QamRailSlot<T>> {
-    const STOCK_COUNT: usize = 5;
+    let stock_count = tabs.len().saturating_sub(usize::from(dock_last));
     // Same-device 1920x1080 o-67..o-72: approximately 121.5px per
     // selected band, with a 90px rail. The body/UI scale is unchanged.
     const NATIVE_SLOT_TO_RAIL_WIDTH: f32 = 121.5 / 90.0;
 
     let mut slots = compute_qam_rail_slots(rail_rect, tabs, scale, dock_last);
-    if slots.len() != STOCK_COUNT + usize::from(dock_last) {
+    if !(5..=6).contains(&stock_count) || slots.len() != tabs.len() {
         return slots;
     }
     let s = primitives::sanitize_scale(scale);
@@ -201,12 +198,12 @@ pub(crate) fn compute_native_qam_stock_slots<T: Copy>(
         .max(rail_rect.width() * NATIVE_SLOT_TO_RAIL_WIDTH);
     let top = rail_rect.center().y - 3.0 * slot_h;
     let stock_bottom = top + 6.0 * slot_h;
-    let limit = slots.get(STOCK_COUNT).map_or(rail_rect.bottom() - pad, |dock| dock.rect.top());
+    let limit = slots.get(stock_count).map_or(rail_rect.bottom() - pad, |dock| dock.rect.top());
     if top < rail_rect.top() + pad || stock_bottom > limit {
         return slots;
     }
-    for (i, slot) in slots[..STOCK_COUNT].iter_mut().enumerate() {
-        let band = if i == STOCK_COUNT - 1 { i + 1 } else { i };
+    for (i, slot) in slots[..stock_count].iter_mut().enumerate() {
+        let band = if stock_count == 5 && i == 4 { 5 } else { i };
         slot.rect = Rect::from_min_max(
             pos2(rail_rect.left(), top + band as f32 * slot_h),
             pos2(rail_rect.right(), top + (band + 1) as f32 * slot_h),

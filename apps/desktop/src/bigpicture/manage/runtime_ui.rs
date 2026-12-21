@@ -828,6 +828,7 @@ mod tests {
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
             resolution_override: None,
+            apply_resolution_to_internal: false,
         }
     }
 
