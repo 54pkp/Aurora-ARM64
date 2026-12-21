@@ -81,6 +81,16 @@ impl LaunchPopup {
     }
 }
 
+/// BP Play already issued the command. Do not launch twice or reset the focus/age
+/// of a pending card; desktop Library retains its old UI.
+pub(crate) fn on_library_launch_sent(
+    popup: &mut Option<LaunchPopup>, big_picture: bool, app_id: AppId, name: &str, now: f64,
+) {
+    if big_picture && !popup.as_ref().is_some_and(|p| p.app_id == app_id && matches!(p.stage, Stage::Launching)) {
+        *popup = Some(LaunchPopup::new(app_id, name.to_owned(), now));
+    }
+}
+
 /// Self-contained gamepad/keyboard focus state for LaunchPopup cards.
 /// Always defaults to the safe `Close` action so a stray confirm press
 /// never accidentally cancels an active launch.
@@ -424,7 +434,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
 
 // ARM Big Picture owns one fullscreen surface. Progress must not become
 // a second Wayland toplevel or a modal that takes the game's pad input.
-pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context) {
+pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option<(i8, bool, bool)>) {
     let Some(p) = &app.launch_popup else { return };
     if matches!(p.stage, Stage::Failed { .. }) {
         return; // show_failure owns dismissal.
@@ -460,11 +470,21 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context) {
         let preparing = matches!(p.stage, Stage::Launching);
         let can_cancel = preparing && preparation == Preparation::Local;
         let armed = p.focus.sync(can_cancel, frame);
-        let (moved, key_action) = if focused {
+        let (mut moved, mut key_action) = if focused && pad.is_some() {
             p.focus.handle_keys(ctx, can_cancel, armed)
         } else {
             (false, None)
         };
+        if let Some((dir, accept, close)) = pad {
+            if dir != 0 {
+                moved |= p.focus.move_dir(isize::from(dir), can_cancel);
+            }
+            if close {
+                key_action = Some(ProgressAction::Close);
+            } else if armed && accept && dir == 0 {
+                key_action = Some(p.focus.current);
+            }
+        }
         let click_action = progress_card_scaled(
             ctx,
             &app.prefs.theme,
@@ -1018,7 +1038,7 @@ mod tests {
             let mut painted = false;
             for _ in 0..2 {
                 let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-                let out = ctx.run_ui(raw, |_| {
+                let mut out = ctx.run_ui(raw, |_| {
                     assert_eq!(
                         progress_card_scaled(
                             &ctx,
@@ -1038,6 +1058,8 @@ mod tests {
                 assert_eq!(out.viewport_output.len(), 1);
                 assert!(out.viewport_output.contains_key(&egui::ViewportId::ROOT));
                 assert!(ctx.memory(|m| m.focused()).is_none());
+                // This CPU-only fixture inspects shapes; it has no texture backend.
+                out.textures_delta.clear();
                 painted |= out.shapes.iter().any(|s| {
                     matches!(&s.shape, egui::Shape::Circle(c) if c.radius > 28.0 && c.stroke.color == Color32::WHITE)
                 });

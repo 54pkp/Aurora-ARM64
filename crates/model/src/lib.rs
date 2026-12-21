@@ -150,6 +150,17 @@ pub struct OwnedApp {
     /// Publisher artwork placement. Older caches retain the bottom-left fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logo_anchor: Option<LibraryLogoAnchor>,
+    /// Optional PICS metadata, plus account-specific package acquisition time.
+    #[serde(default)]
+    pub library_sort: LibrarySortMetadata,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct LibrarySortMetadata {
+    pub release: Option<u64>,
+    pub review_percent: Option<u8>,
+    pub metacritic: Option<u8>,
+    pub acquired: Option<u32>,
 }
 
 /// A game's Steam Cloud setup, from its app info (`ufs`).
@@ -3225,11 +3236,43 @@ pub mod art {
     static PATHS: std::sync::RwLock<Option<std::collections::HashMap<(AppId, String), String>>> = std::sync::RwLock::new(None);
     const ASSETS: &str = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps";
 
-    /// Remember an art path from an app's info, like "<hash>/header.jpg".
+    /// Canonical filename used by the existing renderer for localized art.
+    pub fn slot(file: &str) -> &str {
+        let Some((stem, ext)) = file.rsplit_once('.') else { return file };
+        for (base, suffix, key) in [
+            ("library_600x900", "jpg", "library_600x900.jpg"), ("library_capsule", "jpg", "library_600x900.jpg"),
+            ("library_header", "jpg", "header.jpg"), ("header", "jpg", "header.jpg"),
+            ("library_hero", "jpg", "library_hero.jpg"), ("logo", "png", "logo.png"),
+        ] {
+            if ext == suffix && (stem == base || stem.strip_prefix(base).and_then(|s| s.strip_prefix('_'))
+                .is_some_and(|lang| !lang.is_empty() && lang.bytes().all(|b| b.is_ascii_alphabetic()))) { return key; }
+        }
+        file
+    }
+
+    fn entry(id: AppId, path: &str) -> Option<((AppId, String), String)> {
+        let file = path.rsplit('/').next()?;
+        if file.is_empty() || (!path.contains('/') && slot(file) == file) { return None; }
+        Some(((id, slot(file).to_owned()), path.to_owned()))
+    }
+
     pub fn remember(id: AppId, path: &str) {
-        let Some((_, file)) = path.rsplit_once('/') else { return };
+        if let Some((key, value)) = entry(id, path) && let Ok(mut map) = PATHS.write() {
+            map.get_or_insert_with(Default::default).insert(key, value);
+        }
+    }
+
+    /// Replace the renderer slots for each refreshed app; do not retain an
+    /// old language's URL when the new metadata lacks the corresponding art.
+    pub fn replace_catalog<'a>(apps: impl Iterator<Item = (AppId, &'a [String])>) {
         if let Ok(mut map) = PATHS.write() {
-            map.get_or_insert_with(Default::default).insert((id, file.to_string()), path.to_string());
+            let map = map.get_or_insert_with(Default::default);
+            for (id, paths) in apps {
+                for key in ["header.jpg", "library_600x900.jpg", "library_hero.jpg", "logo.png"] {
+                    map.remove(&(id, key.to_owned()));
+                }
+                map.extend(paths.iter().filter_map(|p| entry(id, p)));
+            }
         }
     }
 

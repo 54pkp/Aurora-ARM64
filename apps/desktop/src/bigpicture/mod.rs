@@ -211,8 +211,8 @@ impl Page {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum LibrarySort {
-    #[default]
     Title,
+    #[default]
     Recent,
     Playtime,
     Size,
@@ -1209,6 +1209,27 @@ impl BigPicture {
         self.osk.discard_presses();
         self.osk.set_confirm_down(false);
         focused && close
+    }
+
+    // Consume preparation-card controls in this frame, never inject A into the
+    // following page/game when preparation ends between two rendered frames.
+    pub(crate) fn take_launch_progress_pad(&mut self) -> (i8, bool, bool) {
+        let (mut direction, mut accept, mut close) = (0, false, false);
+        for press in self.queued.drain(..) {
+            match press {
+                Press::Move(Dir::Right | Dir::Down) => direction = 1,
+                Press::Move(Dir::Left | Dir::Up) => direction = -1,
+                Press::A => accept = true,
+                Press::B => close = true,
+                _ => {}
+            }
+        }
+        self.modal_keys.clear();
+        self.pointer_hint = None;
+        self.handoff_tap = None;
+        self.osk.discard_presses();
+        self.osk.set_confirm_down(false);
+        (direction, accept, close)
     }
 
     pub fn feed_input(&mut self, raw: &mut egui::RawInput) {
@@ -3796,7 +3817,7 @@ impl BigPicture {
             if width > 0.0 { rx -= width + 12.0 * s; }
         }
         // Notifications bell (always shown & controller-focusable; opens Quick Access on Notifications).
-        let unread = f.app.state.notifications.as_ref().map_or(0usize, |d| d.unread as usize) + f.app.state.total_unread();
+        let unread = f.app.state.notification_badge();
         let bell_r = Rect::from_center_size(pos2(rx - 22.0 * s, bar.center().y), vec2(44.0 * s, 44.0 * s));
         let bell_hit = self.focus.item(ui, top_bell_id(), bell_r, screen, Place::Bar);
         let bell_idle = if unread > 0 { t.accent.gamma_multiply(0.24) } else { Color32::from_white_alpha(14) };
@@ -4582,6 +4603,18 @@ mod guide_tests {
         assert!(bp.sync_input_tuning(false, 2, 1));
         assert!(!bp.sync_input_tuning(false, 2, 1));
         assert_eq!(bp.last_tuned, Some((false, 2, 1)));
+    }
+
+    #[test]
+    fn w177_launch_card_consumes_pad_without_replaying_confirm_on_detail() {
+        let mut bp = BigPicture::default();
+        bp.queued.extend([Press::Move(Dir::Right), Press::A]);
+        bp.modal_keys.push((egui::Key::Enter, egui::Modifiers::NONE));
+        assert_eq!(bp.take_launch_progress_pad(), (1, true, false));
+        assert!(bp.modal_keys.is_empty());
+        assert_eq!(bp.take_launch_progress_pad(), (0, false, false));
+        bp.queued.push(Press::B);
+        assert_eq!(bp.take_launch_progress_pad(), (0, false, true));
     }
 
     #[test]

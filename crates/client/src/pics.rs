@@ -18,11 +18,11 @@ type Result<T> = std::result::Result<T, Error>;
 /// App types shown in the library.
 const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music", "video", "dlc"];
 
-/// Bump when [`parse_app`] reads something new, so saved libraries are
+/// Bump when [`parse_localized_app`] reads something new, so saved libraries are
 /// fetched again in full instead of missing the new field.
 // Preserve the Linux/Windows split when migrating the old negative cache.
 const PREVIOUS_PARSE_VERSION: u32 = if cfg!(target_os = "linux") { 5 } else { 4 };
-const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 2;
+const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 6;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -33,6 +33,8 @@ const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 #[serde(default)]
 struct Cache {
     parse_version: u32,
+    /// Menu language used for names and artwork, not depot language.
+    language: String,
     app_version: String,
     /// Unix seconds of the last full refresh.
     full_at: u64,
@@ -43,6 +45,13 @@ struct Cache {
     apps: Vec<OwnedApp>,
     /// Other app ids already looked at (not shown in the library).
     others: BTreeSet<AppId>,
+}
+
+impl Cache {
+    fn matches_language(&self, language: &str) -> bool {
+        // Empty on pre-localization caches. Do not reuse untranslated names.
+        !self.language.is_empty() && self.language == language
+    }
 }
 
 // Transport gaps are properties of this refresh, never ownership grants.
@@ -83,7 +92,10 @@ impl Gaps {
 // empty package. Replay only that uncertain subset once. Keep the
 // platform-specific entries and the PICS change number for incrementals.
 fn compatible_cache(mut cache: Cache) -> Option<Cache> {
-    if cache.parse_version == PREVIOUS_PARSE_VERSION {
+    if [PREVIOUS_PARSE_VERSION, PREVIOUS_PARSE_VERSION + 2, PREVIOUS_PARSE_VERSION + 4].contains(&cache.parse_version) {
+        // Reuse known packages, but all previously resolved visible apps lack the
+        // newly parsed sort fields. Re-read their metadata once for this account.
+        cache.apps.clear();
         cache.others.clear();
         cache.packages.retain(|_, ids| !ids.is_empty());
         cache.parse_version = PARSE_VERSION;
@@ -101,28 +113,34 @@ fn unix_now() -> u64 {
 
 /// The library for these licenses. With a saved library, only the packages
 /// and apps that changed since are fetched (falls back to everything).
-pub(super) async fn resolve(conn: &Connection, licenses: &[(u32, u64)], steam_id: model::SteamId) -> Result<Catalog> {
+pub(super) async fn resolve(conn: &Connection, licenses: &[(u32, u64)], created: &[(u32, u32)], steam_id: model::SteamId) -> Result<Catalog> {
     let started = std::time::Instant::now();
     let path = cache_path(steam_id);
+    let language = i18n::language().steam_name();
     let saved: Option<Cache> = crate::offline::read(&path)
-        .filter(|c: &Cache| c.app_version == env!("CARGO_PKG_VERSION") && c.change_number != 0)
+        .filter(|c: &Cache| c.app_version == env!("CARGO_PKG_VERSION") && c.change_number != 0 && c.matches_language(language))
         .filter(|c| unix_now().saturating_sub(c.full_at) < FULL_EVERY)
         .and_then(compatible_cache);
     let changes = changes_since(conn, saved.as_ref().map_or(0, |c| c.change_number)).await;
     let current = changes.as_ref().map(|c| c.current_change_number()).unwrap_or(0);
     let (cache, how) = match (saved, changes) {
         (Some(c), Ok(ch)) if !(ch.force_full_update() || ch.force_full_app_update() || ch.force_full_package_update()) => {
-            let (c, fetched) = update(conn, licenses, c, &ch).await?;
+            let (c, fetched) = update(conn, licenses, c, &ch, language).await?;
             (c, format!("{fetched} changed (change {})", ch.current_change_number()))
         }
-        _ => (full(conn, licenses).await?, "full refresh".to_string()),
+        _ => (full(conn, licenses, language).await?, "full refresh".to_string()),
     };
     let mut cache = cache;
     cache.change_number = current;
     cache.parse_version = PARSE_VERSION;
+    cache.language = language.into();
     cache.app_version = env!("CARGO_PKG_VERSION").to_string();
     let gaps = Gaps::from_cache(&cache, licenses);
     let mut apps = cache.apps.clone();
+    let added = first_acquisition(&cache.packages, created);
+    for app in &mut apps {
+        app.library_sort.acquired = added.get(&app.app_id).copied();
+    }
     if current != 0 {
         tokio::task::spawn_blocking(move || crate::offline::write(&path, &cache));
     }
@@ -137,17 +155,17 @@ async fn changes_since(conn: &Connection, since: u32) -> Result<CMsgClientPicsCh
 }
 
 /// Everything, from scratch.
-async fn full(conn: &Connection, licenses: &[(u32, u64)]) -> Result<Cache> {
+async fn full(conn: &Connection, licenses: &[(u32, u64)], language: &str) -> Result<Cache> {
     let packages = package_apps(conn, licenses).await?;
     let ids: BTreeSet<AppId> = packages.values().flatten().copied().collect();
     tracing::info!("{} licenses -> {} app ids", licenses.len(), ids.len());
     let mut cache = Cache { packages, full_at: unix_now(), ..Default::default() };
-    fetch_apps(conn, &mut cache, ids.into_iter().collect()).await?;
+    fetch_apps(conn, &mut cache, ids.into_iter().collect(), language).await?;
     Ok(cache)
 }
 
 /// Only what changed: new or changed packages, then new or changed apps.
-async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch: &CMsgClientPicsChangesSinceResponse) -> Result<(Cache, usize)> {
+async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch: &CMsgClientPicsChangesSinceResponse, language: &str) -> Result<(Cache, usize)> {
     let changed_packages: HashSet<u32> = ch.package_changes.iter().map(|p| p.packageid()).collect();
     let stale = stale_packages(&mut cache, licenses, &changed_packages);
     if !stale.is_empty() {
@@ -158,7 +176,7 @@ async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch
     let fetch = apps_to_fetch(&mut cache, &changed_apps);
     let n = fetch.len();
     if n > 0 {
-        fetch_apps(conn, &mut cache, fetch).await?;
+        fetch_apps(conn, &mut cache, fetch, language).await?;
     }
     Ok((cache, n))
 }
@@ -207,9 +225,9 @@ fn record_packages(cache: &mut Cache, stale: &[(u32, u64)], fresh: BTreeMap<u32,
     }
 }
 
-async fn fetch_apps(conn: &Connection, cache: &mut Cache, ids: Vec<AppId>) -> Result<()> {
+async fn fetch_apps(conn: &Connection, cache: &mut Cache, ids: Vec<AppId>, language: &str) -> Result<()> {
     let tokens = app_tokens(conn, &ids).await?;
-    let (apps, unknown) = app_info_status(conn, &ids, &tokens).await?;
+    let (apps, unknown) = app_info_status(conn, &ids, &tokens, language).await?;
     record_apps(cache, apps, unknown);
     Ok(())
 }
@@ -281,13 +299,14 @@ async fn app_info(
     ids: &[AppId],
     tokens: &HashMap<AppId, u64>,
 ) -> Result<Vec<OwnedApp>> {
-    app_info_status(conn, ids, tokens).await.map(|(apps, _)| apps)
+    app_info_status(conn, ids, tokens, i18n::language().steam_name()).await.map(|(apps, _)| apps)
 }
 
 async fn app_info_status(
     conn: &Connection,
     ids: &[AppId],
     tokens: &HashMap<AppId, u64>,
+    language: &str,
 ) -> Result<(Vec<OwnedApp>, BTreeSet<AppId>)> {
     use futures_util::stream::{self, StreamExt, TryStreamExt};
     let http = crate::http();
@@ -324,7 +343,7 @@ async fn app_info_status(
             let id = app.appid();
             match app.buffer.as_deref().filter(|b| !b.is_empty()) {
                 Some(buf) => {
-                    if let Some(a) = parse_app(id, String::from_utf8_lossy(buf).trim_end_matches('\0')) {
+                    if let Some(a) = parse_localized_app(id, String::from_utf8_lossy(buf).trim_end_matches('\0'), language) {
                         out.push(a);
                     }
                 }
@@ -340,7 +359,7 @@ async fn app_info_status(
     // Those downloads run 16 at a time instead of one by one.
     let fetched: Vec<Option<OwnedApp>> = stream::iter(remote.into_iter().map(|(id, h, sha)| {
         let http = http.clone();
-        async move { fetch_http(&http, &h, id, &sha).await.and_then(|t| parse_app(id, t.trim_end_matches('\0'))) }
+        async move { fetch_http(&http, &h, id, &sha).await.and_then(|t| parse_localized_app(id, t.trim_end_matches('\0'), language)) }
     }))
     .buffer_unordered(16)
     .collect()
@@ -474,7 +493,23 @@ async fn fetch_http(http: &reqwest::Client, host: &str, id: AppId, sha: &[u8]) -
     decode_and_verify_pics(&bytes, sha)
 }
 
+fn first_acquisition(packages: &BTreeMap<u32, Vec<AppId>>, created: &[(u32, u32)]) -> HashMap<AppId, u32> {
+    let mut dates = HashMap::<AppId, u32>::new();
+    for &(package, stamp) in created {
+        if stamp == 0 { continue; }
+        for &id in packages.get(&package).into_iter().flatten() {
+            dates.entry(id).and_modify(|d| *d = (*d).min(stamp)).or_insert(stamp);
+        }
+    }
+    dates
+}
+
+#[cfg(test)]
 fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
+    parse_localized_app(id, text, "english")
+}
+
+fn parse_localized_app(id: AppId, text: &str, language: &str) -> Option<OwnedApp> {
     let kv = vdf::parse(text).ok()?;
     let info = kv.obj("appinfo")?;
     let common = info.obj("common")?;
@@ -506,7 +541,10 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
         .unwrap_or_default();
     Some(OwnedApp {
         app_id: id,
-        name: common.str("name").unwrap_or("Unknown").to_string(),
+        name: common.obj("name_localized").and_then(|n| n.str(language))
+            .filter(|n| !n.trim().is_empty()).or_else(|| common.str("name").filter(|n| !n.trim().is_empty()))
+            .or_else(|| common.obj("name_localized").and_then(|n| n.str("english")).filter(|n| !n.trim().is_empty()))
+            .unwrap_or("Unknown").to_owned(),
         kind: common.str("type").unwrap_or_default().to_lowercase(),
         launch,
         icon: common.str("icon").or(common.str("clienticon")).filter(|s| !s.is_empty()).map(String::from),
@@ -518,8 +556,14 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
         branches: parse_branches(info),
         cloud: parse_cloud(info),
         store_assets: common.obj("header_image").is_some() || common.str("store_asset_mtime").is_some() || common.obj("library_assets").is_some(),
-        art: art_paths(common),
+        art: art_paths(common, language),
         logo_anchor: parse_library_logo_anchor(common),
+        library_sort: model::LibrarySortMetadata {
+            release: common.u64("steam_release_date").filter(|t| *t != 0),
+            review_percent: common.u64("review_percentage").filter(|v| *v <= 100).map(|v| v as u8),
+            metacritic: common.u64("metacritic_score").filter(|v| (1..=100).contains(v)).map(|v| v as u8),
+            acquired: None,
+        },
         categories: common.obj("category").map(|c| c.iter().filter_map(|(k, _)| k.strip_prefix("category_")?.parse().ok()).collect()).unwrap_or_default(),
         genres: common.obj("genres").map(|g| g.iter().filter_map(|(_, v)| v.as_str()?.parse().ok()).collect()).unwrap_or_default(),
         deck: common.obj("steam_deck_compatibility").and_then(|d| d.u64("category")).unwrap_or(0) as u8,
@@ -545,28 +589,33 @@ fn parse_library_logo_anchor(common: &vdf::Obj) -> Option<model::LibraryLogoAnch
     })
 }
 
-/// Art in Steam's newer layout ("<hash>/header.jpg"): the header, and the
-/// library capsule, hero and logo from `library_assets_full`. English first.
-fn art_paths(common: &vdf::Obj) -> Vec<String> {
-    fn walk(o: &vdf::Obj, english: bool, out: &mut Vec<(bool, String)>) {
+/// Prefer the requested locale per artwork slot, then English.
+fn art_paths(common: &vdf::Obj, language: &str) -> Vec<String> {
+    fn walk(o: &vdf::Obj, rank: u8, language: &str, out: &mut Vec<(u8, String)>) {
         for (k, v) in o.iter() {
+            let rank = if k.eq_ignore_ascii_case(language) { 0 } else if k.eq_ignore_ascii_case("english") { 1 } else { rank };
             match v {
-                vdf::Value::Str(s) if s.contains('/') => out.push((english || k == "english", s.clone())),
-                vdf::Value::Obj(inner) => walk(inner, english || k == "english", out),
+                vdf::Value::Str(s) if (s.contains('/') || model::art::slot(s) != s
+                    || matches!(s.as_str(), "header.jpg" | "logo.png" | "library_hero.jpg" | "library_600x900.jpg"))
+                    && s.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))) => {
+                    out.push((rank, s.clone()));
+                }
+                vdf::Value::Obj(inner) => walk(inner, rank, language, out),
                 _ => {}
             }
         }
     }
     let mut found = Vec::new();
     for key in ["header_image", "library_assets_full"] {
-        if let Some(o) = common.obj(key) {
-            walk(o, false, &mut found);
-        }
+        if let Some(o) = common.obj(key) { walk(o, 2, language, &mut found); }
     }
-    // English versions win when a file has several languages.
-    found.sort_by_key(|(english, _)| !*english);
-    let mut seen = std::collections::HashSet::new();
-    found.into_iter().filter(|(_, p)| seen.insert(p.rsplit('/').next().unwrap_or("").to_string())).map(|(_, p)| p).collect()
+    found.sort_by_key(|(rank, _)| *rank);
+    let mut seen = HashSet::new();
+    found.into_iter().map(|(_, p)| p)
+        .filter(|p| seen.insert(model::art::slot(p.rsplit('/').next().unwrap_or(p)).to_owned()))
+        // An unprefixed canonical name selects the classic CDN URL (no override).
+        .filter(|p| p.contains('/') || model::art::slot(p) != p.as_str())
+        .collect()
 }
 
 /// The `ufs` section: Steam Cloud quota, Auto-Cloud save folders, and
@@ -862,6 +911,59 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
     }
 
+    const W177_PICS: &str = r#""appinfo" { "common" {
+        "name" "Might & Mushroom" "type" "Game"
+        "name_localized" { "schinese" "红伞伞之战-肉鸽自走棋-" "french" "   " }
+        "header_image" { "english" "aa/header.jpg" "schinese" "bb/header.jpg" }
+        "library_assets_full" {
+            "library_logo" { "image" { "english" "aa/logo.png" "schinese" "bb/logo_schinese.png" } }
+            "library_hero" { "image" { "english" "aa/library_hero.jpg" "schinese" "library_hero_schinese.jpg" } }
+            "library_capsule" { "image" { "english" "aa/library_600x900.jpg" "schinese" "bb/library_capsule_schinese.jpg" } }
+        }
+    } }"#;
+
+    #[test]
+    fn w177_localized_catalog_reaches_renderer_art_urls() {
+        let lang = i18n::Lang::from_code("zh-CN").unwrap().steam_name();
+        assert_eq!(lang, "schinese");
+        let id = 4231860;
+        let app = super::parse_localized_app(id, W177_PICS, lang).unwrap();
+        assert_eq!(app.name, "红伞伞之战-肉鸽自走棋-");
+        assert_eq!(app.art.len(), 4);
+        let mut state = crate::State::default();
+        state.apply(&crate::Event::Apps(vec![app]));
+        assert_eq!(state.apps.as_ref().unwrap()[&id].name, "红伞伞之战-肉鸽自走棋-");
+        assert!(model::art::header(id).ends_with("/bb/header.jpg"));
+        assert!(model::art::logo(id).ends_with("/bb/logo_schinese.png"));
+        assert!(model::art::hero(id).ends_with("/4231860/library_hero_schinese.jpg"));
+        assert!(model::art::capsule(id).ends_with("/bb/library_capsule_schinese.jpg"));
+    }
+
+    #[test]
+    fn w177_locale_cache_rejects_previous_language_and_unversioned_data() {
+        let old: super::Cache = serde_json::from_str("{}").unwrap();
+        assert!(!old.matches_language("schinese"));
+        let zh = super::Cache { language: "schinese".into(), ..Default::default() };
+        assert!(!zh.matches_language("english"));
+        assert!(zh.matches_language("schinese"));
+    }
+
+    #[test]
+    fn w177_classic_english_asset_beats_unrelated_translation() {
+        let app = super::parse_localized_app(8, &W177_PICS.replace("aa/logo.png", "logo.png"), "japanese").unwrap();
+        assert!(!app.art.iter().any(|p| p.contains("logo")));
+    }
+
+    #[test]
+    fn w177_untranslated_catalog_falls_back_to_english_per_slot() {
+        for lang in ["english", "french", "japanese"] {
+            let app = super::parse_localized_app(7, W177_PICS, lang).unwrap();
+            assert_eq!(app.name, "Might & Mushroom");
+            assert_eq!(app.art.len(), 4);
+            assert!(app.art.iter().all(|p| p.starts_with("aa/")));
+        }
+    }
+
     #[test]
     fn finds_new_style_art() {
         // Like Rust's Warhammer Pack: art only under hashed folders.
@@ -987,7 +1089,7 @@ mod cache_tests {
     fn migrate_only_old_negative_cache_entries_on_this_platform() {
         let mut c = compatible_cache(Cache {
             parse_version: PREVIOUS_PARSE_VERSION,
-            app_version: "fixture".into(), full_at: 42, change_number: 100,
+            app_version: "fixture".into(), language: "english".into(), full_at: 42, change_number: 100,
             packages: BTreeMap::from([(1, vec![10, 11]), (2, vec![])]),
             apps: vec![app(10)], others: BTreeSet::from([11]),
         }).unwrap();
@@ -995,13 +1097,21 @@ mod cache_tests {
         assert_eq!((c.change_number, c.full_at), (100, 42));
         assert_eq!(c.app_version, "fixture");
         assert_eq!(stale_packages(&mut c, &[(1, 0), (2, 0)], &HashSet::new()), vec![(2, 0)]);
-        assert_eq!(apps_to_fetch(&mut c, &HashSet::new()), vec![11]);
-        assert_eq!(c.apps[0].app_id, 10);
+        assert_eq!(apps_to_fetch(&mut c, &HashSet::new()), vec![10,11]);
+        assert!(c.apps.is_empty());
         c.others.insert(11);
         c.packages.insert(2, vec![]);
         let second = compatible_cache(c).unwrap();
         assert!(second.others.contains(&11));
         assert!(second.packages.contains_key(&2));
+        // Base and single-lane caches must refetch app metadata after the schema merge.
+        for version in [PREVIOUS_PARSE_VERSION + 2, PREVIOUS_PARSE_VERSION + 4] {
+            let migrated = compatible_cache(Cache { parse_version: version, apps: vec![app(10)],
+                packages: BTreeMap::from([(1, vec![10])]), change_number: 100, ..Default::default() }).unwrap();
+            assert!(migrated.apps.is_empty());
+            assert_eq!(migrated.packages.get(&1), Some(&vec![10]));
+            assert_eq!(migrated.change_number, 100);
+        }
         // Old Linux-only rules and Windows-only rules must never be mixed.
         for version in [0, PREVIOUS_PARSE_VERSION - 1, PREVIOUS_PARSE_VERSION + 1, PARSE_VERSION + 1] {
             assert!(compatible_cache(Cache { parse_version: version, ..Default::default() }).is_none());
@@ -1144,5 +1254,17 @@ mod cache_tests {
             assert!(fetch_http(&client, "evil.com/escape", 440, &pics_sha).await.is_none());
             assert!(fetch_http(&client, "127.0.0.1:1", 440, &[]).await.is_none());
         });
+    }
+}
+
+#[cfg(test)]
+mod w177_library_tests {
+    use super::*;
+    #[test]
+    fn w177_pic_keys_and_account_acquisition() {
+        let app = parse_app(11, r#""appinfo" { "common" { "type" "game" "steam_release_date" "123" "review_percentage" "87" "metacritic_score" "79" } }"#).unwrap();
+        assert_eq!((app.library_sort.release, app.library_sort.review_percent, app.library_sort.metacritic), (Some(123), Some(87), Some(79)));
+        let packages = BTreeMap::from([(1, vec![11,12]), (2, vec![11]), (3, vec![13])]);
+        assert_eq!(first_acquisition(&packages, &[(1, 120),(2, 100),(3, 0),(4,90)]), HashMap::from([(11,100),(12,120)]));
     }
 }

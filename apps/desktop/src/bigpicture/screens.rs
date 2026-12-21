@@ -670,9 +670,15 @@ fn is_high_contrast(f: &Frame) -> bool {
         .fps_high_contrast
 }
 
-/// Steam Deck Verified (`3`) qualifies for the "Great on Deck" tab.
+/// In this view both Playable and Verified qualify; preserve the distinct badge.
 fn is_great_on_deck_rating(deck: u8) -> bool {
-    deck >= 3
+    matches!(deck, 2 | 3)
+}
+
+/// PICS supplies lowercase kinds. Keep local-only installations with unknown type
+/// accessible offline, but never count known tools, videos or applications as games.
+fn game_kind(kind: Option<&str>) -> bool {
+    matches!(kind, None | Some("" | "game" | "demo"))
 }
 
 fn steam_genre_name(id: u32) -> Option<&'static str> {
@@ -2159,11 +2165,15 @@ fn sync_bp_sort_from_steam(bp: &mut BigPicture, mode: library_search::LibrarySor
         LibrarySortMode::Recent => bp.library_sort = super::LibrarySort::Recent,
         LibrarySortMode::Playtime => bp.library_sort = super::LibrarySort::Playtime,
         LibrarySortMode::Size => bp.library_sort = super::LibrarySort::Size,
-        LibrarySortMode::ReleaseDate | LibrarySortMode::ReviewScore => {}
+        LibrarySortMode::ReleaseDate | LibrarySortMode::ReviewScore | LibrarySortMode::Metacritic
+        | LibrarySortMode::FriendsPlaying | LibrarySortMode::AchievementCompletion | LibrarySortMode::AddedDate => {}
     }
 }
 
 struct LibrarySortRow {
+    meta: model::LibrarySortMetadata,
+    friends: Option<u32>,
+    achievements: Option<(u32,u32)>,
     item: super::steam_ui::library::LibraryCapsuleItem,
     playtime_mins: u32,
     size_bytes: u64,
@@ -2177,10 +2187,12 @@ impl LibrarySortRow {
             last_played: self.item.last_played_unix.unwrap_or(0),
             playtime_mins: self.playtime_mins,
             size_bytes: self.size_bytes,
-            // Library entries have no release timestamp or player review aggregate.
-            // Leave both unknown so cmp_entries uses its normal title tiebreak.
-            release_date: 0,
-            review_score: None,
+            release_date: self.meta.release.unwrap_or(0),
+            review_score: self.meta.review_percent,
+            metacritic: self.meta.metacritic,
+            acquired: self.meta.acquired,
+            friends: self.friends,
+            achievements: self.achievements,
         }
     }
 }
@@ -2287,25 +2299,53 @@ pub(crate) fn build_library_model(
     // Shortcuts & non-Steam count (run before borrowing `f.app.state` for `entries`).
     let active_tab = bp.steam_library_tab;
     let mut shortcuts = Vec::new();
-    let non_steam_count = if active_tab == LibraryTab::NonSteam {
-        let (rows, _) = super::shortcuts::matching_rows(bp, f);
-        let n = rows.len();
-        shortcuts = rows
-            .into_iter()
-            .enumerate()
-            .map(|(index, row)| LibraryShortcutItem {
-                index,
-                focus_id: row.key,
-                name: row.name,
-                has_custom_cover: row.custom_cover.is_some(),
-                cover_path: row.custom_cover,
-            })
-            .collect();
-        n
-    } else {
+    let owner_visible = !f.app.demo && super::identity::viewer(&f.app.state).is_some();
+    let imported = if owner_visible {
         with_library(f.app, f.actions, |lib, _| lib.shortcut_count()).unwrap_or_default()
+    } else { 0 };
+    // Own-account, visible VDF entries, metadata only. Do not poll the filesystem
+    // every frame; invalidate on account, root, imported count or a short TTL.
+    type Discovered = (model::SteamId, std::path::PathBuf, usize, std::time::Instant, Vec<(u32,String)>);
+    let cache_id = Id::unique("steam-library-discovered-shortcuts");
+    let root = f.app.local.steam_root.clone();
+    let discovered = if owner_visible {
+        let cached = ui.ctx().data(|d| d.get_temp::<Discovered>(cache_id))
+            .filter(|(who,path,n,when,_)| *who == owner && path == &root && *n == imported
+                && when.elapsed() < std::time::Duration::from_secs(10));
+        if let Some((_,_,_,_,rows)) = cached { rows } else {
+            let rows: Vec<_> = with_library(f.app, f.actions, |lib, ctx| {
+                lib.steam_shortcuts(ctx).into_iter().filter(|(sc,new)| *new && !sc.hidden && !sc.name.trim().is_empty())
+                    .map(|(sc,_)| (sc.app_id,sc.display_name())).collect()
+            }).unwrap_or_default();
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id,(owner,root,imported,std::time::Instant::now(),rows.clone())));
+            rows
+        }
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<Discovered>(cache_id));
+        Vec::new()
     };
+    let non_steam_count = imported + discovered.len();
+    if active_tab == LibraryTab::NonSteam {
+        let (rows, _) = super::shortcuts::matching_rows(bp, f);
+        shortcuts = rows.into_iter().enumerate().map(|(index,row)| LibraryShortcutItem {
+            index, needs_import: false, focus_id: row.key, name: row.name,
+            has_custom_cover: row.custom_cover.is_some(), cover_path: row.custom_cover,
+        }).collect();
+        let query = library_search::Query::new(&bp.library_query);
+        shortcuts.extend(discovered.into_iter().enumerate()
+            .filter(|(_,(_,name))| query.matches(name))
+            .map(|(index,(id,name))| LibraryShortcutItem {
+                index, needs_import: true, focus_id: Id::unique(("bp-lib-vdf",owner,id,index)),
+                name, has_custom_cover: false, cover_path: None,
+            }));
+    }
 
+    // Only use the music directory as an offline type hint. An unrelated
+    // leftover copy cannot reclassify an app whose current PICS type is known.
+    let mut local_music: std::collections::HashSet<_> = f.app.local.games.iter()
+        .filter(|g| local::is_soundtrack(g)).map(|g| g.app_id).collect();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    local_music.extend(f.app.local.installations.iter().filter(|g| local::is_soundtrack(g)).map(|g| g.app_id));
     let entries = crate::builtin::entries(&f.app.state, &f.app.local);
     let history: HashMap<_, _> = match f.app.state.player_games.get(&owner) {
         Some(Ok(list)) => list.iter().map(|g| (g.app_id, g)).collect(),
@@ -2329,6 +2369,17 @@ pub(crate) fn build_library_model(
     };
     let mut genre_counts: HashMap<String, usize> = HashMap::new();
 
+    // Aggregate current friend presence once per view, not once per library row.
+    let mut friends_by_app = HashMap::<AppId,u32>::new();
+    let online = f.app.state.phase == client::state::Phase::LoggedIn;
+    if online {
+        for (id, relation) in &f.app.state.friends {
+            if *relation == model::Relationship::Friend
+                && let Some(app) = f.app.state.personas.get(id).and_then(|p| p.game_app_id) {
+                *friends_by_app.entry(app).or_default() += 1;
+            }
+        }
+    }
     let mut raw_games = Vec::new();
     let drilled = bp.steam_library_collection.clone();
 
@@ -2336,7 +2387,9 @@ pub(crate) fn build_library_model(
         if hidden.contains(&e.app_id) {
             continue;
         }
-        let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, e.app_id);
+        let kind = e.owned.map(|o| o.kind.as_str()).filter(|k| !k.is_empty());
+        let soundtrack = kind.map_or_else(|| local_music.contains(&e.app_id), local::is_music_kind);
+        let game = !soundtrack && game_kind(kind);
         let valid = installed_map
             .and_then(|rows| rows.get(&e.app_id))
             .and_then(|&i| folder_rows(f.app).get(i));
@@ -2346,7 +2399,7 @@ pub(crate) fn build_library_model(
 
         if soundtrack {
             counts.soundtracks += 1;
-        } else {
+        } else if game {
             counts.all_games += 1;
             if game_installed {
                 counts.installed += 1;
@@ -2372,13 +2425,13 @@ pub(crate) fn build_library_model(
         // Determine tab membership.
         let in_tab = match active_tab {
             LibraryTab::GreatOnDeck => {
-                !soundtrack && e.owned.is_some_and(|o| is_great_on_deck_rating(o.deck))
+                game && e.owned.is_some_and(|o| is_great_on_deck_rating(o.deck))
             }
-            LibraryTab::AllGames => !soundtrack,
-            LibraryTab::Installed => !soundtrack && game_installed,
-            LibraryTab::Favorites => !soundtrack && favorites.contains(&e.app_id),
+            LibraryTab::AllGames => game,
+            LibraryTab::Installed => game && game_installed,
+            LibraryTab::Favorites => game && favorites.contains(&e.app_id),
             LibraryTab::RemotePlay => {
-                !soundtrack
+                game
                     && e.owned.is_some_and(|o| super::remote_play::has_remote_play(&o.categories))
             }
             LibraryTab::Collections => match &drilled {
@@ -2445,6 +2498,9 @@ pub(crate) fn build_library_model(
             Some(model::InstallState::UpdateRequired)
         );
         raw_games.push(LibrarySortRow {
+            meta: e.owned.map(|o| o.library_sort).unwrap_or_default(),
+            friends: online.then(|| friends_by_app.get(&e.app_id).copied().unwrap_or(0)),
+            achievements: f.app.state.achievements.get(&e.app_id).copied(),
             item: LibraryCapsuleItem {
                 app_id: e.app_id,
                 focus_id: Id::unique(("bp-lib", e.app_id)),
@@ -2465,8 +2521,7 @@ pub(crate) fn build_library_model(
         });
     }
 
-    // Legacy release/score preferences have no source data. Show the actual
-    // alphabetical ordering without rewriting the stored selection on read.
+    // Compare real account/PICS keys, with title/AppID ties for absent metadata.
     let sort_mode = super::steam_ui::library::effective_sort(steam_filter.sort_mode);
     raw_games.sort_by(|a, b| sort_mode.cmp_entries(&a.sort_key(), &b.sort_key()));
     if !query.is_empty() {
@@ -10618,6 +10673,7 @@ mod steam_skin_screens_tests {
         use library_search::LibrarySortMode::{ReleaseDate, ReviewScore};
 
         let row = |app_id, title: &str, deck| LibrarySortRow {
+            meta: Default::default(), friends: None, achievements: None,
             item: steam_library::LibraryCapsuleItem {
                 app_id,
                 title: title.to_owned(),
@@ -10820,6 +10876,13 @@ mod steam_skin_screens_tests {
     }
 
     #[test]
+    fn w177_known_game_kinds_and_fallback() {
+        assert!(game_kind(None) && game_kind(Some("demo")) && game_kind(Some("game")));
+        for k in ["music","application","tool","video","dlc"] { assert!(!game_kind(Some(k))); }
+        assert!(!is_great_on_deck_rating(4));
+    }
+
+    #[test]
     fn great_on_deck_and_steam_library_filter_matching() {
         use library_search::{LibraryFilterState, LibraryInstallScope};
 
@@ -10842,6 +10905,7 @@ mod steam_skin_screens_tests {
             deck,
             install_script: None,
             logo_anchor: None,
+            library_sort: Default::default(),
         };
 
         let verified = make_app(10, "Hades", 3, vec![28]);
@@ -10849,12 +10913,12 @@ mod steam_skin_screens_tests {
         let unsupported = make_app(30, "VR Only", 1, vec![]);
 
         assert!(is_great_on_deck_rating(3));
-        assert!(!is_great_on_deck_rating(2));
+        assert!(is_great_on_deck_rating(2));
         assert!(!is_great_on_deck_rating(0));
 
         let default_filter = LibraryFilterState::default();
         assert!(matches_steam_library_filter(&default_filter, true, Some(&verified), true, false));
-        assert!(!matches_steam_library_filter(&default_filter, true, Some(&playable), true, false));
+        assert!(matches_steam_library_filter(&default_filter, true, Some(&playable), true, false));
         assert!(!matches_steam_library_filter(&default_filter, true, Some(&unsupported), true, false));
 
         let multi = LibraryFilterState {

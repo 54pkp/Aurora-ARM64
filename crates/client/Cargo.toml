@@ -12,6 +12,7 @@ auth.workspace = true
 proto.workspace = true
 vdf.workspace = true
 model.workspace = true
+i18n.workspace = true
 tokio = { workspace = true, features = ["net", "io-util"] }
 prost.workspace = true
 image.workspace = true

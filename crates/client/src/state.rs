@@ -625,11 +625,7 @@ impl State {
             }
             Event::Licenses { count } => self.license_count = *count,
             Event::Apps(apps) => {
-                for a in apps.iter() {
-                    for path in &a.art {
-                        model::art::remember(a.app_id, path);
-                    }
-                }
+                model::art::replace_catalog(apps.iter().map(|a| (a.app_id, a.art.as_slice())));
                 self.apps = Some(apps.iter().map(|a| (a.app_id, a.clone())).collect());
             }
             Event::Friends(list) => self.friends = list.iter().copied().collect(),
@@ -1406,7 +1402,7 @@ impl State {
             .iter()
             .filter(|(id, relationship)| {
                 **relationship == Relationship::Friend
-                    && self.personas.get(*id).is_some_and(|p| p.state != PersonaState::Offline)
+                    && self.personas.get(*id).is_some_and(|p| !matches!(p.state, PersonaState::Offline | PersonaState::Invisible))
             })
             .count()
     }
@@ -1425,6 +1421,11 @@ impl State {
 
     pub fn pending_requests(&self) -> usize {
         self.friends.values().filter(|r| **r == Relationship::RequestRecipient).count()
+    }
+
+    /// The top-bar bell opens Notifications, not direct messages or group chats.
+    pub fn notification_badge(&self) -> usize {
+        self.notifications.as_ref().map_or(0, |n| n.unread as usize)
     }
 
     pub fn total_unread(&self) -> usize {
@@ -1474,6 +1475,15 @@ pub(crate) fn retire_presence<'a>(owner: SteamId, people: impl Iterator<Item = &
         p.state = model::PersonaState::Offline;
         p.broadcasting = false;
         hide_game(p);
+    }
+}
+
+/// Steam sends delta packets. A missing state is not a logoff.
+pub(crate) fn clear_explicit_hidden_game(p: &mut Persona, advertised: Option<u32>) {
+    if matches!(advertised.map(PersonaState::from_u32),
+        Some(PersonaState::Offline | PersonaState::Invisible)) {
+        hide_game(p);
+        p.broadcasting = false;
     }
 }
 
@@ -2423,6 +2433,37 @@ mod group_tests {
         s.apply(&Event::GameStopped { app_id: 730 });
         s.apply(&Event::Personas(vec![Persona { steam_id: 7, ..Default::default() }]));
         assert!(!s.me().unwrap().in_game());
+    }
+
+    #[test]
+    fn w177_explicit_logoff_clears_playing_card_without_erasing_partial_updates() {
+        let mut state = State::default();
+        state.apply(&Event::Friends(vec![(2, Relationship::Friend)]));
+        for (advertised, new_state, expected) in [
+            (None, PersonaState::Online, true),
+            (Some(1), PersonaState::Online, true),
+            (Some(0), PersonaState::Offline, false),
+            (Some(7), PersonaState::Invisible, false),
+        ] {
+            let mut p = Persona { steam_id: 2, state: new_state, game_app_id: Some(9),
+                game_name: Some("fixture".into()), broadcasting: true, ..Default::default() };
+            clear_explicit_hidden_game(&mut p, advertised);
+            state.apply(&Event::Personas(vec![p]));
+            assert_eq!(state.friend_list()[0].in_game(), expected);
+            assert_eq!(state.friends_playing(9).len(), usize::from(expected));
+            assert_eq!(state.online_friend_count(), usize::from(expected));
+        }
+    }
+
+    #[test]
+    fn w177_notifications_bell_does_not_count_chat_or_mark_anything_read() {
+        let mut state = State::default();
+        state.unread.insert(2, 7);
+        assert_eq!(state.notification_badge(), 0);
+        state.notifications = Some(model::Notifications { unread: 2, ..Default::default() });
+        assert_eq!(state.notification_badge(), 2);
+        assert_eq!(state.total_unread(), 7);
+        assert_eq!(state.notifications.as_ref().unwrap().unread, 2);
     }
 
     #[test]

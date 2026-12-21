@@ -2006,6 +2006,27 @@ mod tests {
     }
 
     #[test]
+    fn w177_launch_hold_requires_reviewable_conflict_and_never_opens_just_for_sync() {
+        let mut modal = ReviewModal::default();
+        let hold = |report| Some((440, PathBuf::from("fixture/game"), report,
+            client::LaunchArgs::user(String::new()), DriveLocation::SdCard));
+        modal.sync_launch_hold(1, None, 1);
+        assert!(!modal.is_open());
+        let mut clean = sample_report(true);
+        clean.conflicts.clear();
+        modal.sync_launch_hold(1, hold(clean), 2);
+        assert!(!modal.is_open());
+        let mut incomplete = sample_report(true);
+        incomplete.review = None;
+        modal.sync_launch_hold(1, hold(incomplete), 3);
+        assert!(!modal.is_open());
+        modal.sync_launch_hold(1, hold(sample_report(true)), 4);
+        assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
+        modal.sync_launch_hold(1, None, 5);
+        assert!(!modal.is_open());
+    }
+
+    #[test]
     fn launch_hold_receipt_change_resets_focus_and_rejects_same_frame_confirm() {
         let owner = 76561198000000004;
         let dir = PathBuf::from("/run/media/sd0/SteamLibrary/steamapps/common/Game");

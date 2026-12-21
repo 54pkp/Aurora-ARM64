@@ -43,23 +43,27 @@ impl LibraryInstallScope {
 /// Steam Game Mode library sort modes (including Release Date and Review Score).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LibrarySortMode {
-    #[default]
     Title,
+    #[default]
     Recent,
     Playtime,
     Size,
     ReleaseDate,
     ReviewScore,
+    FriendsPlaying,
+    AchievementCompletion,
+    AddedDate,
+    Metacritic,
 }
 
 impl LibrarySortMode {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Title,
         Self::Recent,
         Self::Playtime,
         Self::Size,
         Self::ReleaseDate,
-        Self::ReviewScore,
+        Self::ReviewScore, Self::FriendsPlaying, Self::AchievementCompletion, Self::AddedDate, Self::Metacritic,
     ];
 
     #[cfg(test)]
@@ -70,6 +74,10 @@ impl LibrarySortMode {
 
     pub(crate) fn localized_label(self) -> &'static str {
         match self {
+            Self::FriendsPlaying => i18n::t!("Friends playing|library-sort"),
+            Self::AchievementCompletion => i18n::t!("Achievement completion|library-sort"),
+            Self::AddedDate => i18n::t!("Date added to library|library-sort"),
+            Self::Metacritic => i18n::t!("Metacritic score|library-sort"),
             Self::Title => i18n::t!("Name"),
             Self::Recent => i18n::t!("Recent"),
             Self::Playtime => i18n::t!("Playtime"),
@@ -90,6 +98,17 @@ impl LibrarySortMode {
         };
 
         match self {
+            Self::FriendsPlaying => b.friends.cmp(&a.friends).then_with(tiebreak),
+            Self::AchievementCompletion => {
+                let valid = |r: Option<(u32,u32)>| r.filter(|(n,d)| *d > 0 && n <= d);
+                match (valid(a.achievements), valid(b.achievements)) {
+                    (Some((an,ad)), Some((bn,bd))) =>
+                        (u64::from(bn)*u64::from(ad)).cmp(&(u64::from(an)*u64::from(bd))),
+                    (a,b) => b.is_some().cmp(&a.is_some()),
+                }.then_with(tiebreak)
+            }
+            Self::AddedDate => b.acquired.cmp(&a.acquired).then_with(tiebreak),
+            Self::Metacritic => b.metacritic.cmp(&a.metacritic).then_with(tiebreak),
             Self::Title => tiebreak(),
             Self::Recent => b.last_played.cmp(&a.last_played).then_with(tiebreak),
             Self::Playtime => b.playtime_mins.cmp(&a.playtime_mins).then_with(tiebreak),
@@ -125,6 +144,10 @@ pub(crate) struct LibrarySortKey<'a> {
     pub size_bytes: u64,
     pub release_date: u64,
     pub review_score: Option<u8>,
+    pub metacritic: Option<u8>,
+    pub acquired: Option<u32>,
+    pub friends: Option<u32>,
+    pub achievements: Option<(u32,u32)>,
 }
 
 /// Multi-facet filter and sort state for the Steam Library Filter & Sort drawer.
@@ -1161,7 +1184,7 @@ mod tests {
             LibrarySortMode::Playtime,
             LibrarySortMode::Size,
             LibrarySortMode::ReleaseDate,
-            LibrarySortMode::ReviewScore,
+            LibrarySortMode::ReviewScore, LibrarySortMode::FriendsPlaying, LibrarySortMode::AchievementCompletion, LibrarySortMode::AddedDate, LibrarySortMode::Metacritic,
             LibrarySortMode::Title,
         ] {
             mode = mode.next();
@@ -1177,6 +1200,7 @@ mod tests {
             size_bytes: 5_000,
             release_date: 1_700_000_000,
             review_score: Some(88),
+            ..Default::default()
         };
         let b = LibrarySortKey {
             app_id: 20,
@@ -1186,6 +1210,7 @@ mod tests {
             size_bytes: 2_000,
             release_date: 1_750_000_000,
             review_score: Some(95),
+            ..Default::default()
         };
         let unrated = LibrarySortKey {
             app_id: 30,
@@ -1195,6 +1220,7 @@ mod tests {
             size_bytes: 1_000,
             release_date: 1_600_000_000,
             review_score: None,
+            ..Default::default()
         };
 
         assert_eq!(LibrarySortMode::Title.cmp_entries(&a, &b), Ordering::Less);
@@ -1204,5 +1230,21 @@ mod tests {
         assert_eq!(LibrarySortMode::ReleaseDate.cmp_entries(&b, &a), Ordering::Less);
         assert_eq!(LibrarySortMode::ReviewScore.cmp_entries(&b, &a), Ordering::Less);
         assert_eq!(LibrarySortMode::ReviewScore.cmp_entries(&a, &unrated), Ordering::Less);
+    }
+}
+
+#[cfg(test)]
+mod w177_sort_checks {
+    use super::*;
+    #[test]
+    fn w177_extended_order_unknown_last_and_default_recent() {
+        assert_eq!(LibrarySortMode::default(), LibrarySortMode::Recent);
+        let known = LibrarySortKey { title:"Z", friends:Some(1), achievements:Some((2,3)), acquired:Some(5), metacritic:Some(60), ..Default::default() };
+        let missing = LibrarySortKey { title:"A", ..Default::default() };
+        for mode in [LibrarySortMode::FriendsPlaying,LibrarySortMode::AchievementCompletion,LibrarySortMode::AddedDate,LibrarySortMode::Metacritic] {
+            assert_eq!(mode.cmp_entries(&known,&missing), Ordering::Less);
+        }
+        let half = LibrarySortKey { title:"A", achievements:Some((10,20)), ..Default::default() };
+        assert_eq!(LibrarySortMode::AchievementCompletion.cmp_entries(&known,&half),Ordering::Less);
     }
 }

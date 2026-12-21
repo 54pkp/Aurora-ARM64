@@ -1603,6 +1603,7 @@ impl SteamApp {
             Action::OpenChat(_) | Action::OpenGroupChat { .. } | Action::MarkRead(_)
             | Action::MarkGroupRead { .. } | Action::JoinGroupInvite { .. }
             | Action::JoinGame { .. } | Action::Navigate { .. } | Action::Toast(_)
+            | Action::LibraryLaunchSent(_)
         ));
         self.friends_window = Default::default();
         self.friend_filter.clear();
@@ -2560,6 +2561,13 @@ impl SteamApp {
                         // cannot display the requested desktop destination.
                         self.prefs.small_mode = false;
                         self.navigate(page, arg);
+                    }
+                }
+                Action::LibraryLaunchSent(app_id) => {
+                    if let Some(game) = self.local.games.iter().find(|g| g.app_id == app_id) {
+                        crate::launch_popup::on_library_launch_sent(
+                            &mut self.launch_popup, self.bigpicture.active, app_id, &game.name, now,
+                        );
                     }
                 }
                 Action::Toast(text) => self.toast(now, text, ""),
@@ -4470,7 +4478,14 @@ impl eframe::App for SteamApp {
             && matches!(self.launch_popup.as_ref().map(|p| &p.stage), Some(crate::launch_popup::Stage::Failed { .. }));
         let dismiss_failure = bp_failure && self.bigpicture.take_launch_failure(handoff::focused(&ctx));
         let launch_dialog = launch_dialog || bp_failure;
-        self.bigpicture.launch_dialog = launch_dialog;
+        // Only a foreground pre-launch card owns the pad. Once a game starts
+        // or a consent/cloud dialog appears, leave input with its real owner.
+        let progress_owns_pad = client::STANDALONE_ARM && self.bigpicture.active && signed_in_now
+            && !launch_dialog && !cloud_hold_pending && !self.exiting && self.state.playing.is_none()
+            && !self.overlay.is_visible() && handoff::focused(&ctx)
+            && self.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Launching));
+        let progress_pad = progress_owns_pad.then(|| self.bigpicture.take_launch_progress_pad());
+        self.bigpicture.launch_dialog = launch_dialog || progress_owns_pad;
         let big_picture = self.bigpicture.active;
         let fullscreen = big_picture && !self.bigpicture.is_windowed();
 
@@ -4661,8 +4676,8 @@ impl eframe::App for SteamApp {
             if !launch_dialog {
                 if !client::STANDALONE_ARM {
                     crate::launch_popup::show(self, &ctx);
-                } else if !self.exiting && !self.confirm_exit {
-                    crate::launch_popup::show_progress(self, &ctx);
+                } else if !self.exiting && !self.confirm_exit && !cloud_hold_pending {
+                    crate::launch_popup::show_progress(self, &ctx, progress_pad);
                 }
             }
             crate::tray::show(self, &ctx);

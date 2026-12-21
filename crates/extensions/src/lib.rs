@@ -117,6 +117,8 @@ pub enum Action {
     JoinGroupInvite { group_id: Option<model::GroupChatId>, chat_id: Option<model::ChatRoomId>, code: Option<String> },
     /// Re-scan the local Steam library (after an uninstall, for example).
     ReloadLocal,
+    /// Notification only: the Library already sent the real launch command.
+    LibraryLaunchSent(model::AppId),
     ToggleOverlay,
     /// Accept a game invite: start the game with `connect` (its launch
     /// arguments, e.g. `+connect_lobby 123`), or install it first.

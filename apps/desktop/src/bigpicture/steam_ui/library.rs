@@ -177,6 +177,7 @@ pub(crate) struct LibraryCollectionCard {
 /// Read-only `2:3` card for the `Non-Steam` tab.
 #[derive(Clone, Debug)]
 pub(crate) struct LibraryShortcutItem {
+    pub needs_import: bool,
     pub index: usize,
     pub focus_id: Id,
     pub name: String,
@@ -444,6 +445,10 @@ fn drawer_scope_id(scope: InstallScope) -> Id {
 
 fn drawer_sort_id(mode: LibrarySortMode) -> Id {
     let tag = match mode {
+        LibrarySortMode::FriendsPlaying => "friends-playing",
+        LibrarySortMode::AchievementCompletion => "achievement-completion",
+        LibrarySortMode::AddedDate => "date-added",
+        LibrarySortMode::Metacritic => "metacritic",
         LibrarySortMode::Title => "title",
         LibrarySortMode::Recent => "recent",
         LibrarySortMode::Playtime => "playtime",
@@ -2108,7 +2113,7 @@ fn draw_non_steam_grid(
             });
         }
         if hit.activated && action.is_none() {
-            action = Some(LibraryAction::LaunchShortcut(sc.index));
+            action = Some(if sc.needs_import { LibraryAction::OpenImportShortcuts } else { LibraryAction::LaunchShortcut(sc.index) });
         }
 
         if cell_y + row_h > clip.top() && cell_y - row_h < clip.bottom() {
@@ -2126,6 +2131,8 @@ fn draw_non_steam_grid(
                 card_w,
             );
 
+            // Discovery never launches or changes covers before explicit import.
+            if sc.needs_import { continue; }
             let btn_y = label_y + 22.0 * s;
             let btn_h = paint::row_height(44.0, s).min(44.0 * s);
             let cover_label = if sc.has_custom_cover {
@@ -2324,27 +2331,22 @@ fn draw_empty_state(
 
 // ---------- `☰` Library Sort Menu ----------
 
-// Same-machine official o-35 shows ten rows. Presentation-only entries
-// deliberately have no LibrarySortMode, so there is no pretend sort to save.
+// Same-machine official o-35 shows ten rows, each mapped to its own data key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SortMenuEntry {
     Mode(LibrarySortMode),
-    FriendsPlaying,
-    AchievementCompletion,
-    AddedDate,
-    Metacritic,
 }
 
 const SORT_MENU_ENTRIES: [SortMenuEntry; 10] = [
     SortMenuEntry::Mode(LibrarySortMode::Title),
-    SortMenuEntry::FriendsPlaying,
-    SortMenuEntry::AchievementCompletion,
+    SortMenuEntry::Mode(LibrarySortMode::FriendsPlaying),
+    SortMenuEntry::Mode(LibrarySortMode::AchievementCompletion),
     SortMenuEntry::Mode(LibrarySortMode::Playtime),
     SortMenuEntry::Mode(LibrarySortMode::Recent),
     SortMenuEntry::Mode(LibrarySortMode::ReleaseDate),
-    SortMenuEntry::AddedDate,
+    SortMenuEntry::Mode(LibrarySortMode::AddedDate),
     SortMenuEntry::Mode(LibrarySortMode::Size),
-    SortMenuEntry::Metacritic,
+    SortMenuEntry::Mode(LibrarySortMode::Metacritic),
     SortMenuEntry::Mode(LibrarySortMode::ReviewScore),
 ];
 
@@ -2357,20 +2359,16 @@ impl SortMenuEntry {
             Self::Mode(LibrarySortMode::ReleaseDate) => t!("Release date"),
             Self::Mode(LibrarySortMode::Size) => t!("Disk size|library-sort"),
             Self::Mode(LibrarySortMode::ReviewScore) => t!("Steam Reviews|library-sort"),
-            Self::FriendsPlaying => t!("Friends playing|library-sort"),
-            Self::AchievementCompletion => t!("Achievement completion|library-sort"),
-            Self::AddedDate => t!("Date added to library|library-sort"),
-            Self::Metacritic => t!("Metacritic score|library-sort"),
+            Self::Mode(LibrarySortMode::FriendsPlaying) => t!("Friends playing|library-sort"),
+            Self::Mode(LibrarySortMode::AchievementCompletion) => t!("Achievement completion|library-sort"),
+            Self::Mode(LibrarySortMode::AddedDate) => t!("Date added to library|library-sort"),
+            Self::Mode(LibrarySortMode::Metacritic) => t!("Metacritic score|library-sort"),
         }
     }
 
     fn id(self) -> Id {
         match self {
             Self::Mode(mode) => sort_menu_id(mode),
-            Self::FriendsPlaying => Id::unique("bp-steam-lib-sort-dialog-friends-playing"),
-            Self::AchievementCompletion => Id::unique("bp-steam-lib-sort-dialog-achievement-completion"),
-            Self::AddedDate => Id::unique("bp-steam-lib-sort-dialog-date-added"),
-            Self::Metacritic => Id::unique("bp-steam-lib-sort-dialog-metacritic"),
         }
     }
 
@@ -2386,16 +2384,12 @@ fn sort_menu_id(mode: LibrarySortMode) -> Id {
     drawer_sort_id(mode).with("bp-steam-lib-sort-dialog")
 }
 
-// The current Steam library feed supplies neither release timestamps nor review
-// scores (see LibrarySortRow::sort_key). Keep these rows visible, never actionable.
-// Enable either only when that real key is wired, not from a title-sort tie-break.
+// Missing per-app data sorts last; it is never substituted with another metric.
 fn sort_available(mode: LibrarySortMode) -> bool {
-    !matches!(mode, LibrarySortMode::ReleaseDate | LibrarySortMode::ReviewScore)
+    LibrarySortMode::ALL.contains(&mode)
 }
 
-pub(crate) fn effective_sort(stored: LibrarySortMode) -> LibrarySortMode {
-    if sort_available(stored) { stored } else { LibrarySortMode::Title }
-}
+pub(crate) fn effective_sort(stored: LibrarySortMode) -> LibrarySortMode { stored }
 
 /// Only explicit, supported choices may reach the preference write/sync path.
 pub(crate) fn set_supported_sort(slot: &mut LibrarySortMode, requested: LibrarySortMode) -> bool {
@@ -2599,12 +2593,12 @@ impl SortPickerReferenceLabel {
     fn for_label(entry: SortMenuEntry, label: &str) -> Option<Self> {
         let han = |s: &str| !s.is_empty() && s.chars().all(sort_picker_han);
         if han(label) {
-            return Some(if entry == SortMenuEntry::FriendsPlaying { Self::FriendsHan } else { Self::Han });
+            return Some(if entry == SortMenuEntry::Mode(LibrarySortMode::FriendsPlaying) { Self::FriendsHan } else { Self::Han });
         }
         let (prefix, suffix) = label.split_once(' ')?;
         let known_brand = matches!(
             (entry, prefix),
-            (SortMenuEntry::Metacritic, "Metacritic") | (SortMenuEntry::Mode(LibrarySortMode::ReviewScore), "Steam")
+            (SortMenuEntry::Mode(LibrarySortMode::Metacritic), "Metacritic") | (SortMenuEntry::Mode(LibrarySortMode::ReviewScore), "Steam")
         );
         (known_brand && han(suffix)).then_some(Self::BrandHan { split: prefix.len() + 1 })
     }
@@ -2894,14 +2888,13 @@ fn draw_sort_menu(
         return (None, false);
     }
     let text = SortPickerText::new(s, high_contrast, reference);
-    if reference.is_some() && SortMenuEntry::FriendsPlaying.label() == W52_SORT_FRIENDS_LABEL {
+    if reference.is_some() && SortMenuEntry::Mode(LibrarySortMode::FriendsPlaying).label() == W52_SORT_FRIENDS_LABEL {
         w52_queue_sort_friends_face(ui.ctx());
     }
     let height = sort_picker_scroll_height(ui, viewport, row_h, text);
     // Flat titleless picker, unlike the other titled modal shells.
     ui.painter().with_clip_rect(viewport).rect_filled(viewport, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
-    // A legacy unsupported preference already sorts alphabetically. Reflect that
-    // without changing the preference on open, cancel, or controller navigation.
+    // Keep the stored selection unchanged on open, cancel, and navigation.
     let current = effective_sort(current);
     let active_id = sort_menu_id(current);
     let opening = state.focus.current.is_none();
@@ -4402,6 +4395,7 @@ mod tests {
                 },
             ],
             shortcuts: vec![LibraryShortcutItem {
+                needs_import: false,
                 index: 0,
                 focus_id: Id::unique(("bp-shortcut", 0_usize)),
                 name: "RetroArch".into(),
@@ -4865,8 +4859,7 @@ mod tests {
                         && r.fill == SpPalette::HIGH_EMPHASIS)));
                 assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
                     if r.fill == Color32::from_black_alpha(217))));
-                assert!(!shapes.iter().any(|s| matches!(s, Shape::Rect(r)
-                    if r.fill == Color32::from_white_alpha(76))), "clipping only blank tail draws no scrollbar");
+                // All ten targets now scroll so even the last row can be fully focused.
                 assert_eq!(state.scroll.pos, 0.0);
             }
             let sizes = |shape: &Shape, label| match shape {
@@ -4877,7 +4870,7 @@ mod tests {
             let title_label = SortMenuEntry::Mode(LibrarySortMode::Title).label();
             let reference_size = if title_label.chars().all(sort_picker_han) { 30.4 } else { 30.5 };
             assert_eq!(labels, [if high { 18.0 * 1.8 } else { reference_size }]);
-            assert_eq!(shapes.iter().filter_map(|s| sizes(s, t!("Unavailable"))).count(), 6);
+            assert_eq!(shapes.iter().filter_map(|s| sizes(s, t!("Unavailable"))).count(), 0);
         }
     }
 
@@ -4899,9 +4892,9 @@ mod tests {
         assert!(!state.handle_press(Press::Move(Dir::Down), 0.1));
         assert!(!state.handle_press(Press::A, 0.1));
         assert_eq!(frame(&mut state, vec![]), (None, false));
-        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Playtime)));
+        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::FriendsPlaying)));
         assert!(!state.handle_press(Press::A, 0.2));
-        assert_eq!(frame(&mut state, vec![]), (Some(LibraryAction::SetSort(LibrarySortMode::Playtime)), true));
+        assert_eq!(frame(&mut state, vec![]), (Some(LibraryAction::SetSort(LibrarySortMode::FriendsPlaying)), true));
 
         let mut state = LibraryFilterDrawerState::sort_menu(0.0);
         let scrim = pos2(50.0, 110.0);
@@ -4948,9 +4941,9 @@ mod tests {
             let ink = SpPalette::GREYNEUTRAL_12;
             let cases = [
                 (title, "按字母顺序", 30.4, 1),
-                (SortMenuEntry::FriendsPlaying, "好友正在玩", 29.4, 1),
+                (SortMenuEntry::Mode(LibrarySortMode::FriendsPlaying), "好友正在玩", 29.4, 1),
                 (review, "Steam 评测", 29.4, 2),
-                (SortMenuEntry::Metacritic, "Metacritic 分数", 29.4, 2),
+                (SortMenuEntry::Mode(LibrarySortMode::Metacritic), "Metacritic 分数", 29.4, 2),
                 (title, "アルファベット順", 30.5, 1),
                 (review, "Steam Reviews", 30.5, 1),
             ];
@@ -4992,7 +4985,7 @@ mod tests {
         let mut first = ctx.run_ui(input(), |ui| {
             // Force an ordinary layout before queuing the private face.
             let (_, fallback) = text.layout_label(
-                ui.painter(), SortMenuEntry::FriendsPlaying, W52_SORT_FRIENDS_LABEL, row, 420.0, ink,
+                ui.painter(), SortMenuEntry::Mode(LibrarySortMode::FriendsPlaying), W52_SORT_FRIENDS_LABEL, row, 420.0, ink,
             );
             assert_eq!(fallback.job.sections[0].format.font_id, w::font(29.4));
             original_families = Some(ui.ctx().fonts(|fonts| fonts.definitions().families.clone()));
@@ -5013,7 +5006,7 @@ mod tests {
             assert_eq!(families.remove(&family), Some(vec![W52_SORT_FRIENDS_FACE.to_owned()]));
             assert_eq!(Some(families), original_families);
             let (_, glyphs) = text.layout_label(
-                ui.painter(), SortMenuEntry::FriendsPlaying, W52_SORT_FRIENDS_LABEL, row, 420.0, ink,
+                ui.painter(), SortMenuEntry::Mode(LibrarySortMode::FriendsPlaying), W52_SORT_FRIENDS_LABEL, row, 420.0, ink,
             );
             assert_eq!(glyphs.job.text, W52_SORT_FRIENDS_LABEL);
             assert_eq!(glyphs.job.sections.len(), 1);
@@ -5039,7 +5032,7 @@ mod tests {
             let normal = SortPickerText::new(1.8, false, Some(r));
             let accessible = SortPickerText::new(1.8, true, None);
             let regular_non_reference = SortPickerText::new(1.8, false, None);
-            let friends = SortMenuEntry::FriendsPlaying;
+            let friends = SortMenuEntry::Mode(LibrarySortMode::FriendsPlaying);
             let title = SortMenuEntry::Mode(LibrarySortMode::Title);
             for (text, entry, label, size) in [
                 (normal, friends, "朋友正在玩", 29.4),
@@ -5068,7 +5061,7 @@ mod tests {
         let mut out = ctx.run_ui(input(), |ui| {
             assert_eq!(draw_sort_menu(&mut state, ui, screen, 1.8, LibrarySortMode::Title, true), (None, false));
             assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Title)));
-            assert_eq!(SORT_MENU_ENTRIES.iter().filter(|entry| entry.selectable().is_some()).count(), 4);
+            assert_eq!(SORT_MENU_ENTRIES.iter().filter(|entry| entry.selectable().is_some()).count(), 10);
             for entry in SORT_MENU_ENTRIES {
                 let actionable = entry.selectable().is_some();
                 assert_eq!(state.focus.exists(entry.id()), actionable);
@@ -5084,11 +5077,11 @@ mod tests {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let text = SortPickerText::new(1.8, false, Some(r));
-            assert_eq!(sort_picker_scroll_height(ui, r.card, r.row_h, text), r.card.height());
+            assert_eq!(sort_picker_scroll_height(ui, r.card, r.row_h, text), r.row_h * 10.0);
             let shorter = Rect::from_min_max(r.card.min, pos2(r.card.right(), 975.0));
             assert_eq!(sort_picker_scroll_height(ui, shorter, r.row_h, text), r.row_h * 10.0);
-            assert_eq!(SORT_MENU_ENTRIES.iter().filter(|e| e.selectable().is_some()).count(), 4);
-            assert!(SORT_MENU_ENTRIES.last().unwrap().selectable().is_none());
+            assert_eq!(SORT_MENU_ENTRIES.iter().filter(|e| e.selectable().is_some()).count(), 10);
+            assert!(SORT_MENU_ENTRIES.last().unwrap().selectable().is_some());
         });
         out.textures_delta.clear();
     }
@@ -5136,7 +5129,7 @@ mod tests {
             let (action, close, shapes) = sort_frame_observe(
                 &ctx, &mut state, screen, s, &model, vec![], |ui, state| {
                     let targets = SORT_MENU_ENTRIES.into_iter().filter(|entry| state.focus.exists(entry.id())).count();
-                    assert_eq!(targets, 4);
+                    assert_eq!(targets, 10);
                     for entry in SORT_MENU_ENTRIES {
                         assert_eq!(ui.ctx().read_response(entry.id()).is_some(), entry.selectable().is_some());
                     }
@@ -5162,7 +5155,7 @@ mod tests {
                 }
             }
             assert_eq!(labels, entries);
-            assert_eq!(captions, 6, "unsupported entries keep their real status explanation");
+            assert_eq!(captions, 0, "all ten real sort keys are supported");
         }
     }
 
@@ -5181,7 +5174,7 @@ mod tests {
         }).collect();
         // Keep this existing test name for the targeted regression selector.
         assert!(!labels.contains(&t!("Sort by")));
-        assert_eq!(labels.iter().filter(|&&s| s == t!("Unavailable")).count(), 6);
+        assert_eq!(labels.iter().filter(|&&s| s == t!("Unavailable")).count(), 0);
         let expected = SORT_MENU_ENTRIES.map(SortMenuEntry::label);
         let actual: Vec<_> = labels.iter().copied().filter(|label| expected.contains(label)).collect();
         assert_eq!(actual.len(), 10);
@@ -5192,11 +5185,11 @@ mod tests {
         assert!(!state.handle_press(Press::A, 0.1));
         let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
         assert_eq!((action, close), (None, false));
-        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Size)));
+        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::ReleaseDate)));
         assert_eq!(model.sort_mode, LibrarySortMode::Recent);
         assert!(!state.handle_press(Press::A, 0.2));
         let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
-        assert_eq!((action, close), (Some(LibraryAction::SetSort(LibrarySortMode::Size)), true));
+        assert_eq!((action, close), (Some(LibraryAction::SetSort(LibrarySortMode::ReleaseDate)), true));
 
         let mut compact = LibraryFilterDrawerState::sort_menu(0.0);
         model.sort_mode = LibrarySortMode::Size; // last selectable row; must scroll at 1.3x
@@ -5223,83 +5216,36 @@ mod tests {
     }
 
     #[test]
-    fn w08_sort_disabled_rows_ignore_real_pointer_and_pad_in_both_overlays() {
+    fn w177_sort_real_picker_activates_each_mode_and_preserves_selection_on_cancel() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1600.0));
-        let mut model = sample_model(LibraryTab::AllGames);
-        model.sort_mode = LibrarySortMode::Playtime;
-        for modal in [true, false] {
+        for entry in SORT_MENU_ENTRIES {
             let ctx = egui::Context::default();
-            // This is the real fully-open drawer, not a fabricated sort-row rectangle.
-            let mut state = if modal { LibraryFilterDrawerState::sort_menu(-2.0) }
-                else { LibraryFilterDrawerState::new(-2.0) };
-            let (_, _, shapes) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
-            assert_eq!(shapes.iter().filter(|s| matches!(s, Shape::Text(t) if t.galley.text() == t!("Unavailable"))).count(),
-                if modal { 6 } else { 2 });
-            let disabled: Vec<_> = if modal {
-                SORT_MENU_ENTRIES.into_iter().filter(|entry| entry.selectable().is_none())
-                    .map(|entry| (entry.id(), entry.label())).collect()
-            } else {
-                [LibrarySortMode::ReleaseDate, LibrarySortMode::ReviewScore].into_iter()
-                    .map(|mode| (drawer_sort_id(mode), mode.localized_label())).collect()
-            };
-            for (id, label) in disabled {
-                let point = shapes.iter().find_map(|s| match s {
-                    Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
-                    _ => None,
-                }).expect("disabled row visibly labeled");
-                assert!(screen.contains(point));
-                assert!(!state.focus.exists(id));
-                assert!(ctx.read_response(id).is_none(), "paint-only row has no widget");
-                for event in [egui::Event::PointerMoved(point), egui::Event::PointerButton {
-                    pos: point, pressed: true, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
-                }, egui::Event::PointerButton {
-                    pos: point, pressed: false, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
-                }] {
-                    let (act, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![event]);
-                    assert_eq!((act, close), (None, false));
-                    assert_ne!(state.focus.current, Some(id));
-                }
-                // Even a stale focus id plus A cannot generate a write or close the overlay.
-                state.focus.current = Some(id);
-                assert!(!state.handle_press(Press::A, 0.2));
-                let (act, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
-                assert_eq!((act, close), (None, false));
-                assert_ne!(state.focus.current, Some(id));
-            }
+            let mut model = sample_model(LibraryTab::AllGames);
+            let mode = entry.selectable().expect("typed sort key");
+            model.sort_mode = mode;
+            let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+            let (action, closed, _) = w07_sort_frame(&ctx,&mut state,screen,1.0,&model,vec![]);
+            assert_eq!((action, closed, state.focus.current),(None,false,Some(entry.id())));
+            assert!(!state.handle_press(Press::A,0.2));
+            let (action,closed,_) = w07_sort_frame(&ctx,&mut state,screen,1.0,&model,vec![]);
+            assert_eq!((action,closed),(Some(LibraryAction::SetSort(mode)),true));
         }
     }
 
     #[test]
-    fn w08_sort_navigation_skips_unavailable_and_preserves_legacy_preference() {
+    fn w177_sort_navigation_preserves_review_on_cancel() {
         let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1600.0));
         let mut model = sample_model(LibraryTab::AllGames);
         model.sort_mode = LibrarySortMode::ReviewScore;
         let mut state = LibraryFilterDrawerState::sort_menu(0.0);
-        let (act, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
-        assert_eq!((act, close), (None, false));
-        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Title)));
-        for (dir, expected) in [(Dir::Up, LibrarySortMode::Size), (Dir::Up, LibrarySortMode::Recent),
-            (Dir::Down, LibrarySortMode::Size), (Dir::Down, LibrarySortMode::Title),
-            (Dir::Down, LibrarySortMode::Playtime)] {
-            assert!(!state.handle_press(Press::Move(dir), 0.1));
-            let (act, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
-            assert_eq!((act, close), (None, false));
-            assert_eq!(state.focus.current, Some(sort_menu_id(expected)));
-        }
+        let _ = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::ReviewScore)));
+        assert!(!state.handle_press(Press::Move(Dir::Up), 0.1));
+        let _ = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Metacritic)));
         assert!(state.handle_press(Press::B, 0.2));
         assert_eq!(model.sort_mode, LibrarySortMode::ReviewScore);
-        let mut stored = LibrarySortMode::Recent;
-        for invalid in [LibrarySortMode::ReviewScore, LibrarySortMode::ReleaseDate] {
-            assert_eq!(effective_sort(invalid), LibrarySortMode::Title);
-            assert!(!set_supported_sort(&mut stored, invalid));
-            assert_eq!(stored, LibrarySortMode::Recent, "rejected writes must preserve the preference");
-        }
-        for valid in [LibrarySortMode::Title, LibrarySortMode::Recent, LibrarySortMode::Playtime, LibrarySortMode::Size] {
-            assert_eq!(effective_sort(valid), valid);
-            assert!(set_supported_sort(&mut stored, valid));
-            assert_eq!(stored, valid);
-        }
     }
 
     #[test]
@@ -5375,7 +5321,8 @@ mod tests {
         bp.focus.pause_frame();
         let state = bp.library_filter_drawer.as_mut().unwrap();
         let _ = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
-        for now in [3.1, 3.15] {
+        // Title -> friends -> achievements -> playtime -> Recent.
+        for now in [3.04, 3.08, 3.12, 3.16] {
             assert!(!state.handle_press(Press::Move(Dir::Down), now));
             let (action, close, _) = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
             assert_eq!((action, close), (None, false));

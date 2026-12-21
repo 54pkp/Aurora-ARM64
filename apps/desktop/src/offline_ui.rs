@@ -545,7 +545,22 @@ pub(crate) fn play_history(
     let local = installed.filter(|g| g.app_id == id && owns_local_history(state, accounts));
     let remote = state.player_games.get(&state.steam_id).and_then(|r| r.as_ref().ok())
         .and_then(|games| games.iter().find(|g| g.app_id == id));
-    indexed_play_history(state, id, local, remote)
+    let history = indexed_play_history(state, id, local, remote);
+    // Opt in to one app only. Keep account IDs, paths and library contents out
+    // of the log. This is a diagnostic, not another source of playtime.
+    static TRACE_APP: std::sync::OnceLock<Option<model::AppId>> = std::sync::OnceLock::new();
+    if *TRACE_APP.get_or_init(|| std::env::var("AURORA_TRACE_PLAYTIME_APP").ok()?.parse().ok()) == Some(id) {
+        type Inputs = (Option<u64>, Option<u64>, u64, Option<u64>);
+        static PREVIOUS: std::sync::Mutex<Option<Inputs>> = std::sync::Mutex::new(None);
+        let inputs = (remote.map(|g| g.playtime_minutes), local.and_then(|g| g.playtime_minutes),
+            state.offline_playtime.get(&id).map_or(0, |v| v.1), history.minutes);
+        if let Ok(mut previous) = PREVIOUS.lock() && *previous != Some(inputs) {
+            *previous = Some(inputs);
+            tracing::info!(app_id = id, remote_minutes = ?inputs.0, local_minutes = ?inputs.1,
+                pending_seconds = inputs.2, displayed_minutes = ?inputs.3, "detail playtime inputs");
+        }
+    }
+    history
 }
 
 // Lists resolve the owner once and index the current account's games before filtering.
@@ -596,6 +611,21 @@ mod play_history_tests {
         assert_eq!(play_history(&s, &[], 7, None), h);
         s.apply(&login(2));
         assert_eq!(play_history(&s, &[], 7, None), Default::default());
+    }
+
+    #[test]
+    fn w177_detail_playtime_owned_minutes_keep_decimal_and_only_add_pending_seconds() {
+        let mut s = State::default();
+        s.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+        s.apply(&Event::PlayerGames { steam_id: 1, result: Ok(vec![model::PlayerGame {
+            app_id: 7, playtime_minutes: 462, ..Default::default()
+        }]) });
+        // Exercise the same lookup + formatter used by the Steam detail screen.
+        let label = |s: &State| ui::playtime(play_history(s, &[], 7, None).minutes.unwrap());
+        s.apply(&Event::OfflinePlaytime(vec![(7, 3600, 0)]));
+        assert!(label(&s).contains("7.7"), "{}", label(&s));
+        s.apply(&Event::OfflinePlaytime(vec![(7, 3600, 1800)]));
+        assert!(label(&s).contains("8.2"), "{}", label(&s));
     }
 
     #[test]

@@ -1030,7 +1030,12 @@ impl Extension for Library {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             client::Event::SteamCollections(_) | client::Event::SteamCollectionsSaved { .. }
                 if !self.active_collection_account(ctx.state) => {}
-            client::Event::SteamCollections(Ok(list)) => self.merge_steam_collections(list),
+            client::Event::SteamCollections(Ok(list)) => {
+                self.merge_steam_collections(list);
+                // Keep filter-backed Steam collections separately, out of the static save/delete path.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                self.record_dynamic_collections(ctx.state.steam_id, list);
+            }
             client::Event::SteamCollectionsSaved { save, delete, result } => {
                 self.collections_saving = false;
                 match result {
@@ -5289,6 +5294,7 @@ impl Library {
             self.dialog = Some(Dialog::DrmNotice { id, install_dir, args });
         } else {
             ctx.send(Command::Launch { app_id: id, install_dir, args });
+            ctx.act(extensions::Action::LibraryLaunchSent(id));
         }
     }
 
@@ -5376,6 +5382,7 @@ impl Library {
                 f.lock().unwrap().drm_host_ack = true;
             }
             ctx.send(Command::Launch { app_id: id, install_dir, args });
+            ctx.act(extensions::Action::LibraryLaunchSent(id));
         }
         if close {
             self.dialog = None;
@@ -8960,6 +8967,50 @@ fn uninstall_block_guards_all_active_operations() {
     assert!(uninstall_block(&state, false, 42).is_some());
     state.downloads.get_mut(&42).unwrap().phase = model::DownloadPhase::Done;
     assert!(uninstall_block(&state, false, 42).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn w177_bp_play_sends_one_launch_and_opens_the_progress_card() {
+    let id = 42;
+    let dir = std::path::PathBuf::from("w177-no-game");
+    let game = InstalledGame {
+        app_id: id, name: "Fixture".into(), install_dir: dir.clone(), library: "w177-no-library".into(),
+        size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: None,
+        playtime_minutes: None, state: model::InstallState::Installed,
+    };
+    let mut lib = Library::default();
+    let state = client::State::default();
+    let local = local::LocalState { games: vec![game.clone()], ..Default::default() };
+    let theme = Theme::default();
+    let mut registry = extensions::Registry::default();
+    let mut actions = Vec::new();
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let client = client::Client::from_sender(tx);
+    let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+    // BP Play uses this entry point; our receiver never starts a game process.
+    lib.run_main_action(&mut ctx, id);
+    assert!(matches!(commands.try_recv(), Ok(Command::Launch { app_id, install_dir, .. }) if app_id == id && install_dir == dir));
+    assert!(commands.try_recv().is_err());
+    assert!(matches!(actions.as_slice(), [extensions::Action::LibraryLaunchSent(x)] if *x == id));
+
+    // The very same BP button becomes Stop on a running title; no launching UI.
+    actions.clear();
+    let mut running = state;
+    running.playing = Some(id);
+    let mut ctx = Ctx::new(&running, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+    lib.run_main_action(&mut ctx, id);
+    assert!(matches!(commands.try_recv(), Ok(Command::StopGame { app_id }) if app_id == id));
+    assert!(actions.is_empty());
+
+    let mut popup = None;
+    crate::launch_popup::on_library_launch_sent(&mut popup, false, id, &game.name, 0.0);
+    assert!(popup.is_none());
+    crate::launch_popup::on_library_launch_sent(&mut popup, true, id, &game.name, 1.0);
+    crate::launch_popup::on_library_launch_sent(&mut popup, true, id, &game.name, 2.0);
+    let p = popup.unwrap();
+    assert_eq!((p.app_id, p.name.as_str(), p.since), (id, "Fixture", 1.0));
+    assert!(matches!(p.stage, crate::launch_popup::Stage::Launching));
 }
 
 #[cfg(test)]

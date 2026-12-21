@@ -1309,13 +1309,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let odin = odin.filter(|o| *o != OdinChrome::Home
         || (page == route_page && !opaque && !bp.osk_open()));
 
-    let unread = f
-        .app
-        .state
-        .notifications
-        .as_ref()
-        .map_or(0usize, |d| d.unread as usize)
-        + f.app.state.total_unread();
+    let unread = f.app.state.notification_badge();
 
     let legacy_online_strength = || if f.app.state.online() { 4 } else { 0 };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

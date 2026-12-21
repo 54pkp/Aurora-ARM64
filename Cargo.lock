@@ -715,6 +715,7 @@ dependencies = [
  "flate2",
  "fs4",
  "futures-util",
+ "i18n",
  "image",
  "keyring",
  "libc",

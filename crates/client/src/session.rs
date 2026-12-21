@@ -1721,7 +1721,8 @@ async fn logon(conn: &Connection, events: &mut net::connection::Events, account:
         &CMsgClientLogon {
             protocol_version: Some(PROTOCOL_VERSION),
             client_os_type: Some(OS_TYPE_WIN11),
-            client_language: Some("english".into()),
+            // PICS has no per-request language field; set language on the CM session.
+            client_language: Some(i18n::language().steam_name().into()),
             should_remember_password: Some(remember),
             account_name: Some(account.account_name.clone()),
             access_token: Some(account.refresh_token.clone()),
@@ -5299,6 +5300,7 @@ impl Online {
                     sink(Event::Error("Could not load library".into()));
                     return Ok(None);
                 }
+                let created: Vec<_> = list.licenses.iter().map(|l| (l.package_id(), l.time_created())).collect();
                 let licenses: Vec<(u32, u64)> = list
                     .licenses
                     .iter()
@@ -5307,7 +5309,7 @@ impl Online {
                 sink(Event::Licenses { count: licenses.len() });
                 let (conn, tx, sink, me) = (self.conn.clone(), apps_tx.clone(), sink.clone(), self.me);
                 tokio::spawn(async move {
-                    match pics::resolve(&conn, &licenses, me).await {
+                    match pics::resolve(&conn, &licenses, &created, me).await {
                         Ok(catalog) => {
                             let _ = tx.send((catalog_generation, catalog));
                         }
@@ -5432,6 +5434,9 @@ impl Online {
                     if let Some(n) = f.game_name {
                         entry.game_name = (!n.is_empty()).then_some(n);
                     }
+                    // Presence updates are partial. An explicit logoff/hide supersedes
+                    // any game cached from a previous update; an omitted state does not.
+                    crate::state::clear_explicit_hidden_game(entry, f.persona_state);
                     if let Some(h) = f.avatar_hash {
                         entry.avatar_hash = Some(hex(&h));
                     }
