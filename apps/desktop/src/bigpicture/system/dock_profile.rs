@@ -480,6 +480,44 @@ pub(crate) fn build_wpctl_set_default_cmd(audio_sink: &str) -> Option<Vec<String
     Some(vec!["set-default".into(), trimmed.to_owned()])
 }
 
+/// Select only a live audio sink (never a source or stream). Numeric preferences
+/// keep their existing meaning while present. The symbolic per-mode defaults
+/// are resolved at hotplug time because PipeWire can reassign IDs after resume.
+#[cfg(any(test, target_os = "linux"))]
+fn resolve_audio_sink<'a>(plan: &ActiveOutputPlan, snapshot: &'a super::audio_mixer::WpctlStatusSnapshot) -> Option<&'a str> {
+    let nodes: Vec<_> = snapshot.sinks.iter()
+        .filter(|n| n.id.parse::<std::num::NonZeroU32>().is_ok() && n.id.bytes().all(|c| c.is_ascii_digit()))
+        .collect();
+    let preferred = plan.audio_sink.trim();
+    if let Some(n) = nodes.iter().find(|n| n.id == preferred || n.friendly_name.eq_ignore_ascii_case(preferred)) {
+        return Some(n.id.as_str());
+    }
+    let docked = matches!(&plan.mode_state, DockMode::Docked { .. });
+    let candidates: Vec<_> = nodes.into_iter().filter(|n| {
+        let name = n.friendly_name.to_lowercase();
+        let dp = name.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "dp");
+        let external = name.contains("hdmi") || name.contains("displayport") || name.contains("display port") || dp;
+        if docked {
+            external
+        } else {
+            !external && !["bluez", "bluetooth", "usb", "wireless"].iter().any(|s| name.contains(*s)) &&
+                ["speaker", "headphone", "headset", "analog stereo", "built-in audio", "扬声器", "耳机"].iter().any(|s| name.contains(*s))
+        }
+    }).collect();
+    if docked {
+        let connector = plan.connector_id.to_ascii_lowercase();
+        let mut exact = candidates.iter().filter(|n|
+            n.friendly_name.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .any(|word| word == connector));
+        if let (Some(node), None) = (exact.next(), exact.next()) { return Some(node.id.as_str()); }
+    }
+    // Do not arbitrarily route to the first of several different displays.
+    let default = candidates.iter().find(|n| n.is_default);
+    default.map(|n| n.id.as_str()).or_else(|| match candidates.as_slice() {
+        [only] => Some(only.id.as_str()), _ => None,
+    })
+}
+
 /// Read-only Linux probe combining `/sys/class/drm/card*-{DP,HDMI}*/status` and
 /// `swaymsg -t get_outputs -r`. Never writes to DRM sysfs or toggles DPMS.
 #[cfg(target_os = "linux")]
@@ -547,7 +585,11 @@ pub(crate) fn apply_dock_plan_linux(plan: &ActiveOutputPlan) {
             .env("LC_ALL", "C")
             .status();
     }
-    if let Some(wpctl_args) = build_wpctl_set_default_cmd(&plan.audio_sink) {
+    let snapshot = std::process::Command::new("wpctl").arg("status").env("LC_ALL", "C")
+        .output().ok().filter(|out| out.status.success())
+        .map(|out| super::audio_mixer::parse_wpctl_status(&String::from_utf8_lossy(&out.stdout)));
+    if let Some(wpctl_args) = snapshot.as_ref().and_then(|snap| resolve_audio_sink(plan, snap))
+        .and_then(build_wpctl_set_default_cmd) {
         let _ = std::process::Command::new("wpctl")
             .args(&wpctl_args)
             .env("LC_ALL", "C")
@@ -558,6 +600,31 @@ pub(crate) fn apply_dock_plan_linux(plan: &ActiveOutputPlan) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_routing_uses_only_unambiguous_live_sink_ids() {
+        use super::super::audio_mixer::{WpctlNodeEntry, WpctlStatusSnapshot};
+        let node = |id: &str, name: &str, default| WpctlNodeEntry { id: id.into(), friendly_name: name.into(),
+            volume_pct: None, muted: false, is_default: default };
+        let mut snap = WpctlStatusSnapshot { sinks: vec![node("11", "Built-in Audio Analog Stereo", true),
+            node("21", "HDMI", false), node("91", "USB Headphones", false)],
+            sources: vec![node("31", "HDMI Source", true)], ..Default::default() };
+        let mut plan = ActiveOutputPlan::default_handheld();
+        assert_eq!(resolve_audio_sink(&plan, &snap), Some("11"));
+        plan.mode_state = DockMode::Docked { connector_id: "DP-1".into() };
+        plan.connector_id = "DP-1".into();
+        plan.audio_sink = "hdmi-dp-dp-1".into();
+        assert_eq!(resolve_audio_sink(&plan, &snap), Some("21"));
+        snap.sinks.push(node("22", "DisplayPort", false));
+        assert_eq!(resolve_audio_sink(&plan, &snap), None);
+        snap.sinks[3].friendly_name = "DP-1".into();
+        assert_eq!(resolve_audio_sink(&plan, &snap), Some("22"));
+        plan.audio_sink = "21".into();
+        assert_eq!(resolve_audio_sink(&plan, &snap), Some("21"));
+        plan.audio_sink = "31".into();
+        snap.sinks.clear();
+        assert_eq!(resolve_audio_sink(&plan, &snap), None);
+    }
 
     #[test]
     fn defaults_initialize_handheld_1080p_120hz_plan() {

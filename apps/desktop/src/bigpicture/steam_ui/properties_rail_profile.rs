@@ -15,8 +15,7 @@ impl RailProfile {
         let [w, h] = screen;
         let [bw, bh] = body;
         let valid = [w, h, bw, bh, scale, ppp].into_iter().all(|v| v.is_finite() && v > 0.0);
-        if valid && interface == Some(false) && (1.6..=2.0).contains(&(w / h))
-            && bw * ppp >= 960.0 && bh * ppp >= 450.0
+        if valid && interface == Some(false) && w >= h
             && bw >= 760.0 * scale && bh >= 330.0 * scale
         {
             Self::OdinWide
@@ -129,12 +128,14 @@ mod tests {
         let body = [1920.0, 930.0];
         assert_eq!(detect(screen, body, 1.8, 1.0, Some(false)), OdinWide);
         assert_eq!(detect([960.0, 540.0], [960.0, 465.0], 1.0, 2.0, Some(false)), OdinWide);
+        assert_eq!(detect([2560.0,1080.0],body,1.8,1.0,Some(false)), OdinWide);
+        assert_eq!(detect(screen,[900.0,450.0],1.0,1.0,Some(false)), OdinWide);
         for interface in [None, Some(true)] {
             assert_eq!(detect(screen, body, 1.8, 1.0, interface), Existing);
         }
         for (screen, body, s, ppp) in [
-            ([1080.0, 1920.0], body, 1.8, 1.0), ([2560.0, 1080.0], body, 1.8, 1.0),
-            (screen, [900.0, 450.0], 1.0, 1.0), (screen, [1920.0, 480.0], 1.8, 1.0),
+            ([1080.0, 1920.0], body, 1.8, 1.0),
+            (screen, [700.0, 450.0], 1.0, 1.0), (screen, [1920.0, 480.0], 1.8, 1.0),
             (screen, body, f32::NAN, 1.0), (screen, body, 1.8, 0.0),
         ] {
             assert_eq!(detect(screen, body, s, ppp, Some(false)), Existing);

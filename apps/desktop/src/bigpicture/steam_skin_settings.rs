@@ -249,6 +249,17 @@ impl SteamSettingsCategory {
 // 2. SteamOS egui 0.37 Painting Helpers
 // ---------------------------------------------------------------------------
 
+/// One unobscured viewport for every Settings → Display focus state. Do not
+/// let focus, a conditional row, pixel density, or a device identifier move the pane.
+pub(super) fn display_rows_viewport(view: Rect, content_x: f32, width: f32, rows_top: f32, scale: f32) -> Rect {
+    let pad = 12.0 * scale;
+    let bottom = (view.bottom() - 6.0 * scale).max(view.top());
+    let top = rows_top.clamp(view.top(), bottom);
+    let left = (content_x - pad).clamp(view.left(), view.right());
+    let right = (content_x + width + pad).clamp(left, view.right());
+    Rect::from_min_max(pos2(left, top), pos2(right, bottom))
+}
+
 /// PageListItem contents scale around 12% horizontally, but not the hit area.
 /// CSS viewport units use the full page width, not the rail width or physical DPI.
 pub(super) fn rail_label_metrics(rect: Rect, viewport_w: f32, s: f32, hot: bool) -> (f32, f32, f32) {
@@ -1169,5 +1180,20 @@ mod tests {
             max_text_h(&out_150.shapes) > max_text_h(&out_100.shapes),
             "150% DPI settings row typography must scale larger than 100% baseline"
         );
+    }
+}
+
+#[cfg(test)]
+mod display_viewport_tests {
+    use super::*;
+    #[test]
+    fn display_focus_rows_never_move_the_header_or_leave_the_viewport() {
+        for (width, height, scale) in [(1280.0, 800.0, 1.25), (1920.0, 1080.0, 1.8), (2560.0, 1440.0, 2.0)] {
+            let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(width, height - 40.0));
+            let area = display_rows_viewport(view, width * 0.3, width * 0.65, 120.0, scale);
+            assert_eq!(area.top(), 120.0);
+            assert!(area.left() >= view.left() && area.right() <= view.right() && area.bottom() < view.bottom());
+            assert!(area.is_positive());
+        }
     }
 }

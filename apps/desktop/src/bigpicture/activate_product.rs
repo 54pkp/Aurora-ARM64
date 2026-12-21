@@ -456,8 +456,9 @@ pub(crate) fn show(
     // Only use the compact sheet when the docked keyboard leaves room for all real controls.
     let compact = reference.filter(|&u| osk_is_open && avail_rect.height() >= 530.0*u
         && (screen.height()-osk_h) >= 530.0*u && result_clone.is_none() && online && !demo && !busy);
-    let card_w = compact.map_or_else(|| max_card_w.min(720.0*s),
-        |u| super::settings::gap7::modal_width(max_card_w, u));
+    let card_w = if steam_skin {
+        super::steam_ui::modals::confirm_card_width(screen, s)
+    } else { max_card_w.min(720.0 * s) };
     let inner_pad = compact.map_or(28.0*s, |u| 54.0*u);
     let inner_w = (card_w - inner_pad * 2.0).max(200.0 * s);
 
@@ -506,7 +507,7 @@ pub(crate) fn show(
     // Keep ordinary layouts intact; the compact key sheet has a single title and live input.
     if compact.is_some() {
         paint::line(&p, pos2(left_x,y+header_h*0.38), Align2::LEFT_CENTER,
-            super::settings::bi("Enter your product code", "输入您的产品代码"), w::font_bold(24.0*s), header_fg, inner_w);
+            t!("Enter your product code"), w::font_bold(24.0*s), header_fg, inner_w);
     } else {
         p.text(
             pos2(left_x, y + header_h * 0.5),
@@ -519,7 +520,7 @@ pub(crate) fn show(
             &p,
             pos2(left_x + 42.0 * s, y + header_h * 0.5),
             Align2::LEFT_CENTER,
-            if retry { super::settings::bi("Product activation failed", "产品激活失败") } else { t!("Activate a product on Steam") },
+            if retry { t!("Product activation failed") } else { t!("Activate a product on Steam") },
             w::font_bold(24.0 * s),
             header_fg,
             (inner_w - 42.0 * s).max(40.0),
@@ -708,7 +709,7 @@ pub(crate) fn show(
     let act_rect = Rect::from_min_size(pos2(left_x, btn_y), vec2(btn_w, btn_h));
     let cancel_rect = Rect::from_min_size(pos2(left_x + btn_w + btn_gap, btn_y), vec2(btn_w, btn_h));
 
-    let act_label = if retry { super::settings::bi("Retry", "重试") } else if busy { t!("Activating…") } else { t!("Activate") };
+    let act_label = if retry { t!("Retry") } else if busy { t!("Activating…") } else { t!("Activate") };
     let cancel_label = if is_activated { t!("Close") } else { t!("Cancel") };
 
     let act_focused = focused == ModalControl::Activate && !osk_is_open;

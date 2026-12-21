@@ -80,6 +80,29 @@ mod w185_post_game_screenshot_timing {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn failed_worker_uses_same_identity_and_inclusive_deadline_without_opening_gallery() {
+        let t = Instant::now();
+        for (app, account, launch, active, idle, seconds, expected) in [
+            (7, 10, Some(t), 10, true, 15, true),
+            (7, 10, Some(t), 10, true, 16, false),
+            (8, 10, Some(t), 10, true, 1, false),
+            (7, 11, Some(t), 10, true, 1, false),
+            (7, 10, Some(t + Duration::from_secs(1)), 10, true, 1, false),
+            (7, 10, None, 10, true, 1, false),
+            (7, 10, Some(t), 11, true, 1, false),
+            (7, 10, Some(t), 10, false, 1, false),
+        ] {
+            let mut shots = PostGameShots::default();
+            assert!(!shots.stopped(7, 10, Some(t), true, true, t));
+            let now = t + Duration::from_secs(seconds);
+            assert_eq!(shots.accepts_ended(app, account, launch, active, idle, now), expected);
+            if expected {
+                assert!(shots.late_saved(7, 10, Some(t), 10, true, now));
+            }
+        }
+    }
+
+    #[test]
     fn w186_receipt_admission_outlives_gallery_and_respects_ownership() {
         let t = Instant::now();
         for permitted in [false, true] {

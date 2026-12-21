@@ -494,7 +494,12 @@ pub(crate) fn paint_glyph(
         }
         SteamGlyph::FaceConfirm | SteamGlyph::FaceBack | SteamGlyph::FaceX | SteamGlyph::FaceY => {
             let r = h.min(w) * 0.5;
-            p.circle_filled(c, r, fill);
+            if matches!(style, GlyphStyle::FooterLight | GlyphStyle::OdinFooterLight | GlyphStyle::PressedFlash) {
+                let face = Rect::from_center_size(c, vec2(2.0*r, 2.0*r));
+                p.rect_filled(face, corner_radius(r * 0.54), fill);
+            } else {
+                p.circle_filled(c, r, fill);
+            }
             if matches!(family, GlyphFamily::PlayStation) {
                 paint_playstation_face(p, c, r, glyph, ink);
             } else {

@@ -145,6 +145,31 @@ fn detect_suspend_clock_jump(prev_offset_ms: Option<i64>, current_offset_ms: Opt
     }
 }
 
+/// A receipt is derived from an acquired logind FD, never from the requested policy.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum KeepAliveReceipt {
+    #[default]
+    Inactive,
+    RequestedScope,
+    IdleOnlyFallback,
+    Unavailable,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl KeepAliveReceipt {
+    fn from_logind(active: bool, requested: crate::bigpicture::system::display_ergonomics::KeepAliveWhat,
+        acquired: Option<crate::bigpicture::system::display_ergonomics::KeepAliveWhat>) -> Self {
+        use crate::bigpicture::system::display_ergonomics::KeepAliveWhat::*;
+        match (active, requested, acquired) {
+            (false, _, _) => Self::Inactive,
+            (true, _, None) => Self::Unavailable,
+            (true, IdleAndSleep, Some(Idle)) => Self::IdleOnlyFallback,
+            (true, _, Some(_)) => Self::RequestedScope,
+        }
+    }
+}
+
 /// Dynamic keep-alive inhibitor request sent from the GUI policy engine to
 /// [`Monitor::set_keepalive`].
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -165,7 +190,7 @@ pub(crate) use live::{start_test, start_test_with_inhibitor};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod live {
     use super::{
-        Action, Input, InputStamp, KeepAliveRequest, Transition, TransitionTracker, WakeDebouncer,
+        Action, Input, InputStamp, KeepAliveReceipt, KeepAliveRequest, Transition, TransitionTracker, WakeDebouncer,
         state::State,
     };
     use crate::bigpicture::system::display_ergonomics::KeepAliveWhat;
@@ -230,6 +255,7 @@ mod live {
         pending: watch::Receiver<InputStamp>,
         quiesce_tx: watch::Sender<u64>,
         keepalive_tx: watch::Sender<KeepAliveRequest>,
+        keepalive_receipt: watch::Receiver<KeepAliveReceipt>,
         tracker: TransitionTracker,
     }
 
@@ -282,6 +308,11 @@ mod live {
                     true
                 }
             });
+        }
+
+        /// Last sampled result of the system-bus request, local to this monitor.
+        pub(crate) fn keepalive_receipt(&self) -> KeepAliveReceipt {
+            *self.keepalive_receipt.borrow()
         }
 
         /// Return a cheap thread-safe handle that releases Aurora's keep-alive
@@ -393,6 +424,7 @@ mod live {
         let (tx, pending) = watch::channel(InputStamp::default());
         let (quiesce_tx, mut quiesce_rx) = watch::channel(0u64);
         let (keepalive_tx, mut keepalive_rx) = watch::channel(KeepAliveRequest::default());
+        let (receipt_tx, keepalive_receipt) = watch::channel(KeepAliveReceipt::Unavailable);
         let check_clock_jump = matches!(endpoint, Endpoint::System);
         let task = handle.spawn(async move {
             let mut state = State::default();
@@ -440,6 +472,8 @@ mod live {
                         session.reacquire_inhibitor().await;
                         let req = keepalive_rx.borrow_and_update().clone();
                         session.sync_keepalive(&req).await;
+                        receipt_tx.send_replace(KeepAliveReceipt::from_logind(req.active, req.what,
+                            session.keepalive_inhibitor.as_ref().map(|(_, scope)| *scope)));
                     }
                     enum LoopTick {
                         Signal(Result<bool>),
@@ -472,8 +506,11 @@ mod live {
                                 let req = keepalive_rx.borrow_and_update().clone();
                                 if !debouncer.sleeping_emitted {
                                     session.sync_keepalive(&req).await;
+                                    receipt_tx.send_replace(KeepAliveReceipt::from_logind(req.active, req.what,
+                                        session.keepalive_inhibitor.as_ref().map(|(_, scope)| *scope)));
                                 } else if !req.active {
                                     session.release_keepalive().await;
+                                    receipt_tx.send_replace(KeepAliveReceipt::Inactive);
                                 }
                             }
                             LoopTick::Signal(Ok(preparing)) => {
@@ -528,6 +565,7 @@ mod live {
                         warned = false;
                     }
                 }
+                receipt_tx.send_replace(KeepAliveReceipt::Unavailable);
                 if let Some(action) = state.disconnected() {
                     if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
                         emit(immediate);
@@ -546,6 +584,7 @@ mod live {
             pending,
             quiesce_tx,
             keepalive_tx,
+            keepalive_receipt,
             tracker: TransitionTracker::default(),
         }
     }
@@ -563,7 +602,7 @@ mod live {
         use_inhibitor: bool,
         allow_session_power_inhibit: bool,
         inhibitor: Option<zbus::zvariant::OwnedFd>,
-        keepalive_inhibitor: Option<zbus::zvariant::OwnedFd>,
+        keepalive_inhibitor: Option<(zbus::zvariant::OwnedFd, KeepAliveWhat)>,
         keepalive_applied: Option<KeepAliveRequest>,
         kde_inhibit: Option<(Connection, u32)>,
     }
@@ -634,14 +673,14 @@ mod live {
         owner: &str,
         what: KeepAliveWhat,
         why: &str,
-    ) -> Option<zbus::zvariant::OwnedFd> {
+    ) -> Option<(zbus::zvariant::OwnedFd, KeepAliveWhat)> {
         let why = if why.trim().is_empty() {
             "Aurora power keep-alive"
         } else {
             why
         };
         match call_logind_inhibit(conn, owner, what.as_logind_what(), why, "block").await {
-            Ok(fd) => Some(fd),
+            Ok(fd) => Some((fd, what)),
             Err(Some(err))
                 if what == KeepAliveWhat::IdleAndSleep && is_polkit_access_denied(&err) =>
             {
@@ -652,7 +691,7 @@ mod live {
                 );
                 call_logind_inhibit(conn, owner, KeepAliveWhat::Idle.as_logind_what(), why, "block")
                     .await
-                    .ok()
+                    .ok().map(|fd| (fd, KeepAliveWhat::Idle))
             }
             Err(_) => None,
         }
@@ -1095,5 +1134,19 @@ mod transition_tests {
     fn start_test_with_inhibitor_rejects_malformed_bus_address() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let _ = super::start_test_with_inhibitor(rt.handle(), "unix:path=/tmp/a,guid=bad", 501, |_| {});
+    }
+}
+
+#[cfg(test)]
+mod keepalive_receipt_tests {
+    use super::KeepAliveReceipt as R;
+    use crate::bigpicture::system::display_ergonomics::KeepAliveWhat::*;
+    #[test]
+    fn effective_logind_scope_is_not_the_requested_scope_after_polkit_fallback() {
+        assert_eq!(R::from_logind(true, IdleAndSleep, Some(Idle)), R::IdleOnlyFallback);
+        assert_eq!(R::from_logind(true, Idle, Some(Idle)), R::RequestedScope);
+        assert_eq!(R::from_logind(true, IdleAndSleep, Some(IdleAndSleep)), R::RequestedScope);
+        assert_eq!(R::from_logind(true, IdleAndSleep, None), R::Unavailable);
+        assert_eq!(R::from_logind(false, Idle, None), R::Inactive);
     }
 }

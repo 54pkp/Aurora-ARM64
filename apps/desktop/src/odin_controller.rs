@@ -299,8 +299,31 @@ pub(crate) fn same_parent(pid: u32, parent: &Path) -> io::Result<bool> {
     Ok(parent_id() == pid && (ours.dev(), ours.ino()) == (theirs.dev(), theirs.ino()))
 }
 
-// Conservative duplicate prevention, matching the previous session helper.
-// Only inspect symlink names. Never open the input devices or read events.
+// A Deck HID interface can be open for motion without SDL exposing a usable
+// standard gamepad. Check only descriptor names and kernel capability metadata;
+// never open the input device, read events or change hidraw permissions.
+fn descriptor_is_standard_pad(path: &Path, sys_input: &Path) -> bool {
+    if path.parent() != Some(Path::new("/dev/input")) { return false; }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let numbered = |prefix: &str| name.strip_prefix(prefix)
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()));
+    if numbered("js") { return true; }
+    if !numbered("event") { return false; }
+    // BTN_GAMEPAD..BTN_THUMBR live together in the same kernel bitmap word.
+    // Odin's arm64 kernel exports unsigned-long chunks most-significant first.
+    let keys = sys_input.join(name).join("device/capabilities/key");
+    match fs::read_to_string(keys) {
+        Ok(bits) => {
+            const GAMEPAD: usize = 0x130;
+            let word = bits.split_whitespace().rev().nth(GAMEPAD / usize::BITS as usize);
+            word.and_then(|s| usize::from_str_radix(s, 16).ok()).is_some_and(|v|
+                ((v >> (GAMEPAD % usize::BITS as usize)) & 0x7fff) != 0)
+        }
+        // If kernel metadata is not readable, preserve the existing device
+        // rather than risk adding a duplicate endpoint.
+        Err(_) => true,
+    }
+}
 fn has_pad(parent: &Path) -> io::Result<bool> {
     for fd in fs::read_dir(parent.join("fd"))? {
         let path = match fs::read_link(fd?.path()) {
@@ -308,7 +331,7 @@ fn has_pad(parent: &Path) -> io::Result<bool> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if ["/dev/input/event", "/dev/input/js", "/dev/hidraw"].iter().any(|prefix| path.as_os_str().as_encoded_bytes().starts_with(prefix.as_bytes())) {
+        if descriptor_is_standard_pad(&path, Path::new("/sys/class/input")) {
             return Ok(true);
         }
     }
@@ -760,11 +783,20 @@ mod tests {
         fs::create_dir_all(root.join("fd")).unwrap();
         symlink("/dev/null", root.join("fd/0")).unwrap();
         assert!(!has_pad(&root).unwrap());
-        for path in ["/dev/input/event17", "/dev/input/js0", "/dev/hidraw2"] {
-            symlink(path, root.join("fd/1")).unwrap();
-            assert!(has_pad(&root).unwrap());
-            fs::remove_file(root.join("fd/1")).unwrap();
-        }
+        symlink("/dev/input/js0", root.join("fd/1")).unwrap();
+        assert!(has_pad(&root).unwrap());
+        fs::remove_file(root.join("fd/1")).unwrap();
+        symlink("/dev/hidraw2", root.join("fd/1")).unwrap();
+        assert!(!has_pad(&root).unwrap(), "hidraw alone is not a standard gamepad");
+        let key_dir = root.join("event3/device/capabilities");
+        fs::create_dir_all(&key_dir).unwrap();
+        let node = Path::new("/dev/input/event3");
+        fs::write(key_dir.join("key"), "20000 0").unwrap();
+        assert!(!descriptor_is_standard_pad(node, &root), "keyboard only");
+        let mut words = vec!["0".to_owned(); 1 + 0x130 / usize::BITS as usize];
+        words[0] = format!("{:x}", 1usize << (0x130 % usize::BITS as usize));
+        fs::write(key_dir.join("key"), words.join(" ")).unwrap();
+        assert!(descriptor_is_standard_pad(node, &root));
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -1,0 +1,1081 @@
+//! Download and storage settings.
+use super::*;
+
+pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags) -> Vec<Row> {
+    use crate::builtin::downloads::download_step;
+    let (s, regions) = with_downloads(f, |d, cx| (d.tv_settings(), d.tv_regions(cx))).unwrap_or_default();
+    let region = if s.region == "auto" {
+        t!("Automatic (recommended)").to_string()
+    } else {
+        regions.iter().find(|(id, _)| *id == s.region).map(|(_, n)| n.clone()).unwrap_or_else(|| s.region.clone())
+    };
+    let mut ids: Vec<String> = std::iter::once("auto".to_string()).chain(regions.iter().map(|(id, _)| id.clone())).collect();
+    // Keep a saved region reachable while the result list is empty or has changed.
+    if client::STANDALONE_ARM && !ids.contains(&s.region) {
+        ids.insert(1, s.region.clone());
+    }
+    let at = ids.iter().position(|i| *i == s.region).unwrap_or(0);
+    let count = ids.len();
+    let mut out = vec![
+        toggle(
+            "dl-auto-updates",
+            t!("Automatic updates"),
+            t!("Keep installed games up to date. Turn off to update only when you choose (or when you launch a game)."),
+            flags.auto_updates,
+            flag(|x| &mut x.auto_updates),
+        ),
+        toggle(
+            "dl-while-playing",
+            t!("Allow downloads while playing"),
+            t!("Pause Aurora's own downloads automatically while a game is running."),
+            s.while_playing,
+            dl(|d| d.while_playing = !d.while_playing),
+        ),
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        toggle(
+            "dl-steam-gameplay",
+            t!("Allow downloads during gameplay"),
+            t!("Let Steam update other games and download shaders while you play. Off uses less memory."),
+            client::gameplay_downloads(),
+            act(|_, _, _| {
+                client::set_gameplay_downloads(!client::gameplay_downloads());
+                client::apply_steam_prefs();
+            }),
+        ),
+        choice(
+            "dl-region",
+            t!("Download region"),
+            t!("Measured from this PC: the closest servers usually download fastest."),
+            region,
+            at == 0,
+            at + 1 >= count,
+            keyed_menu_step(ids.iter().map(|id| {
+                    let label = if id == "auto" { t!("Automatic (recommended)").to_owned() }
+                        else { regions.iter().find(|(key, _)| key == id).map(|(_, name)| name.clone()).unwrap_or_else(|| id.clone()) };
+                    (id.clone(), label)
+                }).collect::<Vec<_>>(), ids.iter().position(|id| id == &s.region), move |_, f, _, change| {
+                let next_idx = change.index(count, at);
+                let chosen = ids[next_idx].clone();
+                with_downloads(f, |d, cx| {
+                    let mut st = d.tv_settings();
+                    st.region = chosen;
+                    d.tv_apply(cx, st);
+                });
+            }),
+        ),
+        toggle("dl-limit-bw", t!("Limit bandwidth"), "", s.limit_bandwidth, dl(|d| d.limit_bandwidth = !d.limit_bandwidth)),
+    ];
+    if s.limit_bandwidth {
+        let speeds: &'static [u32] = if client::STANDALONE_ARM {
+            &[256, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000]
+        } else { &SPEEDS_KBPS };
+        let speed_idx = speeds.iter().position(|x| *x == s.limit_kbps).unwrap_or(0);
+        let shown = if client::STANDALONE_ARM {
+            format!("{} KiB/s", s.limit_kbps)
+        } else { format!("{:.1} MB/s", s.limit_kbps as f32 / 1000.0) };
+        out.push(choice(
+            "dl-speed",
+            t!("Speed limit"),
+            "",
+            shown,
+            if client::STANDALONE_ARM { s.limit_kbps <= speeds[0] } else { speed_idx == 0 },
+            if client::STANDALONE_ARM { s.limit_kbps >= speeds[speeds.len() - 1] } else { speed_idx + 1 >= speeds.len() },
+            menu_step(speeds.iter().map(|&speed| if client::STANDALONE_ARM {
+                format!("{speed} KiB/s")
+            } else { format!("{:.1} MB/s", speed as f32 / 1000.0) }),
+            speeds.iter().position(|speed| *speed == s.limit_kbps), move |_, f, _, change| {
+                with_downloads(f, |d, cx| {
+                    let mut st = d.tv_settings();
+                    st.limit_kbps = match change {
+                        ChoiceChange::Pick(i) => speeds[i],
+                        ChoiceChange::Step(delta) if client::STANDALONE_ARM => download_step(speeds, st.limit_kbps, delta),
+                        ChoiceChange::Step(delta) => step_in(speeds, st.limit_kbps, delta),
+                    };
+                    d.tv_apply(cx, st);
+                });
+            }),
+        ));
+    }
+    let (label, note) = if client::STANDALONE_ARM {
+        let note = if s.schedule && s.schedule_from == s.schedule_to {
+            t!("Equal hours block all new automatic updates.")
+        } else {
+            t!("Local time. Existing downloads continue. No scheduled wake.")
+        };
+        (t!("Queue automatic updates only between"), note)
+    } else { (t!("Only auto-update games between"), "") };
+    out.push(toggle("dl-schedule", label, note, s.schedule, dl(|d| d.schedule = !d.schedule)));
+    if s.schedule {
+        out.push(choice(
+            "dl-from",
+            t!("From"),
+            "",
+            hour(s.schedule_from),
+            s.schedule_from == 0,
+            s.schedule_from == 23,
+            menu_step((0u8..24).map(hour), Some(s.schedule_from as usize), |_, f, _, change| {
+                with_downloads(f, |d, cx| {
+                    let mut st = d.tv_settings();
+                    st.schedule_from = change.index(24, st.schedule_from as usize) as u8;
+                    d.tv_apply(cx, st);
+                });
+            }),
+        ));
+        out.push(choice(
+            "dl-to",
+            t!("To"),
+            "",
+            hour(s.schedule_to),
+            s.schedule_to == 0,
+            s.schedule_to == 23,
+            menu_step((0u8..24).map(hour), Some(s.schedule_to as usize), |_, f, _, change| {
+                with_downloads(f, |d, cx| {
+                    let mut st = d.tv_settings();
+                    st.schedule_to = change.index(24, st.schedule_to as usize) as u8;
+                    d.tv_apply(cx, st);
+                });
+            }),
+        ));
+    }
+    let conn_idx = CONNECTIONS.iter().position(|x| *x == s.connections).unwrap_or(0);
+    out.push(choice(
+        "dl-connections",
+        t!("Parallel connections"),
+        "",
+        s.connections.to_string(),
+        if client::STANDALONE_ARM { s.connections <= CONNECTIONS[0] } else { conn_idx == 0 },
+        if client::STANDALONE_ARM { s.connections >= CONNECTIONS[CONNECTIONS.len() - 1] } else { conn_idx + 1 >= CONNECTIONS.len() },
+        menu_step(CONNECTIONS.map(|count| count.to_string()), CONNECTIONS.iter().position(|count| *count == s.connections), |_, f, _, change| {
+            with_downloads(f, |d, cx| {
+                let mut st = d.tv_settings();
+                st.connections = match change {
+                    ChoiceChange::Pick(i) => CONNECTIONS[i],
+                    ChoiceChange::Step(delta) if client::STANDALONE_ARM => download_step(&CONNECTIONS, st.connections, delta),
+                    ChoiceChange::Step(delta) => step_in(&CONNECTIONS, st.connections, delta),
+                };
+                d.tv_apply(cx, st);
+            });
+        }),
+    ));
+    out.push(toggle(
+        "dl-bits",
+        t!("Show speeds in bits per second"),
+        "",
+        s.show_bits,
+        dl(|d| d.show_bits = !d.show_bits),
+    ));
+
+    // Shader pre-caching & Vulkan pre-compilation.
+    let locked = client::steam_settings_locked();
+    if let Some(precache) = client::steam_setting(client::SteamSetting::ShaderPreCaching) {
+        let note = locked
+            .map(|why| i18n::tr_dyn(why).to_string())
+            .unwrap_or_else(|| t!("Download shaders already compiled for your GPU and driver, so games stutter less.").into());
+        out.push(toggle_enabled(
+            "dl-shader-precache",
+            t!("Enable shader pre-caching"),
+            &note,
+            precache,
+            locked.is_none(),
+            act(move |_, _, _| {
+                let _ = client::set_steam_setting(client::SteamSetting::ShaderPreCaching, !precache);
+            }),
+        ));
+    }
+    #[cfg(not(windows))]
+    {
+        let precompile = client::shaders::precompile();
+        out.push(toggle(
+            "dl-shader-precompile",
+            t!("Compile shaders before a game starts"),
+            t!("Compile missing Vulkan shaders on launch instead of running Steam's background shader worker."),
+            precompile,
+            act(move |_, _, _| {
+                client::shaders::set_precompile(!precompile);
+                client::apply_steam_prefs();
+            }),
+        ));
+        if !precompile
+            && let Some(bg) = client::steam_setting(client::SteamSetting::ShaderBackgroundProcessing)
+        {
+            let note = locked
+                .map(|why| i18n::tr_dyn(why).to_string())
+                .unwrap_or_else(|| t!("Steam compiles downloaded shaders while it's open and idle.").into());
+            out.push(toggle_enabled(
+                "dl-shader-bg",
+                t!("Allow background processing of Vulkan shaders"),
+                &note,
+                bg,
+                locked.is_none(),
+                act(move |_, _, _| {
+                    let _ = client::set_steam_setting(client::SteamSetting::ShaderBackgroundProcessing, !bg);
+                }),
+            ));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(bg) = client::steam_setting(client::SteamSetting::ShaderBackgroundProcessing) {
+        let note = locked
+            .map(|why| i18n::tr_dyn(why).to_string())
+            .unwrap_or_else(|| t!("Steam compiles downloaded shaders while it's open and idle.").into());
+        out.push(toggle_enabled(
+            "dl-shader-bg",
+            t!("Allow background processing of Vulkan shaders"),
+            &note,
+            bg,
+            locked.is_none(),
+            act(move |_, _, _| {
+                let _ = client::set_steam_setting(client::SteamSetting::ShaderBackgroundProcessing, !bg);
+            }),
+        ));
+    }
+    out
+}
+
+pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    if !bp.settings.storage_prefs_loaded {
+        bp.settings.storage_prefs_loaded = true;
+        bp.settings.storage_prefs = load_storage_prefs_from_disk();
+    }
+    if let Some(rx) = &bp.settings.storage_rx {
+        match rx.try_recv() {
+            Ok((entries, cache_size)) => {
+                bp.settings.storage_cache = Some((Instant::now(), entries, cache_size));
+                bp.settings.storage_rx = None;
+                bp.settings.cache_clearing = false;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                bp.settings.storage_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    let current = storage_summaries(f);
+    let need_refresh = bp.settings.storage_cache.as_ref().is_none_or(|(at, entries, _)| {
+        at.elapsed() > Duration::from_secs(15)
+            || entries.len() != current.len()
+            || entries
+                .iter()
+                .zip(&current)
+                .any(|(entry, (path, summary))| entry.path != *path || entry.summary != *summary)
+    });
+    if need_refresh && bp.settings.storage_rx.is_none() {
+        bp.settings.storage_rx = Some(start_storage_probe(f, ctx.clone(), current));
+    }
+    let (entries, cache_size) = bp
+        .settings
+        .storage_cache
+        .as_ref()
+        .map(|(_, e, c)| (e.clone(), *c))
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    if entries.is_empty() {
+        out.push(Row::Info {
+            label: t!("Library folders").into(),
+            value: t!("None found").into(),
+        });
+    } else {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let installed_games = &f.app.local.installations;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let installed_games = &f.app.local.games;
+
+        let locale = hardware_info::DisplayLocale::current();
+        if entries.len() > 1 {
+            let lib_paths: Vec<String> = entries
+                .iter()
+                .map(|e| e.path.display().to_string())
+                .collect();
+            let cur_def = bp
+                .settings
+                .storage_prefs
+                .default_library_path
+                .as_deref()
+                .and_then(|p| lib_paths.iter().position(|x| x == p))
+                .unwrap_or(0);
+            let cur_label = lib_paths[cur_def].clone();
+            let count = lib_paths.len();
+            out.push(choice(
+                "storage-default-drive",
+                t!("Default install drive"),
+                t!("Preferred Aurora library folder for new game installations."),
+                cur_label,
+                cur_def == 0,
+                cur_def + 1 >= count,
+                menu_step(lib_paths.iter().cloned().collect::<Vec<_>>(), Some(cur_def), move |bp, _, _, change| {
+                    let next = change.index(lib_paths.len(), cur_def);
+                    bp.settings.storage_prefs.default_library_path =
+                        Some(lib_paths[next].clone());
+                    save_storage_prefs_to_disk(&bp.settings.storage_prefs);
+                }),
+            ));
+        }
+
+        let usable_cache = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now());
+        let details_receipt = if bp.is_steam_skin() {
+            usable_cache.map(|(receipt, _)| receipt)
+        } else { None };
+        for (drive_idx, entry) in entries.iter().enumerate() {
+            let bd = &entry.breakdown;
+            let drive_id = format!("drive-{drive_idx}");
+            let drive_label = entry.mount_summary.kind.label(locale);
+            let drive_games: Vec<local::storage_ops::GameStorageEntry> = installed_games
+                .iter()
+                .filter(|g| g.library == entry.path)
+                .map(|g| {
+                    let pg = entry.per_game.get(&g.app_id).copied().unwrap_or_default();
+                    local::storage_ops::GameStorageEntry {
+                        app_id: g.app_id,
+                        name: g.name.clone(),
+                        drive_id: drive_id.clone(),
+                        base_bytes: g.size_on_disk,
+                        shader_cache_bytes: pg.shader_cache_bytes,
+                        compatdata_bytes: pg.compatdata_bytes,
+                        workshop_bytes: pg.workshop_bytes,
+                        dlc_bytes: 0,
+                    }
+                })
+                .collect();
+            let drive_kind = match entry.mount_summary.kind {
+                hardware_info::StorageKind::InternalStorage => {
+                    local::storage_ops::StorageDriveKind::InternalUfsNvme
+                }
+                hardware_info::StorageKind::MicroSd => {
+                    local::storage_ops::StorageDriveKind::MicroSd
+                }
+                hardware_info::StorageKind::ExternalUsb => {
+                    local::storage_ops::StorageDriveKind::ExternalUsb
+                }
+            };
+            let drive_info = local::storage_ops::StorageDriveInfo {
+                id: drive_id.clone(),
+                label: entry.path.display().to_string(),
+                mount_point: entry.path.clone(),
+                kind: drive_kind,
+                total_bytes: entry.mount_summary.total_bytes.max(bd.total_accounted_bytes()),
+                available_bytes: entry.free_bytes.unwrap_or(0),
+                writable: true,
+                mounted: true,
+                filesystem: entry.mount_summary.filesystem.clone(),
+            };
+            let ops_summary = local::storage_ops::DriveStorageSummary::compute(&drive_info, &drive_games);
+            let usage_pct = (ops_summary.usage_fraction() * 100.0).round() as u32;
+            let segments = vec![
+                (bd.category_fraction(bd.games_bytes), Color32::from_rgb(0x1a, 0x9f, 0xff)),
+                (bd.category_fraction(bd.shader_cache_bytes), Color32::from_rgb(0xe5, 0xa9, 0x3c)),
+                (bd.category_fraction(bd.compat_prefixes_bytes), Color32::from_rgb(0x8c, 0x6c, 0xf0)),
+                (bd.category_fraction(bd.soundtracks_bytes), Color32::from_rgb(0x34, 0xc9, 0xa8)),
+            ];
+            let breakdown_detail = format!(
+                "{} · {} ({usage_pct}%) · {} {} / {} {} / {} {}",
+                format_storage_detail(entry.summary, entry.free_bytes),
+                t!("Storage breakdown"),
+                t!("Games"),
+                ui::bytes(bd.games_bytes),
+                t!("Shader cache"),
+                ui::bytes(bd.shader_cache_bytes),
+                t!("Compatdata"),
+                ui::bytes(bd.compat_prefixes_bytes),
+            );
+            out.push(Row::StorageBar {
+                label: entry.path.display().to_string(),
+                detail: breakdown_detail,
+                segments,
+            });
+            if let Some(receipt) = details_receipt {
+                out.push(storage_details_entry_row(receipt, entry, drive_label));
+            }
+            out.push(Row::Info {
+                label: format!("{} · {drive_label}", t!("Shader cache")),
+                value: ui::bytes(bd.shader_cache_bytes),
+            });
+            out.push(Row::Info {
+                label: format!("{} · {drive_label}", t!("Drive health")),
+                value: entry.mount_summary.format_drive_health_badge(locale),
+            });
+            if entry.orphaned.total_bytes() > 0 {
+                out.push(Row::Info {
+                    label: format!("{} · {drive_label}", t!("Orphaned shader & compatdata")),
+                    value: format!(
+                        "{} ({})",
+                        ui::bytes(entry.orphaned.total_bytes()),
+                        entry.orphaned.total_dirs(),
+                    ),
+                });
+            }
+            if drive_kind.is_removable()
+                && let Some(mount_point) = entry.verified_removable_mount.clone()
+            {
+                let eject_drive_id = drive_id.clone();
+                let eject_label = format!("{drive_label} ({})", mount_point.display());
+                out.push(Row::Button {
+                    key: format!("storage-eject-{drive_idx}"),
+                    icon: icons::DRIVES,
+                    label: format!("{} · {drive_label}", t!("Eject removable drive")),
+                    danger: true,
+                    checked: false,
+                    act: act(move |bp, _, _| {
+                        bp.settings.eject_confirm = Some(EjectConfirmState {
+                            drive_id: eject_drive_id.clone(),
+                            drive_label: eject_label.clone(),
+                            mount_point: mount_point.clone(),
+                            kind: drive_kind,
+                            focus_confirm: false,
+                            error: None,
+                        });
+                    }),
+                });
+            }
+        }
+
+        // Use one published snapshot for the entire app-level rank.
+        // Never join newer live installations to an older drive measurement.
+        if let Some((_, observed_entries)) = usable_cache {
+            out.extend(storage_top_app_rows(observed_entries));
+        } else {
+            out.push(Row::Info {
+                label: t!("Installed games by storage").into(),
+                value: t!("Waiting for current library totals").into(),
+            });
+        }
+    }
+    out.push(Row::Info {
+        label: t!("Picture cache").into(),
+        value: if bp.settings.cache_clearing {
+            t!("Clearing…").into()
+        } else {
+            ui::bytes(cache_size)
+        },
+    });
+    out.push(Row::Button {
+        key: "storage-clear-cache".into(),
+        icon: icons::TRASH,
+        label: t!("Clear picture cache").into(),
+        danger: false,
+        checked: false,
+        act: act(|bp, f, ctx| {
+            // P-P1-4: Drop GPU image references on UI thread and clear disk cache off-thread.
+            ctx.forget_all_images();
+            bp.settings.cache_clearing = true;
+            bp.settings.storage_cache = None;
+            bp.settings.storage_rx = None;
+            let wake = ctx.clone();
+            f.app._rt.spawn_blocking(move || {
+                let d = crate::image_cache::dir();
+                let _ = std::fs::remove_dir_all(&d);
+                let _ = std::fs::create_dir_all(&d);
+                wake.request_repaint_of(egui::ViewportId::ROOT);
+            });
+            f.actions.push(Action::Toast(t!("Picture cache cleared").into()));
+        }),
+    });
+    out.push(Row::Button {
+        key: "storage-refresh".into(),
+        icon: icons::REFRESH,
+        label: t!("Refresh storage info").into(),
+        danger: false,
+        checked: false,
+        act: act(|bp, f, _| {
+            bp.settings.storage_cache = None;
+            f.actions.push(Action::ReloadLocal);
+        }),
+    });
+    out.push(Row::Button {
+        key: "storage-desktop".into(),
+        icon: icons::FOLDER,
+        label: t!("Add library folder or restore backup (desktop)").into(),
+        danger: false,
+        checked: false,
+        act: act(|bp, f, ctx| {
+            bp.leave(ctx);
+            f.actions.push(Action::Navigate { page: "settings".into(), arg: None });
+        }),
+    });
+    out
+}
+
+pub(super) fn with_downloads<R>(f: &mut Frame, g: impl FnOnce(&mut Downloads, &mut extensions::Ctx) -> R) -> Option<R> {
+    let app = &mut *f.app;
+    let env = extensions::Env {
+        state: &app.state,
+        local: &app.local,
+        theme: &app.prefs.theme,
+        zoom: app.prefs.zoom,
+        client: &app.client,
+        actions: &mut *f.actions,
+    };
+    app.registry.with_ext::<Downloads, R>("downloads", env, g)
+}
+
+/// Change the download settings (the Downloads page applies them).
+pub(super) fn dl(change: impl FnOnce(&mut DownloadSettings) + 'static) -> Act {
+    act(move |_, f, _| {
+        with_downloads(f, |d, cx| {
+            let mut s = d.tv_settings();
+            change(&mut s);
+            d.tv_apply(cx, s);
+        });
+    })
+}
+
+pub(super) fn load_storage_prefs_from_disk() -> StorageUiPrefs {
+    let path = client::store::config_dir().join(STORAGE_PREFS_FILENAME);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<StorageUiPrefs>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn save_storage_prefs_to_disk(prefs: &StorageUiPrefs) {
+    let path = client::store::config_dir().join(STORAGE_PREFS_FILENAME);
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = save_json_atomic(&path, &json);
+    }
+}
+
+pub(super) fn summarize_libraries(
+    libraries: &[PathBuf],
+    copies: &[model::InstalledGame],
+    is_soundtrack: impl Fn(&model::InstalledGame) -> bool,
+) -> Vec<(PathBuf, local::ContentSummary)> {
+    libraries
+        .iter()
+        .map(|lib| {
+            let summary = local::summarize_installed_with(
+                copies.iter().filter(|g| &g.library == lib),
+                &is_soundtrack,
+            );
+            (lib.clone(), summary)
+        })
+        .collect()
+}
+
+pub(super) fn storage_summaries(f: &Frame) -> Vec<(PathBuf, local::ContentSummary)> {
+    // An app can have a real copy on each drive. The library grid has
+    // already collapsed those copies to one tile.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let copies = &f.app.local.installations;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let copies = &f.app.local.games;
+    summarize_libraries(&f.app.local.libraries, copies, |game| {
+        crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, game.app_id)
+    })
+}
+
+pub(super) fn format_storage_detail(summary: local::ContentSummary, free_bytes: Option<u64>) -> String {
+    let size = ui::bytes(summary.bytes());
+    let installed = if summary.soundtracks == 0 {
+        t!("{n} games · {size}", n = summary.games, size = size)
+    } else {
+        t!(
+            "{n} games · {m} soundtracks · {size}",
+            n = summary.games,
+            m = summary.soundtracks,
+            size = size
+        )
+    };
+    let free_text = free_bytes
+        .map(|b| t!("{free} free", free = ui::bytes(b)))
+        .unwrap_or_else(|| "—".into());
+    format!("{installed} · {free_text}")
+}
+
+pub(super) fn start_storage_probe(
+    f: &Frame,
+    ctx: egui::Context,
+    summaries: Vec<(PathBuf, local::ContentSummary)>,
+) -> std::sync::mpsc::Receiver<(Vec<StorageEntry>, u64)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let installed = &f.app.local.installations;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let installed = &f.app.local.games;
+    let installed_by_lib: Vec<_> = installed.iter().map(|g| {
+        (g.library.clone(), storage_details::CachedCopy {
+            app_id: g.app_id,
+            name: g.name.clone(),
+            base_bytes: g.size_on_disk,
+            install_dir: g.install_dir.clone(),
+        })
+    }).collect();
+
+    f.app._rt.spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let proc_mounts = std::fs::read_to_string("/proc/mounts").ok();
+        #[cfg(not(target_os = "linux"))]
+        let proc_mounts: Option<String> = None;
+
+        let entries = summaries
+            .into_iter()
+            .map(|(path, summary)| {
+                let cached_copies: Vec<_> = installed_by_lib.iter()
+                    .filter(|(lib, _)| *lib == path)
+                    .map(|(_, copy)| copy.clone())
+                    .collect();
+                let app_ids: Vec<_> = cached_copies.iter().map(|copy| copy.app_id).collect();
+                let detailed =
+                    local::storage_breakdown::library_detailed_storage(&path, &app_ids);
+                let breakdown = detailed.breakdown;
+                let free_bytes = breakdown
+                    .free_space_bytes
+                    .or_else(|| local::manage::available_space(&path));
+                let total_bytes = fs4::total_space(&path)
+                    .ok()
+                    .filter(|&b| b > 0)
+                    .unwrap_or_else(|| breakdown.total_accounted_bytes());
+                let kind = hardware_info::classify_storage_kind(&path);
+                let filesystem = proc_mounts
+                    .as_deref()
+                    .and_then(|mounts| hardware_info::parse_proc_mounts_fs(mounts, &path))
+                    .unwrap_or_default();
+                let verified_removable_mount = proc_mounts
+                    .as_deref()
+                    .and_then(|mounts| {
+                        local::storage_ops::find_verified_removable_mount_in_proc_mounts(
+                            mounts, &path,
+                        )
+                    })
+                    .filter(|mp| {
+                        std::fs::symlink_metadata(mp)
+                            .is_ok_and(|m| !m.file_type().is_symlink())
+                    });
+                let mount_summary = hardware_info::StorageMountSummary {
+                    label: path.display().to_string(),
+                    mount_point: path.display().to_string(),
+                    kind,
+                    total_bytes,
+                    available_bytes: free_bytes.unwrap_or(0),
+                    filesystem,
+                };
+                StorageEntry {
+                    free_bytes,
+                    path,
+                    summary,
+                    breakdown,
+                    per_game: detailed.per_game,
+                    cached_copies,
+                    orphaned: detailed.orphaned,
+                    mount_summary,
+                    verified_removable_mount,
+                }
+            })
+            .collect();
+        let cache = crate::image_cache::size();
+        let _ = tx.send((entries, cache));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+pub(super) fn show_eject_confirm_modal(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    steam_skin: bool,
+) -> bool {
+    let Some(mut modal) = bp.settings.eject_confirm.take() else {
+        return false;
+    };
+    let s = f.s;
+    let screen = ui.ctx().content_rect();
+    let p = ui.painter().clone();
+    p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(175));
+
+    let card_w = (540.0 * s).min(screen.width() - 48.0 * s);
+    let card_h = (250.0 * s).min(screen.height() - 48.0 * s);
+    let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+    let bg = if steam_skin { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
+    let text_col = if steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
+    let dim_col = if steam_skin { steam_skin_settings::COLOR_TEXT_SECONDARY } else { f.t.text_dim };
+    let radius = if steam_skin { CornerRadius::same(4) } else { paint::radius(14.0 * s) };
+    p.rect_filled(card, radius, bg);
+    p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
+
+    let title_pos = pos2(card.left() + 28.0 * s, card.top() + 24.0 * s);
+    paint::line(
+        &p,
+        title_pos,
+        Align2::LEFT_TOP,
+        t!("Eject removable drive"),
+        w::font_bold(24.0 * s),
+        text_col,
+        card.width() - 56.0 * s,
+    );
+    let body = modal.error.as_deref().unwrap_or(modal.drive_label.as_str());
+    let body_col = if modal.error.is_some() { f.t.danger } else { dim_col };
+    paint::line(
+        &p,
+        pos2(card.left() + 28.0 * s, card.top() + 72.0 * s),
+        Align2::LEFT_TOP,
+        body,
+        w::font(19.0 * s),
+        body_col,
+        card.width() - 56.0 * s,
+    );
+
+    let btn_w = (card.width() - 72.0 * s) * 0.5;
+    let btn_h = 54.0 * s;
+    let btn_y = card.bottom() - btn_h - 24.0 * s;
+    let cancel_rect = Rect::from_min_size(pos2(card.left() + 28.0 * s, btn_y), vec2(btn_w, btn_h));
+    let confirm_rect = Rect::from_min_size(pos2(cancel_rect.right() + 16.0 * s, btn_y), vec2(btn_w, btn_h));
+
+    let cancel_id = Id::unique("bp-set-eject-cancel");
+    let confirm_id = Id::unique("bp-set-eject-confirm");
+    if bp.focus.current != Some(cancel_id) && bp.focus.current != Some(confirm_id) {
+        bp.focus.current = Some(if modal.focus_confirm { confirm_id } else { cancel_id });
+    }
+    bp.preferred = Some(cancel_id);
+
+    let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, screen, Place::Bar);
+    let confirm_hit = bp.focus.item(ui, confirm_id, confirm_rect, screen, Place::Bar);
+    modal.focus_confirm = confirm_hit.focused;
+
+    let cancel_fill = if cancel_hit.focused { f.t.accent } else { f.t.surface_hover };
+    let confirm_fill = if confirm_hit.focused { f.t.danger } else { f.t.surface_hover };
+    p.rect_filled(cancel_rect, radius, cancel_fill);
+    p.rect_filled(confirm_rect, radius, confirm_fill);
+    p.text(
+        cancel_rect.center(),
+        Align2::CENTER_CENTER,
+        t!("Cancel"),
+        w::font_semibold(20.0 * s),
+        if cancel_hit.focused { f.t.on_accent } else { text_col },
+    );
+    p.text(
+        confirm_rect.center(),
+        Align2::CENTER_CENTER,
+        t!("Eject"),
+        w::font_semibold(20.0 * s),
+        if confirm_hit.focused { Color32::WHITE } else { f.t.danger },
+    );
+
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if esc || cancel_hit.activated {
+        return true;
+    }
+    if confirm_hit.activated {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let installed_games = &f.app.local.installations;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let installed_games = &f.app.local.games;
+
+        let running_on_drive: Vec<u32> = f
+            .app
+            .state
+            .playing
+            .into_iter()
+            .filter(|&app_id| {
+                installed_games
+                    .iter()
+                    .any(|g| g.app_id == app_id && g.library.starts_with(&modal.mount_point))
+            })
+            .collect();
+        let active_dl = active_download_id(&f.app.state);
+        #[cfg(target_os = "linux")]
+        let proc_mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let proc_mounts = String::new();
+        let is_symlink = std::fs::symlink_metadata(&modal.mount_point)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true);
+        let drive_info = local::storage_ops::StorageDriveInfo {
+            id: modal.drive_id.clone(),
+            label: modal.drive_label.clone(),
+            mount_point: modal.mount_point.clone(),
+            kind: modal.kind,
+            total_bytes: 0,
+            available_bytes: 0,
+            writable: true,
+            mounted: true,
+            filesystem: String::new(),
+        };
+        match local::storage_ops::plan_removable_drive_eject(
+            &drive_info,
+            &proc_mounts,
+            &running_on_drive,
+            active_dl,
+            true,
+            is_symlink,
+        ) {
+            Ok(plan) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let ctx_wake = ui.ctx().clone();
+                    let argv = plan.argv;
+                    f.app._rt.spawn_blocking(move || {
+                        if let Some((prog, args)) = argv.split_first() {
+                            let _ = std::process::Command::new(prog).args(args).status();
+                        }
+                        ctx_wake.request_repaint_of(egui::ViewportId::ROOT);
+                    });
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = plan;
+                bp.settings.storage_cache = None;
+                f.actions.push(Action::ReloadLocal);
+                f.actions.push(Action::Toast(t!("Removable drive ejected").into()));
+                return true;
+            }
+            Err(err) => {
+                modal.error = Some(err.to_string());
+                modal.focus_confirm = false;
+                bp.focus.current = Some(cancel_id);
+            }
+        }
+    }
+    bp.settings.eject_confirm = Some(modal);
+    true
+}
+
+pub(super) fn usable_storage_cache<'a>(
+    settings: &'a SettingsState, current_roots: &[PathBuf], now: Instant,
+) -> Option<(Instant, &'a [StorageEntry])> {
+    if settings.storage_rx.is_some() || settings.cache_clearing {
+        return None;
+    }
+    let (receipt, entries, _) = settings.storage_cache.as_ref()?;
+    if now.saturating_duration_since(*receipt) > STORAGE_DETAILS_MAX_AGE
+        || entries.len() != current_roots.len()
+        || !entries.iter().all(|entry| current_roots.iter().filter(|root| **root == entry.path).count() == 1)
+        || !current_roots.iter().all(|root| entries.iter().filter(|entry| entry.path == *root).count() == 1)
+    {
+        return None;
+    }
+    Some((*receipt, entries))
+}
+
+pub(super) fn storage_entry_root(entry: &StorageEntry) -> &std::path::Path {
+    entry.path.as_path()
+}
+
+pub(super) fn storage_top_app_rows(entries: &[StorageEntry]) -> Vec<Row> {
+    storage_top_apps::project(entries).into_iter().map(|app| {
+        let legacy_name = app.name;
+        let mut aux = Vec::new();
+        for (label, bytes) in [
+            (t!("Shader cache"), app.shader_cache_bytes),
+            (t!("Compatdata"), app.compatdata_bytes),
+            (t!("Workshop"), app.workshop_bytes),
+        ] {
+            if bytes > 0 {
+                aux.push(format!("{label} {}", ui::bytes(bytes)));
+            }
+        }
+        let aux = if aux.is_empty() { String::new() } else { format!(" · {}", aux.join(" / ")) };
+        Row::Button {
+            key: storage_top_apps::row_key(app.app_id),
+            icon: icons::DRIVES,
+            label: format!(
+                "{} · {} {} · {}: {}{} ({} / {})",
+                legacy_name,
+                t!("Recorded across libraries"),
+                ui::bytes(app.measured_bytes()),
+                t!("Copies"),
+                app.copy_count,
+                aux,
+                t!("Manage"),
+                t!("Move"),
+            ),
+            danger: false,
+            checked: false,
+            act: Act::ManageStorageApp(app.app_id),
+        }
+    }).collect()
+}
+
+pub(super) fn open_storage_top_app_with(
+    bp: &mut BigPicture, id: model::AppId, now: f64, clear_old_visit: impl FnOnce(&mut BigPicture),
+) -> bool {
+    if id == 0 || bp.page() != Page::Settings || bp.settings.section != STORAGE
+        || bp.settings.storage_detail_parent.is_some()
+    {
+        return false;
+    }
+    bp.open(Page::GameManage(id), now);
+    // The aggregate supplied only an AppID; it does not inherit an SD/internal
+    // mount picked on another Launcher visit. The real Manage page still owns
+    // its existing explicit Slot picker and all operation authorization.
+    let opened = bp.page() == Page::GameManage(id);
+    if opened {
+        clear_old_visit(bp);
+    }
+    opened
+}
+
+pub(super) fn open_storage_top_app(bp: &mut BigPicture, id: model::AppId, now: f64) -> bool {
+    open_storage_top_app_with(bp, id, now, |_bp| {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            _bp.slot = Default::default();
+        }
+    })
+}
+
+pub(super) fn storage_details_entry_row(receipt: Instant, entry: &StorageEntry, drive_label: &str) -> Row {
+    Row::Button {
+        key: storage_details::entry_key(&entry.path),
+        icon: icons::DRIVES,
+        label: format!("{} · {drive_label} · {}", t!("Library details"), entry.path.display()),
+        danger: false,
+        checked: false,
+        act: Act::EnterStorageDetails(storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path)),
+    }
+}
+
+pub(super) fn storage_details_scope(bp: &BigPicture) -> bool {
+    let usable = bp.is_steam_skin() && matches!(bp.page(), Page::Settings) && bp.settings.section == STORAGE
+        && !bp.osk_open() && !bp.settings.skin_dropdown.is_open() && !bp.settings.network_details.is_open()
+        && !bp.settings.steam_theme_nav.is_open() && bp.settings.eject_confirm.is_none()
+        && bp.settings.signout_guard.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let usable = usable && bp.settings.wifi_modal.is_none();
+    usable
+}
+
+pub(super) fn storage_details_open(bp: &BigPicture) -> bool {
+    storage_details_scope(bp) && bp.settings.storage_detail_parent.is_some()
+}
+
+pub(super) fn enter_storage_details(
+    bp: &mut BigPicture, current_roots: &[PathBuf], now: Instant,
+    selected: storage_details::ReadOnlyLibrarySelection,
+) -> bool {
+    if !storage_details_scope(bp) || bp.settings.storage_detail_parent.is_some() {
+        return false;
+    }
+    let Some((receipt, entries)) = usable_storage_cache(&bp.settings, current_roots, now) else { return false };
+    if selected.resolve(Some(receipt), entries, storage_entry_root).is_err() {
+        return false;
+    }
+    let old_index = bp.settings.last_row_index;
+    let scroll = bp.scroller("rows");
+    let finite = |value: f32| if value.is_finite() { value.max(0.0) } else { 0.0 };
+    let parent = StorageDetailParent {
+        selected,
+        row_index: old_index,
+        pos: finite(scroll.pos),
+        target: finite(scroll.target),
+    };
+    bp.settings.storage_detail_parent = Some(parent);
+    bp.settings.storage_transition_focus = Some((storage_details::back_id(), Some(0)));
+    let scroll = bp.scroller("storage-details");
+    scroll.pos = 0.0;
+    scroll.target = 0.0;
+    true
+}
+
+pub(super) fn close_storage_details(bp: &mut BigPicture) -> bool {
+    if !storage_details_open(bp) {
+        return false;
+    }
+    let Some(parent) = bp.settings.storage_detail_parent.take() else { return false };
+    let row = storage_details::entry_id(parent.selected.root());
+    bp.settings.storage_transition_focus = Some((row, parent.row_index));
+    bp.settings.storage_return_expected = Some(row);
+    bp.settings.rows_paused = Some(row);
+    let scroll = bp.scroller("rows");
+    scroll.pos = parent.pos;
+    scroll.target = parent.target;
+    true
+}
+
+pub(super) fn apply_storage_transition_focus(bp: &mut BigPicture) {
+    if let Some((id, index)) = bp.settings.storage_transition_focus.take() {
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        bp.settings.last_focus = Some(id);
+        bp.settings.last_row_index = index;
+    }
+}
+
+pub(super) fn check_storage_return_row(bp: &mut BigPicture, rows: &[Row]) {
+    let Some(expected) = bp.settings.storage_return_expected.take() else { return };
+    let exists = rows.iter().any(|row| match row {
+        Row::Button { act: Act::EnterStorageDetails(selected), .. } =>
+            storage_details::entry_id(selected.root()) == expected,
+        _ => false,
+    });
+    if !exists {
+        // If the root vanished, select the neutral Storage category, never
+        // another library's actionable row.
+        let neutral = nav_id(STORAGE);
+        bp.focus.current = Some(neutral);
+        bp.settings.last_focus = Some(neutral);
+        bp.settings.last_row_index = None;
+        bp.settings.rows_paused = None;
+    }
+}
+
+pub(super) fn storage_details_view(
+    settings: &SettingsState, current_roots: &[PathBuf], now: Instant,
+    selected: &storage_details::ReadOnlyLibrarySelection,
+) -> Option<(Instant, storage_details::DetailView)> {
+    let (receipt, entries) = usable_storage_cache(settings, current_roots, now)?;
+    let entry = selected.resolve(Some(receipt), entries, storage_entry_root).ok()?;
+    let mut games: Vec<_> = entry.cached_copies.iter().map(|copy| {
+        let extra = entry.per_game.get(&copy.app_id).copied().unwrap_or_default();
+        storage_details::GameLine {
+            app_id: copy.app_id,
+            name: copy.name.clone(),
+            bytes: copy.base_bytes.saturating_add(extra.shader_cache_bytes)
+                .saturating_add(extra.compatdata_bytes).saturating_add(extra.workshop_bytes),
+        }
+    }).collect();
+    games.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.app_id.cmp(&b.app_id)));
+    Some((receipt, storage_details::DetailView {
+        library: entry.path.display().to_string(),
+        summary: format_storage_detail(entry.summary, entry.free_bytes),
+        games,
+    }))
+}
+
+pub(super) fn draw_cached_storage_details(
+    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
+    current_roots: &[PathBuf], now: Instant,
+) {
+    let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return };
+    let selection = parent.selected.clone();
+    let detail = storage_details_view(&bp.settings, current_roots, now, &selection);
+    if let Some((receipt, _)) = detail.as_ref() {
+        let next = STORAGE_DETAILS_MAX_AGE.saturating_sub(now.saturating_duration_since(*receipt));
+        ui.ctx().request_repaint_after(next.max(Duration::from_millis(5)));
+    }
+    let s = primitives::sanitize_scale(scale);
+    let clip = view.intersect(ui.clip_rect());
+    if !clip.is_positive() { return; }
+    let left = clip.left() + pad;
+    let top = clip.top() + 8.0 * s;
+    ui.painter().text(pos2(left, top), Align2::LEFT_TOP, t!("Library details"),
+        w::font_bold(38.0 * s), steam_skin_settings::COLOR_TEXT_PRIMARY);
+    let body = Rect::from_min_max(
+        pos2(left, (top + 68.0 * s).min(clip.bottom())),
+        pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
+    ).intersect(clip);
+    if !body.is_positive() { return; }
+    bp.preferred = Some(storage_details::back_id());
+    let pos = bp.scroller("storage-details").pos;
+    let origin = body.top() - pos;
+    let result = storage_details::draw(ui, &mut bp.focus, body, origin, s, ui.is_enabled(),
+        selection.root(), detail.as_ref().map(|(_, view)| view));
+    if result.back {
+        if close_storage_details(bp) {
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+    if !ui.is_enabled() {
+        return;
+    }
+    let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
+        .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
+    let scroll = bp.scroller("storage-details");
+    if ui.rect_contains_pointer(body) {
+        scroll.target -= ui.input(|input| input.smooth_scroll_delta.y);
+    }
+    if let Some((start, end)) = reveal {
+        scroll.reveal(start, end, body.height(), 16.0 * s);
+    }
+    scroll.clamp(result.next_y - origin, body.height());
+    scroll.step(ui);
+}

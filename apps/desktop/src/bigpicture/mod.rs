@@ -372,6 +372,17 @@ pub struct BigPicture {
     clock_jump: system::clock_recovery::ClockJumpDetector,
     clock_jump_origin: Option<std::time::Instant>,
     clock_jump_last_check: Option<std::time::Instant>,
+    // UI reads only a cached number. All disk I/O and NTP status queries stay off the UI thread.
+    clock_anchor_utc: Option<u64>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    clock_anchor_worker: Option<mpsc::Receiver<Option<u64>>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    clock_anchor_started: bool,
+    clock_anchor_refresh: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    dock_worker: Option<mpsc::Receiver<()>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    dock_last_probe: Option<std::time::Instant>,
     /// Current cold-boot / TLS clock skew recovery state for the top banner.
     clock_recovery_status: system::clock_recovery::ClockRecoveryStatus,
     clock_sync_rx: Option<mpsc::Receiver<Result<i64, String>>>,
@@ -1784,7 +1795,11 @@ impl BigPicture {
         self.evaluate_clock_recovery_status(wall_utc);
         let event = self.clock_jump.observe(wall_utc, monotonic_ms)?;
         let delta_secs = i64::try_from(event.jumped_secs).unwrap_or(i64::MAX);
-        self.clock_recovery_status = system::clock_recovery::ClockRecoveryStatus::Synced;
+        // A step wakes reconnect, but it is not by itself a trusted time source.
+        self.clock_anchor_refresh = true;
+        if !matches!(self.clock_recovery_status, system::clock_recovery::ClockRecoveryStatus::ColdBootEpochDetected { .. }) {
+            self.clock_recovery_status = system::clock_recovery::ClockRecoveryStatus::Synced;
+        }
         client::session::notify_clock_stepped(delta_secs);
         Some(event.jumped_secs)
     }
@@ -1799,7 +1814,7 @@ impl BigPicture {
             return;
         }
         let anchor = system::clock_recovery::SYSTEMD_BUILT_IN_EPOCH_2026_10_18_UTC
-            .saturating_add(86_400);
+            .saturating_add(86_400).max(self.clock_anchor_utc.unwrap_or_default());
         let detected = system::clock_recovery::detect_cold_boot_epoch(
             wall_utc,
             anchor,
@@ -1827,6 +1842,11 @@ impl BigPicture {
                 }
             }
             client::Event::LoggedIn { .. } | client::Event::Link(client::Link::Online) => {
+                // Becoming online can make the host time service available after boot.
+                // Neither an offline login nor an online event itself certifies the time.
+                if self.clock_anchor_utc.is_none() && matches!(event, client::Event::Link(client::Link::Online)) {
+                    self.clock_anchor_refresh = true;
+                }
                 if matches!(
                     self.clock_recovery_status,
                     system::clock_recovery::ClockRecoveryStatus::TlsErrorSuspectsClockSkew
@@ -1856,6 +1876,7 @@ impl BigPicture {
             Ok(Ok(delta_secs)) => {
                 self.clock_sync_rx = None;
                 self.clock_recovery_status = system::clock_recovery::ClockRecoveryStatus::Synced;
+                self.clock_anchor_refresh = true;
                 client::session::notify_clock_stepped(delta_secs.max(61));
                 ctx.request_repaint();
             }
@@ -1941,6 +1962,86 @@ impl BigPicture {
         ctx.request_repaint();
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn poll_clock_anchor(&mut self, rt: &tokio::runtime::Runtime, ctx: &egui::Context) {
+        if let Some(rx) = &self.clock_anchor_worker {
+            match rx.try_recv() {
+                Ok(anchor) => {
+                    self.clock_anchor_utc = anchor.or(self.clock_anchor_utc);
+                    self.clock_anchor_worker = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.clock_anchor_worker = None,
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+        }
+        if self.clock_anchor_started && !self.clock_anchor_refresh { return; }
+        self.clock_anchor_started = true;
+        self.clock_anchor_refresh = false;
+        let (tx, rx) = mpsc::channel();
+        self.clock_anchor_worker = Some(rx);
+        let wake = ctx.clone();
+        rt.spawn_blocking(move || {
+            use system::clock_recovery::{ClockGuard, SYSTEMD_BUILT_IN_EPOCH_2026_10_18_UTC};
+            let anchor = ClockGuard::default_anchor_path().and_then(|path| {
+                let mut guard = ClockGuard::new(path);
+                // A successful time-setting command, HTTP Date, login or an ordinary wall-clock
+                // jump is not synchronization evidence. Only accept the host's positive NTP status.
+                let synced = std::process::Command::new("timeout")
+                    .args(["2s", "timedatectl", "show", "--property=NTPSynchronized", "--value"]).output()
+                    .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "yes");
+                if synced && let Ok(wall) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                    let utc = wall.as_secs();
+                    if utc >= SYSTEMD_BUILT_IN_EPOCH_2026_10_18_UTC.saturating_add(86_400) {
+                        if let Err(err) = guard.record_known_good(utc) {
+                            tracing::warn!("could not persist trusted clock anchor: {err}");
+                        }
+                    }
+                }
+                guard.anchor_utc_secs()
+            });
+            let _ = tx.send(anchor);
+            wake.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+
+    // Background polling is independent of the render pass, so it also runs with the game in
+    // front. Use one worker at a time and reread user preferences, rather than caching a
+    // competing persistent copy of the display page's machine. Nothing changes on a stable probe.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn poll_dock_background(&mut self, rt: &tokio::runtime::Runtime, ctx: &egui::Context) {
+        use system::dock_profile::{DockStateMachine, apply_dock_plan_linux, probe_external_displays_linux};
+        use std::time::{Duration, Instant};
+        const INTERVAL: Duration = Duration::from_secs(5);
+        if let Some(rx) = &self.dock_worker {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                _ => self.dock_worker = None,
+            }
+        }
+        let now = Instant::now();
+        if let Some(left) = self.dock_last_probe.and_then(|t| INTERVAL.checked_sub(now.saturating_duration_since(t)))
+            && !left.is_zero() {
+            ctx.request_repaint_after_for(left, egui::ViewportId::ROOT);
+            return;
+        }
+        self.dock_last_probe = Some(now);
+        let (tx, rx) = mpsc::channel();
+        self.dock_worker = Some(rx);
+        let wake = ctx.clone();
+        rt.spawn_blocking(move || {
+            let probes = probe_external_displays_linux();
+            let mut dock = DockStateMachine::load_from_disk();
+            if let Some(plan) = dock.reconcile_hotplug(&probes) {
+                if let Err(err) = dock.save_to_disk() {
+                    tracing::warn!("dock transition could not be persisted: {err}");
+                }
+                apply_dock_plan_linux(&plan);
+            }
+            let _ = tx.send(());
+            wake.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+
     /// Lightweight periodic wall-clock vs monotonic jump check (at most once
     /// per second). Immediately wakes Steam CM reconnect after Odin 3 cold-boot
     /// `08:00` -> real network time `chronyd` step (`> 60s`).
@@ -1979,8 +2080,23 @@ fn id_pair(arg: &str) -> Option<(GroupChatId, ChatRoomId)> {
     Some((group.parse().ok()?, room.parse().ok()?))
 }
 
+// A vertical D-pad repeat at the edge of registered items should move through the
+// activity feed. Reveals after a successful focus move stay in the normal scroller.
+fn detail_edge_step(dir: Option<Dir>, moved: bool, height: f32, viewport: f32, scale: f32) -> f32 {
+    if moved || !height.is_finite() || !viewport.is_finite() || height <= viewport { return 0.0; }
+    match dir {
+        Some(Dir::Down) => 120.0 * scale,
+        Some(Dir::Up) => -120.0 * scale,
+        _ => 0.0,
+    }
+}
+
 /// Drain controller events even when the root window has no frame to draw.
 pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !app.demo && !app.exiting {
+        app.bigpicture.poll_clock_anchor(&app._rt, ctx);
+    }
     app.bigpicture.check_clock_jump();
     app.bigpicture.poll_clock_sync(ctx);
     app.bigpicture.sync_input_tuning(
@@ -2043,6 +2159,11 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ctx, visible, &app.state);
     let playing = bp.playback != Playback::Idle;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if signed_in && !app.demo && !app.exiting && (bp.active || playing)
+        && !(visible && focused && !playing && matches!(bp.page(), Page::Settings)) {
+        bp.poll_dock_background(&app._rt, ctx);
+    }
     if !app.demo && (!focused || playing || !signed_in) {
         bp.settings.stop_input_test();
     }
@@ -3328,7 +3449,13 @@ impl BigPicture {
                 && wheel == 0.0 && f.stick_scroll == 0.0 {
                 self.steam_home_navigation.news_reveal(&self.focus)
             } else { None };
+            let detail_step = if steam_skin && matches!(self.page(), Page::Game(_))
+                && self.page() == page && !overlay_blocks_bg && !self.launch_dialog
+                && !self.focus.current.is_some_and(is_bar_id) {
+                detail_edge_step(dir, moved, height, visible_h, s)
+            } else { 0.0 };
             let sc = self.scroll.entry(key).or_default();
+            sc.target += detail_step;
             if wheel != 0.0 && ui.rect_contains_pointer(view) && !page_has_own_scroll {
                 sc.target -= wheel;
             }
@@ -3450,7 +3577,6 @@ impl BigPicture {
         }
         if let Some(mut drawer) = self.library_filter_drawer.take() {
             let gap16 = !f.app.demo && self.is_steam_skin() && !drawer.is_sort_menu()
-                && steam_ui::chrome::verified_odin_chrome_session()
                 && !self.settings.ensure_accessibility_loaded().high_contrast;
             let lib_model = screens::build_library_model_impl(self, ui, &mut f, gap16);
             let (action, close) = steam_ui::library::draw_library_overlay(
@@ -5204,6 +5330,26 @@ mod layout_tests {
         assert!(bp.close_osk());
         assert!(!bp.chat_keys);
         assert_eq!(bp.focus.current, Some(screens::chat_input_id()));
+    }
+
+    #[test]
+    fn detail_feed_edge_scrolls_only_when_a_vertical_move_hits_the_end() {
+        assert_eq!(detail_edge_step(Some(Dir::Down), false, 1000.0, 600.0, 1.0), 120.0);
+        assert_eq!(detail_edge_step(Some(Dir::Up), false, 1000.0, 600.0, 1.5), -180.0);
+        assert_eq!(detail_edge_step(Some(Dir::Down), true, 1000.0, 600.0, 1.0), 0.0);
+        assert_eq!(detail_edge_step(Some(Dir::Down), false, 600.0, 600.0, 1.0), 0.0);
+        assert_eq!(detail_edge_step(Some(Dir::Right), false, 1000.0, 600.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn persisted_anchor_flags_a_backwards_clock_after_the_build_epoch() {
+        let mut bp = BigPicture::default();
+        let floor = system::clock_recovery::SYSTEMD_BUILT_IN_EPOCH_2026_10_18_UTC + 86_400;
+        bp.clock_anchor_utc = Some(floor + 30 * 86_400);
+        bp.evaluate_clock_recovery_status(floor + 86_400);
+        assert!(bp.clock_recovery_banner_visible());
+        bp.evaluate_clock_recovery_status(floor + 31 * 86_400);
+        assert!(!bp.clock_recovery_banner_visible());
     }
 
     #[test]

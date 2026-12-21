@@ -5,6 +5,98 @@
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod game_input;
+mod system;
+mod display;
+mod power;
+mod controller;
+mod downloads;
+mod security;
+use system::recording_slider_input_delta;
+use system::recording_mode_label;
+use system::recording_quality_label;
+use system::start_hardware_probe;
+use system::format_clock_diag_status;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use system::show_wifi_modal;
+use system::network_details_open;
+use system::enter_network_details;
+use system::close_network_details;
+use system::apply_network_transition_focus;
+use system::enter_bluetooth_overview;
+use system::close_bluetooth_overview;
+use system::apply_bluetooth_transition_focus;
+use system::bluetooth_overview_cache;
+use system::show_bluetooth_overview;
+use system::internet_account_row;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use system::internet_wifi_notice;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use system::aurora_default_wifi_rows;
+use system::draw_cached_network_details;
+use system::draw_network_details_page;
+use display::load_display_color_from_path;
+use display::save_display_color_to_path;
+use display::load_accessibility_from_disk;
+use display::ensure_display_color_loaded;
+use display::dock_scaling_label;
+use display::accessibility_rows;
+use downloads::summarize_libraries;
+use downloads::format_storage_detail;
+use downloads::show_eject_confirm_modal;
+use downloads::usable_storage_cache;
+use downloads::storage_top_app_rows;
+use downloads::open_storage_top_app_with;
+use downloads::open_storage_top_app;
+use downloads::storage_details_entry_row;
+use downloads::storage_details_open;
+use downloads::enter_storage_details;
+use downloads::close_storage_details;
+use downloads::apply_storage_transition_focus;
+use downloads::check_storage_return_row;
+use downloads::storage_details_view;
+use downloads::draw_cached_storage_details;
+use controller::controller_cloud_row;
+use controller::steam_controller_inventory_first;
+use controller::controller_calibration_row_id;
+use controller::controller_calibration_title;
+use controller::controller_calibration_scope;
+use controller::controller_calibration_active;
+use controller::panel_text;
+use controller::panel_title;
+#[cfg(test)]
+use controller::{controller_calibration_rows, controller_panel_rows};
+use controller::panel_entry;
+use controller::panel_button;
+use controller::current_controller_panel;
+use controller::navigate_controller_panel;
+use controller::open_controller_calibration;
+use controller::open_controller_panel;
+use controller::open_hub_guide;
+use controller::apply_controller_calibration_transition;
+use controller::hub_title;
+use controller::hub_button;
+use controller::hub_bookmark;
+use controller::hub_focus;
+use controller::open_hub;
+use controller::enter_hub_pane;
+use controller::back_hub;
+use controller::hub_family_toggle;
+use controller::hub_rows;
+use controller::controller_refresh_row;
+use security::family_pin_rows;
+use display::display_resolution_rows;
+#[cfg(test)]
+use display::steam_display_rows;
+use display::DISPLAY_COLOR_DISCLOSURE;
+use display::display_color_group_member;
+#[cfg(test)]
+use display::steam_display_with_color_disclosure;
+use controller::controller_toggle;
+use controller::deadzone;
+#[cfg(test)]
+use power::step_power_sleep_preset;
+#[cfg(test)]
+use power::format_power_sleep_mins;
 mod cloud_readout;
 mod family_readout;
 mod gap1a;
@@ -85,69 +177,10 @@ struct StorageUiPrefs {
     default_library_path: Option<String>,
 }
 
-/// Frozen Contract 1 (`A1`) schema at `client::store::config_dir().join("power_sleep_policy.json")`.
-pub(crate) const POWER_SLEEP_POLICY_FILENAME: &str = "power_sleep_policy.json";
+pub(crate) use display_ergonomics::PowerSleepPolicy;
+pub(crate) use display_ergonomics::{POWER_SLEEP_POLICY_FILENAME, POWER_SLEEP_MAX_MINS};
 pub(crate) const POWER_SLEEP_PRESETS_MINS: [u16; 6] = [0, 5, 10, 15, 30, 60];
-pub(crate) const POWER_SLEEP_MAX_MINS: u16 = 240;
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub(crate) struct PowerSleepPolicy {
-    pub version: u32,
-    pub ac_sleep_mins: u16,
-    pub battery_sleep_mins: u16,
-    pub ac_dim_mins: u16,
-    pub battery_dim_mins: u16,
-    pub inhibit_during_activity: bool,
-    pub inhibit_what: String,
-}
-
-impl Default for PowerSleepPolicy {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            ac_sleep_mins: 0,
-            battery_sleep_mins: 15,
-            ac_dim_mins: 0,
-            battery_dim_mins: 5,
-            inhibit_during_activity: true,
-            inhibit_what: "idle:sleep".to_owned(),
-        }
-    }
-}
-
-impl PowerSleepPolicy {
-    pub(crate) fn sanitized(mut self) -> Self {
-        self.version = 1;
-        self.ac_sleep_mins = self.ac_sleep_mins.min(POWER_SLEEP_MAX_MINS);
-        self.battery_sleep_mins = self.battery_sleep_mins.min(POWER_SLEEP_MAX_MINS);
-        self.ac_dim_mins = self.ac_dim_mins.min(POWER_SLEEP_MAX_MINS);
-        self.battery_dim_mins = self.battery_dim_mins.min(POWER_SLEEP_MAX_MINS);
-        if self.inhibit_what != "idle" {
-            self.inhibit_what = "idle:sleep".to_owned();
-        }
-        self
-    }
-
-    pub(crate) fn default_path() -> PathBuf {
-        client::store::config_dir().join(POWER_SLEEP_POLICY_FILENAME)
-    }
-
-    pub(crate) fn load_from_path(path: &std::path::Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
-            .map(Self::sanitized)
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let clean = self.clone().sanitized();
-        let json = serde_json::to_string_pretty(&clean)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        save_json_atomic_private(path, &json)
-    }
-}
+const _: () = assert!(POWER_SLEEP_PRESETS_MINS[5] <= POWER_SLEEP_MAX_MINS);
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Clone, Debug)]
@@ -219,47 +252,7 @@ const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
 const CHARGE_LIMIT_FILENAME: &str = "charge_limit.json";
 const STORAGE_PREFS_FILENAME: &str = "storage_prefs.json";
 
-fn load_display_color_from_path(path: &std::path::Path) -> DisplayColorPersist {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return DisplayColorPersist::default();
-    };
-    if !meta.file_type().is_file() || meta.len() > 64 * 1024 {
-        return DisplayColorPersist::default();
-    }
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<DisplayColorPersist>(&raw).ok())
-        .map(|mut p| {
-            p.color_settings = p.color_settings.sanitized();
-            p.night_mode.color_temp_kelvin =
-                display_ergonomics::clamp_color_temp_kelvin(p.night_mode.color_temp_kelvin);
-            p
-        })
-        .unwrap_or_default()
-}
 
-fn save_display_color_to_path(
-    path: &std::path::Path,
-    data: &DisplayColorPersist,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let clean = DisplayColorPersist {
-        color_settings: data.color_settings.sanitized(),
-        night_mode: display_ergonomics::NightModeConfig {
-            color_temp_kelvin: display_ergonomics::clamp_color_temp_kelvin(
-                data.night_mode.color_temp_kelvin,
-            ),
-            ..data.night_mode
-        },
-    };
-    let json = serde_json::to_string_pretty(&clean)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
-}
 
 fn save_json_atomic(path: &std::path::Path, json: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -270,104 +263,13 @@ fn save_json_atomic(path: &std::path::Path, json: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-fn save_json_atomic_private(path: &std::path::Path, json: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = std::fs::remove_file(&tmp);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(json.as_bytes())?;
-        f.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, json)?;
-    }
-    std::fs::rename(&tmp, path)
-}
 
-fn load_storage_prefs_from_disk() -> StorageUiPrefs {
-    let path = client::store::config_dir().join(STORAGE_PREFS_FILENAME);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<StorageUiPrefs>(&raw).ok())
-        .unwrap_or_default()
-}
 
-fn save_storage_prefs_to_disk(prefs: &StorageUiPrefs) {
-    let path = client::store::config_dir().join(STORAGE_PREFS_FILENAME);
-    if let Ok(json) = serde_json::to_string_pretty(prefs) {
-        let _ = save_json_atomic(&path, &json);
-    }
-}
 
-fn save_power_sleep_policy_and_signal(policy: &PowerSleepPolicy, ctx: &egui::Context) {
-    let clean = policy.clone().sanitized();
-    let _ = clean.save_to_path(&PowerSleepPolicy::default_path());
-    ctx.data_mut(|d| {
-        let key = Id::unique("aurora_power_sleep_policy_rev");
-        let next = d.get_temp::<u64>(key).unwrap_or(0).wrapping_add(1);
-        d.insert_temp(key, next);
-    });
-}
 
-fn step_power_sleep_preset(current: u16, delta: i32) -> u16 {
-    let idx = POWER_SLEEP_PRESETS_MINS
-        .iter()
-        .enumerate()
-        .min_by_key(|&(_, &v)| v.abs_diff(current))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    let next_idx = step_index(POWER_SLEEP_PRESETS_MINS.len(), idx, delta, delta > 1);
-    POWER_SLEEP_PRESETS_MINS[next_idx]
-}
 
-fn format_power_sleep_mins(mins: u16, is_dim: bool) -> String {
-    if mins == 0 {
-        if is_dim {
-            t!("Never dim").to_string()
-        } else {
-            t!("Never sleep").to_string()
-        }
-    } else {
-        t!("{mins} min", mins = mins)
-    }
-}
 
-fn load_audio_prefs_from_disk() -> audio_mixer::AudioUiPrefs {
-    audio_mixer::AudioUiPrefs::load_from_disk()
-}
 
-fn save_audio_prefs_to_disk(prefs: &audio_mixer::AudioUiPrefs) {
-    let path = audio_mixer::AudioUiPrefs::default_path();
-    if let Ok(json) = prefs.to_json_string() {
-        let _ = save_json_atomic(&path, &json);
-    }
-}
-
-fn load_accessibility_from_disk() -> accessibility::AccessibilityConfig {
-    let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| accessibility::AccessibilityConfig::from_json(&raw).ok())
-        .unwrap_or_default()
-}
-
-fn save_accessibility_to_disk(cfg: &accessibility::AccessibilityConfig) {
-    let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
-    if let Ok(json) = cfg.to_json_pretty() {
-        let _ = save_json_atomic(&path, &json);
-    }
-}
 
 fn load_notif_policy_from_disk() -> notif_rules::NotificationPolicy {
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
@@ -384,58 +286,9 @@ fn save_notif_policy_to_disk(policy: &notif_rules::NotificationPolicy) {
     }
 }
 
-fn load_charge_limit_policy_from_disk() -> armada_power::ChargeLimitPolicy {
-    let path = client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<armada_power::ChargeLimitPolicy>(&raw).ok())
-        .map(armada_power::ChargeLimitPolicy::sanitized)
-        .unwrap_or_default()
-}
 
-fn save_charge_limit_policy_to_disk(policy: armada_power::ChargeLimitPolicy) {
-    let path = client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
-    if let Ok(json) = serde_json::to_string_pretty(&policy.sanitized()) {
-        let _ = save_json_atomic(&path, &json);
-    }
-}
 
-fn spawn_hardware_charge_limit(f: &Frame, policy: armada_power::ChargeLimitPolicy) {
-    let clean = policy.sanitized();
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(cmd) =
-            armada_power::cmd_set_hardware_charge_limit(clean.enabled, clean.threshold_pct)
-        {
-            f.app._rt.spawn_blocking(move || {
-                if let Ok(mut std_cmd) = cmd.to_std_command() {
-                    let _ = std_cmd.status();
-                }
-            });
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (f, clean);
-    }
-}
 
-fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &egui::Context) {
-    if settings.color_loaded {
-        return;
-    }
-    settings.color_loaded = true;
-    let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
-    let loaded = load_display_color_from_path(&path);
-    settings.color_engine.settings = loaded.color_settings;
-    settings.night_mode = loaded.night_mode;
-    let eng = settings.color_engine;
-    let nm = settings.night_mode;
-    ctx.data_mut(|d| {
-        d.insert_temp(Id::unique("aurora_display_color_engine"), eng);
-        d.insert_temp(Id::unique("aurora_night_mode_config"), nm);
-    });
-}
 
 pub(super) fn persist_display_color_parts(
     color_settings: color_pass::DisplayColorSettings,
@@ -449,9 +302,6 @@ pub(super) fn persist_display_color_parts(
     let _ = save_display_color_to_path(&path, &data);
 }
 
-fn persist_display_color(settings: &SettingsState) {
-    persist_display_color_parts(settings.color_engine.settings, settings.night_mode);
-}
 
 /// What Big Picture's settings remember while open (including cached probes).
 #[derive(Default)]
@@ -540,7 +390,8 @@ pub struct SettingsState {
     /// Stage 2: Docked / Handheld external display profile state machine & live hotplug probe.
     dock_machine: Option<dock_profile::DockStateMachine>,
     dock_probe_at: Option<Instant>,
-    dock_rx: Option<std::sync::mpsc::Receiver<Vec<dock_profile::ExternalDisplayProbe>>>,
+    dock_revision: u64,
+    dock_rx: Option<std::sync::mpsc::Receiver<(u64, dock_profile::DockStateMachine, Vec<dock_profile::ExternalDisplayProbe>)>>,
     /// Stage 2: Cold-boot clock sync guard (`clock_anchor.json`) & async diagnostic probe.
     clock_guard: Option<clock_recovery::ClockGuard>,
     clock_guard_loaded: bool,
@@ -1001,10 +852,7 @@ pub(crate) fn disabled_toggle_toast(note: &str) -> String {
     if !trimmed.is_empty() {
         trimmed.to_string()
     } else {
-        bi(
-            "This setting is currently locked and cannot be changed.",
-            "此设置当前已锁定，无法更改。",
-        )
+        t!("This setting is currently locked and cannot be changed.")
         .to_string()
     }
 }
@@ -1338,10 +1186,7 @@ fn osk_theme_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
     choice(
         osk_position_dropdown::THEME_ROW_KEY,
         t!("Keyboard theme"),
-        bi(
-            "Visual style for the Big Picture on-screen keyboard.",
-            "大屏幕虚拟键盘的视觉主题。",
-        ),
+        t!("Visual style for the Big Picture on-screen keyboard."),
         prefs.theme.display_name(lang).to_string(),
         theme_idx == 0,
         theme_idx + 1 >= OskThemePreset::ALL.len(),
@@ -1357,10 +1202,7 @@ fn osk_position_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
     choice(
         osk_position_dropdown::ROW_KEY,
         t!("Keyboard position"),
-        bi(
-            "Dock at bottom, top, or automatically avoid the active text field.",
-            "固定底部、顶部，或自动避让当前焦点输入框。",
-        ),
+        t!("Dock at bottom, top, or automatically avoid the active text field."),
         prefs.position.display_name(lang).to_string(),
         pos_idx == 0,
         pos_idx + 1 >= OskPositionMode::ALL.len(),
@@ -1450,52 +1292,9 @@ pub(crate) fn step_recording_storage_gb(current: u16, delta: i32) -> u16 {
 
 // Recording sliders represent persistent limits, not cyclic menu choices. Row
 // activation and focus changes are deliberately not value-editing inputs.
-fn recording_slider_input_delta(
-    dir: Option<Dir>,
-    pending: Option<i32>,
-    arrow_taps: (bool, bool),
-    at_limits: (bool, bool),
-) -> Option<i32> {
-    if matches!(dir, Some(Dir::Up | Dir::Down)) {
-        return None;
-    }
-    let step = match (arrow_taps, dir, pending) {
-        ((true, false), _, _) | ((false, false), Some(Dir::Left), Some(-1)) => -1,
-        ((false, true), _, _) | ((false, false), Some(Dir::Right), Some(1)) => 1,
-        _ => return None,
-    };
-    match (step, at_limits) {
-        (-1, (true, _)) | (1, (_, true)) => None,
-        _ => Some(step),
-    }
-}
 
-fn recording_mode_label(mode: recording::RecordingMode) -> &'static str {
-    match mode {
-        recording::RecordingMode::Off => t!("Off"),
-        recording::RecordingMode::Manual => t!("Manual recording"),
-        recording::RecordingMode::Background => t!("Background recording"),
-    }
-}
 
-fn recording_quality_label(quality: recording::RecordingQuality) -> &'static str {
-    match quality {
-        recording::RecordingQuality::Low => t!("Low"),
-        recording::RecordingQuality::Medium => t!("Normal"),
-        recording::RecordingQuality::High => t!("High"),
-    }
-}
 
-fn dock_scaling_label(scaling: dock_profile::ScalingMode) -> &'static str {
-    match scaling {
-        dock_profile::ScalingMode::Auto => bi("Auto", "自动"),
-        dock_profile::ScalingMode::Integer => bi("Integer", "整数缩放"),
-        dock_profile::ScalingMode::Fit => bi("Fit", "适应屏幕"),
-        dock_profile::ScalingMode::Fill => bi("Fill", "填充屏幕"),
-        dock_profile::ScalingMode::Stretch => bi("Stretch", "拉伸"),
-        dock_profile::ScalingMode::Native => bi("Native", "原生"),
-    }
-}
 
 /// Step through a list by `delta`: `-1` clamps at 0, `+1` wraps on A (or steps forward).
 pub(crate) fn step_index(len: usize, current: usize, delta: i32, wrap_forward: bool) -> usize {
@@ -1678,70 +1477,7 @@ fn flag(get: fn(&mut AppFlags) -> &mut bool) -> Act {
     })
 }
 
-fn controller_change(change: impl FnOnce(&mut client::ControllerSettings) + 'static) -> Act {
-    act(move |_, _, _| {
-        let mut settings = client::controller_settings();
-        change(&mut settings);
-        client::set_controller_settings(settings);
-    })
-}
 
-fn controller_toggle(key: &str, label: &str, value: bool, field: fn(&mut client::ControllerSettings) -> &mut bool) -> Row {
-    toggle(
-        key,
-        label,
-        "",
-        value,
-        controller_change(move |settings| {
-            let current = field(settings);
-            *current = !*current;
-        }),
-    )
-}
-
-fn deadzone(key: &str, label: &str, value: f32, field: fn(&mut client::PadCalibration) -> &mut f32) -> Row {
-    let cur = (value * 20.0).round().clamp(0.0, 10.0) as usize;
-    choice(
-        key,
-        label,
-        t!("Left/Right adjusts by 5% (0%–50%)."),
-        format!("{}%", cur * 5),
-        cur == 0,
-        cur == 10,
-        step_act(move |_, _, _, delta| {
-            let mut settings = client::controller_settings();
-            let v = field(&mut settings.calibration);
-            let now = (*v * 20.0).round().clamp(0.0, 10.0) as usize;
-            let next = step_index(11, now, delta, delta > 1);
-            *v = next as f32 / 20.0;
-            client::set_controller_settings(settings);
-        }),
-    )
-}
-
-fn with_downloads<R>(f: &mut Frame, g: impl FnOnce(&mut Downloads, &mut extensions::Ctx) -> R) -> Option<R> {
-    let app = &mut *f.app;
-    let env = extensions::Env {
-        state: &app.state,
-        local: &app.local,
-        theme: &app.prefs.theme,
-        zoom: app.prefs.zoom,
-        client: &app.client,
-        actions: &mut *f.actions,
-    };
-    app.registry.with_ext::<Downloads, R>("downloads", env, g)
-}
-
-/// Change the download settings (the Downloads page applies them).
-fn dl(change: impl FnOnce(&mut DownloadSettings) + 'static) -> Act {
-    act(move |_, f, _| {
-        with_downloads(f, |d, cx| {
-            let mut s = d.tv_settings();
-            change(&mut s);
-            d.tv_apply(cx, s);
-        });
-    })
-}
 
 fn sections() -> Vec<(&'static str, &'static str)> {
     let mut list = vec![
@@ -1767,12 +1503,12 @@ fn sections() -> Vec<(&'static str, &'static str)> {
     list.push((icons::KEYBOARD, t!("Keyboard")));
     list.push((icons::CAMERA, t!("Game Recording")));
     list.push((icons::USER_CIRCLE, t!("Accessibility")));
-    list.push((icons::USERS, bi("Friends & Chat", "好友与聊天")));
-    list.push((icons::HOUSE, bi("Home", "主页")));
-    list.push((icons::MONITOR, bi("Interface", "界面")));
-    list.push((icons::CLOUD_CHECK, bi("Cloud", "云")));
-    list.push((icons::USERS, bi("Family", "家庭")));
-    list.push((icons::STORE, bi("Store", "商店")));
+    list.push((icons::USERS, t!("Friends & Chat")));
+    list.push((icons::HOUSE, t!("Home")));
+    list.push((icons::MONITOR, t!("Interface")));
+    list.push((icons::CLOUD_CHECK, t!("Cloud")));
+    list.push((icons::USERS, t!("Family")));
+    list.push((icons::STORE, t!("Store")));
     list
 }
 
@@ -1805,821 +1541,23 @@ fn library_name(v: u8) -> &'static str {
     }
 }
 
-fn summarize_libraries(
-    libraries: &[PathBuf],
-    copies: &[model::InstalledGame],
-    is_soundtrack: impl Fn(&model::InstalledGame) -> bool,
-) -> Vec<(PathBuf, local::ContentSummary)> {
-    libraries
-        .iter()
-        .map(|lib| {
-            let summary = local::summarize_installed_with(
-                copies.iter().filter(|g| &g.library == lib),
-                &is_soundtrack,
-            );
-            (lib.clone(), summary)
-        })
-        .collect()
-}
 
-fn storage_summaries(f: &Frame) -> Vec<(PathBuf, local::ContentSummary)> {
-    // An app can have a real copy on each drive. The library grid has
-    // already collapsed those copies to one tile.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let copies = &f.app.local.installations;
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let copies = &f.app.local.games;
-    summarize_libraries(&f.app.local.libraries, copies, |game| {
-        crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, game.app_id)
-    })
-}
 
-fn format_storage_detail(summary: local::ContentSummary, free_bytes: Option<u64>) -> String {
-    let size = ui::bytes(summary.bytes());
-    let installed = if summary.soundtracks == 0 {
-        t!("{n} games · {size}", n = summary.games, size = size)
-    } else {
-        t!(
-            "{n} games · {m} soundtracks · {size}",
-            n = summary.games,
-            m = summary.soundtracks,
-            size = size
-        )
-    };
-    let free_text = free_bytes
-        .map(|b| t!("{free} free", free = ui::bytes(b)))
-        .unwrap_or_else(|| "—".into());
-    format!("{installed} · {free_text}")
-}
 
-fn start_storage_probe(
-    f: &Frame,
-    ctx: egui::Context,
-    summaries: Vec<(PathBuf, local::ContentSummary)>,
-) -> std::sync::mpsc::Receiver<(Vec<StorageEntry>, u64)> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let installed = &f.app.local.installations;
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let installed = &f.app.local.games;
-    let installed_by_lib: Vec<_> = installed.iter().map(|g| {
-        (g.library.clone(), storage_details::CachedCopy {
-            app_id: g.app_id,
-            name: g.name.clone(),
-            base_bytes: g.size_on_disk,
-            install_dir: g.install_dir.clone(),
-        })
-    }).collect();
 
-    f.app._rt.spawn_blocking(move || {
-        #[cfg(target_os = "linux")]
-        let proc_mounts = std::fs::read_to_string("/proc/mounts").ok();
-        #[cfg(not(target_os = "linux"))]
-        let proc_mounts: Option<String> = None;
 
-        let entries = summaries
-            .into_iter()
-            .map(|(path, summary)| {
-                let cached_copies: Vec<_> = installed_by_lib.iter()
-                    .filter(|(lib, _)| *lib == path)
-                    .map(|(_, copy)| copy.clone())
-                    .collect();
-                let app_ids: Vec<_> = cached_copies.iter().map(|copy| copy.app_id).collect();
-                let detailed =
-                    local::storage_breakdown::library_detailed_storage(&path, &app_ids);
-                let breakdown = detailed.breakdown;
-                let free_bytes = breakdown
-                    .free_space_bytes
-                    .or_else(|| local::manage::available_space(&path));
-                let total_bytes = fs4::total_space(&path)
-                    .ok()
-                    .filter(|&b| b > 0)
-                    .unwrap_or_else(|| breakdown.total_accounted_bytes());
-                let kind = hardware_info::classify_storage_kind(&path);
-                let filesystem = proc_mounts
-                    .as_deref()
-                    .and_then(|mounts| hardware_info::parse_proc_mounts_fs(mounts, &path))
-                    .unwrap_or_default();
-                let verified_removable_mount = proc_mounts
-                    .as_deref()
-                    .and_then(|mounts| {
-                        local::storage_ops::find_verified_removable_mount_in_proc_mounts(
-                            mounts, &path,
-                        )
-                    })
-                    .filter(|mp| {
-                        std::fs::symlink_metadata(mp)
-                            .is_ok_and(|m| !m.file_type().is_symlink())
-                    });
-                let mount_summary = hardware_info::StorageMountSummary {
-                    label: path.display().to_string(),
-                    mount_point: path.display().to_string(),
-                    kind,
-                    total_bytes,
-                    available_bytes: free_bytes.unwrap_or(0),
-                    filesystem,
-                };
-                StorageEntry {
-                    free_bytes,
-                    path,
-                    summary,
-                    breakdown,
-                    per_game: detailed.per_game,
-                    cached_copies,
-                    orphaned: detailed.orphaned,
-                    mount_summary,
-                    verified_removable_mount,
-                }
-            })
-            .collect();
-        let cache = crate::image_cache::size();
-        let _ = tx.send((entries, cache));
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
-    });
-    rx
-}
 
-fn start_panel_cal_probe(
-    f: &Frame,
-    ctx: egui::Context,
-) -> std::sync::mpsc::Receiver<Option<panel_refresh::PanelCalibrationStatus>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    f.app._rt.spawn_blocking(move || {
-        #[cfg(target_os = "linux")]
-        let status = panel_refresh::query_panel_calibration_status().ok();
-        #[cfg(not(target_os = "linux"))]
-        let status = None;
-        let _ = tx.send(status);
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
-    });
-    rx
-}
 
-fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRate) {
-    #[cfg(target_os = "linux")]
-    {
-        f.app._rt.spawn_blocking(move || {
-            let _ = panel_refresh::apply_odin3_refresh_rate(rate);
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (f, rate);
-    }
-}
 
-fn start_audio_probe(
-    f: &Frame,
-    ctx: egui::Context,
-) -> std::sync::mpsc::Receiver<AudioProbeSnapshot> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    f.app._rt.spawn_blocking(move || {
-        #[cfg(target_os = "linux")]
-        let wpctl = std::process::Command::new("wpctl")
-            .arg("status")
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .map(|raw| audio_mixer::parse_wpctl_status(&raw))
-            .unwrap_or_default();
-        #[cfg(not(target_os = "linux"))]
-        let wpctl = audio_mixer::WpctlStatusSnapshot::default();
 
-        #[cfg(target_os = "linux")]
-        let bt_cards = std::process::Command::new("pactl")
-            .args(["list", "cards"])
-            .env("LC_ALL", "C")
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .map(|raw| audio_mixer::parse_pactl_list_cards_bluetooth(&raw))
-            .unwrap_or_default();
-        #[cfg(not(target_os = "linux"))]
-        let bt_cards = Vec::new();
 
-        let _ = tx.send(AudioProbeSnapshot { wpctl, bt_cards });
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
-    });
-    rx
-}
 
-fn spawn_wpctl_or_pactl(f: &Frame, cmd: Result<audio_mixer::ArgvCommand, audio_mixer::AudioCommandError>, wpctl_args: Option<Vec<String>>) {
-    #[cfg(target_os = "linux")]
-    {
-        f.app._rt.spawn_blocking(move || {
-            if let Some(args) = wpctl_args {
-                let ok = std::process::Command::new("wpctl")
-                    .args(&args)
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if ok {
-                    return;
-                }
-            }
-            if let Ok(argv) = cmd {
-                let _ = std::process::Command::new(&argv.program)
-                    .args(&argv.args)
-                    .status();
-            }
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (f, cmd, wpctl_args);
-    }
-}
 
-/// Strictly read-only hardware/battery/NPU telemetry probe (NEVER writes to `/run/vela-npu/power/`).
-fn start_hardware_probe(
-    f: &Frame,
-    ctx: egui::Context,
-) -> std::sync::mpsc::Receiver<HardwareProbeSnapshot> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    f.app._rt.spawn_blocking(move || {
-        let mut snap = HardwareProbeSnapshot::default();
-        snap.system.aurora_build = env!("CARGO_PKG_VERSION").to_owned();
-        snap.system.update_channel = option_env!("AURORA_UPDATE_CHANNEL")
-            .and_then(hardware_info::UpdateChannel::parse)
-            .unwrap_or(hardware_info::UpdateChannel::Stable);
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(os_rel) = std::fs::read_to_string("/etc/os-release") {
-                let (name, ver) = hardware_info::OdinSystemSummary::parse_os_release(&os_rel);
-                if let Some(n) = name {
-                    snap.system.os_name = n;
-                }
-                if let Some(v) = ver {
-                    snap.system.os_version = v;
-                }
-            }
-            if let Ok(rel) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
-                snap.system.kernel_release = rel.trim().to_owned();
-            }
-            snap.system.desktop_compositor = std::env::var("XDG_CURRENT_DESKTOP")
-                .or_else(|_| std::env::var("WAYLAND_DISPLAY"))
-                .unwrap_or_else(|_| "Sway".to_owned());
-            if let Ok(gpu) = std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpu_model")
-                && !gpu.trim().is_empty()
-            {
-                snap.system.mesa_driver = format!("Mesa Turnip ({})", gpu.trim());
-            } else if std::path::Path::new("/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json")
-                .exists()
-            {
-                snap.system.mesa_driver = "Mesa Turnip (Freedreno)".to_owned();
-            }
-            if let Ok(out) = std::process::Command::new("FEXInterpreter")
-                .arg("--version")
-                .output()
-                && out.status.success()
-                && let Ok(raw) = String::from_utf8(out.stdout)
-                && let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty())
-            {
-                snap.system.fex_version = line.to_owned();
-            }
-            snap.system.proton_default = client::proton_override()
-                .unwrap_or_else(|| "Automatic".to_owned());
-            if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
-                for entry in entries.flatten() {
-                    let uevent_path = entry.path().join("uevent");
-                    if let Ok(raw) = std::fs::read_to_string(&uevent_path)
-                        && raw.contains("POWER_SUPPLY_TYPE=Battery")
-                    {
-                        snap.battery = hardware_info::parse_power_supply_uevent(&raw);
-                        break;
-                    }
-                }
-            }
-            // Strictly read-only NPU telemetry inspection.
-            let svc_state = std::process::Command::new("systemctl")
-                .args(["is-active", hardware_info::ODIN3_NPU_SERVICE_NAME])
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .unwrap_or_default();
-            let npu_dir = std::path::Path::new(hardware_info::ODIN3_NPU_RUNTIME_DIR);
-            let preset = std::fs::read_to_string(npu_dir.join("preset"))
-                .or_else(|_| std::fs::read_to_string(npu_dir.join("profile")))
-                .unwrap_or_default();
-            let hmx = std::fs::read_to_string(npu_dir.join("hmx_temp")).ok();
-            let hvx = std::fs::read_to_string(npu_dir.join("hvx_temp")).ok();
-            let ddr = std::fs::read_to_string(npu_dir.join("ddr_temp")).ok();
-            snap.npu = hardware_info::ReadOnlyNpuSummary::parse_read_only(
-                &svc_state,
-                &preset,
-                hmx.as_deref(),
-                hvx.as_deref(),
-                ddr.as_deref(),
-            );
-        }
-        snap.charge_limit = armada_power::probe_system_charge_limit();
-        debug_assert!(snap.npu.is_read_only());
-        debug_assert!(!snap.npu.writable());
-        let _ = tx.send(snap);
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
-    });
-    rx
-}
 
-fn probe_plain_http_date_utc(cfg: &clock_recovery::PlainHttpDateProbeConfig) -> Option<u64> {
-    use std::io::{Read as _, Write as _};
-    use std::net::{TcpStream, ToSocketAddrs as _};
-    if !cfg.is_valid() {
-        return None;
-    }
-    for url in &cfg.endpoints {
-        let Some(rest) = url.strip_prefix("http://") else {
-            continue;
-        };
-        let (host_port, path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, "/"),
-        };
-        let addr_str = if host_port.contains(':') {
-            host_port.to_owned()
-        } else {
-            format!("{host_port}:80")
-        };
-        let Ok(mut addrs) = addr_str.to_socket_addrs() else {
-            continue;
-        };
-        let Some(addr) = addrs.next() else {
-            continue;
-        };
-        let Ok(mut stream) = TcpStream::connect_timeout(&addr, cfg.timeout) else {
-            continue;
-        };
-        let _ = stream.set_read_timeout(Some(cfg.timeout));
-        let _ = stream.set_write_timeout(Some(cfg.timeout));
-        let req = format!("HEAD {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-        if stream.write_all(req.as_bytes()).is_err() {
-            continue;
-        }
-        let mut buf = [0u8; 2048];
-        if let Ok(n) = stream.read(&mut buf)
-            && n > 0
-            && let Ok(text) = std::str::from_utf8(&buf[..n])
-            && let Some(utc) = clock_recovery::parse_http_response_date_header(text)
-        {
-            return Some(utc);
-        }
-    }
-    None
-}
 
-fn start_clock_diag_probe(
-    f: &Frame,
-    ctx: egui::Context,
-    anchor_secs: Option<u64>,
-) -> std::sync::mpsc::Receiver<ClockDiagSnapshot> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    f.app._rt.spawn_blocking(move || {
-        let now_unix = net_diag::current_unix_secs().unwrap_or(0);
-        #[cfg(target_os = "linux")]
-        let timedatectl = std::process::Command::new("timedatectl")
-            .arg("show")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| net_diag::parse_timedatectl_show(&s));
-        #[cfg(not(target_os = "linux"))]
-        let timedatectl: Option<net_diag::TimedatectlInfo> = None;
 
-        #[cfg(target_os = "linux")]
-        let chrony = std::process::Command::new("chronyc")
-            .arg("tracking")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| net_diag::parse_chronyc_tracking(&s));
-        #[cfg(not(target_os = "linux"))]
-        let chrony: Option<net_diag::ChronyTrackingInfo> = None;
 
-        let http_cfg = clock_recovery::PlainHttpDateProbeConfig::default();
-        let http_utc = probe_plain_http_date_utc(&http_cfg);
-        let status = if let Some(net_utc) = http_utc {
-            clock_recovery::assess_http_date_skew(
-                now_unix,
-                net_utc,
-                clock_recovery::DEFAULT_CLOCK_SKEW_THRESHOLD_SECS,
-            )
-        } else if let Some(anchor) = anchor_secs {
-            clock_recovery::detect_cold_boot_epoch(
-                now_unix,
-                anchor,
-                clock_recovery::DEFAULT_CLOCK_SKEW_THRESHOLD_SECS,
-            )
-        } else {
-            clock_recovery::ClockRecoveryStatus::Synced
-        };
 
-        let _ = tx.send(ClockDiagSnapshot {
-            timedatectl,
-            chrony,
-            http_utc,
-            status,
-            checked_unix: now_unix,
-        });
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
-    });
-    rx
-}
-
-fn poll_clock_diag(bp: &mut BigPicture) {
-    if !bp.settings.clock_guard_loaded {
-        bp.settings.clock_guard_loaded = true;
-        bp.settings.clock_guard =
-            clock_recovery::ClockGuard::default_anchor_path().map(clock_recovery::ClockGuard::new);
-    }
-    if let Some(rx) = &bp.settings.clock_rx {
-        match rx.try_recv() {
-            Ok(snap) => {
-                if snap.status.is_synced()
-                    && snap.checked_unix > 0
-                    && let Some(guard) = bp.settings.clock_guard.as_mut()
-                {
-                    let _ = guard.record_known_good(snap.checked_unix);
-                }
-                bp.settings.clock_probe = Some((Instant::now(), snap));
-                bp.settings.clock_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                bp.settings.clock_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-    }
-}
-
-fn format_clock_diag_status(bp: &BigPicture) -> String {
-    let now_unix = net_diag::current_unix_secs();
-    let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
-    if bp.settings.clock_rx.is_some()
-        || matches!(
-            bp.clock_recovery_status,
-            clock_recovery::ClockRecoveryStatus::SyncInProgress
-        )
-    {
-        bi("Probing NTP and HTTP Date…", "正在检测 NTP 与 HTTP 时间…").to_string()
-    } else if let Some((_, probe)) = &bp.settings.clock_probe {
-        let ntp_synced = probe.timedatectl.as_ref().and_then(|t| t.ntp_synchronized);
-        let ntp_str = match ntp_synced {
-            Some(true) => bi("NTP synced", "NTP 已同步"),
-            Some(false) => bi("NTP unsynced", "NTP 未同步"),
-            None => bi("NTP unknown", "NTP 未知"),
-        };
-        let report = net_diag::ClockSyncReport::evaluate(
-            probe.timedatectl.as_ref(),
-            probe.chrony.as_ref(),
-            Some(probe.checked_unix),
-        );
-        let http_tag = if probe.http_utc.is_some() { " · HTTP Date OK" } else { "" };
-        match probe.status {
-            clock_recovery::ClockRecoveryStatus::Synced if !report.is_waiting_for_ntp() => {
-                format!(
-                    "{} · {ntp_str}{http_tag}",
-                    bi("Healthy · RTC anchor saved", "正常 · RTC 锚点已保存")
-                )
-            }
-            clock_recovery::ClockRecoveryStatus::SkewDetectedViaHttpDate { delta_secs, .. } => {
-                format!(
-                    "{} ({delta_secs:+}s) · {ntp_str}{http_tag}",
-                    bi("Clock skew detected", "检测到时钟偏差")
-                )
-            }
-            clock_recovery::ClockRecoveryStatus::ColdBootEpochDetected { .. } => {
-                format!(
-                    "{} · {ntp_str}{http_tag}",
-                    bi("Cold-boot epoch detected", "检测到冷启动时钟回退")
-                )
-            }
-            _ => format!("{ntp_str}{http_tag} · {}", bi("Waiting for NTP sync", "等待 NTP 同步")),
-        }
-    } else {
-        let clock_diag = clock_recovery::diagnose_clock(now_unix.unwrap_or(0), anchor_secs, None);
-        let clock_plan = clock_diag.recovery_plan();
-        if !clock_diag.is_healthy() {
-            if is_zh_cn() {
-                clock_plan.message_zh_cn.to_string()
-            } else {
-                clock_plan.message_en.to_string()
-            }
-        } else {
-            bi("Healthy · Cold-boot RTC guard active", "正常 · 冷启动时间保护已就绪").to_string()
-        }
-    }
-}
-
-fn start_bluetooth_probe(
-    f: &Frame,
-    ctx: egui::Context,
-) -> std::sync::mpsc::Receiver<BluetoothProbeSnapshot> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    f.app._rt.spawn_blocking(move || {
-        #[cfg(target_os = "linux")]
-        let snap = {
-            let show_out = std::process::Command::new("bluetoothctl")
-                .arg("show")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok());
-            let mut adapter = show_out
-                .as_deref()
-                .and_then(bluez_manager::parse_bluetoothctl_show)
-                .unwrap_or_default();
-            let rfkill = std::process::Command::new("rfkill")
-                .arg("list")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|raw| bluez_manager::parse_rfkill_list(&raw))
-                .unwrap_or_default();
-            bluez_manager::apply_bluetooth_rfkill(&mut adapter, &rfkill);
-            let mut devices = std::process::Command::new("bluetoothctl")
-                .arg("devices")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|raw| bluez_manager::parse_bluetoothctl_devices(&raw))
-                .unwrap_or_default();
-            for dev in &mut devices {
-                if let Ok(out) = std::process::Command::new("bluetoothctl")
-                    .args(["info", &dev.mac])
-                    .output()
-                    && out.status.success()
-                    && let Ok(text) = String::from_utf8(out.stdout)
-                    && let Some(detailed) = bluez_manager::parse_bluetoothctl_info(&text)
-                {
-                    *dev = detailed;
-                }
-            }
-            devices.sort_by(bluez_manager::cmp_devices_for_game_mode);
-            BluetoothProbeSnapshot {
-                adapter,
-                rfkill,
-                devices,
-                available: show_out.is_some(),
-            }
-        };
-        #[cfg(not(target_os = "linux"))]
-        let snap = BluetoothProbeSnapshot::default();
-        let _ = tx.send(snap);
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
-    });
-    rx
-}
-
-/// Spawn a non-blocking read-only external DP/HDMI hotplug probe (`#[cfg(target_os = "linux")]`).
-fn start_dock_probe(
-    f: &Frame,
-    ctx: egui::Context,
-) -> std::sync::mpsc::Receiver<Vec<dock_profile::ExternalDisplayProbe>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    f.app._rt.spawn_blocking(move || {
-        #[cfg(target_os = "linux")]
-        let probes = dock_profile::probe_external_displays_linux();
-        #[cfg(not(target_os = "linux"))]
-        let probes = Vec::new();
-        let _ = tx.send(probes);
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
-    });
-    rx
-}
-
-/// Spawn a strictly bounded 15s `bluetoothctl scan on` discovery task that auto-stops
-/// on timer expiry or early `stop_flag` cancellation (strictly Bluetooth-only; never touches Wi-Fi/SSH).
-fn start_bluetooth_scan(
-    f: &Frame,
-    ctx: egui::Context,
-    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    #[cfg(target_os = "linux")]
-    {
-        f.app._rt.spawn_blocking(move || {
-            use std::sync::atomic::Ordering;
-            let scan_on = bluez_manager::build_scan_cmd(true);
-            let scan_off = bluez_manager::build_scan_cmd(false);
-            if bluez_manager::validate_safe_radio_command(&scan_on, &[]).is_err()
-                || bluez_manager::validate_safe_radio_command(&scan_off, &[]).is_err()
-            {
-                stop_flag.store(true, Ordering::Release);
-                return;
-            }
-            let _ = std::process::Command::new(&scan_on.program)
-                .args(&scan_on.args)
-                .env("LC_ALL", "C")
-                .status();
-            let deadline = Instant::now() + Duration::from_secs(bluez_manager::SCAN_TIMEOUT_SECS);
-            while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            let _ = std::process::Command::new(&scan_off.program)
-                .args(&scan_off.args)
-                .env("LC_ALL", "C")
-                .status();
-            stop_flag.store(true, Ordering::Release);
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (f, ctx, stop_flag);
-    }
-}
-
-/// Execute validated SSH-safe Bluetooth-only commands (`hci*` / `bluetoothctl` only; NEVER `wlan*` or `rfkill block all`).
-fn spawn_safe_bt_cmds(
-    f: &Frame,
-    ctx: egui::Context,
-    cmds: Vec<bluez_manager::ArgvCommand>,
-    rfkill_entries: Vec<bluez_manager::RfkillEntry>,
-) {
-    #[cfg(target_os = "linux")]
-    {
-        f.app._rt.spawn_blocking(move || {
-            for cmd in cmds {
-                if bluez_manager::validate_safe_radio_command(&cmd, &rfkill_entries).is_ok() {
-                    let _ = std::process::Command::new(&cmd.program)
-                        .args(&cmd.args)
-                        .status();
-                }
-            }
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (f, ctx, cmds, rfkill_entries);
-    }
-}
-
-fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
-    let now_secs = net_diag::current_unix_secs().unwrap_or(0);
-    let restricted = bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
-        || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store);
-    let pin_ctrl = bp.pin_controller_mut();
-    pin_ctrl.tick(now_secs);
-    let pin_configured = pin_ctrl.is_configured();
-    let pin_state = pin_ctrl.state();
-    let pin_policy = pin_ctrl.policy();
-    let mut pin_status = match (pin_configured, pin_state) {
-        (false, _) => bi("Not configured", "未设置 PIN 码").to_owned(),
-        (true, family_pin::PinLockState::Locked) => {
-            bi("PIN configured · Locked", "已设置 PIN 码 · 已锁定").to_owned()
-        }
-        (true, family_pin::PinLockState::Unlocked) => {
-            bi("PIN configured · Unlocked", "已设置 PIN 码 · 已解锁").to_owned()
-        }
-        (true, family_pin::PinLockState::CooldownUntil(_)) => {
-            bi("PIN configured · Cooldown active", "已设置 PIN 码 · 冷却保护中").to_owned()
-        }
-    };
-    if restricted {
-        pin_status.push_str(&format!(" · {}", t!("Restricted by Family View PIN")));
-    }
-
-    let mut rows = vec![Row::Info {
-        label: t!("Family View PIN").into(),
-        value: pin_status,
-    }];
-
-    if !pin_configured {
-        rows.push(Row::Button {
-            key: format!("{key_prefix}-set"),
-            icon: icons::KEY,
-            label: t!("Set Family View PIN").into(),
-            danger: false,
-            checked: false,
-            act: act(|bp, _, _| {
-                let now = net_diag::current_unix_secs().unwrap_or(0);
-                bp.open_pin_modal(super::pin_modal::PinModalPurpose::ConfigureNew, now);
-            }),
-        });
-    } else if matches!(pin_state, family_pin::PinLockState::Unlocked) {
-        rows.push(Row::Button {
-            key: format!("{key_prefix}-lock"),
-            icon: icons::LOCK,
-            label: t!("Lock Family View").into(),
-            danger: false,
-            checked: false,
-            act: act(|bp, f, _| {
-                let ctrl = bp.pin_controller_mut();
-                ctrl.lock();
-                let _ = ctrl.save_to_disk();
-                f.actions.push(Action::Toast(t!("Lock Family View").into()));
-            }),
-        });
-        rows.push(Row::Button {
-            key: format!("{key_prefix}-set"),
-            icon: icons::KEY,
-            label: t!("Set Family View PIN").into(),
-            danger: false,
-            checked: false,
-            act: act(|bp, _, _| {
-                let now = net_diag::current_unix_secs().unwrap_or(0);
-                bp.open_pin_modal(super::pin_modal::PinModalPurpose::ConfigureNew, now);
-            }),
-        });
-        rows.push(Row::Button {
-            key: format!("{key_prefix}-remove"),
-            icon: icons::TRASH,
-            label: t!("Remove PIN").into(),
-            danger: true,
-            checked: false,
-            act: act(|bp, _, _| {
-                let now = net_diag::current_unix_secs().unwrap_or(0);
-                bp.open_pin_modal(super::pin_modal::PinModalPurpose::VerifyToDisable, now);
-            }),
-        });
-    } else {
-        rows.push(Row::Button {
-            key: format!("{key_prefix}-unlock"),
-            icon: icons::LOCK_SIMPLE,
-            label: t!("Unlock Family View").into(),
-            danger: false,
-            checked: false,
-            act: act(|bp, _, _| {
-                let now = net_diag::current_unix_secs().unwrap_or(0);
-                bp.open_pin_modal(super::pin_modal::PinModalPurpose::Unlock, now);
-            }),
-        });
-    }
-
-    rows.extend([
-        toggle(
-            format!("{key_prefix}-wake"),
-            t!("Lock on wake from sleep"),
-            bi(
-                "Require your Family View PIN after waking the handheld from sleep.",
-                "从休眠唤醒掌机时需要输入锁屏 PIN 码。",
-            ),
-            pin_policy.lock_on_wake,
-            act(|bp, _, _| {
-                let ctrl = bp.pin_controller_mut();
-                let mut pol = ctrl.policy();
-                pol.lock_on_wake = !pol.lock_on_wake;
-                ctrl.set_policy(pol);
-                let _ = ctrl.save_to_disk();
-            }),
-        ),
-        toggle(
-            format!("{key_prefix}-login"),
-            bi("Lock on startup / sign-in", "开机与登录时锁定"),
-            bi(
-                "Require PIN before entering Big Picture on startup or sign-in.",
-                "开机或登录进入游戏模式前要求验证 PIN 码。",
-            ),
-            pin_policy.lock_on_login,
-            act(|bp, _, _| {
-                let ctrl = bp.pin_controller_mut();
-                let mut pol = ctrl.policy();
-                pol.lock_on_login = !pol.lock_on_login;
-                ctrl.set_policy(pol);
-                let _ = ctrl.save_to_disk();
-            }),
-        ),
-        toggle(
-            format!("{key_prefix}-desktop"),
-            bi("Lock when switching to Desktop Mode", "切换至桌面模式时锁定"),
-            bi(
-                "Protect switching out of Game Mode with your Lock Screen PIN.",
-                "离开游戏模式切换到桌面模式时需要验证 PIN 码。",
-            ),
-            pin_policy.lock_on_desktop_switch,
-            act(|bp, _, _| {
-                let ctrl = bp.pin_controller_mut();
-                let mut pol = ctrl.policy();
-                pol.lock_on_desktop_switch = !pol.lock_on_desktop_switch;
-                ctrl.set_policy(pol);
-                let _ = ctrl.save_to_disk();
-            }),
-        ),
-        toggle(
-            format!("{key_prefix}-restrict"),
-            bi("Restrict Store & Settings in Family View", "家庭监护限制商店与设置"),
-            bi(
-                "Require PIN unlock to access Store purchases and system settings.",
-                "锁定状态下限制访问商店购买与系统设置页面。",
-            ),
-            pin_policy.restrict_store_and_settings,
-            act(|bp, _, _| {
-                let ctrl = bp.pin_controller_mut();
-                let mut pol = ctrl.policy();
-                pol.restrict_store_and_settings = !pol.restrict_store_and_settings;
-                ctrl.set_policy(pol);
-                let _ = ctrl.save_to_disk();
-            }),
-        ),
-    ]);
-
-    rows
-}
 
 const SETTINGS_LIGHT_MIN: u8 = 5;
 const SETTINGS_LIGHT_MAX: u8 = 100;
@@ -2771,8 +1709,8 @@ fn paint_settings_wide_slider(
         };
         let y = rect.bottom() - bottom_pad * s;
         for (align, x, label) in [
-            (Align2::LEFT_BOTTOM, left, bi("Smaller text", "更小的字体")),
-            (Align2::RIGHT_BOTTOM, right, bi("Larger text", "更大的字体")),
+            (Align2::LEFT_BOTTOM, left, t!("Smaller text")),
+            (Align2::RIGHT_BOTTOM, right, t!("Larger text")),
         ] {
             paint::line(&p, pos2(x, y), align, label, font.clone(),
                 steam_skin_settings::COLOR_TEXT_PRIMARY, inner * 0.48);
@@ -2814,193 +1752,6 @@ fn system_update_summary_rows(
     }
 }
 
-/// Same reported backlight and platform receiver as QAM; no implicit writes.
-fn settings_brightness_row(bp: &BigPicture, demo: bool) -> Row {
-    let snapshot = &bp.sys_status;
-    let Some(shown) = snapshot.brightness_percent else {
-        return Row::Info {
-            label: t!("Brightness").into(),
-            value: bi("Backlight unavailable", "屏幕亮度不可用").into(),
-        };
-    };
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let target = snapshot.controls.light.clone();
-    let enabled = !demo && snapshot.can_set_brightness;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let enabled = enabled && target.is_some() && !snapshot.controls.pending_light
-        && !snapshot.controls.unavailable;
-    let shown = shown.clamp(SETTINGS_LIGHT_MIN, SETTINGS_LIGHT_MAX);
-    let percent = f32::from(shown - SETTINGS_LIGHT_MIN)
-        / f32::from(SETTINGS_LIGHT_MAX - SETTINGS_LIGHT_MIN);
-    let step = StepAct {
-        menu: None,
-        run: Box::new(move |bp, f, ctx, change| {
-            if !enabled || f.app.demo || !bp.sys_status.can_set_brightness || !super::handoff::focused(ctx) {
-                return;
-            }
-            let latest = bp.sys_status.brightness_percent;
-            let Some((desired, absolute)) = settings_light_request(latest, change) else { return; };
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            {
-                let controls = &bp.sys_status.controls;
-                if controls.pending_light || controls.unavailable || controls.light != target {
-                    return;
-                }
-                if let Some(key) = target.as_ref()
-                    && let Some(value) = key.level_target(latest, desired, absolute)
-                    && Some(value) != latest
-                {
-                    bp.system.set_light(key, value, ctx);
-                    ctx.request_repaint();
-                }
-            }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            {
-                let _ = absolute;
-                bp.system.set_brightness(desired, Some(ctx.clone()));
-                ctx.request_repaint();
-            }
-        }),
-    };
-    let note = if enabled { "" } else { bi("Not adjustable now", "当前不可调节") };
-    use_wide_slider(
-        choice("disp-brightness", t!("Brightness"), note, format!("{shown}%"),
-            shown == SETTINGS_LIGHT_MIN, shown == SETTINGS_LIGHT_MAX, step),
-        WideSlider { kind: WideSliderKind::Brightness, steps: SETTINGS_LIGHT_POINTS, enabled }, percent,
-    )
-}
-
-const RESOLUTION_PRESETS: [crate::app::ResolutionPreset; 6] = {
-    use crate::app::ResolutionPreset::*;
-    [Default, Hd, Wxga, FullHd, Qhd, Uhd]
-};
-
-fn resolution_label(preset: crate::app::ResolutionPreset, game: bool) -> &'static str {
-    use crate::app::ResolutionPreset::*;
-    match preset {
-        Default if game => bi("Default", "默认"),
-        Default => bi("Native", "原生"),
-        Hd => "1280 × 720",
-        Wxga => "1280 × 800",
-        FullHd => "1920 × 1080",
-        Qhd => "2560 × 1440",
-        Uhd => "3840 × 2160",
-    }
-}
-
-fn resolution_choice(prefs: crate::app::DisplayResolutionPrefs, game: bool) -> Row {
-    let current = if game { prefs.game_max } else { prefs.manual };
-    let idx = RESOLUTION_PRESETS.iter().position(|p| *p == current).unwrap_or(0);
-    let (key, title) = if game {
-        ("disp-max-game-resolution", bi("Maximum Game Resolution", "最大游戏分辨率"))
-    } else {
-        ("disp-resolution", bi("Resolution", "分辨率"))
-    };
-    choice(key, title, bi("Saved preference only; not applied to the display or games yet.",
-        "仅保存偏好，暂不应用到显示器或游戏。"), resolution_label(current, game).to_owned(),
-        idx == 0, idx + 1 == RESOLUTION_PRESETS.len(),
-        menu_step(RESOLUTION_PRESETS.map(|p| resolution_label(p, game)), Some(idx),
-            move |_, f, _, change| {
-                let prefs = &mut f.app.prefs.display_resolution;
-                if game {
-                    prefs.game_max = change.item(&RESOLUTION_PRESETS, prefs.game_max);
-                } else if !prefs.automatic {
-                    prefs.manual = change.item(&RESOLUTION_PRESETS, prefs.manual);
-                }
-            }))
-}
-
-fn display_resolution_rows(prefs: crate::app::DisplayResolutionPrefs) -> [Row; 3] {
-    [
-        toggle("disp-auto-resolution", bi("Automatically Set Resolution", "自动设置分辨率"),
-            bi("Turn off to select a saved display resolution.", "关闭后可选择要保存的显示分辨率。"),
-            prefs.automatic, act(|_, f, _| {
-                let pref = &mut f.app.prefs.display_resolution.automatic;
-                *pref = !*pref;
-            })),
-        if prefs.automatic {
-            Row::Info { label: bi("Resolution", "分辨率").into(), value: bi("Automatic", "自动").into() }
-        } else {
-            resolution_choice(prefs, false)
-        },
-        resolution_choice(prefs, true),
-    ]
-}
-
-fn steam_display_rows(mut rows: Vec<Row>, brightness: Row) -> Vec<Row> {
-    // The swatches are a color tool, not the first/top-level display setting.
-    // Keep them reachable after refresh/color controls, before Night Mode.
-    if let Some(preview) = rows.iter().position(|r| matches!(r, Row::ColorPreview { .. })) {
-        let preview = rows.remove(preview);
-        let position = rows.iter().position(|r| {
-            matches!(r, Row::Toggle { key, .. } if key == "disp-night-mode")
-        }).unwrap_or(rows.len());
-        rows.insert(position, preview);
-    }
-    rows.insert(0, brightness);
-    rows
-}
-
-const DISPLAY_COLOR_DISCLOSURE: &str = "disp-open-color-controls";
-
-fn display_color_group_member(row: &Row) -> bool {
-    match row {
-        Row::ColorPreview { .. } => true,
-        Row::Choice { key, .. } => matches!(key.as_str(),
-            "disp-color-preset" | "disp-vibrancy" | "disp-color-temp"),
-        Row::Button { key, .. } => key == "disp-color-reset",
-        _ => false,
-    }
-}
-
-fn toggle_display_color_disclosure(bp: &mut BigPicture, _: &mut Frame, _: &egui::Context) {
-    if bp.is_steam_skin() && bp.page() == Page::Settings
-        && bp.settings.section == DISPLAY && !bp.in_game()
-        && !settings_dropdown_open(bp)
-    {
-        bp.settings.display_color_expanded = !bp.settings.display_color_expanded;
-        // A direction queued for a disappearing color choice must not
-        // replay when that choice reappears.
-        bp.settings.pending_step = None;
-    }
-}
-
-fn steam_display_with_color_disclosure(rows: Vec<Row>, expanded: bool) -> Vec<Row> {
-    if !rows.iter().any(display_color_group_member) {
-        return rows;
-    }
-    let (colors, mut overview): (Vec<_>, Vec<_>) = rows.into_iter().partition(display_color_group_member);
-    let location = overview.iter().position(|r| {
-        matches!(r, Row::Choice { key, .. } if key == "disp-refresh-rate")
-    }).map_or(overview.len().min(1), |i| i + 1);
-    let label = if expanded { bi("Hide Display Color Controls", "收起显示颜色设置") }
-        else { bi("Adjust Display Colors", "调整显示器颜色") };
-    let entry = Row::Button {
-        key: DISPLAY_COLOR_DISCLOSURE.into(),
-        icon: icons::PAINT,
-        label: label.into(),
-        danger: false,
-        checked: false,
-        act: act(toggle_display_color_disclosure),
-    };
-    overview.splice(location..location, std::iter::once(entry).chain(colors.into_iter().filter(|_| expanded)));
-    overview
-}
-
-/// Idle dim/sleep are not display-off. Odin's zero-DPMS guard forbids exposing a fake timer.
-fn screen_off_idle_row() -> Row {
-    Row::Info {
-        label: bi("Idle time before screen turns off", "息屏前空闲时间").into(),
-        value: bi("Unavailable: this runtime supports dimming and system sleep only.", "不可用：此运行时仅支持调暗屏幕或系统休眠。").into(),
-    }
-}
-
-#[test]
-fn w181_screen_off_is_not_an_alias_for_system_sleep_or_dimming() {
-    let Row::Info { label, value } = screen_off_idle_row() else { panic!("No unsupported interactive timer") };
-    assert_eq!(label, bi("Idle time before screen turns off", "息屏前空闲时间"));
-    assert!(!value.is_empty());
-}
 
 fn interface_language_row(steam_system: bool) -> Row {
     let lang = if steam_system {
@@ -3011,8 +1762,8 @@ fn interface_language_row(steam_system: bool) -> Row {
     let langs = i18n::Lang::ALL;
     let lang_idx = langs.iter().position(|l| *l == lang).unwrap_or(0);
     let (label, note) = if steam_system {
-        (bi("Preferred language", "首选语言"),
-            bi("Sets the Aurora interface and Steam runtime language; individual game preferences take priority.", "设置 Aurora 界面和 Steam 运行时语言；单个游戏的语言偏好优先。"))
+        (t!("Preferred language"),
+            t!("Sets the Aurora interface and Steam runtime language; individual game preferences take priority."))
     } else {
         (t!("Language"), "")
     };
@@ -3028,121 +1779,6 @@ fn interface_language_row(steam_system: bool) -> Row {
         }))
 }
 
-fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool) -> Vec<Row> {
-    let _ = bp.settings.ensure_accessibility_loaded();
-    let acc_labels = accessibility::AccessibilityLabels::for_lang(i18n::language());
-    let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
-    let cb_idx = accessibility::ColorblindFilterMode::ALL
-        .iter()
-        .position(|m| *m == cb_mode)
-        .unwrap_or(0);
-    let txt_pct = accessibility::clamp_ui_text_scale_pct(bp.settings.accessibility_cfg.ui_text_scale_pct);
-    let txt_idx = TEXT_SCALE_STEPS
-        .iter()
-        .enumerate()
-        .min_by_key(|&(_, &v)| v.abs_diff(txt_pct))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    let scale_choice = choice(
-            "disp-acc-text-scale",
-            if steam_ui { bi("UI Scale", "UI 比例") } else { acc_labels.ui_text_scale },
-            if steam_ui { "" } else { t!("Accessibility") },
-            format!("{txt_pct}%"),
-            txt_idx == 0,
-            txt_idx + 1 >= TEXT_SCALE_STEPS.len(),
-            menu_step(TEXT_SCALE_STEPS.map(|pct| format!("{pct}%")), TEXT_SCALE_STEPS.iter().position(|pct| *pct == txt_pct), |bp, f, ctx, change| {
-                let cur = bp.settings.accessibility_cfg.ui_text_scale_pct;
-                let idx = TEXT_SCALE_STEPS
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|&(_, &v)| v.abs_diff(cur))
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                let next = TEXT_SCALE_STEPS[change.index(TEXT_SCALE_STEPS.len(), idx)];
-                bp.settings.accessibility_cfg.set_ui_text_scale_pct(next);
-                f.app.prefs.bigpicture_scale =
-                    clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
-                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
-                let _ = super::publish_decky_live_accessibility_keys(
-                    ctx,
-                    &f.app.prefs,
-                    &bp.settings.accessibility_cfg,
-                );
-            }),
-        );
-    let scale_choice = if steam_ui {
-        use_wide_slider(
-            scale_choice,
-            WideSlider { kind: WideSliderKind::TextScale, steps: TEXT_SCALE_STEPS.len(), enabled: true },
-            txt_idx as f32 / (TEXT_SCALE_STEPS.len() - 1) as f32,
-        )
-    } else {
-        scale_choice
-    };
-    vec![
-        scale_choice,
-        toggle(
-            "disp-acc-high-contrast",
-            acc_labels.high_contrast,
-            if steam_ui { bi("Makes text and controls easier to distinguish.", "让文字和控件更容易分辨。") }
-            else { t!("Accessibility") },
-            bp.settings.accessibility_cfg.high_contrast,
-            act(|bp, f, ctx| {
-                bp.settings.accessibility_cfg.high_contrast =
-                    !bp.settings.accessibility_cfg.high_contrast;
-                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
-                let _ = super::publish_decky_live_accessibility_keys(
-                    ctx,
-                    &f.app.prefs,
-                    &bp.settings.accessibility_cfg,
-                );
-            }),
-        ),
-        toggle(
-            "disp-acc-reduced-motion",
-            acc_labels.reduced_motion,
-            if steam_ui { bi("Reduces interface animations and transitions.", "减少界面动画和过渡。") }
-            else { t!("Accessibility") },
-            reduced_motion,
-            act(|bp, f, ctx| {
-                f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus;
-                bp.settings.accessibility_cfg.reduced_motion =
-                    f.app.prefs.bigpicture_instant_menus;
-                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
-                let _ = super::publish_decky_live_accessibility_keys(
-                    ctx,
-                    &f.app.prefs,
-                    &bp.settings.accessibility_cfg,
-                );
-            }),
-        ),
-        choice(
-            "disp-acc-colorblind",
-            acc_labels.colorblind_filter,
-            if steam_ui { bi("Changes how the display separates colors.", "调整颜色呈现，帮助区分颜色。") }
-            else { t!("Accessibility") },
-            cb_mode.label(i18n::language()).to_string(),
-            cb_idx == 0,
-            cb_idx + 1 >= accessibility::ColorblindFilterMode::ALL.len(),
-            menu_step(accessibility::ColorblindFilterMode::ALL.map(|mode| mode.label(i18n::language())), Some(cb_idx), |bp, f, ctx, change| {
-                let cur = bp.settings.accessibility_cfg.colorblind_mode;
-                let idx = accessibility::ColorblindFilterMode::ALL
-                    .iter()
-                    .position(|m| *m == cur)
-                    .unwrap_or(0);
-                let next = accessibility::ColorblindFilterMode::ALL
-                    [change.index(accessibility::ColorblindFilterMode::ALL.len(), idx)];
-                bp.settings.accessibility_cfg.colorblind_mode = next;
-                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
-                let _ = super::publish_decky_live_accessibility_keys(
-                    ctx,
-                    &f.app.prefs,
-                    &bp.settings.accessibility_cfg,
-                );
-            }),
-        ),
-    ]
-}
 
 fn action_row(key: &str, icon: &'static str, label: &str, action: Act) -> Row {
     Row::Button { key: key.into(), icon, label: label.into(), danger: false, checked: false, act: action }
@@ -3152,16 +1788,15 @@ fn action_row(key: &str, icon: &'static str, label: &str, action: Act) -> Row {
 // W12's fallback painter must expose the same semantic rows and focus order.
 fn w198_home_controls(list_rows: &mut Vec<Row>, large_art: bool, updates_only: bool) {
     // Preserve the real store/news/manager closures and the account guard on Hidden Games.
-    list_rows.insert(0, toggle("gap7-home-art", bi("Large artwork mode", "大型艺术作品模式"),
-        bi("Show a large game artwork backdrop on Home.", "在主页显示大型游戏背景图。"),
+    list_rows.insert(0, toggle("gap7-home-art", t!("Large artwork mode"),
+        t!("Show a large game artwork backdrop on Home."),
         large_art, act(|_, f, _| f.app.prefs.bp_home_large_art = !f.app.prefs.bp_home_large_art)));
     if let Some(Row::Toggle { note, .. }) = list_rows.iter_mut()
         .find(|r| matches!(r, Row::Toggle { key, .. } if key == "home-store-recs")) { note.clear(); }
     if let Some(i) = list_rows.iter().position(|r| matches!(r, Row::Toggle { key, .. } if key == "lib-whats-new")) {
         // Update filtering and visibility are distinct. Keep the existing visibility switch reachable.
         let visibility = list_rows.remove(i);
-        list_rows.insert(i, toggle("gap7-news-updates", bi("Only show product updates in What's New",
-            "仅在“新情报速递”中显示产品更新"), "", updates_only,
+        list_rows.insert(i, toggle("gap7-news-updates", t!("Only show product updates in What's New"), "", updates_only,
             act(|_, f, _| f.app.prefs.bp_home_updates_only = !f.app.prefs.bp_home_updates_only)));
         list_rows.push(visibility);
     }
@@ -3169,22 +1804,31 @@ fn w198_home_controls(list_rows: &mut Vec<Row>, large_art: bool, updates_only: b
 
 fn local_home_news_row(on: bool, action: Act, home_scope: bool) -> Row {
     let note = if home_scope {
-        bi("Show recent news from the games you play on Aurora Home.",
-            "在 Aurora 主页显示你玩过的游戏的近期消息。")
+        t!("Show recent news from the games you play on Aurora Home.")
     } else {
         t!("Show recent news from the games you play on the library home.")
     };
     toggle("lib-whats-new", t!("Show What's new"), note, on, action)
 }
 
-// One physical-screen predicate for the hidden gallery, product sheet and setting rows.
+/// A Steam launcher surface may use these metrics on any device or aspect ratio.
+/// Keep accessible and in-game layouts separate. No device, DPI, or reference-size gate.
+fn launcher_settings_unit(screen: Rect, view: Rect, scale: f32) -> Option<f32> {
+    if !screen.is_finite() || !screen.is_positive() || !view.is_finite()
+        || !view.is_positive() || !scale.is_finite() || scale <= 0.0 { return None; }
+    let available = view.intersect(screen);
+    if !available.is_positive() { return None; }
+    let unit = (available.width() / 1920.0).min(screen.height() / 1080.0).min(scale);
+    (unit.is_finite() && unit > 0.0).then_some(unit)
+}
+
 pub(super) fn gap7_view_unit(bp: &mut BigPicture, ctx: &egui::Context, view: Rect, scale: f32) -> Option<f32> {
-    let verified = bp.is_steam_skin() && !bp.in_game() && super::steam_ui::chrome::verified_odin_chrome_session();
-    gap1a::Reference::detect(ctx.content_rect(), view, scale, ctx.pixels_per_point(), verified, || {
-        let cfg = bp.settings.ensure_accessibility_loaded();
-        !cfg.high_contrast && cfg.ui_text_scale_pct == 100 &&
-            !ctx.data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
-    }).map(|r| r.unit)
+    if !bp.is_steam_skin() || bp.in_game() { return None; }
+    let unit = launcher_settings_unit(ctx.content_rect(), view, scale)?;
+    let cfg = bp.settings.ensure_accessibility_loaded();
+    (!cfg.high_contrast && cfg.ui_text_scale_pct == 100
+        && !ctx.data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)))
+        .then_some(unit)
 }
 
 pub(super) fn gap7_unit(bp: &mut BigPicture, ctx: &egui::Context, f: &Frame) -> Option<f32> {
@@ -3203,12 +1847,6 @@ fn library_product_row() -> Row {
     }
 }
 
-fn controller_cloud_row() -> Row {
-    Row::Info {
-        label: bi("Controller layout cloud sync", "控制器布局云同步").into(),
-        value: bi("Local layouts only; upload and restore are not supported.", "布局保存在本机；暂不支持上传或从云端恢复。").into(),
-    }
-}
 
 fn hidden_manager_row(owner: model::SteamId, available: bool) -> Row {
     if !available || owner == 0 {
@@ -3318,501 +1956,10 @@ fn local_interface_rows(f: &Frame, saved_scroll_speed: f32, smooth_scroll: bool)
 }
 
 fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
-    let screen = ctx.content_rect().size();
     let flags = *f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner());
     match bp.settings.section {
-        DOWNLOADS => {
-            use crate::builtin::downloads::download_step;
-            let (s, regions) = with_downloads(f, |d, cx| (d.tv_settings(), d.tv_regions(cx))).unwrap_or_default();
-            let region = if s.region == "auto" {
-                t!("Automatic (recommended)").to_string()
-            } else {
-                regions.iter().find(|(id, _)| *id == s.region).map(|(_, n)| n.clone()).unwrap_or_else(|| s.region.clone())
-            };
-            let mut ids: Vec<String> = std::iter::once("auto".to_string()).chain(regions.iter().map(|(id, _)| id.clone())).collect();
-            // Keep a saved region reachable while the result list is empty or has changed.
-            if client::STANDALONE_ARM && !ids.contains(&s.region) {
-                ids.insert(1, s.region.clone());
-            }
-            let at = ids.iter().position(|i| *i == s.region).unwrap_or(0);
-            let count = ids.len();
-            let mut out = vec![
-                toggle(
-                    "dl-auto-updates",
-                    t!("Automatic updates"),
-                    t!("Keep installed games up to date. Turn off to update only when you choose (or when you launch a game)."),
-                    flags.auto_updates,
-                    flag(|x| &mut x.auto_updates),
-                ),
-                toggle(
-                    "dl-while-playing",
-                    t!("Allow downloads while playing"),
-                    t!("Pause Aurora's own downloads automatically while a game is running."),
-                    s.while_playing,
-                    dl(|d| d.while_playing = !d.while_playing),
-                ),
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                toggle(
-                    "dl-steam-gameplay",
-                    t!("Allow downloads during gameplay"),
-                    t!("Let Steam update other games and download shaders while you play. Off uses less memory."),
-                    client::gameplay_downloads(),
-                    act(|_, _, _| {
-                        client::set_gameplay_downloads(!client::gameplay_downloads());
-                        client::apply_steam_prefs();
-                    }),
-                ),
-                choice(
-                    "dl-region",
-                    t!("Download region"),
-                    t!("Measured from this PC: the closest servers usually download fastest."),
-                    region,
-                    at == 0,
-                    at + 1 >= count,
-                    keyed_menu_step(ids.iter().map(|id| {
-                            let label = if id == "auto" { t!("Automatic (recommended)").to_owned() }
-                                else { regions.iter().find(|(key, _)| key == id).map(|(_, name)| name.clone()).unwrap_or_else(|| id.clone()) };
-                            (id.clone(), label)
-                        }).collect::<Vec<_>>(), ids.iter().position(|id| id == &s.region), move |_, f, _, change| {
-                        let next_idx = change.index(count, at);
-                        let chosen = ids[next_idx].clone();
-                        with_downloads(f, |d, cx| {
-                            let mut st = d.tv_settings();
-                            st.region = chosen;
-                            d.tv_apply(cx, st);
-                        });
-                    }),
-                ),
-                toggle("dl-limit-bw", t!("Limit bandwidth"), "", s.limit_bandwidth, dl(|d| d.limit_bandwidth = !d.limit_bandwidth)),
-            ];
-            if s.limit_bandwidth {
-                let speeds: &'static [u32] = if client::STANDALONE_ARM {
-                    &[256, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000]
-                } else { &SPEEDS_KBPS };
-                let speed_idx = speeds.iter().position(|x| *x == s.limit_kbps).unwrap_or(0);
-                let shown = if client::STANDALONE_ARM {
-                    format!("{} KiB/s", s.limit_kbps)
-                } else { format!("{:.1} MB/s", s.limit_kbps as f32 / 1000.0) };
-                out.push(choice(
-                    "dl-speed",
-                    t!("Speed limit"),
-                    "",
-                    shown,
-                    if client::STANDALONE_ARM { s.limit_kbps <= speeds[0] } else { speed_idx == 0 },
-                    if client::STANDALONE_ARM { s.limit_kbps >= speeds[speeds.len() - 1] } else { speed_idx + 1 >= speeds.len() },
-                    menu_step(speeds.iter().map(|&speed| if client::STANDALONE_ARM {
-                        format!("{speed} KiB/s")
-                    } else { format!("{:.1} MB/s", speed as f32 / 1000.0) }),
-                    speeds.iter().position(|speed| *speed == s.limit_kbps), move |_, f, _, change| {
-                        with_downloads(f, |d, cx| {
-                            let mut st = d.tv_settings();
-                            st.limit_kbps = match change {
-                                ChoiceChange::Pick(i) => speeds[i],
-                                ChoiceChange::Step(delta) if client::STANDALONE_ARM => download_step(speeds, st.limit_kbps, delta),
-                                ChoiceChange::Step(delta) => step_in(speeds, st.limit_kbps, delta),
-                            };
-                            d.tv_apply(cx, st);
-                        });
-                    }),
-                ));
-            }
-            let (label, note) = if client::STANDALONE_ARM {
-                let note = if s.schedule && s.schedule_from == s.schedule_to {
-                    t!("Equal hours block all new automatic updates.")
-                } else {
-                    t!("Local time. Existing downloads continue. No scheduled wake.")
-                };
-                (t!("Queue automatic updates only between"), note)
-            } else { (t!("Only auto-update games between"), "") };
-            out.push(toggle("dl-schedule", label, note, s.schedule, dl(|d| d.schedule = !d.schedule)));
-            if s.schedule {
-                out.push(choice(
-                    "dl-from",
-                    t!("From"),
-                    "",
-                    hour(s.schedule_from),
-                    s.schedule_from == 0,
-                    s.schedule_from == 23,
-                    menu_step((0u8..24).map(hour), Some(s.schedule_from as usize), |_, f, _, change| {
-                        with_downloads(f, |d, cx| {
-                            let mut st = d.tv_settings();
-                            st.schedule_from = change.index(24, st.schedule_from as usize) as u8;
-                            d.tv_apply(cx, st);
-                        });
-                    }),
-                ));
-                out.push(choice(
-                    "dl-to",
-                    t!("To"),
-                    "",
-                    hour(s.schedule_to),
-                    s.schedule_to == 0,
-                    s.schedule_to == 23,
-                    menu_step((0u8..24).map(hour), Some(s.schedule_to as usize), |_, f, _, change| {
-                        with_downloads(f, |d, cx| {
-                            let mut st = d.tv_settings();
-                            st.schedule_to = change.index(24, st.schedule_to as usize) as u8;
-                            d.tv_apply(cx, st);
-                        });
-                    }),
-                ));
-            }
-            let conn_idx = CONNECTIONS.iter().position(|x| *x == s.connections).unwrap_or(0);
-            out.push(choice(
-                "dl-connections",
-                t!("Parallel connections"),
-                "",
-                s.connections.to_string(),
-                if client::STANDALONE_ARM { s.connections <= CONNECTIONS[0] } else { conn_idx == 0 },
-                if client::STANDALONE_ARM { s.connections >= CONNECTIONS[CONNECTIONS.len() - 1] } else { conn_idx + 1 >= CONNECTIONS.len() },
-                menu_step(CONNECTIONS.map(|count| count.to_string()), CONNECTIONS.iter().position(|count| *count == s.connections), |_, f, _, change| {
-                    with_downloads(f, |d, cx| {
-                        let mut st = d.tv_settings();
-                        st.connections = match change {
-                            ChoiceChange::Pick(i) => CONNECTIONS[i],
-                            ChoiceChange::Step(delta) if client::STANDALONE_ARM => download_step(&CONNECTIONS, st.connections, delta),
-                            ChoiceChange::Step(delta) => step_in(&CONNECTIONS, st.connections, delta),
-                        };
-                        d.tv_apply(cx, st);
-                    });
-                }),
-            ));
-            out.push(toggle(
-                "dl-bits",
-                t!("Show speeds in bits per second"),
-                "",
-                s.show_bits,
-                dl(|d| d.show_bits = !d.show_bits),
-            ));
-
-            // Shader pre-caching & Vulkan pre-compilation.
-            let locked = client::steam_settings_locked();
-            if let Some(precache) = client::steam_setting(client::SteamSetting::ShaderPreCaching) {
-                let note = locked
-                    .map(|why| i18n::tr_dyn(why).to_string())
-                    .unwrap_or_else(|| t!("Download shaders already compiled for your GPU and driver, so games stutter less.").into());
-                out.push(toggle_enabled(
-                    "dl-shader-precache",
-                    t!("Enable shader pre-caching"),
-                    &note,
-                    precache,
-                    locked.is_none(),
-                    act(move |_, _, _| {
-                        let _ = client::set_steam_setting(client::SteamSetting::ShaderPreCaching, !precache);
-                    }),
-                ));
-            }
-            #[cfg(not(windows))]
-            {
-                let precompile = client::shaders::precompile();
-                out.push(toggle(
-                    "dl-shader-precompile",
-                    t!("Compile shaders before a game starts"),
-                    t!("Compile missing Vulkan shaders on launch instead of running Steam's background shader worker."),
-                    precompile,
-                    act(move |_, _, _| {
-                        client::shaders::set_precompile(!precompile);
-                        client::apply_steam_prefs();
-                    }),
-                ));
-                if !precompile
-                    && let Some(bg) = client::steam_setting(client::SteamSetting::ShaderBackgroundProcessing)
-                {
-                    let note = locked
-                        .map(|why| i18n::tr_dyn(why).to_string())
-                        .unwrap_or_else(|| t!("Steam compiles downloaded shaders while it's open and idle.").into());
-                    out.push(toggle_enabled(
-                        "dl-shader-bg",
-                        t!("Allow background processing of Vulkan shaders"),
-                        &note,
-                        bg,
-                        locked.is_none(),
-                        act(move |_, _, _| {
-                            let _ = client::set_steam_setting(client::SteamSetting::ShaderBackgroundProcessing, !bg);
-                        }),
-                    ));
-                }
-            }
-            #[cfg(windows)]
-            if let Some(bg) = client::steam_setting(client::SteamSetting::ShaderBackgroundProcessing) {
-                let note = locked
-                    .map(|why| i18n::tr_dyn(why).to_string())
-                    .unwrap_or_else(|| t!("Steam compiles downloaded shaders while it's open and idle.").into());
-                out.push(toggle_enabled(
-                    "dl-shader-bg",
-                    t!("Allow background processing of Vulkan shaders"),
-                    &note,
-                    bg,
-                    locked.is_none(),
-                    act(move |_, _, _| {
-                        let _ = client::set_steam_setting(client::SteamSetting::ShaderBackgroundProcessing, !bg);
-                    }),
-                ));
-            }
-            out
-        }
-        STORAGE => {
-            if !bp.settings.storage_prefs_loaded {
-                bp.settings.storage_prefs_loaded = true;
-                bp.settings.storage_prefs = load_storage_prefs_from_disk();
-            }
-            if let Some(rx) = &bp.settings.storage_rx {
-                match rx.try_recv() {
-                    Ok((entries, cache_size)) => {
-                        bp.settings.storage_cache = Some((Instant::now(), entries, cache_size));
-                        bp.settings.storage_rx = None;
-                        bp.settings.cache_clearing = false;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        bp.settings.storage_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                }
-            }
-            let current = storage_summaries(f);
-            let need_refresh = bp.settings.storage_cache.as_ref().is_none_or(|(at, entries, _)| {
-                at.elapsed() > Duration::from_secs(15)
-                    || entries.len() != current.len()
-                    || entries
-                        .iter()
-                        .zip(&current)
-                        .any(|(entry, (path, summary))| entry.path != *path || entry.summary != *summary)
-            });
-            if need_refresh && bp.settings.storage_rx.is_none() {
-                bp.settings.storage_rx = Some(start_storage_probe(f, ctx.clone(), current));
-            }
-            let (entries, cache_size) = bp
-                .settings
-                .storage_cache
-                .as_ref()
-                .map(|(_, e, c)| (e.clone(), *c))
-                .unwrap_or_default();
-
-            let mut out = Vec::new();
-            if entries.is_empty() {
-                out.push(Row::Info {
-                    label: t!("Library folders").into(),
-                    value: t!("None found").into(),
-                });
-            } else {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let installed_games = &f.app.local.installations;
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                let installed_games = &f.app.local.games;
-
-                let locale = hardware_info::DisplayLocale::current();
-                if entries.len() > 1 {
-                    let lib_paths: Vec<String> = entries
-                        .iter()
-                        .map(|e| e.path.display().to_string())
-                        .collect();
-                    let cur_def = bp
-                        .settings
-                        .storage_prefs
-                        .default_library_path
-                        .as_deref()
-                        .and_then(|p| lib_paths.iter().position(|x| x == p))
-                        .unwrap_or(0);
-                    let cur_label = lib_paths[cur_def].clone();
-                    let count = lib_paths.len();
-                    out.push(choice(
-                        "storage-default-drive",
-                        t!("Default install drive"),
-                        t!("Preferred Aurora library folder for new game installations."),
-                        cur_label,
-                        cur_def == 0,
-                        cur_def + 1 >= count,
-                        menu_step(lib_paths.iter().cloned().collect::<Vec<_>>(), Some(cur_def), move |bp, _, _, change| {
-                            let next = change.index(lib_paths.len(), cur_def);
-                            bp.settings.storage_prefs.default_library_path =
-                                Some(lib_paths[next].clone());
-                            save_storage_prefs_to_disk(&bp.settings.storage_prefs);
-                        }),
-                    ));
-                }
-
-                let usable_cache = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now());
-                let details_receipt = if bp.is_steam_skin() {
-                    usable_cache.map(|(receipt, _)| receipt)
-                } else { None };
-                for (drive_idx, entry) in entries.iter().enumerate() {
-                    let bd = &entry.breakdown;
-                    let drive_id = format!("drive-{drive_idx}");
-                    let drive_label = entry.mount_summary.kind.label(locale);
-                    let drive_games: Vec<local::storage_ops::GameStorageEntry> = installed_games
-                        .iter()
-                        .filter(|g| g.library == entry.path)
-                        .map(|g| {
-                            let pg = entry.per_game.get(&g.app_id).copied().unwrap_or_default();
-                            local::storage_ops::GameStorageEntry {
-                                app_id: g.app_id,
-                                name: g.name.clone(),
-                                drive_id: drive_id.clone(),
-                                base_bytes: g.size_on_disk,
-                                shader_cache_bytes: pg.shader_cache_bytes,
-                                compatdata_bytes: pg.compatdata_bytes,
-                                workshop_bytes: pg.workshop_bytes,
-                                dlc_bytes: 0,
-                            }
-                        })
-                        .collect();
-                    let drive_kind = match entry.mount_summary.kind {
-                        hardware_info::StorageKind::InternalStorage => {
-                            local::storage_ops::StorageDriveKind::InternalUfsNvme
-                        }
-                        hardware_info::StorageKind::MicroSd => {
-                            local::storage_ops::StorageDriveKind::MicroSd
-                        }
-                        hardware_info::StorageKind::ExternalUsb => {
-                            local::storage_ops::StorageDriveKind::ExternalUsb
-                        }
-                    };
-                    let drive_info = local::storage_ops::StorageDriveInfo {
-                        id: drive_id.clone(),
-                        label: entry.path.display().to_string(),
-                        mount_point: entry.path.clone(),
-                        kind: drive_kind,
-                        total_bytes: entry.mount_summary.total_bytes.max(bd.total_accounted_bytes()),
-                        available_bytes: entry.free_bytes.unwrap_or(0),
-                        writable: true,
-                        mounted: true,
-                        filesystem: entry.mount_summary.filesystem.clone(),
-                    };
-                    let ops_summary = local::storage_ops::DriveStorageSummary::compute(&drive_info, &drive_games);
-                    let usage_pct = (ops_summary.usage_fraction() * 100.0).round() as u32;
-                    let segments = vec![
-                        (bd.category_fraction(bd.games_bytes), Color32::from_rgb(0x1a, 0x9f, 0xff)),
-                        (bd.category_fraction(bd.shader_cache_bytes), Color32::from_rgb(0xe5, 0xa9, 0x3c)),
-                        (bd.category_fraction(bd.compat_prefixes_bytes), Color32::from_rgb(0x8c, 0x6c, 0xf0)),
-                        (bd.category_fraction(bd.soundtracks_bytes), Color32::from_rgb(0x34, 0xc9, 0xa8)),
-                    ];
-                    let breakdown_detail = format!(
-                        "{} · {} ({usage_pct}%) · {} {} / {} {} / {} {}",
-                        format_storage_detail(entry.summary, entry.free_bytes),
-                        t!("Storage breakdown"),
-                        bi("Games", "游戏"),
-                        ui::bytes(bd.games_bytes),
-                        t!("Shader cache"),
-                        ui::bytes(bd.shader_cache_bytes),
-                        bi("Compatdata", "兼容层"),
-                        ui::bytes(bd.compat_prefixes_bytes),
-                    );
-                    out.push(Row::StorageBar {
-                        label: entry.path.display().to_string(),
-                        detail: breakdown_detail,
-                        segments,
-                    });
-                    if let Some(receipt) = details_receipt {
-                        out.push(storage_details_entry_row(receipt, entry, drive_label));
-                    }
-                    out.push(Row::Info {
-                        label: format!("{} · {drive_label}", t!("Shader cache")),
-                        value: ui::bytes(bd.shader_cache_bytes),
-                    });
-                    out.push(Row::Info {
-                        label: format!("{} · {drive_label}", t!("Drive health")),
-                        value: entry.mount_summary.format_drive_health_badge(locale),
-                    });
-                    if entry.orphaned.total_bytes() > 0 {
-                        out.push(Row::Info {
-                            label: format!("{} · {drive_label}", t!("Orphaned shader & compatdata")),
-                            value: format!(
-                                "{} ({})",
-                                ui::bytes(entry.orphaned.total_bytes()),
-                                entry.orphaned.total_dirs(),
-                            ),
-                        });
-                    }
-                    if drive_kind.is_removable()
-                        && let Some(mount_point) = entry.verified_removable_mount.clone()
-                    {
-                        let eject_drive_id = drive_id.clone();
-                        let eject_label = format!("{drive_label} ({})", mount_point.display());
-                        out.push(Row::Button {
-                            key: format!("storage-eject-{drive_idx}"),
-                            icon: icons::DRIVES,
-                            label: format!("{} · {drive_label}", t!("Eject removable drive")),
-                            danger: true,
-                            checked: false,
-                            act: act(move |bp, _, _| {
-                                bp.settings.eject_confirm = Some(EjectConfirmState {
-                                    drive_id: eject_drive_id.clone(),
-                                    drive_label: eject_label.clone(),
-                                    mount_point: mount_point.clone(),
-                                    kind: drive_kind,
-                                    focus_confirm: false,
-                                    error: None,
-                                });
-                            }),
-                        });
-                    }
-                }
-
-                // Use one published snapshot for the entire app-level rank.
-                // Never join newer live installations to an older drive measurement.
-                if let Some((_, observed_entries)) = usable_cache {
-                    out.extend(storage_top_app_rows(observed_entries));
-                } else {
-                    out.push(Row::Info {
-                        label: bi("Installed games by storage", "按存储用量排行的已安装游戏").into(),
-                        value: bi("Waiting for current library totals", "等待当前库用量结果").into(),
-                    });
-                }
-            }
-            out.push(Row::Info {
-                label: t!("Picture cache").into(),
-                value: if bp.settings.cache_clearing {
-                    bi("Clearing…", "正在清理…").into()
-                } else {
-                    ui::bytes(cache_size)
-                },
-            });
-            out.push(Row::Button {
-                key: "storage-clear-cache".into(),
-                icon: icons::TRASH,
-                label: t!("Clear picture cache").into(),
-                danger: false,
-                checked: false,
-                act: act(|bp, f, ctx| {
-                    // P-P1-4: Drop GPU image references on UI thread and clear disk cache off-thread.
-                    ctx.forget_all_images();
-                    bp.settings.cache_clearing = true;
-                    bp.settings.storage_cache = None;
-                    bp.settings.storage_rx = None;
-                    let wake = ctx.clone();
-                    f.app._rt.spawn_blocking(move || {
-                        let d = crate::image_cache::dir();
-                        let _ = std::fs::remove_dir_all(&d);
-                        let _ = std::fs::create_dir_all(&d);
-                        wake.request_repaint_of(egui::ViewportId::ROOT);
-                    });
-                    f.actions.push(Action::Toast(t!("Picture cache cleared").into()));
-                }),
-            });
-            out.push(Row::Button {
-                key: "storage-refresh".into(),
-                icon: icons::REFRESH,
-                label: t!("Refresh storage info").into(),
-                danger: false,
-                checked: false,
-                act: act(|bp, f, _| {
-                    bp.settings.storage_cache = None;
-                    f.actions.push(Action::ReloadLocal);
-                }),
-            });
-            out.push(Row::Button {
-                key: "storage-desktop".into(),
-                icon: icons::FOLDER,
-                label: t!("Add library folder or restore backup (desktop)").into(),
-                danger: false,
-                checked: false,
-                act: act(|bp, f, ctx| {
-                    bp.leave(ctx);
-                    f.actions.push(Action::Navigate { page: "settings".into(), arg: None });
-                }),
-            });
-            out
-        }
+        DOWNLOADS => downloads::downloads_rows(f, flags),
+        STORAGE => downloads::storage_rows(bp, f, ctx),
         LIBRARY => {
             let v = f.app.prefs.bigpicture_library.min(2) as usize;
             let mut out = vec![
@@ -3872,8 +2019,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
             flag(|x| &mut x.toast_messages), flag(|x| &mut x.hide_chat_previews),
         ).into(),
         SETTINGS_HOME => vec![
-            toggle("home-store-recs", bi("Personalized store content on Home", "在主页显示个性化商店内容"),
-                bi("Show store recommendations in Big Picture Home; owned Play Next games are unchanged.", "在大屏主页展示商店推荐；已拥有的接着玩游戏不受影响。"),
+            toggle("home-store-recs", t!("Personalized store content on Home"),
+                t!("Show store recommendations in Big Picture Home; owned Play Next games are unchanged."),
                 f.app.prefs.bp_home_store_recommendations,
                 act(|_, f, _| f.app.prefs.bp_home_store_recommendations = !f.app.prefs.bp_home_store_recommendations)),
             local_home_news_row(flags.show_whats_new, flag(|x| &mut x.show_whats_new), true),
@@ -3882,14 +2029,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
         INTERFACE => local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll).into(),
         CLOUD_READOUT => cloud_readout::rows(flags.cloud, f.app.prefs.bp_manage_screenshots_after_game),
         REMOTE_READOUT => gap1a::remote_rows(),
-        FAMILY_READOUT => {
-            let mut rows = bp.settings.family_readout.rows(ctx, &f.app.state, FamilyReceiptStamp::now());
-            if !bp.in_game() && !f.app.demo {
-                rows.insert(0, action_row("family-manage", icons::USERS, bi("Manage your Steam Family", "管理您的 Steam 家庭"),
-                    act(|bp, f, _| bp.open(Page::Embedded("bp-family-management".into(), None), f.now))));
-            }
-            rows
-        }
+        FAMILY_READOUT => security::family_readout_rows(bp, f, ctx),
         STORE_SETTINGS => {
             let restricted = family_pin::RestrictedSurface::Store;
             if bp.is_surface_pin_restricted(restricted) {
@@ -3900,14 +2040,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
             match entries {
                 Some(entries) => entries.into_iter().map(|(id, label, on)| toggle(
                     format!("store-content-{id}"), &i18n::tr_dyn(label),
-                    bi("Allow this kind of content in the Aurora store.", "在 Aurora 商店中显示此类内容。"), on,
+                    t!("Allow this kind of content in the Aurora store."), on,
                     act(move |bp, f, _| {
                         if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
                             super::screens::with_store(f.app, f.actions, |store, _| store.bp_toggle_descriptor(id));
                         }
                     }))).collect(),
-                None => vec![Row::Info { label: bi("Store preferences", "商店偏好").into(),
-                    value: bi("Store extension unavailable", "商店扩展不可用").into() }],
+                None => vec![Row::Info { label: t!("Store preferences").into(),
+                    value: t!("Store extension unavailable").into() }],
             }
         }
         NOTIFICATIONS => {
@@ -3949,11 +2089,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 ),
                 toggle(
                     "notif-auto-dnd-ingame",
-                    bi("Auto Do Not Disturb in games", "游戏内自动开启免打扰"),
-                    bi(
-                        "Suppress non-critical pop-ups during gameplay (critical low-battery alerts still show).",
-                        "运行游戏时自动静音非关键弹窗（低电量安全提醒仍会显示）。",
-                    ),
+                    t!("Auto Do Not Disturb in games"),
+                    t!("Suppress non-critical pop-ups during gameplay (critical low-battery alerts still show)."),
                     bp.settings.notif_policy.auto_dnd_in_game,
                     act(|bp, _, _| {
                         bp.settings.notif_policy.auto_dnd_in_game =
@@ -3963,11 +2100,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 ),
                 choice(
                     "notif-toast-corner",
-                    bi("Notification corner", "通知弹窗位置"),
-                    bi(
-                        "Choose which screen corner displays Game Mode notification toasts.",
-                        "选择游戏模式通知弹窗停靠的屏幕角落。",
-                    ),
+                    t!("Notification corner"),
+                    t!("Choose which screen corner displays Game Mode notification toasts."),
                     corner_label.to_string(),
                     corner_idx == 0,
                     corner_idx + 1 >= TOAST_CORNERS.len(),
@@ -3990,11 +2124,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 ),
                 toggle(
                     "notif-achievements",
-                    bi("Achievement unlocked pop-ups", "成就解锁弹窗"),
-                    bi(
-                        "Display a toast notification when an achievement unlocks.",
-                        "解锁游戏成就时显示弹窗通知。",
-                    ),
+                    t!("Achievement unlocked pop-ups"),
+                    t!("Display a toast notification when an achievement unlocks."),
                     ach_rule.show_toast,
                     act(|bp, _, _| {
                         let mut rule = bp
@@ -4011,11 +2142,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 ),
                 toggle(
                     "notif-downloads",
-                    bi("Download complete pop-ups", "下载完成弹窗"),
-                    bi(
-                        "Display a toast notification when a game download finishes.",
-                        "游戏下载完成时显示弹窗通知。",
-                    ),
+                    t!("Download complete pop-ups"),
+                    t!("Display a toast notification when a game download finishes."),
                     dl_rule.show_toast,
                     act(|bp, _, _| {
                         let mut rule = bp
@@ -4040,213 +2168,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 },
             ]
         }
-        CONTROLLER => {
-            if steam_skin && let Some(h) = &bp.settings.controller_hub {
-                return hub_rows(h.profile, h.pane, h.template, &client::controller_settings());
-            }
-            if let Some(panel) = current_controller_panel(bp) {
-                return controller_panel_rows(bp, ctx, panel);
-            }
-            let p = &f.app.prefs;
-            let (swap, repeat, stick) = (p.bigpicture_swap_ab, p.bigpicture_repeat.min(2), p.bigpicture_stick.min(2));
-            let hints = p.bigpicture_hints;
-            let cfg = client::controller_settings();
-            let cal = cfg.calibration;
-            let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
-            let mut out = vec![
-                Row::Info {
-                    label: t!("Controllers connected").to_string(),
-                    value: bp.pads.max(devices.controllers.len()).to_string(),
-                },
-                controller_refresh_row(),
-                choice(
-                    "ctrl-hints",
-                    t!("Button hints"),
-                    "",
-                    hints.label().into(),
-                    hints == ButtonHintMode::Auto,
-                    hints == ButtonHintMode::Keyboard,
-                    menu_step(ButtonHintMode::ALL.map(ButtonHintMode::label), ButtonHintMode::ALL.iter().position(|m| *m == hints), |_, f, _, change| {
-                        f.app.prefs.bigpicture_hints = match change {
-                            ChoiceChange::Step(delta) => step_button_hints(f.app.prefs.bigpicture_hints, delta),
-                            ChoiceChange::Pick(i) => ButtonHintMode::ALL[i],
-                        };
-                    }),
-                ),
-                toggle(
-                    "ctrl-swap-ab",
-                    t!("Swap A and B"),
-                    t!("For controllers that have A and B the other way round."),
-                    swap,
-                    act(|_, f, _| f.app.prefs.bigpicture_swap_ab = !f.app.prefs.bigpicture_swap_ab),
-                ),
-                choice(
-                    "ctrl-repeat",
-                    t!("Held button repeat"),
-                    t!("How fast the selection moves while you hold a direction."),
-                    speed_name(repeat).to_string(),
-                    repeat == 0,
-                    repeat == 2,
-                    menu_step((0u8..3).map(speed_name), Some(repeat as usize), |_, f, _, change| {
-                        let cur = f.app.prefs.bigpicture_repeat.min(2) as usize;
-                        f.app.prefs.bigpicture_repeat = change.index(3, cur) as u8;
-                    }),
-                ),
-                choice(
-                    "ctrl-stick",
-                    t!("Stick sensitivity"),
-                    t!("How little you need to push the stick to move the selection."),
-                    level_name(stick).to_string(),
-                    stick == 0,
-                    stick == 2,
-                    menu_step((0u8..3).map(level_name), Some(stick as usize), |_, f, _, change| {
-                        let cur = f.app.prefs.bigpicture_stick.min(2) as usize;
-                        f.app.prefs.bigpicture_stick = change.index(3, cur) as u8;
-                    }),
-                ),
-                controller_toggle("ctrl-fam-xbox", t!("Enable Steam Input for Xbox controllers"), cfg.families.xbox, |c| &mut c.families.xbox),
-                controller_toggle("ctrl-fam-ps", t!("Enable Steam Input for PlayStation controllers"), cfg.families.playstation, |c| &mut c.families.playstation),
-                controller_toggle("ctrl-fam-switch", t!("Enable Steam Input for Switch Pro controllers"), cfg.families.switch_pro, |c| &mut c.families.switch_pro),
-                controller_toggle("ctrl-fam-generic", t!("Enable Steam Input for generic controllers"), cfg.families.generic, |c| &mut c.families.generic),
-                controller_toggle("ctrl-rumble", t!("Controller vibration (rumble)"), cal.rumble_enabled, |c| &mut c.calibration.rumble_enabled),
-                toggle(
-                    "ctrl-osk-haptics",
-                    t!("Keyboard touchpad haptics"),
-                    t!("Subtle vibration when moving across on-screen keyboard keys with touchpads."),
-                    f.app.prefs.osk_touchpad_haptics,
-                    act(|_, f, _| f.app.prefs.osk_touchpad_haptics = !f.app.prefs.osk_touchpad_haptics),
-                ),
-                controller_toggle("ctrl-gyro", t!("Enable gyroscope & motion sensors"), cal.gyro_enabled, |c| &mut c.calibration.gyro_enabled),
-            ];
-            if !bp.in_game() {
-                out.insert(2, pad_details::shortcuts(ctx, swap));
-            }
-            out.splice(2..2, pad_test::rows(bp, &devices));
-            if cal.gyro_enabled {
-                let g_step = (cal.gyro_sensitivity * 4.0).round().clamp(1.0, 16.0) as usize;
-                out.push(choice(
-                    "ctrl-gyro-sens",
-                    t!("Gyro sensitivity"),
-                    "",
-                    format!("{:.2}×", cal.gyro_sensitivity),
-                    g_step <= 1,
-                    g_step >= 16,
-                    step_act(|_, _, _, delta| {
-                        let mut c = client::controller_settings();
-                        let cur = (c.calibration.gyro_sensitivity * 4.0).round().clamp(1.0, 16.0) as usize - 1;
-                        let next = step_index(16, cur, delta, delta > 1) + 1;
-                        c.calibration.gyro_sensitivity = next as f32 / 4.0;
-                        client::set_controller_settings(c);
-                    }),
-                ));
-            }
-            out.extend([
-                controller_toggle("ctrl-nintendo", t!("Use Nintendo button layout"), cal.nintendo_layout, |c| &mut c.calibration.nintendo_layout),
-                deadzone("ctrl-ldz", t!("Left stick deadzone"), cal.left_deadzone, |c| &mut c.left_deadzone),
-                deadzone("ctrl-rdz", t!("Right stick deadzone"), cal.right_deadzone, |c| &mut c.right_deadzone),
-                deadzone("ctrl-trig", t!("Trigger threshold"), cal.trigger_threshold, |c| &mut c.trigger_threshold),
-                pad_details::stick_curve_row(true),
-                pad_details::stick_curve_row(false),
-                pad_details::trigger_threshold_row(false),
-                pad_details::trigger_threshold_row(true),
-                pad_details::rumble_intensity_row(),
-                controller_cloud_row(),
-            ]);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            {
-                let global_target = game_input::effective_global_target();
-                let targets = client::pads::emulation::EmulatedDevice::ARMADA_IP_TARGETS;
-                let target_idx = targets.iter().position(|d| *d == global_target).unwrap_or(0);
-                let target_note = if global_target.is_motion_capable() {
-                    t!("Native gyro supported")
-                } else {
-                    t!("No native gyro on this target")
-                };
-                out.push(choice(
-                    "ctrl-global-virtual-target",
-                    t!("Default virtual controller target"),
-                    target_note,
-                    global_target.label_localized(is_zh_cn()).to_string(),
-                    target_idx == 0,
-                    target_idx + 1 >= targets.len(),
-                    menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(target_idx), |_, _, _, change| {
-                        let cur = game_input::effective_global_target();
-                        let targets = client::pads::emulation::EmulatedDevice::ARMADA_IP_TARGETS;
-                        let idx = targets.iter().position(|d| *d == cur).unwrap_or(0);
-                        let next = targets[change.index(targets.len(), idx)];
-                        game_input::set_global_target(next);
-                    }),
-                ));
-                let face_layout = game_input::global_face_layout();
-                let is_nintendo = face_layout == client::pads::emulation::FaceButtonLayout::NintendoABXY;
-                out.push(choice(
-                    "ctrl-global-face-layout",
-                    bi("Global face button layout", "全局按键标签布局"),
-                    bi(
-                        "Default virtual controller face button labels (Xbox ABXY vs Nintendo BAYX).",
-                        "默认虚拟控制器按键标签（Xbox ABXY / Nintendo BAYX）。",
-                    ),
-                    game_input::face_layout_label(face_layout).to_string(),
-                    !is_nintendo,
-                    is_nintendo,
-                    menu_step([
-                        game_input::face_layout_label(client::pads::emulation::FaceButtonLayout::XboxABXY),
-                        game_input::face_layout_label(client::pads::emulation::FaceButtonLayout::NintendoABXY),
-                    ], Some(is_nintendo as usize), |_, _, _, change| {
-                        let cur = game_input::global_face_layout();
-                        let layouts = [
-                            client::pads::emulation::FaceButtonLayout::XboxABXY,
-                            client::pads::emulation::FaceButtonLayout::NintendoABXY,
-                        ];
-                        let idx = layouts.iter().position(|l| *l == cur).unwrap_or(0);
-                        let next = layouts[change.index(layouts.len(), idx)];
-                        game_input::set_global_face_layout(next);
-                    }),
-                ));
-            }
-            let slot_count = pad_details::reconcile_controller_slots(&devices.controllers).len();
-            for slot_idx in 0..slot_count {
-                if let Some(order_row) = pad_details::controller_order_row(&devices.controllers, slot_idx) {
-                    out.push(order_row);
-                }
-            }
-            out.extend([
-                Row::Button {
-                    key: "ctrl-reset".into(),
-                    icon: icons::RESTORE,
-                    label: t!("Reset calibration").into(),
-                    danger: false,
-                    checked: false,
-                    act: controller_change(|c| c.calibration = client::PadCalibration::default()),
-                },
-                Row::Button {
-                    key: "ctrl-advanced".into(),
-                    icon: icons::GEAR,
-                    label: t!("Advanced controller settings (desktop)").into(),
-                    danger: false,
-                    checked: false,
-                    act: act(|bp, f, ctx| {
-                        bp.leave(ctx);
-                        f.actions.push(Action::Navigate { page: "settings".into(), arg: Some("controller".into()) });
-                    }),
-                },
-            ]);
-            for (index, pad) in devices.controllers.iter().enumerate() {
-                out.push(pad_details::device(ctx, index, &devices.controllers, &cfg.families));
-                if pad.has_rumble && cal.rumble_enabled && pad_details::addressable(&devices.controllers, pad) {
-                    let pad_id = pad.id.clone();
-                    out.push(Row::Button {
-                        key: format!("ctrl-rumble-{}", pad.id),
-                        icon: icons::CONTROLLER,
-                        label: t!("Test vibration: {controller}", controller = format!("#{} · {}", index + 1, pad_details::controller_label(pad))),
-                        danger: false,
-                        checked: false,
-                        act: act(move |_, _, _| client::trigger_test_rumble(&pad_id)),
-                    });
-                }
-            }
-            out
-        }
+        CONTROLLER => controller::controller_rows(bp, f, ctx, steam_skin),
         OVERLAY => {
             let corner_idx = CORNERS.iter().position(|c| *c == flags.fps_counter).unwrap_or(0);
             let corner = match flags.fps_counter {
@@ -4623,1623 +2545,13 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
             });
             out
         }
-        SYSTEM => {
-            if let Some(rx) = &bp.settings.hw_rx {
-                match rx.try_recv() {
-                    Ok(snap) => {
-                        bp.settings.hw_probe = Some((Instant::now(), snap));
-                        bp.settings.hw_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        bp.settings.hw_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                }
-            }
-            if bp.settings.hw_rx.is_none()
-                && bp.settings.hw_probe.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(15))
-            {
-                bp.settings.hw_rx = Some(start_hardware_probe(f, ctx.clone()));
-            }
-            poll_clock_diag(bp);
-
-            let mode = bp.system_mode_label(f.app.demo);
-            let mut display = format!("{:.0}×{:.0} · {:.0}%", screen.x, screen.y, f.s * 100.0);
-            if let Some(ppi) = bp.sys_status.display_ppi {
-                display.push_str(&format!(" · {ppi:.0} PPI"));
-            }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let [version, source, updates] = crate::updater::details().map(|(label, value)| Row::Info { label, value });
-            let mut out = vec![
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                version,
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                source,
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                Row::Info { label: t!("Aurora version").into(), value: env!("CARGO_PKG_VERSION").into() },
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Row::Info { label: "steam://".into(), value: t!("Aurora does not change the system default for steam:// links.").into() },
-                Row::Info { label: t!("Mode").into(), value: mode.into() },
-                Row::Info { label: t!("Session").into(), value: bp.sys_status.session_label.clone() },
-                Row::Info {
-                    label: t!("Display").into(),
-                    value: display,
-                },
-                Row::Info {
-                    label: t!("Touchscreen").into(),
-                    value: if bp.system.has_touchscreen() { t!("Detected") } else { t!("Not detected") }.into(),
-                },
-                Row::Info { label: t!("Controllers connected").into(), value: bp.pads.to_string() },
-            ];
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            {
-                let manual = crate::updater::manual_check().map(|(label, value)| Row::Info {
-                    label: label.into(), value: value.into(),
-                });
-                // First capture the unchanged legacy [build version, source]
-                // prefix plus batteries/network; insert policy after it.
-                out.insert(0, Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
-                out.insert(0, Row::Info { label: t!("Battery").into(), value: bp.sys_status.battery_detail() });
-                out = system_update_summary_rows(out, 4, updates, manual, steam_skin && !bp.in_game(), _gap2_system);
-            }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            if let Some(pct) = bp.sys_status.battery_percent {
-                let label = if bp.sys_status.battery_charging {
-                    format!("{pct}% ({})", t!("Charging"))
-                } else {
-                    format!("{pct}%")
-                };
-                out.push(Row::Info { label: t!("Battery").into(), value: label });
-            }
-            // Stage 2: Cold-Boot Clock Sync status & live async NTP + plain-HTTP Date diagnostics.
-            let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
-            let clock_status_val = format_clock_diag_status(bp);
-            out.push(Row::Info {
-                label: t!("Cold-Boot Clock Sync").into(),
-                value: clock_status_val,
-            });
-            out.push(Row::Button {
-                key: "sys-clock-sync-check".into(),
-                icon: icons::REFRESH,
-                label: t!("Run Clock Sync Diagnostics").into(),
-                danger: false,
-                checked: false,
-                act: act(move |bp, f, ctx| {
-                    if bp.settings.clock_rx.is_none() {
-                        bp.settings.clock_rx = Some(start_clock_diag_probe(f, ctx.clone(), anchor_secs));
-                    }
-                }),
-            });
-            // Stage 2: Strictly read-only System Diagnostics / Battery / NPU telemetry (hardware_info.rs).
-            // Redline: Odin3 NPU Power 0.1.1 is strictly read-only; never writes to /run/vela-npu/power/.
-            let locale = hardware_info::DisplayLocale::current();
-            if let Some((_, hw)) = &bp.settings.hw_probe {
-                out.push(Row::Info {
-                    label: t!("System diagnostics (read-only)").into(),
-                    value: hw.system.update_channel.label(locale).into(),
-                });
-                for (lbl, val) in hw.system.format_rows(locale) {
-                    if val != "Unknown" && val != "未知" {
-                        out.push(Row::Info { label: lbl.into(), value: val });
-                    }
-                }
-                if hw.battery.health_percent().is_some()
-                    || hw.battery.watts().is_some()
-                    || hw.battery.cycle_count.is_some()
-                    || hw.battery.temperature_celsius().is_some()
-                {
-                    out.push(Row::Info {
-                        label: bi("Battery health", "电池健康状态").into(),
-                        value: hw.battery.format_summary(locale),
-                    });
-                }
-                debug_assert!(hw.npu.is_read_only());
-                debug_assert!(!hw.npu.writable());
-                out.push(Row::Info {
-                    label: t!("NPU power status (read-only)").into(),
-                    value: hw.npu.format_summary(locale),
-                });
-            } else {
-                out.push(Row::Info {
-                    label: t!("System diagnostics (read-only)").into(),
-                    value: bi("Loading…", "加载中…").into(),
-                });
-                let npu_summary = hardware_info::ReadOnlyNpuSummary::default();
-                debug_assert!(npu_summary.is_read_only());
-                debug_assert!(!npu_summary.writable());
-                out.push(Row::Info {
-                    label: t!("NPU power status (read-only)").into(),
-                    value: npu_summary.format_summary(locale),
-                });
-            }
-            if steam_skin {
-                out.insert(0, interface_language_row(true));
-            }
-            out
-        }
+        SYSTEM => system::system_rows(bp, f, ctx, steam_skin, _gap2_system),
         ACCESSIBILITY => accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, steam_skin),
-        DISPLAY => {
-            ensure_display_color_loaded(&mut bp.settings, ctx);
-            let _ = bp.settings.ensure_accessibility_loaded();
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            {
-                let wake_epoch = current_wake_epoch();
-                if bp.settings.last_feedback_wake_epoch != Some(wake_epoch) {
-                    bp.settings.last_feedback_wake_epoch = Some(wake_epoch);
-                    if let Some(request) = crate::odin_sway::feedback::Request::detect(f.app.demo) {
-                        let repaint_ctx = ctx.clone();
-                        let _ = f.app._rt.spawn(async move {
-                            let summary = request.read_summary().await;
-                            color_pass::set_live_output_hdr_active(
-                                summary.as_ref().is_some_and(|s| s.hdr == Some(true)),
-                            );
-                            color_pass::set_live_direct_scanout_active(
-                                summary.as_ref().is_some_and(|s| {
-                                    matches!(
-                                        s.view,
-                                        Some(crate::odin_sway::feedback::View::Output {
-                                            confirmed,
-                                            ..
-                                        }) if confirmed > 0
-                                    )
-                                }),
-                            );
-                            repaint_ctx.request_repaint();
-                        });
-                    }
-                }
-            }
-            if let Some(rx) = &bp.settings.panel_cal_rx {
-                match rx.try_recv() {
-                    Ok(cal) => {
-                        bp.settings.panel_cal_cache = Some((Instant::now(), cal));
-                        bp.settings.panel_cal_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        bp.settings.panel_cal_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                }
-            }
-            if bp.settings.panel_cal_rx.is_none()
-                && bp.settings.panel_cal_cache.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(30))
-            {
-                bp.settings.panel_cal_rx = Some(start_panel_cal_probe(f, ctx.clone()));
-            }
-            let zh = is_zh_cn();
-            let color_settings = bp.settings.color_engine.settings.sanitized();
-            let hdr_notice = bp.settings.color_engine.hdr_guard.localized_notice();
-            let preset_idx = color_pass::ColorPreset::ALL
-                .iter()
-                .position(|p| *p == color_settings.preset)
-                .unwrap_or(0);
-            let preset_label = if zh {
-                color_settings.preset.label_zh()
-            } else {
-                color_settings.preset.label_en()
-            };
-            let vib_idx = nearest_f32_index(&DISPLAY_VIBRANCY_STEPS, color_settings.vibrancy);
-            let temp_k = color_settings.temperature_k;
-            let temp_idx = color_pass::DISPLAY_TEMP_STEPS_K
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &t)| t.abs_diff(temp_k))
-                .map(|(i, _)| i)
-                .unwrap_or(7);
-            let night_cfg = bp.settings.night_mode;
-            let night_temp_idx = NIGHT_MODE_TEMP_STEPS_K
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &t)| t.abs_diff(night_cfg.color_temp_kelvin))
-                .map(|(i, _)| i)
-                .unwrap_or(2);
-            let preview_night_strength = if night_cfg.enabled {
-                let k = f32::from(night_cfg.clamped_kelvin());
-                let span = (color_pass::TEMPERATURE_DEFAULT_K - color_pass::TEMPERATURE_MIN_K) as f32;
-                ((color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let preview_params = bp
-                .settings
-                .color_engine
-                .to_pass_params(night_cfg.enabled, preview_night_strength)
-                .with_colorblind(
-                    bp.settings.accessibility_cfg.colorblind_mode,
-                    bp.settings.accessibility_cfg.colorblind_strength,
-                );
-            let hdr_guard_notice = if let Some((notice_zh, notice_en)) = hdr_notice {
-                if zh { notice_zh } else { notice_en }.to_string()
-            } else {
-                bi(
-                    "SDR active · Hardware HDR / Auto-HDR LUTs are automatically protected when enabled.",
-                    "SDR 模式正常 · 启用 HDR / Auto-HDR 时将自动暂停软件调色以保护硬件 LUT。",
-                )
-                .to_string()
-            };
-            if let Some(rx) = &bp.settings.dock_rx {
-                match rx.try_recv() {
-                    Ok(probes) => {
-                        bp.settings.dock_probe_at = Some(Instant::now());
-                        bp.settings.dock_rx = None;
-                        let dock = bp
-                            .settings
-                            .dock_machine
-                            .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
-                        if let Some(new_plan) = dock.reconcile_hotplug(&probes) {
-                            let _ = dock.save_to_disk();
-                            #[cfg(target_os = "linux")]
-                            {
-                                f.app._rt.spawn_blocking(move || {
-                                    dock_profile::apply_dock_plan_linux(&new_plan);
-                                });
-                            }
-                            #[cfg(not(target_os = "linux"))]
-                            let _ = new_plan;
-                        }
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        bp.settings.dock_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                }
-            }
-            if bp.settings.dock_rx.is_none()
-                && bp
-                    .settings
-                    .dock_probe_at
-                    .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
-            {
-                bp.settings.dock_rx = Some(start_dock_probe(f, ctx.clone()));
-            }
-            let dock = bp
-                .settings
-                .dock_machine
-                .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
-            let plan = dock.active_plan().clone();
-            let dock_scale_idx = dock_profile::ScalingMode::ALL
-                .iter()
-                .position(|m| *m == plan.scaling)
-                .unwrap_or(0);
-            let dock_summary = match &plan.mode_state {
-                dock_profile::DockMode::Handheld => format!(
-                    "{} · {} ({}×{}@{}Hz) · {} · {}",
-                    bi("Handheld", "掌机模式"),
-                    plan.connector_id,
-                    plan.display_mode.width,
-                    plan.display_mode.height,
-                    plan.display_mode.refresh_hz,
-                    dock_scaling_label(plan.scaling),
-                    if plan.auto_hdr_preserved { "Auto-HDR" } else { "SDR" },
-                ),
-                dock_profile::DockMode::Docked { connector_id, .. } => format!(
-                    "{} · {} ({}×{}@{}Hz) · {} · {}",
-                    bi("Docked External", "底座外接显示"),
-                    connector_id,
-                    plan.display_mode.width,
-                    plan.display_mode.height,
-                    plan.display_mode.refresh_hz,
-                    dock_scaling_label(plan.scaling),
-                    plan.audio_sink,
-                ),
-            };
-            #[cfg(target_os = "linux")]
-            panel_refresh::reconcile_active_game_refresh_background(f.app.state.playing);
-            let refresh_rate = panel_refresh::PanelRefreshStore::global()
-                .lock()
-                .map(|s| s.baseline())
-                .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE);
-            bp.settings.panel_refresh_rate = Some(refresh_rate);
-            let is_120hz = refresh_rate == panel_refresh::OdinRefreshRate::Hz120;
-            let cal_status_text = match bp.settings.panel_cal_cache.as_ref().and_then(|(_, c)| c.as_ref()) {
-                Some(st) if st.supported => {
-                    let prefix = if st.has_saved_overrides() {
-                        bi("Calibrated", "已校准")
-                    } else {
-                        bi("Factory default", "出厂默认")
-                    };
-                    match st.format_timing_summary() {
-                        Some(timing) => format!("{prefix} · {timing}"),
-                        None => prefix.to_string(),
-                    }
-                }
-                _ => bi("Read-only · Standard panel timing", "只读 · 标准面板时序").to_string(),
-            };
-            let mut out = vec![
-                Row::ColorPreview {
-                    params: preview_params,
-                    hdr_bypass: hdr_notice.is_some(),
-                },
-                choice(
-                    "disp-refresh-rate",
-                    t!("Refresh rate"),
-                    &cal_status_text,
-                    refresh_rate.label().to_string(),
-                    !is_120hz,
-                    is_120hz,
-                    menu_step([panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120].map(|rate| rate.label()),
-                        Some(is_120hz as usize), |bp, f, _, change| {
-                        let cur = panel_refresh::PanelRefreshStore::global()
-                            .lock()
-                            .map(|s| s.baseline())
-                            .unwrap_or_else(|_| {
-                                bp.settings
-                                    .panel_refresh_rate
-                                    .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE)
-                            });
-                        let rates = [
-                            panel_refresh::OdinRefreshRate::Hz60,
-                            panel_refresh::OdinRefreshRate::Hz120,
-                        ];
-                        let idx = rates.iter().position(|r| *r == cur).unwrap_or(1);
-                        let next = rates[change.index(rates.len(), idx)];
-                        bp.settings.panel_refresh_rate = Some(next);
-                        if let Ok(mut store) = panel_refresh::PanelRefreshStore::global().lock() {
-                            let _ = store.set_baseline(next);
-                        }
-                        spawn_panel_refresh(f, next);
-                    }),
-                ),
-                choice(
-                    "disp-color-preset",
-                    bi("Color Gamut Preset", "显示色域预设"),
-                    bi(
-                        "Switch between Native panel gamut, calibrated sRGB, Boosted, or Custom.",
-                        "在原生色域、sRGB 标准、鲜艳与自定义调色之间切换。",
-                    ),
-                    preset_label.to_string(),
-                    preset_idx == 0,
-                    preset_idx + 1 >= color_pass::ColorPreset::ALL.len(),
-                    menu_step(color_pass::ColorPreset::ALL.map(|preset| if zh { preset.label_zh() } else { preset.label_en() }), Some(preset_idx), |bp, _, ctx, change| {
-                        let cur = bp.settings.color_engine.settings.preset;
-                        let idx = color_pass::ColorPreset::ALL
-                            .iter()
-                            .position(|p| *p == cur)
-                            .unwrap_or(0);
-                        let next = color_pass::ColorPreset::ALL
-                            [change.index(color_pass::ColorPreset::ALL.len(), idx)];
-                        bp.settings.color_engine.settings.apply_preset(next);
-                        persist_display_color(&bp.settings);
-                        let eng = bp.settings.color_engine;
-                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
-                    }),
-                ),
-                choice(
-                    "disp-vibrancy",
-                    t!("Color vibrancy"),
-                    bi(
-                        "Adjust Rec.709 luma-preserving saturation (0.50× to 2.00×).",
-                        "调节 Rec.709 保亮度饱和度（0.50× 至 2.00×）。",
-                    ),
-                    format!("{:.2}×", color_settings.vibrancy),
-                    vib_idx == 0,
-                    vib_idx + 1 >= DISPLAY_VIBRANCY_STEPS.len(),
-                    step_act(|bp, _, ctx, delta| {
-                        let next = step_f32(&DISPLAY_VIBRANCY_STEPS, bp.settings.color_engine.settings.vibrancy, delta);
-                        bp.settings.color_engine.settings.set_vibrancy(next);
-                        persist_display_color(&bp.settings);
-                        let eng = bp.settings.color_engine;
-                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
-                    }),
-                ),
-                choice(
-                    "disp-color-temp",
-                    t!("Color temperature"),
-                    bi(
-                        "Adjust white-point warmth from 2700K (warm) to 9300K (cool).",
-                        "调节屏幕白点色温（2700K 暖色至 9300K 冷色，默认 6500K）。",
-                    ),
-                    format!("{temp_k}K"),
-                    temp_idx == 0,
-                    temp_idx + 1 >= color_pass::DISPLAY_TEMP_STEPS_K.len(),
-                    step_act(|bp, _, ctx, delta| {
-                        let cur = bp.settings.color_engine.settings.temperature_k;
-                        let idx = color_pass::DISPLAY_TEMP_STEPS_K
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|&(_, &t)| t.abs_diff(cur))
-                            .map(|(i, _)| i)
-                            .unwrap_or(7);
-                        let next = color_pass::DISPLAY_TEMP_STEPS_K
-                            [step_index(color_pass::DISPLAY_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
-                        bp.settings.color_engine.settings.set_temperature_k(next);
-                        persist_display_color(&bp.settings);
-                        let eng = bp.settings.color_engine;
-                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
-                    }),
-                ),
-                toggle(
-                    "disp-night-mode",
-                    t!("Night mode"),
-                    &format!(
-                        "{} ({}, {}K)",
-                        bi("Reduce blue light with a warm tint", "降低蓝光并使用暖色调"),
-                        night_cfg.schedule.format_window(),
-                        night_cfg.color_temp_kelvin,
-                    ),
-                    night_cfg.enabled,
-                    act(|bp, _, ctx| {
-                        bp.settings.night_mode.enabled = !bp.settings.night_mode.enabled;
-                        persist_display_color(&bp.settings);
-                        let cfg = bp.settings.night_mode;
-                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
-                    }),
-                ),
-                toggle(
-                    "disp-night-use-schedule",
-                    t!("Use schedule"),
-                    &format!("{}: {}", t!("Night Mode Schedule"), night_cfg.schedule.format_window()),
-                    night_cfg.use_schedule,
-                    act(|bp, _, ctx| {
-                        bp.settings.night_mode.use_schedule = !bp.settings.night_mode.use_schedule;
-                        persist_display_color(&bp.settings);
-                        let cfg = bp.settings.night_mode;
-                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
-                    }),
-                ),
-            ];
-            if night_cfg.use_schedule {
-                let start_h = (night_cfg.schedule.start_minute() / 60) as u8;
-                let end_h = (night_cfg.schedule.end_minute() / 60) as u8;
-                out.push(choice(
-                    "disp-night-from",
-                    t!("From"),
-                    t!("Night Mode Schedule"),
-                    hour(start_h),
-                    start_h == 0,
-                    start_h == 23,
-                    menu_step((0u8..24).map(hour), Some(start_h as usize), |bp, _, ctx, change| {
-                        let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as usize;
-                        let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as u8;
-                        let next_start = change.index(24, cur_start) as u8;
-                        bp.settings.night_mode.schedule =
-                            display_ergonomics::NightModeSchedule::from_hm(next_start, 0, cur_end, 0);
-                        persist_display_color(&bp.settings);
-                        let cfg = bp.settings.night_mode;
-                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
-                    }),
-                ));
-                out.push(choice(
-                    "disp-night-to",
-                    t!("To"),
-                    t!("Night Mode Schedule"),
-                    hour(end_h),
-                    end_h == 0,
-                    end_h == 23,
-                    menu_step((0u8..24).map(hour), Some(end_h as usize), |bp, _, ctx, change| {
-                        let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as u8;
-                        let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as usize;
-                        let next_end = change.index(24, cur_end) as u8;
-                        bp.settings.night_mode.schedule =
-                            display_ergonomics::NightModeSchedule::from_hm(cur_start, 0, next_end, 0);
-                        persist_display_color(&bp.settings);
-                        let cfg = bp.settings.night_mode;
-                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
-                    }),
-                ));
-            }
-            if night_cfg.enabled {
-                out.push(choice(
-                    "disp-night-temp",
-                    bi("Night Mode Warmth", "夜间模式色温"),
-                    bi(
-                        "Target Night Mode color temperature (2700K–6500K).",
-                        "夜间模式目标色温（2700K–6500K）。",
-                    ),
-                    format!("{}K", night_cfg.color_temp_kelvin),
-                    night_temp_idx == 0,
-                    night_temp_idx + 1 >= NIGHT_MODE_TEMP_STEPS_K.len(),
-                    step_act(|bp, _, ctx, delta| {
-                        let cur = bp.settings.night_mode.color_temp_kelvin;
-                        let idx = NIGHT_MODE_TEMP_STEPS_K
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|&(_, &t)| t.abs_diff(cur))
-                            .map(|(i, _)| i)
-                            .unwrap_or(2);
-                        let next = NIGHT_MODE_TEMP_STEPS_K
-                            [step_index(NIGHT_MODE_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
-                        bp.settings.night_mode.color_temp_kelvin =
-                            display_ergonomics::clamp_color_temp_kelvin(next);
-                        persist_display_color(&bp.settings);
-                        let cfg = bp.settings.night_mode;
-                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
-                    }),
-                ));
-            }
-            if !steam_skin {
-                out.extend(accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, false));
-            }
-            out.extend([
-                Row::Info {
-                    label: bi("HDR Color Guard", "HDR 色彩保护").into(),
-                    value: hdr_guard_notice,
-                },
-                Row::Info {
-                    label: bi("Dock & External Display Profile", "底座与外接显示配置").into(),
-                    value: dock_summary,
-                },
-                choice(
-                    "disp-dock-scaling",
-                    bi("Display Scaling Mode", "显示缩放模式"),
-                    bi(
-                        "Saved per display profile in dock-profiles.json (DSI-1 DPMS is never toggled).",
-                        "按显示器配置保存到 dock-profiles.json（永不切换 DSI-1 DPMS）。",
-                    ),
-                    dock_scaling_label(plan.scaling).to_string(),
-                    dock_scale_idx == 0,
-                    dock_scale_idx + 1 >= dock_profile::ScalingMode::ALL.len(),
-                    menu_step(dock_profile::ScalingMode::ALL.iter().copied().map(dock_scaling_label), Some(dock_scale_idx), |bp, _, _, change| {
-                        let dock = bp
-                            .settings
-                            .dock_machine
-                            .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
-                        let cur = dock.active_plan().scaling;
-                        let idx = dock_profile::ScalingMode::ALL
-                            .iter()
-                            .position(|m| *m == cur)
-                            .unwrap_or(0);
-                        let next = dock_profile::ScalingMode::ALL
-                            [change.index(dock_profile::ScalingMode::ALL.len(), idx)];
-                        dock.set_active_scaling(next);
-                        let _ = dock.save_to_disk();
-                    }),
-                ),
-                Row::Button {
-                    key: "disp-color-reset".into(),
-                    icon: icons::RESTORE,
-                    label: bi("Reset Display Colors to Default", "重置显示颜色为默认值").into(),
-                    danger: false,
-                    checked: false,
-                    act: act(|bp, f, ctx| {
-                        bp.settings.color_engine.reset_to_default();
-                        persist_display_color(&bp.settings);
-                        let eng = bp.settings.color_engine;
-                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
-                        f.actions.push(Action::Toast(
-                            bi("Display colors reset to Native (6500K).", "显示颜色已重置为原生色域（6500K）。")
-                                .into(),
-                        ));
-                    }),
-                },
-            ]);
-            if !bp.in_game() {
-                out.splice(0..0, display_resolution_rows(f.app.prefs.display_resolution));
-            }
-            if steam_skin {
-                let overview = steam_display_rows(out, settings_brightness_row(bp, f.app.demo));
-                if bp.in_game() {
-                    // In-game settings keep their pre-existing controls and order.
-                    overview
-                } else {
-                    steam_display_with_color_disclosure(overview, bp.settings.display_color_expanded)
-                }
-            } else {
-                out
-            }
-        }
-        AUDIO => {
-            if !bp.settings.audio_prefs_loaded {
-                bp.settings.audio_prefs_loaded = true;
-                bp.settings.audio_prefs = load_audio_prefs_from_disk();
-            }
-            if let Some(rx) = &bp.settings.audio_rx {
-                match rx.try_recv() {
-                    Ok(snap) => {
-                        if let Some(def_src) = snap.wpctl.sources.iter().find(|s| s.is_default) {
-                            bp.settings.audio_input_muted = def_src.muted;
-                            if let Some(vol) = def_src.volume_pct {
-                                bp.settings.audio_input_gain_pct = Some(vol);
-                            }
-                        }
-                        bp.settings.audio_snapshot = Some((Instant::now(), snap));
-                        bp.settings.audio_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        bp.settings.audio_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                }
-            }
-            if bp.settings.audio_rx.is_none()
-                && bp.settings.audio_snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(5))
-            {
-                bp.settings.audio_rx = Some(start_audio_probe(f, ctx.clone()));
-            }
-            let probe_snap = bp
-                .settings
-                .audio_snapshot
-                .as_ref()
-                .map(|(_, s)| s.clone())
-                .unwrap_or_default();
-            let live_snap = probe_snap.wpctl;
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let bt_cards = if !probe_snap.bt_cards.is_empty() {
-                probe_snap.bt_cards
-            } else {
-                bp.sys_status.controls.bt_audio_cards.clone()
-            };
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let bt_cards = probe_snap.bt_cards;
-            let zh = is_zh_cn();
-            let safe_ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
-            let safe_ceil_idx = SAFE_VOLUME_STEPS_PCT
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &v)| v.abs_diff(safe_ceil))
-                .map(|(i, _)| i)
-                .unwrap_or(5);
-            let mic_gain = bp
-                .settings
-                .audio_input_gain_pct
-                .unwrap_or(100)
-                .min(audio_mixer::MAX_VOLUME_PCT);
-            let mic_gain_idx = AUDIO_GAIN_STEPS_PCT
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &g)| g.abs_diff(mic_gain))
-                .map(|(i, _)| i)
-                .unwrap_or(10);
-
-            let mut out = Vec::new();
-            if !live_snap.sinks.is_empty() {
-                let sinks = live_snap.sinks.clone();
-                let cur_idx = sinks
-                    .iter()
-                    .position(|s| s.is_default)
-                    .unwrap_or_else(|| bp.settings.audio_output_idx.min(sinks.len() - 1));
-                let cur_sink = &sinks[cur_idx];
-                let out_label = match cur_sink.volume_pct {
-                    Some(pct) if cur_sink.muted => {
-                        format!("{} ({} · {pct}%)", cur_sink.friendly_name, bi("Muted", "已静音"))
-                    }
-                    Some(pct) => format!("{} ({pct}%)", cur_sink.friendly_name),
-                    None => cur_sink.friendly_name.clone(),
-                };
-                out.push(choice(
-                    "audio-output-device",
-                    t!("Audio output"),
-                    bi(
-                        "Live PipeWire output sink (switched via wpctl/pactl).",
-                        "实时 PipeWire 音频输出设备（通过 wpctl/pactl 切换）。",
-                    ),
-                    out_label,
-                    cur_idx == 0,
-                    cur_idx + 1 >= sinks.len(),
-                    keyed_menu_step(sinks.iter().map(|sink| (sink.id.clone(), sink.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_idx), move |bp, f, _, change| {
-                        let next_idx = change.index(sinks.len(), cur_idx);
-                        bp.settings.audio_output_idx = next_idx;
-                        let target_id = sinks[next_idx].id.clone();
-                        let dock = bp
-                            .settings
-                            .dock_machine
-                            .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
-                        dock.set_preferred_audio_sink(target_id.clone());
-                        let _ = dock.save_to_disk();
-                        spawn_wpctl_or_pactl(
-                            f,
-                            audio_mixer::set_default_sink(&target_id),
-                            Some(vec!["set-default".into(), target_id]),
-                        );
-                        bp.settings.audio_snapshot = None;
-                    }),
-                ));
-            } else {
-                let out_idx = bp.settings.audio_output_idx.min(AUDIO_OUTPUT_KINDS.len() - 1);
-                let out_kind = AUDIO_OUTPUT_KINDS[out_idx];
-                let out_label = match bp.sys_status.volume_percent {
-                    Some(pct) if bp.sys_status.volume_muted => {
-                        format!("{} ({} · {pct}%)", out_kind.display_name(zh), bi("Muted", "已静音"))
-                    }
-                    Some(pct) => format!("{} ({pct}%)", out_kind.display_name(zh)),
-                    None => out_kind.display_name(zh).to_string(),
-                };
-                out.push(choice(
-                    "audio-output-device",
-                    t!("Audio output"),
-                    bi(
-                        "Select preferred PipeWire output sink (Speakers, Headphones, HDMI/DP, Bluetooth, USB).",
-                        "选择首选音频输出设备（内置扬声器、有线耳机、HDMI/DP、蓝牙或 USB）。",
-                    ),
-                    out_label,
-                    out_idx == 0,
-                    out_idx + 1 >= AUDIO_OUTPUT_KINDS.len(),
-                    menu_step(AUDIO_OUTPUT_KINDS.map(|kind| kind.display_name(zh)), Some(out_idx), |bp, _, _, change| {
-                        let cur = bp.settings.audio_output_idx.min(AUDIO_OUTPUT_KINDS.len() - 1);
-                        bp.settings.audio_output_idx =
-                            change.index(AUDIO_OUTPUT_KINDS.len(), cur);
-                    }),
-                ));
-            }
-
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if bp.sys_status.controls.outputs.len() > 1 {
-                out.push(Row::Button {
-                    key: "audio-fallback-output".into(),
-                    icon: icons::REFRESH,
-                    label: t!("Switch to fallback audio output").into(),
-                    danger: false,
-                    checked: false,
-                    act: act(|bp, f, ctx| {
-                        if bp.system.select_fallback_output(ctx) {
-                            bp.settings.audio_snapshot = None;
-                        } else {
-                            f.actions.push(Action::Toast(t!("No fallback audio output available").into()));
-                        }
-                    }),
-                });
-            }
-
-            for (card_idx, card) in bt_cards.iter().enumerate() {
-                out.push(Row::Info {
-                    label: format!("{} · {}", t!("Bluetooth audio codec"), card.device_name),
-                    value: format!(
-                        "{} · {}",
-                        card.active_codec.label(),
-                        card.active_mode_label(zh),
-                    ),
-                });
-                if card.profiles.len() > 1 {
-                    let profiles = card.profiles.clone();
-                    let cur_prof_idx = profiles
-                        .iter()
-                        .position(|p| p.name == card.active_profile)
-                        .unwrap_or(0);
-                    let cur_prof = &profiles[cur_prof_idx];
-                    let card_name = card.card_name.clone();
-                    let val_label = if cur_prof.description.is_empty() {
-                        cur_prof.name.clone()
-                    } else {
-                        cur_prof.description.clone()
-                    };
-                    out.push(choice(
-                        format!("audio-bt-profile-{card_idx}"),
-                        &format!("{} · {}", t!("Bluetooth audio profile"), card.device_name),
-                        t!("Switch between High Fidelity (A2DP) and Handsfree (HFP/HSP) modes."),
-                        val_label,
-                        cur_prof_idx == 0,
-                        cur_prof_idx + 1 >= profiles.len(),
-                        keyed_menu_step(profiles.iter().map(|profile| {
-                            let label = if profile.description.is_empty() { profile.name.clone() } else { profile.description.clone() };
-                            (format!("{card_name}:{}", profile.name), label)
-                        }).collect::<Vec<_>>(), Some(cur_prof_idx), move |bp, f, ctx, change| {
-                            let next_idx =
-                                change.index(profiles.len(), cur_prof_idx);
-                            let next_prof = profiles[next_idx].name.clone();
-                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                            bp.system.set_bt_audio_profile(&card_name, &next_prof, ctx);
-                            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                            let _ = ctx;
-                            spawn_wpctl_or_pactl(
-                                f,
-                                audio_mixer::set_card_profile(&card_name, &next_prof),
-                                None,
-                            );
-                            bp.settings.audio_snapshot = None;
-                        }),
-                    ));
-                }
-            }
-
-            let default_source_id = live_snap
-                .sources
-                .iter()
-                .find(|s| s.is_default)
-                .map(|s| s.id.clone());
-            if !live_snap.sources.is_empty() {
-                let sources = live_snap.sources.clone();
-                let cur_src_idx = sources
-                    .iter()
-                    .position(|s| s.is_default)
-                    .unwrap_or_else(|| bp.settings.audio_input_idx.min(sources.len() - 1));
-                let cur_src = &sources[cur_src_idx];
-                out.push(choice(
-                    "audio-input-source",
-                    t!("Microphone input"),
-                    bi(
-                        "Select active PipeWire microphone capture source.",
-                        "选择当前启用的 PipeWire 麦克风输入源。",
-                    ),
-                    cur_src.friendly_name.clone(),
-                    cur_src_idx == 0,
-                    cur_src_idx + 1 >= sources.len(),
-                    keyed_menu_step(sources.iter().map(|source| (source.id.clone(), source.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_src_idx), move |bp, f, ctx, change| {
-                        let next_idx = change.index(sources.len(), cur_src_idx);
-                        bp.settings.audio_input_idx = next_idx;
-                        let target_id = sources[next_idx].id.clone();
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        bp.system.set_default_source(&target_id, ctx);
-                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        let _ = ctx;
-                        spawn_wpctl_or_pactl(
-                            f,
-                            audio_mixer::set_default_source(&target_id),
-                            Some(vec!["set-default".into(), target_id]),
-                        );
-                        bp.settings.audio_snapshot = None;
-                    }),
-                ));
-            }
-            let mute_src_id = default_source_id.clone();
-            out.push(toggle(
-                "audio-mic-mute",
-                t!("Microphone mute"),
-                bi(
-                    "Mute the default capture microphone across games and voice chat.",
-                    "静音默认麦克风采集设备，适用于游戏与语音聊天。",
-                ),
-                bp.settings.audio_input_muted,
-                act(move |bp, f, _| {
-                    bp.settings.audio_input_muted = !bp.settings.audio_input_muted;
-                    let muted = bp.settings.audio_input_muted;
-                    let target = mute_src_id.unwrap_or_else(|| "@DEFAULT_AUDIO_SOURCE@".into());
-                    spawn_wpctl_or_pactl(
-                        f,
-                        audio_mixer::set_source_mute(&target, muted),
-                        Some(vec![
-                            "set-mute".into(),
-                            target,
-                            if muted { "1" } else { "0" }.into(),
-                        ]),
-                    );
-                }),
-            ));
-            let gain_src_id = default_source_id;
-            out.push(choice(
-                "audio-mic-gain",
-                t!("Audio input"),
-                bi(
-                    "Adjust input capture gain (0% to 150%).",
-                    "调节麦克风输入增益（0% 至 150%）。",
-                ),
-                format!("{mic_gain}%"),
-                mic_gain_idx == 0,
-                mic_gain_idx + 1 >= AUDIO_GAIN_STEPS_PCT.len(),
-                step_act(move |bp, f, _, delta| {
-                    let cur = bp.settings.audio_input_gain_pct.unwrap_or(100);
-                    let idx = AUDIO_GAIN_STEPS_PCT
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|&(_, &g)| g.abs_diff(cur))
-                        .map(|(i, _)| i)
-                        .unwrap_or(10);
-                    let next = AUDIO_GAIN_STEPS_PCT
-                        [step_index(AUDIO_GAIN_STEPS_PCT.len(), idx, delta, delta > 1)];
-                    let clamped = next.min(audio_mixer::MAX_VOLUME_PCT);
-                    bp.settings.audio_input_gain_pct = Some(clamped);
-                    let target = gain_src_id.unwrap_or_else(|| "@DEFAULT_AUDIO_SOURCE@".into());
-                    spawn_wpctl_or_pactl(
-                        f,
-                        audio_mixer::set_source_gain_clamped(&target, u16::from(clamped)),
-                        Some(vec!["set-volume".into(), target, format!("{clamped}%")]),
-                    );
-                }),
-            ));
-            for stream in live_snap.streams.iter().take(4) {
-                let stream_id = stream.id.clone();
-                let cur_vol = stream.volume_pct.unwrap_or(100).min(safe_ceil);
-                let step_idx = AUDIO_GAIN_STEPS_PCT
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|&(_, &v)| v.abs_diff(cur_vol))
-                    .map(|(i, _)| i)
-                    .unwrap_or(10);
-                out.push(choice(
-                    format!("audio-stream-{stream_id}"),
-                    &format!("{} · {}", t!("Per-app volume"), stream.friendly_name),
-                    if stream.muted { bi("Muted", "已静音") } else { "" },
-                    format!("{cur_vol}%"),
-                    step_idx == 0,
-                    cur_vol >= safe_ceil,
-                    step_act(move |bp, f, _, delta| {
-                        let ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
-                        let next_idx = step_index(AUDIO_GAIN_STEPS_PCT.len(), step_idx, delta, delta > 1);
-                        let next_vol = AUDIO_GAIN_STEPS_PCT[next_idx].min(ceil);
-                        spawn_wpctl_or_pactl(
-                            f,
-                            audio_mixer::set_stream_volume_clamped(&stream_id, u16::from(next_vol), ceil),
-                            Some(vec!["set-volume".into(), stream_id, format!("{next_vol}%")]),
-                        );
-                        bp.settings.audio_snapshot = None;
-                    }),
-                ));
-                let mute_stream_id = stream.id.clone();
-                let stream_muted = stream.muted;
-                out.push(toggle(
-                    format!("audio-stream-mute-{mute_stream_id}"),
-                    &format!("{} · {}", t!("Mute"), stream.friendly_name),
-                    bi(
-                        "Mute or unmute this application audio stream.",
-                        "静音或取消静音该应用的音频流。",
-                    ),
-                    stream_muted,
-                    act(move |bp, f, ctx| {
-                        let next_muted = !stream_muted;
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        bp.system.set_stream_mute(&mute_stream_id, next_muted, ctx);
-                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        let _ = ctx;
-                        spawn_wpctl_or_pactl(
-                            f,
-                            audio_mixer::set_stream_mute(&mute_stream_id, next_muted),
-                            Some(vec![
-                                "set-mute".into(),
-                                mute_stream_id,
-                                if next_muted { "1" } else { "0" }.into(),
-                            ]),
-                        );
-                        bp.settings.audio_snapshot = None;
-                    }),
-                ));
-            }
-            out.extend([
-                toggle(
-                    "audio-unplug-mute",
-                    t!("Auto-mute on unplug"),
-                    bi(
-                        "Automatically mute built-in speakers when wired or Bluetooth headphones disconnect.",
-                        "当有线或蓝牙耳机断开连接时自动静音内置扬声器，防止声音外放。",
-                    ),
-                    bp.settings.audio_prefs.auto_mute_on_unplug,
-                    act(|bp, _, ctx| {
-                        bp.settings.audio_prefs.auto_mute_on_unplug =
-                            !bp.settings.audio_prefs.auto_mute_on_unplug;
-                        save_audio_prefs_to_disk(&bp.settings.audio_prefs);
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        bp.system.set_audio_prefs(bp.settings.audio_prefs, ctx);
-                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        let _ = ctx;
-                    }),
-                ),
-                choice(
-                    "audio-safe-ceiling",
-                    t!("Max safe volume"),
-                    bi(
-                        "Limit maximum output volume (50%–150%).",
-                        "限制最大输出音量上限（50%–150%）。",
-                    ),
-                    format!("{safe_ceil}%"),
-                    safe_ceil_idx == 0,
-                    safe_ceil_idx + 1 >= SAFE_VOLUME_STEPS_PCT.len(),
-                    step_act(|bp, _, ctx, delta| {
-                        let cur = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
-                        let idx = SAFE_VOLUME_STEPS_PCT
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|&(_, &v)| v.abs_diff(cur))
-                            .map(|(i, _)| i)
-                            .unwrap_or(5);
-                        let next = SAFE_VOLUME_STEPS_PCT
-                            [step_index(SAFE_VOLUME_STEPS_PCT.len(), idx, delta, delta > 1)];
-                        bp.settings.audio_prefs.max_safe_volume_pct = next;
-                        bp.settings.audio_prefs = bp.settings.audio_prefs.sanitized();
-                        save_audio_prefs_to_disk(&bp.settings.audio_prefs);
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        bp.system.set_audio_prefs(bp.settings.audio_prefs, ctx);
-                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        let _ = ctx;
-                    }),
-                ),
-                toggle(
-                    "audio-ui-sounds",
-                    t!("UI navigation sounds"),
-                    t!("Play subtle audio cues when moving focus, confirming, going back, or switching tabs."),
-                    f.app.prefs.ui_nav_sounds,
-                    act(|bp, f, _| {
-                        f.app.prefs.ui_nav_sounds = !f.app.prefs.ui_nav_sounds;
-                        bp.settings.audio_prefs.ui_sounds_enabled = f.app.prefs.ui_nav_sounds;
-                        save_audio_prefs_to_disk(&bp.settings.audio_prefs);
-                    }),
-                ),
-            ]);
-            out
-        }
-        BLUETOOTH => {
-            let now = Instant::now();
-            if bp.settings.bt_scan.as_ref().is_some_and(|s| !s.is_active()) {
-                bp.settings.bt_scan = None;
-            }
-            let scan_remaining = bp
-                .settings
-                .bt_scan
-                .as_ref()
-                .map(|s| s.remaining_secs_at(now))
-                .filter(|&r| r > 0);
-            if scan_remaining.is_some() {
-                ctx.request_repaint_after(Duration::from_secs(1));
-            }
-            if let Some(rx) = &bp.settings.bt_rx {
-                match rx.try_recv() {
-                    Ok(snap) => {
-                        bp.settings.bt_cache = Some((Instant::now(), snap));
-                        bp.settings.bt_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        bp.settings.bt_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                }
-            }
-            let poll_ttl = if scan_remaining.is_some() {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_secs(6)
-            };
-            if bp.settings.bt_rx.is_none()
-                && bp.settings.bt_cache.as_ref().is_none_or(|(at, _)| at.elapsed() > poll_ttl)
-            {
-                bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
-            }
-            let snap = bp
-                .settings
-                .bt_cache
-                .as_ref()
-                .map(|(_, s)| s.clone())
-                .unwrap_or_default();
-            let rfkill_for_toggle = snap.rfkill.clone();
-            let adapter = snap.adapter;
-            let scan_label = match scan_remaining {
-                Some(rem) => format!("{} ({rem}s)", t!("Stop scanning")),
-                None => t!("Scan for devices").to_string(),
-            };
-            let mut out = vec![
-                toggle(
-                    "bt-power",
-                    t!("Bluetooth"),
-                    if !snap.available {
-                        bi(
-                            "BlueZ adapter status unavailable on this host (hci* only; Wi-Fi is never touched).",
-                            "当前主机未检测到 BlueZ 蓝牙适配器（仅控制 hci*，绝不影响 Wi-Fi/SSH）。",
-                        )
-                    } else if adapter.hard_blocked {
-                        bi("Bluetooth adapter is hard-blocked.", "蓝牙适配器已被硬件禁用。")
-                    } else {
-                        bi(
-                            "SSH-safe Bluetooth radio control (hci* only; Wi-Fi is never touched).",
-                            "安全蓝牙开关（仅控制 hci* 蓝牙，绝不影响 Wi-Fi/SSH）。",
-                        )
-                    },
-                    adapter.powered,
-                    act(move |bp, f, ctx| {
-                        if adapter.powered {
-                            bp.settings.bt_scan = None;
-                        }
-                        if let Ok(cmds) = bluez_manager::build_set_adapter_power_cmds(!adapter.powered, &rfkill_for_toggle) {
-                            spawn_safe_bt_cmds(f, ctx.clone(), cmds, rfkill_for_toggle);
-                            bp.settings.bt_cache = None;
-                        }
-                    }),
-                ),
-                Row::Button {
-                    key: "bt-scan".into(),
-                    icon: icons::SEARCH,
-                    label: scan_label,
-                    danger: false,
-                    checked: scan_remaining.is_some(),
-                    act: act(|bp, f, ctx| {
-                        if let Some(existing) = bp.settings.bt_scan.take() {
-                            existing.stop();
-                        } else {
-                            let session = bluez_manager::BluetoothScanSession::new_default();
-                            start_bluetooth_scan(f, ctx.clone(), session.stop_flag());
-                            bp.settings.bt_scan = Some(session);
-                            bp.settings.bt_cache = None;
-                        }
-                    }),
-                },
-                Row::Button {
-                    key: "bt-refresh".into(),
-                    icon: icons::REFRESH,
-                    label: t!("Bluetooth devices").into(),
-                    danger: false,
-                    checked: false,
-                    act: act(|bp, f, ctx| {
-                        bp.settings.bt_cache = None;
-                        if bp.settings.bt_rx.is_none() {
-                            bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
-                        }
-                    }),
-                },
-            ];
-            if snap.devices.is_empty() {
-                out.push(Row::Info {
-                    label: t!("Bluetooth devices").into(),
-                    value: t!("No paired devices").into(),
-                });
-            } else {
-                for dev in snap.devices {
-                    let mac = dev.mac.clone();
-                    let rfkill_copy = snap.rfkill.clone();
-                    let paired = dev.paired;
-                    let connected = dev.connected;
-                    let status_suffix = match (paired, connected, dev.battery_pct) {
-                        (true, true, Some(b)) => format!("{} · {b}%", t!("Disconnect")),
-                        (true, true, None) => t!("Disconnect").to_string(),
-                        (true, false, Some(b)) => format!("{} · {b}%", t!("Connect")),
-                        (true, false, None) => t!("Connect").to_string(),
-                        (false, _, _) => t!("Pair & Connect").to_string(),
-                    };
-                    out.push(Row::Button {
-                        key: format!("bt-dev-{mac}"),
-                        icon: icons::LINK,
-                        label: format!("{} ({status_suffix})", dev.name),
-                        danger: false,
-                        checked: connected,
-                        act: act(move |bp, f, ctx| {
-                            let cmds = if !paired {
-                                bluez_manager::build_pair_and_connect_cmds(&mac)
-                            } else if connected {
-                                bluez_manager::build_disconnect_cmd(&mac).map(|c| vec![c])
-                            } else {
-                                bluez_manager::build_connect_cmd(&mac).map(|c| vec![c])
-                            };
-                            if let Ok(list) = cmds {
-                                spawn_safe_bt_cmds(f, ctx.clone(), list, rfkill_copy);
-                                bp.settings.bt_cache = None;
-                            }
-                        }),
-                    });
-                    if dev.paired {
-                        let forget_mac = dev.mac.clone();
-                        let forget_rfkill = snap.rfkill.clone();
-                        out.push(Row::Button {
-                            key: format!("bt-forget-{forget_mac}"),
-                            icon: icons::TRASH,
-                            label: format!("{} · {}", t!("Forget"), dev.name),
-                            danger: true,
-                            checked: false,
-                            act: act(move |bp, f, ctx| {
-                                if let Ok(c) = bluez_manager::build_remove_forget_cmd(&forget_mac) {
-                                    spawn_safe_bt_cmds(f, ctx.clone(), vec![c], forget_rfkill);
-                                    bp.settings.bt_cache = None;
-                                }
-                            }),
-                        });
-                    }
-                }
-            }
-            out
-        }
-        INTERNET => {
-            poll_clock_diag(bp);
-            let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
-            let clock_status_val = format_clock_diag_status(bp);
-            let online = f.app.state.online();
-            let mut out = Vec::new();
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            {
-                if !bp.settings.wifi_scanned_once {
-                    bp.settings.wifi_scanned_once = true;
-                    bp.system.scan_wifi(ctx);
-                }
-                let ctrl = &bp.sys_status.controls;
-                if bp.is_steam_skin() {
-                    out.push(Row::Info {
-                        label: t!("Wi-Fi").into(),
-                        value: bp.sys_status.wifi_detail().into(),
-                    });
-                } else {
-                    let health = &bp.sys_status.health;
-                    let unsettled = ctrl.wifi_busy || ctrl.pending_radio
-                        || health.wifi_details.rfkill_blocked || health.wifi_details.airplane_mode;
-                    // The existing Controls address worker has no attested
-                    // same-interface association/lease generation. Its
-                    // NetworkManager profile name is not a broadcast SSID.
-                    out.extend(aurora_default_wifi_rows(
-                        health.wifi, health.wifi_details.ssid.as_deref(),
-                        health.wifi_details.signal, unsettled, None, None,
-                    ));
-                }
-                if let Some(notice) = internet_wifi_notice(
-                    ctrl.radio_error == super::system::RadioError::SshSessionActive,
-                    ctrl.wifi_status.as_deref(),
-                ) {
-                    out.push(notice);
-                }
-                out.push(Row::Button {
-                    key: "net-wifi-scan".into(),
-                    icon: icons::SEARCH,
-                    label: if ctrl.wifi_busy {
-                        t!("Scanning Wi-Fi…").into()
-                    } else {
-                        t!("Scan Wi-Fi").into()
-                    },
-                    danger: false,
-                    checked: ctrl.wifi_busy,
-                    act: act(|bp, _, ctx| {
-                        bp.system.scan_wifi(ctx);
-                    }),
-                });
-                out.push(Row::Button {
-                    key: "net-wifi-hidden".into(),
-                    icon: icons::LINK,
-                    label: t!("Connect to hidden network").into(),
-                    danger: false,
-                    checked: false,
-                    act: act(|bp, _, _| {
-                        bp.settings.wifi_modal = Some(WifiModalState::Connect {
-                            ssid: String::new(),
-                            security: net_diag::WifiSecurity::Wpa2,
-                            hidden: true,
-                            psk: String::new(),
-                            active_field: 0,
-                            show_psk: false,
-                            error: None,
-                        });
-                    }),
-                });
-                if ctrl.wifi_detail.is_some() {
-                    out.push(Row::Button {
-                        key: "net-wifi-disconnect".into(),
-                        icon: icons::SIGN_OUT,
-                        label: t!("Disconnect Wi-Fi").into(),
-                        danger: true,
-                        checked: false,
-                        act: act(|bp, _, ctx| {
-                            bp.system.disconnect_wifi(ctx);
-                        }),
-                    });
-                }
-                for (idx, net) in ctrl.wifi_networks.iter().take(16).enumerate() {
-                    let band = net.band.label();
-                    let band_part = if band.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {band}")
-                    };
-                    let state_badge = if net.in_use {
-                        format!(" · {}", t!("Connected"))
-                    } else if net.saved {
-                        format!(" · {}", t!("Saved"))
-                    } else {
-                        String::new()
-                    };
-                    let ssid = net.ssid.clone();
-                    let sec = net.security;
-                    let saved_uuid = net.saved_uuid.clone();
-                    let in_use = net.in_use;
-                    out.push(Row::Button {
-                        key: format!("net-wifi-ap-{idx}-{}", net.bssid),
-                        icon: icons::LINK,
-                        label: format!(
-                            "{} ({}%{band_part} · {}{state_badge})",
-                            net.ssid,
-                            net.signal,
-                            net.security.label(),
-                        ),
-                        danger: false,
-                        checked: in_use,
-                        act: act(move |bp, _, ctx| {
-                            if in_use {
-                                return;
-                            }
-                            if let Some(uuid) = saved_uuid.clone() {
-                                bp.system.reconnect_saved_wifi(uuid, ctx);
-                            } else if !sec.requires_password() {
-                                bp.system.connect_wifi(ssid.clone(), None, sec, false, ctx);
-                            } else {
-                                bp.settings.wifi_modal = Some(WifiModalState::Connect {
-                                    ssid: ssid.clone(),
-                                    security: sec,
-                                    hidden: false,
-                                    psk: String::new(),
-                                    active_field: 1,
-                                    show_psk: false,
-                                    error: None,
-                                });
-                            }
-                        }),
-                    });
-                }
-                for (idx, saved) in ctrl.saved_wifi.iter().take(12).enumerate() {
-                    let uuid_conn = saved.uuid.clone();
-                    let uuid_forget = saved.uuid.clone();
-                    let name_forget = saved.name.clone();
-                    if !saved.active {
-                        out.push(Row::Button {
-                            key: format!("net-wifi-saved-conn-{idx}"),
-                            icon: icons::LINK,
-                            label: format!("{} · {}", t!("Connect"), saved.name),
-                            danger: false,
-                            checked: false,
-                            act: act(move |bp, _, ctx| {
-                                bp.system.reconnect_saved_wifi(uuid_conn.clone(), ctx);
-                            }),
-                        });
-                    }
-                    out.push(Row::Button {
-                        key: format!("net-wifi-saved-forget-{idx}"),
-                        icon: icons::TRASH,
-                        label: format!("{} · {}", t!("Forget"), saved.name),
-                        danger: true,
-                        checked: false,
-                        act: act(move |bp, _, _| {
-                            bp.settings.wifi_modal = Some(WifiModalState::ForgetConfirm {
-                                name: name_forget.clone(),
-                                uuid: uuid_forget.clone(),
-                                focus_confirm: false,
-                            });
-                        }),
-                    });
-                }
-            }
-            out.extend([
-                internet_account_row(online),
-                Row::Info {
-                    label: t!("Cold-Boot Clock Sync").into(),
-                    value: clock_status_val,
-                },
-                Row::Button {
-                    key: "net-clock-diag".into(),
-                    icon: icons::REFRESH,
-                    label: t!("Run Clock Sync Diagnostics").into(),
-                    danger: false,
-                    checked: false,
-                    act: act(move |bp, f, ctx| {
-                        if bp.settings.clock_rx.is_none() {
-                            bp.settings.clock_rx = Some(start_clock_diag_probe(f, ctx.clone(), anchor_secs));
-                        }
-                    }),
-                },
-                Row::Button {
-                    key: "net-clock-sync-now".into(),
-                    icon: icons::CLOCK,
-                    label: t!("Sync System Clock Now").into(),
-                    danger: false,
-                    checked: false,
-                    act: act(|bp, _, ctx| {
-                        bp.settings.clock_probe = None;
-                        bp.trigger_clock_sync(ctx);
-                    }),
-                },
-            ]);
-            if !f.app.demo {
-                out.push(toggle(
-                    "net-offline-mode",
-                    t!("Offline mode"),
-                    t!("Disconnect from Steam and play installed games offline."),
-                    !online,
-                    act(move |_, f, _| {
-                        if !f.app.login.offline_once.protected() {
-                            f.app.prefs.wants_offline = online;
-                        }
-                        f.app.client.send(if online { Command::GoOffline } else { Command::GoOnline });
-                    }),
-                ));
-            }
-            out
-        }
-        POWER => {
-            if !bp.settings.charge_limit_loaded {
-                bp.settings.charge_limit_loaded = true;
-                bp.settings.charge_limit_policy = load_charge_limit_policy_from_disk();
-            }
-            if !bp.settings.power_sleep_loaded {
-                bp.settings.power_sleep_loaded = true;
-                bp.settings.power_sleep_policy =
-                    PowerSleepPolicy::load_from_path(&PowerSleepPolicy::default_path());
-            }
-            if let Some(rx) = &bp.settings.hw_rx {
-                match rx.try_recv() {
-                    Ok(snap) => {
-                        bp.settings.hw_probe = Some((Instant::now(), snap));
-                        bp.settings.hw_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        bp.settings.hw_rx = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                }
-            }
-            if bp.settings.hw_rx.is_none()
-                && bp.settings.hw_probe.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(15))
-            {
-                bp.settings.hw_rx = Some(start_hardware_probe(f, ctx.clone()));
-            }
-            let locale = hardware_info::DisplayLocale::current();
-            let mut out = Vec::new();
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            out.push(Row::Info {
-                label: t!("Battery").into(),
-                value: bp.sys_status.battery_detail(),
-            });
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            if let Some(pct) = bp.sys_status.battery_percent {
-                out.push(Row::Info {
-                    label: t!("Battery").into(),
-                    value: format!("{pct}%"),
-                });
-            }
-            if bp.is_steam_skin() {
-                out.push(screen_off_idle_row());
-            }
-            // Wave 26 Contract 1 (A1): AC/Battery Auto-Sleep & Idle-Dim policy UI.
-            {
-                let sp = bp.settings.power_sleep_policy.clone().sanitized();
-                out.push(choice(
-                    "power-ac-sleep",
-                    t!("Auto-sleep on AC"),
-                    t!("Automatically sleep after inactivity while plugged in."),
-                    format_power_sleep_mins(sp.ac_sleep_mins, false),
-                    sp.ac_sleep_mins == 0,
-                    sp.ac_sleep_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
-                    menu_step(POWER_SLEEP_PRESETS_MINS.map(|mins| format_power_sleep_mins(mins, false)),
-                        POWER_SLEEP_PRESETS_MINS.iter().position(|mins| *mins == sp.ac_sleep_mins), |bp, _, ctx, change| {
-                        let next = match change {
-                            ChoiceChange::Step(delta) => step_power_sleep_preset(bp.settings.power_sleep_policy.ac_sleep_mins, delta),
-                            ChoiceChange::Pick(i) => POWER_SLEEP_PRESETS_MINS[i],
-                        };
-                        bp.settings.power_sleep_policy.ac_sleep_mins = next;
-                        bp.settings.power_sleep_policy =
-                            bp.settings.power_sleep_policy.clone().sanitized();
-                        save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
-                    }),
-                ));
-                out.push(choice(
-                    "power-battery-sleep",
-                    t!("Auto-sleep on battery"),
-                    t!("Automatically sleep after inactivity while on battery."),
-                    format_power_sleep_mins(sp.battery_sleep_mins, false),
-                    sp.battery_sleep_mins == 0,
-                    sp.battery_sleep_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
-                    menu_step(POWER_SLEEP_PRESETS_MINS.map(|mins| format_power_sleep_mins(mins, false)),
-                        POWER_SLEEP_PRESETS_MINS.iter().position(|mins| *mins == sp.battery_sleep_mins), |bp, _, ctx, change| {
-                        let next = match change {
-                            ChoiceChange::Step(delta) => step_power_sleep_preset(bp.settings.power_sleep_policy.battery_sleep_mins, delta),
-                            ChoiceChange::Pick(i) => POWER_SLEEP_PRESETS_MINS[i],
-                        };
-                        bp.settings.power_sleep_policy.battery_sleep_mins = next;
-                        bp.settings.power_sleep_policy =
-                            bp.settings.power_sleep_policy.clone().sanitized();
-                        save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
-                    }),
-                ));
-                out.push(choice(
-                    "power-ac-dim",
-                    t!("Dim screen on AC"),
-                    t!("Dim display brightness after inactivity while plugged in."),
-                    format_power_sleep_mins(sp.ac_dim_mins, true),
-                    sp.ac_dim_mins == 0,
-                    sp.ac_dim_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
-                    menu_step(POWER_SLEEP_PRESETS_MINS.map(|mins| format_power_sleep_mins(mins, true)),
-                        POWER_SLEEP_PRESETS_MINS.iter().position(|mins| *mins == sp.ac_dim_mins), |bp, _, ctx, change| {
-                        let next = match change {
-                            ChoiceChange::Step(delta) => step_power_sleep_preset(bp.settings.power_sleep_policy.ac_dim_mins, delta),
-                            ChoiceChange::Pick(i) => POWER_SLEEP_PRESETS_MINS[i],
-                        };
-                        bp.settings.power_sleep_policy.ac_dim_mins = next;
-                        bp.settings.power_sleep_policy =
-                            bp.settings.power_sleep_policy.clone().sanitized();
-                        save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
-                    }),
-                ));
-                out.push(choice(
-                    "power-battery-dim",
-                    t!("Dim screen on battery"),
-                    t!("Dim display brightness after inactivity while on battery."),
-                    format_power_sleep_mins(sp.battery_dim_mins, true),
-                    sp.battery_dim_mins == 0,
-                    sp.battery_dim_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
-                    menu_step(POWER_SLEEP_PRESETS_MINS.map(|mins| format_power_sleep_mins(mins, true)),
-                        POWER_SLEEP_PRESETS_MINS.iter().position(|mins| *mins == sp.battery_dim_mins), |bp, _, ctx, change| {
-                        let next = match change {
-                            ChoiceChange::Step(delta) => step_power_sleep_preset(bp.settings.power_sleep_policy.battery_dim_mins, delta),
-                            ChoiceChange::Pick(i) => POWER_SLEEP_PRESETS_MINS[i],
-                        };
-                        bp.settings.power_sleep_policy.battery_dim_mins = next;
-                        bp.settings.power_sleep_policy =
-                            bp.settings.power_sleep_policy.clone().sanitized();
-                        save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
-                    }),
-                ));
-                out.push(toggle(
-                    "power-inhibit-activity",
-                    t!("Keep awake during downloads & games"),
-                    t!("Prevent automatic sleep while downloads or games are active."),
-                    sp.inhibit_during_activity,
-                    act(|bp, _, ctx| {
-                        bp.settings.power_sleep_policy.inhibit_during_activity =
-                            !bp.settings.power_sleep_policy.inhibit_during_activity;
-                        bp.settings.power_sleep_policy =
-                            bp.settings.power_sleep_policy.clone().sanitized();
-                        save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
-                    }),
-                ));
-                let live_inhibit = ctx
-                    .data(|d| d.get_temp::<String>(Id::unique("aurora_sleep_inhibit_status")))
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        if sp.ac_sleep_mins == 0 && sp.inhibit_during_activity {
-                            t!("Policy active (AC never sleep + activity keep-awake)").to_string()
-                        } else if sp.inhibit_during_activity {
-                            t!("Policy active (keep-awake during downloads & games)").to_string()
-                        } else {
-                            t!("Idle timer policy active").to_string()
-                        }
-                    });
-                out.push(Row::Info {
-                    label: t!("Sleep inhibition").into(),
-                    value: live_inhibit,
-                });
-            }
-            let charge_limit_supported = bp
-                .settings
-                .hw_probe
-                .as_ref()
-                .is_some_and(|(_, hw)| hw.charge_limit.supported);
-            if charge_limit_supported {
-                let pol = bp.settings.charge_limit_policy.sanitized();
-                let pct = pol.threshold_pct;
-                let thresh_label = t!("Charge limit threshold ({pct}%)", pct = pct);
-                let frac = f32::from(pct.saturating_sub(armada_power::CHARGE_LIMIT_MIN_PCT))
-                    / f32::from(armada_power::CHARGE_LIMIT_MAX_PCT - armada_power::CHARGE_LIMIT_MIN_PCT);
-                out.push(toggle(
-                    "power-charge-limit-enable",
-                    t!("Battery charge limit"),
-                    bi(
-                        "Cap maximum battery charge to extend long-term battery health (default 80%).",
-                        "限制最高充电电量以延长电池寿命（默认 80%）。",
-                    ),
-                    pol.enabled,
-                    act(|bp, f, _| {
-                        bp.settings.charge_limit_policy.enabled =
-                            !bp.settings.charge_limit_policy.enabled;
-                        let updated = bp.settings.charge_limit_policy.sanitized();
-                        bp.settings.charge_limit_policy = updated;
-                        save_charge_limit_policy_to_disk(updated);
-                        spawn_hardware_charge_limit(f, updated);
-                    }),
-                ));
-                out.push(slider_choice(
-                    "power-charge-limit-pct",
-                    &thresh_label,
-                    bi(
-                        "Stop charging once battery reaches this percentage (60%–100%).",
-                        "电量达到该阈值时停止充电（60%–100%）。",
-                    ),
-                    format!("{pct}%"),
-                    pct <= armada_power::CHARGE_LIMIT_MIN_PCT,
-                    pct >= armada_power::CHARGE_LIMIT_MAX_PCT,
-                    frac,
-                    step_act(|bp, f, _, delta| {
-                        let cur = bp.settings.charge_limit_policy.threshold_pct;
-                        let next = step_charge_limit_pct(cur, delta);
-                        bp.settings.charge_limit_policy.set_threshold_pct(next);
-                        let updated = bp.settings.charge_limit_policy.sanitized();
-                        bp.settings.charge_limit_policy = updated;
-                        save_charge_limit_policy_to_disk(updated);
-                        if updated.enabled {
-                            spawn_hardware_charge_limit(f, updated);
-                        }
-                    }),
-                ));
-            } else {
-                out.push(Row::Info {
-                    label: t!("Battery charge limit").into(),
-                    value: t!("Charge limit unsupported on this kernel").into(),
-                });
-            }
-            if let Some((_, hw)) = &bp.settings.hw_probe {
-                out.push(Row::Info {
-                    label: bi("Battery health", "电池健康状态").into(),
-                    value: hw.battery.format_summary(locale),
-                });
-                debug_assert!(hw.npu.is_read_only());
-                out.push(Row::Info {
-                    label: t!("Hardware / NPU Telemetry (Read-Only)").into(),
-                    value: hw.npu.format_summary(locale),
-                });
-            }
-            out.push(Row::Button {
-                key: "power-open-menu".into(),
-                icon: icons::POWER,
-                label: t!("Power").into(),
-                danger: false,
-                checked: false,
-                act: act(|bp, f, _| bp.open_menu(f.now)),
-            });
-            out
-        }
+        DISPLAY => display::display_rows(bp, f, ctx, steam_skin),
+        AUDIO => system::audio_rows(bp, f, ctx),
+        BLUETOOTH => system::bluetooth_rows(bp, f, ctx),
+        INTERNET => system::internet_rows(bp, f, ctx),
+        POWER => power::power_rows(bp, f, ctx),
         SECURITY => family_pin_rows(bp, "sec-pin"),
         KEYBOARD => {
             if !bp.settings.osk_prefs_loaded {
@@ -6275,10 +2587,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 slider_choice(
                     "osk-scale",
                     t!("Keyboard scale"),
-                    bi(
-                        "Resize the on-screen keyboard (75%–125%).",
-                        "调整虚拟键盘尺寸缩放（75%–125%）。",
-                    ),
+                    t!("Resize the on-screen keyboard (75%–125%)."),
                     format!("{}%", prefs.scale_pct),
                     prefs.scale_pct <= osk_prefs::SCALE_PCT_MIN,
                     prefs.scale_pct >= osk_prefs::SCALE_PCT_MAX,
@@ -6294,10 +2603,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 slider_choice(
                     "osk-opacity",
                     t!("Keyboard opacity"),
-                    bi(
-                        "Adjust on-screen keyboard translucency (60%–100%).",
-                        "调整虚拟键盘不透明度（60%–100%）。",
-                    ),
+                    t!("Adjust on-screen keyboard translucency (60%–100%)."),
                     format!("{}%", prefs.opacity_pct),
                     prefs.opacity_pct <= osk_prefs::OPACITY_PCT_MIN,
                     prefs.opacity_pct >= osk_prefs::OPACITY_PCT_MAX,
@@ -6313,10 +2619,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 slider_choice(
                     "osk-trackpad-sens",
                     t!("Dual-trackpad sensitivity"),
-                    bi(
-                        "Pointer speed when typing with dual trackpads or thumbsticks (50%–200%).",
-                        "使用双触控板或摇杆打字时的指针灵敏度（50%–200%）。",
-                    ),
+                    t!("Pointer speed when typing with dual trackpads or thumbsticks (50%–200%)."),
                     format!("{}%", prefs.trackpad_sensitivity_pct),
                     prefs.trackpad_sensitivity_pct <= osk_prefs::TRACKPAD_SENSITIVITY_MIN,
                     prefs.trackpad_sensitivity_pct >= osk_prefs::TRACKPAD_SENSITIVITY_MAX,
@@ -6335,10 +2638,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 toggle(
                     "osk-hover-haptics",
                     t!("Key hover haptics"),
-                    bi(
-                        "Play a subtle rumble pulse when moving focus across virtual keys.",
-                        "在虚拟按键间移动焦点时触发轻微触觉震动反馈。",
-                    ),
+                    t!("Play a subtle rumble pulse when moving focus across virtual keys."),
                     prefs.key_hover_haptics,
                     act(|bp, _, ctx| {
                         bp.settings.osk_prefs.key_hover_haptics =
@@ -6362,15 +2662,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 let enabled_now = prefs.enabled_languages.contains(&input_lang);
                 let is_last_enabled = enabled_now && prefs.enabled_languages.len() <= 1;
                 let note = if is_last_enabled {
-                    bi(
-                        "At least one input language must remain active.",
-                        "至少需要保留一种已启用的输入语言。",
-                    )
+                    t!("At least one input language must remain active.")
                 } else if input_lang == OskInputLanguage::ZhCnPinyin {
-                    bi(
-                        "Local-only Chinese Pinyin IME (zero cloud keystroke telemetry).",
-                        "纯本地中文拼音输入法（绝不上传任何按键数据）。",
-                    )
+                    t!("Local-only Chinese Pinyin IME (zero cloud keystroke telemetry).")
                 } else {
                     ""
                 };
@@ -6391,127 +2685,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
             }
             out
         }
-        GAME_RECORDING => {
-            let (cfg, unavailable_reason) = {
-                let mgr = recording::RecordingManager::global()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let unavailable_reason = match mgr.state() {
-                    recording::RecordingState::Unavailable { reason } => Some(reason),
-                    _ => None,
-                };
-                (mgr.config().clone(), unavailable_reason)
-            };
-            let mode_idx = RECORDING_MODES
-                .iter()
-                .position(|&m| m == cfg.mode)
-                .unwrap_or(0);
-            let qual_idx = RECORDING_QUALITIES
-                .iter()
-                .position(|&q| q == cfg.quality)
-                .unwrap_or(1);
-            let buf_min = cfg.buffer_minutes.clamp(5, 120);
-            let buf_frac = f32::from(buf_min.saturating_sub(5)) / 115.0;
-            let storage_gb = cfg.max_storage_gb.clamp(1, 64);
-            let storage_frac = f32::from(storage_gb.saturating_sub(1)) / 63.0;
-
-            let mut out = Vec::new();
-            if let Some(reason) = unavailable_reason {
-                out.push(Row::Info {
-                    label: t!("Game Recording").into(),
-                    value: reason.into(),
-                });
-            }
-            out.extend([
-                choice(
-                    "rec-mode",
-                    t!("Recording mode"),
-                    bi(
-                        "Store clips strictly inside Aurora local storage (never touches Steam VDFs).",
-                        "录像片段仅保存在 Aurora 本地存储目录中（绝不修改 Steam VDF）。",
-                    ),
-                    recording_mode_label(cfg.mode).to_string(),
-                    mode_idx == 0,
-                    mode_idx + 1 >= RECORDING_MODES.len(),
-                    menu_step(RECORDING_MODES.map(recording_mode_label), Some(mode_idx), |_, _, _, change| {
-                        let mut mgr = recording::RecordingManager::global()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let mut next_cfg = mgr.config().clone();
-                        next_cfg.mode = match change {
-                             ChoiceChange::Step(delta) => step_recording_mode(next_cfg.mode, delta),
-                             ChoiceChange::Pick(i) => RECORDING_MODES[i],
-                         };
-                        let _ = mgr.update_config(next_cfg);
-                    }),
-                ),
-                slider_choice(
-                    "rec-buffer-min",
-                    &t!("Ring buffer duration ({min} min)", min = buf_min),
-                    bi(
-                        "Rolling background capture length (5–120 min).",
-                        "后台循环缓冲录制时长（5–120 分钟）。",
-                    ),
-                    format!("{buf_min} min"),
-                    buf_min <= 5,
-                    buf_min >= 120,
-                    buf_frac,
-                    step_act(|_, _, _, delta| {
-                        let mut mgr = recording::RecordingManager::global()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let mut next_cfg = mgr.config().clone();
-                        next_cfg.buffer_minutes =
-                            step_recording_buffer_minutes(next_cfg.buffer_minutes, delta);
-                        let _ = mgr.update_config(next_cfg);
-                    }),
-                ),
-                choice(
-                    "rec-quality",
-                    t!("Recording quality"),
-                    bi(
-                        "Encoder bitrate preset for local H.264/HEVC clips.",
-                        "本地 H.264/HEVC 录像片段的编码画质预设。",
-                    ),
-                    recording_quality_label(cfg.quality).to_string(),
-                    qual_idx == 0,
-                    qual_idx + 1 >= RECORDING_QUALITIES.len(),
-                    menu_step(RECORDING_QUALITIES.map(recording_quality_label), Some(qual_idx), |_, _, _, change| {
-                        let mut mgr = recording::RecordingManager::global()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let mut next_cfg = mgr.config().clone();
-                        next_cfg.quality = match change {
-                             ChoiceChange::Step(delta) => step_recording_quality(next_cfg.quality, delta),
-                             ChoiceChange::Pick(i) => RECORDING_QUALITIES[i],
-                         };
-                        let _ = mgr.update_config(next_cfg);
-                    }),
-                ),
-                slider_choice(
-                    "rec-max-storage",
-                    &t!("Max local recording storage ({gb} GB)", gb = storage_gb),
-                    bi(
-                        "Automatically prune oldest local clips when quota is exceeded (1–64 GB).",
-                        "超过本地存储上限时自动清理最早的录像片段（1–64 GB）。",
-                    ),
-                    format!("{storage_gb} GB"),
-                    storage_gb <= 1,
-                    storage_gb >= 64,
-                    storage_frac,
-                    step_act(|_, _, _, delta| {
-                        let mut mgr = recording::RecordingManager::global()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let mut next_cfg = mgr.config().clone();
-                        next_cfg.max_storage_gb =
-                            step_recording_storage_gb(next_cfg.max_storage_gb, delta);
-                        let _ = mgr.update_config(next_cfg);
-                    }),
-                ),
-            ]);
-            out
-        }
+        GAME_RECORDING => system::game_recording_rows(),
         _ => {
             let [scale, animations, navigation_sounds, language, scroll_speed, smooth_scrolling] =
                 local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll);
@@ -6704,447 +2878,7 @@ fn steam_wrapped_info_row_height(label_h: f32, value_h: f32, s: f32) -> f32 {
     (label_h + 6.0 * s + value_h + 24.0 * s).max(min_h)
 }
 
-fn show_eject_confirm_modal(
-    bp: &mut BigPicture,
-    ui: &mut Ui,
-    f: &mut Frame,
-    steam_skin: bool,
-) -> bool {
-    let Some(mut modal) = bp.settings.eject_confirm.take() else {
-        return false;
-    };
-    let s = f.s;
-    let screen = ui.ctx().content_rect();
-    let p = ui.painter().clone();
-    p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(175));
 
-    let card_w = (540.0 * s).min(screen.width() - 48.0 * s);
-    let card_h = (250.0 * s).min(screen.height() - 48.0 * s);
-    let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
-    let bg = if steam_skin { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
-    let text_col = if steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
-    let dim_col = if steam_skin { steam_skin_settings::COLOR_TEXT_SECONDARY } else { f.t.text_dim };
-    let radius = if steam_skin { CornerRadius::same(4) } else { paint::radius(14.0 * s) };
-    p.rect_filled(card, radius, bg);
-    p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
-
-    let title_pos = pos2(card.left() + 28.0 * s, card.top() + 24.0 * s);
-    paint::line(
-        &p,
-        title_pos,
-        Align2::LEFT_TOP,
-        t!("Eject removable drive"),
-        w::font_bold(24.0 * s),
-        text_col,
-        card.width() - 56.0 * s,
-    );
-    let body = modal.error.as_deref().unwrap_or(modal.drive_label.as_str());
-    let body_col = if modal.error.is_some() { f.t.danger } else { dim_col };
-    paint::line(
-        &p,
-        pos2(card.left() + 28.0 * s, card.top() + 72.0 * s),
-        Align2::LEFT_TOP,
-        body,
-        w::font(19.0 * s),
-        body_col,
-        card.width() - 56.0 * s,
-    );
-
-    let btn_w = (card.width() - 72.0 * s) * 0.5;
-    let btn_h = 54.0 * s;
-    let btn_y = card.bottom() - btn_h - 24.0 * s;
-    let cancel_rect = Rect::from_min_size(pos2(card.left() + 28.0 * s, btn_y), vec2(btn_w, btn_h));
-    let confirm_rect = Rect::from_min_size(pos2(cancel_rect.right() + 16.0 * s, btn_y), vec2(btn_w, btn_h));
-
-    let cancel_id = Id::unique("bp-set-eject-cancel");
-    let confirm_id = Id::unique("bp-set-eject-confirm");
-    if bp.focus.current != Some(cancel_id) && bp.focus.current != Some(confirm_id) {
-        bp.focus.current = Some(if modal.focus_confirm { confirm_id } else { cancel_id });
-    }
-    bp.preferred = Some(cancel_id);
-
-    let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, screen, Place::Bar);
-    let confirm_hit = bp.focus.item(ui, confirm_id, confirm_rect, screen, Place::Bar);
-    modal.focus_confirm = confirm_hit.focused;
-
-    let cancel_fill = if cancel_hit.focused { f.t.accent } else { f.t.surface_hover };
-    let confirm_fill = if confirm_hit.focused { f.t.danger } else { f.t.surface_hover };
-    p.rect_filled(cancel_rect, radius, cancel_fill);
-    p.rect_filled(confirm_rect, radius, confirm_fill);
-    p.text(
-        cancel_rect.center(),
-        Align2::CENTER_CENTER,
-        t!("Cancel"),
-        w::font_semibold(20.0 * s),
-        if cancel_hit.focused { f.t.on_accent } else { text_col },
-    );
-    p.text(
-        confirm_rect.center(),
-        Align2::CENTER_CENTER,
-        t!("Eject"),
-        w::font_semibold(20.0 * s),
-        if confirm_hit.focused { Color32::WHITE } else { f.t.danger },
-    );
-
-    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-    if esc || cancel_hit.activated {
-        return true;
-    }
-    if confirm_hit.activated {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let installed_games = &f.app.local.installations;
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let installed_games = &f.app.local.games;
-
-        let running_on_drive: Vec<u32> = f
-            .app
-            .state
-            .playing
-            .into_iter()
-            .filter(|&app_id| {
-                installed_games
-                    .iter()
-                    .any(|g| g.app_id == app_id && g.library.starts_with(&modal.mount_point))
-            })
-            .collect();
-        let active_dl = active_download_id(&f.app.state);
-        #[cfg(target_os = "linux")]
-        let proc_mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-        #[cfg(not(target_os = "linux"))]
-        let proc_mounts = String::new();
-        let is_symlink = std::fs::symlink_metadata(&modal.mount_point)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(true);
-        let drive_info = local::storage_ops::StorageDriveInfo {
-            id: modal.drive_id.clone(),
-            label: modal.drive_label.clone(),
-            mount_point: modal.mount_point.clone(),
-            kind: modal.kind,
-            total_bytes: 0,
-            available_bytes: 0,
-            writable: true,
-            mounted: true,
-            filesystem: String::new(),
-        };
-        match local::storage_ops::plan_removable_drive_eject(
-            &drive_info,
-            &proc_mounts,
-            &running_on_drive,
-            active_dl,
-            true,
-            is_symlink,
-        ) {
-            Ok(plan) => {
-                #[cfg(target_os = "linux")]
-                {
-                    let ctx_wake = ui.ctx().clone();
-                    let argv = plan.argv;
-                    f.app._rt.spawn_blocking(move || {
-                        if let Some((prog, args)) = argv.split_first() {
-                            let _ = std::process::Command::new(prog).args(args).status();
-                        }
-                        ctx_wake.request_repaint_of(egui::ViewportId::ROOT);
-                    });
-                }
-                #[cfg(not(target_os = "linux"))]
-                let _ = plan;
-                bp.settings.storage_cache = None;
-                f.actions.push(Action::ReloadLocal);
-                f.actions.push(Action::Toast(t!("Removable drive ejected").into()));
-                return true;
-            }
-            Err(err) => {
-                modal.error = Some(err.to_string());
-                modal.focus_confirm = false;
-                bp.focus.current = Some(cancel_id);
-            }
-        }
-    }
-    bp.settings.eject_confirm = Some(modal);
-    true
-}
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn show_wifi_modal(
-    bp: &mut BigPicture,
-    ui: &mut Ui,
-    f: &mut Frame,
-    steam_skin: bool,
-) -> bool {
-    let Some(mut modal) = bp.settings.wifi_modal.take() else {
-        return false;
-    };
-    let s = f.s;
-    let screen = ui.ctx().content_rect();
-    let p = ui.painter().clone();
-    p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(180));
-    let bg = if steam_skin { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
-    let text_col = if steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
-    let dim_col = if steam_skin { steam_skin_settings::COLOR_TEXT_SECONDARY } else { f.t.text_dim };
-    let radius = if steam_skin { CornerRadius::same(4) } else { paint::radius(14.0 * s) };
-
-    match &mut modal {
-        WifiModalState::ForgetConfirm { name, uuid, focus_confirm } => {
-            let card_w = (520.0 * s).min(screen.width() - 48.0 * s);
-            let card_h = (220.0 * s).min(screen.height() - 48.0 * s);
-            let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
-            p.rect_filled(card, radius, bg);
-            p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
-            paint::line(
-                &p,
-                pos2(card.left() + 28.0 * s, card.top() + 24.0 * s),
-                Align2::LEFT_TOP,
-                t!("Forget Wi-Fi network"),
-                w::font_bold(24.0 * s),
-                text_col,
-                card.width() - 56.0 * s,
-            );
-            paint::line(
-                &p,
-                pos2(card.left() + 28.0 * s, card.top() + 70.0 * s),
-                Align2::LEFT_TOP,
-                name.as_str(),
-                w::font(19.0 * s),
-                dim_col,
-                card.width() - 56.0 * s,
-            );
-            let btn_w = (card.width() - 72.0 * s) * 0.5;
-            let btn_h = 52.0 * s;
-            let btn_y = card.bottom() - btn_h - 22.0 * s;
-            let cancel_rect = Rect::from_min_size(pos2(card.left() + 28.0 * s, btn_y), vec2(btn_w, btn_h));
-            let forget_rect = Rect::from_min_size(pos2(cancel_rect.right() + 16.0 * s, btn_y), vec2(btn_w, btn_h));
-            let cancel_id = Id::unique("bp-set-wifi-forget-cancel");
-            let forget_id = Id::unique("bp-set-wifi-forget-confirm");
-            if bp.focus.current != Some(cancel_id) && bp.focus.current != Some(forget_id) {
-                bp.focus.current = Some(if *focus_confirm { forget_id } else { cancel_id });
-            }
-            bp.preferred = Some(cancel_id);
-            let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, screen, Place::Bar);
-            let forget_hit = bp.focus.item(ui, forget_id, forget_rect, screen, Place::Bar);
-            *focus_confirm = forget_hit.focused;
-            p.rect_filled(cancel_rect, radius, if cancel_hit.focused { f.t.accent } else { f.t.surface_hover });
-            p.rect_filled(forget_rect, radius, if forget_hit.focused { f.t.danger } else { f.t.surface_hover });
-            p.text(
-                cancel_rect.center(),
-                Align2::CENTER_CENTER,
-                t!("Cancel"),
-                w::font_semibold(20.0 * s),
-                if cancel_hit.focused { f.t.on_accent } else { text_col },
-            );
-            p.text(
-                forget_rect.center(),
-                Align2::CENTER_CENTER,
-                t!("Forget"),
-                w::font_semibold(20.0 * s),
-                if forget_hit.focused { Color32::WHITE } else { f.t.danger },
-            );
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            if esc || cancel_hit.activated {
-                return true;
-            }
-            if forget_hit.activated {
-                bp.system.forget_saved_wifi(uuid.clone(), ui.ctx());
-                return true;
-            }
-        }
-        WifiModalState::Connect {
-            ssid,
-            security,
-            hidden,
-            psk,
-            active_field,
-            show_psk,
-            error,
-        } => {
-            let osk_h = super::osk::overlay_height(screen, s, &bp.osk);
-            let card_w = (620.0 * s).min(screen.width() - 48.0 * s);
-            let card_h = if *hidden { 280.0 * s } else { 220.0 * s };
-            let card_top = ((screen.height() - osk_h - card_h) * 0.5).max(screen.top() + 20.0 * s);
-            let card = Rect::from_min_size(
-                pos2(screen.center().x - card_w * 0.5, card_top),
-                vec2(card_w, card_h),
-            );
-            p.rect_filled(card, radius, bg);
-            p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
-
-            let title = if *hidden {
-                t!("Connect to hidden network").to_string()
-            } else {
-                format!("{} · {}", t!("Wi-Fi"), ssid)
-            };
-            paint::line(
-                &p,
-                pos2(card.left() + 24.0 * s, card.top() + 18.0 * s),
-                Align2::LEFT_TOP,
-                &title,
-                w::font_bold(22.0 * s),
-                text_col,
-                card.width() - 48.0 * s,
-            );
-
-            let mut field_y = card.top() + 62.0 * s;
-            let field_w = card.width() - 48.0 * s;
-            let field_h = 46.0 * s;
-            if *hidden {
-                let ssid_rect = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
-                p.rect_filled(ssid_rect, radius, f.t.surface_hover);
-                let active = *active_field == 0;
-                if active {
-                    p.rect_stroke(ssid_rect, radius, egui::Stroke::new(2.0, f.t.accent), egui::StrokeKind::Inside);
-                }
-                super::osk::paint_single_line_field(
-                    &p,
-                    ssid_rect.shrink2(vec2(12.0 * s, 6.0 * s)),
-                    ssid,
-                    t!("Network name (SSID)"),
-                    w::font_semibold(19.0 * s),
-                    &f.t,
-                    f.now,
-                    active,
-                    if active { bp.osk.caret } else { ssid.chars().count() },
-                    active && bp.osk.selected_all,
-                );
-                field_y += field_h + 14.0 * s;
-            }
-
-            let psk_rect = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
-            p.rect_filled(psk_rect, radius, f.t.surface_hover);
-            let psk_active = !*hidden || *active_field == 1;
-            if psk_active {
-                p.rect_stroke(psk_rect, radius, egui::Stroke::new(2.0, f.t.accent), egui::StrokeKind::Inside);
-            }
-            let masked_psk: String = if *show_psk {
-                psk.clone()
-            } else {
-                "•".repeat(psk.chars().count())
-            };
-            super::osk::paint_single_line_field(
-                &p,
-                psk_rect.shrink2(vec2(12.0 * s, 6.0 * s)),
-                &masked_psk,
-                t!("Password"),
-                w::font_semibold(19.0 * s),
-                &f.t,
-                f.now,
-                psk_active,
-                if psk_active { bp.osk.caret } else { psk.chars().count() },
-                psk_active && bp.osk.selected_all,
-            );
-
-            if let Some(err) = error.as_deref() {
-                paint::line(
-                    &p,
-                    pos2(card.left() + 24.0 * s, psk_rect.bottom() + 10.0 * s),
-                    Align2::LEFT_TOP,
-                    err,
-                    w::font(16.0 * s),
-                    f.t.danger,
-                    field_w,
-                );
-            }
-
-            let mut osk_input = super::osk::OskInput::default();
-            osk_input.dir = bp.focus.last_dir;
-            osk_input.x = f.x;
-            osk_input.y = f.y;
-            osk_input.lt = f.lt;
-            osk_input.rt = f.rt;
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                return true;
-            }
-            if f.y {
-                *show_psk = !*show_psk;
-            }
-
-            let mut submit = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let is_psk_field = !*hidden || *active_field == 1;
-            let target_field = if is_psk_field {
-                &mut *psk
-            } else {
-                &mut *ssid
-            };
-            let max_len = if is_psk_field {
-                Some(net_diag::MAX_WIFI_PSK_BYTES)
-            } else {
-                Some(net_diag::MAX_WIFI_SSID_BYTES)
-            };
-            let (_, tab_dir) = super::osk::edit_physical_segment(
-                &mut bp.osk,
-                target_field,
-                ui.ctx(),
-                false,
-                false,
-                !is_psk_field || *show_psk,
-                *hidden,
-            );
-            if tab_dir != 0 && *hidden {
-                *active_field = if *active_field == 0 { 1 } else { 0 };
-            }
-
-            bp.osk.hover_haptics = f.app.prefs.osk_touchpad_haptics;
-            for action in super::osk::draw_overlay(
-                &mut bp.osk,
-                ui,
-                &f.t,
-                s,
-                screen,
-                f.now,
-                t!("Connect"),
-                osk_input,
-            ) {
-                ui.ctx().request_repaint();
-                let tgt = if *hidden && *active_field == 0 {
-                    &mut *ssid
-                } else {
-                    &mut *psk
-                };
-                let out = super::osk::apply_overlay_action(&mut bp.osk, tgt, action, max_len, false);
-                if out.hide {
-                    return true;
-                }
-                if out.tab_dir != 0 && *hidden {
-                    *active_field = if *active_field == 0 { 1 } else { 0 };
-                }
-                if out.submitted {
-                    if *hidden && *active_field == 0 {
-                        *active_field = 1;
-                    } else {
-                        submit = true;
-                    }
-                }
-            }
-
-            if submit {
-                if let Err(e) = net_diag::validate_wifi_ssid(ssid) {
-                    *error = Some(e.to_owned());
-                } else if psk.is_empty() && !security.requires_password() {
-                    bp.system
-                        .connect_wifi(ssid.clone(), None, *security, *hidden, ui.ctx());
-                    return true;
-                } else if psk.is_empty() && *hidden {
-                    bp.system.connect_wifi(
-                        ssid.clone(),
-                        None,
-                        net_diag::WifiSecurity::Open,
-                        true,
-                        ui.ctx(),
-                    );
-                    return true;
-                } else if let Err(e) = net_diag::validate_wifi_psk(psk) {
-                    *error = Some(e.to_owned());
-                } else {
-                    let secret = std::mem::take(psk);
-                    bp.system
-                        .connect_wifi(ssid.clone(), Some(secret), *security, *hidden, ui.ctx());
-                    return true;
-                }
-            }
-        }
-    }
-
-    bp.settings.wifi_modal = Some(modal);
-    true
-}
 
 // The official inventory and its advanced settings are different pages (gap18).
 // Project real rows: never synthesize a controller, change its transport, or
@@ -7298,22 +3032,6 @@ mod gap18_inventory {
     }
 }
 
-fn steam_controller_inventory_first(mut rows: Vec<Row>, calibration: Row) -> Vec<Row> {
-    // Controller root starts with the detected-count status and refresh.
-    // Test rows in between refresh and the first choice are already filtered
-    // by the detection/addressability path. Only change their presentation.
-    if matches!(rows.first(), Some(Row::Info { .. }))
-        && matches!(rows.get(1), Some(Row::Button { key, .. }) if key == "ctrl-refresh")
-        && let Some(first_choice) = rows.iter().position(|r| matches!(r, Row::Choice { .. }))
-    {
-        let refresh = rows.remove(1);
-        rows.insert(first_choice - 1, refresh);
-        rows.insert(first_choice, calibration);
-    } else {
-        rows.insert(0, calibration);
-    }
-    rows
-}
 
 fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool) -> Vec<Row> {
     if !steam_skin {
@@ -7340,7 +3058,7 @@ fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool)
         rows.insert(0, Row::Button {
             key: bluetooth_overview::ENTRY_KEY.into(),
             icon: icons::INFO,
-            label: bi("Bluetooth device overview", "蓝牙设备概览").into(),
+            label: t!("Bluetooth device overview").into(),
             danger: false,
             checked: false,
             act: Act::EnterBluetoothOverview,
@@ -7361,60 +3079,10 @@ fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool)
     steam_theme_nav::project_real_rows(bp, rows)
 }
 
-fn network_details_root(bp: &BigPicture) -> bool {
-    let available = bp.is_steam_skin()
-        && matches!(bp.page(), Page::Settings)
-        && bp.settings.section == INTERNET
-        && !bp.osk_open()
-        && !bp.settings.skin_dropdown.is_open()
-        && !bp.settings.steam_theme_nav.is_open()
-        && bp.settings.eject_confirm.is_none()
-        && bp.settings.signout_guard.is_none();
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let available = available && bp.settings.wifi_modal.is_none();
-    available
-}
 
-fn network_details_open(bp: &BigPicture) -> bool {
-    network_details_root(bp) && bp.settings.network_details.is_open()
-}
 
-fn enter_network_details(bp: &mut BigPicture) -> bool {
-    let eligible = network_details_root(bp);
-    let row_index = bp.settings.last_row_index;
-    let rows = bp.scroller("rows");
-    let (pos, target) = (rows.pos, rows.target);
-    if !bp.settings.network_details.enter(eligible, row_index, pos, target) {
-        return false;
-    }
-    bp.settings.network_transition_focus = Some((network_details::back_id(), Some(0)));
-    let scroller = bp.scroller("network-details");
-    scroller.pos = 0.0;
-    scroller.target = 0.0;
-    true
-}
 
-fn close_network_details(bp: &mut BigPicture) -> bool {
-    if !network_details_open(bp) {
-        return false;
-    }
-    let Some(parent) = bp.settings.network_details.back() else { return false };
-    bp.settings.network_transition_focus = Some((parent.row, parent.row_index));
-    bp.settings.rows_paused = Some(parent.row);
-    let scroller = bp.scroller("rows");
-    scroller.pos = parent.scroll;
-    scroller.target = parent.scroll_target;
-    true
-}
 
-fn apply_network_transition_focus(bp: &mut BigPicture) {
-    if let Some((row, index)) = bp.settings.network_transition_focus.take() {
-        bp.focus.current = Some(row);
-        bp.focus.by_pointer = false;
-        bp.settings.last_focus = Some(row);
-        bp.settings.last_row_index = index;
-    }
-}
 
 #[derive(Clone)]
 struct StorageDetailParent {
@@ -7426,257 +3094,19 @@ struct StorageDetailParent {
 
 const STORAGE_DETAILS_MAX_AGE: Duration = Duration::from_secs(15);
 
-fn usable_storage_cache<'a>(
-    settings: &'a SettingsState, current_roots: &[PathBuf], now: Instant,
-) -> Option<(Instant, &'a [StorageEntry])> {
-    if settings.storage_rx.is_some() || settings.cache_clearing {
-        return None;
-    }
-    let (receipt, entries, _) = settings.storage_cache.as_ref()?;
-    if now.saturating_duration_since(*receipt) > STORAGE_DETAILS_MAX_AGE
-        || entries.len() != current_roots.len()
-        || !entries.iter().all(|entry| current_roots.iter().filter(|root| **root == entry.path).count() == 1)
-        || !current_roots.iter().all(|root| entries.iter().filter(|entry| entry.path == *root).count() == 1)
-    {
-        return None;
-    }
-    Some((*receipt, entries))
-}
 
-fn storage_entry_root(entry: &StorageEntry) -> &std::path::Path {
-    entry.path.as_path()
-}
 
-fn storage_top_app_rows(entries: &[StorageEntry]) -> Vec<Row> {
-    storage_top_apps::project(entries).into_iter().map(|app| {
-        let legacy_name = app.name;
-        let mut aux = Vec::new();
-        for (label, bytes) in [
-            (t!("Shader cache"), app.shader_cache_bytes),
-            (bi("Compatdata", "兼容层"), app.compatdata_bytes),
-            (bi("Workshop", "创意工坊"), app.workshop_bytes),
-        ] {
-            if bytes > 0 {
-                aux.push(format!("{label} {}", ui::bytes(bytes)));
-            }
-        }
-        let aux = if aux.is_empty() { String::new() } else { format!(" · {}", aux.join(" / ")) };
-        Row::Button {
-            key: storage_top_apps::row_key(app.app_id),
-            icon: icons::DRIVES,
-            label: format!(
-                "{} · {} {} · {}: {}{} ({} / {})",
-                legacy_name,
-                bi("Recorded across libraries", "跨库已记录合计"),
-                ui::bytes(app.measured_bytes()),
-                bi("Copies", "副本数"),
-                app.copy_count,
-                aux,
-                t!("Manage"),
-                t!("Move"),
-            ),
-            danger: false,
-            checked: false,
-            act: Act::ManageStorageApp(app.app_id),
-        }
-    }).collect()
-}
 
-fn open_storage_top_app_with(
-    bp: &mut BigPicture, id: model::AppId, now: f64, clear_old_visit: impl FnOnce(&mut BigPicture),
-) -> bool {
-    if id == 0 || bp.page() != Page::Settings || bp.settings.section != STORAGE
-        || bp.settings.storage_detail_parent.is_some()
-    {
-        return false;
-    }
-    bp.open(Page::GameManage(id), now);
-    // The aggregate supplied only an AppID; it does not inherit an SD/internal
-    // mount picked on another Launcher visit. The real Manage page still owns
-    // its existing explicit Slot picker and all operation authorization.
-    let opened = bp.page() == Page::GameManage(id);
-    if opened {
-        clear_old_visit(bp);
-    }
-    opened
-}
 
-fn open_storage_top_app(bp: &mut BigPicture, id: model::AppId, now: f64) -> bool {
-    open_storage_top_app_with(bp, id, now, |_bp| {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            _bp.slot = Default::default();
-        }
-    })
-}
 
-fn storage_details_entry_row(receipt: Instant, entry: &StorageEntry, drive_label: &str) -> Row {
-    Row::Button {
-        key: storage_details::entry_key(&entry.path),
-        icon: icons::DRIVES,
-        label: format!("{} · {drive_label} · {}", bi("Library details", "库详情"), entry.path.display()),
-        danger: false,
-        checked: false,
-        act: Act::EnterStorageDetails(storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path)),
-    }
-}
 
-fn storage_details_scope(bp: &BigPicture) -> bool {
-    let usable = bp.is_steam_skin() && matches!(bp.page(), Page::Settings) && bp.settings.section == STORAGE
-        && !bp.osk_open() && !bp.settings.skin_dropdown.is_open() && !bp.settings.network_details.is_open()
-        && !bp.settings.steam_theme_nav.is_open() && bp.settings.eject_confirm.is_none()
-        && bp.settings.signout_guard.is_none();
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let usable = usable && bp.settings.wifi_modal.is_none();
-    usable
-}
 
-fn storage_details_open(bp: &BigPicture) -> bool {
-    storage_details_scope(bp) && bp.settings.storage_detail_parent.is_some()
-}
 
-fn enter_storage_details(
-    bp: &mut BigPicture, current_roots: &[PathBuf], now: Instant,
-    selected: storage_details::ReadOnlyLibrarySelection,
-) -> bool {
-    if !storage_details_scope(bp) || bp.settings.storage_detail_parent.is_some() {
-        return false;
-    }
-    let Some((receipt, entries)) = usable_storage_cache(&bp.settings, current_roots, now) else { return false };
-    if selected.resolve(Some(receipt), entries, storage_entry_root).is_err() {
-        return false;
-    }
-    let old_index = bp.settings.last_row_index;
-    let scroll = bp.scroller("rows");
-    let finite = |value: f32| if value.is_finite() { value.max(0.0) } else { 0.0 };
-    let parent = StorageDetailParent {
-        selected,
-        row_index: old_index,
-        pos: finite(scroll.pos),
-        target: finite(scroll.target),
-    };
-    bp.settings.storage_detail_parent = Some(parent);
-    bp.settings.storage_transition_focus = Some((storage_details::back_id(), Some(0)));
-    let scroll = bp.scroller("storage-details");
-    scroll.pos = 0.0;
-    scroll.target = 0.0;
-    true
-}
 
-fn close_storage_details(bp: &mut BigPicture) -> bool {
-    if !storage_details_open(bp) {
-        return false;
-    }
-    let Some(parent) = bp.settings.storage_detail_parent.take() else { return false };
-    let row = storage_details::entry_id(parent.selected.root());
-    bp.settings.storage_transition_focus = Some((row, parent.row_index));
-    bp.settings.storage_return_expected = Some(row);
-    bp.settings.rows_paused = Some(row);
-    let scroll = bp.scroller("rows");
-    scroll.pos = parent.pos;
-    scroll.target = parent.target;
-    true
-}
 
-fn apply_storage_transition_focus(bp: &mut BigPicture) {
-    if let Some((id, index)) = bp.settings.storage_transition_focus.take() {
-        bp.focus.current = Some(id);
-        bp.focus.by_pointer = false;
-        bp.settings.last_focus = Some(id);
-        bp.settings.last_row_index = index;
-    }
-}
 
-fn check_storage_return_row(bp: &mut BigPicture, rows: &[Row]) {
-    let Some(expected) = bp.settings.storage_return_expected.take() else { return };
-    let exists = rows.iter().any(|row| match row {
-        Row::Button { act: Act::EnterStorageDetails(selected), .. } =>
-            storage_details::entry_id(selected.root()) == expected,
-        _ => false,
-    });
-    if !exists {
-        // If the root vanished, select the neutral Storage category, never
-        // another library's actionable row.
-        let neutral = nav_id(STORAGE);
-        bp.focus.current = Some(neutral);
-        bp.settings.last_focus = Some(neutral);
-        bp.settings.last_row_index = None;
-        bp.settings.rows_paused = None;
-    }
-}
 
-fn storage_details_view(
-    settings: &SettingsState, current_roots: &[PathBuf], now: Instant,
-    selected: &storage_details::ReadOnlyLibrarySelection,
-) -> Option<(Instant, storage_details::DetailView)> {
-    let (receipt, entries) = usable_storage_cache(settings, current_roots, now)?;
-    let entry = selected.resolve(Some(receipt), entries, storage_entry_root).ok()?;
-    let mut games: Vec<_> = entry.cached_copies.iter().map(|copy| {
-        let extra = entry.per_game.get(&copy.app_id).copied().unwrap_or_default();
-        storage_details::GameLine {
-            app_id: copy.app_id,
-            name: copy.name.clone(),
-            bytes: copy.base_bytes.saturating_add(extra.shader_cache_bytes)
-                .saturating_add(extra.compatdata_bytes).saturating_add(extra.workshop_bytes),
-        }
-    }).collect();
-    games.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.app_id.cmp(&b.app_id)));
-    Some((receipt, storage_details::DetailView {
-        library: entry.path.display().to_string(),
-        summary: format_storage_detail(entry.summary, entry.free_bytes),
-        games,
-    }))
-}
 
-fn draw_cached_storage_details(
-    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
-    current_roots: &[PathBuf], now: Instant,
-) {
-    let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return };
-    let selection = parent.selected.clone();
-    let detail = storage_details_view(&bp.settings, current_roots, now, &selection);
-    if let Some((receipt, _)) = detail.as_ref() {
-        let next = STORAGE_DETAILS_MAX_AGE.saturating_sub(now.saturating_duration_since(*receipt));
-        ui.ctx().request_repaint_after(next.max(Duration::from_millis(5)));
-    }
-    let s = primitives::sanitize_scale(scale);
-    let clip = view.intersect(ui.clip_rect());
-    if !clip.is_positive() { return; }
-    let left = clip.left() + pad;
-    let top = clip.top() + 8.0 * s;
-    ui.painter().text(pos2(left, top), Align2::LEFT_TOP, bi("Library details", "库详情"),
-        w::font_bold(38.0 * s), steam_skin_settings::COLOR_TEXT_PRIMARY);
-    let body = Rect::from_min_max(
-        pos2(left, (top + 68.0 * s).min(clip.bottom())),
-        pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
-    ).intersect(clip);
-    if !body.is_positive() { return; }
-    bp.preferred = Some(storage_details::back_id());
-    let pos = bp.scroller("storage-details").pos;
-    let origin = body.top() - pos;
-    let result = storage_details::draw(ui, &mut bp.focus, body, origin, s, ui.is_enabled(),
-        selection.root(), detail.as_ref().map(|(_, view)| view));
-    if result.back {
-        if close_storage_details(bp) {
-            ui.ctx().request_repaint();
-        }
-        return;
-    }
-    if !ui.is_enabled() {
-        return;
-    }
-    let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
-        .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
-    let scroll = bp.scroller("storage-details");
-    if ui.rect_contains_pointer(body) {
-        scroll.target -= ui.input(|input| input.smooth_scroll_delta.y);
-    }
-    if let Some((start, end)) = reveal {
-        scroll.reveal(start, end, body.height(), 16.0 * s);
-    }
-    scroll.clamp(result.next_y - origin, body.height());
-    scroll.step(ui);
-}
 
 struct BluetoothOverviewParent {
     row_index: Option<usize>,
@@ -7684,130 +3114,11 @@ struct BluetoothOverviewParent {
     target: f32,
 }
 
-fn bluetooth_overview_scope(bp: &BigPicture) -> bool {
-    let available = bp.is_steam_skin()
-        && matches!(bp.page(), Page::Settings)
-        && bp.settings.section == BLUETOOTH
-        && !bp.osk_open()
-        && !bp.settings.skin_dropdown.is_open()
-        && !bp.settings.steam_theme_nav.is_open()
-        && bp.settings.eject_confirm.is_none()
-        && bp.settings.signout_guard.is_none();
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let available = available && bp.settings.wifi_modal.is_none();
-    available
-}
 
-fn enter_bluetooth_overview(bp: &mut BigPicture) -> bool {
-    if !bluetooth_overview_scope(bp) || bp.settings.bluetooth_overview_parent.is_some() {
-        return false;
-    }
-    let row_index = bp.settings.last_row_index;
-    let rows = bp.scroller("rows");
-    let (pos, target) = (rows.pos, rows.target);
-    bp.settings.bluetooth_overview_parent = Some(BluetoothOverviewParent { row_index, pos, target });
-    bp.settings.bluetooth_transition_focus = Some((bluetooth_overview::back_id(), Some(0)));
-    let scroller = bp.scroller("bluetooth-overview");
-    scroller.pos = 0.0;
-    scroller.target = 0.0;
-    true
-}
 
-fn close_bluetooth_overview(bp: &mut BigPicture) -> bool {
-    if !bluetooth_overview_scope(bp) {
-        return false;
-    }
-    let Some(parent) = bp.settings.bluetooth_overview_parent.take() else { return false };
-    let row = bluetooth_overview::entry_id();
-    bp.settings.bluetooth_transition_focus = Some((row, parent.row_index));
-    bp.settings.rows_paused = Some(row);
-    let rows = bp.scroller("rows");
-    rows.pos = parent.pos;
-    rows.target = parent.target;
-    true
-}
 
-fn apply_bluetooth_transition_focus(bp: &mut BigPicture) {
-    if let Some((row, index)) = bp.settings.bluetooth_transition_focus.take() {
-        bp.focus.current = Some(row);
-        bp.focus.by_pointer = false;
-        bp.settings.last_focus = Some(row);
-        bp.settings.last_row_index = index;
-    }
-}
 
-fn bluetooth_overview_cache(
-    settings: &SettingsState, now: Instant,
-) -> Option<&(Instant, BluetoothProbeSnapshot)> {
-    // The only input is the previously published root snapshot. In particular,
-    // don't receive an in-flight worker or start discovery from this child.
-    if settings.bt_rx.is_some()
-        || settings.bt_scan.as_ref().is_some_and(|scan| scan.remaining_secs_at(now) > 0)
-    {
-        return None;
-    }
-    settings.bt_cache.as_ref()
-}
 
-fn show_bluetooth_overview(
-    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32, now: Instant,
-) -> bool {
-    if !bluetooth_overview_scope(bp) || bp.settings.bluetooth_overview_parent.is_none() {
-        return false;
-    }
-    let cache = bluetooth_overview_cache(&bp.settings, now);
-    let model = bluetooth_overview::project(cache, now);
-    if let Some((sample_time, _)) = cache {
-        let age = now.saturating_duration_since(*sample_time);
-        // The cache can expire while no inputs are arriving. Only repaint the
-        // existing view; don't enqueue a worker or touch the root scanner.
-        for ttl in [bluetooth_overview::SIGNAL_TTL, bluetooth_overview::CACHE_TTL] {
-            if age < ttl {
-                ui.ctx().request_repaint_after(ttl - age);
-            }
-        }
-    }
-    let s = primitives::sanitize_scale(scale);
-    let clip = view.intersect(ui.clip_rect());
-    if !clip.is_positive() {
-        return true;
-    }
-    let left = clip.left() + pad;
-    let top = clip.top() + 8.0 * s;
-    ui.painter().text(pos2(left, top), Align2::LEFT_TOP, t!("Bluetooth devices"),
-        w::font_bold(38.0 * s), steam_skin_settings::COLOR_TEXT_PRIMARY);
-    let body = Rect::from_min_max(
-        pos2(left, (top + 68.0 * s).min(clip.bottom())),
-        pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
-    ).intersect(clip);
-    if !body.is_positive() {
-        return true;
-    }
-    bp.preferred = Some(bluetooth_overview::back_id());
-    let origin = body.top() - bp.scroller("bluetooth-overview").pos;
-    let result = bluetooth_overview::draw(ui, &mut bp.focus, body,
-        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, &model);
-    if result.action == Some(bluetooth_overview::OverviewAction::Back) {
-        if close_bluetooth_overview(bp) {
-            ui.ctx().request_repaint();
-        }
-        return true;
-    }
-    if ui.is_enabled() {
-        let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
-            .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
-        let scroll = bp.scroller("bluetooth-overview");
-        if ui.rect_contains_pointer(body) {
-            scroll.target -= ui.input(|i| i.smooth_scroll_delta.y);
-        }
-        if let Some((start, end)) = reveal {
-            scroll.reveal(start, end, body.height(), 16.0 * s);
-        }
-        scroll.clamp(result.next_y - origin, body.height());
-        scroll.step(ui);
-    }
-    true
-}
 
 const CONTROLLER_CALIBRATION_ENTRY: &str = "ctrl-open-calibration-test";
 const CONTROLLER_CALIBRATION_BACK: &str = "ctrl-back-calibration-test";
@@ -7821,206 +3132,22 @@ struct ControllerCalibrationParent {
     scroll_target: f32,
 }
 
-fn controller_calibration_row_id(key: &str) -> Id {
-    Id::unique(("bp-set-row", CONTROLLER, key))
-}
 
-fn controller_calibration_title() -> &'static str {
-    bi("Calibration & Test", "校准与测试")
-}
 
-fn controller_calibration_scope(bp: &BigPicture) -> bool {
-    bp.is_steam_skin() && bp.page() == Page::Settings && bp.settings.section == CONTROLLER
-        && !bp.in_game() && bp.playback == super::Playback::Idle
-        && bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog
-        && !bp.osk_open() && !bp.settings.skin_dropdown.is_open()
-        && bp.settings.eject_confirm.is_none() && bp.settings.signout_guard.is_none()
-}
 
-fn controller_calibration_active(bp: &BigPicture) -> bool {
-    controller_calibration_scope(bp) && bp.settings.controller_calibration_parent.is_some()
-}
 
-fn panel_text(t: controller_wizard::Text) -> &'static str { bi(t.0, t.1) }
 
-fn panel_title(panel: ControllerPanel) -> &'static str {
-    match panel {
-        ControllerPanel::Tests => controller_calibration_title(),
-        ControllerPanel::Guide(_) => bi("Steam Input guide", "Steam 输入指南"),
-        ControllerPanel::Calibration(_) => bi("Calibration and advanced settings", "校准及高级设置"),
-    }
-}
 
-fn panel_entry(panel: ControllerPanel) -> &'static str {
-    match panel {
-        ControllerPanel::Tests => CONTROLLER_CALIBRATION_ENTRY,
-        ControllerPanel::Guide(_) => "ctrl-guide-entry",
-        ControllerPanel::Calibration(_) => "ctrl-wizard-entry",
-    }
-}
 
-fn panel_button(key: &str, icon: &'static str, label: &str, act: Act) -> Row {
-    Row::Button { key: key.into(), icon, label: label.into(), danger: false, checked: false, act }
-}
 
-fn current_controller_panel(bp: &BigPicture) -> Option<ControllerPanel> {
-    if !controller_calibration_scope(bp) { return None; }
-    bp.settings.controller_calibration_parent.as_ref().map(|p| p.panel)
-}
 
-fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, panel: ControllerPanel) -> Vec<Row> {
-    use controller_wizard::Step;
-    let mut out = Vec::new();
-    match panel {
-        ControllerPanel::Tests => {
-            let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
-            return controller_calibration_rows(bp, &devices);
-        }
-        ControllerPanel::Guide(page) => {
-            let card = page.card();
-            out.push(Row::Info { label: format!("{}/5 · {}", page.number(), panel_text(card.title)),
-                value: panel_text(card.body).into() });
-            out.push(Row::Info { label: bi("Example binding", "映射示例").into(), value: panel_text(card.example).into() });
-        }
-        ControllerPanel::Calibration(step) => {
-            let tip = match step {
-                Step::LeftStick | Step::RightStick => bi(
-                    "Release this stick and check for drift in the live input test. Increase its deadzone only until drift stops. Adjustments change the global default immediately.",
-                    "松开此摇杆，在输入测试中观察漂移。只需将死区调到漂移消失；调节会立即改变全局默认值。"),
-                Step::Gyro => bi("Set the motion-capable controller on a stable surface. Open its input test and select Calibrate. No samples are taken just by opening this step.",
-                    "将支持运动感应的手柄放在平稳表面，打开对应的输入测试并选择校准。仅进入此步骤不会开始采样。"),
-                Step::Haptics => bi("Game rumble and interface haptics have separate global settings. Adjustments apply immediately; opening this page does not test the motors.",
-                    "游戏振动与界面触感是两项独立的全局设置。调节后立即生效；仅打开此页不会测试马达。"),
-            };
-            out.push(Row::Info { label: format!("{}/4 · {}", step.number(), panel_text(step.title())), value: tip.into() });
-            match step {
-                Step::LeftStick | Step::RightStick => {
-                    let cfg = client::controller_settings().calibration;
-                    out.push(if step == Step::LeftStick {
-                        deadzone("ctrl-ldz", panel_text(step.title()), cfg.left_deadzone, |c| &mut c.left_deadzone)
-                    } else {
-                        deadzone("ctrl-rdz", panel_text(step.title()), cfg.right_deadzone, |c| &mut c.right_deadzone)
-                    });
-                    let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
-                    out.extend(pad_test::device_rows(bp, &devices, pad_test::TestOrigin::WizardObserve));
-                    if devices.controllers.is_empty() {
-                        out.push(Row::Info { label: t!("Test Device Inputs").into(), value: t!("Input unavailable").into() });
-                    }
-                    out.push(controller_refresh_row());
-                }
-                Step::Gyro => {
-                    let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
-                    out.extend(pad_test::wizard_gyro_rows(bp, &devices));
-                    out.push(controller_refresh_row());
-                }
-                Step::Haptics => {
-                    let cal = client::controller_settings().calibration;
-                    out.push(controller_toggle("ctrl-rumble", bi("Game rumble", "游戏振动"), cal.rumble_enabled, |c| &mut c.calibration.rumble_enabled));
-                    out.push(pad_details::rumble_intensity_row());
-                    out.push(pad_details::ui_haptics_row());
-                }
-            }
-        }
-    }
-    out.push(panel_button("ctrl-wizard-next", icons::CARET_RIGHT,
-        if panel.next().is_some() { bi("Next", "下一页") } else { bi("Finish", "完成") }, Act::ControllerPanelNext));
-    out.push(panel_button("ctrl-wizard-prev", icons::CARET_LEFT, bi("Back", "返回"), Act::BackControllerCalibration));
-    out
-}
 
-fn focus_controller_panel(bp: &mut BigPicture, panel: ControllerPanel) {
-    use controller_wizard::Step;
-    // Row indices count focusable rows, not leading information cards.
-    let key = match panel {
-        ControllerPanel::Tests => CONTROLLER_CALIBRATION_BACK,
-        ControllerPanel::Guide(_) => "ctrl-wizard-next",
-        ControllerPanel::Calibration(Step::LeftStick) => "ctrl-ldz",
-        ControllerPanel::Calibration(Step::RightStick) => "ctrl-rdz",
-        ControllerPanel::Calibration(Step::Gyro) => "ctrl-refresh",
-        ControllerPanel::Calibration(Step::Haptics) => "ctrl-rumble",
-    };
-    let sc = bp.scroller("rows");
-    sc.pos = 0.0;
-    sc.target = 0.0;
-    bp.settings.controller_calibration_transition = Some((controller_calibration_row_id(key),
-        if matches!(panel, ControllerPanel::Calibration(Step::Gyro)) { None } else { Some(0) }));
-    bp.settings.rows_paused = None;
-}
 
-fn navigate_controller_panel(bp: &mut BigPicture, forward: bool) -> bool {
-    let Some(panel) = current_controller_panel(bp) else { return false };
-    if bp.settings.input_test.is_some() { return false; }
-    let dest = if forward { panel.next() } else { panel.previous() };
-    if let Some(dest) = dest {
-        bp.settings.controller_calibration_parent.as_mut().unwrap().panel = dest;
-        focus_controller_panel(bp, dest);
-        true
-    } else {
-        close_controller_calibration(bp)
-    }
-}
 
-fn open_controller_calibration(bp: &mut BigPicture) -> bool {
-    open_controller_panel(bp, ControllerPanel::Tests)
-}
 
-fn open_controller_panel(bp: &mut BigPicture, panel: ControllerPanel) -> bool {
-    if !controller_calibration_scope(bp) || bp.settings.controller_calibration_parent.is_some()
-        || bp.settings.controller_hub.is_some() || bp.settings.input_test.is_some()
-    {
-        return false;
-    }
-    let row_index = bp.settings.last_row_index;
-    let sc = bp.scroller("rows");
-    let (scroll, scroll_target) = (sc.pos, sc.target);
-    bp.settings.controller_calibration_parent = Some(ControllerCalibrationParent { return_hub: None, panel, row_index, scroll, scroll_target });
-    focus_controller_panel(bp, panel);
-    true
-}
 
-fn close_controller_calibration(bp: &mut BigPicture) -> bool {
-    if !controller_calibration_active(bp) || bp.settings.input_test.is_some() {
-        return false;
-    }
-    let Some(parent) = bp.settings.controller_calibration_parent.take() else { return false };
-    let row = if let Some(hub) = parent.return_hub {
-        bp.settings.controller_hub = Some(hub);
-        controller_calibration_row_id(gap3::HUB_GUIDE)
-    } else {
-        controller_calibration_row_id(panel_entry(parent.panel))
-    };
-    bp.settings.controller_calibration_transition = Some((row, parent.row_index));
-    bp.settings.rows_paused = Some(row);
-    let sc = bp.scroller("rows");
-    sc.pos = parent.scroll;
-    sc.target = parent.scroll_target;
-    true
-}
 
-fn open_hub_guide(bp: &mut BigPicture) -> bool {
-    if !controller_calibration_scope(bp) || bp.settings.input_test.is_some()
-        || bp.settings.controller_calibration_parent.is_some()
-        || !bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
-        return false;
-    }
-    let hub = bp.settings.controller_hub.take();
-    if open_controller_panel(bp, ControllerPanel::GUIDE) {
-        bp.settings.controller_calibration_parent.as_mut().expect("opened guide").return_hub = hub;
-        true
-    } else {
-        bp.settings.controller_hub = hub;
-        false
-    }
-}
 
-fn apply_controller_calibration_transition(bp: &mut BigPicture) {
-    if let Some((id, index)) = bp.settings.controller_calibration_transition.take() {
-        bp.focus.current = Some(id);
-        bp.focus.by_pointer = false;
-        bp.settings.last_focus = Some(id);
-        bp.settings.last_row_index = index;
-    }
-}
 
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -8049,170 +3176,14 @@ const HUB_LAYOUT: &str = "ctrl-hub-layout";
 const HUB_QUICK: &str = "ctrl-hub-quick";
 const GAP2_HUB_HELP: &str = "ctrl-hub-layout-help";
 
-fn hub_title(pane: HubPane) -> &'static str {
-    match pane {
-        HubPane::Overview => bi("Controller settings", "控制器设置"),
-        HubPane::Layout => bi("Button layout", "按键布局"),
-        HubPane::Quick => bi("Quick settings", "快速设置"),
-        HubPane::Help => bi("Layout help", "布局帮助"),
-    }
-}
 
-fn hub_button(key: &str, label: &str, action: Act) -> Row {
-    Row::Button { key: key.into(), icon: icons::CONTROLLER, label: label.into(),
-        danger: false, checked: false, act: action }
-}
 
-fn hub_bookmark(bp: &mut BigPicture) -> HubBookmark {
-    let row_index = bp.settings.last_row_index;
-    let sc = bp.scroller("rows");
-    HubBookmark { row_index, scroll: sc.pos, scroll_target: sc.target }
-}
 
-fn hub_focus(bp: &mut BigPicture, key: &str, parent: Option<HubBookmark>) {
-    let id = controller_calibration_row_id(key);
-    let (index, pos, target) = parent.map(|p| (p.row_index, p.scroll, p.scroll_target))
-        .unwrap_or((Some(0), 0.0, 0.0));
-    bp.settings.controller_calibration_transition = Some((id, index));
-    bp.settings.rows_paused = Some(id);
-    let sc = bp.scroller("rows");
-    sc.pos = pos;
-    sc.target = target;
-}
 
-fn open_hub(bp: &mut BigPicture) {
-    if !controller_calibration_scope(bp) || bp.settings.controller_calibration_parent.is_some()
-        || bp.settings.input_test.is_some() || bp.settings.controller_hub.is_some() {
-        return;
-    }
-    let root = hub_bookmark(bp);
-    bp.settings.controller_hub = Some(ControllerHub { profile: HubProfile::default(),
-        pane: HubPane::Overview, template: Default::default(), root, overview: None });
-    hub_focus(bp, HUB_BACK, None);
-}
 
-fn enter_hub_pane(bp: &mut BigPicture, pane: HubPane) {
-    if !matches!(bp.settings.controller_hub.as_ref().map(|h| h.pane), Some(HubPane::Overview))
-        || pane == HubPane::Overview { return; }
-    let parent = hub_bookmark(bp);
-    let hub = bp.settings.controller_hub.as_mut().expect("open overview");
-    hub.overview = Some(parent);
-    hub.pane = pane;
-    hub_focus(bp, HUB_BACK, None);
-}
 
-fn back_hub(bp: &mut BigPicture) -> bool {
-    if !controller_calibration_scope(bp) || bp.settings.input_test.is_some() { return false; }
-    let Some(mut hub) = bp.settings.controller_hub.take() else { return false };
-    let pane = hub.pane;
-    if pane == HubPane::Overview {
-        hub_focus(bp, HUB_ENTRY, Some(hub.root));
-    } else {
-        let parent = hub.overview.take();
-        hub.pane = HubPane::Overview;
-        bp.settings.controller_hub = Some(hub);
-        let source = match pane {
-            HubPane::Layout => HUB_LAYOUT, HubPane::Help => GAP2_HUB_HELP, _ => HUB_QUICK,
-        };
-        hub_focus(bp, source, parent);
-    }
-    true
-}
 
-fn hub_family_toggle(profile: HubProfile, cfg: &client::ControllerSettings) -> Row {
-    match profile {
-        HubProfile::SteamOs => controller_toggle("ctrl-hub-gyro", bi("Gyroscope (global)", "陀螺仪（全局）"),
-            cfg.calibration.gyro_enabled, |c| &mut c.calibration.gyro_enabled),
-        HubProfile::Xbox => controller_toggle("ctrl-hub-xbox", bi("Steam Input for Xbox controllers", "为 Xbox 控制器启用 Steam 输入"),
-            cfg.families.xbox, |c| &mut c.families.xbox),
-    }
-}
 
-fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads::templates::ControllerTemplateId,
-    cfg: &client::ControllerSettings) -> Vec<Row> {
-    use client::pads::templates::ControllerTemplateId;
-    let locale = if is_zh_cn() { "zh-CN" } else { "en" };
-    let back_label = if pane == HubPane::Overview { t!("Back to Controller")
-        } else { bi("Back to controller settings", "返回控制器设置") };
-    let mut rows = vec![hub_button(HUB_BACK, back_label, act(|bp, _, _| { back_hub(bp); }))];
-    match pane {
-        HubPane::Overview => {
-            let profiles = [HubProfile::SteamOs, HubProfile::Xbox];
-            let i = usize::from(profile == HubProfile::Xbox);
-            rows.push(choice("ctrl-hub-profile", bi("Settings view", "设置视图"),
-                bi("Browsing a view does not switch hardware.", "切换视图不会更改设备。"),
-                ["SteamOS", "Xbox"][i].into(), i == 0, i == 1,
-                menu_step(["SteamOS", "Xbox"], Some(i), move |bp, _, _, change| {
-                    if let Some(h) = &mut bp.settings.controller_hub {
-                        h.profile = change.item(&profiles, h.profile);
-                    }
-                })));
-            rows.push(hub_button(HUB_LAYOUT, hub_title(HubPane::Layout),
-                act(|bp, _, _| enter_hub_pane(bp, HubPane::Layout))));
-            rows.push(hub_button(HUB_QUICK, hub_title(HubPane::Quick),
-                act(|bp, _, _| enter_hub_pane(bp, HubPane::Quick))));
-            // Keep the same help target if zoom or contrast changes mid-guide.
-            rows.push(hub_button(gap3::HUB_GUIDE, panel_title(ControllerPanel::GUIDE),
-                act(|bp, _, _| { open_hub_guide(bp); })));
-        }
-        HubPane::Layout => {
-            // Preview only: a global Settings page has no app ID, so never write a per-game template.
-            let templates = ControllerTemplateId::ALL;
-            let i = templates.iter().position(|t| *t == preview).unwrap_or(0);
-            rows.push(choice("ctrl-hub-template", bi("Preview button layout", "预览按键布局"),
-                bi("Read-only. Apply a game-specific template on the game's controller page.",
-                   "仅预览。请在游戏的控制器页面应用该游戏的模板。"),
-                preview.name(locale).into(), i == 0, i + 1 == templates.len(),
-                menu_step(templates.map(|t| t.name(locale)), Some(i), move |bp, _, _, change| {
-                    if let Some(h) = &mut bp.settings.controller_hub {
-                        h.template = change.item(&templates, h.template);
-                    }
-                })));
-            let template = preview.template();
-            rows.push(Row::Info { label: bi("Layout description", "布局说明").into(),
-                value: template.description(locale).into() });
-            for binding in &template.bindings {
-                rows.push(Row::Info { label: binding.source.label(locale).into(),
-                    value: match &binding.click_action {
-                        Some(action) => format!("{:?} · {}", binding.mode, action),
-                        None => format!("{:?}", binding.mode),
-                    } });
-            }
-            rows.push(controller_toggle("ctrl-hub-face-layout", bi("Nintendo face-button layout (global)", "任天堂面板按键布局（全局）"),
-                cfg.calibration.nintendo_layout, |c| &mut c.calibration.nintendo_layout));
-        }
-        HubPane::Help => {
-            rows.push(Row::Info { label: bi("Current button layout", "当前按键布局").into(),
-                value: bi("Button layout previews the bindings. Open a game's controller page to apply a per-game layout.",
-                    "按键布局可预览绑定。要应用单个游戏的布局，请打开该游戏的控制器页面。").into() });
-            rows.push(Row::Info { label: hub_title(HubPane::Quick).into(),
-                value: bi("Quick settings change the global controller configuration, not an individual game's layout.",
-                    "快速设置更改全局控制器配置，不更改单个游戏的布局。").into() });
-        }
-        HubPane::Quick => {
-            rows.push(hub_family_toggle(profile, cfg));
-            rows.push(controller_toggle("ctrl-hub-rumble", bi("Vibration (global)", "振动（全局）"),
-                cfg.calibration.rumble_enabled, |c| &mut c.calibration.rumble_enabled));
-            rows.push(deadzone("ctrl-hub-deadzone", bi("Left stick deadzone (global)", "左摇杆死区（全局）"),
-                cfg.calibration.left_deadzone, |c| &mut c.left_deadzone));
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            {
-                // Separate from the view selector: this explicitly edits the real launch default.
-                use client::pads::emulation::EmulatedDevice;
-                let targets = EmulatedDevice::ARMADA_IP_TARGETS;
-                let current = game_input::effective_global_target();
-                let i = targets.iter().position(|target| *target == current).unwrap_or(0);
-                rows.push(choice("ctrl-hub-launch-target", bi("Default virtual controller", "默认虚拟控制器"),
-                    bi("Used by games without an override.", "供没有单独覆盖的游戏使用。"),
-                    current.label_localized(is_zh_cn()).into(), i == 0, i + 1 == targets.len(),
-                    menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(i), move |_, _, _, change| {
-                        game_input::set_global_target(change.item(&targets, game_input::effective_global_target()));
-                    })));
-            }
-        }
-    }
-    rows
-}
 
 #[cfg(test)]
 mod w183_controller_hub_tests {
@@ -8391,42 +3362,7 @@ mod w183_controller_hub_tests {
     }
 }
 
-fn controller_refresh_row() -> Row {
-    Row::Button {
-        key: "ctrl-refresh".into(),
-        icon: icons::REFRESH,
-        label: t!("Refresh controllers").into(),
-        danger: false,
-        checked: false,
-        act: act(|bp, _, _| {
-            client::refresh_controllers();
-            bp.settings.controller_cache = None;
-        }),
-    }
-}
 
-fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::DetectionSnapshot) -> Vec<Row> {
-    let mut rows = vec![
-        Row::Button {
-            key: CONTROLLER_CALIBRATION_BACK.into(),
-            icon: icons::CARET_LEFT,
-            label: t!("Controller").into(),
-            danger: false,
-            checked: false,
-            act: Act::BackControllerCalibration,
-        },
-        controller_refresh_row(),
-    ];
-    let tests = pad_test::device_rows(bp, snapshot, pad_test::TestOrigin::CalibrationReadOnly);
-    if tests.is_empty() {
-        rows.push(Row::Info {
-            label: t!("Test Device Inputs").into(),
-            value: t!("Input unavailable").into(),
-        });
-    }
-    rows.extend(tests);
-    rows
-}
 
 /// One active Settings layer handles Back, before the launcher pops the page.
 pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
@@ -8437,144 +3373,11 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
         || navigate_controller_panel(bp, false) || back_hub(bp) || gap18_inventory::back(bp) || consume_themes_back(bp)
 }
 
-fn internet_account_row(online: bool) -> Row {
-    Row::Info {
-        label: t!("Internet").into(),
-        value: if online { bi("Connected to Steam", "已连接至 Steam").into() } else { t!("Offline mode").into() },
-    }
-}
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn internet_wifi_notice(ssh_session_active: bool, message: Option<&str>) -> Option<Row> {
-    if ssh_session_active {
-        Some(Row::Info {
-            label: t!("SSH safety guard").into(),
-            value: t!("Wi-Fi changes blocked while SSH is active").into(),
-        })
-    } else {
-        message.map(|msg| Row::Info { label: t!("Wi-Fi status").into(), value: msg.into() })
-    }
-}
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn aurora_default_wifi_rows<'a>(
-    published: default_network_details::Wifi, broadcast_ssid: Option<&'a str>, signal: Option<u8>,
-    unsettled: bool, current: Option<default_network_details::Association<'a>>,
-    cached: Option<default_network_details::CachedRoutes<'a>>,
-) -> [Row; 2] {
-    use default_network_details::Wifi;
-    // A pending operation can make the earlier Connected observation stale;
-    // preserve definite disconnected/connecting/disabled states otherwise.
-    let link = if published == Wifi::Connected && unsettled { Wifi::Unknown } else { published };
-    let projection = default_network_details::project(link, broadcast_ssid, unsettled, current, cached);
-    let status: String = match projection.link {
-        Wifi::Connected => match (projection.ssid, signal.filter(|s| *s <= 100)) {
-            (Some(ssid), Some(signal)) => format!("{} · {ssid} ({signal}%)", t!("Connected")),
-            (Some(ssid), None) => format!("{} · {ssid}", t!("Connected")),
-            // A strength alone is not useful evidence of a specifically named network.
-            (None, _) => t!("Connected").into(),
-        },
-        Wifi::Disconnected => t!("Disconnected").into(),
-        Wifi::Connecting => t!("Connecting…").into(),
-        Wifi::Blocked => t!("Off").into(),
-        Wifi::Unavailable => t!("Adapter unavailable").into(),
-        Wifi::Unknown => t!("Unknown").into(),
-    };
-    [
-        Row::Info { label: t!("Wi-Fi").into(), value: status },
-        Row::Info { label: t!("Network details").into(), value: projection.detail_value() },
-    ]
-}
 
-fn cached_network_clock_status(bp: &BigPicture) -> Option<&'static str> {
-    use clock_recovery::ClockRecoveryStatus as Status;
-    let (_, probe) = bp.settings.clock_probe.as_ref()?;
-    Some(match probe.status {
-        Status::Synced => match probe.timedatectl.as_ref().and_then(|sample| sample.ntp_synchronized) {
-            Some(true) => bi("NTP synced", "NTP 已同步"),
-            Some(false) => bi("NTP unsynced", "NTP 未同步"),
-            None => bi("NTP unknown", "NTP 未知"),
-        },
-        Status::ColdBootEpochDetected { .. } => bi("Cold-boot epoch detected", "检测到冷启动时钟回退"),
-        Status::SkewDetectedViaHttpDate { .. } | Status::TlsErrorSuspectsClockSkew =>
-            bi("Clock skew detected", "检测到时钟偏差"),
-        Status::SyncInProgress => bi("Waiting for NTP sync", "等待 NTP 同步"),
-    })
-}
 
-fn draw_cached_network_details(
-    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
-    snapshot: &network_details::CachedNetwork<'_>,
-) {
-    let s = primitives::sanitize_scale(scale);
-    let clip = view.intersect(ui.clip_rect());
-    if !clip.is_positive() {
-        return;
-    }
-    let title = t!("Network details");
-    let left = clip.left() + pad;
-    let top = clip.top() + 8.0 * s;
-    ui.painter().text(pos2(left, top), Align2::LEFT_TOP, title, w::font_bold(38.0 * s),
-        steam_skin_settings::COLOR_TEXT_PRIMARY);
-    let body = Rect::from_min_max(
-        pos2(left, (top + 68.0 * s).min(clip.bottom())),
-        pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
-    ).intersect(clip);
-    if !body.is_positive() {
-        return;
-    }
-    bp.preferred = Some(network_details::back_id());
-    let pos = bp.scroller("network-details").pos;
-    let origin = body.top() - pos;
-    let body_result = network_details::draw(ui, &mut bp.focus, body,
-        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, snapshot);
-    if body_result.action == Some(network_details::DetailsAction::Back) {
-        if close_network_details(bp) {
-            ui.ctx().request_repaint();
-        }
-        return;
-    }
-    if !ui.is_enabled() {
-        return;
-    }
-    let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
-        .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
-    let scroller = bp.scroller("network-details");
-    if ui.rect_contains_pointer(body) {
-        scroller.target -= ui.input(|i| i.smooth_scroll_delta.y);
-    }
-    if let Some((start, end)) = reveal {
-        scroller.reveal(start, end, body.height(), 16.0 * s);
-    }
-    scroller.clamp(body_result.next_y - origin, body.height());
-    scroller.step(ui);
-}
 
-fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame) {
-    // Only the already-published health snapshot is read by this page. The
-    // worker address report provides no connection or lease receipt, so even
-    // a matching SSID is not a license to expose a previous address.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (observed, status) = (
-        bp.sys_status.health.wifi_details.ssid.clone(),
-        Some(bp.sys_status.wifi_detail()),
-    );
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let (observed, status): (Option<String>, Option<String>) = (None, None);
-    let clock = cached_network_clock_status(bp);
-    let link = if observed.is_some() { network_details::Link::Connected } else { network_details::Link::Unknown };
-    let snapshot = network_details::CachedNetwork {
-        link,
-        status_label: status.as_deref(),
-        observed_ssid: observed.as_deref(),
-        cache_active_ssid: None,
-        cache_unsettled: true,
-        address_receipt_current: false,
-        addresses: None,
-        clock_status: clock,
-    };
-    draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &snapshot);
-}
 
 fn skin_dropdown_root(bp: &BigPicture) -> bool {
     let root = bp.is_steam_skin()
@@ -9393,7 +4196,7 @@ pub(super) fn draw_settings_dropdown(
         draw_cancel_footer(bp);
         let reference = if bp.settings.listed_dropdown.opened.as_ref()
             .is_some_and(|(origin, _)| gap4_menu(origin.section, origin.row).is_some()) {
-            super::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, f.s)
+            gap7_view_unit(bp, ui.ctx(), f.view, f.s)
         } else { None };
         if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, screen, f.s, input, reference) {
             restore_listed_choice(bp, section, row);
@@ -9465,7 +4268,7 @@ fn apply_interface_skin_step(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
         ActiveSkin::AuroraDefault => t!("Aurora Default"),
         ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
     };
-    f.actions.push(Action::Toast(format!("{}: {}", bi("Interface Skin", "界面皮肤"), label)));
+    f.actions.push(Action::Toast(format!("{}: {}", t!("Interface Skin"), label)));
 }
 
 fn appearance_identity_and_theme_rows(active_skin: ActiveSkin, themes_list: &[(Option<String>, String)], active_theme_id: Option<&str>) -> Vec<Row> {
@@ -9479,7 +4282,7 @@ fn appearance_identity_and_theme_rows(active_skin: ActiveSkin, themes_list: &[(O
     };
     let mut out: Vec<Row> = vec![choice(
         "appearance-interface-skin",
-        bi("Interface Skin", "界面皮肤"),
+        t!("Interface Skin"),
         active_skin.description_for_lang(i18n::language()),
         skin_label.to_string(),
         skin_idx == 0,
@@ -9660,11 +4463,11 @@ fn paint_steam_controller_heading(
 
 fn controller_action_field<'a>(key: &str, label: &'a str, action: &'a Act) -> Option<(&'a str, &'static str)> {
     if let Act::TestController(request) = action {
-        return Some((request.display_name(), bi("Test input", "测试输入")));
+        return Some((request.display_name(), t!("Test input")));
     }
     match key {
-        "ctrl-refresh" => Some((label, bi("Refresh", "刷新"))),
-        CONTROLLER_CALIBRATION_ENTRY => Some((label, bi("Open", "打开"))),
+        "ctrl-refresh" => Some((label, t!("Refresh"))),
+        CONTROLLER_CALIBRATION_ENTRY => Some((label, t!("Open"))),
         _ => None,
     }
 }
@@ -9751,9 +4554,9 @@ fn gap2_system_card_height(measured: f32, control_scale: f32, time_zone: bool) -
 
 fn gap2_timezone_row(current: usize) -> Row {
     let i = current.min(GAP2_CLOCK_ZONES.len() - 1);
-    let labels = GAP2_CLOCK_ZONES.map(|(en, zh, _)| bi(en, zh));
-    choice("sys-launcher-clock-zone", bi("Launcher clock time zone", "启动器时钟时区"),
-        bi("This session only. Does not change system time.", "仅本次会话，不更改系统时间。"),
+    let labels = GAP2_CLOCK_ZONES.map(|(en, _, _)| i18n::tr(en));
+    choice("sys-launcher-clock-zone", t!("Launcher clock time zone"),
+        t!("This session only. Does not change system time."),
         labels[i].into(), i == 0, i + 1 == labels.len(), menu_step(labels, Some(i),
             |bp, _, _, change| {
                 bp.settings.gap2_clock_zone = change.index(GAP2_CLOCK_ZONES.len(), bp.settings.gap2_clock_zone);
@@ -9762,7 +4565,7 @@ fn gap2_timezone_row(current: usize) -> Row {
 
 fn gap2_hub_help_row() -> Row {
     Row::Button { key: GAP2_HUB_HELP.into(), icon: icons::QUESTION,
-        label: bi("About the current button layout", "关于当前按键布局").into(),
+        label: t!("About the current button layout").into(),
         danger: false, checked: false, act: act(|bp, _, _| enter_hub_pane(bp, HubPane::Help)) }
 }
 
@@ -9803,8 +4606,9 @@ fn settings_reference_accessible(bp: &mut BigPicture, ui: &Ui) -> bool {
 
 /// Shared by the reference-only settings, family shell and collection rail.
 fn settings_shell_reference(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32, eligible: bool) -> Option<gap1a::Reference> {
-    gap1a::Reference::detect(ui.ctx().content_rect(), view, scale, ui.ctx().pixels_per_point(), eligible,
-        || settings_reference_accessible(bp, ui))
+    if !eligible || !bp.is_steam_skin() || bp.in_game() { return None; }
+    let unit = launcher_settings_unit(ui.ctx().content_rect(), view, scale)?;
+    settings_reference_accessible(bp, ui).then_some(gap1a::Reference { unit })
 }
 
 pub(super) fn gap8_shell_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32, eligible: bool) -> Option<f32> {
@@ -10035,7 +4839,7 @@ fn paint_steam_settings_columns(p: &egui::Painter, layout: SteamSettingsLayout) 
 }
 
 fn paint_unavailable_settings_category(
-    p: &egui::Painter, rect: Rect, names: (&str, &str), s: f32, viewport_w: f32,
+    p: &egui::Painter, rect: Rect, title: &str, s: f32, viewport_w: f32,
 ) {
     if !rect.is_positive() || !rect.intersects(p.clip_rect()) {
         return;
@@ -10044,12 +4848,12 @@ fn paint_unavailable_settings_category(
     let width = (rect.right() - x - 12.0 * s).max(1.0);
     paint::line(
         p, pos2(x, rect.center().y - 7.0 * s), Align2::LEFT_CENTER,
-        if is_zh_cn() { names.1 } else { names.0 },
+        title,
         w::font_medium(16.0 * s), steam_skin_settings::COLOR_TEXT_SECONDARY, width,
     );
     paint::line(
         p, pos2(x, rect.center().y + 11.0 * s), Align2::LEFT_CENTER,
-        bi("Not available in Aurora", "Aurora 暂不支持"),
+        t!("Not available in Aurora"),
         w::font(11.0 * s), steam_skin_settings::COLOR_TEXT_SECONDARY, width,
     );
 }
@@ -10127,7 +4931,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     };
 
     let reference = settings_shell_reference(bp, ui, f.view, s,
-        steam_skin && steam_launcher && super::steam_ui::chrome::verified_odin_chrome_session());
+        steam_skin && steam_launcher);
     if let Some(reference) = reference && gap3::show(bp, ui, f, reference) {
         return f.view.height();
     }
@@ -10138,7 +4942,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let semantic_rows = gap1a::has_semantic_rows(reference.is_some(), steam_skin && steam_launcher, client::STANDALONE_ARM);
     let mut list = sections();
     if semantic_rows {
-        list.push((icons::MONITOR, bi("Remote Play", "远程畅玩")));
+        list.push((icons::MONITOR, t!("Remote Play")));
     } else if bp.settings.section == REMOTE_READOUT {
         // The notice was visible, then the launcher/skin scope changed: don't
         // leave a hidden remote slot or a stale detail ID owning input.
@@ -10277,7 +5081,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         let Some(i) = slot.entry.section() else {
             if slot.entry == steam_theme_nav::RailEntry::Divider {
                 steam_skin_settings::paint_settings_rail_divider(&np, r, nav_scale);
-            } else if let Some(names) = slot.entry.unavailable_names() {
+            } else if let Some(names) = slot.entry.unavailable_label() {
                 paint_unavailable_settings_category(&np, r, names, nav_scale, f.view.width());
             }
             continue; // paint-only; no navigation ID, hit target or action
@@ -10355,8 +5159,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let (x, width) = gap_style.zip(steam_layout).map_or((x, width),
         |(style, layout)| style.columns(f.view, layout.pane));
     let gap2_system = steam_skin && steam_launcher && bp.settings.section == SYSTEM
-        && super::steam_ui::gap2_settings_display(f.view, s)
-        && !bp.settings.ensure_accessibility_loaded().high_contrast;
+        && reference.is_some();
     let scroll_shell_heading = gap2_system || download_unit.is_some();
     let header_scrolls = scroll_shell_heading || (gap_style.is_some() && gap1a::heading_scrolls(bp.settings.section));
     // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
@@ -10367,7 +5170,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             CONTROLLER if bp.settings.controller_hub.is_some() => hub_title(bp.settings.controller_hub.as_ref().unwrap().pane),
             CONTROLLER if controller_calibration_active(bp) => panel_title(current_controller_panel(bp).unwrap()),
             CONTROLLER if bp.settings.gap18_advanced_parent.is_some() => gap18_inventory::title(),
-            OVERLAY => bi("In Game", "游戏中"),
+            OVERLAY => t!("In Game"),
             SECURITY if gap19_security => t!("Security|gap19-title"),
             APPEARANCE => t!("Customization"),
             i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
@@ -10391,15 +5194,21 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     } else {
         body_top
     };
-    let area = Rect::from_min_max(
-        pos2(x - 12.0 * s, if header_scrolls { f.view.top() } else { rows_top - 8.0 * s }),
-        pos2(x + width + 12.0 * s, f.view.bottom() - 6.0 * s),
-    );
+    let display_pane = steam_skin && steam_launcher && bp.settings.section == DISPLAY;
+    let area = if display_pane {
+        // Registration, clipped paint, and reveal all share this fixed-header pane,
+        // including after expanding colors or switching automatic/manual resolution.
+        steam_skin_settings::display_rows_viewport(f.view, x, width, rows_top, s)
+    } else {
+        Rect::from_min_max(
+            pos2(x - 12.0 * s, if header_scrolls { f.view.top() } else { rows_top - 8.0 * s }),
+            pos2(x + width + 12.0 * s, f.view.bottom() - 6.0 * s),
+        )
+    };
     let gap2 = steam_skin && steam_launcher && matches!(bp.settings.section, SYSTEM | CONTROLLER)
-        && super::steam_ui::gap2_settings_display(f.view, s)
-        && !bp.settings.ensure_accessibility_loaded().high_contrast;
+        && reference.is_some();
     let mut list_rows = rows(bp, f, ui.ctx(), steam_skin, gap2_system);
-    if reference.is_some() && bp.settings.section == DISPLAY {
+    if display_pane {
         gap4_display_order(&mut list_rows);
     }
     let security_more_id = Id::unique("bp-w201-security-local-options");
@@ -10414,17 +5223,17 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             let more_id = Id::unique("bp-gap7-library-more");
             let expanded = ui.ctx().data(|d| d.get_temp::<bool>(more_id).unwrap_or(false));
             let more = action_row("gap7-library-more", if expanded { icons::CARET_DOWN } else { icons::CARET_RIGHT },
-                bi("Other library settings", "其他库设置"), act(move |_, _, ctx| {
+                t!("Other library settings"), act(move |_, _, ctx| {
                     ctx.data_mut(|d| d.insert_temp(more_id, !expanded));
                 }));
             let mut primary = vec![
-                toggle("gap7-deck-badges", bi("Steam Deck compatibility information", "Steam Deck 兼容性信息"), "",
+                toggle("gap7-deck-badges", t!("Steam Deck compatibility information"), "",
                     f.app.prefs.bp_library_deck_badges, act(|bp, f, _| {
                         f.app.prefs.bp_library_deck_badges = !f.app.prefs.bp_library_deck_badges;
                         bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
                     })),
-                toggle("gap7-family-copies", bi("Steam Families copy counts", "Steam 家庭库副本数量"),
-                    bi("Show verified copies for the focused game.", "为焦点游戏显示已核实的副本数。"), f.app.prefs.bp_library_copy_counts,
+                toggle("gap7-family-copies", t!("Steam Families copy counts"),
+                    t!("Show verified copies for the focused game."), f.app.prefs.bp_library_copy_counts,
                     act(|_, f, _| f.app.prefs.bp_library_copy_counts = !f.app.prefs.bp_library_copy_counts)),
                 product, more,
             ];
@@ -10576,9 +5385,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         if gap7_screen && let Some(style) = gap_style {
             let group = match &row {
                 Row::Toggle { key, .. } if section == SETTINGS_HOME && key == "gap7-news-updates" =>
-                    Some(bi("What's New", "新情报速递")),
+                    Some(t!("What's New")),
                 Row::Button { key, .. } if section == LIBRARY && key == "library-activate" =>
-                    Some(bi("Add a game", "添加游戏")),
+                    Some(t!("Add a game")),
                 _ => None,
             };
             if let Some(title) = group {
@@ -10604,8 +5413,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         {
             use super::gap8::DownloadHeading;
             let (title, font) = match group {
-                DownloadHeading::Updates => (bi("Game updates", "游戏更新"), w::font(30.0 * u)),
-                DownloadHeading::Shaders => (bi("Shader pre-caching", "着色器预缓存"), w::font_bold(31.0 * u)),
+                DownloadHeading::Updates => (t!("Game updates"), w::font(30.0 * u)),
+                DownloadHeading::Shaders => (t!("Shader pre-caching"), w::font_bold(31.0 * u)),
             };
             let (height, center) = group.band(u);
             paint::line(&q, pos2(x, y + center), Align2::LEFT_CENTER, title, font,
@@ -11063,9 +5872,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     // The original skin row remains the only item registered at
                     // this position. The shared cursor includes the intro when scrolling.
                     y = paint_steam_customization_intro(&q, pos2(x, y), width, control_scale,
-                        bi("Interface Appearance", "界面外观"),
-                        bi("Change Aurora's interface skin or choose a local theme.",
-                            "在这里切换界面皮肤，或选择 Aurora 的本机主题。"));
+                        t!("Interface Appearance"),
+                        t!("Change Aurora's interface skin or choose a local theme."));
                 }
                 let skin_row = steam_skin && key == skin_dropdown::ROW_KEY && skin_dropdown_root(bp);
                 let position_row = steam_skin && key == osk_position_dropdown::ROW_KEY && osk_position_dropdown_root(bp);
@@ -11082,7 +5890,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     steam_launcher && section == DISPLAY, listed_row, &key,
                 );
                 let label = if launcher_theme_row {
-                    bi("Current Keyboard Theme", "当前键盘主题").to_owned()
+                    t!("Current Keyboard Theme").to_owned()
                 } else {
                     label
                 };
@@ -11208,7 +6016,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                             y = rr.bottom() + row_gap;
                         }
                         if let Some(note) = radio_note.as_deref() {
-                            let info = style.readout(&q, pos2(x, y), width, bi("Local recordings", "本地录制"),
+                            let info = style.readout(&q, pos2(x, y), width, t!("Local recordings"),
                                 note, false, true, false);
                             y = info.bottom() + row_gap;
                         }
@@ -11302,7 +6110,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     let (pad, cw, ch) = gap7::action(width, h, u);
                     let button = Rect::from_center_size(pos2(r.right()-pad-cw/2.0, r.center().y), vec2(cw,ch));
                     let hidden = key == "manage-hidden-games";
-                    let cta = if hidden { t!("Manage") } else { bi("Add a game", "添加游戏") };
+                    let cta = if hidden { t!("Manage") } else { t!("Add a game") };
                     let title = if hidden {
                         let owner = f.app.state.steam_id;
                         let n = super::screens::with_library(f.app, f.actions, |lib, cx|
@@ -11353,13 +6161,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     } else {
                         steam_controller_advanced_heading_rect(pos2(x, y), width, control_scale, visible_controller_cards)
                     };
-                    paint_steam_controller_heading(&q, heading, bi("Advanced Settings", "高级设置"),
+                    paint_steam_controller_heading(&q, heading, t!("Advanced Settings"),
                         None, control_scale);
                     y = heading.bottom();
                 }
                 let affordance: Option<(&str, &str)> = if controller_inventory && reference.is_some() && key == HUB_ENTRY {
                     // The real global route previews templates; do not promise a desktop editor.
-                    Some((bi("Button layout", "按键布局"), bi("View", "查看")))
+                    Some((t!("Button layout"), t!("View")))
                 } else if controller_inventory {
                     gap18_inventory::action(&key, &label).or_else(|| controller_action_field(&key, &label, &act))
                 } else if steam_skin && section == DISPLAY {
@@ -11430,7 +6238,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         return f.view.height();
     }
     let height = y - row_top + if steam_skin { 60.0 * s } else { 0.0 };
-    let view = area.height() - 8.0 * s;
+    let view = if display_pane { area.height() } else { area.height() - 8.0 * s };
     let wheel = if ui.rect_contains_pointer(area) {
         ui.input(|i| i.smooth_scroll_delta.y)
     } else {
@@ -11552,7 +6360,7 @@ mod tests {
         let automatic = DisplayResolutionPrefs::default();
         let rows = display_resolution_rows(automatic);
         assert!(matches!(&rows[0], Row::Toggle { key, on: true, .. } if key == "disp-auto-resolution"));
-        assert!(matches!(&rows[1], Row::Info { value, .. } if value == bi("Automatic", "自动")));
+        assert!(matches!(&rows[1], Row::Info { value, .. } if value == t!("Automatic")));
         assert!(matches!(&rows[2], Row::Choice { key, step, .. }
             if key == "disp-max-game-resolution" && step.menu.as_ref().unwrap().selected == Some(0)));
         let manual = DisplayResolutionPrefs { automatic: false, manual: ResolutionPreset::FullHd, ..automatic };
@@ -11599,14 +6407,14 @@ mod tests {
             |ui| {
                 paint_steam_settings_columns(ui.painter(), layout);
                 let row = Rect::from_min_size(layout.list.min, vec2(layout.rail.width(), 52.0));
-                paint_unavailable_settings_category(ui.painter(), row, ("Cloud", "云"), 1.0, view.width());
+                paint_unavailable_settings_category(ui.painter(), row, t!("Cloud"), 1.0, view.width());
             },
         );
         out.textures_delta.clear();
         assert!(!out.shapes.iter().any(|shape| matches!(
             &shape.shape, egui::Shape::Text(text) if text.galley.job.text.as_str() == t!("Settings")
         )), "Steam rail has no separate Settings caption");
-        let marker = bi("Not available in Aurora", "Aurora 暂不支持");
+        let marker = t!("Not available in Aurora");
         assert!(out.shapes.iter().any(|shape| matches!(
             &shape.shape, egui::Shape::Text(text) if text.galley.job.text == marker && layout.list.contains(text.pos)
         )));
@@ -11785,7 +6593,7 @@ mod tests {
             "Brightness", "disp-refresh-rate", DISPLAY_COLOR_DISCLOSURE, "disp-night-mode", "disp-dock-scaling", "HDR",
         ]);
         assert!(matches!(&view[2], Row::Button {label, act:Act::Effect(_), danger:false, ..}
-            if label == bi("Adjust Display Colors", "调整显示器颜色")));
+            if label == t!("Adjust Display Colors")));
         assert!(!view.iter().any(display_color_group_member));
     }
 
@@ -11797,7 +6605,7 @@ mod tests {
             "disp-color-temp", "preview", "disp-color-reset", "disp-night-mode", "disp-dock-scaling", "HDR",
         ]);
         assert!(matches!(&view[2], Row::Button {label,..}
-            if label == bi("Hide Display Color Controls", "收起显示颜色设置")));
+            if label == t!("Hide Display Color Controls")));
         assert!(matches!(&view[6], Row::ColorPreview { hdr_bypass:true,.. }));
         let empty = steam_display_with_color_disclosure(vec![Row::Info {
             label:"Unavailable".into(), value:"".into()
@@ -13288,7 +8096,7 @@ mod tests {
                     OskThemePreset::ALL.map(|item| item.display_name(lang)).to_vec(), 0, 1, egui::Key::ArrowDown,
                 ),
                 Case::Skin => (
-                    skin_dropdown::root_focus_id(), bi("Interface Skin", "界面皮肤"),
+                    skin_dropdown::root_focus_id(), t!("Interface Skin"),
                     vec![t!("Aurora Default"), t!("Steam Game Mode")], 1, 0, egui::Key::ArrowUp,
                 ),
             };
@@ -13467,7 +8275,7 @@ mod tests {
         virtual_skin_open(&ctx, &mut bp);
         virtual_skin_frame(&ctx, &mut bp, vec![], vec![], &mut writes);
         let i = ActiveSkin::ALL.iter().position(|&skin| skin == ActiveSkin::AuroraDefault).unwrap();
-        let id = Id::unique(("sp-dropdown-opt", bi("Interface Skin", "界面皮肤"), i));
+        let id = Id::unique(("sp-dropdown-opt", t!("Interface Skin"), i));
         let pos = ctx.read_response(id).expect("real option response").rect.center();
         let pointer = |pressed| vec![
             egui::Event::PointerMoved(pos),
@@ -14334,7 +9142,7 @@ mod tests {
                 && p.fill == steam_skin_settings::COLOR_TEXT_SECONDARY && p.points[2].y < 274.0
                 && p.points[2].x < 534.0 && s.clip_rect.contains(p.points[2]))).count();
         let legend_top = |output: &egui::FullOutput| output.shapes.iter().find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.job.text == bi("Smaller text", "更小的字体") => Some(t.pos.y),
+            egui::Shape::Text(t) if t.galley.job.text == t!("Smaller text") => Some(t.pos.y),
             _ => None,
         }).unwrap();
         let observed = (triangle_count(&new), triangle_count(&legacy),
@@ -14442,7 +9250,7 @@ mod tests {
         assert_ne!(STORE_SETTINGS, FAMILY_READOUT);
         assert_eq!(section_to_steam_category(STORE_SETTINGS), SteamSettingsCategory::Store);
         assert!(is_new_local_steam_category(STORE_SETTINGS));
-        assert_eq!(sections()[STORE_SETTINGS].1, bi("Store", "商店"));
+        assert_eq!(sections()[STORE_SETTINGS].1, t!("Store"));
     }
 
     #[test]
@@ -14458,12 +9266,12 @@ mod tests {
         assert_eq!(s[APPEARANCE].1, t!("Appearance"));
         assert_eq!(s[ACCOUNT].1, t!("Account"));
         assert_eq!(s[SYSTEM].1, t!("System"));
-        assert_eq!(s[FRIENDS_CHAT].1, bi("Friends & Chat", "好友与聊天"));
-        assert_eq!(s[SETTINGS_HOME].1, bi("Home", "主页"));
-        assert_eq!(s[INTERFACE].1, bi("Interface", "界面"));
-        assert_eq!(s[CLOUD_READOUT].1, bi("Cloud", "云"));
-        assert_eq!(s[FAMILY_READOUT].1, bi("Family", "家庭"));
-        assert_eq!(s[STORE_SETTINGS].1, bi("Store", "商店"));
+        assert_eq!(s[FRIENDS_CHAT].1, t!("Friends & Chat"));
+        assert_eq!(s[SETTINGS_HOME].1, t!("Home"));
+        assert_eq!(s[INTERFACE].1, t!("Interface"));
+        assert_eq!(s[CLOUD_READOUT].1, t!("Cloud"));
+        assert_eq!(s[FAMILY_READOUT].1, t!("Family"));
+        assert_eq!(s[STORE_SETTINGS].1, t!("Store"));
         assert_eq!(s.len(), STORE_SETTINGS + 1);
     }
 
@@ -15109,7 +9917,7 @@ mod tests {
         assert_eq!(def.ac_dim_mins, 0);
         assert_eq!(def.battery_dim_mins, 5);
         assert!(def.inhibit_during_activity);
-        assert_eq!(def.inhibit_what, "idle:sleep");
+        assert_eq!(def.inhibit_what, display_ergonomics::KeepAliveWhat::IdleAndSleep);
 
         let raw = r#"{
             "version": 99,
@@ -15124,20 +9932,20 @@ mod tests {
         let parsed: PowerSleepPolicy = serde_json::from_str::<PowerSleepPolicy>(raw)
             .expect("parse power_sleep_policy.json")
             .sanitized();
-        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.version, 99);
         assert_eq!(parsed.ac_sleep_mins, POWER_SLEEP_MAX_MINS);
         assert_eq!(parsed.battery_sleep_mins, 30);
         assert_eq!(parsed.ac_dim_mins, POWER_SLEEP_MAX_MINS);
         assert_eq!(parsed.battery_dim_mins, 10);
         assert!(!parsed.inhibit_during_activity);
-        assert_eq!(parsed.inhibit_what, "idle:sleep");
+        assert_eq!(parsed.inhibit_what, display_ergonomics::KeepAliveWhat::IdleAndSleep);
 
         let idle_only = PowerSleepPolicy {
-            inhibit_what: "idle".into(),
+            inhibit_what: display_ergonomics::KeepAliveWhat::Idle,
             ..Default::default()
         }
         .sanitized();
-        assert_eq!(idle_only.inhibit_what, "idle");
+        assert_eq!(idle_only.inhibit_what, display_ergonomics::KeepAliveWhat::Idle);
 
         // Atomic write + read round-trip to temp path.
         let dir = std::env::temp_dir().join(format!(
@@ -15152,7 +9960,7 @@ mod tests {
             ac_dim_mins: 15,
             battery_dim_mins: 5,
             inhibit_during_activity: true,
-            inhibit_what: "idle:sleep".into(),
+            inhibit_what: display_ergonomics::KeepAliveWhat::IdleAndSleep,
         };
         custom.save_to_path(&path).expect("save power_sleep_policy.json");
         let loaded = PowerSleepPolicy::load_from_path(&path);
@@ -15272,5 +10080,22 @@ mod tests {
         assert_eq!(two_line_h, 20.0 + 6.0 + 42.0 + 24.0);
         let three_line_h = steam_wrapped_info_row_height(20.0, 63.0, 1.0);
         assert!(three_line_h > two_line_h);
+    }
+}
+
+#[cfg(test)]
+mod responsive_display_metric_tests {
+    use super::*;
+    #[test]
+    fn launcher_metric_is_positive_on_handheld_dock_and_ultrawide_without_a_device_or_dpi_flag() {
+        for (w, h, s) in [(1280.0, 800.0, 1.25), (1920.0, 1080.0, 1.8),
+            (2560.0, 1440.0, 1.5), (3440.0, 1440.0, 2.0), (800.0, 600.0, 1.0)] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h));
+            let body = Rect::from_min_max(pos2(0.0, 40.0), pos2(w, h - 40.0));
+            let unit = launcher_settings_unit(screen, body, s).unwrap();
+            assert!(unit > 0.0 && unit <= s);
+            assert!(unit * 1920.0 <= w + 0.001);
+            assert_eq!(launcher_settings_unit(screen, body, f32::NAN), None);
+        }
     }
 }

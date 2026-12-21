@@ -8,7 +8,6 @@ use model::{AppId, art};
 use ui::{icons, widgets as w};
 
 use super::{
-    gap5_geometry,
     library::{LibraryAction, LibraryModel},
     primitives,
 };
@@ -20,7 +19,13 @@ pub(in crate::bigpicture) use rules::demo_parent;
 pub(super) use rules::{activity_context, collection_body_top};
 
 pub(super) fn reference(screen: Rect, ppp: f32, scale: f32, allowed: bool) -> Option<f32> {
-    gap5_geometry::reference_unit(screen.width(), screen.height(), ppp, scale, allowed, false)
+    if !allowed || !primitives::rect_is_finite(screen)
+        || !scale.is_finite() || scale <= 0.0 || !ppp.is_finite() || ppp <= 0.0 {
+        return None;
+    }
+    // Width supplies a responsive design unit; the UI scale keeps text and
+    // controls legible in narrow windows without looking at framebuffer pixels.
+    Some((screen.width() / 1920.0).clamp(0.5 * scale, scale))
 }
 
 /// Keep the body in page space. Only the focusable strip is pinned; no duplicate tab IDs.
@@ -41,9 +46,28 @@ pub(super) fn strip(flow: Rect, view: Rect, clip: Rect, unit: Option<f32>) -> (R
     )
 }
 
-fn collection_rect(origin: Pos2, index: usize, u: f32) -> Rect {
-    let (x, y, side) = rules::collection_cell(index, u);
-    Rect::from_min_size(origin + vec2(x, y), vec2(side, side))
+#[derive(Clone, Copy)]
+struct CollectionLayout {
+    origin: Pos2,
+    columns: usize,
+    side: f32,
+    gap: f32,
+}
+
+impl CollectionLayout {
+    fn new(view: Rect, top: f32, scale: f32) -> Self {
+        let inset = (24.0 * scale).min(view.width() * 0.04);
+        let width = (view.width() - 2.0 * inset).max(1.0);
+        let gap = (20.0 * scale).min(width * 0.06);
+        let columns = ((width + gap) / (210.0 * scale + gap)).floor().clamp(1.0, 8.0) as usize;
+        let side = ((width - gap * (columns - 1) as f32) / columns as f32).max(1.0);
+        Self { origin: pos2(view.left() + inset, top), columns, gap, side }
+    }
+    fn cell(self, index: usize) -> Rect {
+        let step = self.side + self.gap;
+        let offset = vec2((index % self.columns) as f32, (index / self.columns) as f32) * step;
+        Rect::from_min_size(self.origin + offset, vec2(self.side, self.side))
+    }
 }
 
 fn tex(ui: &Ui, url: &str, size: egui::Vec2) -> Option<egui::TextureId> {
@@ -134,13 +158,15 @@ pub(super) fn collections(
     u: f32,
     s: f32,
 ) -> (f32, Option<LibraryAction>) {
-    let origin = pos2(view.left() + 54.0 * u, top);
+    let layout = CollectionLayout::new(view, top, s);
+    let origin = layout.origin;
     let mut action = None;
     if let Some(card) = model.collections.first() {
         bp.preferred = Some(super::library::collection_card_id(&card.key));
     }
     for (idx, card) in model.collections.iter().enumerate() {
-        let rect = collection_rect(origin, idx, u);
+        let rect = layout.cell(idx);
+        let u = layout.side / 351.0;
         let id = super::library::collection_card_id(&card.key);
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
         if let Some(resp) = &hit.response {
@@ -181,6 +207,10 @@ pub(super) fn collections(
             w::font(28.0 * u),
             Color32::from_gray(217),
         );
+        if card.read_only_steam {
+            p.text(pos2(rect.center().x, rect.top() + rect.height() * 0.91), Align2::CENTER_CENTER,
+                t!("Read-only"), w::font(21.0 * u), Color32::WHITE);
+        }
         if hit.focused {
             bp.focus.hide_ring();
             p.rect_stroke(
@@ -191,11 +221,11 @@ pub(super) fn collections(
             );
         }
     }
-    let rows = model.collections.len().div_ceil(4);
+    let rows = model.collections.len().div_ceil(layout.columns);
     let mut bottom = if rows == 0 {
         top
     } else {
-        collection_rect(origin, (rows - 1) * 4, u).bottom()
+        layout.cell((rows - 1) * layout.columns).bottom()
     };
     // Keep the live local-management action in the focus order, after the real collection grid.
     if model.can_manage_local_collections {
@@ -412,12 +442,15 @@ mod tests {
         }
     }
     #[test]
-    fn w195_gap14_live_collection_geometry_wraps_in_four_not_five() {
-        let o = pos2(54., 217.);
-        let first = collection_rect(o, 0, 1.);
-        assert_eq!(first.size(), vec2(351., 351.));
-        assert_eq!(collection_rect(o, 3, 1.).min, pos2(1234., 217.));
-        assert_eq!(collection_rect(o, 4, 1.).min, pos2(54., 610.));
+    fn collection_geometry_wraps_at_the_available_width() {
+        for width in [360.0, 800.0, 1280.0, 1920.0] {
+            let view = Rect::from_min_size(pos2(9., 10.), vec2(width, 700.));
+            let grid = CollectionLayout::new(view, 70., 1.6);
+            assert!(view.contains_rect(grid.cell(0)));
+            assert!(grid.cell(grid.columns - 1).right() <= view.right());
+            assert_eq!(grid.cell(grid.columns).left(), grid.cell(0).left());
+            assert!(grid.cell(grid.columns).top() > grid.cell(0).bottom());
+        }
     }
     #[test]
     fn w195_gap14_only_true_demos_offer_their_distinct_full_game() {
@@ -438,7 +471,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
         assert_eq!(reference(screen, 1., 1.8, true), Some(1.));
         assert!(reference(screen, 1., 1.8, false).is_none());
-        assert!(reference(screen, 1., 3., true).is_none());
+        assert_eq!(reference(screen, 1., 3., true), Some(1.5));
         assert!(
             reference(
                 Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)),
@@ -446,7 +479,7 @@ mod tests {
                 1.8,
                 true
             )
-            .is_none()
+            .is_some()
         );
     }
 }

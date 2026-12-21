@@ -385,7 +385,7 @@ impl Scope {
 
     fn valid_identity(&self) -> bool {
         self.owner != 0
-            && matches!(self.api_version, 0 | 1 | 2)
+            && matches!(self.api_version, 0..=3)
             && valid_hex64(&self.code)
             && displayable(&self.name)
             && !is_npu_plugin(&self.name)
@@ -431,7 +431,7 @@ fn scope_in(config_root: PathBuf, owner: u64, p: &Plugin, code: &str, check_prev
     if owner == 0 || !valid_hex64(code) || !displayable(&p.name) || is_npu_plugin(&p.name) {
         return None;
     }
-    let Some(api_version @ (0 | 1 | 2)) = p.api_version else {
+    let Some(api_version @ 0..=3) = p.api_version else {
         return None;
     };
     if matches!(p.status, Status::Disabled | Status::Missing) {
@@ -1168,7 +1168,7 @@ fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
             || !valid_hex64(&r.code)
             || !valid_method(&r.method)
             || !displayable(&r.version)
-            || !matches!(r.api_version, 0 | 1 | 2)
+            || !matches!(r.api_version, 0..=3)
         {
             return Err(());
         }
@@ -1420,16 +1420,16 @@ mod tests {
         mismatch.loaded_version = Some("1.0".into());
         assert!(scope_in(root.clone(), 7, &mismatch, &code_a(), false).is_none());
 
-        let mut api3 = plugin("Good", Some("1.0"), false);
-        api3.api_version = Some(3);
-        assert!(scope_in(root.clone(), 7, &api3, &code_a(), false).is_none());
+        let mut future_api = plugin("Good", Some("1.0"), false);
+        future_api.api_version = Some(4);
+        assert!(scope_in(root.clone(), 7, &future_api, &code_a(), false).is_none());
 
-        // API v0 and v2 plugins persist and revoke grants cleanly while isolating by api_version.
-        for api_ver in [0u32, 2u32] {
+        // Supported API versions persist and revoke grants cleanly while isolating by api_version.
+        for api_ver in [0u32, 1, 2, 3] {
             let mut p_ver = plugin("UniversalApi", Some("1.0"), false);
             p_ver.api_version = Some(api_ver);
             let sc = scope_in(root.clone(), 7, &p_ver, &code_a(), false)
-                .expect("api_version 0 and 2 must be supported");
+                .expect("supported API version");
             let basis = sc.epoch().unwrap();
             assert_eq!(sc.remember("apply_mode", &[json!(api_ver)], basis, || true), Ok(Saved::Added));
             assert!(sc.allowed("apply_mode", &[json!(api_ver)]));
@@ -1445,6 +1445,11 @@ mod tests {
         let basis = s1.epoch().unwrap();
         assert_eq!(s1.remember("set_tdp", &[json!(15)], basis, || true), Ok(Saved::Added));
 
+        // Updating only the host API version never upgrades an earlier permission.
+        let mut v3_api = v1_user.clone();
+        v3_api.api_version = Some(3);
+        let s3 = scope_at(&root, 7, &v3_api, &code_a());
+        assert!(!s3.allowed("set_tdp", &[json!(15)]));
         // Same method/args, but a different root flag, version, code, owner or
         // plugin identity must not reuse the saved permission.
         let v1_root = scope_at(&root, 7, &plugin("Tuner", Some("1.0"), true), &code_a());

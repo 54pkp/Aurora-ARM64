@@ -169,6 +169,17 @@ fn virtual_store() -> &'static Mutex<GameVirtualControllerStore> {
 }
 
 /// Strictly read-only default target read once from `/etc/armada/controller.conf`.
+// Serialize disk writes with in-process mutations. A failed write must not
+// let the UI advertise a preference that the next launch cannot consume.
+fn commit_virtual_change<R>(change: impl FnOnce(&mut GameVirtualControllerStore) -> R) -> std::io::Result<R> {
+    let mut live = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = live.clone();
+    let result = change(&mut next);
+    save_virtual_store_to_path(&virtual_targets_path(), &next)?;
+    *live = next;
+    Ok(result)
+}
+
 fn armada_default_target() -> EmulatedDevice {
     static DEFAULT_TARGET: OnceLock<EmulatedDevice> = OnceLock::new();
     *DEFAULT_TARGET.get_or_init(|| {
@@ -206,11 +217,15 @@ fn format_target_row_value(
     override_target: Option<EmulatedDevice>,
     global_target: EmulatedDevice,
 ) -> String {
+    let label = |target: EmulatedDevice| {
+        crate::bigpicture::odin::controller_target::ArmadaControllerTarget::from_armada_id(target.inputplumber_target_id())
+            .map_or_else(|| target.label_localized(is_zh()), |profile| profile.display_name(i18n::language()))
+    };
     match override_target {
-        Some(target) => target.label_localized(is_zh()).to_owned(),
+        Some(target) => label(target).to_owned(),
         None => t!(
             "Follow global ({target})",
-            target = global_target.label_localized(is_zh())
+            target = label(global_target)
         ),
     }
 }
@@ -224,14 +239,9 @@ pub(in crate::bigpicture) fn effective_global_target() -> EmulatedDevice {
 }
 
 pub(in crate::bigpicture) fn set_global_target(target: EmulatedDevice) {
-    let mut guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
-    guard.global_target = Some(target);
-    let snapshot = guard.clone();
-    drop(guard);
-    let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
+    let _ = commit_virtual_change(|store| store.global_target = Some(target));
 }
 
-#[allow(dead_code)]
 pub(in crate::bigpicture) fn per_game_virtual_target_override(
     app_id: model::AppId,
 ) -> Option<EmulatedDevice> {
@@ -249,7 +259,6 @@ pub(in crate::bigpicture) fn virtual_target(app_id: model::AppId) -> EmulatedDev
         .resolved_target(app_id, system_default)
 }
 
-#[allow(dead_code)]
 pub(in crate::bigpicture) fn virtual_target_row_value(app_id: model::AppId) -> String {
     let system_default = armada_default_target();
     let guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
@@ -259,7 +268,6 @@ pub(in crate::bigpicture) fn virtual_target_row_value(app_id: model::AppId) -> S
     format_target_row_value(override_target, global_target)
 }
 
-#[allow(dead_code)]
 pub(in crate::bigpicture) fn cycle_virtual_target_with_global(
     app_id: model::AppId,
     delta: isize,
@@ -267,12 +275,8 @@ pub(in crate::bigpicture) fn cycle_virtual_target_with_global(
     if app_id == 0 {
         return None;
     }
-    let mut guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
-    let next = guard.cycle_target_override(app_id, delta);
-    let snapshot = guard.clone();
-    drop(guard);
-    let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
-    next
+    commit_virtual_change(|store| store.cycle_target_override(app_id, delta))
+        .unwrap_or_else(|_| per_game_virtual_target_override(app_id))
 }
 
 pub(in crate::bigpicture) fn virtual_face_layout(app_id: model::AppId) -> FaceButtonLayout {
@@ -286,14 +290,7 @@ pub(in crate::bigpicture) fn set_virtual_face_layout(
     app_id: model::AppId,
     layout: FaceButtonLayout,
 ) -> bool {
-    let mut guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
-    if !guard.set_face_layout(app_id, layout) {
-        return false;
-    }
-    let snapshot = guard.clone();
-    drop(guard);
-    let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
-    true
+    app_id != 0 && commit_virtual_change(|store| store.set_face_layout(app_id, layout)).unwrap_or(false)
 }
 
 pub(in crate::bigpicture) fn global_face_layout() -> FaceButtonLayout {
@@ -304,11 +301,7 @@ pub(in crate::bigpicture) fn global_face_layout() -> FaceButtonLayout {
 }
 
 pub(in crate::bigpicture) fn set_global_face_layout(layout: FaceButtonLayout) {
-    let mut guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
-    guard.global_face_layout = layout;
-    let snapshot = guard.clone();
-    drop(guard);
-    let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
+    let _ = commit_virtual_change(|store| store.global_face_layout = layout);
 }
 
 pub(in crate::bigpicture) fn face_layout_label(layout: FaceButtonLayout) -> &'static str {
@@ -318,13 +311,25 @@ pub(in crate::bigpicture) fn face_layout_label(layout: FaceButtonLayout) -> &'st
     }
 }
 
-pub(in crate::bigpicture) fn virtual_target_summary(app_id: model::AppId) -> String {
-    let target = virtual_target(app_id);
-    let motion = if target.is_motion_capable() {
-        t!("Native gyro supported")
-    } else {
-        t!("No native gyro on this target")
+/// A preference describes an emulated interface, not an observed physical sensor.
+pub(in crate::bigpicture) fn target_capability_hint(target: EmulatedDevice) -> &'static str {
+    use crate::bigpicture::odin::controller_target::ArmadaControllerTarget;
+    let Some(profile) = ArmadaControllerTarget::from_armada_id(target.inputplumber_target_id()) else {
+        return t!("Unknown");
     };
+    if !profile.is_motion_capable() {
+        return profile.gyro_warning(i18n::language()).unwrap_or(t!("No native gyro on this target"));
+    }
+    if profile == ArmadaControllerTarget::DeckUhid {
+        t!("Deck motion uses hidraw. A pure deck-uhid target may not appear as a standard SDL3 gamepad; xb360 provides buttons and sticks, not gyro.")
+    } else {
+        t!("Native gyro supported")
+    }
+}
+
+pub(in crate::bigpicture) fn virtual_target_summary(app_id: model::AppId) -> String {
+    let target = per_game_virtual_target_override(app_id).unwrap_or_else(effective_global_target);
+    let motion = target_capability_hint(target);
     let value = virtual_target_row_value(app_id);
     format!("{} · {value} · {motion}", t!("Virtual controller target"))
 }
@@ -977,11 +982,11 @@ mod tests {
         assert_eq!(cycle_optional_target(Some(EmulatedDevice::DeckUhid), -1), None);
         assert_eq!(
             format_target_row_value(None, EmulatedDevice::DeckUhid),
-            t!("Follow global ({target})", target = EmulatedDevice::DeckUhid.label_localized(is_zh()))
+            t!("Follow global ({target})", target = crate::bigpicture::odin::controller_target::ArmadaControllerTarget::DeckUhid.display_name(i18n::language()))
         );
         assert_eq!(
             format_target_row_value(Some(EmulatedDevice::DualSense), EmulatedDevice::DeckUhid),
-            EmulatedDevice::DualSense.label_localized(is_zh())
+            crate::bigpicture::odin::controller_target::ArmadaControllerTarget::Ds5.display_name(i18n::language())
         );
     }
 

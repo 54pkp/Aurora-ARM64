@@ -105,13 +105,11 @@ impl ArmadaControllerTarget {
     }
 
     /// Whether this virtual target exposes native HID gyro/motion sensors.
-    #[cfg(test)]
     pub const fn is_motion_capable(self) -> bool {
         matches!(self, Self::DeckUhid | Self::Ds5)
     }
 
     /// Localized display name in Simplified Chinese (`zh-CN`).
-    #[cfg(test)]
     pub const fn display_name_zh_cn(self) -> &'static str {
         match self {
             Self::DeckUhid => "Steam Deck 手柄 (deck-uhid)",
@@ -122,7 +120,6 @@ impl ArmadaControllerTarget {
     }
 
     /// Localized display name in English (`en`).
-    #[cfg(test)]
     pub const fn display_name_en(self) -> &'static str {
         match self {
             Self::DeckUhid => "Steam Deck Controller (deck-uhid)",
@@ -133,7 +130,6 @@ impl ArmadaControllerTarget {
     }
 
     /// Display name for the given UI language (`zh-CN` or English fallback).
-    #[cfg(test)]
     pub fn display_name(self, lang: i18n::Lang) -> &'static str {
         match lang {
             i18n::Lang::SimplifiedChinese => self.display_name_zh_cn(),
@@ -143,7 +139,6 @@ impl ArmadaControllerTarget {
 
     /// Gyro/motion warning in Simplified Chinese (`zh-CN`) when the target
     /// cannot expose native motion sensors.
-    #[cfg(test)]
     pub const fn gyro_warning_zh_cn(self) -> Option<&'static str> {
         match self {
             Self::DeckUhid | Self::Ds5 => None,
@@ -158,7 +153,6 @@ impl ArmadaControllerTarget {
 
     /// Gyro/motion warning in English (`en`) when the target cannot expose
     /// native motion sensors.
-    #[cfg(test)]
     pub const fn gyro_warning_en(self) -> Option<&'static str> {
         match self {
             Self::DeckUhid | Self::Ds5 => None,
@@ -172,7 +166,6 @@ impl ArmadaControllerTarget {
     }
 
     /// Gyro/motion warning for the given UI language (`zh-CN` or English fallback).
-    #[cfg(test)]
     pub fn gyro_warning(self, lang: i18n::Lang) -> Option<&'static str> {
         match lang {
             i18n::Lang::SimplifiedChinese => self.gyro_warning_zh_cn(),
@@ -217,7 +210,11 @@ pub fn build_set_target_devices_argv_preserving_xb360(
     target: ArmadaControllerTarget,
     preserve_xb360: bool,
 ) -> Vec<String> {
-    let targets = target.dbus_target_vec(preserve_xb360);
+    // This is the per-game apply path, not a replay of a captured target list:
+    // retain Deck's HID motion endpoint and provide an SDL standard button/stick
+    // endpoint even when the short-lived launcher guard did not need to run.
+    // Exact restoration continues to use the original target slice unmodified.
+    let targets = target.dbus_target_vec(preserve_xb360 || target == ArmadaControllerTarget::DeckUhid);
     build_set_target_devices_argv_from_slice(composite_path, &targets)
 }
 
@@ -941,6 +938,19 @@ controller_type=deck-uhid
         );
         let restored = guard.finish();
         assert_eq!(restored, vec!["deck-uhid", "keyboard", "mouse"]);
+    }
+
+    #[test]
+    fn deck_game_apply_has_one_standard_pad_without_rewriting_restore_snapshot() {
+        let argv = build_set_target_devices_argv_preserving_xb360(
+            DEFAULT_COMPOSITE_DEVICE_PATH, ArmadaControllerTarget::DeckUhid, false);
+        assert_eq!(&argv[9..], &["deck-uhid", "keyboard", "mouse", "xb360"]);
+        let previous = ["mouse", "deck-uhid", "keyboard"];
+        let restore = build_set_target_devices_argv_from_slice(DEFAULT_COMPOSITE_DEVICE_PATH, &previous);
+        assert_eq!(&restore[9..], &previous);
+        let sony = build_set_target_devices_argv_preserving_xb360(
+            DEFAULT_COMPOSITE_DEVICE_PATH, ArmadaControllerTarget::Ds5, false);
+        assert!(!sony.iter().any(|arg| arg == "xb360"));
     }
 
     #[test]

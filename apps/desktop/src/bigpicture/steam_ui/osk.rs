@@ -358,7 +358,7 @@ mod tests {
         ctx.set_fonts(fonts);
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let colors = OskSkinColors::default();
-        for (s, focused) in [(1.0, false), (1.0, true), (1.25, false)] {
+        for (s, focused) in [(1.0, false), (1.0, true), (1.25, false), (1.5, true)] {
             let key = Rect::from_min_size(pos2(100.0, 200.0), vec2(64.0 * s, 44.0 * s));
             let action = key.translate(vec2(120.0, 0.0));
             let mut out = ctx.run_ui(

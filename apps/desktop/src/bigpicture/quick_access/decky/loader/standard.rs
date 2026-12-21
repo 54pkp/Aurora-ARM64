@@ -512,10 +512,10 @@ impl Identity {
         if matches!(plugin.status, Status::Disabled | Status::Missing) {
             return Err(Failure::Unavailable);
         }
-        // Accept modern (API 1 & API 2) and legacy (API 0) backend manifests.
+        // Accept modern (API 1, 2 & 3) and legacy (API 0) backend manifests.
         // Odin3 NPU Power remains strictly pinned to audited API 1 / version 0.1.1.
         let version = plugin.version.as_deref().filter(|v| displayable(v)).ok_or(Failure::Version)?;
-        let Some(api_version @ (0 | 1 | 2)) = plugin.api_version else {
+        let Some(api_version @ (0 | 1 | 2 | 3)) = plugin.api_version else {
             return Err(Failure::Version);
         };
         if (HostSafetyPolicy::is_npu_plugin(&plugin.name)
@@ -1325,6 +1325,12 @@ mod resilience_tests {
                 .is_ok()
         );
         plugin.api_version = Some(3);
+        let id3 = Identity::from_plugin(&plugin).expect("api_version 3 accepted");
+        assert!(
+            id3.verify(json!([{"name": "Universal Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 2}]))
+                .is_ok()
+        );
+        plugin.api_version = Some(4);
         assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
         plugin.api_version = None;
         assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));

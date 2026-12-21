@@ -509,6 +509,24 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
             bp.focus.by_pointer = false;
             dir = None;
         }
+        if screen_kind == LoginScreen::ConnectionError && let Some(err) = &app.login.connection_error {
+            // The previous screen's exit/splash focus is not an actionable recovery choice.
+            let scope = (app.login.saved_focus, err.offline_ready);
+            let marker = Id::unique("bp-login-recovery-scope");
+            let instance = marker.with((&err.account, scope));
+            if ctx.data(|d| d.get_temp::<Id>(marker)) != Some(instance) {
+                bp.focus.current = Some((if err.offline_ready { err_offline_id() } else { err_retry_id() }).with(scope));
+                bp.focus.by_pointer = false;
+                ctx.data_mut(|d| d.insert_temp(marker, instance));
+                // Positions from the splash cannot navigate the new dialog.
+                if dir.take().is_some() { press = false; }
+            } else if dir.is_some() {
+                // Never activate a different account/row in a move+confirm batch.
+                press = false;
+            }
+        } else {
+            ctx.data_mut(|d| d.remove::<Id>(Id::unique("bp-login-recovery-scope")));
+        }
         bp.focus.begin(ui, dir, press);
         bp.focus.moved |= row.is_some();
         if bp.focus.moved {
@@ -1289,7 +1307,7 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
         if hit.focused {
             bp.focus.ring_around(shown, shown.height() * 0.5);
         }
-        if hit.activated && !bp.focus.moved {
+        if hit.activated {
             nav_sound::play_with_policy(
                 if matches!(action, Choice::Back) { Cue::Back } else { Cue::Confirm },
                 bp.nav_sound_policy(f.app),
@@ -1316,7 +1334,7 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
         if hit.focused {
             bp.focus.ring_around(row_r, 12.0 * s);
         }
-        if hit.activated && !bp.focus.moved && choice.is_none() {
+        if hit.activated && choice.is_none() {
             nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
             f.app.prefs.auto_offline = !f.app.prefs.auto_offline;
         }

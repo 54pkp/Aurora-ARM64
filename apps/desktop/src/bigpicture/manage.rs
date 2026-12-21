@@ -601,7 +601,7 @@ pub(crate) fn runtime_ui_show(
     ui: &mut Ui,
     f: &mut Frame,
     id: AppId,
-    installed: &model::InstalledGame,
+    installed: Option<&model::InstalledGame>,
     owned: Option<&model::OwnedApp>,
     busy: bool,
     y: &mut f32,
@@ -609,7 +609,13 @@ pub(crate) fn runtime_ui_show(
     width: f32,
     external_tool_picker: bool,
 ) {
-    runtime_ui::show(bp, ui, f, id, installed, owned, busy, y, left, width, external_tool_picker);
+    if let Some(game) = installed {
+        runtime_ui::show(bp, ui, f, id, game, owned, busy, y, left, width, external_tool_picker);
+    } else if owned.is_some_and(|app| !app.is_dlc()) {
+        // The calling Steam Properties page supplies its metadata-only Proton picker.
+        // Runtime probes and opt-ins requiring an installed executable stay unavailable.
+        runtime_ui::show_device_options(bp,ui,f,id,busy,y,left,width);
+    }
 }
 
 pub(crate) fn dlc_rows<'a>(apps: impl Iterator<Item = &'a model::OwnedApp>, id: AppId) -> Vec<(AppId, String)> {

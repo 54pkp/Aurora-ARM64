@@ -412,7 +412,8 @@ impl OskState {
     pub(super) fn retry_rejected_word(&mut self, prior: Option<super::pinyin::Spelling>, actions: &[OverlayAction]) {
         // The warning can span frames. Never reverse paging, Back, or an
         // ordinary spelling edit just because the previous word was too long.
-        if let Some(spelling) = prior
+        if self.chinese_layout && self.pinyin_enabled
+            && let Some(spelling) = prior
             && !actions.is_empty()
             && actions.iter().all(|a| matches!(a, OverlayAction::Char(_)))
         {
@@ -495,27 +496,13 @@ impl OskState {
     }
 
     fn allowed_layout_cycle(&self) -> Vec<OskInputLanguage> {
-        let mut out = Vec::with_capacity(3);
         if self.prefs_initialized {
-            for &lang in &self.prefs.enabled_languages {
-                if lang == OskInputLanguage::ZhCnPinyin && !self.chinese_layout {
-                    continue;
-                }
-                if !out.contains(&lang) {
-                    out.push(lang);
-                }
-            }
-        } else {
-            if self.chinese_layout {
-                out.push(OskInputLanguage::ZhCnPinyin);
-            }
-            out.push(OskInputLanguage::EnUsQwerty);
-            out.push(OskInputLanguage::RuRu);
+            return self.prefs.languages_for_field(self.chinese_layout);
         }
-        if out.is_empty() {
-            // Even if only Pinyin is enabled, sensitive fields fall back safely to EN.
-            out.push(OskInputLanguage::EnUsQwerty);
-        }
+        let mut out = Vec::with_capacity(3);
+        if self.chinese_layout { out.push(OskInputLanguage::ZhCnPinyin); }
+        out.push(OskInputLanguage::EnUsQwerty);
+        out.push(OskInputLanguage::RuRu);
         out
     }
 
@@ -1666,6 +1653,25 @@ impl SteamOskGeometry {
         )
     }
 
+    /// At large UI zoom use the actual floating keyboard width and height
+    /// when choosing which side obscures the least of the owner's input.
+    fn dock_top(self, screen: Rect, state: &OskState) -> bool {
+        let preferred = dock_at_top(state, screen);
+        let field = state.avoid_rect.or_else(|| {
+            (state.prefs.position == OskPositionMode::AutoAvoidFocus).then_some(state.field_rect).flatten()
+        });
+        let Some(field) = field.filter(|r| r.is_finite() && r.is_positive()) else { return preferred };
+        let overlap = |top| {
+            let both = self.panel(screen, top).intersect(field).intersect(screen);
+            if both.is_positive() { both.area() } else { 0.0 }
+        };
+        match overlap(true).total_cmp(&overlap(false)) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => preferred,
+        }
+    }
+
     fn candidate_face(self, hit: Rect) -> Rect {
         // The candidate uses the hit cell's entire width. Rebuilding both x
         // edges from its rounded f32 midpoint can put one edge outside it.
@@ -1968,7 +1974,7 @@ pub fn draw_overlay(
     }
     let steam_progress = steam_skin.then(|| overlay_slide_progress(state, ui.ctx(), now));
     let steam_metrics = steam_skin.then(|| SteamOskGeometry::measure(s, state));
-    let dock_top_before_input = steam_skin.then(|| dock_at_top(state, screen));
+    let dock_top_before_input = steam_metrics.map(|g| g.dock_top(screen, state));
     let armed = steam_progress.is_none_or(|progress| {
         let resting_panel = steam_metrics.expect("Steam metrics for Steam progress")
             .panel(screen, dock_top_before_input == Some(true));
@@ -6318,6 +6324,28 @@ mod tests {
         state.cancel_preedit();
         let empty_again = sample(&mut state, 2.0);
         assert!(!empty_again.iter().any(|(s, _)| s == &expected || s == "fps" || s == &guide || s == t!("Pinyin · v = ü")));
+    }
+
+    #[test]
+    fn zoomed_steam_osk_avoids_field_and_sensitive_owner_suppresses_candidate_strip() {
+        let screen = Rect::from_min_size(pos2(10.0, 20.0), vec2(1134.0, 720.0));
+        let mut state = OskState::default();
+        state.apply_preferences(OskPreferences { position: OskPositionMode::AutoAvoidFocus,
+            enabled_languages: vec![OskInputLanguage::ZhCnPinyin], ..Default::default() });
+        state.allow_pinyin(true);
+        state.pinyin.push('n');
+        let g = SteamOskGeometry::measure(1.5, &state);
+        assert_eq!(g.candidate_ink, 42.0);
+        for (y, top) in [(48.0, false), (650.0, true)] {
+            let field = Rect::from_min_size(pos2(100.0, y), vec2(220.0, 45.0));
+            state.field_rect = Some(field);
+            assert_eq!(g.dock_top(screen, &state), top);
+            assert!(!g.panel(screen, top).intersects(field));
+        }
+        state.allow_pinyin(false);
+        assert_eq!(state.allowed_layout_cycle(), vec![OskInputLanguage::EnUsQwerty]);
+        assert_eq!(SteamOskGeometry::measure(1.5, &state).candidate_hit, 0.0);
+        assert!(!state.composing());
     }
 
     #[test]

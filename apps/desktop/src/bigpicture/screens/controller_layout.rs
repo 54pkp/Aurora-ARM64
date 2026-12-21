@@ -403,13 +403,13 @@ fn face_layout_label(layout: FaceButtonLayout) -> &'static str {
     }
 }
 
-fn toggle_face_layout(app_id: AppId) -> FaceButtonLayout {
-    let next = match game_input::virtual_face_layout(app_id) {
+pub(super) fn toggle_face_layout(app_id: AppId) -> FaceButtonLayout {
+    let previous = game_input::virtual_face_layout(app_id);
+    let next = match previous {
         FaceButtonLayout::XboxABXY => FaceButtonLayout::NintendoABXY,
         FaceButtonLayout::NintendoABXY => FaceButtonLayout::XboxABXY,
     };
-    let _ = game_input::set_virtual_face_layout(app_id, next);
-    next
+    if game_input::set_virtual_face_layout(app_id, next) { next } else { previous }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1792,6 +1792,32 @@ pub(super) fn overview_available(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId)
         .is_none_or(|source| source.accepts(source.stamp()))
 }
 
+pub(super) fn overview_interactive(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId) -> bool {
+    interactive(bp, ui) && overview_available(bp, ui, f, id)
+}
+
+/// Express the picker geometry in logical UI points. Sheet content describes
+/// its own minimum width/height; there is no target device or pixel-density gate.
+fn fitted_sheet_unit(view: Rect, scale: f32) -> Option<f32> {
+    if !view.is_finite() || !view.is_positive() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    // Two neighbouring 532-unit columns and eight 91-unit rows plus gutters.
+    // Use the normal editor instead of shrinking targets below touch size.
+    let u = (scale * 0.6).min(view.width() / 1100.0).min(view.height() / 780.0);
+    (u * 91.0 >= paint::MIN_HIT_TARGET_PX).then_some(u)
+}
+
+fn controller_sheet_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32) -> Option<f32> {
+    if !bp.is_steam_skin() || bp.in_game() { return None; }
+    let access = bp.settings.ensure_accessibility_loaded();
+    if access.high_contrast || access.ui_text_scale_pct > 100 || ui.ctx().data(|d|
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)) {
+        return None;
+    }
+    fitted_sheet_unit(view.intersect(ui.clip_rect()), scale)
+}
+
 pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller::ControllerQuickSummary {
     use super::super::steam_ui::controller::ControllerQuickSummary;
     let cfg = controller_config(id);
@@ -1841,7 +1867,7 @@ pub(super) fn open_from_overview(
     let root = f.app.local.steam_root.clone();
     let steam_skin = bp.is_steam_skin();
     let open_gyro = section == Some(ControllerBindingSection::Gyro)
-        && crate::bigpicture::steam_ui::gap5_picker::unit(bp, ui, f.view, f.s).is_some();
+        && controller_sheet_unit(bp, ui, f.view, f.s).is_some();
     let picker = &mut bp.settings.layout;
     if picker.root != root || picker.wake != wake {
         *picker = Picker::default();
@@ -1926,8 +1952,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let first_view_frame = picker.displayed.replace(epoch) != Some(epoch);
     let ready = !first_view_frame && !bp.focus.moved;
     let key = |slot: usize| Id::unique(("bp-local-layout", scope.owner, id, scope.opened, epoch, slot));
-    if picker.view == View::R5(R5Page::Trigger) && is_zh()
-        && let Some(u) = crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, s)
+    if picker.view == View::R5(R5Page::Trigger)
+        && let Some(u) = controller_sheet_unit(bp, ui, f.view, s)
         && let Some(sheet) = gap10_press::Sheet::fit(ui.ctx().content_rect(), f.view.intersect(ui.clip_rect()), u)
     {
         let shown = controller_config(id);
@@ -1967,7 +1993,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         use crate::bigpicture::steam_ui::{gap5_geometry::Menu, gap5_picker, primitives::SpDropdownOutcome};
         let screen=f.view;
         let was_failed=picker.gap4_touch_failed;
-        if let Some(unit)=gap5_picker::gap4_unit(bp,ui,screen,s)
+        if let Some(unit)=controller_sheet_unit(bp,ui,screen,s)
             && let Some(source)=picker.gap4_touch_source.as_ref() {
             let mut names:Vec<String>=match page {
                 Gap4Touch::Mode=>[zh("None","无"),zh("As mouse","作鼠标用"),zh("Use template mode","使用模板行为")]
@@ -2005,7 +2031,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     // The W93 single-column sheet uses the same per-game editor and save path.
     // Trigger, binding grids, timing, and all non-reference layouts retain their own owners.
     if picker.view == View::R5(R5Page::Menu)
-        && let Some(unit) = crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, s)
+        && let Some(unit) = controller_sheet_unit(bp, ui, f.view, s)
         && let Some(sheet) = gap9::sheet(f.view.width(), f.view.height(), unit)
     {
         let cfg = controller_config(id);
@@ -2028,7 +2054,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     if matches!(picker.view, View::GyroIntro | View::GyroChoices) {
         use crate::bigpicture::steam_ui::{gap5_geometry::Menu, gap5_picker, primitives::{self, SpButtonKind, SpDropdownOutcome}};
         let screen = f.view;
-        if let Some(unit) = gap5_picker::unit(bp, ui, screen, s) {
+        if let Some(unit) = controller_sheet_unit(bp, ui, screen, s) {
             if picker.view == View::GyroIntro {
                 let card = Rect::from_center_size(screen.center(), vec2(780.0 * unit, 290.0 * unit));
                 let chrome = primitives::sp_modal_shell(ui, screen, card, 1.0, Some(zh("Gyro behavior", "陀螺仪行为")), s);
@@ -2078,9 +2104,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     if let View::R5(page) = picker.view
         && (page == R5Page::Timing || picker.gap11.keys)
     {
-        if let Some(u) = crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, s) {
+        if let Some(u) = controller_sheet_unit(bp, ui, f.view, s) {
             let area = Rect::from_min_max(pos2(f.view.left()+54.0*u,top+44.0*u),
-                pos2(f.view.right()-54.0*u,top+1024.0*u));
+                pos2(f.view.right()-54.0*u, (top + f.view.height() - 16.0*u).max(top + 44.0*u)));
             let program = r5_effective(&controller_config(id));
             let sheet_id = key(730);
             let sheet = if picker.gap11.keys {
@@ -2197,7 +2223,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     note(ui, f, &mut y, zh("Could not save; the previous binding is unchanged.", "保存失败，原有绑定未改变。"));
                 }
                 if matches!(page,R5Page::Main | R5Page::Sub)
-                    && crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp,ui,f.view,s).is_some() {
+                    && controller_sheet_unit(bp,ui,f.view,s).is_some() {
                     let preview = compact_row(bp,ui,f,key(729),rect(y),icons::KEYBOARD,
                         zh("Keyboard preview","键盘预览"),zh("Not an output binding","不绑定或发送按键"));
                     y += step;
@@ -2210,7 +2236,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }
                 }
                 let grid = if matches!(page, R5Page::Main | R5Page::Sub) {
-                    crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, s).map(|u| {
+                    controller_sheet_unit(bp, ui, f.view, s).map(|u| {
                         let w = width.min(1390.0*u);
                         let board = Rect::from_min_size(pos2(f.view.center().x-w*0.5,y),vec2(w,468.0*u));
                         gap4_r5_legend(ui, board, u);
@@ -2282,7 +2308,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let active_tpl_layout = tpl_store.layout_for(id);
                 let cfg = controller_config(id);
                 if matches!(tpl_status,templates::LayoutLoadStatus::Loaded | templates::LayoutLoadStatus::Missing)
-                    && let Some(u)=crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp,ui,f.view,s)
+                    && let Some(u)=controller_sheet_unit(bp,ui,f.view,s)
                     && let Some(pad)=gap4_touch_binding(&active_tpl_layout) {
                     note(ui,f,&mut y,zh("Right trackpad – local layout preference, not device settings.",
                         "右触控板：仅编辑本地布局偏好，不更改设备设置。"));
@@ -2530,7 +2556,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     };
 
                     let paddle_unit = if picker.steam_section == ControllerBindingSection::BackPaddles {
-                        crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, s)
+                        controller_sheet_unit(bp, ui, f.view, s)
                     } else { None };
                     let mut focused_row_action = None;
                     for (idx, (row_spec, action)) in section_rows.into_iter().enumerate() {
@@ -2629,7 +2655,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                     else { update_controller_config(id, |c| c.back_paddles.cycle(p)); }
                                 }
                                 SteamRowAction::CycleGyroBehavior => {
-                                    if crate::bigpicture::steam_ui::gap5_picker::unit(bp,ui,f.view,s).is_some() {
+                                    if controller_sheet_unit(bp,ui,f.view,s).is_some() {
                                         picker.gyro_from_overview = false;
                                         picker.switch(View::GyroIntro);
                                     } else {
@@ -4034,6 +4060,18 @@ mod tests {
             ),
             (VirtualMenuPreviewKind::Radial, Some(3))
         );
+    }
+
+    #[test]
+    fn controller_sheet_uses_view_and_scale_not_a_device_fingerprint() {
+        for (width, height, scale) in [(960.0, 540.0, 1.0), (1280.0, 800.0, 1.25),
+                                        (1920.0, 920.0, 1.8), (1024.0, 1024.0, 1.5)] {
+            let view = Rect::from_min_size(pos2(12.0, 10.0), vec2(width, height));
+            let u = fitted_sheet_unit(view, scale).unwrap();
+            assert!(u * 91.0 >= paint::MIN_HIT_TARGET_PX);
+            assert!(gap9::sheet(width, height, u).is_some());
+        }
+        assert!(fitted_sheet_unit(Rect::NOTHING, 1.0).is_none());
     }
 
     #[test]

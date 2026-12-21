@@ -168,6 +168,7 @@ fn resolve_connection(
             return None;
         }
     };
+    login.manual_connection_retry = choice == ConnectionChoice::Retry;
     login.loading_offline = choice == ConnectionChoice::Offline;
     login.signing_in = Some(account);
     Some(command)
@@ -216,12 +217,20 @@ fn needs_steam(page: &str) -> bool {
 pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
     match e {
         Event::ConnectionError { account, message, offline_ready } => {
-            app.login.signing_in = None;
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if app.defer_resume_connection_error(account, message, *offline_ready) {
+            // The client has already admitted the account-tagged error. Reuse the existing
+            // one-time offline flow and its owner/cache checks; leave the user's defaults alone.
+            if let Some(cmd) = app.login.boot_offline_command(client::STANDALONE_ARM,
+                account, app.prefs.auto_login.as_deref(), *offline_ready) {
+                app.client.send(cmd);
+                app.toast(now, t!("Offline"), t!("Your library and installed games still work."));
                 return;
             }
-            if *offline_ready && app.prefs.auto_offline {
+            app.login.signing_in = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !app.login.manual_connection_retry && app.defer_resume_connection_error(account, message, *offline_ready) {
+                return;
+            }
+            if *offline_ready && app.prefs.auto_offline && !(client::STANDALONE_ARM && app.login.manual_connection_retry) {
                 tracing::info!("Steam unreachable, starting {account} offline as chosen before");
                 app.login.loading_offline = true;
                 app.login.signing_in = Some(account.clone());

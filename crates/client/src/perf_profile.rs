@@ -312,6 +312,11 @@ pub struct PerformanceProfile {
     pub sharpness: u8,
     #[serde(default)]
     pub armada_power_profile: Option<PowerProfilePreset>,
+    /// Opt in only: legacy/untouched profiles do not modify system hardware.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_gpu_clock_mhz: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_lavd: Option<bool>,
     #[serde(default)]
     pub scaling_mode: ScalingMode,
     #[serde(default)]
@@ -321,6 +326,7 @@ pub struct PerformanceProfile {
 impl PerformanceProfile {
     pub fn sanitize(&mut self) {
         self.sharpness = clamp_sharpness(self.sharpness);
+        self.manual_gpu_clock_mhz = self.manual_gpu_clock_mhz.filter(|mhz| (160..=1100).contains(mhz));
     }
 }
 
@@ -1724,6 +1730,16 @@ mod tests {
         });
         assert_eq!(npu_notices.len(), 1);
         assert_eq!(npu_notices[0].kind, PluginConflictKind::NpuReadOnlyInvariant);
+    }
+
+    #[test]
+    fn hardware_profile_legacy_defaults_and_bounds() {
+        let mut p: PerformanceProfile = serde_json::from_str("{}").unwrap();
+        assert_eq!((p.manual_gpu_clock_mhz, p.cpu_lavd), (None, None));
+        p.manual_gpu_clock_mhz = Some(1101); p.sanitize();
+        assert_eq!(p.manual_gpu_clock_mhz, None);
+        p.manual_gpu_clock_mhz = Some(1100); p.cpu_lavd = Some(true);
+        assert_eq!(serde_json::from_str::<PerformanceProfile>(&serde_json::to_string(&p).unwrap()).unwrap(), p);
     }
 
     #[test]

@@ -1,0 +1,2134 @@
+//! System, network, Bluetooth, audio and recording settings.
+use super::*;
+
+pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
+    let screen = ctx.content_rect().size();
+    if let Some(rx) = &bp.settings.hw_rx {
+        match rx.try_recv() {
+            Ok(snap) => {
+                bp.settings.hw_probe = Some((Instant::now(), snap));
+                bp.settings.hw_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                bp.settings.hw_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    if bp.settings.hw_rx.is_none()
+        && bp.settings.hw_probe.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(15))
+    {
+        bp.settings.hw_rx = Some(start_hardware_probe(f, ctx.clone()));
+    }
+    poll_clock_diag(bp);
+
+    let mode = bp.system_mode_label(f.app.demo);
+    let mut display = format!("{:.0}×{:.0} · {:.0}%", screen.x, screen.y, f.s * 100.0);
+    if let Some(ppi) = bp.sys_status.display_ppi {
+        display.push_str(&format!(" · {ppi:.0} PPI"));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let [version, source, updates] = crate::updater::details().map(|(label, value)| Row::Info { label, value });
+    let mut out = vec![
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        version,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        source,
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Row::Info { label: t!("Aurora version").into(), value: env!("CARGO_PKG_VERSION").into() },
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Row::Info { label: "steam://".into(), value: t!("Aurora does not change the system default for steam:// links.").into() },
+        Row::Info { label: t!("Mode").into(), value: mode.into() },
+        Row::Info { label: t!("Session").into(), value: bp.sys_status.session_label.clone() },
+        Row::Info {
+            label: t!("Display").into(),
+            value: display,
+        },
+        Row::Info {
+            label: t!("Touchscreen").into(),
+            value: if bp.system.has_touchscreen() { t!("Detected") } else { t!("Not detected") }.into(),
+        },
+        Row::Info { label: t!("Controllers connected").into(), value: bp.pads.to_string() },
+    ];
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let manual = crate::updater::manual_check().map(|(label, value)| Row::Info {
+            label: label.into(), value: value.into(),
+        });
+        // First capture the unchanged legacy [build version, source]
+        // prefix plus batteries/network; insert policy after it.
+        out.insert(0, Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
+        out.insert(0, Row::Info { label: t!("Battery").into(), value: bp.sys_status.battery_detail() });
+        out = system_update_summary_rows(out, 4, updates, manual, steam_skin && !bp.in_game(), _gap2_system);
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    if let Some(pct) = bp.sys_status.battery_percent {
+        let label = if bp.sys_status.battery_charging {
+            format!("{pct}% ({})", t!("Charging"))
+        } else {
+            format!("{pct}%")
+        };
+        out.push(Row::Info { label: t!("Battery").into(), value: label });
+    }
+    // Stage 2: Cold-Boot Clock Sync status & live async NTP + plain-HTTP Date diagnostics.
+    let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
+    let clock_status_val = format_clock_diag_status(bp);
+    out.push(Row::Info {
+        label: t!("Cold-Boot Clock Sync").into(),
+        value: clock_status_val,
+    });
+    out.push(Row::Button {
+        key: "sys-clock-sync-check".into(),
+        icon: icons::REFRESH,
+        label: t!("Run Clock Sync Diagnostics").into(),
+        danger: false,
+        checked: false,
+        act: act(move |bp, f, ctx| {
+            if bp.settings.clock_rx.is_none() {
+                bp.settings.clock_rx = Some(start_clock_diag_probe(f, ctx.clone(), anchor_secs));
+            }
+        }),
+    });
+    // Stage 2: Strictly read-only System Diagnostics / Battery / NPU telemetry (hardware_info.rs).
+    // Redline: Odin3 NPU Power 0.1.1 is strictly read-only; never writes to /run/vela-npu/power/.
+    let locale = hardware_info::DisplayLocale::current();
+    if let Some((_, hw)) = &bp.settings.hw_probe {
+        out.push(Row::Info {
+            label: t!("System diagnostics (read-only)").into(),
+            value: hw.system.update_channel.label(locale).into(),
+        });
+        for (lbl, val) in hw.system.format_rows(locale) {
+            if val != "Unknown" && val != "未知" {
+                out.push(Row::Info { label: lbl.into(), value: val });
+            }
+        }
+        if hw.battery.health_percent().is_some()
+            || hw.battery.watts().is_some()
+            || hw.battery.cycle_count.is_some()
+            || hw.battery.temperature_celsius().is_some()
+        {
+            out.push(Row::Info {
+                label: t!("Battery health").into(),
+                value: hw.battery.format_summary(locale),
+            });
+        }
+        debug_assert!(hw.npu.is_read_only());
+        debug_assert!(!hw.npu.writable());
+        out.push(Row::Info {
+            label: t!("NPU power status (read-only)").into(),
+            value: hw.npu.format_summary(locale),
+        });
+    } else {
+        out.push(Row::Info {
+            label: t!("System diagnostics (read-only)").into(),
+            value: t!("Loading…").into(),
+        });
+        let npu_summary = hardware_info::ReadOnlyNpuSummary::default();
+        debug_assert!(npu_summary.is_read_only());
+        debug_assert!(!npu_summary.writable());
+        out.push(Row::Info {
+            label: t!("NPU power status (read-only)").into(),
+            value: npu_summary.format_summary(locale),
+        });
+    }
+    if steam_skin {
+        out.insert(0, interface_language_row(true));
+    }
+    out
+}
+
+pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    if !bp.settings.audio_prefs_loaded {
+        bp.settings.audio_prefs_loaded = true;
+        bp.settings.audio_prefs = load_audio_prefs_from_disk();
+    }
+    if let Some(rx) = &bp.settings.audio_rx {
+        match rx.try_recv() {
+            Ok(snap) => {
+                if let Some(def_src) = snap.wpctl.sources.iter().find(|s| s.is_default) {
+                    bp.settings.audio_input_muted = def_src.muted;
+                    if let Some(vol) = def_src.volume_pct {
+                        bp.settings.audio_input_gain_pct = Some(vol);
+                    }
+                }
+                bp.settings.audio_snapshot = Some((Instant::now(), snap));
+                bp.settings.audio_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                bp.settings.audio_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    if bp.settings.audio_rx.is_none()
+        && bp.settings.audio_snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(5))
+    {
+        bp.settings.audio_rx = Some(start_audio_probe(f, ctx.clone()));
+    }
+    let probe_snap = bp
+        .settings
+        .audio_snapshot
+        .as_ref()
+        .map(|(_, s)| s.clone())
+        .unwrap_or_default();
+    let live_snap = probe_snap.wpctl;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let bt_cards = if !probe_snap.bt_cards.is_empty() {
+        probe_snap.bt_cards
+    } else {
+        bp.sys_status.controls.bt_audio_cards.clone()
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let bt_cards = probe_snap.bt_cards;
+    let zh = is_zh_cn();
+    let safe_ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
+    let safe_ceil_idx = SAFE_VOLUME_STEPS_PCT
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &v)| v.abs_diff(safe_ceil))
+        .map(|(i, _)| i)
+        .unwrap_or(5);
+    let mic_gain = bp
+        .settings
+        .audio_input_gain_pct
+        .unwrap_or(100)
+        .min(audio_mixer::MAX_VOLUME_PCT);
+    let mic_gain_idx = AUDIO_GAIN_STEPS_PCT
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &g)| g.abs_diff(mic_gain))
+        .map(|(i, _)| i)
+        .unwrap_or(10);
+
+    let mut out = Vec::new();
+    if !live_snap.sinks.is_empty() {
+        let sinks = live_snap.sinks.clone();
+        let cur_idx = sinks
+            .iter()
+            .position(|s| s.is_default)
+            .unwrap_or_else(|| bp.settings.audio_output_idx.min(sinks.len() - 1));
+        let cur_sink = &sinks[cur_idx];
+        let out_label = match cur_sink.volume_pct {
+            Some(pct) if cur_sink.muted => {
+                format!("{} ({} · {pct}%)", cur_sink.friendly_name, t!("Muted"))
+            }
+            Some(pct) => format!("{} ({pct}%)", cur_sink.friendly_name),
+            None => cur_sink.friendly_name.clone(),
+        };
+        out.push(choice(
+            "audio-output-device",
+            t!("Audio output"),
+            t!("Live PipeWire output sink (switched via wpctl/pactl)."),
+            out_label,
+            cur_idx == 0,
+            cur_idx + 1 >= sinks.len(),
+            keyed_menu_step(sinks.iter().map(|sink| (sink.id.clone(), sink.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_idx), move |bp, f, _, change| {
+                let next_idx = change.index(sinks.len(), cur_idx);
+                bp.settings.audio_output_idx = next_idx;
+                let target_id = sinks[next_idx].id.clone();
+                let dock = bp
+                    .settings
+                    .dock_machine
+                    .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
+                dock.set_preferred_audio_sink(target_id.clone());
+                let _ = dock.save_to_disk();
+                spawn_wpctl_or_pactl(
+                    f,
+                    audio_mixer::set_default_sink(&target_id),
+                    Some(vec!["set-default".into(), target_id]),
+                );
+                bp.settings.audio_snapshot = None;
+            }),
+        ));
+    } else {
+        let out_idx = bp.settings.audio_output_idx.min(AUDIO_OUTPUT_KINDS.len() - 1);
+        let out_kind = AUDIO_OUTPUT_KINDS[out_idx];
+        let out_label = match bp.sys_status.volume_percent {
+            Some(pct) if bp.sys_status.volume_muted => {
+                format!("{} ({} · {pct}%)", out_kind.display_name(zh), t!("Muted"))
+            }
+            Some(pct) => format!("{} ({pct}%)", out_kind.display_name(zh)),
+            None => out_kind.display_name(zh).to_string(),
+        };
+        out.push(choice(
+            "audio-output-device",
+            t!("Audio output"),
+            t!("Select preferred PipeWire output sink (Speakers, Headphones, HDMI/DP, Bluetooth, USB)."),
+            out_label,
+            out_idx == 0,
+            out_idx + 1 >= AUDIO_OUTPUT_KINDS.len(),
+            menu_step(AUDIO_OUTPUT_KINDS.map(|kind| kind.display_name(zh)), Some(out_idx), |bp, _, _, change| {
+                let cur = bp.settings.audio_output_idx.min(AUDIO_OUTPUT_KINDS.len() - 1);
+                bp.settings.audio_output_idx =
+                    change.index(AUDIO_OUTPUT_KINDS.len(), cur);
+            }),
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.sys_status.controls.outputs.len() > 1 {
+        out.push(Row::Button {
+            key: "audio-fallback-output".into(),
+            icon: icons::REFRESH,
+            label: t!("Switch to fallback audio output").into(),
+            danger: false,
+            checked: false,
+            act: act(|bp, f, ctx| {
+                if bp.system.select_fallback_output(ctx) {
+                    bp.settings.audio_snapshot = None;
+                } else {
+                    f.actions.push(Action::Toast(t!("No fallback audio output available").into()));
+                }
+            }),
+        });
+    }
+
+    for (card_idx, card) in bt_cards.iter().enumerate() {
+        out.push(Row::Info {
+            label: format!("{} · {}", t!("Bluetooth audio codec"), card.device_name),
+            value: format!(
+                "{} · {}",
+                card.active_codec.label(),
+                card.active_mode_label(zh),
+            ),
+        });
+        if card.profiles.len() > 1 {
+            let profiles = card.profiles.clone();
+            let cur_prof_idx = profiles
+                .iter()
+                .position(|p| p.name == card.active_profile)
+                .unwrap_or(0);
+            let cur_prof = &profiles[cur_prof_idx];
+            let card_name = card.card_name.clone();
+            let val_label = if cur_prof.description.is_empty() {
+                cur_prof.name.clone()
+            } else {
+                cur_prof.description.clone()
+            };
+            out.push(choice(
+                format!("audio-bt-profile-{card_idx}"),
+                &format!("{} · {}", t!("Bluetooth audio profile"), card.device_name),
+                t!("Switch between High Fidelity (A2DP) and Handsfree (HFP/HSP) modes."),
+                val_label,
+                cur_prof_idx == 0,
+                cur_prof_idx + 1 >= profiles.len(),
+                keyed_menu_step(profiles.iter().map(|profile| {
+                    let label = if profile.description.is_empty() { profile.name.clone() } else { profile.description.clone() };
+                    (format!("{card_name}:{}", profile.name), label)
+                }).collect::<Vec<_>>(), Some(cur_prof_idx), move |bp, f, ctx, change| {
+                    let next_idx =
+                        change.index(profiles.len(), cur_prof_idx);
+                    let next_prof = profiles[next_idx].name.clone();
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    bp.system.set_bt_audio_profile(&card_name, &next_prof, ctx);
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let _ = ctx;
+                    spawn_wpctl_or_pactl(
+                        f,
+                        audio_mixer::set_card_profile(&card_name, &next_prof),
+                        None,
+                    );
+                    bp.settings.audio_snapshot = None;
+                }),
+            ));
+        }
+    }
+
+    let default_source_id = live_snap
+        .sources
+        .iter()
+        .find(|s| s.is_default)
+        .map(|s| s.id.clone());
+    if !live_snap.sources.is_empty() {
+        let sources = live_snap.sources.clone();
+        let cur_src_idx = sources
+            .iter()
+            .position(|s| s.is_default)
+            .unwrap_or_else(|| bp.settings.audio_input_idx.min(sources.len() - 1));
+        let cur_src = &sources[cur_src_idx];
+        out.push(choice(
+            "audio-input-source",
+            t!("Microphone input"),
+            t!("Select active PipeWire microphone capture source."),
+            cur_src.friendly_name.clone(),
+            cur_src_idx == 0,
+            cur_src_idx + 1 >= sources.len(),
+            keyed_menu_step(sources.iter().map(|source| (source.id.clone(), source.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_src_idx), move |bp, f, ctx, change| {
+                let next_idx = change.index(sources.len(), cur_src_idx);
+                bp.settings.audio_input_idx = next_idx;
+                let target_id = sources[next_idx].id.clone();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                bp.system.set_default_source(&target_id, ctx);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let _ = ctx;
+                spawn_wpctl_or_pactl(
+                    f,
+                    audio_mixer::set_default_source(&target_id),
+                    Some(vec!["set-default".into(), target_id]),
+                );
+                bp.settings.audio_snapshot = None;
+            }),
+        ));
+    }
+    let mute_src_id = default_source_id.clone();
+    out.push(toggle(
+        "audio-mic-mute",
+        t!("Microphone mute"),
+        t!("Mute the default capture microphone across games and voice chat."),
+        bp.settings.audio_input_muted,
+        act(move |bp, f, _| {
+            bp.settings.audio_input_muted = !bp.settings.audio_input_muted;
+            let muted = bp.settings.audio_input_muted;
+            let target = mute_src_id.unwrap_or_else(|| "@DEFAULT_AUDIO_SOURCE@".into());
+            spawn_wpctl_or_pactl(
+                f,
+                audio_mixer::set_source_mute(&target, muted),
+                Some(vec![
+                    "set-mute".into(),
+                    target,
+                    if muted { "1" } else { "0" }.into(),
+                ]),
+            );
+        }),
+    ));
+    let gain_src_id = default_source_id;
+    out.push(choice(
+        "audio-mic-gain",
+        t!("Audio input"),
+        t!("Adjust input capture gain (0% to 150%)."),
+        format!("{mic_gain}%"),
+        mic_gain_idx == 0,
+        mic_gain_idx + 1 >= AUDIO_GAIN_STEPS_PCT.len(),
+        step_act(move |bp, f, _, delta| {
+            let cur = bp.settings.audio_input_gain_pct.unwrap_or(100);
+            let idx = AUDIO_GAIN_STEPS_PCT
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &g)| g.abs_diff(cur))
+                .map(|(i, _)| i)
+                .unwrap_or(10);
+            let next = AUDIO_GAIN_STEPS_PCT
+                [step_index(AUDIO_GAIN_STEPS_PCT.len(), idx, delta, delta > 1)];
+            let clamped = next.min(audio_mixer::MAX_VOLUME_PCT);
+            bp.settings.audio_input_gain_pct = Some(clamped);
+            let target = gain_src_id.unwrap_or_else(|| "@DEFAULT_AUDIO_SOURCE@".into());
+            spawn_wpctl_or_pactl(
+                f,
+                audio_mixer::set_source_gain_clamped(&target, u16::from(clamped)),
+                Some(vec!["set-volume".into(), target, format!("{clamped}%")]),
+            );
+        }),
+    ));
+    for stream in live_snap.streams.iter().take(4) {
+        let stream_id = stream.id.clone();
+        let cur_vol = stream.volume_pct.unwrap_or(100).min(safe_ceil);
+        let step_idx = AUDIO_GAIN_STEPS_PCT
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &v)| v.abs_diff(cur_vol))
+            .map(|(i, _)| i)
+            .unwrap_or(10);
+        out.push(choice(
+            format!("audio-stream-{stream_id}"),
+            &format!("{} · {}", t!("Per-app volume"), stream.friendly_name),
+            if stream.muted { t!("Muted") } else { "" },
+            format!("{cur_vol}%"),
+            step_idx == 0,
+            cur_vol >= safe_ceil,
+            step_act(move |bp, f, _, delta| {
+                let ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
+                let next_idx = step_index(AUDIO_GAIN_STEPS_PCT.len(), step_idx, delta, delta > 1);
+                let next_vol = AUDIO_GAIN_STEPS_PCT[next_idx].min(ceil);
+                spawn_wpctl_or_pactl(
+                    f,
+                    audio_mixer::set_stream_volume_clamped(&stream_id, u16::from(next_vol), ceil),
+                    Some(vec!["set-volume".into(), stream_id, format!("{next_vol}%")]),
+                );
+                bp.settings.audio_snapshot = None;
+            }),
+        ));
+        let mute_stream_id = stream.id.clone();
+        let stream_muted = stream.muted;
+        out.push(toggle(
+            format!("audio-stream-mute-{mute_stream_id}"),
+            &format!("{} · {}", t!("Mute"), stream.friendly_name),
+            t!("Mute or unmute this application audio stream."),
+            stream_muted,
+            act(move |bp, f, ctx| {
+                let next_muted = !stream_muted;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                bp.system.set_stream_mute(&mute_stream_id, next_muted, ctx);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let _ = ctx;
+                spawn_wpctl_or_pactl(
+                    f,
+                    audio_mixer::set_stream_mute(&mute_stream_id, next_muted),
+                    Some(vec![
+                        "set-mute".into(),
+                        mute_stream_id,
+                        if next_muted { "1" } else { "0" }.into(),
+                    ]),
+                );
+                bp.settings.audio_snapshot = None;
+            }),
+        ));
+    }
+    out.extend([
+        toggle(
+            "audio-unplug-mute",
+            t!("Auto-mute on unplug"),
+            t!("Automatically mute built-in speakers when wired or Bluetooth headphones disconnect."),
+            bp.settings.audio_prefs.auto_mute_on_unplug,
+            act(|bp, _, ctx| {
+                bp.settings.audio_prefs.auto_mute_on_unplug =
+                    !bp.settings.audio_prefs.auto_mute_on_unplug;
+                save_audio_prefs_to_disk(&bp.settings.audio_prefs);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                bp.system.set_audio_prefs(bp.settings.audio_prefs, ctx);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let _ = ctx;
+            }),
+        ),
+        choice(
+            "audio-safe-ceiling",
+            t!("Max safe volume"),
+            t!("Limit maximum output volume (50%–150%)."),
+            format!("{safe_ceil}%"),
+            safe_ceil_idx == 0,
+            safe_ceil_idx + 1 >= SAFE_VOLUME_STEPS_PCT.len(),
+            step_act(|bp, _, ctx, delta| {
+                let cur = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
+                let idx = SAFE_VOLUME_STEPS_PCT
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &v)| v.abs_diff(cur))
+                    .map(|(i, _)| i)
+                    .unwrap_or(5);
+                let next = SAFE_VOLUME_STEPS_PCT
+                    [step_index(SAFE_VOLUME_STEPS_PCT.len(), idx, delta, delta > 1)];
+                bp.settings.audio_prefs.max_safe_volume_pct = next;
+                bp.settings.audio_prefs = bp.settings.audio_prefs.sanitized();
+                save_audio_prefs_to_disk(&bp.settings.audio_prefs);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                bp.system.set_audio_prefs(bp.settings.audio_prefs, ctx);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let _ = ctx;
+            }),
+        ),
+        toggle(
+            "audio-ui-sounds",
+            t!("UI navigation sounds"),
+            t!("Play subtle audio cues when moving focus, confirming, going back, or switching tabs."),
+            f.app.prefs.ui_nav_sounds,
+            act(|bp, f, _| {
+                f.app.prefs.ui_nav_sounds = !f.app.prefs.ui_nav_sounds;
+                bp.settings.audio_prefs.ui_sounds_enabled = f.app.prefs.ui_nav_sounds;
+                save_audio_prefs_to_disk(&bp.settings.audio_prefs);
+            }),
+        ),
+    ]);
+    out
+}
+
+pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    let now = Instant::now();
+    if bp.settings.bt_scan.as_ref().is_some_and(|s| !s.is_active()) {
+        bp.settings.bt_scan = None;
+    }
+    let scan_remaining = bp
+        .settings
+        .bt_scan
+        .as_ref()
+        .map(|s| s.remaining_secs_at(now))
+        .filter(|&r| r > 0);
+    if scan_remaining.is_some() {
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+    if let Some(rx) = &bp.settings.bt_rx {
+        match rx.try_recv() {
+            Ok(snap) => {
+                bp.settings.bt_cache = Some((Instant::now(), snap));
+                bp.settings.bt_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                bp.settings.bt_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    let poll_ttl = if scan_remaining.is_some() {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(6)
+    };
+    if bp.settings.bt_rx.is_none()
+        && bp.settings.bt_cache.as_ref().is_none_or(|(at, _)| at.elapsed() > poll_ttl)
+    {
+        bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
+    }
+    let snap = bp
+        .settings
+        .bt_cache
+        .as_ref()
+        .map(|(_, s)| s.clone())
+        .unwrap_or_default();
+    let rfkill_for_toggle = snap.rfkill.clone();
+    let adapter = snap.adapter;
+    let scan_label = match scan_remaining {
+        Some(rem) => format!("{} ({rem}s)", t!("Stop scanning")),
+        None => t!("Scan for devices").to_string(),
+    };
+    let mut out = vec![
+        toggle(
+            "bt-power",
+            t!("Bluetooth"),
+            if !snap.available {
+                t!("BlueZ adapter status unavailable on this host (hci* only; Wi-Fi is never touched).")
+            } else if adapter.hard_blocked {
+                t!("Bluetooth adapter is hard-blocked.")
+            } else {
+                t!("SSH-safe Bluetooth radio control (hci* only; Wi-Fi is never touched).")
+            },
+            adapter.powered,
+            act(move |bp, f, ctx| {
+                if adapter.powered {
+                    bp.settings.bt_scan = None;
+                }
+                if let Ok(cmds) = bluez_manager::build_set_adapter_power_cmds(!adapter.powered, &rfkill_for_toggle) {
+                    spawn_safe_bt_cmds(f, ctx.clone(), cmds, rfkill_for_toggle);
+                    bp.settings.bt_cache = None;
+                }
+            }),
+        ),
+        Row::Button {
+            key: "bt-scan".into(),
+            icon: icons::SEARCH,
+            label: scan_label,
+            danger: false,
+            checked: scan_remaining.is_some(),
+            act: act(|bp, f, ctx| {
+                if let Some(existing) = bp.settings.bt_scan.take() {
+                    existing.stop();
+                } else {
+                    let session = bluez_manager::BluetoothScanSession::new_default();
+                    start_bluetooth_scan(f, ctx.clone(), session.stop_flag());
+                    bp.settings.bt_scan = Some(session);
+                    bp.settings.bt_cache = None;
+                }
+            }),
+        },
+        Row::Button {
+            key: "bt-refresh".into(),
+            icon: icons::REFRESH,
+            label: t!("Bluetooth devices").into(),
+            danger: false,
+            checked: false,
+            act: act(|bp, f, ctx| {
+                bp.settings.bt_cache = None;
+                if bp.settings.bt_rx.is_none() {
+                    bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
+                }
+            }),
+        },
+    ];
+    if snap.devices.is_empty() {
+        out.push(Row::Info {
+            label: t!("Bluetooth devices").into(),
+            value: t!("No paired devices").into(),
+        });
+    } else {
+        for dev in snap.devices {
+            let mac = dev.mac.clone();
+            let rfkill_copy = snap.rfkill.clone();
+            let paired = dev.paired;
+            let connected = dev.connected;
+            let status_suffix = match (paired, connected, dev.battery_pct) {
+                (true, true, Some(b)) => format!("{} · {b}%", t!("Disconnect")),
+                (true, true, None) => t!("Disconnect").to_string(),
+                (true, false, Some(b)) => format!("{} · {b}%", t!("Connect")),
+                (true, false, None) => t!("Connect").to_string(),
+                (false, _, _) => t!("Pair & Connect").to_string(),
+            };
+            out.push(Row::Button {
+                key: format!("bt-dev-{mac}"),
+                icon: icons::LINK,
+                label: format!("{} ({status_suffix})", dev.name),
+                danger: false,
+                checked: connected,
+                act: act(move |bp, f, ctx| {
+                    let cmds = if !paired {
+                        bluez_manager::build_pair_and_connect_cmds(&mac)
+                    } else if connected {
+                        bluez_manager::build_disconnect_cmd(&mac).map(|c| vec![c])
+                    } else {
+                        bluez_manager::build_connect_cmd(&mac).map(|c| vec![c])
+                    };
+                    if let Ok(list) = cmds {
+                        spawn_safe_bt_cmds(f, ctx.clone(), list, rfkill_copy);
+                        bp.settings.bt_cache = None;
+                    }
+                }),
+            });
+            if dev.paired {
+                let forget_mac = dev.mac.clone();
+                let forget_rfkill = snap.rfkill.clone();
+                out.push(Row::Button {
+                    key: format!("bt-forget-{forget_mac}"),
+                    icon: icons::TRASH,
+                    label: format!("{} · {}", t!("Forget"), dev.name),
+                    danger: true,
+                    checked: false,
+                    act: act(move |bp, f, ctx| {
+                        if let Ok(c) = bluez_manager::build_remove_forget_cmd(&forget_mac) {
+                            spawn_safe_bt_cmds(f, ctx.clone(), vec![c], forget_rfkill);
+                            bp.settings.bt_cache = None;
+                        }
+                    }),
+                });
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    poll_clock_diag(bp);
+    let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
+    let clock_status_val = format_clock_diag_status(bp);
+    let online = f.app.state.online();
+    let mut out = Vec::new();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        if !bp.settings.wifi_scanned_once {
+            bp.settings.wifi_scanned_once = true;
+            bp.system.scan_wifi(ctx);
+        }
+        let ctrl = &bp.sys_status.controls;
+        if bp.is_steam_skin() {
+            out.push(Row::Info {
+                label: t!("Wi-Fi").into(),
+                value: bp.sys_status.wifi_detail().into(),
+            });
+        } else {
+            let health = &bp.sys_status.health;
+            let unsettled = ctrl.wifi_busy || ctrl.pending_radio
+                || health.wifi_details.rfkill_blocked || health.wifi_details.airplane_mode;
+            // The existing Controls address worker has no attested
+            // same-interface association/lease generation. Its
+            // NetworkManager profile name is not a broadcast SSID.
+            out.extend(aurora_default_wifi_rows(
+                health.wifi, health.wifi_details.ssid.as_deref(),
+                health.wifi_details.signal, unsettled, None, None,
+            ));
+        }
+        if let Some(notice) = internet_wifi_notice(
+            ctrl.radio_error == crate::bigpicture::system::RadioError::SshSessionActive,
+            ctrl.wifi_status.as_deref(),
+        ) {
+            out.push(notice);
+        }
+        out.push(Row::Button {
+            key: "net-wifi-scan".into(),
+            icon: icons::SEARCH,
+            label: if ctrl.wifi_busy {
+                t!("Scanning Wi-Fi…").into()
+            } else {
+                t!("Scan Wi-Fi").into()
+            },
+            danger: false,
+            checked: ctrl.wifi_busy,
+            act: act(|bp, _, ctx| {
+                bp.system.scan_wifi(ctx);
+            }),
+        });
+        out.push(Row::Button {
+            key: "net-wifi-hidden".into(),
+            icon: icons::LINK,
+            label: t!("Connect to hidden network").into(),
+            danger: false,
+            checked: false,
+            act: act(|bp, _, _| {
+                bp.settings.wifi_modal = Some(WifiModalState::Connect {
+                    ssid: String::new(),
+                    security: net_diag::WifiSecurity::Wpa2,
+                    hidden: true,
+                    psk: String::new(),
+                    active_field: 0,
+                    show_psk: false,
+                    error: None,
+                });
+            }),
+        });
+        if ctrl.wifi_detail.is_some() {
+            out.push(Row::Button {
+                key: "net-wifi-disconnect".into(),
+                icon: icons::SIGN_OUT,
+                label: t!("Disconnect Wi-Fi").into(),
+                danger: true,
+                checked: false,
+                act: act(|bp, _, ctx| {
+                    bp.system.disconnect_wifi(ctx);
+                }),
+            });
+        }
+        for (idx, net) in ctrl.wifi_networks.iter().take(16).enumerate() {
+            let band = net.band.label();
+            let band_part = if band.is_empty() {
+                String::new()
+            } else {
+                format!(" · {band}")
+            };
+            let state_badge = if net.in_use {
+                format!(" · {}", t!("Connected"))
+            } else if net.saved {
+                format!(" · {}", t!("Saved"))
+            } else {
+                String::new()
+            };
+            let ssid = net.ssid.clone();
+            let sec = net.security;
+            let saved_uuid = net.saved_uuid.clone();
+            let in_use = net.in_use;
+            out.push(Row::Button {
+                key: format!("net-wifi-ap-{idx}-{}", net.bssid),
+                icon: icons::LINK,
+                label: format!(
+                    "{} ({}%{band_part} · {}{state_badge})",
+                    net.ssid,
+                    net.signal,
+                    net.security.label(),
+                ),
+                danger: false,
+                checked: in_use,
+                act: act(move |bp, _, ctx| {
+                    if in_use {
+                        return;
+                    }
+                    if let Some(uuid) = saved_uuid.clone() {
+                        bp.system.reconnect_saved_wifi(uuid, ctx);
+                    } else if !sec.requires_password() {
+                        bp.system.connect_wifi(ssid.clone(), None, sec, false, ctx);
+                    } else {
+                        bp.settings.wifi_modal = Some(WifiModalState::Connect {
+                            ssid: ssid.clone(),
+                            security: sec,
+                            hidden: false,
+                            psk: String::new(),
+                            active_field: 1,
+                            show_psk: false,
+                            error: None,
+                        });
+                    }
+                }),
+            });
+        }
+        for (idx, saved) in ctrl.saved_wifi.iter().take(12).enumerate() {
+            let uuid_conn = saved.uuid.clone();
+            let uuid_forget = saved.uuid.clone();
+            let name_forget = saved.name.clone();
+            if !saved.active {
+                out.push(Row::Button {
+                    key: format!("net-wifi-saved-conn-{idx}"),
+                    icon: icons::LINK,
+                    label: format!("{} · {}", t!("Connect"), saved.name),
+                    danger: false,
+                    checked: false,
+                    act: act(move |bp, _, ctx| {
+                        bp.system.reconnect_saved_wifi(uuid_conn.clone(), ctx);
+                    }),
+                });
+            }
+            out.push(Row::Button {
+                key: format!("net-wifi-saved-forget-{idx}"),
+                icon: icons::TRASH,
+                label: format!("{} · {}", t!("Forget"), saved.name),
+                danger: true,
+                checked: false,
+                act: act(move |bp, _, _| {
+                    bp.settings.wifi_modal = Some(WifiModalState::ForgetConfirm {
+                        name: name_forget.clone(),
+                        uuid: uuid_forget.clone(),
+                        focus_confirm: false,
+                    });
+                }),
+            });
+        }
+    }
+    out.extend([
+        internet_account_row(online),
+        Row::Info {
+            label: t!("Cold-Boot Clock Sync").into(),
+            value: clock_status_val,
+        },
+        Row::Button {
+            key: "net-clock-diag".into(),
+            icon: icons::REFRESH,
+            label: t!("Run Clock Sync Diagnostics").into(),
+            danger: false,
+            checked: false,
+            act: act(move |bp, f, ctx| {
+                if bp.settings.clock_rx.is_none() {
+                    bp.settings.clock_rx = Some(start_clock_diag_probe(f, ctx.clone(), anchor_secs));
+                }
+            }),
+        },
+        Row::Button {
+            key: "net-clock-sync-now".into(),
+            icon: icons::CLOCK,
+            label: t!("Sync System Clock Now").into(),
+            danger: false,
+            checked: false,
+            act: act(|bp, _, ctx| {
+                bp.settings.clock_probe = None;
+                bp.trigger_clock_sync(ctx);
+            }),
+        },
+    ]);
+    if !f.app.demo {
+        out.push(toggle(
+            "net-offline-mode",
+            t!("Offline mode"),
+            t!("Disconnect from Steam and play installed games offline."),
+            !online,
+            act(move |_, f, _| {
+                if !f.app.login.offline_once.protected() {
+                    f.app.prefs.wants_offline = online;
+                }
+                f.app.client.send(if online { Command::GoOffline } else { Command::GoOnline });
+            }),
+        ));
+    }
+    out
+}
+
+pub(super) fn game_recording_rows() -> Vec<Row> {
+    let (cfg, unavailable_reason) = {
+        let mgr = recording::RecordingManager::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let unavailable_reason = match mgr.state() {
+            recording::RecordingState::Unavailable { reason } => Some(reason),
+            _ => None,
+        };
+        (mgr.config().clone(), unavailable_reason)
+    };
+    let mode_idx = RECORDING_MODES
+        .iter()
+        .position(|&m| m == cfg.mode)
+        .unwrap_or(0);
+    let qual_idx = RECORDING_QUALITIES
+        .iter()
+        .position(|&q| q == cfg.quality)
+        .unwrap_or(1);
+    let buf_min = cfg.buffer_minutes.clamp(5, 120);
+    let buf_frac = f32::from(buf_min.saturating_sub(5)) / 115.0;
+    let storage_gb = cfg.max_storage_gb.clamp(1, 64);
+    let storage_frac = f32::from(storage_gb.saturating_sub(1)) / 63.0;
+
+    let mut out = Vec::new();
+    if let Some(reason) = unavailable_reason {
+        out.push(Row::Info {
+            label: t!("Game Recording").into(),
+            value: reason.into(),
+        });
+    }
+    out.extend([
+        choice(
+            "rec-mode",
+            t!("Recording mode"),
+            t!("Store clips strictly inside Aurora local storage (never touches Steam VDFs)."),
+            recording_mode_label(cfg.mode).to_string(),
+            mode_idx == 0,
+            mode_idx + 1 >= RECORDING_MODES.len(),
+            menu_step(RECORDING_MODES.map(recording_mode_label), Some(mode_idx), |_, _, _, change| {
+                let mut mgr = recording::RecordingManager::global()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut next_cfg = mgr.config().clone();
+                next_cfg.mode = match change {
+                     ChoiceChange::Step(delta) => step_recording_mode(next_cfg.mode, delta),
+                     ChoiceChange::Pick(i) => RECORDING_MODES[i],
+                 };
+                let _ = mgr.update_config(next_cfg);
+            }),
+        ),
+        slider_choice(
+            "rec-buffer-min",
+            &t!("Ring buffer duration ({min} min)", min = buf_min),
+            t!("Rolling background capture length (5–120 min)."),
+            format!("{buf_min} min"),
+            buf_min <= 5,
+            buf_min >= 120,
+            buf_frac,
+            step_act(|_, _, _, delta| {
+                let mut mgr = recording::RecordingManager::global()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut next_cfg = mgr.config().clone();
+                next_cfg.buffer_minutes =
+                    step_recording_buffer_minutes(next_cfg.buffer_minutes, delta);
+                let _ = mgr.update_config(next_cfg);
+            }),
+        ),
+        choice(
+            "rec-quality",
+            t!("Recording quality"),
+            t!("Encoder bitrate preset for local H.264/HEVC clips."),
+            recording_quality_label(cfg.quality).to_string(),
+            qual_idx == 0,
+            qual_idx + 1 >= RECORDING_QUALITIES.len(),
+            menu_step(RECORDING_QUALITIES.map(recording_quality_label), Some(qual_idx), |_, _, _, change| {
+                let mut mgr = recording::RecordingManager::global()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut next_cfg = mgr.config().clone();
+                next_cfg.quality = match change {
+                     ChoiceChange::Step(delta) => step_recording_quality(next_cfg.quality, delta),
+                     ChoiceChange::Pick(i) => RECORDING_QUALITIES[i],
+                 };
+                let _ = mgr.update_config(next_cfg);
+            }),
+        ),
+        slider_choice(
+            "rec-max-storage",
+            &t!("Max local recording storage ({gb} GB)", gb = storage_gb),
+            t!("Automatically prune oldest local clips when quota is exceeded (1–64 GB)."),
+            format!("{storage_gb} GB"),
+            storage_gb <= 1,
+            storage_gb >= 64,
+            storage_frac,
+            step_act(|_, _, _, delta| {
+                let mut mgr = recording::RecordingManager::global()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut next_cfg = mgr.config().clone();
+                next_cfg.max_storage_gb =
+                    step_recording_storage_gb(next_cfg.max_storage_gb, delta);
+                let _ = mgr.update_config(next_cfg);
+            }),
+        ),
+    ]);
+    out
+}
+
+pub(super) fn load_audio_prefs_from_disk() -> audio_mixer::AudioUiPrefs {
+    audio_mixer::AudioUiPrefs::load_from_disk()
+}
+
+pub(super) fn save_audio_prefs_to_disk(prefs: &audio_mixer::AudioUiPrefs) {
+    let path = audio_mixer::AudioUiPrefs::default_path();
+    if let Ok(json) = prefs.to_json_string() {
+        let _ = save_json_atomic(&path, &json);
+    }
+}
+
+pub(super) fn recording_slider_input_delta(
+    dir: Option<Dir>,
+    pending: Option<i32>,
+    arrow_taps: (bool, bool),
+    at_limits: (bool, bool),
+) -> Option<i32> {
+    if matches!(dir, Some(Dir::Up | Dir::Down)) {
+        return None;
+    }
+    let step = match (arrow_taps, dir, pending) {
+        ((true, false), _, _) | ((false, false), Some(Dir::Left), Some(-1)) => -1,
+        ((false, true), _, _) | ((false, false), Some(Dir::Right), Some(1)) => 1,
+        _ => return None,
+    };
+    match (step, at_limits) {
+        (-1, (true, _)) | (1, (_, true)) => None,
+        _ => Some(step),
+    }
+}
+
+pub(super) fn recording_mode_label(mode: recording::RecordingMode) -> &'static str {
+    match mode {
+        recording::RecordingMode::Off => t!("Off"),
+        recording::RecordingMode::Manual => t!("Manual recording"),
+        recording::RecordingMode::Background => t!("Background recording"),
+    }
+}
+
+pub(super) fn recording_quality_label(quality: recording::RecordingQuality) -> &'static str {
+    match quality {
+        recording::RecordingQuality::Low => t!("Low"),
+        recording::RecordingQuality::Medium => t!("Normal"),
+        recording::RecordingQuality::High => t!("High"),
+    }
+}
+
+pub(super) fn start_audio_probe(
+    f: &Frame,
+    ctx: egui::Context,
+) -> std::sync::mpsc::Receiver<AudioProbeSnapshot> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app._rt.spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let wpctl = std::process::Command::new("wpctl")
+            .arg("status")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|raw| audio_mixer::parse_wpctl_status(&raw))
+            .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let wpctl = audio_mixer::WpctlStatusSnapshot::default();
+
+        #[cfg(target_os = "linux")]
+        let bt_cards = std::process::Command::new("pactl")
+            .args(["list", "cards"])
+            .env("LC_ALL", "C")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|raw| audio_mixer::parse_pactl_list_cards_bluetooth(&raw))
+            .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let bt_cards = Vec::new();
+
+        let _ = tx.send(AudioProbeSnapshot { wpctl, bt_cards });
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+pub(super) fn spawn_wpctl_or_pactl(f: &Frame, cmd: Result<audio_mixer::ArgvCommand, audio_mixer::AudioCommandError>, wpctl_args: Option<Vec<String>>) {
+    #[cfg(target_os = "linux")]
+    {
+        f.app._rt.spawn_blocking(move || {
+            if let Some(args) = wpctl_args {
+                let ok = std::process::Command::new("wpctl")
+                    .args(&args)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if ok {
+                    return;
+                }
+            }
+            if let Ok(argv) = cmd {
+                let _ = std::process::Command::new(&argv.program)
+                    .args(&argv.args)
+                    .status();
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (f, cmd, wpctl_args);
+    }
+}
+
+/// Strictly read-only hardware/battery/NPU telemetry probe (NEVER writes to `/run/vela-npu/power/`).
+pub(super) fn start_hardware_probe(
+    f: &Frame,
+    ctx: egui::Context,
+) -> std::sync::mpsc::Receiver<HardwareProbeSnapshot> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app._rt.spawn_blocking(move || {
+        let mut snap = HardwareProbeSnapshot::default();
+        snap.system.aurora_build = env!("CARGO_PKG_VERSION").to_owned();
+        snap.system.update_channel = option_env!("AURORA_UPDATE_CHANNEL")
+            .and_then(hardware_info::UpdateChannel::parse)
+            .unwrap_or(hardware_info::UpdateChannel::Stable);
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(os_rel) = std::fs::read_to_string("/etc/os-release") {
+                let (name, ver) = hardware_info::OdinSystemSummary::parse_os_release(&os_rel);
+                if let Some(n) = name {
+                    snap.system.os_name = n;
+                }
+                if let Some(v) = ver {
+                    snap.system.os_version = v;
+                }
+            }
+            if let Ok(rel) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+                snap.system.kernel_release = rel.trim().to_owned();
+            }
+            snap.system.desktop_compositor = std::env::var("XDG_CURRENT_DESKTOP")
+                .or_else(|_| std::env::var("WAYLAND_DISPLAY"))
+                .unwrap_or_else(|_| "Sway".to_owned());
+            if let Ok(gpu) = std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpu_model")
+                && !gpu.trim().is_empty()
+            {
+                snap.system.mesa_driver = format!("Mesa Turnip ({})", gpu.trim());
+            } else if std::path::Path::new("/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json")
+                .exists()
+            {
+                snap.system.mesa_driver = "Mesa Turnip (Freedreno)".to_owned();
+            }
+            if let Ok(out) = std::process::Command::new("FEXInterpreter")
+                .arg("--version")
+                .output()
+                && out.status.success()
+                && let Ok(raw) = String::from_utf8(out.stdout)
+                && let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty())
+            {
+                snap.system.fex_version = line.to_owned();
+            }
+            snap.system.proton_default = client::proton_override()
+                .unwrap_or_else(|| "Automatic".to_owned());
+            if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+                for entry in entries.flatten() {
+                    let uevent_path = entry.path().join("uevent");
+                    if let Ok(raw) = std::fs::read_to_string(&uevent_path)
+                        && raw.contains("POWER_SUPPLY_TYPE=Battery")
+                    {
+                        snap.battery = hardware_info::parse_power_supply_uevent(&raw);
+                        break;
+                    }
+                }
+            }
+            // Strictly read-only NPU telemetry inspection.
+            let svc_state = std::process::Command::new("systemctl")
+                .args(["is-active", hardware_info::ODIN3_NPU_SERVICE_NAME])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .unwrap_or_default();
+            let npu_dir = std::path::Path::new(hardware_info::ODIN3_NPU_RUNTIME_DIR);
+            let preset = std::fs::read_to_string(npu_dir.join("preset"))
+                .or_else(|_| std::fs::read_to_string(npu_dir.join("profile")))
+                .unwrap_or_default();
+            let hmx = std::fs::read_to_string(npu_dir.join("hmx_temp")).ok();
+            let hvx = std::fs::read_to_string(npu_dir.join("hvx_temp")).ok();
+            let ddr = std::fs::read_to_string(npu_dir.join("ddr_temp")).ok();
+            snap.npu = hardware_info::ReadOnlyNpuSummary::parse_read_only(
+                &svc_state,
+                &preset,
+                hmx.as_deref(),
+                hvx.as_deref(),
+                ddr.as_deref(),
+            );
+        }
+        snap.charge_limit = armada_power::probe_system_charge_limit();
+        debug_assert!(snap.npu.is_read_only());
+        debug_assert!(!snap.npu.writable());
+        let _ = tx.send(snap);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+pub(super) fn probe_plain_http_date_utc(cfg: &clock_recovery::PlainHttpDateProbeConfig) -> Option<u64> {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpStream, ToSocketAddrs as _};
+    if !cfg.is_valid() {
+        return None;
+    }
+    for url in &cfg.endpoints {
+        let Some(rest) = url.strip_prefix("http://") else {
+            continue;
+        };
+        let (host_port, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        let addr_str = if host_port.contains(':') {
+            host_port.to_owned()
+        } else {
+            format!("{host_port}:80")
+        };
+        let Ok(mut addrs) = addr_str.to_socket_addrs() else {
+            continue;
+        };
+        let Some(addr) = addrs.next() else {
+            continue;
+        };
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, cfg.timeout) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(cfg.timeout));
+        let _ = stream.set_write_timeout(Some(cfg.timeout));
+        let req = format!("HEAD {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(req.as_bytes()).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 2048];
+        if let Ok(n) = stream.read(&mut buf)
+            && n > 0
+            && let Ok(text) = std::str::from_utf8(&buf[..n])
+            && let Some(utc) = clock_recovery::parse_http_response_date_header(text)
+        {
+            return Some(utc);
+        }
+    }
+    None
+}
+
+pub(super) fn start_clock_diag_probe(
+    f: &Frame,
+    ctx: egui::Context,
+    anchor_secs: Option<u64>,
+) -> std::sync::mpsc::Receiver<ClockDiagSnapshot> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app._rt.spawn_blocking(move || {
+        let now_unix = net_diag::current_unix_secs().unwrap_or(0);
+        #[cfg(target_os = "linux")]
+        let timedatectl = std::process::Command::new("timedatectl")
+            .arg("show")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| net_diag::parse_timedatectl_show(&s));
+        #[cfg(not(target_os = "linux"))]
+        let timedatectl: Option<net_diag::TimedatectlInfo> = None;
+
+        #[cfg(target_os = "linux")]
+        let chrony = std::process::Command::new("chronyc")
+            .arg("tracking")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| net_diag::parse_chronyc_tracking(&s));
+        #[cfg(not(target_os = "linux"))]
+        let chrony: Option<net_diag::ChronyTrackingInfo> = None;
+
+        let http_cfg = clock_recovery::PlainHttpDateProbeConfig::default();
+        let http_utc = probe_plain_http_date_utc(&http_cfg);
+        let status = if let Some(net_utc) = http_utc {
+            clock_recovery::assess_http_date_skew(
+                now_unix,
+                net_utc,
+                clock_recovery::DEFAULT_CLOCK_SKEW_THRESHOLD_SECS,
+            )
+        } else if let Some(anchor) = anchor_secs {
+            clock_recovery::detect_cold_boot_epoch(
+                now_unix,
+                anchor,
+                clock_recovery::DEFAULT_CLOCK_SKEW_THRESHOLD_SECS,
+            )
+        } else {
+            clock_recovery::ClockRecoveryStatus::Synced
+        };
+
+        let _ = tx.send(ClockDiagSnapshot {
+            timedatectl,
+            chrony,
+            http_utc,
+            status,
+            checked_unix: now_unix,
+        });
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+pub(super) fn poll_clock_diag(bp: &mut BigPicture) {
+    if !bp.settings.clock_guard_loaded {
+        bp.settings.clock_guard_loaded = true;
+        bp.settings.clock_guard =
+            clock_recovery::ClockGuard::default_anchor_path().map(clock_recovery::ClockGuard::new);
+    }
+    if let Some(rx) = &bp.settings.clock_rx {
+        match rx.try_recv() {
+            Ok(snap) => {
+                if snap.status.is_synced()
+                    && snap.checked_unix > 0
+                    && let Some(guard) = bp.settings.clock_guard.as_mut()
+                {
+                    let _ = guard.record_known_good(snap.checked_unix);
+                }
+                bp.settings.clock_probe = Some((Instant::now(), snap));
+                bp.settings.clock_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                bp.settings.clock_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}
+
+pub(super) fn format_clock_diag_status(bp: &BigPicture) -> String {
+    let now_unix = net_diag::current_unix_secs();
+    let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
+    if bp.settings.clock_rx.is_some()
+        || matches!(
+            bp.clock_recovery_status,
+            clock_recovery::ClockRecoveryStatus::SyncInProgress
+        )
+    {
+        t!("Probing NTP and HTTP Date…").to_string()
+    } else if let Some((_, probe)) = &bp.settings.clock_probe {
+        let ntp_synced = probe.timedatectl.as_ref().and_then(|t| t.ntp_synchronized);
+        let ntp_str = match ntp_synced {
+            Some(true) => t!("NTP synced"),
+            Some(false) => t!("NTP unsynced"),
+            None => t!("NTP unknown"),
+        };
+        let report = net_diag::ClockSyncReport::evaluate(
+            probe.timedatectl.as_ref(),
+            probe.chrony.as_ref(),
+            Some(probe.checked_unix),
+        );
+        let http_tag = if probe.http_utc.is_some() { " · HTTP Date OK" } else { "" };
+        match probe.status {
+            clock_recovery::ClockRecoveryStatus::Synced if !report.is_waiting_for_ntp() => {
+                format!(
+                    "{} · {ntp_str}{http_tag}",
+                    t!("Healthy · RTC anchor saved")
+                )
+            }
+            clock_recovery::ClockRecoveryStatus::SkewDetectedViaHttpDate { delta_secs, .. } => {
+                format!(
+                    "{} ({delta_secs:+}s) · {ntp_str}{http_tag}",
+                    t!("Clock skew detected")
+                )
+            }
+            clock_recovery::ClockRecoveryStatus::ColdBootEpochDetected { .. } => {
+                format!(
+                    "{} · {ntp_str}{http_tag}",
+                    t!("Cold-boot epoch detected")
+                )
+            }
+            _ => format!("{ntp_str}{http_tag} · {}", t!("Waiting for NTP sync")),
+        }
+    } else {
+        let clock_diag = clock_recovery::diagnose_clock(now_unix.unwrap_or(0), anchor_secs, None);
+        let clock_plan = clock_diag.recovery_plan();
+        if !clock_diag.is_healthy() {
+            if is_zh_cn() {
+                clock_plan.message_zh_cn.to_string()
+            } else {
+                clock_plan.message_en.to_string()
+            }
+        } else {
+            t!("Healthy · Cold-boot RTC guard active").to_string()
+        }
+    }
+}
+
+pub(super) fn start_bluetooth_probe(
+    f: &Frame,
+    ctx: egui::Context,
+) -> std::sync::mpsc::Receiver<BluetoothProbeSnapshot> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app._rt.spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let snap = {
+            let show_out = std::process::Command::new("bluetoothctl")
+                .arg("show")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok());
+            let mut adapter = show_out
+                .as_deref()
+                .and_then(bluez_manager::parse_bluetoothctl_show)
+                .unwrap_or_default();
+            let rfkill = std::process::Command::new("rfkill")
+                .arg("list")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|raw| bluez_manager::parse_rfkill_list(&raw))
+                .unwrap_or_default();
+            bluez_manager::apply_bluetooth_rfkill(&mut adapter, &rfkill);
+            let mut devices = std::process::Command::new("bluetoothctl")
+                .arg("devices")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|raw| bluez_manager::parse_bluetoothctl_devices(&raw))
+                .unwrap_or_default();
+            for dev in &mut devices {
+                if let Ok(out) = std::process::Command::new("bluetoothctl")
+                    .args(["info", &dev.mac])
+                    .output()
+                    && out.status.success()
+                    && let Ok(text) = String::from_utf8(out.stdout)
+                    && let Some(detailed) = bluez_manager::parse_bluetoothctl_info(&text)
+                {
+                    *dev = detailed;
+                }
+            }
+            devices.sort_by(bluez_manager::cmp_devices_for_game_mode);
+            BluetoothProbeSnapshot {
+                adapter,
+                rfkill,
+                devices,
+                available: show_out.is_some(),
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let snap = BluetoothProbeSnapshot::default();
+        let _ = tx.send(snap);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+/// Spawn a strictly bounded 15s `bluetoothctl scan on` discovery task that auto-stops
+/// on timer expiry or early `stop_flag` cancellation (strictly Bluetooth-only; never touches Wi-Fi/SSH).
+pub(super) fn start_bluetooth_scan(
+    f: &Frame,
+    ctx: egui::Context,
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        f.app._rt.spawn_blocking(move || {
+            use std::sync::atomic::Ordering;
+            let scan_on = bluez_manager::build_scan_cmd(true);
+            let scan_off = bluez_manager::build_scan_cmd(false);
+            if bluez_manager::validate_safe_radio_command(&scan_on, &[]).is_err()
+                || bluez_manager::validate_safe_radio_command(&scan_off, &[]).is_err()
+            {
+                stop_flag.store(true, Ordering::Release);
+                return;
+            }
+            let _ = std::process::Command::new(&scan_on.program)
+                .args(&scan_on.args)
+                .env("LC_ALL", "C")
+                .status();
+            let deadline = Instant::now() + Duration::from_secs(bluez_manager::SCAN_TIMEOUT_SECS);
+            while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let _ = std::process::Command::new(&scan_off.program)
+                .args(&scan_off.args)
+                .env("LC_ALL", "C")
+                .status();
+            stop_flag.store(true, Ordering::Release);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (f, ctx, stop_flag);
+    }
+}
+
+/// Execute validated SSH-safe Bluetooth-only commands (`hci*` / `bluetoothctl` only; NEVER `wlan*` or `rfkill block all`).
+pub(super) fn spawn_safe_bt_cmds(
+    f: &Frame,
+    ctx: egui::Context,
+    cmds: Vec<bluez_manager::ArgvCommand>,
+    rfkill_entries: Vec<bluez_manager::RfkillEntry>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        f.app._rt.spawn_blocking(move || {
+            for cmd in cmds {
+                if bluez_manager::validate_safe_radio_command(&cmd, &rfkill_entries).is_ok() {
+                    let _ = std::process::Command::new(&cmd.program)
+                        .args(&cmd.args)
+                        .status();
+                }
+            }
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (f, ctx, cmds, rfkill_entries);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn show_wifi_modal(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    steam_skin: bool,
+) -> bool {
+    let Some(mut modal) = bp.settings.wifi_modal.take() else {
+        return false;
+    };
+    let s = f.s;
+    let screen = ui.ctx().content_rect();
+    let p = ui.painter().clone();
+    p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(180));
+    let bg = if steam_skin { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
+    let text_col = if steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
+    let dim_col = if steam_skin { steam_skin_settings::COLOR_TEXT_SECONDARY } else { f.t.text_dim };
+    let radius = if steam_skin { CornerRadius::same(4) } else { paint::radius(14.0 * s) };
+
+    match &mut modal {
+        WifiModalState::ForgetConfirm { name, uuid, focus_confirm } => {
+            let card_w = (520.0 * s).min(screen.width() - 48.0 * s);
+            let card_h = (220.0 * s).min(screen.height() - 48.0 * s);
+            let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+            p.rect_filled(card, radius, bg);
+            p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
+            paint::line(
+                &p,
+                pos2(card.left() + 28.0 * s, card.top() + 24.0 * s),
+                Align2::LEFT_TOP,
+                t!("Forget Wi-Fi network"),
+                w::font_bold(24.0 * s),
+                text_col,
+                card.width() - 56.0 * s,
+            );
+            paint::line(
+                &p,
+                pos2(card.left() + 28.0 * s, card.top() + 70.0 * s),
+                Align2::LEFT_TOP,
+                name.as_str(),
+                w::font(19.0 * s),
+                dim_col,
+                card.width() - 56.0 * s,
+            );
+            let btn_w = (card.width() - 72.0 * s) * 0.5;
+            let btn_h = 52.0 * s;
+            let btn_y = card.bottom() - btn_h - 22.0 * s;
+            let cancel_rect = Rect::from_min_size(pos2(card.left() + 28.0 * s, btn_y), vec2(btn_w, btn_h));
+            let forget_rect = Rect::from_min_size(pos2(cancel_rect.right() + 16.0 * s, btn_y), vec2(btn_w, btn_h));
+            let cancel_id = Id::unique("bp-set-wifi-forget-cancel");
+            let forget_id = Id::unique("bp-set-wifi-forget-confirm");
+            if bp.focus.current != Some(cancel_id) && bp.focus.current != Some(forget_id) {
+                bp.focus.current = Some(if *focus_confirm { forget_id } else { cancel_id });
+            }
+            bp.preferred = Some(cancel_id);
+            let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, screen, Place::Bar);
+            let forget_hit = bp.focus.item(ui, forget_id, forget_rect, screen, Place::Bar);
+            *focus_confirm = forget_hit.focused;
+            p.rect_filled(cancel_rect, radius, if cancel_hit.focused { f.t.accent } else { f.t.surface_hover });
+            p.rect_filled(forget_rect, radius, if forget_hit.focused { f.t.danger } else { f.t.surface_hover });
+            p.text(
+                cancel_rect.center(),
+                Align2::CENTER_CENTER,
+                t!("Cancel"),
+                w::font_semibold(20.0 * s),
+                if cancel_hit.focused { f.t.on_accent } else { text_col },
+            );
+            p.text(
+                forget_rect.center(),
+                Align2::CENTER_CENTER,
+                t!("Forget"),
+                w::font_semibold(20.0 * s),
+                if forget_hit.focused { Color32::WHITE } else { f.t.danger },
+            );
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc || cancel_hit.activated {
+                return true;
+            }
+            if forget_hit.activated {
+                bp.system.forget_saved_wifi(uuid.clone(), ui.ctx());
+                return true;
+            }
+        }
+        WifiModalState::Connect {
+            ssid,
+            security,
+            hidden,
+            psk,
+            active_field,
+            show_psk,
+            error,
+        } => {
+            let osk_h = crate::bigpicture::osk::overlay_height(screen, s, &bp.osk);
+            let card_w = (620.0 * s).min(screen.width() - 48.0 * s);
+            let card_h = if *hidden { 280.0 * s } else { 220.0 * s };
+            let card_top = ((screen.height() - osk_h - card_h) * 0.5).max(screen.top() + 20.0 * s);
+            let card = Rect::from_min_size(
+                pos2(screen.center().x - card_w * 0.5, card_top),
+                vec2(card_w, card_h),
+            );
+            p.rect_filled(card, radius, bg);
+            p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
+
+            let title = if *hidden {
+                t!("Connect to hidden network").to_string()
+            } else {
+                format!("{} · {}", t!("Wi-Fi"), ssid)
+            };
+            paint::line(
+                &p,
+                pos2(card.left() + 24.0 * s, card.top() + 18.0 * s),
+                Align2::LEFT_TOP,
+                &title,
+                w::font_bold(22.0 * s),
+                text_col,
+                card.width() - 48.0 * s,
+            );
+
+            let mut field_y = card.top() + 62.0 * s;
+            let field_w = card.width() - 48.0 * s;
+            let field_h = 46.0 * s;
+            if *hidden {
+                let ssid_rect = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
+                p.rect_filled(ssid_rect, radius, f.t.surface_hover);
+                let active = *active_field == 0;
+                if active {
+                    p.rect_stroke(ssid_rect, radius, egui::Stroke::new(2.0, f.t.accent), egui::StrokeKind::Inside);
+                }
+                crate::bigpicture::osk::paint_single_line_field(
+                    &p,
+                    ssid_rect.shrink2(vec2(12.0 * s, 6.0 * s)),
+                    ssid,
+                    t!("Network name (SSID)"),
+                    w::font_semibold(19.0 * s),
+                    &f.t,
+                    f.now,
+                    active,
+                    if active { bp.osk.caret } else { ssid.chars().count() },
+                    active && bp.osk.selected_all,
+                );
+                field_y += field_h + 14.0 * s;
+            }
+
+            let psk_rect = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
+            p.rect_filled(psk_rect, radius, f.t.surface_hover);
+            let psk_active = !*hidden || *active_field == 1;
+            if psk_active {
+                p.rect_stroke(psk_rect, radius, egui::Stroke::new(2.0, f.t.accent), egui::StrokeKind::Inside);
+            }
+            let masked_psk: String = if *show_psk {
+                psk.clone()
+            } else {
+                "•".repeat(psk.chars().count())
+            };
+            crate::bigpicture::osk::paint_single_line_field(
+                &p,
+                psk_rect.shrink2(vec2(12.0 * s, 6.0 * s)),
+                &masked_psk,
+                t!("Password"),
+                w::font_semibold(19.0 * s),
+                &f.t,
+                f.now,
+                psk_active,
+                if psk_active { bp.osk.caret } else { psk.chars().count() },
+                psk_active && bp.osk.selected_all,
+            );
+
+            if let Some(err) = error.as_deref() {
+                paint::line(
+                    &p,
+                    pos2(card.left() + 24.0 * s, psk_rect.bottom() + 10.0 * s),
+                    Align2::LEFT_TOP,
+                    err,
+                    w::font(16.0 * s),
+                    f.t.danger,
+                    field_w,
+                );
+            }
+
+            let mut osk_input = crate::bigpicture::osk::OskInput::default();
+            osk_input.dir = bp.focus.last_dir;
+            osk_input.x = f.x;
+            osk_input.y = f.y;
+            osk_input.lt = f.lt;
+            osk_input.rt = f.rt;
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                return true;
+            }
+            if f.y {
+                *show_psk = !*show_psk;
+            }
+
+            let mut submit = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let is_psk_field = !*hidden || *active_field == 1;
+            let target_field = if is_psk_field {
+                &mut *psk
+            } else {
+                &mut *ssid
+            };
+            let max_len = if is_psk_field {
+                Some(net_diag::MAX_WIFI_PSK_BYTES)
+            } else {
+                Some(net_diag::MAX_WIFI_SSID_BYTES)
+            };
+            let (_, tab_dir) = crate::bigpicture::osk::edit_physical_segment(
+                &mut bp.osk,
+                target_field,
+                ui.ctx(),
+                false,
+                false,
+                !is_psk_field || *show_psk,
+                *hidden,
+            );
+            if tab_dir != 0 && *hidden {
+                *active_field = if *active_field == 0 { 1 } else { 0 };
+            }
+
+            bp.osk.hover_haptics = f.app.prefs.osk_touchpad_haptics;
+            for action in crate::bigpicture::osk::draw_overlay(
+                &mut bp.osk,
+                ui,
+                &f.t,
+                s,
+                screen,
+                f.now,
+                t!("Connect"),
+                osk_input,
+            ) {
+                ui.ctx().request_repaint();
+                let tgt = if *hidden && *active_field == 0 {
+                    &mut *ssid
+                } else {
+                    &mut *psk
+                };
+                let out = crate::bigpicture::osk::apply_overlay_action(&mut bp.osk, tgt, action, max_len, false);
+                if out.hide {
+                    return true;
+                }
+                if out.tab_dir != 0 && *hidden {
+                    *active_field = if *active_field == 0 { 1 } else { 0 };
+                }
+                if out.submitted {
+                    if *hidden && *active_field == 0 {
+                        *active_field = 1;
+                    } else {
+                        submit = true;
+                    }
+                }
+            }
+
+            if submit {
+                if let Err(e) = net_diag::validate_wifi_ssid(ssid) {
+                    *error = Some(e.to_owned());
+                } else if psk.is_empty() && !security.requires_password() {
+                    bp.system
+                        .connect_wifi(ssid.clone(), None, *security, *hidden, ui.ctx());
+                    return true;
+                } else if psk.is_empty() && *hidden {
+                    bp.system.connect_wifi(
+                        ssid.clone(),
+                        None,
+                        net_diag::WifiSecurity::Open,
+                        true,
+                        ui.ctx(),
+                    );
+                    return true;
+                } else if let Err(e) = net_diag::validate_wifi_psk(psk) {
+                    *error = Some(e.to_owned());
+                } else {
+                    let secret = std::mem::take(psk);
+                    bp.system
+                        .connect_wifi(ssid.clone(), Some(secret), *security, *hidden, ui.ctx());
+                    return true;
+                }
+            }
+        }
+    }
+
+    bp.settings.wifi_modal = Some(modal);
+    true
+}
+
+pub(super) fn network_details_root(bp: &BigPicture) -> bool {
+    let available = bp.is_steam_skin()
+        && matches!(bp.page(), Page::Settings)
+        && bp.settings.section == INTERNET
+        && !bp.osk_open()
+        && !bp.settings.skin_dropdown.is_open()
+        && !bp.settings.steam_theme_nav.is_open()
+        && bp.settings.eject_confirm.is_none()
+        && bp.settings.signout_guard.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let available = available && bp.settings.wifi_modal.is_none();
+    available
+}
+
+pub(super) fn network_details_open(bp: &BigPicture) -> bool {
+    network_details_root(bp) && bp.settings.network_details.is_open()
+}
+
+pub(super) fn enter_network_details(bp: &mut BigPicture) -> bool {
+    let eligible = network_details_root(bp);
+    let row_index = bp.settings.last_row_index;
+    let rows = bp.scroller("rows");
+    let (pos, target) = (rows.pos, rows.target);
+    if !bp.settings.network_details.enter(eligible, row_index, pos, target) {
+        return false;
+    }
+    bp.settings.network_transition_focus = Some((network_details::back_id(), Some(0)));
+    let scroller = bp.scroller("network-details");
+    scroller.pos = 0.0;
+    scroller.target = 0.0;
+    true
+}
+
+pub(super) fn close_network_details(bp: &mut BigPicture) -> bool {
+    if !network_details_open(bp) {
+        return false;
+    }
+    let Some(parent) = bp.settings.network_details.back() else { return false };
+    bp.settings.network_transition_focus = Some((parent.row, parent.row_index));
+    bp.settings.rows_paused = Some(parent.row);
+    let scroller = bp.scroller("rows");
+    scroller.pos = parent.scroll;
+    scroller.target = parent.scroll_target;
+    true
+}
+
+pub(super) fn apply_network_transition_focus(bp: &mut BigPicture) {
+    if let Some((row, index)) = bp.settings.network_transition_focus.take() {
+        bp.focus.current = Some(row);
+        bp.focus.by_pointer = false;
+        bp.settings.last_focus = Some(row);
+        bp.settings.last_row_index = index;
+    }
+}
+
+pub(super) fn bluetooth_overview_scope(bp: &BigPicture) -> bool {
+    let available = bp.is_steam_skin()
+        && matches!(bp.page(), Page::Settings)
+        && bp.settings.section == BLUETOOTH
+        && !bp.osk_open()
+        && !bp.settings.skin_dropdown.is_open()
+        && !bp.settings.steam_theme_nav.is_open()
+        && bp.settings.eject_confirm.is_none()
+        && bp.settings.signout_guard.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let available = available && bp.settings.wifi_modal.is_none();
+    available
+}
+
+pub(super) fn enter_bluetooth_overview(bp: &mut BigPicture) -> bool {
+    if !bluetooth_overview_scope(bp) || bp.settings.bluetooth_overview_parent.is_some() {
+        return false;
+    }
+    let row_index = bp.settings.last_row_index;
+    let rows = bp.scroller("rows");
+    let (pos, target) = (rows.pos, rows.target);
+    bp.settings.bluetooth_overview_parent = Some(BluetoothOverviewParent { row_index, pos, target });
+    bp.settings.bluetooth_transition_focus = Some((bluetooth_overview::back_id(), Some(0)));
+    let scroller = bp.scroller("bluetooth-overview");
+    scroller.pos = 0.0;
+    scroller.target = 0.0;
+    true
+}
+
+pub(super) fn close_bluetooth_overview(bp: &mut BigPicture) -> bool {
+    if !bluetooth_overview_scope(bp) {
+        return false;
+    }
+    let Some(parent) = bp.settings.bluetooth_overview_parent.take() else { return false };
+    let row = bluetooth_overview::entry_id();
+    bp.settings.bluetooth_transition_focus = Some((row, parent.row_index));
+    bp.settings.rows_paused = Some(row);
+    let rows = bp.scroller("rows");
+    rows.pos = parent.pos;
+    rows.target = parent.target;
+    true
+}
+
+pub(super) fn apply_bluetooth_transition_focus(bp: &mut BigPicture) {
+    if let Some((row, index)) = bp.settings.bluetooth_transition_focus.take() {
+        bp.focus.current = Some(row);
+        bp.focus.by_pointer = false;
+        bp.settings.last_focus = Some(row);
+        bp.settings.last_row_index = index;
+    }
+}
+
+pub(super) fn bluetooth_overview_cache(
+    settings: &SettingsState, now: Instant,
+) -> Option<&(Instant, BluetoothProbeSnapshot)> {
+    // The only input is the previously published root snapshot. In particular,
+    // don't receive an in-flight worker or start discovery from this child.
+    if settings.bt_rx.is_some()
+        || settings.bt_scan.as_ref().is_some_and(|scan| scan.remaining_secs_at(now) > 0)
+    {
+        return None;
+    }
+    settings.bt_cache.as_ref()
+}
+
+pub(super) fn show_bluetooth_overview(
+    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32, now: Instant,
+) -> bool {
+    if !bluetooth_overview_scope(bp) || bp.settings.bluetooth_overview_parent.is_none() {
+        return false;
+    }
+    let cache = bluetooth_overview_cache(&bp.settings, now);
+    let model = bluetooth_overview::project(cache, now);
+    if let Some((sample_time, _)) = cache {
+        let age = now.saturating_duration_since(*sample_time);
+        // The cache can expire while no inputs are arriving. Only repaint the
+        // existing view; don't enqueue a worker or touch the root scanner.
+        for ttl in [bluetooth_overview::SIGNAL_TTL, bluetooth_overview::CACHE_TTL] {
+            if age < ttl {
+                ui.ctx().request_repaint_after(ttl - age);
+            }
+        }
+    }
+    let s = primitives::sanitize_scale(scale);
+    let clip = view.intersect(ui.clip_rect());
+    if !clip.is_positive() {
+        return true;
+    }
+    let left = clip.left() + pad;
+    let top = clip.top() + 8.0 * s;
+    ui.painter().text(pos2(left, top), Align2::LEFT_TOP, t!("Bluetooth devices"),
+        w::font_bold(38.0 * s), steam_skin_settings::COLOR_TEXT_PRIMARY);
+    let body = Rect::from_min_max(
+        pos2(left, (top + 68.0 * s).min(clip.bottom())),
+        pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
+    ).intersect(clip);
+    if !body.is_positive() {
+        return true;
+    }
+    bp.preferred = Some(bluetooth_overview::back_id());
+    let origin = body.top() - bp.scroller("bluetooth-overview").pos;
+    let result = bluetooth_overview::draw(ui, &mut bp.focus, body,
+        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, &model);
+    if result.action == Some(bluetooth_overview::OverviewAction::Back) {
+        if close_bluetooth_overview(bp) {
+            ui.ctx().request_repaint();
+        }
+        return true;
+    }
+    if ui.is_enabled() {
+        let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
+            .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
+        let scroll = bp.scroller("bluetooth-overview");
+        if ui.rect_contains_pointer(body) {
+            scroll.target -= ui.input(|i| i.smooth_scroll_delta.y);
+        }
+        if let Some((start, end)) = reveal {
+            scroll.reveal(start, end, body.height(), 16.0 * s);
+        }
+        scroll.clamp(result.next_y - origin, body.height());
+        scroll.step(ui);
+    }
+    true
+}
+
+pub(super) fn internet_account_row(online: bool) -> Row {
+    Row::Info {
+        label: t!("Internet").into(),
+        value: if online { t!("Connected to Steam").into() } else { t!("Offline mode").into() },
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn internet_wifi_notice(ssh_session_active: bool, message: Option<&str>) -> Option<Row> {
+    if ssh_session_active {
+        Some(Row::Info {
+            label: t!("SSH safety guard").into(),
+            value: t!("Wi-Fi changes blocked while SSH is active").into(),
+        })
+    } else {
+        message.map(|msg| Row::Info { label: t!("Wi-Fi status").into(), value: msg.into() })
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn aurora_default_wifi_rows<'a>(
+    published: default_network_details::Wifi, broadcast_ssid: Option<&'a str>, signal: Option<u8>,
+    unsettled: bool, current: Option<default_network_details::Association<'a>>,
+    cached: Option<default_network_details::CachedRoutes<'a>>,
+) -> [Row; 2] {
+    use default_network_details::Wifi;
+    // A pending operation can make the earlier Connected observation stale;
+    // preserve definite disconnected/connecting/disabled states otherwise.
+    let link = if published == Wifi::Connected && unsettled { Wifi::Unknown } else { published };
+    let projection = default_network_details::project(link, broadcast_ssid, unsettled, current, cached);
+    let status: String = match projection.link {
+        Wifi::Connected => match (projection.ssid, signal.filter(|s| *s <= 100)) {
+            (Some(ssid), Some(signal)) => format!("{} · {ssid} ({signal}%)", t!("Connected")),
+            (Some(ssid), None) => format!("{} · {ssid}", t!("Connected")),
+            // A strength alone is not useful evidence of a specifically named network.
+            (None, _) => t!("Connected").into(),
+        },
+        Wifi::Disconnected => t!("Disconnected").into(),
+        Wifi::Connecting => t!("Connecting…").into(),
+        Wifi::Blocked => t!("Off").into(),
+        Wifi::Unavailable => t!("Adapter unavailable").into(),
+        Wifi::Unknown => t!("Unknown").into(),
+    };
+    [
+        Row::Info { label: t!("Wi-Fi").into(), value: status },
+        Row::Info { label: t!("Network details").into(), value: projection.detail_value() },
+    ]
+}
+
+pub(super) fn cached_network_clock_status(bp: &BigPicture) -> Option<&'static str> {
+    use clock_recovery::ClockRecoveryStatus as Status;
+    let (_, probe) = bp.settings.clock_probe.as_ref()?;
+    Some(match probe.status {
+        Status::Synced => match probe.timedatectl.as_ref().and_then(|sample| sample.ntp_synchronized) {
+            Some(true) => t!("NTP synced"),
+            Some(false) => t!("NTP unsynced"),
+            None => t!("NTP unknown"),
+        },
+        Status::ColdBootEpochDetected { .. } => t!("Cold-boot epoch detected"),
+        Status::SkewDetectedViaHttpDate { .. } | Status::TlsErrorSuspectsClockSkew =>
+            t!("Clock skew detected"),
+        Status::SyncInProgress => t!("Waiting for NTP sync"),
+    })
+}
+
+pub(super) fn draw_cached_network_details(
+    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
+    snapshot: &network_details::CachedNetwork<'_>,
+) {
+    let s = primitives::sanitize_scale(scale);
+    let clip = view.intersect(ui.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let title = t!("Network details");
+    let left = clip.left() + pad;
+    let top = clip.top() + 8.0 * s;
+    ui.painter().text(pos2(left, top), Align2::LEFT_TOP, title, w::font_bold(38.0 * s),
+        steam_skin_settings::COLOR_TEXT_PRIMARY);
+    let body = Rect::from_min_max(
+        pos2(left, (top + 68.0 * s).min(clip.bottom())),
+        pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
+    ).intersect(clip);
+    if !body.is_positive() {
+        return;
+    }
+    bp.preferred = Some(network_details::back_id());
+    let pos = bp.scroller("network-details").pos;
+    let origin = body.top() - pos;
+    let body_result = network_details::draw(ui, &mut bp.focus, body,
+        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, snapshot);
+    if body_result.action == Some(network_details::DetailsAction::Back) {
+        if close_network_details(bp) {
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+    if !ui.is_enabled() {
+        return;
+    }
+    let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
+        .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
+    let scroller = bp.scroller("network-details");
+    if ui.rect_contains_pointer(body) {
+        scroller.target -= ui.input(|i| i.smooth_scroll_delta.y);
+    }
+    if let Some((start, end)) = reveal {
+        scroller.reveal(start, end, body.height(), 16.0 * s);
+    }
+    scroller.clamp(body_result.next_y - origin, body.height());
+    scroller.step(ui);
+}
+
+pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame) {
+    // Only the already-published health snapshot is read by this page. The
+    // worker address report provides no connection or lease receipt, so even
+    // a matching SSID is not a license to expose a previous address.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (observed, status) = (
+        bp.sys_status.health.wifi_details.ssid.clone(),
+        Some(bp.sys_status.wifi_detail()),
+    );
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (observed, status): (Option<String>, Option<String>) = (None, None);
+    let clock = cached_network_clock_status(bp);
+    let link = if observed.is_some() { network_details::Link::Connected } else { network_details::Link::Unknown };
+    let snapshot = network_details::CachedNetwork {
+        link,
+        status_label: status.as_deref(),
+        observed_ssid: observed.as_deref(),
+        cache_active_ssid: None,
+        cache_unsettled: true,
+        address_receipt_current: false,
+        addresses: None,
+        clock_status: clock,
+    };
+    draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &snapshot);
+}

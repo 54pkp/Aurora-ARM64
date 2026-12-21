@@ -108,9 +108,8 @@ pub(super) fn reference_room(width: f32, height: f32, ppp: f32, unit: f32) -> bo
         && ppp > 0.0
         && unit.is_finite()
         && unit > 0.0
-        && (width * ppp - 1920.0).abs() <= 2.0
-        && (height * ppp - 1080.0).abs() <= 2.0
-        && (970.0..=1050.0).contains(&(width / unit))
+        && width.is_finite() && height.is_finite()
+        && width >= 760.0*unit && height >= 360.0*unit && width >= height
 }
 
 pub(super) fn advanced(
@@ -368,14 +367,16 @@ mod tests {
     }
 
     #[test]
-    fn w194_general_reference_only_at_measured_density() {
+    fn general_fold_requires_logical_room_not_a_physical_resolution() {
         assert!(reference_room(1920.0, 1080.0, 1.0, 1.9));
         assert!(reference_room(960.0, 540.0, 2.0, 0.95));
+        assert!(reference_room(1800.0,1080.0,1.0,1.9));
+        assert!(reference_room(1280.0,800.0,1.0,1.3));
         for (w, h, p, u) in [
             (1280.0, 720.0, 1.0, 1.9),
             (1920.0, 1080.0, 1.0, 2.8),
             (1920.0, 1080.0, f32::NAN, 1.9),
-            (1800.0, 1080.0, 1.0, 1.9),
+            (600.0, 900.0, 1.0, 1.0),
         ] {
             assert!(!reference_room(w, h, p, u));
         }

@@ -595,6 +595,13 @@ impl QuickAccess {
             }
             self.help_active = false;
             self.section = section;
+            // Re-entering a stock settings/performance tab starts at its first
+            // complete control; never reuse an offset from a previous visit.
+            if self.steam_mode && matches!(section, Section::System | Section::Performance) {
+                let state = &mut self.sections[section.index()];
+                state.scroll = Scroller::default();
+                state.focus.current = Some(qa_tab_id(section));
+            }
             self.protect_decky = false;
             self.pending = PendingInput::default();
             self.stop.0 = None;
@@ -935,23 +942,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         ui.ctx().request_repaint();
     }
     let drawer_surface = bp.surface == super::PictureSurface::Drawer;
-    // The measured capture is the zh-CN launcher above an idle Home. In-game
-    // banners, downloads, extra tabs, accessibility overrides and previews retain
-    // their complete original render/input paths; no scene or data is fabricated.
     let stock = matches!(drawer.active_steam_tab(), SteamRailTab::Notifications | SteamRailTab::Friends
         | SteamRailTab::Settings | SteamRailTab::Performance | SteamRailTab::Media | SteamRailTab::Help);
-    let scene = steam_skin && stock && bp.surface == super::PictureSurface::Launcher
-        && qam::gap12_odin_session() && is_zh_cn() && !f.app.demo
-        && matches!(bp.page(), Page::Tab(Tab::Home)) && f.app.state.playing.is_none()
-        && active_downloads(&f.app.state).next().is_none()
-        && {
-            // The handheld's reference picture-scale can itself exceed 100%.
-            // Its actual density is checked below; don't mistake it for a
-            // text-accessibility override and inadvertently disable the profile.
-            let acc = bp.settings.ensure_accessibility_loaded();
-            !f.app.prefs.fps_high_contrast && !acc.high_contrast && acc.ui_text_scale_pct == 100
-        };
-    let gap12 = Gap12::for_surface(ui.ctx().content_rect(), screen, ui.ctx().pixels_per_point(), s, scene);
+    let gap12 = Gap12::for_surface(ui.ctx().content_rect(), screen, ui.ctx().pixels_per_point(), s, steam_skin && stock);
     let mut palette = SteamSkinPalette::steam_deck_dark();
     if gap12.is_some() { palette.active_rail_bg = Color32::from_rgb(39, 44, 50); }
     let theme = if steam_skin { steam_drawer_theme(&base_theme, &palette) } else { base_theme };
@@ -1157,7 +1150,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 SteamRailTab::Friends => 22.0, SteamRailTab::Notifications => 20.0,
                 _ => 16.0,
             };
-            viewport_top + style.px(inset) - section.scroll.pos
+            top + style.px(inset)
         } else { top + 6.0 * s },
         s,
         active: active && !close,
@@ -1255,7 +1248,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 &mut rows, bp, f, steam_skin, &palette, &mut drawer.notification_preferences_open,
             ),
             Section::Media => {
-                let browse = if is_zh_cn() { "浏览原声音轨" } else { "Browse soundtracks" };
+                let browse = t!("Browse soundtracks");
                 let browse_id = qa_id("browse-soundtracks");
                 let open = if let Some(style) = gap12 {
                     style.action(&mut rows, browse_id, browse)
@@ -1615,7 +1608,7 @@ fn draw_steam_header_and_rail_profile(
     let pad_x = gap12.map_or_else(|| steam_qam_content_pad(content_pane.width(), s), |g| g.px(32.0));
     let title_scale = gap12.map_or_else(|| (header_rect.height() / SpMetrics::QAM_HEADER_HEIGHT).max(s),
         |g| g.px(42.0) / 22.0);
-    let title = if gap12.is_some() && active_tab == SteamRailTab::Media { "原声音轨" } else { active_tab.title() };
+    let title = active_tab.title();
     draw_steam_qam_title(&p, header_rect, pad_x, title, title_scale, palette);
     let high_contrast = ui.ctx().data(|d| {
         d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
@@ -4761,6 +4754,25 @@ fn odin_refresh_and_armada_commands_never_emit_forbidden_npu_writes() {
         let cmd = perf_profile::build_armada_profile_command(profile).unwrap();
         assert!(!cmd.program.contains("/run/vela-npu/power"));
         assert!(cmd.args.iter().all(|a| !a.contains("/run/vela-npu/power")));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stock_tab_reentry_starts_at_top_without_affecting_legacy_scroll() {
+    for steam_mode in [true, false] {
+        let mut drawer = QuickAccess::new(0.0, Section::System);
+        drawer.steam_mode = steam_mode;
+        drawer.sections[Section::Performance.index()].scroll.pos = 83.0;
+        drawer.sections[Section::Performance.index()].scroll.target = 115.0;
+        drawer.select(Section::Performance);
+        let s = &drawer.sections[Section::Performance.index()];
+        if steam_mode {
+            assert_eq!((s.scroll.pos, s.scroll.target), (0.0, 0.0));
+            assert_eq!(s.focus.current, Some(qa_tab_id(Section::Performance)));
+        } else {
+            assert_eq!((s.scroll.pos, s.scroll.target), (83.0, 115.0));
+        }
     }
 }
 

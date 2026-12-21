@@ -276,6 +276,8 @@ pub struct LoginForm {
     pub(crate) splash_offline_ready: bool,
     /// A saved login couldn't reach Steam ("Connection error").
     pub connection_error: Option<crate::offline_ui::ConnectionError>,
+    /// A manually selected retry must surface its next failure, not silently undo the choice.
+    pub(crate) manual_connection_retry: bool,
     /// Which field receives desktop OSK / Big Picture login text input.
     pub(crate) osk_field: Option<LoginField>,
     /// `None` follows `app.has_touchscreen()`; `Some(b)` is an explicit user toggle.
@@ -460,6 +462,7 @@ impl LoginForm {
         wipe_secret(&mut self.password);
         wipe_secret(&mut self.code);
         self.forget_after_login = false;
+        self.manual_connection_retry = false;
         self.bp_forget_confirm = None;
         self.signing_in = Some(account.clone());
         self.submitted = true;
@@ -474,6 +477,18 @@ impl LoginForm {
         self.loading_offline = matches!(&command, Command::StartOffline { .. });
         self.splash_offline_ready = false;
         Some(command)
+    }
+
+    /// Only the unattended, matching saved-account attempt may take this one-time shortcut.
+    /// begin_saved marks user-chosen accounts submitted; Retry is tagged independently.
+    pub(crate) fn boot_offline_command(&mut self, standalone: bool, account: &str,
+        preferred: Option<&str>, engine_ready: bool) -> Option<Command> {
+        if !standalone || !engine_ready || self.submitted || self.manual_connection_retry
+            || !self.awaiting_saved(account)
+            || !preferred.is_some_and(|p| p.eq_ignore_ascii_case(account)) {
+            return None;
+        }
+        self.start_offline_now()
     }
 
     pub(crate) fn can_start_offline_now(&self) -> bool {
@@ -2124,4 +2139,28 @@ mod tests {
         assert!(form.remember_me());
         assert!(form.bp_forget_confirm.is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn boot_offline_is_one_shot_and_never_steals_a_manual_or_different_account() {
+    let initial = || LoginForm { signing_in: Some("local".into()), saved_focus: Some(7),
+        splash_offline_ready: true, ..Default::default() };
+    for (standalone, account, preferred, ready) in [
+        (false, "local", Some("local"), true), (true, "other", Some("other"), true),
+        (true, "local", Some("other"), true), (true, "local", None, true),
+        (true, "local", Some("local"), false),
+    ] {
+        assert!(initial().boot_offline_command(standalone, account, preferred, ready).is_none());
+    }
+    let mut login = initial();
+    login.manual_connection_retry = true;
+    assert!(login.boot_offline_command(true, "local", Some("local"), true).is_none());
+    login.manual_connection_retry = false;
+    login.submitted = true;
+    assert!(login.boot_offline_command(true, "local", Some("local"), true).is_none());
+    let mut login = initial();
+    assert!(matches!(login.boot_offline_command(true, "local", Some("LOCAL"), true),
+        Some(Command::StartOffline { account }) if account == "local"));
+    assert!(login.boot_offline_command(true, "local", Some("local"), true).is_none());
 }

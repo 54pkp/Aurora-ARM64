@@ -48,6 +48,8 @@ pub(crate) struct ControllerOverviewModel<'a> {
     /// These are preferences, not evidence a physical device is connected.
     pub steam_input_preference: ControllerInputPreference,
     pub virtual_target_label: Option<&'a str>,
+    pub virtual_face_label: Option<&'a str>,
+    pub virtual_target_hint: Option<&'a str>,
     /// Current snapshot obtained by the host's existing controller observer.
     /// Pass None during initialization or when the host cannot attest freshness.
     pub observed: Option<&'a DetectionSnapshot>,
@@ -63,6 +65,8 @@ pub(crate) struct ControllerOverviewModel<'a> {
 pub(crate) enum ControllerOverviewAction {
     OpenControllerSettings,
     OpenSteamInput,
+    CycleVirtualTarget,
+    CycleFaceLayout,
     ChooseLayout,
     EditLayout,
     ViewLayout,
@@ -284,7 +288,12 @@ pub(crate) fn draw_controller_overview(
     // actual rows by that amount too, so adjacent targets never cover one another.
     let quick_h = (42.0 * s).max(paint::MIN_HIT_TARGET_PX);
     let step = (44.0 * s).max(quick_h);
-    let target_h = if model.virtual_target_label.is_some() { 28.0 * s } else { 0.0 };
+    let edit_target = model.can_edit && model.virtual_target_label.is_some();
+    let target_hint = model.virtual_target_hint.map(|text|
+        p.layout(text.to_owned(), w::font(14.0 * s), SpPalette::GREYNEUTRAL_12, section_w.max(1.0)));
+    let target_rows_h = if edit_target { step * (1 + usize::from(model.virtual_face_label.is_some())) as f32 }
+        else if model.virtual_target_label.is_some() { 28.0 * s } else { 0.0 };
+    let target_h = target_rows_h + target_hint.as_ref().map_or(0.0, |hint| hint.size().y + 8.0 * s);
     let bottom_layout_h = (100.0 + 44.0 * shown as f32) * s + step * quick_rows as f32 + target_h;
     p.rect_filled(
         Rect::from_min_max(pos2(view.left(), top), pos2(view.right(), top + layout.top_h)),
@@ -353,14 +362,25 @@ pub(crate) fn draw_controller_overview(
         if let Some(quick) = &model.quick {
             quick_row("action-sets", t!("Action Sets"), quick.action_set, Action::EditSection(ControllerBindingSection::ActionSets));
         }
+        if edit_target && let Some(target) = model.virtual_target_label {
+            quick_row("virtual-target", t!("Virtual controller target"), target, Action::CycleVirtualTarget);
+            if let Some(face) = model.virtual_face_label {
+                quick_row("face-layout", t!("Face button labels"), face, Action::CycleFaceLayout);
+            }
+        }
     }
-    if let Some(target) = model.virtual_target_label {
+    if !edit_target && let Some(target) = model.virtual_target_label {
         paint::line(
             &p, pos2(left, y + 4.0 * s), Align2::LEFT_TOP,
             &format!("{}: {target}", t!("Virtual controller target")), w::font(14.0 * s),
             SpPalette::GREYNEUTRAL_12, section_w,
         );
-        y += target_h;
+        y += 28.0 * s;
+    }
+    if let Some(hint) = target_hint {
+        let height = hint.size().y;
+        p.galley(pos2(left, y + 4.0 * s), hint, SpPalette::GREYNEUTRAL_12);
+        y += height + 8.0 * s;
     }
     y += 10.0 * s;
     let heading = match state {
@@ -454,7 +474,7 @@ mod tests {
         assert_eq!(layout.edit.center().y, layout.inspect.center().y);
         let fixture = ControllerOverviewModel {
             app_id: 42, game_title: "Synthetic game", steam_input_preference: ControllerInputPreference::Enabled,
-            virtual_target_label: None, observed: None, layout_name: "Fixture layout",
+            virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None, observed: None, layout_name: "Fixture layout",
             can_edit: true, can_view: true, can_open_input: true, rumble_enabled: true,
             quick: Some(ControllerQuickSummary { rear_bound: 2, gyro_mode: "Off", action_set: "Menu" }),
         };
@@ -505,7 +525,7 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 520.0));
         let model = ControllerOverviewModel {
             app_id: 42, game_title: "Game", steam_input_preference: ControllerInputPreference::Unknown,
-            virtual_target_label: None, observed: None, layout_name: "Fixture layout",
+            virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None, observed: None, layout_name: "Fixture layout",
             can_edit: false, can_view: true, can_open_input: false, rumble_enabled: false, quick: None,
         };
         let mut focus = Focus::default();
@@ -535,6 +555,30 @@ mod tests {
     }
 
     #[test]
+    fn editable_virtual_preferences_emit_separate_game_scoped_intents() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 880.0));
+        let model = ControllerOverviewModel {
+            app_id: 42, game_title: "Game", steam_input_preference: ControllerInputPreference::Enabled,
+            virtual_target_label: Some("deck-uhid"), virtual_face_label: Some("Xbox (ABXY)"),
+            virtual_target_hint: Some("test"), observed: None, layout_name: "Local",
+            can_edit: true, can_view: false, can_open_input: false, rumble_enabled: false, quick: None,
+        };
+        for (key, expected) in [("virtual-target", ControllerOverviewAction::CycleVirtualTarget),
+                                ("face-layout", ControllerOverviewAction::CycleFaceLayout)] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            for pressed in [false, true] {
+                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    focus.current = Some(quick_id(model.app_id, key));
+                    focus.begin(ui, None, pressed);
+                    assert_eq!(draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &model).1,
+                        pressed.then_some(expected));
+                });
+            }
+        }
+    }
+
+    #[test]
     fn configured_virtual_controller_does_not_count_as_connected_and_only_settings_can_open() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
@@ -542,7 +586,7 @@ mod tests {
         let empty = DetectionSnapshot { backend: "SDL3", ..Default::default() };
         let model = ControllerOverviewModel {
             app_id: 42, game_title: "Synthetic game", steam_input_preference: ControllerInputPreference::Enabled,
-            virtual_target_label: Some("Configured virtual pad"), observed: Some(&empty),
+            virtual_target_label: Some("Configured virtual pad"), virtual_face_label: None, virtual_target_hint: None, observed: Some(&empty),
             layout_name: t!("Unavailable"), can_edit: false, can_view: false, can_open_input: false,
             rumble_enabled: false, quick: None,
         };

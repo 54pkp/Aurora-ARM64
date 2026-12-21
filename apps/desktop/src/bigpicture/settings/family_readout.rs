@@ -6,7 +6,8 @@ use client::family::{is_verified_member, viewer};
 use client::{Event, State};
 use model::{AppId, Family, FamilyRole, FamilyStatus, SharedApp, SteamId};
 
-use super::{Row, bi};
+use i18n::t;
+use super::{Row};
 
 const MAX_AGE: Duration = Duration::from_secs(120);
 const MAX_TITLES: usize = 16;
@@ -94,7 +95,7 @@ impl FamilyReadout {
             ctx.request_repaint_after(until_stale);
             return snapshot.rows();
         }
-        vec![info(bi("Family data", "家庭资料"), bi("Not verified for this session", "本次会话暂无已核验资料"))]
+        vec![info(t!("Family data"), t!("Not verified for this session"))]
     }
 
     fn current(&mut self, state: &State, now: FamilyReceiptStamp) -> Option<(&Snapshot, Duration)> {
@@ -119,8 +120,8 @@ fn active_account(state: &State) -> Option<SteamId> {
 /// Only these two status forms are emitted by verified roster rows. A lookalike
 /// catalog title does not grant access to any identity or data outside the row.
 pub(super) fn is_role_row(label: &str, value: &str) -> bool {
-    (value == bi("Adult", "成人") || value == bi("Child", "儿童"))
-        && (label == bi("You", "你") || label.strip_prefix(bi("Member", "成员"))
+    (value == t!("Adult") || value == t!("Child"))
+        && (label == t!("You") || label.strip_prefix(t!("Member"))
             .and_then(|tail| tail.strip_prefix(' ')).and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > 0))
 }
 
@@ -172,29 +173,29 @@ impl Snapshot {
 
     fn rows(&self) -> Vec<Row> {
         let Self::Family { name, roles, shared, .. } = self else {
-            return vec![info(bi("Steam Family", "Steam 家庭"), bi("Not a member", "未加入家庭"))];
+            return vec![info(t!("Steam Family"), t!("Not a member"))];
         };
         let mut rows = Vec::new();
         if !name.is_empty() {
-            rows.push(info(bi("Steam Family", "Steam 家庭"), name.as_str()));
+            rows.push(info(t!("Steam Family"), name.as_str()));
         }
-        rows.push(info(bi("Family members", "家庭成员"), roles.len().to_string()));
+        rows.push(info(t!("Family members"), roles.len().to_string()));
         for (i, &(me, role)) in roles.iter().enumerate() {
             let label = if me {
-                bi("You", "你").to_owned()
+                t!("You").to_owned()
             } else {
-                format!("{} {}", bi("Member", "成员"), i + 1)
+                format!("{} {}", t!("Member"), i + 1)
             };
             let value = match role {
-                FamilyRole::Adult => bi("Adult", "成人"),
-                FamilyRole::Child => bi("Child", "儿童"),
+                FamilyRole::Adult => t!("Adult"),
+                FamilyRole::Child => t!("Child"),
                 FamilyRole::Unknown => continue,
             };
             rows.push(info(label, value));
         }
-        let label = bi("Shared library", "共享游戏库");
+        let label = t!("Shared library");
         match shared {
-            None => rows.push(info(label, bi("Unavailable", "未取得"))),
+            None => rows.push(info(label, t!("Unavailable"))),
             Some(catalog) => catalog.append_rows(&mut rows, label),
         }
         rows
@@ -240,20 +241,20 @@ impl Catalog {
 
     fn append_rows(&self, rows: &mut Vec<Row>, label: &str) {
         let status = match (self.verified, self.incomplete) {
-            (0, false) => bi("No shared games", "没有共享游戏").to_owned(),
-            (0, true) => bi("Could not verify games", "无法核验共享游戏").to_owned(),
-            (n, _) => format!("{}: {n}", bi("Verified", "已核验")),
+            (0, false) => t!("No shared games").to_owned(),
+            (0, true) => t!("Could not verify games").to_owned(),
+            (n, _) => format!("{}: {n}", t!("Verified")),
         };
         rows.push(info(label, status));
         for (title, n) in &self.titles {
-            let suffix = if *n == 1 { bi("copy", "份副本") } else { bi("copies", "份副本") };
+            let suffix = if *n == 1 { t!("copy") } else { t!("copies") };
             rows.push(info(title.as_str(), format!("{n} {suffix}")));
         }
         if self.verified > self.titles.len() {
-            rows.push(info(bi("Titles shown", "显示游戏数"), format!("{} / {}", self.titles.len(), self.verified)));
+            rows.push(info(t!("Titles shown"), format!("{} / {}", self.titles.len(), self.verified)));
         }
         if self.incomplete {
-            rows.push(info(bi("Verification", "核验"), bi("Unverified items not shown", "未核验的项目未显示")));
+            rows.push(info(t!("Verification"), t!("Unverified items not shown")));
         }
     }
 }

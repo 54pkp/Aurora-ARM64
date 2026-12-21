@@ -1428,6 +1428,37 @@ mod game_resolution {
         pub(super) native: Option<(u16, u16)>,
     }
 
+    /// Shared with Settings/Display. Default, malformed and unknown values have no effect.
+    /// Treat an explicit per-game selection and its internal-display flag as one policy.
+    pub(super) fn select_policy(
+        game: Option<&str>, internal: bool, global: impl FnOnce() -> Option<(String, bool)>,
+    ) -> Option<(String, bool)> {
+        match game {
+            Some(value) => Some((value.to_owned(), internal)),
+            None => global(),
+        }
+    }
+
+    pub(super) fn global_policy_at(path: &Path) -> Option<(String, bool)> {
+        #[derive(serde::Deserialize)]
+        struct DisplayPolicy {
+            resolution_override: String,
+            apply_resolution_to_internal: bool,
+        }
+        use std::io::Read;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > 4096 { return None; }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).ok()?.take(4097).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > 4096 { return None; }
+        let cfg: DisplayPolicy = serde_json::from_slice(&bytes).ok()?;
+        match cfg.resolution_override.as_str() {
+            "1280x720" | "1280x800" | "1920x1080" | "2560x1440" | "3840x2160" =>
+                Some((cfg.resolution_override, cfg.apply_resolution_to_internal)),
+            _ => None,
+        }
+    }
+
     fn dimensions(value: &str) -> Option<(u16, u16)> {
         let (w, h) = value.split_once('x')?;
         let dim = |s: &str| {
@@ -1534,6 +1565,35 @@ mod game_resolution {
     }
 
     #[test]
+    fn global_fallback_is_typed_and_explicit_game_policy_is_authoritative() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("display_max_resolution.json");
+        assert_eq!(global_policy_at(&path), None);
+        for invalid in ["{}", "[]", r#"{"resolution_override":null,"apply_resolution_to_internal":false}"#,
+            r#"{"resolution_override":"1920x1080"}"#, r#"{"resolution_override":"Native","apply_resolution_to_internal":true}"#] {
+            std::fs::write(&path, invalid).unwrap();
+            assert_eq!(global_policy_at(&path), None);
+        }
+        std::fs::write(&path,r#"{"resolution_override":"1280x800","apply_resolution_to_internal":false}"#).unwrap();
+        assert_eq!(select_policy(None, true, || global_policy_at(&path)), Some(("1280x800".into(),false)));
+        assert_eq!(select_policy(Some("Native"), true, || panic!("must not read global")), Some(("Native".into(),true)));
+    }
+
+    #[test]
+    fn selected_resolution_leaves_explicit_graphics_and_hdr_env_untouched() {
+        let mut game = Command::new("game");
+        for (key,value) in [("DXVK_HDR","1"),("ENABLE_HDR_WSI","0"),("MESA_LOADER_DRIVER_OVERRIDE","turnip")] {
+            game.env(key,value);
+        }
+        game.env_remove("VK_INSTANCE_LAYERS");
+        let expected: Vec<_> = game.get_envs().map(|(k,v)|(k.to_owned(),v.map(OsStr::to_owned))).collect();
+        let cmd = prepare(game,Some("1280x800"),true,&[],|| panic!("no display probe for explicit internal mode"),
+            ||Some("gamescope".into()));
+        assert_eq!(cmd.get_program(),"gamescope");
+        assert_eq!(cmd.get_envs().map(|(k,v)|(k.to_owned(),v.map(OsStr::to_owned))).collect::<Vec<_>>(),expected);
+    }
+
+    #[test]
     fn w181_resolution_prepares_real_game_argv_without_launching() {
         let mut game = Command::new("path to/game");
         game.arg("--arg with space")
@@ -1629,8 +1689,12 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_op
     #[cfg(target_os = "linux")]
     let cmd = {
         let cfg = runtime_config::get(app.app_id);
-        game_resolution::prepare(cmd, cfg.resolution_override.as_deref(), cfg.apply_resolution_to_internal,
-            &opts.wrapper, game_resolution::active_outputs, || {
+        let policy = game_resolution::select_policy(
+            cfg.resolution_override.as_deref(), cfg.apply_resolution_to_internal,
+            || game_resolution::global_policy_at(&crate::store::config_dir().join("display_max_resolution.json")),
+        );
+        game_resolution::prepare(cmd, policy.as_ref().map(|(v, _)| v.as_str()),
+            policy.as_ref().is_some_and(|(_, internal)| *internal), &opts.wrapper, game_resolution::active_outputs, || {
                 let exe = Path::new("/usr/bin/gamescope");
                 use std::os::unix::fs::PermissionsExt;
                 if exe.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) { Some(exe.to_owned()) } else {

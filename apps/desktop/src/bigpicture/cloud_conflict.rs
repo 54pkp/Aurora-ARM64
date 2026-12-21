@@ -827,7 +827,9 @@ pub(crate) fn show(
     }
 
     let max_card_w = (screen.width() - 2.0 * f.pad).max(320.0 * s);
-    let card_w = max_card_w.min(980.0 * s);
+    let card_w = if steam_skin {
+        super::steam_ui::modals::confirm_card_width(screen, s)
+    } else { max_card_w.min(980.0 * s) };
     let inner_pad = 28.0 * s;
     let inner_w = (card_w - inner_pad * 2.0).max(200.0 * s);
     let max_files = if screen.height() >= 840.0 * s { 4 } else { 3 };

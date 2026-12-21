@@ -162,7 +162,7 @@ pub(super) fn plugin_quarantine_notice(plugin: &str) -> Option<&'static str> {
 /// Clear quarantine and fault history for `plugin` after an explicit manual
 /// user retry (`Retry (un-quarantine)`).
 pub(super) fn clear_plugin_quarantine(plugin: &str) -> bool {
-    lock_health_guard().on_user_retry(plugin)
+    !is_npu_protected(plugin) && lock_health_guard().on_user_retry(plugin)
 }
 
 /// Read-only scan of verified staged rollback backup versions keyed by plugin
@@ -999,7 +999,7 @@ impl Management {
 
     #[cfg(test)]
     pub(crate) fn reset_plugin_quarantine(&mut self, plugin: &str) -> bool {
-        lock_health_guard().on_user_retry(plugin)
+        clear_plugin_quarantine(plugin)
     }
 
     #[cfg(test)]
@@ -2067,8 +2067,11 @@ impl Management {
         }
         let intent = if let (Some(catalog), Some(index)) = (&self.catalog, self.selected) {
             if let Some(plugin_name) = selected_plugin_name(catalog, index) {
+                if is_npu_protected(&plugin_name) {
+                    rows.note(t!("Odin3 NPU Power is read-only."));
+                }
                 let health = lock_health_guard().health(&plugin_name);
-                if health.quarantined {
+                if health.quarantined && !is_npu_protected(&plugin_name) {
                     let badge = if is_zh_cn() {
                         format!(
                             "健康隔离中（{}次异常退出）：{}",
@@ -2095,7 +2098,7 @@ impl Management {
                         false,
                     ) && !blocked
                     {
-                        lock_health_guard().on_user_retry(&plugin_name);
+                        clear_plugin_quarantine(&plugin_name);
                         self.suppress = true;
                         ctx.request_repaint();
                         return Some(Navigation::Focus(BACK));
@@ -2122,6 +2125,7 @@ impl Management {
                 guard
                     .quarantined_plugins()
                     .into_iter()
+                    .filter(|name| !is_npu_protected(name))
                     .map(str::to_owned)
                     .collect()
             };
@@ -2146,7 +2150,7 @@ impl Management {
                         false,
                     ) && !blocked
                     {
-                        lock_health_guard().on_user_retry(&plugin_name);
+                        clear_plugin_quarantine(&plugin_name);
                         self.suppress = true;
                         ctx.request_repaint();
                         return Some(Navigation::Focus(BACK));

@@ -45,6 +45,8 @@ pub(crate) struct Details {
     seconds: Option<u32>,
     tenths: Option<i16>,
     power_mw: Option<u32>,
+    // Some only for a complete, consistent /run/vpower reading.
+    vpower_ac: Option<bool>,
     fault: bool,
     low: bool,
 }
@@ -104,12 +106,12 @@ impl Details {
         let keys = match charge {
             Charge::Charging => ["TIME_TO_FULL_AVG", "TIME_TO_FULL_NOW"],
             Charge::Discharging => ["TIME_TO_EMPTY_AVG", "TIME_TO_EMPTY_NOW"],
-            _ => return Self { seconds: None, tenths, power_mw: None, fault, low },
+            _ => return Self { seconds: None, tenths, power_mw: None, fault, low, ..Self::default() },
         };
         let seconds = keys
             .into_iter()
             .find_map(|key| get(key)?.parse::<u32>().ok().filter(|&s| (1..=604800).contains(&s) && s != 65535));
-        Self { seconds, tenths, power_mw, fault, low }
+        Self { seconds, tenths, power_mw, fault, low, ..Self::default() }
     }
 
     fn common(&mut self, other: Self) {
@@ -234,6 +236,7 @@ impl SystemStatus {
     /// Best-effort AC vs battery power source classification from live battery telemetry.
     pub(crate) fn on_ac_power(&self) -> Option<bool> {
         match self.health.battery {
+            Battery::Present { details: Details { vpower_ac: Some(ac), .. }, .. } => Some(ac),
             Battery::Absent => Some(true),
             Battery::Present {
                 charge: Charge::Charging | Charge::Full | Charge::Stopped,
@@ -404,6 +407,11 @@ impl SystemStatus {
     /// `/usr/libexec/armada/armada-steam-charging-eta`, falling back to sysfs
     /// `Details.seconds` when unavailable. Never blocks the UI thread.
     pub(crate) fn charging_eta_secs(&self, ctx: Option<&egui::Context>) -> Option<u32> {
+        // Read the background snapshot only; never spawn the optional helper when
+        // vpower is usable, even if firmware currently reports an unknown ETA.
+        if let Battery::Present { details: Details { vpower_ac: Some(_), seconds, fault, .. }, .. } = self.health.battery {
+            return if fault { None } else { seconds };
+        }
         let sysfs_fallback = match self.health.battery {
             Battery::Present { details, .. } if !details.fault => details.seconds,
             _ => None,
@@ -730,7 +738,54 @@ fn percent<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<u8> {
     None
 }
 
+// Refuse partial/contradictory firmware snapshots instead of guessing power source.
+#[cfg(any(test, target_os = "linux"))]
+fn vpower_sample(mut get: impl FnMut(&str) -> Option<String>, fallback: Battery) -> Option<Battery> {
+    let ac = match get("ac_status")?.trim().to_ascii_lowercase().as_str() {
+        "online" | "on-line" | "on" | "ac" | "connected" | "1" => true,
+        "offline" | "off-line" | "off" | "battery" | "disconnected" | "0" => false,
+        _ => return None,
+    };
+    let raw_percent = get("battery_percent")?;
+    let pct = raw_percent.trim();
+    let percent = pct.strip_suffix('%').unwrap_or(pct).parse::<u8>().ok().filter(|n| *n <= 100)?;
+    let charge = Charge::parse(get("battery_status")?.trim());
+    if charge == Charge::Unknown || (charge == Charge::Charging && !ac) { return None; }
+    let mut details = match fallback { Battery::Present { details, .. } => details, _ => Details::default() };
+    let seconds = match charge {
+        Charge::Charging => Some("secs_until_battery_full"),
+        Charge::Discharging => Some("secs_until_shutdown_request"),
+        _ => None,
+    }.and_then(|key| validate_eta_secs(get(key)?.trim().parse().ok()?));
+    let same_charge = matches!(fallback, Battery::Present { charge: c, .. } if c == charge);
+    details.seconds = seconds.or(if same_charge { details.seconds } else { None });
+    details.vpower_ac = Some(ac);
+    Some(Battery::Present { percent: Some(percent), charge, details })
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn read_vpower_value(key: &str) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Fixed filenames, regular files only, no shell/FIFO blocking and no writes.
+    let p = Path::new("/run/vpower").join(key);
+    let f = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 64 { return None; }
+    let mut s = String::new();
+    f.take(65).read_to_string(&mut s).ok()?;
+    (s.len() <= 64).then_some(s)
+}
+
 pub(super) fn supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Battery {
+    let sysfs = sysfs_supplies(samples);
+    #[cfg(all(target_os = "linux", not(test)))]
+    { vpower_sample(read_vpower_value, sysfs).unwrap_or(sysfs) }
+    #[cfg(any(not(target_os = "linux"), test))]
+    { sysfs }
+}
+
+fn sysfs_supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Battery {
     let mut fallback = Battery::Absent;
     let mut best = None;
     let mut ambiguous = false;
@@ -1111,6 +1166,19 @@ mod tests;
 
 #[cfg(test)]
 mod charging_eta_tests {
+    #[test]
+    fn vpower_uses_directional_eta_and_rejects_invalid_primary_data() {
+        let get = |k: &str| match k {
+            "ac_status" => Some("0".to_owned()), "battery_percent" => Some("83".to_owned()),
+            "battery_status" => Some("Discharging".to_owned()),
+            "secs_until_shutdown_request" => Some("120".to_owned()),
+            "secs_until_battery_full" => Some("900".to_owned()), _ => None
+        };
+        assert!(matches!(super::vpower_sample(get, super::Battery::Unknown),
+            Some(super::Battery::Present { percent: Some(83), details: super::Details { seconds: Some(120), vpower_ac: Some(false), .. }, .. })));
+        assert!(super::vpower_sample(|key| if key == "battery_percent" { Some("101".into()) } else { get(key) }, super::Battery::Unknown).is_none());
+    }
+
     use super::*;
 
     #[test]

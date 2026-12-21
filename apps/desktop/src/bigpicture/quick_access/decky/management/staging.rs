@@ -1873,7 +1873,7 @@ fn inspect_package_dir(dir: &Path) -> Result<PackageIdentity, StageError> {
     if !displayable(&manifest.name) {
         return Err(StageError::CorruptManifest("invalid plugin name"));
     }
-    let Some(api_version @ (0 | 1 | 2)) = manifest.api_version else {
+    let Some(api_version @ (0 | 1 | 2 | 3)) = manifest.api_version else {
         return Err(StageError::CorruptManifest("unsupported or missing api_version"));
     };
     if manifest.flags.len() > MAX_FLAGS || manifest.flags.iter().any(|f| !displayable(f)) {
@@ -2485,7 +2485,7 @@ fn validate_identity(id: &PackageIdentity) -> Result<(), StageError> {
     }
     if !displayable(&id.name)
         || !displayable(&id.version)
-        || !matches!(id.api_version, 0 | 1 | 2)
+        || !matches!(id.api_version, 0 | 1 | 2 | 3)
         || !valid_hex64(&id.sha256)
         || id.file_count == 0
         || id.file_count > MAX_STAGE_FILES
@@ -2891,10 +2891,10 @@ mod tests {
             Err(StageError::CorruptManifest(_))
         ));
 
-        // Unsupported api_version (3+ rejected; 0 and 2 accepted).
+        // Unsupported api_version (4+ rejected; 0, 2 and 3 accepted).
         let bad_api = tmp.path().join("bad-api");
         fs::create_dir_all(bad_api.join("dist")).unwrap();
-        fs::write(bad_api.join("plugin.json"), r#"{"name":"Tool","api_version":3}"#).unwrap();
+        fs::write(bad_api.join("plugin.json"), r#"{"name":"Tool","api_version":4}"#).unwrap();
         fs::write(bad_api.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
         fs::write(bad_api.join("dist/index.js"), "export default 1;").unwrap();
         assert!(matches!(
@@ -2902,7 +2902,7 @@ mod tests {
             Err(StageError::CorruptManifest(_))
         ));
 
-        for api_ver in [0u32, 2u32] {
+        for api_ver in [0u32, 2u32, 3u32] {
             let ok_api = tmp.path().join(format!("ok-api-{api_ver}"));
             fs::create_dir_all(ok_api.join("dist")).unwrap();
             fs::write(

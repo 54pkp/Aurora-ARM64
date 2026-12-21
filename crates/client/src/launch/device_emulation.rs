@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const ENV_STEAM_DECK: &str = "SteamDeck";
 pub const ENV_STEAM_OS: &str = "SteamOS";
 pub const ENV_STEAM_DECK_UPPER: &str = "STEAM_DECK";
+pub const ENV_SDL_STEAM_VIRTUAL_PAD: &str = "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD";
 pub const ENV_SDL_BUTTON_LABELS: &str = "SDL_GAMECONTROLLER_USE_BUTTON_LABELS";
 pub const ENV_PROTON_USE_WINED3D: &str = "PROTON_USE_WINED3D";
 
@@ -226,6 +227,7 @@ impl DeviceEmulationPolicy {
                 out.insert(ENV_STEAM_DECK.to_string(), "1".to_string());
                 out.insert(ENV_STEAM_OS.to_string(), "1".to_string());
                 out.insert(ENV_STEAM_DECK_UPPER.to_string(), "1".to_string());
+                out.insert(ENV_SDL_STEAM_VIRTUAL_PAD.to_string(), "1".to_string());
             }
             DeviceEmulationPreset::GenericLinuxHandheld => {
                 out.insert(ENV_STEAM_OS.to_string(), "1".to_string());
@@ -602,9 +604,16 @@ pub fn persist_policy_at(
     Ok(changed)
 }
 
-static POLICIES: Mutex<PolicyStore> = Mutex::new(PolicyStore {
-    policies: BTreeMap::new(),
-});
+fn cold_policy_store(path: &Path) -> PolicyStore {
+    let mut store = PolicyStore::default();
+    store.load(load_policies_from_path(path));
+    store
+}
+
+// Hydrate before the first read *or write*, including launches without an open UI.
+// An explicit load after a Preferences save replaces this same in-memory store.
+static POLICIES: std::sync::LazyLock<Mutex<PolicyStore>> =
+    std::sync::LazyLock::new(|| Mutex::new(cold_policy_store(&store_path())));
 
 static ACTIVE_EMULATION: Mutex<Option<DeviceEmulationState>> = Mutex::new(None);
 
@@ -620,16 +629,10 @@ pub fn policy(app_id: AppId) -> DeviceEmulationPolicy {
     POLICIES.lock().unwrap().get(app_id)
 }
 
-/// Resolve the effective policy for `app_id` at launch time, preferring
-/// Aurora's persisted JSON store when present and falling back to the
-/// in-memory store.
+/// Resolve from the lazily hydrated store. Invalid app IDs never touch the filesystem.
 pub fn effective_policy(app_id: AppId) -> DeviceEmulationPolicy {
     if app_id == 0 {
         return DeviceEmulationPolicy::native_odin3();
-    }
-    let path = store_path();
-    if path.is_file() {
-        return persisted_policy_at(&path, app_id);
     }
     policy(app_id)
 }
@@ -765,11 +768,24 @@ mod tests {
                 Some("0")
             );
             assert!(!env.contains_key(ENV_PROTON_USE_WINED3D));
-            assert_eq!(env.len(), 4);
+            assert_eq!(env.get(ENV_SDL_STEAM_VIRTUAL_PAD).map(String::as_str), Some("1"));
+            assert_eq!(env.len(), 5);
         }
 
         assert_eq!(DeviceEmulationPreset::SteamDeckOled.target_refresh_hz(), Some(90));
         assert_eq!(DeviceEmulationPreset::SteamDeckLcd.target_refresh_hz(), Some(60));
+    }
+
+    #[test]
+    fn first_policy_read_preserves_saved_other_titles_and_override_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STORE_FILE_NAME);
+        let preset = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckOled);
+        persist_policy_at(&path, 42, preset.clone()).unwrap();
+        let fresh = cold_policy_store(&path);
+        assert_eq!(fresh.get(42), preset);
+        assert_eq!(fresh.get(7), DeviceEmulationPolicy::native_odin3());
+        assert!(!preset.resolve_env_for_launch_options("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=0 %command%").contains_key(ENV_SDL_STEAM_VIRTUAL_PAD));
     }
 
     #[test]

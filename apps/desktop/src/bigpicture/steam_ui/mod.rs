@@ -34,26 +34,23 @@ pub(crate) mod osk;
 pub(crate) mod primitives;
 pub(crate) mod qam;
 
-/// Geometry budget of the landscape reference, in UI points after scale. An
-/// ultrawide, tiny window or zoomed accessibility view retains its old layout.
+/// Wide detail uses the available logical size, independent of monitor model or density.
 pub(in crate::bigpicture) fn gap2_wide(view: egui::Rect, scale: f32) -> bool {
     primitives::rect_is_finite(view) && scale.is_finite() && scale > 0.0
-        && (920.0..=1240.0).contains(&(view.width() / scale))
-        && (430.0..=680.0).contains(&(view.height() / scale))
-        && (1.60..=2.20).contains(&(view.width() / view.height()))
+        && view.width() >= 760.0*scale && view.height() >= 360.0*scale
+        && view.width() >= view.height()
 }
 
 pub(in crate::bigpicture) fn gap2_settings_display(view: egui::Rect, scale: f32) -> bool {
-    chrome::verified_odin_chrome_session() && gap2_wide(view, scale)
+    gap2_wide(view, scale)
 }
 
-/// Only use the captured launch geometry on the original landscape profile.
+/// Use the launch card when the active skin, accessibility settings and layout permit it.
 pub(crate) fn gap17_launch_reference(bp: &mut super::BigPicture, ctx: &egui::Context, scale: f32) -> bool {
-    if !chrome::verified_odin_chrome_session() || bp.in_game() || !bp.is_steam_skin() { return false; }
+    if bp.in_game() || !bp.is_steam_skin() { return false; }
     let view = ctx.content_rect();
     let acc = bp.settings.ensure_accessibility_loaded();
     let live_contrast = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
-    gap5_geometry::reference_unit(view.width(), view.height(), ctx.pixels_per_point(), scale, true,
-        live_contrast || acc.high_contrast || acc.ui_text_scale_pct != 100)
-        .is_some_and(|unit| (view.height() / unit - 1080.0).abs() <= 24.0)
+    !live_contrast && !acc.high_contrast && acc.ui_text_scale_pct == 100
+        && super::steam_skin_views::launch_preparation_fits(view,scale)
 }

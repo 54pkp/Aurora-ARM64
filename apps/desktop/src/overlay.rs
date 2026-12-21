@@ -1738,6 +1738,20 @@ mod renderer_tests {
     }
 }
 
+// A late error belongs to the receipt log only. Never consume a successful gallery request.
+fn failed_shot_disposition(current: bool, ended: bool, launcher: bool) -> (bool, bool) {
+    (current || ended || launcher, current || launcher)
+}
+
+#[cfg(test)]
+#[test]
+fn post_game_error_is_logged_but_not_announced() {
+    assert_eq!(failed_shot_disposition(false, true, false), (true, false));
+    assert_eq!(failed_shot_disposition(false, false, false), (false, false));
+    assert_eq!(failed_shot_disposition(true, false, false), (true, true));
+    assert_eq!(failed_shot_disposition(false, false, true), (true, true));
+}
+
 /// Pick up games that draw the overlay themselves and read what they sent.
 fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     // Always drain completed background screenshot saves even if the game has
@@ -1764,12 +1778,12 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             && app.state.launching.is_none()
             && !app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Launching));
         let launcher_shot = same_account && idle && origin_app == 0 && launch.is_none();
+        let receipt_now = Instant::now();
+        let ended = app.overlay.post_game_shots.accepts_ended(origin_app, origin_account, launch,
+            current_account, idle, receipt_now);
         match saved {
             Ok(path) => {
                 tracing::info!("screenshot saved for app {origin_app}: {}", path.display());
-                let receipt_now = Instant::now();
-                let ended = app.overlay.post_game_shots.accepts_ended(origin_app, origin_account, launch,
-                    current_account, idle, receipt_now);
                 let late = ended && app.overlay.post_game_shots.late_saved(origin_app, origin_account, launch,
                     current_account, idle, receipt_now);
                 if current && let Some(start) = launch {
@@ -1796,8 +1810,11 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             }
             Err(e) => {
                 tracing::warn!("saving streamed screenshot failed: {e}");
-                if current || launcher_shot {
+                let (record, notify) = failed_shot_disposition(current, ended, launcher_shot);
+                if record {
                     app.overlay.screenshot_receipts.record_failed(origin_app, origin_account, e.clone());
+                }
+                if notify {
                     app.toast(now, t!("Couldn't save screenshot"), e);
                 }
             }

@@ -9,6 +9,7 @@
 //!   temperature (`2700..=6500 K`), with a strict HDR bypass guard that surfaces
 //!   a Chinese notice whenever HDR is active.
 
+use i18n::t;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -455,7 +456,35 @@ pub(crate) struct PowerSleepPolicy {
     pub battery_dim_mins: u16,
     #[serde(default = "default_true")]
     pub inhibit_during_activity: bool,
+    #[serde(default, deserialize_with = "read_keepalive_scope")]
     pub inhibit_what: KeepAliveWhat,
+}
+
+// Old settings used a string and normalized unknown values to the default.
+fn read_keepalive_scope<'de, D: serde::Deserializer<'de>>(d: D) -> Result<KeepAliveWhat, D::Error> {
+    Ok(KeepAliveWhat::parse_str(&String::deserialize(d)?).unwrap_or_default())
+}
+
+/// Atomic owner-private config write shared by the power and game display settings.
+pub(crate) fn save_json_atomic_private(path: &Path, json: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    if let Ok(m) = std::fs::symlink_metadata(path) && !m.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "config path is not a regular file"));
+    }
+    if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) { std::fs::create_dir_all(d)?; }
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed)));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+    let mut f = opts.open(&tmp)?;
+    let result = f.write_all(json.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    let result = result.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() { let _ = std::fs::remove_file(tmp); }
+    result
 }
 
 impl Default for PowerSleepPolicy {
@@ -519,6 +548,12 @@ impl PowerSleepPolicy {
 
     pub(crate) fn default_path() -> PathBuf {
         client::store::config_dir().join(POWER_SLEEP_POLICY_FILENAME)
+    }
+
+    pub(crate) fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(&self.sanitized())
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        save_json_atomic_private(path, &json)
     }
 
     pub(crate) fn load_from_path(path: &Path) -> Self {
@@ -643,29 +678,29 @@ pub(crate) struct KeepAliveDecision {
 }
 
 impl KeepAliveDecision {
-    pub(crate) const fn logind_why(self) -> &'static str {
+    pub(crate) fn logind_why(self) -> &'static str {
         match self.reason {
-            KeepAliveReason::ActiveGame => "Game running in Aurora",
-            KeepAliveReason::ActiveDownload => "Download or install active in Aurora",
-            KeepAliveReason::PolicyNeverSleep => "Aurora power policy set to Never sleep",
-            KeepAliveReason::PolicyGraceWindow => "Aurora idle sleep timer active",
-            KeepAliveReason::Inactive => "Idle",
+            KeepAliveReason::ActiveGame => t!("Game running in Aurora"),
+            KeepAliveReason::ActiveDownload => t!("Download or install active in Aurora"),
+            KeepAliveReason::PolicyNeverSleep => t!("Aurora power policy set to Never sleep"),
+            KeepAliveReason::PolicyGraceWindow => t!("Aurora idle sleep timer active"),
+            KeepAliveReason::Inactive => t!("Idle"),
         }
     }
 
     pub(crate) fn status_summary(self, on_ac: bool) -> String {
-        let power_src = if on_ac { "AC" } else { "Battery" };
+        let power_src = if on_ac { t!("AC") } else { t!("Battery") };
         let what = self.what.as_logind_what();
         match self.reason {
-            KeepAliveReason::ActiveGame => format!("Active ({what}) · Game running"),
-            KeepAliveReason::ActiveDownload => format!("Active ({what}) · Download active"),
+            KeepAliveReason::ActiveGame => t!("Game running · requested {what}", what = what),
+            KeepAliveReason::ActiveDownload => t!("Download active · requested {what}", what = what),
             KeepAliveReason::PolicyNeverSleep => {
-                format!("Active ({what}) · {power_src} Never sleep")
+                t!("{power_src}: Never sleep · requested {what}", power_src = power_src, what = what)
             }
             KeepAliveReason::PolicyGraceWindow => {
-                format!("Active ({what}) · {power_src} timer active")
+                t!("{power_src}: timer active · requested {what}", power_src = power_src, what = what)
             }
-            KeepAliveReason::Inactive => format!("Inactive · {power_src} sleep allowed"),
+            KeepAliveReason::Inactive => t!("Inactive · {power_src} sleep allowed", power_src = power_src),
         }
     }
 }

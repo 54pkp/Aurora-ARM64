@@ -428,15 +428,15 @@ fn draw_context_menu_modal(
     let flat_bounds = Rect::from_min_max(
         pos2(screen.left(), screen.top() + super::chrome::header_height(screen, page_scale)), screen.max,
     );
-    let flat = external_title.then(|| FlatContextList::new(flat_bounds, s));
+    let flat = external_title.then(|| FlatContextList {
+        width: confirm_card_width(flat_bounds, s),
+        ..FlatContextList::new(flat_bounds, s)
+    });
     let row_h = flat.map_or_else(|| modal_button_height(s), |list| list.row_h);
     let header_h = if external_title { 0.0 } else { 52.0 * s };
     let pad_y = if external_title { 0.0 } else { 8.0 * s };
     let note_font = w::font(SpTypography::ACTIVITY_META * s);
-    let card_w = flat.map_or_else(|| (400.0 * s).clamp(
-        (SpMetrics::CONTEXT_MENU_MIN_WIDTH * s).min(screen.width()),
-        (440.0 * s).min(screen.width()),
-    ), |list| list.width);
+    let card_w = flat.map_or_else(|| confirm_card_width(screen, s), |list| list.width);
     let note_w = (card_w - 32.0 * s).max(1.0);
     let notes_h: f32 = notes
         .iter()
@@ -514,30 +514,13 @@ fn draw_context_menu_modal(
 
 /// The flat launcher list has a local calibrated picture scale. The header
 /// reservation is still governed separately by the actual current page scale.
-fn launcher_power_picture_scale(
-    screen: Rect, picture_scale: f32, pixels_per_point: f32, in_game: bool, verified_odin: bool,
-) -> Option<f32> {
-    if in_game {
-        return None;
-    }
-    let s = primitives::sanitize_scale(picture_scale);
-    let can_calibrate = verified_odin && primitives::rect_is_finite(screen)
-        && pixels_per_point.is_finite() && pixels_per_point > 0.0
-        && screen.width() * pixels_per_point >= 960.0 && screen.height() * pixels_per_point >= 450.0
-        && screen.width() >= 760.0 * s && screen.height() >= 480.0 * s;
-    // Prefer the 532px reference aperture at 1920px, but never enlarge a
-    // user/device picture scale that already reaches that relative width.
-    let reference_floor = screen.width() * (1.9 / 1920.0);
-    Some(if can_calibrate {
-        primitives::sanitize_scale(s.max(reference_floor.min(1.06 * s)))
-    } else {
-        s
-    })
+fn launcher_power_picture_scale(picture_scale: f32, in_game: bool) -> Option<f32> {
+    (!in_game).then(|| primitives::sanitize_scale(picture_scale))
 }
 
 /// Render the centered SteamOS `Power` modal (`BasicContextMenuModal`).
 /// Returns `(Option<PowerModalItemAction>, dismissed_outside)`. Default
-/// focus is the non-destructive desktop review / return-to-game row.
+/// focus is Cancel on the launcher or the sole return-to-game row in a game.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_power_modal(
     ui: &mut Ui,
@@ -551,31 +534,8 @@ pub(crate) fn draw_power_modal(
     active: bool,
     model: &PowerModalModel,
 ) -> (Option<PowerModalItemAction>, bool) {
-    draw_power_modal_for_odin(
-        ui, focus, scroll, screen, page_scale, picture_scale, extent, stick_delta, active, model,
-        super::chrome::verified_odin_chrome_session(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_power_modal_for_odin(
-    ui: &mut Ui,
-    focus: &mut Focus,
-    scroll: &mut Scroller,
-    screen: Rect,
-    page_scale: f32,
-    picture_scale: f32,
-    extent: f32,
-    stick_delta: f32,
-    active: bool,
-    model: &PowerModalModel,
-    verified_odin: bool,
-) -> (Option<PowerModalItemAction>, bool) {
     let rows = build_power_modal_rows(model);
-    let launcher_scale = launcher_power_picture_scale(
-        screen, picture_scale, ui.ctx().pixels_per_point(), model.in_game,
-        verified_odin,
-    );
+    let launcher_scale = launcher_power_picture_scale(picture_scale, model.in_game);
     let (action, dismissed) = draw_context_menu_modal(
         ui,
         focus,
@@ -588,7 +548,7 @@ fn draw_power_modal_for_odin(
         t!("Power"),
         &model.status_notes,
         &rows,
-        menu_id("leave"),
+        if model.in_game { menu_id("leave") } else { menu_id("power-cancel") },
         launcher_scale,
     );
     // Cancel dismisses the launcher popup; it never becomes a host/review intent.
@@ -671,15 +631,13 @@ enum ConfirmPresentation {
     Uninstall,
 }
 
-// o-57 bounds at the Odin reference scale (about 1.79 px/pt):
-// a 1254px shell, a 53px button gutter, and 76px-tall buttons.
-const UNINSTALL_CARD_WIDTH: f32 = 700.0;
+// Uninstall shares the shell width; its destructive review retains its own button spacing.
 const UNINSTALL_BUTTON_GAP: f32 = 29.5;
 const UNINSTALL_BUTTON_HEIGHT: f32 = 42.0;
 const UNINSTALL_BUTTON_IDLE: Color32 = Color32::from_rgb(0x32, 0x37, 0x3d);
 const UNINSTALL_WARNING_INK: Color32 = Color32::from_rgb(0xff, 0xd1, 0x9c);
 
-fn confirm_card_width(screen: Rect, scale: f32) -> f32 {
+pub(in crate::bigpicture) fn confirm_card_width(screen: Rect, scale: f32) -> f32 {
     (CONFIRM_CARD_WIDTH * scale).min((screen.width() - 32.0 * scale).max(1.0))
 }
 
@@ -1022,11 +980,7 @@ fn draw_confirm_modal_with_style(
         return SpConfirmOutcome::dismissed(false);
     }
     let uninstall = presentation == ConfirmPresentation::Uninstall;
-    let card_w = if uninstall {
-        (UNINSTALL_CARD_WIDTH * s).min((screen.width() - 32.0 * s).max(1.0))
-    } else {
-        confirm_card_width(screen, s)
-    };
+    let card_w = confirm_card_width(screen, s);
     // The owner's screen can exclude the footer. CSS vw/vh use the whole viewport.
     let css_pad = confirm_card_padding(ui.ctx().content_rect().size(), card_w, s);
     let pad_x = css_pad.x + CONFIRM_CARD_BORDER * s;
@@ -1272,39 +1226,15 @@ pub(crate) fn draw_pin_modal(
     armed: bool,
     spec: &PinModalViewSpec<'_>,
 ) -> PinModalDrawEvents {
-    draw_pin_modal_layout(ui, screen, scale, armed, spec, None)
-}
-
-// Purely spatial: caller gates the two-column skin by viewport/accessibility/session.
-// The registered keys, hit rectangles, dispatch and authoritative state remain the host's.
-fn gap19_pin_columns(left: f32, width: f32, unit: f32) -> (f32, f32) {
-    (left + 72.0 * unit, left + width * 0.5 + 80.0 * unit)
-}
-
-#[cfg(test)]
-#[test]
-fn w196_gap19_pin_columns_share_card_origin() {
-    assert_eq!(gap19_pin_columns(192.0, 1536.0, 1.0), (264.0, 1040.0));
-    assert_eq!(gap19_pin_columns(202.0, 1536.0, 1.0), (274.0, 1050.0));
-    assert_eq!(gap19_pin_columns(96.0, 768.0, 0.5), (132.0, 520.0));
-}
-
-pub(crate) fn draw_pin_modal_layout(
-    ui: &Ui,
-    screen: Rect,
-    scale: f32,
-    armed: bool,
-    spec: &PinModalViewSpec<'_>,
-    gap19_unit: Option<f32>,
-) -> PinModalDrawEvents {
     let mut events = PinModalDrawEvents::default();
     let s = primitives::sanitize_scale(scale);
     if !primitives::rect_is_finite(screen) {
         return events;
     }
     let pad = 24.0 * s;
-    let card_w = (460.0 * s).min((screen.width() - 32.0 * s).max(1.0));
-    let inner_w = (card_w - pad * 2.0).max(1.0);
+    let card_w = confirm_card_width(screen, s);
+    // Keep the keypad within a comfortable reach even if the dialog is wider.
+    let inner_w = (card_w - pad * 2.0).clamp(1.0, 412.0 * s);
     let cell_h = (52.0 * s).max(48.0);
     let grid_rows = match spec.input_mode {
         PinInputMode::Numeric => 4.0,
@@ -1319,18 +1249,15 @@ pub(crate) fn draw_pin_modal_layout(
         + grid_rows * (cell_h + 8.0 * s)
         + cell_h
         + pad;
-    let card = match gap19_unit {
-        Some(u) => centered_card(screen, 1536.0 * u, 940.0 * u, s),
-        None => centered_card(screen, card_w, card_h, s),
-    };
-    let (label_x, key_x) = gap19_unit.map_or((card.left()+pad, card.left()+pad), |u| gap19_pin_columns(card.left(), card.width(), u));
-    let inner_w = if gap19_unit.is_some() { (card.right() - pad - key_x).max(1.0) } else { inner_w };
-    let label_width = if gap19_unit.is_some() { (key_x-label_x-pad).max(1.0) } else { inner_w };
-    let dot_center = gap19_unit.map_or(card.center().x, |u| label_x + 90.0 * u);
+    let card = centered_card(screen, card_w, card_h, s);
+    let key_x = card.center().x - 0.5 * inner_w;
+    let label_x = key_x;
+    let label_width = inner_w;
+    let dot_center = card.center().x;
     let chrome = primitives::sp_modal_dialog_shell(ui, screen, card, 1.0, s);
     let clip = card.intersect(screen);
     let p = ui.painter().with_clip_rect(clip);
-    let mut y = gap19_unit.map_or(card.top() + pad, |u| card.center().y - 94.0 * u);
+    let mut y = card.top() + pad;
     let title = match spec.purpose {
         PinModalPurpose::Unlock => t!("Unlock Family View"),
         PinModalPurpose::ConfigureNew => t!("Set Family View PIN"),
@@ -1370,7 +1297,7 @@ pub(crate) fn draw_pin_modal_layout(
     let shake = spec
         .error_shake_elapsed_secs
         .map_or(0.0, |e| pin_error_shake_offset_px(e, false));
-    let slots = if gap19_unit.is_some() { MAX_PIN_LEN } else { 4 };
+    let slots = 4_usize;
     let dot_r = 7.0 * s;
     let dot_gap = 26.0 * s;
     let dots_w = (slots - 1) as f32 * dot_gap;
@@ -1410,8 +1337,6 @@ pub(crate) fn draw_pin_modal_layout(
     }
     y += 28.0 * s;
 
-    // Right column has its own flow; the same rects feed paint and pointer input.
-    if gap19_unit.is_some() { y = card.top() + pad; }
     // Mode switch bar with vector View glyph.
     let switch_rect = Rect::from_min_size(pos2(key_x, y), vec2(inner_w, 40.0 * s));
     let switch_focused = spec.focused_cell == KeypadCell::SwitchMode;
@@ -1682,11 +1607,10 @@ pub(crate) fn draw_pin_modal_layout(
 mod tests {
 
     #[test]
-    fn w30_odin_launcher_power_uses_reference_aperture_without_changing_actions() {
+    fn power_shell_tracks_picture_scale_without_changing_actions() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
-        let compact = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
         let model = PowerModalModel {
             in_game: false, power_supported: true, sleep_available: true, shutdown_available: true,
             restart_available: true, show_exit_big_picture: false, status_notes: Vec::new(),
@@ -1695,10 +1619,10 @@ mod tests {
         assert_eq!(rows.len(), 7);
         let disabled_restart = menu_id("restart-steam");
         assert!(!rows.iter().find(|r| r.id == disabled_restart).unwrap().enabled);
-        assert_eq!(launcher_power_picture_scale(compact, 1.8, 1.0, false, true), Some(1.8));
-        assert_eq!(launcher_power_picture_scale(screen, 1.8, 1.0, true, true), None);
-        assert_eq!(launcher_power_picture_scale(screen, 1.9, 1.0, false, true), Some(1.9));
-        let draw = |verified, press| {
+        assert_eq!(launcher_power_picture_scale(1.8, false), Some(1.8));
+        assert_eq!(launcher_power_picture_scale(1.8, true), None);
+        assert_eq!(launcher_power_picture_scale(1.9, false), Some(1.9));
+        let draw = |scale, press| {
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
             let mut outcome = (None, false);
@@ -1707,8 +1631,8 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(power_row_id(PowerAction::Sleep));
                 focus.begin(ui, None, press);
-                outcome = draw_power_modal_for_odin(
-                    ui, &mut focus, &mut scroll, screen, 1.8, 1.8, 1.0, 0.0, true, &model, verified,
+                outcome = draw_power_modal(
+                    ui, &mut focus, &mut scroll, screen, scale, scale, 1.0, 0.0, true, &model,
                 );
                 sleep = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().interact_rect;
                 assert!(ui.ctx().read_response(disabled_restart).is_none());
@@ -1721,10 +1645,10 @@ mod tests {
             }).expect("actual shell");
             (pane, sleep, outcome, cancel)
         };
-        let (old, old_row, idle, old_cancel) = draw(false, false);
-        let (native, native_row, selected, native_cancel) = draw(true, true);
-        assert!((old.width() - 504.0).abs() < 0.01);
-        assert!((native.width() - 532.0).abs() < 0.01);
+        let (old, old_row, idle, old_cancel) = draw(1.8, false);
+        let (native, native_row, selected, native_cancel) = draw(1.9, true);
+        assert!((old.width() - CONFIRM_CARD_WIDTH * 1.8).abs() < 0.01);
+        assert!((native.width() - CONFIRM_CARD_WIDTH * 1.9).abs() < 0.01);
         assert!((old_row.height() - 86.4).abs() < 0.01);
         assert!((native_row.height() - 91.2).abs() < 0.01);
         assert!(old_cancel && native_cancel);
@@ -1815,7 +1739,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
                 let (action, dismissed) = draw_power_modal(ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 1.0, 0.0, true, &model);
-                assert_eq!(focus.current, Some(menu_id("leave")));
+                assert_eq!(focus.current, Some(menu_id("power-cancel")));
                 assert!(!focus.exists(menu_id("restart-steam")));
                 assert!(action.is_none() && !dismissed);
             });
@@ -1839,11 +1763,11 @@ mod tests {
         };
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
-            assert_eq!(draw_power_modal_for_odin(ui, &mut focus, &mut scroll, viewport, 1.9, 1.9, 1.0, 0.0, true, &model, false), (None, false));
-            assert_eq!(focus.current, Some(menu_id("leave")));
+            assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, viewport, 1.9, 1.9, 1.0, 0.0, true, &model), (None, false));
+            assert_eq!(focus.current, Some(menu_id("power-cancel")));
             assert!(!focus.exists(menu_id("restart-steam")));
             let initial = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
-            assert!((initial.width() - 532.0).abs() < 1e-3);
+            assert!((initial.width() - CONFIRM_CARD_WIDTH * 1.9).abs() < 1e-3);
             assert!((initial.height() - 91.2).abs() < 1e-3);
             let restart = ui.ctx().read_response(power_row_id(PowerAction::Restart)).unwrap().rect;
             let change = ui.ctx().read_response(menu_id("signout")).unwrap().rect;
@@ -1851,7 +1775,7 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(flat_shapes(&out).iter().filter(|shape| matches!(shape, egui::Shape::Rect(rect)
-            if rect.fill == Color32::BLACK && (rect.rect.width() - 532.0).abs() < 1e-3
+            if rect.fill == Color32::BLACK && (rect.rect.width() - CONFIRM_CARD_WIDTH * 1.9).abs() < 1e-3
                 && (rect.rect.height() - 3.8).abs() < 1e-3)).count(), 3);
     }
 
@@ -1870,12 +1794,12 @@ mod tests {
         let mut scroll = Scroller::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
-            assert_eq!(draw_power_modal_for_odin(ui, &mut focus, &mut scroll, viewport, page_scale, picture_scale, 1.0, 0.0, true, &model, false), (None, false));
-            assert_eq!(focus.current, Some(menu_id("leave")));
+            assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, viewport, page_scale, picture_scale, 1.0, 0.0, true, &model), (None, false));
+            assert_eq!(focus.current, Some(menu_id("power-cancel")));
             assert!(!focus.exists(menu_id("exit-big-picture")));
             assert!(!focus.exists(menu_id("restart-steam")));
             let row = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
-            assert!((row.width() - 504.0).abs() < 1e-3);
+            assert!((row.width() - CONFIRM_CARD_WIDTH * 1.8).abs() < 1e-3);
             assert!((row.height() - 86.4).abs() < 1e-3);
         });
         out.textures_delta.clear();
@@ -1900,7 +1824,7 @@ mod tests {
             assert_eq!(focus.current, Some(menu_id("leave")));
             assert!(!focus.exists(menu_id("power-cancel")));
             assert!(!focus.exists(power_row_id(PowerAction::Sleep)));
-            assert_eq!(ui.ctx().read_response(menu_id("leave")).unwrap().rect.width(), 400.0);
+            assert_eq!(ui.ctx().read_response(menu_id("leave")).unwrap().rect.width(), CONFIRM_CARD_WIDTH);
         });
         out.textures_delta.clear();
         assert_finite(&flat_shapes(&out));
@@ -1919,13 +1843,13 @@ mod tests {
         };
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
-            let action = draw_power_modal_for_odin(ui, &mut focus, &mut scroll, viewport, 1.9, 1.9, 1.0, 0.0, true, &model, false);
+            let action = draw_power_modal(ui, &mut focus, &mut scroll, viewport, 1.9, 1.9, 1.0, 0.0, true, &model);
             assert_eq!(action, (None, false));
-            assert_eq!(focus.current, Some(menu_id("leave")));
+            assert_eq!(focus.current, Some(menu_id("power-cancel")));
             assert!(!focus.exists(menu_id("restart-steam")));
             let first = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
             assert!((first.top() - 175.0).abs() < 0.5, "actual first row: {first:?}");
-            assert!((first.width() - 532.0).abs() < 1e-3);
+            assert!((first.width() - CONFIRM_CARD_WIDTH * 1.9).abs() < 1e-3);
         });
         out.textures_delta.clear();
         assert_finite(&flat_shapes(&out));
@@ -2016,7 +1940,7 @@ mod tests {
             });
             out.textures_delta.clear();
             assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(rect)
-                if rect.fill == SpPalette::GREYNEUTRAL_2 && (rect.rect.width() - UNINSTALL_CARD_WIDTH).abs() < 1.0)));
+                if rect.fill == SpPalette::GREYNEUTRAL_2 && (rect.rect.width() - CONFIRM_CARD_WIDTH).abs() < 1.0)));
         }
     }
 
@@ -2048,7 +1972,7 @@ mod tests {
             egui::Shape::Rect(rect) if rect.fill == SpPalette::GREYNEUTRAL_2 => Some(rect.rect),
             _ => None,
         }).expect("uninstall shell");
-        assert!((shell.width() - 1254.0).abs() < 2.0, "actual width {}", shell.width());
+        assert!((shell.width() - CONFIRM_CARD_WIDTH * s).abs() < 2.0, "actual width {}", shell.width());
         assert_eq!(shell.center(), screen.center());
         let mut buttons = [SpPalette::FOCUS_BG, Color32::from_rgb(0x32, 0x37, 0x3d)].map(|color| {
             shapes.iter().find_map(|shape| match shape {

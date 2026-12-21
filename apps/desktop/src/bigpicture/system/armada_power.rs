@@ -376,6 +376,11 @@ pub struct ArmadaPowerTelemetry {
     pub temperature_c: Option<f32>,
     pub profile: Option<ArmadaPowerProfile>,
     pub governor: Option<CpuGovernor>,
+    #[serde(default)] pub gpu_manual: Option<bool>,
+    #[serde(default)] pub gpu_clock_mhz: Option<u16>,
+    #[serde(default)] pub cpu_lavd: Option<bool>,
+    /// Number of active low-power download leases; None means unsupported/unknown.
+    #[serde(default)] pub download_leases: Option<u32>,
 }
 
 /// Raw `busctl get-property` outputs for assembling [`ArmadaPowerTelemetry`].
@@ -414,6 +419,7 @@ impl ArmadaPowerTelemetry {
             temperature_c,
             profile,
             governor,
+            ..Self::default()
         })
     }
 }
@@ -604,6 +610,234 @@ pub fn cmd_set_profile(profile: ArmadaPowerProfile) -> ArgvCommand {
             profile.as_dbus_str().to_string(),
         ],
     )
+}
+
+/// Typed runtime contracts. SteamOS Manager's public API is on the user bus;
+/// the Armada board service is on the system bus. No privileged fallback.
+#[cfg(any(test, target_os = "linux"))]
+const CPU_SCHED_IFACE: &str = "com.steampowered.SteamOSManager1.CpuScheduler1";
+#[cfg(any(test, target_os = "linux"))]
+const LOW_POWER_IFACE: &str = "com.steampowered.SteamOSManager1.LowPowerMode1";
+#[cfg(any(test, target_os = "linux"))]
+const DOWNLOAD_CLIENT: &str = "Aurora";
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TuneProperty { GpuLevel, GpuClock, CpuScheduler }
+
+#[cfg(any(test, target_os = "linux"))]
+fn checked_busctl(args: &[&str]) -> Result<ArgvCommand, ArmadaPowerError> {
+    let cmd = ArgvCommand::new(BUSCTL_PROGRAM, args.iter().map(|s| (*s).to_owned()).collect());
+    cmd.validate()?;
+    Ok(cmd)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl TuneProperty {
+    fn destination(self) -> [&'static str; 5] {
+        match self {
+            Self::GpuLevel => ["--system", ARMADA_SERVICE, ARMADA_OBJECT_PATH, ARMADA_INTERFACE, "GpuPerformanceLevel"],
+            Self::GpuClock => ["--system", ARMADA_SERVICE, ARMADA_OBJECT_PATH, ARMADA_INTERFACE, "ManualGpuClock"],
+            Self::CpuScheduler => ["--user", STEAMOS_MANAGER_SERVICE, STEAMOS_MANAGER_OBJECT_PATH, CPU_SCHED_IFACE, "CpuScheduler"],
+        }
+    }
+
+    fn get(self) -> Result<ArgvCommand, ArmadaPowerError> {
+        let [bus, svc, path, iface, prop] = self.destination();
+        checked_busctl(&[bus, "--timeout=2s", "get-property", svc, path, iface, prop])
+    }
+
+    fn set(self, sig: &str, value: &str) -> Result<ArgvCommand, ArmadaPowerError> {
+        let ok = match self {
+            Self::GpuLevel => sig == "s" && matches!(value, "auto" | "manual"),
+            Self::CpuScheduler => sig == "s" && matches!(value, "none" | "lavd"),
+            Self::GpuClock => matches!(sig, "q" | "u" | "i" | "t") && value.parse::<u16>()
+                .is_ok_and(|v| (160..=1100).contains(&v) && v.to_string() == value),
+        };
+        if !ok { return Err(ArmadaPowerError::InvalidCommand { reason: "unsupported hardware property value".into() }); }
+        let [bus, svc, path, iface, prop] = self.destination();
+        checked_busctl(&[bus, "--timeout=2s", "set-property", svc, path, iface, prop, sig, value])
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn cmd_enter_download_mode() -> Result<ArgvCommand, ArmadaPowerError> {
+    checked_busctl(&["--user", "--timeout=2s", "call", STEAMOS_MANAGER_SERVICE, STEAMOS_MANAGER_OBJECT_PATH,
+        LOW_POWER_IFACE, "EnterDownloadMode", "s", DOWNLOAD_CLIENT])
+}
+
+/// The handle, not a successful command exit, owns the low-power request.
+/// Never invoked by readout/rendering. The caller drops the FD to release the lease.
+#[cfg(target_os = "linux")]
+pub(crate) async fn acquire_download_mode() -> Option<zbus::zvariant::OwnedFd> {
+    cmd_enter_download_mode().ok()?;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let conn = zbus::Connection::session().await.ok()?;
+        let reply = conn.call_method(Some(STEAMOS_MANAGER_SERVICE), STEAMOS_MANAGER_OBJECT_PATH,
+            Some(LOW_POWER_IFACE), "EnterDownloadMode", &(DOWNLOAD_CLIENT,)).await.ok()?;
+        reply.body().deserialize::<zbus::zvariant::OwnedFd>().ok()
+    }).await.ok().flatten()
+}
+
+#[cfg(target_os = "linux")]
+fn output(cmd: Result<ArgvCommand, ArmadaPowerError>) -> Option<String> {
+    let out = cmd.ok()?.to_std_command().ok()?.output().ok()?;
+    if !out.status.success() || out.stdout.len() > 65536 { return None; }
+    String::from_utf8(out.stdout).ok()
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_clock(raw: &str) -> Option<(&str, u16)> {
+    let mut words = strip_busctl_variant_prefix(raw).split_ascii_whitespace();
+    let sig = words.next()?;
+    if !matches!(sig, "q" | "u" | "i" | "t") { return None; }
+    let value = words.next()?.parse().ok()?;
+    words.next().is_none().then_some((sig, value))
+}
+
+// busctl renders a{su} as: number-of-entries, then quoted name + count per entry.
+#[cfg(any(test, target_os = "linux"))]
+fn lease_count(raw: &str) -> Option<u32> {
+    let entries = raw.trim().strip_prefix("a{su} ")?;
+    let (n, mut rest) = entries.split_once(char::is_whitespace).unwrap_or((entries, ""));
+    let n = n.parse::<usize>().ok().filter(|n| *n <= 1024)?;
+    let mut total: u32 = 0;
+    for _ in 0..n {
+        let (_, after) = parse_quoted_token(rest.trim_start())?;
+        let after = after.trim_start();
+        let (count, tail) = after.split_once(char::is_whitespace).unwrap_or((after, ""));
+        total = total.checked_add(count.parse().ok()?)?;
+        rest = tail;
+    }
+    rest.trim().is_empty().then_some(total)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_tuning(tel: &mut ArmadaPowerTelemetry) {
+    let token = |key: TuneProperty| parse_busctl_string(&output(key.get())?).ok();
+    tel.gpu_manual = match token(TuneProperty::GpuLevel).as_deref() {
+        Some("auto") => Some(false), Some("manual") => Some(true), _ => None,
+    };
+    tel.cpu_lavd = match token(TuneProperty::CpuScheduler).as_deref() {
+        Some("none") => Some(false), Some("lavd") => Some(true), _ => None,
+    };
+    tel.gpu_clock_mhz = output(TuneProperty::GpuClock.get()).and_then(|s| parse_clock(&s).map(|(_, mhz)| mhz));
+    tel.download_leases = output(checked_busctl(&["--user", "--timeout=2s", "call", STEAMOS_MANAGER_SERVICE,
+        STEAMOS_MANAGER_OBJECT_PATH, LOW_POWER_IFACE, "ListDownloadModeHandles"])).and_then(|s| lease_count(&s));
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct AppliedTuning { gpu: Option<u16>, scheduler: Option<(bool, bool)> }
+
+#[cfg(any(target_os = "linux", test))]
+impl AppliedTuning {
+    /// Only undo an override we actually applied. If setting the frequency
+    /// fails after entering manual mode, roll back immediately and retry cleanup.
+    fn reconcile(&mut self, clock: Option<u16>, lavd: Option<bool>,
+        mut execute: impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> Option<String>) -> bool {
+        let level = TuneProperty::GpuLevel;
+        let freq = TuneProperty::GpuClock;
+        let cpu = TuneProperty::CpuScheduler;
+        let mut ok = true;
+        if let Some(mhz) = clock.filter(|n| (160..=1100).contains(n)) {
+            if self.gpu != Some(mhz) {
+                let raw = execute(freq.get());
+                let mode = execute(level.get()).and_then(|s| parse_busctl_string(&s).ok());
+                if let Some((sig, _)) = raw.as_deref().and_then(parse_clock)
+                    && matches!(mode.as_deref(), Some("manual" | "auto"))
+                    && execute(level.set("s", "manual")).is_some()
+                {
+                    self.gpu = Some(0); // owns cleanup even if the next write fails
+                    if execute(freq.set(sig, &mhz.to_string())).is_some() {
+                        self.gpu = Some(mhz);
+                    } else {
+                        if execute(level.set("s", "auto")).is_some() { self.gpu = None; }
+                        ok = false;
+                    }
+                } else { ok = false; }
+            }
+        } else if self.gpu.is_some() {
+            if execute(level.set("s", "auto")).is_some() { self.gpu = None; } else { ok = false; }
+        }
+        let token = |v| if v { "lavd" } else { "none" };
+        if let Some(want) = lavd {
+            if !self.scheduler.is_some_and(|(active, _)| active == want) {
+                let original = self.scheduler.map(|(_, old)| old).or_else(|| {
+                    match parse_busctl_string(&execute(cpu.get())?).ok()?.as_str() {
+                        "lavd" => Some(true), "none" => Some(false), _ => None,
+                    }
+                });
+                if let Some(old) = original && execute(cpu.set("s", token(want))).is_some() {
+                    self.scheduler = Some((want, old));
+                } else { ok = false; }
+            }
+        } else if let Some((_, old)) = self.scheduler {
+            if execute(cpu.set("s", token(old))).is_some() { self.scheduler = None; } else { ok = false; }
+        }
+        ok
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LAST_TUNING_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn tuning_failed() -> bool { LAST_TUNING_FAILED.load(Ordering::Relaxed) }
+
+#[cfg(target_os = "linux")]
+type TuningStore = client::perf_profile::ProfileStore;
+#[cfg(target_os = "linux")]
+fn has_hardware_policy(store: &TuningStore) -> bool {
+    let opted_in = |p: &client::perf_profile::PerformanceProfile| p.manual_gpu_clock_mhz.is_some() || p.cpu_lavd.is_some();
+    opted_in(&store.global) || store.per_game.values().any(|e| e.enabled && opted_in(&e.profile))
+}
+#[cfg(target_os = "linux")]
+static TUNING_TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<TuningStore>>> = std::sync::OnceLock::new();
+
+/// One serialized writer, independent of QAM lifetime. The shared playing AppId is
+/// maintained by App even with the drawer closed. Legacy profiles start no worker.
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_hardware_profiles(store: &TuningStore) {
+    if std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1") || client::store::preview_root().is_some() { return; }
+    if let Some(existing) = TUNING_TX.get() {
+        if let Some(tx) = existing { let _ = tx.send(store.clone()); }
+        return;
+    }
+    if !has_hardware_policy(store) { return; }
+    let tx = TUNING_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<TuningStore>();
+        std::thread::Builder::new().name("aurora-game-power".into()).spawn(move || {
+            let Ok(mut store) = rx.recv() else { return; };
+            let mut applied = AppliedTuning::default();
+            let mut last = None;
+            let mut retry = std::time::Instant::now();
+            loop {
+                while let Ok(new) = rx.try_recv() { store = new; }
+                let id = client::pads::active_game_app_id();
+                let p = store.active_profile(Some(id));
+                let desired = if id != 0 { (p.manual_gpu_clock_mhz, p.cpu_lavd) } else { (None, None) };
+                if last != Some(desired) || std::time::Instant::now() >= retry {
+                    let ok = applied.reconcile(desired.0, desired.1, output);
+                    LAST_TUNING_FAILED.store(!ok, Ordering::Relaxed);
+                    last = Some(desired);
+                    retry = std::time::Instant::now() + std::time::Duration::from_secs(if ok { 86400 } else { 15 });
+                }
+                if applied.gpu.is_none() && applied.scheduler.is_none() && !has_hardware_policy(&store) {
+                    match rx.recv() { Ok(updated) => { store = updated; continue; }, Err(_) => break }
+                }
+                match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                    Ok(new) => store = new, Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => { applied.reconcile(None, None, output); break; }
+                }
+            }
+        }).map_err(|err| {
+            LAST_TUNING_FAILED.store(true, Ordering::Relaxed);
+            tracing::warn!("could not start game power worker: {err}");
+        }).ok()?;
+        Some(tx)
+    });
+    if let Some(tx) = tx { let _ = tx.send(store.clone()); }
 }
 
 // ============================================================================
@@ -832,6 +1066,12 @@ pub(crate) fn load_charge_limit_policy_from_path(path: &Path) -> Option<ChargeLi
 /// Strictly read-only on `/run/vela-npu/power/`.
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_persisted_charge_limit_blocking() -> bool {
+    // Existing cold-boot/post-wake power reconciliation entry point. Restore
+    // opted-in game profiles independently of battery charge-limit support.
+    if TUNING_TX.get().is_none() {
+        let (profiles, _) = client::perf_profile::load_from_path(&client::perf_profile::default_profiles_path());
+        sync_hardware_profiles(&profiles);
+    }
     let path = client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
     let Some(policy) = load_charge_limit_policy_from_path(&path) else {
         return false;
@@ -980,6 +1220,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owned_tuning_enter_exit_and_failed_clock_rollback() {
+        let mut applied = AppliedTuning::default();
+        let mut writes = Vec::new();
+        let mut run = |clock, scheduler, fail, applied: &mut AppliedTuning| {
+            applied.reconcile(clock, scheduler, |request| {
+                let cmd = request.ok()?;
+                let prop = &cmd.args[6];
+                if cmd.args[2] == "get-property" {
+                    return match prop.as_str() {
+                        "GpuPerformanceLevel" => Some("s \"auto\"".into()),
+                        "ManualGpuClock" => Some("u 320".into()),
+                        "CpuScheduler" => Some("s \"none\"".into()),
+                        _ => None,
+                    };
+                }
+                let value = cmd.args.last()?.clone();
+                writes.push((prop.clone(), value));
+                (!(fail && prop == "ManualGpuClock")).then(String::new)
+            })
+        };
+        assert!(run(None, None, false, &mut applied));
+        assert!(run(Some(600), Some(true), false, &mut applied));
+        assert!(run(Some(600), Some(true), false, &mut applied));
+        assert!(run(None, None, false, &mut applied));
+        assert!(!run(Some(900), None, true, &mut applied));
+        assert_eq!(writes.iter().map(|(p, v)| (p.as_str(),v.as_str())).collect::<Vec<_>>(), vec![
+            ("GpuPerformanceLevel","manual"),("ManualGpuClock","600"),("CpuScheduler","lavd"),
+            ("GpuPerformanceLevel","auto"),("CpuScheduler","none"),
+            ("GpuPerformanceLevel","manual"),("ManualGpuClock","900"),("GpuPerformanceLevel","auto")]);
+    }
+
+    #[test]
+    fn hardware_contracts_are_typed_and_bounded() {
+        assert!(TuneProperty::GpuClock.set("u", "159").is_err());
+        assert!(TuneProperty::GpuClock.set("u", "1101").is_err());
+        assert!(TuneProperty::GpuClock.set("s", "800").is_err());
+        assert_eq!(TuneProperty::GpuClock.set("u", "160").unwrap().args.last().unwrap(), "160");
+        assert_eq!(TuneProperty::GpuLevel.set("s", "auto").unwrap().args[0], "--system");
+        assert_eq!(TuneProperty::CpuScheduler.set("s", "lavd").unwrap().args[0], "--user");
+        assert!(TuneProperty::CpuScheduler.set("s", "/run/vela-npu/power/test").is_err());
+        let lease = cmd_enter_download_mode().unwrap();
+        assert_eq!(lease.args.last().unwrap(), "Aurora");
+        assert_eq!(lease_count(r#"a{su} 2 "Aurora" 1 "other client" 2"#), Some(3));
+        assert_eq!(lease_count("a{su} 0"), Some(0));
+        assert_eq!(lease_count("a{su} 2"), None);
+        assert_eq!(parse_clock("u 600"), Some(("u", 600)));
+    }
+    #[test]
     fn busctl_command_generation_armada_and_charge_limit() {
         let cmd = cmd_set_profile(ArmadaPowerProfile::Performance);
         assert_eq!(cmd.program, "busctl");
@@ -1127,6 +1415,7 @@ mod tests {
             temperature_c: Some(46.5),
             profile: Some(ArmadaPowerProfile::Balanced),
             governor: Some(CpuGovernor::Ondemand),
+            ..Default::default()
         };
         let tel_json = serde_json::to_string(&telemetry).unwrap();
         let tel_back: ArmadaPowerTelemetry = serde_json::from_str(&tel_json).unwrap();

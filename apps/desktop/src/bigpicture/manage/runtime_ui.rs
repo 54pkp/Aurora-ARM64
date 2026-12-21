@@ -54,7 +54,7 @@ pub(super) struct Panel {
     #[cfg(target_os = "linux")]
     tools_open: bool,
     #[cfg(target_os = "linux")]
-    emulation_preset: DeviceEmulationPreset,
+    tweaks: Option<(AppId, Instant, bool)>,
     #[cfg(target_os = "linux")]
     emulation_open: bool,
 }
@@ -68,7 +68,7 @@ impl Panel {
             self.probed_at = None;
             self.snapshot = None;
             self.tools_open = false;
-            self.emulation_preset = DeviceEmulationPreset::NativeOdin3;
+            self.tweaks = None;
             self.emulation_open = false;
         }
     }
@@ -99,7 +99,6 @@ impl Panel {
             && self.snapshot.is_some();
         if !fresh {
             self.snapshot = Some(runtime_config::inspect_game(owned, app_id, &installed.install_dir));
-            self.emulation_preset = device_emulation::effective_policy(app_id).preset;
             self.key = Some(key);
             self.probed_at = Some(Instant::now());
         }
@@ -389,6 +388,18 @@ fn choice_matches(saved: Option<&str>, option: Option<&str>) -> bool {
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
+fn runtime_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect,
+    icon: &str, label: &str, value: &str) -> crate::bigpicture::focus::Hit {
+    if bp.is_steam_skin() {
+        crate::bigpicture::steam_ui::primitives::sp_row_action(ui, &mut bp.focus, id, rect,
+            ui.clip_rect().intersect(f.view), label, None, (!value.is_empty()).then_some(value), false, f.s)
+    } else {
+        compact_row(bp,ui,f,id,rect,icon,label,value)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -488,7 +499,7 @@ pub(super) fn show(
         icons::WINDOWS
     };
     let tool_value = current_tool_summary(&snap);
-    if compact_row(
+    if runtime_row(
         bp,
         ui,
         f,
@@ -560,7 +571,7 @@ pub(super) fn show(
             } else {
                 icons::GEAR
             };
-            if compact_row(
+            if runtime_row(
                 bp,
                 ui,
                 f,
@@ -585,7 +596,7 @@ pub(super) fn show(
             }
             *y += sub_step;
         }
-        if compact_row(
+        if runtime_row(
             bp,
             ui,
             f,
@@ -615,7 +626,7 @@ pub(super) fn show(
         icons::PLUGS
     };
     let guest_status = guest_toggle_status(opted_in, guest_state);
-    if compact_row(
+    if runtime_row(
         bp,
         ui,
         f,
@@ -671,7 +682,7 @@ pub(super) fn show(
         _ => icons::MONITOR,
     };
     let wayland_status = wayland_proton_status(wayland_opted_in, wayland_state);
-    if compact_row(
+    if runtime_row(
         bp,
         ui,
         f,
@@ -720,60 +731,10 @@ pub(super) fn show(
     .bottom()
         + 10.0 * s;
 
-    // 5. Per-game handheld Device Emulation Preset selector (Aurora JSON only, preserves face_layout & custom_env).
-    let current_preset = bp.manage.runtime.emulation_preset;
-    let preset_label = device_preset_label(current_preset);
-    if compact_row(
-        bp,
-        ui,
-        f,
-        Id::unique(("bp-manage-device-emulation", id)),
-        Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
-        icons::CONTROLLER,
-        t!("Device emulation preset"),
-        preset_label,
-    )
-    .activated
-    {
-        bp.manage.runtime.emulation_open = !bp.manage.runtime.emulation_open;
-    }
-    *y += row_step;
-
-    if bp.manage.runtime.emulation_open {
-        let indent = 20.0 * s;
-        let sub_w = (width - indent).max(200.0 * s);
-        let sub_h = 52.0 * s;
-        let sub_step = 58.0 * s;
-        for preset in SELECTABLE_DEVICE_PRESETS {
-            let selected = current_preset == preset;
-            let icon = if selected { icons::CHECK } else { icons::GEAR };
-            let status = if selected { t!("Selected") } else { "" };
-            if compact_row(
-                bp,
-                ui,
-                f,
-                Id::unique(("bp-manage-device-emulation-choice", id, preset)),
-                Rect::from_min_size(pos2(left + indent, *y), vec2(sub_w, sub_h)),
-                icon,
-                device_preset_label(preset),
-                status,
-            )
-            .activated
-                && !busy
-                && !selected
-            {
-                if let Some(saved) = save_device_preset_preserving(id, preset) {
-                    bp.manage.runtime.emulation_preset = saved;
-                    bp.manage.runtime.invalidate();
-                }
-            }
-            *y += sub_step;
-        }
-        *y += 6.0 * s;
-    }
+    show_device_options(bp, ui, f, id, busy, y, left, width);
 
     // 6. Link to Display & full Compatibility page (Wayland/Xwayland + review flow).
-    if compact_row(
+    if runtime_row(
         bp,
         ui,
         f,
@@ -800,6 +761,96 @@ pub(super) fn show(
     )
     .bottom()
         + 12.0 * s;
+}
+
+/// A preference for a library title, not a binary probe. May run before installation.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn show_device_options(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
+    id: AppId, busy: bool, y: &mut f32, left: f32, width: f32) {
+    let s = f.s;
+    let row_h = if bp.is_steam_skin() { (58.0*s).max(paint::MIN_HIT_TARGET_PX) } else { 58.0*s };
+    let row_step = row_h + 8.0*s;
+    // 5. Per-game handheld Device Emulation Preset selector (Aurora JSON only, preserves face_layout & custom_env).
+    let policy = device_emulation::effective_policy(id);
+    let current_preset = policy.preset;
+    let preset_label = device_preset_label(current_preset);
+    if runtime_row(
+        bp,
+        ui,
+        f,
+        Id::unique(("bp-manage-device-emulation", id)),
+        Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
+        icons::CONTROLLER,
+        t!("Device emulation preset"),
+        preset_label,
+    )
+    .activated
+    {
+        bp.manage.runtime.emulation_open = !bp.manage.runtime.emulation_open;
+    }
+    *y += row_step;
+
+    if bp.manage.runtime.emulation_open {
+        let indent = 20.0 * s;
+        let sub_w = (width - indent).max(200.0 * s);
+        let sub_h = 52.0 * s;
+        let sub_step = 58.0 * s;
+        for preset in SELECTABLE_DEVICE_PRESETS {
+            let selected = current_preset == preset;
+            let icon = if selected { icons::CHECK } else { icons::GEAR };
+            let status = if selected { t!("Selected") } else { "" };
+            if runtime_row(
+                bp,
+                ui,
+                f,
+                Id::unique(("bp-manage-device-emulation-choice", id, preset)),
+                Rect::from_min_size(pos2(left + indent, *y), vec2(sub_w, sub_h)),
+                icon,
+                device_preset_label(preset),
+                status,
+            )
+            .activated
+                && !busy
+                && !selected
+            {
+                if save_device_preset_preserving(id, preset).is_some() {
+                    bp.manage.runtime.invalidate();
+                } else {
+                    f.actions.push(extensions::Action::Toast(t!("Could not save device emulation settings").into()));
+                }
+            }
+            *y += sub_step;
+        }
+        *y += 6.0 * s;
+    }
+
+    if !bp.is_steam_skin() { return; }
+    use device_emulation::FaceButtonLayout::{Nintendo, Xbox};
+    let next_face = match policy.face_layout { None => Some(Xbox), Some(Xbox) => Some(Nintendo), Some(Nintendo) => None };
+    let current_face = match policy.face_layout {
+        None => t!("Use controller settings"), Some(Xbox) => "Xbox (ABXY)", Some(Nintendo) => "Nintendo (BAYX)",
+    };
+    if runtime_row(bp, ui, f, Id::unique(("bp-manage-device-face", id)),
+        Rect::from_min_size(pos2(left,*y),vec2(width,row_h)), icons::CONTROLLER,
+        t!("Button label override"), current_face).activated && !busy {
+        let path = device_emulation::store_path();
+        let mut updated = device_emulation::persisted_policy_at(&path, id);
+        updated.face_layout = next_face;
+        match device_emulation::persist_policy_at(&path, id, updated) {
+            Ok(_) => device_emulation::load(device_emulation::load_policies_from_path(&path)),
+            Err(_) => f.actions.push(extensions::Action::Toast(t!("Could not save device emulation settings").into())),
+        }
+    }
+    *y += row_step;
+    let cache = &mut bp.manage.runtime.tweaks;
+    if cache.as_ref().is_none_or(|(app, at,_)| *app != id || at.elapsed() >= PROBE_TTL) {
+        *cache = Some((id,Instant::now(),client::perf_profile::read_armada_tweaks_active(Some(id))));
+    }
+    crate::bigpicture::steam_ui::primitives::sp_row_info(ui.painter(),
+        Rect::from_min_size(pos2(left,*y),vec2(width,row_h)), t!("Armada game tweaks (read-only)"),
+        if cache.as_ref().is_some_and(|(_,_,on)| *on) {t!("Active")} else {t!("No active tweak detected")},s);
+    *y += row_step;
 }
 
 #[cfg(test)]

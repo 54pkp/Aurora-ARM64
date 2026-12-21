@@ -497,9 +497,9 @@ pub(crate) fn draw(
 ) -> (f32, Option<GameDetailAction>) {
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let glyph_family = bp.active_glyph_family(pad_mode);
-    let verified_odin = super::chrome::verified_odin_chrome_session();
-    let odin_launcher = verified_odin && !bp.in_game();
-    let interface_high_contrast = super::chrome::launcher_detail_high_contrast(bp, ui, verified_odin);
+    let steam_surface = bp.is_steam_skin();
+    let odin_launcher = steam_surface && !bp.in_game();
+    let interface_high_contrast = super::chrome::launcher_detail_high_contrast(bp, ui, steam_surface);
     // The client has a real storefront gallery and a separate local media
     // library, but no public user-submission feed. Never relabel store media
     // as a community submission. Only ask the existing, age-filtered store
@@ -580,7 +580,7 @@ fn draw_inner(
         !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Running { .. });
     let layout = if style.native_rail {
         let install = matches!(model.primary_cta, PrimaryCtaKind::Install) && !model.is_soundtrack
-            && super::gap5_picker::unit(bp,ui,view,s).is_some();
+            && super::gap2_wide(view,s);
         detail_hero_layout_scoped(view, top, header_h, model.is_soundtrack, show_stop_square, s, true, install)
     } else {
         compute_detail_hero_layout(view, top, header_h, model.is_soundtrack, show_stop_square, s)
@@ -695,11 +695,9 @@ fn draw_inner(
     let gap2 = style.native_ambient && super::gap2_wide(view, s)
         && matches!(model.active_tab, DetailTab::Activity | DetailTab::Community);
     let (mut tab_bar_rect, mut body_clip) = gap2_strip_and_clip(flow_strip, clip, view, gap2);
-    if model.active_tab == DetailTab::Activity && model.full_game.is_some() && flow_strip.top() < view.top()
-        && let Some(u) = super::gap14::reference(ui.ctx().content_rect(), ui.ctx().pixels_per_point(), s, gap2)
-    {
-        // The hero's natural strip keeps its original height. Only the docked band uses 110 design units.
-        tab_bar_rect.max.y = tab_bar_rect.top() + 110.0*u;
+    if gap2 && model.active_tab == DetailTab::Activity && model.full_game.is_some() && flow_strip.top() < view.top() {
+        // The pinned band occupies a bounded part of the live viewport.
+        tab_bar_rect.max.y = tab_bar_rect.top() + (60.0*s).min(view.height()*0.25);
         body_clip = clip.intersect(Rect::from_min_max(pos2(view.left(),tab_bar_rect.bottom()),view.max));
     }
     if gap2 && tab_bar_rect.top() > flow_strip.top() {
@@ -1998,9 +1996,8 @@ fn draw_activity_tab(
 
     // The gap14 activity states came from a real demo's detail tab, not the community news reader.
     // Without a known full-game relationship, keep the prior activity layout unchanged.
-    let demo_unit = model.full_game.as_ref().and_then(|_| {
-        super::gap14::reference(ui.ctx().content_rect(), ui.ctx().pixels_per_point(), s, gap2)
-    });
+    let demo_unit = (gap2 && model.full_game.is_some() && s.is_finite() && s > 0.0)
+        .then_some(s * 0.55);
     if let (Some((parent, name)), Some(u)) = (&model.full_game, demo_unit) {
         let (h, open) = super::gap14::full_game(bp, ui, area, clip, model.app_id, *parent, name, u);
         y += h + 28.0*u;
@@ -2066,7 +2063,9 @@ fn draw_activity_tab(
     }
 
     let mut previous_news = None;
-    for (idx, item) in model.activities.iter().take(8).enumerate() {
+    // Register all model-provided posts in page coordinates, including those outside today's clip.
+    // Focus::item clips pointer interaction only; Page scrolling then reveals the focused row.
+    for (idx, item) in model.activities.iter().enumerate() {
         if let Some(u) = demo_unit {
             let id = item.open_news_index.map(|_| Id::unique(("bp-steam-detail-activity-post",model.app_id,idx)));
             let context = super::gap14::activity_context(&item.subtitle, id.is_some(), &mut previous_news);
@@ -2795,6 +2794,28 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(actual,Some(action));
         }
+    }
+
+    #[test]
+    fn a_late_offscreen_activity_still_has_a_focus_target_and_action() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO,vec2(1280.0,800.0));
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.friends_playing.clear();
+        model.full_game = None;
+        let item = DetailActivityItem { title: "Article".into(), subtitle: String::new(),
+            open_news_index: Some(13), image: None };
+        model.activities = vec![item; 12];
+        let id = Id::unique(("bp-steam-detail-activity-post",model.app_id,11usize));
+        let mut bp = BigPicture::default();
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect:Some(view), ..Default::default() },|ui|{
+            bp.focus.current = Some(id);
+            bp.focus.begin(ui,None,true);
+            let (_,action) = draw_activity_tab(&mut bp,ui,view.translate(vec2(0.,900.)),view,&model,1.,true);
+            assert_eq!(action,Some(GameDetailAction::OpenNewsPost(13)));
+            assert!(bp.focus.focused().is_some_and(|(r,_)| !r.intersects(view)));
+        });
+        frame.textures_delta.clear();
     }
 
     #[test]

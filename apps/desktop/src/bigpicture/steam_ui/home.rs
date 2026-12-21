@@ -48,10 +48,6 @@ const FEATURED_SEPARATOR_HEIGHT_RATIO: f32 = 230.0 / 258.0;
 // Same-handheld Steam's Home strip uses the mid-size portrait preset, not
 // the 172-point upper preset. Other pages and the user's zoom do not change.
 const RECENTS_PORTRAIT_WIDTH: f32 = 144.0;
-// R14 still drifts a further 2–4 output pixels across the later
-// portraits. Add half a logical point per gap without resizing artwork
-// or moving the first card, vertical bands, or non-Odin presentation.
-const ODIN_RECENTS_CARD_GAP: f32 = 14.0;
 const RECENTS_GUTTER_VW: f32 = 0.024;
 const LOWER_TABS_GAP: f32 = 8.0;
 const POPULATED_TAB_BOTTOM_PAD: f32 = 24.0;
@@ -488,15 +484,14 @@ fn home_capsule_art(featured: bool, tone: HomeAmbientTone) -> HomeCapsuleArt {
     }
 }
 
-fn odin_recents_enabled(
+fn gamepad_recents_enabled(
     view: Rect, pixels_per_point: f32, odin_session: bool, pad_mode: bool, covered: bool,
     interface_high_contrast: impl FnOnce() -> bool,
 ) -> bool {
-    // The compact guard is about the physical room available. Zoom and a
-    // high-DPI output can expose fewer egui points at the same panel size.
+    // The carousel fits its cards to the logical viewport. Device identity
+    // and framebuffer pixels do not change spacing or keyboard hit geometry.
     odin_session && pad_mode && !covered && primitives::rect_is_finite(view)
         && pixels_per_point.is_finite() && pixels_per_point > 0.0
-        && view.width() * pixels_per_point >= 960.0 && view.height() * pixels_per_point >= 480.0
         && !interface_high_contrast()
 }
 
@@ -524,11 +519,10 @@ pub(crate) fn draw(
         || bp.quick_access.is_some() || bp.library_filter_drawer.is_some()
         || bp.cloud_conflict.is_open() || bp.activate_product.is_open() || bp.pin_modal_open()
         || bp.game_gear_menu.is_some();
-    let odin_recents = odin_recents_enabled(
+    let odin_recents = gamepad_recents_enabled(
         f.view,
         ui.ctx().pixels_per_point(),
-        cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && super::super::is_odin_session_env(std::env::var_os("AURORA_ODIN_SESSION").as_deref()),
+        bp.is_steam_skin(),
         pad_mode,
         covered,
         // The merged Decky setting also includes bright FPS-counter ink.
@@ -540,10 +534,11 @@ pub(crate) fn draw(
     let news_unit = if captured_focus && !covered && !bp.launch_dialog && bp.shortcut_picker.is_none()
         && ui.is_enabled() && ui.opacity() >= 0.99 && !f.app.demo && model.installed_ready
         && model.active_tab == HomeTab::WhatsNew && model.show_whats_new && !model.carousel.is_empty() {
-        // Home's established page scale is 5/6 of the launcher picture scale.
-        // The shared physical-output gate expects the latter; do not loosen its zoom bounds.
-        super::gap5_picker::gap4_unit(bp, ui, ui.ctx().content_rect(), f.s * 6.0 / 5.0)
-            .filter(|&u| gap16::NewsBands::fit(f.view.width(), u).is_some())
+        let u = f.view.width() / 1920.0;
+        (bp.is_steam_skin() && primitives::rect_is_finite(f.view)
+            && !bp.settings.ensure_accessibility_loaded().high_contrast
+            && 75.0 * u >= paint::MIN_HIT_TARGET_PX
+            && gap16::NewsBands::fit(f.view.width(), u).is_some()).then_some(u)
     } else { None };
     let (mut lb, mut rb) = (f.lb, f.rb);
     if news_unit.is_some() && !model.news.is_empty() && super::super::handoff::focused(ui.ctx()) {
@@ -620,13 +615,7 @@ fn draw_inner_with_art(
         .rect_filled(canvas_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
 
     let carousel_pos = bp.scroller("steam-home-carousel").pos;
-    let layout = if input.odin_recents {
-        compute_home_carousel_layout_with_gap(
-            view, top, model.carousel.len(), carousel_pos, s, ODIN_RECENTS_CARD_GAP,
-        )
-    } else {
-        compute_home_carousel_layout(view, top, model.carousel.len(), carousel_pos, s)
-    };
+    let layout = compute_home_carousel_layout(view, top, model.carousel.len(), carousel_pos, s);
     let strip_avail_w = (view.width() - 2.0 * layout.gutter).max(1.0);
 
     // 2. An empty recent-games strip must not hide independent news/friends/recommendations.
@@ -3073,13 +3062,13 @@ mod tests {
             real_contrast_reads.set(real_contrast_reads.get() + 1);
             true
         };
-        assert!(!odin_recents_enabled(view, 2.5, true, true, true, ui_contrast));
-        assert!(!odin_recents_enabled(view, 2.5, false, true, false, ui_contrast));
-        assert!(!odin_recents_enabled(view, 2.5, true, false, false, ui_contrast));
+        assert!(!gamepad_recents_enabled(view, 2.5, true, true, true, ui_contrast));
+        assert!(!gamepad_recents_enabled(view, 2.5, false, true, false, ui_contrast));
+        assert!(!gamepad_recents_enabled(view, 2.5, true, false, false, ui_contrast));
         assert_eq!(real_contrast_reads.get(), 0);
-        assert!(!odin_recents_enabled(view, 2.5, true, true, false, ui_contrast));
+        assert!(!gamepad_recents_enabled(view, 2.5, true, true, false, ui_contrast));
         assert_eq!(real_contrast_reads.get(), 1);
-        assert!(odin_recents_enabled(view, 2.5, true, true, false, || false));
+        assert!(gamepad_recents_enabled(view, 2.5, true, true, false, || false));
     }
 
     #[test]
@@ -3243,11 +3232,11 @@ mod tests {
 
 
     #[test]
-    fn w19_odin_recents_spacing_tracks_measured_art_without_changing_first_card_or_rows() {
+    fn all_recents_painters_share_canonical_spacing_and_tail_reveal() {
         let view = Rect::from_min_size(pos2(0.0, 60.0), vec2(1920.0, 960.0));
         let legacy = compute_home_carousel_layout(view, view.top(), 6, 0.0, 1.5);
         let odin = compute_home_carousel_layout_with_gap(
-            view, view.top(), 6, 0.0, 1.5, ODIN_RECENTS_CARD_GAP,
+            view, view.top(), 6, 0.0, 1.5, SpMetrics::CAROUSEL_CARD_GAP,
         );
         assert_eq!(legacy.cards[0], odin.cards[0]);
         assert_eq!(legacy.strip_rect, odin.strip_rect);
@@ -3255,54 +3244,35 @@ mod tests {
         for i in 0..odin.cards.len() {
             let a = legacy.cards[i].rect;
             let b = odin.cards[i].rect;
-            assert!((b.left() - a.left() - 3.0 * i as f32).abs() < 0.005);
+            assert!((b.left() - a.left()).abs() < 0.005);
             assert!((a.width() - b.width()).abs() < 0.005);
             assert_eq!(a.y_range(), b.y_range());
         }
         for pair in odin.cards.windows(2) {
-            assert!((pair[1].rect.left() - pair[0].rect.right() - 21.0).abs() < 0.005);
+            assert!((pair[1].rect.left() - pair[0].rect.right() - 1.5 * SpMetrics::CAROUSEL_CARD_GAP).abs() < 0.005);
         }
-        assert!((odin.content_width - legacy.content_width - 18.0).abs() < 0.005);
+        assert!((odin.content_width - legacy.content_width).abs() < 0.005);
         assert!((odin.featured_separator.unwrap().center().x
-            - legacy.featured_separator.unwrap().center().x - 1.5).abs() < 0.005);
+            - legacy.featured_separator.unwrap().center().x).abs() < 0.005);
         let right_gap = (view.right() - odin.gutter) - odin.cards.last().unwrap().rect.right();
         let tail = compute_home_carousel_layout_with_gap(
-            view, view.top(), 6, -right_gap, 1.5, ODIN_RECENTS_CARD_GAP,
+            view, view.top(), 6, -right_gap, 1.5, SpMetrics::CAROUSEL_CARD_GAP,
         );
         assert!(tail.cards.last().unwrap().is_go_to_library);
         assert!((tail.cards.last().unwrap().rect.right() - (view.right() - odin.gutter)).abs() < 0.005);
     }
 
     #[test]
-    fn w30_odin_recents_pitch_fits_r14_measured_starts_without_resizing_art() {
-        let view = Rect::from_min_size(pos2(0.0, 60.0), vec2(1920.0, 960.0));
-        let previous = compute_home_carousel_layout_with_gap(view, view.top(), 6, 0.0, 1.5, 13.5);
-        let tuned = compute_home_carousel_layout_with_gap(
-            view, view.top(), 6, 0.0, 1.5, ODIN_RECENTS_CARD_GAP,
-        );
-        assert_eq!(tuned.cards[0], previous.cards[0]);
-        assert_eq!(tuned.strip_rect, previous.strip_rect);
-        assert_eq!(tuned.label_band_rect, previous.label_band_rect);
-        // R14 / official o-00 pixel transitions for slots 2–5. Project only
-        // the change in pitch, not the nominal card origin or rasterization.
-        for (idx, observed_px, official_px) in [
-            (2, 993.0, 995.0),
-            (3, 1228.0, 1231.0),
-            (4, 1464.0, 1467.0),
-            (5, 1699.0, 1703.0),
-        ] {
-            let before = previous.cards[idx].rect;
-            let after = tuned.cards[idx].rect;
-            let delta = after.left() - before.left();
-            assert!((delta - 0.75 * idx as f32).abs() < 0.005);
-            assert!((observed_px + delta - official_px).abs() <= 1.0);
-            assert_eq!(before.y_range(), after.y_range());
-            assert!((before.width() - after.width()).abs() < 0.005);
+    fn recents_pitch_uses_one_scaled_gap_on_all_viewports() {
+        for width in [640., 1280., 1920.] {
+            let view = Rect::from_min_size(Pos2::ZERO, vec2(width,720.));
+            let layout = compute_home_carousel_layout(view, view.top(), 6, 0.0, 1.5);
+            for pair in layout.cards.windows(2) {
+                let actual = pair[1].rect.left() - pair[0].rect.right();
+                assert!((actual - SpMetrics::CAROUSEL_CARD_GAP * 1.5).abs() < 0.01);
+            }
         }
-        assert!((tuned.content_width - previous.content_width - 4.5).abs() < 0.005);
-        assert!((tuned.card_gap - 21.0).abs() < 0.005);
     }
-
     #[test]
     fn w19_odin_recents_real_later_card_uses_the_new_spacing_but_same_action_and_id() {
         let ctx = egui::Context::default();
@@ -3353,7 +3323,7 @@ mod tests {
             model.carousel.push(game);
         }
         let expected = compute_home_carousel_layout_with_gap(
-            view, view.top(), model.carousel.len(), 0.0, 1.5, ODIN_RECENTS_CARD_GAP,
+            view, view.top(), model.carousel.len(), 0.0, 1.5, SpMetrics::CAROUSEL_CARD_GAP,
         );
         let max_scroll = (expected.content_width - expected.strip_rect.width()).max(0.0);
         assert!(max_scroll > 0.0);
@@ -3597,11 +3567,11 @@ mod tests {
     #[test]
     fn w17_odin_home_reference_uses_physical_not_logical_viewport_room() {
         let high_dpi = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 450.0));
-        assert!(!odin_recents_enabled(high_dpi, 1.0, true, true, false, || false));
-        assert!(odin_recents_enabled(high_dpi, 2.0, true, true, false, || false));
-        assert!(!odin_recents_enabled(high_dpi, f32::NAN, true, true, false, || false));
-        assert!(!odin_recents_enabled(high_dpi, 2.0, true, true, true, || false));
-        assert!(!odin_recents_enabled(high_dpi, 2.0, false, true, false, || false));
+        assert!(gamepad_recents_enabled(high_dpi, 1.0, true, true, false, || false));
+        assert!(gamepad_recents_enabled(high_dpi, 2.0, true, true, false, || false));
+        assert!(!gamepad_recents_enabled(high_dpi, f32::NAN, true, true, false, || false));
+        assert!(!gamepad_recents_enabled(high_dpi, 2.0, true, true, true, || false));
+        assert!(!gamepad_recents_enabled(high_dpi, 2.0, false, true, false, || false));
     }
 
 #[test]
@@ -3862,11 +3832,11 @@ mod tests {
     #[test]
     fn w16_odin_caption_scope_keeps_startup_scrolled_and_other_modes() {
         let view = Rect::from_min_size(pos2(0.0, 60.0), vec2(1920.0, 960.0));
-        assert!(odin_recents_enabled(view, 1.0, true, true, false, || false));
-        assert!(!odin_recents_enabled(view, 1.0, true, true, true, || false));
-        assert!(!odin_recents_enabled(view, 1.0, true, false, false, || false));
-        assert!(!odin_recents_enabled(view, 1.0, false, true, false, || false));
-        assert!(!odin_recents_enabled(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), 1.0, true, true, false, || false));
+        assert!(gamepad_recents_enabled(view, 1.0, true, true, false, || false));
+        assert!(!gamepad_recents_enabled(view, 1.0, true, true, true, || false));
+        assert!(!gamepad_recents_enabled(view, 1.0, true, false, false, || false));
+        assert!(!gamepad_recents_enabled(view, 1.0, false, true, false, || false));
+        assert!(gamepad_recents_enabled(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), 1.0, true, true, false, || false));
         assert!(!show_recents_heading(true, true, 0.0));
         assert!(show_recents_heading(false, true, 0.0));
         assert!(show_recents_heading(true, false, 0.0));
@@ -4036,7 +4006,7 @@ mod tests {
             );
             out.textures_delta.clear();
             assert_eq!(action,Some(HomeAction::OpenGame(app_id)));
-            let layout=if odin {compute_home_carousel_layout_with_gap(view,view.top()-scroll, model.carousel.len(),0.0,1.5,ODIN_RECENTS_CARD_GAP)}
+            let layout=if odin {compute_home_carousel_layout_with_gap(view,view.top()-scroll, model.carousel.len(),0.0,1.5,SpMetrics::CAROUSEL_CARD_GAP)}
                 else {compute_home_carousel_layout(view,view.top()-scroll,model.carousel.len(),0.0,1.5)};
             assert_eq!(bp.focus.focused().unwrap().0, layout.cards[1].rect);
             let headers:Vec<_>=loader.calls.lock().unwrap().iter().filter(|u| u.starts_with(&loader.header)).cloned().collect();
@@ -4216,7 +4186,7 @@ mod tests {
             assert_eq!(quiet.len(), usize::from(expect_edge), "odin={odin} scroll={scroll}");
             if let Some(rect) = quiet.first() {
                 let layout = compute_home_carousel_layout_with_gap(
-                    view, view.top(), model.carousel.len(), 0.0, 1.5, ODIN_RECENTS_CARD_GAP,
+                    view, view.top(), model.carousel.len(), 0.0, 1.5, SpMetrics::CAROUSEL_CARD_GAP,
                 );
                 assert_eq!(*rect, layout.cards[1].rect);
                 assert_eq!(bp.focus.focused().unwrap().0, layout.cards[0].rect);
@@ -4324,7 +4294,7 @@ mod tests {
             assert_eq!(count, usize::from(expected), "odin={odin} scroll={scroll}");
             let layout = if odin {
                 compute_home_carousel_layout_with_gap(
-                    view, view.top() - scroll, model.carousel.len(), 0.0, 1.5, ODIN_RECENTS_CARD_GAP,
+                    view, view.top() - scroll, model.carousel.len(), 0.0, 1.5, SpMetrics::CAROUSEL_CARD_GAP,
                 )
             } else {
                 compute_home_carousel_layout(view, view.top() - scroll, model.carousel.len(), 0.0, 1.5)

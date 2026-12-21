@@ -12,7 +12,7 @@ use super::super::focus::{Focus, Place};
 use super::super::paint;
 use super::super::steam_skin::{SpPalette, SpTypography};
 use super::super::steam_ui::primitives;
-use super::{BLUETOOTH, BluetoothProbeSnapshot, bi};
+use super::{BLUETOOTH, BluetoothProbeSnapshot};
 
 pub(super) const ENTRY_KEY: &str = "bluetooth-device-overview";
 const BACK_KEY: &str = "bluetooth-overview-back";
@@ -128,7 +128,7 @@ pub(super) fn draw(
         back_id(),
         first,
         hit_clip,
-        bi("Cached device overview", "已缓存的蓝牙设备概览"),
+        t!("Cached device overview"),
         None,
         Some(icons::CARET_LEFT),
         false,
@@ -137,15 +137,15 @@ pub(super) fn draw(
     let action = (active && back.activated).then_some(OverviewAction::Back);
     let mut y = first.bottom();
     for (key, label, value) in [
-        ("paired", bi("Paired", "已配对"), overview.paired),
+        ("paired", t!("Paired"), overview.paired),
         (
             "nearby",
-            bi("Nearby (cached signal)", "附近（缓存信号）"),
+            t!("Nearby (cached signal)"),
             overview.nearby,
         ),
         (
             "unknown",
-            bi("Unclassified devices", "状态未知的设备"),
+            t!("Unclassified devices"),
             overview.unknown,
         ),
     ] {

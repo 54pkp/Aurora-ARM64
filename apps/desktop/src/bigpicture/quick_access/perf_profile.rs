@@ -446,9 +446,6 @@ fn probe_armada_telemetry_blocking() -> Option<ArmadaPowerTelemetry> {
     let temperature = read_prop(ArmadaProperty::Temperature);
     let fan_rpm = read_prop(ArmadaProperty::FanRpm);
     let governor = read_prop(ArmadaProperty::CpuScalingGovernor);
-    if profile.is_none() && temperature.is_none() && fan_rpm.is_none() && governor.is_none() {
-        return None;
-    }
     let raw = ArmadaBusctlRawOutputs {
         profile: profile.as_deref(),
         temperature: temperature.as_deref(),
@@ -456,7 +453,9 @@ fn probe_armada_telemetry_blocking() -> Option<ArmadaPowerTelemetry> {
         governor: governor.as_deref(),
         ..Default::default()
     };
-    ArmadaPowerTelemetry::from_busctl_outputs(&raw).ok()
+    let mut telemetry = ArmadaPowerTelemetry::from_busctl_outputs(&raw).unwrap_or_default();
+    armada_power::read_tuning(&mut telemetry);
+    (telemetry != ArmadaPowerTelemetry::default()).then_some(telemetry)
 }
 
 // ---- QAM Performance tab controller ----
@@ -502,6 +501,7 @@ pub(super) struct Panel {
     save_error: bool,
     saver: AsyncSaver,
     armada_requested: bool,
+    armada_checked: Option<Instant>,
     armada_pending: Option<oneshot::Receiver<Option<ArmadaPowerTelemetry>>>,
     armada_telemetry: Option<ArmadaPowerTelemetry>,
     armada_profile: ArmadaPowerProfile,
@@ -560,6 +560,7 @@ impl Panel {
         }
         self.save_error = false;
         self.armada_requested = false;
+        self.armada_checked = None;
         self.armada_pending = None;
         self.armada_telemetry = None;
         #[cfg(target_os = "linux")]
@@ -777,10 +778,12 @@ impl Panel {
     }
 
     fn ensure_armada_telemetry(&mut self, isolated: bool, frame: &Frame<'_>, ctx: egui::Context) {
-        if self.armada_requested || isolated {
+        if isolated || self.armada_pending.is_some()
+            || (self.armada_requested && self.armada_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(15))) {
             return;
         }
         self.armada_requested = true;
+        self.armada_checked = Some(Instant::now());
         #[cfg(target_os = "linux")]
         {
             let (tx, rx) = oneshot::channel();
@@ -925,11 +928,48 @@ impl Panel {
             if let Some(gov) = tel.governor {
                 parts.push(gov.label(i18n::language()).to_owned());
             }
+            if let Some(mode) = tel.gpu_manual {
+                parts.push(if mode { t!("GPU: manual") } else { t!("GPU: auto") }.to_owned());
+            }
+            if let Some(mhz) = tel.gpu_clock_mhz { parts.push(format!("{mhz} MHz")); }
+            if let Some(lavd) = tel.cpu_lavd { parts.push(if lavd { "lavd" } else { "none" }.to_owned()); }
+            if let Some(n) = tel.download_leases { parts.push(t!("Download mode leases: {n}", n = n)); }
             if !parts.is_empty() {
                 rows.note(&parts.join(" · "));
             }
         }
 
+        #[cfg(target_os = "linux")]
+        if steam_skin && !isolated && armada_power::tuning_failed() {
+            rows.note(t!("Hardware did not confirm the requested performance settings."));
+        }
+
+        // Only expose controls backed by a successful, typed device read.
+        // Pre-launch edits persist to the profile but are not an active-game signal.
+        if steam_skin && self.pending_load.is_none() {
+            if let Some(tel) = self.armada_telemetry.as_ref() {
+                if tel.gpu_manual.is_some() && let Some(observed) = tel.gpu_clock_mhz {
+                    let mut configured = profile.manual_gpu_clock_mhz;
+                    if let Some(on) = qa_toggle(rows, step, qa_id("perf-manual-gpu"),
+                        icons::SLIDERS, t!("Manual GPU clock"), configured.is_some()) {
+                        configured = on.then_some(observed.clamp(160, 1100));
+                        changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = configured);
+                    }
+                    if let Some(mhz) = configured
+                        && let Some(i) = qa_notch_slider(rows, step, "perf-gpu-mhz", icons::SLIDERS,
+                            t!("GPU clock"), &format!("{mhz} MHz"), 95,
+                            usize::from((mhz.clamp(160, 1100) - 160 + 5) / 10), None)
+                    {
+                        changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = Some(160 + i as u16 * 10));
+                    }
+                }
+                if let Some(observed) = tel.cpu_lavd
+                    && let Some(on) = qa_toggle(rows, step, qa_id("perf-cpu-lavd"), icons::SLIDERS,
+                        t!("LAVD CPU scheduler"), profile.cpu_lavd.unwrap_or(observed)) {
+                    changed |= self.store.update_active(active_app, |p| p.cpu_lavd = Some(on));
+                }
+            }
+        }
         let fps_delta = qa_choice(
             rows,
             step,
@@ -1074,6 +1114,11 @@ impl Panel {
         self.sync_active_override(active_app);
 
         if changed {
+            #[cfg(target_os = "linux")]
+            if !isolated {
+                armada_power::sync_hardware_profiles(&self.store);
+                self.armada_checked = None;
+            }
             self.dirty = true;
             self.persist(isolated, Some(rows.ui.ctx().clone()));
             rows.ui.ctx().request_repaint();

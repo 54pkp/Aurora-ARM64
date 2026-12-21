@@ -46,17 +46,19 @@ fn has_label(stream: &AppAudioStream) -> bool {
     !label.is_empty() && label != "Unknown App" && !stream.app_name.chars().any(char::is_control)
 }
 
-// Preserve the old explicitly-labelled first app when idle. While a game is
-// running, its structured AppId is required; no fallback to another app.
+fn transient_source(stream: &AppAudioStream) -> bool {
+    [&stream.app_name, &stream.binary_name].into_iter().any(|name| {
+        let base = name.trim().rsplit(['/', '\\']).next().unwrap_or("");
+        ["pw-play", "pw-cat", "paplay", "aplay", "canberra-gtk-play"]
+            .iter().any(|known| base.eq_ignore_ascii_case(known))
+    })
+}
+
+// Never offer a launcher/system stream as a substitute for a running game.
 fn display(playing: Option<AppId>, latest: Publication<'_>) -> Option<&AppAudioStream> {
-    match playing {
-        Some(0) => None,
-        Some(id) => {
-            let mut matches = latest.streams.iter().filter(|s| s.app_id == Some(id));
-            matches.next().filter(|_| matches.next().is_none())
-        }
-        None => latest.streams.first().filter(|s| has_label(s)),
-    }
+    let game = playing.filter(|id| *id != 0)?;
+    let mut candidates = latest.streams.iter().filter(|s| s.app_id == Some(game) && has_label(s) && !transient_source(s));
+    candidates.next().filter(|_| candidates.next().is_none())
 }
 
 impl Binding {
@@ -100,7 +102,7 @@ impl Binding {
             || stream.app_id != self.app_id
             || stream.app_name != self.app_name
             || stream.binary_name != self.binary_name
-            || latest.streams.iter().filter(|s| self.same_owner(s)).count() != 1
+            || latest.streams.iter().filter(|s| self.same_owner(s) && !transient_source(s)).count() != 1
             || latest
                 .streams
                 .iter()
@@ -539,23 +541,17 @@ mod tests {
     }
 
     #[test]
-    fn w06_qam_pw_play_is_a_live_idle_row_not_a_permanent_fixture_or_game_owner() {
-        let ctx = egui::Context::default();
-        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
-            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
-        let (mut focus, mut gate) = (Focus::default(), Gate::default());
-        let test_player = [stream("43", "pw-play", None, 100)];
-        let row = select(None, pulse(&test_player)).expect("identified idle stream").row_id();
-        assert!(draw(&ctx, &mut focus, &mut gate, None, pulse(&test_player), 0, vec![]).is_none());
-        assert!(focus.exists(row), "real published stream is not name-filtered");
-        assert!(draw(&ctx, &mut focus, &mut gate, None, pulse(&[]), 0, vec![]).is_none());
-        assert!(!focus.exists(row), "absent publication does not draw a fixture");
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), pulse(&test_player), 0, vec![]).is_none());
-        assert!(!focus.exists(row), "an unrelated stream is not the active game's volume");
-        let game = [test_player[0].clone(), stream("44", "Synthetic game", Some(42), 35)];
-        let game_row = select(Some(42), pulse(&game)).expect("identified game").row_id();
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), pulse(&game), 0, vec![]).is_none());
-        assert!(focus.exists(game_row) && !focus.exists(row));
+    fn only_live_game_streams_can_be_volume_targets() {
+        let mut effect = stream("43", "pw-play", Some(42), 100);
+        assert!(display(Some(42), pulse(std::slice::from_ref(&effect))).is_none());
+        effect.app_name = "UI sound".into();
+        effect.binary_name = "/usr/bin/pw-play".into();
+        let streams = [effect, stream("44", "Game", Some(42), 35)];
+        assert!(display(None, pulse(&streams)).is_none());
+        assert!(display(Some(0), pulse(&streams)).is_none());
+        assert!(display(Some(7), pulse(&streams)).is_none());
+        assert_eq!(display(Some(42), pulse(&streams)).unwrap().stream_id, "44");
+        assert_eq!(select(Some(42), pulse(&streams)).unwrap().numeric_id, 44);
     }
 
     #[test]
@@ -713,31 +709,13 @@ mod tests {
             .is_none()
         );
         assert!(press.authorize(pulse(&playing)).is_none());
-        // Once explicitly shown and independently chosen, the still-named
-        // desktop app is actionable even beside an unrelated named stream.
-        let desktop = [chat[0].clone(), stream("14", "Other named app", None, 20)];
-        let target = select(None, pulse(&desktop)).unwrap();
-        focus.current = Some(target.row_id());
-        let new = draw(
-            &ctx,
-            &mut focus,
-            &mut gate,
-            None,
-            pulse(&desktop),
-            1,
-            vec![],
-        )
-        .unwrap();
-        assert_eq!(new.authorize(pulse(&desktop)), Some(("88", 52)));
-        assert!(
-            new.authorize(pulse(&[desktop[1].clone(), desktop[0].clone()]))
-                .is_none()
-        );
+        // An idle desktop never offers an actionable game-volume binding.
+        assert!(select(None, pulse(&chat)).is_none());
     }
 
     #[test]
     fn qam_per_app_volume_real_draw_rejects_drag_that_started_off_the_row() {
-        let desktop = [stream("88", "Synthetic app", None, 33)];
+        let desktop = [stream("88", "Synthetic app", Some(42), 33)];
         let ctx = egui::Context::default();
         let mut focus = Focus::default();
         let mut gate = Gate::default();
@@ -748,7 +726,7 @@ mod tests {
                 &ctx,
                 &mut focus,
                 &mut gate,
-                None,
+                Some(42),
                 pulse(&desktop),
                 0,
                 vec![]
@@ -769,7 +747,7 @@ mod tests {
                 &ctx,
                 &mut focus,
                 &mut gate,
-                None,
+                Some(42),
                 pulse(&desktop),
                 0,
                 events
@@ -781,7 +759,7 @@ mod tests {
                 &ctx,
                 &mut focus,
                 &mut gate,
-                None,
+                Some(42),
                 pulse(&desktop),
                 1,
                 vec![Event::PointerMoved(inside)]
@@ -793,7 +771,7 @@ mod tests {
                 &ctx,
                 &mut focus,
                 &mut gate,
-                None,
+                Some(42),
                 pulse(&desktop),
                 1,
                 pointer(false)

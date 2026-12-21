@@ -202,15 +202,18 @@ pub(super) fn gyro_calibration_gate(
             return GyroCalibrationGate::NoTargetMotion { target };
         }
     }
-    if check_controller_imu(pad).is_ok() {
-        return GyroCalibrationGate::Ready;
-    }
+    // A complementary Deck target may be present in the same composite,
+    // but the selected xb360/xbox-series interface still has no native gyro.
     if let Some(target) = infer_virtual_target(pad)
         && !target.is_motion_capable()
     {
         return GyroCalibrationGate::NoTargetMotion { target };
     }
-    GyroCalibrationGate::NoHardwareImu
+    if check_controller_imu(pad).is_ok() {
+        GyroCalibrationGate::Ready
+    } else {
+        GyroCalibrationGate::NoHardwareImu
+    }
 }
 
 pub(super) fn gyro_gate_warning(gate: GyroCalibrationGate) -> Option<String> {
@@ -1471,6 +1474,8 @@ mod selection_tests {
                 target: EmulatedDevice::Xbox360,
             }
         );
+        xb360.has_gyro = true; // stale aggregate metadata must not turn xb360 into an IMU
+        assert_eq!(gyro_calibration_gate(&xb360, Some(&["deck-uhid".into(), "xb360".into()])), xb360_gate);
         let xb360_warn = gyro_gate_warning(xb360_gate).expect("xb360 must emit warning");
         assert!(xb360_warn.contains("xb360"));
 

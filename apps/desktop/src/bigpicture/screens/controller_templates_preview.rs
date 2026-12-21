@@ -13,10 +13,6 @@ use model::{AppId, SteamId};
 use std::path::PathBuf;
 use ui::{icons, widgets as w};
 
-fn bi(en: &'static str, zh: &'static str) -> &'static str {
-    if i18n::language() == i18n::Lang::SimplifiedChinese { zh } else { en }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Origin {
     owner: SteamId,
@@ -236,7 +232,7 @@ pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: AppId, rect: 
         focus_row(bp, opener_id(game));
     }
     let hit = compact_row(bp, ui, f, opener_id(game), rect, icons::CONTROLLER,
-        bi("Templates", "模板"), t!("Read-only"));
+        t!("Templates"), t!("Read-only"));
     open_from_hit(bp, ui, origin, rect, hit.activated);
 }
 
@@ -267,8 +263,8 @@ fn draw(
         let drawn = paint::wrapped(&p, pos2(left, y), label, font, text_color, width, usize::MAX);
         y = drawn.bottom() + 10.0 * s;
     };
-    put(bi("Templates", "模板"), w::font_bold(34.0 * s));
-    put(bi("Preview only. No layout is read or changed.", "仅预览，不读取或更改已保存的布局。"), w::font(18.0 * s));
+    put(t!("Templates"), w::font_bold(34.0 * s));
+    put(t!("Preview only. No layout is read or changed."), w::font(18.0 * s));
     let stepped = 59.0 * s;
     let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, stepped - 6.0 * s));
     let back = primitives::sp_row_action(ui, &mut bp.focus, back_id(game, screen), row(y),
@@ -289,8 +285,8 @@ fn draw(
             let data = template.template();
             let title = format!("{} · #{}", data.name(locale), game);
             let flags = format!("{}: {}  ·  {}: {}",
-                bi("Gyro", "陀螺仪"), if data.gyro_enabled { t!("On") } else { t!("Off") },
-                bi("Nintendo ABXY", "任天堂 ABXY"), if data.nintendo_face_swap { t!("On") } else { t!("Off") },
+                t!("Gyro"), if data.gyro_enabled { t!("On") } else { t!("Off") },
+                t!("Nintendo ABXY"), if data.nintendo_face_swap { t!("On") } else { t!("Off") },
             );
             let mut lines = vec![title, data.description(locale).to_string(), flags];
             for binding in &data.bindings {

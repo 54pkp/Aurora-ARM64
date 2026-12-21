@@ -763,21 +763,34 @@ pub struct ClockGuard {
 }
 
 impl ClockGuard {
-    /// Resolve Aurora's default local state path for `clock_anchor.json`.
+    /// On Linux this resolves to $XDG_STATE_HOME/aurora-odin/clock_anchor.json
+    /// (normally ~/.local/state/aurora-odin/clock_anchor.json).
     pub fn default_anchor_path() -> Option<PathBuf> {
-        let dirs = directories::ProjectDirs::from("com", "aurora", "aurora")?;
-        let base = dirs.state_dir().unwrap_or_else(|| dirs.data_local_dir());
-        Some(base.join(CLOCK_ANCHOR_FILENAME))
+        Self::state_anchor_path("aurora-odin")
     }
 
-    /// Create a `ClockGuard` backed by `anchor_path`, loading any existing valid anchor.
+    fn state_anchor_path(application: &str) -> Option<PathBuf> {
+        let dirs = directories::ProjectDirs::from("com", "aurora", application)?;
+        Some(dirs.state_dir().unwrap_or_else(|| dirs.data_local_dir()).join(CLOCK_ANCHOR_FILENAME))
+    }
+
     pub fn new(anchor_path: PathBuf) -> Self {
-        let last_known_good_utc_secs =
-            Self::load_anchor(&anchor_path).map(|a| a.last_known_good_utc_secs);
-        Self {
-            anchor_path,
-            last_known_good_utc_secs,
-        }
+        // Explicit paths (including test workspaces) never consult the real account's anchor.
+        let legacy = (Some(anchor_path.as_path()) == Self::default_anchor_path().as_deref())
+            .then(|| Self::state_anchor_path("aurora")).flatten();
+        Self::with_legacy(anchor_path, legacy.as_deref())
+    }
+
+    fn with_legacy(anchor_path: PathBuf, legacy: Option<&Path>) -> Self {
+        let value = Self::load_anchor(&anchor_path).or_else(|| {
+            let old = Self::load_anchor(legacy?)?;
+            // Never remove the old file; fallback also works if migration is read-only.
+            if fs::symlink_metadata(&anchor_path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                let _ = Self::save_anchor_atomic(&anchor_path, old.last_known_good_utc_secs);
+            }
+            Some(old)
+        });
+        Self { anchor_path, last_known_good_utc_secs: value.map(|v| v.last_known_good_utc_secs) }
     }
 
     /// Return the currently loaded anchor timestamp, if any.
@@ -787,6 +800,8 @@ impl ClockGuard {
 
     /// Load and parse a `clock_anchor.json` file, returning `None` if missing or invalid.
     pub fn load_anchor(path: &Path) -> Option<ClockAnchor> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > 4096 { return None; }
         let raw = fs::read_to_string(path).ok()?;
         let anchor: ClockAnchor = serde_json::from_str(&raw).ok()?;
         (BUILD_FLOOR_UTC_SECS..=MAX_SANE_ANCHOR_UTC_SECS)
@@ -1161,5 +1176,23 @@ mod tests {
         assert!(guard.record_known_good(t2).unwrap());
         let reloaded = ClockGuard::new(path);
         assert_eq!(reloaded.anchor_utc_secs(), Some(t2));
+    }
+}
+
+#[cfg(test)]
+mod anchor_migration_tests {
+    use super::*;
+    #[test]
+    fn default_location_migrates_a_valid_legacy_anchor_without_overriding_canonical() {
+        let dir = std::env::temp_dir().join(format!("aurora-slot07-clock-{}", std::process::id()));
+        let old = dir.join("aurora").join(CLOCK_ANCHOR_FILENAME);
+        let new = dir.join("aurora-odin").join(CLOCK_ANCHOR_FILENAME);
+        ClockGuard::save_anchor_atomic(&old, BUILD_FLOOR_UTC_SECS + 1).unwrap();
+        assert_eq!(ClockGuard::with_legacy(new.clone(), Some(&old)).anchor_utc_secs(), Some(BUILD_FLOOR_UTC_SECS + 1));
+        assert!(new.is_file() && old.is_file());
+        ClockGuard::save_anchor_atomic(&new, BUILD_FLOOR_UTC_SECS + 2).unwrap();
+        assert_eq!(ClockGuard::with_legacy(new.clone(), Some(&old)).anchor_utc_secs(), Some(BUILD_FLOOR_UTC_SECS + 2));
+        for p in [new, old] { let _ = fs::remove_file(&p); let _ = fs::remove_dir(p.parent().unwrap()); }
+        let _ = fs::remove_dir(dir);
     }
 }

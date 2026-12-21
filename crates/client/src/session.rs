@@ -5019,10 +5019,14 @@ async fn online(
                     continue;
                 }
                 // Played while not connected: keep the time here (Steam never saw it).
-                if let Some((start, offline_mode)) = st.unconnected_play.remove(&app_id) {
+                let offline_stop_published = if let Some((start, offline_mode)) = st.unconnected_play.remove(&app_id) {
                     offline::record_play(st.me, offline::PlaySession { app_id, start, seconds: unix_now().saturating_sub(start), offline: offline_mode, reported: false });
-                    st.send_offline_lists(sink);
-                }
+                    // Read back this owner's durable totals. Publish them adjacent to
+                    // the stop notification, before cloud staging can suspend this turn.
+                    publish_offline_stop(app_id, &offline::play_sessions(st.me), |ev| sink(ev));
+                    st.send_pending_saves(sink);
+                    true
+                } else { false };
                 // Like Steam: send changed saves up after the game closes,
                 // or remember to once back online.
                 if let Some(dir) = st.launched_dirs.remove(&app_id).or(host_cloud_dir).filter(|_| upload_allowed) {
@@ -5047,13 +5051,19 @@ async fn online(
                     {
                         st.upload_saves(app_id, target, sink, false);
                     }
-                    st.send_offline_lists(sink);
+                    if offline_stop_published {
+                        st.send_pending_saves(sink);
+                    } else {
+                        st.send_offline_lists(sink);
+                    }
                 }
                 if st.playing == Some(app_id) {
                     st.playing = None;
                     let _ = games_played(&conn, None);
                 }
-                sink(Event::GameStopped { app_id });
+                if !offline_stop_published {
+                    sink(Event::GameStopped { app_id });
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Some(owner) = review
                     && st.running.is_empty() && st.pending_play.is_empty() && st.handoffs.is_empty()
@@ -8142,6 +8152,24 @@ fn emit_stored_achievements(sink: &Sink, app_id: AppId, unlocks: Vec<crate::ipc:
     if !achievements.is_empty() {
         sink(Event::GameAchievementsUnlocked { app_id, achievements });
     }
+}
+
+/// Deliver a matched local-stop pair in order; no intervening cloud I/O and no
+/// derived totals from a different owner's account or an unpersisted duration.
+fn publish_offline_stop(app_id: AppId, sessions: &[offline::PlaySession], mut emit: impl FnMut(Event)) {
+    emit(Event::OfflinePlaytime(offline::playtime_totals(sessions)));
+    emit(Event::GameStopped { app_id });
+}
+
+#[test]
+fn local_stop_notifies_current_totals_once_before_stopped() {
+    let session = offline::PlaySession { app_id: 41, start: 100, seconds: 65, offline: true, reported: false };
+    let mut events = Vec::new();
+    publish_offline_stop(41, &[session.clone(), session], |event| events.push(event));
+    let mut received = events.into_iter();
+    assert!(matches!(received.next(), Some(Event::OfflinePlaytime(rows)) if rows == [(41, 65, 65)]));
+    assert!(matches!(received.next(), Some(Event::GameStopped { app_id: 41 })));
+    assert!(received.next().is_none());
 }
 
 /// Build a `Player.RecordDisconnectedPlaytime#1` request from unreported,

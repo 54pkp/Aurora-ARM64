@@ -231,6 +231,19 @@ impl OskPreferences {
         self.enabled_languages = deduped;
     }
 
+    /// Resolve saved preferences without ever offering composition in a
+    /// sensitive field. Filtering does not rewrite the persisted language list.
+    pub(super) fn languages_for_field(&self, allow_pinyin: bool) -> Vec<OskInputLanguage> {
+        let mut out = Vec::with_capacity(3);
+        for &lang in &self.enabled_languages {
+            if (allow_pinyin || lang != OskInputLanguage::ZhCnPinyin) && !out.contains(&lang) {
+                out.push(lang);
+            }
+        }
+        if out.is_empty() { out.push(OskInputLanguage::EnUsQwerty); }
+        out
+    }
+
     /// Set OSK scale percentage, clamped to `75..=125`.
     pub fn set_scale_pct(&mut self, pct: u8) {
         self.scale_pct = pct.clamp(SCALE_PCT_MIN, SCALE_PCT_MAX);

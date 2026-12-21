@@ -22,6 +22,7 @@
 
 #[path = "gap15.rs"]
 mod gap15;
+#[cfg(test)]
 #[path = "gap16_filter.rs"]
 mod gap16_filter;
 
@@ -366,7 +367,10 @@ pub(crate) struct LibraryFilterDrawerState {
     pub scroll: Scroller,
     pub opened_at: f64,
     view: LibraryOverlayView,
+    #[cfg(test)]
     gap16: gap16_filter::Navigation,
+    stage_filters: bool,
+    pending_filter: Option<LibraryAction>,
     dir: Option<Dir>,
     press: bool,
 }
@@ -380,7 +384,10 @@ impl LibraryFilterDrawerState {
             scroll: Scroller::default(),
             opened_at: if now.is_finite() { now } else { 0.0 },
             view: LibraryOverlayView::Filters,
+            #[cfg(test)]
             gap16: Default::default(),
+            stage_filters: false,
+            pending_filter: None,
             dir: None,
             press: false,
         }
@@ -402,11 +409,13 @@ impl LibraryFilterDrawerState {
     /// Handle overlay-exclusive controller/keyboard presses and report cancellation.
     pub(crate) fn handle_press(&mut self, press: Press, now: f64) -> bool {
         let _ = now;
+        #[cfg(test)]
         if matches!(press, Press::B) && let Some(group) = self.gap16.edit.take() {
             self.focus.current = Some(group.id()); self.press = false; self.dir = None;
             return false;
         }
         if self.cancels(press) {
+            self.pending_filter = None;
             return true;
         }
         match press {
@@ -577,12 +586,11 @@ struct LibraryDrawInput<'a> {
     reduced_motion: bool,
     /// Present only for the verified, uncovered Odin launcher gallery. Its
     /// own accessibility choice is distinct from the Decky FPS ink flag.
-    odin_gallery_contrast: Option<bool>,
-    gap14_unit: Option<f32>,
-    gap15: Option<gap15::Reference<'a>>,
-    gap8_grid: Option<CollectionGrid>,
+    gallery_contrast: Option<bool>,
+    strip_unit: Option<f32>,
+    shelf: Option<gap15::Reference<'a>>,
     /// Separate production path for a settled, disabled sort background.
-    odin_sort_backdrop_contrast: Option<bool>,
+    sort_backdrop_contrast: Option<bool>,
 }
 
 /// F9 never targets the first game as a fallback. Tabs, shortcuts and collection
@@ -625,47 +633,41 @@ pub(crate) fn draw(
         || bp.shortcut_picker.is_some() || bp.launch_dialog;
     let covered = other_overlay || bp.library_filter_drawer.is_some()
         || !ui.is_enabled() || ui.opacity() < 0.99;
-    let verified_odin = chrome::verified_odin_chrome_session();
+    let steam_layout = bp.is_steam_skin();
     let sort_open = bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu);
-    let odin_gallery_contrast = odin_library_interface_contrast(
-        verified_odin, covered, model, || bp.settings.ensure_accessibility_loaded().high_contrast,
+    let gallery_contrast = library_interface_contrast(
+        steam_layout, covered, model, || bp.settings.ensure_accessibility_loaded().high_contrast,
     );
-    let gap8_grid = if model.active_tab == LibraryTab::Collections && !model.search_open
-        && model.search_query.is_empty() && model.drilled_collection.is_none() && !model.collections.is_empty()
-        && model.active_filter_count == 0 && effective_sort(model.sort_mode) == LibrarySortMode::Title
-    {
-        super::super::settings::gap8_shell_unit(bp, ui, f.view, f.s, verified_odin && !covered)
-            .and_then(|u| CollectionGrid::fit(u, f.view.width()))
-    } else { None };
+    // Shared presentation units follow logical size and UI zoom. Covered
+    // views keep their normal backdrop; the shell never probes the hardware.
+    let available = steam_layout && !other_overlay && !f.app.demo
+        && !bp.settings.ensure_accessibility_loaded().high_contrast && !is_high_contrast_ctx(ui.ctx());
+    let responsive = super::gap14::reference(f.view, ui.ctx().pixels_per_point(), f.s, available);
     // The FPS overlay's bright ink is not the user's high-contrast UI choice.
     // The grid is painted before its modal, so publish the actual setting for
     // THIS F4 frame only. An unrelated drawer or stale frame cannot opt in.
-    if sort_open && verified_odin && !other_overlay && !f.app.demo && bp.is_steam_skin() {
+    if sort_open && steam_layout && !other_overlay && !f.app.demo && bp.is_steam_skin() {
         let actual = bp.settings.ensure_accessibility_loaded().high_contrast;
         let frame = ui.ctx().cumulative_frame_nr();
         ui.data_mut(|d| d.insert_temp(Id::unique("bp-f4-host-ui-contrast"), (frame, actual)));
     }
-    let odin_sort_backdrop_contrast = odin_library_disabled_sort_contrast(
-        verified_odin, sort_open, other_overlay, ui, model,
+    let sort_backdrop_contrast = library_disabled_sort_contrast(
+        steam_layout, sort_open, other_overlay, ui, model,
         || bp.settings.ensure_accessibility_loaded().high_contrast,
     );
-    let gap14_candidate = verified_odin && !covered && !f.app.demo && bp.is_steam_skin()
-        && model.active_filter_count == 0 && !model.search_open && model.search_query.is_empty()
-        && model.drilled_collection.is_none() && matches!(model.active_tab, LibraryTab::Collections
-            | LibraryTab::AllGames | LibraryTab::Installed | LibraryTab::Favorites)
-        && matches!(effective_sort(model.sort_mode), LibrarySortMode::Title | LibrarySortMode::Recent);
-    let gap14_unit = super::gap14::reference(ui.ctx().content_rect(), ui.ctx().pixels_per_point(), f.s,
-        gap14_candidate && !bp.settings.ensure_accessibility_loaded().high_contrast && !is_high_contrast_ctx(ui.ctx()));
-    // Gap15 shares the gap14 pinned strip, but only the actual Installed/Soundtracks
-    // shelves get the new packing. A modal, demo, search, loading or accessible view stays legacy.
-    let gap15 = if verified_odin && !covered && !f.app.demo && bp.is_steam_skin()
-        && gap15::candidate(model) && !bp.settings.ensure_accessibility_loaded().high_contrast
-        && !is_high_contrast_ctx(ui.ctx())
-    {
-        super::gap14::reference(ui.ctx().content_rect(), ui.ctx().pixels_per_point(), f.s, true)
-            .and_then(|u| gap15::Gallery::fit(f.view.width(), u, model.active_tab == LibraryTab::Soundtracks))
-            .map(|grid| gap15::Reference { grid, steam_root: &f.app.local.steam_root, runtime: f.app._rt.handle() })
-    } else { None };
+    let strip_unit = responsive.filter(|_| !model.search_open
+        && model.search_query.is_empty() && model.drilled_collection.is_none());
+    // Searching or enabling large/high-contrast text must not substitute a
+    // portrait game cover for an album. Only image the soundtrack's own files.
+    let album = steam_layout && model.active_tab == LibraryTab::Soundtracks && !model.loading_library;
+    let shelf_unit = if album {
+        super::gap14::reference(f.view, ui.ctx().pixels_per_point(), f.s, true)
+    } else { responsive };
+    let shelf = shelf_unit.filter(|_| album || gap15::candidate(model)).map(|u| gap15::Reference {
+        grid: gap15::shelf_grid(&compute_library_grid_metrics(f.view, f.s), u,
+            model.active_tab == LibraryTab::Soundtracks),
+        steam_root: &f.app.local.steam_root, runtime: f.app._rt.handle(),
+    });
     let options_requested = !covered && !model.search_open && super::super::handoff::focused(ui.ctx())
         && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9);
     if options_requested {
@@ -691,15 +693,14 @@ pub(crate) fn draw(
             stick_scroll: f.stick_scroll,
             glyph_family,
             reduced_motion,
-            odin_gallery_contrast,
-            gap14_unit,
-            gap15,
-            gap8_grid,
-            odin_sort_backdrop_contrast,
+            gallery_contrast,
+            strip_unit,
+            shelf,
+            sort_backdrop_contrast,
         },
         model,
     );
-    if verified_odin && bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints) {
+    if steam_layout && bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints) {
         let key = Id::unique("w195-gap6-grid");
         if !covered && !model.search_open && !model.loading_library
             && model.active_tab == LibraryTab::AllGames && model.drilled_collection.is_none()
@@ -756,7 +757,7 @@ fn draw_inner(
     } else {
         view.top()
     };
-    let high_contrast = input.odin_gallery_contrast
+    let high_contrast = input.gallery_contrast
         .unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
     let scroll_y = (view.top() - top).max(0.0);
 
@@ -788,15 +789,17 @@ fn draw_inner(
         }
     }
 
-    let shelf = input.gap15.map(|scene| scene.grid);
-    let pinned_unit = input.gap14_unit.or(shelf.map(|g| g.u));
+    let shelf = input.shelf.map(|scene| scene.grid);
+    let pinned_unit = input.strip_unit.or(shelf.map(|g| g.u));
     let metrics = if let Some(g) = shelf {
-        LibraryGridMetrics { gutter: g.edge, cols: 6, gap: g.gap, row_gap: g.row_gap,
+        LibraryGridMetrics { gutter: g.edge, cols: compute_library_grid_metrics(view,s).cols, gap: g.gap, row_gap: g.row_gap,
             card_w: g.width, card_h: g.height }
     } else if model.active_tab == LibraryTab::NonSteam {
         shortcut_grid_metrics(view, s)
     } else {
-        compute_library_grid_metrics(view, s)
+        let mut grid = compute_library_grid_metrics(view, s);
+        if model.active_tab == LibraryTab::Soundtracks { grid.card_h = grid.card_w; }
+        grid
     };
     let cover_left = view.left() + metrics.gutter;
     let cover_width = (view.width() - 2.0 * metrics.gutter).max(1.0);
@@ -808,7 +811,7 @@ fn draw_inner(
     // 3. `58px` Top Category Tab Bar flanked by `[LB]` / `[RB]` (`mod 62645`).
     let tab_bar_h = pinned_unit.map_or(SpMetrics::LIBRARY_TAB_BAR_HEIGHT * s, |u| 110.0 * u)
         .max(paint::MIN_HIT_TARGET_PX);
-    let tab_top = if input.gap8_grid.is_some() { view.top() } else { top };
+    let tab_top = top;
     let tab_bar_full = Rect::from_min_size(pos2(view.left(), tab_top), vec2(view.width(), tab_bar_h));
     let (shown_tabs, body_clip) = super::gap14::strip(tab_bar_full, view, clip, pinned_unit);
     paint_library_backplate(ui.painter(), view, shown_tabs, high_contrast, s);
@@ -858,7 +861,7 @@ fn draw_inner(
         &mut child
     } else { ui };
     let clip = ui.clip_rect();
-    let collection_reference = input.gap14_unit.filter(|_| model.active_tab == LibraryTab::Collections
+    let collection_reference = input.strip_unit.filter(|_| model.active_tab == LibraryTab::Collections
         && model.drilled_collection.is_none() && !model.collections.is_empty());
     let recent_group = show_recent_gallery(model);
     let (before_recent, after_recent) = recent_gallery_padding(view, s, recent_group);
@@ -874,15 +877,27 @@ fn draw_inner(
     // ordinary grid. Keep the space and any non-default status; toggling a facet
     // should not move the cards or silently hide an active filter.
     let sort = effective_sort(model.sort_mode);
-    if shelf.is_some() {
-        // The packed shelf paints its own live section headings; title sort is ungrouped.
-    } else if gap16_filter::paint_return_chip(ui, model, cover_left, filter_header_rect, input.gap14_unit) {
-        // The installed tab is a real implicit facet. Use the existing header slot.
+    if let Some(label) = applied_filter_label(model) {
+        // Only committed, explicit filter state creates a chip. Visiting a
+        // drawer, canceling with Esc or browsing Installed is not a change.
+        let p = ui.painter().with_clip_rect(clip.intersect(filter_header_rect));
+        let ink = SpPalette::HIGH_EMPHASIS;
+        let font = w::font(SpTypography::FIELD_LABEL * s);
+        let text = p.layout_no_wrap(label, font, ink);
+        let chip = Rect::from_center_size(
+            pos2(cover_left + (text.size().x / 2.0 + 8.0*s),filter_header_rect.center().y),
+            vec2(text.size().x + 16.0*s, filter_header_rect.height()));
+        p.rect_filled(chip, primitives::corner_radius(4.0*s), SpPalette::GREYNEUTRAL_6);
+        p.galley(chip.center()-text.size()/2.0, text, ink);
+    } else if model.active_tab == LibraryTab::Soundtracks {
+        paint_filter_header(ui.painter(), filter_header_rect, t!("Read-only"), false, s);
+    } else if shelf.is_some() {
+        // The shelf paints the headings belonging to its actual sort order.
     } else if recent_group {
         // Same-machine Steam's recent sort uses a leading group label.
         let entry = gap16_installed_entry(bp, ui, &input, model);
         paint_recent_section_header(ui.painter(), filter_header_rect, high_contrast, s, entry);
-    } else if collection_reference.is_none() && input.gap8_grid.is_none()
+    } else if collection_reference.is_none()
         && (!ordinary_game_gallery(model.active_tab) || model.active_filter_count != 0 || sort != LibrarySortMode::Title) {
         let status_text = format_filter_header_status(sort, model.active_filter_count);
         paint_filter_header(ui.painter(), filter_header_rect, &status_text, model.active_filter_count > 0, s);
@@ -945,15 +960,6 @@ fn draw_inner(
                 (bottom, crumb_action.or(grid_action))
             } else if let Some(u) = collection_reference {
                 super::gap14::collections(bp, ui, view, super::gap14::collection_body_top(top, tab_bar_h, u), clip, model, u, s)
-            } else if let Some(g) = input.gap8_grid {
-                // Chrome is stationary; only the real card rows scroll. Use the same clip
-                // for focus registration and paint so covered cards cannot intercept the tabs.
-                let y_clip = g.clip_start(view.top(), tab_bar_full.bottom());
-                let clip = clip.intersect(Rect::from_min_max(pos2(view.left(), y_clip), view.max));
-                let mut grid_ui = ui.new_child(egui::UiBuilder::new().max_rect(view));
-                grid_ui.set_clip_rect(clip);
-                draw_collections_grid(bp, &grid_ui, view, view.left() + g.inset, g.body_start(top),
-                    view.width() - 2.0 * g.inset, clip, model, input.reduced_motion, s, Some(g))
             } else {
                 draw_collections_grid(
                     bp,
@@ -1084,16 +1090,16 @@ fn ordinary_game_gallery(tab: LibraryTab) -> bool {
     matches!(tab, LibraryTab::GreatOnDeck | LibraryTab::AllGames | LibraryTab::Installed | LibraryTab::Favorites)
 }
 
-fn odin_library_interface_contrast(
-    verified_odin: bool, covered: bool, model: &LibraryModel, read: impl FnOnce() -> bool,
+fn library_interface_contrast(
+    steam_layout: bool, covered: bool, model: &LibraryModel, read: impl FnOnce() -> bool,
 ) -> Option<bool> {
-    (verified_odin && !covered && ordinary_game_gallery(model.active_tab)
+    (steam_layout && !covered && ordinary_game_gallery(model.active_tab)
         && model.active_filter_count == 0 && !model.search_open && model.search_query.is_empty())
         .then(read)
 }
 
-fn odin_library_disabled_sort_contrast(
-    verified_odin: bool, sort_open: bool, other_overlay: bool, ui: &Ui,
+fn library_disabled_sort_contrast(
+    steam_layout: bool, sort_open: bool, other_overlay: bool, ui: &Ui,
     model: &LibraryModel, read: impl FnOnce() -> bool,
 ) -> Option<bool> {
     let disabled_alpha = ui.visuals().disabled_alpha();
@@ -1103,9 +1109,18 @@ fn odin_library_disabled_sort_contrast(
     let settled_disabled = !ui.is_enabled() && ui.is_visible()
         && (0.0..=1.0).contains(&disabled_alpha) && disabled_alpha > 0.0
         && (disabled_alpha * 0.99..=disabled_alpha + 0.001).contains(&opacity);
-    odin_library_interface_contrast(
-        verified_odin, other_overlay || !sort_open || !settled_disabled, model, read,
+    library_interface_contrast(
+        steam_layout, other_overlay || !sort_open || !settled_disabled, model, read,
     )
+}
+
+fn applied_filter_label(model: &LibraryModel) -> Option<String> {
+    if model.active_filter_count == 0 { return None; }
+    if model.active_filter_count == 1 && model.install_scope != InstallScope::All {
+        Some(model.install_scope.localized_label().to_owned())
+    } else {
+        Some(t!("Filters ({n})", n = model.active_filter_count).to_string())
+    }
 }
 
 fn show_recent_gallery(model: &LibraryModel) -> bool {
@@ -1125,7 +1140,7 @@ fn recent_gallery_padding(view: Rect, s: f32, show_group: bool) -> (f32, f32) {
 }
 
 fn gap16_installed_entry(bp: &mut BigPicture, ui: &Ui, input: &LibraryDrawInput<'_>, model: &LibraryModel) -> Option<f32> {
-    let u = input.gap14_unit?;
+    let u = input.strip_unit?;
     let first = model.games.first().filter(|g| g.app_id != 0 && !g.soundtrack)?;
     let ordinary = model.active_tab == LibraryTab::Installed && show_recent_gallery(model) && !model.loading_library;
     super::home::gap16::installed_entry(Some(u), ui.ctx().content_rect().height(), input.view.top()-input.top,
@@ -1514,7 +1529,7 @@ fn draw_capsule_grid(
     let gap = metrics.gap;
     let card_size = vec2(metrics.card_w, metrics.card_h);
     let row_h = card_size.y + metrics.row_gap;
-    let reference = input.gap15;
+    let reference = input.shelf;
     let shelf_recent = reference.is_some() && effective_sort(model.sort_mode) == LibrarySortMode::Recent;
     let recent_now = input.wall_unix.filter(|_| show_recent_gallery(model) || shelf_recent);
     let today = recent_now.and_then(local_recent_day);
@@ -1537,13 +1552,14 @@ fn draw_capsule_grid(
             let fallback = if item.last_played_unix.is_some() { gap15::Section::Unknown } else { undated };
             gap15::dated_bucket(date, day, fallback)
         });
-        let packed = gap15::Shelves::pack(scene.grid, keys);
-        for &(key, offset) in &packed.headings {
+        let packed = gap15::ShelfRows::pack(scene.grid, cols, keys);
+        for &(key, offset) in packed.headings() {
             let cy = top + offset;
             let band = Rect::from_min_max(pos2(input.view.left() + 54.0 * scene.grid.u, cy - 21.0 * scene.grid.u),
                 pos2(input.view.right() - 54.0 * scene.grid.u, cy + 21.0 * scene.grid.u));
             if band.intersect(clip).is_positive() && let Some(label) = gap15::heading(key) {
-                paint_library_section_header(ui.painter(), band, &label, false, s, None);
+                paint_library_section_header(ui.painter(), band, &label,
+                    input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx())), s, None);
             }
         }
         packed
@@ -1556,11 +1572,11 @@ fn draw_capsule_grid(
             packed.page(focused.map(|(_, i)| i), input.rt, page_rows).and_then(|i| ids.get(i)).copied()
         }
     } else { trigger_page_target(bp, input, model.search_open, cols, row_h, &ids) };
-    let row_of = |index: usize| shelves.as_ref().map_or(index / cols, |p| p.cells[index].row);
+    let row_of = |index: usize| shelves.as_ref().map_or(index / cols, |p| p.cells()[index].row);
     let focused_row = focused.map(|(_, index)| row_of(index));
     let card = |index: usize| {
         let (col, y) = shelves.as_ref().map_or((index % cols, (index / cols) as f32 * row_h),
-            |p| (p.cells[index].col, p.cells[index].y));
+            |p| (p.cells()[index].col, p.cells()[index].y));
         Rect::from_min_size(pos2(left + col as f32 * (card_size.x + gap), top + y), card_size)
     };
     let tile = |index: usize| recent_tile_target(card(index), date_h, timestamp(index).is_some());
@@ -1639,15 +1655,15 @@ fn draw_capsule_grid(
     }
 
     let sort_open = bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu);
-    let dimmed_sort_backdrop = sort_open && input.odin_sort_backdrop_contrast == Some(false);
-    let may_soften = input.odin_sort_backdrop_contrast.map_or_else(
+    let dimmed_sort_backdrop = sort_open && input.sort_backdrop_contrast == Some(false);
+    let may_soften = input.sort_backdrop_contrast.map_or_else(
         || !is_high_contrast_ctx(ui.ctx()) && ui.opacity() >= 0.99,
         |high_contrast| !high_contrast,
     );
     let mut backdrop = SortBackdropSoftening::new(sort_open, may_soften, s);
     // A normal Odin gallery can show the whole real landscape Header when
     // a portrait is missing. Modal, accessible and legacy art paths stay put.
-    let whole_header = input.odin_gallery_contrast == Some(false)
+    let whole_header = input.gallery_contrast == Some(false)
         && bp.library_filter_drawer.is_none();
     // The W135 six-column All Games reference dims only stable portrait artwork,
     // not newly focused items, badges, headers, fewer-column galleries, or placeholders.
@@ -1718,7 +1734,7 @@ fn draw_capsule_grid(
                 ui.painter().with_clip_rect(clip).rect_stroke(shown.expand(3.0*u), CornerRadius::ZERO,
                     Stroke::new(3.0*u, Color32::from_white_alpha(146)), StrokeKind::Outside);
                 bp.focus.hide_ring();
-            } else if input.gap14_unit.is_some() || reference.is_some() {
+            } else if input.strip_unit.is_some() || reference.is_some() {
                 bp.focus.ring_around_clipped(shown, SpMetrics::RADIUS_SM * s, clip);
             } else {
                 bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
@@ -1736,7 +1752,7 @@ fn draw_capsule_grid(
         w::gradient(ui.painter(), edge, Color32::from_black_alpha(108), Color32::TRANSPARENT, false);
     }
     let last_start = shelves.as_ref().map_or_else(|| (model.games.len() - 1) / cols * cols,
-        |p| p.cells.iter().rposition(|c| c.col == 0).unwrap_or(0));
+        |p| p.cells().iter().rposition(|c| c.col == 0).unwrap_or(0));
     let bottom = (last_start..model.games.len()).map(|i| tile(i).bottom())
         .fold(top, f32::max);
     (bottom, action)
@@ -2829,29 +2845,26 @@ impl SortPickerReference {
 }
 
 fn sort_picker_reference(bounds: Rect, screen: Rect, s: f32, ppp: f32) -> Option<SortPickerReference> {
-    // The host screen already excludes the real footer. Leave compact clips,
-    // larger/smaller accessibility scales, and non-reference aspects alone.
-    let unit = screen.width() / WIDE_GALLERY_REFERENCE_WIDTH;
-    let full_height = screen.height() + chrome::footer_height(screen, s);
+    if !primitives::rect_is_finite(bounds) || !primitives::rect_is_finite(screen)
+        || !s.is_finite() || s <= 0.0 || !ppp.is_finite() || ppp <= 0.0 { return None; }
+    // These are design units, not framebuffer pixels. Text zoom sets a
+    // lower bound; excess rows scroll within the available height.
+    let unit = (screen.width() / WIDE_GALLERY_REFERENCE_WIDTH).max(s / 1.8);
     let row_h = SORT_PICKER_REFERENCE_PITCH * unit;
-    if !unit.is_finite() || unit <= 0.0 || !ppp.is_finite() || ppp <= 0.0
-        || screen.width() * ppp < 1280.0
-        // Rounded adjacent edges can lose a physical pixel. Use their minimum
-        // logical gap, not just the unsnapped ideal row, to honor the hit floor.
-        || (W201_SORT_RASTER_PITCH * unit * ppp).floor() / ppp < paint::MIN_HIT_TARGET_PX
-        || (full_height / unit - 1080.0).abs() > 24.0
-        || (s / unit - 1.8).abs() > 0.12
-    {
+    if (W201_SORT_RASTER_PITCH * unit * ppp).floor() / ppp < paint::MIN_HIT_TARGET_PX {
         return None;
     }
-    let physical = |p: Pos2| pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp);
-    let card = Rect::from_min_max(
-        physical(screen.min + vec2(695.0, 105.0) * unit),
-        physical(screen.min + vec2(1227.0, 1002.0) * unit),
-    );
-    (card.is_positive() && bounds.contains_rect(card)).then_some(SortPickerReference {
-        card, row_h, unit, pixels_per_point: ppp,
-    })
+    let inset = (12.0*s).min(bounds.width()*0.05);
+    let width = (532.0*unit).min(bounds.width()-2.0*inset);
+    if width < 160.0*s { return None; }
+    let head = (screen.top() + chrome::header_height(screen,s)).max(bounds.top());
+    let top = head + (33.0*unit).min(bounds.height()*0.05);
+    let y2 = (top + 897.0*unit).min(bounds.bottom());
+    if y2 - top < row_h { return None; }
+    let x1 = (bounds.center().x - width/2.0 + unit).clamp(bounds.left(),bounds.right()-width);
+    let physical = |p: Pos2| pos2((p.x*ppp).round()/ppp, (p.y*ppp).round()/ppp);
+    let card = Rect::from_min_max(physical(pos2(x1,top)),physical(pos2(x1+width,y2))).intersect(bounds);
+    card.is_positive().then_some(SortPickerReference { card, row_h, unit, pixels_per_point: ppp })
 }
 
 #[derive(Clone, Copy)]
@@ -3218,7 +3231,7 @@ fn draw_sort_menu(
     screen: Rect,
     scale: f32,
     current: LibrarySortMode,
-    verified_odin: bool,
+    steam_layout: bool,
 ) -> (Option<LibraryAction>, bool) {
     if !primitives::rect_is_finite(screen) {
         return (None, false);
@@ -3232,9 +3245,9 @@ fn draw_sort_menu(
         return (None, false);
     }
 
-    let high_contrast = verified_odin.then(|| w201_sort_host_contrast(ui.ctx())).flatten()
+    let high_contrast = steam_layout.then(|| w201_sort_host_contrast(ui.ctx())).flatten()
         .unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
-    let reference = if verified_odin && !high_contrast {
+    let reference = if steam_layout && !high_contrast {
         sort_picker_reference(bounds, screen, s, ui.ctx().pixels_per_point())
     } else {
         None
@@ -3307,14 +3320,14 @@ pub(crate) fn draw_library_overlay(
     scale: f32,
     now: f64,
     model: &LibraryModel,
-    allow_gap16: bool,
+    _allow_gap16: bool,
 ) -> (Option<LibraryAction>, bool) {
     if state.is_sort_menu() {
-        draw_sort_menu(state, ui, screen, scale, model.sort_mode, chrome::verified_odin_chrome_session())
-    } else if let Some(profile) = gap16_filter::reference(ui, screen, scale, allow_gap16 && !state.gap16.advanced, model) {
-        gap16_filter::draw(state, ui, screen, profile, model)
+        draw_sort_menu(state, ui, screen, scale, model.sort_mode, true)
     } else {
-        state.gap16.edit = None;
+        // One scrollable, keyboard/gamepad-accessible F3 surface at every
+        // DPI. Real catalog facets are provided by the host, not a reference image.
+        state.stage_filters = model.active_tab.has_gap16_filter_sheet();
         draw_filter_drawer(state, ui, screen, scale, now, 0.0, model)
     }
 }
@@ -3427,6 +3440,20 @@ fn draw_filter_drawer(
     let start_y = viewport.top() - scroll_pos + 8.0 * s;
     let mut y = start_y;
     let mut action: Option<LibraryAction> = None;
+    let mut apply_pending = false;
+    let apply_id = Id::unique("bp-library-apply-filter");
+    if let Some(pending) = state.pending_filter.as_ref() {
+        let row = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
+        let description = match pending {
+            LibraryAction::SetInstallScope(scope) => Some(scope.localized_label()),
+            LibraryAction::SetFacetLanguage(Some(language)) => Some(language.as_str()),
+            LibraryAction::ToggleTag(Some(tag)) => Some(tag.as_str()),
+            _ => None,
+        };
+        apply_pending = primitives::sp_row_action(&body_ui, &mut state.focus, apply_id, row,
+            body_clip, t!("Apply"), description, None, false, s).activated;
+        y = row.bottom() + sec_gap;
+    }
 
     // 1. Compatibility & Controller section (`Field.Classic` flat toggles).
     let compat_hdr = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
@@ -3502,7 +3529,13 @@ fn draw_filter_drawer(
             continue;
         }
         let row_rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-        let selected = model.install_scope == scope;
+        let implicit = model.active_tab == LibraryTab::Installed && model.install_scope == InstallScope::All;
+        let selected = if implicit { scope == InstallScope::InstalledLocal } else { model.install_scope == scope };
+        if implicit && scope == InstallScope::InstalledLocal {
+            primitives::sp_row_info(body_ui.painter(), row_rect, scope.localized_label(), icons::CHECK, s);
+            y = row_rect.bottom();
+            continue;
+        }
         if primitives::sp_row_action(
             &body_ui,
             &mut state.focus,
@@ -3524,6 +3557,53 @@ fn draw_filter_drawer(
     }
     y += sec_gap;
 
+    if state.stage_filters {
+        // Use the same rows, viewport and focus system in a compact window
+        // as on a handheld. Unknown catalog metadata is never fabricated.
+        let mut group_title = None;
+        let mut facet = |group: &'static str, id: Id, label: &str, checked: bool, event: LibraryAction| {
+            if group_title != Some(group) {
+                let header = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
+                primitives::sp_section_header(body_ui.painter(), header, group, s);
+                y = header.bottom();
+                group_title = Some(group);
+            }
+            let r = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
+            let hit = primitives::sp_row_action(&body_ui, &mut state.focus, id, r, body_clip, label,
+                None, checked.then_some(icons::CHECK), false, s);
+            if hit.activated && action.is_none() { action = Some(event); }
+            y = r.bottom();
+        };
+        for (key, label) in [(2u32, t!("Single-player")), (1, t!("Multi-player")),
+            (9, t!("Co-op")), (24, t!("Shared/split screen")), (18, t!("Partial controller support")),
+            (29, t!("Steam Trading Cards")), (30, t!("Workshop")), (22, t!("Achievements")),
+            (44, t!("Remote Play Together")), (23, t!("Steam Cloud"))] {
+            let group = match key {
+                1 | 2 | 9 | 24 => t!("Game Modes"), 18 => t!("Hardware support|library-filter"),
+                _ => t!("Game features|library-filter"),
+            };
+            facet(group, Id::unique(("bp-library-facet-category",key)), label,
+                model.gap16_facets.categories.contains(&key), LibraryAction::ToggleCategory(key));
+        }
+        for (played,label) in [(true,t!("Played")),(false,t!("Never played"))] {
+            let checked = model.gap16_facets.played == Some(played);
+            facet(t!("Game status|library-filter"),Id::unique(("bp-library-played",played)),label,checked,
+                LibraryAction::SetPlayed((!checked).then_some(played)));
+        }
+        if !model.gap16_languages.is_empty() || model.gap16_facets.language.is_some() {
+            facet(t!("Language"),Id::unique("bp-library-all-languages"),t!("All languages"),
+                model.gap16_facets.language.is_none(),LibraryAction::SetFacetLanguage(None));
+            for lang in &model.gap16_languages {
+                let label = i18n::Lang::ALL.into_iter()
+                    .find(|l| l.steam_name().eq_ignore_ascii_case(lang))
+                    .map_or(lang.as_str(), |l| l.native_name());
+                facet(t!("Language"),Id::unique(("bp-library-filter-language",lang)),label,
+                    model.gap16_facets.language.as_ref() == Some(lang),
+                    LibraryAction::SetFacetLanguage(Some(lang.clone())));
+            }
+        }
+        y += sec_gap;
+    }
     // 3. Sort By section (all 6 `LibrarySortMode` variants).
     let sort_hdr = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
     primitives::sp_section_header(body_ui.painter(), sort_hdr, t!("Sort by"), s);
@@ -3608,7 +3688,7 @@ fn draw_filter_drawer(
         s,
     );
 
-    let first = drawer_deck_verified_id();
+    let first = if state.pending_filter.is_some() { apply_id } else { drawer_deck_verified_id() };
     state.focus.end(&[first], first);
     let safe_stick = if stick_delta.is_finite() {
         stick_delta
@@ -3625,7 +3705,22 @@ fn draw_filter_drawer(
         true,
     );
 
-    (action, dismissed_outside)
+    if dismissed_outside { state.pending_filter = None; return (None, true); }
+    if apply_pending { return (state.pending_filter.take(), true); }
+    if state.stage_filters && action.is_some() {
+        if matches!(&action, Some(LibraryAction::ClearFilters | LibraryAction::SetSort(_))) {
+            state.pending_filter = None;
+            return (action, true);
+        }
+        // Focus and scroll to the confirmation. Closing/Esc drops the
+        // drawer-owned draft; only Apply reaches the host's persisted model.
+        state.pending_filter = action.take();
+        state.focus.current = Some(apply_id);
+        state.scroll.pos = 0.0;
+        state.scroll.target = 0.0;
+        ui.ctx().request_repaint();
+    }
+    (action, false)
 }
 
 #[cfg(test)]
@@ -3814,7 +3909,7 @@ mod tests {
                 }
                 let mut input = base_draw_input(view, &theme);
                 input.scale = 1.8;
-                input.odin_sort_backdrop_contrast = odin_library_disabled_sort_contrast(
+                input.sort_backdrop_contrast = library_disabled_sort_contrast(
                     verified, menu == 1, other, &child, &model, || real_high,
                 );
                 let (_, action) = draw_inner(bp, &mut child, input, &model);
@@ -3918,13 +4013,13 @@ mod tests {
         let mut model = sample_model(LibraryTab::AllGames);
         model.games.clear();
         let no_read = || panic!("covered or non-gallery paint must keep inherited contrast");
-        assert_eq!(odin_library_interface_contrast(false, false, &model, no_read), None);
-        assert_eq!(odin_library_interface_contrast(true, true, &model, no_read), None);
+        assert_eq!(library_interface_contrast(false, false, &model, no_read), None);
+        assert_eq!(library_interface_contrast(true, true, &model, no_read), None);
         model.active_filter_count = 1;
-        assert_eq!(odin_library_interface_contrast(true, false, &model, no_read), None);
+        assert_eq!(library_interface_contrast(true, false, &model, no_read), None);
         model.active_filter_count = 0;
         model.active_tab = LibraryTab::NonSteam;
-        assert_eq!(odin_library_interface_contrast(true, false, &model, no_read), None);
+        assert_eq!(library_interface_contrast(true, false, &model, no_read), None);
         model.active_tab = LibraryTab::AllGames;
         for (covered, real_high, want_flat) in [
             (false, false, false), (false, true, true), (true, false, true),
@@ -3938,7 +4033,7 @@ mod tests {
                 bp.focus.begin(&child, None, false);
                 let mut input = base_draw_input(view, &theme);
                 input.scale = 1.8;
-                input.odin_gallery_contrast = odin_library_interface_contrast(
+                input.gallery_contrast = library_interface_contrast(
                     true, covered, &model, || real_high,
                 );
                 let (_, action) = draw_inner(&mut bp, &mut child, input, &model);
@@ -4075,7 +4170,7 @@ mod tests {
                 let mut input = base_draw_input(view, &theme);
                 input.scale = 1.8;
                 input.wall_unix = Some(now);
-                input.odin_gallery_contrast = actual;
+                input.gallery_contrast = actual;
                 let (height, action) = draw_inner(&mut bp, &mut child, input, &model);
                 let tile = ctx.read_response(item.focus_id).expect("same registered tile").interact_rect;
                 result = Some((height, action, tile));
@@ -4891,11 +4986,10 @@ mod tests {
             stick_scroll: 0.0,
             glyph_family: GlyphFamily::Xbox,
             reduced_motion: true,
-            odin_gallery_contrast: None,
-            gap14_unit: None,
-            gap15: None,
-            gap8_grid: None,
-            odin_sort_backdrop_contrast: None,
+            gallery_contrast: None,
+            strip_unit: None,
+            shelf: None,
+            sort_backdrop_contrast: None,
         }
     }
 
@@ -4914,7 +5008,7 @@ mod tests {
         assert!(!gap15::candidate(&m));
         m.search_query.clear();
         m.active_filter_count = 1;
-        assert!(!gap15::candidate(&m));
+        assert!(gap15::candidate(&m));
         m.active_filter_count = 0;
         m.games.clear();
         assert!(!gap15::candidate(&m));
@@ -4948,7 +5042,7 @@ mod tests {
                 let mut input=base_draw_input(view,&theme);
                 input.top=view.top()-8.0*grid.pitch();
                 input.scale=1.8;
-                input.gap15=Some(gap15::Reference { grid, steam_root:std::path::Path::new(""), runtime:rt.handle() });
+                input.shelf=Some(gap15::Reference { grid, steam_root:std::path::Path::new(""), runtime:rt.handle() });
                 let (_,action)=draw_inner(&mut bp,&mut child,input,&model);
                 assert_eq!(action,Some(LibraryAction::OpenGame(chosen.app_id)));
                 let (bounds,_)=bp.focus.focused().unwrap();
@@ -5160,7 +5254,7 @@ mod tests {
             out.textures_delta.clear();
             let status = if sort == LibrarySortMode::Recent && filters == 0 {
                 t!("Recent").to_owned()
-            } else { format_filter_header_status(sort, filters) };
+            } else if let Some(label) = applied_filter_label(&model) { label } else { format_filter_header_status(sort, filters) };
             let labels = flatten_clipped_shapes(&out.shapes);
             assert_eq!(labels.iter().any(|sh| matches!(sh, Shape::Text(t) if t.galley.text() == status.as_str())),
                 show_status, "status visibility for {sort:?}/{filters}");
@@ -5568,13 +5662,13 @@ mod tests {
         assert!((r2.card.bottom() * 1.5 - r.card.bottom()).abs() < 0.01);
         assert!((r2.row_h * 1.5 - r.row_h).abs() < 0.001);
         let compact = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
-        assert!(candidate(compact, 1.3, 1.0, compact).is_none());
+        assert!(candidate(compact, 1.3, 1.0, compact).is_some());
         let near_hit_floor = Rect::from_min_size(Pos2::ZERO, vec2(930.0, 523.125));
         assert!(candidate(near_hit_floor, 0.871875, 1.39, near_hit_floor).is_none(),
             "a snapped 61px row at 1.39ppp would fall below 44 logical points");
-        assert!(candidate(wide, 2.1, 1.0, wide).is_none(), "do not override user enlarging the UI");
+        assert!(candidate(wide, 2.1, 1.0, wide).unwrap().row_h > r.row_h);
         assert!(candidate(wide, 1.8, f32::NAN, wide).is_none());
-        assert!(candidate(wide, 1.8, 1.0, wide.shrink(140.0)).is_none(), "do not paint outside a real clip");
+        assert!(wide.shrink(140.0).contains_rect(candidate(wide, 1.8, 1.0, wide.shrink(140.0)).unwrap().card));
     }
 
     #[test]
@@ -6186,7 +6280,7 @@ mod tests {
     }
 
     #[test]
-    fn w201_gap14_collection_focus_and_extent_do_not_drift_with_both_layouts_enabled() {
+    fn responsive_collection_focus_and_extent_do_not_drift() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1003.0));
         let theme = Theme::default();
@@ -6199,22 +6293,25 @@ mod tests {
         }).collect();
         model.counts.collections = model.collections.len();
         let mut first_extent = None;
+        let inset = 24.0 * 1.8;
+        let gap = 20.0 * 1.8;
+        let width = view.width() - inset * 2.0;
+        let cols = ((width+gap)/(210.0*1.8+gap)).floor() as usize;
+        let side = (width-gap*(cols-1) as f32)/cols as f32;
         for row in [0, 1, 9] {
             let ctx = egui::Context::default();
             let mut bp = BigPicture::default();
-            bp.focus.current = Some(collection_card_id(&model.collections[row * 4].key));
+            bp.focus.current = Some(collection_card_id(&model.collections[row * cols].key));
             let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let mut input = base_draw_input(view, &theme);
                 input.scale = 1.8;
-                input.top = view.top() - row as f32 * 393.0;
-                // Reproduce Title sort where gap8 pins chrome and gap14 owns the body.
-                input.gap8_grid = CollectionGrid::fit(1.0, view.width());
-                input.gap14_unit = Some(1.0);
+                input.top = view.top() - row as f32 * (side+gap);
+                input.strip_unit = Some(1.0);
                 let (height, action) = draw_inner(&mut bp, ui, input, &model);
                 assert!(action.is_none());
                 let (rect, _) = bp.focus.focused().expect("real collection card");
-                assert_eq!(rect.min, pos2(54.0, 217.0));
-                assert_eq!(rect.size(), vec2(351.0, 351.0));
+                assert!((rect.min-pos2(inset,217.0)).length() < 0.01);
+                assert!((rect.size() - vec2(side, side)).length() < 0.01);
                 assert_eq!(height, *first_extent.get_or_insert(height));
             });
             frame.textures_delta.clear();
@@ -6222,38 +6319,26 @@ mod tests {
     }
 
     #[test]
-    fn w195_gap8_collection_focus_and_manager_follow_live_rows_on_ten_scrolls() {
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1003.0));
-        let theme = Theme::default();
-        let mut model = sample_model(LibraryTab::Collections);
-        model.can_manage_local_collections = false;
-        model.collections = (0..44).map(|n| LibraryCollectionCard {
-            key: CollectionKey::AccountStatic { owner: 7, id: format!("test-{n}") },
-            name: format!("Collection {n}"), count: n, read_only_steam: true,
-            collage_apps: Vec::new(),
-        }).collect();
-        model.counts.collections = model.collections.len();
-        let manager = Id::unique("bp-steam-lib-manage-local-collections");
-        for row in 0..=10 {
-            let ctx = egui::Context::default();
-            let mut bp = BigPicture::default();
-            let key = collection_card_id(&model.collections[row * CollectionGrid::COLS].key);
-            bp.focus.current = Some(key);
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                let mut input = base_draw_input(view, &theme);
-                input.scale = 1.8;
-                input.top = view.top() - row as f32 * 393.36;
-                input.gap8_grid = CollectionGrid::fit(1.0, view.width());
-                let (extent, action) = draw_inner(&mut bp, ui, input, &model);
-                assert!(extent > 4000.0 && action.is_none());
-                let (r, _) = bp.focus.focused().expect("live collection target");
-                assert!((r.top() - 217.0).abs() < 0.01);
-                assert!((r.left() - 54.0).abs() < 0.01 && (r.width() - 351.0).abs() < 0.01);
-                assert!(bp.focus.exists(key) && !bp.focus.exists(manager));
-                assert!(options_card(&model, Some(key)).is_none());
-            });
-        }
+    fn cancel_discards_draft_without_creating_an_applied_filter() {
+        let mut drawer = LibraryFilterDrawerState::new(0.);
+        drawer.pending_filter = Some(LibraryAction::SetInstallScope(InstallScope::InstalledLocal));
+        assert!(drawer.handle_press(Press::B, 1.));
+        assert!(drawer.pending_filter.is_none());
+    }
+
+    #[test]
+    fn committed_chips_ignore_drawer_visits_and_implicit_installed_scope() {
+        let mut m = sample_model(LibraryTab::Installed);
+        m.install_scope = InstallScope::All;
+        m.active_filter_count = 0;
+        assert_eq!(applied_filter_label(&m), None);
+        m.active_tab = LibraryTab::AllGames;
+        assert_eq!(applied_filter_label(&m), None);
+        m.install_scope = InstallScope::InstalledLocal;
+        m.active_filter_count = 1;
+        assert_eq!(applied_filter_label(&m).as_deref(),Some(InstallScope::InstalledLocal.localized_label()));
+        m.active_filter_count = 0;
+        assert_eq!(applied_filter_label(&m), None);
     }
 
     #[test]

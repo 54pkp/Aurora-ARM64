@@ -601,7 +601,15 @@ impl Menu {
     pub(super) fn input_steam_launcher(&mut self, presses: &[(Press, bool)], now: f64) {
         // STEAM is Back on this launcher drawer. Steam+X is a different
         // event (ToggleOsk) and this menu owns no text target.
-        let _ = self.input_with_guide_exit(presses, now, false);
+        if presses.iter().any(|(p, _)| *p == Press::ToggleOsk) {
+            // Some input backends report Guide release as well as the decoded Guide+X
+            // chord in one batch. A chord without a text target is not drawer Back.
+            let filtered: Vec<_> = presses.iter().copied()
+                .filter(|(p, _)| !matches!(p, Press::ToggleOsk | Press::Guide)).collect();
+            let _ = self.input_with_guide_exit(&filtered, now, false);
+        } else {
+            let _ = self.input_with_guide_exit(presses, now, false);
+        }
     }
 
     fn input_with_guide_exit(&mut self, presses: &[(Press, bool)], now: f64, guide_exit: bool) -> Outcome {
@@ -1774,7 +1782,7 @@ fn show_steam_modal(
                 active,
                 &model,
             );
-            // Focus::end falls back to the safe, existing leave row when the
+            // Focus::end falls back to Cancel (Return in game) when the
             // opener is no longer selectable. Do not steer the same A press
             // into the fallback; repaint after the renderer has reassigned it.
             if prior_focus != menu.focus.current {
@@ -2826,6 +2834,14 @@ mod power_tests {
             assert!(paint(&mut menu, 1.0));
             assert_eq!(menu.back_label(), t!("Close"));
 
+            for chord in [
+                [(Press::Guide, false), (Press::ToggleOsk, false)],
+                [(Press::ToggleOsk, false), (Press::Guide, false)],
+            ] {
+                menu.input_steam_launcher(&chord, 1.05);
+                assert_eq!(menu.view, View::Main);
+                assert!(menu.closing.is_none());
+            }
             for chord_or_x in [Press::ToggleOsk, Press::X] {
                 menu.input_steam_launcher(&[(chord_or_x, false)], 1.1);
                 assert!(menu.closing.is_none());
@@ -3050,7 +3066,7 @@ mod power_tests {
                     let (intent, dismissed) = steam_ui::modals::draw_power_modal(
                         ui, &mut menu.focus, &mut menu.scroll, viewport, 1.0, 1.0, 1.0, 0.0, true, &model,
                     );
-                    let expected = if can_restore { power_row_id(action) } else { menu_id("leave") };
+                    let expected = if can_restore { power_row_id(action) } else if in_game { menu_id("leave") } else { menu_id("power-cancel") };
                     assert_eq!(menu.focus.current, Some(expected));
                     assert!(menu.focus.exists(expected) && !menu.focus.exists(menu_id("system")));
                     assert!(intent.is_none() && !dismissed);

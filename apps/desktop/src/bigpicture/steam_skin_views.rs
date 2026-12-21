@@ -53,6 +53,12 @@ fn rect_is_finite(r: Rect) -> bool {
     r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
 }
 
+/// The launch card needs a readable title/label and space for its controls.
+pub(crate) fn launch_preparation_fits(view: Rect, scale: f32) -> bool {
+    rect_is_finite(view) && scale.is_finite() && scale > 0.0
+        && view.width() >= 620.0*scale && view.height() >= 320.0*scale
+}
+
 /// Construct a finite, non-negative `Rect` from `min` and `size`, clamping non-finite or negative values to `0.0`.
 #[inline]
 pub(crate) fn safe_rect(min: Pos2, size: Vec2) -> Rect {

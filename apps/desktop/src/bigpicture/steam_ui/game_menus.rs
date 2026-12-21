@@ -589,8 +589,9 @@ pub(crate) fn paint_launcher_detail_gear_header(
     bp: &mut super::super::BigPicture, ui: &Ui, screen: Rect, scale: f32, now: f64,
     state: &GameGearMenuState,
 ) {
+    let launcher = bp.is_steam_skin() && !bp.in_game();
     paint_launcher_detail_gear_header_if_verified(
-        bp, ui, screen, scale, now, state, chrome::verified_odin_chrome_session(),
+        bp, ui, screen, scale, now, state, launcher,
     );
 }
 
@@ -653,9 +654,8 @@ pub(crate) fn draw_gear_menu(
     let gap6_root = model.gap6_keyboard_play.is_some() && !model.is_soundtrack && view == GearMenuView::Root;
     state.gap6_legend = gap6_root;
     if gap6_root {
-        // The three F9 captures share one centered square panel, not three bitmap menus.
-        // Height remains derived from actual rows (including optional account actions).
-        let unit = screen.width() / 1920.0;
+        // Fit the menu to both the UI density and the actual available width.
+        let unit = (s * 0.55).min(bounds.width() / 560.0);
         list.width = (532.0 * unit).min(bounds.width() - 2.0 * list.margin);
         list.row_h = (91.5 * unit).max(paint::MIN_HIT_TARGET_PX);
         list.gap = 4.0 * unit;
@@ -1036,16 +1036,15 @@ pub(crate) fn draw_gear_menu(
     (emitted_action, close_menu)
 }
 
-/// The Odin detail reference uses the same 1.9-size geometry for both
-/// the app-specific list and its Properties rail. Calibrate the local
-/// presentation only, never the app's scale or a confirmation's metrics.
+/// Grow the detail panels gradually when they have room, bounded to keep the
+/// content pane readable. Other surfaces and compact windows retain the UI scale.
 fn detail_panel_reference_scale(view: Rect, scale: f32, ppp: f32, on_verified_launcher: bool) -> f32 {
     let s = primitives::sanitize_scale(scale);
     if on_verified_launcher && primitives::rect_is_finite(view) && ppp.is_finite() && ppp > 0.0
-        && view.width() * ppp >= 960.0 && view.height() * ppp >= 450.0
-        && view.width() >= 760.0 * s && view.height() >= 330.0 * s
+        && view.height() >= 330.0 * s
     {
-        primitives::sanitize_scale(s * (19.0 / 18.0))
+        let growth = ((view.width()/s - 760.0) / 5000.0).clamp(0.0, 1.0/18.0);
+        primitives::sanitize_scale(s * (1.0 + growth))
     } else {
         s
     }
@@ -1054,7 +1053,7 @@ fn detail_panel_reference_scale(view: Rect, scale: f32, ppp: f32, on_verified_la
 pub(crate) fn launcher_detail_panel_scale(
     view: Rect, scale: f32, ppp: f32, on_launcher: bool,
 ) -> f32 {
-    detail_panel_reference_scale(view, scale, ppp, on_launcher && chrome::verified_odin_chrome_session())
+    detail_panel_reference_scale(view, scale, ppp, on_launcher)
 }
 
 fn properties_header_allows_substrate(verified_odin: bool, inherited: bool, interface: Option<bool>) -> bool {
@@ -1067,7 +1066,7 @@ fn properties_header_allows_substrate(verified_odin: bool, inherited: bool, inte
 pub(crate) fn properties_header_panel_scale(
     bp: &mut BigPicture, ui: &Ui, view: Rect, s: f32,
 ) -> Option<f32> {
-    let verified_odin = chrome::verified_odin_chrome_session();
+    let verified_odin = bp.is_steam_skin() && !bp.in_game();
     let inherited = if verified_odin { false } else {
         ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
     };
@@ -1163,8 +1162,40 @@ fn resolution_choices(current: Option<&str>) -> Vec<&str> {
     choices
 }
 
+/// Keep the selector checkmark and its displayed label consistent for old/corrupt records.
+fn normalize_update_policy(mode: u8) -> u8 {
+    match mode { 0..=2 => mode, _ => 0 }
+}
+
+#[cfg(test)]
+#[test]
+fn update_policy_readout_uses_the_same_index_as_its_picker() {
+    for (mode, index) in [(0,0),(1,1),(2,2),(u8::MAX,0)] {
+        assert_eq!(normalize_update_policy(mode),index);
+        assert_eq!(manage::auto_update_label(normalize_update_policy(mode)),manage::auto_update_label(index));
+    }
+}
+
+fn sort_public_versions(rows: &mut [&model::Branch]) {
+    rows.sort_by(|a,b| (a.name != "public").cmp(&(b.name != "public"))
+        .then_with(|| model::cmp_ignore_case(&a.name,&b.name))
+        .then_with(|| a.name.cmp(&b.name))
+        .then_with(|| a.build_id.cmp(&b.build_id)));
+}
+
+#[cfg(test)]
+#[test]
+fn public_version_order_is_stable_across_input_orders() {
+    let branch = |name: &str| model::Branch { name: name.to_owned(), ..Default::default() };
+    let rows = [branch("beta"),branch("Alpha"),branch("public"),branch("alpha")];
+    for mut refs in [rows.iter().collect::<Vec<_>>(), rows.iter().rev().collect::<Vec<_>>()] {
+        sort_public_versions(&mut refs);
+        assert_eq!(refs.iter().map(|b|b.name.as_str()).collect::<Vec<_>>(),["public","Alpha","alpha","beta"]);
+    }
+}
+
 fn resolution_label(mode: &str) -> &str {
-    match mode { "Default" => t!("Default"), "Native" => t!("Native display resolution"), other => other }
+    match mode { "Default" => t!("Use global display setting"), "Native" => t!("Native display resolution"), other => other }
 }
 
 #[cfg(all(test,target_os = "linux"))]
@@ -2033,9 +2064,8 @@ pub(crate) fn draw_properties(
     }
 
     #[cfg(target_os = "linux")]
-    let gap5_unit = super::gap5_picker::unit(bp,ui,orig_view,s);
-    #[cfg(target_os = "linux")]
-    let gap5_enabled = gap5_unit.is_some() && !f.app.demo && id != 0 && f.app.state.steam_id != 0
+    let gap5_enabled = bp.is_steam_skin() && !bp.in_game() && primitives::rect_is_finite(orig_view)
+        && !f.app.demo && id != 0 && f.app.state.steam_id != 0
         && owned.as_ref().is_some_and(|app| !app.is_dlc());
     #[cfg(target_os = "linux")]
     let all_key = Id::unique(("w194-compat-all", f.app.state.steam_id, id));
@@ -2046,16 +2076,15 @@ pub(crate) fn draw_properties(
             && bp.manage.property_tab == GamePropertiesTab::Compatibility
             && !has_inline_confirm && bp.manage.launch.is_none() && !op_busy && !running
             && f.app.state.launching != Some(id);
-        if valid && let (Some(unit),Some(app)) = (gap5_unit,owned.as_ref()) {
+        if valid && let Some(app) = owned.as_ref() {
             let mut labels: Vec<_> = sheet.options.iter().map(|(_,label)| label.as_str()).collect();
             labels.push(t!("Cancel"));
             let is_selected = |tool: &Option<String>| match (tool.as_deref(),sheet.current.as_deref()) {
                 (None,None) => true, (Some(a),Some(b)) => client::runtime_config::tool_name_matches(a,b), _ => false,
             };
             let selected = sheet.options.iter().position(|(name,_)| is_selected(name));
-            let modal_id = Id::unique(("w194-proton-sheet",sheet.owner,id));
-            match super::gap5_picker::show(ui,&mut bp.focus,orig_view,modal_id,super::gap5_geometry::Menu::Proton,
-                &labels,selected,unit,s) {
+            match primitives::sp_dropdown_overlay(ui,&mut bp.focus,orig_view,t!("Compatibility tool"),
+                &labels,selected.unwrap_or(0),s) {
                 SpDropdownOutcome::Open => {
                     sheet.armed = true; bp.manage.gap5_tools = Some(sheet); return orig_view.height();
                 }
@@ -2104,7 +2133,7 @@ pub(crate) fn draw_properties(
                     manage::auto_update_label(1),
                     manage::auto_update_label(2),
                 ],
-                usize::from(snap.auto_update.min(2)),
+                usize::from(normalize_update_policy(snap.auto_update)),
             ),
             PropertiesDropdownKind::BackgroundDownloads => (
                 t!("Background downloads"),
@@ -2209,9 +2238,10 @@ pub(crate) fn draw_properties(
     // Restrict the new presentation to the same real, unobscured interface
     // and accessibility state as the header. Full screen and usable body are
     // deliberately tested separately (the body has already lost both bars).
+    let steam_launcher = bp.is_steam_skin() && !bp.in_game();
     let profile = RailProfile::for_view(
         ui.ctx().content_rect().size().into(), orig_view.size().into(), s, ui.ctx().pixels_per_point(),
-        chrome::launcher_detail_high_contrast(bp, ui, chrome::verified_odin_chrome_session()),
+        chrome::launcher_detail_high_contrast(bp, ui, steam_launcher),
     );
     // Paint the capability-filtered pinned left rail (`Place::Bar`).
     if let Some(selected_tab) = paint_properties_left_rail(
@@ -2241,12 +2271,11 @@ pub(crate) fn draw_properties(
     use general_fold::Band;
     let screen = ui.ctx().content_rect();
     let ppp = ui.ctx().pixels_per_point();
-    let verified = general_page && chrome::verified_odin_chrome_session();
+    let verified = general_page && steam_launcher;
     let unit = detail_panel_reference_scale(screen, s, ppp, verified);
     // Keep offline, unsupported, secondary, conflicted, busy and accessibility views intact.
     let candidate = verified && !f.app.demo && id != 0 && !bp.in_game() && !secondary
         && installed.is_some() && !op_busy && !launch_pending && !running && !has_inline_confirm
-        && i18n::language() == i18n::Lang::SimplifiedChinese
         && general_fold::reference_room(screen.width(), screen.height(), ppp, unit)
         && owned.as_ref().is_some_and(|game| !game.is_dlc() && game.cloud.is_some())
         && f.app.prefs.cloud && crate::offline_ui::cloud_live(&f.app.state)
@@ -2367,7 +2396,12 @@ pub(crate) fn draw_properties(
                 }
                 y += row_h;
                 let internal_id = Id::unique(("bp-manage-resolution-internal", id));
-                let internal_hit = if compact {
+                let internal_hit = if cfg.resolution_override.is_none() {
+                    let rect = if compact { form.rect(Band::Internal) }
+                        else { Rect::from_min_size(pos2(left,y),vec2(width,row_h)) };
+                    primitives::sp_row_info(ui.painter(),rect,t!("Apply to internal display"),t!("Use global display setting"),s);
+                    false
+                } else if compact {
                     general_fold::toggle(ui, &mut bp.focus, internal_id, form.rect(Band::Internal), clip,
                         t!("Apply to internal display"), cfg.apply_resolution_to_internal, unit)
                 } else { primitives::sp_row_toggle(ui, &mut bp.focus, internal_id,
@@ -2901,7 +2935,7 @@ pub(crate) fn draw_properties(
             if gap5_enabled && let Some(app) = owned.as_ref() {
                 let show_all = ui.ctx().data(|d| d.get_temp::<bool>(all_key)).unwrap_or(false);
                 let busy = op_busy || running || f.app.state.launching == Some(id);
-                let summary = client::app_proton(id).map(|raw| raw.chars().filter(|c| !c.is_control()).take(96).collect::<String>())
+                let summary = client::runtime_config::get(id).compat_tool.map(|raw| raw.chars().filter(|c| !c.is_control()).take(96).collect::<String>())
                     .unwrap_or_else(|| t!("Automatic").to_owned());
                 let opener = Id::unique(("bp-manage-compat-tool",id));
                 if primitives::sp_row_action(ui,&mut bp.focus,opener,Rect::from_min_size(pos2(left,y),vec2(width,row_h)),
@@ -2910,7 +2944,7 @@ pub(crate) fn draw_properties(
                     ui.ctx().request_repaint();
                 }
                 y += row_h;
-                let show_all_label = if i18n::language() == i18n::Lang::SimplifiedChinese { "显示所有兼容性工具" } else { "Show all compatibility tools" };
+                let show_all_label = t!("Show all compatibility tools");
                 if primitives::sp_row_toggle(ui,&mut bp.focus,all_key,Rect::from_min_size(pos2(left,y),vec2(width,row_h)),
                     clip,show_all_label,None,show_all,s).activated {
                     ui.ctx().data_mut(|d| d.insert_temp(all_key,!show_all));
@@ -3026,15 +3060,16 @@ pub(crate) fn draw_properties(
 
             // Linux runtime selector, Proton/Wayland/Device Emulation & `Page::Compatibility` (`runtime_choice`).
             #[cfg(target_os = "linux")]
-            if let Some(g) = installed.as_ref().filter(|_| !f.app.demo) {
+            if !f.app.demo && id != 0 && (installed.is_some() || (f.app.state.steam_id != 0 && owned.is_some())) {
+                let runtime_busy = op_busy || running || f.app.state.launching == Some(id);
                 manage::runtime_ui_show(
                     bp,
                     ui,
                     f,
                     id,
-                    g,
+                    installed.as_ref(),
                     owned.as_ref(),
-                    op_busy || running || f.app.state.launching == Some(id),
+                    runtime_busy,
                     &mut y,
                     left,
                     width,
@@ -3063,7 +3098,7 @@ pub(crate) fn draw_properties(
             if let Some(fields) = wide_fields {
                 let (auto, bottom) = wide_update_selector(ui, &mut bp.focus, auto_id, clip, left,
                     fields.first(), width, t!("Automatic updates"), None,
-                    manage::auto_update_label(snap.auto_update), fields);
+                    manage::auto_update_label(normalize_update_policy(snap.auto_update)), fields);
                 let help = t!("Download other updates while {name} is running?", name = &name);
                 let (bg, bottom) = wide_update_selector(ui, &mut bp.focus, background_id, clip, left,
                     bottom + 28.0 * fields.unit, width, t!("Background downloads"), Some(&help),
@@ -3086,7 +3121,7 @@ pub(crate) fn draw_properties(
                     clip,
                     t!("Automatic updates"),
                     None,
-                    Some(manage::auto_update_label(snap.auto_update)),
+                    Some(manage::auto_update_label(normalize_update_policy(snap.auto_update))),
                     false,
                     s,
                 )
@@ -3598,7 +3633,8 @@ pub(crate) fn draw_properties(
                     crate::builtin::library::display_branch("", &bp.manage.installed_build.1);
                 let chosen =
                     crate::builtin::library::display_branch(&snap.branch, installed_branch);
-                let public_branches = manage::version_rows(&o.branches, installed_branch, chosen);
+                let mut public_branches = manage::version_rows(&o.branches, installed_branch, chosen);
+                sort_public_versions(&mut public_branches);
                 if public_branches.is_empty() {
                     primitives::sp_row_info(
                         ui.painter(),
@@ -3856,6 +3892,34 @@ pub(crate) fn draw_properties(
                 ui.ctx().request_repaint();
             }
             y += row_h;
+
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !f.app.demo && id != 0 && f.app.state.steam_id != 0 && owned.as_ref().is_some_and(|a| !a.is_dlc()) {
+                use crate::bigpicture::settings::game_input;
+                use client::pads::emulation::FaceButtonLayout;
+                let busy = op_busy || running || launch_pending || f.app.state.launching == Some(id);
+                let target = game_input::virtual_target(id);
+                let target_value = game_input::virtual_target_row_value(id);
+                let gyro = if target.is_motion_capable() { t!("Native gyro supported") } else { t!("No native gyro on this target") };
+                if primitives::sp_row_action(ui,&mut bp.focus,Id::unique(("properties-controller-target",id)),
+                    Rect::from_min_size(pos2(left,y),vec2(width,row_h)),clip,t!("Virtual controller target"),
+                    Some(gyro),Some(&target_value),false,s).activated && !busy {
+                    let _ = game_input::cycle_virtual_target_with_global(id,1);
+                    ui.ctx().request_repaint();
+                }
+                y += row_h;
+                let face = game_input::virtual_face_layout(id);
+                let override_face = client::device_emulation::effective_policy(id).face_layout.is_some();
+                if primitives::sp_row_action(ui,&mut bp.focus,Id::unique(("properties-controller-face",id)),
+                    Rect::from_min_size(pos2(left,y),vec2(width,row_h)),clip,t!("Controller button labels"),
+                    override_face.then(|| t!("Overridden in Compatibility")),Some(game_input::face_layout_label(face)),false,s).activated && !busy {
+                    let next = match face { FaceButtonLayout::XboxABXY => FaceButtonLayout::NintendoABXY,
+                        FaceButtonLayout::NintendoABXY => FaceButtonLayout::XboxABXY };
+                    game_input::set_virtual_face_layout(id,next);
+                    ui.ctx().request_repaint();
+                }
+                y += row_h;
+            }
 
             if primitives::sp_row_action(
                 ui,
@@ -4199,14 +4263,14 @@ pub(crate) fn draw_properties(
             }
             y += row_h;
             primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                super::super::settings::bi("Capture settings", "录制设置"),
-                super::super::settings::bi("Aurora on this device, not Steam cloud settings", "本机 Aurora 设置，不是 Steam 云端设置"), s);
+                t!("Capture settings"),
+                t!("Aurora on this device, not Steam cloud settings"), s);
             y += row_h;
             #[cfg(target_os = "linux")]
             if property_link_policy::available(f.app.demo, f.app.state.steam_id, id, f.app.state.online()).0 {
                 if primitives::sp_row_action(ui, &mut bp.focus, Id::unique(("bp-game-recording-media", id)),
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip,
-                    super::super::settings::bi("Screenshots and game clips", "截图与游戏片段"), None, None, false, s,
+                    t!("Screenshots and game clips"), None, None, false, s,
                 ).activated {
                     bp.open(Page::Media(id), f.now);
                 }
@@ -4304,8 +4368,8 @@ pub(crate) fn draw_properties(
             if property_link_policy::available(f.app.demo, f.app.state.steam_id, id, f.app.state.online()).1 {
                 if primitives::sp_row_action(ui, &mut bp.focus, Id::unique(("bp-game-profile-privacy", id)),
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip,
-                    super::super::settings::bi("Steam profile privacy", "Steam 个人资料隐私"),
-                    Some(super::super::settings::bi("Account-wide; not a per-game privacy switch.", "适用于整个账号，不是单个游戏的隐私开关。")), None, false, s,
+                    t!("Steam profile privacy"),
+                    Some(t!("Account-wide; not a per-game privacy switch.")), None, false, s,
                 ).activated {
                     bp.profile.edit.section = super::super::profile::EditSection::Privacy;
                     bp.open(Page::ProfileEdit, f.now);

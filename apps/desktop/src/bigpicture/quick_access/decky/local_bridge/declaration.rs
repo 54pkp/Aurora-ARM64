@@ -175,7 +175,7 @@ pub(super) fn match_static(
     {
         return Err(Mismatch::Version);
     }
-    if !matches!(plugin.api_version, Some(0 | 1 | 2)) {
+    if !matches!(plugin.api_version, Some(0 | 1 | 2 | 3)) {
         return Err(Mismatch::Api);
     }
     if plugin.status != Status::Loaded {
@@ -305,7 +305,7 @@ mod tests {
         wrong.loaded_version = Some("0.9.0".into());
         assert_eq!(match_static(&d, &wrong, front, Some(launcher), None), Err(Mismatch::Version));
         wrong.loaded_version = Some("1.0.0".into());
-        wrong.api_version = Some(3);
+        wrong.api_version = Some(4);
         assert_eq!(match_static(&d, &wrong, front, Some(launcher), None), Err(Mismatch::Api));
         wrong.api_version = Some(1);
         wrong.status = Status::Disabled;
@@ -327,13 +327,13 @@ mod tests {
     }
 
     #[test]
-    fn static_identity_accepts_api_versions_0_1_2_and_rejects_v3_or_none() {
+    fn static_identity_accepts_api_versions_0_1_2_3_and_rejects_v4_or_none() {
         let d = synthetic(Some(leaked('b')));
         let front = leaked('f');
         let launcher = leaked('l');
         let installed = leaked('b');
 
-        for version in [0u32, 1, 2] {
+        for version in [0u32, 1, 2, 3] {
             let mut p = plugin("Fixture Local", Some("1.0.0"));
             p.api_version = Some(version);
             assert_eq!(
@@ -343,7 +343,7 @@ mod tests {
             );
         }
 
-        for rejected in [Some(3), None] {
+        for rejected in [Some(4), None] {
             let mut p = plugin("Fixture Local", Some("1.0.0"));
             p.api_version = rejected;
             assert_eq!(

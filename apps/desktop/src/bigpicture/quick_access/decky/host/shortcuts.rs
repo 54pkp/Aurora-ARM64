@@ -329,7 +329,7 @@ impl Context {
         if !displayable(&plugin.name) || plugin.name == NPU {
             return None;
         }
-        if !matches!(plugin.api_version, Some(0 | 1 | 2)) || plugin.status != Status::Loaded {
+        if !matches!(plugin.api_version, Some(0 | 1 | 2 | 3)) || plugin.status != Status::Loaded {
             return None;
         }
         if plugin.loaded_version.as_deref() != Some(version) {
@@ -1515,8 +1515,8 @@ mod tests {
     }
 
     #[test]
-    fn context_accepts_api_versions_0_1_2_and_rejects_v3_none_and_npu() {
-        for version in [0u32, 1, 2] {
+    fn context_accepts_api_versions_0_1_2_3_and_rejects_v4_none_and_npu() {
+        for version in [0u32, 1, 2, 3] {
             let mut plugin = loaded_plugin("Armada Emulation");
             plugin.api_version = Some(version);
             assert!(
@@ -1532,7 +1532,7 @@ mod tests {
             );
         }
 
-        for rejected in [Some(3), None] {
+        for rejected in [Some(4), None] {
             let mut plugin = loaded_plugin("Armada Emulation");
             plugin.api_version = rejected;
             assert!(

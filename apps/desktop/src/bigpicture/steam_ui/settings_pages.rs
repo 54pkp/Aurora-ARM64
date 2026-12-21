@@ -71,6 +71,20 @@ impl RailEntry {
         if let Self::Live(index) = self { Some(index) } else { None }
     }
 
+    /// A read-only rail caption, never a focusable action or a fabricated backend.
+    pub(crate) fn unavailable_label(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Unavailable("Remote Play", _) => t!("Remote Play"),
+            Self::Unavailable("Music", _) => t!("Music"),
+            Self::Unavailable("Broadcast", _) => t!("Broadcast"),
+            Self::Unavailable("Voice", _) => t!("Voice"),
+            Self::Unavailable("Compatibility", _) => t!("Compatibility"),
+            Self::Unavailable(name, _) => i18n::tr(name),
+            _ => return None,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn unavailable_names(self) -> Option<(&'static str, &'static str)> {
         if let Self::Unavailable(en, zh) = self { Some((en, zh)) } else { None }
     }

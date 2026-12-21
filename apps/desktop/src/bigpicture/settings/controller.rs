@@ -1,0 +1,668 @@
+//! Controller settings and calibration actions.
+use super::*;
+
+pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
+    if steam_skin && let Some(h) = &bp.settings.controller_hub {
+        return hub_rows(h.profile, h.pane, h.template, &client::controller_settings());
+    }
+    if let Some(panel) = current_controller_panel(bp) {
+        return controller_panel_rows(bp, ctx, panel);
+    }
+    let p = &f.app.prefs;
+    let (swap, repeat, stick) = (p.bigpicture_swap_ab, p.bigpicture_repeat.min(2), p.bigpicture_stick.min(2));
+    let hints = p.bigpicture_hints;
+    let cfg = client::controller_settings();
+    let cal = cfg.calibration;
+    let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
+    let mut out = vec![
+        Row::Info {
+            label: t!("Controllers connected").to_string(),
+            value: bp.pads.max(devices.controllers.len()).to_string(),
+        },
+        controller_refresh_row(),
+        choice(
+            "ctrl-hints",
+            t!("Button hints"),
+            "",
+            hints.label().into(),
+            hints == ButtonHintMode::Auto,
+            hints == ButtonHintMode::Keyboard,
+            menu_step(ButtonHintMode::ALL.map(ButtonHintMode::label), ButtonHintMode::ALL.iter().position(|m| *m == hints), |_, f, _, change| {
+                f.app.prefs.bigpicture_hints = match change {
+                    ChoiceChange::Step(delta) => step_button_hints(f.app.prefs.bigpicture_hints, delta),
+                    ChoiceChange::Pick(i) => ButtonHintMode::ALL[i],
+                };
+            }),
+        ),
+        toggle(
+            "ctrl-swap-ab",
+            t!("Swap A and B"),
+            t!("For controllers that have A and B the other way round."),
+            swap,
+            act(|_, f, _| f.app.prefs.bigpicture_swap_ab = !f.app.prefs.bigpicture_swap_ab),
+        ),
+        choice(
+            "ctrl-repeat",
+            t!("Held button repeat"),
+            t!("How fast the selection moves while you hold a direction."),
+            speed_name(repeat).to_string(),
+            repeat == 0,
+            repeat == 2,
+            menu_step((0u8..3).map(speed_name), Some(repeat as usize), |_, f, _, change| {
+                let cur = f.app.prefs.bigpicture_repeat.min(2) as usize;
+                f.app.prefs.bigpicture_repeat = change.index(3, cur) as u8;
+            }),
+        ),
+        choice(
+            "ctrl-stick",
+            t!("Stick sensitivity"),
+            t!("How little you need to push the stick to move the selection."),
+            level_name(stick).to_string(),
+            stick == 0,
+            stick == 2,
+            menu_step((0u8..3).map(level_name), Some(stick as usize), |_, f, _, change| {
+                let cur = f.app.prefs.bigpicture_stick.min(2) as usize;
+                f.app.prefs.bigpicture_stick = change.index(3, cur) as u8;
+            }),
+        ),
+        controller_toggle("ctrl-fam-xbox", t!("Enable Steam Input for Xbox controllers"), cfg.families.xbox, |c| &mut c.families.xbox),
+        controller_toggle("ctrl-fam-ps", t!("Enable Steam Input for PlayStation controllers"), cfg.families.playstation, |c| &mut c.families.playstation),
+        controller_toggle("ctrl-fam-switch", t!("Enable Steam Input for Switch Pro controllers"), cfg.families.switch_pro, |c| &mut c.families.switch_pro),
+        controller_toggle("ctrl-fam-generic", t!("Enable Steam Input for generic controllers"), cfg.families.generic, |c| &mut c.families.generic),
+        controller_toggle("ctrl-rumble", t!("Controller vibration (rumble)"), cal.rumble_enabled, |c| &mut c.calibration.rumble_enabled),
+        toggle(
+            "ctrl-osk-haptics",
+            t!("Keyboard touchpad haptics"),
+            t!("Subtle vibration when moving across on-screen keyboard keys with touchpads."),
+            f.app.prefs.osk_touchpad_haptics,
+            act(|_, f, _| f.app.prefs.osk_touchpad_haptics = !f.app.prefs.osk_touchpad_haptics),
+        ),
+        controller_toggle("ctrl-gyro", t!("Enable gyroscope & motion sensors"), cal.gyro_enabled, |c| &mut c.calibration.gyro_enabled),
+    ];
+    if !bp.in_game() {
+        out.insert(2, pad_details::shortcuts(ctx, swap));
+    }
+    out.splice(2..2, pad_test::rows(bp, &devices));
+    if cal.gyro_enabled {
+        let g_step = (cal.gyro_sensitivity * 4.0).round().clamp(1.0, 16.0) as usize;
+        out.push(choice(
+            "ctrl-gyro-sens",
+            t!("Gyro sensitivity"),
+            "",
+            format!("{:.2}×", cal.gyro_sensitivity),
+            g_step <= 1,
+            g_step >= 16,
+            step_act(|_, _, _, delta| {
+                let mut c = client::controller_settings();
+                let cur = (c.calibration.gyro_sensitivity * 4.0).round().clamp(1.0, 16.0) as usize - 1;
+                let next = step_index(16, cur, delta, delta > 1) + 1;
+                c.calibration.gyro_sensitivity = next as f32 / 4.0;
+                client::set_controller_settings(c);
+            }),
+        ));
+    }
+    out.extend([
+        controller_toggle("ctrl-nintendo", t!("Use Nintendo button layout"), cal.nintendo_layout, |c| &mut c.calibration.nintendo_layout),
+        deadzone("ctrl-ldz", t!("Left stick deadzone"), cal.left_deadzone, |c| &mut c.left_deadzone),
+        deadzone("ctrl-rdz", t!("Right stick deadzone"), cal.right_deadzone, |c| &mut c.right_deadzone),
+        deadzone("ctrl-trig", t!("Trigger threshold"), cal.trigger_threshold, |c| &mut c.trigger_threshold),
+        pad_details::stick_curve_row(true),
+        pad_details::stick_curve_row(false),
+        pad_details::trigger_threshold_row(false),
+        pad_details::trigger_threshold_row(true),
+        pad_details::rumble_intensity_row(),
+        controller_cloud_row(),
+    ]);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let global_target = game_input::effective_global_target();
+        let targets = client::pads::emulation::EmulatedDevice::ARMADA_IP_TARGETS;
+        let target_idx = targets.iter().position(|d| *d == global_target).unwrap_or(0);
+        let target_note = if global_target.is_motion_capable() {
+            t!("Native gyro supported")
+        } else {
+            t!("No native gyro on this target")
+        };
+        out.push(choice(
+            "ctrl-global-virtual-target",
+            t!("Default virtual controller target"),
+            target_note,
+            global_target.label_localized(is_zh_cn()).to_string(),
+            target_idx == 0,
+            target_idx + 1 >= targets.len(),
+            menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(target_idx), |_, _, _, change| {
+                let cur = game_input::effective_global_target();
+                let targets = client::pads::emulation::EmulatedDevice::ARMADA_IP_TARGETS;
+                let idx = targets.iter().position(|d| *d == cur).unwrap_or(0);
+                let next = targets[change.index(targets.len(), idx)];
+                game_input::set_global_target(next);
+            }),
+        ));
+        let face_layout = game_input::global_face_layout();
+        let is_nintendo = face_layout == client::pads::emulation::FaceButtonLayout::NintendoABXY;
+        out.push(choice(
+            "ctrl-global-face-layout",
+            t!("Global face button layout"),
+            t!("Default virtual controller face button labels (Xbox ABXY vs Nintendo BAYX)."),
+            game_input::face_layout_label(face_layout).to_string(),
+            !is_nintendo,
+            is_nintendo,
+            menu_step([
+                game_input::face_layout_label(client::pads::emulation::FaceButtonLayout::XboxABXY),
+                game_input::face_layout_label(client::pads::emulation::FaceButtonLayout::NintendoABXY),
+            ], Some(is_nintendo as usize), |_, _, _, change| {
+                let cur = game_input::global_face_layout();
+                let layouts = [
+                    client::pads::emulation::FaceButtonLayout::XboxABXY,
+                    client::pads::emulation::FaceButtonLayout::NintendoABXY,
+                ];
+                let idx = layouts.iter().position(|l| *l == cur).unwrap_or(0);
+                let next = layouts[change.index(layouts.len(), idx)];
+                game_input::set_global_face_layout(next);
+            }),
+        ));
+    }
+    let slot_count = pad_details::reconcile_controller_slots(&devices.controllers).len();
+    for slot_idx in 0..slot_count {
+        if let Some(order_row) = pad_details::controller_order_row(&devices.controllers, slot_idx) {
+            out.push(order_row);
+        }
+    }
+    out.extend([
+        Row::Button {
+            key: "ctrl-reset".into(),
+            icon: icons::RESTORE,
+            label: t!("Reset calibration").into(),
+            danger: false,
+            checked: false,
+            act: controller_change(|c| c.calibration = client::PadCalibration::default()),
+        },
+        Row::Button {
+            key: "ctrl-advanced".into(),
+            icon: icons::GEAR,
+            label: t!("Advanced controller settings (desktop)").into(),
+            danger: false,
+            checked: false,
+            act: act(|bp, f, ctx| {
+                bp.leave(ctx);
+                f.actions.push(Action::Navigate { page: "settings".into(), arg: Some("controller".into()) });
+            }),
+        },
+    ]);
+    for (index, pad) in devices.controllers.iter().enumerate() {
+        out.push(pad_details::device(ctx, index, &devices.controllers, &cfg.families));
+        if pad.has_rumble && cal.rumble_enabled && pad_details::addressable(&devices.controllers, pad) {
+            let pad_id = pad.id.clone();
+            out.push(Row::Button {
+                key: format!("ctrl-rumble-{}", pad.id),
+                icon: icons::CONTROLLER,
+                label: t!("Test vibration: {controller}", controller = format!("#{} · {}", index + 1, pad_details::controller_label(pad))),
+                danger: false,
+                checked: false,
+                act: act(move |_, _, _| client::trigger_test_rumble(&pad_id)),
+            });
+        }
+    }
+    out
+}
+
+pub(super) fn controller_change(change: impl FnOnce(&mut client::ControllerSettings) + 'static) -> Act {
+    act(move |_, _, _| {
+        let mut settings = client::controller_settings();
+        change(&mut settings);
+        client::set_controller_settings(settings);
+    })
+}
+
+pub(super) fn controller_toggle(key: &str, label: &str, value: bool, field: fn(&mut client::ControllerSettings) -> &mut bool) -> Row {
+    toggle(
+        key,
+        label,
+        "",
+        value,
+        controller_change(move |settings| {
+            let current = field(settings);
+            *current = !*current;
+        }),
+    )
+}
+
+pub(super) fn deadzone(key: &str, label: &str, value: f32, field: fn(&mut client::PadCalibration) -> &mut f32) -> Row {
+    let cur = (value * 20.0).round().clamp(0.0, 10.0) as usize;
+    choice(
+        key,
+        label,
+        t!("Left/Right adjusts by 5% (0%–50%)."),
+        format!("{}%", cur * 5),
+        cur == 0,
+        cur == 10,
+        step_act(move |_, _, _, delta| {
+            let mut settings = client::controller_settings();
+            let v = field(&mut settings.calibration);
+            let now = (*v * 20.0).round().clamp(0.0, 10.0) as usize;
+            let next = step_index(11, now, delta, delta > 1);
+            *v = next as f32 / 20.0;
+            client::set_controller_settings(settings);
+        }),
+    )
+}
+
+pub(super) fn controller_cloud_row() -> Row {
+    Row::Info {
+        label: t!("Controller layout cloud sync").into(),
+        value: t!("Local layouts only; upload and restore are not supported.").into(),
+    }
+}
+
+pub(super) fn steam_controller_inventory_first(mut rows: Vec<Row>, calibration: Row) -> Vec<Row> {
+    // Controller root starts with the detected-count status and refresh.
+    // Test rows in between refresh and the first choice are already filtered
+    // by the detection/addressability path. Only change their presentation.
+    if matches!(rows.first(), Some(Row::Info { .. }))
+        && matches!(rows.get(1), Some(Row::Button { key, .. }) if key == "ctrl-refresh")
+        && let Some(first_choice) = rows.iter().position(|r| matches!(r, Row::Choice { .. }))
+    {
+        let refresh = rows.remove(1);
+        rows.insert(first_choice - 1, refresh);
+        rows.insert(first_choice, calibration);
+    } else {
+        rows.insert(0, calibration);
+    }
+    rows
+}
+
+pub(super) fn controller_calibration_row_id(key: &str) -> Id {
+    Id::unique(("bp-set-row", CONTROLLER, key))
+}
+
+pub(super) fn controller_calibration_title() -> &'static str {
+    t!("Calibration & Test")
+}
+
+pub(super) fn controller_calibration_scope(bp: &BigPicture) -> bool {
+    bp.is_steam_skin() && bp.page() == Page::Settings && bp.settings.section == CONTROLLER
+        && !bp.in_game() && bp.playback == crate::bigpicture::Playback::Idle
+        && bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog
+        && !bp.osk_open() && !bp.settings.skin_dropdown.is_open()
+        && bp.settings.eject_confirm.is_none() && bp.settings.signout_guard.is_none()
+}
+
+pub(super) fn controller_calibration_active(bp: &BigPicture) -> bool {
+    controller_calibration_scope(bp) && bp.settings.controller_calibration_parent.is_some()
+}
+
+pub(super) fn panel_text(text: controller_wizard::Text) -> &'static str { i18n::tr(text.0) }
+
+pub(super) fn panel_title(panel: ControllerPanel) -> &'static str {
+    match panel {
+        ControllerPanel::Tests => controller_calibration_title(),
+        ControllerPanel::Guide(_) => t!("Steam Input guide"),
+        ControllerPanel::Calibration(_) => t!("Calibration and advanced settings"),
+    }
+}
+
+pub(super) fn panel_entry(panel: ControllerPanel) -> &'static str {
+    match panel {
+        ControllerPanel::Tests => CONTROLLER_CALIBRATION_ENTRY,
+        ControllerPanel::Guide(_) => "ctrl-guide-entry",
+        ControllerPanel::Calibration(_) => "ctrl-wizard-entry",
+    }
+}
+
+pub(super) fn panel_button(key: &str, icon: &'static str, label: &str, act: Act) -> Row {
+    Row::Button { key: key.into(), icon, label: label.into(), danger: false, checked: false, act }
+}
+
+pub(super) fn current_controller_panel(bp: &BigPicture) -> Option<ControllerPanel> {
+    if !controller_calibration_scope(bp) { return None; }
+    bp.settings.controller_calibration_parent.as_ref().map(|p| p.panel)
+}
+
+pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, panel: ControllerPanel) -> Vec<Row> {
+    use controller_wizard::Step;
+    let mut out = Vec::new();
+    match panel {
+        ControllerPanel::Tests => {
+            let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
+            return controller_calibration_rows(bp, &devices);
+        }
+        ControllerPanel::Guide(page) => {
+            let card = page.card();
+            out.push(Row::Info { label: format!("{}/5 · {}", page.number(), panel_text(card.title)),
+                value: panel_text(card.body).into() });
+            out.push(Row::Info { label: t!("Example binding").into(), value: panel_text(card.example).into() });
+        }
+        ControllerPanel::Calibration(step) => {
+            let tip = match step {
+                Step::LeftStick | Step::RightStick => t!("Release this stick and check for drift in the live input test. Increase its deadzone only until drift stops. Adjustments change the global default immediately."),
+                Step::Gyro => t!("Set the motion-capable controller on a stable surface. Open its input test and select Calibrate. No samples are taken just by opening this step."),
+                Step::Haptics => t!("Game rumble and interface haptics have separate global settings. Adjustments apply immediately; opening this page does not test the motors."),
+            };
+            out.push(Row::Info { label: format!("{}/4 · {}", step.number(), panel_text(step.title())), value: tip.into() });
+            match step {
+                Step::LeftStick | Step::RightStick => {
+                    let cfg = client::controller_settings().calibration;
+                    out.push(if step == Step::LeftStick {
+                        deadzone("ctrl-ldz", panel_text(step.title()), cfg.left_deadzone, |c| &mut c.left_deadzone)
+                    } else {
+                        deadzone("ctrl-rdz", panel_text(step.title()), cfg.right_deadzone, |c| &mut c.right_deadzone)
+                    });
+                    let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
+                    out.extend(pad_test::device_rows(bp, &devices, pad_test::TestOrigin::WizardObserve));
+                    if devices.controllers.is_empty() {
+                        out.push(Row::Info { label: t!("Test Device Inputs").into(), value: t!("Input unavailable").into() });
+                    }
+                    out.push(controller_refresh_row());
+                }
+                Step::Gyro => {
+                    let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
+                    out.extend(pad_test::wizard_gyro_rows(bp, &devices));
+                    out.push(controller_refresh_row());
+                }
+                Step::Haptics => {
+                    let cal = client::controller_settings().calibration;
+                    out.push(controller_toggle("ctrl-rumble", t!("Game rumble"), cal.rumble_enabled, |c| &mut c.calibration.rumble_enabled));
+                    out.push(pad_details::rumble_intensity_row());
+                    out.push(pad_details::ui_haptics_row());
+                }
+            }
+        }
+    }
+    out.push(panel_button("ctrl-wizard-next", icons::CARET_RIGHT,
+        if panel.next().is_some() { t!("Next") } else { t!("Finish") }, Act::ControllerPanelNext));
+    out.push(panel_button("ctrl-wizard-prev", icons::CARET_LEFT, t!("Back"), Act::BackControllerCalibration));
+    out
+}
+
+pub(super) fn focus_controller_panel(bp: &mut BigPicture, panel: ControllerPanel) {
+    use controller_wizard::Step;
+    // Row indices count focusable rows, not leading information cards.
+    let key = match panel {
+        ControllerPanel::Tests => CONTROLLER_CALIBRATION_BACK,
+        ControllerPanel::Guide(_) => "ctrl-wizard-next",
+        ControllerPanel::Calibration(Step::LeftStick) => "ctrl-ldz",
+        ControllerPanel::Calibration(Step::RightStick) => "ctrl-rdz",
+        ControllerPanel::Calibration(Step::Gyro) => "ctrl-refresh",
+        ControllerPanel::Calibration(Step::Haptics) => "ctrl-rumble",
+    };
+    let sc = bp.scroller("rows");
+    sc.pos = 0.0;
+    sc.target = 0.0;
+    bp.settings.controller_calibration_transition = Some((controller_calibration_row_id(key),
+        if matches!(panel, ControllerPanel::Calibration(Step::Gyro)) { None } else { Some(0) }));
+    bp.settings.rows_paused = None;
+}
+
+pub(super) fn navigate_controller_panel(bp: &mut BigPicture, forward: bool) -> bool {
+    let Some(panel) = current_controller_panel(bp) else { return false };
+    if bp.settings.input_test.is_some() { return false; }
+    let dest = if forward { panel.next() } else { panel.previous() };
+    if let Some(dest) = dest {
+        bp.settings.controller_calibration_parent.as_mut().unwrap().panel = dest;
+        focus_controller_panel(bp, dest);
+        true
+    } else {
+        close_controller_calibration(bp)
+    }
+}
+
+pub(super) fn open_controller_calibration(bp: &mut BigPicture) -> bool {
+    open_controller_panel(bp, ControllerPanel::Tests)
+}
+
+pub(super) fn open_controller_panel(bp: &mut BigPicture, panel: ControllerPanel) -> bool {
+    if !controller_calibration_scope(bp) || bp.settings.controller_calibration_parent.is_some()
+        || bp.settings.controller_hub.is_some() || bp.settings.input_test.is_some()
+    {
+        return false;
+    }
+    let row_index = bp.settings.last_row_index;
+    let sc = bp.scroller("rows");
+    let (scroll, scroll_target) = (sc.pos, sc.target);
+    bp.settings.controller_calibration_parent = Some(ControllerCalibrationParent { return_hub: None, panel, row_index, scroll, scroll_target });
+    focus_controller_panel(bp, panel);
+    true
+}
+
+pub(super) fn close_controller_calibration(bp: &mut BigPicture) -> bool {
+    if !controller_calibration_active(bp) || bp.settings.input_test.is_some() {
+        return false;
+    }
+    let Some(parent) = bp.settings.controller_calibration_parent.take() else { return false };
+    let row = if let Some(hub) = parent.return_hub {
+        bp.settings.controller_hub = Some(hub);
+        controller_calibration_row_id(gap3::HUB_GUIDE)
+    } else {
+        controller_calibration_row_id(panel_entry(parent.panel))
+    };
+    bp.settings.controller_calibration_transition = Some((row, parent.row_index));
+    bp.settings.rows_paused = Some(row);
+    let sc = bp.scroller("rows");
+    sc.pos = parent.scroll;
+    sc.target = parent.scroll_target;
+    true
+}
+
+pub(super) fn open_hub_guide(bp: &mut BigPicture) -> bool {
+    if !controller_calibration_scope(bp) || bp.settings.input_test.is_some()
+        || bp.settings.controller_calibration_parent.is_some()
+        || !bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
+        return false;
+    }
+    let hub = bp.settings.controller_hub.take();
+    if open_controller_panel(bp, ControllerPanel::GUIDE) {
+        bp.settings.controller_calibration_parent.as_mut().expect("opened guide").return_hub = hub;
+        true
+    } else {
+        bp.settings.controller_hub = hub;
+        false
+    }
+}
+
+pub(super) fn apply_controller_calibration_transition(bp: &mut BigPicture) {
+    if let Some((id, index)) = bp.settings.controller_calibration_transition.take() {
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        bp.settings.last_focus = Some(id);
+        bp.settings.last_row_index = index;
+    }
+}
+
+pub(super) fn hub_title(pane: HubPane) -> &'static str {
+    match pane {
+        HubPane::Overview => t!("Controller settings"),
+        HubPane::Layout => t!("Button layout"),
+        HubPane::Quick => t!("Quick settings"),
+        HubPane::Help => t!("Layout help"),
+    }
+}
+
+pub(super) fn hub_button(key: &str, label: &str, action: Act) -> Row {
+    Row::Button { key: key.into(), icon: icons::CONTROLLER, label: label.into(),
+        danger: false, checked: false, act: action }
+}
+
+pub(super) fn hub_bookmark(bp: &mut BigPicture) -> HubBookmark {
+    let row_index = bp.settings.last_row_index;
+    let sc = bp.scroller("rows");
+    HubBookmark { row_index, scroll: sc.pos, scroll_target: sc.target }
+}
+
+pub(super) fn hub_focus(bp: &mut BigPicture, key: &str, parent: Option<HubBookmark>) {
+    let id = controller_calibration_row_id(key);
+    let (index, pos, target) = parent.map(|p| (p.row_index, p.scroll, p.scroll_target))
+        .unwrap_or((Some(0), 0.0, 0.0));
+    bp.settings.controller_calibration_transition = Some((id, index));
+    bp.settings.rows_paused = Some(id);
+    let sc = bp.scroller("rows");
+    sc.pos = pos;
+    sc.target = target;
+}
+
+pub(super) fn open_hub(bp: &mut BigPicture) {
+    if !controller_calibration_scope(bp) || bp.settings.controller_calibration_parent.is_some()
+        || bp.settings.input_test.is_some() || bp.settings.controller_hub.is_some() {
+        return;
+    }
+    let root = hub_bookmark(bp);
+    bp.settings.controller_hub = Some(ControllerHub { profile: HubProfile::default(),
+        pane: HubPane::Overview, template: Default::default(), root, overview: None });
+    hub_focus(bp, HUB_BACK, None);
+}
+
+pub(super) fn enter_hub_pane(bp: &mut BigPicture, pane: HubPane) {
+    if !matches!(bp.settings.controller_hub.as_ref().map(|h| h.pane), Some(HubPane::Overview))
+        || pane == HubPane::Overview { return; }
+    let parent = hub_bookmark(bp);
+    let hub = bp.settings.controller_hub.as_mut().expect("open overview");
+    hub.overview = Some(parent);
+    hub.pane = pane;
+    hub_focus(bp, HUB_BACK, None);
+}
+
+pub(super) fn back_hub(bp: &mut BigPicture) -> bool {
+    if !controller_calibration_scope(bp) || bp.settings.input_test.is_some() { return false; }
+    let Some(mut hub) = bp.settings.controller_hub.take() else { return false };
+    let pane = hub.pane;
+    if pane == HubPane::Overview {
+        hub_focus(bp, HUB_ENTRY, Some(hub.root));
+    } else {
+        let parent = hub.overview.take();
+        hub.pane = HubPane::Overview;
+        bp.settings.controller_hub = Some(hub);
+        let source = match pane {
+            HubPane::Layout => HUB_LAYOUT, HubPane::Help => GAP2_HUB_HELP, _ => HUB_QUICK,
+        };
+        hub_focus(bp, source, parent);
+    }
+    true
+}
+
+pub(super) fn hub_family_toggle(profile: HubProfile, cfg: &client::ControllerSettings) -> Row {
+    match profile {
+        HubProfile::SteamOs => controller_toggle("ctrl-hub-gyro", t!("Gyroscope (global)"),
+            cfg.calibration.gyro_enabled, |c| &mut c.calibration.gyro_enabled),
+        HubProfile::Xbox => controller_toggle("ctrl-hub-xbox", t!("Steam Input for Xbox controllers"),
+            cfg.families.xbox, |c| &mut c.families.xbox),
+    }
+}
+
+pub(super) fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads::templates::ControllerTemplateId,
+    cfg: &client::ControllerSettings) -> Vec<Row> {
+    use client::pads::templates::ControllerTemplateId;
+    let locale = if is_zh_cn() { "zh-CN" } else { "en" };
+    let back_label = if pane == HubPane::Overview { t!("Back to Controller")
+        } else { t!("Back to controller settings") };
+    let mut rows = vec![hub_button(HUB_BACK, back_label, act(|bp, _, _| { back_hub(bp); }))];
+    match pane {
+        HubPane::Overview => {
+            let profiles = [HubProfile::SteamOs, HubProfile::Xbox];
+            let i = usize::from(profile == HubProfile::Xbox);
+            rows.push(choice("ctrl-hub-profile", t!("Settings view"),
+                t!("Browsing a view does not switch hardware."),
+                ["SteamOS", "Xbox"][i].into(), i == 0, i == 1,
+                menu_step(["SteamOS", "Xbox"], Some(i), move |bp, _, _, change| {
+                    if let Some(h) = &mut bp.settings.controller_hub {
+                        h.profile = change.item(&profiles, h.profile);
+                    }
+                })));
+            rows.push(hub_button(HUB_LAYOUT, hub_title(HubPane::Layout),
+                act(|bp, _, _| enter_hub_pane(bp, HubPane::Layout))));
+            rows.push(hub_button(HUB_QUICK, hub_title(HubPane::Quick),
+                act(|bp, _, _| enter_hub_pane(bp, HubPane::Quick))));
+            // Keep the same help target if zoom or contrast changes mid-guide.
+            rows.push(hub_button(gap3::HUB_GUIDE, panel_title(ControllerPanel::GUIDE),
+                act(|bp, _, _| { open_hub_guide(bp); })));
+        }
+        HubPane::Layout => {
+            // Preview only: a global Settings page has no app ID, so never write a per-game template.
+            let templates = ControllerTemplateId::ALL;
+            let i = templates.iter().position(|t| *t == preview).unwrap_or(0);
+            rows.push(choice("ctrl-hub-template", t!("Preview button layout"),
+                t!("Read-only. Apply a game-specific template on the game's controller page."),
+                preview.name(locale).into(), i == 0, i + 1 == templates.len(),
+                menu_step(templates.map(|t| t.name(locale)), Some(i), move |bp, _, _, change| {
+                    if let Some(h) = &mut bp.settings.controller_hub {
+                        h.template = change.item(&templates, h.template);
+                    }
+                })));
+            let template = preview.template();
+            rows.push(Row::Info { label: t!("Layout description").into(),
+                value: template.description(locale).into() });
+            for binding in &template.bindings {
+                rows.push(Row::Info { label: binding.source.label(locale).into(),
+                    value: match &binding.click_action {
+                        Some(action) => format!("{:?} · {}", binding.mode, action),
+                        None => format!("{:?}", binding.mode),
+                    } });
+            }
+            rows.push(controller_toggle("ctrl-hub-face-layout", t!("Nintendo face-button layout (global)"),
+                cfg.calibration.nintendo_layout, |c| &mut c.calibration.nintendo_layout));
+        }
+        HubPane::Help => {
+            rows.push(Row::Info { label: t!("Current button layout").into(),
+                value: t!("Button layout previews the bindings. Open a game's controller page to apply a per-game layout.").into() });
+            rows.push(Row::Info { label: hub_title(HubPane::Quick).into(),
+                value: t!("Quick settings change the global controller configuration, not an individual game's layout.").into() });
+        }
+        HubPane::Quick => {
+            rows.push(hub_family_toggle(profile, cfg));
+            rows.push(controller_toggle("ctrl-hub-rumble", t!("Vibration (global)"),
+                cfg.calibration.rumble_enabled, |c| &mut c.calibration.rumble_enabled));
+            rows.push(deadzone("ctrl-hub-deadzone", t!("Left stick deadzone (global)"),
+                cfg.calibration.left_deadzone, |c| &mut c.left_deadzone));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                // Separate from the view selector: this explicitly edits the real launch default.
+                use client::pads::emulation::EmulatedDevice;
+                let targets = EmulatedDevice::ARMADA_IP_TARGETS;
+                let current = game_input::effective_global_target();
+                let i = targets.iter().position(|target| *target == current).unwrap_or(0);
+                rows.push(choice("ctrl-hub-launch-target", t!("Default virtual controller"),
+                    t!("Used by games without an override."),
+                    current.label_localized(is_zh_cn()).into(), i == 0, i + 1 == targets.len(),
+                    menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(i), move |_, _, _, change| {
+                        game_input::set_global_target(change.item(&targets, game_input::effective_global_target()));
+                    })));
+            }
+        }
+    }
+    rows
+}
+
+pub(super) fn controller_refresh_row() -> Row {
+    Row::Button {
+        key: "ctrl-refresh".into(),
+        icon: icons::REFRESH,
+        label: t!("Refresh controllers").into(),
+        danger: false,
+        checked: false,
+        act: act(|bp, _, _| {
+            client::refresh_controllers();
+            bp.settings.controller_cache = None;
+        }),
+    }
+}
+
+pub(super) fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::DetectionSnapshot) -> Vec<Row> {
+    let mut rows = vec![
+        Row::Button {
+            key: CONTROLLER_CALIBRATION_BACK.into(),
+            icon: icons::CARET_LEFT,
+            label: t!("Controller").into(),
+            danger: false,
+            checked: false,
+            act: Act::BackControllerCalibration,
+        },
+        controller_refresh_row(),
+    ];
+    let tests = pad_test::device_rows(bp, snapshot, pad_test::TestOrigin::CalibrationReadOnly);
+    if tests.is_empty() {
+        rows.push(Row::Info {
+            label: t!("Test Device Inputs").into(),
+            value: t!("Input unavailable").into(),
+        });
+    }
+    rows.extend(tests);
+    rows
+}

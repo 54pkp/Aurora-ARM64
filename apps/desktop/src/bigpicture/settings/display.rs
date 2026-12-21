@@ -1,0 +1,912 @@
+//! Display, resolution, and color settings.
+use super::*;
+
+pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
+    ensure_display_color_loaded(&mut bp.settings, ctx);
+    let _ = bp.settings.ensure_accessibility_loaded();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let wake_epoch = current_wake_epoch();
+        if bp.settings.last_feedback_wake_epoch != Some(wake_epoch) {
+            bp.settings.last_feedback_wake_epoch = Some(wake_epoch);
+            if let Some(request) = crate::odin_sway::feedback::Request::detect(f.app.demo) {
+                let repaint_ctx = ctx.clone();
+                let _ = f.app._rt.spawn(async move {
+                    let summary = request.read_summary().await;
+                    color_pass::set_live_output_hdr_active(
+                        summary.as_ref().is_some_and(|s| s.hdr == Some(true)),
+                    );
+                    color_pass::set_live_direct_scanout_active(
+                        summary.as_ref().is_some_and(|s| {
+                            matches!(
+                                s.view,
+                                Some(crate::odin_sway::feedback::View::Output {
+                                    confirmed,
+                                    ..
+                                }) if confirmed > 0
+                            )
+                        }),
+                    );
+                    repaint_ctx.request_repaint();
+                });
+            }
+        }
+    }
+    if let Some(rx) = &bp.settings.panel_cal_rx {
+        match rx.try_recv() {
+            Ok(cal) => {
+                bp.settings.panel_cal_cache = Some((Instant::now(), cal));
+                bp.settings.panel_cal_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                bp.settings.panel_cal_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    if bp.settings.panel_cal_rx.is_none()
+        && bp.settings.panel_cal_cache.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(30))
+    {
+        bp.settings.panel_cal_rx = Some(start_panel_cal_probe(f, ctx.clone()));
+    }
+    let zh = is_zh_cn();
+    let color_settings = bp.settings.color_engine.settings.sanitized();
+    let hdr_notice = bp.settings.color_engine.hdr_guard.localized_notice();
+    let preset_idx = color_pass::ColorPreset::ALL
+        .iter()
+        .position(|p| *p == color_settings.preset)
+        .unwrap_or(0);
+    let preset_label = if zh {
+        color_settings.preset.label_zh()
+    } else {
+        color_settings.preset.label_en()
+    };
+    let vib_idx = nearest_f32_index(&DISPLAY_VIBRANCY_STEPS, color_settings.vibrancy);
+    let temp_k = color_settings.temperature_k;
+    let temp_idx = color_pass::DISPLAY_TEMP_STEPS_K
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &t)| t.abs_diff(temp_k))
+        .map(|(i, _)| i)
+        .unwrap_or(7);
+    let night_cfg = bp.settings.night_mode;
+    let night_temp_idx = NIGHT_MODE_TEMP_STEPS_K
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &t)| t.abs_diff(night_cfg.color_temp_kelvin))
+        .map(|(i, _)| i)
+        .unwrap_or(2);
+    let preview_night_strength = if night_cfg.enabled {
+        let k = f32::from(night_cfg.clamped_kelvin());
+        let span = (color_pass::TEMPERATURE_DEFAULT_K - color_pass::TEMPERATURE_MIN_K) as f32;
+        ((color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let preview_params = bp
+        .settings
+        .color_engine
+        .to_pass_params(night_cfg.enabled, preview_night_strength)
+        .with_colorblind(
+            bp.settings.accessibility_cfg.colorblind_mode,
+            bp.settings.accessibility_cfg.colorblind_strength,
+        );
+    let hdr_guard_notice = if let Some((notice_zh, notice_en)) = hdr_notice {
+        if zh { notice_zh } else { notice_en }.to_string()
+    } else {
+        t!("SDR active · Hardware HDR / Auto-HDR LUTs are automatically protected when enabled.")
+        .to_string()
+    };
+    if let Some(rx) = &bp.settings.dock_rx {
+        match rx.try_recv() {
+            Ok((revision, persisted, probes)) => {
+                if revision == bp.settings.dock_revision {
+                    bp.settings.dock_machine = Some(persisted);
+                }
+                bp.settings.dock_probe_at = Some(Instant::now());
+                bp.settings.dock_rx = None;
+                let dock = bp
+                    .settings
+                    .dock_machine
+                    .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
+                if let Some(new_plan) = dock.reconcile_hotplug(&probes) {
+                    let _ = dock.save_to_disk();
+                    #[cfg(target_os = "linux")]
+                    {
+                        f.app._rt.spawn_blocking(move || {
+                            dock_profile::apply_dock_plan_linux(&new_plan);
+                        });
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = new_plan;
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                bp.settings.dock_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    if bp.settings.dock_rx.is_none()
+        && bp
+            .settings
+            .dock_probe_at
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
+    {
+        bp.settings.dock_rx = Some(start_dock_probe(f, ctx.clone(), bp.settings.dock_revision));
+    }
+    let dock = bp
+        .settings
+        .dock_machine
+        .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
+    let plan = dock.active_plan().clone();
+    let dock_scale_idx = dock_profile::ScalingMode::ALL
+        .iter()
+        .position(|m| *m == plan.scaling)
+        .unwrap_or(0);
+    let dock_summary = match &plan.mode_state {
+        dock_profile::DockMode::Handheld => format!(
+            "{} · {} ({}×{}@{}Hz) · {} · {}",
+            t!("Handheld"),
+            plan.connector_id,
+            plan.display_mode.width,
+            plan.display_mode.height,
+            plan.display_mode.refresh_hz,
+            dock_scaling_label(plan.scaling),
+            if plan.auto_hdr_preserved { "Auto-HDR" } else { "SDR" },
+        ),
+        dock_profile::DockMode::Docked { connector_id, .. } => format!(
+            "{} · {} ({}×{}@{}Hz) · {} · {}",
+            t!("Docked External"),
+            connector_id,
+            plan.display_mode.width,
+            plan.display_mode.height,
+            plan.display_mode.refresh_hz,
+            dock_scaling_label(plan.scaling),
+            plan.audio_sink,
+        ),
+    };
+    #[cfg(target_os = "linux")]
+    panel_refresh::reconcile_active_game_refresh_background(f.app.state.playing);
+    let refresh_rate = panel_refresh::PanelRefreshStore::global()
+        .lock()
+        .map(|s| s.baseline())
+        .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE);
+    bp.settings.panel_refresh_rate = Some(refresh_rate);
+    let is_120hz = refresh_rate == panel_refresh::OdinRefreshRate::Hz120;
+    let cal_status_text = match bp.settings.panel_cal_cache.as_ref().and_then(|(_, c)| c.as_ref()) {
+        Some(st) if st.supported => {
+            let prefix = if st.has_saved_overrides() {
+                t!("Calibrated")
+            } else {
+                t!("Factory default")
+            };
+            match st.format_timing_summary() {
+                Some(timing) => format!("{prefix} · {timing}"),
+                None => prefix.to_string(),
+            }
+        }
+        _ => t!("Read-only · Standard panel timing").to_string(),
+    };
+    let mut out = vec![
+        Row::ColorPreview {
+            params: preview_params,
+            hdr_bypass: hdr_notice.is_some(),
+        },
+        choice(
+            "disp-refresh-rate",
+            t!("Refresh rate"),
+            &cal_status_text,
+            refresh_rate.label().to_string(),
+            !is_120hz,
+            is_120hz,
+            menu_step([panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120].map(|rate| rate.label()),
+                Some(is_120hz as usize), |bp, f, _, change| {
+                let cur = panel_refresh::PanelRefreshStore::global()
+                    .lock()
+                    .map(|s| s.baseline())
+                    .unwrap_or_else(|_| {
+                        bp.settings
+                            .panel_refresh_rate
+                            .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE)
+                    });
+                let rates = [
+                    panel_refresh::OdinRefreshRate::Hz60,
+                    panel_refresh::OdinRefreshRate::Hz120,
+                ];
+                let idx = rates.iter().position(|r| *r == cur).unwrap_or(1);
+                let next = rates[change.index(rates.len(), idx)];
+                bp.settings.panel_refresh_rate = Some(next);
+                if let Ok(mut store) = panel_refresh::PanelRefreshStore::global().lock() {
+                    let _ = store.set_baseline(next);
+                }
+                spawn_panel_refresh(f, next);
+            }),
+        ),
+        choice(
+            "disp-color-preset",
+            t!("Color Gamut Preset"),
+            t!("Switch between Native panel gamut, calibrated sRGB, Boosted, or Custom."),
+            preset_label.to_string(),
+            preset_idx == 0,
+            preset_idx + 1 >= color_pass::ColorPreset::ALL.len(),
+            menu_step(color_pass::ColorPreset::ALL.map(|preset| if zh { preset.label_zh() } else { preset.label_en() }), Some(preset_idx), |bp, _, ctx, change| {
+                let cur = bp.settings.color_engine.settings.preset;
+                let idx = color_pass::ColorPreset::ALL
+                    .iter()
+                    .position(|p| *p == cur)
+                    .unwrap_or(0);
+                let next = color_pass::ColorPreset::ALL
+                    [change.index(color_pass::ColorPreset::ALL.len(), idx)];
+                bp.settings.color_engine.settings.apply_preset(next);
+                persist_display_color(&bp.settings);
+                let eng = bp.settings.color_engine;
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
+            }),
+        ),
+        choice(
+            "disp-vibrancy",
+            t!("Color vibrancy"),
+            t!("Adjust Rec.709 luma-preserving saturation (0.50× to 2.00×)."),
+            format!("{:.2}×", color_settings.vibrancy),
+            vib_idx == 0,
+            vib_idx + 1 >= DISPLAY_VIBRANCY_STEPS.len(),
+            step_act(|bp, _, ctx, delta| {
+                let next = step_f32(&DISPLAY_VIBRANCY_STEPS, bp.settings.color_engine.settings.vibrancy, delta);
+                bp.settings.color_engine.settings.set_vibrancy(next);
+                persist_display_color(&bp.settings);
+                let eng = bp.settings.color_engine;
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
+            }),
+        ),
+        choice(
+            "disp-color-temp",
+            t!("Color temperature"),
+            t!("Adjust white-point warmth from 2700K (warm) to 9300K (cool)."),
+            format!("{temp_k}K"),
+            temp_idx == 0,
+            temp_idx + 1 >= color_pass::DISPLAY_TEMP_STEPS_K.len(),
+            step_act(|bp, _, ctx, delta| {
+                let cur = bp.settings.color_engine.settings.temperature_k;
+                let idx = color_pass::DISPLAY_TEMP_STEPS_K
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &t)| t.abs_diff(cur))
+                    .map(|(i, _)| i)
+                    .unwrap_or(7);
+                let next = color_pass::DISPLAY_TEMP_STEPS_K
+                    [step_index(color_pass::DISPLAY_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
+                bp.settings.color_engine.settings.set_temperature_k(next);
+                persist_display_color(&bp.settings);
+                let eng = bp.settings.color_engine;
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
+            }),
+        ),
+        toggle(
+            "disp-night-mode",
+            t!("Night mode"),
+            &format!(
+                "{} ({}, {}K)",
+                t!("Reduce blue light with a warm tint"),
+                night_cfg.schedule.format_window(),
+                night_cfg.color_temp_kelvin,
+            ),
+            night_cfg.enabled,
+            act(|bp, _, ctx| {
+                bp.settings.night_mode.enabled = !bp.settings.night_mode.enabled;
+                persist_display_color(&bp.settings);
+                let cfg = bp.settings.night_mode;
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+            }),
+        ),
+        toggle(
+            "disp-night-use-schedule",
+            t!("Use schedule"),
+            &format!("{}: {}", t!("Night Mode Schedule"), night_cfg.schedule.format_window()),
+            night_cfg.use_schedule,
+            act(|bp, _, ctx| {
+                bp.settings.night_mode.use_schedule = !bp.settings.night_mode.use_schedule;
+                persist_display_color(&bp.settings);
+                let cfg = bp.settings.night_mode;
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+            }),
+        ),
+    ];
+    if night_cfg.use_schedule {
+        let start_h = (night_cfg.schedule.start_minute() / 60) as u8;
+        let end_h = (night_cfg.schedule.end_minute() / 60) as u8;
+        out.push(choice(
+            "disp-night-from",
+            t!("From"),
+            t!("Night Mode Schedule"),
+            hour(start_h),
+            start_h == 0,
+            start_h == 23,
+            menu_step((0u8..24).map(hour), Some(start_h as usize), |bp, _, ctx, change| {
+                let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as usize;
+                let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as u8;
+                let next_start = change.index(24, cur_start) as u8;
+                bp.settings.night_mode.schedule =
+                    display_ergonomics::NightModeSchedule::from_hm(next_start, 0, cur_end, 0);
+                persist_display_color(&bp.settings);
+                let cfg = bp.settings.night_mode;
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+            }),
+        ));
+        out.push(choice(
+            "disp-night-to",
+            t!("To"),
+            t!("Night Mode Schedule"),
+            hour(end_h),
+            end_h == 0,
+            end_h == 23,
+            menu_step((0u8..24).map(hour), Some(end_h as usize), |bp, _, ctx, change| {
+                let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as u8;
+                let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as usize;
+                let next_end = change.index(24, cur_end) as u8;
+                bp.settings.night_mode.schedule =
+                    display_ergonomics::NightModeSchedule::from_hm(cur_start, 0, next_end, 0);
+                persist_display_color(&bp.settings);
+                let cfg = bp.settings.night_mode;
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+            }),
+        ));
+    }
+    if night_cfg.enabled {
+        out.push(choice(
+            "disp-night-temp",
+            t!("Night Mode Warmth"),
+            t!("Target Night Mode color temperature (2700K–6500K)."),
+            format!("{}K", night_cfg.color_temp_kelvin),
+            night_temp_idx == 0,
+            night_temp_idx + 1 >= NIGHT_MODE_TEMP_STEPS_K.len(),
+            step_act(|bp, _, ctx, delta| {
+                let cur = bp.settings.night_mode.color_temp_kelvin;
+                let idx = NIGHT_MODE_TEMP_STEPS_K
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &t)| t.abs_diff(cur))
+                    .map(|(i, _)| i)
+                    .unwrap_or(2);
+                let next = NIGHT_MODE_TEMP_STEPS_K
+                    [step_index(NIGHT_MODE_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
+                bp.settings.night_mode.color_temp_kelvin =
+                    display_ergonomics::clamp_color_temp_kelvin(next);
+                persist_display_color(&bp.settings);
+                let cfg = bp.settings.night_mode;
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+            }),
+        ));
+    }
+    if !steam_skin {
+        out.extend(accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, false));
+    }
+    out.extend([
+        Row::Info {
+            label: t!("HDR Color Guard").into(),
+            value: hdr_guard_notice,
+        },
+        Row::Info {
+            label: t!("Dock & External Display Profile").into(),
+            value: dock_summary,
+        },
+        choice(
+            "disp-dock-scaling",
+            t!("Display Scaling Mode"),
+            t!("Saved per display profile in dock-profiles.json (DSI-1 DPMS is never toggled)."),
+            dock_scaling_label(plan.scaling).to_string(),
+            dock_scale_idx == 0,
+            dock_scale_idx + 1 >= dock_profile::ScalingMode::ALL.len(),
+            menu_step(dock_profile::ScalingMode::ALL.iter().copied().map(dock_scaling_label), Some(dock_scale_idx), |bp, _, _, change| {
+                let dock = bp
+                    .settings
+                    .dock_machine
+                    .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
+                let cur = dock.active_plan().scaling;
+                let idx = dock_profile::ScalingMode::ALL
+                    .iter()
+                    .position(|m| *m == cur)
+                    .unwrap_or(0);
+                let next = dock_profile::ScalingMode::ALL
+                    [change.index(dock_profile::ScalingMode::ALL.len(), idx)];
+                dock.set_active_scaling(next);
+                if dock.save_to_disk().is_ok() {
+                    bp.settings.dock_revision = bp.settings.dock_revision.wrapping_add(1);
+                }
+            }),
+        ),
+        Row::Button {
+            key: "disp-color-reset".into(),
+            icon: icons::RESTORE,
+            label: t!("Reset Display Colors to Default").into(),
+            danger: false,
+            checked: false,
+            act: act(|bp, f, ctx| {
+                bp.settings.color_engine.reset_to_default();
+                persist_display_color(&bp.settings);
+                let eng = bp.settings.color_engine;
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
+                f.actions.push(Action::Toast(
+                    t!("Display colors reset to Native (6500K).")
+                        .into(),
+                ));
+            }),
+        },
+    ]);
+    if !bp.in_game() {
+        out.splice(0..0, display_resolution_rows(f.app.prefs.display_resolution));
+    }
+    if steam_skin {
+        let overview = steam_display_rows(out, settings_brightness_row(bp, f.app.demo));
+        if bp.in_game() {
+            // In-game settings keep their pre-existing controls and order.
+            overview
+        } else {
+            steam_display_with_color_disclosure(overview, bp.settings.display_color_expanded)
+        }
+    } else {
+        out
+    }
+}
+
+/// Same reported backlight and platform receiver as QAM; no implicit writes.
+pub(super) fn settings_brightness_row(bp: &BigPicture, demo: bool) -> Row {
+    let snapshot = &bp.sys_status;
+    let Some(shown) = snapshot.brightness_percent else {
+        return Row::Info {
+            label: t!("Brightness").into(),
+            value: t!("Backlight unavailable").into(),
+        };
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let target = snapshot.controls.light.clone();
+    let enabled = !demo && snapshot.can_set_brightness;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let enabled = enabled && target.is_some() && !snapshot.controls.pending_light
+        && !snapshot.controls.unavailable;
+    let shown = shown.clamp(SETTINGS_LIGHT_MIN, SETTINGS_LIGHT_MAX);
+    let percent = f32::from(shown - SETTINGS_LIGHT_MIN)
+        / f32::from(SETTINGS_LIGHT_MAX - SETTINGS_LIGHT_MIN);
+    let step = StepAct {
+        menu: None,
+        run: Box::new(move |bp, f, ctx, change| {
+            if !enabled || f.app.demo || !bp.sys_status.can_set_brightness || !crate::bigpicture::handoff::focused(ctx) {
+                return;
+            }
+            let latest = bp.sys_status.brightness_percent;
+            let Some((desired, absolute)) = settings_light_request(latest, change) else { return; };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let controls = &bp.sys_status.controls;
+                if controls.pending_light || controls.unavailable || controls.light != target {
+                    return;
+                }
+                if let Some(key) = target.as_ref()
+                    && let Some(value) = key.level_target(latest, desired, absolute)
+                    && Some(value) != latest
+                {
+                    bp.system.set_light(key, value, ctx);
+                    ctx.request_repaint();
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                let _ = absolute;
+                bp.system.set_brightness(desired, Some(ctx.clone()));
+                ctx.request_repaint();
+            }
+        }),
+    };
+    let note = if enabled { "" } else { t!("Not adjustable now") };
+    use_wide_slider(
+        choice("disp-brightness", t!("Brightness"), note, format!("{shown}%"),
+            shown == SETTINGS_LIGHT_MIN, shown == SETTINGS_LIGHT_MAX, step),
+        WideSlider { kind: WideSliderKind::Brightness, steps: SETTINGS_LIGHT_POINTS, enabled }, percent,
+    )
+}
+
+pub(super) const RESOLUTION_PRESETS: [crate::app::ResolutionPreset; 6] = {
+    use crate::app::ResolutionPreset::*;
+    [Default, Hd, Wxga, FullHd, Qhd, Uhd]
+};
+
+pub(super) fn resolution_label(preset: crate::app::ResolutionPreset, game: bool) -> &'static str {
+    use crate::app::ResolutionPreset::*;
+    match preset {
+        Default if game => t!("Default"),
+        Default => t!("Native"),
+        Hd => "1280 × 720",
+        Wxga => "1280 × 800",
+        FullHd => "1920 × 1080",
+        Qhd => "2560 × 1440",
+        Uhd => "3840 × 2160",
+    }
+}
+
+/// The launcher reads this record only in the absence of a per-game override.
+/// Serialize the same curated desktop preset that the settings UI displays;
+/// a JSON null explicitly restores game defaults, never an arbitrary command.
+fn save_game_resolution_cap(path: &std::path::Path, preset: crate::app::ResolutionPreset) -> std::io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct GameDisplayCap { resolution_override: Option<crate::app::ResolutionPreset>, apply_resolution_to_internal: bool }
+    let cap = GameDisplayCap { resolution_override: (preset != crate::app::ResolutionPreset::Default).then_some(preset),
+        apply_resolution_to_internal: false };
+    let json = serde_json::to_string_pretty(&cap)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    display_ergonomics::save_json_atomic_private(path, &json)
+}
+
+pub(super) fn resolution_choice(prefs: crate::app::DisplayResolutionPrefs, game: bool) -> Row {
+    let current = if game { prefs.game_max } else { prefs.manual };
+    let idx = RESOLUTION_PRESETS.iter().position(|p| *p == current).unwrap_or(0);
+    let (key, title) = if game {
+        ("disp-max-game-resolution", t!("Maximum Game Resolution"))
+    } else {
+        ("disp-resolution", t!("Resolution"))
+    };
+    let note = if game { t!("Default maximum resolution for games on external displays; per-game settings take priority.") }
+        else { t!("Saved display preference; this does not change the active display mode.") };
+    choice(key, title, note, resolution_label(current, game).to_owned(),
+        idx == 0, idx + 1 == RESOLUTION_PRESETS.len(),
+        menu_step(RESOLUTION_PRESETS.map(|p| resolution_label(p, game)), Some(idx),
+            move |_, f, _, change| {
+                let prefs = &mut f.app.prefs.display_resolution;
+                if game {
+                    let next = change.item(&RESOLUTION_PRESETS, prefs.game_max);
+                    let path = client::store::config_dir().join("display_max_resolution.json");
+                    match save_game_resolution_cap(&path, next) {
+                        Ok(()) => prefs.game_max = next,
+                        Err(_) => f.actions.push(Action::Toast(t!("Could not save the game resolution limit.").into())),
+                    }
+                } else if !prefs.automatic {
+                    prefs.manual = change.item(&RESOLUTION_PRESETS, prefs.manual);
+                }
+            }))
+}
+
+pub(super) fn display_resolution_rows(prefs: crate::app::DisplayResolutionPrefs) -> [Row; 3] {
+    [
+        toggle("disp-auto-resolution", t!("Automatically Set Resolution"),
+            t!("Turn off to select a saved display resolution."),
+            prefs.automatic, act(|_, f, _| {
+                let pref = &mut f.app.prefs.display_resolution.automatic;
+                *pref = !*pref;
+            })),
+        if prefs.automatic {
+            Row::Info { label: t!("Resolution").into(), value: t!("Automatic").into() }
+        } else {
+            resolution_choice(prefs, false)
+        },
+        resolution_choice(prefs, true),
+    ]
+}
+
+pub(super) fn steam_display_rows(mut rows: Vec<Row>, brightness: Row) -> Vec<Row> {
+    // The swatches are a color tool, not the first/top-level display setting.
+    // Keep them reachable after refresh/color controls, before Night Mode.
+    if let Some(preview) = rows.iter().position(|r| matches!(r, Row::ColorPreview { .. })) {
+        let preview = rows.remove(preview);
+        let position = rows.iter().position(|r| {
+            matches!(r, Row::Toggle { key, .. } if key == "disp-night-mode")
+        }).unwrap_or(rows.len());
+        rows.insert(position, preview);
+    }
+    rows.insert(0, brightness);
+    rows
+}
+
+pub(super) const DISPLAY_COLOR_DISCLOSURE: &str = "disp-open-color-controls";
+
+pub(super) fn display_color_group_member(row: &Row) -> bool {
+    match row {
+        Row::ColorPreview { .. } => true,
+        Row::Choice { key, .. } => matches!(key.as_str(),
+            "disp-color-preset" | "disp-vibrancy" | "disp-color-temp"),
+        Row::Button { key, .. } => key == "disp-color-reset",
+        _ => false,
+    }
+}
+
+pub(super) fn toggle_display_color_disclosure(bp: &mut BigPicture, _: &mut Frame, _: &egui::Context) {
+    if bp.is_steam_skin() && bp.page() == Page::Settings
+        && bp.settings.section == DISPLAY && !bp.in_game()
+        && !settings_dropdown_open(bp)
+    {
+        bp.settings.display_color_expanded = !bp.settings.display_color_expanded;
+        // A direction queued for a disappearing color choice must not
+        // replay when that choice reappears.
+        bp.settings.pending_step = None;
+    }
+}
+
+pub(super) fn steam_display_with_color_disclosure(rows: Vec<Row>, expanded: bool) -> Vec<Row> {
+    if !rows.iter().any(display_color_group_member) {
+        return rows;
+    }
+    let (colors, mut overview): (Vec<_>, Vec<_>) = rows.into_iter().partition(display_color_group_member);
+    let location = overview.iter().position(|r| {
+        matches!(r, Row::Choice { key, .. } if key == "disp-refresh-rate")
+    }).map_or(overview.len().min(1), |i| i + 1);
+    let label = if expanded { t!("Hide Display Color Controls") }
+        else { t!("Adjust Display Colors") };
+    let entry = Row::Button {
+        key: DISPLAY_COLOR_DISCLOSURE.into(),
+        icon: icons::PAINT,
+        label: label.into(),
+        danger: false,
+        checked: false,
+        act: act(toggle_display_color_disclosure),
+    };
+    overview.splice(location..location, std::iter::once(entry).chain(colors.into_iter().filter(|_| expanded)));
+    overview
+}
+
+#[cfg(test)]
+mod resolution_contract_tests {
+    use super::*;
+    #[test]
+    fn launch_contract_keeps_default_absent_and_never_overrides_internal_panel() {
+        let dir = std::env::temp_dir().join(format!("aurora-slot07-cap-{}", std::process::id()));
+        let path = dir.join("display_max_resolution.json");
+        for (p, value) in RESOLUTION_PRESETS.into_iter().zip([None, Some("1280x720"), Some("1280x800"),
+            Some("1920x1080"), Some("2560x1440"), Some("3840x2160")]) {
+            save_game_resolution_cap(&path, p).unwrap();
+            let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(doc, serde_json::json!({"resolution_override": value, "apply_resolution_to_internal": false}));
+        }
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+pub(super) fn load_display_color_from_path(path: &std::path::Path) -> DisplayColorPersist {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return DisplayColorPersist::default();
+    };
+    if !meta.file_type().is_file() || meta.len() > 64 * 1024 {
+        return DisplayColorPersist::default();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<DisplayColorPersist>(&raw).ok())
+        .map(|mut p| {
+            p.color_settings = p.color_settings.sanitized();
+            p.night_mode.color_temp_kelvin =
+                display_ergonomics::clamp_color_temp_kelvin(p.night_mode.color_temp_kelvin);
+            p
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn save_display_color_to_path(
+    path: &std::path::Path,
+    data: &DisplayColorPersist,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let clean = DisplayColorPersist {
+        color_settings: data.color_settings.sanitized(),
+        night_mode: display_ergonomics::NightModeConfig {
+            color_temp_kelvin: display_ergonomics::clamp_color_temp_kelvin(
+                data.night_mode.color_temp_kelvin,
+            ),
+            ..data.night_mode
+        },
+    };
+    let json = serde_json::to_string_pretty(&clean)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
+pub(super) fn load_accessibility_from_disk() -> accessibility::AccessibilityConfig {
+    let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| accessibility::AccessibilityConfig::from_json(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn save_accessibility_to_disk(cfg: &accessibility::AccessibilityConfig) {
+    let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
+    if let Ok(json) = cfg.to_json_pretty() {
+        let _ = save_json_atomic(&path, &json);
+    }
+}
+
+pub(super) fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &egui::Context) {
+    if settings.color_loaded {
+        return;
+    }
+    settings.color_loaded = true;
+    let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
+    let loaded = load_display_color_from_path(&path);
+    settings.color_engine.settings = loaded.color_settings;
+    settings.night_mode = loaded.night_mode;
+    let eng = settings.color_engine;
+    let nm = settings.night_mode;
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::unique("aurora_display_color_engine"), eng);
+        d.insert_temp(Id::unique("aurora_night_mode_config"), nm);
+    });
+}
+
+pub(super) fn persist_display_color(settings: &SettingsState) {
+    persist_display_color_parts(settings.color_engine.settings, settings.night_mode);
+}
+
+pub(super) fn dock_scaling_label(scaling: dock_profile::ScalingMode) -> &'static str {
+    match scaling {
+        dock_profile::ScalingMode::Auto => t!("Auto"),
+        dock_profile::ScalingMode::Integer => t!("Integer"),
+        dock_profile::ScalingMode::Fit => t!("Fit"),
+        dock_profile::ScalingMode::Fill => t!("Fill"),
+        dock_profile::ScalingMode::Stretch => t!("Stretch"),
+        dock_profile::ScalingMode::Native => t!("Native"),
+    }
+}
+
+pub(super) fn start_panel_cal_probe(
+    f: &Frame,
+    ctx: egui::Context,
+) -> std::sync::mpsc::Receiver<Option<panel_refresh::PanelCalibrationStatus>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app._rt.spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let status = panel_refresh::query_panel_calibration_status().ok();
+        #[cfg(not(target_os = "linux"))]
+        let status = None;
+        let _ = tx.send(status);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRate) {
+    #[cfg(target_os = "linux")]
+    {
+        f.app._rt.spawn_blocking(move || {
+            let _ = panel_refresh::apply_odin3_refresh_rate(rate);
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (f, rate);
+    }
+}
+
+/// Spawn a non-blocking read-only external DP/HDMI hotplug probe (`#[cfg(target_os = "linux")]`).
+pub(super) fn start_dock_probe(
+    f: &Frame,
+    ctx: egui::Context,
+    revision: u64,
+) -> std::sync::mpsc::Receiver<(u64, dock_profile::DockStateMachine, Vec<dock_profile::ExternalDisplayProbe>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app._rt.spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let probes = dock_profile::probe_external_displays_linux();
+        #[cfg(not(target_os = "linux"))]
+        let probes = Vec::new();
+        let _ = tx.send((revision, dock_profile::DockStateMachine::load_from_disk(), probes));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool) -> Vec<Row> {
+    let _ = bp.settings.ensure_accessibility_loaded();
+    let acc_labels = accessibility::AccessibilityLabels::for_lang(i18n::language());
+    let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
+    let cb_idx = accessibility::ColorblindFilterMode::ALL
+        .iter()
+        .position(|m| *m == cb_mode)
+        .unwrap_or(0);
+    let txt_pct = accessibility::clamp_ui_text_scale_pct(bp.settings.accessibility_cfg.ui_text_scale_pct);
+    let txt_idx = TEXT_SCALE_STEPS
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &v)| v.abs_diff(txt_pct))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let scale_choice = choice(
+            "disp-acc-text-scale",
+            if steam_ui { t!("UI Scale") } else { acc_labels.ui_text_scale },
+            if steam_ui { "" } else { t!("Accessibility") },
+            format!("{txt_pct}%"),
+            txt_idx == 0,
+            txt_idx + 1 >= TEXT_SCALE_STEPS.len(),
+            menu_step(TEXT_SCALE_STEPS.map(|pct| format!("{pct}%")), TEXT_SCALE_STEPS.iter().position(|pct| *pct == txt_pct), |bp, f, ctx, change| {
+                let cur = bp.settings.accessibility_cfg.ui_text_scale_pct;
+                let idx = TEXT_SCALE_STEPS
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &v)| v.abs_diff(cur))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let next = TEXT_SCALE_STEPS[change.index(TEXT_SCALE_STEPS.len(), idx)];
+                bp.settings.accessibility_cfg.set_ui_text_scale_pct(next);
+                f.app.prefs.bigpicture_scale =
+                    clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
+                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
+                    ctx,
+                    &f.app.prefs,
+                    &bp.settings.accessibility_cfg,
+                );
+            }),
+        );
+    let scale_choice = if steam_ui {
+        use_wide_slider(
+            scale_choice,
+            WideSlider { kind: WideSliderKind::TextScale, steps: TEXT_SCALE_STEPS.len(), enabled: true },
+            txt_idx as f32 / (TEXT_SCALE_STEPS.len() - 1) as f32,
+        )
+    } else {
+        scale_choice
+    };
+    vec![
+        scale_choice,
+        toggle(
+            "disp-acc-high-contrast",
+            acc_labels.high_contrast,
+            if steam_ui { t!("Makes text and controls easier to distinguish.") }
+            else { t!("Accessibility") },
+            bp.settings.accessibility_cfg.high_contrast,
+            act(|bp, f, ctx| {
+                bp.settings.accessibility_cfg.high_contrast =
+                    !bp.settings.accessibility_cfg.high_contrast;
+                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
+                    ctx,
+                    &f.app.prefs,
+                    &bp.settings.accessibility_cfg,
+                );
+            }),
+        ),
+        toggle(
+            "disp-acc-reduced-motion",
+            acc_labels.reduced_motion,
+            if steam_ui { t!("Reduces interface animations and transitions.") }
+            else { t!("Accessibility") },
+            reduced_motion,
+            act(|bp, f, ctx| {
+                f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus;
+                bp.settings.accessibility_cfg.reduced_motion =
+                    f.app.prefs.bigpicture_instant_menus;
+                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
+                    ctx,
+                    &f.app.prefs,
+                    &bp.settings.accessibility_cfg,
+                );
+            }),
+        ),
+        choice(
+            "disp-acc-colorblind",
+            acc_labels.colorblind_filter,
+            if steam_ui { t!("Changes how the display separates colors.") }
+            else { t!("Accessibility") },
+            cb_mode.label(i18n::language()).to_string(),
+            cb_idx == 0,
+            cb_idx + 1 >= accessibility::ColorblindFilterMode::ALL.len(),
+            menu_step(accessibility::ColorblindFilterMode::ALL.map(|mode| mode.label(i18n::language())), Some(cb_idx), |bp, f, ctx, change| {
+                let cur = bp.settings.accessibility_cfg.colorblind_mode;
+                let idx = accessibility::ColorblindFilterMode::ALL
+                    .iter()
+                    .position(|m| *m == cur)
+                    .unwrap_or(0);
+                let next = accessibility::ColorblindFilterMode::ALL
+                    [change.index(accessibility::ColorblindFilterMode::ALL.len(), idx)];
+                bp.settings.accessibility_cfg.colorblind_mode = next;
+                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
+                    ctx,
+                    &f.app.prefs,
+                    &bp.settings.accessibility_cfg,
+                );
+            }),
+        ),
+    ]
+}

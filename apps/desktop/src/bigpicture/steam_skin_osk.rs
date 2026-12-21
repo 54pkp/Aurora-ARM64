@@ -189,7 +189,8 @@ pub fn compute_extended_keys_popup_layout(
     scale: f32,
     has_hint: bool,
 ) -> (Rect, Vec<Rect>) {
-    if count == 0 || !rect_is_finite(screen) || !rect_is_finite(anchor) {
+    if count == 0 || !rect_is_finite(screen) || !rect_is_finite(anchor)
+        || !screen.is_positive() || !screen.intersects(anchor) {
         return (Rect::NOTHING, Vec::new());
     }
     let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
@@ -200,10 +201,13 @@ pub fn compute_extended_keys_popup_layout(
     let hint_h = if has_hint { (16.0 * safe_scale).clamp(13.0, 20.0) } else { 0.0 };
 
     let total_pills_w = count as f32 * pill_w + count.saturating_sub(1) as f32 * gap;
-    let max_popup_w = (screen.width() - 16.0).max(pill_w + pad * 2.0);
+    let max_popup_w = (screen.width() - 16.0).max(0.0);
     let popup_w = (total_pills_w + pad * 2.0).min(max_popup_w);
-    let effective_pill_w = ((popup_w - pad * 2.0 - count.saturating_sub(1) as f32 * gap) / count as f32).max(20.0);
+    let effective_pill_w = (popup_w - pad * 2.0 - count.saturating_sub(1) as f32 * gap) / count as f32;
+    // On a very narrow host don't expose invisible hit targets beyond the panel.
+    if effective_pill_w < 20.0 { return (Rect::NOTHING, Vec::new()); }
     let popup_h = pad * 2.0 + pill_h + hint_h;
+    if popup_h + 8.0 > screen.height() { return (Rect::NOTHING, Vec::new()); }
 
     let min_x = screen.left() + 8.0;
     let max_x = (screen.right() - 8.0 - popup_w).max(min_x);

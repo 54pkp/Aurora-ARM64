@@ -5207,7 +5207,7 @@ fn controller_overview_from_snapshot(
     draw_controller_overview(ui, focus, view, y, scale, &ControllerOverviewModel {
         app_id: id, game_title: name,
         steam_input_preference: ControllerInputPreference::from_override(override_mode),
-        virtual_target_label, observed, layout_name: t!("Unavailable"),
+        virtual_target_label, virtual_face_label: None, virtual_target_hint: None, observed, layout_name: t!("Unavailable"),
         can_edit: false, can_view: false, can_open_input: false, rumble_enabled: false, quick: None,
     })
 }
@@ -5235,12 +5235,17 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         (
             can_edit,
             can_view,
-            can_edit.then(|| super::settings::game_input::virtual_target_row_value(id)),
+            can_edit.then(|| {
+                use super::settings::game_input;
+                let target = game_input::virtual_target(id);
+                let face = game_input::face_layout_label(game_input::virtual_face_layout(id));
+                (game_input::virtual_target_row_value(id), face, game_input::target_capability_hint(target))
+            }),
             can_edit.then(|| controller_layout::overview_summary(id)),
         )
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let (can_edit, can_view, target, quick) = (false, false, None::<String>, None);
+    let (can_edit, can_view, target, quick) = (false, false, None::<(String, &str, &str)>, None);
     bp.preferred = bp.preferred.or(Some(controller::overview_entry_focus(id, can_edit, can_view)));
     let can_open_input = !f.app.demo && id != 0;
 
@@ -5273,12 +5278,31 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         app_id: id,
         game_title: f.app.state.app_name(id).unwrap_or(t!("Controller")),
         steam_input_preference: ControllerInputPreference::from_override(client::app_controller(id)),
-        virtual_target_label: target.as_deref(), observed, layout_name, can_edit, can_view, can_open_input,
+        virtual_target_label: target.as_ref().map(|t| t.0.as_str()),
+        virtual_face_label: target.as_ref().map(|t| t.1),
+        virtual_target_hint: target.as_ref().map(|t| t.2),
+        observed, layout_name, can_edit, can_view, can_open_input,
         rumble_enabled: client::controller_settings().calibration.rumble_enabled, quick,
     };
     let (height, action) = controller::draw_controller_overview(ui, &mut bp.focus, f.view, top, f.s, &model);
     match action {
         Some(Intent::OpenControllerSettings) => controller_settings_navigation(bp, f.now),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Some(Intent::CycleVirtualTarget | Intent::CycleFaceLayout) if can_edit && !bp.focus.moved
+            && controller_layout::overview_interactive(bp, ui, f, id) => {
+            use super::settings::game_input;
+            let saved = if action == Some(Intent::CycleVirtualTarget) {
+                let before = game_input::per_game_virtual_target_override(id);
+                game_input::cycle_virtual_target_with_global(id, 1) != before
+            } else {
+                let before = game_input::virtual_face_layout(id);
+                controller_layout::toggle_face_layout(id) != before
+            };
+            if !saved {
+                f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
+            }
+            ui.ctx().request_repaint();
+        }
         Some(Intent::OpenSteamInput) if can_open_input => {
             bp.manage.property_tab = super::steam_ui::game_menus::GamePropertiesTab::Controller;
             bp.open(Page::GameManage(id), f.now);

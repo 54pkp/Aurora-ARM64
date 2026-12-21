@@ -1,4 +1,4 @@
-//! Odin reference shelf for the two account-backed tabs. No fixture art is included.
+//! Responsive shelves for the account-backed Installed and Soundtracks tabs.
 use egui::{Id, Rect, Ui};
 use std::{
     path::Path,
@@ -9,7 +9,62 @@ use tokio::{runtime::Handle, sync::Semaphore};
 
 #[path = "gap15_rules.rs"]
 mod rules;
-pub(super) use rules::{Gallery, Section, Shelves, dated_bucket};
+pub(super) use rules::{Gallery, Section, dated_bucket};
+
+/// Keep the old six-column packer for six-up views; smaller or larger layouts
+/// use the same stable source indices and section breaks with their actual columns.
+pub(super) enum ShelfRows {
+    Six(rules::Shelves),
+    Reflow { cells: Vec<rules::Cell>, headings: Vec<(Section, f32)>, rows: Vec<usize> },
+}
+
+impl ShelfRows {
+    pub(super) fn pack(grid: Gallery, columns: usize, keys: impl IntoIterator<Item = Section>) -> Self {
+        if columns == 6 { return Self::Six(rules::Shelves::pack(grid, keys)); }
+        let cols = columns.max(1);
+        let (mut cells, mut headings, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut previous, mut column, mut y) = (None, 0, 0.0);
+        for key in keys {
+            let changed = previous != Some(key);
+            if changed || column == cols {
+                if !rows.is_empty() { y += grid.pitch() + if changed { 90.0 * grid.u } else { 0.0 }; }
+                rows.push(cells.len());
+                column = 0;
+            }
+            if changed && key != Section::Flat { headings.push((key, y - 51.0 * grid.u)); }
+            cells.push(rules::Cell { row: rows.len() - 1, col: column, y });
+            column += 1;
+            previous = Some(key);
+        }
+        Self::Reflow { cells, headings, rows }
+    }
+    pub(super) fn cells(&self) -> &[rules::Cell] {
+        match self { Self::Six(s) => &s.cells, Self::Reflow { cells, .. } => cells }
+    }
+    pub(super) fn headings(&self) -> &[(Section, f32)] {
+        match self { Self::Six(s) => &s.headings, Self::Reflow { headings, .. } => headings }
+    }
+    pub(super) fn page(&self, from: Option<usize>, down: bool, count: usize) -> Option<usize> {
+        match self {
+            Self::Six(s) => s.page(from, down, count),
+            Self::Reflow { cells, rows, .. } => {
+                if rows.is_empty() { return None; }
+                let Some(cell) = from.and_then(|i| cells.get(i)) else { return down.then_some(0); };
+                let step = count.max(1);
+                let row = if down { cell.row.saturating_add(step).min(rows.len()-1) }
+                          else { cell.row.saturating_sub(step) };
+                let end = rows.get(row+1).copied().unwrap_or(cells.len());
+                Some((rows[row] + cell.col).min(end-1))
+            }
+        }
+    }
+}
+
+pub(super) fn shelf_grid(metrics: &super::LibraryGridMetrics, unit: f32, album: bool) -> Gallery {
+    Gallery { u: unit, album, edge: metrics.gutter, gap: metrics.gap, width: metrics.card_w,
+        height: if album { metrics.card_w } else { metrics.card_h }, row_gap: metrics.row_gap }
+}
+
 
 #[derive(Clone, Copy)]
 pub(super) struct Reference<'a> {
@@ -19,7 +74,7 @@ pub(super) struct Reference<'a> {
 }
 
 pub(super) fn candidate(model: &super::LibraryModel) -> bool {
-    use super::{LibrarySortMode, LibraryTab, effective_sort};
+    use super::LibraryTab;
     matches!(
         model.active_tab,
         LibraryTab::Installed | LibraryTab::Soundtracks
@@ -28,11 +83,6 @@ pub(super) fn candidate(model: &super::LibraryModel) -> bool {
         && model.drilled_collection.is_none()
         && !model.search_open
         && model.search_query.is_empty()
-        && model.active_filter_count == 0
-        && matches!(
-            effective_sort(model.sort_mode),
-            LibrarySortMode::Recent | LibrarySortMode::Title
-        )
 }
 
 pub(super) fn heading(key: Section) -> Option<std::borrow::Cow<'static, str>> {
@@ -192,6 +242,23 @@ pub(super) fn album_cover(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn responsive_shelves_keep_focus_on_the_ragged_last_row() {
+        use super::*;
+        let metrics = super::super::LibraryGridMetrics { gutter: 16., cols: 3, gap: 12.,
+            row_gap: 20., card_w: 120., card_h: 180. };
+        for album in [false,true] {
+            let g=shelf_grid(&metrics,1.,album);
+            assert_eq!(g.height, if album { g.width } else { 180. });
+            for cols in [1,3,6] {
+                let p=ShelfRows::pack(g, cols, [Section::Flat; 8]);
+                assert_eq!(p.cells()[7].row, 7/cols);
+                assert_eq!(p.cells()[7].col, 7%cols);
+                assert_eq!(p.page(Some(cols-1),true,20), Some(7));
+                assert!(p.cells()[7].y > 0.0);
+            }
+        }
+    }
     use super::*;
     #[test]
     fn w196_gap15_album_lookup_is_app_scoped_square_and_unambiguous() {
