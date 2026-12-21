@@ -25,6 +25,10 @@ use super::super::input::Press;
 use super::super::screens::with_library;
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::{BigPicture, Frame, Page, game_language, identity, manage, menu, osk, paint, remote_play};
+#[path = "properties_rail_profile.rs"]
+mod properties_rail_profile;
+use properties_rail_profile::RailProfile;
+
 use super::chrome;
 use super::primitives::{self, SpButtonKind, SpDropdownOutcome};
 
@@ -1166,6 +1170,7 @@ fn paint_properties_left_rail(
     tabs: &[GamePropertiesTab],
     locked_tab: bool,
     (rail_scale, chrome_scale): (f32, f32),
+    profile: RailProfile,
 ) -> Option<GamePropertiesTab> {
     let s = primitives::sanitize_scale(rail_scale);
     let chrome_scale = primitives::sanitize_scale(chrome_scale);
@@ -1179,8 +1184,9 @@ fn paint_properties_left_rail(
 
     let nav_p = p.with_clip_rect(layout.nav_rect.intersect(p.clip_rect()));
     let pad_x = ((if native { 28.0 } else { 26.0 }) * s).min(layout.nav_rect.width() * 0.25);
+    let title_inset = profile.label(true, s, pad_x).0.min(layout.nav_rect.width() * 0.25);
     let title_top = layout.nav_rect.top() + chrome_delta + 10.0 * s;
-    let title_max_w = (layout.nav_rect.width() - 2.0 * pad_x).max(1.0);
+    let title_max_w = (layout.nav_rect.width() - 2.0 * title_inset).max(1.0);
     let heading = if game_title.trim().is_empty() {
         t!("Properties")
     } else {
@@ -1188,7 +1194,7 @@ fn paint_properties_left_rail(
     };
     paint::line(
         &nav_p,
-        pos2(layout.nav_rect.left() + pad_x, title_top),
+        pos2(layout.nav_rect.left() + title_inset, title_top),
         Align2::LEFT_TOP,
         heading,
         w::font_bold(SpTypography::PAGE_TITLE * s),
@@ -1203,9 +1209,8 @@ fn paint_properties_left_rail(
     let floor = paint::MIN_HIT_TARGET_PX;
     // Preserve the established 44–48px targets up to 1x; at larger
     // text scales use the official denser rail without shrinking hit targets.
-    let cap = (42.0 * s).max((48.0 * s).min(48.0)).max(floor);
     if tabs.is_empty() { return None; }
-    let row_h = (avail_h / tabs.len() as f32).clamp(floor, cap);
+    let row_h = profile.row_height(avail_h, tabs.len(), s, floor);
     let focused = (!locked_tab && !focus.by_pointer)
         .then(|| tabs.iter().position(|tab| Some(tab.id()) == focus.current))
         .flatten();
@@ -1213,7 +1218,8 @@ fn paint_properties_left_rail(
     let clip = rows.intersect(nav_p.clip_rect());
     // The host page samples this same wheel delta after drawing. Consume only
     // vertical input over an overflowing rail, leaving right-pane scrolling alone.
-    let wheel = if !locked_tab && floor * tabs.len() as f32 > avail_h && ui.rect_contains_pointer(clip) {
+    let overflow_height = if profile == RailProfile::OdinWide { row_h } else { floor };
+    let wheel = if !locked_tab && overflow_height * tabs.len() as f32 > avail_h && ui.rect_contains_pointer(clip) {
         ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta.y))
     } else {
         0.0
@@ -1255,10 +1261,12 @@ fn paint_properties_left_rail(
             nav_p.rect_filled(accent, CornerRadius::ZERO, SpPalette::BLUE_8);
         }
         let ink = if emphasized { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
+        let (leading, em) = profile.label(active, s, pad_x);
+        let leading = leading.min(rect.width() * 0.25);
         paint::line(
-            &nav_p, pos2(rect.left() + pad_x, rect.center().y), Align2::LEFT_CENTER,
-            tab.label(), w::font(SpTypography::FIELD_LABEL * s), ink,
-            (rect.width() - 2.0 * pad_x).max(1.0),
+            &nav_p, pos2(rect.left() + leading, rect.center().y), Align2::LEFT_CENTER,
+            tab.label(), w::font(SpTypography::FIELD_LABEL * s * em), ink,
+            (rect.width() - leading - pad_x).max(1.0),
         );
 
         if !locked_tab && (hit.activated || (hit.focused && !focus.by_pointer && active_tab != tab)) {
@@ -1973,6 +1981,13 @@ pub(crate) fn draw_properties(
         }
     }
 
+    // Restrict the new presentation to the same real, unobscured interface
+    // and accessibility state as the header. Full screen and usable body are
+    // deliberately tested separately (the body has already lost both bars).
+    let profile = RailProfile::for_view(
+        ui.ctx().content_rect().size().into(), orig_view.size().into(), s, ui.ctx().pixels_per_point(),
+        chrome::launcher_detail_high_contrast(bp, ui, chrome::verified_odin_chrome_session()),
+    );
     // Paint the capability-filtered pinned left rail (`Place::Bar`).
     if let Some(selected_tab) = paint_properties_left_rail(
         ui,
@@ -1983,6 +1998,7 @@ pub(crate) fn draw_properties(
         &tabs,
         has_inline_confirm || bp.manage.launch.is_some(),
         (props_rail_scale, s),
+        profile,
     ) {
         bp.manage.property_tab = selected_tab;
         ui.ctx().request_repaint();
@@ -4011,6 +4027,66 @@ pub(crate) fn draw_properties(
 mod tests {
 
     #[test]
+    fn w194_gap13_seven_content_pages_keep_their_real_selected_rail() {
+        use GamePropertiesTab::*;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let layout = compute_properties_layout(view, 1.9);
+        let tabs = visible_property_tabs(false, false);
+        for tab in [Updates, InstalledFiles, Betas, Controller, GameRecording, Privacy, Customization] {
+            let mut focus = Focus::default();
+            let mut selected_bounds = Rect::NOTHING;
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(Id::unique("w194-gap13-content-focus"));
+                focus.begin(ui, None, false);
+                assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (17, "Live game title"),
+                    tab, &tabs, false, (1.9, 1.8), RailProfile::OdinWide), None);
+                for &visible in &tabs { assert!(focus.exists(visible.id())); }
+                assert!(!focus.exists(Dlc.id()) && !focus.exists(Workshop.id()));
+                selected_bounds = ui.ctx().read_response(tab.id()).unwrap().rect;
+            });
+            let typography = |word: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == word => {
+                    let section = &text.galley.job.sections[0].format;
+                    Some((text.pos.x, section.font_id.size, section.color))
+                }
+                _ => None,
+            }).unwrap();
+            let (x, selected_size, ink) = typography(tab.label());
+            let (other_x, base_size, other_ink) = typography(General.label());
+            assert!(x < other_x && selected_size > base_size);
+            assert_eq!((ink, other_ink), (SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_12));
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                if r.fill == SpPalette::BLUE_8 && (r.rect.top() - selected_bounds.top()).abs() < 0.1)));
+        }
+    }
+
+    #[test]
+    fn w194_gap13_real_tail_tab_reveals_and_inline_lock_does_not_choose_it() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let layout = compute_properties_layout(view, 1.9);
+        let tail = GamePropertiesTab::Customization;
+        let mut focus = Focus::default();
+        for locked in [false, true] {
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                focus.current = Some(tail.id());
+                focus.begin(ui, None, true);
+                let choice = paint_properties_left_rail(ui, &mut focus, layout, (17, "Real title"),
+                    GamePropertiesTab::General, &GamePropertiesTab::ALL, locked, (1.9, 1.8), RailProfile::OdinWide);
+                assert_eq!(choice, (!locked).then_some(tail));
+                if !locked {
+                    let target = ui.ctx().read_response(tail.id()).unwrap().interact_rect;
+                    assert!((target.height() - 42.0 * 1.9).abs() < 0.01);
+                    assert!(target.bottom() <= layout.nav_rect.bottom());
+                }
+            });
+            drop(out);
+        }
+    }
+
+    #[test]
     fn w28_odin_properties_rail_accounts_for_actual_chrome_height_without_smaller_targets() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
@@ -4027,7 +4103,7 @@ mod tests {
                 focus.begin(ui, None, false);
                 assert_eq!(paint_properties_left_rail(
                     ui, &mut focus, layout, (42, "App title fixture"), GamePropertiesTab::General,
-                    &tabs, false, (1.9, chrome_scale),
+                    &tabs, false, (1.9, chrome_scale), RailProfile::Existing,
                 ), None);
                 bounds = ui.ctx().read_response(GamePropertiesTab::General.id())
                     .expect("the genuine General control is present").interact_rect;
@@ -4140,7 +4216,7 @@ mod tests {
             focus.begin(ui, None, false);
             paint_properties_header_backdrop(ui.painter(), header, 1.9);
             paint_properties_left_rail(ui, &mut focus, layout, (42, "The Witness"), GamePropertiesTab::General,
-                &visible_property_tabs(false, false), false, (1.9, 1.9));
+                &visible_property_tabs(false, false), false, (1.9, 1.9), RailProfile::Existing);
             let rail = ui.ctx().read_response(GamePropertiesTab::General.id()).expect("true General control");
             assert!(rail.interact_rect.height() >= paint::MIN_HIT_TARGET_PX);
         });
@@ -4572,7 +4648,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.current = Some(Id::unique("right properties pane"));
             focus.begin(ui, None, false);
-            assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::General, &tabs, false, (1.9, 1.9)), None);
+            assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::General, &tabs, false, (1.9, 1.9), RailProfile::Existing), None);
             let first = ui.ctx().read_response(GamePropertiesTab::General.id()).unwrap().rect;
             assert!((first.top() - 174.8).abs() < 0.01);
             assert!((first.height() - 79.8).abs() < 0.01);
@@ -5112,7 +5188,7 @@ mod tests {
                 focus.current = Some(tab.id());
                 focus.begin(ui, None, true);
                 assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::General, &GamePropertiesTab::ALL,
-                    false, (1.0, 1.0)), Some(tab));
+                    false, (1.0, 1.0), RailProfile::Existing), Some(tab));
             });
             out.textures_delta.clear();
             let labels = collect_text_strings(&out.shapes);
@@ -5223,7 +5299,7 @@ mod tests {
                 focus.current = Some(current);
                 focus.begin(ui, dir, false);
                 selected = paint_properties_left_rail(
-                    ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::Controller, s, false, (1.0, 1.0),
+                    ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::Controller, s, false, (1.0, 1.0), RailProfile::Existing,
                 );
                 for tab in GamePropertiesTab::ALL {
                     assert_eq!(focus.exists(tab.id()), s.contains(&tab), "{tab:?}");
@@ -5263,7 +5339,7 @@ mod tests {
                     |ui| {
                         focus.begin(ui, None, false);
                         let selected = paint_properties_left_rail(
-                            ui, focus, layout, (440, "TUNIC"), first, &GamePropertiesTab::ALL, false, (scale, scale),);
+                            ui, focus, layout, (440, "TUNIC"), first, &GamePropertiesTab::ALL, false, (scale, scale), RailProfile::Existing,);
                         for tab in GamePropertiesTab::ALL {
                             let response = ui.ctx().read_response(tab.id()).unwrap_or_else(|| {
                                 panic!("missing hit rectangle at {scale} for {tab:?}")
@@ -5352,7 +5428,7 @@ mod tests {
                 focus.begin(ui, None, false);
                 // Deliver exactly the smoothed wheel sample the host would read.
                 ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = wheel);
-                let _ = paint_properties_left_rail(ui, focus, layout, (app_id, "Fixture"), GamePropertiesTab::General, &GamePropertiesTab::ALL, false, (1.0, 1.0));
+                let _ = paint_properties_left_rail(ui, focus, layout, (app_id, "Fixture"), GamePropertiesTab::General, &GamePropertiesTab::ALL, false, (1.0, 1.0), RailProfile::Existing);
                 let id = ui.make_persistent_id(("sp-properties-rail-scroll", app_id));
                 let offset = ui.ctx().data(|d| d.get_temp::<PropertiesRailScroll>(id).unwrap().offset);
                 result = (offset, ui.input(|i| i.smooth_scroll_delta.y != 0.0));
@@ -5383,7 +5459,7 @@ mod tests {
                 screen_rect: Some(screen), time: Some(f64::from(frame_nr) / 60.0), events, ..Default::default()
             }, |ui| {
                 focus.begin(ui, dir, false);
-                selected = paint_properties_left_rail(ui, focus, layout, (440, "Fixture"), *active, &GamePropertiesTab::ALL, false, (1.0, 1.0));
+                selected = paint_properties_left_rail(ui, focus, layout, (440, "Fixture"), *active, &GamePropertiesTab::ALL, false, (1.0, 1.0), RailProfile::Existing);
                 if let Some(tab) = selected { *active = tab; }
                 focus.end(&[active.id()], active.id());
                 last = ui.ctx().read_response(tail.id());
@@ -5433,7 +5509,7 @@ mod tests {
                     (440, "TUNIC"),
                     GamePropertiesTab::Compatibility, &GamePropertiesTab::ALL,
                     false,
-                    (1.0, 1.0),);
+                    (1.0, 1.0), RailProfile::Existing,);
                 let (next_y, action) = paint_launch_preview_section(
                     ui,
                     &mut focus,
