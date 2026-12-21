@@ -4507,3 +4507,4 @@
 "Native display resolution" = "原生显示分辨率"
 "Display preference could not be saved: {err}" = "无法保存显示偏好：{err}"
 "Requires Gamescope at launch" = "启动游戏时需要 Gamescope"
+"Steam user collections are read-only to protect changes made on other devices." = "Steam 用户合集为只读，以保护在其他设备上所做的更改。"
