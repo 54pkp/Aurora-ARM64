@@ -169,12 +169,25 @@ impl Case {
     }
 
     async fn query(&self) -> Query {
-        let (mut stream, _) = bounded(self.listener.accept()).await.unwrap();
-        let mut header = [0; 14];
-        bounded(stream.read_exact(&mut header)).await.unwrap();
-        assert_eq!(&header[..10], b"i3-ipc\0\0\0\0");
-        assert_eq!(&header[10..], &4u32.to_ne_bytes());
-        Query(stream, header)
+        loop {
+            let (mut stream, _) = bounded(self.listener.accept()).await.unwrap();
+            let mut header = [0; 14];
+            bounded(stream.read_exact(&mut header)).await.unwrap();
+            assert_eq!(&header[..6], b"i3-ipc");
+            if header[10..] == 2u32.to_ne_bytes() {
+                // Existing cases use polling; make an unsupported subscription
+                // explicit and check that fallback still completes the launch.
+                assert_eq!(&header[6..10], &10u32.to_ne_bytes());
+                let mut body = [0u8; 10];
+                bounded(stream.read_exact(&mut body)).await.unwrap();
+                assert_eq!(&body, br#"["window"]"#);
+                let _ = send_frame(&mut stream, 2, br#"{"success":false}"#).await;
+                continue;
+            }
+            assert_eq!(&header[..10], b"i3-ipc\0\0\0\0");
+            assert_eq!(&header[10..], &4u32.to_ne_bytes());
+            return Query(stream, header);
+        }
     }
 
     fn main_view(&self, shell: &str) -> Value {
@@ -248,6 +261,73 @@ async fn untrusted_ipc_peer_receives_no_tree_request() {
     assert_eq!(bounded(probe.tree()).await.unwrap_err().kind(), ErrorKind::PermissionDenied);
     let (mut peer, _) = bounded(listener.accept()).await.unwrap();
     assert_eq!(bounded(peer.read(&mut [0u8; 1])).await.unwrap(), 0);
+}
+
+fn w1a04_native(pid: u32) -> Value {
+    json!({"type":"floating_con","id":71,"pid":pid,"shell":"xdg_shell",
+           "app_id":"fixture-game","fullscreen_mode":0,"visible":true,
+           "rect":{"width":640,"height":360}})
+}
+
+#[test]
+fn w1a04_large_native_float_and_only_one_hidden_sample() {
+    let members = BTreeSet::from([42]);
+    let mut v = Views::default();
+    let check = |v: &mut Views, node: &Value| v.inspect(
+        &json!({"type":"root","nodes":[],"floating_nodes":[node]}), &members, |p| p == 42);
+    let mut node = w1a04_native(42);
+    node["visible"] = json!(false);
+    assert_eq!(check(&mut v, &node), Windows::Other); // never seen
+    node["visible"] = json!(true);
+    assert_eq!(check(&mut v, &node), Windows::Game);
+    node["visible"] = json!(false);
+    assert_eq!(check(&mut v, &node), Windows::Game);
+    assert_eq!(check(&mut v, &node), Windows::Other); // no sticky hidden start
+    for bad in ["dialog", "popup", "xdg_popup"] {
+        let mut secondary = w1a04_native(42);
+        secondary["xdg_role"] = json!(bad);
+        assert_eq!(check(&mut v, &secondary), Windows::Other);
+    }
+    let mut small = w1a04_native(42);
+    small["rect"]["height"] = json!(1);
+    assert_eq!(check(&mut v, &small), Windows::Other);
+    assert_eq!(check(&mut v, &w1a04_native(51)), Windows::Empty);
+    assert_eq!(poll_delay_ms(true, false, Scope::Unknown), 150);
+    assert_eq!(poll_delay_ms(false, false, Scope::Active), 100);
+}
+
+#[tokio::test]
+async fn w1a04_short_fullscreen_wakes_poll_and_rechecks_live_identity() {
+    let (_root, listener, probe) = Case::endpoints();
+    let wake = WindowWake::new(probe.socket.clone(), probe.sway, probe.uid);
+    let (mut stream, _) = bounded(listener.accept()).await.unwrap();
+    assert_eq!(bounded(read_frame(&mut stream, 2, 128)).await.unwrap(), json!(["window"]));
+    send_frame(&mut stream, 2, br#"{"success":true}"#).await.unwrap();
+    let mut native = w1a04_native(42);
+    native["fullscreen_mode"] = json!(1);
+    let event = json!({"change":"fullscreen_mode","container":native.clone()});
+    send_frame(&mut stream, WINDOW_EVENT, &serde_json::to_vec(&event).unwrap()).await.unwrap();
+    bounded(wake.ready.notified()).await;
+    let hints = wake.take_flashes();
+    assert_eq!(hints, vec![(71, 42)]);
+    assert!(wake.take_flashes().is_empty());
+    // The event was visible at 1; GET_TREE sees a hidden floating mode-0
+    // surface. An event is not a substitute for matched live cgroup/PID.
+    native["fullscreen_mode"] = json!(0);
+    native["visible"] = json!(false);
+    let make_tree = |n| json!({"type":"root","nodes":[],"floating_nodes":[n]});
+    let members = BTreeSet::from([42]);
+    let tree = make_tree(native.clone());
+    let mut v = Views::default();
+    assert_eq!(v.inspect_snapshot(APP, &tree, &BTreeSet::new(), &hints, |_| false), Windows::Empty);
+    assert_eq!(v.inspect_snapshot(APP, &tree, &members, &hints, |_| false), Windows::Other);
+    native["id"] = json!(72);
+    assert_eq!(v.inspect_snapshot(APP, &make_tree(native), &members, &hints, |_| true), Windows::Other);
+    let window = v.inspect_snapshot(APP, &tree, &members, &hints, |_| true);
+    assert_eq!(window, Windows::Game);
+    let mut state = State::default();
+    assert_eq!(state.observe(Duration::ZERO, Leader::Live, Scope::Active, window, false), Some(Change::Started));
+    assert_eq!(state.observe(Duration::from_millis(10), Leader::Live, Scope::Active, window, false), None);
 }
 
 #[tokio::test]

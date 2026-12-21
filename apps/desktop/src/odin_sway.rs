@@ -109,10 +109,16 @@ pub(super) fn entrypoint() -> Option<Result<()>> {
     match args.first()?.to_str()? {
         "--odin-sway" => Some((|| {
             let settings = Settings::read(&args[1..])?;
-            tokio::runtime::Builder::new_current_thread()
+            match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(supervise(settings))
+                .block_on(supervise(settings))?
+            {
+                SessionExit::Finished => Ok(()),
+                // The supervisor has already cleaned up its children.
+                // Only this explicit guard decision requests a desktop handoff.
+                SessionExit::DesktopFallback => std::process::exit(boot_guard::DESKTOP_FALLBACK_EXIT),
+            }
         })()),
         "--odin-display-plan" => Some(plan::report(&args[1..])),
         "--odin-ab-report" => Some(ab_report::cli(&args[1..])),
@@ -293,18 +299,22 @@ impl Displays {
         Ok(Self { ipc, wayland, x11 })
     }
 
-    async fn receive(socket: &UnixDatagram, dir: &Path, headless: bool, pid: u32) -> Result<Self> {
+    async fn receive(socket: &UnixDatagram, dir: &Path, headless: bool, pid: u32) -> Result<(Self, UnixStream)> {
         let mut bytes = [0u8; 1024];
         let len = socket.recv(&mut bytes).await?;
         let names = Self::parse(&bytes[..len], dir, headless)?;
-        for address in [PathBuf::from(&names.ipc), dir.join(&names.wayland)] {
-            let peer = UnixStream::connect(address).await?.peer_cred()?;
+        // Keep the actual verified IPC descriptor for the startup GET_OUTPUTS;
+        // do not reopen the path after its peer has been checked.
+        let ipc = UnixStream::connect(&names.ipc).await?;
+        let wayland = UnixStream::connect(dir.join(&names.wayland)).await?;
+        for stream in [&ipc, &wayland] {
+            let peer = stream.peer_cred()?;
             // SAFETY: geteuid has no preconditions.
             if peer.pid() != Some(pid as i32) || peer.uid() != unsafe { libc::geteuid() } {
                 return Err("display socket belongs to another process".into());
             }
         }
-        Ok(names)
+        Ok((names, ipc))
     }
 }
 
@@ -347,31 +357,48 @@ fn finished(name: &str, status: ExitStatus) -> Result<()> {
     Ok(())
 }
 
-fn check_prelaunch_kms(settings: Settings, probe: impl FnOnce(bool)) {
-    // Only probe physical KMS state for --drm launches, never --virtual headless.
-    if !settings.headless {
-        probe(settings.lab.is_some());
-    }
+fn check_prelaunch_kms<T>(settings: Settings, probe: impl FnOnce(bool) -> T) -> Option<T> {
+    (!settings.headless).then(|| probe(settings.lab.is_some()))
 }
 
-const STARTUP_RETRY_BACKOFFS: [Duration; 2] = [
-    Duration::from_millis(350),
-    Duration::from_millis(700),
+const STARTUP_RETRY_BACKOFFS: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+    Duration::from_millis(1500),
 ];
 
+async fn wait_for_lit_output<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    budget: Duration,
+) -> Result<String> {
+    // A valid SWAYSOCK can appear while seatd is still handing over the
+    // panel. Retry read-only GET_OUTPUTS during this short settle window.
+    timeout(budget, async {
+        loop {
+            let outputs = ipc::outputs(stream).await?;
+            if let Some(name) = crate::odin_session::lit_drm_output(&outputs) {
+                return Ok(name.to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| "Sway has no active, powered output with a current mode (startup timeout)")?
+}
+
 async fn sleep_abortable_on_signal(delay: Duration) -> bool {
-    let Ok(mut term) = signal(SignalKind::terminate()) else {
-        tokio::time::sleep(delay).await;
-        return true;
-    };
-    let Ok(mut intr) = signal(SignalKind::interrupt()) else {
-        tokio::time::sleep(delay).await;
-        return true;
+    let (Ok(mut term), Ok(mut intr), Ok(mut hup)) = (
+        signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup()),
+    ) else {
+        return false;
     };
     tokio::select! {
-        _ = tokio::time::sleep(delay) => true,
+        biased;
         _ = term.recv() => false,
         _ = intr.recv() => false,
+        _ = hup.recv() => false,
+        _ = tokio::time::sleep(delay) => true,
     }
 }
 
@@ -426,7 +453,12 @@ where
     (outcome, started_at)
 }
 
-async fn supervise(request: Settings) -> Result<()> {
+enum SessionExit {
+    Finished,
+    DesktopFallback,
+}
+
+async fn supervise(request: Settings) -> Result<SessionExit> {
     let exe = env::current_exe()?;
     let mut plan = plan::select(request, exe.parent().ok_or("missing application directory")?);
     let guard_path = (!request.headless).then(boot_guard::state_path).flatten();
@@ -448,11 +480,10 @@ async fn supervise(request: Settings) -> Result<()> {
                     "{}",
                     boot_guard::fallback_message(failures, &last_error, guard_path.as_deref())
                 );
-                return Err("anti-boot-loop guard tripped; falling back to desktop session".into());
+                return Ok(SessionExit::DesktopFallback);
             }
         }
     }
-    check_prelaunch_kms(plan, drm_probe::warn_if_stale_kms_state);
     let (outcome, started_at) = supervise_plan_retry_sequence(
         request,
         plan,
@@ -466,10 +497,10 @@ async fn supervise(request: Settings) -> Result<()> {
         sleep_abortable_on_signal,
     )
     .await;
-    if !request.headless {
-        finish_boot_guard(&mut guard_state, guard_path.as_deref(), &outcome, started_at);
+    if !request.headless && finish_boot_guard(&mut guard_state, guard_path.as_deref(), &outcome, started_at) {
+        return Ok(SessionExit::DesktopFallback);
     }
-    outcome
+    outcome.map(|()| SessionExit::Finished)
 }
 
 fn finish_boot_guard(
@@ -477,7 +508,7 @@ fn finish_boot_guard(
     guard_path: Option<&Path>,
     outcome: &Result<()>,
     started_at: Option<Instant>,
-) {
+) -> bool {
     // A signal during backoff returns Ok without a running session. Leave history intact.
     if started_at.is_some_and(|t| boot_guard::is_healthy_session(outcome.is_ok(), t.elapsed())) {
         boot_guard::record_healthy(guard_state);
@@ -508,7 +539,9 @@ fn finish_boot_guard(
                 )
             );
         }
+        return tripped;
     }
+    false
 }
 
 async fn run_once(
@@ -528,6 +561,18 @@ async fn run_once(
     let mut term = signal(SignalKind::terminate())?;
     let mut intr = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
+    if let Some(probe) = check_prelaunch_kms(settings, drm_probe::wait_for_panel_ready) {
+        let report = tokio::select! {
+            biased;
+            _ = term.recv() => return Ok(()),
+            _ = intr.recv() => return Ok(()),
+            _ = hup.recv() => return Ok(()),
+            report = probe => report,
+        };
+        if !report.panel_modes_ready || report.kms == drm_probe::PrelaunchKms::StaleColorPipeline {
+            eprintln!("aurora-sway: advisory prelaunch DRM state {report:?}; verifying actual outputs after Sway startup");
+        }
+    }
     let dir = root.join(if settings.lab.is_some() {
         "libexec/sway-rotation"
     } else {
@@ -571,14 +616,33 @@ async fn run_once(
     let mut started = false;
     let pid = sway.id().ok_or("missing compositor pid")?;
     let result = async {
-        let displays = tokio::select! {
+        let (displays, mut probe_ipc) = tokio::select! {
             v = timeout(Duration::from_secs(15), Displays::receive(&socket, &runtime, settings.headless, pid)) => v??,
             v = sway.wait() => return Err(format!("Sway exited during startup: {}", v?).into()),
             _ = term.recv() => return Ok(()),
             _ = intr.recv() => return Ok(()),
             _ = hup.recv() => return Ok(()),
         };
-        let events = timeout(Duration::from_secs(3), ipc::Events::connect(&displays.ipc, pid)).await??;
+        if !settings.headless {
+            let output = tokio::select! {
+                biased;
+                _ = term.recv() => return Ok(()),
+                _ = intr.recv() => return Ok(()),
+                _ = hup.recv() => return Ok(()),
+                v = sway.wait() => return Err(format!("Sway exited waiting for panel: {}", v?).into()),
+                v = wait_for_lit_output(&mut probe_ipc, Duration::from_millis(2500)) => v?,
+            };
+            eprintln!("aurora-sway: startup output {output} is active, powered and mode-set");
+        }
+        drop(probe_ipc);
+        let events = tokio::select! {
+            biased;
+            _ = term.recv() => return Ok(()),
+            _ = intr.recv() => return Ok(()),
+            _ = hup.recv() => return Ok(()),
+            v = sway.wait() => return Err(format!("Sway exited connecting event socket: {}", v?).into()),
+            v = timeout(Duration::from_secs(3), ipc::Events::connect(&displays.ipc, pid)) => v??,
+        };
         let mut client = Command::new(root.join("launch-aurora"));
         client
             .current_dir(root)
@@ -919,7 +983,7 @@ mod tests {
     fn prelaunch_kms_probe_runs_only_for_drm_sessions() {
         for args in [vec!["--virtual"], vec!["--virtual", "--vulkan"]] {
             let s = Settings::parse(&args).unwrap();
-            check_prelaunch_kms(s, |_| panic!("KMS probe must not run in headless mode"));
+            assert!(check_prelaunch_kms::<()>(s, |_| panic!("unexpected headless KMS probe")).is_none());
         }
         for (args, expected_patched) in [
             (vec!["--drm"], false),
@@ -928,9 +992,7 @@ mod tests {
             (vec!["--drm", "--lab-off"], true),
         ] {
             let s = Settings::parse(&args).unwrap();
-            let mut observed = None;
-            check_prelaunch_kms(s, |patched| observed = Some(patched));
-            assert_eq!(observed, Some(expected_patched), "{args:?}");
+            assert_eq!(check_prelaunch_kms(s, |patched| patched), Some(expected_patched), "{args:?}");
         }
     }
 
@@ -1038,7 +1100,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn supervise_plan_retry_retries_plan_twice_before_stock_fallback() {
+    async fn a05_02_output_probe_uses_get_only_and_waits_for_a_lit_mode() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let peer = async {
+            for power in [false, true] {
+                let mut header = [0u8; 14];
+                server.read_exact(&mut header).await.unwrap();
+                assert_eq!(&header[..6], b"i3-ipc");
+                assert_eq!(&header[6..10], &0u32.to_ne_bytes());
+                assert_eq!(&header[10..], &3u32.to_ne_bytes()); // GET_OUTPUTS only
+                let body = serde_json::to_vec(&serde_json::json!([{
+                    "name":"DSI-1", "active":true, "power":power, "current_mode":{"width":1080}
+                }])).unwrap();
+                header[6..10].copy_from_slice(&(body.len() as u32).to_ne_bytes());
+                server.write_all(&header).await.unwrap();
+                server.write_all(&body).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(wait_for_lit_output(&mut client, Duration::from_secs(2)), peer);
+        assert_eq!(result.unwrap(), "DSI-1");
+
+        // An IPC peer that is up but cannot report a lit output cannot unlock launch.
+        let (mut client, _silent_peer) = tokio::io::duplex(512);
+        let err = wait_for_lit_output(&mut client, Duration::from_millis(10)).await.unwrap_err();
+        assert!(err.to_string().contains("no active, powered output"));
+    }
+
+    #[tokio::test]
+    async fn supervise_plan_retry_retries_planned_drm_four_times_before_stock_fallback() {
         use std::sync::{Arc, Mutex};
 
         let request = Settings::parse(&["--drm"]).unwrap();
@@ -1077,10 +1167,10 @@ mod tests {
         .await;
 
         assert!(outcome.is_ok());
-        assert_eq!(*attempts.lock().unwrap(), vec![plan, plan, plan, request]);
+        assert_eq!(*attempts.lock().unwrap(), vec![plan, plan, plan, plan, plan, request]);
         assert_eq!(
             *sleeps.lock().unwrap(),
-            vec![Duration::from_millis(350), Duration::from_millis(700)]
+            [250, 500, 1000, 1500].map(Duration::from_millis).to_vec()
         );
     }
 
@@ -1220,10 +1310,10 @@ mod tests {
             let decision = boot_guard::evaluate(&guard, now, private != request);
             let (plan, expected_attempts) = if launch == 1 {
                 assert_eq!(decision, boot_guard::BootDecision::Proceed);
-                (private, vec![private, private, private, request])
+                (private, vec![private, private, private, private, private, request])
             } else {
                 assert_eq!(decision, boot_guard::BootDecision::FallbackToStock { failures: launch - 1 });
-                (request, vec![request; 3])
+                (request, vec![request; 5])
             };
 
             let error = |attempt| format!("launch {launch} attempt {attempt}: Sway ready timeout");
@@ -1246,10 +1336,10 @@ mod tests {
 
             let last_error = error(expected_attempts.len());
             assert_eq!(attempts, expected_attempts, "launch {launch}");
-            assert_eq!(waits, vec![Duration::from_millis(350), Duration::from_millis(700)]);
+            assert_eq!(waits.as_slice(), STARTUP_RETRY_BACKOFFS.as_slice());
             assert_eq!(started_at, None);
             assert_eq!(outcome.as_ref().unwrap_err().to_string(), last_error);
-            finish_boot_guard(&mut guard, Some(&path), &outcome, started_at);
+            assert_eq!(finish_boot_guard(&mut guard, Some(&path), &outcome, started_at), launch == 3);
 
             let persisted = boot_guard::load(&path);
             assert_eq!(persisted, guard);
@@ -1267,7 +1357,7 @@ mod tests {
             ),
             boot_guard::BootDecision::FallbackToDesktop {
                 failures: 3,
-                last_error: "launch 3 attempt 3: Sway ready timeout".into(),
+                last_error: "launch 3 attempt 5: Sway ready timeout".into(),
             },
         );
     }

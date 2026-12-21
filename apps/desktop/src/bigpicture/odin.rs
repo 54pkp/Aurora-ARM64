@@ -127,6 +127,7 @@ pub(super) struct GameMenu {
     game: Playback,
     controller: Option<bridge::Bridge>,
     target_guard: Option<controller_target::TargetSwitchGuard>,
+    target_ready: Option<mpsc::Receiver<()>>,
     drawer: Option<Drawer>,
     toast_layer: Option<ToastOverlay>,
     warm: Option<WarmLayer>,
@@ -1188,6 +1189,7 @@ fn drawer_should_close(
 fn reset_drawer_sheet_on_close(sheet: &mut BigPicture) {
     sheet.menu = None;
     sheet.quick_access = None;
+    sheet.stack.clear();
     sheet.queued.clear();
     sheet.surface = PictureSurface::Drawer;
     sheet.active = false;
@@ -1701,13 +1703,18 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let state = &mut app.bigpicture.odin;
     let target = if state.enabled && active { playing } else { Playback::Idle };
     let mut failed = false;
+    let mut start_bridge = false;
     if state.game != target && (!state.paused || target == Playback::Idle) {
         // The input guard owns the entire play session, not an individual
         // app id. Keep it alive during a hand-off so two profile restores
         // cannot race. Discard a stale drawer before showing another title.
         // The same bridge may still hold a queued QuickAccess from the
         // previous title. Require the guard's bus cutoff before dispatch.
-        state.invalidate_input(state.paused);
+        let paused = state.paused;
+        // Keep an existing guard quiet until its new virtual outputs are ready.
+        state.invalidate_input(paused || state.controller.is_some());
+        state.paused = paused;
+        state.target_ready = None;
         flush_pending_text_replies(&app.client, &mut state.pending_text_replies);
         state.game = target;
         state.retry.reset();
@@ -1731,24 +1738,22 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                     state.target_guard = Some(plumber::apply_virtual_controller_target(desired));
                 }
             }
-            if state.controller.is_none() {
-                match bridge::Bridge::start(main) {
-                    Ok(bridge) => {
-                        state.controller = Some(bridge);
-                        state.retry.on_started();
-                    }
-                    Err(e) => {
-                        eprintln!("aurora-menu-input: {e}");
-                        failed = true;
-                    }
-                }
-            }
+            state.target_ready = plumber::target_fence(main);
+            start_bridge = state.target_ready.is_none();
         }
-    } else if target != Playback::Idle
-        && !state.paused
-        && state.controller.is_none()
-        && state.drawer.is_none()
-        && state.retry.should_retry(Instant::now())
+    }
+    if !state.paused && state.target_ready.as_ref().is_some_and(|rx| {
+        !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
+    }) {
+        state.target_ready = None;
+        start_bridge = true;
+    }
+    if start_bridge && let Some(bridge) = state.controller.as_mut() {
+        bridge.invalidate(state.paused || state.drawer.is_some());
+    }
+    if target != Playback::Idle && !state.paused
+        && state.controller.is_none() && state.target_ready.is_none()
+        && (start_bridge || (state.drawer.is_none() && state.retry.should_retry(Instant::now())))
     {
         // Recover cleanly after an InputPlumber restart or transient guard exit
         // once the retry cooldown expires, instead of permanently killing Guide/QAM.
@@ -2591,6 +2596,7 @@ mod tests {
         assert!(sheet.menu.is_none());
         assert!(sheet.quick_access.is_none());
         assert!(sheet.queued.is_empty());
+        assert!(sheet.stack.is_empty());
         assert!(!sheet.active);
     }
 

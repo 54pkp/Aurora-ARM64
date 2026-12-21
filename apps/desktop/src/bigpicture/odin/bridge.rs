@@ -292,6 +292,11 @@ impl Bridge {
                             observe_capture(&mut capture, code);
                             reader_pause_sync.notify_invalidated();
                             Event::Invalidated
+                        } else if code == Key::Keyboard as u8
+                            && !capture.as_ref().is_some_and(CaptureEpoch::is_live)
+                        {
+                            // Never route a direct OSK without the guard's preceding TAKING.
+                            continue;
                         } else if decode(code, false).is_some() {
                             // A Press follows successful capture on the ordered guard socket.
                             Event::Press(code, capture.clone())

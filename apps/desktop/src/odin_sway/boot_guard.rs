@@ -13,6 +13,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Exit contract with start-aurora-sway: only a current, explicit guard
+/// decision can request a desktop fallback (not just any launcher error).
+pub(super) const DESKTOP_FALLBACK_EXIT: i32 = 75;
+
 /// Maximum consecutive startup failures before tripping the anti-boot-loop guard.
 pub(super) const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 
@@ -200,7 +204,7 @@ pub(super) fn fallback_message(failures: u32, last_error: &str, path: Option<&Pa
     };
     let hint = match path {
         Some(p) => format!(
-            "Clear {} or launch with `start-aurora-sway --drm --stock` after resolving the issue.",
+            "After resolving the issue, clear {} or wait for the guard window to expire before retrying `start-aurora-sway --drm --stock`.",
             p.display()
         ),
         None => "Launch with `start-aurora-sway --drm --stock` after resolving the issue.".into(),

@@ -221,9 +221,20 @@ impl ScanoutWatchdog {
 
     /// Arms the blank-frame / direct-scanout recovery deadline (`<= 1500ms`)
     /// when an in-game overlay drawer closes back to direct scanout (`W15.03`).
-    #[allow(dead_code)]
     pub(crate) fn begin_overlay_drawer_close(&mut self, now_ms: u64) {
         self.begin_transition(TransitionKind::OverlayDrawerClose, now_ms);
+    }
+
+    /// A compositor roundtrip is NOT a presentation. Only clear a close
+    /// transition on a non-empty, wholly confirmed physical output window.
+    pub(super) fn confirm_drawer_window(&mut self, frames: u8, confirmed: u8) -> bool {
+        if frames == 0 || frames != confirmed
+            || self.active_transition_kind() != Some(TransitionKind::OverlayDrawerClose) {
+            return false;
+        }
+        self.active_transition = None;
+        self.transition_deadline_tripped = false;
+        true
     }
 
     /// Returns the currently armed transition kind, if any.
@@ -1004,6 +1015,19 @@ mod tests {
         assert!(report.zero_panel_dpu_errors());
         assert!(report.findings.is_empty());
         assert_eq!(classify_kernel_dmesg_line("   "), None);
+    }
+
+    #[test]
+    fn w15_confirm_requires_full_physical_window_for_the_close() {
+        let mut w = ScanoutWatchdog::default();
+        w.begin_overlay_drawer_close(0);
+        assert!(!w.confirm_drawer_window(0, 0));
+        assert!(!w.confirm_drawer_window(120, 0));
+        assert!(!w.confirm_drawer_window(120, 119));
+        assert!(w.confirm_drawer_window(120, 120));
+        assert!(!w.health_summary().transition_pending);
+        w.begin_game_exit(100);
+        assert!(!w.confirm_drawer_window(120, 120));
     }
 
     #[test]

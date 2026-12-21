@@ -8,7 +8,8 @@
 //!
 //! This probe never mutates KMS state, never runs in `--virtual` (headless)
 //! mode, closes its read-only DRM file descriptor immediately before Sway
-//! starts, and never blocks session launch.
+//! starts, and never changes the display state. The prelaunch sysfs readiness
+//! poll is deadline-bounded and cancellable by its caller.
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -485,18 +486,77 @@ fn probe_system_kms() -> Option<ProbeReport> {
     None
 }
 
-/// Advisory, read-only pre-launch check for `--drm` sessions.
-///
-/// Logs a warning and clean-boot / non-hot-switch recovery safeguard if any KMS
-/// plane still carries non-zero rotation (other than `DRM_MODE_ROTATE_0`) or a
-/// non-bypass `COLOR_PIPELINE`. Never mutates KMS state or aborts launch.
-pub(super) fn warn_if_stale_kms_state(using_patched_wlroots: bool) {
-    let Some(report) = probe_system_kms() else {
-        return;
+/// The KMS advisory is distinct from connector readiness. In particular,
+/// never try to clear a stale color pipeline or toggle a sleeping panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrelaunchKms {
+    Unavailable,
+    NoStaleColorPipeline,
+    StaleColorPipeline,
+}
+
+#[derive(Debug)]
+pub(super) struct PrelaunchDrmReport {
+    pub(super) panel_modes_ready: bool,
+    pub(super) kms: PrelaunchKms,
+}
+
+fn panel_has_modes(sys_drm: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(sys_drm) else {
+        return false;
     };
-    for line in report.advisory_messages(using_patched_wlroots) {
-        eprintln!("{line}");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().and_then(|n| n.strip_suffix("-DSI-1")).is_some_and(is_card_name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(status) = fs::read_to_string(path.join("status")) else {
+            continue;
+        };
+        if status.trim() == "connected"
+            && fs::read_to_string(path.join("modes"))
+                .is_ok_and(|modes| modes.lines().any(|line| !line.trim().is_empty()))
+        {
+            return true;
+        }
     }
+    false
+}
+
+async fn wait_for_panel_modes(sys_drm: &Path, budget: Duration) -> bool {
+    tokio::time::timeout(budget, async {
+        loop {
+            let sys_drm = sys_drm.to_owned();
+            if tokio::task::spawn_blocking(move || panel_has_modes(&sys_drm)).await.unwrap_or(false) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Cancellable, strictly read-only relogin preflight. A missing DSI connector
+/// is advisory (docked operation is valid); GET_OUTPUTS is the launch gate.
+pub(super) async fn wait_for_panel_ready(using_patched_wlroots: bool) -> PrelaunchDrmReport {
+    let panel_modes_ready =
+        wait_for_panel_modes(Path::new("/sys/class/drm"), Duration::from_millis(2500)).await;
+    let kms = match probe_system_kms() {
+        Some(report) => {
+            for line in report.advisory_messages(using_patched_wlroots) {
+                eprintln!("{line}");
+            }
+            if report.has_stale_color_pipeline() {
+                PrelaunchKms::StaleColorPipeline
+            } else {
+                PrelaunchKms::NoStaleColorPipeline
+            }
+        }
+        None => PrelaunchKms::Unavailable,
+    };
+    PrelaunchDrmReport { panel_modes_ready, kms }
 }
 
 /// Read-only sysfs snapshot of one DRM connector after suspend/resume.
@@ -905,6 +965,28 @@ mod tests {
         let mut invalid = [0u8; DRM_PROP_NAME_LEN];
         invalid[0] = 0xff;
         assert_eq!(prop_name_from_bytes(&invalid), None);
+    }
+
+    #[tokio::test]
+    async fn a05_02_waits_for_connected_dsi_modes_without_writing_dpms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let panel = tmp.path().join("card7-DSI-1");
+        fs::create_dir(&panel).unwrap();
+        fs::write(panel.join("status"), "connected").unwrap();
+        fs::write(panel.join("modes"), "").unwrap();
+        fs::write(panel.join("dpms"), "Off").unwrap();
+        assert!(!wait_for_panel_modes(tmp.path(), Duration::from_millis(5)).await);
+        let (ready, ()) = tokio::join!(
+            wait_for_panel_modes(tmp.path(), Duration::from_secs(2)),
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                fs::write(panel.join("modes"), "1080x1920").unwrap();
+            }
+        );
+        assert!(ready);
+        fs::write(panel.join("status"), "disconnected").unwrap();
+        assert!(!panel_has_modes(tmp.path()));
+        assert_eq!(fs::read_to_string(panel.join("dpms")).unwrap(), "Off");
     }
 
     #[test]

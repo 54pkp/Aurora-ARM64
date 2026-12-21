@@ -102,11 +102,13 @@ async fn setup() -> Result<(PrivateBus, Connection, Lease, Device)> {
 }
 
 #[test]
-fn preserve_existing_bindings_and_reserve_only_the_two_hotkeys() {
+fn wave1a_preserve_stock_bindings_and_route_resolved_keyboard() {
     let map = temporary(MOCK_MAP, TAG).unwrap();
     assert!(map.contains(MOCK_MAP.split_once("mapping:\n").unwrap().1));
     assert!(map.contains("button: QuickAccess\n  target_events:\n  - dbus: ui_quick"));
     assert!(map.contains("button: Guide\n  target_events:\n  - dbus: ui_guide"));
+    assert!(map.contains("button: Keyboard\n  target_events:\n  - dbus: ui_osk"));
+    assert!(!map.contains("button: West"), "never steal an unmodified game button");
     assert!(!map.contains("target_devices"));
     assert!(!map.contains("button: South"));
     assert!(temporary(MOCK_MAP, "bad\ninput").is_err());
@@ -389,4 +391,38 @@ async fn abnormal_menu_crash_resync_immediately_restores_intercept_mode_zero() {
     assert_eq!(final_state.yaml, MOCK_MAP);
     assert_eq!(final_state.path, PATH);
     assert_eq!(final_state.writes, ["temporary", "mode 3", "mode 0", "original"]);
+}
+
+#[tokio::test]
+async fn wave1a_profile_osk_acquires_before_sending_only_keyboard() {
+    let (_daemon, server, mut lease, device) = setup().await.unwrap();
+    let (mut app, guard) = UnixStream::pair().unwrap();
+    let client = async {
+        wait_for(&device, |m| m.path.is_empty()).await;
+        signal(&server, "ui_osk", 1.0).await;
+        assert_eq!(app.read_u8().await.unwrap(), TAKING);
+        assert_eq!(app.read_u8().await.unwrap(), Key::Keyboard as u8);
+        signal(&server, "ui_osk", 1.0).await;
+        signal(&server, "ui_osk", 0.0).await;
+        app.write_u8(MAPPED).await.unwrap();
+        app.write_u8(CLOSED).await.unwrap();
+        assert_eq!(app.read_u8().await.unwrap(), RELEASED);
+        app.shutdown().await.unwrap();
+    };
+    let (status, _) = timeout(Duration::from_secs(8), async { tokio::join!(lease.run(guard), client) })
+        .await.unwrap();
+    status.unwrap();
+    lease.restore().await.unwrap();
+    assert_eq!(device.0.lock().unwrap().mode, 0);
+}
+
+#[test]
+fn wave1a_hot_target_must_have_a_real_virtual_gamepad_endpoint() {
+    let mut s = State { name: "AYN Odin 3".into(), targets: vec![PAD.into()], dbus: vec![TARGET.into()],
+        mode: 0, path: PATH.into(), yaml: MOCK_MAP.into() };
+    assert!(s.usable_targets());
+    s.targets = vec![TARGET.into()];
+    assert!(!s.usable_targets());
+    s.targets = vec![PAD.into(), "/other/device".into()];
+    assert!(!s.usable_targets());
 }

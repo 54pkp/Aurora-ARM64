@@ -494,7 +494,7 @@ impl Pair {
     /// a temporary focus change, a dialog, an output move or the user taking
     /// the launcher all leave the same usable state.
     pub(crate) fn plan(&self, root: &Value) -> Plan {
-        let Some(focus) = focus(root) else { return Plan::Wait };
+        let Some(focus) = focus(root).or_else(|| self.empty_home_focus(root)) else { return Plan::Wait };
         // The launcher's own close event releases the lease. Missing from the
         // tree while we still hold it can also mean its output is temporarily
         // disabled, so wait for an output event instead of forgetting it.
@@ -548,6 +548,33 @@ impl Pair {
         Plan::Move { from: PARK.to_owned(), to }
     }
 
+    // During game exit Sway may briefly focus no node at all. Infer only an
+    // active, unambiguous *original* home with exactly the pinned launcher in
+    // 9001, not an arbitrary empty workspace or a duplicate focus report.
+    fn empty_home_focus<'a>(&self, root: &'a Value) -> Option<Focus<'a>> {
+        if all_nodes(root).iter().any(|(_, node)| node["focused"] == true) {
+            return None;
+        }
+        let home = locate_home(root, &self.home)?;
+        let parked = locate_view(root, self.launcher)?;
+        let enabled = real_outputs(root).into_iter().filter(|o| o["active"] == true).count();
+        if enabled != 1 || home.output["active"] != true || home.output["power"] == false
+            || home.output["name"] != self.home.output.as_str()
+            || home.output["current_workspace"] != self.home.name.as_str()
+            || home.workspace["id"].as_u64() != Some(self.home.id)
+            || home.workspace["name"] != self.home.name.as_str()
+            || parked.workspace["output"] != self.home.output.as_str() || parked.view["app_id"] != "SteamInRust"
+            || !sole_view(parked.workspace, self.launcher) || parked.view["focused"] != false
+        {
+            return None;
+        }
+        let already_home = std::ptr::eq(parked.workspace, home.workspace)
+            && parked.view["visible"] == true;
+        let returning_from_park = empty_workspace(home.workspace) && parked.workspace["name"] == PARK
+            && parked.view["visible"] == false && restorable_launcher(parked.view) == Some(self.launcher);
+        (already_home || returning_from_park).then_some(Focus { workspace: home.workspace, view: None })
+    }
+
     fn plan_home(&self, launcher: Located<'_>, focus: &Focus<'_>) -> Plan {
         let workspace = launcher.workspace;
         if !sole_view(workspace, self.launcher) {
@@ -576,7 +603,12 @@ impl Pair {
         let Some(home) = workspace["name"].as_str().filter(|name| safe_name(name)).map(str::to_owned) else {
             return Plan::Done;
         };
-        Plan::ShowHome { home }
+        if on_focused_workspace && launcher.view["focused"] != true {
+            Plan::FocusHome { home }
+        } else {
+            // A background restore must not switch workspaces.
+            Plan::ShowHome { home }
+        }
     }
 }
 
@@ -918,7 +950,7 @@ mod tests {
             r#"[con_id=7 pid=99 app_id="^SteamInRust$" workspace="^9001$" tiling] move container to workspace 1"#
         );
         assert_eq!(pair.restore_command("9001; exit", "1"), None);
-        assert_eq!(pair.plan(&on_home(false, false)), Plan::ShowHome { home: "1".into() });
+        assert_eq!(pair.plan(&on_home(false, false)), Plan::FocusHome { home: "1".into() });
         assert_eq!(pair.plan(&on_home(true, true)), Plan::Done);
         assert_eq!(pair.plan(&on_home(true, false)), Plan::FocusHome { home: "1".into() });
         assert_eq!(pair.plan(&on_home(false, true)), Plan::ShowHome { home: "1".into() });
@@ -958,7 +990,7 @@ mod tests {
         urgent_home["nodes"][1]["nodes"][0]["nodes"][0]["urgent"] = json!(true);
         assert_eq!(
             pair.plan(&urgent_home),
-            Plan::ShowHome { home: "1".into() }
+            Plan::FocusHome { home: "1".into() }
         );
 
         // Identity, sticky, floating, and other-window guards remain enforced even when urgent=true.

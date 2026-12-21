@@ -2,7 +2,7 @@
 //! D-Bus-only mappings. The rest of the pad is diverted for the shortest
 //! possible time, from the first down edge until the last release.
 use crate::bigpicture::quick_access::chord_bridge::{
-    ChordDebouncer, ChordTrigger, RELEASE_DRAIN_LIMIT,
+    ChordDebouncer, ChordTrigger, GUIDE_CHORD_WINDOW, RELEASE_DRAIN_LIMIT,
 };
 use std::time::{Duration, Instant};
 
@@ -84,7 +84,6 @@ const BACK_BOUNCE_GUARD: Duration = Duration::from_millis(80);
 /// tap's menu emission by this window so a late chord partner wins instead of
 /// opening the plain menu. A deliberate hold (>= GUIDE_CHORD_HOLD) has already
 /// given the chord time to register, so it emits immediately on release.
-const GUIDE_CHORD_WINDOW: Duration = Duration::from_millis(120);
 const GUIDE_CHORD_HOLD: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +113,8 @@ pub(super) struct Gate {
     last_back: Option<Instant>,
     guide_down_at: Option<Instant>,
     pending_guide: Option<Instant>,
+    direct_keyboard_pending: bool,
+    direct_keyboard_until: Option<Instant>,
 }
 
 impl Gate {
@@ -126,7 +127,7 @@ impl Gate {
 
     /// Account for releases while dropping pre-resume and paused signals.
     pub fn discard(&mut self, action: &str, value: f64) {
-        if let Some(key) = Key::from_action(action)
+        if let Some(key) = Key::from_action(action).or_else(|| (action == "ui_osk").then_some(Key::Keyboard))
             && (0.0..=1.0).contains(&value)
         {
             if key.is_down(value, self.blocked) {
@@ -135,6 +136,51 @@ impl Gate {
                 self.blocked &= !key.mask();
             }
         }
+    }
+
+    /// Only for the unique-owner InputEvent stream of the verified temporary
+    /// profile. A device-level keyboard capability is already a complete chord;
+    /// unlike a bare West it may acquire capture before an overlay is mapped.
+    pub fn profile_event(&mut self, action: &str, value: f64, now: Instant) -> Step {
+        if action != "ui_osk" || !(0.0..=1.0).contains(&value) {
+            return self.event(action, value, now);
+        }
+        let bit = Key::Keyboard.mask();
+        if value < 0.5 {
+            self.blocked &= !bit;
+            self.held &= !bit;
+            if self.draining && self.held == 0 { return self.release(); }
+            return Step::Ignore;
+        }
+        if self.draining || self.held & bit != 0 || self.blocked & (bit | Key::Guide.mask()) != 0 {
+            return Step::Ignore;
+        }
+        if !self.captured {
+            if !self.debouncer.can_accept(ChordTrigger::Keyboard, now) { return Step::Ignore; }
+            self.held = bit;
+            self.captured = true;
+            self.guide_chord = true;
+            self.direct_keyboard_pending = true;
+            self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
+            self.opening = Some(now + Duration::from_secs(4));
+            return Step::Acquire;
+        }
+        if self.guide_chord && self.held & Key::Guide.mask() != 0 { return Step::Ignore; }
+        self.held |= bit;
+        self.guide_chord = true;
+        self.pending_guide = None;
+        self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
+        self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now)
+    }
+
+    /// Called only after the worker confirms that the gamepad is captured.
+    pub fn captured_keyboard(&mut self, now: Instant) -> Option<Key> {
+        if std::mem::take(&mut self.direct_keyboard_pending)
+            && let Step::Key(key) = self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now)
+        {
+            return Some(key);
+        }
+        None
     }
 
     pub fn event(&mut self, action: &str, value: f64, now: Instant) -> Step {
@@ -231,7 +277,8 @@ impl Gate {
                 self.escape = Some(now + Duration::from_secs(3));
                 self.guide_down_at = Some(now);
                 self.pending_guide = None;
-                self.guide_chord = self.held & Key::Quick.mask() != 0;
+                self.guide_chord = self.held & (Key::Quick.mask() | Key::Keyboard.mask()) != 0
+                    || self.direct_keyboard_until.is_some_and(|until| now < until);
                 return Step::Ignore;
             }
             self.escape = None;
@@ -1408,6 +1455,23 @@ mod tests {
             assert_eq!(g.closed(t), Step::Release);
             assert!(!g.is_captured());
         }
+    }
+
+    #[test]
+    fn wave1a_verified_osk_precedes_guide_and_never_emits_a_menu_tap() {
+        let now = Instant::now();
+        let mut gate = Gate::default();
+        assert_eq!(gate.event("ui_osk", 1.0, now), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_osk", 1.0, now), Step::Acquire);
+        assert_eq!(gate.captured_keyboard(now), Some(Key::Keyboard));
+        assert_eq!(gate.captured_keyboard(now), None);
+        assert_eq!(gate.profile_event("ui_osk", 1.0, now), Step::Ignore);
+        gate.mapped();
+        assert_eq!(gate.profile_event("ui_guide", 1.0, now), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_osk", 0.0, now), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_guide", 0.0, now), Step::Ignore);
+        assert_eq!(gate.due(now + GUIDE_CHORD_WINDOW), Step::Ignore);
+        assert_eq!(gate.closed(now), Step::Release);
     }
 
     #[test]

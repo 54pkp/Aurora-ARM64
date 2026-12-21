@@ -918,6 +918,8 @@ struct PendingThemeTexture {
 
 pub struct SteamApp {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    drm_root_quiet: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) resume: Option<crate::odin_resume::Monitor>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     resume_recovery: crate::odin_resume::recovery::Recovery,
@@ -1198,11 +1200,24 @@ impl SteamApp {
         let demo = std::env::args().any(|a| a == "--demo");
         let (tx, events) = mpsc::channel();
         let repaint = cc.egui_ctx.clone();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let drm_root_quiet = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let quiet_client = drm_root_quiet.clone();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let logic_wake = eframe::LogicWake::for_context(&repaint);
         let sink: client::Sink = Arc::new(move |e| {
             // A drained FIFO can be older than it looks after suspension.
             // Stamp the existing family receipt at enqueue, not on display.
             let family_received = matches!(&e, Event::Family { .. }).then(crate::bigpicture::FamilyReceiptStamp::now);
             let _ = tx.send((e, family_received));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if quiet_client.load(std::sync::atomic::Ordering::Acquire)
+                && logic_wake.as_ref().is_some_and(eframe::LogicWake::request)
+            {
+                // Drain state/launch events without queueing a ROOT buffer.
+                return;
+            }
             repaint.request_repaint_of(egui::ViewportId::ROOT);
             repaint.request_repaint_of(egui::ViewportId::from_hash_of("friends-window"));
         });
@@ -1303,6 +1318,8 @@ impl SteamApp {
         }
         let (local_tx, local_rx) = mpsc::channel();
         let mut app = Self {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            drm_root_quiet,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             resume,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4241,6 +4258,25 @@ impl SteamApp {
     }
 }
 
+impl SteamApp {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn quiet_game_root(&self, ctx: &egui::Context) -> bool {
+        if self.exiting || self.confirm_exit || !self.anti_cheat_notices.is_empty()
+            || !self.steam_handoffs.is_empty() || ctx.viewport_id() != egui::ViewportId::ROOT {
+            return false;
+        }
+        let focus = &self.bigpicture.focus_arbitrator;
+        let obscured = ctx.input(|i| i.viewport().occluded == Some(true)
+            || (!i.raw.focused && i.viewport().focused != Some(true)
+                && focus.active_game_for_focus_restore().is_some()));
+        crate::bigpicture::frame_pacer::background_root_plan(
+            is_odin_session() && std::env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("drm"),
+            self.bigpicture.is_game_running(),
+            obscured, focus.active_layer().is_overlay(),
+        ).is_some()
+    }
+}
+
 impl eframe::App for SteamApp {
     /// Runs before every frame, and also while the window gets no frames
     /// (minimized or behind a fullscreen game on Wayland). This drives the
@@ -4302,17 +4338,35 @@ impl eframe::App for SteamApp {
         // A boundary may have arrived while draining the channel.
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let show = !self.consume_resume(ctx) && show;
+        // Preserve explicit user navigation, but do not issue an urgency
+        // request to the covered launcher during game-owned input.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let suppress_attention = self.quiet_game_root(ctx);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let suppress_attention = false;
         if show {
             self.show_window(ctx, frame, None);
             // Winit's Focus command has no implementation on Wayland.
-            if self.tray.wayland() && !ctx.input(|i| i.raw.focused) {
+            if !suppress_attention && self.tray.wayland() && !ctx.input(|i| i.raw.focused) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
             }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.drive_resume_recovery(ctx, frame);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        crate::bigpicture::odin::logic(self, ctx);
+        {
+            // A full Pages UI here belongs to the independent layer host,
+            // not to ROOT. It determines whether that host may park.
+            crate::bigpicture::frame_pacer::with_drawer_pass(|| crate::bigpicture::odin::logic(self, ctx));
+            crate::odin_sway::feedback::schedule_close_sample(&self._rt);
+            let quiet = self.quiet_game_root(ctx);
+            if self.drm_root_quiet.swap(quiet, std::sync::atomic::Ordering::AcqRel)
+                && !quiet && (!self.bigpicture.is_game_running() || ctx.input(|i| i.raw.focused))
+            {
+                // A real return to the launcher needs one visible frame.
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+        }
         self.tick_power_and_battery_policies(ctx);
         crate::overlay::logic(self, ctx);
         self.drained_in_logic = true;
@@ -4410,6 +4464,13 @@ impl eframe::App for SteamApp {
             return;
         }
         let ctx = ui.ctx().clone();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.quiet_game_root(&ctx) && !ctx.input(|i| i.viewport().close_requested()) {
+            // Logic still drives lifecycle and independent overlay input. Do
+            // not paint the root page or schedule its clock/animation timers.
+            self.drained_in_logic = false;
+            return;
+        }
         // "Limit to 60 fps" (Settings > Accessibility): never sleep on the GUI
         // thread (which stalls Wayland/input dispatch); pace redraws via egui's
         // repaint scheduler instead.

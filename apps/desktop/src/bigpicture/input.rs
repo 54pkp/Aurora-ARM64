@@ -429,6 +429,7 @@ struct HeldDirections {
     last_raw: client::LauncherPadSample,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     blocked: client::LauncherPadSample,
+    pending_west: Option<Instant>,
     prev_buttons: u16,
     prev_misc: bool,
     dpad: [bool; 4],
@@ -674,6 +675,7 @@ impl HeldDirections {
     /// currently held direction or scroll axis is latched as suppressed
     /// until it returns to neutral so no ghost repeat fires on the new screen.
     fn cancel_repeats(&mut self) {
+        self.pending_west = None;
         for i in 0..4 {
             if self.dpad[i] || self.stick[i] {
                 self.suppressed_dirs[i] = true;
@@ -696,6 +698,12 @@ impl HeldDirections {
 
     fn update_sample_with_swap(&mut self, sample: &client::LauncherPadSample, out: &mut Vec<Press>, swap: bool) {
         let start = out.len();
+        // Flush an old standalone X before evaluating a newer Guide edge,
+        // regardless of whether the sample or timer was serviced first.
+        if self.pending_west.is_some_and(|deadline| Instant::now() >= deadline) {
+            self.pending_west = None;
+            out.push(Press::X);
+        }
         // Button edges (Guide processed first so Guide+A / Guide+X chording works in one frame).
         let changed = self.prev_buttons ^ sample.buttons;
         if changed != 0 {
@@ -845,16 +853,13 @@ impl HeldDirections {
             let _ = self.chords.on_button(GamepadButton::Guide, pressed, now_ms);
             if pressed {
                 self.guide_down = true;
-                // Guide overlapping an already-down X is not a bare STEAM tap.
-                // X was already delivered on its down edge; do not guess a
-                // second shortcut from that older press. A new X edge below
-                // still produces exactly one ToggleOsk when Guide leads.
+                // Only an overlapping X still in the chord window can be consumed.
                 let follows_held_x = self.prev_buttons & buttons & BTN_X != 0;
                 self.guide_chorded = follows_held_x;
                 self.guide_sheet_deadline = (!follows_held_x).then_some(now + CHORD_SHEET_HOLD_DELAY);
                 self.guide_sheet_shown = false;
                 self.guide_b_deadline = None;
-                return None;
+                return (follows_held_x && self.pending_west.take().is_some()).then_some(Press::ToggleOsk);
             }
             let emit_guide = self.guide_down && !self.guide_chorded && !self.guide_sheet_shown;
             self.guide_down = false;
@@ -865,6 +870,9 @@ impl HeldDirections {
             self.guide_ls_dir = 0;
             self.next_guide_ls = None;
             return emit_guide.then_some(Press::Guide);
+        }
+        if bit == BTN_X && !pressed {
+            return self.pending_west.take().map(|_| Press::X);
         }
         if self.guide_down {
             let mapped = button_press(bit, swap);
@@ -923,11 +931,19 @@ impl HeldDirections {
             let _ = self.chords.on_button(GamepadButton::B, false, now_ms);
             return None;
         }
+        if bit == BTN_X && pressed {
+            self.pending_west = Some(now + super::quick_access::chord_bridge::GUIDE_CHORD_WINDOW);
+            return None;
+        }
         pressed.then(|| button_press(bit, swap)).flatten()
     }
 
     fn due_chords(&mut self, now: Instant) -> Vec<Press> {
         let mut out = Vec::new();
+        if self.pending_west.is_some_and(|deadline| now >= deadline) {
+            self.pending_west = None;
+            out.push(Press::X);
+        }
         if let Some(deadline) = self.guide_b_deadline
             && now >= deadline
         {
@@ -1241,6 +1257,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         if !active {
                             // Keep Guide edges/chords for background wake, but
                             // never arm a direction or chord timer in a hidden window.
+                            state.pending_west = None;
                             state.dpad = [false; 4];
                             state.stick = [false; 4];
                             state.next = [None; 4];
@@ -1996,10 +2013,9 @@ mod tests {
         ] {
             assert_eq!(run(&samples), [Press::ToggleOsk]);
         }
-        // An X that was already reported cannot produce a second action, and
-        // releasing this Guide must not trigger a bare menu navigation.
-        assert_eq!(run(&[BTN_X, both, BTN_GUIDE, 0]), [Press::X]);
-        assert_eq!(run(&[BTN_X, both, BTN_X, 0, BTN_GUIDE, 0]), [Press::X, Press::Guide]);
+        // The same physical chord can arrive with X one sample earlier.
+        assert_eq!(run(&[BTN_X, both, BTN_GUIDE, 0]), [Press::ToggleOsk]);
+        assert_eq!(run(&[BTN_X, both, BTN_X, 0, BTN_GUIDE, 0]), [Press::ToggleOsk, Press::Guide]);
         // No overlap: two independent actions remain independent.
         assert_eq!(run(&[BTN_X, 0, BTN_GUIDE, 0]), [Press::X, Press::Guide]);
     }

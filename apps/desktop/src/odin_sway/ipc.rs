@@ -35,7 +35,15 @@ const RESTORE_DELAY: Duration = Duration::from_millis(20);
 const RESTORE_WAIT_RETRY: Duration = Duration::from_millis(200);
 #[cfg(not(test))]
 const RESTORE_WAIT_RETRY: Duration = Duration::from_millis(250);
-const MAX_RESTORE_WAIT_RETRIES: u8 = 8;
+const RESTORE_WINDOW: Duration = Duration::from_secs(15);
+
+// Retain the lease after the timed budget: a new workspace/window event can
+// still wake the planner. One attempt at the deadline is permitted; no spin.
+fn restore_backoff(elapsed: Duration, retries: u8) -> Option<Duration> {
+    let left = RESTORE_WINDOW.checked_sub(elapsed)?;
+    if left.is_zero() { return None; }
+    Some((RESTORE_WAIT_RETRY * (1u32 << retries.min(3))).min(Duration::from_secs(1)).min(left))
+}
 const ACTION_TIMEOUT: Duration = Duration::from_millis(800);
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 #[cfg(any(test, target_os = "linux"))]
@@ -419,10 +427,10 @@ async fn follow_with_reconnect<S, Conn, Fut, F>(
     F: Fn(u32) -> Option<Process> + Clone,
 {
     let mut attempts = 0usize;
+    let mut watch = Watch::new(pid, identify.clone());
     loop {
-        let watch = Watch::new(pid, identify.clone());
         let launcher = watch.launcher_app_id();
-        match events.run(pid, watch, headless).await {
+        match events.run(pid, &mut watch, headless).await {
             Ok(()) => {
                 eprintln!("aurora-sway: window event stream closed; attempting reconnect");
             }
@@ -447,7 +455,9 @@ async fn follow_with_reconnect<S, Conn, Fut, F>(
                     if std::mem::take(&mut needs_reconciliation) {
                         let synchronized = match tokio::time::timeout(
                             ACTION_TIMEOUT,
-                            reconcile_orphaned_parked_launcher(&mut reconnected.commands, pid, launcher),
+                            reconcile_with_snapshot(&mut reconnected.commands, pid, launcher, |tree| {
+                                watch.seed_reconnect(tree, Instant::now());
+                            }),
                         )
                         .await
                         {
@@ -473,6 +483,10 @@ async fn follow_with_reconnect<S, Conn, Fut, F>(
                         };
                         // A cancelled request can leave a partial frame or a late reply.
                         // Keep the subscription if the command socket can be replaced.
+                        if !synchronized {
+                            // No usable snapshot: do not carry stale IDs into normal observation.
+                            watch = Watch::new(pid, identify.clone());
+                        }
                         if !synchronized
                             && !reconnect_commands_after_timeout(
                                 &mut reconnected.commands,
@@ -541,20 +555,27 @@ impl<S: CommandSocket> Events<S> {
     pub(super) async fn run<F: Fn(u32) -> Option<Process>>(
         &mut self,
         pid: u32,
-        watch: Watch<F>,
+        watch: &mut Watch<F>,
         headless: bool,
     ) -> Result<()> {
         // Default-enable workspace parking on real --drm sessions unless
         // explicitly disabled with AURORA_SWAY_PARK_SPLIT=0; keep --virtual opt-in.
         let park_split = park_split_enabled(headless, std::env::var_os(super::PARK_SPLIT).as_deref());
-        self.run_with(pid, watch, park_split).await
+        self.observe(pid, watch, park_split).await
     }
 
+    #[cfg(test)]
     pub(super) async fn run_with<F: Fn(u32) -> Option<Process>>(
         &mut self,
         pid: u32,
         mut watch: Watch<F>,
         park_split: bool,
+    ) -> Result<()> {
+        self.observe(pid, &mut watch, park_split).await
+    }
+
+    async fn observe<F: Fn(u32) -> Option<Process>>(
+        &mut self, pid: u32, watch: &mut Watch<F>, park_split: bool,
     ) -> Result<()> {
         // A pending Focus correction or Park move can be coalesced. Restore
         // is driven by the same timer, but keeps its lease until the game's
@@ -598,21 +619,24 @@ impl<S: CommandSocket> Events<S> {
                         let action = async {
                             match reason {
                                 Action::Focus(why) => {
-                                    correct(&mut self.commands, &mut watch, why).await?;
+                                    correct(&mut self.commands, watch, why).await?;
                                     Ok::<Option<Outcome>, Box<dyn std::error::Error>>(None)
                                 }
-                                Action::Park(game) => Ok(park(&mut self.commands, &watch, game).await?.map(Outcome::Parked)),
+                                Action::Park(game) => Ok(park(&mut self.commands, watch, game).await?.map(Outcome::Parked)),
                                 Action::RefocusParked(game) => {
                                     if let Some(lease) = parked.as_ref().filter(|lease| lease.pair.game() == game)
                                         && restore.is_none()
                                     {
-                                        refocus_parked_game(&mut self.commands, &watch, lease).await?;
+                                        refocus_parked_game(&mut self.commands, watch, lease).await?;
                                     }
                                     Ok(None)
                                 }
                                 Action::Restore => {
                                     let flow = match parked.as_ref() {
-                                        Some(lease) => restore_now(&mut self.commands, &watch, lease).await?,
+                                        Some(lease) if lease.populated() == Some(true)
+                                            && restore.as_ref().is_some_and(|r| r.since.elapsed() < RESTORE_WINDOW)
+                                            => RestoreFlow::Wait,
+                                        Some(lease) => restore_now(&mut self.commands, watch, lease).await?,
                                         None => RestoreFlow::Release,
                                     };
                                     Ok(Some(Outcome::Restore(flow)))
@@ -646,12 +670,13 @@ impl<S: CommandSocket> Events<S> {
                             }
                             BoundedAction::Ok(Some(Outcome::Restore(RestoreFlow::Wait))) => {
                                 if parked.is_some()
-                                    && restore.is_some()
-                                    && restore_wait_retries < MAX_RESTORE_WAIT_RETRIES
+                                    && let Some(delay) = restore.as_ref().and_then(|r| {
+                                        restore_backoff(r.since.elapsed(), restore_wait_retries)
+                                    })
                                 {
-                                    restore_wait_retries += 1;
+                                    restore_wait_retries = restore_wait_retries.saturating_add(1);
                                     pending = Some((
-                                        tokio::time::Instant::now() + RESTORE_WAIT_RETRY,
+                                        tokio::time::Instant::now() + delay,
                                         Action::Restore,
                                     ));
                                 }
@@ -1014,7 +1039,8 @@ async fn restore_now<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + 
     let pair = &lease.pair;
     // After the grace window, still refuse while a live window from this
     // launch remains mapped (for example a dialog belonging to the game).
-    if lease.populated() != Some(false) && watch.scope_open(pair.scope()) {
+    let populated = lease.populated();
+    if populated.is_none() || (populated == Some(true) && watch.scope_open(pair.scope())) {
         return Ok(RestoreFlow::Wait);
     }
     for _ in 0..3 {
@@ -1113,7 +1139,22 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
     #[cfg(test)]
     eprintln!("focus probe correction");
     let ok = match reason {
-        Reason::XwaylandGame { .. } | Reason::RefocusGame { .. } => fullscreen_borderless(commands, target).await?,
+        Reason::RefocusGame { .. } => {
+            let _ = fullscreen_borderless(commands, target).await?;
+            let observed = window_tree(commands).await?;
+            // A fresh selection returns Some only if the very same, owned
+            // window is still focused and still *not* fullscreen. Do not
+            // retry when the user changed games or a dialog became active.
+            if watch.refocus_confirmed(&observed, target) {
+                true
+            } else if watch.select(&observed, reason, Instant::now()) == Some(target) {
+                let _ = fullscreen_borderless(commands, target).await?;
+                watch.refocus_confirmed(&window_tree(commands).await?, target)
+            } else {
+                false
+            }
+        }
+        Reason::XwaylandGame { .. } => fullscreen_borderless(commands, target).await?,
         Reason::SteamHandoffGame { .. } => focus_fullscreen_borderless(commands, target).await?,
         Reason::Console { .. } | Reason::Return { .. } => fullscreen(commands, target).await?,
     };
@@ -1190,16 +1231,25 @@ fn sole_reconnect_launcher(
     Some((view, v["focused"] == true && v["fullscreen_mode"] == 1))
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(test)]
 async fn reconcile_orphaned_parked_launcher<S: AsyncRead + AsyncWrite + Unpin>(
     commands: &mut S,
     pid: u32,
     launcher: &str,
 ) -> Result<bool> {
+    reconcile_with_snapshot(commands, pid, launcher, |_| {}).await
+}
+
+#[cfg(any(test, target_os = "linux"))]
+async fn reconcile_with_snapshot<S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S, pid: u32, launcher: &str, seed: impl FnOnce(&Value),
+) -> Result<bool> {
+    let tree = window_tree(commands).await?;
+    seed(&tree);
     let candidate = |tree: &Value, workspace: &str| {
         sole_reconnect_launcher(tree, pid, launcher, workspace).map(|(view, _)| view)
     };
-    let Some(target) = candidate(&window_tree(commands).await?, "9001") else {
+    let Some(target) = candidate(&tree, "9001") else {
         return Ok(false);
     };
     if candidate(&window_tree(commands).await?, "9001") != Some(target) {
@@ -2155,8 +2205,8 @@ mod tests {
             ],
             "floating_nodes": []
         });
-        // Transient empty-focus tree triggers Plan::Wait -> RestoreFlow::Wait.
-        let transient_wait_tree = json!({
+        // An unconfirmed output transition must still wait for a stable tree.
+        let mut transient_wait_tree = json!({
             "type": "root",
             "nodes": [
                 {"name": "__i3", "type": "output", "nodes": [{"name": "__i3_scratch", "type": "workspace", "nodes": [], "floating_nodes": []}], "floating_nodes": []},
@@ -2175,6 +2225,7 @@ mod tests {
             ],
             "floating_nodes": []
         });
+        transient_wait_tree["nodes"][1]["current_workspace"] = json!("unknown");
         let parked_ready_tree = json!({
             "type": "root",
             "nodes": [
@@ -2371,10 +2422,11 @@ mod tests {
                 "change":"close", "container":{"id":8,"pid":GAME,"fullscreen_mode":0}
             }))).await.unwrap();
 
-            // No focus yet; the observer must wait, not issue Move. No further
-            // events are fed: the real retry must see a safe, focused empty
-            // workspace 1. The already-known parked launcher remains urgent.
-            ipc_exchange(&mut control, GET_TREE, "", &parked(false)).await;
+            // An output transition still blocks Move. No further events are fed:
+            // the live retry must see an active home before moving urgent Home.
+            let mut transitioning = parked(false);
+            transitioning["nodes"][1]["current_workspace"] = json!("unknown");
+            ipc_exchange(&mut control, GET_TREE, "", &transitioning).await;
             ipc_exchange(&mut control, GET_TREE, "", &parked(true)).await;
             if reply == W1102Reply::OccupiedOnRecheck {
                 ipc_exchange(&mut control, GET_TREE, "", &occupied).await;

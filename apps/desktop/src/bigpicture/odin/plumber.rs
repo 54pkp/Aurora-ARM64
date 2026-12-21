@@ -41,7 +41,10 @@ const ON: u32 = 3; // GamepadOnly, never intercept the keyboard or mouse.
 pub(super) const MAPPED: u8 = 201;
 pub(super) const ACK: u8 = 202;
 pub(super) const CLOSED: u8 = 203;
-const EXTRA: &str = "- name: AuroraGuide\n  source_event:\n    gamepad:\n      button: Guide\n  target_events:\n  - dbus: ui_guide\n- name: AuroraQuick\n  source_event:\n    gamepad:\n      button: QuickAccess\n  target_events:\n  - dbus: ui_quick\n";
+// v0.83.0 DeviceProfile has one source_event per mapping (multi-source
+// chords belong to the device capability map). Forward a resolved Keyboard
+// capability even in pass mode. Do NOT map plain West away from the game.
+const EXTRA: &str = "- name: AuroraGuide\n  source_event:\n    gamepad:\n      button: Guide\n  target_events:\n  - dbus: ui_guide\n- name: AuroraQuick\n  source_event:\n    gamepad:\n      button: QuickAccess\n  target_events:\n  - dbus: ui_quick\n- name: AuroraKeyboard\n  source_event:\n    gamepad:\n      button: Keyboard\n  target_events:\n  - dbus: ui_osk\n";
 
 fn digest(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
@@ -322,6 +325,12 @@ impl State {
         self.name == current.name && self.dbus == current.dbus && self.targets == current.targets
     }
 
+    fn usable_targets(&self) -> bool {
+        !self.targets.is_empty() && self.targets.len() <= MAX_TARGETS
+            && self.targets.iter().all(|p| p.starts_with("/org/shadowblip/InputPlumber/devices/target/"))
+            && self.targets.iter().any(|p| p.starts_with("/org/shadowblip/InputPlumber/devices/target/gamepad"))
+    }
+
     fn transitional(&self, active: &str, current: &Self) -> bool {
         (current.yaml == active && current.path == self.path)
             || (current.yaml == self.yaml && current.path.is_empty())
@@ -560,37 +569,52 @@ fn evaluate_original_map_convergence(
     }
 }
 
+type TargetJob = Box<dyn FnOnce() + Send>;
+static TARGET_WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<TargetJob>>> = std::sync::OnceLock::new();
+
 fn spawn_busctl_argv(argv: Vec<String>) {
-    let Some((program, args)) = argv.split_first() else {
+    let Some((program, args)) = argv.split_first() else { return; };
+    if program != "busctl" || args.is_empty() { return; }
+    let worker = TARGET_WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<TargetJob>();
+        std::thread::Builder::new().name("odin-ip-target".into()).spawn(move || {
+            for job in rx { job(); }
+        }).ok().map(|_| tx)
+    });
+    let Some(worker) = worker else {
+        eprintln!("aurora-menu-input: target worker unavailable");
         return;
     };
-    if program != "busctl" || args.is_empty() {
-        return;
-    }
-    let program = program.clone();
     let args = args.to_vec();
-    if let Err(err) = std::thread::Builder::new()
-        .name("odin-ip-target".into())
-        .spawn(move || {
-            match std::process::Command::new(&program)
-                .args(&args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-            {
-                Ok(status) if status.success() => {}
-                Ok(status) => {
-                    eprintln!("aurora-menu-input: SetTargetDevices busctl exited with {status}");
-                }
-                Err(err) => {
-                    eprintln!("aurora-menu-input: SetTargetDevices busctl failed: {err}");
-                }
-            }
-        })
-    {
-        eprintln!("aurora-menu-input: failed to spawn SetTargetDevices thread: {err}");
+    // One ordered worker for apply AND RAII restore across rapid game switches.
+    if worker.send(Box::new(move || {
+        match std::process::Command::new("busctl")
+            .arg("--timeout=2s").args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            Ok(status) if status.success() => {}
+            Ok(status) => eprintln!("aurora-menu-input: SetTargetDevices exited with {status}"),
+            Err(err) => eprintln!("aurora-menu-input: SetTargetDevices failed: {err}"),
+        }
+    })).is_err() {
+        eprintln!("aurora-menu-input: target worker stopped");
     }
+}
+
+/// A FIFO fence for all previous target switches/restores. No blocking in the
+/// UI thread and no fixed sleep; launch against the actual stock state even
+/// when busctl failed. Request a frame only once the job has completed.
+pub(super) fn target_fence(ctx: &egui::Context) -> Option<std::sync::mpsc::Receiver<()>> {
+    let tx = TARGET_WORKER.get()?.as_ref()?;
+    let ctx = ctx.clone();
+    let (ready, rx) = std::sync::mpsc::channel();
+    tx.send(Box::new(move || {
+        if ready.send(()).is_ok() { ctx.request_repaint_of(egui::ViewportId::ROOT); }
+    })).ok()?;
+    Some(rx)
 }
 
 /// Apply an InputPlumber v0.83.0 virtual controller target via a custom
@@ -740,7 +764,12 @@ impl Lease {
     }
     async fn current(&self) -> Result<State> {
         let state = self.identified().await?;
-        if !self.original.same_device(&state) {
+        // identified() still pins the service owner, composite name and D-Bus
+        // endpoint. Only virtual output nodes may be replaced during startup;
+        // the exact stock/tagged map and mode checks still precede writes.
+        if !self.original.same_device(&state)
+            && !(state.usable_targets() && (self.original_map(&state) || self.owns(&state)))
+        {
             return Err("controller targets changed".into());
         }
         Ok(state)
@@ -871,7 +900,16 @@ impl Lease {
     /// failure on `RESYNC`.
     async fn rebind_after_restart(&mut self) -> Result<()> {
         let new_owner = owner(&self.bus).await?;
-        let fresh = State::read(&proxy(&self.bus, &new_owner).await?).await?;
+        let p = proxy(&self.bus, &new_owner).await?;
+        let mut fresh = State::read(&p).await?;
+        // SetTargetDevices can briefly withdraw the old virtual targets before
+        // publishing the new ones. Poll read-only inside the outer 3s budget.
+        for _ in 0..8 {
+            if fresh.name != self.original.name || (!fresh.dbus.is_empty() && fresh.usable_targets()) { break; }
+            sleep(Duration::from_millis(35)).await;
+            fresh = State::read(&p).await?;
+        }
+        drop(p);
         if fresh.name != self.original.name
             || fresh.dbus.len() != 1
             || !fresh.dbus[0].starts_with("/org/shadowblip/InputPlumber/devices/target/dbus")
@@ -885,7 +923,7 @@ impl Lease {
             self.owns_mode = false;
             self.attempted = false;
             self.arm().await?;
-        } else if self.owns(&fresh) && fresh.mode == 0 {
+        } else if self.owns(&fresh) && fresh.mode == 0 && fresh.usable_targets() {
             self.unique = new_owner;
             self.original.targets = fresh.targets;
             self.original.dbus = fresh.dbus;
@@ -1032,18 +1070,29 @@ impl Lease {
                 }=>gate.due(Instant::now()),
                 m=events.next()=>{
                     let m=m.ok_or("event stream ended")?;
+                    let header = m.header();
+                    if header.sender().map(|s| s.as_str()) != Some(self.unique.as_str())
+                        || header.path().map(|s| s.as_str()) != self.original.dbus.first().map(String::as_str)
+                    {
+                        continue;
+                    }
                     let body=m.body();
                     let (action,value):(&str,f64)=body.deserialize()?;
-                    if paused || (retiring && !gate.draining()) || cutoff.is_some_and(|at| m.recv_position() <= at) {
+                    if paused || needs_rebind || (retiring && !gate.draining()) || cutoff.is_some_and(|at| m.recv_position() <= at) {
                         gate.discard(action, value);
                         continue;
                     }
-                    gate.event(action,value,Instant::now())
+                    gate.profile_event(action,value,Instant::now())
                 },
             };
             match step {
                 Step::Ignore => {}
-                Step::Acquire => timeout(Duration::from_secs(1), self.capture(true, Some(&mut channel))).await??,
+                Step::Acquire => {
+                    timeout(Duration::from_secs(1), self.capture(true, Some(&mut channel))).await??;
+                    if let Some(key) = gate.captured_keyboard(Instant::now()) {
+                        timeout(Duration::from_secs(1), channel.write_u8(key as u8)).await??;
+                    }
+                }
                 Step::Release => {
                     timeout(Duration::from_secs(1), self.capture(false, None)).await??;
                     timeout(Duration::from_secs(1), channel.write_u8(RELEASED)).await??;

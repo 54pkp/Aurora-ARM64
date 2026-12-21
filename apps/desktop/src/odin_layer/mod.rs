@@ -56,6 +56,14 @@ pub(crate) struct Frame {
     pub probe_label: Option<&'static str>,
 }
 
+// A cancelled/undelivered frame is never uploaded. epaint requires an
+// explicit clear for unapplied deltas, including when a queue is dropped.
+impl Drop for Frame {
+    fn drop(&mut self) {
+        self.textures.clear();
+    }
+}
+
 pub(crate) use client::text_request::TextRequestKey;
 
 #[derive(Clone)]
@@ -93,6 +101,8 @@ pub(crate) struct Host {
     pub events: Receiver<Message>,
     frames: SyncSender<Work>,
     wake: UnixStream,
+    track_pages: bool,
+    drew_pages: bool,
 }
 
 impl Host {
@@ -136,6 +146,8 @@ impl Host {
             sender,
             repaint: Wake::new(&repaint),
             phase: WorkerPhase::Active,
+            surface_epoch: 0,
+            first_menu_callback: false,
             closed: false,
             size: None,
             exact_size: None,
@@ -157,7 +169,11 @@ impl Host {
             }
             state.send(Message::Closed);
         })?;
-        Ok(Self { events, frames, wake })
+        Ok(Self {
+            events, frames, wake,
+            track_pages: warm && !passive && std::env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("drm"),
+            drew_pages: false,
+        })
     }
 
     pub fn show(&mut self, trace: bool) -> bool {
@@ -165,10 +181,19 @@ impl Host {
     }
 
     pub fn hide(&mut self) -> bool {
+        if self.track_pages && (self.drew_pages || crate::bigpicture::frame_pacer::drew_drawer_page()) {
+            // Existing caller maps false to Close and discards both the egui
+            // context/atlas and the matching renderer. Simple drawers stay warm.
+            self.close();
+            return false;
+        }
         self.frames.try_send(Work::Hide).is_ok() && self.wake.write_all(&[1]).is_ok()
     }
 
     pub fn submit(&mut self, frame: Frame) -> bool {
+        if self.track_pages {
+            self.drew_pages |= crate::bigpicture::frame_pacer::drew_drawer_page();
+        }
         self.frames.try_send(Work::Render(frame)).is_ok() && self.wake.write_all(&[1]).is_ok()
     }
 
@@ -207,6 +232,8 @@ struct State {
     sender: Sender<Message>,
     repaint: Wake,
     phase: WorkerPhase,
+    surface_epoch: u64,
+    first_menu_callback: bool,
     closed: bool,
     size: Option<[u32; 2]>,
     exact_size: Option<[u32; 2]>,
@@ -349,17 +376,22 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
     }
 }
 
-impl Dispatch<wl_callback::WlCallback, ()> for State {
+impl Dispatch<wl_callback::WlCallback, u64> for State {
     fn event(
         state: &mut Self,
         _: &wl_callback::WlCallback,
         _: wl_callback::Event,
-        _: &(),
+        epoch: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if state.phase != WorkerPhase::Active {
+        // The server owns wl_callback's destructor. Ignore a late done
+        // instead of granting a frame slot to the next surface.
+        if state.phase != WorkerPhase::Active || *epoch != state.surface_epoch {
             return;
+        }
+        if std::mem::take(&mut state.first_menu_callback) {
+            crate::odin_sway::feedback::next_menu_frame();
         }
         if state.trace { eprintln!("aurora-layer-step: frame_done"); }
         state.send(Message::Ready);
@@ -494,6 +526,9 @@ fn worker(
 
     'session: loop {
         state.phase = WorkerPhase::Active;
+        state.surface_epoch = state.surface_epoch.wrapping_add(1);
+        state.first_menu_callback = namespace == "aurora-game-menu"
+            && std::env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("drm");
         state.closed = false;
         state.size = None;
         state.exact_size = None;
@@ -529,11 +564,13 @@ fn worker(
         let started = std::time::Instant::now();
         let mut shutdown = !warm;
 
-        'active: loop {
+        // A render/configure error must take the same resource teardown as
+        // an explicit hide. Propagate it only after the native owners retire.
+        let active_result: Result<()> = (|| 'active: loop {
             queue.dispatch_pending(state)?;
             if state.closed {
                 shutdown = true;
-                break 'active;
+                break 'active Ok(());
             }
             if let Some(refresh) = &mut placement {
                 let output = state.placement_output.as_ref().and_then(PlacementOutput::verified_name);
@@ -589,14 +626,14 @@ fn worker(
             if fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
                 drop(guard);
                 shutdown = true;
-                break 'active;
+                break 'active Ok(());
             }
             if fds[0].revents != 0 {
                 guard.read()?;
                 queue.dispatch_pending(state)?;
                 if state.closed {
                     shutdown = true;
-                    break 'active;
+                    break 'active Ok(());
                 }
             } else {
                 drop(guard);
@@ -605,7 +642,7 @@ fn worker(
                 let mut buf = [0u8; 16];
                 if wake.read(&mut buf)? == 0 {
                     shutdown = true;
-                    break 'active;
+                    break 'active Ok(());
                 }
                 // Drain the burst first so any queued Hide or Disconnect aborts
                 // stale Work::Render items without committing a buffer (W15.03/W15.04).
@@ -626,14 +663,18 @@ fn worker(
                 match classify_active_batch(disconnected, has_hide) {
                     ActiveBatchAction::ShutdownWithoutCommit => {
                         shutdown = true;
-                        break 'active;
+                        break 'active Ok(());
                     }
-                    ActiveBatchAction::HideWithoutCommit => break 'active,
+                    ActiveBatchAction::HideWithoutCommit => {
+                        // Never reuse a painter whose atlas updates were cancelled.
+                        shutdown |= pending.iter().any(|w| matches!(w, Work::Render(f) if !f.textures.is_empty()));
+                        break 'active Ok(());
+                    }
                     ActiveBatchAction::Process => {}
                 }
                 for work in pending {
                     let frame = match work {
-                        Work::Hide => break 'active,
+                        Work::Hide => break 'active Ok(()),
                         Work::Show { trace } => {
                             state.trace = trace;
                             continue;
@@ -653,7 +694,7 @@ fn worker(
                                 state.send(Message::NotInserted);
                             }
                             shutdown = true;
-                            break 'active;
+                            break 'active Ok(());
                         }
                         Work::CommitFallback(value) => {
                             if !text::commit_fallback(
@@ -668,7 +709,7 @@ fn worker(
                                 state.send(Message::NotInserted);
                             }
                             shutdown = true;
-                            break 'active;
+                            break 'active Ok(());
                         }
                     };
                     let size = state.size.ok_or("frame before configure")?;
@@ -694,7 +735,7 @@ fn worker(
                         state.send(Message::Redraw);
                         continue;
                     }
-                    surface.frame(&q, ());
+                    surface.frame(&q, state.surface_epoch);
                     // Only the isolated test drawer supplies a label. Normal sessions
                     // incur no feedback objects, per-frame logging or capture.
                     if let Some(label) = frame.probe_label {
@@ -710,17 +751,33 @@ fn worker(
                     has_buffer = true;
                 }
             }
+        })();
+        if active_result.is_err() {
+            shutdown = true;
         }
 
         // Release cursor and seat bindings before unmapping so Sway never keeps a
         // software cursor or exclusive keyboard grab over the fullscreen game
         // after multi-page menu return (W15.03/W15.04).
         state.phase = WorkerPhase::Teardown;
+        let close = (has_buffer && !state.closed && namespace == "aurora-game-menu"
+            && std::env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("drm"))
+            .then(crate::odin_sway::feedback::DrawerCloseWindow::begin);
+        state.seat.clear_cursor();
+        // wl_pointer.release invalidates the object. Submit the hide while
+        // the last active enter serial still belongs to that object.
+        conn.flush()?;
         state.seat.release_on_close();
         if let Some(seat) = seat {
             seat.release();
         }
-        let teardown = TeardownPlan::for_surface(has_buffer, state.closed);
+        // wl_egl_window can already own a native buffer before our first
+        // successful swap. It needs the same null-attach transaction.
+        let teardown = TeardownPlan::for_surface(
+            has_buffer,
+            renderer.as_ref().is_some_and(egl::Renderer::has_surface),
+            state.closed,
+        );
         // Remove the full-output layer before detaching EGLSurface. A
         // null-buffer commit with cleared keyboard interactivity and input/opaque
         // regions unmaps a layer surface cleanly without destroying the native
@@ -748,29 +805,34 @@ fn worker(
             }
         }
 
-        if !shutdown && warm && !state.closed {
-            // Keep EGLDisplay, EGLContext, GLES3 shaders, and font atlas warm;
-            // destroy EGLSurface + zwlr_layer_surface_v1 + wl_surface and drain
-            // pending surface release events via roundtrip so hardware direct
-            // scanout resumes immediately (W15.03/W15.04).
+        let park = !shutdown && warm && !state.closed;
+        if park {
             if let Some(r) = &mut renderer {
                 r.detach_surface();
             }
-            layer.destroy();
-            surface.destroy();
-            drop(layer);
-            drop(surface);
-            if teardown.roundtrip_after_destroy {
-                let _ = queue.roundtrip(state);
-            } else {
-                let _ = conn.flush();
-            }
+        } else {
+            // Drop destroys the painter with its context current, then detaches
+            // EGL before either Wayland object can be destroyed.
+            drop(renderer.take());
+        }
+        layer.destroy();
+        surface.destroy();
+        drop(layer);
+        drop(surface);
+        // Even compositor-closed roles must drain their destroy requests;
+        // the protocol barrier is not evidence of physical presentation.
+        queue.roundtrip(state)?;
+        if let Some(close) = close {
+            close.released();
+        }
+        if presentation.is_some() {
+            mark_teardown("destroy");
+        }
+        active_result?;
+        if park {
             state.size = None;
             state.seat = Default::default();
             state.phase = WorkerPhase::Parked;
-            if presentation.is_some() {
-                mark_teardown("destroy");
-            }
             state.send(Message::Hidden);
 
             'parked: loop {
@@ -835,22 +897,6 @@ fn worker(
                 }
             }
         } else {
-            if let Some(r) = &mut renderer {
-                r.detach_surface();
-            }
-            renderer = None;
-            layer.destroy();
-            surface.destroy();
-            drop(layer);
-            drop(surface);
-            if teardown.roundtrip_after_destroy {
-                let _ = queue.roundtrip(state);
-            } else {
-                let _ = conn.flush();
-            }
-            if presentation.is_some() {
-                mark_teardown("destroy");
-            }
             break 'session;
         }
     }
@@ -937,6 +983,7 @@ enum ParkedOutcome {
 fn fold_parked_work(current: ParkedOutcome, item: Option<&Work>) -> ParkedOutcome {
     match (current, item) {
         (ParkedOutcome::Exit, _) | (_, None) => ParkedOutcome::Exit,
+        (_, Some(Work::Render(f))) if !f.textures.is_empty() => ParkedOutcome::Exit,
         (_, Some(Work::Show { trace })) => ParkedOutcome::Wake { trace: *trace },
         (_, Some(Work::Hide)) => ParkedOutcome::StayParked { ack_hidden: true },
         // W15.03/W15.04: Drop stale renders/commits while parked without
@@ -950,24 +997,21 @@ struct TeardownPlan {
     release_interactivity_and_regions: bool,
     unmap_null_buffer: bool,
     commit_before_egl_drop: bool,
-    roundtrip_after_destroy: bool,
 }
 
 impl TeardownPlan {
-    fn for_surface(has_buffer: bool, compositor_closed: bool) -> Self {
+    fn for_surface(has_buffer: bool, egl_attached: bool, compositor_closed: bool) -> Self {
         if compositor_closed {
             Self {
                 release_interactivity_and_regions: false,
                 unmap_null_buffer: false,
                 commit_before_egl_drop: false,
-                roundtrip_after_destroy: false,
             }
         } else {
             Self {
                 release_interactivity_and_regions: true,
-                unmap_null_buffer: has_buffer,
+                unmap_null_buffer: has_buffer || egl_attached,
                 commit_before_egl_drop: true,
-                roundtrip_after_destroy: true,
             }
         }
     }
@@ -1064,32 +1108,32 @@ mod tests {
     #[test]
     fn teardown_plan_unmaps_mapped_layers_and_releases_regions_for_scanout_recovery() {
         assert_eq!(
-            TeardownPlan::for_surface(true, false),
+            TeardownPlan::for_surface(true, true, false),
             TeardownPlan {
                 release_interactivity_and_regions: true,
                 unmap_null_buffer: true,
                 commit_before_egl_drop: true,
-                roundtrip_after_destroy: true,
             }
         );
-        // Even if closed before first buffer swap, release interactivity/regions, commit, and roundtrip.
+        // A failed first swap can still leave wl_egl_window's buffer attached.
+        assert!(TeardownPlan::for_surface(false, true, false).unmap_null_buffer);
+        // No EGL surface was ever attached: no null buffer needed, but still
+        // release interactivity/regions, commit, destroy and roundtrip.
         assert_eq!(
-            TeardownPlan::for_surface(false, false),
+            TeardownPlan::for_surface(false, false, false),
             TeardownPlan {
                 release_interactivity_and_regions: true,
                 unmap_null_buffer: false,
                 commit_before_egl_drop: true,
-                roundtrip_after_destroy: true,
             }
         );
-        // If compositor already closed the layer surface, skip pre-destroy commits and roundtrip.
+        // A closed layer no longer accepts state changes. Still drain destroy requests.
         assert_eq!(
-            TeardownPlan::for_surface(true, true),
+            TeardownPlan::for_surface(true, true, true),
             TeardownPlan {
                 release_interactivity_and_regions: false,
                 unmap_null_buffer: false,
                 commit_before_egl_drop: false,
-                roundtrip_after_destroy: false,
             }
         );
     }
@@ -1116,6 +1160,14 @@ mod tests {
 
         // Disconnect always exits immediately.
         assert_eq!(fold_parked_work(reopened, None), ParkedOutcome::Exit);
+    }
+
+    #[test]
+    fn cancelled_parked_atlas_delta_retires_renderer_without_painting() {
+        let mut f = dummy_frame();
+        f.textures.free(egui::TextureId::Managed(1));
+        let action = fold_parked_work(ParkedOutcome::StayParked { ack_hidden: false }, Some(&Work::Render(f)));
+        assert_eq!(action, ParkedOutcome::Exit);
     }
 
     #[test]

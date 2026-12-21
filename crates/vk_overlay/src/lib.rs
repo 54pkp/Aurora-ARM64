@@ -34,7 +34,7 @@ mod layer {
     use std::ffi::{CStr, c_char, c_void};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::ptr;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::Instant;
 
@@ -45,11 +45,13 @@ mod layer {
     }
 
     struct QueueInfo {
+        gate: Arc<Mutex<()>>,
         family: u32,
         device_key: usize,
     }
 
     struct DeviceState {
+        device: VkDevice,
         dd: DeviceDispatch,
         phys: VkPhysicalDevice,
         inst_key: usize,
@@ -61,23 +63,68 @@ mod layer {
     struct SwapchainState {
         device: VkDevice,
         device_key: usize,
-        surface: VkSurfaceKHR,
         format: i32,
         can_copy_src: bool,
         width: u32,
         height: u32,
         renderer: Option<OverlayRenderer>,
         init_failed: bool,
-        retired: bool,
     }
     unsafe impl Send for SwapchainState {}
 
-    fn retire_swapchain_entry(entry: &Mutex<SwapchainState>) {
-        let mut s = entry.lock().unwrap_or_else(|e| e.into_inner());
-        s.retired = true;
-        if let Some(mut r) = s.renderer.take() {
-            r.destroy();
+    type ChainKey = (usize, VkSwapchainKHR);
+    struct Entry {
+        surface: VkSurfaceKHR,
+        retired: AtomicBool,
+        state: Mutex<SwapchainState>,
+    }
+
+    // A single lock covers both sets, so moving to retired is atomic with respect
+    // to explicit destroy. No driver calls or entry locks while holding this lock.
+    #[derive(Default)]
+    struct Swapchains {
+        live: HashMap<ChainKey, Arc<Entry>>,
+        retired: HashMap<ChainKey, Arc<Entry>>,
+    }
+
+    impl Swapchains {
+        fn retire(&mut self, key: ChainKey) {
+            if let Some(entry) = self.live.remove(&key) {
+                entry.retired.store(true, Ordering::Release);
+                self.retired.insert(key, entry);
+            }
         }
+
+        fn take(&mut self, key: ChainKey) -> Option<Arc<Entry>> {
+            let entry = self.live.remove(&key).or_else(|| self.retired.remove(&key))?;
+            entry.retired.store(true, Ordering::Release);
+            Some(entry)
+        }
+
+        fn retire_surface(&mut self, surface: VkSurfaceKHR) {
+            let keys: Vec<_> = self.live.iter().filter_map(|(&k, e)| (e.surface == surface).then_some(k)).collect();
+            for key in keys { self.retire(key); }
+        }
+
+        fn take_device(&mut self, dev_key: usize) -> Vec<Arc<Entry>> {
+            let keys: Vec<_> = self.live.keys().chain(self.retired.keys()).copied()
+                .filter(|&(d, _)| d == dev_key).collect();
+            keys.into_iter().filter_map(|key| self.take(key)).collect()
+        }
+    }
+
+    fn teardown(entry: Arc<Entry>) {
+        // Wait for any layer submission + present, then release the entry lock before
+        // the driver idle wait. Retirement alone never releases a renderer.
+        let renderer = entry.state.lock().unwrap_or_else(|e| e.into_inner()).renderer.take();
+        drop(renderer);
+    }
+
+    pub(super) fn with_queue<R>(queue: VkQueue, f: impl FnOnce() -> R) -> R {
+        let gate = QUEUES.lock().unwrap_or_else(|e| e.into_inner()).get(&(queue as usize))
+            .map(|q| q.gate.clone());
+        let _guard = gate.as_ref().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+        f()
     }
 
     struct FpsTracker {
@@ -89,7 +136,7 @@ mod layer {
     static DEVICES: LazyLock<Mutex<HashMap<usize, DeviceState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     static QUEUES: LazyLock<Mutex<HashMap<usize, QueueInfo>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     static SURFACES: LazyLock<Mutex<HashMap<VkSurfaceKHR, SurfaceTarget>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-    static SWAPCHAINS: LazyLock<Mutex<HashMap<VkSwapchainKHR, (usize, Arc<Mutex<SwapchainState>>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    static SWAPCHAINS: LazyLock<Mutex<Swapchains>> = LazyLock::new(|| Mutex::new(Swapchains::default()));
     static FPS: LazyLock<Mutex<Option<FpsTracker>>> = LazyLock::new(|| Mutex::new(None));
     static LAST_FPS: AtomicU32 = AtomicU32::new(0);
 
@@ -251,6 +298,7 @@ mod layer {
         surface: VkSurfaceKHR,
         p_allocator: *const c_void,
     ) {
+        SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).retire_surface(surface);
         SURFACES.lock().unwrap_or_else(|e| e.into_inner()).remove(&surface);
         let key = unsafe { dispatch_key(instance) };
         let f = INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|d| d.destroy_surface);
@@ -312,6 +360,7 @@ mod layer {
             DEVICES.lock().unwrap_or_else(|e| e.into_inner()).insert(
                 dev_key,
                 DeviceState {
+                    device: dev,
                     dd,
                     phys: physical_device,
                     inst_key,
@@ -335,6 +384,7 @@ mod layer {
                 get_swapchain_images: load_dev_fn(gdpa, dev, c"vkGetSwapchainImagesKHR"),
                 queue_present: load_dev_fn(gdpa, dev, c"vkQueuePresentKHR"),
                 queue_submit: load_dev_fn(gdpa, dev, c"vkQueueSubmit")?,
+                queue_wait_idle: load_dev_fn(gdpa, dev, c"vkQueueWaitIdle")?,
                 device_wait_idle: load_dev_fn(gdpa, dev, c"vkDeviceWaitIdle")?,
 
                 create_command_pool: load_dev_fn(gdpa, dev, c"vkCreateCommandPool")?,
@@ -410,17 +460,8 @@ mod layer {
         }
         let key = unsafe { dispatch_key(device) };
         // Remove matching swapchains under the map lock, then destroy their renderers outside it.
-        let removed: Vec<Arc<Mutex<SwapchainState>>> = {
-            let mut sws = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<VkSwapchainKHR> = sws
-                .iter()
-                .filter_map(|(&k, (dev_key, _))| (*dev_key == key).then_some(k))
-                .collect();
-            keys.into_iter().filter_map(|k| sws.remove(&k).map(|(_, entry)| entry)).collect()
-        };
-        for entry in removed {
-            retire_swapchain_entry(&entry);
-        }
+        let removed = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).take_device(key);
+        for entry in removed { teardown(entry); }
         QUEUES.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, info| info.device_key != key);
         let state = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         if let Some(state) = state {
@@ -440,7 +481,7 @@ mod layer {
             unsafe { f(device, queue_family_index, queue_index, p_queue) };
             if !p_queue.is_null() {
                 let q = unsafe { *p_queue } as usize;
-                QUEUES.lock().unwrap_or_else(|e| e.into_inner()).insert(q, QueueInfo { family: queue_family_index, device_key: key });
+                QUEUES.lock().unwrap_or_else(|e| e.into_inner()).entry(q).or_insert_with(|| QueueInfo { gate: Arc::default(), family: queue_family_index, device_key: key });
             }
         }
     }
@@ -457,7 +498,7 @@ mod layer {
             if !p_queue.is_null() && !p_queue_info.is_null() {
                 let q = unsafe { *p_queue } as usize;
                 let fam = unsafe { (*p_queue_info).queueFamilyIndex };
-                QUEUES.lock().unwrap_or_else(|e| e.into_inner()).insert(q, QueueInfo { family: fam, device_key: key });
+                QUEUES.lock().unwrap_or_else(|e| e.into_inner()).entry(q).or_insert_with(|| QueueInfo { gate: Arc::default(), family: fam, device_key: key });
             }
         }
     }
@@ -497,54 +538,25 @@ mod layer {
             }
         }
 
-        let old_sw = ci.oldSwapchain;
+        // Retire at the creation attempt, including when the downstream creation fails.
+        // Already-acquired images are still passed through until the application destroys it.
+        if ci.oldSwapchain != 0 {
+            SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).retire((dev_key, ci.oldSwapchain));
+        }
         let res = unsafe { create_fn(device, &ci, p_allocator, p_swapchain) };
         if res == VK_SUCCESS && !p_swapchain.is_null() {
             let sw = unsafe { *p_swapchain };
-            let (old_entry, replaced_entry) = {
-                let mut sws = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner());
-                let old_entry = if old_sw != 0 && old_sw != sw {
-                    sws.remove(&old_sw).map(|(_, entry)| entry)
-                } else {
-                    None
-                };
-                let replaced_entry = sws
-                    .insert(
-                        sw,
-                        (
-                            dev_key,
-                            Arc::new(Mutex::new(SwapchainState {
-                                device,
-                                device_key: dev_key,
-                                surface: ci.surface,
-                                format: ci.imageFormat,
-                                can_copy_src: (ci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0,
-                                width: ci.imageExtent.width,
-                                height: ci.imageExtent.height,
-                                renderer: None,
-                                init_failed: false,
-                                retired: false,
-                            })),
-                        ),
-                    )
-                    .map(|(_, entry)| entry);
-                (old_entry, replaced_entry)
-            };
-            if let Some(entry) = old_entry {
-                retire_swapchain_entry(&entry);
-            }
-            if let Some(entry) = replaced_entry {
-                retire_swapchain_entry(&entry);
-            }
-        } else if old_sw != 0 {
-            // Per Vulkan spec, oldSwapchain is retired even if creation fails.
-            let old_entry = SWAPCHAINS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&old_sw)
-                .map(|(_, entry)| entry);
-            if let Some(entry) = old_entry {
-                retire_swapchain_entry(&entry);
+            if sw != 0 {
+                SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).live.insert((dev_key, sw), Arc::new(Entry {
+                    surface: ci.surface,
+                    retired: AtomicBool::new(false),
+                    state: Mutex::new(SwapchainState {
+                        device, device_key: dev_key, format: ci.imageFormat,
+                        can_copy_src: (ci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0,
+                        width: ci.imageExtent.width, height: ci.imageExtent.height,
+                        renderer: None, init_failed: false,
+                    }),
+                }));
             }
         }
         res
@@ -558,11 +570,9 @@ mod layer {
         if swapchain == 0 {
             return;
         }
-        let removed = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).remove(&swapchain);
-        if let Some((_, entry)) = removed {
-            retire_swapchain_entry(&entry);
-        }
         let dev_key = unsafe { dispatch_key(device) };
+        let removed = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).take((dev_key, swapchain));
+        if let Some(entry) = removed { teardown(entry); }
         let f = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).get(&dev_key).and_then(|s| s.dd.destroy_swapchain);
         if let Some(f) = f {
             unsafe { f(device, swapchain, p_allocator) };
@@ -577,32 +587,42 @@ mod layer {
         let present_fn = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).get(&dev_key).and_then(|s| s.dd.queue_present);
         let Some(present_fn) = present_fn else { return -3 };
 
-        if !net::is_enabled() || p_present_info.is_null() {
-            return unsafe { present_fn(queue, p_present_info) };
-        }
+        if queue.is_null() || p_present_info.is_null() { return -3; }
 
         let pi = unsafe { *p_present_info };
         if pi.swapchainCount == 0 || pi.pSwapchains.is_null() || pi.pImageIndices.is_null() {
-            return unsafe { present_fn(queue, p_present_info) };
+            return -3;
         }
         let sw_handle = unsafe { *pi.pSwapchains };
         let img_idx = unsafe { *pi.pImageIndices };
 
-        let Some(sw_entry) = SWAPCHAINS
+        let record_result = |result| {
+            if matches!(result, VK_ERROR_OUT_OF_DATE_KHR | VK_ERROR_SURFACE_LOST_KHR) {
+                let mut chains = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner());
+                for i in 0..pi.swapchainCount as usize {
+                    // Preserve healthy siblings when the caller requested per-chain results.
+                    let item = if pi.pResults.is_null() { result } else { unsafe { *pi.pResults.add(i) } };
+                    if matches!(item, VK_ERROR_OUT_OF_DATE_KHR | VK_ERROR_SURFACE_LOST_KHR) {
+                        chains.retire((dev_key, unsafe { *pi.pSwapchains.add(i) }));
+                    }
+                }
+            }
+            result
+        };
+        let passthrough = || record_result(with_queue(queue, || unsafe { present_fn(queue, p_present_info) }));
+        if !net::is_enabled() { return passthrough(); }
+        let entry = SWAPCHAINS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&sw_handle)
-            .map(|(_, entry)| entry.clone())
-        else {
-            return unsafe { present_fn(queue, p_present_info) };
-        };
+            .live.get(&(dev_key, sw_handle)).cloned();
+        let Some(sw_entry) = entry else { return passthrough(); };
 
         // Keep the per-swapchain lock held across `present_fn` whenever we
         // chain `done_sem` so concurrent `vkDestroySwapchainKHR` /
         // `vkDestroyDevice` cannot destroy `slot.done_sem` mid-present.
-        let mut sw = sw_entry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sw = sw_entry.state.lock().unwrap_or_else(|e| e.into_inner());
         let done_sem = catch_unwind(AssertUnwindSafe(|| unsafe {
-            if sw.retired {
+            if sw_entry.retired.load(Ordering::Acquire) {
                 return None;
             }
 
@@ -629,7 +649,7 @@ mod layer {
                 return None;
             }
 
-            if let Some(&target) = SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(&sw.surface) {
+            if let Some(&target) = SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(&sw_entry.surface) {
                 input::set_surface(match target {
                     SurfaceTarget::X11(win) => SurfaceKind::X11(win),
                     SurfaceTarget::Wayland => SurfaceKind::Wayland,
@@ -684,7 +704,7 @@ mod layer {
                 }
                 return None;
             };
-            let (done_sem, shot_res) = renderer.process_present(queue, img_idx, wait_sems, frame.as_ref(), tex_ops, take_shot);
+            let (done_sem, shot_res) = with_queue(queue, || renderer.process_present(queue, img_idx, wait_sems, frame.as_ref(), tex_ops, take_shot));
             match shot_res {
                 Some(Ok((w, h, rgb))) => net::shared().send_screenshot_rgb(w, h, rgb),
                 Some(Err(())) => net::shared().send(FromGame::Screenshot(false)),
@@ -699,13 +719,195 @@ mod layer {
             let mut modified_pi = pi;
             modified_pi.waitSemaphoreCount = 1;
             modified_pi.pWaitSemaphores = &done_sem;
-            let res = unsafe { present_fn(queue, &modified_pi) };
+            let res = with_queue(queue, || unsafe { present_fn(queue, &modified_pi) });
             drop(sw);
-            res
+            record_result(res)
         } else {
             drop(sw);
-            unsafe { present_fn(queue, p_present_info) }
+            passthrough()
         }
+    }
+
+    #[cfg(test)]
+    mod lifecycle_tests {
+        use super::*;
+        use crate::renderer::tests::{mock_dispatch, mock_renderer, MockCounters};
+        use std::sync::atomic::AtomicU64;
+
+        #[repr(C)]
+        struct FakeDriver {
+            dispatch_key: usize,
+            next_chain: AtomicU64,
+            presents: AtomicU32,
+            destroys: AtomicU32,
+        }
+        unsafe extern "C" fn create(dev: VkDevice, ci: *const VkSwapchainCreateInfoKHR,
+                _: *const c_void, out: *mut VkSwapchainKHR) -> VkResult {
+            if unsafe { (*ci).minImageCount } == u32::MAX { return VK_ERROR_SURFACE_LOST_KHR; }
+            let d = unsafe { &*dev.cast::<FakeDriver>() };
+            unsafe { *out = d.next_chain.fetch_add(1, Ordering::Relaxed); }
+            VK_SUCCESS
+        }
+        unsafe extern "C" fn destroy(dev: VkDevice, _: VkSwapchainKHR, _: *const c_void) {
+            unsafe { &*dev.cast::<FakeDriver>() }.destroys.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn present(queue: VkQueue, p: *const VkPresentInfoKHR) -> VkResult {
+            unsafe { &*queue.cast::<FakeDriver>() }.presents.fetch_add(1, Ordering::Relaxed);
+            let p = unsafe { &*p };
+            if p.waitSemaphoreCount != 1 || p.pWaitSemaphores.is_null()
+                || unsafe { *p.pWaitSemaphores } != 24 { return -3; }
+            if p.swapchainCount == 2 && !p.pResults.is_null() {
+                unsafe { *p.pResults = VK_ERROR_OUT_OF_DATE_KHR; *p.pResults.add(1) = VK_SUCCESS; }
+                VK_ERROR_OUT_OF_DATE_KHR
+            } else { VK_SUCCESS }
+        }
+
+        #[test]
+        fn w17_09_mock_180_presents_recreate_then_destroy() {
+            let mut d = FakeDriver {
+                dispatch_key: 0, next_chain: AtomicU64::new(1),
+                presents: AtomicU32::new(0), destroys: AtomicU32::new(0),
+            };
+            let dev = (&mut d as *mut FakeDriver).cast::<c_void>();
+            let key = dev as usize;
+            d.dispatch_key = key;
+            let mut dd = mock_dispatch();
+            dd.create_swapchain = Some(create);
+            dd.destroy_swapchain = Some(destroy);
+            dd.queue_present = Some(present);
+            DEVICES.lock().unwrap().insert(key, DeviceState {
+                device: dev, dd, phys: ptr::null_mut(), inst_key: 0,
+                mem_props: Default::default(), graphics_families: Vec::new(),
+            });
+            let counts = MockCounters::new(VK_SUCCESS);
+            let fallback = MockCounters::new(VK_SUCCESS);
+            unsafe {
+                let mut ci: VkSwapchainCreateInfoKHR = std::mem::zeroed();
+                ci.surface = key as u64;
+                ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                let mut old = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut old), VK_SUCCESS);
+                let entry = SWAPCHAINS.lock().unwrap().live[&(key, old)].clone();
+                // Mock one outstanding overlay submit/present. The renderer has real owned
+                // test handles, but its APIs and the application's WSI are entirely mocked.
+                entry.state.lock().unwrap().renderer = Some(mock_renderer(&counts));
+                let mut pi: VkPresentInfoKHR = std::mem::zeroed();
+                let indices = [0u32; 2];
+                pi.swapchainCount = 1;
+                pi.pImageIndices = indices.as_ptr();
+                pi.pSwapchains = &old;
+                let done_sem: VkSemaphore = 24; // waited on by the mock WSI
+                pi.waitSemaphoreCount = 1;
+                pi.pWaitSemaphores = &done_sem;
+                for _ in 0..180 { assert_eq!(hooked_queue_present(dev, &pi), VK_SUCCESS); }
+                assert_eq!(d.presents.load(Ordering::Relaxed), 180);
+
+                ci.oldSwapchain = old;
+                let mut new = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut new), VK_SUCCESS);
+                assert!(entry.retired.load(Ordering::Acquire));
+                assert!(entry.state.lock().unwrap().renderer.is_some());
+                assert_eq!(counts.queue_waits.load(Ordering::Relaxed), 0);
+                assert_eq!(counts.destroy_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(hooked_queue_present(dev, &pi), VK_SUCCESS); // acquired before retirement
+                hooked_destroy_swapchain(dev, old, ptr::null());
+                assert!(entry.state.lock().unwrap().renderer.is_none());
+                assert_eq!(counts.queue_waits.load(Ordering::Relaxed), 1);
+                let freed = counts.destroy_calls.load(Ordering::Relaxed);
+                assert!(freed > 0);
+                assert_eq!(d.destroys.load(Ordering::Relaxed), 1);
+
+                ci.oldSwapchain = 0;
+                let mut sibling = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut sibling), VK_SUCCESS);
+                let pair = [new, sibling];
+                let mut results = [VK_SUCCESS; 2];
+                pi.swapchainCount = 2;
+                pi.pSwapchains = pair.as_ptr();
+                pi.pResults = results.as_mut_ptr();
+                assert_eq!(hooked_queue_present(dev, &pi), VK_ERROR_OUT_OF_DATE_KHR);
+                {
+                    let chains = SWAPCHAINS.lock().unwrap();
+                    assert!(chains.retired.contains_key(&(key, new)));
+                    assert!(chains.live.contains_key(&(key, sibling)));
+                }
+                let pending = SWAPCHAINS.lock().unwrap().retired[&(key, new)].clone();
+                pending.state.lock().unwrap().renderer = Some(mock_renderer(&fallback));
+                // A failed attempt also retires its old handle, never immediately frees it.
+                ci.oldSwapchain = sibling;
+                ci.minImageCount = u32::MAX;
+                let mut failed = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut failed), VK_ERROR_SURFACE_LOST_KHR);
+                assert!(SWAPCHAINS.lock().unwrap().retired.contains_key(&(key, sibling)));
+                ci.oldSwapchain = 0;
+                ci.minImageCount = 2;
+                let mut surface_only = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut surface_only), VK_SUCCESS);
+                hooked_destroy_surface(ptr::null_mut(), ci.surface, ptr::null());
+                assert!(SWAPCHAINS.lock().unwrap().retired.contains_key(&(key, surface_only)));
+                assert!(SWAPCHAINS.lock().unwrap().retired.contains_key(&(key, sibling)));
+                hooked_destroy_device(dev, ptr::null());
+                assert!(pending.state.lock().unwrap().renderer.is_none());
+                assert_eq!(fallback.queue_waits.load(Ordering::Relaxed), 1);
+                assert_eq!(counts.destroy_calls.load(Ordering::Relaxed), freed);
+            }
+        }
+    }
+
+    // vkQueueWaitIdle is externally synchronized on its queue. A teardown may be
+    // initiated by a different thread than Wine's queue submissions; join host
+    // submits, sparse binds and other queue calls on the same gate, not a global
+    // device-wide lock (an unrelated queue may need to signal a timeline semaphore).
+    macro_rules! queue_forward {
+        ($hook:ident, $name:expr, ($($arg:ident: $ty:ty),*), $ret:ty, $missing:expr) => {
+            unsafe extern "C" fn $hook(queue: VkQueue, $($arg: $ty),*) -> $ret {
+                let key = unsafe { dispatch_key(queue) };
+                let next = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+                    .map(|s| (s.device, s.dd.get_device_proc_addr));
+                let Some((dev, gdpa)) = next else { return $missing };
+                type Next = unsafe extern "C" fn(VkQueue, $($ty),*) -> $ret;
+                let Some(f): Option<Next> = (unsafe { load_dev_fn(gdpa, dev, $name) }) else { return $missing };
+                with_queue(queue, || unsafe { f(queue, $($arg),*) })
+            }
+        };
+    }
+    queue_forward!(guarded_submit, c"vkQueueSubmit", (n: u32, p: *const VkSubmitInfo, fence: VkFence), VkResult, -3);
+    queue_forward!(guarded_submit2, c"vkQueueSubmit2", (n: u32, p: *const c_void, fence: VkFence), VkResult, -3);
+    queue_forward!(guarded_submit2_khr, c"vkQueueSubmit2KHR", (n: u32, p: *const c_void, fence: VkFence), VkResult, -3);
+    queue_forward!(guarded_sparse, c"vkQueueBindSparse", (n: u32, p: *const c_void, fence: VkFence), VkResult, -3);
+    queue_forward!(guarded_queue_idle, c"vkQueueWaitIdle", (), VkResult, -3);
+    queue_forward!(guarded_begin_label, c"vkQueueBeginDebugUtilsLabelEXT", (p: *const c_void), (), ());
+    queue_forward!(guarded_end_label, c"vkQueueEndDebugUtilsLabelEXT", (), (), ());
+    queue_forward!(guarded_insert_label, c"vkQueueInsertDebugUtilsLabelEXT", (p: *const c_void), (), ());
+    queue_forward!(guarded_perf_config, c"vkQueueSetPerformanceConfigurationINTEL", (config: u64), VkResult, -3);
+    queue_forward!(guarded_oob, c"vkQueueNotifyOutOfBandNV", (p: *const c_void), VkResult, -3);
+
+    unsafe extern "C" fn guarded_device_idle(device: VkDevice) -> VkResult {
+        let key = unsafe { dispatch_key(device) };
+        let f = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|s| s.dd.device_wait_idle);
+        let Some(f) = f else { return -3 };
+        let mut gates: Vec<_> = QUEUES.lock().unwrap_or_else(|e| e.into_inner()).iter()
+            .filter(|(_, q)| q.device_key == key).map(|(&raw, q)| (raw, q.gate.clone())).collect();
+        gates.sort_unstable_by_key(|(raw, _)| *raw);
+        let _guards: Vec<_> = gates.iter().map(|(_, gate)| gate.lock().unwrap_or_else(|e| e.into_inner())).collect();
+        unsafe { f(device) }
+    }
+
+    fn queue_proc(name: &[u8]) -> Option<*const ()> {
+        Some(match name {
+            b"vkQueueSubmit" => guarded_submit as *const (),
+            b"vkQueueSubmit2" => guarded_submit2 as *const (),
+            b"vkQueueSubmit2KHR" => guarded_submit2_khr as *const (),
+            b"vkQueueBindSparse" => guarded_sparse as *const (),
+            b"vkQueueWaitIdle" => guarded_queue_idle as *const (),
+            b"vkDeviceWaitIdle" => guarded_device_idle as *const (),
+            b"vkQueueBeginDebugUtilsLabelEXT" => guarded_begin_label as *const (),
+            b"vkQueueEndDebugUtilsLabelEXT" => guarded_end_label as *const (),
+            b"vkQueueInsertDebugUtilsLabelEXT" => guarded_insert_label as *const (),
+            b"vkQueueSetPerformanceConfigurationINTEL" => guarded_perf_config as *const (),
+            b"vkQueueNotifyOutOfBandNV" => guarded_oob as *const (),
+            _ => return None,
+        })
     }
 
     // ---- Khronos Loader Layer Interface v2 Entry Points --------------------
@@ -745,7 +947,10 @@ mod layer {
         }
         let key = unsafe { dispatch_key(instance) };
         let next = INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|d| d.get_instance_proc_addr);
-        next.and_then(|f| unsafe { f(instance, p_name) })
+        let next = next.and_then(|f| unsafe { f(instance, p_name) })?;
+        Some(if let Some(p) = queue_proc(name) {
+            unsafe { std::mem::transmute::<*const (), unsafe extern "C" fn()>(p) }
+        } else { next })
     }
 
     #[unsafe(no_mangle)]
@@ -775,7 +980,10 @@ mod layer {
         }
         let key = unsafe { dispatch_key(device) };
         let next = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|s| s.dd.get_device_proc_addr);
-        next.and_then(|f| unsafe { f(device, p_name) })
+        let next = next.and_then(|f| unsafe { f(device, p_name) })?;
+        Some(if let Some(p) = queue_proc(name) {
+            unsafe { std::mem::transmute::<*const (), unsafe extern "C" fn()>(p) }
+        } else { next })
     }
 
     #[unsafe(no_mangle)]

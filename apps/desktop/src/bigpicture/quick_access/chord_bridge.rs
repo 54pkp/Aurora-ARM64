@@ -6,6 +6,8 @@
 //! (`aurora-game-menu`) without Gamescope or official Steam.
 
 use std::ffi::OsStr;
+/// Maximum separation for two button reports to count as one physical shortcut.
+pub(crate) const GUIDE_CHORD_WINDOW: std::time::Duration = std::time::Duration::from_millis(120);
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use std::time::{Duration, Instant};
 

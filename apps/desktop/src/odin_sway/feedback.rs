@@ -143,6 +143,60 @@ fn parse_summary(data: &Value, virtual_output: bool) -> Option<OutputSummary> {
     })
 }
 
+// Sway clears its rolling physical history on unmap/destroy and exposes a
+// frozen sample only once the NEXT menu maps. Never poll, force a repaint,
+// or treat a Wayland barrier or an empty frame history as scanout evidence.
+pub(crate) struct DrawerCloseWindow {
+    started: std::time::Instant,
+    watchdog: super::scanout_guard::ScanoutWatchdog,
+    sample_due: bool,
+}
+static CLOSED_DRAWER: std::sync::Mutex<Option<DrawerCloseWindow>> = std::sync::Mutex::new(None);
+
+impl DrawerCloseWindow {
+    pub(crate) fn begin() -> Self {
+        let mut watchdog = super::scanout_guard::ScanoutWatchdog::default();
+        watchdog.begin_overlay_drawer_close(0);
+        *CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        tracing::debug!("Odin drawer close: unmapping, scanout unconfirmed");
+        Self { started: std::time::Instant::now(), watchdog, sample_due: false }
+    }
+
+    pub(crate) fn released(self) {
+        tracing::debug!(release_ms = self.started.elapsed().as_millis() as u64,
+            "Odin drawer close: destroy acknowledged, awaiting a physical window");
+        *CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(self);
+    }
+}
+
+pub(crate) fn next_menu_frame() {
+    if let Some(window) = CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        window.sample_due = true;
+    }
+}
+
+pub(crate) fn schedule_close_sample(rt: &tokio::runtime::Runtime) {
+    let started = {
+        let mut guard = CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(window) = guard.as_mut() else { return };
+        if !std::mem::take(&mut window.sample_due) { return; }
+        window.started
+    };
+    let Some(request) = Request::detect(false) else { return };
+    rt.spawn(async move {
+        let sample = request.read().await;
+        let mut guard = CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|w| w.started != started) { return; }
+        let mut window = guard.take().unwrap();
+        let confirmed = match sample {
+            Some(View::Output { frames, confirmed }) => window.watchdog.confirm_drawer_window(frames, confirmed),
+            _ => false,
+        };
+        tracing::info!(?sample, confirmed, since_close_ms = started.elapsed().as_millis() as u64,
+            "Odin drawer close: next mapped menu's physical presentation window");
+    });
+}
+
 pub(crate) struct Request {
     socket: PathBuf,
     pid: i32,

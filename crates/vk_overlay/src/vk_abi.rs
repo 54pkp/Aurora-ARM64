@@ -38,6 +38,8 @@ pub type VkFence = u64;
 pub type PFN_vkVoidFunction = Option<unsafe extern "C" fn()>;
 
 pub const VK_SUCCESS: VkResult = 0;
+pub const VK_ERROR_SURFACE_LOST_KHR: VkResult = -1_000_000_000;
+pub const VK_ERROR_OUT_OF_DATE_KHR: VkResult = -1_000_001_004;
 pub const VK_SUBOPTIMAL_KHR: VkResult = 1000001003;
 pub const VK_FALSE: VkBool32 = 0;
 pub const VK_TRUE: VkBool32 = 1;
@@ -950,6 +952,7 @@ pub type PFN_vkDestroySwapchainKHR = unsafe extern "C" fn(VkDevice, VkSwapchainK
 pub type PFN_vkGetSwapchainImagesKHR = unsafe extern "C" fn(VkDevice, VkSwapchainKHR, *mut u32, *mut VkImage) -> VkResult;
 pub type PFN_vkQueuePresentKHR = unsafe extern "C" fn(VkQueue, *const VkPresentInfoKHR) -> VkResult;
 pub type PFN_vkQueueSubmit = unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> VkResult;
+pub type PFN_vkQueueWaitIdle = unsafe extern "C" fn(VkQueue) -> VkResult;
 pub type PFN_vkDeviceWaitIdle = unsafe extern "C" fn(VkDevice) -> VkResult;
 
 pub type PFN_vkCreateCommandPool = unsafe extern "C" fn(VkDevice, *const VkCommandPoolCreateInfo, *const c_void, *mut VkCommandPool) -> VkResult;
@@ -1042,6 +1045,7 @@ pub struct DeviceDispatch {
     pub get_swapchain_images: Option<PFN_vkGetSwapchainImagesKHR>,
     pub queue_present: Option<PFN_vkQueuePresentKHR>,
     pub queue_submit: PFN_vkQueueSubmit,
+    pub queue_wait_idle: PFN_vkQueueWaitIdle,
     pub device_wait_idle: PFN_vkDeviceWaitIdle,
 
     pub create_command_pool: PFN_vkCreateCommandPool,

@@ -121,6 +121,34 @@ impl RepaintPlan {
     }
 }
 
+/// Only a full Big Picture page calls this pacer. A private menu entirely
+/// owns its egui context; remember a full page draw only while odin::logic
+/// is ticking that drawer, never during a launcher frame.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+std::thread_local! {
+    static DRAWER_PAGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn with_drawer_pass(f: impl FnOnce()) {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) { DRAWER_PAGE.set(self.0); }
+    }
+    let _restore = Restore(DRAWER_PAGE.replace(Some(false)));
+    f();
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn drew_drawer_page() -> bool {
+    DRAWER_PAGE.get() == Some(true)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn background_root_plan(drm: bool, game: bool, obscured: bool, overlay: bool) -> Option<RepaintPlan> {
+    (drm && game && obscured && !overlay).then_some(RepaintPlan::WaitForEvent)
+}
+
 /// Stateful frame pacer and idle repaint coalescer.
 #[derive(Clone, Debug)]
 pub struct FramePacerState {
@@ -188,6 +216,10 @@ impl FramePacerState {
 
     /// Reset per-frame repaint reasons at the start of a new frame.
     pub fn begin_frame(&mut self) {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        if DRAWER_PAGE.get().is_some() {
+            DRAWER_PAGE.set(Some(true));
+        }
         self.active_reasons.clear();
         self.clock_boundary_ms = None;
         #[cfg(test)]
@@ -336,6 +368,29 @@ fn min_opt(current: Option<u64>, candidate: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawer_page_marker_is_scoped_and_restores_nested_passes() {
+        let mut pacer = FramePacerState::new();
+        pacer.begin_frame();
+        assert!(!drew_drawer_page());
+        with_drawer_pass(|| {
+            assert!(!drew_drawer_page());
+            pacer.begin_frame();
+            with_drawer_pass(|| assert!(!drew_drawer_page()));
+            assert!(drew_drawer_page());
+        });
+        assert!(!drew_drawer_page());
+    }
+
+    #[test]
+    fn w15_idle_drm_root_requires_game_and_absent_drawer() {
+        assert_eq!(background_root_plan(true,true,true,false), Some(RepaintPlan::WaitForEvent));
+        for state in [(false,true,true,false), (true,false,true,false),
+                      (true,true,false,false), (true,true,true,true)] {
+            assert_eq!(background_root_plan(state.0,state.1,state.2,state.3), None);
+        }
+    }
 
     #[test]
     fn active_animation_and_interaction_pace_immediately() {

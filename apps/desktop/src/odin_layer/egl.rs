@@ -108,8 +108,9 @@ impl<'a> Renderer<'a> {
     /// 2. Drop `Surface<WindowSurface>` (`eglDestroySurface` + `wl_egl_window_destroy`)
     ///    so no stale `wl_buffer` remains attached to the Wayland surface.
     pub(super) fn detach_surface(&mut self) {
-        let _ = self.ctx.make_not_current_in_place();
         if let Some(surface) = self.surface.take() {
+            // Do not unbind twice when Drop follows an explicit detach.
+            let _ = self.ctx.make_not_current_in_place();
             drop(surface);
         }
         self.size = [0, 0];
@@ -177,8 +178,9 @@ mod tests {
     }
 
     fn simulate_detach(has_surface: bool) -> Vec<DetachStep> {
-        let mut steps = vec![DetachStep::MakeNotCurrent];
+        let mut steps = Vec::new();
         if has_surface {
+            steps.push(DetachStep::MakeNotCurrent);
             steps.push(DetachStep::DestroySurface);
         }
         steps.push(DetachStep::ClearSize);
@@ -204,10 +206,10 @@ mod tests {
                 DetachStep::ClearSize,
             ]
         );
-        // Redundant detach remains idempotent and still clears context binding.
+        // An already detached renderer owns no draw surface to unbind.
         assert_eq!(
             simulate_detach(false),
-            vec![DetachStep::MakeNotCurrent, DetachStep::ClearSize]
+            vec![DetachStep::ClearSize]
         );
     }
 }

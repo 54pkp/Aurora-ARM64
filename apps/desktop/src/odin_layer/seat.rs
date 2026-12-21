@@ -34,9 +34,8 @@ impl Input {
         Some(next.map_or(Event::PointerGone, Event::PointerMoved))
     }
 
-    fn on_pointer_enter(&mut self, serial: u32) -> bool {
+    fn on_pointer_enter(&mut self, serial: u32) {
         self.pointer_enter_serial = Some(serial);
-        self.finger.is_some()
     }
 
     fn on_pointer_leave(&mut self) {
@@ -52,10 +51,8 @@ impl Input {
         }
     }
 
-    /// Clear cursor and release all bound seat input objects before unmapping
-    /// and destroying the layer-shell surface.
+    /// Caller flushes clear_cursor() on the live connection before releasing.
     pub(super) fn release_on_close(&mut self) {
-        self.clear_cursor();
         self.pointer_enter_serial = None;
         self.position = None;
         self.finger = None;
@@ -121,8 +118,11 @@ impl State {
 }
 
 impl Dispatch<wl_seat::WlSeat, ()> for State {
-    fn event(s: &mut Self, seat: &wl_seat::WlSeat, event: wl_seat::Event, _: &(), _: &Connection, q: &QueueHandle<Self>) {
+    fn event(s: &mut Self, seat: &wl_seat::WlSeat, event: wl_seat::Event, _: &(), conn: &Connection, q: &QueueHandle<Self>) {
         use wl_seat::Capability as Caps;
+        if s.phase != super::WorkerPhase::Active {
+            return;
+        }
         let wl_seat::Event::Capabilities {
             capabilities: WEnum::Value(caps),
         } = event
@@ -138,7 +138,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         if caps.contains(Caps::Pointer) {
             s.seat.pointer.get_or_insert_with(|| seat.get_pointer(q, ()));
         } else if let Some(obj) = s.seat.pointer.take() {
-            s.seat.pointer_enter_serial = None;
+            if let Some(serial) = s.seat.pointer_enter_serial.take() {
+                obj.set_cursor(serial, None, 0, 0);
+                let _ = conn.flush();
+            }
             obj.release();
             s.seat.position = None;
             s.input(Event::PointerGone);
@@ -190,8 +193,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 }
 
 impl Dispatch<wl_touch::WlTouch, ()> for State {
-    fn event(s: &mut Self, _: &wl_touch::WlTouch, event: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(s: &mut Self, touch: &wl_touch::WlTouch, event: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         use wl_touch::Event::*;
+        if s.phase != super::WorkerPhase::Active || s.seat.touch.as_ref() != Some(touch) {
+            return;
+        }
         match event {
             Down { id, x, y, .. } if s.seat.finger.is_none() => {
                 let p = pos(x, y);
@@ -217,8 +223,11 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
 }
 
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
-    fn event(s: &mut Self, pointer: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(s: &mut Self, pointer: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), conn: &Connection, _: &QueueHandle<Self>) {
         use wl_pointer::Event::*;
+        if s.phase != super::WorkerPhase::Active || s.seat.pointer.as_ref() != Some(pointer) {
+            return;
+        }
         match event {
             Enter {
                 serial,
@@ -226,9 +235,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 surface_y: y,
                 ..
             } => {
-                if s.seat.on_pointer_enter(serial) {
-                    pointer.set_cursor(serial, None, 0, 0);
-                }
+                // Set this while this enter serial is valid: after Leave the
+                // next surface owns the pointer, so a late hide is too late.
+                s.seat.on_pointer_enter(serial);
+                pointer.set_cursor(serial, None, 0, 0);
+                let _ = conn.flush(); // best effort on Enter; teardown checks the flush
                 if let Some(event) = s.seat.pointer_position(Some(pos(x, y))) {
                     s.input(event);
                 }
@@ -318,12 +329,12 @@ mod tests {
     fn pointer_enter_serial_tracks_cursor_clear_on_touch_and_close() {
         let mut seat = Input::default();
         assert_eq!(seat.pointer_enter_serial, None);
-        assert!(!seat.on_pointer_enter(42));
+        seat.on_pointer_enter(42);
         assert_eq!(seat.pointer_enter_serial, Some(42));
 
-        // When touch is active, pointer enter signals an immediate cursor hide.
+        // A new enter always supersedes the old serial, with or without touch.
         seat.finger = Some((1, pos(10.0, 20.0)));
-        assert!(seat.on_pointer_enter(43));
+        seat.on_pointer_enter(43);
         assert_eq!(seat.pointer_enter_serial, Some(43));
 
         // Closing clears tracked serial, position, and active touch state.
@@ -333,7 +344,7 @@ mod tests {
         assert_eq!(seat.finger, None);
 
         // Leave also clears the enter serial.
-        assert!(!seat.on_pointer_enter(55));
+        seat.on_pointer_enter(55);
         seat.on_pointer_leave();
         assert_eq!(seat.pointer_enter_serial, None);
     }

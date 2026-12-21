@@ -1,7 +1,7 @@
 //! Proof of a local launch is independent of the launcher's process group.
 //! Unknown is intentionally different from an observed empty cgroup or tree.
 use serde_json::Value;
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet}, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Scope {
@@ -208,12 +208,45 @@ fn xwayland_proton_match(node: &Value, app_id: u32) -> Option<ProtonMatch> {
     generic.then_some(ProtonMatch::GenericProton)
 }
 
+// A native toplevel may briefly float or be invisible during a layout change.
+// Floating alone is not proof. Reject explicit secondary roles and never use titles.
+fn native_toplevel(node: &Value) -> bool {
+    if !matches!(node["type"].as_str(), Some("con" | "floating_con"))
+        || node["dialog"] == true || node["popup"] == true
+        || !node["transient_for"].is_null() || !node["window_properties"]["transient_for"].is_null()
+    {
+        return false;
+    }
+    [
+        &node["window_role"], &node["window_type"], &node["shell_role"], &node["xdg_role"],
+        &node["window_properties"]["window_role"], &node["window_properties"]["window_type"],
+    ].into_iter().all(|role| !matches!(role.as_str(),
+        Some("dialog" | "popup" | "popup_menu" | "menu" | "tooltip" | "xdg_popup")))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn native_fullscreen_hint(node: &Value) -> Option<(u64, u32)> {
+    if node["shell"] != "xdg_shell" || !native_toplevel(node)
+        || node["visible"] == false || is_placeholder_surface(node)
+        || !matches!(node["fullscreen_mode"].as_u64(), Some(1 | 2))
+    {
+        return None;
+    }
+    Some((node["id"].as_u64().filter(|id| *id > 0)?,
+        u32::try_from(node["pid"].as_u64()?).ok().filter(|pid| *pid > 1)?))
+}
+
 #[derive(Default)]
-pub(super) struct Views(BTreeSet<Key>);
+pub(super) struct Views {
+    known: BTreeSet<Key>,
+    // Only visible, verified native primary windows from the last good tree.
+    // A hidden sample can consume the hint but cannot perpetuate it.
+    visible_native: BTreeMap<Key, Instant>,
+}
 
 impl Views {
     pub(super) fn known(&self) -> bool {
-        !self.0.is_empty()
+        !self.known.is_empty()
     }
 
     #[cfg(test)]
@@ -221,14 +254,20 @@ impl Views {
         self.inspect_for_app(0, tree, members, is_main)
     }
 
+    #[cfg(test)]
+    pub(super) fn inspect_for_app(&mut self, app_id: u32, tree: &Value, members: &BTreeSet<u32>, is_main: impl Fn(u32) -> bool) -> Windows {
+        self.inspect_snapshot(app_id, tree, members, &[], is_main)
+    }
+
     /// Confirm a game client belonging to this launch scope.
     /// A console helper, transient dialog, or D04 1x1 placeholder can keep the
     /// view alive but does not start accounting. Never inspect window titles.
-    pub(super) fn inspect_for_app(
+    pub(super) fn inspect_snapshot(
         &mut self,
         app_id: u32,
         tree: &Value,
         members: &BTreeSet<u32>,
+        flashes: &[(u64, u32)],
         is_main: impl Fn(u32) -> bool,
     ) -> Windows {
         if tree["type"] != "root" || !tree["nodes"].is_array() {
@@ -236,6 +275,8 @@ impl Views {
         }
         let mut stack = vec![(tree, false)];
         let mut seen = BTreeSet::new();
+        let mut visible_native = BTreeMap::new();
+        let now = Instant::now();
         let mut game = false;
         let mut scope_has_main: Option<bool> = None;
         while let Some((node, floating)) = stack.pop() {
@@ -260,15 +301,25 @@ impl Views {
                 && members.contains(&pid)
             {
                 seen.insert((id, pid));
-                if !placeholder && visible && is_main(pid) {
+                if !placeholder && is_main(pid) {
                     game |= match node["shell"].as_str() {
-                        Some("xdg_shell") => {
-                            fullscreen
-                                || (!floating
-                                    && node["type"] == "con"
-                                    && has_surface_at_least(node, 320, 200))
+                        Some("xdg_shell") if native_toplevel(node) => {
+                            let key = (id, pid);
+                            let recent = flashes.contains(&key) || self.visible_native.get(&key)
+                                .is_some_and(|&last| now.duration_since(last) <= Duration::from_millis(350));
+                            let tiled = !floating && node["type"] == "con";
+                            let named = node["app_id"].as_str().is_some_and(|s| !s.trim().is_empty());
+                            let sized = has_surface_at_least(node, 320, 200);
+                            if visible && (fullscreen || ((tiled || named || recent) && sized)) {
+                                visible_native.insert(key, now);
+                                true
+                            } else {
+                                // Same id and verified live PID; a foreign or never-visible
+                                // surface cannot start accounting through hysteresis.
+                                recent && sized
+                            }
                         }
-                        Some("xwayland") if is_normal_xwayland(node) => {
+                        Some("xwayland") if visible && is_normal_xwayland(node) => {
                             fullscreen
                                 || (matches!(node["type"].as_str(), Some("con" | "floating_con"))
                                     && has_surface_at_least(node, 320, 200))
@@ -281,8 +332,8 @@ impl Views {
 
             // Sway may lose the peer PID before unmapping its surface.
             match pid {
-                None => seen.extend(self.0.iter().copied().filter(|&(con, _)| con == id)),
-                Some(pid) if self.0.contains(&(id, pid)) => {
+                None => seen.extend(self.known.iter().copied().filter(|&(con, _)| con == id)),
+                Some(pid) if self.known.contains(&(id, pid)) => {
                     seen.insert((id, pid));
                 }
                 Some(_) => {}
@@ -315,7 +366,8 @@ impl Views {
                 }
             }
         }
-        self.0 = seen;
+        self.known = seen;
+        self.visible_native = visible_native;
         if game {
             Windows::Game
         } else if self.known() {

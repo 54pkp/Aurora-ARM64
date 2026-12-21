@@ -197,6 +197,36 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         }
     }
 
+    // Reconcile observations after an event-socket gap. A tree is NOT a new
+    // mapping: never synthesize startup corrections or infer historical
+    // fullscreen from window geometry. Carry history only for the exact
+    // container and still-identical cgroup/process generation.
+    pub(super) fn seed_reconnect(&mut self, tree: &Value, now: Instant) {
+        let old = std::mem::take(&mut self.mapped);
+        self.returning = None;
+        self.launcher_focused = false;
+        self.last_steam_handoff = None;
+        visit_scene(tree, None, &mut |_, node| {
+            let Some(view) = View::from(node) else { return };
+            if view.pid == self.launcher {
+                self.launcher_focused |= node["app_id"] == self.launcher_app_id()
+                    && node["shell"] == "xdg_shell" && node["focused"] == true;
+                return;
+            }
+            if self.mapped.len() >= MAX_WINDOWS || !matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland")) {
+                return;
+            }
+            let Some(process) = (self.identify)(view.pid) else { return };
+            let fullscreen = node["fullscreen_mode"] == 1;
+            let known = old.get(&view.id).filter(|w| w.view == view && w.process == process);
+            self.mapped.insert(view.id, Mapped {
+                view, process, mapped: known.map_or(now, |w| w.mapped),
+                fullscreen, ever_fullscreen: fullscreen || known.is_some_and(|w| w.ever_fullscreen),
+                covered: None, corrected: true, split_spent: true, xwayland_promoted: true,
+            });
+        });
+    }
+
     pub(super) fn has_mapped_games(&self) -> bool {
         !self.mapped.is_empty()
     }
@@ -492,53 +522,60 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         if main.process.console || !main.ever_fullscreen {
             return None;
         }
-        let mut views = Vec::new();
-        scene_all(root, None, &mut views)?;
-        if views.len() < 2 {
-            return None;
-        }
-        let (workspace, _) = *views.first()?;
+        let mut workspace = None;
+        visit_scene(root, None, &mut |ws, node| {
+            if View::from(node) == Some(game) { workspace = ws; }
+        });
+        let workspace = workspace?;
         let output = workspace["output"].as_str()?;
         if !matches!(output, "DSI-1" | "HEADLESS-1") || size(&workspace["rect"])? != (1920, 1080) {
             return None;
         }
+        // Only the game workspace participates in the correction. Foreign
+        // views on another workspace do not turn a verified Home->game visit
+        // into a different action; unknown co-resident windows still veto it.
+        let mut views = Vec::new();
+        scene_all(workspace, None, &mut views)?;
         let mut launcher = false;
         let mut target = None;
         let mut focused = None;
-        for (ws, view) in views {
-            if !std::ptr::eq(ws, workspace) {
-                return None;
-            }
+        for (_, view) in views {
             let key = View::from(view)?;
             if view["focused"].as_bool()? && (view["visible"] != true || focused.replace(key).is_some()) {
                 return None;
             }
-            if key.pid == self.launcher
-                && !launcher
-                && eligible_known_launcher(view)
-                && view["shell"] == "xdg_shell"
-                && view["app_id"] == self.launcher_app_id()
+            if key.pid == self.launcher && !launcher && eligible_known_launcher(view)
+                && view["shell"] == "xdg_shell" && view["app_id"] == self.launcher_app_id()
             {
-                if view["fullscreen_mode"] != 0 {
-                    return None;
-                }
+                // Sway can still report workspace fullscreen on unfocused Home
+                // for one tree after focus moved. The game itself must be focused.
                 launcher = true;
-            } else if key == game
-                && target.is_none()
+            } else if key == game && target.is_none()
                 && (eligible_known_game(view) || eligible_known_xwayland_game(view))
             {
                 target = Some(view);
-            } else if is_harmless_refocus_companion(self, view, key, &main.process.scope) {
-                continue;
-            } else {
+            } else if !is_harmless_refocus_companion(self, view, key, &main.process.scope) {
                 return None;
             }
         }
         let target = target?;
-        if !launcher || focused != Some(game) || target["fullscreen_mode"] != 0 || is_placeholder_surface(target) {
+        if focused != Some(game) || target["fullscreen_mode"] != 0 || is_placeholder_surface(target) {
             return None;
         }
         Some(game)
+    }
+
+    pub(super) fn refocus_confirmed(&self, tree: &Value, game: View) -> bool {
+        if self.still_owned(game).is_none() { return false; }
+        let mut confirmed = false;
+        visit_scene(tree, None, &mut |_, node| {
+            if View::from(node) == Some(game) && node["focused"] == true
+                && node["visible"] == true && node["fullscreen_mode"] == 1
+            {
+                confirmed = true;
+            }
+        });
+        confirmed
     }
 
     /// Promote an unambiguous sole full-output XWayland Proton/Wine game window
@@ -805,7 +842,15 @@ fn eligible_xwayland_game_inner(v: &Value, allow_urgent: bool) -> bool {
     let p = &v["window_properties"];
     p.is_object()
         && p["transient_for"].is_null()
-        && (p["window_role"].is_null() || p["window_role"] == "")
+        && (p["window_role"].is_null() || p["window_role"] == ""
+            || (allow_urgent && p["window_role"].as_str().is_some_and(|role| {
+                let role = role.to_ascii_lowercase();
+                let normal = p["window_type"] == "normal" || (p["window_type"].is_null() && matches!(
+                    role.as_str(), "main" | "mainwindow" | "main-window" | "toplevel" | "game" | "game-window"
+                ));
+                normal && !matches!(role.as_str(),
+                    "dialog" | "popup" | "pop-up" | "splash" | "utility" | "notification" | "tooltip" | "menu")
+            })))
         && (p["window_type"].is_null() || p["window_type"] == "normal")
 }
 
@@ -815,6 +860,22 @@ fn eligible_xwayland_game(v: &Value) -> bool {
 
 fn eligible_known_xwayland_game(v: &Value) -> bool {
     eligible_xwayland_game_inner(v, true)
+}
+
+// Unlike scene_all's intentionally small local ambiguity cap, discovery may
+// traverse unrelated workspaces. Never count their clients as co-residents.
+fn visit_scene<'a>(
+    node: &'a Value, ws: Option<&'a Value>, visit: &mut impl FnMut(Option<&'a Value>, &'a Value),
+) {
+    let ws = if node["type"] == "workspace" { Some(node) } else { ws };
+    if node["pid"].is_u64() || node["shell"].is_string() || node["window"].is_number() {
+        visit(ws, node);
+    }
+    for list in ["nodes", "floating_nodes"] {
+        for child in node[list].as_array().into_iter().flatten() {
+            visit_scene(child, ws, visit);
+        }
+    }
 }
 
 fn scene_all<'a>(v: &'a Value, mut workspace: Option<&'a Value>, found: &mut Vec<(&'a Value, &'a Value)>) -> Option<()> {

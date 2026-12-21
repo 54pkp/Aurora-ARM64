@@ -477,7 +477,7 @@ mod parked_ipc {
         command(&mut rig.control, MOVE_CMD).await;
         tree(&mut rig.control, &moved_on(name)).await;
         tree(&mut rig.control, &moved_on(name)).await;
-        command(&mut rig.control, FULL_CMD).await;
+        command(&mut rig.control, "[con_id=7 pid=99 tiling] focus, fullscreen enable").await;
         tree(&mut rig.control, &shown_on(name)).await;
     }
 
@@ -504,6 +504,55 @@ mod parked_ipc {
         tokio::select! {
             state = events.run_with(LAUNCHER, watch, true) => panic!("observer ended early: {state:?}"),
             done = timeout(Duration::from_secs(4), scenario) => done.expect("park/restore timed out"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w1a_g0603_readback_retries_tiled_game_only_once() {
+        let (mut rig, mut events, watch) = rig();
+        let scenario = async {
+            for msg in [
+                event("new", GAME, 1), event("focus", LAUNCHER_VIEW, 0),
+                event("fullscreen_mode", GAME, 0), event("focus", GAME, 0),
+            ] {
+                send(&mut rig.compositor, WINDOW, &msg).await;
+            }
+            let tiled = split_tree(GAME, vec![]);
+            for _ in 0..2 { tree(&mut rig.control, &tiled).await; }
+            let repair = "[con_id=8 pid=313] border none, fullscreen enable";
+            command(&mut rig.control, repair).await;
+            // First valid ACK, but no fullscreen transition.
+            tree(&mut rig.control, &tiled).await;
+            command(&mut rig.control, repair).await;
+            // Even if the second ACK has no effect, don't enter a repair loop.
+            tree(&mut rig.control, &tiled).await;
+            assert!(timeout(Duration::from_millis(100), rig.control.read_u8()).await.is_err());
+        };
+        tokio::select! {
+            state = events.run_with(LAUNCHER, watch, false) => panic!("observer ended early: {state:?}"),
+            done = timeout(Duration::from_secs(3), scenario) => done.unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w1a_w1102_slow_scope_urgent_home_and_no_focused_node() {
+        let (mut rig, mut events, watch) = rig();
+        let scenario = async {
+            park(&mut rig).await;
+            send(&mut rig.compositor, WINDOW, &event("close", GAME, 0)).await;
+            // The unique game window closed, but late Proton children keep
+            // the launch alive past the old two-second limit. No IPC/event
+            // outside the timer is needed when the cgroup eventually empties.
+            assert!(timeout(Duration::from_millis(2150), rig.control.read_u8()).await.is_err());
+            rig.populated.store(0, Ordering::SeqCst);
+            let mut stranded = parked_on("DSI-1");
+            stranded["nodes"][1]["nodes"][0]["focused"] = json!(false);
+            stranded["nodes"][1]["nodes"][1]["nodes"][0]["urgent"] = json!(true);
+            restore_after(&mut rig, &stranded, "DSI-1").await;
+        };
+        tokio::select! {
+            state = events.run_with(LAUNCHER, watch, true) => panic!("observer ended early: {state:?}"),
+            done = timeout(Duration::from_secs(7), scenario) => done.unwrap(),
         }
     }
 
@@ -880,6 +929,47 @@ async fn xwayland_game_ipc_issues_border_none_and_fullscreen_enable() {
         state = events.run_with(APP, Watch::new(APP, process), false) => panic!("observer ended early: {state:?}"),
         done = timeout(Duration::from_secs(2), scenario) => done.unwrap(),
     }
+}
+
+#[test]
+fn w1a_g0603_reconnect_preserves_verified_half_screen_game_with_normal_x11_role() {
+    let now = Instant::now();
+    let generation = std::cell::Cell::new(44u64);
+    let mut watch = Watch::new(APP, |pid| {
+        (pid == MAIN.pid).then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", generation.get()))
+    });
+    let mut game_ws = tree();
+    game_ws["nodes"].as_array_mut().unwrap().pop();
+    game_ws["nodes"][1]["focused"] = json!(true);
+    game_ws["nodes"][1]["window_properties"]["window_role"] = json!("main-game-window");
+    game_ws["nodes"][1]["fullscreen_mode"] = json!(1);
+    let foreign = json!({"type":"workspace","output":"DSI-1","nodes":[
+        {"type":"con","id":400,"pid":600,"shell":"xdg_shell"},
+        {"type":"con","id":401,"pid":601,"shell":"xdg_shell"},
+        {"type":"con","id":402,"pid":602,"shell":"xdg_shell"},
+        {"type":"con","id":403,"pid":603,"shell":"xdg_shell"}
+    ]});
+    let mut scene = json!({"type":"root", "nodes":[foreign, game_ws]});
+    watch.seed_reconnect(&scene, now);
+    assert!(watch.mapped[&MAIN.id].ever_fullscreen);
+    scene["nodes"][1]["nodes"][1]["fullscreen_mode"] = json!(0);
+    scene["nodes"][1]["nodes"][1]["focused"] = json!(false);
+    scene["nodes"][1]["nodes"][0]["fullscreen_mode"] = json!(1);
+    scene["nodes"][1]["nodes"][0]["focused"] = json!(true);
+    // Reconnect while tiled: don't erase real history for the very same owner.
+    watch.seed_reconnect(&scene, now);
+    let why = watch.event(&event("focus", MAIN, 0), now).unwrap();
+    scene["nodes"][1]["nodes"][0]["focused"] = json!(false);
+    scene["nodes"][1]["nodes"][1]["focused"] = json!(true);
+    assert_eq!(watch.select(&scene, why, now), Some(MAIN));
+
+    scene["nodes"][1]["nodes"][1]["window_properties"]["transient_for"] = json!(77);
+    assert_eq!(watch.select(&scene, why, now), None);
+    scene["nodes"][1]["nodes"][1]["window_properties"]["transient_for"] = Value::Null;
+    generation.set(45); // reused PID/container must not inherit old fullscreen
+    watch.seed_reconnect(&scene, now);
+    assert!(!watch.mapped[&MAIN.id].ever_fullscreen);
+    assert_eq!(watch.select(&scene, why, now), None);
 }
 
 #[test]

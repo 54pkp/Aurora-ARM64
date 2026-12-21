@@ -1,6 +1,11 @@
 #!/bin/sh
 # Separate from the system's Sway, user config and existing graphical login.
 set -eu
+# Do not let a misconfigured desktop fallback re-enter this launcher.
+if [ "${AURORA_DESKTOP_FALLBACK_ACTIVE:-0}" = 1 ]; then
+  printf '%s\n' 'start-aurora-sway: refusing recursive desktop fallback' >&2
+  exit 1
+fi
 base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$base"
 . "$base/libexec/odin3-shell-graphics"
@@ -16,9 +21,10 @@ if [ "$status" -eq 0 ]; then
   exit 0
 fi
 
-# Check whether the anti-boot-loop guard tripped on consecutive startup failures.
-guard_state=${AURORA_SWAY_BOOT_GUARD_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/aurora-odin/sway-boot-guard.json}
-if [ -r "$guard_state" ] && grep -q '"fallback_triggered"[[:space:]]*:[[:space:]]*true' "$guard_state" 2>/dev/null; then
+# Exit 75 is the Rust supervisor's current three-failed-sequences decision.
+# A stale JSON flag or an unrelated error must never launch a second desktop.
+if [ "${1:-}" = "--drm" ] && [ "$status" -eq 75 ]; then
+  guard_state=${AURORA_SWAY_BOOT_GUARD_STATE:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/aurora-odin/sway-boot-guard.json}
   fallback=${AURORA_DESKTOP_FALLBACK:-}
   if [ -z "$fallback" ]; then
     for candidate in /usr/bin/startplasma-wayland /usr/bin/plasma-wayland; do
@@ -30,6 +36,7 @@ if [ -r "$guard_state" ] && grep -q '"fallback_triggered"[[:space:]]*:[[:space:]
   fi
   if [ -n "$fallback" ] && [ -x "$fallback" ]; then
     printf '%s\n' "start-aurora-sway: anti-boot-loop guard active (state: $guard_state); falling back to desktop session $fallback" >&2
+    export AURORA_DESKTOP_FALLBACK_ACTIVE=1
     exec "$fallback"
   fi
   printf '%s\n' "start-aurora-sway: anti-boot-loop guard active (state: $guard_state) but no desktop fallback session found; clear $guard_state or retry with --drm --stock" >&2

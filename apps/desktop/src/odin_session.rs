@@ -161,6 +161,19 @@ struct SessionProbeReport {
     warnings: Vec<String>,
 }
 
+/// Select a real, lit scanout reported by Sway, preferring the Odin panel.
+/// Called only by the DRM supervisor before launching Aurora, never from
+/// the viewport/first-frame path. Missing fields must not imply success.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn lit_drm_output(outputs: &serde_json::Value) -> Option<&str> {
+    let mut ready = outputs.as_array()?.iter().filter_map(|o| {
+        let name = o.get("name")?.as_str()?;
+        (o.get("active")?.as_bool()? && o.get("power")?.as_bool()?
+            && o.get("current_mode")?.is_object() && !name.is_empty()).then_some(name)
+    });
+    ready.clone().find(|&name| name == "DSI-1").or_else(|| ready.next())
+}
+
 fn is_vulkan_renderer(value: Option<&str>) -> bool {
     value
         .map(str::trim)
@@ -330,6 +343,23 @@ mod tests {
             wayland_session_mode: Some("drm".to_owned()),
             sway_renderer: Some("vulkan".to_owned()),
             wlr_renderer: Some("vulkan".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a05_02_requires_power_and_mode_and_prefers_the_internal_panel() {
+        use serde_json::json;
+        let external = json!({"name":"DP-1","active":true,"power":true,"current_mode":{}});
+        let panel = json!({"name":"DSI-1","active":true,"power":true,"current_mode":{}});
+        assert_eq!(lit_drm_output(&json!([external, panel])), Some("DSI-1"));
+        for dark in [
+            json!({"name":"DSI-1","active":true,"power":false,"current_mode":{}}),
+            json!({"name":"DSI-1","active":true,"power":true,"current_mode":null}),
+            json!({"name":"DSI-1","active":false,"power":true,"current_mode":{}}),
+            json!({"name":"DSI-1","active":true,"current_mode":{}}),
+        ] {
+            assert_eq!(lit_drm_output(&json!([dark])), None);
+            assert_eq!(lit_drm_output(&json!([dark, external])), Some("DP-1"));
         }
     }
 

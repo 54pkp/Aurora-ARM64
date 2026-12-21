@@ -2,7 +2,7 @@
 //! blocking game waiter, never on the session loop. No process-list scan.
 use super::{
     AppId, LaunchTx, LaunchUpdate, odin_stop,
-    odin_tracking::{Change, Leader, Scope, State, Views, Windows, owned_path, populated},
+    odin_tracking::{Change, Leader, Scope, State, Views, Windows, native_fullscreen_hint, owned_path, populated},
 };
 use serde_json::Value;
 use std::{
@@ -12,7 +12,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Child,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -97,18 +97,117 @@ fn verified_reply<T>(before: Scope, after: Scope, reply: T) -> Option<T> {
     (before != Scope::Unknown && before == after).then_some(reply)
 }
 
-/// Polling interval for the launch observer. Keep initial pre-start polling
-/// tight through FEX/Proton startup so transient fullscreen transitions cannot
-/// slip between polls, then relax to 1s once the game is verified and running.
-fn poll_delay_ms(unknown: bool, started: bool, scope: Scope, elapsed: Duration) -> u64 {
-    if unknown || (started && scope == Scope::Active) {
+/// Pre-start polling remains a fallback even if Sway cannot subscribe.
+fn poll_delay_ms(unknown: bool, started: bool, scope: Scope) -> u64 {
+    if !started {
+        if unknown { 150 } else { 100 }
+    } else if unknown || scope == Scope::Active {
         1000
-    } else if scope == Scope::Empty || (!started && elapsed < Duration::from_secs(15)) {
+    } else if scope == Scope::Empty {
         100
-    } else if !started {
-        200
     } else {
         400
+    }
+}
+
+// Independent, read-only Sway connection: event frames must never be
+// consumed as GET_TREE replies. A notification is only a hint; the next
+// observation still rechecks the scope identity, the tree and the peer PID.
+const WINDOW_EVENT: u32 = (1 << 31) | 3;
+
+async fn sway_socket(path: &Path, sway: i32, uid: u32) -> io::Result<UnixStream> {
+    let socket = UnixStream::connect(path).await?;
+    let peer = socket.peer_cred()?;
+    if peer.pid() != Some(sway) || peer.uid() != uid {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    Ok(socket)
+}
+
+async fn send_frame(socket: &mut UnixStream, kind: u32, body: &[u8]) -> io::Result<()> {
+    let mut header = [0u8; 14];
+    header[..6].copy_from_slice(b"i3-ipc");
+    header[6..10].copy_from_slice(&(body.len() as u32).to_ne_bytes());
+    header[10..].copy_from_slice(&kind.to_ne_bytes());
+    socket.write_all(&header).await?;
+    socket.write_all(body).await
+}
+
+async fn read_frame(socket: &mut UnixStream, kind: u32, limit: usize) -> io::Result<Value> {
+    let mut header = [0u8; 14];
+    socket.read_exact(&mut header).await?;
+    let len = u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize;
+    if &header[..6] != b"i3-ipc" || header[10..] != kind.to_ne_bytes() || len > limit {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut bytes = vec![0; len];
+    socket.read_exact(&mut bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|_| ErrorKind::InvalidData.into())
+}
+
+async fn subscribe_windows(path: &Path, sway: i32, uid: u32) -> io::Result<UnixStream> {
+    let mut sock = sway_socket(path, sway, uid).await?;
+    send_frame(&mut sock, 2, br#"["window"]"#).await?;
+    if read_frame(&mut sock, 2, 4096).await?["success"] != true {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(sock)
+}
+
+struct WindowWake {
+    ready: Arc<tokio::sync::Notify>,
+    reader: tokio::task::JoinHandle<()>,
+    flashes: Arc<Mutex<std::collections::VecDeque<((u64, u32), Instant)>>>,
+}
+
+impl WindowWake {
+    fn new(path: PathBuf, sway: i32, uid: u32) -> Self {
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&ready);
+        let flashes = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let hints = Arc::clone(&flashes);
+        let reader = tokio::spawn(async move {
+            loop {
+                if let Ok(Ok(mut sock)) = tokio::time::timeout(
+                    Duration::from_millis(500), subscribe_windows(&path, sway, uid),
+                ).await {
+                    while let Ok(ev) = read_frame(&mut sock, WINDOW_EVENT, 2 * 1024 * 1024).await {
+                        let change = ev["change"].as_str();
+                        if matches!(change, Some("new" | "fullscreen_mode"))
+                            && let Some(key) = native_fullscreen_hint(&ev["container"])
+                            && let Ok(mut hints) = hints.lock()
+                        {
+                            // Do not retain titles, trees, or arbitrary event data.
+                            if hints.len() == 16 { hints.pop_front(); }
+                            hints.push_back((key, Instant::now()));
+                        }
+                        if matches!(change, Some("new" | "fullscreen_mode" | "floating" | "move" | "focus" | "close")) {
+                            // At most one queued wake, including while GET_TREE is in flight.
+                            signal.notify_one();
+                        }
+                    }
+                }
+                // A broken/unsupported subscription never stalls normal polling.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        Self { ready, reader, flashes }
+    }
+
+    fn take_flashes(&self) -> Vec<(u64, u32)> {
+        self.flashes.lock().map(|mut hints| hints.drain(..)
+            .filter_map(|(key, at)| (at.elapsed() <= Duration::from_millis(350)).then_some(key))
+            .collect()).unwrap_or_default()
+    }
+
+    async fn wait(&self, delay: Duration) {
+        let _ = tokio::time::timeout(delay, self.ready.notified()).await;
+    }
+}
+
+impl Drop for WindowWake {
+    fn drop(&mut self) {
+        self.reader.abort();
     }
 }
 
@@ -194,27 +293,12 @@ impl Probe {
     }
 
     async fn tree(&self) -> io::Result<Value> {
-        let mut socket = UnixStream::connect(&self.socket).await?;
-        let peer = socket.peer_cred()?;
-        if peer.pid() != Some(self.sway) || peer.uid() != self.uid {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
-        // Read-only GET_TREE. No commands, focus changes or user-facing data.
-        let mut header = [0u8; 14];
-        header[..6].copy_from_slice(b"i3-ipc");
-        header[10..].copy_from_slice(&4u32.to_ne_bytes());
-        socket.write_all(&header).await?;
-        socket.read_exact(&mut header).await?;
-        let len = u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize;
-        if &header[..6] != b"i3-ipc" || header[10..] != 4u32.to_ne_bytes() || len > 2 * 1024 * 1024 {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        let mut bytes = vec![0; len];
-        socket.read_exact(&mut bytes).await?;
-        serde_json::from_slice(&bytes).map_err(|_| ErrorKind::InvalidData.into())
+        let mut socket = sway_socket(&self.socket, self.sway, self.uid).await?;
+        send_frame(&mut socket, 4, &[]).await?;
+        read_frame(&mut socket, 4, 2 * 1024 * 1024).await
     }
 
-    fn windows(&mut self, scope: Scope, leader: Leader, group: &impl Fn(u32, &str, &str) -> Option<PathBuf>) -> Option<Windows> {
+    fn windows(&mut self, scope: Scope, leader: Leader, events: Option<&WindowWake>, group: &impl Fn(u32, &str, &str) -> Option<PathBuf>) -> Option<Windows> {
         if scope == Scope::Empty && !self.views.known() {
             // No IPC is needed here. After reaping, the very first empty
             // read can end a cancelled launch. Reject a racing hand-off.
@@ -235,7 +319,10 @@ impl Probe {
             .ok()?
             .ok()?;
         let tree = verified_reply(scope, self.scope(None), tree)?;
-        Some(self.views.inspect_for_app(self.app_id, &tree, &members, |pid| {
+        // A short fullscreen event can precede this GET_TREE. It only helps
+        // the very same still-mapped native surface with verified ownership.
+        let flashes = events.map(WindowWake::take_flashes).unwrap_or_default();
+        Some(self.views.inspect_snapshot(self.app_id, &tree, &members, &flashes, |pid| {
             // Recheck membership after the IPC round trip. Only inspect
             // the comm of a candidate from this specific game's cgroup.
             let path = PathBuf::from(format!("/proc/{pid}"));
@@ -268,6 +355,7 @@ impl Probe {
         let mut leader = Leader::Live;
         let app_id = self.app_id;
         let mut owned = None;
+        let mut events = Some(WindowWake::new(self.socket.clone(), self.sway, self.uid));
         while !tx.is_closed() {
             let mut just_exited = false;
             if !matches!(leader, Leader::Exited(_)) {
@@ -301,7 +389,7 @@ impl Probe {
                 // Once confirmed the kernel owns liveness. Do not query
                 // Sway every second while a detached game is running.
                 Scope::Active if state.started() && !just_exited => Windows::Other,
-                _ => self.windows(scope, leader, &group).unwrap_or(Windows::Unknown),
+                _ => self.windows(scope, leader, events.as_ref(), &group).unwrap_or(Windows::Unknown),
             };
             // A positive start also needs the original check after the
             // individual window ownership reads.
@@ -318,6 +406,7 @@ impl Probe {
             warned = unknown;
             match state.observe(start.elapsed(), leader, scope, windows, cancelled) {
                 Some(Change::Started) => {
+                    drop(events.take()); // No display monitor after a verified start.
                     let target = owned.take().filter(|scope| scope.matches(&self.dir, self.identity));
                     if tx.send((app_id, LaunchUpdate::Started(target))).is_err() {
                         break;
@@ -351,9 +440,15 @@ impl Probe {
                 }
                 None => {}
             }
-            let delay = poll_delay_ms(unknown, state.started(), scope, start.elapsed());
-            std::thread::sleep(Duration::from_millis(delay));
+            let delay = poll_delay_ms(unknown, state.started(), scope);
+            let delay = Duration::from_millis(delay);
+            if let Some(events) = &events {
+                tokio::runtime::Handle::current().block_on(events.wait(delay));
+            } else {
+                std::thread::sleep(delay);
+            }
         }
+        drop(events); // Stop the display reader before potentially blocking in reap.
         // If the account session went away first, retain normal child
         // reaping without reporting anything to a new login.
         if !matches!(leader, Leader::Exited(_)) {
@@ -497,12 +592,10 @@ mod scope_edges {
 
     #[test]
     fn initial_observation_cadence_stays_tight_until_game_is_verified() {
-        assert_eq!(poll_delay_ms(false, false, Scope::Active, Duration::from_secs(0)), 100);
-        assert_eq!(poll_delay_ms(false, false, Scope::Active, Duration::from_secs(14)), 100);
-        assert_eq!(poll_delay_ms(false, false, Scope::Active, Duration::from_secs(15)), 200);
-        assert_eq!(poll_delay_ms(false, false, Scope::Empty, Duration::from_secs(20)), 100);
-        assert_eq!(poll_delay_ms(false, true, Scope::Active, Duration::from_secs(2)), 1000);
-        assert_eq!(poll_delay_ms(true, false, Scope::Unknown, Duration::from_secs(1)), 1000);
+        assert_eq!(poll_delay_ms(false, false, Scope::Active), 100);
+        assert_eq!(poll_delay_ms(false, false, Scope::Empty), 100);
+        assert_eq!(poll_delay_ms(false, true, Scope::Active), 1000);
+        assert_eq!(poll_delay_ms(true, false, Scope::Unknown), 150);
     }
 }
 

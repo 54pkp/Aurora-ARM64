@@ -50,7 +50,7 @@ fn linear_to_srgb8(v: f32) -> u8 {
 }
 
 /// Maximum time `OverlayRenderer::destroy` waits for in-flight swapchain fences
-/// before proceeding with teardown (prevents hangs on GPU reset / device loss).
+/// before falling back to draining the queues that used the image-local semaphores.
 const DESTROY_FENCE_WAIT_NS: u64 = 2_000_000_000;
 const VK_TIMEOUT: VkResult = 2;
 const VK_ERROR_DEVICE_LOST: VkResult = -4;
@@ -108,6 +108,8 @@ struct FrameSlot {
     fence_pending: bool,
     last_submit_gen: u64,
     done_sem: VkSemaphore,
+    // The semaphore is image-local. Acquiring this image again releases its previous present wait.
+    last_present_queue: VkQueue,
     vb: Option<GpuBuf>,
     ib: Option<GpuBuf>,
     uploaded: Option<Arc<Frame>>,
@@ -622,6 +624,7 @@ impl OverlayRenderer {
                 fence_pending: false,
                 last_submit_gen: 0,
                 done_sem,
+                last_present_queue: ptr::null_mut(),
                 vb: None,
                 ib: None,
                 uploaded: None,
@@ -1410,6 +1413,8 @@ impl OverlayRenderer {
         self.submit_gen = self.submit_gen.wrapping_add(1);
         self.slots[idx].last_submit_gen = self.submit_gen;
         self.slots[idx].fence_pending = true;
+        // The hook forwards this semaphore to present on this same queue under the entry lock.
+        self.slots[idx].last_present_queue = queue;
 
         let shot_res = if let Some((buf, kind)) = capture {
             let mut rgb_res = Err(());
@@ -1439,10 +1444,8 @@ impl OverlayRenderer {
 
     pub fn destroy(&mut self) {
         unsafe {
-            // Wait only on this swapchain's own pending fences rather than calling
-            // `vkDeviceWaitIdle`, which requires host synchronization across every
-            // queue on the device and would race with concurrent swapchain presents.
-            // Use a bounded timeout so GPU reset / VK_ERROR_DEVICE_LOST never hangs.
+            // A submit fence covers command buffers, not a later present's wait on done_sem.
+            // Drain the exact queues that used these slots; do not idle the whole device.
             let pending_fences: Vec<VkFence> = self
                 .slots
                 .iter()
@@ -1457,12 +1460,29 @@ impl OverlayRenderer {
                     VK_TRUE,
                     DESTROY_FENCE_WAIT_NS,
                 );
-                // Proceed with handle teardown even on VK_TIMEOUT / VK_ERROR_DEVICE_LOST
-                // so swapchain destruction always completes and zeroes all handles.
-                let _ = wait_res == VK_SUCCESS || wait_res == VK_TIMEOUT || wait_res == VK_ERROR_DEVICE_LOST;
+                if wait_res != VK_SUCCESS && wait_res != VK_TIMEOUT && wait_res != VK_ERROR_DEVICE_LOST {
+                    // Still drain all known queues before attempting to release handles.
+                    eprintln!("Aurora overlay: wait for teardown fences returned {wait_res}");
+                }
+            }
+            let mut queues = Vec::new();
+            for slot in &self.slots {
+                let queue = slot.last_present_queue;
+                if !queue.is_null() && !queues.contains(&queue) {
+                    queues.push(queue);
+                }
+            }
+            for queue in queues {
+                let res = super::layer::with_queue(queue, || (self.dd.queue_wait_idle)(queue));
+                if res != VK_SUCCESS && res != VK_ERROR_DEVICE_LOST {
+                    // No proof the semaphore is idle. Prefer leaving Vulkan children to device
+                    // destruction over freeing an in-use object on an exceptional driver error.
+                    eprintln!("Aurora overlay: cannot drain present queue ({res}); retaining handles");
+                    return;
+                }
             }
             let slots = std::mem::take(&mut self.slots);
-            for slot in slots {
+            for mut slot in slots {
                 for b in slot.staging {
                     self.destroy_buf(b);
                 }
@@ -1472,17 +1492,21 @@ impl OverlayRenderer {
                 if let Some(b) = slot.ib {
                     self.destroy_buf(b);
                 }
-                if slot.done_sem != 0 {
-                    (self.dd.destroy_semaphore)(self.device, slot.done_sem, ptr::null());
+                let done_sem = std::mem::take(&mut slot.done_sem);
+                if done_sem != 0 {
+                    (self.dd.destroy_semaphore)(self.device, done_sem, ptr::null());
                 }
-                if slot.fence != 0 {
-                    (self.dd.destroy_fence)(self.device, slot.fence, ptr::null());
+                let fence = std::mem::take(&mut slot.fence);
+                if fence != 0 {
+                    (self.dd.destroy_fence)(self.device, fence, ptr::null());
                 }
-                if slot.fb != 0 {
-                    (self.dd.destroy_framebuffer)(self.device, slot.fb, ptr::null());
+                let fb = std::mem::take(&mut slot.fb);
+                if fb != 0 {
+                    (self.dd.destroy_framebuffer)(self.device, fb, ptr::null());
                 }
-                if slot.view != 0 {
-                    (self.dd.destroy_image_view)(self.device, slot.view, ptr::null());
+                let view = std::mem::take(&mut slot.view);
+                if view != 0 {
+                    (self.dd.destroy_image_view)(self.device, view, ptr::null());
                 }
             }
             let textures = std::mem::take(&mut self.textures);
@@ -1536,25 +1560,29 @@ impl Drop for OverlayRenderer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::ffi::c_char;
     use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
-    struct MockCounters {
+    pub(crate) struct MockCounters {
         wait_result: AtomicI32,
         wait_calls: AtomicU32,
         last_wait_timeout: AtomicU64,
-        destroy_calls: AtomicU32,
+        pub(crate) queue_waits: AtomicU32,
+        freed_before_idle: AtomicU32,
+        pub(crate) destroy_calls: AtomicU32,
         free_ds_calls: AtomicU32,
     }
 
     impl MockCounters {
-        fn new(wait_result: VkResult) -> Self {
+        pub(crate) fn new(wait_result: VkResult) -> Self {
             Self {
                 wait_result: AtomicI32::new(wait_result),
                 wait_calls: AtomicU32::new(0),
                 last_wait_timeout: AtomicU64::new(0),
+                queue_waits: AtomicU32::new(0),
+                freed_before_idle: AtomicU32::new(0),
                 destroy_calls: AtomicU32::new(0),
                 free_ds_calls: AtomicU32::new(0),
             }
@@ -1616,9 +1644,18 @@ mod tests {
         c.wait_result.load(Ordering::Relaxed)
     }
 
+    unsafe extern "C" fn mock_queue_wait_idle(q: VkQueue) -> VkResult {
+        let c = unsafe { counters(q) };
+        c.queue_waits.fetch_add(1, Ordering::Relaxed);
+        if c.wait_result.load(Ordering::Relaxed) == VK_ERROR_DEVICE_LOST { VK_ERROR_DEVICE_LOST } else { VK_SUCCESS }
+    }
+
     unsafe extern "C" fn mock_destroy_handle(dev: VkDevice, handle: u64, _: *const c_void) {
         assert_ne!(handle, 0, "must never destroy a zeroed handle");
         let c = unsafe { counters(dev) };
+        if c.queue_waits.load(Ordering::Relaxed) == 0 {
+            c.freed_before_idle.fetch_add(1, Ordering::Relaxed);
+        }
         c.destroy_calls.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1629,7 +1666,7 @@ mod tests {
         VK_SUCCESS
     }
 
-    fn mock_dispatch() -> DeviceDispatch {
+    pub(crate) fn mock_dispatch() -> DeviceDispatch {
         DeviceDispatch {
             get_device_proc_addr: stub_gdpa,
             destroy_device: stub_destroy_dev,
@@ -1640,6 +1677,7 @@ mod tests {
             get_swapchain_images: None,
             queue_present: None,
             queue_submit: stub_queue_submit,
+            queue_wait_idle: mock_queue_wait_idle,
             device_wait_idle: stub_dev_wait_idle,
             create_command_pool: stub_create_u64_cp,
             destroy_command_pool: mock_destroy_handle,
@@ -1702,7 +1740,7 @@ mod tests {
         }
     }
 
-    fn mock_renderer(c: &MockCounters) -> OverlayRenderer {
+    pub(crate) fn mock_renderer(c: &MockCounters) -> OverlayRenderer {
         let mut textures = HashMap::new();
         textures.insert(
             0,
@@ -1735,6 +1773,7 @@ mod tests {
                 fence_pending: true,
                 last_submit_gen: 1,
                 done_sem: 24,
+                last_present_queue: (c as *const MockCounters) as VkQueue,
                 vb: Some(GpuBuf { buf: 25, mem: 26, cap: 256 }),
                 ib: None,
                 uploaded: None,
@@ -1780,6 +1819,8 @@ mod tests {
         assert_eq!(c.wait_calls.load(Ordering::Relaxed), 1);
         assert_eq!(c.destroy_calls.load(Ordering::Relaxed), after_first);
         assert_eq!(c.free_ds_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(c.queue_waits.load(Ordering::Relaxed), 1);
+        assert_eq!(c.freed_before_idle.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -1792,6 +1833,8 @@ mod tests {
             assert_eq!(r.pipeline, 0);
             assert_eq!(r.cmd_pool, 0);
             assert!(r.slots.is_empty());
+            assert_eq!(c.queue_waits.load(Ordering::Relaxed), 1);
+            assert_eq!(c.freed_before_idle.load(Ordering::Relaxed), 0);
         }
     }
 
