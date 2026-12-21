@@ -1,5 +1,22 @@
 # Odin 3 / Aurora：2026-12-21 至 12-22 进展
 
+<a id="wave-8-milestone"></a>
+
+## 2026-12-22 · 最终收官里程碑（Wave 6 → Wave 8 + 全绿 CI `50901546636`）
+
+- **全绿 CI 里程碑基线**：最终提交 **`ce6f0e1b`** 触发的 [ARM64 CI 50901546636](https://github.com/54pkp/Aurora-ARM64/actions/runs/50901546636) **100% 全绿通过**（`linux-arm64` + `steamclient-guest-cache` 全绿，制品已上传）。本轮累计合入 Wave 1A–Wave 8 共 **58 路 `GPT-6.2 Astra / max`** 编码 + 6 路工具/审计/文档整理，外加集中式 4 语 `i18n`（`zh-CN`/`es`/`fr`/`ru`）与全量单测收口。
+- **奥丁 3 实机已验证通过项**：
+  - **`S07.10` 连续休眠唤醒**：实机连续 2 次休眠唤醒 PASS（`success 3→4→5, fail=0`），解除此前第二次睡眠唤醒锁死问题。
+  - **`W08.05` 120Hz 单平面直扫实锤**：`odin3-scanout-test.py` 实机连续 2/2 次零报错（`capture_error: null`），观测到连续 29/29 帧 `xcb_present mode=flip` ↔ `drm_wait_vblank plane=47 fb 268↔264`；同时如实注明：因 Sway/Xwayland 窗口 MSC 与内核 CRTC `seq` 独立计数且存在约 `0.8ms` UST 偏移，无拟合对齐器返回 `unconfirmed`。
+  - **设置 / 属性 / 库 / QAM 全量实机盲测 PASS**：设置与游戏属性纯手柄左右跨栏及重开状态恢复 PASS；全部阶段二设置分类（家庭、云同步、网络、蓝牙、显示、电源、音频、下载、录制、账号、`device_emulation`、`face_layout`、`BC-29`）实机 PASS；原声带封面与搜索栏零叠字 PASS；QAM 性能无断字、快速设置、Decky 括号以及「重排控制器」直达 P1 焦点实机 PASS。
+- **待真手 / 架构 / 硬件边界（不夸大为已终验）**：
+  - `G10.01` / `G10.04`：实机已挂接只读 `/dev/input/event10` 并验真（无 `EVIOCGRAB`），仅余实体菜单键与 `Guide+X` 物理真按确认。
+  - `P05a.02`：Wine Cellar 依赖独立 `127.0.0.1:8887` 服务，属架构边界。
+  - `W21.05`：内屏 `DSI-1` 硬件无 `HDR_OUTPUT_METADATA`，回落 SDR，属硬件边界。
+  - `P09b.03`：`/run/vela-npu/power/` 严格只读红线，绝不执行写入。
+  - Wave 8 新增物理音量/亮度微 HUD 与 Wi-Fi 密码模态为单测与静态/编译门禁通过，待后续物理按键与手动连接复核。
+- **三条实机红线全程 0 违背**：`ZERO_PANEL_DPU_ERRORS` 增量 0；用户 Steam VDF 289 份文件零改动；`/run/vela-npu/power/` 零写入。
+
 <a id="wave-1-6"></a>
 
 ## 2026-12-22 · Wave 1A–6 合入与实机验收
