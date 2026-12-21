@@ -251,6 +251,23 @@ pub(super) fn trigger_threshold_row(full_pull: bool) -> Row {
     )
 }
 
+/// Configure UI haptics separately from the game's vibration channel. This changes
+/// the existing ergonomics profile; it does not emit a test pulse.
+pub(super) fn ui_haptics_row() -> Row {
+    use client::pads::haptics::HapticUiStrength;
+    let levels = HapticUiStrength::ALL;
+    let now = ergonomics_profile().rumble.ui_haptics;
+    let index = levels.iter().position(|level| *level == now).unwrap_or(0);
+    choice("ctrl-ui-haptics", zh("Interface haptics", "界面触感"), "",
+        now.label(is_zh()).to_owned(), index == 0, index + 1 == levels.len(),
+        menu_step(levels.map(|level| level.label(is_zh())), Some(index), move |_, _, _, change| {
+            update_ergonomics(|p| {
+                let index = levels.iter().position(|level| *level == p.rumble.ui_haptics).unwrap_or(0);
+                p.rumble.ui_haptics = levels[change.index(levels.len(), index)];
+            });
+        }))
+}
+
 /// Interactive rumble intensity selector (`0%..=100%` in 10% steps).
 pub(super) fn rumble_intensity_row() -> Row {
     let profile = ergonomics_profile();

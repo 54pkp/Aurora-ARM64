@@ -200,6 +200,239 @@ impl ActivatorRuntime {
     }
 }
 
+/// A local per-title R5 program. Only real virtual-pad outputs are offered.
+/// The parent command fires on its activator; a second command has a bounded timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum R5Press {
+    Regular,
+    Double,
+    Long,
+    Start,
+    Release,
+    ChordLb,
+}
+
+impl R5Press {
+    fn activator(self) -> ActivatorKind {
+        match self {
+            Self::Double => ActivatorKind::DoublePress { window_ms: 300 },
+            Self::Long => ActivatorKind::LongPress { hold_ms: 500 },
+            Self::Release => ActivatorKind::ReleasePress,
+            _ => ActivatorKind::RegularPress,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum R5Button {
+    Unbound,
+    A,
+    B,
+    X,
+    Y,
+    L3,
+    R3,
+    LB,
+    RB,
+    Start,
+    Back,
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl R5Button {
+    pub const ALL: [Self; 15] = [
+        Self::Unbound,
+        Self::A,
+        Self::B,
+        Self::X,
+        Self::Y,
+        Self::L3,
+        Self::R3,
+        Self::LB,
+        Self::RB,
+        Self::Start,
+        Self::Back,
+        Self::Up,
+        Self::Down,
+        Self::Left,
+        Self::Right,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unbound => "Unbound",
+            Self::A => "A",
+            Self::B => "B",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::L3 => "L3",
+            Self::R3 => "R3",
+            Self::LB => "LB",
+            Self::RB => "RB",
+            Self::Start => "Start",
+            Self::Back => "Back",
+            Self::Up => "D-pad Up",
+            Self::Down => "D-pad Down",
+            Self::Left => "D-pad Left",
+            Self::Right => "D-pad Right",
+        }
+    }
+    pub fn from_legacy(label: &str) -> Self {
+        let label = label.trim();
+        match label.to_ascii_lowercase().as_str() {
+            "l1" => Self::LB,
+            "r1" => Self::RB,
+            "select" => Self::Back,
+            "up" | "dpad_up" => Self::Up,
+            "down" | "dpad_down" => Self::Down,
+            "left" | "dpad_left" => Self::Left,
+            "right" | "dpad_right" => Self::Right,
+            _ => Self::ALL
+                .into_iter()
+                .find(|b| b.label().eq_ignore_ascii_case(label))
+                .unwrap_or(Self::Unbound),
+        }
+    }
+    fn mask(self) -> u16 {
+        match self {
+            Self::Unbound => 0,
+            Self::A => 0x1000,
+            Self::B => 0x2000,
+            Self::X => 0x4000,
+            Self::Y => 0x8000,
+            Self::L3 => 0x0040,
+            Self::R3 => 0x0080,
+            Self::LB => 0x0100,
+            Self::RB => 0x0200,
+            Self::Start => 0x0010,
+            Self::Back => 0x0020,
+            Self::Up => 1,
+            Self::Down => 2,
+            Self::Left => 4,
+            Self::Right => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct R5Program {
+    pub main: R5Button,
+    pub press: R5Press,
+    pub sub: R5Button,
+    pub main_delay_ms: u16,
+    /// Zero keeps the activator's natural hold (or single edge pulse).
+    pub main_duration_ms: u16,
+    pub delay_ms: u16,
+    pub duration_ms: u16,
+}
+impl Default for R5Program {
+    fn default() -> Self {
+        Self {
+            main: R5Button::Y,
+            press: R5Press::Regular,
+            sub: R5Button::Unbound,
+            main_delay_ms: 0,
+            main_duration_ms: 0,
+            delay_ms: 0,
+            duration_ms: 200,
+        }
+    }
+}
+impl R5Program {
+    pub const MAX_MS: u16 = 2_000;
+    pub fn bounded(mut self) -> Self {
+        self.main_delay_ms = self.main_delay_ms.min(Self::MAX_MS);
+        if self.main_duration_ms != 0 {
+            self.main_duration_ms = self.main_duration_ms.clamp(50, Self::MAX_MS);
+        }
+        self.delay_ms = self.delay_ms.min(Self::MAX_MS);
+        self.duration_ms = self.duration_ms.clamp(50, Self::MAX_MS);
+        self
+    }
+}
+
+/// One state machine per SDL device. App, action set and config changes discard pending
+/// commands; a held paddle must return to neutral after a change or reconnect.
+#[derive(Default)]
+pub(crate) struct R5Runtime {
+    scope: Option<(u32, usize, R5Program)>,
+    gate: Option<ActivatorRuntime>,
+    armed: bool,
+    down_last: bool,
+    gate_last: bool,
+    main_fired: bool,
+    began: Option<u64>,
+}
+impl R5Runtime {
+    pub(crate) fn tick(
+        &mut self,
+        app: u32,
+        set: usize,
+        program: Option<R5Program>,
+        down: bool,
+        buttons: u16,
+        now: u64,
+    ) -> u16 {
+        let Some(p) = program.map(R5Program::bounded).filter(|_| app != 0) else {
+            *self = Self::default();
+            return 0;
+        };
+        if self.scope != Some((app, set, p)) {
+            *self = Self {
+                scope: Some((app, set, p)),
+                gate: Some(ActivatorRuntime::new(p.press.activator())),
+                armed: !down,
+                ..Default::default()
+            };
+        }
+        if !self.armed {
+            self.armed = !down;
+            return 0;
+        }
+        let physical_gate =
+            down && (p.press != R5Press::ChordLb || buttons & R5Button::LB.mask() != 0);
+        let active = self
+            .gate
+            .as_mut()
+            .is_some_and(|g| g.tick(physical_gate, now))
+            && (p.press != R5Press::Start || !self.down_last);
+        self.down_last = down;
+        if active && !self.gate_last {
+            self.began = Some(now);
+            self.main_fired = false;
+        }
+        self.gate_last = active;
+        let edge = matches!(p.press, R5Press::Start | R5Press::Release);
+        if !active && !edge {
+            self.began = None;
+        }
+        let Some(t0) = self.began else { return 0 };
+        let age = now.saturating_sub(t0);
+        let main_start = u64::from(p.main_delay_ms);
+        let main_end = main_start + u64::from(p.main_duration_ms);
+        let sub_start = u64::from(p.delay_ms);
+        let sub_end = sub_start + u64::from(p.duration_ms);
+        let main_on = age >= main_start
+            && if p.main_duration_ms != 0 {
+                age < main_end
+            } else if edge {
+                !self.main_fired
+            } else {
+                active
+            };
+        self.main_fired |= main_on;
+        let sub_on = age >= sub_start && age < sub_end;
+        if edge && age >= sub_end && age >= main_end {
+            self.began = None;
+        }
+        (if main_on { p.main.mask() } else { 0 }) | (if sub_on { p.sub.mask() } else { 0 })
+    }
+}
+
 /// Binding of a physical input to a logical action with an [`ActivatorKind`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ActionBinding {
@@ -666,6 +899,118 @@ mod tests {
 
     fn actions(list: &[&str]) -> BTreeSet<ActionId> {
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn w183_r5_timeline_is_distinct_from_main_and_cancels_on_release() {
+        let p = R5Program {
+            main: R5Button::A,
+            sub: R5Button::X,
+            delay_ms: 100,
+            duration_ms: 200,
+            ..Default::default()
+        };
+        let mut r = R5Runtime::default();
+        let mut sample = |down, t| r.tick(42, 0, Some(p), down, 0, t);
+        assert_eq!(sample(false, 0), 0);
+        assert_eq!(sample(true, 10), 0x1000);
+        assert_eq!(sample(true, 109), 0x1000);
+        assert_eq!(sample(true, 110), 0x5000);
+        assert_eq!(sample(true, 310), 0x1000);
+        assert_eq!(sample(false, 311), 0);
+        assert_eq!(sample(true, 400), 0x1000);
+        assert_eq!(sample(false, 450), 0);
+        assert_eq!(sample(false, 550), 0);
+    }
+
+    #[test]
+    fn w183_r5_release_pulse_runs_delayed_sub_without_leaking_across_titles() {
+        let p = R5Program {
+            press: R5Press::Release,
+            main: R5Button::B,
+            sub: R5Button::LB,
+            delay_ms: 100,
+            duration_ms: 200,
+            ..Default::default()
+        };
+        let mut r = R5Runtime::default();
+        assert_eq!(r.tick(1, 0, Some(p), false, 0, 0), 0);
+        assert_eq!(r.tick(1, 0, Some(p), true, 0, 10), 0);
+        assert_eq!(r.tick(1, 0, Some(p), false, 0, 20), 0x2000);
+        assert_eq!(r.tick(1, 0, Some(p), false, 0, 120), 0x0100);
+        assert_eq!(r.tick(2, 0, Some(p), false, 0, 121), 0);
+        assert_eq!(r.tick(2, 0, Some(p), false, 0, 301), 0);
+    }
+
+    #[test]
+    fn w183_r5_primary_and_sub_timing_have_separate_starts_and_durations() {
+        let p = R5Program {
+            main: R5Button::A,
+            press: R5Press::Start,
+            sub: R5Button::Right,
+            main_delay_ms: 100,
+            main_duration_ms: 200,
+            delay_ms: 0,
+            duration_ms: 50,
+        };
+        let mut r = R5Runtime::default();
+        for (down, t, expected) in [
+            (false, 0, 0),
+            (true, 10, 8),
+            (false, 60, 0),
+            (false, 109, 0),
+            (false, 110, 0x1000),
+            (false, 309, 0x1000),
+            (false, 310, 0),
+        ] {
+            assert_eq!(r.tick(5, 0, Some(p), down, 0, t), expected);
+        }
+        let pulse = R5Program {
+            main_duration_ms: 0,
+            ..p
+        };
+        for (down, t, expected) in [
+            (false, 400, 0),
+            (true, 410, 8),
+            (false, 520, 0x1000),
+            (false, 521, 0),
+        ] {
+            assert_eq!(r.tick(5, 0, Some(pulse), down, 0, t), expected);
+        }
+    }
+
+    #[test]
+    fn w183_r5_press_modes_and_neutral_after_rebind() {
+        for (press, samples) in [
+            (
+                R5Press::Double,
+                vec![(true, 0, 5, 0), (false, 0, 10, 0), (true, 0, 250, 0x8000)],
+            ),
+            (
+                R5Press::Long,
+                vec![(true, 0, 5, 0), (true, 0, 504, 0), (true, 0, 505, 0x8000)],
+            ),
+            (
+                R5Press::Start,
+                vec![(true, 0, 5, 0x8000), (true, 0, 10, 0), (false, 0, 11, 0)],
+            ),
+            (
+                R5Press::ChordLb,
+                vec![(true, 0, 5, 0), (true, 0x100, 10, 0x8000), (true, 0, 11, 0)],
+            ),
+        ] {
+            let p = R5Program {
+                press,
+                ..Default::default()
+            };
+            let mut r = R5Runtime::default();
+            assert_eq!(r.tick(42, 0, Some(p), false, 0, 0), 0);
+            for (down, mask, t, expected) in samples {
+                assert_eq!(r.tick(42, 0, Some(p), down, mask, t), expected);
+            }
+            assert_eq!(r.tick(42, 1, Some(p), true, 0x100, 600), 0);
+            assert_eq!(r.tick(42, 1, Some(p), false, 0, 601), 0);
+        }
     }
 
     #[test]

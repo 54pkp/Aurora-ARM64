@@ -929,6 +929,29 @@ fn apply_trigger_ergonomics(
     shaped.clamp(0.0, 1.0)
 }
 
+/// Read the physical paddle once per SDL sample for both the virtual pad and UI monitor.
+fn r5_sample(
+    state: &mut action_layers::R5Runtime,
+    app: u32,
+    cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
+    paddles: [bool; 4],
+    buttons: u16,
+) -> u16 {
+    static CLOCK: OnceLock<std::time::Instant> = OnceLock::new();
+    let elapsed = CLOCK
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    state.tick(
+        app,
+        cfg.map_or(0, |g| g.active_action_set),
+        cfg.and_then(|g| g.r5_program),
+        paddles[2],
+        buttons,
+        elapsed,
+    )
+}
+
 /// Build a live [`LiveInput`] applying calibration, ergonomics stick curves & dual-stage
 /// triggers, calibrated gyro bias subtraction, and per-game back-paddle remapping.
 #[allow(clippy::too_many_arguments)]
@@ -953,7 +976,7 @@ fn build_live_input_runtime(
 ) -> LiveInput {
     let c = cal.clamped();
     let raw_buttons = buttons;
-    let paddle_mask = game_cfg.map_or(0, |g| g.back_paddles.remap_buttons(paddles));
+    let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(paddles));
     let mapped_buttons =
         (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
     let game_dz = game_cfg.map(crate::input_config::GameControllerRuntimeConfig::stick_deadzone_f32);
@@ -1015,7 +1038,7 @@ fn build_virtual_pad_state(
     game_cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
 ) -> crate::vpad::VirtualPadState {
     let c = cal.clamped();
-    let paddle_mask = game_cfg.map_or(0, |g| g.back_paddles.remap_buttons(paddles));
+    let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(paddles));
     let mapped_buttons =
         (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
     let game_dz = game_cfg.map(crate::input_config::GameControllerRuntimeConfig::stick_deadzone_f32);
@@ -1899,6 +1922,7 @@ mod platform {
     }
 
     struct OpenPad {
+        r5: super::action_layers::R5Runtime,
         id: u32,
         gp: Gp,
         name: String,
@@ -2108,6 +2132,7 @@ mod platform {
                     let cal_key = device_calibration_key(vendor, product, &name);
                     let conn_id = format!("sdl-{id}");
                     pads.push(OpenPad {
+                        r5: Default::default(),
                         id,
                         gp,
                         name,
@@ -2131,7 +2156,8 @@ mod platform {
             let cfg = settings_cache.get();
             let ergo = super::ergonomics();
             let gyro_bias = super::gyro_bias();
-            let game_cfg = crate::input_config::active_game_controller_config();
+            let game_id = crate::input_config::active_game_app_id();
+            let game_cfg = crate::input_config::game_controller_config(game_id);
             let preferred_slots = super::slot_order();
             if !preferred_slots.is_empty() && pads.len() > 1 {
                 pads.sort_by_key(|o| {
@@ -2163,6 +2189,7 @@ mod platform {
                 }
                 let pad_cal = cfg.calibration_for(&o.cal_key);
                 let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
+                let r5_mask = super::r5_sample(&mut o.r5, game_id, game_cfg.as_ref(), paddles, buttons);
                 let lx_f = sticks[0] as f32 / 32767.0;
                 let ly_f = sticks[1] as f32 / 32767.0;
                 let rx_f = sticks[2] as f32 / 32767.0;
@@ -2184,7 +2211,7 @@ mod platform {
                     &pad_cal,
                 ));
 
-                let vstate = build_virtual_pad_state(
+                let mut vstate = build_virtual_pad_state(
                     buttons,
                     paddles,
                     sticks,
@@ -2193,6 +2220,7 @@ mod platform {
                     &ergo,
                     game_cfg.as_ref(),
                 );
+                vstate.buttons |= r5_mask;
                 let raw_state = {
                     let mut st = State {
                         packet: 0,
@@ -2295,7 +2323,7 @@ mod platform {
                         Some((a, g)) => (a, g, true),
                         None => ([0.0; 3], [0.0; 3], false),
                     };
-                    let live = build_live_input_runtime(
+                    let mut live = build_live_input_runtime(
                         buttons,
                         misc,
                         touchpad,
@@ -2314,6 +2342,7 @@ mod platform {
                         gyro_bias,
                         game_cfg.as_ref(),
                     );
+                    live.buttons |= r5_mask;
                     ui_list.push(DetectedController {
                         id: o.conn_id.clone(),
                         name: o.name.clone(),
@@ -2596,6 +2625,7 @@ mod platform {
     }
 
     struct SdlPad {
+        r5: super::action_layers::R5Runtime,
         id: u32,
         // SDL may recycle its ID after the subsystem is reinitialized.
         launcher_id: u32,
@@ -3051,6 +3081,7 @@ mod platform {
                     let cal_key = device_calibration_key(vendor, product, &name);
                     let conn_id = sdl_connection_id(id, launcher_id);
                     pads.push(SdlPad {
+                        r5: Default::default(),
                         id,
                         launcher_id,
                         gp,
@@ -3071,7 +3102,8 @@ mod platform {
             let cfg = settings_cache.get();
             let ergo = super::ergonomics();
             let gyro_bias = super::gyro_bias();
-            let game_cfg = crate::input_config::active_game_controller_config();
+            let game_id = crate::input_config::active_game_app_id();
+            let game_cfg = crate::input_config::game_controller_config(game_id);
             let preferred_slots = super::slot_order();
             if !preferred_slots.is_empty() && pads.len() > 1 {
                 pads.sort_by_key(|o| {
@@ -3132,6 +3164,7 @@ mod platform {
                     }
                 }
                 let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
+                let r5_mask = super::r5_sample(&mut o.r5, game_id, game_cfg.as_ref(), paddles, buttons);
                 let lx_f = (sticks[0] as f32 / 32767.0).clamp(-1.0, 1.0);
                 let ly_f = (sticks[1] as f32 / 32767.0).clamp(-1.0, 1.0);
                 let rx_f = (sticks[2] as f32 / 32767.0).clamp(-1.0, 1.0);
@@ -3183,7 +3216,7 @@ mod platform {
                     }
                     let mut recreate_failed = false;
                     if let Some(vp) = o.vpad.as_mut() {
-                        let vstate = build_virtual_pad_state(
+                        let mut vstate = build_virtual_pad_state(
                             buttons,
                             paddles,
                             sticks,
@@ -3192,6 +3225,7 @@ mod platform {
                             &ergo,
                             game_cfg.as_ref(),
                         );
+                        vstate.buttons |= r5_mask;
                         if let Err(e) = vp.update(vstate) {
                             tracing::warn!(
                                 "controllers: virtual pad write failed for {} ({e}); recreating uinput device",
@@ -3246,7 +3280,7 @@ mod platform {
                         Some((a, g)) => (a, g, true),
                         None => ([0.0; 3], [0.0; 3], false),
                     };
-                    let live = build_live_input_runtime(
+                    let mut live = build_live_input_runtime(
                         buttons,
                         misc,
                         touchpad,
@@ -3265,6 +3299,7 @@ mod platform {
                         gyro_bias,
                         game_cfg.as_ref(),
                     );
+                    live.buttons |= r5_mask;
                     let slot = (slot_idx < 4).then(|| {
                         let s = slot_idx;
                         slot_idx += 1;
@@ -4787,6 +4822,7 @@ mod tests {
         };
         let game_cfg = crate::input_config::GameControllerRuntimeConfig {
             active_action_set: 0,
+            r5_program: None,
             gyro_behavior: crate::input_config::GyroBehaviorMode::Off,
             stick_deadzone_pct: 15,
             trigger_curve: crate::input_config::TriggerCurvePreset::HairTrigger,

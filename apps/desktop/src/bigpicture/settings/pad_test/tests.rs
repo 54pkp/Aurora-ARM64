@@ -553,6 +553,69 @@ fn activate_real_calibration_row(
     output.textures_delta.clear();
 }
 
+#[test]
+fn w183_guide_uses_real_settings_buttons_and_restores_entry_focus() {
+    use super::super::{ControllerPanel, apply_controller_calibration_transition, controller_panel_rows,
+        current_controller_panel, controller_calibration_row_id, navigate_controller_panel, open_controller_panel,
+        panel_entry, settings_rows_for_skin};
+    let ctx = context();
+    let mut bp = calibration_root(&ctx);
+    let root = settings_rows_for_skin(&bp, vec![], true);
+    let row = root.into_iter().find(|r| matches!(r, Row::Button { key, .. } if key == "ctrl-guide-entry")).unwrap();
+    activate_real_calibration_row(&ctx, &mut bp, row, |bp, act| {
+        let Act::OpenControllerPanel(panel) = act else { panic!("missing guide action") };
+        assert_eq!(panel, ControllerPanel::GUIDE);
+        assert!(open_controller_panel(bp, panel));
+    });
+    for n in 1..=5 {
+        apply_controller_calibration_transition(&mut bp);
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-wizard-next")));
+        let panel = current_controller_panel(&bp).unwrap();
+        let rows = controller_panel_rows(&mut bp, &ctx, panel);
+        assert!(matches!(rows.first(), Some(Row::Info { label, .. }) if label.starts_with(&format!("{n}/5"))));
+        let next = rows.into_iter().find(|r| matches!(r, Row::Button { act: Act::ControllerPanelNext, .. })).unwrap();
+        activate_real_calibration_row(&ctx, &mut bp, next, |bp, _| assert!(navigate_controller_panel(bp, true)));
+    }
+    assert!(current_controller_panel(&bp).is_none());
+    apply_controller_calibration_transition(&mut bp);
+    assert_eq!(bp.focus.current, Some(controller_calibration_row_id(panel_entry(ControllerPanel::GUIDE))));
+    assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (33., 61.));
+}
+
+#[test]
+fn w183_wizard_routes_real_axes_gyro_selection_and_haptics_without_writes() {
+    use super::super::{ControllerPanel, controller_panel_rows, navigate_controller_panel, open_controller_panel};
+    let ctx = context();
+    let mut bp = calibration_root(&ctx);
+    let mut sensor = pad("imu", 0);
+    sensor.has_gyro = true;
+    let inventory = frame(vec![sensor.clone()]);
+    bp.settings.controller_count = Some(bp.pads);
+    bp.settings.controller_cache = Some((Instant::now(), inventory));
+    assert!(open_controller_panel(&mut bp, ControllerPanel::WIZARD));
+    let mut panel = ControllerPanel::WIZARD;
+    for axis in ["ctrl-ldz", "ctrl-rdz"] {
+        let rows = controller_panel_rows(&mut bp, &ctx, panel);
+        assert!(rows.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == axis)));
+        assert!(!rows.iter().any(|r| matches!(r, Row::Choice { key, .. } if (key == "ctrl-ldz" || key == "ctrl-rdz") && key != axis)));
+        assert!(rows.iter().any(|r| matches!(r, Row::Button { act: Act::TestController(req), .. } if req.origin == TestOrigin::WizardObserve && req.origin.read_only())));
+        assert!(navigate_controller_panel(&mut bp, true));
+        panel = panel.next().unwrap();
+    }
+    // The native identity/IMU selector must reject the same pad after an IMU capability change.
+    assert!(wizard_gyro_device(&frame(vec![sensor.clone()]), None).is_ok());
+    sensor.has_gyro = false;
+    assert!(wizard_gyro_device(&frame(vec![sensor]), None).is_err());
+    assert!(navigate_controller_panel(&mut bp, true));
+    let rows = controller_panel_rows(&mut bp, &ctx, panel.next().unwrap());
+    assert!(rows.iter().any(|r| matches!(r, Row::Toggle { key, .. } if key == "ctrl-rumble")));
+    for key in ["ctrl-rumble-intensity", "ctrl-ui-haptics"] {
+        assert!(rows.iter().any(|r| matches!(r, Row::Choice { key: actual, .. } if actual == key)));
+    }
+    // No action that mutates preferences, monitors live devices, or emits pulses is invoked.
+    assert!(bp.settings.input_test.is_none());
+}
+
 fn calibration_visit(ctx: &Context, bp: &mut BigPicture, snapshot: &DetectionSnapshot) -> Row {
     use super::super::{
         CONTROLLER_CALIBRATION_ENTRY, CONTROLLER_CALIBRATION_BACK,

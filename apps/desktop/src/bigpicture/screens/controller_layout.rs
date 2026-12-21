@@ -12,7 +12,7 @@ use crate::bigpicture::{
     },
 };
 use client::pads::action_layers::{
-    ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind,
+    ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind, R5Button, R5Press, R5Program,
 };
 use client::pads::emulation::FaceButtonLayout;
 use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout};
@@ -242,6 +242,7 @@ struct GameControllerConfig {
     stick_deadzone_pct: u8,
     trigger_curve: TriggerCurvePreset,
     back_paddles: BackPaddleBindings,
+    r5_program: Option<R5Program>,
     radial_menu: VirtualMenuConfig,
     touch_menu: VirtualMenuConfig,
 }
@@ -254,6 +255,7 @@ impl Default for GameControllerConfig {
             stick_deadzone_pct: 10,
             trigger_curve: TriggerCurvePreset::Linear,
             back_paddles: BackPaddleBindings::default(),
+            r5_program: None,
             radial_menu: VirtualMenuConfig::default(),
             touch_menu: VirtualMenuConfig::default(),
         }
@@ -553,7 +555,7 @@ fn build_steam_controller_spec(
         ("L4", zh("Left Rear Upper", "左背上键"), cfg.back_paddles.l4.as_str()),
         ("R4", zh("Right Rear Upper", "右背上键"), cfg.back_paddles.r4.as_str()),
         ("L5", zh("Left Rear Lower", "左背下键"), cfg.back_paddles.l5.as_str()),
-        ("R5", zh("Right Rear Lower", "右背下键"), cfg.back_paddles.r5.as_str()),
+        ("R5", zh("Right Rear Lower", "右背下键"), cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str())),
     ]
     .into_iter()
     .enumerate()
@@ -563,7 +565,7 @@ fn build_steam_controller_spec(
             glyph,
             label,
             mapped,
-            Some(zh("Cycle", "切换").to_owned()),
+            Some(if idx == 3 { zh("Edit commands", "编辑指令") } else { zh("Cycle", "切换") }.to_owned()),
         );
         row.is_modified = mapped != "Unbound";
         rows.push(row);
@@ -804,6 +806,271 @@ fn load_template_snapshot_for_write(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum R5Page {
+    Menu,
+    Main,
+    Trigger,
+    Sub,
+    Timing,
+}
+
+impl R5Page {
+    fn parent(self) -> Option<Self> {
+        if self == Self::Menu {
+            None
+        } else {
+            Some(Self::Menu)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum R5Edit {
+    Open(R5Page),
+    Main(R5Button),
+    Press(R5Press),
+    Sub(R5Button),
+    MainDelay(i32),
+    MainDuration(i32),
+    Delay(i32),
+    Duration(i32),
+    Restore,
+}
+
+impl R5Edit {
+    fn apply(self, p: &mut R5Program) {
+        fn step(v: u16, delta: i32, min: i32) -> u16 {
+            (i32::from(v) + delta).clamp(min, i32::from(R5Program::MAX_MS)) as u16
+        }
+        match self {
+            Self::Main(v) => p.main = v,
+            Self::Press(v) => p.press = v,
+            Self::Sub(v) => p.sub = v,
+            Self::MainDelay(d) => p.main_delay_ms = step(p.main_delay_ms, d, 0),
+            Self::MainDuration(d) => p.main_duration_ms = step(p.main_duration_ms, d, 0),
+            Self::Delay(d) => p.delay_ms = step(p.delay_ms, d, 0),
+            Self::Duration(d) => p.duration_ms = step(p.duration_ms, d, 50),
+            Self::Open(_) | Self::Restore => {}
+        }
+    }
+}
+
+fn r5_press_label(v: R5Press) -> &'static str {
+    match v {
+        R5Press::Regular => zh("Regular press", "普通按压"),
+        R5Press::Double => zh("Double press (300 ms)", "双击（300 毫秒）"),
+        R5Press::Long => zh("Long press (500 ms)", "长按（500 毫秒）"),
+        R5Press::Start => zh("Start press", "开始按压"),
+        R5Press::Release => zh("Release press", "释放按压"),
+        R5Press::ChordLb => zh("Chord: LB + R5", "组合键：LB + R5"),
+    }
+}
+
+fn r5_effective(cfg: &GameControllerConfig) -> R5Program {
+    cfg.r5_program
+        .unwrap_or_else(|| R5Program {
+            main: R5Button::from_legacy(&cfg.back_paddles.r5),
+            ..Default::default()
+        })
+        .bounded()
+}
+
+fn r5_rows(page: R5Page, p: R5Program) -> Vec<(&'static str, String, R5Edit)> {
+    let empty = String::new;
+    match page {
+        R5Page::Menu => vec![
+            (
+                zh("Select R5 command", "为 R5 选择指令"),
+                p.main.label().into(),
+                R5Edit::Open(R5Page::Main),
+            ),
+            (
+                zh("Press type", "按压方式"),
+                r5_press_label(p.press).into(),
+                R5Edit::Open(R5Page::Trigger),
+            ),
+            (
+                zh("Add/edit subcommand", "添加或编辑子指令"),
+                p.sub.label().into(),
+                R5Edit::Open(R5Page::Sub),
+            ),
+            (
+                zh("Edit multi-binding timing", "编辑多重绑定时机"),
+                format!(
+                    "{}: {} ms · {}: {} ms",
+                    p.main.label(),
+                    p.main_delay_ms,
+                    p.sub.label(),
+                    p.delay_ms
+                ),
+                R5Edit::Open(R5Page::Timing),
+            ),
+            (
+                zh(
+                    "Restore previous simple R5 mapping",
+                    "恢复原来的简单 R5 映射",
+                ),
+                empty(),
+                R5Edit::Restore,
+            ),
+        ],
+        R5Page::Main | R5Page::Sub => R5Button::ALL
+            .into_iter()
+            .map(|b| {
+                let main = page == R5Page::Main;
+                let selected = if main { p.main == b } else { p.sub == b };
+                (
+                    if b == R5Button::Unbound {
+                        zh("Unbound", "不绑定")
+                    } else {
+                        b.label()
+                    },
+                    if selected {
+                        zh("Selected", "已选择").into()
+                    } else {
+                        empty()
+                    },
+                    if main {
+                        R5Edit::Main(b)
+                    } else {
+                        R5Edit::Sub(b)
+                    },
+                )
+            })
+            .collect(),
+        R5Page::Trigger => [
+            R5Press::Regular,
+            R5Press::Double,
+            R5Press::Long,
+            R5Press::Start,
+            R5Press::Release,
+            R5Press::ChordLb,
+        ]
+        .into_iter()
+        .map(|v| {
+            (
+                r5_press_label(v),
+                if p.press == v {
+                    zh("Selected", "已选择").into()
+                } else {
+                    empty()
+                },
+                R5Edit::Press(v),
+            )
+        })
+        .collect(),
+        R5Page::Timing => vec![
+            (
+                zh("Primary start: earlier", "主指令开始：提前"),
+                format!("{} ms (−50)", p.main_delay_ms),
+                R5Edit::MainDelay(-50),
+            ),
+            (
+                zh("Primary start: later", "主指令开始：延后"),
+                format!("{} ms (+50)", p.main_delay_ms),
+                R5Edit::MainDelay(50),
+            ),
+            (
+                zh("Primary duration: shorter", "主指令持续：缩短"),
+                format!("{} ms (−50)", p.main_duration_ms),
+                R5Edit::MainDuration(-50),
+            ),
+            (
+                zh("Primary duration: longer", "主指令持续：延长"),
+                format!("{} ms (+50)", p.main_duration_ms),
+                R5Edit::MainDuration(50),
+            ),
+            (
+                zh("Subcommand start: earlier", "子指令开始：提前"),
+                format!("{} ms (−50)", p.delay_ms),
+                R5Edit::Delay(-50),
+            ),
+            (
+                zh("Subcommand start: later", "子指令开始：延后"),
+                format!("{} ms (+50)", p.delay_ms),
+                R5Edit::Delay(50),
+            ),
+            (
+                zh("Subcommand duration: shorter", "子指令持续：缩短"),
+                format!("{} ms (−50)", p.duration_ms),
+                R5Edit::Duration(-50),
+            ),
+            (
+                zh("Subcommand duration: longer", "子指令持续：延长"),
+                format!("{} ms (+50)", p.duration_ms),
+                R5Edit::Duration(50),
+            ),
+        ],
+    }
+}
+
+// Publish a new R5 program to memory only after a successful disk write.
+// All edits are scoped to a real game and do not alter legacy paddle labels.
+fn save_r5_to(
+    store: &mut GameControllerConfigStore,
+    app_id: AppId,
+    program: Option<R5Program>,
+    write: impl FnOnce(&GameControllerConfigStore) -> std::io::Result<()>,
+) -> bool {
+    let mut next = store.clone();
+    let mut cfg = next.get(app_id);
+    cfg.r5_program = program.map(R5Program::bounded);
+    if !next.set(app_id, cfg) || write(&next).is_err() {
+        return false;
+    }
+    *store = next;
+    true
+}
+
+fn save_r5(app_id: AppId, program: Option<R5Program>) -> bool {
+    let mut guard = controller_config_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    save_r5_to(&mut guard, app_id, program, |s| {
+        save_controller_config_to_path(&controller_config_path(), s)
+    })
+}
+
+/// Schematic only: an open-ended streak follows the physical hold, a dot is an edge,
+/// and a closed bar is a timed window. The numeric controls below are keyboard/pad accessible.
+fn r5_timeline_ui(ui: &Ui, area: Rect, s: f32, p: R5Program) {
+    let p = p.bounded();
+    let end = (p.main_delay_ms + p.main_duration_ms).max(p.delay_ms + p.duration_ms).max(200);
+    let paint = ui.painter_at(area);
+    let fg = ui.visuals().text_color();
+    let frame = ui.visuals().weak_text_color();
+    let accent = ui.visuals().selection.stroke.color;
+    let left = area.left() + (area.width() * 0.3).min(170.0 * s);
+    let right = (area.right() - 12.0 * s).max(left + s);
+    let x = |ms: u16| left + (right - left) * f32::from(ms) / f32::from(end);
+    let font = egui::FontId::proportional(15.0 * s);
+    paint.text(pos2(left, area.top()), egui::Align2::LEFT_TOP, "0 ms", font.clone(), frame);
+    paint.text(pos2(right, area.top()), egui::Align2::RIGHT_TOP, format!("{end} ms"), font.clone(), frame);
+    for (index, name, button, start, duration) in [
+        (0, zh("Primary", "主指令"), p.main, p.main_delay_ms, p.main_duration_ms),
+        (1, zh("Sub", "子指令"), p.sub, p.delay_ms, p.duration_ms),
+    ] {
+        let y = area.top() + (36.0 + index as f32 * 28.0) * s;
+        paint.text(pos2(area.left(), y), egui::Align2::LEFT_CENTER,
+            format!("{name}: {}", button.label()), font.clone(), fg);
+        paint.line_segment([pos2(left, y), pos2(right, y)], egui::Stroke::new(s, frame));
+        if button == R5Button::Unbound { continue; }
+        if duration > 0 {
+            paint.rect_filled(Rect::from_min_max(pos2(x(start), y - 4.0 * s),
+                pos2(x(start + duration), y + 4.0 * s)), CornerRadius::same(2), accent);
+        } else if matches!(p.press, R5Press::Start | R5Press::Release) {
+            paint.circle_filled(pos2(x(start), y), 4.0 * s, accent);
+        } else {
+            let stroke = egui::Stroke::new(2.0 * s, accent);
+            paint.line_segment([pos2(x(start), y), pos2(right, y)], stroke);
+            for sign in [-1.0, 1.0] {
+                paint.line_segment([pos2(right - 5.0 * s, y + sign * 4.0 * s), pos2(right, y)], stroke);
+            }
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum View {
     #[default]
@@ -812,6 +1079,7 @@ enum View {
     Browse,
     Templates,
     TemplatePreview(ControllerTemplateId),
+    R5(R5Page),
     Preview,
     Confirm,
     Verified,
@@ -885,6 +1153,7 @@ pub(in crate::bigpicture) struct Picker {
     steam_section: ControllerBindingSection,
     preview_kind: VirtualMenuPreviewKind,
     preview_slot: usize,
+    r5_save_failed: bool,
 }
 
 impl Picker {
@@ -1003,6 +1272,11 @@ impl Picker {
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
         if self.view == View::Closed {
             return false;
+        }
+        if let View::R5(page) = self.view {
+            self.switch(page.parent().map_or(View::Browse, View::R5));
+            self.r5_save_failed = false;
+            return true;
         }
         if self.view == View::Confirm {
             self.switch(View::Preview);
@@ -1331,8 +1605,9 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
     use super::super::steam_ui::controller::ControllerQuickSummary;
     let cfg = controller_config(id);
     let rear_bound = [
-        &cfg.back_paddles.l4, &cfg.back_paddles.r4, &cfg.back_paddles.l5, &cfg.back_paddles.r5,
-    ].into_iter().filter(|binding| binding.as_str() != "Unbound").count();
+        cfg.back_paddles.l4.as_str(), cfg.back_paddles.r4.as_str(), cfg.back_paddles.l5.as_str(),
+    ].into_iter().filter(|binding| *binding != "Unbound").count()
+        + usize::from(cfg.r5_program.map_or(cfg.back_paddles.r5 != "Unbound", |p| p.main != R5Button::Unbound || p.sub != R5Button::Unbound));
     ControllerQuickSummary { rear_bound, gyro_mode: cfg.gyro_behavior.label(), action_set: cfg.action_set_name() }
 }
 
@@ -1503,6 +1778,49 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     picker.switch(if kept { View::Browse } else { View::Failed });
                 }
             }
+            View::R5(page) => {
+                let mut program = r5_effective(&controller_config(id));
+                let title = match page {
+                    R5Page::Menu => zh("R5 commands", "R5 指令"),
+                    R5Page::Main => zh("Select R5 command", "为 R5 选择指令"),
+                    R5Page::Trigger => zh("Press type", "按压方式"),
+                    R5Page::Sub => zh("Select a gamepad subcommand", "选择手柄子指令"),
+                    R5Page::Timing => zh("Multi-binding timing", "多重绑定时机"),
+                };
+                heading(ui, f, &mut y, title);
+                note(ui, f, &mut y, zh("Per-game virtual gamepad mapping; no keyboard output.",
+                    "本游戏的虚拟手柄映射，不发送键盘按键。"));
+                if page == R5Page::Timing {
+                    note(ui, f, &mut y, zh("Times are relative to activation. Held commands stop on release.",
+                        "时间相对于触发点；持续按压类指令松开即停止。"));
+                    let preview = Rect::from_min_size(pos2(left, y), vec2(width, 82.0 * s));
+                    r5_timeline_ui(ui, preview, s, program);
+                    y = preview.bottom();
+                    note(ui, f, &mut y, zh("Primary duration 0 = original hold or pulse.", "主指令持续 0 毫秒表示沿用按压或单次触发。"));
+                }
+                if picker.r5_save_failed {
+                    note(ui, f, &mut y, zh("Could not save; the previous binding is unchanged.", "保存失败，原有绑定未改变。"));
+                }
+                for (i, (label, value, edit)) in r5_rows(page, program).into_iter().enumerate() {
+                    let hit = compact_row(bp, ui, f, key(i + 1), rect(y), icons::CONTROLLER, label, &value);
+                    y += step;
+                    if ready && hit.activated {
+                        picker.r5_save_failed = false;
+                        if let R5Edit::Open(next) = edit { picker.switch(View::R5(next)); }
+                        else {
+                            edit.apply(&mut program);
+                            let candidate = if matches!(edit, R5Edit::Restore) { None } else { Some(program) };
+                            picker.r5_save_failed = !save_r5(id, candidate);
+                            if !picker.r5_save_failed && page != R5Page::Timing {
+                                picker.switch(if matches!(edit, R5Edit::Restore) { View::Browse } else { View::R5(R5Page::Menu) });
+                            }
+                        }
+                        ui.ctx().request_repaint();
+                        break;
+                    }
+                }
+            }
+
             View::Browse => {
                 if let Some(notice) = &picker.notice {
                     note(ui, f, &mut y, match notice {
@@ -1782,7 +2100,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                     update_controller_config(id, |c| c.cycle_deadzone());
                                 }
                                 SteamRowAction::CycleBackPaddle(p) => {
-                                    update_controller_config(id, |c| c.back_paddles.cycle(p));
+                                    if p == 3 { picker.r5_save_failed = false; picker.switch(View::R5(R5Page::Menu)); }
+                                    else { update_controller_config(id, |c| c.back_paddles.cycle(p)); }
                                 }
                                 SteamRowAction::CycleGyroBehavior => {
                                     update_controller_config(id, |c| {
@@ -2029,7 +2348,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         ("paddle-l4", "L4", cfg.back_paddles.l4.as_str()),
                         ("paddle-r4", "R4", cfg.back_paddles.r4.as_str()),
                         ("paddle-l5", "L5", cfg.back_paddles.l5.as_str()),
-                        ("paddle-r5", "R5", cfg.back_paddles.r5.as_str()),
+                        ("paddle-r5", "R5", cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str())),
                     ]
                     .into_iter()
                     .enumerate()
@@ -2046,7 +2365,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         );
                         y += step;
                         if ready && p_hit.activated {
-                            update_controller_config(id, |c| c.back_paddles.cycle(idx));
+                            if idx == 3 { picker.r5_save_failed = false; picker.switch(View::R5(R5Page::Menu)); }
+                            else { update_controller_config(id, |c| c.back_paddles.cycle(idx)); }
                             ui.ctx().request_repaint();
                         }
                     }
@@ -2378,6 +2698,57 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w183_r5_editor_persists_a_real_per_game_timeline() {
+        assert!(R5Page::Timing.parent() == Some(R5Page::Menu) && R5Page::Menu.parent().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game_controller_config.json");
+        let mut cfg = GameControllerConfig::default();
+        cfg.back_paddles.r5 = "B".into();
+        let mut p = r5_effective(&cfg);
+        assert_eq!(p.main, R5Button::B);
+        R5Edit::Sub(R5Button::X).apply(&mut p);
+        R5Edit::Press(R5Press::Long).apply(&mut p);
+        R5Edit::Delay(100).apply(&mut p);
+        R5Edit::Duration(50).apply(&mut p);
+        R5Edit::MainDelay(50).apply(&mut p);
+        R5Edit::MainDuration(100).apply(&mut p);
+        let mut store = GameControllerConfigStore::default();
+        assert!(store.set(42, cfg));
+        assert!(save_r5_to(&mut store, 42, Some(p), |s| {
+            save_controller_config_to_path(&path, s)
+        }));
+        let loaded = load_controller_config_from_path(&path);
+        assert_eq!(loaded.games[&42].r5_program, Some(p));
+        assert!(!loaded.games.contains_key(&43));
+        assert!(!save_r5_to(&mut store, 42, None, |_| Err(
+            std::io::Error::other("test write failure")
+        )));
+        assert_eq!(store.get(42).r5_program, Some(p));
+        assert!(!save_r5_to(&mut store, 0, Some(p), |_| panic!(
+            "global write"
+        )));
+        assert!(save_r5_to(&mut store, 42, None, |s| {
+            save_controller_config_to_path(&path, s)
+        }));
+        assert_eq!(store.get(42).back_paddles.r5, "B");
+        assert_eq!(
+            load_controller_config_from_path(&path).games[&42]
+                .r5_program,
+            None
+        );
+    }
+
+    #[test]
+    fn w183_r5_back_keeps_the_editor_in_the_existing_game_entry() {
+        let mut picker = Picker {
+            view: View::R5(R5Page::Timing),
+            ..Default::default()
+        };
+        assert!(picker.back() && picker.view == View::R5(R5Page::Menu));
+        assert!(picker.back() && picker.view == View::Browse);
+    }
 
     #[test]
     fn preview_keeps_all_outputs_from_the_active_preset() {

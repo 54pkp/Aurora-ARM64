@@ -660,6 +660,45 @@ pub(crate) fn setup_state(ctx: &Ctx, id: AppId, installed: bool) -> Setup {
 
 pub type SharedLibraryLayout = Arc<Mutex<Vec<themes::Node>>>;
 
+/// Shared by the hidden list and its action, so neither can cross a sign-in.
+mod managed_hidden_policy {
+    pub(super) fn same_owner(owner: u64, live: u64, account: Option<u64>, snapshot: Option<u64>) -> bool {
+        owner != 0 && owner == live && account == Some(owner) && snapshot == Some(owner)
+    }
+
+    pub(super) fn remove(allowed: bool, hidden: &mut std::collections::BTreeSet<u32>, id: u32) -> bool {
+        allowed && id != 0 && hidden.remove(&id)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn w183_hidden_manager_rejects_zero_stale_and_unloaded_snapshots() {
+            assert!(same_owner(7, 7, Some(7), Some(7)));
+            for (owner, live, account, snapshot) in [
+                (0, 0, Some(0), Some(0)), (7, 8, Some(7), Some(7)),
+                (7, 7, Some(8), Some(7)), (7, 7, Some(7), Some(8)),
+                (7, 7, None, Some(7)), (7, 7, Some(7), None),
+            ] {
+                assert!(!same_owner(owner, live, account, snapshot));
+            }
+        }
+
+        #[test]
+        fn w183_hidden_restore_only_removes_requested_game_once() {
+            let mut hidden = [10, 20].into_iter().collect();
+            assert!(!remove(false, &mut hidden, 10));
+            assert!(!remove(true, &mut hidden, 0));
+            assert!(!remove(true, &mut hidden, 99));
+            assert!(remove(true, &mut hidden, 10));
+            assert!(!remove(true, &mut hidden, 10));
+            assert_eq!(hidden, [20].into_iter().collect());
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Library {
     /// Declarative library layout tree from the active theme (empty = default Aurora library).
@@ -8155,6 +8194,32 @@ mod themed_library_tests {
     }
 
     #[test]
+    fn w183_hidden_management_restores_without_online_commands_and_bumps_once() {
+        let mut library = Library::default();
+        library.account = Some(7);
+        library.collections_base = Some((7, client::collections::Collections::default()));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { library.collection_owner = Some(7); }
+        library.hidden.extend([10, 20]);
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        let rev = library.collections_rev();
+        assert!(!library.restore_managed_hidden(&mut ctx, 99, 10));
+        assert!(library.restore_managed_hidden(&mut ctx, 7, 10));
+        assert!(!library.restore_managed_hidden(&mut ctx, 7, 10));
+        assert_eq!(library.collections_rev(), rev.wrapping_add(1));
+        assert_eq!(library.managed_hidden(7, 7), Some(&[20].into_iter().collect()));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
     fn game_page_requests_family_again_after_account_switch() {
         let mut library = Library::default();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
@@ -8773,6 +8838,26 @@ impl Library {
             let settings = self.games.entry(id).or_default();
             settings.private = !settings.private;
         }
+    }
+
+    /// A stale Game Mode page must never display or edit the next user's library.
+    pub(crate) fn managed_hidden(&self, owner: u64, current: u64) -> Option<&BTreeSet<AppId>> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let cache_owner = if self.collection_demo { None } else { self.collection_owner };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let cache_owner = self.collections_base.as_ref().map(|(id, _)| *id);
+        managed_hidden_policy::same_owner(owner, current, self.account, cache_owner).then_some(&self.hidden)
+    }
+
+    pub(crate) fn restore_managed_hidden(&mut self, ctx: &mut Ctx, owner: u64, id: AppId) -> bool {
+        let allowed = ctx.state.account != "demo" && self.managed_hidden(owner, ctx.state.steam_id).is_some();
+        // Removal, not toggle: repeating the same row cannot hide the game again.
+        if !managed_hidden_policy::remove(allowed, &mut self.hidden, id) {
+            return false;
+        }
+        self.bump_collections_rev();
+        self.sync_collections(ctx);
+        true
     }
 
     pub(crate) fn toggle_hidden(&mut self, ctx: &mut Ctx, id: AppId) -> bool {

@@ -909,6 +909,7 @@ pub struct GameControllerRuntimeConfig {
     pub stick_deadzone_pct: u8,
     pub trigger_curve: TriggerCurvePreset,
     pub back_paddles: BackPaddleBindings,
+    pub r5_program: Option<crate::pads::action_layers::R5Program>,
 }
 
 impl Default for GameControllerRuntimeConfig {
@@ -919,11 +920,18 @@ impl Default for GameControllerRuntimeConfig {
             stick_deadzone_pct: 10,
             trigger_curve: TriggerCurvePreset::Linear,
             back_paddles: BackPaddleBindings::default(),
+            r5_program: None,
         }
     }
 }
 
 impl GameControllerRuntimeConfig {
+    /// SDL paddle 3 (index 2) is R5; extended and legacy binding must not both fire.
+    pub(crate) fn legacy_paddle_mask(&self, mut paddles: [bool; 4]) -> u16 {
+        if self.r5_program.is_some() { paddles[2] = false; }
+        self.back_paddles.remap_buttons(paddles)
+    }
+
     /// Clamped radial stick deadzone in `0.0..=0.50`.
     pub fn stick_deadzone_f32(&self) -> f32 {
         f32::from(self.stick_deadzone_pct.min(50)) / 100.0
@@ -1174,6 +1182,34 @@ mod tests {
         assert!(sets.len() <= MAX_SUMMARY_SETS);
         let total_bindings: usize = sets.iter().map(|s| s.bindings.len()).sum();
         assert!(total_bindings <= MAX_SUMMARY_TOTAL_BINDINGS);
+    }
+
+    #[test]
+    fn w183_r5_runtime_reads_primary_and_helper_windows_from_disk() {
+        use crate::pads::action_layers::{R5Button, R5Press, R5Program};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("game_controller_config.json");
+        std::fs::write(&file, r#"{"schema_version":1,"games":{"42":{"r5_program":{
+            "main":"A","press":"long","sub":"X","main_delay_ms":50,"main_duration_ms":100,
+            "delay_ms":100,"duration_ms":250}},"43":{}}}"#).unwrap();
+        let store = load_game_controller_configs_from_path(&file);
+        assert_eq!(store.games[&42].r5_program, Some(R5Program { main: R5Button::A,
+            press: R5Press::Long, sub: R5Button::X, main_delay_ms: 50, main_duration_ms: 100,
+            delay_ms: 100, duration_ms: 250 }));
+        assert_eq!(store.games[&43].r5_program, None);
+    }
+
+    #[test]
+    fn w183_r5_legacy_fallback_does_not_double_fire_or_mask_another_paddle() {
+        let mut cfg: GameControllerRuntimeConfig = serde_json::from_str("{}").unwrap();
+        cfg.back_paddles.r4 = "B".into();
+        cfg.back_paddles.r5 = "Y".into();
+        assert_eq!(cfg.legacy_paddle_mask([true, false, true, false]), 0xA000);
+        cfg.r5_program = Some(Default::default());
+        assert_eq!(cfg.legacy_paddle_mask([true, false, true, false]), 0x2000);
+        assert_eq!(cfg.legacy_paddle_mask([false; 4]), 0);
+        cfg.r5_program = None;
+        assert_eq!(cfg.legacy_paddle_mask([false, false, true, false]), 0x8000);
     }
 
     #[test]

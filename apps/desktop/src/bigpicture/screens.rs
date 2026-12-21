@@ -67,6 +67,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Game(id) => game(bp, ui, f, top, id),
         Page::GameManage(id) => super::manage::page(bp, ui, f, top, id),
         Page::GameLanguage(id) => super::game_language::page(bp, ui, f, top, id),
+        Page::HiddenGames(owner) => hidden_games_page(bp, ui, f, top, owner),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::Workshop(owner, app, selected) => workshop::page(bp, ui, f, top, owner, app, selected),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -167,6 +168,52 @@ fn paint_steam_viewport_bg(ui: &Ui, f: &Frame, top: f32) -> bool {
     } else {
         false
     }
+}
+
+fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: model::SteamId) -> f32 {
+    use super::steam_ui::primitives::{sp_row_action, sp_row_info};
+    let mut y = top;
+    heading(ui, f, &mut y, t!("Hidden Games"));
+    let rows = if !f.app.demo && owner != 0 && owner == f.app.state.steam_id {
+        with_library(f.app, f.actions, |lib, cx| {
+            let hidden = lib.managed_hidden(owner, cx.state.steam_id)?;
+            let names: std::collections::BTreeMap<_, _> = crate::builtin::entries(cx.state, cx.local)
+                .into_iter().filter(|e| hidden.contains(&e.app_id)).map(|e| (e.app_id, e.name)).collect();
+            let mut rows: Vec<_> = hidden.iter().map(|&id| {
+                let name = names.get(&id).filter(|name| !name.trim().is_empty())
+                    .map(|name| name.to_string()).unwrap_or_else(|| format!("App #{id}"));
+                (name, id)
+            }).collect();
+            rows.sort_unstable();
+            Some(rows)
+        }).flatten()
+    } else { None };
+    let h = 58.0 * f.s;
+    let rect = |y| Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, h));
+    let clip = ui.clip_rect();
+    if rows.as_ref().is_none_or(Vec::is_empty) {
+        let status = if rows.is_none() { t!("Unavailable") } else {
+            super::settings::bi("No hidden games", "没有已隐藏的游戏")
+        };
+        sp_row_info(ui.painter(), rect(y), t!("Hidden Games"), status, f.s);
+        y += h;
+    }
+    let mut restore = None;
+    for (i, (name, id)) in rows.unwrap_or_default().into_iter().enumerate() {
+        let focus_id = Id::unique(("bp-restore-hidden", owner, id));
+        if i == 0 { bp.preferred = Some(focus_id); }
+        if sp_row_action(ui, &mut bp.focus, focus_id, rect(y), clip, &name, None,
+            Some(super::settings::bi("Unhide", "取消隐藏")), false, f.s).activated {
+            restore = Some(id);
+        }
+        y += h;
+    }
+    if let Some(id) = restore {
+        if !f.app.demo && with_library(f.app, f.actions, |lib, cx| lib.restore_managed_hidden(cx, owner, id)) == Some(true) {
+            bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+        }
+    }
+    y - top + 24.0 * f.s
 }
 
 pub(super) fn heading(ui: &Ui, f: &Frame, y: &mut f32, title: &str) {

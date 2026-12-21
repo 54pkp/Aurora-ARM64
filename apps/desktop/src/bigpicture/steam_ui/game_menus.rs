@@ -1047,6 +1047,27 @@ pub(crate) fn paint_properties_header_backdrop(p: &egui::Painter, band: Rect, s:
     p.rect_filled(layout.nav_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
 }
 
+/// Account profile privacy is online; opening a game's local gallery is not.
+mod property_link_policy {
+    pub(super) fn available(demo: bool, owner: u64, app: u32, online: bool) -> (bool, bool) {
+        let clip_gallery = !demo && owner as u32 != 0 && app != 0;
+        (clip_gallery, clip_gallery && online)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn w183_recording_gallery_works_offline_but_account_privacy_needs_online() {
+            assert_eq!(available(false, 7, 20, true), (true, true));
+            assert_eq!(available(false, 7, 20, false), (true, false));
+            for (demo, owner, id) in [(true, 7, 20), (false, 0, 20), (false, 1 << 32, 20), (false, 7, 0)] {
+                assert_eq!(available(demo, owner, id, true), (false, false));
+            }
+        }
+    }
+}
+
 /// Only report positive per-game capture for an exact, identified app.
 fn recording_status_for_app(state: &super::super::system::recording::RecordingState, id: AppId) -> Option<&'static str> {
     use super::super::system::recording::RecordingState;
@@ -3836,6 +3857,20 @@ pub(crate) fn draw_properties(
                 bp.open_settings_at(super::super::settings::GAME_RECORDING, f.now);
             }
             y += row_h;
+            primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                super::super::settings::bi("Capture settings", "录制设置"),
+                super::super::settings::bi("Aurora on this device, not Steam cloud settings", "本机 Aurora 设置，不是 Steam 云端设置"), s);
+            y += row_h;
+            #[cfg(target_os = "linux")]
+            if property_link_policy::available(f.app.demo, f.app.state.steam_id, id, f.app.state.online()).0 {
+                if primitives::sp_row_action(ui, &mut bp.focus, Id::unique(("bp-game-recording-media", id)),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip,
+                    super::super::settings::bi("Screenshots and game clips", "截图与游戏片段"), None, None, false, s,
+                ).activated {
+                    bp.open(Page::Media(id), f.now);
+                }
+                y += row_h;
+            }
         }
         GamePropertiesTab::Customization => {
             use crate::builtin::library::{
@@ -3925,6 +3960,17 @@ pub(crate) fn draw_properties(
             }
             y += row_h;
 
+            if property_link_policy::available(f.app.demo, f.app.state.steam_id, id, f.app.state.online()).1 {
+                if primitives::sp_row_action(ui, &mut bp.focus, Id::unique(("bp-game-profile-privacy", id)),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip,
+                    super::super::settings::bi("Steam profile privacy", "Steam 个人资料隐私"),
+                    Some(super::super::settings::bi("Account-wide; not a per-game privacy switch.", "适用于整个账号，不是单个游戏的隐私开关。")), None, false, s,
+                ).activated {
+                    bp.profile.edit.section = super::super::profile::EditSection::Privacy;
+                    bp.open(Page::ProfileEdit, f.now);
+                }
+                y += row_h;
+            }
             let pin_configured = bp
                 .pin_controller
                 .as_ref()

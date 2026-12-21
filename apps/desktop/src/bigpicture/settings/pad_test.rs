@@ -5,7 +5,7 @@ mod display;
 #[cfg(test)]
 mod tests;
 
-use super::{Act, BigPicture, CONTROLLER, Page, Row, controller_calibration_active, choice, menu_step, step_act};
+use super::{Act, BigPicture, CONTROLLER, Page, Row, current_controller_panel, choice, menu_step, step_act};
 use crate::bigpicture::{Playback, input::Press};
 use super::pad_details::{addressable, controller_label, is_sysfs};
 use client::pads::emulation::EmulatedDevice;
@@ -620,6 +620,7 @@ fn visible(live: &LiveInput) -> LiveInput {
 #[derive(Clone, Default, PartialEq)]
 struct View {
     live: Option<LiveInput>,
+    motion_capture: super::controller_wizard::MotionCapture,
     seen: Buttons,
     disconnected: bool,
     armed: Vec<Arc<Device>>,
@@ -658,6 +659,7 @@ impl View {
             let pending = self.opening.get_or_insert(pressed);
             pending.0 &= pressed.0;
             self.seen.0 |= pressed.0 & !pending.0;
+            self.motion_capture.publish(pad.live.has_motion.then_some(pad.live.raw_gyro));
             self.live = Some(visible(&pad.live));
             self.stale = false;
         } else if !chosen_id.is_empty()
@@ -674,6 +676,7 @@ impl View {
             // recycled slot, device path or SDL instance ID looks familiar.
             self.disconnected = true;
             self.live = None;
+            self.motion_capture.stop();
             self.seen = Buttons::default();
             self.opening = None;
             self.stale = false;
@@ -827,8 +830,9 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
     rows_with_global_target(bp, devices, configured_global_target())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TestOrigin { ExistingRoot, CalibrationReadOnly }
+pub(super) use super::controller_wizard::TestOrigin;
+#[cfg(test)]
+use super::controller_calibration_active;
 
 pub(super) struct TestRequest {
     pad: Device,
@@ -849,17 +853,19 @@ fn activate_with(
     current: impl FnOnce() -> DetectionSnapshot,
     begin: impl FnOnce(TestRequest) -> Test,
 ) -> bool {
-    let from_calibration = request.origin == TestOrigin::CalibrationReadOnly;
+    let from_calibration = request.origin != TestOrigin::ExistingRoot;
     if bp.playback != Playback::Idle || bp.in_game() || bp.settings.input_test.is_some()
         || bp.page() != Page::Settings || bp.settings.section != CONTROLLER
         || bp.menu.is_some() || bp.quick_access.is_some() || bp.launch_dialog
-        || (from_calibration && !controller_calibration_active(bp))
+        || !request.origin.allows_panel(current_controller_panel(bp))
     {
         return false;
     }
     // The cached visible row can outlive the actual connection. Use the same
     // exact latest-snapshot identity guard before opening the existing reader.
-    if !request.pad.available(&current().controllers) {
+    let snapshot = current();
+    if !request.pad.available(&snapshot.controllers) || (request.origin == TestOrigin::WizardGyro &&
+        !wizard_gyro_device(&snapshot, configured_global_target()).is_ok_and(|p| request.pad.matches(p))) {
         bp.settings.controller_cache = None;
         focus_refresh(bp);
         return true;
@@ -879,7 +885,7 @@ pub(super) fn activate(
 ) {
     if activate_with(bp, request, client::poll_controllers, |request| {
         Test::begin(request.pad, request.display_name, ctx, swap, rt,
-            request.origin == TestOrigin::CalibrationReadOnly)
+            request.origin.read_only())
     }) {
         ctx.request_repaint();
     }
@@ -926,6 +932,29 @@ pub(super) fn device_rows(
             }
         })
         .collect()
+}
+
+fn wizard_gyro_device(devices: &DetectionSnapshot, global: Option<EmulatedDevice>) -> Result<&DetectedController, String> {
+    let usable: Vec<_> = devices.controllers.iter().filter(|p| addressable(&devices.controllers, p)).collect();
+    let primary = select_gyro_pad(&usable, global)
+        .ok_or_else(|| zh("No accessible motion controller", "未找到可读取的运动手柄").to_owned())?;
+    let targets = active_target_metadata(&usable, global);
+    if let Some(reason) = gyro_gate_warning(gyro_calibration_gate(primary, targets.as_deref())) {
+        return Err(reason);
+    }
+    Ok(primary)
+}
+
+/// Offer the same live IMU tester and stationary-bias writer as the controller root,
+/// but only for the selected, addressable motion-capable input path.
+pub(super) fn wizard_gyro_rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
+    let primary = match wizard_gyro_device(devices, configured_global_target()) {
+        Ok(primary) => primary,
+        Err(reason) => return vec![Row::Info { label: zh("Gyro calibration", "陀螺仪校准").into(), value: reason }],
+    };
+    device_rows(bp, devices, TestOrigin::WizardGyro).into_iter().filter(|r| {
+        matches!(r, Row::Button { act: Act::TestController(req), .. } if req.pad.matches(primary))
+    }).collect()
 }
 
 fn rows_with_global_target(
@@ -993,14 +1022,18 @@ fn input_test_at(
     }
 
     let test = bp.settings.input_test.as_mut().unwrap();
-    let view = test.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (view, sample) = {
+        let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let sample = reader.motion_capture.take();
+        (reader.clone(), sample)
+    };
     if !test.read_only && let Some(live) = &view.live {
         if live.has_motion && test.pad.has_gyro {
             test.gyro_calibrator.set_has_imu(true);
-            if matches!(test.gyro_calibrator.state(), CalibrationState::Sampling { .. }) {
-                if let Ok(CalibrationSampleOutcome::Completed(bias)) =
-                    test.gyro_calibrator.push_sample(live.raw_gyro)
-                {
+            if let Some(sample) = sample
+                && matches!(test.gyro_calibrator.state(), CalibrationState::Sampling { .. }) {
+                if let Ok(CalibrationSampleOutcome::Completed(bias)) = test.gyro_calibrator.push_sample(sample) {
+                    test.shared.lock().unwrap_or_else(|e| e.into_inner()).motion_capture.stop();
                     save_gyro_bias(bias);
                     if let Ok(mut st) = gyro_ui_state().lock() {
                         st.calibrator = GyroCalibrator::with_prior_bias(true, bias);
@@ -1010,11 +1043,13 @@ fn input_test_at(
             }
         } else {
             test.gyro_calibrator.set_has_imu(false);
+            test.shared.lock().unwrap_or_else(|e| e.into_inner()).motion_capture.stop();
         }
     }
     let back_key = presses.iter().any(|(p, key)| *p == Press::B && *key);
     test.leaving |= view.exit || back_key || (test.read_only && view.disconnected);
-    let can_calibrate = !test.read_only && test.pad.has_gyro && !test.leaving;
+    let can_calibrate = !test.read_only && test.pad.has_gyro && !test.leaving && !view.disconnected
+        && view.live.as_ref().is_some_and(|live| live.has_motion);
     let gyro_ui = (!test.read_only).then(|| display::GyroCalUi {
         state: test.gyro_calibrator.state(),
         progress: test.gyro_calibrator.progress(),
@@ -1028,6 +1063,7 @@ fn input_test_at(
     if calibrate_clicked && can_calibrate {
         test.gyro_calibrator.set_has_imu(true);
         if test.gyro_calibrator.start().is_ok() {
+            test.shared.lock().unwrap_or_else(|e| e.into_inner()).motion_capture.start();
             ui.ctx().request_repaint();
         }
     }

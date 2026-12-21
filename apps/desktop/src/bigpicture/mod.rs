@@ -135,6 +135,7 @@ pub(crate) enum Page {
     Game(AppId),
     GameManage(AppId),
     GameLanguage(AppId),
+    HiddenGames(SteamId),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     LocalCollections(SteamId, AppId),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
