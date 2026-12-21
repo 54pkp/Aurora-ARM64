@@ -116,6 +116,14 @@ fn active_account(state: &State) -> Option<SteamId> {
     viewer(state).filter(|_| state.online())
 }
 
+/// Only these two status forms are emitted by verified roster rows. A lookalike
+/// catalog title does not grant access to any identity or data outside the row.
+pub(super) fn is_role_row(label: &str, value: &str) -> bool {
+    (value == bi("Adult", "成人") || value == bi("Child", "儿童"))
+        && (label == bi("You", "你") || label.strip_prefix(bi("Member", "成员"))
+            .and_then(|tail| tail.strip_prefix(' ')).and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > 0))
+}
+
 fn info(label: impl Into<String>, value: impl Into<String>) -> Row {
     Row::Info { label: label.into(), value: value.into() }
 }

@@ -182,7 +182,7 @@ impl OdinChrome {
     }
 }
 
-pub(super) fn verified_odin_chrome_session() -> bool {
+pub(in crate::bigpicture) fn verified_odin_chrome_session() -> bool {
     cfg!(all(target_os = "linux", target_arch = "aarch64"))
         && super::super::is_odin_session_env(std::env::var_os("AURORA_ODIN_SESSION").as_deref())
 }

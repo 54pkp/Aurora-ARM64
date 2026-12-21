@@ -7,6 +7,7 @@
 pub(super) mod game_input;
 mod cloud_readout;
 mod family_readout;
+mod gap1a;
 pub(crate) use family_readout::FamilyReceiptStamp;
 mod pad_details;
 mod pad_test;
@@ -454,6 +455,8 @@ fn persist_display_color(settings: &SettingsState) {
 #[derive(Default)]
 pub struct SettingsState {
     family_readout: family_readout::FamilyReadout,
+    /// Transient disclosure UI; contains no account, device or preference data.
+    gap1a_closed: [bool; 4],
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) layout: super::screens::controller_layout::Picker,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -856,6 +859,8 @@ pub(super) const INTERFACE: usize = SETTINGS_HOME + 1;
 pub(super) const CLOUD_READOUT: usize = INTERFACE + 1;
 pub(super) const FAMILY_READOUT: usize = CLOUD_READOUT + 1;
 pub(super) const STORE_SETTINGS: usize = FAMILY_READOUT + 1;
+// Appended to the reference rail only; the legacy section table stays unchanged.
+const REMOTE_READOUT: usize = STORE_SETTINGS + 1;
 
 /// These local projections are specific to the Steam-style category rail.
 fn is_new_local_steam_category(section: usize) -> bool {
@@ -1265,6 +1270,7 @@ pub(crate) fn section_to_steam_category(
         INTERFACE => C::Interface,
         CLOUD_READOUT => C::Cloud,
         FAMILY_READOUT => C::Family,
+        REMOTE_READOUT => C::RemotePlay,
         STORE_SETTINGS => C::Store,
         _ => C::General,
     }
@@ -3786,6 +3792,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
         ],
         INTERFACE => local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll).into(),
         CLOUD_READOUT => cloud_readout::rows(flags.cloud, f.app.prefs.bp_manage_screenshots_after_game),
+        REMOTE_READOUT => gap1a::remote_rows(),
         FAMILY_READOUT => {
             let mut rows = bp.settings.family_readout.rows(ctx, &f.app.state, FamilyReceiptStamp::now());
             if !bp.in_game() && !f.app.demo {
@@ -9351,7 +9358,27 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         top + 68.0 * s
     };
 
-    let list = sections();
+    let reference = gap1a::Reference::detect(ui.ctx().content_rect(), f.view, s, ui.ctx().pixels_per_point(),
+        steam_skin && steam_launcher && super::steam_ui::chrome::verified_odin_chrome_session(),
+        || {
+            let cfg = bp.settings.ensure_accessibility_loaded();
+            !cfg.high_contrast && cfg.ui_text_scale_pct == 100
+                && !ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
+        });
+    let mut list = sections();
+    if reference.is_some() {
+        list.push((icons::MONITOR, bi("Remote Play", "远程畅玩")));
+    } else if bp.settings.section == REMOTE_READOUT {
+        // The notice was visible, then the screen/skin/contrast changed: don't
+        // leave a hidden remote slot or a stale detail ID owning input.
+        bp.settings.section = if steam_skin { FAMILY_READOUT } else { GENERAL };
+        bp.focus.current = Some(nav_id(bp.settings.section));
+        bp.settings.last_focus = None;
+        bp.settings.last_row_index = None;
+        let scroll = bp.scroller("rows");
+        scroll.pos = 0.0;
+        scroll.target = 0.0;
+    }
     bp.settings.section = bp.settings.section.min(list.len().saturating_sub(1));
     if !steam_skin && is_new_local_steam_category(bp.settings.section) {
         bp.settings.section = GENERAL;
@@ -9423,7 +9450,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     // section after painting, so position the rail before its first hit test.
     let opening = bp.focus.current.is_none();
     let order: Vec<_> = if steam_skin {
-        steam_theme_nav::rail_entries().collect()
+        steam_theme_nav::rail_entries().map(|entry| gap1a::reference_slot(entry, reference.is_some())).collect()
     } else {
         (0..list.len()).filter(|&section| section != ACCESSIBILITY && !is_new_local_steam_category(section))
             .map(steam_theme_nav::RailEntry::Live).collect()
@@ -9543,6 +9570,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     }
     bp.preferred = Some(nav_id(bp.settings.section));
 
+    // Read section *after* processing the rail hit, so drawing and input agree on the same frame.
+    let gap_group = gap1a::Group::for_section(bp.settings.section).filter(|_| reference.is_some());
+    let gap_style = reference.filter(|_| gap_group.is_some());
+    let (x, width) = gap_style.zip(steam_layout).map_or((x, width),
+        |(style, layout)| style.columns(f.view, layout.pane));
+    let header_scrolls = gap_style.is_some() && bp.settings.section == FAMILY_READOUT;
     // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
     let rows_top = if let Some(layout) = steam_layout {
         let (header_rect, title_scale) = steam_settings_heading_geometry(layout, s, steam_launcher);
@@ -9554,13 +9587,19 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             APPEARANCE => t!("Customization"),
             i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
         };
-        steam_skin_settings::paint_settings_page_title(&p, header_rect, active_title, title_scale);
-        layout.rows_top
+        if let Some(style) = gap_style {
+            let pane = Rect::from_min_max(pos2(x, f.view.top()), pos2(x + width, f.view.bottom()));
+            let pos = bp.scroller("rows").pos;
+            style.heading(&p, pane, active_title, bp.settings.section, pos)
+        } else {
+            steam_skin_settings::paint_settings_page_title(&p, header_rect, active_title, title_scale);
+            layout.rows_top
+        }
     } else {
         body_top
     };
     let area = Rect::from_min_max(
-        pos2(x - 12.0 * s, rows_top - 8.0 * s),
+        pos2(x - 12.0 * s, if header_scrolls { f.view.top() } else { rows_top - 8.0 * s }),
         pos2(x + width + 12.0 * s, f.view.bottom() - 6.0 * s),
     );
     let mut list_rows = rows(bp, f, ui.ctx(), steam_skin);
@@ -9576,6 +9615,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
     }
     let list_rows = settings_rows_for_skin(bp, list_rows, steam_skin);
+    let list_rows = if let Some(group) = gap_group {
+        group.project(list_rows, bp.settings.gap1a_closed[group as usize])
+    } else { list_rows };
     let controller_inventory = steam_skin && controller_calibration_scope(bp) && !controller_calibration_active(bp)
         && bp.settings.controller_hub.is_none();
     let visible_controller_cards = if controller_inventory {
@@ -9601,15 +9643,22 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let mut first_row = None;
     let mut reveal = None;
     let mut rendered_rows: Vec<(Id, f32, f32)> = Vec::new();
-    let row_top = y;
+    // When Family's heading scrolls, it contributes to the same extent and
+    // focus reveal coordinates as the real rows. No synthetic page offsets.
+    let row_top = if header_scrolls { area.top() - pos } else { y };
     // The same-device official capture uses separated cards. Keep legacy
     // spacing for AuroraDefault and use actual card bounds for focus/reveal.
-    let row_gap = if steam_skin { steam_settings_card_gap(s) } else { 10.0 * s };
+    let row_gap = gap_style.map_or_else(|| if steam_skin { steam_settings_card_gap(s) } else { 10.0 * s },
+        |style| 11.0 * style.unit);
     let control_scale = steam_settings_control_scale(s, steam_skin && !bp.in_game());
-    let field_label_font = if steam_skin { w::font(16.0 * s) } else { w::font_semibold(22.0 * s) };
-    let field_note_font = w::font(if steam_skin { 12.0 * s } else { 17.5 * s });
+    let field_label_font = gap_style.map_or_else(|| if steam_skin { w::font(16.0 * s) } else { w::font_semibold(22.0 * s) },
+        |style| w::font(30.0 * style.unit));
+    let field_note_font = w::font(gap_style.map_or(if steam_skin { 12.0 * s } else { 17.5 * s }, |style| 25.0 * style.unit));
     let field_height = |label_h, note_h, has_note| {
-        if steam_skin { steam_field_height(label_h, note_h, has_note, s) }
+        if let Some(style) = gap_style {
+            let min = if has_note { 122.0 } else { 87.0 } * style.unit;
+            steam_field_height(label_h, note_h, has_note, s).max(min)
+        } else if steam_skin { steam_field_height(label_h, note_h, has_note, s) }
         else { compute_row_height(label_h, note_h, has_note, s) }
     };
 
@@ -9630,7 +9679,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         let row_idx = rendered_rows.len();
         rendered_rows.push(bounds);
         first_row.get_or_insert(bounds);
-        let hit = if steam_skin {
+        let hit = if gap_group.is_some_and(|group| group.key() == key) {
+            bp.focus.item(child, id, r, row_clip, Place::Bar)
+        } else if steam_skin {
             steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip, s)
         } else {
             bp.focus.item(child, id, r, row_clip, Place::Bar)
@@ -9665,6 +9716,22 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 y = r.bottom() + row_gap;
             }
             Row::Info { label, value } => {
+                if let Some(style) = gap_style {
+                    // Read-only focus for controller traversal, never an account or streaming action.
+                    let id = Id::unique(("bp-gap1a-readout", section, index, label.as_str()));
+                    let r = style.readout(&q, pos2(x, y), width, &label, &value,
+                        section == FAMILY_READOUT && family_readout::is_role_row(&label, &value),
+                        section == GAME_RECORDING, bp.focus.current == Some(id));
+                    let bounds = (id, r.top() - row_top, r.bottom() - row_top);
+                    rendered_rows.push(bounds);
+                    first_row.get_or_insert(bounds);
+                    if bp.focus.item(&child, id, r, row_clip, Place::Bar).focused {
+                        bp.settings.last_row_index = Some(rendered_rows.len() - 1);
+                        reveal = Some(bounds);
+                    }
+                    y = r.bottom() + row_gap;
+                    continue;
+                }
                 if controller_inventory && index == 0 {
                     let title = steam_controller_heading_rect(pos2(x, y), width, control_scale, false);
                     paint_steam_controller_heading(&q, title, &label,
@@ -10015,6 +10082,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let position_row = steam_skin && key == osk_position_dropdown::ROW_KEY && osk_position_dropdown_root(bp);
                 let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
                 let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
+                // Move the real local-storage note (not another copy of it) to
+                // its full-width information panel after the recording choices.
+                let mut note = note;
+                let radio_note = (gap_style.is_some() && listed_row && section == GAME_RECORDING
+                    && key == "rec-mode" && !note.is_empty()).then(|| std::mem::take(&mut note));
                 let dropdown = skin_row || position_row || theme_row || listed_row;
                 let launcher_theme_row = theme_row && steam_launcher;
                 let compact_refresh = settings_compact_display_refresh(
@@ -10125,7 +10197,33 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                         }
                     }
                     let visible = r.intersect(row_clip).is_positive();
-                    if listed_row {
+                    // Keep the original picker, including its keyboard/controller activation
+                    // and stable ID. Inline radio rows share that same authoritative menu
+                    // and Choose/Pick effect, not a second settings writer.
+                    let mut radio_pick = None;
+                    if let (Some(style), Some(options)) = (gap_style, step.menu.as_ref())
+                        && listed_row && section == GAME_RECORDING && key == "rec-mode"
+                    {
+                        for (i, (token, caption)) in options.entries.iter().enumerate() {
+                            let h = (105.0 * style.unit).max(paint::MIN_HIT_TARGET_PX);
+                            let rr = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                            let choice_key = format!("rec-mode-option-{token}");
+                            let (_, radio, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row,
+                                &mut reveal, &choice_key, rr);
+                            style.paint_radio(&q, rr, caption, options.selected == Some(i), radio.focused);
+                            if radio.activated && !skin_overlay && rr.intersect(row_clip).is_positive()
+                                && options.selected != Some(i) { radio_pick = Some(i); }
+                            y = rr.bottom() + row_gap;
+                        }
+                        if let Some(note) = radio_note.as_deref() {
+                            let info = style.readout(&q, pos2(x, y), width, bi("Local recordings", "本地录制"),
+                                note, false, true, false);
+                            y = info.bottom() + row_gap;
+                        }
+                    }
+                    if let Some(index) = radio_pick {
+                        picked_step = Some((step, ChoiceChange::Pick(index)));
+                    } else if listed_row {
                         route_listed_setting_row(bp, ui.ctx(), id, &label, &value, visible, hit.activated, step);
                     } else if theme_row {
                         try_open_osk_theme_row(bp, ui.ctx(), &key, visible, hit.activated);
@@ -10192,6 +10290,15 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 }
             }
             Row::Button { key, icon, label, danger, checked, act } => {
+                if let Some((style, group)) = gap_style.zip(gap_group).filter(|(_, group)| group.key() == key) {
+                    let h = (82.0 * style.unit).max(paint::MIN_HIT_TARGET_PX);
+                    let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                    let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                    style.paint_group(&q, r, &label, bp.settings.gap1a_closed[group as usize], hit.focused);
+                    route_settings_action(&mut picked, f.actions, hit.activated, None, act);
+                    y = r.bottom() + row_gap;
+                    continue;
+                }
                 let c = if steam_skin {
                     if danger { steam_skin_settings::COLOR_SETTING_DANGER } else { steam_skin_settings::COLOR_SETTING_LABEL }
                 } else if danger {

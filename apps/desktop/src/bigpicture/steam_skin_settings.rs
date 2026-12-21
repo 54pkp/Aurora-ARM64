@@ -129,6 +129,7 @@ pub enum SteamSettingsCategory {
     Interface,
     Cloud,
     Family,
+    RemotePlay,
     Store,
 }
 
@@ -162,6 +163,7 @@ impl SteamSettingsCategory {
             Self::Interface => "Interface",
             Self::Cloud => "Cloud",
             Self::Family => "Family",
+            Self::RemotePlay => "Remote Play",
             Self::Store => "Store",
         }
     }
@@ -195,6 +197,7 @@ impl SteamSettingsCategory {
             Self::Interface => "界面",
             Self::Cloud => "云",
             Self::Family => "家庭",
+            Self::RemotePlay => "远程畅玩",
             Self::Store => "商店",
         }
     }
@@ -236,6 +239,7 @@ impl SteamSettingsCategory {
             Self::Interface => icons::MONITOR,
             Self::Cloud => icons::CLOUD_CHECK,
             Self::Family => icons::USERS,
+            Self::RemotePlay => icons::MONITOR,
             Self::Store => icons::STORE,
         }
     }
