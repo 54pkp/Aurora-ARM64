@@ -102,6 +102,8 @@ pub enum Action {
     /// Go to a page, with an optional argument (e.g. an app id).
     Navigate { page: String, arg: Option<String> },
     Toast(String),
+    /// Successful download notification. Unlike action/error feedback, this is optional.
+    DownloadCompleteToast(String),
     SetTheme(Theme),
     SetZoom(f32),
     SetEnabled { id: String, enabled: bool },
@@ -229,6 +231,9 @@ impl<'a> Ctx<'a> {
     }
     pub fn toast(&mut self, text: impl Into<String>) {
         self.act(Action::Toast(text.into()));
+    }
+    pub fn toast_download_complete(&mut self, text: impl Into<String>) {
+        self.act(Action::DownloadCompleteToast(text.into()));
     }
     pub fn navigate(&mut self, page: &str, arg: Option<String>) {
         self.act(Action::Navigate { page: page.into(), arg });

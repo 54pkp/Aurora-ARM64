@@ -614,10 +614,10 @@ fn library(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     ui.add_space(12.0);
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(w::text_semibold(crate::bigpicture::remote_play::SETTINGS_TITLE, 15.0, t.text));
+        ui.label(w::text_semibold(crate::bigpicture::remote_play::settings_title(), 15.0, t.text));
         ui.add(
             egui::Label::new(w::text(
-                crate::bigpicture::remote_play::SETTINGS_DETAIL,
+                crate::bigpicture::remote_play::settings_detail(),
                 12.5,
                 t.text_dim,
             ))

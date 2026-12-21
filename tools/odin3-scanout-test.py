@@ -3018,7 +3018,14 @@ def xwl_alignment(e):
     client = {(f["seq"] & 0xffffffff, f["present_ns"]) for f in frames}
     counts = Counter()
     for prev, cur in changes:
-        candidates = [v for v in flips if prev["begin_ns"] <= v["vblank_ns"] <= cur["end_ns"]]
+        if xcb and prev["seq"] == cur["seq"]:
+            # The vblank query and the plane snapshot are not atomic. A later
+            # poll can first see the new fb for the already-observed sequence.
+            candidates = [v for v in flips if v["seq"] == cur["seq"]
+                          and v["vblank_ns"] == cur["vblank_ns"]
+                          and v["vblank_ns"] <= prev["begin_ns"] <= cur["end_ns"]]
+        else:
+            candidates = [v for v in flips if prev["begin_ns"] <= v["vblank_ns"] <= cur["end_ns"]]
         if len(candidates) == 1:
             v = candidates[0]
             key = (v["seq"], v["vblank_ns"])
@@ -3036,6 +3043,8 @@ def xwl_auto_kms(rows, target):
     lo, hi = rows[0]["end_ns"], rows[-1]["begin_ns"]
     completions = []
     last = None
+    previous_seq_fb = None
+    changed_in_seq = False
     for r in rows:
         require(r.get("source") == "odin3-planes" and r.get("vblank_source") == "drm_wait_vblank"
                 and r.get("clock") == "CLOCK_MONOTONIC" and r.get("output") == target["output"]
@@ -3052,11 +3061,22 @@ def xwl_auto_kms(rows, target):
                "plane_id": r["primary_plane_id"], "fb_id": r["primary_fb_id"],
                "source": "drm_wait_vblank"}
         if last is not None and row["seq"] == last["seq"]:
-            require(row == last, "same vblank has conflicting KMS states")
+            require(all(row[k] == last[k] for k in ("vblank_ns", "crtc", "plane_id")),
+                    "same vblank has conflicting KMS states")
+            if row["fb_id"] != last["fb_id"]:
+                # Only a transition from the preceding sequence's final fb is
+                # attributable. No unknown predecessor, second change or bounce.
+                require(not changed_in_seq and last["fb_id"] == previous_seq_fb,
+                        "same vblank has conflicting KMS states")
+                changed_in_seq = True
+                # 'last' is also the completion entry when this seq is in bounds.
+                last["fb_id"] = row["fb_id"]
             continue
         if last is not None:
             require((row["seq"] - last["seq"]) & 0xffffffff == 1
                     and row["vblank_ns"] > last["vblank_ns"], "gap in DRM vblank sampling")
+            previous_seq_fb = last["fb_id"]
+        changed_in_seq = False
         if lo < at < hi:
             completions.append(row)
         last = row

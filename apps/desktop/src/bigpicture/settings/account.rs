@@ -268,8 +268,8 @@ pub(super) fn library_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
         ),
         local_home_news_row(flags.show_whats_new, flag(|x| &mut x.show_whats_new), false),
         Row::Info {
-            label: crate::bigpicture::remote_play::SETTINGS_TITLE.into(),
-            value: crate::bigpicture::remote_play::SETTINGS_SHORT_STATUS.into(),
+            label: crate::bigpicture::remote_play::settings_title().into(),
+            value: crate::bigpicture::remote_play::settings_short_status().into(),
         },
     ];
     out.push(library_product_row());

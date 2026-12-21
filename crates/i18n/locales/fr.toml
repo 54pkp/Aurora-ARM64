@@ -4953,3 +4953,30 @@
 # Wave 6 slot-04 i18n keys
 "Governor: {gov}" = "Gouverneur CPU : {gov}"
 "Active power profile: {profile}" = "Profil d'alimentation actif : {profile}"
+
+# Wave 7 i18n audit: missing Decky settings keys
+"Updates Aurora local shelves only (never modifies Steam VDF)." = "Seuls les rayons locaux d’Aurora sont mis à jour. Le fichier VDF de Steam n’est pas modifié."
+"Saves strictly to Aurora local custom artwork (never modifies Steam VDF or Steam grid)." = "L’enregistrement concerne uniquement les illustrations personnalisées locales d’Aurora, sans modifier le VDF ni les images de grille de Steam."
+
+# Wave 7B slots 06, 08, 10 i18n keys
+"Press A, B or Esc to cancel sleep" = "Appuyez sur A, B ou Échap pour annuler la mise en veille"
+"This Family View change is active for this session only. It could not be saved." = "Cette modification du mode famille ne s’applique qu’à cette session. Elle n’a pas pu être enregistrée."
+"Pending saves. Reconnect to check." = "Des sauvegardes sont en attente. Reconnectez-vous pour les vérifier."
+"The downloads extension is unavailable. Only automatic updates can be changed." = "L’extension de téléchargement est indisponible. Seul le réglage des mises à jour automatiques peut être modifié."
+"Standalone Aurora does not support full Remote Play or Remote Play Together streaming." = "La version autonome d’Aurora ne prend pas en charge la diffusion complète via Remote Play ou Remote Play Together."
+"Standalone Aurora does not support full Steam Remote Play or Remote Play Together streaming and will not silently start the official Steam client. Offline, you can view cached feature tags but cannot send invitations. Local play and regular online lobby invitations are unaffected." = "La version autonome d’Aurora ne prend pas en charge la diffusion complète via Steam Remote Play ou Remote Play Together et ne lancera pas le client Steam officiel à votre insu. Hors ligne, vous pouvez consulter les fonctionnalités mises en cache, mais pas envoyer d’invitations. Le jeu local et les invitations classiques aux salons en ligne restent disponibles dans leurs conditions habituelles."
+"This filter uses Steam Store feature tags only. Standalone Aurora does not support full Remote Play or Remote Play Together streaming and will not silently start the official Steam client." = "Ce filtre utilise uniquement les fonctionnalités indiquées dans le magasin Steam. La version autonome d’Aurora ne prend pas en charge la diffusion complète via Remote Play ou Remote Play Together et ne lancera pas le client Steam officiel à votre insu."
+"The Steam Store lists this game as supporting Remote Play Together. Standalone Aurora does not support full Remote Play streaming and will not silently start the official Steam client." = "Le magasin Steam indique que ce jeu est compatible avec Remote Play Together. La version autonome d’Aurora ne prend pas en charge la diffusion complète via Remote Play et ne lancera pas le client Steam officiel à votre insu."
+"The Steam Store lists this game as supporting Remote Play. Standalone Aurora does not support full remote streaming and will not silently start the official Steam client." = "Le magasin Steam indique que ce jeu est compatible avec Remote Play. La version autonome d’Aurora ne prend pas en charge la diffusion à distance complète et ne lancera pas le client Steam officiel à votre insu."
+"This game is tagged Remote Play Together. Standalone Aurora does not support streaming it and will not silently start the official Steam client. Regular friend and lobby invitations are available only while online." = "Ce jeu porte la mention Remote Play Together, mais la version autonome d’Aurora ne permet pas de le diffuser et ne lance pas le client Steam officiel à votre insu. Les invitations classiques aux amis et aux salons ne sont disponibles qu’en ligne."
+
+# Wave 7B slots 07, 09 i18n keys
+"The PINs do not match. Start again." = "Les codes PIN ne correspondent pas. Recommencez."
+"Store unavailable" = "Magasin indisponible"
+"Could not save the controller setting. The previous mapping is still active." = "Impossible d’enregistrer le réglage de la manette. La configuration précédente reste active."
+"Could not read saved notification settings. Showing the active policy." = "Impossible de lire les réglages de notification enregistrés. Les réglages en vigueur sont affichés."
+"Could not save notification settings. The change was not applied." = "Impossible d’enregistrer les réglages de notification. La modification n’a pas été appliquée."
+
+# Wave 7B slot-05 i18n keys
+"Stop this game?" = "Arrêter ce jeu ?"
+"Unsaved game progress may be lost." = "La progression non sauvegardée risque d’être perdue."

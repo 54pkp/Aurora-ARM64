@@ -42,6 +42,8 @@ pub struct Focus {
     /// The focus moved by D-pad/keys this frame (scroll it into view).
     pub moved: bool,
     pub last_dir: Option<Dir>,
+    // Raw pre-step focus survives a tab change or reopen without a previous registration.
+    direction_source_id: Option<Id>,
     // The registered source before geometric navigation (which can select chrome).
     direction_source: Option<(Id, Place)>,
     // Scoped to rendering the body of a two-column page, never to overlays/chrome.
@@ -84,6 +86,7 @@ impl Default for Focus {
             pointer_moved: false,
             moved: false,
             last_dir: None,
+            direction_source_id: None,
             direction_source: None,
             enter_first_page_row: false,
             ring_target: None,
@@ -168,7 +171,8 @@ impl Focus {
         self.moved = false;
         self.last_dir = dir;
         self.enter_first_page_row = false;
-        self.direction_source = dir.and_then(|_| self.current)
+        self.direction_source_id = dir.and_then(|_| self.current);
+        self.direction_source = self.direction_source_id
             .and_then(|id| self.last.iter().find(|item| item.id == id))
             .map(|item| (item.id, item.place));
         self.ring_target = None;
@@ -216,6 +220,7 @@ impl Focus {
         self.press = false;
         self.moved = false;
         self.last_dir = None;
+        self.direction_source_id = None;
         self.direction_source = None;
         self.enter_first_page_row = false;
         self.pointer_moved = false;
@@ -364,6 +369,10 @@ impl Focus {
         previous.iter().find(|item| item.place == Place::Page).map(|item| item.id)
     }
 
+    pub(super) fn direction_source_id(&self) -> Option<Id> {
+        self.direction_source_id
+    }
+
     pub(super) fn direction_source(&self) -> Option<(Id, Place)> {
         self.direction_source
     }
@@ -383,6 +392,29 @@ impl Focus {
     /// leaves focus on its real rail tab rather than inventing a control.
     pub(super) fn set_first_page_entry(&mut self, enter: bool) {
         self.enter_first_page_row = enter;
+    }
+
+    /// Inspect the same one-shot press that item() consumes. Pointer clicks
+    /// also activate an item but must not perform a controller column transfer.
+    pub(super) fn controller_press_on(&self, id: Id) -> bool {
+        self.press && !self.by_pointer && self.current == Some(id)
+    }
+
+    /// Hold the body-entry hint while a secondary heading action registers.
+    pub(super) fn take_first_page_entry(&mut self) -> bool {
+        std::mem::take(&mut self.enter_first_page_row)
+    }
+
+    /// A two-column form may have a wide informational gap between controls.
+    /// If geometry crossed the gutter, retry the same move within the body.
+    pub(super) fn keep_page_vertical(&mut self, id: Id, dir: Dir) {
+        if !matches!(dir, Dir::Up | Dir::Down) { return; }
+        if let Some(target) = self.current.and_then(|id| self.last.iter().find(|it| it.id == id))
+            && target.place == Place::Bar
+            && let Some(from) = self.last.iter().copied().find(|it| it.id == id && it.place == Place::Page)
+        {
+            self.redirect_direction(nearest_scoped(&self.last, from, dir, true).unwrap_or(id));
+        }
     }
 
     pub(super) fn direction_source_steppable(&self, id: Id) -> bool {
@@ -572,6 +604,13 @@ fn nearest_neighbor(items: &[Item], from: Item) -> Option<Id> {
 /// The best item in `dir` from `from`: close along the way, and lined up
 /// across it (items in the same row or column win over diagonal ones).
 fn nearest(items: &[Item], from: Item, dir: Dir) -> Option<Id> {
+    nearest_scoped(items, from, dir, false)
+}
+
+// Only Properties retries vertical moves with this filter; ordinary steps,
+// including all horizontal fallback paths, retain the unrestricted geometry.
+fn nearest_scoped(items: &[Item], from: Item, dir: Dir, same_place_vertical: bool) -> Option<Id> {
+    debug_assert!(!same_place_vertical || matches!(dir, Dir::Up | Dir::Down));
     if !rect_is_finite(from.rect) {
         return None;
     }
@@ -579,7 +618,7 @@ fn nearest(items: &[Item], from: Item, dir: Dir) -> Option<Id> {
     let c = from_rect.center();
     let mut best: Option<(f32, Id)> = None;
     for it in items {
-        if it.id == from.id {
+        if it.id == from.id || (same_place_vertical && it.place != from.place) {
             continue;
         }
         let r = it.rect;

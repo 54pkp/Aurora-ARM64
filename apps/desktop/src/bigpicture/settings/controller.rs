@@ -1,6 +1,13 @@
 //! Controller settings and calibration actions.
 use super::*;
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn controller_save_notice(result: std::io::Result<()>) -> Option<Action> {
+    result.err().map(|_| Action::Toast(
+        t!("Could not save the controller setting. The previous mapping is still active.").into(),
+    ))
+}
+
 pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
     if steam_skin && let Some(h) = &bp.settings.controller_hub {
         return hub_rows(h.profile, h.pane, h.template, &client::controller_settings());
@@ -131,12 +138,12 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
             global_target.label_localized(is_zh_cn()).to_string(),
             target_idx == 0,
             target_idx + 1 >= targets.len(),
-            menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(target_idx), |_, _, _, change| {
+            menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(target_idx), |_, f, _, change| {
                 let cur = game_input::effective_global_target();
                 let targets = client::pads::emulation::EmulatedDevice::ARMADA_IP_TARGETS;
                 let idx = targets.iter().position(|d| *d == cur).unwrap_or(0);
                 let next = targets[change.index(targets.len(), idx)];
-                game_input::set_global_target(next);
+                f.actions.extend(controller_save_notice(game_input::set_global_target(next)));
             }),
         ));
         let face_layout = game_input::global_face_layout();
@@ -151,7 +158,7 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
             menu_step([
                 game_input::face_layout_label(client::pads::emulation::FaceButtonLayout::XboxABXY),
                 game_input::face_layout_label(client::pads::emulation::FaceButtonLayout::NintendoABXY),
-            ], Some(is_nintendo as usize), |_, _, _, change| {
+            ], Some(is_nintendo as usize), |_, f, _, change| {
                 let cur = game_input::global_face_layout();
                 let layouts = [
                     client::pads::emulation::FaceButtonLayout::XboxABXY,
@@ -159,7 +166,7 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
                 ];
                 let idx = layouts.iter().position(|l| *l == cur).unwrap_or(0);
                 let next = layouts[change.index(layouts.len(), idx)];
-                game_input::set_global_face_layout(next);
+                f.actions.extend(controller_save_notice(game_input::set_global_face_layout(next)));
             }),
         ));
     }
@@ -622,8 +629,9 @@ pub(super) fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads
                 rows.push(choice("ctrl-hub-launch-target", t!("Default virtual controller"),
                     t!("Used by games without an override."),
                     current.label_localized(is_zh_cn()).into(), i == 0, i + 1 == targets.len(),
-                    menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(i), move |_, _, _, change| {
-                        game_input::set_global_target(change.item(&targets, game_input::effective_global_target()));
+                    menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(i), move |_, f, _, change| {
+                        let next = change.item(&targets, game_input::effective_global_target());
+                        f.actions.extend(controller_save_notice(game_input::set_global_target(next)));
                     })));
             }
         }
@@ -666,4 +674,16 @@ pub(super) fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::De
     }
     rows.extend(tests);
     rows
+}
+
+#[cfg(test)]
+mod persist_feedback_tests {
+    use super::*;
+
+    #[test]
+    fn controller_write_failure_emits_a_toast_and_success_is_quiet() {
+        let err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(controller_save_notice(Err(err)), Some(Action::Toast(text)) if !text.is_empty()));
+        assert!(controller_save_notice(Ok(())).is_none());
+    }
 }

@@ -166,6 +166,58 @@ impl OverlayFocusTarget {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmStopChoice {
+    Cancel,
+    Stop,
+}
+
+/// The modal inherits the selected overlay theme (SteamGameMode or Aurora).
+/// The state owner handles keys; only a direct primary click/tap is returned.
+pub(crate) fn draw_confirm_stop(
+    ctx: &egui::Context,
+    theme: &ui::Theme,
+    focus: ConfirmStopChoice,
+    move_focus: bool,
+) -> Option<ConfirmStopChoice> {
+    let viewport = ctx.content_rect();
+    let outer = (viewport.width() * 0.90).clamp(1.0, 480.0);
+    let pad = (outer * 0.055).min(20.0).round() as i8;
+    let width = (outer - 2.0 * (f32::from(pad) + 1.0)).max(1.0);
+    let height = (viewport.height() * 0.14).clamp(24.0, 48.0);
+    egui::Modal::new(egui::Id::unique("ingame-confirm-stop"))
+        .backdrop_color(Color32::from_black_alpha(155))
+        .frame(egui::Frame::new().fill(theme.surface)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(theme.corner_small())
+            .inner_margin(egui::Margin::same(pad)))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.add(egui::Label::new(w::text_bold(i18n::t!("Stop this game?"), 21.0, theme.text)).wrap());
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(w::text(i18n::t!("Unsaved game progress may be lost."), 15.0, theme.text_dim)).wrap());
+            ui.add_space(12.0);
+            let gap = width.min(64.0) * 0.125;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let size = vec2(((width - gap) * 0.5).max(1.0), height);
+                let mut clicked = None;
+                for (choice, label) in [(ConfirmStopChoice::Cancel, i18n::t!("Cancel")),
+                    (ConfirmStopChoice::Stop, i18n::t!("Stop game"))] {
+                    let danger = choice == ConfirmStopChoice::Stop;
+                    let ink = if danger { theme.danger } else { theme.text };
+                    let outline = if choice == focus { Stroke::new(2.0, theme.accent) }
+                        else { Stroke::new(1.0, theme.border) };
+                    let response = ui.add_sized(size, egui::Button::new(w::text_semibold(label, 15.0, ink))
+                        .truncate().fill(theme.raised).stroke(outline).corner_radius(theme.corner_small()));
+                    if move_focus && choice == focus { response.request_focus(); }
+                    if response.clicked_by(egui::PointerButton::Primary) { clicked = Some(choice); }
+                }
+                clicked
+            }).inner
+        }).inner
+}
+
 /// Specification for rendering the SteamOS in-game left overlay drawer.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InGameOverlaySpec {

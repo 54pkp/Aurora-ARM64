@@ -341,24 +341,19 @@ impl CpuGovernor {
         }
     }
 
+    /// Kernel policy identifiers are not localized power-profile display names.
     pub const fn label_en(self) -> &'static str {
         match self {
-            Self::Conservative => "Conservative",
-            Self::Ondemand => "On-Demand",
-            Self::Userspace => "Userspace",
-            Self::Performance => "Performance",
-            Self::Schedutil => "Schedutil",
+            Self::Conservative => "conservative",
+            Self::Ondemand => "ondemand",
+            Self::Userspace => "userspace",
+            Self::Performance => "performance",
+            Self::Schedutil => "schedutil",
         }
     }
 
     pub const fn label_zh_cn(self) -> &'static str {
-        match self {
-            Self::Conservative => "保守",
-            Self::Ondemand => "按需",
-            Self::Userspace => "用户态",
-            Self::Performance => "高性能",
-            Self::Schedutil => "调度动态",
-        }
+        self.label_en()
     }
 
     pub const fn label(self, lang: i18n::Lang) -> &'static str {
@@ -1404,11 +1399,17 @@ mod tests {
             ArmadaPowerProfile::Eco.label(i18n::Lang::SimplifiedChinese),
             "节能"
         );
-        assert_eq!(CpuGovernor::Schedutil.label(i18n::Lang::English), "Schedutil");
-        assert_eq!(
-            CpuGovernor::Schedutil.label(i18n::Lang::SimplifiedChinese),
-            "调度动态"
-        );
+        for (governor, kernel_name) in [
+            (CpuGovernor::Conservative, "conservative"), (CpuGovernor::Ondemand, "ondemand"),
+            (CpuGovernor::Userspace, "userspace"), (CpuGovernor::Performance, "performance"),
+            (CpuGovernor::Schedutil, "schedutil"),
+        ] {
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                assert_eq!(governor.label(lang), kernel_name);
+                assert_ne!(governor.label(lang), ArmadaPowerProfile::Performance.label(lang));
+                assert_ne!(governor.label(lang), ArmadaPowerProfile::Balanced.label(lang));
+            }
+        }
 
         let telemetry = ArmadaPowerTelemetry {
             fan_rpm: Some(2100),

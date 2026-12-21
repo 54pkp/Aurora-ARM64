@@ -290,6 +290,35 @@ impl Section {
 struct SectionState {
     focus: Focus,
     scroll: Scroller,
+    // Once the user scrolls away, don't pull this row back until focus moves.
+    steam_manual_row: Option<Id>,
+}
+
+// The renderer and the focus reveal use exactly the same complete card.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const OUTPUT_CHOICE_HEIGHT: f32 = 88.0;
+const STEAM_QAM_FADE: f32 = 16.0;
+const STEAM_QAM_REVEAL_MARGIN: f32 = 28.0;
+const STEAM_QAM_BOTTOM_SPACE: f32 = 40.0;
+
+impl SectionState {
+    fn reveal_steam_row(&mut self, viewport: Rect, content_height: f32, scale: f32, manual: bool) {
+        let (Some(id), Some((row, Place::Page))) = (self.focus.current, self.focus.focused()) else {
+            self.steam_manual_row = None;
+            return;
+        };
+        if manual || self.focus.by_pointer {
+            self.steam_manual_row = Some(id);
+            return;
+        }
+        if self.steam_manual_row == Some(id) && !self.focus.moved {
+            return;
+        }
+        self.steam_manual_row = None;
+        let top = row.top() - viewport.top() + self.scroll.pos;
+        self.scroll.reveal(top, top + row.height(), viewport.height(), STEAM_QAM_REVEAL_MARGIN * scale);
+        self.scroll.clamp(content_height, viewport.height());
+    }
 }
 
 #[derive(Default)]
@@ -600,6 +629,7 @@ impl QuickAccess {
             if self.steam_mode && matches!(section, Section::System | Section::Performance) {
                 let state = &mut self.sections[section.index()];
                 state.scroll = Scroller::default();
+                state.steam_manual_row = None;
                 state.focus.current = Some(qa_tab_id(section));
             }
             self.protect_decky = false;
@@ -1107,14 +1137,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         download.as_ref().map_or(0.0, |d| if d.verifying() { 82.0 * s } else { 146.0 * s })
     };
     let pinned = banner_height > 0.0 && pane_bottom - banner_top - banner_height >= 140.0 * s;
-    // Steam layout already excludes global chrome. Never subtract another
-    // footer from its body. AuroraDefault retains its 16px breathing margin.
-    let footer = if steam_skin { 0.0 } else { default_qam_footer(pane_bottom - banner_top, s) };
+    // The panel already excludes global chrome. The Steam inset here is for
+    // the last control and its focus ink, not a second global footer.
     let body_top = banner_top + if pinned { banner_height } else { 0.0 };
-    let viewport = Rect::from_min_max(
-        pos2(content_pane.left(), body_top),
-        pos2(content_pane.right(), if steam_skin { pane_bottom.max(body_top) } else { pane_bottom - footer }),
-    );
+    let body_bottom = qam_viewport_bottom(steam_skin, pane_bottom, banner_top, body_top, s);
+    let viewport = Rect::from_min_max(pos2(content_pane.left(), body_top), pos2(content_pane.right(), body_bottom));
     let body_clip = viewport.intersect(outer_clip);
     let body_ui = clipped_child(ui, viewport, body_clip);
     let mut close = header_close;
@@ -1313,14 +1340,14 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if close || drawer.closing.is_some() || help_active || active_section != Section::Performance {
         drawer.perf_status.leave();
     }
-    let height = rows.y - top + 16.0 * s;
+    let height = rows.y - top + if steam_skin { STEAM_QAM_BOTTOM_SPACE * s } else { 16.0 * s };
     if steam_skin {
         paint_vertical_scroll_fades(
             body_ui.painter(),
             viewport,
             section.scroll.pos,
             height,
-            16.0 * s,
+            STEAM_QAM_FADE * s,
             palette.qam_panel_bg,
         );
     }
@@ -1350,6 +1377,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         && let Some((rect, Place::Page)) = section.focus.focused()
     {
         section.focus.ring_around_clipped(rect, 12.0 * s, body_clip);
+    }
+    if steam_skin && active && !close {
+        let wheel = body_ui.rect_contains_pointer(viewport.intersect(body_ui.clip_rect()))
+            && body_ui.input(|i| i.smooth_scroll_delta.y != 0.0);
+        section.reveal_steam_row(viewport, height, s, input.stick != 0.0 || wheel);
     }
     scroll_body(
         &body_ui,
@@ -2837,6 +2869,10 @@ fn w30_qam_tap_drag_and_controller_follow_center_travel_not_ink_bounds() {
     let (changed, y) = w30_qam_slider_input_frame(&old_skin, &mut focus, "volume", tap, true, true, 0, no_step);
     assert_eq!(changed, Some(25), "AuroraDefault keeps its previous width and percent mapping");
     assert!((y - (232.0 + 88.0 * 1.495)).abs() < 0.01);
+}
+
+fn qam_viewport_bottom(steam: bool, bottom: f32, banner: f32, body: f32, s: f32) -> f32 {
+    if steam { (bottom - 12.0 * s).max(body) } else { bottom - default_qam_footer(bottom - banner, s) }
 }
 
 fn default_qam_footer(avail_h: f32, s: f32) -> f32 {
@@ -5359,6 +5395,61 @@ fn w18_qam_default_heading_seam_is_quiet_and_high_contrast_keeps_visible_divider
             assert_eq!(points[1].x, qam.content_pane.right());
             let physical_y = points[0].y * ppp;
             assert!((physical_y - physical_y.floor() - 0.5).abs() < 0.001);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn last_output_and_scheduler_controls_clear_the_steam_drawer_fade() {
+    use super::steam_skin_switch::ActiveSkin;
+    for (s, screen_size) in [(0.8, vec2(900.0, 540.0)), (1.5, vec2(1280.0, 800.0))] {
+        for key in ["system-output", "perf-cpu-lavd"] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), screen_size);
+            let mut view = rail::compute_qam_layout(screen, s, 1.0, true).viewport;
+            let pane_bottom = view.bottom();
+            view.max.y = qam_viewport_bottom(true, pane_bottom, view.top(), view.top(), s);
+            let theme = Theme::daylight();
+            let id = qa_id(key);
+            let mut section = SectionState::default();
+            for frame in 0..3 {
+                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let body = clipped_child(ui, view, view);
+                    section.focus.begin(&body, None, false);
+                    section.focus.current = Some(id);
+                    let origin = view.top() - section.scroll.pos;
+                    let mut rows = DrawerRows {
+                        ui: &body, theme: &theme, focus: &mut section.focus, clip: view,
+                        span: Rangef::new(view.left() + 20.0 * s, view.right() - 20.0 * s),
+                        y: origin + view.height() + 120.0 * s, s, active: true, place: Place::Page, open_style: true,
+                    };
+                    if key == "system-output" {
+                        let tile = rows.next_rect(OUTPUT_CHOICE_HEIGHT);
+                        let _ = qa_tile(&mut rows, id, tile);
+                    } else {
+                        assert_eq!(qa_toggle(&mut rows, Step { item: None, delta: 0 }, id, icons::SLIDERS,
+                            t!("LAVD CPU scheduler"), false), None);
+                    }
+                    let height = rows.y - origin + STEAM_QAM_BOTTOM_SPACE * s;
+                    section.focus.end(&[id], id);
+                    let (card, place) = section.focus.focused().unwrap();
+                    assert!(matches!(place, Place::Page));
+                    if frame == 0 {
+                        assert!(card.top() >= view.bottom());
+                    } else {
+                        assert!(card.top() >= view.top());
+                        assert!(card.bottom() <= view.bottom() - STEAM_QAM_FADE * s);
+                    }
+                    section.reveal_steam_row(view, height, s, false);
+                    scroll_body(&body, &section.focus, &mut section.scroll, view, height, 0.0, true);
+                });
+            }
+            assert!((view.bottom() - (pane_bottom - 12.0 * s)).abs() < 0.001);
+            assert_eq!(qam_viewport_bottom(false, pane_bottom, view.top(), view.top(), s),
+                pane_bottom - default_qam_footer(pane_bottom - view.top(), s));
         }
     }
 }

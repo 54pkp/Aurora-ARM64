@@ -647,7 +647,8 @@ impl Panel {
             // Keep the focus target registered during readback. Otherwise
             // Focus::end moves the controller back to the first status tile.
             if controls.outputs.len() > 1 {
-                let rect = rows.next_rect(88.0);
+                // Register the full tile, including both the title and selected device.
+                let rect = rows.next_rect(super::OUTPUT_CHOICE_HEIGHT);
                 let (hit, steam_skin) = qa_tile(rows, item, rect);
                 let s = rows.s;
                 let title_fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };

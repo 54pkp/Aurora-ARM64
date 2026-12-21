@@ -1640,7 +1640,7 @@ impl BigPicture {
         }
         self.profile.on_open_page(&page);
         if matches!(page, Page::Settings) {
-            self.settings.reset_themes_navigation();
+            self.settings.reset_for_reopen();
         }
         // A fresh visit starts at the top.
         self.memory.remove(&page.key());
@@ -1660,7 +1660,7 @@ impl BigPicture {
     pub(crate) fn replace_top(&mut self, page: Page, now: f64) {
         self.profile.on_open_page(&page);
         if matches!(page, Page::Settings) {
-            self.settings.reset_themes_navigation();
+            self.settings.reset_for_reopen();
         }
         self.memory.remove(&page.key());
         self.scroll.retain(|k, _| !k.starts_with(&page.key()));

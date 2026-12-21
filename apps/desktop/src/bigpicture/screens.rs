@@ -2662,7 +2662,7 @@ pub(crate) fn build_library_model_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Fra
         shortcuts,
         can_manage_local_collections,
         remote_play_notice: (active_tab == LibraryTab::RemotePlay)
-            .then_some(super::remote_play::FILTER_NOTICE),
+            .then(super::remote_play::filter_notice_text),
         loading_library: f.app.state.apps.is_none()
             && active_tab != LibraryTab::Installed
             && active_tab != LibraryTab::NonSteam,
@@ -8139,9 +8139,76 @@ fn debounce_store_query(submitted: &mut String, query: &str, elapsed: f64) {
     }
 }
 
+/// The search field and library use the same token and multi-language name matching.
+fn global_search_title<'a>(query: &library_search::Query, names: &[&'a str], hidden: bool, prefer_han: bool) -> Option<&'a str> {
+    if hidden || query.is_empty() || !query.matches_any(names) {
+        return None;
+    }
+    library_title(names, query, prefer_han)
+}
+
+/// Match the Store's existing visibility policy before deciding whether to show its empty state.
+fn visible_search_rows<T>(rows: &[T], shown: impl Fn(&T) -> Option<bool>) -> Vec<&T> {
+    rows.iter().filter(|row| shown(row) != Some(false)).collect()
+}
+
+type GlobalSearchHits = std::sync::Arc<Vec<(AppId, String, bool)>>;
+
+/// Retain only the last search, including empty results. Typing must not depend
+/// on Store connectivity, and idle frames must not rescan a large library.
+fn global_library_hits(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &str) -> GlobalSearchHits {
+    let collections_rev = with_library(f.app, f.actions, |lib, _| lib.collections_rev()).unwrap_or(0);
+    let prefer_han = i18n::language() == i18n::Lang::SimplifiedChinese;
+    let signature = Id::unique((raw, f.app.state.steam_id, f.app.apps_rev, f.app.local_rev,
+        f.app.player_games_rev, collections_rev, prefer_han, f.app.demo));
+    let key = Id::unique("bp-global-library-hits");
+    if let Some((old, hits)) = ui.ctx().data(|d| d.get_temp::<(Id, GlobalSearchHits)>(key))
+        && old == signature
+    {
+        return hits;
+    }
+    *bp.scroller("global-library-hits") = Default::default();
+    *bp.scroller("global-store-hits") = Default::default();
+    let Some(hidden) = with_library(f.app, f.actions, |lib, _| lib.hidden_set()) else {
+        // Do not expose hidden titles when the per-account visibility data is unavailable.
+        return Default::default();
+    };
+    let query = library_search::Query::new(raw);
+    let history: std::collections::HashMap<_, _> = f.app.state.player_games.get(&f.app.state.steam_id)
+        .and_then(|r| r.as_ref().ok()).into_iter().flatten().map(|g| (g.app_id, g.name.as_str())).collect();
+    let mut rows: Vec<_> = crate::builtin::entries(&f.app.state, &f.app.local).iter().filter_map(|e| {
+        let names = [e.name, e.installed.map_or("", |g| g.name.as_str()), history.get(&e.app_id).copied().unwrap_or("")];
+        let title = global_search_title(&query, &names, hidden.contains(&e.app_id), prefer_han)?;
+        Some((e.app_id, title.to_owned(), e.installed.is_some()))
+    }).collect();
+    library_search::rank_filtered_entries(raw, &mut rows, |(id, title, installed)| (*id, title.as_str(), *installed, 0));
+    let hits = std::sync::Arc::new(rows);
+    ui.ctx().data_mut(|d| d.insert_temp(key, (signature, hits.clone())));
+    hits
+}
+
 #[cfg(test)]
 mod store_search_tests {
-    use super::debounce_store_query;
+    use super::{debounce_store_query, global_search_title, library_search, visible_search_rows};
+
+    #[test]
+    fn live_library_results_do_not_wait_for_store_and_hide_filtered_rows() {
+        let mut submitted = String::from("Portal");
+        debounce_store_query(&mut submitted, "h", 0.0);
+        assert!(submitted.is_empty());
+        let q = library_search::Query::new("h");
+        assert_eq!(global_search_title(&q, &["Portal", "Half-Life"], false, false), Some("Half-Life"));
+        assert!(global_search_title(&q, &["Half-Life"], true, false).is_none());
+        assert!(global_search_title(&q, &["Portal"], false, false).is_none());
+        assert!(global_search_title(&library_search::Query::new(" "), &["Portal"], false, false).is_none());
+    }
+
+    #[test]
+    fn filtered_out_store_responses_have_an_empty_visible_result_list() {
+        assert!(visible_search_rows(&[1, 2], |_| Some(false)).is_empty());
+        assert!(visible_search_rows(&[] as &[u32], |_| Some(true)).is_empty());
+        assert_eq!(visible_search_rows(&[1, 2], |id| Some(*id == 2)), [&2]);
+    }
 
     #[test]
     fn editing_hides_the_previous_title_until_the_new_query_is_ready() {
@@ -8224,13 +8291,39 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     y += 80.0 * s + 32.0 * s;
     bp.preferred = Some(box_id);
 
-    // Results (semantic AppId focus IDs).
-    if bp.submitted.is_empty() {
+    let query = bp.query.trim().to_owned();
+    if query.is_empty() {
         return y - top;
     }
-    let query = bp.submitted.clone();
-    heading(ui, f, &mut y, &t!("Results for “{q}”", q = query));
-    match with_store(f.app, f.actions, |st, cx| st.search_for(cx, &query)).flatten() {
+    heading(ui, f, &mut y, t!("Library"));
+    let local = global_library_hits(bp, ui, f, &query);
+    if local.is_empty() {
+        p.text(pos2(left, y), Align2::LEFT_TOP, t!("No matching games"), w::font(22.0 * s), f.t.text_dim);
+        y += 50.0 * s;
+    } else {
+        let tiles = shelf(bp, ui, f, &mut y, "global-library-hits", local.len(), vec2(140.0 * s, 210.0 * s),
+            |i| Id::unique(("bp-global-library-hit", local[i].0)));
+        for (i, r, hit) in tiles {
+            let (id, title, _) = &local[i];
+            capsule(bp, ui, f, r, &hit, i.min(10), *id, title, "", false);
+            if hit.activated {
+                bp.open(Page::Game(*id), f.now);
+            }
+        }
+        y += 64.0 * s;
+    }
+
+    // A local hit is immediately actionable. Only an exact current submission
+    // may consult the Store's query-keyed response slot.
+    if bp.submitted != query {
+        return y - top;
+    }
+    heading(ui, f, &mut y, t!("Store"));
+    let Some(remote) = with_store(f.app, f.actions, |st, cx| st.search_for(cx, &query)) else {
+        p.text(pos2(left, y), Align2::LEFT_TOP, t!("Store unavailable"), w::font(22.0 * s), f.t.text_dim);
+        return y - top + 60.0 * s;
+    };
+    match remote {
         None => {
             for i in 0..4 {
                 let r = Rect::from_min_size(pos2(left + i as f32 * 446.0 * s, y), vec2(420.0 * s, 196.0 * s));
@@ -8242,16 +8335,16 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             p.text(pos2(left, y), Align2::LEFT_TOP, i18n::tr_dyn(&e), w::font(22.0 * s), f.t.danger);
             y += 40.0 * s;
         }
-        Some(Ok(items)) if items.is_empty() => {
-            p.text(pos2(left, y), Align2::LEFT_TOP, t!("No games found"), w::font(22.0 * s), f.t.text_dim);
-            y += 40.0 * s;
-        }
         Some(Ok(items)) => {
             let ids: Vec<AppId> = items.iter().map(|i| i.app_id).collect();
             let shown: std::collections::HashMap<AppId, Option<bool>> = with_store(f.app, f.actions, |st, _| ids.iter().map(|id| (*id, st.shown(*id))).collect()).unwrap_or_default();
-            let items: Vec<&store::Item> = items.iter().filter(|i| shown.get(&i.app_id).copied().flatten() != Some(false)).collect();
-            let key = format!("results-{query}");
-            let tiles = shelf(bp, ui, f, &mut y, &key, items.len(), vec2(420.0 * s, 196.0 * s), |i| Id::unique(("bp-result", items[i].app_id)));
+            let items = visible_search_rows(&items, |i| shown.get(&i.app_id).copied().flatten());
+            // This includes a nonempty remote response with no visible titles.
+            if items.is_empty() {
+                p.text(pos2(left, y), Align2::LEFT_TOP, t!("No games found"), w::font(22.0 * s), f.t.text_dim);
+                return y - top + 60.0 * s;
+            }
+            let tiles = shelf(bp, ui, f, &mut y, "global-store-hits", items.len(), vec2(420.0 * s, 196.0 * s), |i| Id::unique(("bp-result", items[i].app_id)));
             for (i, r, hit) in tiles {
                 store_tile(bp, ui, f, r, &hit, i, items[i], shown.get(&items[i].app_id).copied().flatten(), false);
             }

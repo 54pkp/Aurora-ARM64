@@ -553,8 +553,6 @@ pub(super) struct Panel {
     armada_checked: Option<Instant>,
     armada_pending: Option<oneshot::Receiver<Option<ArmadaPowerTelemetry>>>,
     armada_telemetry: Option<ArmadaPowerTelemetry>,
-    // Last observed hardware preset; never fill this from a pre-launch edit.
-    armada_profile: ArmadaPowerProfile,
     armada_apply_pending: Option<(ArmadaPowerProfile, oneshot::Receiver<(bool, Option<ArmadaPowerTelemetry>)>)>,
     armada_unconfirmed: Option<ArmadaPowerProfile>,
     #[cfg(target_os = "linux")]
@@ -619,7 +617,6 @@ impl Panel {
         self.armada_checked = None;
         self.armada_pending = None;
         self.armada_telemetry = None;
-        self.armada_profile = ArmadaPowerProfile::default();
         self.armada_apply_pending = None;
         self.armada_unconfirmed = None;
         #[cfg(target_os = "linux")]
@@ -661,17 +658,31 @@ impl Panel {
     }
 
     fn accept_armada_sample(&mut self, sample: Option<ArmadaPowerTelemetry>) {
-        if let Some(profile) = sample.as_ref().and_then(|t| t.profile) {
-            self.armada_profile = profile;
-            if self.armada_unconfirmed == Some(profile) {
-                self.armada_unconfirmed = None;
-            }
+        if let Some(profile) = sample.as_ref().and_then(|t| t.profile)
+            && self.armada_unconfirmed == Some(profile)
+        {
+            self.armada_unconfirmed = None;
         }
         self.armada_telemetry = sample;
     }
 
-    fn displayed_armada(&self, configured: Option<PowerProfilePreset>) -> ArmadaPowerProfile {
-        configured.map(armada_from_preset).unwrap_or(self.armada_profile)
+    fn displayed_armada(
+        &self, configured: Option<PowerProfilePreset>, scope: ProfileScope, running: Option<AppId>,
+    ) -> ArmadaPowerProfile {
+        // The bus describes this device *now*, not a stopped game's saved settings.
+        let live = match scope {
+            ProfileScope::Global => true,
+            ProfileScope::PerGame(id) => running == Some(id),
+        };
+        if live {
+            if let Some((requested, _)) = self.armada_apply_pending.as_ref() {
+                return *requested;
+            }
+            if let Some(active) = self.armada_telemetry.as_ref().and_then(|sample| sample.profile) {
+                return active;
+            }
+        }
+        configured.map(armada_from_preset).unwrap_or_default()
     }
 
     fn poll_background(&mut self) {
@@ -997,7 +1008,9 @@ impl Panel {
             }
         }
         let profile = self.store.active_profile(active_app);
-        let displayed_armada = self.displayed_armada(profile.armada_power_profile);
+        // Re-resolve after the per-game checkbox; a scope switch takes effect this frame.
+        let scope = self.store.active_scope(active_app);
+        let displayed_armada = self.displayed_armada(profile.armada_power_profile, scope, f.app.state.playing);
 
         let armada_label = displayed_armada.label(i18n::language());
         let armada_delta = if overlay_first {
@@ -1038,7 +1051,7 @@ impl Panel {
                 parts.push(format!("{}: {}", t!("LAVD CPU scheduler"), if lavd { t!("On") } else { t!("Off") }));
             }
             if let Some(actual) = tel.profile
-                && profile.armada_power_profile.map(armada_from_preset).is_some_and(|want| want != actual)
+                && actual != displayed_armada
             {
                 parts.push(t!("Active power profile: {profile}", profile = actual.label(i18n::language())));
             }
@@ -1214,7 +1227,9 @@ impl Panel {
             && rows.active
         {
             changed |= self.store.reset_active(active_app);
-            if let Some(global_preset) = self.store.global.armada_power_profile {
+            if pre_launch_target(active_app, f.app.state.playing).is_none()
+                && let Some(global_preset) = self.store.global.armada_power_profile
+            {
                 self.apply_armada_profile(armada_from_preset(global_preset), isolated, f, rows.ui.ctx().clone());
             }
         }
@@ -2326,19 +2341,33 @@ mod tests {
         panel.armada_pending = Some(rx);
         probe.send(sample(ArmadaPowerProfile::Performance)).unwrap();
         panel.poll_background();
-        assert_eq!(panel.displayed_armada(None), ArmadaPowerProfile::Performance);
-        assert_eq!(panel.displayed_armada(Some(PowerProfilePreset::Eco)), ArmadaPowerProfile::Eco);
-        assert_eq!(panel.store.global.armada_power_profile, None);
+        let configured = Some(PowerProfilePreset::Eco);
+        panel.store.global.armada_power_profile = configured;
+        let global = ProfileScope::Global;
+        let game = ProfileScope::PerGame(42);
+        assert_eq!(panel.displayed_armada(None, global, None), ArmadaPowerProfile::Performance);
+        assert_eq!(panel.displayed_armada(configured, global, None), ArmadaPowerProfile::Performance);
+        assert_eq!(panel.displayed_armada(configured, game, Some(42)), ArmadaPowerProfile::Performance);
+        assert_eq!(panel.displayed_armada(configured, game, None), ArmadaPowerProfile::Eco);
+        assert_eq!(panel.displayed_armada(configured, game, Some(99)), ArmadaPowerProfile::Eco);
+        assert_eq!(panel.store.global.armada_power_profile, configured);
+        assert_eq!(panel.displayed_armada(None, game, None), ArmadaPowerProfile::Balanced);
 
         for (observed, confirmed) in [(ArmadaPowerProfile::Balanced, false), (ArmadaPowerProfile::Eco, true)] {
             let (write, rx) = oneshot::channel();
             panel.armada_apply_pending = Some((ArmadaPowerProfile::Eco, rx));
+            assert_eq!(panel.displayed_armada(None, global, None), ArmadaPowerProfile::Eco);
+            // A live write must not replace the preset of an unrelated, stopped game.
+            assert_eq!(panel.displayed_armada(Some(PowerProfilePreset::Balanced), game, None), ArmadaPowerProfile::Balanced);
             write.send((true, sample(observed))).unwrap();
             panel.poll_background();
-            assert_eq!(panel.displayed_armada(None), observed);
+            assert_eq!(panel.displayed_armada(configured, global, None), observed);
             assert_eq!(panel.armada_unconfirmed.is_none(), confirmed);
             assert!(panel.armada_apply_pending.is_none());
         }
+        panel.accept_armada_sample(None);
+        assert_eq!(panel.displayed_armada(configured, global, None), ArmadaPowerProfile::Eco);
+        assert_eq!(panel.displayed_armada(None, global, None), ArmadaPowerProfile::Balanced);
     }
 
     #[test]

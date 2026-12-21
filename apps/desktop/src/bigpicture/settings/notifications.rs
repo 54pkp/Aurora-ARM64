@@ -4,19 +4,65 @@ use super::*;
 
 pub(super) const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
 
-pub(super) fn load_notif_policy_from_disk() -> notif_rules::NotificationPolicy {
-    let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<notif_rules::NotificationPolicy>(&raw).ok())
-        .unwrap_or_default()
+// One notification settings view is active on the UI thread. Reset this
+// diagnostic when a new SettingsState loads; it carries no policy or profile data.
+thread_local! {
+    static NOTIF_READ_WARNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(super) fn save_notif_policy_to_disk(policy: &notif_rules::NotificationPolicy) {
-    let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
-    if let Ok(json) = serde_json::to_string_pretty(policy) {
-        let _ = save_json_atomic(&path, &json);
+fn load_notif_policy_from_path(path: &std::path::Path) -> std::io::Result<notif_rules::NotificationPolicy> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(err) => return Err(err),
+    };
+    serde_json::from_slice(&bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+pub(super) fn load_notif_policy_from_disk() -> std::io::Result<notif_rules::NotificationPolicy> {
+    load_notif_policy_from_path(&client::store::config_dir().join(NOTIF_RULES_FILENAME))
+}
+
+fn save_notif_policy_to_path(
+    path: &std::path::Path,
+    policy: &notif_rules::NotificationPolicy,
+) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(policy)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    save_json_atomic(path, &json)
+}
+
+pub(super) fn save_notif_policy_to_disk(policy: &notif_rules::NotificationPolicy) -> std::io::Result<()> {
+    save_notif_policy_to_path(&client::store::config_dir().join(NOTIF_RULES_FILENAME), policy)
+}
+
+fn notif_load_view(
+    saved: std::io::Result<notif_rules::NotificationPolicy>,
+    active: impl FnOnce() -> notif_rules::NotificationPolicy,
+) -> (notif_rules::NotificationPolicy, bool) {
+    match saved {
+        Ok(policy) => (policy, false),
+        // Do not silently unmute a user or expose previews on a damaged file.
+        Err(_) => (active(), true),
     }
+}
+
+fn apply_notif_change(
+    current: &mut notif_rules::NotificationPolicy,
+    change: impl FnOnce(&mut notif_rules::NotificationPolicy),
+    save: impl FnOnce(&notif_rules::NotificationPolicy) -> std::io::Result<()>,
+) -> Option<Action> {
+    let mut next = current.clone();
+    change(&mut next);
+    // Toast rendering and filtering read the disk-backed live policy. Do not
+    // display an uncommitted choice or promise a session override they cannot see.
+    if save(&next).is_err() {
+        return Some(Action::Toast(t!("Could not save notification settings. The change was not applied.").into()));
+    }
+    *current = next;
+    NOTIF_READ_WARNING.set(false);
+    None
 }
 
 pub(super) const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
@@ -235,7 +281,9 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
     );
     if !bp.settings.notif_policy_loaded {
         bp.settings.notif_policy_loaded = true;
-        bp.settings.notif_policy = load_notif_policy_from_disk();
+        let (policy, warning) = notif_load_view(load_notif_policy_from_disk(), notif_rules::live_policy);
+        bp.settings.notif_policy = policy;
+        NOTIF_READ_WARNING.set(warning);
     }
     const TOAST_CORNERS: [notif_rules::ToastCorner; 3] = [
         notif_rules::ToastCorner::BottomRight,
@@ -257,7 +305,14 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
         .settings
         .notif_policy
         .rule_for(notif_rules::NotificationCategory::DownloadComplete);
-    vec![
+    let mut rows = Vec::new();
+    if NOTIF_READ_WARNING.get() {
+        rows.push(Row::Info {
+            label: t!("Notifications").into(),
+            value: t!("Could not read saved notification settings. Showing the active policy.").into(),
+        });
+    }
+    rows.extend([
         toggle(
             "notif-quiet",
             t!("Do Not Disturb"),
@@ -270,10 +325,10 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             t!("Auto Do Not Disturb in games"),
             t!("Suppress non-critical pop-ups during gameplay (critical low-battery alerts still show)."),
             bp.settings.notif_policy.auto_dnd_in_game,
-            act(|bp, _, _| {
-                bp.settings.notif_policy.auto_dnd_in_game =
-                    !bp.settings.notif_policy.auto_dnd_in_game;
-                save_notif_policy_to_disk(&bp.settings.notif_policy);
+            act(|bp, f, _| {
+                f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
+                    next.auto_dnd_in_game = !next.auto_dnd_in_game;
+                }, save_notif_policy_to_disk));
             }),
         ),
         choice(
@@ -283,12 +338,11 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             corner_label.to_string(),
             corner_idx == 0,
             corner_idx + 1 >= TOAST_CORNERS.len(),
-            menu_step([t!("Bottom right"), t!("Top right"), t!("Bottom left")], Some(corner_idx), |bp, _, _, change| {
-                let cur = bp.settings.notif_policy.corner;
-                let idx = TOAST_CORNERS.iter().position(|c| *c == cur).unwrap_or(0);
-                let next = TOAST_CORNERS[change.index(TOAST_CORNERS.len(), idx)];
-                bp.settings.notif_policy.corner = next;
-                save_notif_policy_to_disk(&bp.settings.notif_policy);
+            menu_step([t!("Bottom right"), t!("Top right"), t!("Bottom left")], Some(corner_idx), |bp, f, _, change| {
+                f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
+                    let idx = TOAST_CORNERS.iter().position(|c| *c == next.corner).unwrap_or(0);
+                    next.corner = TOAST_CORNERS[change.index(TOAST_CORNERS.len(), idx)];
+                }, save_notif_policy_to_disk));
             }),
         ),
         chat_popup,
@@ -305,17 +359,13 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             t!("Achievement unlocked pop-ups"),
             t!("Display a toast notification when an achievement unlocks."),
             ach_rule.show_toast,
-            act(|bp, _, _| {
-                let mut rule = bp
-                    .settings
-                    .notif_policy
-                    .rule_for(notif_rules::NotificationCategory::AchievementUnlocked);
-                rule.show_toast = !rule.show_toast;
-                bp.settings
-                    .notif_policy
-                    .rules
-                    .insert(notif_rules::NotificationCategory::AchievementUnlocked, rule);
-                save_notif_policy_to_disk(&bp.settings.notif_policy);
+            act(|bp, f, _| {
+                f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
+                    let category = notif_rules::NotificationCategory::AchievementUnlocked;
+                    let mut rule = next.rule_for(category);
+                    rule.show_toast = !rule.show_toast;
+                    next.rules.insert(category, rule);
+                }, save_notif_policy_to_disk));
             }),
         ),
         toggle(
@@ -323,17 +373,13 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             t!("Download complete pop-ups"),
             t!("Display a toast notification when a game download finishes."),
             dl_rule.show_toast,
-            act(|bp, _, _| {
-                let mut rule = bp
-                    .settings
-                    .notif_policy
-                    .rule_for(notif_rules::NotificationCategory::DownloadComplete);
-                rule.show_toast = !rule.show_toast;
-                bp.settings
-                    .notif_policy
-                    .rules
-                    .insert(notif_rules::NotificationCategory::DownloadComplete, rule);
-                save_notif_policy_to_disk(&bp.settings.notif_policy);
+            act(|bp, f, _| {
+                f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
+                    let category = notif_rules::NotificationCategory::DownloadComplete;
+                    let mut rule = next.rule_for(category);
+                    rule.show_toast = !rule.show_toast;
+                    next.rules.insert(category, rule);
+                }, save_notif_policy_to_disk));
             }),
         ),
         Row::Button {
@@ -344,7 +390,8 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             checked: false,
             act: act(|bp, f, _| bp.open(Page::Notifications, f.now)),
         },
-    ]
+    ]);
+    rows
 }
 
 pub(super) fn overlay_rows(flags: AppFlags) -> Vec<Row> {
@@ -713,4 +760,48 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod notif_persist_tests {
+    use super::*;
+
+    #[test]
+    fn missing_policy_is_quiet_but_corrupt_and_unreadable_policy_warn_and_keep_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.json");
+        let (fresh, warn) = notif_load_view(load_notif_policy_from_path(&path), || panic!("not a load error"));
+        assert_eq!(fresh, notif_rules::NotificationPolicy::default());
+        assert!(!warn);
+
+        let active = notif_rules::NotificationPolicy { do_not_disturb: true, ..Default::default() };
+        std::fs::write(&path, b"{bad").unwrap();
+        assert_eq!(load_notif_policy_from_path(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        // A directory is a deterministic unreadable-as-file fixture even as root.
+        for bad in [path.as_path(), dir.path()] {
+            let (shown, warn) = notif_load_view(load_notif_policy_from_path(bad), || active.clone());
+            assert!(warn);
+            assert_eq!(shown, active);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"{bad");
+    }
+
+    #[test]
+    fn failed_notification_write_emits_toast_and_keeps_previous_corner() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"fixture").unwrap();
+        let blocked = blocker.join("policy.json");
+        let mut policy = notif_rules::NotificationPolicy::default();
+        let old = policy.clone();
+        let change = |p: &mut notif_rules::NotificationPolicy| p.corner = notif_rules::ToastCorner::TopRight;
+        let feedback = apply_notif_change(&mut policy, change, |p| save_notif_policy_to_path(&blocked, p));
+        assert!(matches!(feedback, Some(Action::Toast(text)) if !text.is_empty()));
+        assert_eq!(policy, old);
+
+        let good = dir.path().join("policy.json");
+        assert!(apply_notif_change(&mut policy, change, |p| save_notif_policy_to_path(&good, p)).is_none());
+        assert_eq!(policy.corner, notif_rules::ToastCorner::TopRight);
+        assert_eq!(load_notif_policy_from_path(&good).unwrap(), policy);
+    }
 }

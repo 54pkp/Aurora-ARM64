@@ -1204,8 +1204,8 @@ pub(super) fn start_hardware_probe(
             {
                 snap.system.fex_version = line.to_owned();
             }
-            snap.system.proton_default = client::proton_override()
-                .unwrap_or_else(|| "Automatic".to_owned());
+            // Keep the snapshot language-neutral; format the default when the row is rendered.
+            snap.system.proton_default = client::proton_override().unwrap_or_default();
             if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
                 for entry in entries.flatten() {
                     let uevent_path = entry.path().join("uevent");

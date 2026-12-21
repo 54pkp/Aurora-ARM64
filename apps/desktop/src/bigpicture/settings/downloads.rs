@@ -2,8 +2,28 @@
 use super::*;
 
 pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags) -> Vec<Row> {
+    let snapshot = with_downloads(f, |d, cx| (d.tv_settings(), d.tv_regions(cx)));
+    download_settings_rows(flags.auto_updates, snapshot)
+}
+
+type DownloadSnapshot = (DownloadSettings, Vec<(String, String)>);
+
+fn download_settings_rows(auto_updates: bool, snapshot: Option<DownloadSnapshot>) -> Vec<Row> {
     use crate::builtin::downloads::download_step;
-    let (s, regions) = with_downloads(f, |d, cx| (d.tv_settings(), d.tv_regions(cx))).unwrap_or_default();
+    let mut out = vec![toggle(
+        "dl-auto-updates",
+        t!("Automatic updates"),
+        t!("Keep installed games up to date. Turn off to update only when you choose (or when you launch a game)."),
+        auto_updates,
+        flag(|x| &mut x.auto_updates),
+    )];
+    let Some((s, regions)) = snapshot else {
+        out.push(Row::Info {
+            label: t!("Download settings").into(),
+            value: t!("The downloads extension is unavailable. Only automatic updates can be changed.").into(),
+        });
+        return out;
+    };
     let region = if s.region == "auto" {
         t!("Automatic (recommended)").to_string()
     } else {
@@ -16,14 +36,7 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags) -> Vec<Row> {
     }
     let at = ids.iter().position(|i| *i == s.region).unwrap_or(0);
     let count = ids.len();
-    let mut out = vec![
-        toggle(
-            "dl-auto-updates",
-            t!("Automatic updates"),
-            t!("Keep installed games up to date. Turn off to update only when you choose (or when you launch a game)."),
-            flags.auto_updates,
-            flag(|x| &mut x.auto_updates),
-        ),
+    out.extend([
         toggle(
             "dl-while-playing",
             t!("Allow downloads while playing"),
@@ -64,7 +77,7 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags) -> Vec<Row> {
             }),
         ),
         toggle("dl-limit-bw", t!("Limit bandwidth"), "", s.limit_bandwidth, dl(|d| d.limit_bandwidth = !d.limit_bandwidth)),
-    ];
+    ]);
     if s.limit_bandwidth {
         let speeds: &'static [u32] = if client::STANDALONE_ARM {
             &[256, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000]
@@ -230,6 +243,23 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags) -> Vec<Row> {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod extension_availability_tests {
+    use super::*;
+
+    #[test]
+    fn missing_downloads_keeps_only_the_real_auto_updates_toggle_and_read_only_note() {
+        for auto in [false, true] {
+            let rows = download_settings_rows(auto, None);
+            assert!(matches!(rows.as_slice(), [
+                Row::Toggle { key, enabled: true, on, act: Act::Effect(_), .. },
+                Row::Info { label, value },
+            ] if key == "dl-auto-updates" && *on == auto && label == t!("Download settings")
+                && value == t!("The downloads extension is unavailable. Only automatic updates can be changed.")));
+        }
+    }
 }
 
 pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {

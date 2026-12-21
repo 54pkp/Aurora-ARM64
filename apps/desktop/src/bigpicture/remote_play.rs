@@ -3,8 +3,9 @@
 //! Standalone Aurora does not implement full Remote Play / Remote Play Together
 //! streaming and must never show dead streaming buttons or silently launch
 //! official Steam. Every entry point that references Remote Play features or
-//! settings uses the Simplified Chinese notices defined here.
+//! settings uses the localized read-only notices defined here.
 
+use i18n::t;
 use std::collections::BTreeSet;
 
 /// Steam store category IDs associated with Remote Play / Remote Play Together.
@@ -14,25 +15,24 @@ pub const CAT_REMOTE_PLAY_TV: u32 = 43;
 pub const CAT_REMOTE_PLAY_TOGETHER: u32 = 44;
 
 /// Settings row / card title.
-pub const SETTINGS_TITLE: &str = "Remote Play 远程畅玩";
+pub fn settings_title() -> &'static str {
+    t!("Remote Play")
+}
 
-/// Compact status value for Big Picture Settings info rows.
-pub const SETTINGS_SHORT_STATUS: &str = "独立版 Aurora 暂不支持完整远程串流 / 远程同乐";
+/// Compact read-only status for Big Picture Settings.
+pub fn settings_short_status() -> &'static str {
+    t!("Standalone Aurora does not support full Remote Play or Remote Play Together streaming.")
+}
 
 /// Detailed notice for Desktop Settings and Game Properties.
-pub const SETTINGS_DETAIL: &str = "独立版 Aurora 暂不支持完整的 Steam Remote Play 远程畅玩及 Remote Play Together 远程同乐串流功能，且不会静默启动官方 Steam 客户端。离线时仅可查看缓存的功能标签，不能发送邀请；在线常规大厅邀请与本地运行不受影响。";
+pub fn settings_detail() -> &'static str {
+    t!("Standalone Aurora does not support full Steam Remote Play or Remote Play Together streaming and will not silently start the official Steam client. Offline, you can view cached feature tags but cannot send invitations. Local play and regular online lobby invitations are unaffected.")
+}
 
-/// Notice shown when filtering the library by Remote Play store feature tags.
-pub const FILTER_NOTICE: &str = "提示：独立版 Aurora 暂不支持完整的 Remote Play 远程畅玩 / 远程同乐串流，此处仅按商店特性标签筛选，不会静默启动官方 Steam。";
-
-/// Notice shown on a friend's page while playing a Remote Play Together game.
-pub const TOGETHER_INVITE_NOTICE: &str = "当前游戏标注支持 Remote Play Together，但独立版 Aurora 暂不支持远程同乐串流（不会静默启动官方 Steam），仅在线时支持常规好友联机/大厅邀请。";
-
-/// Notice shown for a game that advertises Remote Play Together.
-const GAME_TOGETHER_NOTICE: &str = "此游戏在商店中标注支持 Remote Play Together 远程同乐，但独立版 Aurora 暂不支持完整的 Remote Play 串流功能，且不会静默启动官方 Steam。";
-
-/// Notice shown for a game that advertises Remote Play (Phone/Tablet/TV).
-const GAME_STREAMING_NOTICE: &str = "此游戏在商店中标注支持 Remote Play 远程畅玩，但独立版 Aurora 暂不支持完整的远程串流功能，且不会静默启动官方 Steam。";
+/// Localized notice for callers that render the feature filter at runtime.
+pub fn filter_notice_text() -> &'static str {
+    t!("This filter uses Steam Store feature tags only. Standalone Aurora does not support full Remote Play or Remote Play Together streaming and will not silently start the official Steam client.")
+}
 
 /// Returns `true` if `cat` is any Steam Remote Play / Remote Play Together category ID.
 pub const fn is_remote_play_category(cat: u32) -> bool {
@@ -55,34 +55,34 @@ pub fn has_remote_play_together(categories: &[u32]) -> bool {
     categories.contains(&CAT_REMOTE_PLAY_TOGETHER)
 }
 
-/// Explicit Simplified Chinese notice for a game's properties / manage screen,
+/// Localized notice for a game's properties / manage screen,
 /// or `None` if the game has no Remote Play tags.
 pub fn game_notice(categories: &[u32]) -> Option<&'static str> {
     if has_remote_play_together(categories) {
-        Some(GAME_TOGETHER_NOTICE)
+        Some(t!("The Steam Store lists this game as supporting Remote Play Together. Standalone Aurora does not support full Remote Play streaming and will not silently start the official Steam client."))
     } else if has_remote_play(categories) {
-        Some(GAME_STREAMING_NOTICE)
+        Some(t!("The Steam Store lists this game as supporting Remote Play. Standalone Aurora does not support full remote streaming and will not silently start the official Steam client."))
     } else {
         None
     }
 }
 
-/// Explicit Simplified Chinese notice when any Remote Play filter tag is active
+/// Localized notice when any Remote Play filter tag is active
 /// in the library feature filter panel.
 pub fn filter_notice(selected_features: &BTreeSet<u32>) -> Option<&'static str> {
     selected_features
         .iter()
         .copied()
         .any(is_remote_play_category)
-        .then_some(FILTER_NOTICE)
+        .then(filter_notice_text)
 }
 
-/// Explicit Simplified Chinese notice on the friend invite screen when the user
+/// Localized notice on the friend invite screen when the user
 /// is currently playing a game tagged with Remote Play Together.
 pub fn friend_invite_notice(playing_categories: Option<&[u32]>) -> Option<&'static str> {
     playing_categories
         .filter(|cats| has_remote_play_together(cats))
-        .map(|_| TOGETHER_INVITE_NOTICE)
+        .map(|_| t!("This game is tagged Remote Play Together. Standalone Aurora does not support streaming it and will not silently start the official Steam client. Regular friend and lobby invitations are available only while online."))
 }
 
 #[cfg(test)]
@@ -109,35 +109,22 @@ mod tests {
     fn game_notice_distinguishes_together_streaming_and_normal_games() {
         assert_eq!(game_notice(&[]), None);
         assert_eq!(game_notice(&[1, 2, 28, 30]), None);
-
         let streaming = game_notice(&[2, CAT_REMOTE_PLAY_PHONE]).unwrap();
-        assert!(streaming.contains("Remote Play"));
-        assert!(streaming.contains("暂不支持"));
-        assert!(streaming.contains("独立版 Aurora"));
-
-        let together = game_notice(&[CAT_REMOTE_PLAY_PHONE, CAT_REMOTE_PLAY_TOGETHER]).unwrap();
-        assert!(together.contains("Remote Play Together"));
-        assert!(together.contains("暂不支持"));
-        assert!(together.contains("独立版 Aurora"));
+        let together = game_notice(&[CAT_REMOTE_PLAY_TOGETHER]).unwrap();
+        assert_ne!(streaming, together);
+        assert_eq!(game_notice(&[CAT_REMOTE_PLAY_PHONE, CAT_REMOTE_PLAY_TOGETHER]), Some(together));
     }
 
     #[test]
     fn filter_notice_triggers_only_when_remote_play_filter_is_selected() {
-        let mut features = BTreeSet::new();
+        let mut features = BTreeSet::from([28, 30]);
+        assert_eq!(filter_notice(&BTreeSet::new()), None);
         assert_eq!(filter_notice(&features), None);
-
-        features.insert(28); // Full controller support
-        features.insert(30); // Steam Workshop
-        assert_eq!(filter_notice(&features), None);
-
-        features.insert(CAT_REMOTE_PLAY_TOGETHER);
-        let notice = filter_notice(&features).unwrap();
-        assert!(notice.contains("暂不支持"));
-        assert!(notice.contains("Remote Play"));
-
-        features.remove(&CAT_REMOTE_PLAY_TOGETHER);
-        features.insert(CAT_REMOTE_PLAY_PHONE);
-        assert!(filter_notice(&features).is_some());
+        for tag in [CAT_REMOTE_PLAY_TOGETHER, CAT_REMOTE_PLAY_PHONE] {
+            features.insert(tag);
+            assert_eq!(filter_notice(&features), Some(filter_notice_text()));
+            features.remove(&tag);
+        }
     }
 
     #[test]
@@ -145,26 +132,62 @@ mod tests {
         assert_eq!(friend_invite_notice(None), None);
         assert_eq!(friend_invite_notice(Some(&[1, 2, 28])), None);
         assert_eq!(friend_invite_notice(Some(&[CAT_REMOTE_PLAY_PHONE])), None);
-
-        let notice = friend_invite_notice(Some(&[1, CAT_REMOTE_PLAY_TOGETHER])).unwrap();
-        assert!(notice.contains("Remote Play Together"));
-        assert!(notice.contains("暂不支持"));
-        assert!(notice.contains("独立版 Aurora"));
+        assert!(friend_invite_notice(Some(&[1, CAT_REMOTE_PLAY_TOGETHER])).is_some());
     }
 
     #[test]
-    fn settings_notices_explicitly_state_standalone_aurora_scope_in_chinese() {
-        for text in [
-            SETTINGS_SHORT_STATUS,
-            SETTINGS_DETAIL,
-            FILTER_NOTICE,
-            TOGETHER_INVITE_NOTICE,
-        ] {
-            assert!(text.contains("独立版 Aurora"), "missing standalone Aurora scope: {text}");
-            assert!(text.contains("暂不支持"), "missing explicit unsupported notice: {text}");
+    fn notices_follow_runtime_language_changes() {
+        // The locale is process-wide. Switch it in a child running only this test
+        // so concurrent UI tests keep their own language.
+        const CHILD: &str = "AURORA_REMOTE_PLAY_LOCALE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let name = thread.name().expect("named test thread");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
         }
-        assert!(SETTINGS_DETAIL.contains("不会静默启动官方 Steam"));
-        assert!(SETTINGS_DETAIL.contains("离线"));
-        assert!(TOGETHER_INVITE_NOTICE.contains("仅在线时"));
+
+        let all = || [
+            settings_title(),
+            settings_short_status(),
+            settings_detail(),
+            filter_notice_text(),
+            filter_notice(&BTreeSet::from([CAT_REMOTE_PLAY_TV])).unwrap(),
+            game_notice(&[CAT_REMOTE_PLAY_PHONE]).unwrap(),
+            game_notice(&[CAT_REMOTE_PLAY_TOGETHER]).unwrap(),
+            friend_invite_notice(Some(&[CAT_REMOTE_PLAY_TOGETHER])).unwrap(),
+        ];
+
+        i18n::set_language(i18n::Lang::English);
+        let english = all();
+        assert!(english.iter().all(|s| s.is_ascii()));
+        assert_eq!(english[0], "Remote Play");
+        assert!(english[1].contains("does not support"));
+        assert!(english[2].contains("cannot send invitations"));
+        assert!(english[3].contains("feature tags only"));
+        assert!(english[5].contains("supporting Remote Play."));
+        assert!(english[6].contains("supporting Remote Play Together"));
+        assert!(english[7].contains("only while online"));
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::Spanish, i18n::Lang::French, i18n::Lang::Russian] {
+            i18n::set_language(lang);
+            let localized = all();
+            for (key, actual) in english.into_iter().zip(localized) {
+                // When a key is not yet in the shared catalog, the documented
+                // fallback is the English key, never a hardcoded Chinese notice.
+                assert_eq!(actual, i18n::tr(key), "{lang:?}: {key}");
+            }
+            if lang == i18n::Lang::SimplifiedChinese {
+                assert_ne!(localized[0], english[0]);
+            }
+        }
+        i18n::set_language(i18n::Lang::English);
+        assert_eq!(all(), english);
     }
 }

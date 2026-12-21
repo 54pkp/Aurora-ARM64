@@ -626,6 +626,14 @@ struct LibraryDrawInput<'a> {
     sort_backdrop_contrast: Option<bool>,
 }
 
+impl<'a> LibraryDrawInput<'a> {
+    // The disk artwork context remains available during search. Only the shelf
+    // layout (including its negative group-heading offsets) must be disabled.
+    fn layout_shelf(&self, model: &LibraryModel) -> Option<gap15::Reference<'a>> {
+        self.shelf.filter(|_| !model.search_open && model.search_query.is_empty())
+    }
+}
+
 /// F9 never targets the first game as a fallback. Tabs, shortcuts and collection
 /// cards have their own focus IDs and must not open a different game's menu.
 fn options_card(model: &LibraryModel, focused: Option<Id>) -> Option<AppId> {
@@ -834,7 +842,7 @@ fn draw_inner(
         }
     }
 
-    let shelf = input.shelf.map(|scene| scene.grid);
+    let shelf = input.layout_shelf(model).map(|scene| scene.grid);
     let pinned_unit = input.strip_unit.or(shelf.map(|g| g.u));
     let metrics = if let Some(g) = shelf {
         LibraryGridMetrics { gutter: g.edge, cols: compute_library_grid_metrics(view,s).cols, gap: g.gap, row_gap: g.row_gap,
@@ -1311,6 +1319,8 @@ fn draw_inline_search_bar(
     let show_close = model.search_open;
 
     let p = ui.painter();
+    let band = Rect::from_min_size(pos2(left, top), vec2(width, h));
+    p.with_clip_rect(clip).rect_filled(band, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_3);
     let btn_font = w::font_semibold(SpTypography::ACTIVITY_META * s);
     let clear_w = if show_clear {
         (paint::text_width(p, t!("Clear"), btn_font.clone()) + 36.0 * s).max(88.0 * s)
@@ -1600,7 +1610,7 @@ fn draw_capsule_grid(
     let gap = metrics.gap;
     let card_size = vec2(metrics.card_w, metrics.card_h);
     let row_h = card_size.y + metrics.row_gap;
-    let reference = input.shelf;
+    let reference = input.layout_shelf(model);
     let shelf_recent = reference.is_some() && effective_sort(model.sort_mode) == LibrarySortMode::Recent;
     let recent_now = input.wall_unix.filter(|_| show_recent_gallery(model) || shelf_recent);
     let today = recent_now.and_then(local_recent_day);
@@ -1761,7 +1771,7 @@ fn draw_capsule_grid(
         let item = &model.games[item_idx];
         let spread = backdrop.for_card(rect, clip);
         let shown = paint_shelf_or_capsule(
-            reference, input.game_art, ui, rect, item, hit,
+            input.shelf, input.game_art, ui, rect, item, hit,
             LibraryPosterPaint {
                 spread, whole_header: whole_header && !item.soundtrack, dimmed_sort_backdrop,
             },
@@ -1792,8 +1802,12 @@ fn draw_capsule_grid(
             ((input.now - bp.focus.changed_at) as f32 / 0.55).clamp(0.0, 1.0)
         };
         let spread = backdrop.for_card(rect, clip);
+        let rect = if spread == 0.0 {
+            inside_pixel_cover_input(rect, clip, hit.glow,
+                paint::is_reduced_motion_ctx(ui.ctx()), ui.pixels_per_point())
+        } else { rect };
         let shown = paint_shelf_or_capsule(
-            reference, input.game_art, ui, rect, item, hit,
+            input.shelf, input.game_art, ui, rect, item, hit,
             LibraryPosterPaint {
                 spread, whole_header: whole_header && !item.soundtrack, dimmed_sort_backdrop,
             },
@@ -1840,6 +1854,32 @@ fn draw_capsule_grid(
 // The W10 row pitch already bounds both; keep the surplus as inter-row air.
 fn recent_date_strip_height(cover_width: f32, row_gap: f32) -> f32 {
     (cover_width * (45.0 / 255.0)).min(row_gap * 0.7).max(0.0)
+}
+
+// Snap the actual zoomed cover inward before the shared capsule painter
+// paints it. Its texture and our rim will therefore round to the same pixels.
+// Do not shrink partially visible scrolling cards to fit the viewport.
+fn inside_pixel_cover_input(rect: Rect, clip: Rect, glow: f32, reduced: bool, ppp: f32) -> Rect {
+    if !rect.is_positive() || !ppp.is_finite() || ppp <= 0.0 { return rect; }
+    let shown = primitives::sp_capsule_card_rect(rect, glow, reduced);
+    // A nominally tangent edge can fall a few float ulps outside the body
+    // when zoom is computed around the center of a translated rect.
+    let tol = 4.0 * f32::EPSILON * [clip.left(), clip.right(), clip.top(), clip.bottom()]
+        .into_iter().map(f32::abs).fold(1.0_f32, f32::max);
+    if !clip.expand(tol).contains_rect(shown) { return rect; }
+    let visible = shown.intersect(clip);
+    let aligned = Rect::from_min_max(
+        pos2((visible.left() * ppp).ceil() / ppp, (visible.top() * ppp).ceil() / ppp),
+        pos2((visible.right() * ppp).floor() / ppp, (visible.bottom() * ppp).floor() / ppp),
+    );
+    if !aligned.is_positive() { return rect; }
+    if shown == rect { return aligned; }
+    // The primitive owns zoom, shadows and sheen. Undo its scale here so it
+    // receives its ordinary unzoomed input and paints the aligned result.
+    Rect::from_center_size(aligned.center(), vec2(
+        aligned.width() * rect.width() / shown.width(),
+        aligned.height() * rect.height() / shown.height(),
+    ))
 }
 
 fn paint_cover_focus(p: &Painter, shown: Rect, clip: Rect, scale: f32, high_contrast: bool) {
@@ -1992,7 +2032,7 @@ fn paint_shelf_or_capsule(
             for key in soundtrack_fallback_urls(item.app_id, px) {
                 if w::paint_cover_first(ui, r, &[key.as_str()], radius) { return; }
             }
-            paint_missing_game_title(p, r, &item.title, s);
+            paint_missing_game_title(p, r, &item.title, s, true);
         };
         return if !hit.focused && hit.glow == 0.0 {
             primitives::sp_capsule_card_odin_idle_portrait(ui, rect, urls, hit, style, s, placeholder)
@@ -2047,7 +2087,7 @@ fn paint_game_capsule_scoped(ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit
                 && draw(&local) { return; }
             if whole_header && w::image_state(ui, &cap_u) == w::ImageState::Missing && draw(&header_u) { return; }
         }
-        paint_missing_game_title(p, shown, &item.title, s);
+        paint_missing_game_title(p, shown, &item.title, s, item.soundtrack);
     };
     if poster.dimmed_sort_backdrop && poster.spread > 0.0 {
         primitives::sp_capsule_card_for_dimmed_library_sort(
@@ -2075,16 +2115,19 @@ fn soundtrack_fallback_urls(app_id: AppId, px: egui::Vec2) -> [String; 2] {
     })
 }
 
-fn missing_title_job(title: &str, s: f32, width: f32, ink: Color32) -> LayoutJob {
-    let mut job = LayoutJob::simple(title.to_owned(), w::font_bold(18.0 * s), ink, width);
-    job.wrap.max_rows = 3;
-    job.wrap.break_anywhere = false;
+fn missing_title_job(p: &Painter, title: &str, s: f32, width: f32, ink: Color32, soundtrack: bool) -> LayoutJob {
+    let font = w::font_bold(18.0 * s);
+    let oversize_word = title.split_whitespace()
+        .any(|word| paint::text_width(p, word, font.clone()) > width);
+    let mut job = LayoutJob::simple(title.to_owned(), font, ink, width);
+    job.wrap.max_rows = if soundtrack { 3 } else { 2 };
+    job.wrap.break_anywhere = oversize_word;
     job.wrap.overflow_character = Some('\u{2026}');
     job.halign = egui::Align::Center;
     job
 }
 
-fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32) {
+fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32, soundtrack: bool) {
     if title.trim().is_empty() || !shown.is_positive() {
         return;
     }
@@ -2096,7 +2139,7 @@ fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32) {
         return;
     }
     let ink = SpPalette::HIGH_EMPHASIS;
-    let galley = p.layout_job(missing_title_job(title, s, area.width(), ink));
+    let galley = p.layout_job(missing_title_job(p, title, s, area.width(), ink, soundtrack));
     let pos = pos2(area.center().x, area.center().y - 0.5 * galley.size().y);
     p.with_clip_rect(clip).galley(pos, galley, ink);
 }
@@ -5152,6 +5195,74 @@ mod tests {
     }
 
     #[test]
+    fn recent_soundtrack_search_paints_controls_clear_of_headings_and_card_text() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let theme = Theme::default();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let title = "Wave Seven Album";
+        for open in [true, false] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut model = sample_model(LibraryTab::Soundtracks);
+            model.sort_mode = LibrarySortMode::Recent;
+            model.games.truncate(1);
+            model.games[0].soundtrack = true;
+            model.games[0].title = title.to_owned();
+            model.games[0].last_played_unix = None;
+            model.games[0].never_played = true;
+            model.search_open = open;
+            if !open { model.search_query = "Wave".to_owned(); }
+            let _art = install_fixture_covers(&ctx, &[
+                (model.games[0].app_id, FixtureArt::Missing, FixtureArt::Missing),
+            ]);
+            let grid = gap15::Gallery::fit(view.width(), 1.0, true).unwrap();
+            let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let mut page = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                page.set_clip_rect(view);
+                bp.focus.begin(&page, None, false);
+                let mut input = base_draw_input(view, &theme);
+                input.shelf = Some(gap15::Reference {
+                    grid, steam_root: std::path::Path::new(""), runtime: rt.handle(), installed: &[],
+                });
+                let _ = draw_inner(&mut bp, &mut page, input, &model);
+            });
+            let field = ctx.read_response(Id::unique("bp-steam-lib-search-field")).unwrap().interact_rect;
+            let button = if open { "bp-steam-lib-search-close" } else { "bp-steam-lib-search-clear" };
+            let tail = ctx.read_response(Id::unique(button)).unwrap().interact_rect;
+            let band = field.union(tail);
+            let mut badge = false;
+            let mut card = false;
+            let mut backdrop = false;
+            let never = gap15::heading(gap15::Section::Never).unwrap();
+            for shape in flatten_clipped_shapes(&frame.shapes) {
+                match shape {
+                    Shape::Text(text) => {
+                        let string = text.galley.text();
+                        assert_ne!(string, &*never, "dated shelf heading leaked into inline search");
+                        if string == t!("Read-only") || string == title {
+                            let bounds = text.visual_bounding_rect();
+                            assert!(!bounds.intersect(band).is_positive(), "{string} painted into search controls");
+                            if string == title {
+                                card = true;
+                                assert!(bounds.top() >= band.bottom());
+                            } else {
+                                badge = true;
+                                assert!(bounds.bottom() <= band.top());
+                            }
+                        }
+                    }
+                    Shape::Rect(rect) if rect.fill == SpPalette::GREYNEUTRAL_3
+                        && rect.rect.contains_rect(band) && (rect.rect.height() - band.height()).abs() < 0.01 => {
+                        backdrop = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(badge && card && backdrop, "expected badge, album title and continuous opaque search row");
+        }
+    }
+
+    #[test]
     fn soundtrack_fallbacks_are_cache_only_and_match_card_app_id() {
         let px = vec2(144.0,144.0);
         let urls = soundtrack_fallback_urls(44, px);
@@ -5172,7 +5283,7 @@ mod tests {
                     p.layout_no_wrap(word.to_owned(), w::font_bold(18.0), Color32::WHITE).size().x
                 }).fold(0.0_f32, f32::max).ceil()+1.0;
                 let title = format!("{a} {b}");
-                let job = missing_title_job(&title, 1.0, width, Color32::WHITE);
+                let job = missing_title_job(p, &title, 1.0, width, Color32::WHITE, true);
                 assert!(!job.wrap.break_anywhere);
                 assert_eq!((job.wrap.max_rows, job.wrap.overflow_character), (3, Some('\u{2026}')));
                 let layout = p.layout_job(job);
@@ -6634,7 +6745,7 @@ mod tests {
 
         // 2. RemotePlay displays read-only notice with ZERO dead streaming CTA buttons.
         let mut rp_model = sample_model(LibraryTab::RemotePlay);
-        rp_model.remote_play_notice = Some(remote_play::FILTER_NOTICE);
+        rp_model.remote_play_notice = Some(remote_play::filter_notice_text());
         let mut bp_rp = BigPicture::default();
         let mut out_rp = ctx.run_ui(
             egui::RawInput {

@@ -47,7 +47,7 @@ impl EmulatedDevice {
 
     pub const ALL: [Self; 4] = Self::ARMADA_IP_TARGETS;
 
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::DeckUhid => "Steam Deck",
             Self::XboxSeries => "Xbox Series",
@@ -56,17 +56,9 @@ impl EmulatedDevice {
         }
     }
 
-    pub const fn label_localized(self, zh_cn: bool) -> &'static str {
-        match (self, zh_cn) {
-            (Self::DeckUhid, true) => "Steam Deck (deck-uhid)",
-            (Self::DeckUhid, false) => "Steam Deck (deck-uhid)",
-            (Self::XboxSeries, true) => "Xbox Series (xbox-series)",
-            (Self::XboxSeries, false) => "Xbox Series (xbox-series)",
-            (Self::Xbox360, true) => "Xbox 360 (xb360)",
-            (Self::Xbox360, false) => "Xbox 360 (xb360)",
-            (Self::DualSense, true) => "DualSense (ds5)",
-            (Self::DualSense, false) => "DualSense (ds5)",
-        }
+    /// Device brands have the same canonical display name in every language.
+    pub const fn label_localized(self, _zh_cn: bool) -> &'static str {
+        self.label()
     }
 
     /// Canonical InputPlumber v0.83.0 virtual target device identifier.
@@ -723,6 +715,14 @@ impl InputPlumberTargetDescriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emulated_device_brand_labels_are_locale_independent() {
+        for device in EmulatedDevice::ALL {
+            assert_eq!(device.label_localized(true), device.label());
+            assert_eq!(device.label_localized(false), device.label());
+        }
+    }
 
     #[test]
     fn emulated_devices_have_distinct_ids_vid_pids_and_defaults() {

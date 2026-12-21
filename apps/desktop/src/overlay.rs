@@ -13,6 +13,7 @@
 use ui::widgets::EditMenu;
 use i18n::t;
 use crate::app::SteamApp;
+use crate::bigpicture::steam_skin_overlay::ConfirmStopChoice;
 use client::Command;
 use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use extensions::Action;
@@ -478,6 +479,21 @@ mod menu_tests {
     }
 }
 
+/// Destructive input is bound to the game which opened this prompt.
+struct ConfirmStopPrompt {
+    app_id: AppId,
+    focus: ConfirmStopChoice,
+    first_frame: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmStopInput {
+    Back,
+    Select(ConfirmStopChoice),
+    Accept,
+    Click(ConfirmStopChoice),
+}
+
 pub struct Overlay {
     pub open: bool,
     /// Keep the panels open while the standalone window is hidden on Alt+Tab.
@@ -559,6 +575,7 @@ pub struct Overlay {
     show_chord_sheet: bool,
     /// Focused item in the Steam in-game left overlay drawer.
     steam_drawer_focus: crate::bigpicture::steam_skin_overlay::OverlayFocusTarget,
+    confirm_stop: Option<ConfirmStopPrompt>,
     /// Cached list of local screenshots for the running game.
     screenshots: Vec<client::ingame::LocalScreenshot>,
     screenshots_dirty: bool,
@@ -699,6 +716,7 @@ impl Overlay {
             perf_overlay_level: crate::bigpicture::perf_hud_layout::PerfOverlayLevel::FpsOnly,
             show_chord_sheet: false,
             steam_drawer_focus: crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame,
+            confirm_stop: None,
             screenshots: Vec::new(),
             screenshots_dirty: true,
             screenshot_saves: Vec::new(),
@@ -801,6 +819,7 @@ impl Overlay {
     /// (see `sync_hotkey`), so it keeps working normally everywhere else
     /// and the overlay never pops up over other apps.
     pub fn game_started(&mut self, app_id: AppId, enabled: bool) {
+        self.confirm_stop = None;
         self.flush_notes();
         let switched = self.panels.begin_game(app_id);
         let same_app = self.game.is_some_and(|(id, _)| id == app_id);
@@ -936,6 +955,7 @@ impl Overlay {
     }
 
     pub fn game_stopped(&mut self, ctx: &egui::Context) {
+        self.confirm_stop = None;
         if self.ingame.is_none() && (self.open || self.passthrough.is_some()) {
             repaint_fallback(ctx);
         }
@@ -1095,6 +1115,7 @@ impl Overlay {
                 tracing::debug!("overlay toggle ignored: {}", reason.message());
             }
             session_isolation::ToggleDecision::Allow => {
+                self.confirm_stop = None;
                 self.open = true;
                 self.suspended = false;
                 self.focused = false;
@@ -1115,6 +1136,7 @@ impl Overlay {
     }
 
     fn close(&mut self) {
+        self.confirm_stop = None;
         self.show_chord_sheet = false;
         if !self.open {
             return;
@@ -1169,6 +1191,7 @@ impl Overlay {
                     return false;
                 }
                 // Alt+Tab already selected another window. Hide until the game returns.
+                self.confirm_stop = None;
                 self.suspended = true;
                 self.game_front = false;
                 self.checked = None;
@@ -1205,6 +1228,7 @@ impl Overlay {
         app_id: model::AppId,
     ) {
         use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
+        if self.confirm_stop.is_some() { return; }
         self.steam_drawer_focus = OverlayFocusTarget::MenuItem(item);
         match item {
             OverlayMenuItem::Overview => self.show_panel(Win::Overview),
@@ -1248,9 +1272,35 @@ impl Overlay {
                 self.recording_status = None;
             }
             OverlayMenuItem::ExitGame => {
-                self.close();
+                if self.open && app_id != 0 && self.game.map(|(id, _)| id) == Some(app_id) {
+                    self.confirm_stop = Some(ConfirmStopPrompt { app_id, focus: ConfirmStopChoice::Cancel, first_frame: None });
+                }
             }
         }
+    }
+
+    /// `None` means no client command, including both ways to dismiss.
+    fn handle_confirm_stop(&mut self, input: ConfirmStopInput) -> Option<Command> {
+        let prompt = self.confirm_stop.as_mut()?;
+        if !self.open || self.game.map(|(id, _)| id) != Some(prompt.app_id) {
+            self.confirm_stop = None;
+            return None;
+        }
+        let button = match input {
+            ConfirmStopInput::Select(choice) => {
+                prompt.focus = choice;
+                return None;
+            }
+            ConfirmStopInput::Back => ConfirmStopChoice::Cancel,
+            ConfirmStopInput::Accept => prompt.focus,
+            ConfirmStopInput::Click(choice) => choice,
+        };
+        // Consume the prompt before returning a command: a repeat, second
+        // device, or second egui pass cannot stop the same game twice.
+        let app_id = self.confirm_stop.take()?.app_id;
+        use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
+        self.steam_drawer_focus = OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame);
+        (button == ConfirmStopChoice::Stop).then_some(Command::StopGame { app_id })
     }
 
     pub(crate) fn is_recording(&self) -> bool {
@@ -1349,6 +1399,7 @@ impl Overlay {
     }
 
     pub(crate) fn clear_account_ui(&mut self) {
+        self.confirm_stop = None;
         self.flush_notes();
         self.next_renderer = None;
         self.open = false;
@@ -1903,6 +1954,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     if let Some(open) = res.opened {
         match session_isolation::evaluate_renderer_toggle(current, origin_app, enabled, open) {
             session_isolation::ToggleDecision::Allow => {
+                if !app.overlay.open { app.overlay.confirm_stop = None; }
                 app.overlay.open = true;
                 // No window to focus: the game keeps focus.
                 app.overlay.focused = true;
@@ -2796,6 +2848,75 @@ fn steam_overlay_theme(base: &Theme) -> Theme {
     }
 }
 
+/// Back wins over any other edge in a batch; selecting Stop and accepting it
+/// take separate edges. Repeats and text must not escape into the drawer.
+fn take_confirm_stop_key(events: &mut Vec<egui::Event>) -> Option<ConfirmStopInput> {
+    let mut back = false;
+    let mut selection = None;
+    let mut accept = false;
+    events.retain(|event| {
+        if let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event {
+            if *pressed && !*repeat && modifiers.is_none() {
+                match key {
+                    Key::Escape | Key::BrowserBack => back = true,
+                    Key::ArrowLeft | Key::ArrowUp => selection = Some(ConfirmStopChoice::Cancel),
+                    Key::ArrowRight | Key::ArrowDown => selection = Some(ConfirmStopChoice::Stop),
+                    Key::Enter | Key::Space => accept = true,
+                    _ => {}
+                }
+            }
+            false
+        } else {
+            !matches!(event, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_)
+                | egui::Event::Copy | egui::Event::Cut)
+        }
+    });
+    if back { Some(ConfirmStopInput::Back) }
+    else if let Some(choice) = selection { Some(ConfirmStopInput::Select(choice)) }
+    else { accept.then_some(ConfirmStopInput::Accept) }
+}
+
+fn confirm_stop_frame(
+    app: &mut SteamApp, ctx: &egui::Context, theme: &Theme, exit: bool,
+) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    let Some(prompt) = app.overlay.confirm_stop.as_mut() else { return false };
+    let first = prompt.first_frame.is_none();
+    let ready = *prompt.first_frame.get_or_insert(frame) < frame;
+    let mut key = ctx.input_mut(|input| take_confirm_stop_key(&mut input.events));
+    if exit { key = Some(ConfirmStopInput::Back); }
+    let key = key.filter(|action| ready || *action == ConfirmStopInput::Back);
+    let focus = match key {
+        Some(ConfirmStopInput::Select(choice)) => choice,
+        _ => prompt.focus,
+    };
+    let move_focus = first || matches!(key, Some(ConfirmStopInput::Select(_)));
+    let click = crate::bigpicture::steam_skin_overlay::draw_confirm_stop(ctx, theme, focus, move_focus);
+    // Ignore the edge that opened the prompt even across a second layout pass.
+    let input = match key {
+        Some(ConfirmStopInput::Back | ConfirmStopInput::Select(_)) => key,
+        _ => click.filter(|_| ready).map(ConfirmStopInput::Click).or(key),
+    };
+    if !ready || input.is_some() { ctx.request_repaint(); }
+    if let Some(input) = input {
+        let command = app.overlay.handle_confirm_stop(input);
+        if app.overlay.confirm_stop.is_none() {
+            let id = confirm_stop_dismiss_id(ctx);
+            ctx.data_mut(|d| d.insert_temp(id, frame));
+        }
+        if let Some(command) = command {
+            app.client.send(command);
+            return true;
+        }
+    }
+    if ctx.embed_viewports() { software_cursor(ctx); }
+    false
+}
+
+fn confirm_stop_dismiss_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("overlay-confirm-stop-dismiss", ctx.viewport_id()))
+}
+
 fn content(
     app: &mut SteamApp,
     ui: &mut Ui,
@@ -2824,6 +2945,12 @@ fn content(
     sync_overlay_active_skin_ctx(&ctx, steam_skin);
     let steam_theme = steam_skin.then(|| steam_overlay_theme(t));
     let chrome_t: &Theme = steam_theme.as_ref().unwrap_or(t);
+    let confirming = active && app.overlay.confirm_stop.is_some();
+    let frame = ctx.cumulative_frame_nr();
+    let dismiss_id = confirm_stop_dismiss_id(&ctx);
+    if active && ctx.data(|d| d.get_temp::<u64>(dismiss_id) == Some(frame)) {
+        return false;
+    }
     let mut drawer_resume = false;
     let fill = if active {
         if steam_skin {
@@ -2837,23 +2964,30 @@ fn content(
     };
     egui::CentralPanel::default().frame(egui::Frame::new().fill(fill)).show(ui, |ui| {
         if active {
-            top_strip(app, ui, chrome_t, steam_skin);
-            if let Some(notice) = session_isolation::fallback_banner_notice(app.overlay.game.map(|(id, _)| id), capture.is_some()) {
+            if !confirming { top_strip(app, ui, chrome_t, steam_skin); }
+            if !confirming && let Some(notice) = session_isolation::fallback_banner_notice(app.overlay.game.map(|(id, _)| id), capture.is_some()) {
                 fallback_banner(app, ui, chrome_t, notice);
             }
             if steam_skin
                 && let Some((app_id, since)) = app.overlay.game
             {
                 use crate::bigpicture::steam_skin_overlay::{
-                    self, InGameOverlaySpec, OverlayFocusTarget, OverlayMenuItem,
+                    self, InGameOverlaySpec, OverlayFocusTarget,
                 };
                 let mut activate_target: Option<OverlayFocusTarget> = None;
-                if !nested && !ctx.text_edit_focused() {
+                if !confirming && !nested && !ctx.text_edit_focused() {
                     let (up, down, accept) = ui.input_mut(|i| {
                         let up = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
                         let down = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown);
-                        let accept = i.consume_key(egui::Modifiers::NONE, Key::Enter)
-                            || i.consume_key(egui::Modifiers::NONE, Key::Space);
+                        let mut accept = false;
+                        i.events.retain(|event| {
+                            if let egui::Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat, modifiers, .. } = event
+                                && modifiers.is_none() {
+                                accept |= !*repeat;
+                                return false;
+                            }
+                            true
+                        });
                         (up, down, accept)
                     });
                     if up {
@@ -2878,8 +3012,8 @@ fn content(
                     .unwrap_or_else(|| t!("App {id}", id = app_id));
                 let mut spec = InGameOverlaySpec::new(title, session_text(since));
                 spec.focused = app.overlay.steam_drawer_focus;
-                let hover_pos = ui.input(|i| i.pointer.hover_pos());
-                let clicked = ui.input(|i| i.pointer.primary_clicked());
+                let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|_| !confirming);
+                let clicked = !confirming && ui.input(|i| i.pointer.primary_clicked());
                 let pre_layout = steam_skin_overlay::compute_ingame_overlay_layout(drawer_vp, &spec);
                 if let Some(pos) = hover_pos {
                     if pre_layout.resume_rect.contains(pos) {
@@ -2910,10 +3044,6 @@ fn content(
                         OverlayFocusTarget::ResumeGame => {
                             drawer_resume = true;
                         }
-                        OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame) => {
-                            app.client.send(Command::StopGame { app_id });
-                            drawer_resume = true;
-                        }
                         OverlayFocusTarget::MenuItem(item) => {
                             app.overlay.open_ingame_panel(item, app_id);
                         }
@@ -2922,6 +3052,10 @@ fn content(
             }
         }
     });
+    if active && app.overlay.confirm_stop.is_some() {
+        // The passive drawer stays visible. No tools, chords or overlay-back handler see this frame.
+        return confirm_stop_frame(app, &ctx, chrome_t, exit);
+    }
     let in_game_renderer = capture.is_some();
     fps_hud(app, &ctx, chrome_t, in_game_renderer);
     let popups = app.refresh_popups();
@@ -5076,6 +5210,73 @@ mod overlay_return_tests {
         }
     }
 
+    fn running_stop_overlay() -> Overlay {
+        let mut overlay = Overlay::new(&egui::Context::default());
+        // No client, renderer, game process, or global hotkey registration.
+        overlay.game = Some((570, Instant::now()));
+        overlay.open = true;
+        overlay
+    }
+
+    fn enter_exit_row(overlay: &mut Overlay) {
+        use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
+        overlay.open_ingame_panel(OverlayMenuItem::ExitGame, 570);
+        assert!(overlay.open);
+        assert_eq!(overlay.steam_drawer_focus, OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame));
+        assert_eq!(overlay.confirm_stop.as_ref().map(|p| (p.app_id, p.focus)), Some((570, ConfirmStopChoice::Cancel)));
+    }
+
+    #[test]
+    fn confirm_stop_default_accept_and_back_only_dismiss_the_prompt() {
+        use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
+        let mut overlay = running_stop_overlay();
+        for keycode in [Key::Enter, Key::Escape, Key::BrowserBack] {
+            enter_exit_row(&mut overlay);
+            if keycode != Key::Enter {
+                assert!(overlay.handle_confirm_stop(ConfirmStopInput::Select(ConfirmStopChoice::Stop)).is_none());
+            }
+            let mut events = vec![key(keycode, false)];
+            let input = take_confirm_stop_key(&mut events).unwrap();
+            assert!(events.is_empty()); // no second back on the overlay or the game
+            assert!(overlay.handle_confirm_stop(input).is_none());
+            assert!(overlay.confirm_stop.is_none());
+            assert!(overlay.open);
+            assert_eq!(overlay.steam_drawer_focus, OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame));
+        }
+    }
+
+    #[test]
+    fn confirm_stop_right_then_fresh_accept_emits_exactly_once() {
+        let mut overlay = running_stop_overlay();
+        enter_exit_row(&mut overlay);
+        let mut same_batch = vec![key(Key::ArrowRight, false), key(Key::Enter, false)];
+        let select = take_confirm_stop_key(&mut same_batch).unwrap();
+        assert!(same_batch.is_empty());
+        assert!(overlay.handle_confirm_stop(select).is_none());
+        assert_eq!(overlay.confirm_stop.as_ref().unwrap().focus, ConfirmStopChoice::Stop);
+        assert!(take_confirm_stop_key(&mut vec![key(Key::Enter, true)]).is_none());
+        let accept = take_confirm_stop_key(&mut vec![key(Key::Enter, false)]).unwrap();
+        assert!(matches!(overlay.handle_confirm_stop(accept), Some(Command::StopGame { app_id: 570 })));
+        assert!(overlay.handle_confirm_stop(accept).is_none());
+        assert!(overlay.handle_confirm_stop(ConfirmStopInput::Click(ConfirmStopChoice::Stop)).is_none());
+    }
+
+    #[test]
+    fn confirm_stop_explicit_pointer_target_and_stale_game_guard() {
+        let mut overlay = running_stop_overlay();
+        enter_exit_row(&mut overlay);
+        assert!(overlay.handle_confirm_stop(ConfirmStopInput::Click(ConfirmStopChoice::Cancel)).is_none());
+        assert!(overlay.open);
+        enter_exit_row(&mut overlay);
+        let stop = ConfirmStopInput::Click(ConfirmStopChoice::Stop);
+        assert!(matches!(overlay.handle_confirm_stop(stop), Some(Command::StopGame { app_id: 570 })));
+        assert!(overlay.handle_confirm_stop(stop).is_none());
+        enter_exit_row(&mut overlay);
+        overlay.game = Some((42, Instant::now()));
+        assert!(overlay.handle_confirm_stop(stop).is_none());
+        assert!(overlay.confirm_stop.is_none());
+    }
+
     #[test]
     fn back_prevents_chat_and_page_submit_in_either_order() {
         for order in [[Key::Enter, Key::Escape], [Key::BrowserBack, Key::Enter]] {
@@ -5478,7 +5679,8 @@ mod overlay_page_tests {
         assert!((opacity - 0.75).abs() < 1e-6);
 
         overlay.open_ingame_panel(OverlayMenuItem::ExitGame, 570);
-        assert!(!overlay.open);
+        assert!(overlay.open);
+        assert_eq!(overlay.confirm_stop.as_ref().unwrap().focus, ConfirmStopChoice::Cancel);
     }
 
     #[test]

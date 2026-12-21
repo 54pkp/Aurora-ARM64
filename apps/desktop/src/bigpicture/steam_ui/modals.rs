@@ -1097,14 +1097,21 @@ fn draw_confirm_modal_with_style(
     }
 }
 
-/// Horizontal pixel shake offset for wrong PIN attempts
-/// (`SpMotion::PIN_ERROR_SHAKE_SECS = 0.50s`, strictly `0.0` when
-/// `reduced_motion == true` or `elapsed_secs >= 0.50`).
+/// Shared by the host's repaint window and both skins' dot geometry.
+const PIN_ERROR_SHAKE_SECS: f32 = 0.50;
+
+pub(crate) fn active_pin_error_secs(start: Option<std::time::Instant>, now: std::time::Instant, reduced_motion: bool) -> Option<f32> {
+    if reduced_motion { return None; }
+    let elapsed = now.checked_duration_since(start?)?.as_secs_f32();
+    (elapsed < PIN_ERROR_SHAKE_SECS).then_some(elapsed)
+}
+
+/// Zero displacement for expired pulses or reduced motion.
 pub(crate) fn pin_error_shake_offset_px(elapsed_secs: f32, reduced_motion: bool) -> f32 {
-    if reduced_motion || !elapsed_secs.is_finite() || !(0.0..0.50).contains(&elapsed_secs) {
+    if reduced_motion || !elapsed_secs.is_finite() || !(0.0..PIN_ERROR_SHAKE_SECS).contains(&elapsed_secs) {
         return 0.0;
     }
-    let decay = 1.0 - elapsed_secs / 0.50;
+    let decay = 1.0 - elapsed_secs / PIN_ERROR_SHAKE_SECS;
     (elapsed_secs * std::f32::consts::TAU * 6.0).sin() * 10.0 * decay
 }
 
@@ -1310,7 +1317,7 @@ pub(crate) fn draw_pin_modal(
     // six-token credentials usable without showing any of their values.
     let shake = spec
         .error_shake_elapsed_secs
-        .map_or(0.0, |e| pin_error_shake_offset_px(e, false));
+        .map_or(0.0, |e| pin_error_shake_offset_px(e, crate::bigpicture::paint::is_reduced_motion_ctx(ui.ctx())) * s);
     let slots = 4_usize;
     let dot_r = 7.0 * s;
     let dot_gap = 26.0 * s;
@@ -2311,6 +2318,19 @@ mod tests {
         for purpose in [Unlock, VerifyToDisable] {
             assert_eq!(pin_modal_prompt(purpose, false, Numeric), t!("Enter your 4-6 digit PIN to unlock"));
         }
+    }
+
+    #[test]
+    fn pin_feedback_clock_has_a_finite_window_and_respects_reduced_motion() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let middle = start + Duration::from_millis(50);
+        assert_eq!(active_pin_error_secs(None, middle, false), None);
+        assert_eq!(active_pin_error_secs(Some(middle), start, false), None);
+        assert_eq!(active_pin_error_secs(Some(start), middle, true), None);
+        assert_eq!(active_pin_error_secs(Some(start), start + Duration::from_millis(500), false), None);
+        let elapsed = active_pin_error_secs(Some(start), middle, false).unwrap();
+        assert!(pin_error_shake_offset_px(elapsed, false).abs() > 0.0);
     }
 
     #[test]

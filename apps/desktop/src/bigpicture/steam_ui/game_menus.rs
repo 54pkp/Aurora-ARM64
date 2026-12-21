@@ -1355,7 +1355,12 @@ fn paint_properties_left_rail(
             vec2(layout.nav_rect.width(), row_h),
         );
         let tab_id = tab.id();
+        let enter_on_a = !locked_tab && tab == active_tab && focus.controller_press_on(tab_id);
         let hit = focus.item(ui, tab_id, rect, clip, Place::Bar);
+        // The rail has consumed A: entering the form must not submit its first row.
+        if enter_on_a && hit.activated {
+            focus.set_first_page_entry(true);
+        }
         if hit.focused {
             focus.hide_ring();
         }
@@ -1845,12 +1850,18 @@ fn properties_column_move(
     focus: &mut Focus, active: GamePropertiesTab, tabs: &[GamePropertiesTab], blocked: bool,
 ) -> bool {
     if blocked { return false; }
-    match (focus.last_dir, focus.direction_source()) {
-        (Some(Dir::Right), Some((id, Place::Bar))) if tabs.iter().any(|tab| tab.id() == id) => {
+    match (focus.last_dir, focus.direction_source_id()) {
+        (Some(Dir::Right), Some(id)) if tabs.iter().any(|tab| tab.id() == id) => {
             focus.redirect_direction(id);
             true
         }
-        (Some(Dir::Left), Some((id, Place::Page))) => {
+        (Some(dir @ (Dir::Up | Dir::Down)), Some(id)) => {
+            focus.keep_page_vertical(id, dir);
+            false
+        }
+        (Some(Dir::Left), Some(id)) if matches!(focus.direction_source(), Some((_, Place::Page)))
+            || (focus.direction_source().is_none() && !super::super::is_bar_id(id)
+                && !GamePropertiesTab::ALL.iter().any(|tab| tab.id() == id)) => {
             // Keep a registered stepper on the same row to consume its local
             // key; do not let nearest() silently change the selected category.
             let target = if focus.direction_source_steppable(id) { id } else { active.id() };
@@ -2282,6 +2293,7 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
     );
     let enter_body = properties_column_move(&mut bp.focus, bp.manage.property_tab, &tabs,
         has_inline_confirm || bp.manage.launch.is_some() || f.lb || f.lt || f.rb || f.rt);
+    bp.focus.set_first_page_entry(enter_body);
     // Paint the capability-filtered pinned left rail (`Place::Bar`).
     if let Some(selected_tab) = paint_properties_left_rail(
         ui,
@@ -2298,7 +2310,10 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
         ui.ctx().request_repaint();
     }
 
-    bp.focus.set_first_page_entry(enter_body);
+    if f.lb || f.lt || f.rb || f.rt {
+        // A shoulder switch always lands on the new tab, even if A coincides.
+        bp.focus.set_first_page_entry(false);
+    }
     let active_tab = bp.manage.property_tab;
     bp.preferred = Some(active_tab.id());
 
@@ -2328,6 +2343,8 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
     let calibrated = candidate && (chrome::launcher_detail_high_contrast(bp, ui, verified) == Some(false)
         || (own_draft && !bp.settings.ensure_accessibility_loaded().high_contrast));
     let form = general_fold::Fold { left, top, width, s: unit };
+    // The secondary heading action stays reachable, but is not the entry row.
+    let enter_controls = bp.focus.take_first_page_entry();
     let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(advanced_key)).unwrap_or(false);
     if calibrated && bp.manage.launch.is_none()
         && general_fold::advanced(ui, &mut bp.focus, clip, form.rect(Band::Title), advanced_key, expanded, unit) {
@@ -2335,6 +2352,7 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
         ui.ctx().data_mut(|d| d.insert_temp(advanced_key, expanded));
         ui.ctx().request_repaint();
     }
+    bp.focus.set_first_page_entry(enter_controls);
     let compact = calibrated && !expanded;
     let wide_fields = (profile == RailProfile::OdinWide && !f.app.demo && !secondary && owned.is_some()
         && !op_busy && !launch_pending && !running && !has_inline_confirm
@@ -4468,6 +4486,243 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
 
 #[cfg(test)]
 mod tests {
+
+
+    // Render the production page, not stand-in focus items. The application's
+    // constructor chooses its transport from argv, so select its isolated demo
+    // transport in a child instead of mutating process-wide config in other tests.
+    #[test]
+    fn wave7_draw_properties_multiframe() {
+        const CHILD: &str = "AURORA_WAVE7_PROPERTIES_TEST_CHILD";
+        const DONE: &str = "WAVE7_REAL_PROPERTIES_FRAMES_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::wave7_draw_properties_multiframe");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            // libtest accepts the preview flags as --skip operands. SteamApp
+            // and begin_demo_preview still see each flag as a separate argv.
+            command.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+                command.env(key, home.path());
+            }
+            let out = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains(DONE),
+                "isolated Properties fixture did not finish: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
+        let profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap().expect("must never construct a live client");
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        // Select the normal presentation using synthetic account/library data.
+        // The constructed client remains the demo client; the store is disabled.
+        app.demo = false;
+        app.prefs.cloud = true;
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.steam_id = 42;
+        app.state.account = "properties-fixture".into();
+        app.state.link = client::Link::Online;
+        app.local.steam_root = profile.path().to_owned();
+
+        for (id, name, installed) in [(70300, "VVVVVV", true), (29, "BC-29", false)] {
+            app.state.apps = Some([(id, model::OwnedApp {
+                app_id: id, name: name.into(), kind: "game".into(),
+                cloud: Some(Default::default()), ..Default::default()
+            })].into_iter().collect());
+            app.local.games.clear();
+            if installed {
+                let library = profile.path().join("fixture-library");
+                let install_dir = library.join("steamapps").join("common").join(name);
+                std::fs::create_dir_all(&install_dir).unwrap();
+                app.local.games.push(model::InstalledGame {
+                    app_id: id, name: name.into(), install_dir, library,
+                    size_on_disk: 64, last_updated: None, last_update_bytes: None,
+                    last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+                });
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { app.local.installations = app.local.games.clone(); }
+            let mut bp = BigPicture::default();
+            let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+            bp.sync_skin_with_ctx(&ctx);
+            assert!(bp.is_steam_skin());
+            bp.open(Page::GameManage(id), 0.0);
+            let general = GamePropertiesTab::General;
+            let compat = GamePropertiesTab::Compatibility;
+            bp.focus.current = Some(general.id());
+            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default() };
+
+            // Reopened rail: no previous registered rectangle at all.
+            let first = scene.enter(general, false, installed);
+            assert!(scene.bp.focus.direction_source().is_none());
+            scene.down_and_back(general, first);
+            // Normal registered frame, both Right and A.
+            scene.frame(None, false, 0);
+            scene.enter(general, false, installed);
+            scene.back_to(general);
+            scene.enter(general, true, installed);
+            scene.back_to(general);
+
+            // RB into Compatibility, immediately followed by Right. The Linux
+            // renderer exposes device settings both before and after installation.
+            scene.shoulder(1, compat);
+            #[cfg(target_os = "linux")]
+            {
+                scene.enter(compat, false, installed);
+                let preset = Id::unique(("bp-manage-device-emulation", id));
+                let face = Id::unique(("bp-manage-device-face", id));
+                assert!(scene.bp.focus.exists(preset) && scene.bp.focus.exists(face));
+                let mut visited = Vec::new();
+                for _ in 0..32 {
+                    scene.at(compat, Place::Page);
+                    let here = scene.bp.focus.current.unwrap();
+                    assert!(!visited.contains(&here), "Down stuck before Button label override");
+                    visited.push(here);
+                    if here == face { break; }
+                    scene.frame(Some(Dir::Down), false, 0);
+                }
+                assert_eq!(visited.last(), Some(&face));
+                assert!(visited.contains(&preset));
+                if installed { assert!(scene.scroll.target > 0.0, "offscreen device rows must reveal"); }
+                scene.back_to(compat);
+                scene.frame(None, false, 0);
+                scene.enter(compat, false, installed);
+                scene.down_and_back(compat, Id::unique(("bp-manage-compat-tool", id)));
+                scene.enter(compat, true, installed);
+                scene.back_to(compat);
+            }
+
+            // First input after LB/RB: these are real tab switches, not direct assignments.
+            scene.shoulder(-1, general);
+            scene.enter(general, false, installed);
+            scene.shoulder(1, compat);
+            #[cfg(target_os = "linux")]
+            {
+                scene.enter(compat, true, installed);
+                scene.back_to(compat);
+            }
+            scene.shoulder(-1, general);
+            scene.enter(general, true, installed);
+
+            // Reopened body: preserve the raw source even if its registration has expired.
+            let body = scene.bp.focus.current;
+            scene.bp.focus = Focus::default();
+            scene.bp.focus.current = body;
+            scene.back_to(general);
+            assert!(scene.bp.focus.direction_source().is_none());
+            assert_eq!(scene.bp.focus.direction_source_id(), body);
+        }
+        println!("{DONE}");
+    }
+
+    struct PropertiesFrames<'a> {
+        ctx: &'a egui::Context,
+        app: &'a mut crate::app::SteamApp,
+        bp: BigPicture,
+        id: AppId,
+        scroll: Scroller,
+    }
+
+    impl PropertiesFrames<'_> {
+        // Each call supplies exactly one input to a fresh egui frame. Settle the
+        // real Scroller at its reveal target rather than depending on wall time.
+        fn frame(&mut self, dir: Option<Dir>, a: bool, shoulder: i8) -> bool {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            let view = Rect::from_min_max(pos2(0.0,76.0), pos2(screen.right(),screen.bottom()-72.0));
+            let now = 1.0 + self.ctx.cumulative_frame_nr() as f64 / 60.0;
+            let mut compact = false;
+            self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                self.bp.focus.begin(ui, dir, a);
+                let mut content = menu::clipped_child(ui, view, view);
+                let mut actions = Vec::new();
+                let mut f = Frame {
+                    app: &mut *self.app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.8, view, pad: 32.0, now, x: false, y: false, lt: false, rt: false,
+                    lb: shoulder < 0, rb: shoulder > 0, start: false, stick_scroll: 0.0,
+                };
+                let height = draw_properties(&mut self.bp, &mut content, &mut f,
+                    view.top() - self.scroll.pos, self.id);
+                let margin = general_reveal_margin(self.ctx, &Page::GameManage(self.id));
+                compact = margin.is_some();
+                let tab = self.bp.manage.property_tab.id();
+                self.bp.focus.end(&[self.bp.preferred.unwrap_or(tab)], tab);
+                if self.bp.focus.moved && let Some((row, Place::Page)) = self.bp.focus.focused() {
+                    let top = row.top() - view.top() + self.scroll.pos;
+                    self.scroll.reveal(top, top + row.height(), view.height(), margin.unwrap_or(view.height()*0.2));
+                }
+                self.scroll.clamp(height, view.height());
+                self.scroll.pos = self.scroll.target;
+                assert!(actions.is_empty(), "navigation must not submit any action");
+            }).textures_delta.clear();
+            compact
+        }
+
+        fn at(&self, tab: GamePropertiesTab, place: Place) {
+            assert_eq!(self.bp.manage.property_tab, tab);
+            assert_eq!(self.bp.focus.current_place(), Some(place));
+            assert_eq!(self.bp.page(), Page::GameManage(self.id));
+            if place == Place::Bar { assert_eq!(self.bp.focus.current, Some(tab.id())); }
+        }
+
+        fn shoulder(&mut self, direction: i8, new_tab: GamePropertiesTab) {
+            self.frame(None, false, direction);
+            self.at(new_tab, Place::Bar);
+        }
+
+        fn back_to(&mut self, tab: GamePropertiesTab) {
+            self.frame(Some(Dir::Left), false, 0);
+            self.at(tab, Place::Bar);
+        }
+
+        fn down_and_back(&mut self, tab: GamePropertiesTab, first: Id) {
+            self.frame(Some(Dir::Down), false, 0);
+            self.at(tab, Place::Page);
+            assert_ne!(self.bp.focus.current, Some(first));
+            self.back_to(tab);
+        }
+
+        fn enter(&mut self, tab: GamePropertiesTab, a: bool, installed: bool) -> Id {
+            assert_eq!(self.bp.focus.current, Some(tab.id()));
+            let id = self.id;
+            let overlay_on = |app: &mut crate::app::SteamApp| with_library(app, &mut Vec::new(),
+                |lib, _| lib.game_manage_snapshot(id).overlay_on).unwrap();
+            let before = overlay_on(self.app);
+            let compact = self.frame((!a).then_some(Dir::Right), a, 0);
+            self.at(tab, Place::Page);
+            let focused = self.bp.focus.current.unwrap();
+            assert!(self.bp.focus.moved);
+            assert_eq!(overlay_on(self.app), before, "A on the rail must not toggle Overlay");
+            if tab == GamePropertiesTab::General {
+                assert_eq!(compact, installed, "must exercise VVVVVV's actual compact form");
+                let overlay = Id::unique(("bp-manage-overlay", id));
+                let advanced = Id::unique(("general-fold-advanced", self.app.state.steam_id, id));
+                if installed {
+                    assert!(self.bp.focus.exists(advanced));
+                    assert_ne!(focused, advanced);
+                    assert_eq!(focused, overlay);
+                } else {
+                    let install = Id::unique(("bp-manage-install", self.app.state.steam_id, id));
+                    assert!(focused == overlay || focused == install);
+                }
+            } else {
+                assert_eq!(focused, Id::unique(("bp-manage-compat-tool", id)));
+                #[cfg(target_os = "linux")]
+                assert!(self.bp.manage.gap5_tools.is_none(), "rail A must not activate the picker");
+            }
+            focused
+        }
+    }
 
     #[test]
     fn wave6_every_properties_tab_bridges_actual_rows_and_preserves_vertical_navigation() {

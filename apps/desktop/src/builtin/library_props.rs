@@ -898,7 +898,7 @@ impl Library {
             section(
                 ui,
                 t,
-                crate::bigpicture::remote_play::SETTINGS_TITLE,
+                crate::bigpicture::remote_play::settings_title(),
                 notice,
                 |_| {},
             );

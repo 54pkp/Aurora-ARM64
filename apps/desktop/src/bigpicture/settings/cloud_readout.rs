@@ -2,7 +2,7 @@
 use i18n::t;
 use client::cloud::{BackupInventory, CloudRunResult, CloudRuntimeView};
 use super::super::Frame;
-use super::{Row, Page, act, action_row, flag, toggle};
+use super::{Act, Row, Page, act, action_row, flag, toggle};
 
 pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
     let mut rows = vec![
@@ -58,19 +58,22 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
             let repaint = ctx.clone();
             check.refresh_backups(move || repaint.request_repaint());
         })));
+    let mut add_game = |id, action| {
+        rows.push(game_row(s.online, id, action, || game_action(&view, id, action)));
+    };
     if let Some(pending) = &s.pending {
         for &id in pending {
-            add_game_action(&mut rows, &view, id, GameAction::Check);
+            add_game(id, GameAction::Check);
         }
     }
     for &id in &s.conflicts {
-        add_game_action(&mut rows, &view, id, GameAction::Review);
+        add_game(id, GameAction::Review);
     }
     let mut browse = s.backup_apps.clone();
     browse.extend(s.conflicts.iter().copied());
     browse.extend(s.pending.iter().flatten().copied());
     if let Some((id, _, _)) = s.last { browse.insert(id); }
-    for id in browse { add_game_action(&mut rows, &view, id, GameAction::Browse); }
+    for id in browse { add_game(id, GameAction::Browse); }
     rows
 }
 
@@ -91,14 +94,23 @@ fn unavailable(f: &mut Frame<'_>) {
 #[derive(Clone, Copy)]
 enum GameAction { Check, Review, Browse }
 
-fn add_game_action(rows: &mut Vec<Row>, view: &CloudRuntimeView, id: model::AppId, action: GameAction) {
+fn game_row(online: bool, id: model::AppId, action: GameAction, make_action: impl FnOnce() -> Act) -> Row {
+    // Keep the account-owned pending entry visible while offline, without
+    // creating a focusable button or even constructing its dispatch callback.
+    if !online && matches!(action, GameAction::Check) {
+        return info(&t!("App {id}", id = id), t!("Pending saves. Reconnect to check."));
+    }
     let (key, icon, label) = match action {
         GameAction::Check => ("check", ui::icons::REFRESH, t!("Check pending saves: App {id}", id = id)),
         GameAction::Review => ("review", ui::icons::WARNING, t!("Review conflicts: App {id}", id = id)),
         GameAction::Browse => ("browse", ui::icons::FOLDER, t!("Cloud files and backups: App {id}", id = id)),
     };
+    action_row(&format!("cloud-{key}-{id}"), icon, &label, make_action())
+}
+
+fn game_action(view: &CloudRuntimeView, id: model::AppId, action: GameAction) -> Act {
     let view = view.clone();
-    rows.push(action_row(&format!("cloud-{key}-{id}"), icon, &label, act(move |bp, f, ctx| {
+    act(move |bp, f, ctx| {
         if !current(&view, f) || bp.in_game() { unavailable(f); return }
         let Some(dir) = crate::offline_ui::cloud_review_install(&f.app.state, &f.app.local, id)
             else { unavailable(f); return };
@@ -132,12 +144,28 @@ fn add_game_action(rows: &mut Vec<Row>, view: &CloudRuntimeView, id: model::AppI
             }
             _ => unavailable(f),
         }
-    })));
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_pending_is_read_only_and_builds_no_action() {
+        let id = 41;
+        let row = game_row(false, id, GameAction::Check, || panic!("offline check must have no action"));
+        assert!(matches!(row, Row::Info { label, value } if label == t!("App {id}", id = id)
+            && value == t!("Pending saves. Reconnect to check.")));
+    }
+
+    #[test]
+    fn online_pending_keeps_its_game_check_button() {
+        let id = 41;
+        let row = game_row(true, id, GameAction::Check, || act(|_, _, _| {}));
+        assert!(matches!(row, Row::Button { key, .. } if key == "cloud-check-41"));
+    }
+
     #[test]
     fn w181_cloud_shows_real_policy_and_manual_screenshot_manager() {
         for allowed in [false, true] {

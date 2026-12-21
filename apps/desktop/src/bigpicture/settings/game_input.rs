@@ -168,18 +168,26 @@ fn virtual_store() -> &'static Mutex<GameVirtualControllerStore> {
     STORE.get_or_init(|| Mutex::new(load_virtual_store_from_path(&virtual_targets_path())))
 }
 
-/// Strictly read-only default target read once from `/etc/armada/controller.conf`.
-// Serialize disk writes with in-process mutations. A failed write must not
-// let the UI advertise a preference that the next launch cannot consume.
-fn commit_virtual_change<R>(change: impl FnOnce(&mut GameVirtualControllerStore) -> R) -> std::io::Result<R> {
-    let mut live = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+// The caller holds the store lock through persistence: do not expose a mapping
+// the launcher cannot read if the write fails.
+fn commit_virtual_change_at<R>(
+    path: &Path,
+    live: &mut GameVirtualControllerStore,
+    change: impl FnOnce(&mut GameVirtualControllerStore) -> R,
+) -> std::io::Result<R> {
     let mut next = live.clone();
     let result = change(&mut next);
-    save_virtual_store_to_path(&virtual_targets_path(), &next)?;
+    save_virtual_store_to_path(path, &next)?;
     *live = next;
     Ok(result)
 }
 
+fn commit_virtual_change<R>(change: impl FnOnce(&mut GameVirtualControllerStore) -> R) -> std::io::Result<R> {
+    let mut live = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    commit_virtual_change_at(&virtual_targets_path(), &mut live, change)
+}
+
+/// Strictly read-only default target read once from `/etc/armada/controller.conf`.
 fn armada_default_target() -> EmulatedDevice {
     static DEFAULT_TARGET: OnceLock<EmulatedDevice> = OnceLock::new();
     *DEFAULT_TARGET.get_or_init(|| {
@@ -238,8 +246,8 @@ pub(in crate::bigpicture) fn effective_global_target() -> EmulatedDevice {
         .effective_global_target(system_default)
 }
 
-pub(in crate::bigpicture) fn set_global_target(target: EmulatedDevice) {
-    let _ = commit_virtual_change(|store| store.global_target = Some(target));
+pub(in crate::bigpicture) fn set_global_target(target: EmulatedDevice) -> std::io::Result<()> {
+    commit_virtual_change(|store| store.global_target = Some(target))
 }
 
 pub(in crate::bigpicture) fn per_game_virtual_target_override(
@@ -300,8 +308,8 @@ pub(in crate::bigpicture) fn global_face_layout() -> FaceButtonLayout {
         .global_face_layout
 }
 
-pub(in crate::bigpicture) fn set_global_face_layout(layout: FaceButtonLayout) {
-    let _ = commit_virtual_change(|store| store.global_face_layout = layout);
+pub(in crate::bigpicture) fn set_global_face_layout(layout: FaceButtonLayout) -> std::io::Result<()> {
+    commit_virtual_change(|store| store.global_face_layout = layout)
 }
 
 pub(in crate::bigpicture) fn face_layout_label(layout: FaceButtonLayout) -> &'static str {
@@ -617,6 +625,29 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_target_and_layout_save_errors_preserve_both_effective_mappings() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"fixture").unwrap();
+        let path = blocker.join("controller.json");
+        let mut store = GameVirtualControllerStore {
+            global_target: Some(EmulatedDevice::Xbox360),
+            global_face_layout: FaceButtonLayout::XboxABXY,
+            ..Default::default()
+        };
+        let old = store.clone();
+        assert!(commit_virtual_change_at(&path, &mut store, |s| {
+            s.global_target = Some(EmulatedDevice::DeckUhid);
+        }).is_err());
+        assert!(commit_virtual_change_at(&path, &mut store, |s| {
+            s.global_face_layout = FaceButtonLayout::NintendoABXY;
+        }).is_err());
+        assert_eq!(store, old);
+        assert_eq!(store.effective_global_target(EmulatedDevice::DeckUhid), EmulatedDevice::Xbox360);
+        assert_eq!(store.effective_face_layout(17), FaceButtonLayout::XboxABXY);
+    }
 
     #[test]
     fn selection_requires_the_original_owner_game_and_preference_and_can_undo_once() {

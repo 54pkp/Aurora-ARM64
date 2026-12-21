@@ -1142,7 +1142,7 @@ impl Extension for Library {
                 self.seen_finished.insert(*app_id);
                 match result {
                     Ok(_) => {
-                        ctx.toast(t!("{name} is ready to play", name = ctx.state.app_name(*app_id).unwrap_or_default()));
+                        ctx.toast_download_complete(t!("{name} is ready to play", name = ctx.state.app_name(*app_id).unwrap_or_default()));
                         ctx.act(extensions::Action::ReloadLocal);
                         self.shortcut_for_finished(ctx, *app_id);
                     }

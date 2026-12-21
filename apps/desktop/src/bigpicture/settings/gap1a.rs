@@ -480,12 +480,12 @@ pub(super) fn remote_rows() -> Vec<Row> {
     use super::super::remote_play;
     vec![
         Row::Info {
-            label: remote_play::SETTINGS_TITLE.into(),
-            value: remote_play::SETTINGS_SHORT_STATUS.into(),
+            label: remote_play::settings_title().into(),
+            value: remote_play::settings_short_status().into(),
         },
         Row::Info {
             label: t!("Streaming support").into(),
-            value: remote_play::SETTINGS_DETAIL.into(),
+            value: remote_play::settings_detail().into(),
         },
     ]
 }
@@ -569,7 +569,7 @@ mod tests {
         }
         let projected = Group::Remote.project(remote_rows(), Group::Remote.is_closed(false));
         assert!(matches!(projected.as_slice(), [Row::Info { value, .. }, Row::Button { key, .. }]
-            if value.as_str() == super::super::super::remote_play::SETTINGS_SHORT_STATUS && key == Group::Remote.key()));
+            if value.as_str() == super::super::super::remote_play::settings_short_status() && key == Group::Remote.key()));
         assert!(matches!(Group::Remote.project(remote_rows(), Group::Remote.is_closed(true)).as_slice(),
             [Row::Info { .. }, Row::Button { .. }, Row::Info { .. }]));
     }

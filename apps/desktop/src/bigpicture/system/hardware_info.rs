@@ -184,6 +184,12 @@ impl OdinSystemSummary {
             }
         };
 
+        // A missing override and older snapshots containing the English display text
+        // both use the existing live translation. An installed tool name is data.
+        let proton = match self.proton_default.trim() {
+            "" | "Automatic" => i18n::t!("Automatic").to_owned(),
+            name => name.to_owned(),
+        };
         let os_display = match (self.os_name.trim().is_empty(), self.os_version.trim().is_empty()) {
             (false, false) => format!("{} {}", self.os_name.trim(), self.os_version.trim()),
             (false, true) => self.os_name.trim().to_owned(),
@@ -198,7 +204,7 @@ impl OdinSystemSummary {
                 ("Compositor", value_or(&self.desktop_compositor)),
                 ("Mesa Driver", value_or(&self.mesa_driver)),
                 ("FEX-Emu", value_or(&self.fex_version)),
-                ("Default Proton", value_or(&self.proton_default)),
+                ("Default Proton", proton),
                 ("Aurora Build", value_or(&self.aurora_build)),
                 ("Update Channel", self.update_channel.label(locale).to_owned()),
             ],
@@ -208,7 +214,7 @@ impl OdinSystemSummary {
                 ("桌面合成器", value_or(&self.desktop_compositor)),
                 ("Mesa 驱动", value_or(&self.mesa_driver)),
                 ("FEX-Emu 版本", value_or(&self.fex_version)),
-                ("默认 Proton", value_or(&self.proton_default)),
+                ("默认 Proton", proton),
                 ("Aurora 构建", value_or(&self.aurora_build)),
                 ("更新通道", self.update_channel.label(locale).to_owned()),
             ],
@@ -333,7 +339,7 @@ impl BatteryHealthTelemetry {
             }
         }
         if let Some(w) = self.watts() {
-            parts.push(format!("{w:.1} W"));
+            parts.push(format!("{w:.1}\u{00a0}W"));
         }
         if let Some(cycles) = self.cycle_count {
             match locale {
@@ -342,7 +348,7 @@ impl BatteryHealthTelemetry {
             }
         }
         if let Some(temp) = self.temperature_celsius() {
-            parts.push(format!("{temp:.1} °C"));
+            parts.push(format!("{temp:.1}\u{00a0}°C"));
         }
 
         parts.join(" · ")
@@ -785,13 +791,13 @@ impl ReadOnlyNpuSummary {
 
         let mut temps: Vec<String> = Vec::new();
         if let Some(t) = self.hmx_temp_c {
-            temps.push(format!("HMX {t:.1} °C"));
+            temps.push(format!("HMX {t:.1}\u{00a0}°C"));
         }
         if let Some(t) = self.hvx_temp_c {
-            temps.push(format!("HVX {t:.1} °C"));
+            temps.push(format!("HVX {t:.1}\u{00a0}°C"));
         }
         if let Some(t) = self.ddr_temp_c {
-            temps.push(format!("DDR {t:.1} °C"));
+            temps.push(format!("DDR {t:.1}\u{00a0}°C"));
         }
 
         let temps_suffix = if temps.is_empty() {

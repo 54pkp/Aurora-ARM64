@@ -39,6 +39,43 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
     rows
 }
 
+#[derive(Clone, Copy)]
+enum FamilyChange { Lock, Wake, Login, DesktopSwitch, Restrict }
+
+fn apply_family_change(
+    ctrl: &mut family_pin::PinLockController,
+    change: FamilyChange,
+    save: impl FnOnce(&family_pin::PinLockController) -> std::io::Result<()>,
+) -> Option<Action> {
+    // Apply to this session first. A write failure must never undo the lock
+    // or quietly present the in-memory policy as durable.
+    let mut policy = ctrl.policy();
+    let setting = match change {
+        FamilyChange::Lock => { ctrl.lock(); None }
+        FamilyChange::Wake => Some(&mut policy.lock_on_wake),
+        FamilyChange::Login => Some(&mut policy.lock_on_login),
+        FamilyChange::DesktopSwitch => Some(&mut policy.lock_on_desktop_switch),
+        FamilyChange::Restrict => Some(&mut policy.restrict_store_and_settings),
+    };
+    if let Some(setting) = setting {
+        *setting = !*setting;
+        ctrl.set_policy(policy);
+    }
+    match save(ctrl) {
+        Err(_) => Some(Action::Toast(t!("This Family View change is active for this session only. It could not be saved.").into())),
+        Ok(()) if matches!(change, FamilyChange::Lock) => Some(Action::Toast(t!("Lock Family View").into())),
+        Ok(()) => None,
+    }
+}
+
+fn family_change(change: FamilyChange) -> Act {
+    act(move |bp, f, _| {
+        if let Some(notice) = apply_family_change(bp.pin_controller_mut(), change, family_pin::PinLockController::save_to_disk) {
+            f.actions.push(notice);
+        }
+    })
+}
+
 pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
     let now_secs = net_diag::current_unix_secs().unwrap_or(0);
     let restricted = bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
@@ -88,12 +125,7 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
             label: t!("Lock Family View").into(),
             danger: false,
             checked: false,
-            act: act(|bp, f, _| {
-                let ctrl = bp.pin_controller_mut();
-                ctrl.lock();
-                let _ = ctrl.save_to_disk();
-                f.actions.push(Action::Toast(t!("Lock Family View").into()));
-            }),
+            act: family_change(FamilyChange::Lock),
         });
         rows.push(Row::Button {
             key: format!("{key_prefix}-set"),
@@ -137,54 +169,85 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
             t!("Lock on wake from sleep"),
             t!("Require your Family View PIN after waking the handheld from sleep."),
             pin_policy.lock_on_wake,
-            act(|bp, _, _| {
-                let ctrl = bp.pin_controller_mut();
-                let mut pol = ctrl.policy();
-                pol.lock_on_wake = !pol.lock_on_wake;
-                ctrl.set_policy(pol);
-                let _ = ctrl.save_to_disk();
-            }),
+            family_change(FamilyChange::Wake),
         ),
         toggle(
             format!("{key_prefix}-login"),
             t!("Lock on startup / sign-in"),
             t!("Require PIN before entering Big Picture on startup or sign-in."),
             pin_policy.lock_on_login,
-            act(|bp, _, _| {
-                let ctrl = bp.pin_controller_mut();
-                let mut pol = ctrl.policy();
-                pol.lock_on_login = !pol.lock_on_login;
-                ctrl.set_policy(pol);
-                let _ = ctrl.save_to_disk();
-            }),
+            family_change(FamilyChange::Login),
         ),
         toggle(
             format!("{key_prefix}-desktop"),
             t!("Lock when switching to Desktop Mode"),
             t!("Protect switching out of Game Mode with your Lock Screen PIN."),
             pin_policy.lock_on_desktop_switch,
-            act(|bp, _, _| {
-                let ctrl = bp.pin_controller_mut();
-                let mut pol = ctrl.policy();
-                pol.lock_on_desktop_switch = !pol.lock_on_desktop_switch;
-                ctrl.set_policy(pol);
-                let _ = ctrl.save_to_disk();
-            }),
+            family_change(FamilyChange::DesktopSwitch),
         ),
         toggle(
             format!("{key_prefix}-restrict"),
             t!("Restrict Store & Settings in Family View"),
             t!("Require PIN unlock to access Store purchases and system settings."),
             pin_policy.restrict_store_and_settings,
-            act(|bp, _, _| {
-                let ctrl = bp.pin_controller_mut();
-                let mut pol = ctrl.policy();
-                pol.restrict_store_and_settings = !pol.restrict_store_and_settings;
-                ctrl.set_policy(pol);
-                let _ = ctrl.save_to_disk();
-            }),
+            family_change(FamilyChange::Restrict),
         ),
     ]);
 
     rows
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    fn failed_save(_: &family_pin::PinLockController) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn assert_session_only(notice: Option<Action>) {
+        assert!(matches!(notice, Some(Action::Toast(text)) if text == t!("This Family View change is active for this session only. It could not be saved.")));
+    }
+
+    #[test]
+    fn lock_stays_enforced_and_warns_if_saving_fails() {
+        let mut ctrl = family_pin::PinLockController::unconfigured();
+        ctrl.set_pin(&family_pin::PinCode::from_digits("2468").unwrap());
+        assert_eq!(ctrl.state(), family_pin::PinLockState::Unlocked);
+        assert_session_only(apply_family_change(&mut ctrl, FamilyChange::Lock, failed_save));
+        assert_eq!(ctrl.state(), family_pin::PinLockState::Locked);
+        assert!(!ctrl.can_access_surface(family_pin::RestrictedSurface::Store));
+        assert!(!ctrl.can_access_surface(family_pin::RestrictedSurface::Settings));
+    }
+
+    #[test]
+    fn each_policy_change_stays_active_and_warns_if_saving_fails() {
+        use family_pin::LockScreenPolicy;
+        let off = LockScreenPolicy { lock_on_wake: false, lock_on_login: false,
+            lock_on_desktop_switch: false, restrict_store_and_settings: false };
+        for (change, expected) in [
+            (FamilyChange::Wake, LockScreenPolicy { lock_on_wake: true, ..off }),
+            (FamilyChange::Login, LockScreenPolicy { lock_on_login: true, ..off }),
+            (FamilyChange::DesktopSwitch, LockScreenPolicy { lock_on_desktop_switch: true, ..off }),
+            (FamilyChange::Restrict, LockScreenPolicy { restrict_store_and_settings: true, ..off }),
+        ] {
+            let mut ctrl = family_pin::PinLockController::unconfigured();
+            ctrl.set_policy(off);
+            let notice = apply_family_change(&mut ctrl, change, |active| {
+                assert_eq!(active.policy(), expected);
+                failed_save(active)
+            });
+            assert_session_only(notice);
+            assert_eq!(ctrl.policy(), expected);
+        }
+    }
+
+    #[test]
+    fn successful_writes_keep_the_existing_feedback() {
+        let mut ctrl = family_pin::PinLockController::unconfigured();
+        ctrl.set_pin(&family_pin::PinCode::from_digits("2468").unwrap());
+        assert!(matches!(apply_family_change(&mut ctrl, FamilyChange::Lock, |_| Ok(())),
+            Some(Action::Toast(text)) if text == t!("Lock Family View")));
+        assert!(apply_family_change(&mut ctrl, FamilyChange::Wake, |_| Ok(())).is_none());
+    }
 }

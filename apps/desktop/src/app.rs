@@ -392,6 +392,7 @@ pub struct Activate {
 #[derive(Clone, Copy)]
 enum ToastKind {
     Feedback,
+    DownloadComplete,
     Chat,
     Steam(i32, u64), // notification type and stable inbox ID, or zero
 }
@@ -399,6 +400,8 @@ enum ToastKind {
 #[derive(Clone, Copy)]
 pub(crate) struct PopupPolicy {
     chat: bool,
+    download_complete: bool,
+    download_sound: bool,
     pub(crate) steam: bool,
     sound: bool,
     pub(crate) achievements: bool,
@@ -412,6 +415,8 @@ impl PopupPolicy {
     fn new(quiet: bool, chat: bool, steam: bool) -> Self {
         Self {
             chat: chat && !quiet,
+            download_complete: steam && !quiet,
+            download_sound: steam && !quiet,
             steam: steam && !quiet,
             sound: !quiet,
             achievements: steam && !quiet,
@@ -445,6 +450,10 @@ impl PopupPolicy {
                 || rules.allows_sound(NotificationCategory::AchievementUnlocked, in_game));
         Self {
             chat: chat_allowed,
+            download_complete: steam_allowed
+                && rules.allows_category(NotificationCategory::DownloadComplete, in_game),
+            download_sound: steam_allowed
+                && rules.allows_sound(NotificationCategory::DownloadComplete, in_game),
             steam: steam_allowed,
             sound,
             achievements,
@@ -457,6 +466,7 @@ impl PopupPolicy {
     fn allows(self, kind: ToastKind) -> bool {
         match kind {
             ToastKind::Feedback => true,
+            ToastKind::DownloadComplete => self.download_complete,
             ToastKind::Chat => self.chat,
             // The Steam inbox can also announce the sender of a new message.
             ToastKind::Steam(13, _) => self.steam && self.chat,
@@ -464,9 +474,12 @@ impl PopupPolicy {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn allows_sound(self, kind: ToastKind) -> bool {
-        self.sound && !matches!(kind, ToastKind::Feedback) && self.allows(kind)
+        match kind {
+            ToastKind::Feedback => false,
+            ToastKind::DownloadComplete => self.download_sound,
+            _ => self.sound && self.allows(kind),
+        }
     }
 }
 
@@ -555,9 +568,125 @@ fn unseen_notification_previews<'a>(
     }).take(3)
 }
 
+/// Consume only the cancel controls, and only when the countdown banner owns input.
+fn consume_critical_cancel(
+    guard: &mut crate::bigpicture::system::display_ergonomics::BatteryGuard,
+    banner_secs: &mut Option<u8>,
+    queue: &mut Vec<crate::bigpicture::input::Press>,
+    take_escape: impl FnOnce() -> bool,
+) -> bool {
+    use crate::bigpicture::input::Press;
+    if banner_secs.is_none() {
+        return false;
+    }
+    let old_len = queue.len();
+    queue.retain(|press| !matches!(press, Press::A | Press::B));
+    let escape = take_escape(); // also consume Escape when pressed alongside A/B
+    if (escape || queue.len() != old_len) && guard.cancel_countdown() {
+        *banner_secs = None;
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod popup_policy_tests {
     use super::{PopupPolicy, Toast, ToastKind};
+
+    #[test]
+    fn download_popup_and_sound_follow_the_download_rule_not_feedback_or_other_sounds() {
+        use crate::bigpicture::system::notif_rules::{
+            CategoryNotifRule, NotificationCategory::DownloadComplete, NotificationPolicy,
+        };
+
+        let toast = Toast::preview(ToastKind::DownloadComplete, 0.0, false, Default::default);
+        let error = Toast::feedback_for_test("Download failed", "", 5.0);
+        let policy = |rules: &NotificationPolicy, legacy_dnd, notifications, in_game| {
+            PopupPolicy::from_flags_and_rules(legacy_dnd, true, notifications, false, in_game, rules)
+        };
+        let mut rules = NotificationPolicy::default();
+        // A completion can have sound even if every other notification category is muted.
+        for rule in rules.rules.values_mut() {
+            rule.play_sound = false;
+        }
+        rules.rules.insert(DownloadComplete, CategoryNotifRule {
+            show_toast: true, play_sound: true, show_in_game: false,
+        });
+        let allowed = policy(&rules, false, true, false);
+        assert!(toast.keep(allowed, false));
+        assert!(allowed.allows_sound(ToastKind::DownloadComplete));
+
+        // Changing policy while the toast is displayed removes it, not user-facing errors.
+        for suppressed in [policy(&rules, true, true, false), policy(&rules, false, false, false),
+                           policy(&rules, false, true, true)] {
+            assert!(!toast.keep(suppressed, false));
+            assert!(!suppressed.allows_sound(ToastKind::DownloadComplete));
+            assert!(error.keep(suppressed, false));
+        }
+        rules.rules.get_mut(&DownloadComplete).unwrap().show_in_game = true;
+        assert!(toast.keep(policy(&rules, false, true, true), false));
+        rules.auto_dnd_in_game = true;
+        assert!(!toast.keep(policy(&rules, false, true, true), false));
+        rules.do_not_disturb = true;
+        assert!(!toast.keep(policy(&rules, false, true, false), false));
+        rules.do_not_disturb = false;
+        rules.rules.get_mut(&crate::bigpicture::system::notif_rules::NotificationCategory::ChatMessage)
+            .unwrap().play_sound = true;
+        rules.rules.get_mut(&DownloadComplete).unwrap().play_sound = false;
+        let muted = policy(&rules, false, true, false);
+        assert!(toast.keep(muted, false));
+        assert!(!muted.allows_sound(ToastKind::DownloadComplete));
+        rules.rules.get_mut(&DownloadComplete).unwrap().show_toast = false;
+        let hidden = policy(&rules, false, true, false);
+        assert!(!toast.keep(hidden, false));
+        assert!(error.keep(hidden, false));
+    }
+
+    #[test]
+    fn critical_banner_consumes_only_cancel_and_never_rearms_in_the_same_cycle() {
+        use crate::bigpicture::input::Press;
+        use crate::bigpicture::system::display_ergonomics::{
+            BatteryAlertAction, BatteryAlertLevel, BatteryGuard,
+        };
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(15);
+
+        for (presses, mut escape) in [(vec![Press::A], false), (vec![Press::B], false),
+                                     (vec![], true), (vec![Press::B, Press::A], true)] {
+            let mut guard = BatteryGuard::default();
+            assert_eq!(guard.update(now, Some(5), true),
+                       BatteryAlertAction::Toast(BatteryAlertLevel::Critical5));
+            assert_eq!(guard.update(now, Some(5), true),
+                       BatteryAlertAction::StartCriticalCountdown { secs_remaining: 15 });
+            let mut banner = Some(1);
+            let mut queue = vec![Press::X];
+            queue.extend(presses);
+            assert!(super::consume_critical_cancel(&mut guard, &mut banner, &mut queue,
+                                                   || std::mem::take(&mut escape)));
+            assert_eq!(queue, [Press::X]);
+            assert!(!escape);
+            assert_eq!(banner, None);
+            assert_eq!(guard.countdown_remaining_secs(deadline), None);
+            for t in [deadline, deadline + Duration::from_secs(30)] {
+                assert_eq!(guard.update(t, Some(4), true), BatteryAlertAction::None);
+            }
+            // A dismissed banner must not swallow normal page keys.
+            queue.push(Press::A);
+            assert!(!super::consume_critical_cancel(&mut guard, &mut banner, &mut queue,
+                                                    || panic!("hidden banner read Escape")));
+            assert_eq!(queue, [Press::X, Press::A]);
+        }
+        let mut guard = BatteryGuard::default();
+        guard.update(now, Some(5), true);
+        guard.update(now, Some(5), true);
+        let mut banner = Some(1);
+        let mut queue = vec![Press::X];
+        assert!(!super::consume_critical_cancel(&mut guard, &mut banner, &mut queue, || false));
+        assert_eq!(queue, [Press::X]);
+        assert_eq!(guard.update(deadline, Some(5), true), BatteryAlertAction::TriggerCriticalSleep);
+        assert_eq!(guard.update(deadline, Some(5), true), BatteryAlertAction::None);
+    }
 
     #[test]
     fn live_notifications_do_not_repeat_or_consume_slots() {
@@ -1683,7 +1812,7 @@ impl SteamApp {
             Action::OpenChat(_) | Action::OpenGroupChat { .. } | Action::MarkRead(_)
             | Action::MarkGroupRead { .. } | Action::JoinGroupInvite { .. }
             | Action::JoinGame { .. } | Action::Navigate { .. } | Action::Toast(_)
-            | Action::LibraryLaunchSent(_)
+            | Action::DownloadCompleteToast(_) | Action::LibraryLaunchSent(_)
         ));
         self.friends_window = Default::default();
         self.friend_filter.clear();
@@ -2517,13 +2646,11 @@ impl SteamApp {
                                 }
                             });
                         });
+                        ui.label(i18n::t!("Press A, B or Esc to cancel sleep"));
                     });
             });
-        if cancel {
-            self.pending_policy_sleep = false;
-            if self.battery_guard.cancel_countdown() {
-                self.critical_battery_banner_secs = None;
-            }
+        if cancel && self.battery_guard.cancel_countdown() {
+            self.critical_battery_banner_secs = None;
         }
     }
 
@@ -2670,6 +2797,22 @@ impl SteamApp {
                     }
                 }
                 Action::Toast(text) => self.toast(now, text, ""),
+                Action::DownloadCompleteToast(text) => {
+                    let policy = self.refresh_popups();
+                    let kind = ToastKind::DownloadComplete;
+                    if policy.allows(kind) {
+                        self.push_toast(kind, now, text, "");
+                        if policy.allows_sound(kind) {
+                            use crate::bigpicture::nav_sound::{self, Cue, PlaybackPolicy};
+                            nav_sound::play_with_policy(Cue::Confirm, PlaybackPolicy {
+                                ui_nav_sounds: self.prefs.ui_nav_sounds,
+                                do_not_disturb: self.prefs.do_not_disturb,
+                                system_muted: self.bigpicture.sys_status.volume_muted,
+                                volume_percent: self.bigpicture.sys_status.volume_percent,
+                            });
+                        }
+                    }
+                }
                 Action::SetTheme(t) => self.prefs.theme = t,
                 Action::SetZoom(z) => self.prefs.zoom = z.clamp(0.7, 2.0),
                 Action::SetEnabled { id, enabled } => {
@@ -4349,6 +4492,16 @@ impl eframe::App for SteamApp {
         self.apply_actions(ctx, actions);
         let visible = !self.hidden && frame.is_window_attached();
         let show = crate::bigpicture::poll(self, ctx, visible);
+        // The poll above fills the controller queue. Give the visible countdown first
+        // refusal before drawer/page input or the power-policy deadline in this frame.
+        if visible {
+            consume_critical_cancel(
+                &mut self.battery_guard,
+                &mut self.critical_battery_banner_secs,
+                &mut self.bigpicture.queued,
+                || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)),
+            );
+        }
         // A boundary may have arrived while draining the channel.
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let show = !self.consume_resume(ctx) && show;

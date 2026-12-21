@@ -194,6 +194,8 @@ pub(crate) struct PinLockModal {
     opened_frame: Option<u64>,
     pending_presses: Vec<(Press, bool)>,
     feedback: Option<PinFeedback>,
+    /// Display-only monotonic clock. Never used for PIN verification or cooldown.
+    error_started_at: Option<std::time::Instant>,
     persist_to_disk: bool,
     persist_path: Option<std::path::PathBuf>,
     status_notice: Option<&'static str>,
@@ -237,6 +239,7 @@ impl PinLockModal {
             opened_frame: None,
             pending_presses: Vec::new(),
             feedback: None,
+            error_started_at: None,
             persist_to_disk: !cfg!(test),
             persist_path: None,
             status_notice: None,
@@ -305,6 +308,7 @@ impl PinLockModal {
 
     /// Overwrite and clear all buffered PIN digits so no plaintext remains in memory.
     pub(crate) fn wipe_draft(&mut self) {
+        self.error_started_at = None;
         for slot in &mut self.digits {
             *slot = PinInputKey::Digit(0);
         }
@@ -340,12 +344,7 @@ impl PinLockModal {
             return false;
         }
         self.digits.push(key);
-        if matches!(
-            self.feedback,
-            Some(PinFeedback::WrongAttempts { .. } | PinFeedback::ConfirmMismatch)
-        ) {
-            self.feedback = None;
-        }
+        self.clear_entry_error();
         if self.digits.len() == MAX_PIN_LEN {
             self.focus = KeypadCell::Confirm;
         }
@@ -357,8 +356,21 @@ impl PinLockModal {
         PinInputKey::digit(digit).is_some_and(|key| self.push_key(key, ctrl, now_secs))
     }
 
+    fn record_entry_error(&mut self, status: PinFeedback) {
+        self.feedback = Some(status);
+        self.error_started_at = Some(std::time::Instant::now());
+    }
+
+    fn clear_entry_error(&mut self) {
+        if matches!(self.feedback, Some(PinFeedback::WrongAttempts { .. } | PinFeedback::ConfirmMismatch)) {
+            self.feedback = None;
+        }
+        self.error_started_at = None;
+    }
+
     /// Remove the last entered digit. Returns `true` if a digit was removed.
     pub(crate) fn backspace(&mut self) -> bool {
+        self.clear_entry_error();
         if let Some(last) = self.digits.last_mut() {
             *last = PinInputKey::Digit(0);
             self.digits.pop();
@@ -422,14 +434,14 @@ impl PinLockModal {
                         ..
                     } => {
                         let _ = self.persist_controller(ctrl);
-                        self.feedback = Some(PinFeedback::WrongAttempts {
+                        self.record_entry_error(PinFeedback::WrongAttempts {
                             remaining: attempts_until_cooldown,
                         });
                         PinModalOutcome::Pending
                     }
                     PinVerifyOutcome::WrongPinCooldown { cooldown_secs, .. } => {
                         let _ = self.persist_controller(ctrl);
-                        self.feedback = Some(PinFeedback::Cooldown {
+                        self.record_entry_error(PinFeedback::Cooldown {
                             remaining_secs: cooldown_secs.max(1),
                         });
                         PinModalOutcome::Pending
@@ -456,14 +468,14 @@ impl PinLockModal {
                         ..
                     } => {
                         let _ = self.persist_controller(ctrl);
-                        self.feedback = Some(PinFeedback::WrongAttempts {
+                        self.record_entry_error(PinFeedback::WrongAttempts {
                             remaining: attempts_until_cooldown,
                         });
                         PinModalOutcome::Pending
                     }
                     PinVerifyOutcome::WrongPinCooldown { cooldown_secs, .. } => {
                         let _ = self.persist_controller(ctrl);
-                        self.feedback = Some(PinFeedback::Cooldown {
+                        self.record_entry_error(PinFeedback::Cooldown {
                             remaining_secs: cooldown_secs.max(1),
                         });
                         PinModalOutcome::Pending
@@ -496,7 +508,7 @@ impl PinLockModal {
                         PinModalOutcome::Configured
                     } else {
                         self.wipe_draft();
-                        self.feedback = Some(PinFeedback::ConfirmMismatch);
+                        self.record_entry_error(PinFeedback::ConfirmMismatch);
                         self.focus = KeypadCell::Digit(1);
                         PinModalOutcome::Pending
                     }
@@ -660,7 +672,7 @@ impl PinLockModal {
                 danger,
             )),
             Some(PinFeedback::ConfirmMismatch) => {
-                Some((t!("Incorrect PIN. {n} attempts remaining.", n = 0), danger))
+                Some((t!("The PINs do not match. Start again.").to_owned(), danger))
             }
             Some(PinFeedback::ConfirmStepPrompt) => {
                 Some((t!("Enter your 4-6 digit PIN to unlock").to_owned(), accent))
@@ -847,6 +859,11 @@ impl PinLockModal {
         let screen = ui.max_rect();
         let s = sanitize_scale(f.s);
         let steam = bp.is_steam_skin();
+        let reduced_motion = paint::is_reduced_motion_ctx(&ctx) || f.app.prefs.bigpicture_instant_menus;
+        let shake = super::steam_ui::modals::active_pin_error_secs(self.error_started_at, std::time::Instant::now(), reduced_motion);
+        if shake.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         let palette = SteamModalPalette::steam_deck();
         let t_theme = &f.t;
         if steam {
@@ -863,9 +880,7 @@ impl PinLockModal {
                 focused_cell: self.focus,
                 locked_out: cooldown_secs > 0,
                 feedback: feedback.as_ref().map(|(text, color)| (text.as_str(), *color)),
-                // The original host carries no elapsed animation timestamp;
-                // painting this slice must not start a new timing path.
-                error_shake_elapsed_secs: None,
+                error_shake_elapsed_secs: shake,
                 family: bp.active_glyph_family(bp.effective_pad_mode(f.app.prefs.bigpicture_hints)),
             };
             let events = draw_pin_modal(ui, screen, s, pointer_armed, &spec);
@@ -962,7 +977,8 @@ impl PinLockModal {
         let dot_r = (8.0 * s).clamp(5.0, 14.0);
         let dot_stride = (32.0 * s).clamp(20.0, 44.0);
         let total_dots_w = dot_stride * (MAX_PIN_LEN.saturating_sub(1) as f32);
-        let dots_start_x = inner.center().x - total_dots_w * 0.5;
+        let offset = shake.map_or(0.0, |elapsed| super::steam_ui::modals::pin_error_shake_offset_px(elapsed, reduced_motion) * s);
+        let dots_start_x = inner.center().x - total_dots_w * 0.5 + offset;
         let dots_y = y + dot_r + 6.0 * s;
         for idx in 0..MAX_PIN_LEN {
             let cx = dots_start_x + idx as f32 * dot_stride;
@@ -1367,6 +1383,8 @@ mod tests {
             Some(PinFeedback::WrongAttempts { remaining: 2 })
         );
 
+        assert!(modal.error_started_at.is_some(), "wrong unlock starts a display-only pulse");
+
         // Attempt 2 (wrong): 1 attempt remaining.
         for d in [2, 2, 2, 2] {
             assert!(modal.push_digit(d, &ctrl, 1_001));
@@ -1398,6 +1416,26 @@ mod tests {
         assert_eq!(modal.submit(&mut ctrl, 1_008), PinModalOutcome::Unlocked);
         assert_eq!(modal.entered_len(), 0);
         assert_eq!(ctrl.state(), PinLockState::Unlocked);
+    }
+
+    #[test]
+    fn confirmation_mismatch_uses_setup_copy_and_clears_the_same_error_as_backspace() {
+        let mut ctrl = PinLockController::unconfigured();
+        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 10);
+        for digits in [[1, 2, 3, 4], [4, 3, 2, 1]] {
+            for digit in digits { assert!(modal.push_digit(digit, &ctrl, 10)); }
+            assert_eq!(modal.submit(&mut ctrl, 10), PinModalOutcome::Pending);
+        }
+        assert_eq!(modal.feedback, Some(PinFeedback::ConfirmMismatch));
+        let color = Color32::RED;
+        assert_eq!(modal.display_feedback(color, color, color).unwrap().0, t!("The PINs do not match. Start again."));
+        assert!(modal.error_started_at.is_some());
+        assert!(!ctrl.is_configured());
+        assert!(!modal.backspace());
+        assert!(modal.feedback.is_none() && modal.error_started_at.is_none());
+        modal.record_entry_error(PinFeedback::WrongAttempts { remaining: 1 });
+        assert!(modal.push_digit(1, &ctrl, 11));
+        assert!(modal.feedback.is_none() && modal.error_started_at.is_none());
     }
 
     #[test]

@@ -1484,6 +1484,47 @@ class XcbAutoTiming(unittest.TestCase):
                          matched=3, expected=3, alignment_rate=1.0))
         self.assertTrue(all("flags" not in r for r in e["feedback"]))
 
+    def boundary_fixture(self):
+        e = self.fixture()
+        # Two 4 ms polls per 120 Hz vblank. On entry to a new sequence the
+        # first poll still sees the preceding fb; only the second sees the flip.
+        for row, fb in zip(e["snapshots"], [268, 268, 268, 264, 264, 268, 268, 264]):
+            row["primary_fb_id"] = fb
+        return e
+
+    def test_120hz_same_seq_boundary_flip_matches_one_feedback_per_completion(self):
+        e = self.boundary_fixture()
+        e["vblanks"] = scan["xwl_auto_kms"](e["snapshots"], e["target_before"])
+        self.assertEqual([v["fb_id"] for v in e["vblanks"]], [264, 268, 264])
+        self.assertEqual(scan["xwl_alignment"](e), dict(state="xcb-kms-timing-aligned",
+                         matched=3, expected=3, alignment_rate=1.0))
+
+    def test_same_seq_boundary_flip_rejects_conflicting_states(self):
+        for field, delta in (("crtc", 1), ("primary_plane_id", 1), ("vblank_ns", 1000)):
+            with self.subTest(field=field):
+                e = self.boundary_fixture()
+                e["snapshots"][3][field] += delta
+                with self.assertRaisesRegex(RuntimeError, "same vblank has conflicting KMS states"):
+                    scan["xwl_auto_kms"](e["snapshots"], e["target_before"])
+                self.assertNotEqual(scan["xwl_alignment"](e)["state"], "xcb-kms-timing-aligned")
+
+        for second_fb in (268, 999):  # A->B->A and A->B->C
+            with self.subTest(second_fb=second_fb):
+                e = self.boundary_fixture()
+                rows = e["snapshots"]
+                rows.insert(4, dict(rows[3], begin_ns=112_500_000, end_ns=112_700_000,
+                                    primary_fb_id=second_fb))
+                with self.assertRaisesRegex(RuntimeError, "same vblank has conflicting KMS states"):
+                    scan["xwl_auto_kms"](rows, e["target_before"])
+                self.assertNotEqual(scan["xwl_alignment"](e)["state"], "xcb-kms-timing-aligned")
+
+        for i in (0, 2):  # No preceding seq, or first fb did not carry over.
+            with self.subTest(sample=i):
+                e = self.boundary_fixture()
+                e["snapshots"][i]["primary_fb_id"] = 999
+                with self.assertRaisesRegex(RuntimeError, "same vblank has conflicting KMS states"):
+                    scan["xwl_auto_kms"](e["snapshots"], e["target_before"])
+
     def test_false_flip_or_stale_clocks_never_certify(self):
         for table, field, value in [
                 ("feedback","mode","copy"),("feedback","xid",43),("feedback","ust",1),
