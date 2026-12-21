@@ -47,6 +47,18 @@ pub enum Lang {
     English,
     SimplifiedChinese,
 }
+
+#[macro_export]
+macro_rules! t {
+    ($s:literal) => {
+        $s
+    };
+    ($s:literal, $($k:ident = $v:expr),+ $(,)?) => {{
+        let mut out = String::from($s);
+        $(out = out.replace(concat!("{", stringify!($k), "}"), &format!("{}", $v));)+
+        out
+    }};
+}
 """
 
 STUB_CLIENT_TOML = """\
@@ -60,6 +72,59 @@ STUB_CLIENT_LIB = """\
 pub mod store {
     pub fn config_dir() -> std::path::PathBuf {
         std::env::temp_dir().join("odin3-resume-probe-config")
+    }
+
+    pub fn preview_root() -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+pub mod pads {
+    pub fn active_game_app_id() -> u32 {
+        0
+    }
+}
+
+pub mod perf_profile {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Default)]
+    pub struct PerformanceProfile {
+        pub manual_gpu_clock_mhz: Option<u16>,
+        pub cpu_lavd: Option<bool>,
+    }
+
+    #[derive(Clone, Default)]
+    pub struct PerGameEntry {
+        pub enabled: bool,
+        pub profile: PerformanceProfile,
+    }
+
+    #[derive(Clone, Default)]
+    pub struct ProfileStore {
+        pub global: PerformanceProfile,
+        pub per_game: BTreeMap<u32, PerGameEntry>,
+    }
+
+    impl ProfileStore {
+        pub fn active_profile(&self, app_id: Option<u32>) -> PerformanceProfile {
+            if let Some(id) = app_id
+                && let Some(e) = self.per_game.get(&id)
+                && e.enabled
+            {
+                return e.profile.clone();
+            }
+            self.global.clone()
+        }
+    }
+
+    pub fn default_profiles_path() -> PathBuf {
+        crate::store::config_dir().join("perf-profiles.json")
+    }
+
+    pub fn load_from_path(_path: &Path) -> (ProfileStore, bool) {
+        (ProfileStore::default(), false)
     }
 }
 """
