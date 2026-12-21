@@ -2552,8 +2552,11 @@ mod tests {
         assert!(((620.-layout.hero_rect.height())*0.5-42.).abs()<0.1);
         assert!(layout.play_btn_rect.is_positive());
         assert!(layout.icon_btn_rects.iter().flatten().all(|r| r.is_positive() && !r.intersects(layout.play_btn_rect)));
+        // At 1920x936 the landscape-ratio cap already gives 536 on the legacy
+        // path too (preferred 604.8 is capped to 536), so the reference
+        // condition must never shrink the hero below the fallback height.
         let fallback=detail_hero_layout(view,72.,72.,false,false,1.8,true);
-        assert!(layout.hero_rect.height()>fallback.hero_rect.height());
+        assert!(layout.hero_rect.height()>=fallback.hero_rect.height());
     }
 
 
