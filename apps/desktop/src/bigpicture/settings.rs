@@ -465,6 +465,8 @@ pub struct SettingsState {
     pub(super) controller_templates: super::screens::controller_templates_preview::State,
     section: usize,
     section_initialized: bool,
+    /// Local to this launcher session; no OS clock, timezone or RTC writes.
+    gap2_clock_zone: usize,
     steam_theme_nav: steam_theme_nav::Navigation,
     skin_dropdown: skin_dropdown::SkinDropdown,
     osk_position_dropdown: osk_position_dropdown::PositionDropdown,
@@ -7762,7 +7764,7 @@ fn apply_controller_calibration_transition(bp: &mut BigPicture) {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 enum HubProfile { #[default] SteamOs, Xbox }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-enum HubPane { #[default] Overview, Layout, Quick }
+enum HubPane { #[default] Overview, Layout, Quick, Help }
 
 // A hub focus bookmark has no wizard page; only the wizard parent owns a panel.
 struct HubBookmark {
@@ -7783,12 +7785,14 @@ const HUB_ENTRY: &str = "ctrl-layout-hub";
 const HUB_BACK: &str = "ctrl-layout-hub-back";
 const HUB_LAYOUT: &str = "ctrl-hub-layout";
 const HUB_QUICK: &str = "ctrl-hub-quick";
+const GAP2_HUB_HELP: &str = "ctrl-hub-layout-help";
 
 fn hub_title(pane: HubPane) -> &'static str {
     match pane {
         HubPane::Overview => bi("Controller settings", "控制器设置"),
         HubPane::Layout => bi("Button layout", "按键布局"),
         HubPane::Quick => bi("Quick settings", "快速设置"),
+        HubPane::Help => bi("Layout help", "布局帮助"),
     }
 }
 
@@ -7845,7 +7849,10 @@ fn back_hub(bp: &mut BigPicture) -> bool {
         let parent = hub.overview.take();
         hub.pane = HubPane::Overview;
         bp.settings.controller_hub = Some(hub);
-        hub_focus(bp, if pane == HubPane::Layout { HUB_LAYOUT } else { HUB_QUICK }, parent);
+        let source = match pane {
+            HubPane::Layout => HUB_LAYOUT, HubPane::Help => GAP2_HUB_HELP, _ => HUB_QUICK,
+        };
+        hub_focus(bp, source, parent);
     }
     true
 }
@@ -7900,6 +7907,14 @@ fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads::templates
             rows.push(controller_toggle("ctrl-hub-face-layout", bi("Nintendo face-button layout (global)", "任天堂面板按键布局（全局）"),
                 cfg.calibration.nintendo_layout, |c| &mut c.calibration.nintendo_layout));
         }
+        HubPane::Help => {
+            rows.push(Row::Info { label: bi("Current button layout", "当前按键布局").into(),
+                value: bi("Button layout previews the bindings. Open a game's controller page to apply a per-game layout.",
+                    "按键布局可预览绑定。要应用单个游戏的布局，请打开该游戏的控制器页面。").into() });
+            rows.push(Row::Info { label: hub_title(HubPane::Quick).into(),
+                value: bi("Quick settings change the global controller configuration, not an individual game's layout.",
+                    "快速设置更改全局控制器配置，不更改单个游戏的布局。").into() });
+        }
         HubPane::Quick => {
             match profile {
                 HubProfile::SteamOs => {
@@ -7938,6 +7953,40 @@ fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads::templates
 mod w183_controller_hub_tests {
     use super::*;
     use client::pads::templates::ControllerTemplateId as Template;
+
+    #[test]
+    fn w194_gap2_clock_respects_system_half_hours_and_midnight() {
+        assert_eq!(gap2_clock_at(0, 86_399), None);
+        assert_eq!(gap2_clock_at(usize::MAX, 0), None);
+        assert_eq!(gap2_clock_at(1, 0).as_deref(), Some("00:00"));
+        assert_eq!(gap2_clock_at(2, 0).as_deref(), Some("06:30"));
+        assert_eq!(gap2_clock_at(4, 20 * 3600 + 59 * 60).as_deref(), Some("04:59"));
+        assert_eq!(gap2_clock_at(4, u64::MAX), gap2_clock_at(5, u64::MAX));
+    }
+
+    #[test]
+    fn w194_gap2_timezone_exposes_selected_value_and_help_restores_focus() {
+        let Row::Choice { key, value, step, .. } = gap2_timezone_row(4) else { panic!("clock choice") };
+        let menu = step.menu.expect("real local choice menu");
+        assert_eq!(key, "sys-launcher-clock-zone");
+        assert_eq!(menu.selected, Some(4));
+        assert_eq!(menu.entries[4].1, value);
+        let ctx = egui::Context::default(); let mut bp = BigPicture::default();
+        bp.open_settings_at(CONTROLLER, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        open_hub(&mut bp);
+        bp.scroller("rows").pos = 73.0;
+        bp.scroller("rows").target = 86.0;
+        enter_hub_pane(&mut bp, HubPane::Help);
+        assert_eq!(bp.settings.controller_hub.as_ref().unwrap().pane, HubPane::Help);
+        assert!(hub_rows(HubProfile::SteamOs, HubPane::Help, Template::default(), &Default::default())
+            .iter().skip(1).all(|r| matches!(r, Row::Info{..})));
+        assert!(consume_active_settings_back(&mut bp));
+        apply_controller_calibration_transition(&mut bp);
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id(GAP2_HUB_HELP)));
+        assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (73.0, 86.0));
+    }
 
     #[test]
     fn w183_controller_overview_contains_profile_layout_and_quick_routes() {
@@ -9161,11 +9210,58 @@ fn steam_step_value_font(steam_skin: bool, scale: f32) -> egui::FontId {
     if steam_skin { w::font(16.0 * scale) } else { w::font_medium(22.0 * scale) }
 }
 
+// Gap2: session-only clock zone. Offsets are explicitly fixed, not claims
+// about a city's future DST rules. Index zero always delegates to the OS.
+const GAP2_CLOCK_ZONES: [(&str, &str, Option<i16>); 6] = [
+    ("Follow system", "跟随系统", None),
+    ("UTC", "协调世界时 (UTC)", Some(0)),
+    ("UTC+06:30 Yangon", "UTC+06:30 仰光", Some(390)),
+    ("UTC+07:00 Bangkok", "UTC+07:00 曼谷", Some(420)),
+    ("UTC+08:00 Beijing", "UTC+08:00 北京", Some(480)),
+    ("UTC+08:00 Singapore", "UTC+08:00 新加坡", Some(480)),
+];
+
+fn gap2_clock_at(zone: usize, seconds: u64) -> Option<String> {
+    let offset = i64::from(GAP2_CLOCK_ZONES.get(zone)?.2?);
+    let minute = (((seconds / 60) % 1440) as i64 + offset).rem_euclid(1440);
+    Some(format!("{:02}:{:02}", minute / 60, minute % 60))
+}
+
+impl SettingsState {
+    pub(super) fn gap2_session_clock(&self) -> Option<String> {
+        if self.gap2_clock_zone == 0 { return None; }
+        let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        gap2_clock_at(self.gap2_clock_zone, seconds)
+    }
+}
+
+fn gap2_timezone_row(current: usize) -> Row {
+    let i = current.min(GAP2_CLOCK_ZONES.len() - 1);
+    let labels = GAP2_CLOCK_ZONES.map(|(en, zh, _)| bi(en, zh));
+    choice("sys-launcher-clock-zone", bi("Launcher clock time zone", "启动器时钟时区"),
+        bi("This session only. Does not change system time.", "仅本次会话，不更改系统时间。"),
+        labels[i].into(), i == 0, i + 1 == labels.len(), menu_step(labels, Some(i),
+            |bp, _, _, change| {
+                bp.settings.gap2_clock_zone = change.index(GAP2_CLOCK_ZONES.len(), bp.settings.gap2_clock_zone);
+            }))
+}
+
+fn gap2_hub_help_row() -> Row {
+    Row::Button { key: GAP2_HUB_HELP.into(), icon: icons::QUESTION,
+        label: bi("About the current button layout", "关于当前按键布局").into(),
+        danger: false, checked: false, act: act(|bp, _, _| enter_hub_pane(bp, HubPane::Help)) }
+}
+
 fn steam_settings_row_item(
-    focus: &mut Focus, ui: &Ui, painter: &Painter, id: Id, rect: Rect, clip: Rect, scale: f32,
+    focus: &mut Focus, ui: &Ui, painter: &Painter, id: Id, rect: Rect, clip: Rect, scale: f32, gap2: bool,
 ) -> Hit {
     let hit = focus.item(ui, id, rect, clip, Place::Bar);
-    steam_skin_settings::paint_settings_field_card(painter, rect, hit.focused, scale);
+    if gap2 && hit.focused && rect.intersects(clip) {
+        painter.with_clip_rect(painter.clip_rect().intersect(clip))
+            .rect_filled(rect, paint::radius(2.0 * scale), Color32::from_rgb(56, 58, 65));
+    } else {
+        steam_skin_settings::paint_settings_field_card(painter, rect, hit.focused, scale);
+    }
     hit
 }
 
@@ -9602,7 +9698,17 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         pos2(x - 12.0 * s, if header_scrolls { f.view.top() } else { rows_top - 8.0 * s }),
         pos2(x + width + 12.0 * s, f.view.bottom() - 6.0 * s),
     );
+    let gap2 = steam_skin && steam_launcher && matches!(bp.settings.section, SYSTEM | CONTROLLER)
+        && super::steam_ui::gap2_settings_display(f.view, s)
+        && !bp.settings.ensure_accessibility_loaded().high_contrast;
     let mut list_rows = rows(bp, f, ui.ctx(), steam_skin);
+    if gap2 {
+        if bp.settings.section == SYSTEM {
+            list_rows.insert(1.min(list_rows.len()), gap2_timezone_row(bp.settings.gap2_clock_zone));
+        } else if bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
+            list_rows.push(gap2_hub_help_row());
+        }
+    }
     if bp.in_game() {
         for row in &mut list_rows {
             let label = match row {
@@ -9648,14 +9754,18 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let row_top = if header_scrolls { area.top() - pos } else { y };
     // The same-device official capture uses separated cards. Keep legacy
     // spacing for AuroraDefault and use actual card bounds for focus/reveal.
-    let row_gap = gap_style.map_or_else(|| if steam_skin { steam_settings_card_gap(s) } else { 10.0 * s },
-        |style| 11.0 * style.unit);
+    let row_gap = if gap2 { 6.0 * s } else { gap_style.map_or_else(|| if steam_skin { steam_settings_card_gap(s) } else { 10.0 * s },
+        |style| 11.0 * style.unit) };
     let control_scale = steam_settings_control_scale(s, steam_skin && !bp.in_game());
     let field_label_font = gap_style.map_or_else(|| if steam_skin { w::font(16.0 * s) } else { w::font_semibold(22.0 * s) },
         |style| w::font(30.0 * style.unit));
     let field_note_font = w::font(gap_style.map_or(if steam_skin { 12.0 * s } else { 17.5 * s }, |style| 25.0 * style.unit));
     let field_height = |label_h, note_h, has_note| {
-        if let Some(style) = gap_style {
+        if gap2 {
+            // Measured groups use 88px for a short action and 121-122px for
+            // a described field at reference scale. Never truncate wrapped text.
+            steam_field_height(label_h, note_h, has_note, s).max(if has_note { 68.0 } else { 49.0 } * s)
+        } else if let Some(style) = gap_style {
             let min = if has_note { 122.0 } else { 87.0 } * style.unit;
             steam_field_height(label_h, note_h, has_note, s).max(min)
         } else if steam_skin { steam_field_height(label_h, note_h, has_note, s) }
@@ -9682,7 +9792,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         let hit = if gap_group.is_some_and(|group| group.key() == key) {
             bp.focus.item(child, id, r, row_clip, Place::Bar)
         } else if steam_skin {
-            steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip, s)
+            steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip, s, gap2)
         } else {
             bp.focus.item(child, id, r, row_clip, Place::Bar)
         };
@@ -9782,7 +9892,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     rendered_rows.push(bounds);
                     first_row.get_or_insert(bounds);
                     let hit = if steam_skin {
-                        steam_settings_row_item(&mut bp.focus, &child, &q, id, r, row_clip, s)
+                        steam_settings_row_item(&mut bp.focus, &child, &q, id, r, row_clip, s, gap2)
                     } else {
                         let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
                         q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
@@ -12491,7 +12601,7 @@ mod tests {
                 let rect = Rect::from_min_size(pos2(area.left(), area.top() + index as f32 * 74.0 - scroll), vec2(area.width(), 64.0));
                 let id = theme_id(&key);
                 let painter = ui.painter().with_clip_rect(area);
-                let hit = steam_settings_row_item(&mut bp.focus, ui, &painter, id, rect, area, 1.0);
+                let hit = steam_settings_row_item(&mut bp.focus, ui, &painter, id, rect, area, 1.0, false);
                 ui.painter().with_clip_rect(area).text(rect.center(), Align2::CENTER_CENTER, &label, w::font(15.0), Color32::WHITE);
                 if hit.focused {
                     bp.settings.last_row_index = Some(index);
@@ -12538,7 +12648,7 @@ mod tests {
                             _ => None,
                         }) {
                             let painter = ui.painter().with_clip_rect(screen);
-                            let hit = steam_settings_row_item(&mut bp.focus, ui, &painter, id, row, screen, 1.0);
+                            let hit = steam_settings_row_item(&mut bp.focus, ui, &painter, id, row, screen, 1.0, false);
                             let mut picked = None;
                             route_settings_action(
                                 &mut picked, &mut toasts, hit.activated,

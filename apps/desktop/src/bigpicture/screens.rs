@@ -3670,12 +3670,14 @@ pub(crate) fn build_game_detail_model(
                 title: badge.to_string(),
                 subtitle: ach_summary.sync_badge().to_string(),
                 open_news_index: None,
+                image: None,
             });
         } else if let Some(rarest) = &ach_summary.rarest_unlocked {
             ach_activity_highlights.push(DetailActivityItem {
                 title: format!("{} ({:.1}%)", rarest.name, rarest.global_percent),
                 subtitle: ach_summary.sync_badge().to_string(),
                 open_news_index: None,
+                image: None,
             });
         }
     }
@@ -3718,6 +3720,7 @@ pub(crate) fn build_game_detail_model(
         title: e.title,
         subtitle: ui::date(e.time),
         open_news_index: Some(post_idx),
+        image: e.capsule.or(e.header),
     }));
 
     #[cfg(target_os = "linux")]
@@ -3933,6 +3936,11 @@ pub(crate) fn apply_game_detail_action(
         GameDetailAction::OpenSupport => {
             if !f.app.demo && id != 0 && f.app.state.steam_id != 0 {
                 bp.open(Page::Support(f.app.state.steam_id, Some(id)), f.now);
+            }
+        }
+        GameDetailAction::OpenStoreShot(index) => {
+            if !soundtrack && !f.app.demo && id != 0 && index < shot_count(f.app, f.actions, id) {
+                bp.open(Page::Shots(id, index), f.now);
             }
         }
         GameDetailAction::OpenMedia => {

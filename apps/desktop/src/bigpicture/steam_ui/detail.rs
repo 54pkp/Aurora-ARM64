@@ -156,6 +156,8 @@ pub(crate) struct DetailActivityItem {
     pub title: String,
     pub subtitle: String,
     pub open_news_index: Option<usize>,
+    /// Publisher-provided art from the very same event, never a captured UI.
+    pub image: Option<String>,
 }
 
 /// Compact friend-playing entry rendered inside `DetailTab::Activity`.
@@ -221,6 +223,7 @@ pub(crate) enum GameDetailAction {
     OpenStorePage,
     OpenSupport,
     OpenMedia,
+    OpenStoreShot(usize),
     OpenWorkshop,
     OpenCommunityNews,
     OpenNewsPost(usize),
@@ -441,6 +444,7 @@ struct DetailDrawInput {
     logo_anchor: Option<LibraryLogoAnchor>,
     interface_high_contrast: Option<bool>,
     odin_launcher: bool,
+    store_shots: Vec<(usize, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -486,6 +490,19 @@ pub(crate) fn draw(
     let verified_odin = super::chrome::verified_odin_chrome_session();
     let odin_launcher = verified_odin && !bp.in_game();
     let interface_high_contrast = super::chrome::launcher_detail_high_contrast(bp, ui, verified_odin);
+    // The client has a real storefront gallery and a separate local media
+    // library, but no public user-submission feed. Never relabel store media
+    // as a community submission. Only ask the existing, age-filtered store
+    // path while actually viewing the native Community tab.
+    let store_shots = if model.active_tab == DetailTab::Community && odin_launcher
+        && !model.is_soundtrack && !f.app.demo && model.app_id != 0
+        && interface_high_contrast == Some(false) && super::gap2_wide(f.view, f.s) {
+        super::super::screens::with_store(f.app, f.actions, |st, cx| {
+            st.details_for(cx, model.app_id).map(|d| d.screenshots.iter().enumerate()
+                .filter(|(_, shot)| shot.thumb.starts_with("https://")).take(3)
+                .map(|(index, shot)| (index, shot.thumb.clone())).collect::<Vec<_>>())
+        }).flatten().unwrap_or_default()
+    } else { Vec::new() };
     let logo_anchor = f.app.state.apps.as_ref()
         .and_then(|apps| apps.get(&model.app_id))
         .and_then(|app| app.logo_anchor);
@@ -503,6 +520,7 @@ pub(crate) fn draw(
             logo_anchor,
             interface_high_contrast,
             odin_launcher,
+            store_shots,
         },
         model,
     )
@@ -657,11 +675,18 @@ fn draw_inner(
 
     // The detail strip has no full-width rules. Leave the measured air
     // between the action buttons and the selected, rounded label.
-    let tab_bar_rect = Rect::from_min_size(
+    let flow_strip = Rect::from_min_size(
         pos2(content_left, layout.action_row_rect.bottom() + 4.0 * s),
         vec2(content_w, (44.0 * s).max(paint::MIN_HIT_TARGET_PX)),
     );
 
+    let gap2 = style.native_ambient && super::gap2_wide(view, s)
+        && matches!(model.active_tab, DetailTab::Activity | DetailTab::Community);
+    let (tab_bar_rect, body_clip) = gap2_strip_and_clip(flow_strip, clip, view, gap2);
+    if gap2 && tab_bar_rect.top() > flow_strip.top() {
+        let band = Rect::from_min_max(pos2(view.left(), tab_bar_rect.top()), pos2(view.right(), tab_bar_rect.bottom()));
+        ui.painter().rect_filled(band, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+    }
     let tab_items = detail_tab_items(
         model, style.native_rail, i18n::language() == i18n::Lang::SimplifiedChinese,
     );
@@ -684,13 +709,19 @@ fn draw_inner(
 
     // 5. Active Lower Tab Content.
     let panel_area = Rect::from_min_size(
-        pos2(content_left, tab_bar_rect.bottom() + 18.0 * s),
+        pos2(content_left, flow_strip.bottom() + 18.0 * s),
         vec2(content_w, 1.0),
     );
+    let body_ui = gap2.then(|| {
+        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+        body.set_clip_rect(body_clip);
+        body
+    });
+    let content_ui = body_ui.as_ref().unwrap_or(ui);
     let (panel_h, panel_action) = match model.active_tab {
-        DetailTab::Activity => draw_activity_tab(bp, ui, panel_area, clip, model, s),
+        DetailTab::Activity => draw_activity_tab(bp, content_ui, panel_area, body_clip, model, s, gap2),
         DetailTab::YourStuff => draw_your_stuff_tab(bp, ui, panel_area, clip, model, s),
-        DetailTab::Community => draw_community_tab(bp, ui, panel_area, clip, model, s),
+        DetailTab::Community => draw_community_tab(bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots),
         DetailTab::GameInfo => draw_game_info_tab(bp, ui, panel_area, clip, model, s),
     };
     if action.is_none() {
@@ -1861,6 +1892,62 @@ fn paint_notice_box(p: &Painter, left: f32, top: f32, width: f32, text: &str, s:
     h
 }
 
+// The body keeps its natural scroll origin even when the tab strip is pinned.
+// Never register a second tab hit target or add the pin distance to content height.
+fn gap2_strip_and_clip(flow: Rect, clip: Rect, view: Rect, enabled: bool) -> (Rect, Rect) {
+    if !enabled || flow.top() >= view.top() { return (flow, clip); }
+    let pinned = flow.translate(vec2(0.0, view.top() - flow.top()));
+    let body = Rect::from_min_max(pos2(clip.left(), clip.top().max(pinned.bottom())), clip.max);
+    (pinned, body)
+}
+
+fn gap2_community_tile(area: Rect, index: usize, scale: f32) -> Rect {
+    let gap = 10.0 * scale;
+    let w = ((area.width() - 2.0 * gap) / 3.0).max(1.0);
+    let h = w * (9.0 / 16.0) + 36.0 * scale;
+    Rect::from_min_size(pos2(area.left() + (index % 3) as f32 * (w + gap),
+        area.top() + (index / 3) as f32 * (h + gap)), vec2(w, h))
+}
+
+// The media card registers the same semantic ID as the legacy row. Download
+// art only when visible. Missing/network-failed art gets a neutral icon, never
+// a borrowed image. Pointer, D-pad and scrolling all share this one rectangle.
+#[allow(clippy::too_many_arguments)]
+fn gap2_card(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id, title: &str,
+    subtitle: Option<&str>, icon: &str, image: Option<&str>, s: f32) -> bool {
+    use super::super::focus::Place;
+    let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+    if hit.focused { bp.focus.hide_ring(); }
+    if !rect.intersects(clip) { return hit.activated; }
+    let pad = 10.0 * s;
+    let footer = if subtitle.is_some() { 54.0 } else { 36.0 } * s;
+    let split = (rect.bottom() - footer).max(rect.top());
+    let visual = Rect::from_min_max(rect.min, pos2(rect.right(), split));
+    let p = ui.painter().with_clip_rect(clip.intersect(rect));
+    let radius = primitives::corner_radius(2.0 * s);
+    let (face, ink) = if hit.focused {
+        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+    } else { (SpPalette::GREYNEUTRAL_6, SpPalette::HIGH_EMPHASIS) };
+    p.rect_filled(rect, radius, face);
+    if visual.intersects(clip) {
+        p.rect_filled(visual, radius, Color32::from_rgb(27, 33, 40));
+        if !image.is_some_and(|url| w::paint_cover(ui, visual, url, radius)) {
+            p.text(visual.center(), Align2::CENTER_CENTER, icon, w::font(32.0 * s), SpPalette::GREYNEUTRAL_11);
+        }
+    }
+    let width = (rect.width() - 2.0 * pad).max(1.0);
+    paint::line(&p, pos2(rect.left()+pad, split+17.0*s), Align2::LEFT_CENTER,
+        title, w::font_semibold(16.0*s), ink, width);
+    if let Some(text) = subtitle {
+        paint::line(&p, pos2(rect.left()+pad, split+38.0*s), Align2::LEFT_CENTER,
+            text, w::font(13.0*s), ink, width);
+    }
+    if hit.focused {
+        p.rect_stroke(rect, radius, Stroke::new(2.0*s, SpPalette::FOCUS_BG), StrokeKind::Inside);
+    }
+    hit.activated
+}
+
 fn draw_activity_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -1868,6 +1955,7 @@ fn draw_activity_tab(
     clip: Rect,
     model: &GameDetailModel,
     s: f32,
+    gap2: bool,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
@@ -1947,6 +2035,17 @@ fn draw_activity_tab(
     for (idx, item) in model.activities.iter().take(8).enumerate() {
         let sub = (!item.subtitle.is_empty()).then_some(item.subtitle.as_str());
         if let Some(news_idx) = item.open_news_index {
+            if gap2 && let Some(url) = item.image.as_deref().filter(|url| !url.is_empty()) {
+                let card_w = (width * (2.0 / 3.0)).min(620.0 * s);
+                let h = card_w * (9.0 / 16.0) + if sub.is_some() { 54.0 } else { 36.0 } * s;
+                let r = Rect::from_min_size(pos2(left, y), vec2(card_w, h));
+                if gap2_card(bp, ui, r, clip, Id::unique(("bp-steam-detail-activity-post", model.app_id, idx)),
+                    &item.title, sub, icons::IMAGE, Some(url), s) && action.is_none() {
+                    action = Some(GameDetailAction::OpenNewsPost(news_idx));
+                }
+                y += h + 10.0 * s;
+                continue;
+            }
             let h = if sub.is_some() { sub_row_h } else { row_h };
             let hit = primitives::sp_row_action(
                 ui,
@@ -2182,6 +2281,7 @@ fn draw_your_stuff_tab(
     (y - area.top(), action)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_community_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -2189,6 +2289,8 @@ fn draw_community_tab(
     clip: Rect,
     model: &GameDetailModel,
     s: f32,
+    gap2: bool,
+    store_shots: &[(usize, String)],
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
@@ -2229,6 +2331,43 @@ fn draw_community_tab(
         t!("Discussions"),
         GameDetailAction::OpenDiscussions,
     ));
+
+    if gap2 {
+        if !store_shots.is_empty() {
+            let title = if i18n::language() == i18n::Lang::SimplifiedChinese { "商店截图" } else { "Store screenshots" };
+            primitives::sp_section_header(ui.painter(), Rect::from_min_size(pos2(left, y),
+                vec2(width, header_h)), title, s);
+            let gallery = Rect::from_min_size(pos2(left, y + header_h + 4.0*s), vec2(width, 1.0));
+            for (i, (original, url)) in store_shots.iter().take(3).enumerate() {
+                let rect = gap2_community_tile(gallery, i, s);
+                if gap2_card(bp, ui, rect, clip, Id::unique(("bp-steam-detail-store-shot", model.app_id, *original)),
+                    &format!("{} {}", title, original + 1), None, icons::CAMERA, Some(url), s) && action.is_none() {
+                    action = Some(GameDetailAction::OpenStoreShot(*original));
+                }
+                y = rect.bottom() + 14.0*s;
+            }
+        }
+        if model.has_media_page {
+            rows.push((Id::unique(("bp-steam-detail-comm-media", model.app_id)), t!("Screenshots"),
+                GameDetailAction::OpenMedia));
+        }
+        let grid = Rect::from_min_size(pos2(left, y), vec2(width, 1.0));
+        for (i, (id, label, act)) in rows.into_iter().enumerate() {
+            let rect = gap2_community_tile(grid, i, s);
+            let icon = match act {
+                GameDetailAction::OpenCommunityHub => icons::USERS,
+                GameDetailAction::OpenGuides => icons::BOOKS,
+                GameDetailAction::OpenWorkshop => icons::PUZZLE,
+                GameDetailAction::OpenMedia => icons::CAMERA,
+                _ => icons::CHATS,
+            };
+            if gap2_card(bp, ui, rect, clip, id, label, None, icon, None, s) && action.is_none() {
+                action = Some(act);
+            }
+            y = rect.bottom();
+        }
+        return (y - area.top(), action);
+    }
 
     for (id, label, act) in rows {
         let hit = primitives::sp_row_action(
@@ -2517,6 +2656,87 @@ mod tests {
 
 
     #[test]
+    fn w194_gap2_pin_preserves_flow_offsets_and_clips_under_fixed_strip() {
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let initial = Rect::from_min_size(pos2(54.0, 100.0), vec2(1812.0, 79.0));
+        assert!(super::super::gap2_wide(view, 1.8));
+        for (w, h, s) in [(800.0, 936.0, 1.8), (1920.0, 300.0, 1.8),
+            (1920.0, 936.0, 3.0), (1920.0, 936.0, f32::NAN)] {
+            assert!(!super::super::gap2_wide(Rect::from_min_size(Pos2::ZERO, vec2(w,h)), s));
+        }
+        for delta in [0.0, 133.0, 224.0, 364.0, 595.0] {
+            let natural = initial.translate(vec2(0.0, -delta));
+            let (shown, body) = gap2_strip_and_clip(natural, view, view, true);
+            assert_eq!(shown.top(), natural.top().max(view.top()));
+            assert_eq!(shown.size(), natural.size());
+            assert_eq!(body.bottom(), view.bottom());
+            if delta > 0.0 { assert_eq!(body.top(), shown.bottom()); }
+            assert_eq!(gap2_strip_and_clip(natural, view, view, false), (natural, view));
+        }
+    }
+
+    #[test]
+    fn w194_gap2_community_grid_wraps_without_overlapping_hit_rects() {
+        let grid = Rect::from_min_size(pos2(54.0, 200.0), vec2(1812.0, 1.0));
+        let tiles = (0..5).map(|i| gap2_community_tile(grid, i, 1.8)).collect::<Vec<_>>();
+        assert_eq!(tiles[0].left(), grid.left());
+        assert!((tiles[2].right() - grid.right()).abs() < 0.01);
+        assert_eq!(tiles[3].left(), tiles[0].left());
+        assert_eq!(tiles[3].top()-tiles[0].bottom(), 18.0);
+        for (i,r) in tiles.iter().enumerate() {
+            assert!(r.is_positive());
+            assert!(tiles[i+1..].iter().all(|other| !r.intersects(*other)));
+        }
+    }
+
+    #[test]
+    fn w194_gap2_gallery_opens_original_filtered_shot_not_grid_position() {
+        let mut bp = BigPicture::default();
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,1080.0));
+        let model = sample_game_model(DetailTab::Community);
+        let sources = vec![(2usize, "https://example.invalid/2.png".into()),
+            (5, "https://example.invalid/5.png".into())];
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let rect = Rect::from_min_size(pos2(54.0,200.0), vec2(1812.0,1.0));
+            bp.focus.current = Some(Id::unique(("bp-steam-detail-store-shot", model.app_id, 5usize)));
+            bp.focus.begin(ui, None, true);
+            // Offscreen target retains pad activation without initiating a fetch.
+            result = draw_community_tab(&mut bp, ui, rect, Rect::NOTHING, &model, 1.8, true, &sources).1;
+        });
+        out.textures_delta.clear();
+        assert_eq!(result, Some(GameDetailAction::OpenStoreShot(5)));
+    }
+
+    #[test]
+    fn w194_gap2_live_cards_return_the_original_news_and_community_actions() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let area = Rect::from_min_size(pos2(54.0, 200.0), vec2(1812.0, 1.0));
+        let mut model = sample_game_model(DetailTab::Community);
+        model.friends_playing.clear(); model.has_community_news_page = false;
+        model.activities[0].open_news_index = Some(7);
+        // An offscreen art test must not initiate image loading.
+        model.activities[0].image = Some("https://example.invalid/event.png".into());
+        for (community, source, wanted) in [
+            (true, Id::unique(("bp-steam-detail-comm-guides", model.app_id)), GameDetailAction::OpenGuides),
+            (false, Id::unique(("bp-steam-detail-activity-post", model.app_id, 0usize)), GameDetailAction::OpenNewsPost(7)),
+        ] {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                bp.focus.current = Some(source);
+                bp.focus.begin(ui, None, true);
+                result = if community { draw_community_tab(&mut bp, ui, area, view, &model, 1.8, true, &[]).1 }
+                    else { draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, true).1 };
+            });
+            out.textures_delta.clear();
+            assert_eq!(result, Some(wanted));
+        }
+    }
+
+    #[test]
     fn w28_odin_detail_tabs_hide_unverified_ornaments_and_keep_real_pointer_activation() {
         use super::super::super::focus::Focus;
         let ctx = egui::Context::default();
@@ -2529,7 +2749,7 @@ mod tests {
         model.achievements_unlocked = 1;
         model.achievements_total = 2;
         model.activities = vec![DetailActivityItem {
-            title: "Old activity fixture".into(), subtitle: String::new(), open_news_index: None,
+            title: "Old activity fixture".into(), subtitle: String::new(), open_news_index: None, image: None,
         }];
         let tabs = detail_tab_items(&model, true, true);
         let compact = detail_tab_items(&model, false, true);
@@ -3310,6 +3530,7 @@ mod tests {
                 title: "Balance Update 1.38".into(),
                 subtitle: "Update · Yesterday".into(),
                 open_news_index: Some(0),
+                image: None,
             }],
             has_media_page: true,
             has_workshop_page: true,
@@ -3389,7 +3610,7 @@ mod tests {
                         glyph_family: GlyphFamily::SteamDeck,
                         logo_anchor: None,
                         interface_high_contrast: None,
-                        odin_launcher: false,
+                        odin_launcher: false, store_shots: Vec::new(),
                     },
                     model,
                 );
@@ -3896,7 +4117,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck,
                     logo_anchor: None,
                     interface_high_contrast: None,
-                    odin_launcher: false,
+                    odin_launcher: false, store_shots: Vec::new(),
                 }, &model).1;
             });
             out.textures_delta.clear();

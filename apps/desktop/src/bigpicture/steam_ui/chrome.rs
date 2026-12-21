@@ -1347,7 +1347,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         UserPresence::Offline
     };
 
-    let clock_text = if bp.sys_status.clock.is_empty() && odin != Some(OdinChrome::Home) {
+    let session_clock = (verified_odin && !bp.in_game() && !high_contrast && super::gap2_wide(f.view, s))
+        .then(|| bp.settings.gap2_session_clock()).flatten();
+    let clock_text = if let Some(text) = session_clock.as_deref() {
+        text
+    } else if bp.sys_status.clock.is_empty() && odin != Some(OdinChrome::Home) {
         "12:00"
     } else {
         bp.sys_status.clock.as_str()

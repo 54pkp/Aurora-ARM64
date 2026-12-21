@@ -30,3 +30,16 @@ pub(crate) mod modals;
 pub(crate) mod osk;
 pub(crate) mod primitives;
 pub(crate) mod qam;
+
+/// Geometry budget of the landscape reference, in UI points after scale. An
+/// ultrawide, tiny window or zoomed accessibility view retains its old layout.
+pub(in crate::bigpicture) fn gap2_wide(view: egui::Rect, scale: f32) -> bool {
+    primitives::rect_is_finite(view) && scale.is_finite() && scale > 0.0
+        && (920.0..=1240.0).contains(&(view.width() / scale))
+        && (430.0..=680.0).contains(&(view.height() / scale))
+        && (1.60..=2.20).contains(&(view.width() / view.height()))
+}
+
+pub(in crate::bigpicture) fn gap2_settings_display(view: egui::Rect, scale: f32) -> bool {
+    chrome::verified_odin_chrome_session() && gap2_wide(view, scale)
+}
