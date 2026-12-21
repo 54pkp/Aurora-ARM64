@@ -145,6 +145,8 @@ impl SteamGlyph {
                 | Press::Screenshot
                 | Press::SaveClip
                 | Press::BrightnessStep(_)
+                | Press::VolumeStep(_)
+                | Press::VolumeMute
                 | Press::ToggleMagnifier
                 | Press::ForceQuitPrompt => Self::KeyCap("Guide"),
             };
@@ -173,6 +175,8 @@ impl SteamGlyph {
             | Press::Screenshot
             | Press::SaveClip
             | Press::ToggleMagnifier
+            | Press::VolumeStep(_)
+            | Press::VolumeMute
             | Press::ForceQuitPrompt => Self::Steam,
         }
     }

@@ -1,6 +1,15 @@
 //! Display, resolution, and color settings.
 use super::*;
 
+// Calibration register counts are diagnostic values, not refresh-rate choices.
+fn refresh_calibration_subtitle(status: Option<&panel_refresh::PanelCalibrationStatus>) -> &'static str {
+    match status {
+        Some(st) if st.supported && st.has_saved_overrides() => t!("Calibrated"),
+        Some(st) if st.supported => t!("Factory default"),
+        _ => t!("Read-only · Standard panel timing"),
+    }
+}
+
 pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
     ensure_display_color_loaded(&mut bp.settings, ctx);
     let _ = bp.settings.ensure_accessibility_loaded();
@@ -165,20 +174,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE);
     bp.settings.panel_refresh_rate = Some(refresh_rate);
     let is_120hz = refresh_rate == panel_refresh::OdinRefreshRate::Hz120;
-    let cal_status_text = match bp.settings.panel_cal_cache.as_ref().and_then(|(_, c)| c.as_ref()) {
-        Some(st) if st.supported => {
-            let prefix = if st.has_saved_overrides() {
-                t!("Calibrated")
-            } else {
-                t!("Factory default")
-            };
-            match st.format_timing_summary() {
-                Some(timing) => format!("{prefix} · {timing}"),
-                None => prefix.to_string(),
-            }
-        }
-        _ => t!("Read-only · Standard panel timing").to_string(),
-    };
+    let cal_status_text = refresh_calibration_subtitle(
+        bp.settings.panel_cal_cache.as_ref().and_then(|(_, status)| status.as_ref()),
+    );
     let mut out = vec![
         Row::ColorPreview {
             params: preview_params,
@@ -187,7 +185,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         choice(
             "disp-refresh-rate",
             t!("Refresh rate"),
-            &cal_status_text,
+            cal_status_text,
             refresh_rate.label().to_string(),
             !is_120hz,
             is_120hz,
@@ -937,4 +935,22 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
             }),
         ),
     ]
+}
+
+#[cfg(test)]
+mod refresh_subtitle_tests {
+    use super::*;
+
+    #[test]
+    fn live_register_counts_are_not_refresh_rate_choices() {
+        let factory = panel_refresh::PanelCalibrationStatus {
+            supported: true, live_120: Some(56), live_60: Some(2006), ..Default::default()
+        };
+        assert_eq!(refresh_calibration_subtitle(Some(&factory)), t!("Factory default"));
+        let calibrated = panel_refresh::PanelCalibrationStatus { saved_120: Some(57), ..factory };
+        assert_eq!(refresh_calibration_subtitle(Some(&calibrated)), t!("Calibrated"));
+        let unsupported = panel_refresh::PanelCalibrationStatus { supported: false, ..calibrated };
+        assert_eq!(refresh_calibration_subtitle(Some(&unsupported)), refresh_calibration_subtitle(None));
+        assert_eq!(refresh_calibration_subtitle(None), t!("Read-only · Standard panel timing"));
+    }
 }

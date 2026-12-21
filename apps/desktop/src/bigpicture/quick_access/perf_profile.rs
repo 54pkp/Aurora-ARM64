@@ -46,6 +46,51 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use ui::{icons, widgets as w};
 
+fn telemetry_quantity(value: impl std::fmt::Display, unit: &str) -> String {
+    format!("{value}\u{00A0}{unit}")
+}
+
+fn scheduler_readout(enabled: bool) -> String {
+    let state = if enabled { t!("On") } else { t!("Off") };
+    t!("LAVD CPU scheduler: {state}", state = state)
+}
+
+// Wrap between complete readings first. This also works for languages that
+// allow a line break between almost any two characters.
+fn telemetry_lines(parts: &[String], width: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for part in parts {
+        if current.is_empty() {
+            current.push_str(part);
+        } else {
+            let joined = format!("{current} · {part}");
+            if measure(&joined) <= width {
+                current = joined;
+            } else {
+                lines.push(std::mem::replace(&mut current, part.clone()));
+            }
+        }
+    }
+    if !current.is_empty() { lines.push(current); }
+    lines
+}
+
+fn telemetry_note(rows: &mut DrawerRows<'_>, parts: &[String]) {
+    if parts.is_empty() { return; }
+    let painter = rows.ui.painter();
+    let width = (rows.span.span() - 8.0 * rows.s).max(40.0);
+    let x = rows.span.min + 4.0 * rows.s;
+    let font = w::font(17.5 * rows.s);
+    let lines = telemetry_lines(parts, width, |s| paint::text_width(painter, s, font.clone()));
+    for line in lines {
+        // Only an individual reading wider than the entire panel needs to wrap.
+        let rect = paint::wrapped(painter, pos2(x, rows.y), &line, font.clone(), rows.theme.text_dim, width, 4);
+        rows.y = rect.bottom() + 2.0 * rows.s;
+    }
+    rows.y += 14.0 * rows.s;
+}
+
 const SHARPNESS_LEVELS: [u8; 6] = [0, 1, 2, 3, 4, 5];
 pub(super) const ACTIVE_PERF_PROFILE_CTX_KEY: &str = "aurora_active_perf_profile";
 #[cfg(target_os = "linux")]
@@ -1038,17 +1083,18 @@ impl Panel {
                 parts.push(format!("{temp:.1}°C"));
             }
             if let Some(rpm) = tel.fan_rpm {
-                parts.push(format!("{rpm} RPM"));
+                parts.push(telemetry_quantity(rpm, "RPM"));
             }
             if let Some(gov) = tel.governor {
-                parts.push(t!("Governor: {gov}", gov = gov.label(i18n::language())));
+                let value = gov.label(i18n::language()).replace(' ', "\u{00A0}");
+                parts.push(t!("Governor: {gov}", gov = value));
             }
             if let Some(mode) = tel.gpu_manual {
                 parts.push(if mode { t!("GPU: manual") } else { t!("GPU: auto") }.to_owned());
             }
-            if let Some(mhz) = tel.gpu_clock_mhz { parts.push(format!("{mhz} MHz")); }
+            if let Some(mhz) = tel.gpu_clock_mhz { parts.push(telemetry_quantity(mhz, "MHz")); }
             if let Some(lavd) = tel.cpu_lavd {
-                parts.push(format!("{}: {}", t!("LAVD CPU scheduler"), if lavd { t!("On") } else { t!("Off") }));
+                parts.push(scheduler_readout(lavd));
             }
             if let Some(actual) = tel.profile
                 && actual != displayed_armada
@@ -1056,9 +1102,7 @@ impl Panel {
                 parts.push(t!("Active power profile: {profile}", profile = actual.label(i18n::language())));
             }
             if let Some(n) = tel.download_leases { parts.push(t!("Download mode leases: {n}", n = n)); }
-            if !parts.is_empty() {
-                rows.note(&parts.join(" · "));
-            }
+            telemetry_note(rows, &parts);
         }
 
         #[cfg(target_os = "linux")]
@@ -1079,7 +1123,7 @@ impl Panel {
                     }
                     if let Some(mhz) = configured
                         && let Some(i) = qa_notch_slider(rows, step, "perf-gpu-mhz", icons::SLIDERS,
-                            t!("GPU clock"), &format!("{mhz} MHz"), 95,
+                            t!("GPU clock"), &telemetry_quantity(mhz, "MHz"), 95,
                             usize::from((mhz.clamp(160, 1100) - 160 + 5) / 10), None)
                     {
                         changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = Some(160 + i as u16 * 10));
@@ -1518,6 +1562,20 @@ fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::Sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_telemetry_wraps_between_readings_and_keeps_units_together() {
+        let rpm = telemetry_quantity(2400, "RPM");
+        let mhz = telemetry_quantity(800, "MHz");
+        assert_eq!(rpm, "2400\u{00A0}RPM");
+        assert_eq!(mhz, "800\u{00A0}MHz");
+        let parts = vec![rpm, "调速器：按需".to_owned(), mhz];
+        let count = |s: &str| s.chars().count() as f32;
+        assert_eq!(telemetry_lines(&parts, 10.0, count), parts);
+        assert_eq!(telemetry_lines(&parts, 80.0, count), vec![parts.join(" · ")]);
+        assert_eq!(scheduler_readout(false), t!("LAVD CPU scheduler: {state}", state = t!("Off")));
+    }
+
     use client::perf_profile::{
         GameProfileEntry, PROFILES_FILENAME, build_runtime_env, clear_runtime_overrides, is_protected_env_key,
         transition_runtime_env,

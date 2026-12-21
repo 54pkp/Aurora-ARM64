@@ -207,6 +207,8 @@ pub enum Press {
     SaveClip,
     /// Guide + LS vertical: step display brightness (+1 up, -1 down).
     BrightnessStep(i8),
+    VolumeStep(i8),
+    VolumeMute,
     /// Guide + LB: toggle screen magnifier.
     ToggleMagnifier,
     /// Guide + B sustained hold: prompt to force-quit active game.

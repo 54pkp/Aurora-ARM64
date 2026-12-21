@@ -2121,7 +2121,7 @@ fn missing_title_job(p: &Painter, title: &str, s: f32, width: f32, ink: Color32,
         .any(|word| paint::text_width(p, word, font.clone()) > width);
     let mut job = LayoutJob::simple(title.to_owned(), font, ink, width);
     job.wrap.max_rows = if soundtrack { 3 } else { 2 };
-    job.wrap.break_anywhere = oversize_word;
+    job.wrap.break_anywhere = !soundtrack || oversize_word;
     job.wrap.overflow_character = Some('\u{2026}');
     job.halign = egui::Align::Center;
     job
@@ -6745,7 +6745,8 @@ mod tests {
 
         // 2. RemotePlay displays read-only notice with ZERO dead streaming CTA buttons.
         let mut rp_model = sample_model(LibraryTab::RemotePlay);
-        rp_model.remote_play_notice = Some(remote_play::filter_notice_text());
+        let expected_notice = remote_play::filter_notice_text();
+        rp_model.remote_play_notice = Some(expected_notice);
         let mut bp_rp = BigPicture::default();
         let mut out_rp = ctx.run_ui(
             egui::RawInput {
@@ -6765,8 +6766,8 @@ mod tests {
             })
             .collect();
         assert!(
-            rp_texts.iter().any(|t| t.contains("独立版 Aurora")),
-            "RemotePlay tab must display explicit read-only remote_play::FILTER_NOTICE"
+            rp_texts.iter().any(|t| t == expected_notice),
+            "RemotePlay tab must display explicit read-only remote_play::filter_notice_text()"
         );
         assert!(
             !rp_texts.iter().any(|t| t.eq_ignore_ascii_case("Stream")),

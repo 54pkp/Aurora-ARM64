@@ -3019,11 +3019,16 @@ def xwl_alignment(e):
     counts = Counter()
     for prev, cur in changes:
         if xcb and prev["seq"] == cur["seq"]:
-            # The vblank query and the plane snapshot are not atomic. A later
-            # poll can first see the new fb for the already-observed sequence.
-            candidates = [v for v in flips if v["seq"] == cur["seq"]
-                          and v["vblank_ns"] == cur["vblank_ns"]
-                          and v["vblank_ns"] <= prev["begin_ns"] <= cur["end_ns"]]
+            # A late read can complete the current vblank, or show the next
+            # fb in the front porch. Only consider a completion owning that fb.
+            next_seq = (cur["seq"] + 1) & 0xffffffff
+            candidates = [
+                v for v in flips if v["fb_id"] == cur["primary_fb_id"]
+                and ((v["seq"] == cur["seq"] and v["vblank_ns"] == cur["vblank_ns"]
+                      and v["vblank_ns"] <= prev["begin_ns"] <= cur["end_ns"])
+                     or (v["seq"] == next_seq
+                         and 0 < (v["vblank_ns"] - cur["begin_ns"]) * mhz <= 150_000_000_000))
+            ]
         else:
             candidates = [v for v in flips if prev["begin_ns"] <= v["vblank_ns"] <= cur["end_ns"]]
         if len(candidates) == 1:
@@ -3045,6 +3050,9 @@ def xwl_auto_kms(rows, target):
     last = None
     previous_seq_fb = None
     changed_in_seq = False
+    stable_count = 0
+    front_porch_fb = None  # provisional until the very next sequence confirms it
+    conflict = "same vblank has conflicting KMS states"
     for r in rows:
         require(r.get("source") == "odin3-planes" and r.get("vblank_source") == "drm_wait_vblank"
                 and r.get("clock") == "CLOCK_MONOTONIC" and r.get("output") == target["output"]
@@ -3061,25 +3069,39 @@ def xwl_auto_kms(rows, target):
                "plane_id": r["primary_plane_id"], "fb_id": r["primary_fb_id"],
                "source": "drm_wait_vblank"}
         if last is not None and row["seq"] == last["seq"]:
-            require(all(row[k] == last[k] for k in ("vblank_ns", "crtc", "plane_id")),
-                    "same vblank has conflicting KMS states")
-            if row["fb_id"] != last["fb_id"]:
-                # Only a transition from the preceding sequence's final fb is
-                # attributable. No unknown predecessor, second change or bounce.
-                require(not changed_in_seq and last["fb_id"] == previous_seq_fb,
-                        "same vblank has conflicting KMS states")
+            require(front_porch_fb is None
+                    and all(row[k] == last[k] for k in ("vblank_ns", "crtc", "plane_id")), conflict)
+            if row["fb_id"] == last["fb_id"]:
+                stable_count += 1
+            else:
+                require(not changed_in_seq and previous_seq_fb is not None, conflict)
+                if last["fb_id"] == previous_seq_fb:
+                    # The first poll still showed the old fb. This sequence
+                    # owns the new fb, including in its aliased completion.
+                    last["fb_id"] = row["fb_id"]
+                else:
+                    # The old fb was already stable this sequence. A change in
+                    # its final 15% may belong to the *next* vblank: do not
+                    # rewrite this completion, or accept another same-seq row.
+                    require(stable_count >= 2 and (r["begin_ns"] - at) * target["refresh_mhz"]
+                            >= 850_000_000_000, conflict)
+                    front_porch_fb = row["fb_id"]
                 changed_in_seq = True
-                # 'last' is also the completion entry when this seq is in bounds.
-                last["fb_id"] = row["fb_id"]
             continue
         if last is not None:
             require((row["seq"] - last["seq"]) & 0xffffffff == 1
                     and row["vblank_ns"] > last["vblank_ns"], "gap in DRM vblank sampling")
+            if front_porch_fb is not None:
+                require(row["fb_id"] == front_porch_fb
+                        and all(row[k] == last[k] for k in ("crtc", "plane_id")), conflict)
+                front_porch_fb = None
             previous_seq_fb = last["fb_id"]
+        stable_count = 1
         changed_in_seq = False
         if lo < at < hi:
             completions.append(row)
         last = row
+    require(front_porch_fb is None, conflict)
     return completions
 
 

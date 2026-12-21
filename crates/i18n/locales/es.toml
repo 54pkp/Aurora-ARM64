@@ -4980,3 +4980,23 @@
 # Wave 7B slot-05 i18n keys
 "Stop this game?" = "¿Detener este juego?"
 "Unsaved game progress may be lost." = "Es posible que se pierda el progreso no guardado."
+
+# Wave 8 slot-03 i18n keys
+"LAVD CPU scheduler: {state}" = "Planificador de CPU LAVD: {state}"
+"Deck uses hidraw motion; xb360 has no gyro" = "Deck usa hidraw para el movimiento; xb360 no tiene giroscopio"
+"Connect two or more controllers to reorder player slots." = "Conecta al menos dos mandos para cambiar el orden de los jugadores."
+"Left/Right reorders controller slot (P1–P4)." = "Izquierda/derecha: cambia la posición del mando (P1–P4)."
+
+# Wave 8 slot-02 i18n keys
+"Another Wi-Fi change is pending." = "Hay otro cambio de Wi-Fi en curso."
+"Check that both devices show the same code." = "Comprueba que ambos dispositivos muestran el mismo código."
+"Confirm Bluetooth pairing" = "Confirmar el emparejamiento Bluetooth"
+"Could not connect. Check the network and try again." = "No se pudo conectar. Comprueba la red e inténtalo de nuevo."
+"Display colors" = "Colores de la pantalla"
+"Enter a password or select an open network." = "Introduce una contraseña o selecciona una red abierta."
+"Hide password" = "Ocultar contraseña"
+"Open network (no password)" = "Red abierta (sin contraseña)"
+"Pair" = "Emparejar"
+"Refresh Bluetooth devices" = "Actualizar dispositivos Bluetooth"
+"Show password" = "Mostrar contraseña"
+"Wi-Fi connection not confirmed." = "No se ha confirmado la conexión Wi-Fi."

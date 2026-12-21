@@ -2722,7 +2722,7 @@
 "Could not connect to Decky Loader. Showing local installations." = "无法连接到 Decky Loader，仅显示本机安装信息。"
 "Could not verify the Aurora handheld session. Decky was not contacted." = "无法确认 Aurora 掌机会话，未连接 Decky。"
 "Decky" = "Decky"
-"Decky Loader did not respond in time." = "Decky Loader 响应超时，未自动重试。请检查服务后刷新。"
+"Decky Loader did not respond in time." = "Decky Loader 响应超时，请检查服务后手动刷新。"
 "Decky Loader is not running. Showing local installations." = "Decky Loader 未运行，仅显示本机插件。启动后请刷新。"
 "Decky Loader rejected the plugin list request." = "Decky Loader 拒绝了获取插件列表的请求。"
 "Decky Loader {version}" = "Decky Loader {version}"
@@ -4951,3 +4951,23 @@
 # Wave 7B slot-05 i18n keys
 "Stop this game?" = "要停止此游戏吗？"
 "Unsaved game progress may be lost." = "未保存的游戏进度可能会丢失。"
+
+# Wave 8 slot-03 i18n keys
+"LAVD CPU scheduler: {state}" = "LAVD CPU 调度器：{state}"
+"Deck uses hidraw motion; xb360 has no gyro" = "Deck 通过 hidraw 读取体感；xb360 无陀螺仪"
+"Connect two or more controllers to reorder player slots." = "连接两个或更多手柄即可调整玩家顺序。"
+"Left/Right reorders controller slot (P1–P4)." = "按左／右键调整手柄顺序（P1–P4）。"
+
+# Wave 8 slot-02 i18n keys
+"Another Wi-Fi change is pending." = "另一项 Wi-Fi 操作正在进行。"
+"Check that both devices show the same code." = "请确认两台设备显示的代码相同。"
+"Confirm Bluetooth pairing" = "确认蓝牙配对"
+"Could not connect. Check the network and try again." = "无法连接。请检查网络后重试。"
+"Display colors" = "显示颜色"
+"Enter a password or select an open network." = "请输入密码，或选择开放网络。"
+"Hide password" = "隐藏密码"
+"Open network (no password)" = "开放网络（无需密码）"
+"Pair" = "配对"
+"Refresh Bluetooth devices" = "刷新蓝牙设备"
+"Show password" = "显示密码"
+"Wi-Fi connection not confirmed." = "尚未确认 Wi-Fi 连接。"

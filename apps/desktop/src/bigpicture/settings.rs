@@ -185,8 +185,7 @@ pub(crate) use display_ergonomics::{POWER_SLEEP_POLICY_FILENAME, POWER_SLEEP_MAX
 pub(crate) const POWER_SLEEP_PRESETS_MINS: [u16; 6] = [0, 5, 10, 15, 30, 60];
 const _: () = assert!(POWER_SLEEP_PRESETS_MINS[5] <= POWER_SLEEP_MAX_MINS);
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-#[derive(Clone, Debug)]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 enum WifiModalState {
     Connect {
         ssid: String,
@@ -195,15 +194,28 @@ enum WifiModalState {
         psk: String,
         /// `0` = SSID field (for hidden networks), `1` = Password field.
         active_field: u8,
+        osk_open: bool,
+        open_network: bool,
+        origin: Id,
+        // A job receipt arrives asynchronously; never lose the field contents on rejection.
+        submitted_at: Option<(Instant, Option<String>, bool)>,
         show_psk: bool,
         error: Option<String>,
     },
     ForgetConfirm {
         name: String,
         uuid: String,
+        origin: Id,
         /// Default `false` (Cancel-default safety).
         focus_confirm: bool,
     },
+}
+
+struct BtPairModal {
+    prompt: bluez_manager::BtPasskeyPrompt,
+    origin: Id,
+    fresh: bool,
+    pointer_armed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -391,6 +403,8 @@ pub struct SettingsState {
     bt_cache: Option<(Instant, BluetoothProbeSnapshot)>,
     bt_rx: Option<std::sync::mpsc::Receiver<BluetoothProbeSnapshot>>,
     bt_scan: Option<bluez_manager::BluetoothScanSession>,
+    bt_pair_session: Option<std::sync::Arc<bluez_manager::BtPairSession>>,
+    bt_pair_modal: Option<BtPairModal>,
     /// Wave 23: Live OSK preferences (`$XDG_CONFIG_HOME/aurora/osk_prefs.json`).
     osk_prefs: OskPreferences,
     osk_prefs_loaded: bool,
@@ -405,7 +419,7 @@ pub struct SettingsState {
     storage_prefs_loaded: bool,
     eject_confirm: Option<EjectConfirmState>,
     /// Wave 26 (`A4`): Native Big Picture Wi-Fi password / hidden-SSID / forget modal state.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     wifi_modal: Option<WifiModalState>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     wifi_scanned_once: bool,
@@ -437,7 +451,19 @@ impl SettingsState {
         self.family_readout.observe(state, event, received, FamilyReceiptStamp::now());
     }
 
+    fn cancel_bt_pair(&mut self) {
+        if let Some(session) = self.bt_pair_session.take() {
+            if let Some(modal) = self.bt_pair_modal.take() {
+                session.answer(modal.prompt.id, bluez_manager::BtPairDecision::Reject);
+            }
+            session.cancel();
+        }
+        self.bt_pair_modal = None;
+    }
+
     pub(super) fn stop_input_test(&mut self) {
+        // Also called when Big Picture loses visibility or the window loses focus.
+        self.cancel_bt_pair();
         self.input_test = None;
     }
 
@@ -470,9 +496,10 @@ impl SettingsState {
         self.confirm_until = 0.0;
         self.signout_guard = None;
         self.eject_confirm = None;
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        { self.wifi_modal = None; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            self.wifi_modal = None;
             if self.section == INTERNET {
                 self.wifi_scanned_once = false;
             }
@@ -496,6 +523,9 @@ impl SettingsState {
     /// A new Settings visit starts on the selected rail, not the previous visit's body.
     /// The per-frame skin fallback must not call this visit-boundary reset.
     pub(super) fn reset_for_reopen(&mut self) {
+        self.cancel_bt_pair();
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        { self.wifi_modal = None; }
         self.reset_themes_navigation();
         self.last_focus = None;
         self.last_row_index = None;
@@ -1419,6 +1449,11 @@ fn back_from_root_body(bp: &mut BigPicture) -> bool {
 
 /// One active Settings layer handles Back, before the launcher pops the page.
 pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
+    if matches!(bp.page(), Page::Settings) {
+        if system::cancel_pair_back(bp) { return true; }
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        if system::wifi_back(bp) { return true; }
+    }
     (listed_dropdown_root(bp) && consume_listed_back(bp)) || consume_skin_dropdown_back(bp)
         || consume_osk_position_back(bp) || consume_osk_theme_back(bp)
         || close_storage_details(bp)
@@ -1484,6 +1519,10 @@ fn paint_settings_action_field(
     p.rect_filled(field.button, paint::radius(2.0 * s), fill);
     paint::line(&p, field.button.center(), Align2::CENTER_CENTER, button, w::font(16.0 * s),
         ink, (field.button.width() - 16.0 * s).max(0.0));
+}
+
+fn display_color_labels<'a>(key: &str, label: &'a str) -> Option<(&'static str, &'a str)> {
+    display_color_action_field(key, label).map(|button| (t!("Display colors"), button))
 }
 
 fn display_color_action_field<'a>(key: &str, label: &'a str) -> Option<&'a str> {
@@ -1714,6 +1753,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let steam_skin = current_active_skin(ui.ctx(), &mut bp.settings).is_steam_game_mode();
     if bp.settings.initialize_section(steam_skin) {
         bp.focus.current = None;
+    }
+    if system::show_bt_pair_modal(bp, ui, f) {
+        return f.view.height();
     }
     if show_eject_confirm_modal(bp, ui, f, steam_skin) {
         return f.view.height();
@@ -2541,7 +2583,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 } else if controller_inventory {
                     gap18_inventory::action(&key, &label).or_else(|| controller_action_field(&key, &label, &act))
                 } else if steam_skin && section == DISPLAY {
-                    display_color_action_field(&key, &label).map(|button| ("", button))
+                    display_color_labels(&key, &label)
                 } else {
                     None
                 };

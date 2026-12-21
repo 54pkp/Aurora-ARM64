@@ -542,6 +542,9 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     out
 }
 
+fn bluetooth_refresh_label() -> &'static str { t!("Refresh Bluetooth devices") }
+fn bluetooth_status_label() -> &'static str { t!("Bluetooth devices") }
+
 pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     if drain_receipts(f, &BT_RECEIPTS) {
         bp.settings.bt_cache = None;
@@ -639,7 +642,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
         Row::Button {
             key: "bt-refresh".into(),
             icon: icons::REFRESH,
-            label: t!("Bluetooth devices").into(),
+            label: bluetooth_refresh_label().into(),
             danger: false,
             checked: false,
             act: act(|bp, f, ctx| {
@@ -652,13 +655,14 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     ];
     if snap.devices.is_empty() {
         out.push(Row::Info {
-            label: t!("Bluetooth devices").into(),
+            label: bluetooth_status_label().into(),
             value: if snap.available { t!("No paired devices") } else { t!("Bluetooth unavailable") }.into(),
         });
     } else {
         for dev in snap.devices {
             let mac = dev.mac.clone();
             let rfkill_copy = snap.rfkill.clone();
+            let pair_name = dev.name.clone();
             let paired = dev.paired;
             let connected = dev.connected;
             let status_suffix = match (paired, connected, dev.battery_pct) {
@@ -674,7 +678,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 label: format!("{} ({status_suffix})", dev.name),
                 danger: false,
                 checked: connected,
-                act: act(move |_, f, ctx| {
+                act: act(move |bp, f, ctx| {
                     let cmds = if !paired {
                         bluez_manager::build_pair_and_connect_cmds(&mac)
                     } else if connected {
@@ -683,10 +687,19 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                         bluez_manager::build_connect_cmd(&mac).map(|c| vec![c])
                     };
                     match cmds {
-                        Ok(mut list) => {
-                            // Pair/Connect is not blanket permission to trust future service requests.
-                            list.retain(|c| c.args.first().is_none_or(|v| v != "trust"));
-                            spawn_safe_bt_cmds(f, ctx.clone(), list, rfkill_copy);
+                        Ok(list) => {
+                            if !paired {
+                                if bp.settings.bt_pair_session.as_ref().is_some_and(|s| s.active()) {
+                                    f.actions.push(Action::Toast(t!("Another Bluetooth change is pending").into()));
+                                    return;
+                                }
+                                let session = bluez_manager::BtPairSession::new(mac.clone(), pair_name);
+                                bp.settings.bt_pair_session = Some(session.clone());
+                                ctx.request_repaint();
+                                spawn_bt_job(f, ctx.clone(), list, rfkill_copy, Some(session));
+                            } else {
+                                spawn_safe_bt_cmds(f, ctx.clone(), list, rfkill_copy);
+                            }
                         }
                         Err(err) => f.actions.push(Action::Toast(err.to_string())),
                     }
@@ -777,6 +790,10 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                     hidden: true,
                     psk: String::new(),
                     active_field: 0,
+                    osk_open: true,
+                    open_network: false,
+                    submitted_at: None,
+                    origin: Id::unique(("bp-set-row", INTERNET, "net-wifi-hidden")),
                     show_psk: false,
                     error: None,
                 });
@@ -812,6 +829,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             let sec = net.security;
             let saved_uuid = net.saved_uuid.clone();
             let in_use = net.in_use;
+            let origin = Id::unique(("bp-set-row", INTERNET, format!("net-wifi-ap-{idx}-{}", net.bssid).as_str()));
             out.push(Row::Button {
                 key: format!("net-wifi-ap-{idx}-{}", net.bssid),
                 icon: icons::LINK,
@@ -838,6 +856,10 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                             hidden: false,
                             psk: String::new(),
                             active_field: 1,
+                            osk_open: true,
+                            open_network: false,
+                            origin,
+                            submitted_at: None,
                             show_psk: false,
                             error: None,
                         });
@@ -871,6 +893,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                     bp.settings.wifi_modal = Some(WifiModalState::ForgetConfirm {
                         name: name_forget.clone(),
                         uuid: uuid_forget.clone(),
+                        origin: Id::unique(("bp-set-row", INTERNET, format!("net-wifi-saved-forget-{idx}").as_str())),
                         focus_confirm: false,
                     });
                 }),
@@ -1507,7 +1530,14 @@ pub(super) fn spawn_safe_bt_cmds(
     cmds: Vec<bluez_manager::ArgvCommand>,
     rfkill_entries: Vec<bluez_manager::RfkillEntry>,
 ) {
+    spawn_bt_job(f, ctx, cmds, rfkill_entries, None);
+}
 
+fn spawn_bt_job(
+    f: &Frame, ctx: egui::Context, cmds: Vec<bluez_manager::ArgvCommand>,
+    rfkill_entries: Vec<bluez_manager::RfkillEntry>,
+    pair: Option<std::sync::Arc<bluez_manager::BtPairSession>>,
+) {
     #[cfg(target_os = "linux")]
     f.app._rt.spawn(async move {
         let result = tokio::time::timeout(Duration::from_secs(45), async {
@@ -1524,16 +1554,162 @@ pub(super) fn spawn_safe_bt_cmds(
                     if !same_controller { return Err("Bluetooth rfkill target changed or is blocked".into()); }
                     host_output("rfkill", &cmd.args).await?;
                 } else {
-                    bluez_manager::native::device_action(&bus, name, &cmd).await?;
+                    if cmd.args.first().is_some_and(|v| v == "pair") {
+                        let session = pair.as_ref().ok_or("Bluetooth pairing requires a user session")?;
+                        if cmd.args.get(1) != Some(&session.mac) { return Err("Pairing target changed".into()); }
+                        bluez_manager::native::pair_device_with_agent(name, session.clone(), ctx.clone()).await?;
+                    } else {
+                        if pair.as_ref().is_some_and(|s| !s.active()) { return Err("Pairing canceled".into()); }
+                        bluez_manager::native::device_action(&bus, name, &cmd).await?;
+                    }
                 }
             }
             Ok::<(),String>(())
         }).await.map_err(|_| t!("Bluetooth operation timed out").to_string()).and_then(|x| x);
+        if let Some(session) = pair { session.cancel(); }
         receipt(&BT_RECEIPTS, result.map(|_| t!("Bluetooth device state updated").to_string()));
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     #[cfg(not(target_os = "linux"))]
-    { let _ = (f, cmds, rfkill_entries); receipt(&BT_RECEIPTS, Err(t!("Bluetooth unavailable").into())); ctx.request_repaint(); }
+    { if let Some(session) = pair { session.cancel(); } let _ = (f, cmds, rfkill_entries); receipt(&BT_RECEIPTS, Err(t!("Bluetooth unavailable").into())); ctx.request_repaint(); }
+}
+
+fn restore_modal_origin(bp: &mut BigPicture, origin: Id) {
+    bp.focus.redirect_direction(origin);
+    bp.settings.last_focus = Some(origin);
+    bp.preferred = Some(origin);
+}
+
+fn bt_origin(mac: &str) -> Id {
+    Id::unique(("bp-set-row", BLUETOOTH, format!("bt-dev-{mac}").as_str()))
+}
+
+pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
+    let Some(session) = bp.settings.bt_pair_session.as_ref() else { return false };
+    let active = session.active() || bp.settings.bt_pair_modal.is_some();
+    let origin = bt_origin(&session.mac);
+    if let Some(prompt) = session.visible_prompt() {
+        session.answer(prompt.id, bluez_manager::BtPairDecision::Reject);
+    }
+    bp.settings.cancel_bt_pair();
+    if active { restore_modal_origin(bp, origin); }
+    active
+}
+
+fn pair_focus(fresh: bool, current: Option<Id>, cancel: Id, confirm: Id) -> Id {
+    if !fresh && current == Some(confirm) { confirm } else { cancel }
+}
+
+fn pair_choice(fresh: bool, cancel: bool, pair: bool) -> Option<bluez_manager::BtPairDecision> {
+    if fresh { None } else if cancel { Some(bluez_manager::BtPairDecision::Reject) }
+    else if pair { Some(bluez_manager::BtPairDecision::Confirm) } else { None }
+}
+
+pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool {
+    let Some(session) = bp.settings.bt_pair_session.clone() else { return false };
+    if bp.settings.section != BLUETOOTH || bp.settings.bluetooth_overview_parent.is_some() {
+        bp.settings.cancel_bt_pair(); return false;
+    }
+    let prompt = session.visible_prompt();
+    if !session.active() {
+        let shown = bp.settings.bt_pair_modal.take();
+        bp.settings.cancel_bt_pair();
+        if let Some(modal) = shown {
+            bp.focus.take_press();
+            restore_modal_origin(bp, modal.origin);
+            return true;
+        }
+        return false;
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(150));
+    let Some(prompt) = prompt else {
+        if let Some(modal) = bp.settings.bt_pair_modal.take() { restore_modal_origin(bp, modal.origin); }
+        return false; // Just Works: don't invent an approval dialog.
+    };
+    let cancel = Id::unique("bt-pair-cancel");
+    let confirm = Id::unique("bt-pair-confirm");
+    let origin = bt_origin(&prompt.mac);
+    let mut modal = bp.settings.bt_pair_modal.take().filter(|m| m.prompt.id == prompt.id)
+        .unwrap_or(BtPairModal { prompt, origin, fresh: true, pointer_armed: false });
+    bp.focus.current = Some(pair_focus(modal.fresh, bp.focus.current, cancel, confirm));
+    if modal.fresh { bp.focus.take_press(); }
+    bp.preferred = Some(cancel);
+    let screen = ui.ctx().content_rect();
+    let s = f.s;
+    let steam = bp.is_steam_skin();
+    let bg = if steam { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
+    let fg = if steam { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
+    let card = Rect::from_center_size(screen.center(), vec2((580. * s).min(screen.width()),
+        (310. * s).min(screen.height())));
+    let p = ui.painter().clone();
+    p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(185));
+    p.rect_filled(card, paint::radius(10. * s), bg);
+    let row = |frac: f32| pos2(card.center().x, card.top() + frac * card.height());
+    let name: String = modal.prompt.device_name.chars().filter(|c| !c.is_control()).take(80).collect();
+    for (frac, label, size) in [(0.11, t!("Confirm Bluetooth pairing").to_owned(), 23.0),
+        (0.25, name, 19.0), (0.36, modal.prompt.mac.clone(), 16.0),
+        (0.51, bluez_manager::format_passkey_six_digits(modal.prompt.passkey), 34.0),
+        (0.68, t!("Check that both devices show the same code.").to_owned(), 17.0)] {
+        paint::line(&p, row(frac), Align2::CENTER_CENTER, &label, w::font_semibold(size * s), fg, card.width() * 0.92);
+    }
+    let mut choices = [false; 2];
+    for (i, (id, label)) in [(cancel, t!("Cancel")), (confirm, t!("Pair"))].into_iter().enumerate() {
+        let rect = Rect::from_center_size(pos2(card.left() + card.width() * (0.26 + 0.48 * i as f32), row(0.86).y),
+            vec2(card.width() * 0.43, card.height() * 0.15));
+        let pointer_ok = modal.pointer_armed;
+        let controller = bp.focus.controller_press_on(id);
+        let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
+        choices[i] = hit.activated && (controller || pointer_ok);
+        p.rect_filled(rect, paint::radius(6.0 * s), if hit.focused { f.t.accent } else { f.t.surface_hover });
+        p.text(rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(19.0 * s), if hit.focused { f.t.on_accent } else { fg });
+    }
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if let Some(choice) = if esc { Some(bluez_manager::BtPairDecision::Reject) }
+        else { pair_choice(modal.fresh, choices[0], choices[1]) } {
+        session.answer(modal.prompt.id, choice);
+        restore_modal_origin(bp, origin);
+    } else {
+        if modal.fresh { bp.focus.current = Some(cancel); }
+        if !ui.input(|i| i.pointer.any_down()) { modal.pointer_armed = true; }
+        modal.fresh = false;
+        bp.settings.bt_pair_modal = Some(modal);
+    }
+    true
+}
+
+// Pure input ownership rules, shared with off-device fixtures.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_y_route(open: bool, y: bool) -> (bool, bool) { (open && y, !open && y) }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_back_layer(open: &mut bool) -> bool {
+    // true means close the dialog and restore its original row.
+    !std::mem::take(open)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_field(field: u8) -> Id { Id::unique(("bp-wifi-edit", field)) }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn wifi_back(bp: &mut BigPicture) -> bool {
+    let Some(mut modal) = bp.settings.wifi_modal.take() else { return false };
+    let origin = match &mut modal {
+        WifiModalState::Connect { osk_open, active_field, origin, .. } => {
+            if !wifi_back_layer(osk_open) {
+                bp.osk.reset_focus();
+                let field = wifi_field(*active_field);
+                bp.focus.current = Some(field);
+                bp.preferred = Some(field);
+                bp.settings.wifi_modal = Some(modal);
+                return true;
+            }
+            *origin
+        }
+        WifiModalState::ForgetConfirm { origin, .. } => *origin,
+    };
+    bp.osk.reset_focus();
+    restore_modal_origin(bp, origin);
+    true
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1556,7 +1732,7 @@ pub(super) fn show_wifi_modal(
     let radius = if steam_skin { CornerRadius::same(4) } else { paint::radius(14.0 * s) };
 
     match &mut modal {
-        WifiModalState::ForgetConfirm { name, uuid, focus_confirm } => {
+        WifiModalState::ForgetConfirm { name, uuid, focus_confirm, origin } => {
             let card_w = (520.0 * s).min(screen.width() - 48.0 * s);
             let card_h = (220.0 * s).min(screen.height() - 48.0 * s);
             let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
@@ -1612,10 +1788,12 @@ pub(super) fn show_wifi_modal(
             );
             let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
             if esc || cancel_hit.activated {
+                restore_modal_origin(bp, *origin);
                 return true;
             }
             if forget_hit.activated {
                 bp.system.forget_saved_wifi(uuid.clone(), ui.ctx());
+                restore_modal_origin(bp, *origin);
                 return true;
             }
         }
@@ -1625,12 +1803,37 @@ pub(super) fn show_wifi_modal(
             hidden,
             psk,
             active_field,
+            osk_open,
+            open_network,
+            origin,
+            submitted_at,
             show_psk,
             error,
         } => {
-            let osk_h = crate::bigpicture::osk::overlay_height(screen, s, &bp.osk);
+            // Only accept a fresh receipt for this target. A previous status is not this job.
+            if let Some((at, before, saw_busy)) = submitted_at.as_mut() {
+                let ctrl = &bp.sys_status.controls;
+                *saw_busy |= ctrl.wifi_busy;
+                if !ctrl.wifi_busy && ctrl.wifi_status.is_some() && (*saw_busy || ctrl.wifi_status != *before) {
+                    if ctrl.wifi_status.as_deref() == Some(format!("Connected to {ssid}").as_str()) {
+                        bp.osk.reset_focus(); restore_modal_origin(bp, *origin); return true;
+                    }
+                    *submitted_at = None;
+                    *error = Some(t!("Could not connect. Check the network and try again.").into());
+                    bp.focus.current = Some(wifi_field(*active_field));
+                } else if at.elapsed() >= Duration::from_secs(25) {
+                    *submitted_at = None;
+                    *error = Some(t!("Wi-Fi connection not confirmed.").into());
+                    bp.focus.current = Some(wifi_field(*active_field));
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(150));
+            }
+            let waiting = submitted_at.is_some();
+            let was_open = *osk_open;
+            let (osk_space, toggle_visibility) = wifi_y_route(was_open, f.y);
+            let osk_h = if was_open { crate::bigpicture::osk::overlay_height(screen, s, &bp.osk) } else { 0. };
             let card_w = (620.0 * s).min(screen.width() - 48.0 * s);
-            let card_h = if *hidden { 280.0 * s } else { 220.0 * s };
+            let card_h = if *hidden && !was_open { 350.0 * s } else if *hidden { 296.0 * s } else { 236.0 * s };
             let card_top = ((screen.height() - osk_h - card_h) * 0.5).max(screen.top() + 20.0 * s);
             let card = Rect::from_min_size(
                 pos2(screen.center().x - card_w * 0.5, card_top),
@@ -1654,12 +1857,19 @@ pub(super) fn show_wifi_modal(
                 card.width() - 48.0 * s,
             );
 
+            let mut submit = false;
+            if toggle_visibility { *show_psk = !*show_psk; }
             let mut field_y = card.top() + 62.0 * s;
             let field_w = card.width() - 48.0 * s;
             let field_h = 46.0 * s;
             if *hidden {
                 let ssid_rect = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
                 p.rect_filled(ssid_rect, radius, f.t.surface_hover);
+                if !was_open && !waiting {
+                    let hit = bp.focus.item(ui, wifi_field(0), ssid_rect, screen, Place::Bar);
+                    if hit.focused { *active_field = 0; }
+                    if hit.activated || (hit.focused && f.x) { *active_field = 0; *osk_open = true; }
+                }
                 let active = *active_field == 0;
                 if active {
                     p.rect_stroke(ssid_rect, radius, egui::Stroke::new(2.0, f.t.accent), egui::StrokeKind::Inside);
@@ -1679,7 +1889,48 @@ pub(super) fn show_wifi_modal(
                 field_y += field_h + 14.0 * s;
             }
 
-            let psk_rect = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
+            let row = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
+            let toggle_w = (165.0 * s).min(row.width() * 0.42);
+            let psk_rect = if was_open { row } else {
+                Rect::from_min_max(row.min, pos2(row.right() - toggle_w - 8.0 * s, row.bottom()))
+            };
+            if !was_open {
+                let field = wifi_field(1);
+                let toggle = Id::unique("wifi-show-password");
+                let connect = Id::unique("wifi-submit");
+                let open_id = Id::unique("wifi-hidden-open");
+                if ![Some(wifi_field(0)), Some(field), Some(toggle), Some(connect), Some(open_id)].contains(&bp.focus.current) {
+                    bp.focus.current = Some(wifi_field(*active_field));
+                }
+                bp.preferred = Some(wifi_field(*active_field));
+                let toggle_rect = Rect::from_min_max(pos2(row.right() - toggle_w, row.top()), row.max);
+                let connect_rect = Rect::from_min_size(pos2(row.left(), card.bottom() - field_h - 12.0 * s), vec2(field_w, field_h));
+                if !waiting {
+                    let hit = bp.focus.item(ui, field, psk_rect, screen, Place::Bar);
+                    if hit.focused { *active_field = 1; }
+                    if hit.activated || (hit.focused && f.x) { *active_field = 1; *osk_open = true; }
+                }
+                if *hidden {
+                    let opt = Rect::from_min_size(pos2(row.left(), connect_rect.top() - field_h - 6.0 * s), vec2(field_w, field_h));
+                    let hit = bp.focus.item(ui, open_id, opt, screen, Place::Bar);
+                    if hit.activated && !waiting { *open_network = !*open_network; }
+                    p.rect_filled(opt, radius, if hit.focused { f.t.accent } else { f.t.surface_hover });
+                    let mark = if *open_network { "[x]" } else { "[ ]" };
+                    p.text(opt.center(), Align2::CENTER_CENTER, format!("{mark} {}", t!("Open network (no password)")),
+                        w::font_semibold(18. * s), if hit.focused { f.t.on_accent } else { text_col });
+                }
+                for (id, rect, label) in [(toggle, toggle_rect, if *show_psk { t!("Hide password") } else { t!("Show password") }),
+                    (connect, connect_rect, t!("Connect"))] {
+                    let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
+                    p.rect_filled(rect, radius, if hit.focused { f.t.accent } else { f.t.surface_hover });
+                    p.text(rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(18. * s),
+                        if hit.focused { f.t.on_accent } else { text_col });
+                    if !waiting && hit.activated {
+                        if id == toggle { if !toggle_visibility { *show_psk = !*show_psk; } }
+                        else { submit = true; }
+                    }
+                }
+            }
             p.rect_filled(psk_rect, radius, f.t.surface_hover);
             let psk_active = !*hidden || *active_field == 1;
             if psk_active {
@@ -1715,100 +1966,76 @@ pub(super) fn show_wifi_modal(
                 );
             }
 
-            let mut osk_input = crate::bigpicture::osk::OskInput::default();
-            osk_input.dir = bp.focus.last_dir;
-            osk_input.x = f.x;
-            osk_input.y = f.y;
-            osk_input.lt = f.lt;
-            osk_input.rt = f.rt;
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                return true;
-            }
-            if f.y {
-                *show_psk = !*show_psk;
-            }
-
-            let mut submit = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let is_psk_field = !*hidden || *active_field == 1;
-            let target_field = if is_psk_field {
-                &mut *psk
-            } else {
-                &mut *ssid
-            };
-            let max_len = if is_psk_field {
-                Some(net_diag::MAX_WIFI_PSK_BYTES)
-            } else {
-                Some(net_diag::MAX_WIFI_SSID_BYTES)
-            };
-            let (_, tab_dir) = crate::bigpicture::osk::edit_physical_segment(
-                &mut bp.osk,
-                target_field,
-                ui.ctx(),
-                false,
-                false,
-                !is_psk_field || *show_psk,
-                *hidden,
-            );
-            if tab_dir != 0 && *hidden {
-                *active_field = if *active_field == 0 { 1 } else { 0 };
-            }
-
-            bp.osk.hover_haptics = f.app.prefs.osk_touchpad_haptics;
-            for action in crate::bigpicture::osk::draw_overlay(
-                &mut bp.osk,
-                ui,
-                &f.t,
-                s,
-                screen,
-                f.now,
-                t!("Connect"),
-                osk_input,
-            ) {
-                ui.ctx().request_repaint();
-                let tgt = if *hidden && *active_field == 0 {
-                    &mut *ssid
-                } else {
-                    &mut *psk
-                };
-                let out = crate::bigpicture::osk::apply_overlay_action(&mut bp.osk, tgt, action, max_len, false);
-                if out.hide {
-                    return true;
+            if was_open && !waiting {
+                let mut osk_input = crate::bigpicture::osk::OskInput::default();
+                osk_input.dir = bp.focus.last_dir;
+                osk_input.confirm = bp.focus.take_press();
+                osk_input.x = f.x;
+                osk_input.y = osk_space;
+                osk_input.lt = f.lt; osk_input.rt = f.rt;
+                osk_input.lb = f.lb; osk_input.rb = f.rb;
+                let physical_submit = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if physical_submit { osk_input.confirm = false; }
+                loop {
+                    let password = !*hidden || *active_field == 1;
+                    let target = if password { &mut *psk } else { &mut *ssid };
+                    bp.osk.sync_target(wifi_field(*active_field), target);
+                    // Password visibility is a paint choice, not clipboard/composition permission.
+                    let (_, tab) = crate::bigpicture::osk::edit_physical_segment(
+                        &mut bp.osk, target, ui.ctx(), false, false, !password, *hidden);
+                    if tab == 0 || !*hidden { break; }
+                    *active_field ^= 1;
                 }
-                if out.tab_dir != 0 && *hidden {
-                    *active_field = if *active_field == 0 { 1 } else { 0 };
-                }
-                if out.submitted {
-                    if *hidden && *active_field == 0 {
-                        *active_field = 1;
-                    } else {
-                        submit = true;
+                bp.osk.hover_haptics = f.app.prefs.osk_touchpad_haptics;
+                // Allow the editor to consume Enter to finish preedit.
+                let mut next = physical_submit && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                for action in crate::bigpicture::osk::draw_overlay(
+                    &mut bp.osk, ui, &f.t, s, screen, f.now, t!("Connect"), osk_input,
+                ) {
+                    let password = !*hidden || *active_field == 1;
+                    let tgt = if password { &mut *psk } else { &mut *ssid };
+                    let max = if password { net_diag::MAX_WIFI_PSK_BYTES } else { net_diag::MAX_WIFI_SSID_BYTES };
+                    bp.osk.sync_target(wifi_field(*active_field), tgt);
+                    let out = crate::bigpicture::osk::apply_overlay_action(&mut bp.osk, tgt, action, Some(max), false);
+                    ui.ctx().request_repaint();
+                    if out.hide {
+                        *osk_open = false;
+                        bp.osk.reset_focus();
+                        bp.focus.current = Some(wifi_field(*active_field));
+                        break;
                     }
+                    if out.tab_dir != 0 && *hidden { *active_field ^= 1; }
+                    next |= out.submitted;
+                }
+                if next && *osk_open {
+                    if *hidden && *active_field == 0 {
+                        if let Err(msg) = net_diag::validate_wifi_ssid(ssid) { *error = Some(msg.into()); }
+                        else { *active_field = 1; *error = None; }
+                    } else { submit = true; }
                 }
             }
-
-            if submit {
-                if let Err(e) = net_diag::validate_wifi_ssid(ssid) {
-                    *error = Some(e.to_owned());
-                } else if psk.is_empty() && !security.requires_password() {
-                    bp.system
-                        .connect_wifi(ssid.clone(), None, *security, *hidden, ui.ctx());
-                    return true;
-                } else if psk.is_empty() && *hidden {
-                    bp.system.connect_wifi(
-                        ssid.clone(),
-                        None,
-                        net_diag::WifiSecurity::Open,
-                        true,
-                        ui.ctx(),
-                    );
-                    return true;
-                } else if let Err(e) = net_diag::validate_wifi_psk(psk) {
-                    *error = Some(e.to_owned());
+            if submit && !waiting {
+                let empty_hidden = *hidden && *open_network;
+                let needs_key = security.requires_password() && !empty_hidden;
+                if let Err(msg) = net_diag::validate_wifi_ssid(ssid) {
+                    *error = Some(msg.to_owned()); *active_field = 0;
+                    bp.focus.current = Some(wifi_field(*active_field));
+                } else if *hidden && !*open_network && psk.is_empty() {
+                    *error = Some(t!("Enter a password or select an open network.").into());
+                    *active_field = 1; *osk_open = false;
+                    bp.focus.current = Some(wifi_field(1));
+                } else if needs_key && let Err(msg) = net_diag::validate_wifi_psk(psk) {
+                    *error = Some(msg.to_owned()); *active_field = 1;
+                    bp.focus.current = Some(wifi_field(*active_field));
+                } else if bp.sys_status.controls.wifi_busy {
+                    *error = Some(t!("Another Wi-Fi change is pending.").into());
                 } else {
-                    let secret = std::mem::take(psk);
-                    bp.system
-                        .connect_wifi(ssid.clone(), Some(secret), *security, *hidden, ui.ctx());
-                    return true;
+                    *submitted_at = Some((Instant::now(), bp.sys_status.controls.wifi_status.clone(), false));
+                    *error = Some(t!("Connecting…").into()); *osk_open = false;
+                    let mode = if empty_hidden { net_diag::WifiSecurity::Open } else { *security };
+                    bp.system.connect_wifi(ssid.clone(), needs_key.then(|| psk.clone()), mode, *hidden, ui.ctx());
+                    bp.focus.current = Some(wifi_field(*active_field));
+                    bp.osk.reset_focus();
                 }
             }
         }
@@ -2135,4 +2362,88 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
         clock_status: clock,
     };
     draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &snapshot);
+}
+
+#[cfg(test)]
+mod wave8_settings_tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_y_space_then_reveal_then_return_to_network() {
+        let origin = Id::unique(("bp-set-row", INTERNET, "fixture-network"));
+        let mut bp = BigPicture::default();
+        let mut secret = String::from("test");
+        bp.osk.caret = secret.len();
+        let (space, toggle) = wifi_y_route(true, true);
+        assert!(space && !toggle);
+        let edit = crate::bigpicture::osk::apply_overlay_action(&mut bp.osk, &mut secret,
+            crate::bigpicture::osk::OverlayAction::Char(' '), None, false);
+        assert!(edit.changed); assert_eq!(secret, "test ");
+        bp.settings.wifi_modal = Some(WifiModalState::Connect { ssid: "fixture".into(),
+            security: net_diag::WifiSecurity::Wpa2, psk: secret, hidden: false, active_field: 1,
+            osk_open: true, open_network: false, origin, submitted_at: None, show_psk: false, error: None });
+        assert!(wifi_back(&mut bp));
+        let Some(WifiModalState::Connect { psk, osk_open, show_psk, .. }) = &mut bp.settings.wifi_modal else { panic!() };
+        assert!(!*osk_open && !*show_psk);
+        let (space, toggle) = wifi_y_route(*osk_open, true);
+        assert!(!space && toggle);
+        *show_psk ^= toggle;
+        assert!(*show_psk); assert_eq!(psk.as_str(), "test ");
+        assert!(wifi_back(&mut bp));
+        assert!(bp.settings.wifi_modal.is_none());
+        assert_eq!(bp.focus.current, Some(origin));
+    }
+
+    #[test]
+    fn physical_a_reaches_the_selected_osk_key_once() {
+        use crate::bigpicture::osk::{OskInput, OskState, OverlayAction, draw_overlay};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 600.));
+        let mut state = OskState::default();
+        state.nav_sounds = false;
+        let mut parent = Focus::default();
+        let mut actions = Vec::new();
+        for pressed in [false, true] {
+            let mut once = Some(pressed);
+            let mut run = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let Some(pressed) = once.take() else { return };
+                parent.begin(ui, None, pressed);
+                if pressed { state.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 1usize))); }
+                let input = OskInput { confirm: parent.take_press(), ..Default::default() };
+                assert!(!parent.take_press());
+                actions.extend(draw_overlay(&mut state, ui, &::ui::Theme::default(), 1.0, screen,
+                    if pressed { 2. } else { 1. }, "Done", input));
+            });
+            run.textures_delta.clear();
+        }
+        assert_eq!(actions, [OverlayAction::Char('a')]);
+    }
+
+    #[test]
+    fn comparison_defaults_cancel_and_back_sends_reject_to_original_row() {
+        use bluez_manager::{BtPairDecision, BtPairSession};
+        let (cancel, confirm) = (Id::unique("test-cancel"), Id::unique("test-confirm"));
+        assert_eq!(pair_focus(true, Some(confirm), cancel, confirm), cancel);
+        assert_eq!(pair_focus(false, Some(confirm), cancel, confirm), confirm);
+        assert_eq!(pair_choice(true, false, true), None);
+        assert_eq!(pair_choice(false, true, true), Some(BtPairDecision::Reject));
+        let mut bp = BigPicture::default();
+        let session = BtPairSession::new("AA:BB:CC:DD:EE:FF".into(), "fixture".into());
+        let mut answer = session.request(42).unwrap();
+        bp.settings.bt_pair_session = Some(session.clone());
+        let origin = bt_origin(&session.mac);
+        bp.settings.bt_pair_modal = Some(BtPairModal { prompt: session.visible_prompt().unwrap(),
+            fresh: false, origin, pointer_armed: true });
+        assert!(cancel_pair_back(&mut bp));
+        assert_eq!(answer.try_recv(), Ok(BtPairDecision::Reject));
+        assert!(bp.settings.bt_pair_modal.is_none());
+        assert_eq!(bp.focus.current, Some(origin));
+    }
+
+    #[test]
+    fn row_labels_are_nonempty_and_distinct() {
+        let (left, right) = display_color_labels(DISPLAY_COLOR_DISCLOSURE, "action").unwrap();
+        assert!(!left.trim().is_empty()); assert_eq!(right, "action");
+        assert_ne!(bluetooth_refresh_label(), bluetooth_status_label());
+    }
 }

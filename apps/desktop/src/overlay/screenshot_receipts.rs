@@ -429,6 +429,11 @@ const SWAY_SCREENSHOT_COMMAND: &str = "nop aurora-screenshot";
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SwayIpcAction {
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+    BrightnessUp,
+    BrightnessDown,
     Screenshot,
     Guide,
     QuickAccess,
@@ -446,6 +451,11 @@ pub(super) enum SwayIpcAction {
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn parse_sway_action_token(token: &str) -> Option<SwayIpcAction> {
     match token {
+        "aurora-vol-up" => Some(SwayIpcAction::VolumeUp),
+        "aurora-vol-down" => Some(SwayIpcAction::VolumeDown),
+        "aurora-vol-mute" => Some(SwayIpcAction::VolumeMute),
+        "aurora-bright-up" => Some(SwayIpcAction::BrightnessUp),
+        "aurora-bright-down" => Some(SwayIpcAction::BrightnessDown),
         "aurora-screenshot" => Some(SwayIpcAction::Screenshot),
         "aurora-guide" => Some(SwayIpcAction::Guide),
         "aurora-qam" => Some(SwayIpcAction::QuickAccess),
@@ -1262,6 +1272,11 @@ mod tests {
     #[test]
     fn sway_ipc_parser_enforces_allowlist_and_ignores_first_tick() {
         let cases = [
+            ("aurora-vol-up", SwayIpcAction::VolumeUp),
+            ("aurora-vol-down", SwayIpcAction::VolumeDown),
+            ("aurora-vol-mute", SwayIpcAction::VolumeMute),
+            ("aurora-bright-up", SwayIpcAction::BrightnessUp),
+            ("aurora-bright-down", SwayIpcAction::BrightnessDown),
             ("aurora-screenshot", SwayIpcAction::Screenshot),
             ("aurora-guide", SwayIpcAction::Guide),
             ("aurora-qam", SwayIpcAction::QuickAccess),

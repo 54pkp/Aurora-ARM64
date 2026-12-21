@@ -338,7 +338,7 @@ pub(in crate::bigpicture) fn target_capability_hint(target: EmulatedDevice) -> &
         return profile.gyro_warning(i18n::language()).unwrap_or(t!("No native gyro on this target"));
     }
     if profile == ArmadaControllerTarget::DeckUhid {
-        t!("Deck motion uses hidraw. A pure deck-uhid target may not appear as a standard SDL3 gamepad; xb360 provides buttons and sticks, not gyro.")
+        t!("Deck uses hidraw motion; xb360 has no gyro")
     } else {
         t!("Native gyro supported")
     }
@@ -625,6 +625,12 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deck_target_hint_distinguishes_its_motion_path_from_xb360() {
+        assert_eq!(target_capability_hint(EmulatedDevice::DeckUhid), t!("Deck uses hidraw motion; xb360 has no gyro"));
+        assert_ne!(target_capability_hint(EmulatedDevice::Xbox360), target_capability_hint(EmulatedDevice::DeckUhid));
+    }
 
     #[test]
     fn global_target_and_layout_save_errors_preserve_both_effective_mappings() {

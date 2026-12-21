@@ -2978,6 +2978,7 @@ fn system_rows(
     }
     if let Some(destination) = quick_settings_navigation(rows, QuickSettingsNavigation::OpenControllerSettings) {
         play_sound(bp, f, Cue::Confirm);
+        rows.ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("bp_qam_reorder_focus"), true));
         bp.open_settings_at(destination, f.now);
         return true;
     }

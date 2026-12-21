@@ -21,6 +21,7 @@ pub(crate) mod game_language;
 pub(crate) mod gap8;
 mod identity;
 pub(crate) mod input;
+mod level_hud;
 pub mod login;
 mod manage;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -368,6 +369,7 @@ pub struct BigPicture {
     /// happens until the user opens that page.
     pub(crate) power: system::PowerMonitor,
     pub(crate) sys_status: system::SystemStatus,
+    level_hud: level_hud::LevelHud,
     /// Cold-boot wall-clock vs monotonic jump detector (`> 60s` wakes Steam CM reconnect).
     clock_jump: system::clock_recovery::ClockJumpDetector,
     clock_jump_origin: Option<std::time::Instant>,
@@ -2761,6 +2763,95 @@ impl BigPicture {
         }
     }
 
+    /// Give the embedded widget tree native egui edges, not launcher focus or D-pad scrolling.
+    fn bridge_family_controls(&mut self, ctx: &egui::Context, presses: &mut Vec<(Press, bool)>, now: f64, editing: bool) {
+        use egui::{Key, Modifiers};
+        let submodal = ctx.data(|d| d.get_temp::<bool>(Id::unique("bp_family_submodal_open"))).unwrap_or(false);
+        let back = presses.iter().any(|&(p, keyboard)| !keyboard && p == Press::B);
+        // Cancel wins a simultaneous Enter+B, and never leaves a delayed activation behind.
+        if back && (!editing || submodal) {
+            self.modal_keys.clear();
+            presses.retain(|(p, _)| !matches!(p, Press::A | Press::B | Press::Move(_)));
+            if submodal { self.modal_keys.push((Key::Escape, Modifiers::NONE)); }
+            else { self.back(now); }
+        } else {
+            presses.retain(|&(press, keyboard)| {
+                if keyboard { return true; }
+                let key = match press {
+                    Press::Move(Dir::Left | Dir::Up) => (Key::Tab, Modifiers::SHIFT),
+                    Press::Move(Dir::Right | Dir::Down) => (Key::Tab, Modifiers::NONE),
+                    Press::A => (Key::Enter, Modifiers::NONE),
+                    Press::B if editing => return false,
+                    _ => return true,
+                };
+                if !editing { self.modal_keys.push(key); }
+                false
+            });
+        }
+        if !self.modal_keys.is_empty() { ctx.request_repaint(); }
+    }
+
+    /// The right stick remains a native wheel; the family D-pad belongs exclusively to egui.
+    fn embedded_wheel(page: &str, dir: &mut Option<Dir>, stick: &mut f32, scale: f32) -> f32 {
+        let mut delta = -std::mem::take(stick);
+        if page != "inventory" && page != "bp-family-management"
+            && let Some(d @ (Dir::Up | Dir::Down)) = *dir
+        {
+            delta += if d == Dir::Up { 120.0 } else { -120.0 } * scale;
+            *dir = None;
+        }
+        delta
+    }
+
+    fn apply_level_press(&mut self, key: Press, ctx: &egui::Context, now: f64, suppress: bool) -> bool {
+        use level_hud::Kind;
+        if !matches!(key, Press::VolumeStep(_) | Press::VolumeMute | Press::BrightnessStep(_)) { return false; }
+        // Refresh before every edge. The backend coalesces against its own current device and
+        // projects bounded pending writes so a held key advances, without hardware access here.
+        self.sys_status = self.system.snapshot(true, Some(ctx));
+        let status = &self.sys_status;
+        match key {
+            Press::VolumeStep(d) if status.can_set_volume => {
+                if let Some(cur) = status.volume_percent {
+                    let next = (i16::from(cur) + i16::from(d) * 5).clamp(0, 100) as u8;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let Some(output) = &status.controls.current {
+                        self.system.set_levels(output, Some(next), false, ctx);
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    self.system.set_volume(next, Some(ctx.clone()));
+                }
+            }
+            Press::VolumeMute if status.can_set_volume => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if !status.controls.pending_audio && let Some(output) = &status.controls.current {
+                    if !status.volume_muted { self.system.set_levels(output, None, true, ctx); }
+                    else if let Some(seen) = status.controls.raw_volume { self.system.unmute(output, seen, ctx); }
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                self.system.toggle_mute(Some(ctx.clone()));
+            }
+            Press::BrightnessStep(d) if status.can_set_brightness => {
+                if let Some(cur) = status.brightness_percent {
+                    let next = (i16::from(cur) + i16::from(d) * 5).clamp(5, 100) as u8;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let Some(light) = &status.controls.light { self.system.set_light(light, next, ctx); }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    self.system.set_brightness(next, Some(ctx.clone()));
+                }
+            }
+            _ => {}
+        }
+        self.sys_status = self.system.snapshot(true, Some(ctx));
+        if suppress { self.level_hud.clear(); }
+        else {
+            self.level_hud.show(if matches!(key, Press::BrightnessStep(_)) { Kind::brightness(&self.sys_status) }
+                else { Kind::volume(&self.sys_status) }, now);
+        }
+        ctx.request_repaint();
+        true
+    }
+
     fn frame(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         self.bind_chat_account(app.state.steam_id);
         self.drafts.select(self.stack.last().and_then(Page::chat_target));
@@ -2787,7 +2878,10 @@ impl BigPicture {
         let picture_scale = self.compute_scale(&ctx, screen, app.prefs.bigpicture_scale);
         let s = self.launcher_page_scale(picture_scale);
         let now = ctx.input(|i| i.time);
-        self.sys_status = self.system.snapshot(self.quick_access.is_some(), Some(&ctx));
+        self.sys_status = self.system.snapshot(self.quick_access.is_some() || self.level_hud.needs_audio_refresh(now), Some(&ctx));
+        self.level_hud.observe(&self.sys_status, now, self.quick_access.is_some());
+        // Poll only at the worker's bounded read cadence when an external key is not ours.
+        if !self.in_game() { ctx.request_repaint_after(std::time::Duration::from_secs(4)); }
         if !self.launch_dialog && !conflict_open && !activate_open && !pin_open && exit_shortcut(&ctx) {
             self.leave(&ctx);
             return;
@@ -2868,14 +2962,29 @@ impl BigPicture {
                 self.device = Device::Keyboard;
             }
         }
-        let embedded_typing = matches!(page, Page::Embedded(..)) && !drawer_open && ctx.egui_wants_keyboard_input();
-        let mut presses = if embedded_typing || self.launch_dialog {
+        let family = matches!(&page, Page::Embedded(p, _) if p == "bp-family-management");
+        let family_owns_input = family && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog;
+        let embedded_typing = matches!(page, Page::Embedded(..)) && !drawer_open && ctx.egui_wants_keyboard_input()
+            && (!family || ctx.data(|d| d.get_temp::<bool>(Id::unique("bp_family_text_editing"))).unwrap_or(false));
+        // Leave the physical keyboard and the next frame's injected Tab/Enter for egui.
+        let mut presses = if family_owns_input || embedded_typing || self.launch_dialog {
             self.drain_presses(Vec::new(), now)
         } else {
             self.drain_pad_and_keys(&ctx, typing)
         };
 
-        if !typing && self.should_route_start_to_page(&page) && handoff::focused(&ctx) {
+        if !self.in_game() {
+            let qam = self.quick_access.is_some();
+            presses.retain(|&(key, _)| !self.apply_level_press(key, &ctx, now, qam));
+        }
+        if family_owns_input {
+            let submodal = ctx.data(|d| d.get_temp::<bool>(Id::unique("bp_family_submodal_open"))).unwrap_or(false);
+            if !submodal && !embedded_typing && handoff::focused(&ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                presses.push((Press::B, false));
+            }
+            self.bridge_family_controls(&ctx, &mut presses, now, embedded_typing);
+        }
+        if !family_owns_input && !typing && self.should_route_start_to_page(&page) && handoff::focused(&ctx) {
             for &(key, press) in Self::footer_bindings(&page) {
                 if input::take_footer_key(&ctx, key) {
                     self.gap6_keyboard_edge();
@@ -3138,17 +3247,8 @@ impl BigPicture {
                         }
                     }
                     Press::L3 | Press::R3 | Press::Select => {}
-                    Press::BrightnessStep(delta) => {
-                        let cur = self.sys_status.brightness_percent.unwrap_or(50) as i16;
-                        let next = (cur + i16::from(delta) * 5).clamp(5, 100) as u8;
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        if let Some(key) = self.sys_status.controls.light.as_ref() {
-                            self.system.set_light(key, next, &ctx);
-                        }
-                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        self.system.set_brightness(next, Some(ctx.clone()));
-                        nav_sound::play_with_policy(nav_sound::Cue::FocusMove, nav_sounds);
-                    }
+                    // Physical levels were routed before UI input ownership was chosen.
+                    Press::BrightnessStep(_) | Press::VolumeStep(_) | Press::VolumeMute => {}
                     Press::ToggleMagnifier => {
                         self.magnifier_active = !self.magnifier_active;
                         let base_zoom = app.prefs.zoom.clamp(0.7, 2.0);
@@ -3257,18 +3357,8 @@ impl BigPicture {
             stick_scroll = 0.0;
         }
         if let Page::Embedded(page, _) = self.page() {
-            if page != "inventory"
-                && let Some(d @ (Dir::Up | Dir::Down)) = dir
-            {
-                self.wheel += if d == Dir::Up { 120.0 } else { -120.0 } * s;
-                ctx.request_repaint();
-                dir = None;
-            }
-            if stick_scroll != 0.0 {
-                self.wheel -= stick_scroll;
-                ctx.request_repaint();
-                stick_scroll = 0.0;
-            }
+            let wheel = Self::embedded_wheel(&page, &mut dir, &mut stick_scroll, s);
+            if wheel != 0.0 { self.wheel += wheel; ctx.request_repaint(); }
         }
         let reading = matches!(self.stack.last(), Some(Page::Review(..) | Page::News(..)));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3737,6 +3827,12 @@ impl BigPicture {
             );
         }
         self.intro(ui, &t, screen, s, now, f.app.demo, f.app.prefs.bigpicture_instant_menus);
+
+        if self.quick_access.is_some() { self.level_hud.clear(); }
+        if !self.in_game() {
+            self.level_hud.paint(&ctx, &t, self.level_hud.presentation_time(now), paint::is_reduced_motion_ctx(&ctx),
+                self.quick_access.is_some(), self.is_steam_skin());
+        }
 
         // Event-driven repaint scheduling via `FramePacerState` (zero unconditional 33ms idle loop):
         self.frame_pacer.begin_frame();
@@ -5612,6 +5708,42 @@ mod layout_tests {
         bp.open_activate_product(11, 30);
         bp.enter(&ctx);
         assert!(!bp.activate_product.is_open());
+    }
+
+    #[test]
+    fn family_pad_uses_egui_edges_and_native_scroll_and_restores_family_row() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        let section = settings::FAMILY_READOUT;
+        bp.open_settings_at(section, 0.5);
+        let row = Id::unique(("bp-set-row", section, "family-manage"));
+        bp.focus.current = Some(row);
+        let page = Page::Embedded("bp-family-management".into(), None);
+        bp.open(page.clone(), 1.0);
+        let mut presses = vec![(Press::Move(Dir::Up), false), (Press::Move(Dir::Down), false),
+            (Press::A, false), (Press::Scroll(1), false)];
+        bp.bridge_family_controls(&ctx, &mut presses, 1.1, false);
+        assert_eq!(bp.modal_keys, [(egui::Key::Tab, egui::Modifiers::SHIFT), (egui::Key::Tab, egui::Modifiers::NONE),
+            (egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(presses, [(Press::Scroll(1), false)]);
+        assert_eq!(bp.wheel, 0.0);
+        let mut dir = Some(Dir::Down);
+        let mut stick = 80.0;
+        assert_eq!(BigPicture::embedded_wheel("bp-family-management", &mut dir, &mut stick, 1.0), -80.0);
+        assert_eq!(dir, Some(Dir::Down));
+        assert_eq!(stick, 0.0);
+        let mut raw = egui::RawInput::default();
+        bp.feed_input(&mut raw);
+        assert_eq!(raw.events.len(), 6);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("bp_family_submodal_open"), true));
+        bp.bridge_family_controls(&ctx, &mut vec![(Press::A, false), (Press::B, false)], 1.2, true);
+        assert_eq!(bp.modal_keys, [(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert_eq!(bp.page(), page);
+        bp.modal_keys.clear();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("bp_family_submodal_open"), false));
+        bp.bridge_family_controls(&ctx, &mut vec![(Press::B, false)], 1.3, false);
+        assert_eq!(bp.page(), Page::Settings);
+        assert_eq!(bp.focus.current, Some(row));
     }
 
     #[test]

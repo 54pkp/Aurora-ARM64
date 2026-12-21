@@ -1525,6 +1525,88 @@ class XcbAutoTiming(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "same vblank has conflicting KMS states"):
                     scan["xwl_auto_kms"](e["snapshots"], e["target_before"])
 
+    def front_porch_fixture(self, seq=22_162_500):
+        # Synthetic copy of the 120-Hz polling pattern, not a hardware run.
+        e = self.fixture()
+        sample = e["snapshots"][0]
+        frame = e["feedback"][0]
+        def stamp(k):
+            return 1_000_000_000 + 8_333_000 * k
+
+        polls = [(-1, 4_160_000, 268), (0, 160_000, 264), (0, 4_160_000, 264),
+                 (0, 8_160_000, 268), (1, 160_000, 268), (1, 4_160_000, 268),
+                 (2, 160_000, 264), (2, 4_160_000, 264)]
+        e["snapshots"] = [
+            dict(sample, seq=(seq + k) & 0xffffffff, vblank_ns=stamp(k),
+                 begin_ns=stamp(k) + delay, end_ns=stamp(k) + delay + 100_000, primary_fb_id=fb)
+            for k, delay, fb in polls
+        ]
+        e["feedback"] = [
+            dict(frame, seq=seq+k, msc=seq+k, serial=k, ust=stamp(k)//1000,
+                 present_ns=stamp(k), received_ns=stamp(k) + 600_000) for k in range(3)
+        ]
+        # Expected KMS completions are independent of the normalizer under test.
+        e["vblanks"] = [
+            dict(seq=(seq+k) & 0xffffffff, vblank_ns=stamp(k), crtc=sample["crtc"],
+                 plane_id=sample["primary_plane_id"], fb_id=fb, source="drm_wait_vblank")
+            for k, fb in enumerate((264, 268, 264))
+        ]
+        return e
+
+    def test_front_porch_flip_belongs_to_next_vblank(self):
+        for seq in (22_162_500, 0xffffffff):
+            with self.subTest(seq=seq):
+                e = self.front_porch_fixture(seq)
+                self.assertEqual(scan["xwl_auto_kms"](e["snapshots"], e["target_before"]), e["vblanks"])
+                self.assertEqual(scan["xwl_alignment"](e), dict(state="xcb-kms-timing-aligned",
+                                 matched=3, expected=3, alignment_rate=1.0))
+
+    def test_front_porch_needs_stability_timing_and_immediate_confirmation(self):
+        for cause in ("bogus", "mismatch", "no-next", "unstable", "early", "bounce", "third-fb",
+                      "extra-poll", "crtc", "primary_plane_id", "vblank_ns"):
+            with self.subTest(cause=cause):
+                e = self.front_porch_fixture()
+                rows = e["snapshots"]
+                porch = rows[3]
+                if cause == "bogus":
+                    porch["primary_fb_id"] = 999
+                elif cause == "mismatch":
+                    rows[4]["primary_fb_id"] = 999
+                elif cause == "no-next":
+                    del rows[4:]
+                elif cause == "unstable":
+                    del rows[2]
+                elif cause == "early":
+                    # Even with two identical leading samples, +4.16 ms is mid-cycle.
+                    for i in (2, 3):
+                        rows[i]["begin_ns"] -= (i-1) * 2_000_000
+                        rows[i]["end_ns"] -= (i-1) * 2_000_000
+                elif cause in ("bounce", "third-fb", "extra-poll"):
+                    fb = {"bounce": 264, "third-fb": 999, "extra-poll": 268}[cause]
+                    rows.insert(4, dict(porch, primary_fb_id=fb, begin_ns=porch["begin_ns"] + 120_000,
+                                        end_ns=porch["end_ns"] + 120_000))
+                else:
+                    porch[cause] += 1000 if cause == "vblank_ns" else 1
+                with self.assertRaisesRegex(RuntimeError, "same vblank has conflicting KMS states"):
+                    scan["xwl_auto_kms"](rows, e["target_before"])
+                self.assertNotEqual(scan["xwl_alignment"](e)["state"], "xcb-kms-timing-aligned")
+
+    def test_front_porch_alignment_requires_nearby_observed_next_vblank(self):
+        e = self.front_porch_fixture()
+        # The fb is confirmed and all timestamps agree across the two
+        # sources, but the *actual* next vblank is over 15% of a cycle away.
+        shift = 1_200_000
+        for row in e["snapshots"][4:]:
+            for key in ("vblank_ns", "begin_ns", "end_ns"):
+                row[key] += shift
+        for v, f in zip(e["vblanks"][1:], e["feedback"][1:]):
+            v["vblank_ns"] += shift
+            f["ust"] += shift // 1000
+            f["present_ns"] += shift
+            f["received_ns"] += shift
+        self.assertEqual(scan["xwl_auto_kms"](e["snapshots"], e["target_before"]), e["vblanks"])
+        self.assertEqual(scan["xwl_alignment"](e)["state"], "unconfirmed")
+
     def test_false_flip_or_stale_clocks_never_certify(self):
         for table, field, value in [
                 ("feedback","mode","copy"),("feedback","xid",43),("feedback","ust",1),

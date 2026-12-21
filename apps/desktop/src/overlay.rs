@@ -2153,6 +2153,11 @@ fn sway_action_to_press(
     use crate::bigpicture::input::Press;
     use screenshot_receipts::SwayIpcAction;
     match action {
+        SwayIpcAction::VolumeUp => Some(Press::VolumeStep(1)),
+        SwayIpcAction::VolumeDown => Some(Press::VolumeStep(-1)),
+        SwayIpcAction::VolumeMute => Some(Press::VolumeMute),
+        SwayIpcAction::BrightnessUp => Some(Press::BrightnessStep(1)),
+        SwayIpcAction::BrightnessDown => Some(Press::BrightnessStep(-1)),
         SwayIpcAction::Screenshot => None,
         SwayIpcAction::Guide => Some(Press::Guide),
         SwayIpcAction::QuickAccess => Some(Press::QuickAccess),
@@ -5568,6 +5573,17 @@ mod overlay_page_tests {
         assert!(dispatch_sway_ipc_action(SwayIpcAction::Screenshot, &shot, &queue));
         assert!(shot.load(Ordering::Acquire));
         assert!(queue.lock().unwrap().is_empty());
+
+        for (action, key) in [
+            (SwayIpcAction::VolumeUp, Press::VolumeStep(1)),
+            (SwayIpcAction::VolumeDown, Press::VolumeStep(-1)),
+            (SwayIpcAction::VolumeMute, Press::VolumeMute),
+            (SwayIpcAction::BrightnessUp, Press::BrightnessStep(1)),
+            (SwayIpcAction::BrightnessDown, Press::BrightnessStep(-1)),
+        ] {
+            assert!(dispatch_sway_ipc_action(action, &shot, &queue));
+            assert_eq!(queue.lock().unwrap().pop(), Some(key));
+        }
 
         assert!(dispatch_sway_ipc_action(SwayIpcAction::Guide, &shot, &queue));
         assert!(dispatch_sway_ipc_action(SwayIpcAction::QuickAccess, &shot, &queue));

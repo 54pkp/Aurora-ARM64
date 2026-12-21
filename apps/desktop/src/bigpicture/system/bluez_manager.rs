@@ -661,19 +661,118 @@ pub fn build_scan_cmd(enable: bool) -> ArgvCommand {
     ArgvCommand::new("bluetoothctl", ["scan", if enable { "on" } else { "off" }])
 }
 
-/// Builds the ordered `pair` + `trust` + `connect` argv sequence for a strictly
+/// Builds the ordered `pair` + `connect` argv sequence for a strictly
 /// validated Bluetooth MAC address. Never touches Wi-Fi or rfkill.
 pub fn build_pair_and_connect_cmds(mac: &str) -> Result<Vec<ArgvCommand>, BluezError> {
     let mac = normalize_mac(mac)?;
     let cmds = vec![
         ArgvCommand::new("bluetoothctl", ["pair", mac.as_str()]),
-        ArgvCommand::new("bluetoothctl", ["trust", mac.as_str()]),
         ArgvCommand::new("bluetoothctl", ["connect", mac.as_str()]),
     ];
     for cmd in &cmds {
         validate_safe_radio_command(cmd, &[])?;
     }
     Ok(cmds)
+}
+
+/// A request belongs to exactly one locally initiated pairing session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BtPasskeyPrompt {
+    pub id: u64,
+    pub mac: String,
+    pub device_name: String,
+    pub passkey: u32,
+    pub requested_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BtPairDecision { Confirm, Reject, Cancel }
+
+pub(crate) fn format_passkey_six_digits(key: u32) -> String {
+    // RequestConfirmation rejects out-of-range values, never truncate a key.
+    format!("{:03} {:03}", key / 1000, key % 1000)
+}
+
+struct PairState {
+    active: bool,
+    visible_at: Instant,
+    used: bool,
+    pending: Option<(BtPasskeyPrompt, tokio::sync::oneshot::Sender<BtPairDecision>)>,
+}
+
+pub(crate) struct BtPairSession {
+    pub mac: String,
+    device_name: String,
+    state: std::sync::Mutex<PairState>,
+}
+
+const PAIR_PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
+const PAIR_VIEW_LEASE: Duration = Duration::from_secs(2);
+impl BtPairSession {
+    pub(crate) fn new(mac: String, device_name: String) -> Arc<Self> {
+        Arc::new(Self { mac, device_name, state: std::sync::Mutex::new(PairState {
+            active: true, visible_at: Instant::now(), used: false, pending: None,
+        }) })
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, PairState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn expire(state: &mut PairState, now: Instant) {
+        let view_lost = now.saturating_duration_since(state.visible_at) >= PAIR_VIEW_LEASE;
+        let stale = state.pending.as_ref().is_some_and(|(p, _)|
+            now.saturating_duration_since(p.requested_at) >= PAIR_PROMPT_TIMEOUT);
+        if view_lost || stale {
+            state.active = false;
+            if let Some((_, tx)) = state.pending.take() { let _ = tx.send(BtPairDecision::Cancel); }
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        let mut s = self.locked();
+        Self::expire(&mut s, Instant::now());
+        s.active
+    }
+
+    /// Only the owning Settings pane renews this lease. An abandoned UI fails closed.
+    pub(crate) fn visible_prompt(&self) -> Option<BtPasskeyPrompt> {
+        let now = Instant::now();
+        let mut s = self.locked();
+        Self::expire(&mut s, now);
+        if !s.active { return None; }
+        s.visible_at = now;
+        s.pending.as_ref().map(|(p, _)| p.clone())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn request(&self, passkey: u32) -> Option<tokio::sync::oneshot::Receiver<BtPairDecision>> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let now = Instant::now();
+        let mut s = self.locked();
+        Self::expire(&mut s, now);
+        if !s.active || s.used || passkey > 999_999 { return None; }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        s.used = true;
+        s.pending = Some((BtPasskeyPrompt { id: NEXT.fetch_add(1, AtomicOrdering::Relaxed),
+            device_name: self.device_name.clone(), mac: self.mac.clone(), passkey, requested_at: now }, tx));
+        Some(rx)
+    }
+
+    pub(crate) fn answer(&self, id: u64, choice: BtPairDecision) -> bool {
+        let mut s = self.locked();
+        Self::expire(&mut s, Instant::now());
+        if !s.active || !s.pending.as_ref().is_some_and(|(p, _)| p.id == id) { return false; }
+        let (_, tx) = s.pending.take().expect("checked above under lock");
+        if choice != BtPairDecision::Confirm { s.active = false; }
+        tx.send(choice).is_ok()
+    }
+
+    pub(crate) fn cancel(&self) {
+        let mut s = self.locked();
+        s.active = false;
+        if let Some((_, tx)) = s.pending.take() { let _ = tx.send(BtPairDecision::Cancel); }
+    }
 }
 
 /// Bounded 15-second Bluetooth discovery session handle.
@@ -899,13 +998,127 @@ pub(crate) mod native {
     }
 
     async fn check_prop(bus: &Connection, path: &str, intf: &str, key: &str, want: bool) -> Result<(), String> {
+        check_prop_from(bus, SERVICE, path, intf, key, want).await
+    }
+
+    async fn check_prop_from(bus: &Connection, service: &str, path: &str, intf: &str, key: &str, want: bool) -> Result<(), String> {
         for n in 0..4 {
-            let reply = bus.call_method(Some(SERVICE), path, Some(PROPS), "Get", &(intf, key)).await.map_err(|e| e.to_string())?;
+            let reply = bus.call_method(Some(service), path, Some(PROPS), "Get", &(intf, key)).await.map_err(|e| e.to_string())?;
             let v: OwnedValue = reply.body().deserialize().map_err(|e| e.to_string())?;
             if bool::try_from(&v).ok() == Some(want) { return Ok(()); }
             if n != 3 { tokio::time::sleep(Duration::from_millis(120)).await; }
         }
         Err(format!("BlueZ did not confirm {key}={want}"))
+    }
+
+    #[derive(Debug, zbus::DBusError)]
+    #[zbus(prefix = "org.bluez.Error")]
+    enum AgentError {
+        Rejected(String),
+        Canceled(String),
+        #[zbus(error)]
+        ZBus(zbus::Error),
+    }
+
+    struct PairAgent {
+        owner: String,
+        unregistering: Arc<AtomicBool>,
+        device: String,
+        session: Arc<BtPairSession>,
+        ctx: egui::Context,
+    }
+
+    impl PairAgent {
+        fn sender(&self, header: &zbus::message::Header<'_>) -> Result<(), AgentError> {
+            if header.sender().is_some_and(|n| n.as_str() == self.owner) { Ok(()) }
+            else { Err(AgentError::Rejected("Not the active BlueZ daemon".into())) }
+        }
+        fn stop(&self, header: &zbus::message::Header<'_>) -> Result<(), AgentError> {
+            self.sender(header)?;
+            self.session.cancel(); self.ctx.request_repaint(); Ok(())
+        }
+    }
+
+    #[zbus::interface(name = "org.bluez.Agent1")]
+    impl PairAgent {
+        async fn request_confirmation(&self, device: OwnedObjectPath, passkey: u32,
+            #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
+            self.sender(&header)?;
+            if device.as_str() != self.device.as_str() || passkey > 999_999 {
+                return Err(AgentError::Rejected("Not the selected device or invalid passkey".into()));
+            }
+            let rx = self.session.request(passkey).ok_or_else(|| AgentError::Rejected("No available pairing request".into()))?;
+            self.ctx.request_repaint();
+            let choice = tokio::time::timeout(PAIR_PROMPT_TIMEOUT, rx).await;
+            match choice {
+                Ok(Ok(BtPairDecision::Confirm)) if self.session.active() => Ok(()),
+                Ok(Ok(BtPairDecision::Reject)) => Err(AgentError::Rejected("User rejected comparison".into())),
+                _ => { self.session.cancel(); self.ctx.request_repaint(); Err(AgentError::Canceled("Pairing canceled".into())) }
+            }
+        }
+        async fn cancel(&self, #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
+            self.stop(&header)
+        }
+        async fn release(&self, #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
+            self.sender(&header)?;
+            if self.unregistering.load(AtomicOrdering::Acquire) { Ok(()) } else { self.stop(&header) }
+        }
+        // No incoming pairing or authorization of services by implication.
+        async fn authorize_service(&self, device: OwnedObjectPath, uuid: &str,
+            #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
+            self.sender(&header)?;
+            let _ = (device, uuid);
+            Err(AgentError::Rejected("Service authorization is not granted by pairing".into()))
+        }
+        async fn request_authorization(&self, device: OwnedObjectPath,
+            #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
+            self.sender(&header)?;
+            let _ = device;
+            Err(AgentError::Rejected("Incoming pairing not requested".into()))
+        }
+    }
+
+    pub(crate) async fn pair_device_with_agent(name: &str, session: Arc<BtPairSession>, ctx: egui::Context) -> Result<(), String> {
+        static NEXT_AGENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let agent = format!("/org/aurora/bluez_agent/{}_{}", std::process::id(), NEXT_AGENT.fetch_add(1, AtomicOrdering::Relaxed));
+        let unregistering = Arc::new(AtomicBool::new(false));
+        const MGR: &str = "org.bluez.AgentManager1";
+        let device = device_path(&hci_path(name)?, &session.mac)?;
+        // Dedicated sender: dropping the future cannot leave a process-wide agent registered.
+        let bus = Connection::system().await.map_err(|e| e.to_string())?;
+        let owner_reply = bus.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"), "GetNameOwner", &(SERVICE,)).await.map_err(|e| e.to_string())?;
+        let owner: zbus::names::OwnedUniqueName = owner_reply.body().deserialize().map_err(|e| e.to_string())?;
+        let path = OwnedObjectPath::try_from(agent.as_str()).map_err(|e| e.to_string())?;
+        bus.object_server().at(agent.as_str(), PairAgent { unregistering: unregistering.clone(), owner: owner.as_str().into(), device: device.clone(),
+            session: session.clone(), ctx }).await.map_err(|e| e.to_string())?;
+        if !session.active() { return Err("Pairing canceled".into()); }
+        bus.call_method(Some(owner.as_str()), "/org/bluez", Some(MGR), "RegisterAgent",
+            &(&path, "DisplayYesNo")).await.map_err(|e| e.to_string())?;
+        let pair = async {
+            if !session.active() { return Err("Pairing canceled".to_owned()); }
+            bus.call_method(Some(owner.as_str()), device.as_str(), Some(DEVICE), "Pair", &()).await.map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        let canceled = async {
+            while session.active() { tokio::time::sleep(Duration::from_millis(100)).await; }
+        };
+        let result = tokio::select! {
+            r = pair => r,
+            _ = canceled => Err("Pairing canceled".to_owned()),
+            _ = tokio::time::sleep(Duration::from_secs(35)) => Err("Pairing timed out".to_owned()),
+        };
+        if result.is_err() {
+            session.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()), device.as_str(),
+                Some(DEVICE), "CancelPairing", &())).await;
+        }
+        unregistering.store(true, AtomicOrdering::Release);
+        let unregister = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()), "/org/bluez",
+            Some(MGR), "UnregisterAgent", &(&path,))).await;
+        result?;
+        unregister.map_err(|_| "Bluetooth agent cleanup timed out".to_owned())?.map_err(|e| e.to_string())?;
+        check_prop_from(&bus, owner.as_str(), &device, DEVICE, "Paired", true).await
     }
 
     // Strictly one validated write. Never fall back to a second writer on a D-Bus error.
@@ -930,7 +1143,6 @@ pub(crate) mod native {
             } else { Ok(()) };
         }
         let (method, property, want) = match verb {
-            "pair" => ("Pair", "Paired", true),
             "connect" => ("Connect", "Connected", true),
             "disconnect" => ("Disconnect", "Connected", false),
             _ => return Err("Unsupported Bluetooth operation".into()),
@@ -1106,7 +1318,6 @@ mod tests {
             cmds,
             vec![
                 ArgvCommand::new("bluetoothctl", ["pair", "AA:BB:CC:DD:EE:FF"]),
-                ArgvCommand::new("bluetoothctl", ["trust", "AA:BB:CC:DD:EE:FF"]),
                 ArgvCommand::new("bluetoothctl", ["connect", "AA:BB:CC:DD:EE:FF"]),
             ]
         );
@@ -1131,5 +1342,46 @@ mod tests {
         assert!(!flag.load(AtomicOrdering::Acquire));
         drop(session);
         assert!(flag.load(AtomicOrdering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod wave8_pair_tests {
+    use super::*;
+
+    #[test]
+    fn comparison_format_and_one_shot_delivery() {
+        assert_eq!(format_passkey_six_digits(42), "000 042");
+        assert_eq!(format_passkey_six_digits(123456), "123 456");
+        let session = BtPairSession::new("AA:BB:CC:DD:EE:FF".into(), "fixture".into());
+        assert!(session.visible_prompt().is_none()); // No challenge for Just Works.
+        assert!(session.request(1_000_000).is_none());
+        let mut rx = session.request(42).unwrap();
+        let prompt = session.visible_prompt().unwrap();
+        assert_eq!(prompt.mac, session.mac); assert_eq!(prompt.passkey, 42);
+        assert!(session.request(17).is_none());
+        assert!(!session.answer(prompt.id + 1, BtPairDecision::Confirm));
+        assert!(session.answer(prompt.id, BtPairDecision::Confirm));
+        assert_eq!(rx.try_recv(), Ok(BtPairDecision::Confirm));
+        assert!(!session.answer(prompt.id, BtPairDecision::Confirm));
+        assert!(session.visible_prompt().is_none());
+    }
+
+    #[test]
+    fn daemon_cancel_and_expiry_do_not_leave_a_confirmable_request() {
+        for expired in [false, true] {
+            let session = BtPairSession::new("AA:BB:CC:DD:EE:FF".into(), "fixture".into());
+            let mut rx = session.request(0).unwrap();
+            let id = session.visible_prompt().unwrap().id;
+            if expired {
+                let mut state = session.locked();
+                let now = state.visible_at + PAIR_PROMPT_TIMEOUT;
+                state.visible_at = now;
+                BtPairSession::expire(&mut state, now);
+            } else { session.cancel(); }
+            assert_eq!(rx.try_recv(), Ok(BtPairDecision::Cancel));
+            assert!(session.visible_prompt().is_none());
+            assert!(!session.answer(id, BtPairDecision::Confirm));
+        }
     }
 }

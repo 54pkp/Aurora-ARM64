@@ -295,18 +295,25 @@ pub(super) fn rumble_intensity_row() -> Row {
     )
 }
 
-/// Interactive multi-pad P1–P4 reorder row for one slot in [`ControllerSlotManager`].
-pub(super) fn controller_order_row(pads: &[DetectedController], slot_index: usize) -> Option<Row> {
+fn reorder_row_key(slot: &SlotAssignment) -> String {
+    format!("ctrl-order-{}", slot.physical_key.as_str())
+}
+
+/// Focus only a real P1 row from the same reconciliation that backs Left/Right.
+pub(super) fn first_reorder_row_key(pads: &[DetectedController]) -> Option<String> {
     let slots = reconcile_controller_slots(pads);
+    (slots.len() >= 2).then(|| reorder_row_key(&slots[0]))
+}
+
+/// Interactive multi-pad P1–P4 reorder row for one slot in [`ControllerSlotManager`].
+pub(super) fn controller_order_row(slots: &[SlotAssignment], slot_index: usize) -> Option<Row> {
+    if slots.len() < 2 { return None; }
     let slot = slots.get(slot_index)?;
     let total = slots.len();
     let label = format!("P{} · {}", slot.slot + 1, slot.name);
-    let note = zh(
-        "Left/Right reorders controller slot (P1–P4).",
-        "左右键调整多手柄顺序（P1–P4）。",
-    );
+    let note = t!("Left/Right reorders controller slot (P1–P4).");
     Some(choice(
-        format!("ctrl-order-{}", slot.physical_key.as_str()),
+        reorder_row_key(slot),
         &label,
         note,
         format!("P{} / {total}", slot.slot + 1),
@@ -725,6 +732,11 @@ mod tests {
         bt.product_id = 0x0ce6;
         let mut shadow = pad("bt-ds5");
         shadow.backend = "sysfs";
+        assert_eq!(first_reorder_row_key(&[]), None);
+        assert_eq!(first_reorder_row_key(std::slice::from_ref(&bt)), None);
+        let one_with_shadow = [bt.clone(), shadow.clone()];
+        assert_eq!(first_reorder_row_key(&one_with_shadow), None);
+        assert!(controller_order_row(&reconcile_controller_slots(&one_with_shadow), 0).is_none());
         let pads = [bt, builtin, shadow];
 
         let slots = reconcile_controller_slots(&pads);
@@ -736,6 +748,9 @@ mod tests {
         assert_eq!(reordered[0].physical_key, second_key);
         assert_eq!(reordered[1].physical_key, first_key);
         assert_eq!(client::pads::slot_order().first(), Some(&second_key));
-        assert!(controller_order_row(&pads, 0).is_some());
+        let Row::Choice { key, .. } = controller_order_row(&reordered, 0).expect("two physical pads") else {
+            panic!("reorder uses the live Choice row");
+        };
+        assert_eq!(first_reorder_row_key(&pads), Some(key));
     }
 }

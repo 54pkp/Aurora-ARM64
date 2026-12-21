@@ -230,6 +230,11 @@ impl Settings {
                  {xwayland_rules}\
                  seat * hide_cursor 150\n\
                  seat * hide_cursor when-typing enable\n\
+                 bindsym --locked XF86AudioRaiseVolume nop aurora-vol-up\n\
+                 bindsym --locked XF86AudioLowerVolume nop aurora-vol-down\n\
+                 bindsym --locked XF86AudioMute nop aurora-vol-mute\n\
+                 bindsym --locked XF86MonBrightnessUp nop aurora-bright-up\n\
+                 bindsym --locked XF86MonBrightnessDown nop aurora-bright-down\n\
                  bindsym --no-repeat F12 nop aurora-screenshot\n\
                  bindsym --no-repeat Mod4+1 nop aurora-guide\n\
                  bindsym --no-repeat Mod4+2 nop aurora-qam\n\
@@ -1054,6 +1059,23 @@ mod tests {
         for args in [vec!["--drm"], vec!["--virtual"]] {
             let cfg = Settings::parse(&args).unwrap().config();
             assert!(cfg.contains("bindsym --no-repeat F12 nop aurora-screenshot\n"), "{cfg}");
+        }
+    }
+
+    #[test]
+    fn hardware_level_bindings_are_locked_and_repeatable_in_both_configs() {
+        for args in [vec!["--drm"], vec!["--virtual"]] {
+            let cfg = Settings::parse(&args).unwrap().config();
+            for (key, token) in [
+                ("XF86AudioRaiseVolume", "aurora-vol-up"),
+                ("XF86AudioLowerVolume", "aurora-vol-down"),
+                ("XF86AudioMute", "aurora-vol-mute"),
+                ("XF86MonBrightnessUp", "aurora-bright-up"),
+                ("XF86MonBrightnessDown", "aurora-bright-down"),
+            ] {
+                let expected = format!("bindsym --locked {key} nop {token}");
+                assert_eq!(cfg.lines().filter(|line| line.contains(key)).collect::<Vec<_>>(), vec![expected.as_str()]);
+            }
         }
     }
 

@@ -394,6 +394,11 @@ impl Focus {
         self.enter_first_page_row = enter;
     }
 
+    /// Transfer the pending A/Enter to an overlapping input owner exactly once.
+    pub(crate) fn take_press(&mut self) -> bool {
+        std::mem::take(&mut self.press)
+    }
+
     /// Inspect the same one-shot press that item() consumes. Pointer clicks
     /// also activate an item but must not perform a controller column transfer.
     pub(super) fn controller_press_on(&self, id: Id) -> bool {
@@ -1759,4 +1764,17 @@ fn steppable_tracking_swaps_per_frame_and_survives_pause_frame() {
     focus.pause_frame();
     assert!(focus.was_steppable(slider), "pause_frame must preserve steppable IDs");
     assert!(!focus.was_steppable(button));
+}
+
+#[cfg(test)]
+mod overlay_press_tests {
+    use super::*;
+    #[test]
+    fn overlay_consumes_a_once_without_changing_focus() {
+        let origin = Id::unique("wifi-fixture-origin");
+        let mut focus = Focus { press: true, current: Some(origin), ..Focus::default() };
+        assert!(focus.take_press());
+        assert!(!focus.take_press());
+        assert_eq!(focus.current, Some(origin));
+    }
 }

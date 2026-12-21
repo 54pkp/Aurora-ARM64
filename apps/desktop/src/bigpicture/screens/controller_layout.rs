@@ -4019,7 +4019,7 @@ mod tests {
         assert!(!spec.gyro_supported);
         assert_eq!(spec.binding_rows.len(), actions.len());
         assert!(spec.binding_rows.iter().any(|r| {
-            r.input_glyph == "PAD" && r.mapped_action == "Xbox Series (xbox-series)"
+            r.input_glyph == "PAD" && r.mapped_action == "Xbox Series"
         }));
         assert!(spec.rows_for_section(ControllerBindingSection::BackPaddles).len() == 4);
         assert!(spec.rows_for_section(ControllerBindingSection::ActionSets).len() >= 7);

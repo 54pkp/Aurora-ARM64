@@ -8,6 +8,17 @@ fn controller_save_notice(result: std::io::Result<()>) -> Option<Action> {
     ))
 }
 
+fn take_qam_reorder_focus(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("bp_qam_reorder_focus"))).unwrap_or(false)
+}
+
+fn reorder_unavailable() -> Row {
+    Row::Info {
+        label: t!("Reorder controllers").into(),
+        value: t!("Connect two or more controllers to reorder player slots.").into(),
+    }
+}
+
 pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
     if steam_skin && let Some(h) = &bp.settings.controller_hub {
         return hub_rows(h.profile, h.pane, h.template, &client::controller_settings());
@@ -170,11 +181,31 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
             }),
         ));
     }
-    let slot_count = pad_details::reconcile_controller_slots(&devices.controllers).len();
-    for slot_idx in 0..slot_count {
-        if let Some(order_row) = pad_details::controller_order_row(&devices.controllers, slot_idx) {
-            out.push(order_row);
-        }
+    let slots = pad_details::reconcile_controller_slots(&devices.controllers);
+    if take_qam_reorder_focus(ctx) {
+        let key = pad_details::first_reorder_row_key(&devices.controllers);
+        // A read-only explanation is not a selectable control. Keep the real
+        // refresh control reachable beside it when there is nothing to reorder.
+        let id = controller_calibration_row_id(key.as_deref().unwrap_or("ctrl-refresh"));
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        bp.settings.last_focus = Some(id);
+        bp.settings.rows_paused = None;
+    }
+    let mut order_rows = (0..slots.len())
+        .filter_map(|index| pad_details::controller_order_row(&slots, index))
+        .collect::<Vec<_>>();
+    if order_rows.is_empty() { order_rows.push(reorder_unavailable()); }
+    if steam_skin {
+        // The Steam inventory projects only rows before Refresh. Keep the real
+        // choices with its detected devices, not on a hidden Advanced page.
+        let at = out.iter().position(|row| matches!(row, Row::Choice { .. }))
+            .unwrap_or(out.len());
+        out.splice(at..at, order_rows);
+    } else if slots.len() < 2 {
+        out.splice(2..2, order_rows);
+    } else {
+        out.extend(order_rows);
     }
     out.extend([
         Row::Button {
@@ -268,7 +299,8 @@ pub(super) fn steam_controller_inventory_first(mut rows: Vec<Row>, calibration: 
     // by the detection/addressability path. Only change their presentation.
     if matches!(rows.first(), Some(Row::Info { .. }))
         && matches!(rows.get(1), Some(Row::Button { key, .. }) if key == "ctrl-refresh")
-        && let Some(first_choice) = rows.iter().position(|r| matches!(r, Row::Choice { .. }))
+        && let Some(first_choice) = rows.iter().position(|r|
+            matches!(r, Row::Choice { key, .. } if !key.starts_with("ctrl-order-")))
     {
         let refresh = rows.remove(1);
         rows.insert(first_choice - 1, refresh);
@@ -685,5 +717,36 @@ mod persist_feedback_tests {
         let err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         assert!(matches!(controller_save_notice(Err(err)), Some(Action::Toast(text)) if !text.is_empty()));
         assert!(controller_save_notice(Ok(())).is_none());
+    }
+}
+
+#[cfg(test)]
+mod qam_reorder_tests {
+    use super::*;
+
+    #[test]
+    fn reorder_choice_stays_in_the_steam_device_inventory() {
+        let picker = |key| choice(key, "P1", "", "P1".into(), true, false,
+            menu_step(["P1", "P2"], Some(0), |_, _, _, _| {}));
+        let rows = vec![
+            Row::Info { label: "Controllers".into(), value: "2".into() },
+            controller_refresh_row(), picker("ctrl-order-pad-a"), picker("ctrl-shortcuts"), picker("ctrl-hints"),
+        ];
+        let ordered = steam_controller_inventory_first(rows,
+            hub_button("fixture-calibration", "", act(|_, _, _| {})));
+        let inventory = gap18_inventory::project(ordered, false);
+        assert!(inventory.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "ctrl-order-pad-a")));
+        assert!(!inventory.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "ctrl-hints")));
+    }
+
+    #[test]
+    fn qam_reorder_request_is_one_shot_and_unavailable_message_is_read_only() {
+        let ctx = egui::Context::default();
+        assert!(!take_qam_reorder_focus(&ctx));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("bp_qam_reorder_focus"), true));
+        assert!(take_qam_reorder_focus(&ctx));
+        assert!(!take_qam_reorder_focus(&ctx));
+        assert!(matches!(reorder_unavailable(), Row::Info { value, .. }
+            if value == t!("Connect two or more controllers to reorder player slots.")));
     }
 }

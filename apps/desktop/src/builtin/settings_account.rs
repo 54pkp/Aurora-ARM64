@@ -41,6 +41,7 @@ pub struct AccountPages {
     family_renaming: bool,
     family_rename_text: String,
     family_invite_open: bool,
+    family_invite_fresh: bool,
     family_invite_query: String,
     family_invite_role: FamilyRole,
     family_confirm: Option<FamilyConfirm>,
@@ -67,6 +68,7 @@ impl Default for AccountPages {
             family_renaming: false,
             family_rename_text: String::new(),
             family_invite_open: false,
+            family_invite_fresh: false,
             family_invite_query: String::new(),
             family_invite_role: FamilyRole::Adult,
             family_confirm: None,
@@ -812,6 +814,7 @@ impl AccountPages {
             return;
         }
         let mut close = false;
+        let fresh = std::mem::take(&mut self.family_invite_fresh);
         let mut chosen: Option<SteamId> = None;
         let me = ctx.state.steam_id;
         let already = |id: SteamId| id == me || family.members.iter().any(|m| m.steam_id == id) || family.invites.iter().any(|(i, _)| *i == id);
@@ -821,9 +824,9 @@ impl AccountPages {
             ui.horizontal(|ui| {
                 ui.label(w::text_bold(t!("Invite to family"), 18.0, t.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if w::button(ui, t, Some(icons::X), "", w::Kind::Ghost, w::Size::Sm).clicked() {
-                        close = true;
-                    }
+                    let cancel = w::button(ui, t, Some(icons::X), "", w::Kind::Ghost, w::Size::Sm);
+                    if fresh { cancel.request_focus(); }
+                    if !fresh && cancel.clicked() { close = true; }
                 });
             });
             ui.add_space(8.0);
@@ -842,7 +845,8 @@ impl AccountPages {
             let role_note = family_role_summary(self.family_invite_role);
             wrapped(ui, w::text(role_note, 12.0, t.text_dim));
             ui.add_space(10.0);
-            w::search(ui, t, &mut self.family_invite_query, t!("Search friends or enter a SteamID64"), ui.available_width());
+            let field = w::search(ui, t, &mut self.family_invite_query, t!("Search friends or enter a SteamID64"), ui.available_width());
+            if field.has_focus() { ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("bp_family_text_editing"), true)); }
             ui.add_space(8.0);
 
             let trimmed = self.family_invite_query.trim();
@@ -920,7 +924,7 @@ impl AccountPages {
         if close || !live {
             self.family_invite_open = false;
             self.family_invite_query.clear();
-        } else if let Some(steam_id) = chosen.filter(|id| !already(*id)) {
+        } else if let Some(steam_id) = chosen.filter(|id| !fresh && !already(*id)) {
             self.family_invite_open = false;
             self.family_invite_query.clear();
             self.family_busy = true;
@@ -955,6 +959,17 @@ impl AccountPages {
     }
 
     pub(super) fn family_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, embedded: bool, has_header: bool) {
+        if embedded {
+            ui.ctx().data_mut(|d| d.remove::<bool>(egui::Id::unique("bp_family_text_editing")));
+        }
+        self.draw_family_page(ui, t, ctx, embedded, has_header);
+        if embedded {
+            let open = self.family_confirm.is_some() || self.family_invite_open || self.family_renaming;
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("bp_family_submodal_open"), open));
+        }
+    }
+
+    fn draw_family_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, embedded: bool, has_header: bool) {
         let me = family_owner(ctx.state);
         self.bind_family(me);
         if !has_header {
@@ -1075,7 +1090,8 @@ impl AccountPages {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(editable && !self.family_busy && status.cooldown == 0, |ui| {
-                        w::search(ui, t, &mut self.family_create_name, t!("New family name"), 260.0);
+                        let field = w::search(ui, t, &mut self.family_create_name, t!("New family name"), 260.0);
+                        if field.has_focus() { ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("bp_family_text_editing"), true)); }
                         let can_create = client::account::validate_family_name(&self.family_create_name).is_ok();
                         ui.add_enabled_ui(can_create, |ui| {
                             if w::button(ui, t, Some(icons::USERS_THREE), t!("Create family"), w::Kind::Primary, w::Size::Md).clicked() {
@@ -1093,8 +1109,13 @@ impl AccountPages {
 
         let is_adult = editable && status.role == FamilyRole::Adult;
         ui.horizontal(|ui| {
+            if self.family_renaming && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.family_renaming = false;
+                self.family_rename_text.clear();
+            }
             if is_adult && self.family_renaming {
-                w::search(ui, t, &mut self.family_rename_text, t!("Family name"), 240.0);
+                let field = w::search(ui, t, &mut self.family_rename_text, t!("Family name"), 240.0);
+                if field.has_focus() { ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("bp_family_text_editing"), true)); }
                 let can_save = client::account::validate_family_name(&self.family_rename_text).is_ok() && !self.family_busy;
                 ui.add_enabled_ui(can_save, |ui| {
                     if w::button(ui, t, Some(icons::CHECK), t!("Save"), w::Kind::Primary, w::Size::Sm).clicked() {
@@ -1141,6 +1162,7 @@ impl AccountPages {
                     if is_adult && family.free_spots > 0 && w::button(ui, t, Some(icons::USER_PLUS), t!("Invite member"), w::Kind::Primary, w::Size::Sm).clicked() {
                         self.family_invite_query.clear();
                         self.family_invite_role = FamilyRole::Adult;
+                        self.family_invite_fresh = true;
                         self.family_invite_open = true;
                     }
                 });

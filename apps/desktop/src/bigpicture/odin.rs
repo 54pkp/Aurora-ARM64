@@ -773,6 +773,9 @@ impl Drawer {
         if !self.slot {
             return true;
         }
+        if self.sheet.quick_access.is_none() && root.level_hud.alive(root.level_hud.presentation_time(main.input(|i| i.time))) {
+            self.dirty = true;
+        }
         let Some(rt) = self.runtime.as_ref() else { return false };
         let ctx = rt.ctx.clone();
         {
@@ -838,6 +841,13 @@ impl Drawer {
                 f32::from(merged_scale_pct) / 100.0,
             );
             let _skin_frame_guard = super::SteamSkinFrameGuard::enter(bp.is_steam_skin());
+            let hud_now = root.level_hud.presentation_time(main.input(|i| i.time));
+            if bp.quick_access.is_none() && root.level_hud.alive(hud_now) {
+                root.level_hud.paint(ui.ctx(), &app.prefs.theme, hud_now, merged_rm, false, bp.is_steam_skin());
+                if let Some(delay) = root.level_hud.next_frame(hud_now, merged_rm) {
+                    main.request_repaint_after_for(delay, ViewportId::ROOT);
+                }
+            }
             if let Some(editor) = &mut self.editor {
                 let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
                 let editor_theme = super::steam_skin_switch::resolved_frame_theme(&app.prefs.theme, skin_before);
@@ -1196,32 +1206,6 @@ fn reset_drawer_sheet_on_close(sheet: &mut BigPicture) {
     sheet.active = false;
 }
 
-/// Route an in-game overlay panel selection from the Odin handheld drawer to
-/// `Overlay::open_ingame_panel` (Contract B: `G12.05`–`G12.11`).
-#[allow(dead_code)]
-pub(crate) fn route_ingame_overlay_panel(
-    app: &mut SteamApp,
-    item: super::steam_skin_overlay::OverlayMenuItem,
-) -> bool {
-    let Some(app_id) = app.bigpicture.playback.profile() else {
-        return false;
-    };
-    app.overlay.open_ingame_panel(item, app_id);
-    true
-}
-
-/// Toggle pinning on the active in-game overlay panel from the Odin handheld drawer.
-#[allow(dead_code)]
-pub(crate) fn toggle_ingame_overlay_pin(app: &mut SteamApp) -> bool {
-    app.overlay.toggle_active_panel_pin()
-}
-
-/// Step opacity on the active in-game overlay panel from the Odin handheld drawer.
-#[allow(dead_code)]
-pub(crate) fn step_ingame_overlay_opacity(app: &mut SteamApp, delta: f32) -> f32 {
-    app.overlay.step_active_panel_opacity(delta)
-}
-
 fn format_overlay_panel_status(pinned: bool, opacity: f32) -> String {
     let clamped = if opacity.is_finite() {
         opacity.clamp(0.20, 1.0)
@@ -1377,6 +1361,7 @@ struct ToastOverlay {
     dirty: bool,
     started: Instant,
     last_signature: Vec<(String, String, u64)>,
+    had_hud: bool,
     monotonic_expiry: Option<Instant>,
     max_shown_until: f64,
     damage: damage::Damage,
@@ -1394,9 +1379,10 @@ impl ToastOverlay {
         app: &SteamApp,
         playing: Playback,
         allow_scanout_bypass: bool,
+        has_hud: bool,
     ) -> std::io::Result<Self> {
         let main_now = main.input(|i| i.time);
-        if !can_open_toast_overlay(playing, &app.toasts, main_now) {
+        if playing == Playback::Idle || (!has_hud && !can_open_toast_overlay(playing, &app.toasts, main_now)) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "toast overlay requires active game and visible notifications",
@@ -1421,6 +1407,7 @@ impl ToastOverlay {
             dirty: true,
             started: Instant::now(),
             last_signature: Vec::new(),
+            had_hud: false,
             monotonic_expiry: None,
             max_shown_until: 0.0,
             damage: damage::Damage::default(),
@@ -1464,7 +1451,8 @@ impl ToastOverlay {
         }
     }
 
-    fn draw(&mut self, main: &Context, app: &mut SteamApp) -> bool {
+    fn draw(&mut self, main: &Context, app: &mut SteamApp, hud: &super::level_hud::LevelHud,
+        steam: bool, reduced: bool, show_hud: bool) -> bool {
         if !self.receive() {
             return false;
         }
@@ -1494,7 +1482,16 @@ impl ToastOverlay {
         } else {
             !app.toasts.is_empty()
         };
-        if !has_renderable || app.overlay.ingame.is_some() {
+        let hud_now = hud.presentation_time(main_now);
+        let hud_active = show_hud && hud.alive(hud_now);
+        if hud_active {
+            if let Some(delay) = hud.next_frame(hud_now, reduced) {
+                main.request_repaint_after_for(delay, ViewportId::ROOT);
+            }
+        }
+        self.dirty |= hud_active || self.had_hud;
+        self.had_hud = hud_active;
+        if !hud_active && (!has_renderable || app.overlay.ingame.is_some()) {
             self.close();
             return true;
         }
@@ -1542,7 +1539,8 @@ impl ToastOverlay {
             app.toasts.iter().collect()
         };
         let mut out = self.ctx.run_ui(raw, |ui| {
-            paint_ingame_toasts_refs(ui, screen, &toasts, t, hide_chat, 20.0, corner);
+            if app.overlay.ingame.is_none() { paint_ingame_toasts_refs(ui, screen, &toasts, t, hide_chat, 20.0, corner); }
+            if hud_active { hud.paint(ui.ctx(), t, hud_now, reduced, false, steam); }
         });
         let ppp = out.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
@@ -1690,6 +1688,18 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
     let toast_suppressed_for_scanout = direct_scanout_toast_suppressed();
     let has_feedback_toasts = has_visible_feedback_toasts(&app.toasts, main_now);
+    let game_levels = active && playing != Playback::Idle && odin_session && !probe && !app.bigpicture.odin.paused;
+    if game_levels {
+        main.request_repaint_after_for(Duration::from_secs(4), ViewportId::ROOT);
+        let bp = &mut app.bigpicture;
+        let qam = bp.odin.drawer.as_ref().is_some_and(|d| d.sheet.quick_access.is_some());
+        let now = bp.level_hud.presentation_time(main_now);
+        if bp.level_hud.needs_audio_refresh(now) {
+            bp.sys_status = bp.system.snapshot(true, Some(main));
+            bp.level_hud.observe(&bp.sys_status, now, qam);
+        } else if qam { bp.level_hud.clear(); }
+    }
+    let has_ingame_hud = game_levels && app.bigpicture.level_hud.alive(app.bigpicture.level_hud.presentation_time(main_now));
     let has_ingame_toasts = should_show_ingame_toast_layer(
         active,
         playing,
@@ -1775,6 +1785,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         && state.toast_layer.is_none()
         && !has_sway
         && !has_ingame_toasts
+        && !has_ingame_hud
         && !failed
     {
         return;
@@ -1904,6 +1915,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         && state.drawer.is_none()
         && state.toast_layer.is_none()
         && !has_ingame_toasts
+        && !has_ingame_hud
     {
         return;
     }
@@ -1920,6 +1932,19 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 layer.controller.as_ref().is_some_and(|bridge| bridge.accepts_capture(epoch))
             })
         {
+            continue;
+        }
+        if matches!(key, Press::VolumeStep(_) | Press::VolumeMute | Press::BrightnessStep(_)) {
+            if active && playing == Playback::Idle && !probe {
+                // The launcher owns its system snapshot and paints its own passive HUD.
+                bp.queued.push(key);
+                main.request_repaint();
+            } else if game_levels {
+                let qam = layer.drawer.as_ref().is_some_and(|d| d.sheet.quick_access.is_some());
+                let now = bp.level_hud.presentation_time(main_now);
+                bp.apply_level_press(key, main, now, qam);
+                bridge_instant_action |= from_bridge;
+            }
             continue;
         }
         if key == Press::Screenshot {
@@ -2085,7 +2110,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
     }
     let has_feedback_toasts = has_visible_feedback_toasts(&app.toasts, main_now);
-    let want_toast_layer = layer.drawer.is_none()
+    let show_hud = game_levels && layer.drawer.is_none() && bp.level_hud.alive(bp.level_hud.presentation_time(main_now));
+    let want_toast_layer = show_hud || (layer.drawer.is_none()
         && should_show_ingame_toast_layer(
             active,
             playing,
@@ -2096,15 +2122,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             has_feedback_toasts,
             odin_session,
             toast_suppressed_for_scanout,
-        );
+        ));
     if layer.toast_layer.is_none()
         && want_toast_layer
-        && can_open_toast_overlay(playing, &app.toasts, main_now)
+        && (show_hud || can_open_toast_overlay(playing, &app.toasts, main_now))
     {
         let now = Instant::now();
         if layer.toast_retry.should_retry(now) || layer.toast_retry.remaining(now).is_none() {
-            let allow_scanout_bypass = toast_suppressed_for_scanout && has_feedback_toasts;
-            match ToastOverlay::open(main, app, playing, allow_scanout_bypass) {
+            let allow_scanout_bypass = toast_suppressed_for_scanout && (has_feedback_toasts || show_hud);
+            match ToastOverlay::open(main, app, playing, allow_scanout_bypass, show_hud) {
                 Ok(tl) => {
                     layer.toast_layer = Some(tl);
                     layer.toast_retry.on_started();
@@ -2122,7 +2148,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             tl.close();
         }
         let closing = tl.closing;
-        if !tl.draw(main, app) {
+        let reduced = super::merged_decky_live_accessibility(&app.prefs, bp.settings.ensure_accessibility_loaded()).0;
+        if !tl.draw(main, app, &bp.level_hud, bp.is_steam_skin(), reduced, show_hud) {
             if !closing {
                 layer.toast_retry.on_failure(Instant::now());
             }
