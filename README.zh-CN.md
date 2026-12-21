@@ -10,24 +10,24 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式：登录、选游戏、启动、呼出游戏内菜单和休眠恢复。主界面使用 Rust 和 egui；游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-21 18:02（北京时间）** · [最新进展](#最新进展) · [整体进度](#整体进度) · [1:1 验收](#steam-官方游戏模式-11-验收表) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-21 18:04（北京时间）** · [最新进展](#最新进展) · [整体进度](#整体进度) · [1:1 验收](#steam-官方游戏模式-11-验收表) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 ## 最新进展
 
-**2026-12-21 · 18:02（北京时间）**
+**2026-12-21 · 18:04（北京时间）**
 
-W177 桥接 P0 已合入 `main`，在掌机实机可见生效；W186 P1 v2 于 17:54 合入，首轮 CI 因缺 i18n 字符串失败，修复 `5bff2921` 已 push 并排队 CI；P2 已有合并候选。gap 场景 mock **535/537**；掌机 QA 仍**没有 Aurora UI 的 gap ≤2%**。27 项 1:1 计数不变。
+W177 桥接 P0 已合入 `main`，在掌机实机可见生效；W186 P1 v2 于 17:54 合入，首轮 CI 因缺 i18n 字符串失败，修复 `5bff2921` 已 push、CI 运行中；P2 已有合并候选。gap 场景 mock **535/537**；掌机 QA W1–W7 已累计 256 有效，仍**没有 Aurora UI 的 gap ≤2%**。27 项 1:1 计数不变。
 
-| 方向 | 状态（18:02 北京时间） | 下一步 |
+| 方向 | 状态（18:04 北京时间） | 下一步 |
 | --- | --- | --- |
-| **gap 场景 mock**（537；W170 冻结 broad non-art，2%） | **535/537**。gap16-17 **10,888/599,278 = 1.8169%**、gap16-22 **12,362/636,744 = 1.9414%** 通过（已独立复核）；gap16-20 **25,409/876,042 = 2.9004%**、gap16-21 **23,039/818,642 = 2.8143%** 未过。 | 收掉最后 2 张（Home 新闻 / Steam 商店）。仅离线 mock。 |
-| **桥接 P0**（W177） | [`bf373a54`](https://github.com/54pkp/Aurora-ARM64/commit/bf373a5445a4332a04d6c9d4943e2de6220be501) 已合 main；[CI 50765212475](https://github.com/54pkp/Aurora-ARM64/actions/runs/50765212475) success；QA 候选已部署。**W6 实机确认 P0 生效**：已安装 119 / 非STEAM 17 / 最爱 190 对齐官方，默认排序最近，排序菜单 10 项，LaunchPopup，本地 playtime 记录。 | 处理或拍板 W6 问题：离线启动弹「连接错误」并吞首个输入；「最适合掌机 59」vs 2819；默认排序改变使库页像素分下降；详情 1.2h 未含新 50s。 |
-| **桥接 P1 v2**（六包 + 三修复） | [`274fec34`](https://github.com/54pkp/Aurora-ARM64/commit/274fec3435666c3d50d257e70b318498f35b5ebe) 已合 main（27 文件，+1496/−219；含自建静态合集只读、稳定合集键、迟到截图回执修复）。首轮 [CI 50774735224](https://github.com/54pkp/Aurora-ARM64/actions/runs/50774735224) 于 18:00 **失败**：`every_language_covers_all_strings`（缺 6 条法语字符串）；i18n 修复 [`5bff2921`](https://github.com/54pkp/Aurora-ARM64/commit/5bff29216a30febe7b141a7fecdbe5ca2ef4492b) 于 18:01 合入，[CI 50775851569](https://github.com/54pkp/Aurora-ARM64/actions/runs/50775851569) 排队中。独立审计：可接受、不建议回滚；余 1 个中等问题（迟到失败回执不入本地账本）。 | 等新 CI；部署；QA W7 同态对比。 |
-| **桥接 P2**（四包） | 合并候选 `w186-p2-merged.patch`（117,841 B，`07a8b16f…`，13 文件，cargo check 退出 0）；独立审查：部分功能已接线，不等于 P2 全验收。未合 main。 | 合并决策；实机验证。 |
-| **掌机 QA**（W1–W6） | W1–W5：244 有效 / 31 NA / 3 invalid / 259 未拍。W6 在 `bf373a54`：重拍 51 gap + 5 item；2 张 gap 过 2%（g17-07、g17-08，均为 VVVVVV 标题画面、不含 Aurora UI）。**Aurora UI 的 gap 0 个 ≤2%**；7 个同态项 0 个 ≤0.3%。 | W7：设置尾页、排序 A/B、「最适合掌机 59」；259 未拍。 |
+| **gap 场景 mock**（537；W170 冻结 broad non-art，2%） | **535/537**。gap16-17 **10,888/599,278 = 1.8169%**、gap16-22 **12,362/636,744 = 1.9414%** 通过（已独立复核）；gap16-20 **25,278/876,042 = 2.8855%**、gap16-21 **22,689/818,642 = 2.7715%** 未过。 | 收掉最后 2 张（Home 新闻 / Steam 商店）。仅离线 mock。 |
+| **桥接 P0**（W177） | [`bf373a54`](https://github.com/54pkp/Aurora-ARM64/commit/bf373a5445a4332a04d6c9d4943e2de6220be501) 已合 main；[CI 50765212475](https://github.com/54pkp/Aurora-ARM64/actions/runs/50765212475) success；QA 候选已部署。**W6/W7 实机确认 P0 生效**：已安装 119 / 非STEAM 17 / 最爱 190 对齐官方，默认排序最近，排序菜单 10 项，LaunchPopup，本地 playtime 记录；W7b in-game 键位无 overlay/QAM 且 7 张全过 2%。 | 处理或拍板 W6/W7 问题：离线启动弹「连接错误」并吞首个输入；「最适合掌机 59」vs 2819；默认排序改变使库页像素分下降；详情活动下滚一步后停住。 |
+| **桥接 P1 v2**（六包 + 三修复） | [`274fec34`](https://github.com/54pkp/Aurora-ARM64/commit/274fec3435666c3d50d257e70b318498f35b5ebe) 已合 main（27 文件，+1496/−219；含自建静态合集只读、稳定合集键、迟到截图回执修复）。首轮 [CI 50774735224](https://github.com/54pkp/Aurora-ARM64/actions/runs/50774735224) 于 18:00 **失败**：`every_language_covers_all_strings`（缺 6 条法语字符串）；i18n 修复 [`5bff2921`](https://github.com/54pkp/Aurora-ARM64/commit/5bff29216a30febe7b141a7fecdbe5ca2ef4492b) 于 18:01 合入，[CI 50775851569](https://github.com/54pkp/Aurora-ARM64/actions/runs/50775851569) 运行中。独立审计：可接受、不建议回滚；余 1 个中等问题（迟到失败回执不入本地账本）。 | 等 CI；部署；QA W8 同态对比。 |
+| **桥接 P2**（四包） | 合并候选 `w186-p2-merged.patch`（117,841 B，`07a8b16f…`，13 文件，cargo check 退出 0）；独立审查：部分功能已接线，不等于 P2 全验收。17:59 另有 v2 补丁待报告。未合 main。 | 合并决策；实机验证。 |
+| **掌机 QA**（W1–W7） | **256 有效 / 31 NA / 3 invalid / 247 未拍**。W7 在 `bf373a54`：+12 新 captured；W7b in-game 键位 7 张全过 2%（g17-07、g17-08、g17-11–15；0.0–1.81%，均 VVVVVV 标题/in-game 帧、不含 Aurora UI）。**Aurora UI 的 gap 0 个 ≤2%**；7 个同态项 0 个 ≤0.3%。W7：时长 1.2→1.3h（延迟生效），详情活动下滚不可达。 | W8：排序 A/B、「最适合掌机 59」、剩余设置页；247 未拍。 |
 | **Steam 1:1 验收** | 27 项：**已完成 0 / 待测 20 / 未完成 1 / 疑似 6**。第 16 轮未测新 overlay 对。 | 官方参考图 × 奥丁 3 实拍 overlay。 |
 
-**详情：** [2026-12-21 进展报告](docs/odin3-2026-12-21-progress.zh-CN.md)（gap16 表、W6 QA、P1/P2 评审、证据文件名） · **此前逐日记录：** [English](docs/odin3-progress-history.md) · [简体中文](docs/odin3-progress-history.zh-CN.md)
+**详情：** [2026-12-21 进展报告](docs/odin3-2026-12-21-progress.zh-CN.md)（gap16 表、W6/W7 QA、P1/P2 评审、证据文件名） · **此前逐日记录：** [English](docs/odin3-progress-history.md) · [简体中文](docs/odin3-progress-history.zh-CN.md)
 
 ## 整体进度
 
