@@ -4661,10 +4661,12 @@ mod tests {
             output.textures_delta.clear();
             (flatten_clipped_shapes(&output.shapes), action)
         };
+        // `inside_pixel_cover_input` snaps focused cover edges to physical pixels,
+        // shifting the painted center by strictly less than `0.5 / ppp` (0.5 at ppp=1.0).
         let named = |shapes: &[Shape], title: &str, idx| {
             shapes.iter().any(|shape| matches!(shape, Shape::Text(t)
                 if t.galley.text() == title && card(idx).contains(t.pos)
-                    && (t.pos.x - card(idx).center().x).abs() < 0.01))
+                    && (t.pos.x - card(idx).center().x).abs() <= 0.5))
         };
         let covered = |shapes: &[Shape], idx| {
             shapes.iter().any(|shape| shape.texture_id() == texture.id()

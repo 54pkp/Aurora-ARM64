@@ -2750,7 +2750,7 @@
 "Showing the first 256 plugins." = "仅显示前 256 个插件。"
 "Sign in to import your Steam shortcuts." = "登录后即可从 Steam 导入快捷方式。"
 "Skipped unavailable or duplicate plugin entries: {n}" = "已跳过 {n} 个无法读取或重复的插件条目"
-"Steam is running. Its Decky connection is reserved." = "Steam 正在使用 Decky 连接。退出 Steam 后请刷新。"
+"Steam is running. Its Decky connection is reserved." = "Steam 正在抢占 Decky 连接，退出 Steam 后请刷新。"
 "The Decky check was interrupted. Refresh to try again." = "与 Decky Loader 的连接已断开或被中断，请手动点击刷新重试。"
 "This panel shows plugin information only. Settings are not yet available in Aurora." = "此面板目前仅显示插件信息，暂时无法在 Aurora 中调整设置。"
 "This plugin requests root access." = "此插件请求 root 权限。"

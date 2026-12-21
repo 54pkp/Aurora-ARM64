@@ -3080,10 +3080,12 @@ def xwl_auto_kms(rows, target):
                     # owns the new fb, including in its aliased completion.
                     last["fb_id"] = row["fb_id"]
                 else:
-                    # The old fb was already stable this sequence. A change in
-                    # its final 15% may belong to the *next* vblank: do not
-                    # rewrite this completion, or accept another same-seq row.
-                    require(stable_count >= 2 and (r["begin_ns"] - at) * target["refresh_mhz"]
+                    # This sequence already owns a distinct fb. A change in its
+                    # final 15% (front porch) may belong to the *next* vblank:
+                    # under 120 Hz / 4 ms polling a sequence can have 1 or 2
+                    # leading samples before the front porch. Do not rewrite
+                    # this completion or accept another same-seq row.
+                    require(stable_count >= 1 and (r["begin_ns"] - at) * target["refresh_mhz"]
                             >= 850_000_000_000, conflict)
                     front_porch_fb = row["fb_id"]
                 changed_in_seq = True

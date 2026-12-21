@@ -1561,8 +1561,32 @@ class XcbAutoTiming(unittest.TestCase):
                 self.assertEqual(scan["xwl_alignment"](e), dict(state="xcb-kms-timing-aligned",
                                  matched=3, expected=3, alignment_rate=1.0))
 
+    def test_front_porch_two_poll_120hz_chain_passes(self):
+        # Exact 120 Hz / 4 ms polling chain (e.g. vkcube idx=17..22):
+        # seq N has 3 polls ending in front-porch flip 264->268;
+        # seq N+1 has only 2 polls (dt=3.984 ms fb=268, dt=7.986 ms fb=264 at 95.8%);
+        # seq N+2 immediately confirms fb=264.
+        e = self.front_porch_fixture(22_271_381)
+        sample = e["snapshots"][0]
+        def stamp(k):
+            return 1_000_000_000 + 8_333_000 * k
+        polls = [
+            (-1, 3_984_000, 268),
+            (0, 160_000, 264), (0, 3_984_000, 264), (0, 7_986_000, 268),
+            (1, 3_984_000, 268), (1, 7_986_000, 264),
+            (2, 3_984_000, 264),
+        ]
+        e["snapshots"] = [
+            dict(sample, seq=(22_271_381 + k) & 0xffffffff, vblank_ns=stamp(k),
+                 begin_ns=stamp(k) + delay, end_ns=stamp(k) + delay + 100_000, primary_fb_id=fb)
+            for k, delay, fb in polls
+        ]
+        self.assertEqual(scan["xwl_auto_kms"](e["snapshots"], e["target_before"]), e["vblanks"])
+        self.assertEqual(scan["xwl_alignment"](e), dict(state="xcb-kms-timing-aligned",
+                         matched=3, expected=3, alignment_rate=1.0))
+
     def test_front_porch_needs_stability_timing_and_immediate_confirmation(self):
-        for cause in ("bogus", "mismatch", "no-next", "unstable", "early", "bounce", "third-fb",
+        for cause in ("bogus", "mismatch", "no-next", "early", "bounce", "third-fb",
                       "extra-poll", "crtc", "primary_plane_id", "vblank_ns"):
             with self.subTest(cause=cause):
                 e = self.front_porch_fixture()
@@ -1574,8 +1598,6 @@ class XcbAutoTiming(unittest.TestCase):
                     rows[4]["primary_fb_id"] = 999
                 elif cause == "no-next":
                     del rows[4:]
-                elif cause == "unstable":
-                    del rows[2]
                 elif cause == "early":
                     # Even with two identical leading samples, +4.16 ms is mid-cycle.
                     for i in (2, 3):
