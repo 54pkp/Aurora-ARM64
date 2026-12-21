@@ -28,6 +28,8 @@ use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 use super::primitives::{self, SpCapsuleStyle, SpTabItem};
+#[path = "gap16_home.rs"]
+pub(super) mod gap16;
 
 const HEADER_FADE_SCROLL_PX: f32 = 140.0;
 // Home shows ambient color, not a second legible copy of the hero art.
@@ -196,10 +198,17 @@ pub(crate) enum HomeFooter {
 pub(crate) struct HomeNavigation {
     pub(crate) first_focus: Option<Id>,
     lower_top: Option<f32>,
+    news_anchor: Option<f32>,
     options: Option<(Id, AppId)>,
 }
 
 impl HomeNavigation {
+    /// Keep the tab and the real store entry together during keyboard/pad navigation.
+    /// Pointer or wheel navigation still uses the ordinary page scroller.
+    pub(crate) fn news_reveal(&self, focus: &Focus) -> Option<f32> {
+        self.news_anchor.filter(|_| !focus.by_pointer && focus.current.is_some_and(|id|
+            id == HomeTab::WhatsNew.id() || id == news_store_id()))
+    }
     pub(crate) fn footer(&self, focus: &Focus) -> HomeFooter {
         if self.lower_top.is_some_and(|top| {
             focus.focused().is_some_and(|(rect, place)| place == Place::Page && rect.center().y >= top)
@@ -219,6 +228,7 @@ pub(crate) enum HomeAction {
     OpenGame(AppId),
     OpenOptions(AppId),
     OpenLibrary,
+    OpenStore,
     SelectTab(HomeTab),
     OpenNews(AppId, usize),
     OpenFriend(SteamId),
@@ -498,20 +508,40 @@ pub(crate) fn draw(
     let glyph_family = bp.active_glyph_family(pad_mode);
     let reduced_motion =
         f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
+    let covered = bp.in_game() || bp.osk_open() || bp.menu.is_some()
+        || bp.quick_access.is_some() || bp.library_filter_drawer.is_some()
+        || bp.cloud_conflict.is_open() || bp.activate_product.is_open() || bp.pin_modal_open()
+        || bp.game_gear_menu.is_some();
     let odin_recents = odin_recents_enabled(
         f.view,
         ui.ctx().pixels_per_point(),
         cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && super::super::is_odin_session_env(std::env::var_os("AURORA_ODIN_SESSION").as_deref()),
         pad_mode,
-        bp.in_game() || bp.osk_open() || bp.menu.is_some()
-            || bp.quick_access.is_some() || bp.library_filter_drawer.is_some()
-            || bp.cloud_conflict.is_open() || bp.activate_product.is_open() || bp.pin_modal_open()
-            || bp.game_gear_menu.is_some(),
+        covered,
         // The merged Decky setting also includes bright FPS-counter ink.
         // Home's rich layout, like the W20 chrome, follows actual UI contrast.
         || bp.settings.ensure_accessibility_loaded().high_contrast,
     );
+    let captured_focus = bp.focus.current.is_none_or(|id| model.carousel.first().is_some_and(|c| c.focus_id == id)
+        || id == HomeTab::WhatsNew.id() || id == news_store_id()
+        || model.news.iter().any(|n| id == Id::unique(("bp-news", n.app_id, n.post_index))));
+    let news_unit = if captured_focus && !covered && !bp.launch_dialog && bp.shortcut_picker.is_none()
+        && ui.is_enabled() && ui.opacity() >= 0.99 && !f.app.demo && model.installed_ready
+        && model.active_tab == HomeTab::WhatsNew && model.show_whats_new && !model.carousel.is_empty() {
+        // Home's established page scale is 5/6 of the launcher picture scale.
+        // The shared physical-output gate expects the latter; do not loosen its zoom bounds.
+        super::gap5_picker::gap4_unit(bp, ui, ui.ctx().content_rect(), f.s * 6.0 / 5.0)
+            .filter(|&u| gap16::NewsBands::fit(f.view.width(), u).is_some())
+    } else { None };
+    let (mut lb, mut rb) = (f.lb, f.rb);
+    if news_unit.is_some() && !model.news.is_empty() && super::super::handoff::focused(ui.ctx()) {
+        let left = super::super::input::take_footer_key(ui.ctx(), egui::Key::F6);
+        let right = super::super::input::take_footer_key(ui.ctx(), egui::Key::F7);
+        if left || right { bp.gap6_keyboard_edge(); }
+        lb |= left;
+        rb |= right;
+    }
     let show_large_art = f.app.prefs.bp_home_large_art
         || super::super::settings::gap7_unit(bp, ui.ctx(), f).is_none();
     draw_inner_with_art(
@@ -522,21 +552,24 @@ pub(crate) fn draw(
             top,
             scale: f.s,
             now: f.now,
-            lb: f.lb,
-            rb: f.rb,
+            lb,
+            rb,
             start: f.start,
-            glyph_family,
+            glyph_family: if news_unit.is_some() && bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints) {
+                GlyphFamily::Keyboard
+            } else { glyph_family },
             reduced_motion,
-            odin_recents,
+            odin_recents: odin_recents || news_unit.is_some(),
         },
         model,
         show_large_art,
+        news_unit,
     )
 }
 
 #[cfg(test)]
 fn draw_inner(bp: &mut BigPicture, ui: &Ui, input: HomeDrawInput, model: &HomeModel) -> (f32, Option<HomeAction>) {
-    draw_inner_with_art(bp, ui, input, model, true)
+    draw_inner_with_art(bp, ui, input, model, true, None)
 }
 
 fn draw_inner_with_art(
@@ -545,6 +578,7 @@ fn draw_inner_with_art(
     input: HomeDrawInput,
     model: &HomeModel,
     show_large_art: bool,
+    news_unit: Option<f32>,
 ) -> (f32, Option<HomeAction>) {
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
@@ -596,7 +630,7 @@ fn draw_inner_with_art(
             action = Some(empty_action);
         }
         let tab_top = top + 288.0 * s + (44.0 * s).max(paint::MIN_HIT_TARGET_PX) * 0.5;
-        return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action);
+        return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, None);
     }
 
     // 3. Ambient blurred hero backdrop tracking the focused carousel card, extending behind the Top Bar.
@@ -642,14 +676,15 @@ fn draw_inner_with_art(
 
     // The heading's space stays reserved. Not painting this label on the
     // normal first screen cannot move the games or their hit areas.
-    if show_heading {
+    let gap16_featured = news_unit.filter(|_| focused_game_idx == Some(0) && view.top() - top <= 1.0);
+    if show_heading || gap16_featured.is_some() {
         paint::line(
             ui.painter(),
             layout.header_rect.left_center(),
             Align2::LEFT_CENTER,
             t!("Recent Games|home"),
-            w::font_bold(20.0 * s),
-            SpPalette::HIGH_EMPHASIS,
+            gap16_featured.map_or_else(|| w::font_bold(20.0 * s), |u| w::font_semibold(34.0*u)),
+            if gap16_featured.is_some() { Color32::from_rgb(181,183,186) } else { SpPalette::HIGH_EMPHASIS },
             layout.header_rect.width(),
         );
     }
@@ -821,7 +856,11 @@ fn draw_inner_with_art(
                 },
                 s,
             );
-            if odin_featured && paint_odin_featured_focus(ui.painter(), shown, s) {
+            if let Some(u) = gap16_featured {
+                ui.painter().rect_stroke(shown.expand(3.0*u), CornerRadius::ZERO,
+                    Stroke::new(2.5*u, Color32::from_white_alpha(118)), StrokeKind::Outside);
+                bp.focus.hide_ring();
+            } else if odin_featured && paint_odin_featured_focus(ui.painter(), shown, s) {
                 bp.focus.hide_ring();
             } else {
                 bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
@@ -855,7 +894,7 @@ fn draw_inner_with_art(
     }
 
     let tab_top = layout.label_band_rect.bottom() + LOWER_TABS_GAP * s;
-    draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action)
+    draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit)
 }
 
 /// Local geometry for the quiet Odin Home friends badge. Draw silhouettes
@@ -892,6 +931,7 @@ enum HomeTabRowStyle {
     Legacy,
     Resting,
     RestingSimplifiedChinese,
+    NewsPane,
 }
 
 impl HomeTabRowStyle {
@@ -991,11 +1031,24 @@ fn draw_odin_home_tab_row(
         return primitives::sp_tab_bar(ui, focus, row, clip, tabs, active, family, s);
     }
 
-    let cy = row.center().y + 3.0 * s;
+    let news = style == HomeTabRowStyle::NewsPane;
+    let cy = row.center().y + if news { 0.0 } else { 3.0 * s };
+    if news {
+        use super::glyphs::{self, GlyphStyle, SteamGlyph};
+        let u = row.width() / 1812.0;
+        for (left, pad, key) in [(true, SteamGlyph::Lb, "F6"), (false, SteamGlyph::Rb, "F7")] {
+            let glyph = if matches!(family, GlyphFamily::Keyboard) { SteamGlyph::KeyCap(key) } else { pad };
+            let h = 38.0*u;
+            let width = glyphs::measure_glyph(p, glyph, family, h, s);
+            let x = if left { row.left() } else { row.right()-width };
+            glyphs::paint_glyph(p, Rect::from_min_size(pos2(x,cy-h*0.5),vec2(width,h)),
+                glyph, family, GlyphStyle::FooterLight, s);
+        }
+    }
     let mut x = row.center().x - total_w * 0.5;
     let mut activated = None;
     for (idx, (tab, run)) in tabs.iter().zip(runs).enumerate() {
-        let width = (run.content_w + 12.0 * s).max(paint::MIN_HIT_TARGET_PX);
+        let width = (run.content_w + if news { 24.0*s } else { 12.0*s }).max(paint::MIN_HIT_TARGET_PX);
         let height = (44.0 * s).max(paint::MIN_HIT_TARGET_PX).min(row.height());
         let target = Rect::from_center_size(
             pos2(x + run.content_w * 0.5, cy), vec2(width, height),
@@ -1009,9 +1062,10 @@ fn draw_odin_home_tab_row(
         }
         let ink = if hit.focused {
             focus.hide_ring();
-            p.rect_filled(target, primitives::corner_radius(3.0 * s), SpPalette::FOCUS_BG);
+            p.rect_filled(target, primitives::corner_radius(if news { target.height()*0.5 } else { 3.0*s }), SpPalette::FOCUS_BG);
             SpPalette::FOCUS_INK
         } else if idx == active {
+            if news { p.rect_filled(target, primitives::corner_radius(target.height()*0.5), SpPalette::GREYNEUTRAL_6); }
             SpPalette::GREYNEUTRAL_12
         } else {
             Color32::from_rgb(173, 181, 185)
@@ -1076,15 +1130,18 @@ fn draw_lower_tabs(
     tab_bar_top: f32,
     strip_avail_w: f32,
     mut action: Option<HomeAction>,
+    news_unit: Option<f32>,
 ) -> (f32, Option<HomeAction>) {
     let view = input.view;
     let top = input.top;
     let s = primitives::sanitize_scale(input.scale);
     let clip = ui.clip_rect();
     // 5. Lower Centered 3-Tab Strip (`What's New` / `Friends` / `Recommended`) flanked by `[LB]`/`[RB]`.
-    let content_w = strip_avail_w.min(SpMetrics::CONTENT_MAX_WIDTH * s);
-    let content_left = view.center().x - content_w * 0.5;
-    let tab_bar_h = home_tab_bar_height(s);
+    let bands = news_unit.filter(|_| model.show_whats_new && !model.news.is_empty())
+        .and_then(|u| gap16::NewsBands::fit(view.width(), u).map(|g| (u,g)));
+    let content_w = bands.map_or_else(|| strip_avail_w.min(SpMetrics::CONTENT_MAX_WIDTH*s), |(_,g)| g.width);
+    let content_left = bands.map_or(view.center().x-content_w*0.5, |(_,g)| view.left()+g.side);
+    let tab_bar_h = bands.map_or_else(|| home_tab_bar_height(s), |(_,g)| g.tab_h);
     let tab_bar_rect =
         Rect::from_min_size(pos2(content_left, tab_bar_top), vec2(content_w, tab_bar_h));
 
@@ -1103,9 +1160,19 @@ fn draw_lower_tabs(
     // the old legend art on scroll, UI coverage and non-reference states.
     let resting_badge =
         ui.is_enabled() && !show_recents_heading(odin_tabs, model.installed_ready, view.top() - top);
-    let row_style = HomeTabRowStyle::for_home(
+    let news_focus = bands.is_some() && bp.focus.current.is_some_and(|id| id == HomeTab::WhatsNew.id()
+        || id == news_store_id() || model.news.iter().any(|n| id == Id::unique(("bp-news", n.app_id, n.post_index))));
+    if news_focus && let Some((u,_)) = bands {
+        let top = (tab_bar_top-10.0*u).max(view.top());
+        let pane = Rect::from_min_max(pos2(view.left(),top), view.max);
+        if pane.is_positive() {
+            ui.painter().with_clip_rect(clip.intersect(view)).rect_filled(pane,CornerRadius::ZERO,
+                Color32::from_rgb(12,16,20));
+        }
+    }
+    let row_style = if news_focus { HomeTabRowStyle::NewsPane } else { HomeTabRowStyle::for_home(
         resting_badge, i18n::language() == i18n::Lang::SimplifiedChinese,
-    );
+    ) };
     let activated = if odin_tabs {
         draw_odin_home_tab_row(
             ui, &mut bp.focus, tab_bar_rect, clip, &tab_items, model.active_tab.index(),
@@ -1124,7 +1191,7 @@ fn draw_lower_tabs(
     // The ordinary first screen does not show a hard rule below the legend.
     // Keep the reserved divider space and show the previous divider when
     // scrolling to the lower panel or using another presentation.
-    if !odin_tabs || view.top() - top > 1.0 {
+    if bands.is_none() && (!odin_tabs || view.top() - top > 1.0) {
         let divider_rect = Rect::from_min_size(
             pos2(content_left, tab_bar_rect.bottom() + 4.0 * s),
             vec2(content_w, (1.0 * s).max(1.0)),
@@ -1137,9 +1204,19 @@ fn draw_lower_tabs(
     }
 
     // 6. Active Lower Tab Content Strip.
-    let panel_top = home_lower_panel_top(tab_bar_rect.bottom(), s, !model.carousel.is_empty());
+    let mut panel_top = home_lower_panel_top(tab_bar_rect.bottom(), s, !model.carousel.is_empty());
+    if let Some((u,g)) = bands {
+        bp.steam_home_navigation.news_anchor = Some(gap16::anchor(tab_bar_top, top, u));
+        let banner = Rect::from_min_size(pos2(content_left, tab_bar_rect.bottom()+g.tab_gap),
+            vec2(content_w,g.banner_h));
+        if paint_news_store_entry(bp, ui, banner, clip, u) && action.is_none() {
+            action = Some(HomeAction::OpenStore);
+        }
+        panel_top = banner.bottom()+g.row_gap;
+    }
     let (panel_h, panel_action) = match model.active_tab {
         HomeTab::WhatsNew => draw_whats_new_panel(
+            bands.map(|(_,g)| g),
             bp,
             ui,
             content_left,
@@ -1186,7 +1263,8 @@ fn draw_lower_tabs(
         action = options.map(|(_, app_id)| HomeAction::OpenOptions(app_id));
     }
 
-    let total_height = (panel_top + panel_h - top + 36.0 * s).max(view.height());
+    let mut total_height = (panel_top + panel_h - top + 36.0 * s).max(view.height());
+    if let Some(a) = bp.steam_home_navigation.news_anchor { total_height = total_height.max(a + view.height()); }
     (total_height, action)
 }
 
@@ -2058,8 +2136,43 @@ fn paint_art_placeholder(p: &Painter, rect: Rect, cr: CornerRadius) {
     }
 }
 
+fn news_store_id() -> Id { Id::unique("bp-home-news-store") }
+
+/// Return true only when a native focus border has actually been painted.
+fn paint_news_entry_border(p: &Painter, rect: Rect, clip: Rect, u: f32, focused: bool) -> bool {
+    if !focused || !rect.is_finite() || !rect.is_positive() || !rect.intersect(clip).is_positive()
+        || !u.is_finite() || u <= 0.0 { return false; }
+    p.with_clip_rect(clip.intersect(p.clip_rect())).rect_stroke(rect.expand(3.0*u), CornerRadius::ZERO,
+        Stroke::new(2.5*u, Color32::from_white_alpha(190)), StrokeKind::Outside);
+    true
+}
+
+/// Steam's campaign capture leads to the store, not to a library announcement.
+/// Aurora has no trusted live seasonal banner field: use a clearly labeled native
+/// store surface rather than claiming a sale or borrowing a game's event artwork.
+fn paint_news_store_entry(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, u: f32) -> bool {
+    let id = news_store_id();
+    let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+    if let Some(resp) = &hit.response {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), t!("Store")));
+    }
+    if rect.intersect(clip).is_positive() {
+        let p = ui.painter().with_clip_rect(clip);
+        primitives::sp_horizontal_gradient(&p, rect, CornerRadius::ZERO,
+            Color32::from_rgb(24,48,65), Color32::from_rgb(17,31,49));
+        let ink = SpPalette::HIGH_EMPHASIS;
+        p.text(rect.center()-vec2(0.0,28.0*u), Align2::CENTER_CENTER, icons::STOREFRONT,
+            w::font(54.0*u), ink);
+        paint::line(&p, rect.center()+vec2(0.0,40.0*u), Align2::CENTER_CENTER, t!("Store"),
+            w::font_semibold(40.0*u), ink, rect.width()-40.0*u);
+        if paint_news_entry_border(&p, rect, clip, u, hit.focused) { bp.focus.hide_ring(); }
+    }
+    hit.activated
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_whats_new_panel(
+    bands: Option<gap16::NewsBands>,
     bp: &mut BigPicture,
     ui: &Ui,
     left: f32,
@@ -2077,11 +2190,13 @@ fn draw_whats_new_panel(
         );
     }
 
-    let card_w = 320.0 * s;
-    let img_h = 180.0 * s; // 16:9
-    let meta_h = 62.0 * s;
+    let card_w = bands.map_or(320.0*s, |g| g.story_w);
+    let img_h = bands.map_or(180.0*s, |g| g.art_h);
+    let meta_h = bands.map_or(62.0*s, |g| g.meta_h);
+    let date_h = bands.map_or(0.0, |g| g.date_h);
+    let top = top + date_h;
     let card_h = img_h + meta_h;
-    let gap = SpMetrics::CAROUSEL_CARD_GAP * s;
+    let gap = bands.map_or(SpMetrics::CAROUSEL_CARD_GAP*s, |g| g.story_gap);
     let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
 
     if model.news.is_empty() {
@@ -2115,6 +2230,9 @@ fn draw_whats_new_panel(
         let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, top), vec2(card_w, card_h));
         let id = Id::unique(("bp-news", item.app_id, item.post_index));
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+        if bands.is_some() && let Some(r) = &hit.response {
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &item.title));
+        }
         if hit.focused {
             if bp.focus.moved {
                 bp.scroller("steam-home-news")
@@ -2162,9 +2280,11 @@ fn draw_whats_new_panel(
             max_text_w,
         );
         if !item.source_meta.is_empty() {
+            let meta_pos = if bands.is_some() { pos2(rect.left(), rect.top()-date_h) }
+                else { pos2(shown.left()+pad_x, img_rect.bottom()+34.0*s) };
             paint::line(
                 p,
-                pos2(shown.left() + pad_x, img_rect.bottom() + 34.0 * s),
+                meta_pos,
                 Align2::LEFT_TOP,
                 &item.source_meta,
                 w::font(SpTypography::ACTIVITY_META * s),
@@ -2186,7 +2306,7 @@ fn draw_whats_new_panel(
     let content_w = (model.news.len() as f32 * (card_w + gap) - gap).max(0.0);
     let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
     advance_horizontal_scroller(bp.scroller("steam-home-news"), ui, row_rect, content_w, width);
-    (card_h, action)
+    (card_h + date_h, action)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4295,6 +4415,74 @@ mod tests {
         assert!(shapes.iter().any(|shape| matches!(shape, Shape::Text(text)
             if text.galley.job.text == card.title && text.pos.y >= expected.label_band_rect.top()
                && (text.pos.x - expected.cards[0].rect.left()).abs() <= 15.0)));
+    }
+
+    #[test]
+    fn w196_gap16_real_egui_store_border_is_clipped_and_only_follows_focus() {
+        let screen = Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        let clip = Rect::from_min_max(pos2(0.0,76.0),pos2(1920.0,1004.0));
+        let rect = Rect::from_min_size(pos2(54.0,201.0),vec2(1812.0,410.0));
+        for (target,focused,expected) in [(rect,false,false),(rect,true,true),
+            (rect.translate(vec2(0.0,1300.0)),true,false)] {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
+                assert_eq!(paint_news_entry_border(ui.painter(),target,clip,1.0,focused),expected);
+            });
+            out.textures_delta.clear();
+            let rings = out.shapes.iter().filter(|c| matches!(&c.shape, egui::Shape::Rect(s)
+                if s.stroke.width == 2.5 && s.stroke.color.a() == 190 && s.rect == target.expand(3.0)
+                && c.clip_rect == clip));
+            assert_eq!(rings.count(),usize::from(expected));
+        }
+    }
+
+    #[test]
+    fn w196_gap16_home_news_routes_real_items_and_never_invents_an_event() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0,76.0),pos2(1920.0,1004.0));
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let first = &model.carousel[0];
+        let post = &model.news[0];
+        let post_id = Id::unique(("bp-news", post.app_id, post.post_index));
+        for (id, expected, offset, anchor) in [
+            (first.focus_id, HomeAction::OpenGame(first.app_id), 0.0, false),
+            (HomeTab::WhatsNew.id(), HomeAction::SelectTab(HomeTab::WhatsNew), 820.0, true),
+            (news_store_id(), HomeAction::OpenStore, 820.0, true),
+            (post_id, HomeAction::OpenNews(post.app_id,post.post_index), 820.0, false),
+        ] {
+            let ctx=egui::Context::default();
+            let mut bp=BigPicture::default();
+            let mut action=None;
+            let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() },|ui| {
+                ui.set_clip_rect(view);
+                bp.focus.current=Some(id);
+                bp.focus.begin(ui,None,true);
+                (_,action)=draw_inner_with_art(&mut bp,ui,HomeDrawInput {
+                    view, top:view.top()-offset, scale:1.5, now:1.0, lb:false, rb:false, start:false,
+                    glyph_family:GlyphFamily::Keyboard, reduced_motion:true, odin_recents:true,
+                },&model,false,Some(1.0));
+            });
+            out.textures_delta.clear();
+            assert_eq!(action,Some(expected));
+            assert_eq!(bp.steam_home_navigation.news_reveal(&bp.focus).is_some(),anchor);
+            if id == first.focus_id {
+                assert!(flatten_clipped_shapes(&out.shapes).iter().any(|s| matches!(s,
+                    Shape::Text(t) if t.galley.job.text == t!("Recent Games|home"))));
+            }
+        }
+        let mut empty=model.clone();
+        empty.news.clear();
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() },|ui| {
+            bp.focus.begin(ui,None,false);
+            draw_inner_with_art(&mut bp,ui,HomeDrawInput { view,top:view.top(),scale:1.5,now:0.0,
+                lb:false,rb:false,start:false,glyph_family:GlyphFamily::Keyboard,reduced_motion:true,
+                odin_recents:true },&empty,false,Some(1.0));
+        });
+        out.textures_delta.clear();
+        assert!(!bp.focus.exists(news_store_id()));
+        assert!(!bp.focus.exists(post_id));
     }
 
     #[test]

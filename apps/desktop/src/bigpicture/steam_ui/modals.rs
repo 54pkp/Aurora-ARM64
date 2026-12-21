@@ -1272,6 +1272,31 @@ pub(crate) fn draw_pin_modal(
     armed: bool,
     spec: &PinModalViewSpec<'_>,
 ) -> PinModalDrawEvents {
+    draw_pin_modal_layout(ui, screen, scale, armed, spec, None)
+}
+
+// Purely spatial: caller gates the two-column skin by viewport/accessibility/session.
+// The registered keys, hit rectangles, dispatch and authoritative state remain the host's.
+fn gap19_pin_columns(left: f32, width: f32, unit: f32) -> (f32, f32) {
+    (left + 72.0 * unit, left + width * 0.5 + 80.0 * unit)
+}
+
+#[cfg(test)]
+#[test]
+fn w196_gap19_pin_columns_share_card_origin() {
+    assert_eq!(gap19_pin_columns(192.0, 1536.0, 1.0), (264.0, 1040.0));
+    assert_eq!(gap19_pin_columns(202.0, 1536.0, 1.0), (274.0, 1050.0));
+    assert_eq!(gap19_pin_columns(96.0, 768.0, 0.5), (132.0, 520.0));
+}
+
+pub(crate) fn draw_pin_modal_layout(
+    ui: &Ui,
+    screen: Rect,
+    scale: f32,
+    armed: bool,
+    spec: &PinModalViewSpec<'_>,
+    gap19_unit: Option<f32>,
+) -> PinModalDrawEvents {
     let mut events = PinModalDrawEvents::default();
     let s = primitives::sanitize_scale(scale);
     if !primitives::rect_is_finite(screen) {
@@ -1294,19 +1319,25 @@ pub(crate) fn draw_pin_modal(
         + grid_rows * (cell_h + 8.0 * s)
         + cell_h
         + pad;
-    let card = centered_card(screen, card_w, card_h, s);
+    let card = match gap19_unit {
+        Some(u) => centered_card(screen, 1536.0 * u, 940.0 * u, s),
+        None => centered_card(screen, card_w, card_h, s),
+    };
+    let (label_x, key_x) = gap19_unit.map_or((card.left()+pad, card.left()+pad), |u| gap19_pin_columns(card.left(), card.width(), u));
+    let inner_w = if gap19_unit.is_some() { (card.right() - pad - key_x).max(1.0) } else { inner_w };
+    let label_width = if gap19_unit.is_some() { (key_x-label_x-pad).max(1.0) } else { inner_w };
+    let dot_center = gap19_unit.map_or(card.center().x, |u| label_x + 90.0 * u);
     let chrome = primitives::sp_modal_dialog_shell(ui, screen, card, 1.0, s);
     let clip = card.intersect(screen);
     let p = ui.painter().with_clip_rect(clip);
-    let mut y = card.top() + pad;
-
+    let mut y = gap19_unit.map_or(card.top() + pad, |u| card.center().y - 94.0 * u);
     let title = match spec.purpose {
         PinModalPurpose::Unlock => t!("Unlock Family View"),
         PinModalPurpose::ConfigureNew => t!("Set Family View PIN"),
         PinModalPurpose::VerifyToDisable => t!("Remove PIN"),
     };
     p.text(
-        pos2(card.left() + pad + 10.0 * s, y + 15.0 * s),
+        pos2(label_x + 10.0 * s, y + 15.0 * s),
         Align2::CENTER_CENTER,
         icons::LOCK,
         w::font(20.0 * s),
@@ -1314,23 +1345,23 @@ pub(crate) fn draw_pin_modal(
     );
     paint_line(
         &p,
-        card.left() + pad + 30.0 * s,
+        label_x + 30.0 * s,
         y + 15.0 * s,
         title,
         w::font_bold(SpTypography::PAGE_TITLE * s),
         SpPalette::HIGH_EMPHASIS,
-        (inner_w - 30.0 * s).max(1.0),
+        (label_width - 30.0 * s).max(1.0),
     );
     y += 30.0 * s;
     let prompt = pin_modal_prompt(spec.purpose, spec.confirm_second_stage, spec.input_mode);
     paint_line(
         &p,
-        card.left() + pad,
+        label_x,
         y + 12.0 * s,
         prompt,
         w::font(SpTypography::ACTIVITY_META * s),
         SpPalette::GREYNEUTRAL_12,
-        inner_w,
+        label_width,
     );
     y += 28.0 * s;
 
@@ -1339,13 +1370,13 @@ pub(crate) fn draw_pin_modal(
     let shake = spec
         .error_shake_elapsed_secs
         .map_or(0.0, |e| pin_error_shake_offset_px(e, false));
-    let slots = 4;
+    let slots = if gap19_unit.is_some() { MAX_PIN_LEN } else { 4 };
     let dot_r = 7.0 * s;
     let dot_gap = 26.0 * s;
     let dots_w = (slots - 1) as f32 * dot_gap;
     let dots_cy = y + 22.0 * s;
     for i in 0..slots {
-        let cx = card.center().x - dots_w * 0.5 + i as f32 * dot_gap + shake;
+        let cx = dot_center - dots_w * 0.5 + i as f32 * dot_gap + shake;
         if i < spec.entered_len {
             p.circle_filled(pos2(cx, dots_cy), dot_r, SpPalette::BLUE_8);
         } else {
@@ -1359,7 +1390,7 @@ pub(crate) fn draw_pin_modal(
     let extra = spec.entered_len.min(MAX_PIN_LEN).saturating_sub(slots);
     if extra > 0 {
         p.text(
-            pos2(card.center().x + dots_w * 0.5 + 13.0 * s + shake, dots_cy),
+            pos2(dot_center + dots_w * 0.5 + 13.0 * s + shake, dots_cy),
             Align2::LEFT_CENTER,
             format!("+{extra}"),
             w::font(SpTypography::ACTIVITY_META * s),
@@ -1370,7 +1401,7 @@ pub(crate) fn draw_pin_modal(
 
     if let Some((feedback, color)) = spec.feedback {
         p.text(
-            pos2(card.center().x, y + 12.0 * s),
+            pos2(dot_center, y + 12.0 * s),
             Align2::CENTER_CENTER,
             feedback,
             w::font(SpTypography::ACTIVITY_META * s),
@@ -1379,8 +1410,10 @@ pub(crate) fn draw_pin_modal(
     }
     y += 28.0 * s;
 
+    // Right column has its own flow; the same rects feed paint and pointer input.
+    if gap19_unit.is_some() { y = card.top() + pad; }
     // Mode switch bar with vector View glyph.
-    let switch_rect = Rect::from_min_size(pos2(card.left() + pad, y), vec2(inner_w, 40.0 * s));
+    let switch_rect = Rect::from_min_size(pos2(key_x, y), vec2(inner_w, 40.0 * s));
     let switch_focused = spec.focused_cell == KeypadCell::SwitchMode;
     let switch_enabled = pin_cell_enabled(spec, KeypadCell::SwitchMode);
     let (hovered, clicked) = paint_pin_cell(
@@ -1452,7 +1485,7 @@ pub(crate) fn draw_pin_modal(
                 for (col_idx, cell) in row.iter().enumerate() {
                     let rect = Rect::from_min_size(
                         pos2(
-                            card.left() + pad + col_idx as f32 * (cell_w + gap),
+                            key_x + col_idx as f32 * (cell_w + gap),
                             y + row_idx as f32 * (cell_h + gap),
                         ),
                         vec2(cell_w, cell_h),
@@ -1530,7 +1563,7 @@ pub(crate) fn draw_pin_modal(
                 for (col_idx, key) in row.iter().enumerate() {
                     let rect = Rect::from_min_size(
                         pos2(
-                            card.left() + pad + col_idx as f32 * (cell_w + gap),
+                            key_x + col_idx as f32 * (cell_w + gap),
                             y + row_idx as f32 * (cell_h + gap),
                         ),
                         vec2(cell_w, cell_h),
@@ -1607,7 +1640,7 @@ pub(crate) fn draw_pin_modal(
     }
 
     // Full-width Confirm CTA.
-    let confirm_rect = Rect::from_min_size(pos2(card.left() + pad, y), vec2(inner_w, cell_h));
+    let confirm_rect = Rect::from_min_size(pos2(key_x, y), vec2(inner_w, cell_h));
     let confirm_focused = spec.focused_cell == KeypadCell::Confirm;
     let confirm_enabled = pin_cell_enabled(spec, KeypadCell::Confirm);
     let (hovered, clicked) = paint_pin_cell(

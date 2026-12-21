@@ -1,0 +1,413 @@
+//! Gap10: an R5 press submenu, not a keyboard picker or an input injector.
+use super::{GameControllerConfig, GameControllerConfigStore, R5Button, R5Press, R5Program};
+use super::{r5_effective, r5_press_label, save_r5_to, zh};
+use crate::bigpicture::{
+    focus::{Focus, Place},
+    paint,
+};
+use egui::{Align2, Color32, Id, Rect, Ui, pos2, vec2};
+use model::AppId;
+use ui::{icons, widgets as w};
+
+pub(super) const MODES: [R5Press; 6] = [
+    R5Press::Regular,
+    R5Press::Double,
+    R5Press::Long,
+    R5Press::Start,
+    R5Press::Release,
+    R5Press::ChordLb,
+];
+
+/// Do not reinterpret a legacy shell action (e.g. Screenshot) as an unbound
+/// virtual gamepad command just to present a reference sheet.
+pub(super) fn supported(cfg: &GameControllerConfig) -> bool {
+    match cfg.r5_program {
+        Some(p) => p.bounded() == p,
+        None => {
+            cfg.back_paddles.r5.trim().eq_ignore_ascii_case("Unbound")
+                || R5Button::from_legacy(&cfg.back_paddles.r5) != R5Button::Unbound
+        }
+    }
+}
+
+/// Inspect under the store lock. Only this game's reviewed R5 may change. Even
+/// confirming Regular must not materialize a program over a legacy binding.
+pub(super) fn confirm(
+    store: &mut GameControllerConfigStore,
+    game: AppId,
+    shown: &GameControllerConfig,
+    press: R5Press,
+    write: impl FnOnce(&GameControllerConfigStore) -> std::io::Result<()>,
+) -> bool {
+    if game == 0 {
+        return false;
+    }
+    let current = store.get(game);
+    if !supported(&current)
+        || current.r5_program != shown.r5_program
+        || (current.r5_program.is_none() && current.back_paddles.r5 != shown.back_paddles.r5)
+    {
+        return false;
+    }
+    let mut p = r5_effective(&current);
+    if p.press == press {
+        return true;
+    }
+    p.press = press;
+    save_r5_to(store, game, Some(p), write)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Sheet {
+    parent: Rect,
+    choices: Rect,
+    row: f32,
+    unit: f32,
+}
+
+impl Sheet {
+    /// Adjacent menus, the dependent column lower than its parent. Fit the
+    /// entire hit area, not just its paint, or defer to the original compact UI.
+    pub(super) fn fit(screen: Rect, visible: Rect, unit: f32) -> Option<Self> {
+        if !screen.is_finite() || !visible.is_finite() || !unit.is_finite() || unit <= 0.0 {
+            return None;
+        }
+        let row = 91.0 * unit;
+        let width = 532.0 * unit;
+        let center = screen.center() + vec2(0.0, 6.0 * unit);
+        let parent = Rect::from_min_size(
+            pos2(center.x - width, center.y - (4.0 * row + 4.0 * unit)),
+            vec2(width, 8.0 * row + 8.0 * unit),
+        );
+        let choices = Rect::from_min_size(
+            pos2(parent.right(), parent.top() + 132.0 * unit),
+            vec2(width, row * MODES.len() as f32),
+        );
+        let bounds = parent.union(choices);
+        (screen.contains_rect(bounds) && visible.contains_rect(bounds)).then_some(Self {
+            parent,
+            choices,
+            row,
+            unit,
+        })
+    }
+
+    fn choice(self, i: usize) -> Rect {
+        Rect::from_min_size(
+            self.choices.min + vec2(0.0, self.row * i as f32),
+            vec2(self.choices.width(), self.row),
+        )
+    }
+
+    fn back(self) -> Rect {
+        Rect::from_min_max(
+            pos2(self.parent.left(), self.parent.bottom() - self.row),
+            self.parent.max,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Intent {
+    Back,
+    Pick(R5Press),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw(
+    ui: &Ui,
+    focus: &mut Focus,
+    sheet: Sheet,
+    viewport: Rect,
+    base: Id,
+    p: R5Program,
+    first: bool,
+    ready: bool,
+    failed: bool,
+) -> Option<Intent> {
+    let Sheet {
+        parent,
+        choices,
+        row,
+        unit: u,
+    } = sheet;
+    let clip = viewport.intersect(ui.clip_rect());
+    let canvas = ui.painter().with_clip_rect(clip);
+    let fill = Color32::from_rgb(35, 38, 46);
+    let ink = Color32::from_rgb(223, 226, 230);
+    let muted = Color32::from_rgb(172, 180, 190);
+    let dark = Color32::from_rgb(16, 22, 30);
+    canvas.rect_filled(clip, 0, Color32::from_black_alpha(215));
+    canvas.rect_filled(parent, 0, fill);
+    canvas.rect_filled(choices, 0, fill);
+    let text = |r: Rect, y: f32, value: &str, size: f32, color: Color32| {
+        paint::line(
+            &canvas.with_clip_rect(clip.intersect(r)),
+            pos2(r.left() + 29.0 * u, y),
+            Align2::LEFT_CENTER,
+            value,
+            w::font_medium(size * u),
+            color,
+            (r.width() - 92.0 * u).max(1.0),
+        );
+    };
+    // The left side is the currently edited branch and live local context,
+    // not fabricated Steam commands. Only Back and the six real modes are targets.
+    let header = Rect::from_min_size(parent.min, vec2(parent.width(), row));
+    canvas.rect_filled(header, 0, Color32::from_rgb(213, 218, 224));
+    text(
+        header,
+        header.center().y,
+        r5_press_label(p.press),
+        29.0,
+        dark,
+    );
+    canvas.text(
+        pos2(header.right() - 28.0 * u, header.center().y),
+        Align2::RIGHT_CENTER,
+        icons::CARET_RIGHT,
+        w::font(24.0 * u),
+        dark,
+    );
+    let timing = format!("{} / {} ms", p.main_delay_ms, p.delay_ms);
+    for (i, (label, value)) in [
+        (zh("R5 command", "R5 主指令"), p.main.label()),
+        (zh("Subcommand", "子指令"), p.sub.label()),
+        (
+            zh("Primary / secondary start", "主指令 / 子指令开始时间"),
+            timing.as_str(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = header.bottom() + i as f32 * 1.65 * row;
+        text(parent, y + 0.44 * row, label, 22.0, muted);
+        text(parent, y + 0.99 * row, value, 29.0, ink);
+    }
+    let back = sheet.back();
+    if failed {
+        text(
+            parent,
+            back.top() - 0.45 * row,
+            zh(
+                "Not saved; the binding is unchanged.",
+                "未保存，原绑定未改变。",
+            ),
+            24.0,
+            ink,
+        );
+    }
+    let back_id = base.with("back");
+    let key = |i: usize| base.with(i);
+    let selected = MODES
+        .iter()
+        .position(|mode| *mode == p.press)
+        .expect("all R5 press modes");
+    if first
+        || !focus
+            .current
+            .is_some_and(|id| id == back_id || (0..MODES.len()).any(|i| key(i) == id))
+    {
+        focus.current = Some(key(selected));
+    }
+    let mut pick = None;
+    let back_hit = focus.item(ui, back_id, back, clip, Place::Page);
+    if back_hit.focused {
+        focus.hide_ring();
+        canvas.rect_filled(back, 0, Color32::WHITE);
+    }
+    text(
+        back,
+        back.center().y,
+        zh("Back to R5 commands", "返回 R5 指令"),
+        29.0,
+        if back_hit.focused { dark } else { ink },
+    );
+    for (i, mode) in MODES.into_iter().enumerate() {
+        let r = sheet.choice(i);
+        let hit = focus.item(ui, key(i), r, clip, Place::Page);
+        let color = if hit.focused { dark } else { ink };
+        if hit.focused {
+            focus.hide_ring();
+            canvas.rect_filled(r, 0, Color32::WHITE);
+        }
+        text(r, r.center().y, r5_press_label(mode), 30.0, color);
+        if i == selected {
+            canvas.text(
+                pos2(r.right() - 28.0 * u, r.center().y),
+                Align2::RIGHT_CENTER,
+                icons::CHECK,
+                w::font(24.0 * u),
+                color,
+            );
+        }
+        if hit.activated {
+            pick = Some(Intent::Pick(mode));
+        }
+    }
+    let outside = ui.input(|i| {
+        i.pointer.primary_clicked()
+            && i.pointer.interact_pos().is_some_and(|pt| {
+                clip.contains(pt) && !parent.contains(pt) && !choices.contains(pt)
+            })
+    });
+    if !ready {
+        None
+    } else if back_hit.activated || outside {
+        Some(Intent::Back)
+    } else {
+        pick
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w196_gap10_stacked_panels_fit_both_visual_and_input_bounds() {
+        for u in [0.5, 1.0] {
+            let screen = Rect::from_min_size(pos2(12.0, 7.0), vec2(1920.0, 1080.0) * u);
+            let s = Sheet::fit(screen, screen.shrink(70.0 * u), u).unwrap();
+            assert_eq!(s.parent.right(), s.choices.left());
+            assert!((s.parent.width() / u - 532.0).abs() < 0.01);
+            assert!((s.choices.top() - s.parent.top() - 132.0 * u).abs() < 0.01);
+            for i in 0..MODES.len() {
+                assert!(s.choices.contains_rect(s.choice(i)));
+                if i > 0 {
+                    assert_eq!(s.choice(i - 1).bottom(), s.choice(i).top());
+                }
+            }
+            assert!(Sheet::fit(screen, screen.shrink(280.0 * u), u).is_none());
+        }
+        assert!(Sheet::fit(Rect::NOTHING, Rect::NOTHING, f32::NAN).is_none());
+    }
+
+    #[test]
+    fn w196_gap10_confirmation_preserves_legacy_and_rejects_unsupported_or_stale_sources() {
+        let mut store = GameControllerConfigStore::default();
+        let mut cfg = store.get(42);
+        cfg.back_paddles.r5 = "B".into();
+        assert!(store.set(42, cfg.clone()));
+        let no_write =
+            |_: &GameControllerConfigStore| -> std::io::Result<()> { panic!("unexpected write") };
+        assert!(confirm(&mut store, 42, &cfg, R5Press::Regular, no_write));
+        assert_eq!(store.get(42), cfg);
+        assert!(!confirm(&mut store, 0, &cfg, R5Press::Double, no_write));
+        let mut newer = cfg.clone();
+        newer.back_paddles.r5 = "X".into();
+        assert!(store.set(42, newer.clone()));
+        assert!(!confirm(&mut store, 42, &cfg, R5Press::Long, no_write));
+        newer.back_paddles.r5 = "Quick Access".into();
+        assert!(store.set(42, newer.clone()));
+        assert!(!supported(&newer));
+        assert!(!confirm(&mut store, 42, &newer, R5Press::Double, no_write));
+        assert_eq!(store.get(42), newer);
+        newer.r5_program = Some(R5Program {
+            duration_ms: 0,
+            ..Default::default()
+        });
+        assert!(store.set(42, newer.clone()));
+        assert!(!supported(&newer)); // Never implicitly normalize an unreviewed field.
+        assert!(!confirm(&mut store, 42, &newer, R5Press::Double, no_write));
+    }
+
+    #[test]
+    fn w196_gap10_regular_changes_one_field_only_after_successful_write() {
+        let mut store = GameControllerConfigStore::default();
+        let mut other = store.get(78);
+        other.back_paddles.r5 = "A".into();
+        assert!(store.set(78, other.clone()));
+        let mut cfg = store.get(77);
+        let old = R5Program {
+            press: R5Press::ChordLb,
+            main: R5Button::X,
+            sub: R5Button::A,
+            main_delay_ms: 150,
+            main_duration_ms: 200,
+            delay_ms: 350,
+            duration_ms: 450,
+        };
+        cfg.r5_program = Some(old);
+        assert!(store.set(77, cfg.clone()));
+        assert!(!confirm(&mut store, 77, &cfg, R5Press::Regular, |_| Err(
+            std::io::Error::other("not written")
+        )));
+        assert_eq!(store.get(77), cfg);
+        let mut expected = cfg.clone();
+        expected.r5_program = Some(R5Program {
+            press: R5Press::Regular,
+            ..old
+        });
+        assert!(confirm(&mut store, 77, &cfg, R5Press::Regular, |s| {
+            assert_eq!(s.get(77), expected);
+            Ok(())
+        }));
+        assert_eq!(store.get(77), expected);
+        assert_eq!(store.get(78), other);
+    }
+
+    #[test]
+    fn w196_gap10_focus_is_not_confirmation_and_entry_press_cannot_bleed_through() {
+        let ctx = egui::Context::default();
+        // Headless egui has no product font installation; bind a test font to
+        // the real medium family. Layout/focus/hit testing still run in egui.
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(w::font_medium(30.0).family, fallback);
+        ctx.set_fonts(fonts);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let sheet = Sheet::fit(screen, screen, 1.0).unwrap();
+        let base = Id::unique("w196-press-test");
+        let mut focus = Focus::default();
+        let p = R5Program {
+            press: R5Press::Long,
+            ..Default::default()
+        };
+        let mut frame = |first, ready, nav, press, override_id| {
+            let mut out = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(id) = override_id {
+                        focus.current = Some(id);
+                    }
+                    focus.begin(ui, nav, press);
+                    out = draw(ui, &mut focus, sheet, screen, base, p, first, ready, false);
+                },
+            );
+            output.textures_delta.clear(); // Headless test has no texture uploader.
+            (out, focus.current)
+        };
+        assert_eq!(
+            frame(true, false, None, true, None),
+            (None, Some(base.with(2usize)))
+        );
+        assert_eq!(
+            frame(
+                false,
+                true,
+                Some(crate::bigpicture::focus::Dir::Down),
+                false,
+                None
+            ),
+            (None, Some(base.with(3usize)))
+        );
+        assert_eq!(
+            frame(false, true, None, true, None).0,
+            Some(Intent::Pick(R5Press::Start))
+        );
+        assert_eq!(
+            frame(false, true, None, true, Some(base.with(0usize))).0,
+            Some(Intent::Pick(R5Press::Regular))
+        );
+        assert_eq!(
+            frame(false, true, None, true, Some(base.with("back"))).0,
+            Some(Intent::Back)
+        );
+    }
+}

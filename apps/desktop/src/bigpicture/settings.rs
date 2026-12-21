@@ -9248,6 +9248,67 @@ struct SettingsActionField {
     icon: egui::Pos2,
 }
 
+// W196 gap18. Design coordinates only; no reference bitmaps or device samples.
+fn gap18_stick_geometry(width: f32, unit: f32, right: bool, configured: f32)
+    -> Option<(f32, f32, f32)> {
+    if !width.is_finite() || !unit.is_finite() || unit <= 0.0 || width < 760.0 * unit
+        || !configured.is_finite() { return None; }
+    let radius = 174.0 * unit;
+    let nominal = if right { 542.0 } else { 427.0 };
+    Some(((nominal * unit).clamp(radius, width - radius), radius,
+        configured.clamp(0.0, 0.50) * radius))
+}
+
+fn gap18_action_bounds(width: f32, height: f32, unit: Option<f32>) -> Option<[f32; 4]> {
+    let u = unit?;
+    if !u.is_finite() || u<=0. || !width.is_finite() || !height.is_finite()
+        || width<760.*u || height<76.*u { return None; }
+    Some([width-327.*u, (height-76.*u)*0.5, 304.*u, 76.*u])
+}
+
+fn gap18_inventory_field(row: Rect, s: f32, unit: Option<f32>) -> Option<SettingsActionField> {
+    let mut field = settings_action_field(row, s)?;
+    if let Some([dx,dy,w,h]) = gap18_action_bounds(row.width(), row.height(), unit) {
+        // Layout relative to the scrolling row; do not move the original hit target.
+        field.button = Rect::from_min_size(row.min + vec2(dx,dy), vec2(w,h));
+        field.title.max.x = field.button.left() - w*(12.0/304.0);
+    }
+    Some(field)
+}
+
+#[cfg(test)]
+mod w196_gap18_tests {
+    use super::*;
+    #[test]
+    fn w196_gap18_wells_scale_preserve_scroll_and_follow_independent_values() {
+        assert_eq!(gap18_stick_geometry(1357., 1., false, 0.), Some((427.,174.,0.)));
+        assert_eq!(gap18_stick_geometry(1357., 1., true, 0.5), Some((542.,174.,87.)));
+        assert_eq!(gap18_stick_geometry(678.5, 0.5, true, 0.5), Some((271.,87.,43.5)));
+        assert!(gap18_stick_geometry(200., 1., true, 0.1).is_none());
+        assert!(gap18_stick_geometry(1357., 1., false, f32::NAN).is_none());
+    }
+    #[test]
+    fn w196_gap18_button_size_and_gate_match_real_reference_density() {
+        assert_eq!(gap18_action_bounds(1357.,166.,Some(1.)),Some([1030.,45.,304.,76.]));
+        assert_eq!(gap18_action_bounds(678.5,83.,Some(0.5)),Some([515.,22.5,152.,38.]));
+        assert!(gap18_action_bounds(1357.,166.,None).is_none());
+        assert!(gap18_action_bounds(1357.,63.,Some(1.)).is_none());
+        assert!(gap18_action_bounds(1357.,166.,Some(f32::NAN)).is_none());
+    }
+    #[test]
+    fn w196_gap18_inventory_measures_one_cta_without_a_new_input_target() {
+        let row = Rect::from_min_size(pos2(510., 240.), vec2(1357., 166.));
+        let field = gap18_inventory_field(row, 1.8, Some(1.)).unwrap();
+        assert_eq!(field.button, Rect::from_min_size(pos2(1540.,285.), vec2(304.,76.)));
+        assert!(field.title.right() < field.button.left());
+        let moved = row.translate(vec2(0., -90.));
+        assert_eq!(gap18_inventory_field(moved, 1.8, Some(1.)).unwrap().button,
+            field.button.translate(vec2(0.,-90.)));
+        assert_eq!(gap18_inventory_field(row, 1.8, None).unwrap().button,
+            settings_action_field(row, 1.8).unwrap().button);
+    }
+}
+
 fn settings_action_card_height(label_h: f32, scale: f32) -> f32 {
     let s = primitives::sanitize_scale(scale);
     (label_h + 24.0 * s).max(64.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
@@ -9446,6 +9507,34 @@ fn settings_shell_reference(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32
 
 pub(super) fn gap8_shell_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32, eligible: bool) -> Option<f32> {
     settings_shell_reference(bp, ui, view, scale, eligible).map(|r| r.unit)
+}
+
+pub(super) fn gap19_security_page(bp: &BigPicture) -> bool {
+    matches!(bp.page(), Page::Settings) && bp.settings.section == SECURITY
+}
+
+fn gap19_security_order(row: &Row) -> u8 {
+    match row {
+        Row::Info { .. } => 0,
+        Row::Toggle { key, .. } if key == "sec-pin-wake" => 1,
+        Row::Toggle { key, .. } if key == "sec-pin-desktop" => 2,
+        _ => 3,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w196_gap19_security_orders_genuine_rows_without_dropping_others() {
+    let no_op = || act(|_, _, _| {});
+    let mut rows = vec![
+        toggle("sec-pin-login", "", "", false, no_op()),
+        toggle("sec-pin-desktop", "", "", false, no_op()),
+        Row::Info { label: "status".into(), value: String::new() },
+        toggle("sec-pin-wake", "", "", false, no_op()),
+    ];
+    rows.sort_by_key(gap19_security_order);
+    assert_eq!(rows.iter().map(gap8_download_key).collect::<Vec<_>>(),
+               ["", "sec-pin-wake", "sec-pin-desktop", "sec-pin-login"]);
 }
 
 fn gap8_download_key(row: &Row) -> &str {
@@ -9843,10 +9932,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let gap_group = gap1a::Group::for_section(bp.settings.section).filter(|_| reference.is_some());
     let gap7_screen = reference.is_some() && matches!(bp.settings.section, SETTINGS_HOME | LIBRARY);
     let gap8_downloads = reference.is_some() && bp.settings.section == DOWNLOADS;
-    let gap_style = reference.filter(|_| gap_group.is_some() || gap7_screen || gap8_downloads);
+    let gap19_security = reference.is_some() && bp.settings.section == SECURITY;
+    let gap1b_cards = reference.is_some() && gap1a::gap1b_cards(bp.settings.section);
+    let gap_style = reference.filter(|_| gap_group.is_some() || gap7_screen || gap8_downloads || gap19_security || gap1b_cards);
     let (x, width) = gap_style.zip(steam_layout).map_or((x, width),
         |(style, layout)| style.columns(f.view, layout.pane));
-    let header_scrolls = gap_style.is_some() && matches!(bp.settings.section, FAMILY_READOUT | DOWNLOADS);
+    let header_scrolls = gap_style.is_some() && gap1a::heading_scrolls(bp.settings.section);
     // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
     let rows_top = if let Some(layout) = steam_layout {
         let (header_rect, title_scale) = steam_settings_heading_geometry(layout, s, steam_launcher);
@@ -9879,6 +9970,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let mut list_rows = rows(bp, f, ui.ctx(), steam_skin);
     if reference.is_some() && bp.settings.section == DISPLAY {
         gap4_display_order(&mut list_rows);
+    }
+    if gap19_security {
+        // Put the two switches shown in gap19 first. Keep every host action, its stable key,
+        // policy, full description and value. Startup/sign-in is not the wake switch.
+        list_rows.sort_by_key(gap19_security_order);
     }
     if gap7_screen {
         if bp.settings.section == SETTINGS_HOME {
@@ -9989,7 +10085,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let control_scale = steam_settings_control_scale(s, steam_skin && !bp.in_game());
     let field_label_font = gap_style.map_or_else(|| if steam_skin { w::font(16.0 * s) } else { w::font_semibold(22.0 * s) },
         |style| w::font(30.0 * style.unit));
-    let field_note_font = w::font(gap_style.map_or(if steam_skin { 12.0 * s } else { 17.5 * s }, |style| 25.0 * style.unit));
+    let field_note_font = w::font(gap_style.map_or(if steam_skin { 12.0 * s } else { 17.5 * s }, |style| (if gap1b_cards { 23.0 } else { 25.0 }) * style.unit));
     let field_height = |label_h, note_h, has_note| {
         if gap2 {
             // Measured groups use 88px for a short action and 121-122px for
@@ -10022,7 +10118,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         let hit = if gap_group.is_some_and(|group| group.key() == key) {
             bp.focus.item(child, id, r, row_clip, Place::Bar)
         } else if steam_skin {
-            steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip, s, gap2 || gap7_screen)
+            steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip, s, gap2 || gap7_screen || gap1b_cards)
         } else {
             bp.focus.item(child, id, r, row_clip, Place::Bar)
         };
@@ -10048,6 +10144,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 
     for (index, row) in list_rows.into_iter().enumerate() {
         // A group title is neither a second tab stop nor an action. Height is part of the real scroll extent.
+        if gap19_security && index == 0 && let Some(style) = gap_style {
+            let h = 60.0 * style.unit;
+            paint::line(&q, pos2(x, y + 0.45 * h), Align2::LEFT_CENTER,
+                bi("Lock screen", "锁屏界面"), w::font(30.0 * style.unit),
+                steam_skin_settings::COLOR_SETTING_LABEL, width);
+            y += h;
+        }
         if gap7_screen && let Some(style) = gap_style {
             let group = match &row {
                 Row::Toggle { key, .. } if section == SETTINGS_HOME && key == "gap7-news-updates" =>
@@ -10062,6 +10165,17 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     w::font_bold(33.0 * style.unit), Color32::WHITE, width);
                 y += h;
             }
+        }
+        // The Steam Play heading belongs to the first real Proton control. It
+        // contributes to the same scroll/reveal extent without another focus stop.
+        #[cfg(target_os = "linux")]
+        if section == COMPATIBILITY && matches!(&row, Row::Button { key, .. } if key == "compat-auto")
+            && let Some(style) = gap_style.filter(|_| gap1b_cards)
+        {
+            let h = 76.0 * style.unit;
+            paint::line(&q, pos2(x, y + h * 0.48), Align2::LEFT_CENTER, "Steam Play",
+                w::font(30.0 * style.unit), steam_skin_settings::COLOR_SETTING_LABEL, width);
+            y += h;
         }
         if let Some(style) = gap_style.filter(|_| gap8_downloads) {
             let title = match gap8_download_key(&row) {
@@ -10085,12 +10199,23 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 y = r.bottom() + row_gap;
             }
             Row::Info { label, value } => {
-                if let Some(style) = gap_style {
+                if let Some(style) = gap_style.filter(|_| !gap1b_cards || gap8_downloads) {
+                    // Retain existing semantic IDs for Cloud/Store/Compatibility readouts.
                     // Read-only focus for controller traversal, never an account or streaming action.
                     let id = Id::unique(("bp-gap1a-readout", section, index, label.as_str()));
                     let r = style.readout(&q, pos2(x, y), width, &label, &value,
                         section == FAMILY_READOUT && family_readout::is_role_row(&label, &value),
                         section == GAME_RECORDING, bp.focus.current == Some(id));
+                    // Official Remote Play shows a switch in this corner. The local backend
+                    // is unavailable: paint an explicitly disabled OFF indicator, never a hit.
+                    if section == REMOTE_READOUT && index == 0 {
+                        let u = style.unit;
+                        let center = pos2(r.right() - 63.0 * u, r.top() + 44.0 * u);
+                        let track = Rect::from_center_size(center, vec2(72.0, 38.0) * u);
+                        let qp = q.with_clip_rect(r.intersect(q.clip_rect()));
+                        qp.rect_filled(track, paint::radius(19.0 * u), Color32::from_gray(61));
+                        qp.circle_filled(center - vec2(17.0 * u, 0.0), 19.0 * u, Color32::from_gray(160));
+                    }
                     let bounds = (id, r.top() - row_top, r.bottom() - row_top);
                     rendered_rows.push(bounds);
                     first_row.get_or_insert(bounds);
@@ -10365,6 +10490,27 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 );
             }
             Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } => {
+                // Only the actual wizard current step owns a graph. Do not invent a
+                // centered live sample: actual stick telemetry stays in Test Device Inputs.
+                if let Some(style) = reference
+                    && let Some(ControllerPanel::Calibration(which)) = current_controller_panel(bp)
+                    && matches!((which,key.as_str()),
+                        (controller_wizard::Step::LeftStick,"ctrl-ldz") |
+                        (controller_wizard::Step::RightStick,"ctrl-rdz")) {
+                    let right = which == controller_wizard::Step::RightStick;
+                    let config = client::controller_settings().calibration;
+                    let stored = if right {config.right_deadzone} else {config.left_deadzone};
+                    if let Some((cx,radius,dead)) = gap18_stick_geometry(width,style.unit,right,stored) {
+                        let u = style.unit;
+                        let center = pos2(x+cx,y+radius+8.0*u);
+                        q.circle_filled(center,radius,Color32::from_rgb(95,103,114));
+                        q.circle_filled(center,radius-6.0*u,Color32::from_rgb(56,63,75));
+                        if dead > 0.0 { q.circle_filled(center,dead,Color32::from_rgb(98,107,118)); }
+                        // No focus ID or pointer interaction: the existing choice below
+                        // remains the sole editor, including focus reveal and keyboard input.
+                        y += 2.0*radius+16.0*u;
+                    }
+                }
                 if let Some(style) = reference && section == CONTROLLER && key == "ctrl-hub-profile"
                     && let Some(menu) = step.menu.as_ref() && menu.entries.len() == 2 {
                     // A single genuine profile selector: left/right change the preview,
@@ -10759,10 +10905,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 } else {
                     None
                 };
+                let gap18_unit = reference.filter(|_| controller_inventory).map(|style| style.unit);
                 if let Some((title, button)) = affordance
-                    && let Some(field) = settings_action_field(
+                    && let Some(field) = gap18_inventory_field(
                         Rect::from_min_size(pos2(x, y), vec2(width, settings_action_card_height(0.0, control_scale))),
-                        control_scale,
+                        control_scale, gap18_unit,
                     )
                 {
                     let label_g = layout_wrapped(&q, title, field_label_font.clone(), c, field.title.width(), 2);
@@ -10770,7 +10917,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                     y += h + row_gap;
                     let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
-                    if let Some(field) = settings_action_field(shown, control_scale) {
+                    if let Some(field) = gap18_inventory_field(shown, control_scale, gap18_unit) {
                         paint_settings_action_field(&q, field, icon, &label_g, c, button, hit.focused, control_scale);
                     }
                     // The right button is paint only; the existing row owns

@@ -3324,6 +3324,10 @@ impl BigPicture {
             let wheel = ui.input(|i| i.smooth_scroll_delta.y);
             let moved = self.focus.moved;
             let focused = self.focus.focused();
+            let home_news_anchor = if self.is_steam_home_page() && !osk_active && !overlay_blocks_bg
+                && wheel == 0.0 && f.stick_scroll == 0.0 {
+                self.steam_home_navigation.news_reveal(&self.focus)
+            } else { None };
             let sc = self.scroll.entry(key).or_default();
             if wheel != 0.0 && ui.rect_contains_pointer(view) && !page_has_own_scroll {
                 sc.target -= wheel;
@@ -3343,6 +3347,7 @@ impl BigPicture {
                     sc.target = 0.0;
                 }
             }
+            if moved && let Some(offset) = home_news_anchor { sc.target = offset; }
             sc.clamp(height, visible_h);
             sc.step(ui);
         }
@@ -3444,7 +3449,10 @@ impl BigPicture {
             }
         }
         if let Some(mut drawer) = self.library_filter_drawer.take() {
-            let lib_model = screens::build_library_model(self, ui, &mut f);
+            let gap16 = !f.app.demo && self.is_steam_skin() && !drawer.is_sort_menu()
+                && steam_ui::chrome::verified_odin_chrome_session()
+                && !self.settings.ensure_accessibility_loaded().high_contrast;
+            let lib_model = screens::build_library_model_impl(self, ui, &mut f, gap16);
             let (action, close) = steam_ui::library::draw_library_overlay(
                 &mut drawer,
                 ui,
@@ -3452,6 +3460,7 @@ impl BigPicture {
                 s,
                 now,
                 &lib_model,
+                gap16,
             );
             if close {
                 self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);

@@ -1,0 +1,78 @@
+//! Layout rules for Home's ordinary populated news section, in design units.
+//! There are no screenshot assets, account identifiers or fixed game/event names here.
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NewsBands {
+    pub side: f32,
+    pub width: f32,
+    pub tab_h: f32,
+    pub tab_gap: f32,
+    pub banner_h: f32,
+    pub story_gap: f32,
+    pub story_w: f32,
+    pub art_h: f32,
+    pub meta_h: f32,
+    pub date_h: f32,
+    pub row_gap: f32,
+}
+
+impl NewsBands {
+    pub(crate) fn fit(width: f32, unit: f32) -> Option<Self> {
+        if !width.is_finite() || !unit.is_finite() || unit <= 0.0
+            || (width / unit - 1920.0).abs() > 2.0 {
+            return None;
+        }
+        let side = 54.0 * unit;
+        Some(Self {
+            side, width: width - 2.0 * side, tab_h: 90.0 * unit, tab_gap: 25.0 * unit,
+            banner_h: 410.0 * unit, story_gap: 22.0 * unit, story_w: 570.0 * unit,
+            art_h: 320.0 * unit, meta_h: 58.0 * unit, date_h: 38.0 * unit, row_gap: 45.0 * unit,
+        })
+    }
+}
+
+pub(crate) fn anchor(tab_top: f32, flow_top: f32, unit: f32) -> f32 {
+    // The shelf starts just below the fixed system bar, not at a measured screen coordinate.
+    (tab_top - flow_top - 10.0 * unit).max(0.0)
+}
+
+/// In 16-01 only the first, selected installed game on the first recent page gets the
+/// subdued external border. Neither the date strip nor the other cards are restyled.
+pub(crate) fn installed_entry(unit: Option<f32>, screen_h: f32, shown_scroll: f32,
+    installed_recent: bool, first_focused: bool, ordinary_text: bool) -> Option<f32> {
+    unit.filter(|&u| installed_recent && first_focused && ordinary_text && u.is_finite()
+        && u > 0.0 && shown_scroll.is_finite() && shown_scroll.abs() <= u
+        && (screen_h / u - 1080.0).abs() <= 24.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn w196_gap16_news_geometry_includes_banner_and_three_real_story_slots() {
+        for u in [1.0_f32, 0.75, 0.5] {
+            let g = NewsBands::fit(1920.0*u, u).unwrap();
+            assert_eq!(2.0*g.side + g.width, 1920.0*u);
+            let rail = 3.0*g.story_w + 2.0*g.story_gap;
+            assert!(rail < g.width && rail + g.story_w > g.width);
+            let banner_top = 76.0*u + 10.0*u + g.tab_h + g.tab_gap;
+            assert_eq!(banner_top/u, 201.0);
+            assert_eq!((banner_top+g.banner_h+g.row_gap+g.date_h)/u, 694.0);
+            assert!(g.art_h+g.meta_h > g.art_h);
+            assert_eq!(anchor(929.0*u, 76.0*u, u), 843.0*u);
+            // Shifting the scrolling page must not change its absolute reveal target.
+            assert_eq!(anchor(929.0*u-37.0, 76.0*u-37.0, u), 843.0*u);
+        }
+        assert!(NewsBands::fit(900.0, 1.0).is_none());
+        assert!(NewsBands::fit(f32::NAN, 1.0).is_none());
+    }
+    #[test]
+    fn w196_gap16_installed_entry_rejects_nonreference_or_other_focus() {
+        assert_eq!(installed_entry(Some(0.5), 540.0, 0.0, true, true, true), Some(0.5));
+        for (u,h,y,recent,first,text) in [
+            (None,1080.0,0.0,true,true,true),(Some(1.0),800.0,0.0,true,true,true),
+            (Some(1.0),1080.0,12.0,true,true,true),(Some(1.0),1080.0,0.0,false,true,true),
+            (Some(1.0),1080.0,0.0,true,false,true),(Some(1.0),1080.0,0.0,true,true,false),
+        ] { assert_eq!(installed_entry(u,h,y,recent,first,text),None); }
+    }
+}

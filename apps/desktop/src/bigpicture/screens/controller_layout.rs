@@ -1,4 +1,7 @@
 //! Local, per-game layout chooser. No controller discovery, downloads or live commands.
+mod gap10_press;
+#[path = "gap11_r5.rs"]
+mod gap11;
 use super::{BigPicture, Frame, Page, compact_row, heading, paint};
 use crate::odin_resume::{Input, InputStamp};
 use std::path::{Path, PathBuf};
@@ -32,6 +35,9 @@ fn is_zh() -> bool {
 fn zh(en: &'static str, zh_cn: &'static str) -> &'static str {
     if is_zh() { zh_cn } else { en }
 }
+
+#[path = "controller_gap9.rs"]
+mod gap9;
 
 fn locale_code() -> &'static str {
     if is_zh() { "zh-CN" } else { "en" }
@@ -1023,14 +1029,7 @@ fn r5_rows(page: R5Page, p: R5Program) -> Vec<(&'static str, String, R5Edit)> {
                 )
             })
             .collect(),
-        R5Page::Trigger => [
-            R5Press::Regular,
-            R5Press::Double,
-            R5Press::Long,
-            R5Press::Start,
-            R5Press::Release,
-            R5Press::ChordLb,
-        ]
+        R5Page::Trigger => gap10_press::MODES
         .into_iter()
         .map(|v| {
             (
@@ -1118,6 +1117,21 @@ fn save_gyro_to(store: &mut GameControllerConfigStore, app_id: AppId, mode: Gyro
     if !next.set(app_id, cfg) || write(&next).is_err() { return false; }
     *store = next;
     true
+}
+
+/// Reject a stale review rather than overwriting a different program or emitting input.
+fn gap11_edit_to(
+    store: &mut GameControllerConfigStore, app_id: AppId, reviewed: R5Program, edit: R5Edit,
+    write: impl FnOnce(&GameControllerConfigStore) -> std::io::Result<()>,
+) -> bool {
+    if app_id == 0 || reviewed != r5_effective(&store.get(app_id)) { return false; }
+    let mut next = reviewed;
+    match edit {
+        R5Edit::MainDelay(_) | R5Edit::MainDuration(_) | R5Edit::Delay(_) | R5Edit::Duration(_) => edit.apply(&mut next),
+        _ => return false,
+    }
+    let next = next.bounded();
+    next == reviewed || save_r5_to(store, app_id, Some(next), write)
 }
 
 fn save_r5(app_id: AppId, program: Option<R5Program>) -> bool {
@@ -1299,6 +1313,9 @@ pub(in crate::bigpicture) struct Picker {
     preview_kind: VirtualMenuPreviewKind,
     preview_slot: usize,
     r5_save_failed: bool,
+    gap9_menu_row: usize,
+    gap10_last_frame: Option<u64>,
+    gap11: gap11::Demo,
     gyro_from_overview: bool,
     restore_gyro_focus: bool,
     // Restore the exact R5 field/gear on return from this epoch-scoped editor.
@@ -1376,6 +1393,10 @@ impl Picker {
     }
 
     fn switch(&mut self, view: View) {
+        if view == View::R5(R5Page::Menu) && !matches!(self.view, View::R5(_)) {
+            self.gap9_menu_row = 0;
+        }
+        self.gap11 = gap11::Demo::default();
         self.pending = None;
         self.verifying = false;
         self.displayed_request = None;
@@ -1439,6 +1460,11 @@ impl Picker {
             return true;
         }
         if let View::R5(page) = self.view {
+            if self.gap11.keys {
+                // Cancel the transient key-family preview, not the real pad editor.
+                self.switch(View::R5(page));
+                return true;
+            }
             self.switch(page.parent().map_or(View::Browse, View::R5));
             self.r5_save_failed = false;
             return true;
@@ -1900,6 +1926,43 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let first_view_frame = picker.displayed.replace(epoch) != Some(epoch);
     let ready = !first_view_frame && !bp.focus.moved;
     let key = |slot: usize| Id::unique(("bp-local-layout", scope.owner, id, scope.opened, epoch, slot));
+    if picker.view == View::R5(R5Page::Trigger) && is_zh()
+        && let Some(u) = crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, s)
+        && let Some(sheet) = gap10_press::Sheet::fit(ui.ctx().content_rect(), f.view.intersect(ui.clip_rect()), u)
+    {
+        let shown = controller_config(id);
+        if gap10_press::supported(&shown) {
+            // Resizing or an accessibility/skin change may replace the sheet without
+            // changing the editor epoch. Never accept an input inherited from that frame.
+            let frame = ui.ctx().cumulative_frame_nr();
+            let continuous = picker.gap10_last_frame.replace(frame)
+                .is_some_and(|last| last.checked_add(1) == Some(frame));
+            let entering = first_view_frame || !continuous;
+            let intent = gap10_press::draw(ui, &mut bp.focus, sheet, f.view, key(1),
+                r5_effective(&shown), entering, ready && !entering, picker.r5_save_failed);
+            match intent {
+                Some(gap10_press::Intent::Back) => { picker.back(); }
+                Some(gap10_press::Intent::Pick(press)) => {
+                    let save = || {
+                        let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
+                        gap10_press::confirm(&mut store, id, &shown, press, |next|
+                            save_controller_config_to_path(&controller_config_path(), next))
+                    };
+                    let ok = match (input.as_ref(), wake) {
+                        (Some(input), Some(stamp)) => input.if_current(stamp, save).unwrap_or(false),
+                        (None, None) => save(),
+                        _ => false,
+                    };
+                    picker.r5_save_failed = !ok;
+                    if ok { picker.back(); } // Trigger -> the existing R5 menu; no new exit route.
+                }
+                None => {}
+            }
+            if entering || !ready || intent.is_some() { ui.ctx().request_repaint(); }
+            bp.settings.layout = picker;
+            return Some(f.view.height());
+        }
+    }
     if let View::Gap4RightPad(page) = picker.view {
         use crate::bigpicture::steam_ui::{gap5_geometry::Menu, gap5_picker, primitives::SpDropdownOutcome};
         let screen=f.view;
@@ -1938,6 +2001,29 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         if !ready || before!=picker.epoch || was_failed!=picker.gap4_touch_failed { ui.ctx().request_repaint(); }
         bp.settings.layout=picker;
         return Some(screen.height());
+    }
+    // The W93 single-column sheet uses the same per-game editor and save path.
+    // Trigger, binding grids, timing, and all non-reference layouts retain their own owners.
+    if picker.view == View::R5(R5Page::Menu)
+        && let Some(unit) = crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, s)
+        && let Some(sheet) = gap9::sheet(f.view.width(), f.view.height(), unit)
+    {
+        let cfg = controller_config(id);
+        let program = r5_effective(&cfg);
+        let failed = picker.r5_save_failed;
+        let outcome = gap9::show(ui, &mut bp.focus, f.view, sheet, unit, key(0), program,
+            cfg.r5_program.is_some(), picker.gap9_menu_row, ready, failed);
+        match outcome {
+            gap9::Outcome::Edit(slot, edit) => {
+                picker.gap9_menu_row = slot;
+                gap9::apply(&mut picker, R5Page::Menu, program, edit, |v| save_r5(id,v));
+            }
+            gap9::Outcome::Back => { picker.back(); }
+            gap9::Outcome::Idle => {}
+        }
+        if before != picker.epoch || failed != picker.r5_save_failed { ui.ctx().request_repaint(); }
+        bp.settings.layout = picker;
+        return Some(f.view.height());
     }
     if matches!(picker.view, View::GyroIntro | View::GyroChoices) {
         use crate::bigpicture::steam_ui::{gap5_geometry::Menu, gap5_picker, primitives::{self, SpButtonKind, SpDropdownOutcome}};
@@ -1988,6 +2074,52 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         if before != picker.epoch { ui.ctx().request_repaint(); }
         bp.settings.layout = picker;
         return Some(screen.height());
+    }
+    if let View::R5(page) = picker.view
+        && (page == R5Page::Timing || picker.gap11.keys)
+    {
+        if let Some(u) = crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, s) {
+            let area = Rect::from_min_max(pos2(f.view.left()+54.0*u,top+44.0*u),
+                pos2(f.view.right()-54.0*u,top+1024.0*u));
+            let program = r5_effective(&controller_config(id));
+            let sheet_id = key(730);
+            let sheet = if picker.gap11.keys {
+                gap11::keyboard(ui,&mut bp.focus,sheet_id,area,u,picker.gap11,first_view_frame)
+            } else {
+                gap11::timeline(ui,&mut bp.focus,sheet_id,area,u,picker.gap11,program,
+                    picker.r5_save_failed,first_view_frame)
+            };
+            if ready && let Some(action) = sheet.action {
+                match action {
+                    gap11::Action::Back => { picker.back(); },
+                    gap11::Action::Key(row,col) => picker.gap11.selected = Some((row,col)),
+                    gap11::Action::Hold(ms) => picker.gap11.hold = ms,
+                    gap11::Action::Open(next) => picker.switch(View::R5(next)),
+                    gap11::Action::Edit(edit) => {
+                        let write = || {
+                            let mut store = controller_config_store().lock().unwrap_or_else(|e|e.into_inner());
+                            gap11_edit_to(&mut store,id,program,edit,|s|save_controller_config_to_path(&controller_config_path(),s))
+                        };
+                        picker.r5_save_failed = !match (input.as_ref(),wake) {
+                            (Some(source),Some(stamp)) => source.if_current(stamp,write).unwrap_or(false),
+                            (None,None) => write(),
+                            _ => false,
+                        };
+                    }
+                }
+                ui.ctx().request_repaint();
+            }
+            if first_view_frame { ui.ctx().request_repaint(); }
+            bp.bg_want=Some(id);
+            bp.settings.layout=picker;
+            return Some(sheet.bottom-top+38.0*u);
+        } else if picker.gap11.keys {
+            // A profile or accessibility change exits preview, with no binding write.
+            picker.switch(View::R5(page));
+            ui.ctx().request_repaint();
+            bp.settings.layout=picker;
+            return Some(0.0);
+        }
     }
     heading(ui, f, &mut y, t!("Local layouts"));
     bp.bg_want = Some(id);
@@ -2042,7 +2174,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
             }
             View::R5(page) => {
-                let mut program = r5_effective(&controller_config(id));
+                let program = r5_effective(&controller_config(id));
                 let title = match page {
                     R5Page::Menu => zh("R5 commands", "R5 指令"),
                     R5Page::Main => zh("Select R5 command", "为 R5 选择指令"),
@@ -2063,6 +2195,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
                 if picker.r5_save_failed {
                     note(ui, f, &mut y, zh("Could not save; the previous binding is unchanged.", "保存失败，原有绑定未改变。"));
+                }
+                if matches!(page,R5Page::Main | R5Page::Sub)
+                    && crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp,ui,f.view,s).is_some() {
+                    let preview = compact_row(bp,ui,f,key(729),rect(y),icons::KEYBOARD,
+                        zh("Keyboard preview","键盘预览"),zh("Not an output binding","不绑定或发送按键"));
+                    y += step;
+                    if ready && preview.activated {
+                        picker.switch(View::R5(page));
+                        picker.gap11.keys=true;
+                        bp.settings.layout=picker;
+                        ui.ctx().request_repaint();
+                        return Some(y-top+64.0*s);
+                    }
                 }
                 let grid = if matches!(page, R5Page::Main | R5Page::Sub) {
                     crate::bigpicture::steam_ui::gap5_picker::gap4_unit(bp, ui, f.view, s).map(|u| {
@@ -2103,16 +2248,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         hit
                     };
                     if ready && hit.activated {
-                        picker.r5_save_failed = false;
-                        if let R5Edit::Open(next) = edit { picker.switch(View::R5(next)); }
-                        else {
-                            edit.apply(&mut program);
-                            let candidate = if matches!(edit, R5Edit::Restore) { None } else { Some(program) };
-                            picker.r5_save_failed = !save_r5(id, candidate);
-                            if !picker.r5_save_failed && page != R5Page::Timing {
-                                picker.switch(if matches!(edit, R5Edit::Restore) { View::Browse } else { View::R5(R5Page::Menu) });
-                            }
-                        }
+                        gap9::apply(&mut picker, page, program, edit, |v| save_r5(id, v));
                         ui.ctx().request_repaint();
                         break;
                     }
@@ -3140,6 +3276,32 @@ mod tests {
         picker.gyro_from_overview = false;
         picker.switch(View::GyroIntro);
         assert!(picker.back() && picker.restore_gyro_focus && picker.view == View::Browse);
+    }
+
+    #[test]
+    fn w196_gap11_timing_transaction_rejects_stale_and_failed_writes() {
+        let mut store=GameControllerConfigStore::default();
+        let original=r5_effective(&store.get(51));
+        assert!(!gap11_edit_to(&mut store,0,original,R5Edit::Delay(50),|_|panic!("global")));
+        assert!(!gap11_edit_to(&mut store,51,original,R5Edit::Main(R5Button::X),|_|panic!("unsupported")));
+        assert!(!gap11_edit_to(&mut store,51,original,R5Edit::Delay(50),|_|Err(std::io::Error::other("fixture"))));
+        assert_eq!(store.get(51).r5_program,None);
+        assert!(gap11_edit_to(&mut store,51,original,R5Edit::Delay(50),|_|Ok(())));
+        assert!(!gap11_edit_to(&mut store,51,original,R5Edit::Duration(50),|_|panic!("stale")));
+        let actual=store.get(51).r5_program.unwrap();
+        assert_eq!(actual.delay_ms,original.delay_ms+50);
+        assert_eq!((actual.main,actual.sub),(original.main,original.sub));
+        assert_eq!(store.get(52).r5_program,None);
+    }
+
+    #[test]
+    fn w196_gap11_key_preview_back_never_changes_the_saved_command() {
+        let mut picker=Picker { view:View::R5(R5Page::Sub),..Default::default() };
+        picker.gap11.keys=true;
+        picker.gap11.selected=Some((5,1));
+        assert!(picker.back() && picker.view==View::R5(R5Page::Sub));
+        assert!(!picker.gap11.keys && picker.gap11.selected.is_none());
+        assert!(picker.back() && picker.view==View::R5(R5Page::Menu));
     }
 
     #[test]

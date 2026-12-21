@@ -1,0 +1,142 @@
+//! Single-column editable R5 command sheet. Coordinates are relative to the page viewport.
+//! P14 owns the adjacent six-mode flyout. No reference image or per-frame hit map.
+pub(crate) const ROW: f32 = 91.0;
+const WIDTH: f32 = 532.0;
+const GROUP: f32 = 4.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Command {
+    Press,
+    Main,
+    RenameUnavailable,
+    ClearMain,
+    RestoreSimple,
+    Sub,
+    Timing,
+    Cancel,
+}
+pub(crate) const MENU: [Command; 8] = [
+    Command::Press,
+    Command::Main,
+    Command::RenameUnavailable,
+    Command::ClearMain,
+    Command::RestoreSimple,
+    Command::Sub,
+    Command::Timing,
+    Command::Cancel,
+];
+impl Command {
+    pub(crate) fn enabled(self, main_bound: bool, has_override: bool) -> bool {
+        match self {
+            Self::RenameUnavailable => false,
+            Self::ClearMain => main_bound,
+            Self::RestoreSimple => has_override,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Sheet {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+impl Sheet {
+    pub(crate) fn row(self, i: usize, u: f32) -> Self {
+        let breaks = (i >= 4) as u8 + (i >= 7) as u8;
+        Self {
+            y: self.y + (i as f32 * ROW + f32::from(breaks) * GROUP) * u,
+            h: ROW * u,
+            ..self
+        }
+    }
+}
+// Hardware, skin and accessibility are gated by the caller. Reject cropped content rather
+// than sacrificing a real hit target or borrowing space from shared navigation chrome.
+pub(crate) fn sheet(w: f32, h: f32, u: f32) -> Option<Sheet> {
+    if ![w, h, u].into_iter().all(|v| v.is_finite() && v > 0.0) {
+        return None;
+    }
+    let width = WIDTH * u;
+    let height = (8.0 * ROW + 2.0 * GROUP) * u;
+    if w < width + 32.0 * u || h < height + 40.0 * u {
+        return None;
+    }
+    Some(Sheet {
+        x: (w - width) * 0.5,
+        y: (h - height) * 0.5 + 4.0 * u,
+        w: width,
+        h: height,
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn w196_gap9_centered_menu_has_eight_nonoverlapping_rows_and_two_group_breaks() {
+        let p = sheet(1920.0, 920.0, 1.0).unwrap();
+        assert_eq!(
+            p,
+            Sheet {
+                x: 694.,
+                y: 96.,
+                w: 532.,
+                h: 736.
+            }
+        );
+        for i in 0..MENU.len() {
+            let r = p.row(i, 1.0);
+            assert_eq!((r.x, r.w, r.h), (694., 532., 91.));
+            if i > 0 {
+                let prev = p.row(i - 1, 1.0);
+                assert_eq!(
+                    r.y - prev.y - prev.h,
+                    if matches!(i, 4 | 7) { 4.0 } else { 0.0 }
+                );
+            }
+            assert!(r.y >= p.y && r.y + r.h <= p.y + p.h);
+        }
+        let r = p.row(7, 1.0);
+        assert_eq!(r.y + r.h, p.y + p.h);
+    }
+    #[test]
+    fn w196_gap9_geometry_scales_and_declines_clipped_nonfinite_hosts() {
+        let p = sheet(960.0, 460.0, 0.5).unwrap();
+        assert_eq!(
+            p,
+            Sheet {
+                x: 347.,
+                y: 48.,
+                w: 266.,
+                h: 368.
+            }
+        );
+        assert_eq!(p.row(5, 0.5).y, 277.5);
+        for (w, h, u) in [
+            (550., 920., 1.),
+            (1920., 750., 1.),
+            (1920., 920., f32::NAN),
+            (f32::INFINITY, 920., 1.),
+            (1920., 0., 1.),
+        ] {
+            assert!(sheet(w, h, u).is_none());
+        }
+    }
+    #[test]
+    fn w196_gap9_unavailable_commands_do_not_get_activation_slots() {
+        use Command::*;
+        let enabled = |m, o| {
+            MENU.into_iter()
+                .filter(|c| c.enabled(m, o))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(enabled(false, false), [Press, Main, Sub, Timing, Cancel]);
+        assert_eq!(
+            enabled(true, true),
+            [Press, Main, ClearMain, RestoreSimple, Sub, Timing, Cancel]
+        );
+        assert!(!RestoreSimple.enabled(true, false) && !ClearMain.enabled(false, true));
+    }
+}

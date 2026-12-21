@@ -465,6 +465,14 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
             && crate::bigpicture::is_steam_skin_ctx(ctx),
     );
 
+    // Gap17 is a launch presentation, not evidence that the game or overlay opened.
+    // Read only the existing preference; never start a controller probe or load a mapping.
+    let controller_layout = if local_loading_ring && !app.prefs.fps_high_contrast
+        && crate::bigpicture::steam_ui::gap17_launch_reference(&mut app.bigpicture, ctx, s)
+    {
+        gap17_layout_label(&client::app_binding(app_id))
+    } else { None };
+
     let (moved, action) = {
         let Some(p) = app.launch_popup.as_mut() else { return };
         let preparing = matches!(p.stage, Stage::Launching);
@@ -495,6 +503,7 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
                 reduced_motion,
                 focused_action: Some(p.focus.current),
                 local_loading_ring,
+                controller_layout,
             },
         );
         (moved, key_action.or(click_action))
@@ -583,6 +592,7 @@ struct ProgressPresentation {
     reduced_motion: bool,
     focused_action: Option<ProgressAction>,
     local_loading_ring: bool,
+    controller_layout: Option<&'static str>,
 }
 
 // Visual policy only. Pending requests, an actual handoff, and the Running/Failed
@@ -694,6 +704,44 @@ fn show_local_loading_ring(ui: &mut egui::Ui, viewport: egui::Rect, scale: f32) 
     paint_local_loading_ring(ui.painter(), field, viewport)
 }
 
+/// Do not label auto/local/workshop mappings as a confirmed gamepad template.
+fn gap17_layout_label(choice: &client::BindingChoice) -> Option<&'static str> {
+    use client::{BindingChoice::Template, BuiltInTemplate as B, TemplateChoice::BuiltIn};
+    match choice {
+        Template(BuiltIn(B::Gamepad)) => Some(t!("Gamepad")),
+        Template(BuiltIn(B::Camera)) => Some(t!("Gamepad with Camera Controls")),
+        Template(BuiltIn(B::Precision)) => Some(t!("Gamepad with High Precision Aim")),
+        client::BindingChoice::Auto => Some(t!("Automatic (default)")),
+        _ => None,
+    }
+}
+
+/// Non-interactive schematic: same launch state before/after a Meta press.
+/// Deliberately bounded by the existing card; it cannot hide other real hit targets.
+fn show_gap17_launch_layout(ui: &mut egui::Ui, theme: &ui::Theme, id: AppId, label: &str, scale: f32) -> bool {
+    let w = ui.available_width();
+    let h = (150.0 * scale).min(ui.ctx().content_rect().height() * 0.23);
+    if !w.is_finite() || !h.is_finite() || w < 90.0 || h < 64.0 { return false; }
+    let (field, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    w::image_or_skeleton(ui, theme, field, &art::hero(id), CornerRadius::ZERO);
+    let p = ui.painter().with_clip_rect(field);
+    p.rect_filled(field, CornerRadius::ZERO, Color32::from_black_alpha(185));
+    let k = (w / 280.0).min(h / 104.0);
+    let middle = field.center() - vec2(0.0, k * 8.0);
+    let at = |x,y| middle + vec2(x * k, y * k);
+    let outline = Stroke::new(1.3*k, Color32::from_gray(212));
+    let accent = Color32::from_rgb(95,185,235);
+    let body = egui::Rect::from_min_max(at(-62.0,-27.0),at(62.0,27.0));
+    p.rect_stroke(body, (12.0*k).clamp(1.0,40.0) as u8, outline, StrokeKind::Inside);
+    p.rect_stroke(egui::Rect::from_min_max(at(-36.0,-21.0),at(36.0,21.0)), 0, outline, StrokeKind::Inside);
+    for (x,y) in [(-48.0,-9.0),(48.0,10.0)] { p.circle_stroke(at(x,y),4.0*k,outline); }
+    for (x,y) in [(45.0,-10.0),(50.0,-10.0),(47.5,-12.5),(47.5,-7.5)] { p.circle_filled(at(x,y),1.5*k,accent); }
+    p.line_segment([at(-52.0,9.0),at(-44.0,9.0)],outline);
+    p.line_segment([at(-48.0,5.0),at(-48.0,13.0)],outline);
+    p.text(field.center_bottom()-vec2(0.0,3.0*k), Align2::CENTER_BOTTOM, label, w::font(12.0*k), Color32::WHITE);
+    true
+}
+
 #[cfg(test)]
 fn progress_card(
     ctx: &egui::Context, t: &ui::Theme, popup: &LaunchPopup, preparation: Preparation,
@@ -708,6 +756,7 @@ fn progress_card(
             reduced_motion: false,
             focused_action: Some(popup.focus.current),
             local_loading_ring: false,
+            controller_layout: None,
         },
     )
 }
@@ -721,7 +770,7 @@ fn progress_card_scaled(
 ) -> Option<ProgressAction> {
     use egui::PointerButton::Primary;
 
-    let ProgressPresentation { scale: s, reduced_motion, focused_action, local_loading_ring } =
+    let ProgressPresentation { scale: s, reduced_motion, focused_action, local_loading_ring, controller_layout } =
         presentation;
     let steam_skin = crate::bigpicture::is_steam_skin_ctx(ctx);
     let pal = steam_skin.then(SteamModalPalette::steam_deck);
@@ -734,7 +783,8 @@ fn progress_card_scaled(
     let mut action = None;
     let width = (ctx.content_rect().width() - 64.0).clamp(1.0, 480.0 * s);
     egui::Area::new(egui::Id::unique(("bp-launch-progress", popup.app_id)))
-        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, (56.0 * s).min(64.0)))
+        .anchor(if controller_layout.is_some() { Align2::CENTER_CENTER } else { Align2::CENTER_TOP },
+            if controller_layout.is_some() { egui::Vec2::ZERO } else { vec2(0.0, (56.0 * s).min(64.0)) })
         .order(egui::Order::Foreground)
         .default_size(vec2(width + 38.0, 128.0 * s))
         .fade_in(false)
@@ -756,9 +806,11 @@ fn progress_card_scaled(
                 // The launcher beneath the existing non-modal progress card can
                 // still be navigated. Confine black paint to this card; do not
                 // hide actionable controls under a full-screen foreground layer.
-                let loading_ring_painted =
-                    local_loading_ring && show_local_loading_ring(ui, ctx.content_rect(), s);
-                if loading_ring_painted {
+                let layout_painted = controller_layout.is_some_and(|label|
+                    show_gap17_launch_layout(ui, theme, popup.app_id, label, s));
+                let loading_ring_painted = !layout_painted && local_loading_ring
+                    && show_local_loading_ring(ui, ctx.content_rect(), s);
+                if loading_ring_painted || layout_painted {
                     ui.add_space(6.0 * s);
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -973,6 +1025,14 @@ mod tests {
     }
 
     #[test]
+    fn w196_gap17_live_template_is_not_inferred_from_captured_game_or_auto() {
+        use client::{BindingChoice as C, TemplateChoice as T, BuiltInTemplate as B};
+        assert_eq!(gap17_layout_label(&C::Template(T::BuiltIn(B::Gamepad))), Some(t!("Gamepad")));
+        assert_ne!(gap17_layout_label(&C::Auto), gap17_layout_label(&C::Template(T::BuiltIn(B::Gamepad))));
+        assert_eq!(gap17_layout_label(&C::Template(T::BuiltIn(B::Keyboard))), None);
+    }
+
+    #[test]
     fn w42_loading_ring_uses_o82_geometry_and_phase_zero() {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
         let layout = LoadingRingLayout::fit(screen, screen).unwrap();
@@ -1050,6 +1110,7 @@ mod tests {
                                 reduced_motion: false,
                                 focused_action: Some(ProgressAction::Close),
                                 local_loading_ring: loading,
+                                controller_layout: None,
                             },
                         ),
                         None,

@@ -849,7 +849,12 @@ impl PinLockModal {
         let palette = SteamModalPalette::steam_deck();
         let t_theme = &f.t;
         if steam {
-            use super::steam_ui::modals::{PinModalViewSpec, draw_pin_modal};
+            use super::steam_ui::modals::{PinModalViewSpec, draw_pin_modal_layout};
+            let gap19_eligible = !bp.in_game() && super::settings::gap19_security_page(bp)
+                && matches!(self.purpose, PinModalPurpose::ConfigureNew)
+                && matches!(self.input_mode, PinInputMode::Numeric)
+                && super::steam_ui::chrome::verified_odin_chrome_session();
+            let gap19_unit = super::settings::gap8_shell_unit(bp, ui, f.view, s, gap19_eligible);
             let feedback = self.display_steam_feedback(
                 palette.destructive_accent, palette.accent_blue, palette.body_text,
             );
@@ -867,7 +872,7 @@ impl PinLockModal {
                 error_shake_elapsed_secs: None,
                 family: bp.active_glyph_family(bp.effective_pad_mode(f.app.prefs.bigpicture_hints)),
             };
-            let events = draw_pin_modal(ui, screen, s, pointer_armed, &spec);
+            let events = draw_pin_modal_layout(ui, screen, s, pointer_armed, &spec, gap19_unit);
             let (outcome, cue) = self.apply_steam_pin_pointer(events, pointer_armed, ctrl, now_secs);
             if let Some(cue) = cue {
                 nav_sound::play_with_policy(cue, nav_policy);

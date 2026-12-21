@@ -12,6 +12,36 @@ pub(super) struct Reference {
     pub unit: f32,
 }
 
+// Measured 1920x1080 gap1b pane: the cloud/compatibility heading stays
+// above short content, whereas Store and Downloads scroll out with their rows.
+pub(super) fn gap1b_cards(section: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    if section == super::COMPATIBILITY { return true; }
+    matches!(section, super::CLOUD_READOUT | super::STORE_SETTINGS | DOWNLOADS)
+}
+
+pub(super) fn heading_scrolls(section: usize) -> bool {
+    matches!(section, FAMILY_READOUT | DOWNLOADS | super::STORE_SETTINGS)
+}
+
+#[test]
+fn w196_gap1b_card_and_heading_scope_preserves_existing_pages() {
+    #[cfg(target_os = "linux")]
+    assert!(gap1b_cards(super::COMPATIBILITY));
+    for section in [super::CLOUD_READOUT, super::STORE_SETTINGS, DOWNLOADS] {
+        assert!(gap1b_cards(section));
+    }
+    for section in [super::SYSTEM, super::POWER, super::SETTINGS_HOME, FAMILY_READOUT] {
+        assert!(!gap1b_cards(section));
+    }
+    assert!(heading_scrolls(super::STORE_SETTINGS));
+    assert!(heading_scrolls(DOWNLOADS));
+    assert!(heading_scrolls(FAMILY_READOUT));
+    assert!(!heading_scrolls(super::CLOUD_READOUT));
+    #[cfg(target_os = "linux")]
+    assert!(!heading_scrolls(super::COMPATIBILITY));
+}
+
 impl Reference {
     pub fn detect(
         screen: Rect,
@@ -53,10 +83,10 @@ impl Reference {
 
     pub fn heading(self, p: &Painter, rect: Rect, text: &str, section: usize, scroll: f32) -> f32 {
         let u = self.unit;
-        // Family and Downloads move the heading with the body. Other pages retain
+        // Scrollable titles move with the body. Other pages retain
         // the heading band; scrolled cards and their hit targets are clipped below it.
         let y = rect.top() + 67.0 * u
-            - if matches!(section, FAMILY_READOUT | DOWNLOADS) {
+            - if heading_scrolls(section) {
                 scroll
             } else {
                 0.0
@@ -547,6 +577,8 @@ mod tests {
                 .expect("native title galley")
         };
         let start = capture(FAMILY_READOUT, 0.0);
+        let store = capture(super::super::STORE_SETTINGS, 0.0);
+        assert!((capture(super::super::STORE_SETTINGS, 25.0) - (store - 25.0)).abs() < 0.01);
         assert!((capture(FAMILY_READOUT, 25.0) - (start - 25.0)).abs() < 0.01);
         assert!((capture(DOWNLOADS, 25.0) - (start - 25.0)).abs() < 0.01);
         for section in [GAME_RECORDING, OVERLAY, REMOTE_READOUT] {

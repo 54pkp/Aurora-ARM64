@@ -4545,3 +4545,13 @@
 "Advanced users may enter their launch options here." = "Les utilisateurs avancés peuvent saisir ici leurs options de lancement."
 "Family management" = "Gestion de la famille"
 "View full game" = "Voir le jeu complet"
+
+"Library filters|library-filter" = "Filtres de la bibliothèque"
+"Game status|library-filter" = "État du jeu"
+"Hardware support|library-filter" = "Prise en charge matérielle"
+"Game features|library-filter" = "Fonctionnalités"
+"Choose which games to show in your library and collections." = "Choisissez les jeux à afficher dans votre bibliothèque et vos collections."
+"Show games regardless of their Steam Deck rating." = "Afficher les jeux quelle que soit leur évaluation Steam Deck."
+"Open the full library filter and sort controls." = "Ouvrir toutes les options de filtrage et de tri de la bibliothèque."
+"Steam Deck compatibility|library-filter" = "Compatibilité Steam Deck"
+"Use Steam Deck filters|library-filter" = "Utiliser les filtres Steam Deck"

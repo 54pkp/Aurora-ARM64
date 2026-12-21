@@ -153,6 +153,23 @@ pub(super) fn advanced(
     h.activated
 }
 
+// The focus treatment belongs to the compact General form, not to every toggle
+// in the application. Rail focus leaves the content controls unaccented.
+const FOCUSED_SWITCH_HALO: Color32 = Color32::from_rgb(139, 146, 154);
+const IDLE_CHOICE_WELL: Color32 = Color32::from_rgb(68, 70, 77);
+
+fn switch_label_color(focused: bool) -> Color32 {
+    if focused {
+        SpPalette::HIGH_EMPHASIS
+    } else {
+        SpPalette::FIELD_LABEL
+    }
+}
+
+fn switch_halo(track: Rect, s: f32, focused: bool) -> Option<Rect> {
+    focused.then(|| track.expand(3.0 * s))
+}
+
 const SELECTED: Color32 = Color32::from_rgb(56, 58, 65);
 fn body(ui: &Ui, focus: &mut Focus, id: Id, r: Rect, clip: Rect) -> focus::Hit {
     let hit = focus.item(ui, id, r, clip, Place::Page);
@@ -197,6 +214,13 @@ pub(super) fn toggle(
             0.14
         },
     );
+    if let Some(halo) = switch_halo(track, s, hit.focused) {
+        p.rect_filled(
+            halo,
+            egui::CornerRadius::same((halo.height() * 0.5).round().clamp(0.0, 255.0) as u8),
+            FOCUSED_SWITCH_HALO,
+        );
+    }
     primitives::sp_toggle(&p, track, on, hit.focused, t, s);
     let x = r.left() + 12.0 * s;
     paint::line(
@@ -205,7 +229,7 @@ pub(super) fn toggle(
         Align2::LEFT_CENTER,
         label,
         w::font(16.0 * s),
-        SpPalette::FIELD_LABEL,
+        switch_label_color(hit.focused),
         (track.left() - x - 10.0 * s).max(1.0),
     );
     hit.activated
@@ -238,7 +262,7 @@ pub(super) fn resolution(
         if hit.focused {
             Color32::WHITE
         } else {
-            SELECTED
+            IDLE_CHOICE_WELL
         },
     );
     let x = r.left() + 12.0 * s;
@@ -329,6 +353,20 @@ pub(super) fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w196_gap20_rail_to_overlay_focus_changes_ink_and_halo_not_layout() {
+        for scale in [0.95, 1.0, 1.9] {
+            let switch = Rect::from_center_size(pos2(150.0, 90.0), vec2(40.0, 24.0) * scale);
+            assert!(switch_halo(switch, scale, false).is_none());
+            let active = switch_halo(switch, scale, true).unwrap();
+            assert_eq!(active.center(), switch.center());
+            assert!((active.width() - switch.width() - 6.0 * scale).abs() < 0.001);
+            assert_eq!(switch_label_color(false), Color32::from_rgb(220, 222, 223));
+            assert_eq!(switch_label_color(true), Color32::WHITE);
+            assert_ne!(IDLE_CHOICE_WELL, SELECTED);
+        }
+    }
+
     #[test]
     fn w194_general_reference_only_at_measured_density() {
         assert!(reference_room(1920.0, 1080.0, 1.0, 1.9));

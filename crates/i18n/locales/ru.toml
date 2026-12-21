@@ -4654,3 +4654,13 @@
 "Advanced users may enter their launch options here." = "Опытные пользователи могут указать здесь параметры запуска."
 "Family management" = "Управление семьёй"
 "View full game" = "Открыть полную игру"
+
+"Library filters|library-filter" = "Фильтры библиотеки"
+"Game status|library-filter" = "Состояние игры"
+"Hardware support|library-filter" = "Поддержка оборудования"
+"Game features|library-filter" = "Возможности"
+"Choose which games to show in your library and collections." = "Выберите игры, которые будут показаны в библиотеке и коллекциях."
+"Show games regardless of their Steam Deck rating." = "Показывать игры независимо от их оценки совместимости со Steam Deck."
+"Open the full library filter and sort controls." = "Открыть все параметры фильтрации и сортировки библиотеки."
+"Steam Deck compatibility|library-filter" = "Совместимость со Steam Deck"
+"Use Steam Deck filters|library-filter" = "Использовать фильтры Steam Deck"

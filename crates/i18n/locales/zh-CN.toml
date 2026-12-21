@@ -4515,3 +4515,13 @@
 "Keep {game} saves in Steam Cloud" = "将 {game} 的游戏存档保存于 Steam 云"
 "Advanced users may enter their launch options here." = "高级用户可以选择输入对启动选项的修改。"
 "Family management" = "家庭管理"
+
+"Library filters|library-filter" = "库筛选条件"
+"Game status|library-filter" = "游戏状态"
+"Hardware support|library-filter" = "硬件支持"
+"Game features|library-filter" = "特色"
+"Choose which games to show in your library and collections." = "选择在库和收藏中显示哪些游戏。"
+"Show games regardless of their Steam Deck rating." = "显示所有游戏，不按 Steam Deck 验证评级筛选。"
+"Open the full library filter and sort controls." = "打开完整的库筛选和排序选项。"
+"Steam Deck compatibility|library-filter" = "Steam Deck 兼容性："
+"Use Steam Deck filters|library-filter" = "使用 Steam Deck 验证结果筛选条件"

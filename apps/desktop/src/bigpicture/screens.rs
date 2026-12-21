@@ -787,6 +787,8 @@ fn matches_steam_library_filter(
     installed_local: bool,
     installed_remote: bool,
 ) -> bool {
+    if !filter.extra.catalog_matches(app.map_or(&[][..], |o| o.categories.as_slice()),
+        app.map_or(&[][..], |o| o.supported_languages.as_slice())) { return false; }
     if great_on_deck && !app.is_some_and(|o| is_great_on_deck_rating(o.deck)) {
         return false;
     }
@@ -1308,6 +1310,7 @@ fn apply_home_action(
         HomeAction::OpenGame(id) => open_game(bp, f, id),
         HomeAction::OpenOptions(id) => bp.open_game_gear_menu(id, f.now),
         HomeAction::OpenLibrary => bp.switch_tab(Tab::Library, f.now, true),
+        HomeAction::OpenStore => bp.switch_tab(Tab::Store, f.now, true),
         HomeAction::SelectTab(tab) => {
             if bp.steam_home_tab != tab {
                 bp.steam_home_tab = tab;
@@ -2280,6 +2283,11 @@ pub(crate) fn build_library_model(
     ui: &Ui,
     f: &mut Frame,
 ) -> super::steam_ui::library::LibraryModel {
+    build_library_model_impl(bp, ui, f, false)
+}
+
+pub(crate) fn build_library_model_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
+    -> super::steam_ui::library::LibraryModel {
     use super::steam_ui::library::{
         CollectionIndex, CollectionKey, DeckFilter, LibraryCapsuleItem, LibraryModel,
         LibraryShortcutItem, LibraryTab, LibraryTabCounts,
@@ -2420,6 +2428,7 @@ pub(crate) fn build_library_model(
             }
         }
     }
+    let mut languages = BTreeSet::new();
     let mut raw_games = Vec::new();
 
     for e in &entries {
@@ -2453,6 +2462,9 @@ pub(crate) fn build_library_model(
                 counts.remote_play += 1;
             }
             if let Some(o) = e.owned {
+                if collect_languages && active_tab == LibraryTab::Installed {
+                    languages.extend(o.supported_languages.iter().map(String::as_str).filter(|s| !s.trim().is_empty()));
+                }
                 for &gid in &o.genres {
                     if let Some(label) = steam_genre_name(gid) {
                         *genre_counts.entry(label.to_string()).or_insert(0) += 1;
@@ -2515,6 +2527,7 @@ pub(crate) fn build_library_model(
             local_copy.filter(|_| owns_history),
             account.copied(),
         );
+        if !soundtrack && !steam_filter.extra.history_matches(played.minutes, played.last, played.never) { continue; }
         let minutes = played.minutes.unwrap_or(0).min(u64::from(u32::MAX)) as u32;
         let size_bytes = valid.map_or(0, |g| g.size_on_disk);
         let deck = e.owned.map_or(0, |o| o.deck);
@@ -2535,6 +2548,7 @@ pub(crate) fn build_library_model(
                 running: f.app.state.playing == Some(e.app_id),
                 soundtrack,
                 last_played_unix: played.last,
+                never_played: played.never,
                 deck_badge: if soundtrack || !draw_deck_badges {
                     super::steam_ui::library::CapsuleDeckBadge::None
                 } else {
@@ -2584,6 +2598,8 @@ pub(crate) fn build_library_model(
         controller_full_only: steam_filter.controller_full,
         install_scope: steam_filter.install_scope,
         selected_tag: steam_filter.genre_tag,
+        gap16_facets: steam_filter.extra,
+        gap16_languages: languages.into_iter().map(str::to_owned).collect(),
         available_tags,
         drilled_collection: drilled,
         games,
@@ -2717,6 +2733,15 @@ pub(crate) fn apply_library_action(
                 }
             }
             dirty_view = true;
+        }
+        LibraryAction::ToggleCategory(id) => {
+            view.steam_filter.extra.toggle_category(id); dirty_view = true;
+        }
+        LibraryAction::SetFacetLanguage(value) => {
+            view.steam_filter.extra.language = value; dirty_view = true;
+        }
+        LibraryAction::SetPlayed(value) => {
+            view.steam_filter.extra.played = value; dirty_view = true;
         }
         LibraryAction::ToggleControllerFull => {
             view.steam_filter.controller_full = !view.steam_filter.controller_full;
@@ -10763,6 +10788,7 @@ mod steam_skin_screens_tests {
                 running: false,
                 soundtrack: false,
                 last_played_unix: None,
+                never_played: false,
                 deck_badge: steam_capsule_deck_badge(deck),
             },
             playtime_mins: 0,
@@ -11002,6 +11028,7 @@ mod steam_skin_screens_tests {
         assert!(!matches_steam_library_filter(&default_filter, true, Some(&unsupported), true, false));
 
         let multi = LibraryFilterState {
+            extra: Default::default(),
             deck_verified_only: false,
             deck_playable_or_verified: true,
             controller_full: true,

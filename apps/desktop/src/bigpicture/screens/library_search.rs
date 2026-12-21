@@ -2,6 +2,10 @@
 //! Only the bundled dictionary is indexed. User queries and titles stay with
 //! the caller and are never added to the dictionary.
 
+#[path = "gap16_facets.rs"]
+mod gap16_facets;
+pub(crate) use gap16_facets::Extra as Gap16Facets;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::OnceLock;
@@ -153,6 +157,7 @@ pub(crate) struct LibrarySortKey<'a> {
 /// Multi-facet filter and sort state for the Steam Library Filter & Sort drawer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LibraryFilterState {
+    pub extra: Gap16Facets,
     pub deck_verified_only: bool,
     pub deck_playable_or_verified: bool,
     pub controller_full: bool,
@@ -164,7 +169,7 @@ pub(crate) struct LibraryFilterState {
 impl LibraryFilterState {
     /// Number of active filter facets (excluding `sort_mode`).
     pub(crate) fn active_filter_count(&self) -> usize {
-        usize::from(self.deck_verified_only)
+        self.extra.count() + usize::from(self.deck_verified_only)
             + usize::from(self.deck_playable_or_verified)
             + usize::from(self.controller_full)
             + usize::from(self.install_scope != LibraryInstallScope::All)
@@ -173,6 +178,7 @@ impl LibraryFilterState {
 
     /// Clear all active filter facets while preserving the chosen `sort_mode`.
     pub(crate) fn clear_filters(&mut self) {
+        self.extra = Gap16Facets::default();
         self.deck_verified_only = false;
         self.deck_playable_or_verified = false;
         self.controller_full = false;
