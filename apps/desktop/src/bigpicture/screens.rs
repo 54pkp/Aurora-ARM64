@@ -1340,7 +1340,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     if bp.is_steam_skin() {
         // Steam Home uses the Options menu, not the Aurora shelf's Y shortcut.
         bp.home_manage = None;
-        let updates_only = f.app.prefs.bp_home_updates_only && super::settings::gap7_unit(bp, ui.ctx(), f).is_some();
+        let updates_only = f.app.prefs.bp_home_updates_only && !bp.in_game();
         let model = build_home_model(bp, f, updates_only, installed, &recent, &hidden);
         let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, &model);
         if let Some(act) = action {

@@ -17,6 +17,7 @@ use crate::bigpicture::{BigPicture, focus::Place, paint, steam_skin::SpPalette};
 #[path = "gap14_rules.rs"]
 mod rules;
 pub(in crate::bigpicture) use rules::demo_parent;
+pub(super) use rules::collection_body_top;
 
 pub(super) fn reference(screen: Rect, ppp: f32, scale: f32, allowed: bool) -> Option<f32> {
     gap5_geometry::reference_unit(screen.width(), screen.height(), ppp, scale, allowed, false)

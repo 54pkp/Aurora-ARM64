@@ -542,8 +542,7 @@ pub(crate) fn draw(
         lb |= left;
         rb |= right;
     }
-    let show_large_art = f.app.prefs.bp_home_large_art
-        || super::super::settings::gap7_unit(bp, ui.ctx(), f).is_none();
+    let show_large_art = f.app.prefs.bp_home_large_art || bp.in_game();
     draw_inner_with_art(
         bp,
         ui,

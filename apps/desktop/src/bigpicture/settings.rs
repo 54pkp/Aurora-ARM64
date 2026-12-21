@@ -3099,6 +3099,25 @@ fn action_row(key: &str, icon: &'static str, label: &str, action: Act) -> Row {
     Row::Button { key: key.into(), icon, label: label.into(), danger: false, checked: false, act: action }
 }
 
+// Settings controls belong to the launcher model, not to a particular screenshot geometry.
+// W12's fallback painter must expose the same semantic rows and focus order.
+fn w198_home_controls(list_rows: &mut Vec<Row>, large_art: bool, updates_only: bool) {
+    // Preserve the real store/news/manager closures and the account guard on Hidden Games.
+    list_rows.insert(0, toggle("gap7-home-art", bi("Large artwork mode", "大型艺术作品模式"),
+        bi("Show a large game artwork backdrop on Home.", "在主页显示大型游戏背景图。"),
+        large_art, act(|_, f, _| f.app.prefs.bp_home_large_art = !f.app.prefs.bp_home_large_art)));
+    if let Some(Row::Toggle { note, .. }) = list_rows.iter_mut()
+        .find(|r| matches!(r, Row::Toggle { key, .. } if key == "home-store-recs")) { note.clear(); }
+    if let Some(i) = list_rows.iter().position(|r| matches!(r, Row::Toggle { key, .. } if key == "lib-whats-new")) {
+        // Update filtering and visibility are distinct. Keep the existing visibility switch reachable.
+        let visibility = list_rows.remove(i);
+        list_rows.insert(i, toggle("gap7-news-updates", bi("Only show product updates in What's New",
+            "仅在“新情报速递”中显示产品更新"), "", updates_only,
+            act(|_, f, _| f.app.prefs.bp_home_updates_only = !f.app.prefs.bp_home_updates_only)));
+        list_rows.push(visibility);
+    }
+}
+
 fn local_home_news_row(on: bool, action: Act, home_scope: bool) -> Row {
     let note = if home_scope {
         bi("Show recent news from the games you play on Aurora Home.",
@@ -9976,23 +9995,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         // policy, full description and value. Startup/sign-in is not the wake switch.
         list_rows.sort_by_key(gap19_security_order);
     }
-    if gap7_screen {
-        if bp.settings.section == SETTINGS_HOME {
-            // Preserve the real store/news/manager closures and the account guard on Hidden Games.
-            list_rows.insert(0, toggle("gap7-home-art", bi("Large artwork mode", "大型艺术作品模式"),
-                bi("Show a large game artwork backdrop on Home.", "在主页显示大型游戏背景图。"),
-                f.app.prefs.bp_home_large_art, act(|_, f, _| f.app.prefs.bp_home_large_art = !f.app.prefs.bp_home_large_art)));
-            if let Some(Row::Toggle { note, .. }) = list_rows.iter_mut()
-                .find(|r| matches!(r, Row::Toggle { key, .. } if key == "home-store-recs")) { note.clear(); }
-            if let Some(i) = list_rows.iter().position(|r| matches!(r, Row::Toggle { key, .. } if key == "lib-whats-new")) {
-                // Update filtering and visibility are distinct. Keep the existing visibility switch reachable.
-                let visibility = list_rows.remove(i);
-                list_rows.insert(i, toggle("gap7-news-updates", bi("Only show product updates in What's New",
-                    "仅在“新情报速递”中显示产品更新"), "", f.app.prefs.bp_home_updates_only,
-                    act(|_, f, _| f.app.prefs.bp_home_updates_only = !f.app.prefs.bp_home_updates_only)));
-                list_rows.push(visibility);
-            }
-        } else if let Some(i) = list_rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == "library-activate")) {
+    if steam_skin && steam_launcher && bp.settings.section == SETTINGS_HOME {
+        w198_home_controls(&mut list_rows, f.app.prefs.bp_home_large_art, f.app.prefs.bp_home_updates_only);
+    }
+    if gap7_screen && bp.settings.section == LIBRARY {
+        if let Some(i) = list_rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == "library-activate")) {
             let product = list_rows.remove(i);
             let more_id = Id::unique("bp-gap7-library-more");
             let expanded = ui.ctx().data(|d| d.get_temp::<bool>(more_id).unwrap_or(false));
@@ -10044,7 +10051,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
     }
     let mut list_rows = settings_rows_for_skin(bp, list_rows, steam_skin);
-    if gap8_downloads {
+    if bp.settings.section == DOWNLOADS
+        && super::gap8::order_downloads(steam_skin && steam_launcher, client::STANDALONE_ARM, reference.is_some())
+    {
         list_rows.sort_by_key(|r| super::gap8::download_rank(gap8_download_key(r)));
     }
     let list_rows = if let Some(group) = gap_group {
@@ -13295,6 +13304,22 @@ mod tests {
         assert_eq!(step_index(4, 3, 1, false), 3);
         assert_eq!(step_index(4, 3, 2, true), 0);
         assert_eq!(step_index(0, 0, 1, true), 0);
+    }
+
+    #[test]
+    fn w198_gap7_launcher_home_focus_order_and_toggle_values_survive_fallback_geometry() {
+        let mut rows = vec![
+            toggle("home-store-recs", "Store", "Original note", true, act(|_, _, _| {})),
+            local_home_news_row(false, act(|_, _, _| {}), true),
+            Row::Info { label: "Hidden".into(), value: "Unavailable".into() },
+        ];
+        w198_home_controls(&mut rows, false, true);
+        assert_eq!(rows.len(), 5);
+        assert!(matches!(&rows[0], Row::Toggle { key, on:false, .. } if key == "gap7-home-art"));
+        assert!(matches!(&rows[1], Row::Toggle { key, on:true, .. } if key == "home-store-recs"));
+        assert!(matches!(&rows[2], Row::Toggle { key, on:true, .. } if key == "gap7-news-updates"));
+        assert!(matches!(&rows[3], Row::Info { .. }));
+        assert!(matches!(&rows[4], Row::Toggle { key, on:false, .. } if key == "lib-whats-new"));
     }
 
     #[test]

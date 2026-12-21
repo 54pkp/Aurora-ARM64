@@ -586,6 +586,11 @@ fn options_card(model: &LibraryModel, focused: Option<Id>) -> Option<AppId> {
     model.games.iter().find(|item| item.focus_id == focused).map(|item| item.app_id)
 }
 
+fn painted_options_card(model: &LibraryModel, focus: &Focus, clip: Rect) -> Option<AppId> {
+    let (rect, _) = focus.focused()?;
+    rect.intersect(clip).is_positive().then(|| options_card(model, focus.current)).flatten()
+}
+
 // Per-paint handoff: the footer must not invent an app from an old grid, toolbar,
 // collection or offscreen card. An empty focus is a valid grid with no F9 slot.
 pub(super) fn gap6_footer_card(ui: &Ui, focus: Option<Id>) -> Option<Option<AppId>> {
@@ -647,15 +652,11 @@ pub(crate) fn draw(
             .and_then(|u| gap15::Gallery::fit(f.view.width(), u, model.active_tab == LibraryTab::Soundtracks))
             .map(|grid| gap15::Reference { grid, steam_root: &f.app.local.steam_root, runtime: f.app._rt.handle() })
     } else { None };
-    let options = if !covered && !model.search_open && super::super::handoff::focused(ui.ctx())
-        && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9)
-    {
+    let options_requested = !covered && !model.search_open && super::super::handoff::focused(ui.ctx())
+        && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9);
+    if options_requested {
         bp.gap6_keyboard_edge();
-        bp.focus.focused().filter(|(r, _)| r.intersect(ui.clip_rect()).is_positive())
-            .and_then(|_| options_card(model, bp.focus.current))
-    } else {
-        None
-    };
+    }
     let (height, action) = draw_inner(
         bp,
         ui,
@@ -716,7 +717,12 @@ pub(crate) fn draw(
         p.rect_filled(badge, primitives::corner_radius(3.0*u), Color32::from_black_alpha(205));
         paint::line(&p, badge.center(), Align2::CENTER_CENTER, &label, font, Color32::WHITE, w);
     }
-    (height, action.or_else(|| options.map(LibraryAction::GameOptions)))
+    // Focus::begin clears the current registrations; only this paint's visible
+    // cards (now registered by draw_inner) are valid targets for this F9 edge.
+    (height, action.or_else(|| {
+        options_requested.then(|| painted_options_card(model, &bp.focus, ui.clip_rect()))
+            .flatten().map(LibraryAction::GameOptions)
+    }))
 }
 
 fn draw_inner(
@@ -924,7 +930,7 @@ fn draw_inner(
                 );
                 (bottom, crumb_action.or(grid_action))
             } else if let Some(u) = collection_reference {
-                super::gap14::collections(bp, ui, view, tab_bar_full.bottom() + 31.0*u, clip, model, u, s)
+                super::gap14::collections(bp, ui, view, super::gap14::collection_body_top(top, tab_bar_h, u), clip, model, u, s)
             } else if let Some(g) = input.gap8_grid {
                 // Chrome is stationary; only the real card rows scroll. Use the same clip
                 // for focus registration and paint so covered cards cannot intercept the tabs.
@@ -4743,6 +4749,28 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w198_library_f9_requires_current_visible_focus_after_grid_paint() {
+        let model = sample_model(LibraryTab::AllGames);
+        let card = &model.games[1];
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(80.0, 80.0));
+            let clip = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0));
+            focus.begin(ui, None, false);
+            focus.current = Some(card.focus_id);
+            assert_eq!(painted_options_card(&model, &focus, clip), None);
+            focus.item(ui, card.focus_id, rect, clip, Place::Page);
+            focus.current = Some(card.focus_id);
+            assert_eq!(painted_options_card(&model, &focus, clip), Some(card.app_id));
+            assert_eq!(painted_options_card(&model, &focus, clip.translate(vec2(300.0, 0.0))), None);
+            focus.current = Some(LibraryTab::AllGames.id());
+            assert_eq!(painted_options_card(&model, &focus, clip), None);
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

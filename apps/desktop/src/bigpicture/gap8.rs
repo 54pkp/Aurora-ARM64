@@ -44,6 +44,12 @@ impl CollectionGrid {
     }
 }
 
+/// Row order is semantic: a scaled launcher still needs the same controller path.
+/// Only geometry and painting depend on the measured reference layout.
+pub(crate) fn order_downloads(steam_launcher: bool, standalone_arm: bool, reference: bool) -> bool {
+    steam_launcher && (standalone_arm || reference)
+}
+
 /// Sort only the controls the host actually supplied. Unknown/extension rows have
 /// equal rank and retain their relative order via the caller's stable sort.
 pub(crate) fn download_rank(key: &str) -> usize {
@@ -114,6 +120,30 @@ mod tests {
         assert!(CollectionGrid::fit(1.0, 1280.0).is_none());
         assert!(CollectionGrid::fit(f32::NAN, 1920.0).is_none());
     }
+    #[test]
+    fn w198_download_order_survives_layout_fallback_only_in_steam_launcher() {
+        assert!(order_downloads(true, true, false));
+        assert!(order_downloads(true, false, true));
+        assert!(!order_downloads(true, false, false));
+        for arm in [true, false] {
+            for measured in [true, false] {
+                assert!(!order_downloads(false, arm, measured));
+            }
+        }
+    }
+
+    #[test]
+    fn w198_downloads_w12_host_focus_sequence_and_unknown_rows() {
+        // Seven rows from W12, plus two extension rows with independent payloads.
+        let mut live = [
+            ("dl-auto-updates", 0), ("dl-while-playing", 1), ("dl-region", 2),
+            ("dl-limit-bw", 3), ("dl-schedule", 4), ("dl-connections", 5),
+            ("dl-bits", 6), ("other-a", 7), ("other-b", 8),
+        ];
+        live.sort_by_key(|row| download_rank(row.0));
+        assert_eq!(live.map(|(_, original)| original), [2, 3, 6, 0, 4, 1, 5, 7, 8]);
+    }
+
     #[test]
     fn w195_gap8_download_rank_keeps_host_values_and_conditional_rows() {
         let mut live = [

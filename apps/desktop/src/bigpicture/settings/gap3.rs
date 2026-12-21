@@ -227,6 +227,31 @@ fn overview(
     } else {
         None
     };
+    // F6/F7 are the two keyboard tab selectors on the verified controller
+    // overview. Consume them only here, never on the inventory rail or a modal.
+    let keyboard = if ui.is_enabled() && super::super::handoff::focused(ui.ctx()) {
+        let left = super::super::input::take_footer_key(ui.ctx(), egui::Key::F6);
+        let right = super::super::input::take_footer_key(ui.ctx(), egui::Key::F7);
+        if left || right {
+            bp.gap6_keyboard_edge();
+        }
+        family_shortcut(left, right)
+    } else {
+        None
+    };
+    if bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints) {
+        for (x, label) in [(420.0, "F6"), (1510.0, "F7")] {
+            paint::line(
+                &p,
+                s.region(x, 22.0, 65.0, 64.0).center(),
+                Align2::CENTER_CENTER,
+                label,
+                w::font_semibold(24.0 * u),
+                INK,
+                65.0 * u,
+            );
+        }
+    }
     let head = s.column(128.0, 57.0);
     paint::line(
         &p,
@@ -365,7 +390,15 @@ fn overview(
         }
     }
     bp.preferred = Some(controller_calibration_row_id(HUB_BACK));
-    if back {
+    if let Some((family, tab)) = keyboard {
+        if let Some(hub) = &mut bp.settings.controller_hub {
+            hub.profile = family;
+        }
+        let id = controller_calibration_row_id(tab);
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        bp.settings.rows_paused = Some(id);
+    } else if back {
         back_hub(bp);
     } else if help {
         open_hub_guide(bp);
@@ -387,6 +420,14 @@ fn overview(
         }
     } else if let Some(effect) = picked {
         effect(bp, f, ui.ctx());
+    }
+}
+
+fn family_shortcut(left: bool, right: bool) -> Option<(HubProfile, &'static str)> {
+    match (left, right) {
+        (true, false) => Some((HubProfile::Xbox, XBOX)),
+        (false, true) => Some((HubProfile::SteamOs, STEAMOS)),
+        _ => None,
     }
 }
 
@@ -583,6 +624,26 @@ mod tests {
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.sync_skin_with_ctx(&ctx);
         bp
+    }
+
+    #[test]
+    fn w198_controller_hub_function_keys_match_explicit_tab_owners() {
+        assert_eq!(family_shortcut(true, false), Some((HubProfile::Xbox, XBOX)));
+        assert_eq!(family_shortcut(false, true), Some((HubProfile::SteamOs, STEAMOS)));
+        assert_eq!(family_shortcut(false, false), None);
+        assert_eq!(family_shortcut(true, true), None);
+    }
+
+    #[test]
+    fn w198_controller_rail_requires_explicit_hub_activation_before_scoring() {
+        let mut bp = fixture();
+        assert!(bp.settings.controller_hub.is_none());
+        open_hub(&mut bp);
+        let hub = bp.settings.controller_hub.as_ref().unwrap();
+        assert_eq!((hub.pane, hub.profile), (HubPane::Overview, HubProfile::SteamOs));
+        assert!(back_hub(&mut bp));
+        apply_controller_calibration_transition(&mut bp);
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id(HUB_ENTRY)));
     }
 
     #[test]

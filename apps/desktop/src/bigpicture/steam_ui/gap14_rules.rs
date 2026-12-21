@@ -4,6 +4,11 @@ pub(super) fn pinned_top(flow: f32, viewport: f32) -> f32 {
     flow.max(viewport)
 }
 
+/// Card coordinates belong to page flow, not to the sticky viewport header.
+pub(in crate::bigpicture::steam_ui) fn collection_body_top(flow_top: f32, bar_height: f32, unit: f32) -> f32 {
+    flow_top + bar_height + 31.0 * unit
+}
+
 pub(super) fn collection_cell(index: usize, unit: f32) -> (f32, f32, f32) {
     let pitch = 393.0 * unit;
     // Rounded x offsets in the source plane are 0, 393, 786, 1180.
@@ -27,6 +32,23 @@ pub(in crate::bigpicture) fn demo_parent(kind: &str, app: u32, parent: Option<u3
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w198_collections_scroll_rows_while_strip_and_extent_stay_fixed() {
+        for u in [0.5, 1.0, 1.25] {
+            let view = 76.0 * u;
+            let bar = 110.0 * u;
+            let baseline = collection_body_top(view, bar, u);
+            for step in [0.0, 1.0, 2.0, 10.0] {
+                let delta = step * 393.0 * u;
+                let top = view - delta;
+                let body = collection_body_top(top, bar, u);
+                assert_eq!(body, baseline - delta);
+                assert_eq!(pinned_top(top, view), view);
+                assert_eq!(body + collection_cell(80, u).1 - top,
+                           baseline + collection_cell(80, u).1 - view);
+            }
+        }
+    }
     #[test]
     fn w195_scroll_ten_steps_pins_only_after_reaching_chrome() {
         assert_eq!(pinned_top(96.0, 76.0), 96.0);
