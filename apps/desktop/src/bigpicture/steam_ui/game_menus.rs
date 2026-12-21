@@ -4379,8 +4379,8 @@ mod tests {
             let (other_x, base_size, other_ink) = typography(General.label());
             assert!(x < other_x && selected_size > base_size);
             assert_eq!((ink, other_ink), (SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_12));
-            // Content, not the rail, owns the blue focus affordance.
-            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+            // The active rail row keeps its BLUE_8 accent bar (w200-gap13 did not remove it).
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
                 if r.fill == SpPalette::BLUE_8 && (r.rect.top() - selected_bounds.top()).abs() < 0.1)));
         }
     }
