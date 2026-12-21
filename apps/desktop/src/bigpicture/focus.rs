@@ -42,6 +42,10 @@ pub struct Focus {
     /// The focus moved by D-pad/keys this frame (scroll it into view).
     pub moved: bool,
     pub last_dir: Option<Dir>,
+    // The registered source before geometric navigation (which can select chrome).
+    direction_source: Option<(Id, Place)>,
+    // Scoped to rendering the body of a two-column page, never to overlays/chrome.
+    enter_first_page_row: bool,
     ring_target: Option<(Id, Rect, f32, Option<Rect>)>,
     /// No ring this frame (a full-page viewer: a box around the whole page
     /// only gets in the way).
@@ -80,6 +84,8 @@ impl Default for Focus {
             pointer_moved: false,
             moved: false,
             last_dir: None,
+            direction_source: None,
+            enter_first_page_row: false,
             ring_target: None,
             no_ring: false,
             bump: None,
@@ -161,6 +167,10 @@ impl Focus {
         self.press = press;
         self.moved = false;
         self.last_dir = dir;
+        self.enter_first_page_row = false;
+        self.direction_source = dir.and_then(|_| self.current)
+            .and_then(|id| self.last.iter().find(|item| item.id == id))
+            .map(|item| (item.id, item.place));
         self.ring_target = None;
         self.no_ring = false;
         let now = ui.input(|i| i.time);
@@ -206,6 +216,8 @@ impl Focus {
         self.press = false;
         self.moved = false;
         self.last_dir = None;
+        self.direction_source = None;
+        self.enter_first_page_row = false;
         self.pointer_moved = false;
         self.ring_target = None;
         self.no_ring = false;
@@ -265,6 +277,10 @@ impl Focus {
     /// Register a focusable item. `clip` is the visible area (mouse only
     /// reaches what's visible; the D-pad reaches everything).
     pub fn item(&mut self, ui: &Ui, id: Id, rect: Rect, clip: Rect, place: Place) -> Hit {
+        if place == Place::Page && self.enter_first_page_row && rect.is_positive() && rect_is_finite(rect) {
+            self.enter_first_page_row = false;
+            self.redirect_direction(id);
+        }
         self.items.push(Item { id, rect, place });
         let mut activated = false;
         let visible = rect.intersect(clip);
@@ -346,6 +362,31 @@ impl Focus {
     pub(super) fn first_drawer_page_item(&self) -> Option<Id> {
         let previous = if self.paused { &self.last } else { &self.items };
         previous.iter().find(|item| item.place == Place::Page).map(|item| item.id)
+    }
+
+    pub(super) fn direction_source(&self) -> Option<(Id, Place)> {
+        self.direction_source
+    }
+
+    /// Choose a semantic destination rather than the tentative geometry hit.
+    /// Mark the move even if the geometric step could not find a neighbour:
+    /// the host follows moved Page items into the viewport.
+    pub(super) fn redirect_direction(&mut self, id: Id) {
+        self.current = Some(id);
+        self.by_pointer = false;
+        self.moved = true;
+        self.bump = None;
+        self.no_ring = false;
+    }
+
+    /// Only the properties body's registration pass is armed; an empty body
+    /// leaves focus on its real rail tab rather than inventing a control.
+    pub(super) fn set_first_page_entry(&mut self, enter: bool) {
+        self.enter_first_page_row = enter;
+    }
+
+    pub(super) fn direction_source_steppable(&self, id: Id) -> bool {
+        self.last_steppable.contains(&id)
     }
 
     pub fn exists(&self, id: Id) -> bool {

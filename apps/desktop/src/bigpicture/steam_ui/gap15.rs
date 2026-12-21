@@ -70,6 +70,7 @@ pub(super) fn shelf_grid(metrics: &super::LibraryGridMetrics, unit: f32, album: 
 pub(super) struct Reference<'a> {
     pub grid: Gallery,
     pub steam_root: &'a Path,
+    pub installed: &'a [model::InstalledGame],
     pub runtime: &'a Handle,
 }
 
@@ -132,104 +133,111 @@ pub(super) fn heading(key: Section) -> Option<std::borrow::Cow<'static, str>> {
     })
 }
 
-/// Only a local Steam soundtrack's own app directory, never an account-wide search,
-/// remote URL, first arbitrary JPEG, parent-game cover or file from another AppId.
-fn album_file(root: &Path, app_id: model::AppId) -> Option<String> {
-    if !root.is_absolute() || app_id == 0 {
-        return None;
+// The cache root may itself be a legitimate library mount. Nothing below
+// that root may redirect a lookup to a sibling app or another filesystem.
+fn plain_dir(dir: &Path) -> bool {
+    dir.symlink_metadata().is_ok_and(|m| m.is_dir() && !local::is_symlink_or_reparse(&m))
+}
+
+fn library_cache(root: &Path) -> Option<std::path::PathBuf> {
+    if !root.is_absolute() { return None; }
+    let parent = root.join("appcache");
+    let cache = parent.join("librarycache");
+    (plain_dir(&parent) && plain_dir(&cache)).then_some(cache)
+}
+
+fn dimensions(path: &Path) -> Option<(u32, u32)> {
+    let m = path.symlink_metadata().ok()?;
+    if !m.is_file() || local::is_symlink_or_reparse(&m) || m.len() > 8 * 1024 * 1024 { return None; }
+    image::image_dimensions(path).ok()
+}
+
+const ART_EXTS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
+const ALBUM_NAMES: [&str; 9] = [
+    "album_cover", "albumcover", "cover_art", "album", "cover", "front", "folder", "albumart", "jacket",
+];
+
+/// Select by intent, resolution, then lexical path, not OS enumeration order.
+/// Metadata-only probing is bounded; for huge directories still try common exact names.
+fn ranked_album(dir: &Path, hashed: bool) -> Option<std::path::PathBuf> {
+    if !plain_dir(dir) { return None; }
+    let mut entries = dir.read_dir().ok()?.take(257).flatten().map(|e| e.path()).collect::<Vec<_>>();
+    if entries.len() == 257 {
+        if hashed { return None; }
+        entries = ALBUM_NAMES.iter().flat_map(|name| ART_EXTS.iter().map(move |ext| dir.join(format!("{name}.{ext}")))).collect();
     }
-    let base = root
-        .join("appcache")
-        .join("librarycache")
-        .canonicalize()
-        .ok()?;
-    let dir = base.join(app_id.to_string());
-    if !dir.symlink_metadata().ok()?.file_type().is_dir() {
-        return None;
-    }
-    let mut named = Vec::new();
-    let mut hashed = Vec::new();
-    for (i, entry) in dir.read_dir().ok()?.enumerate() {
-        if i >= 128 {
-            return None;
-        }
-        let entry = entry.ok()?;
-        if !entry.file_type().ok()?.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let ext = path
-            .extension()
-            .and_then(|v| v.to_str())
-            .unwrap_or_default();
-        if !["jpg", "jpeg", "png", "webp"]
-            .iter()
-            .any(|e| ext.eq_ignore_ascii_case(e))
-        {
-            continue;
-        }
-        let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
-        let labelled = matches!(
-            stem.as_str(),
-            "album_cover" | "albumcover" | "cover_art" | "album"
-        );
-        if !labelled && !(stem.len() == 40 && stem.bytes().all(|c| c.is_ascii_hexdigit())) {
-            continue;
-        }
-        if entry.metadata().ok()?.len() > 8 * 1024 * 1024 {
-            continue;
-        }
-        let Ok((w, h)) = image::image_dimensions(&path) else {
-            continue;
-        };
-        // Reject small icons/avatars and portrait/header art. Ambiguous square candidates fall back.
-        if w != h || !(256..=2048).contains(&w) {
-            continue;
-        }
-        if labelled {
-            named.push(path);
+    entries.into_iter().filter_map(|path| {
+        let ext = path.extension()?.to_str()?;
+        if !ART_EXTS.iter().any(|e| e.eq_ignore_ascii_case(ext)) { return None; }
+        let name = path.file_stem()?.to_str()?.to_ascii_lowercase();
+        let priority = if hashed {
+            if name.len() != 40 || !name.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+            0
         } else {
-            hashed.push(path);
-        }
-    }
-    let choices = if named.is_empty() { &hashed } else { &named };
-    let [only] = choices.as_slice() else {
-        return None;
-    };
-    reqwest::Url::from_file_path(only)
-        .ok()
-        .map(|url| url.to_string())
+            ALBUM_NAMES.iter().position(|&known| known == name)?
+        };
+        let (w,h) = dimensions(&path)?;
+        let side = w.min(h);
+        if !(128..=4096).contains(&side) || w.max(h) > 4096
+            || (hashed && (w != h || side < 256))
+            || w.abs_diff(h) > side / 8
+        { return None; }
+        Some((priority, std::cmp::Reverse(side), path))
+    }).min().map(|(_,_,p)| p)
+}
+
+fn file_url(path: std::path::PathBuf) -> Option<String> {
+    reqwest::Url::from_file_path(path).ok().map(|u| u.to_string())
+}
+
+/// Resolve only this soundtrack's album: explicit app-cache art, installed
+/// album art for a matching manifest, or the app's best hashed square.
+fn album_file(root: &Path, app_id: model::AppId, installs: &[model::InstalledGame]) -> Option<String> {
+    if app_id == 0 || !root.is_absolute() { return None; }
+    let cached = library_cache(root).map(|p| p.join(app_id.to_string()));
+    cached.as_deref().and_then(|dir| ranked_album(dir, false))
+        .or_else(|| {
+            let mut dirs: Vec<_> = installs.iter()
+                .filter_map(|g| local::soundtrack::cover_directory(app_id, g)).collect();
+            dirs.sort();
+            dirs.dedup();
+            dirs.iter().find_map(|dir| ranked_album(dir, false))
+        })
+        .or_else(|| cached.as_deref().and_then(|dir| ranked_album(dir, true)))
+        .and_then(file_url)
 }
 
 pub(super) type ArtRoot<'a> = (&'a Path, &'a Handle);
 
-/// Only explicitly named header art for this AppId. Never use another game's
-/// cover, a logo/icon or a directory/symlink masquerading as an image.
-fn game_header_file(root: &Path, app: model::AppId) -> Option<String> {
-    if app == 0 || !root.is_absolute() { return None; }
-    let root = root.canonicalize().ok()?;
-    let cache = root.join("appcache").join("librarycache").canonicalize().ok()?;
-    if !cache.starts_with(&root) { return None; }
+/// Resolve both the modern per-app layout and the older app-prefixed files.
+fn game_cache_file(root: &Path, app: model::AppId, capsule: bool) -> Option<String> {
+    if app == 0 { return None; }
+    let cache = library_cache(root)?;
     let dir = cache.join(app.to_string());
-    let safe_dir = dir.symlink_metadata().is_ok_and(|m| m.file_type().is_dir())
-        && dir.canonicalize().is_ok_and(|path| path.starts_with(&cache));
-    for ext in ["jpg", "jpeg", "png", "webp"] {
-        let flat = cache.join(format!("{app}_header.{ext}"));
-        let nested = safe_dir.then(|| dir.join(format!("header.{ext}")));
-        for path in nested.into_iter().chain(std::iter::once(flat)) {
-            if !path.symlink_metadata().is_ok_and(|m| m.file_type().is_file() && m.len() <= 8*1024*1024) { continue; }
-            let Ok((w,h)) = image::image_dimensions(&path) else { continue };
-            if h > 0 && w >= h && w <= 8192 && h <= 4096 {
-                if let Ok(url) = reqwest::Url::from_file_path(&path) { return Some(url.to_string()); }
+    let safe_dir = plain_dir(&dir);
+    let names: &[&str] = if capsule { &["library_600x900", "library_capsule"] } else { &["header"] };
+    for name in names {
+        for ext in ART_EXTS {
+            let flat = cache.join(format!("{app}_{name}.{ext}"));
+            let nested = safe_dir.then(|| dir.join(format!("{name}.{ext}")));
+            for path in nested.into_iter().chain(std::iter::once(flat)) {
+                let Some((w,h)) = dimensions(&path) else { continue; };
+                if w > 0 && h > 0 && w <= 8192 && h <= 8192 && (if capsule { w < h } else { w >= h && h <= 4096 }) {
+                    if let Some(url) = file_url(path) { return Some(url); }
+                }
             }
         }
     }
     None
 }
 
+fn game_header_file(root: &Path, app: model::AppId) -> Option<String> {
+    game_cache_file(root, app, false)
+}
+
 pub(super) fn game_header(ui: &Ui, art: ArtRoot<'_>, id: model::AppId, rect: Rect) -> Option<String> {
     if !rect.intersect(ui.clip_rect()).is_positive() { return None; }
-    resolve_local_art(ui, art, id, false)
+    resolve_local_art(ui, art, id, false, &[])
 }
 
 pub(super) fn album_cover(
@@ -244,10 +252,10 @@ pub(super) fn album_cover(
     {
         return None;
     }
-    resolve_local_art(ui, (scene.steam_root, scene.runtime), id, true)
+    resolve_local_art(ui, (scene.steam_root, scene.runtime), id, true, scene.installed)
 }
 
-fn resolve_local_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, album: bool) -> Option<String> {
+fn resolve_local_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, album: bool, installs: &[model::InstalledGame]) -> Option<String> {
     if !root.is_absolute() || id == 0 { return None; }
     type Entry = (Instant, Option<String>);
     let key = Id::new(("aurora-library-local-art", root, id, album));
@@ -266,9 +274,14 @@ fn resolve_local_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, al
     let permit = throttle.try_acquire_owned().ok()?;
     ui.data_mut(|d| d.insert_temp(key, (Instant::now(), None::<String>)));
     let root = root.to_owned();
+    let installs: Vec<_> = installs.iter().filter(|g| g.app_id == id).cloned().collect();
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
-        let url = if album { album_file(&root, id) } else { game_header_file(&root, id) };
+        let url = if album {
+            album_file(&root, id, &installs)
+                .or_else(|| game_cache_file(&root, id, true))
+                .or_else(|| game_header_file(&root, id))
+        } else { game_header_file(&root, id) };
         ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), url)));
         drop(permit);
         ctx.request_repaint();
@@ -310,7 +323,26 @@ mod tests {
         assert!(game_header_file(temp.path(),0).is_none());
     }
     #[test]
-    fn w196_gap15_album_lookup_is_app_scoped_square_and_unambiguous() {
+    fn installed_cover_is_resolved_without_a_cache_and_without_crossing_apps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("steamapps/music/Synthetic Album");
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::new(350,340).save(dir.join("Cover.png")).unwrap();
+        let row = model::InstalledGame { app_id: 44, name: "Synthetic".into(), install_dir: dir,
+            library: tmp.path().to_owned(), size_on_disk: 0, last_updated: None, last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: model::InstallState::Installed };
+        let rows = [row];
+        assert!(album_file(tmp.path(), 44, &rows).unwrap().ends_with("/Cover.png"));
+        assert!(album_file(tmp.path(), 45, &rows).is_none());
+        let dir = tmp.path().join("appcache/librarycache/44");
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::new(300,450).save(dir.join("library_600x900.png")).unwrap();
+        assert!(game_cache_file(tmp.path(), 44, true).unwrap().ends_with("/44/library_600x900.png"));
+        assert!(game_cache_file(tmp.path(), 45, true).is_none());
+    }
+
+    #[test]
+    fn albums_rank_named_then_large_hash_then_lexical_and_stay_app_scoped() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("appcache/librarycache/44");
         std::fs::create_dir_all(&dir).unwrap();
@@ -319,15 +351,17 @@ mod tests {
         let save = |p: &Path, w, h| image::RgbImage::new(w, h).save(p).unwrap();
         save(&dir.join(&hash_a), 32, 32);
         save(&dir.join("header.png"), 256, 256);
-        assert!(album_file(tmp.path(), 44).is_none());
+        assert!(album_file(tmp.path(), 44, &[]).is_none());
         save(&dir.join(&hash_a), 256, 256);
-        assert!(album_file(tmp.path(), 44).unwrap().ends_with(&hash_a));
-        assert!(album_file(tmp.path(), 45).is_none());
+        assert!(album_file(tmp.path(), 44, &[]).unwrap().ends_with(&hash_a));
+        assert!(album_file(tmp.path(), 45, &[]).is_none());
         save(&dir.join(&hash_b), 256, 256);
-        assert!(album_file(tmp.path(), 44).is_none());
+        assert!(album_file(tmp.path(), 44, &[]).unwrap().ends_with(&hash_a));
+        save(&dir.join(&hash_b), 512, 512);
+        assert!(album_file(tmp.path(), 44, &[]).unwrap().ends_with(&hash_b));
         save(&dir.join("album_cover.png"), 256, 256);
         assert!(
-            album_file(tmp.path(), 44)
+            album_file(tmp.path(), 44, &[])
                 .unwrap()
                 .ends_with("/album_cover.png")
         );

@@ -189,8 +189,8 @@ pub(crate) struct PowerStatus {
     pub capabilities: Option<Capabilities>,
     pub in_flight: Option<PowerAction>,
     /// A write was sent and its outcome is unknown. All system power actions
-    /// remain blocked until Aurora restarts, because retrying could duplicate
-    /// a reboot/shutdown/suspend that is still waiting for authorization.
+    /// remain blocked to avoid duplicating a pending request. A confirmed
+    /// wake reconciles Sleep only; restart/shutdown stay blocked until Aurora restarts.
     pub indeterminate: Option<PowerAction>,
     pub outcome: Option<Outcome>,
 }
@@ -688,6 +688,9 @@ struct State {
     /// Incremented per probe request. Only the newest generation may publish.
     probe_seq: u64,
     probe_done: u64,
+    // A confirmed wake may arrive before the worker publishes its Suspend
+    // reply. Remember that edge so a late timeout cannot recreate a sleep lock.
+    confirmed_wakes: u64,
     gate: Gate,
     pre_sleep_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -701,6 +704,7 @@ impl Default for State {
             published: PowerStatus::default(),
             probe_seq: 0,
             probe_done: 0,
+            confirmed_wakes: 0,
             gate: Gate::default(),
             pre_sleep_hook: None,
         }
@@ -922,6 +926,20 @@ impl PowerMonitor {
         lock(&self.shared).published.outcome = None;
     }
 
+    /// Called only for a confirmed resume, never just a monitor reconnect or
+    /// a fresh menu probe. No power action (or retry) is issued here.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn on_wake_confirmed(&self) {
+        let mut state = lock(&self.shared);
+        state.confirmed_wakes = state.confirmed_wakes.wrapping_add(1);
+        if state.published.indeterminate == Some(PowerAction::Sleep) {
+            state.published.indeterminate = None;
+            state.published.outcome = None;
+            state.published.capabilities = None;
+            state.published.in_flight = None;
+        }
+    }
+
     /// Bind the existing Odin sleep monitor. A prepare/lost notification
     /// invalidates queued and in-flight results; the next user probe refreshes
     /// the generation after wake.
@@ -1020,7 +1038,7 @@ fn clear_stale_job(state: &mut State, job: Job) {
 
 fn run(shared: Shared, mut bus: impl Bus) {
     loop {
-        let job = {
+        let (job, wakes_at_dispatch) = {
             let mut state = lock(&shared);
             loop {
                 if state.shutdown {
@@ -1042,10 +1060,11 @@ fn run(shared: Shared, mut bus: impl Bus) {
                     clear_stale_job(&mut state, job);
                     continue;
                 }
-                break job;
+                break (job, state.confirmed_wakes);
             }
         };
-        let pre_sleep_hook = if matches!(job, Job::Perform { action: PowerAction::Sleep, .. }) {
+        let is_sleep = matches!(job, Job::Perform { action: PowerAction::Sleep, .. });
+        let pre_sleep_hook = if is_sleep {
             lock(&shared).pre_sleep_hook.clone()
         } else {
             None
@@ -1056,7 +1075,9 @@ fn run(shared: Shared, mut bus: impl Bus) {
         let gate = Arc::clone(&shared);
         let allowed = move |generation: u64| {
             let state = gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.gate.generation == generation && state.gate.allowed()
+            state.gate.generation == generation
+                && state.gate.allowed()
+                && (!is_sleep || state.confirmed_wakes == wakes_at_dispatch)
         };
         let result = execute(&mut bus, job, &allowed);
         let mut state = lock(&shared);
@@ -1064,11 +1085,18 @@ fn run(shared: Shared, mut bus: impl Bus) {
             return;
         }
         let stale = job.gate() != state.gate.generation || !state.gate.allowed();
-        if stale {
-            if let JobResult::Perform { action, attempted: true, .. } = result {
-                // The write was already handed to the bus. A sleep/input change
-                // means its result can no longer be reported as success/failure:
-                // it may have been authorized and may still complete.
+        let woke_during_sleep = is_sleep && state.confirmed_wakes != wakes_at_dispatch;
+        if stale || woke_during_sleep {
+            if let JobResult::Perform { action, result, attempted: true, .. } = result {
+                // PrepareForSleep(true) normally invalidates the stamp before
+                // Suspend returns. An accepted Sleep is not indeterminate. A
+                // confirmed wake also settles a late, possibly timed-out Sleep.
+                if is_sleep && (result.is_ok() || woke_during_sleep) {
+                    clear_stale_job(&mut state, job);
+                    continue;
+                }
+                // A different attempted write may still complete. Preserve the
+                // existing permanent safety block for restart and shutdown.
                 state.published.in_flight = None;
                 if state.published.indeterminate.is_none() {
                     state.published.indeterminate = Some(action);
@@ -2038,6 +2066,72 @@ mod tests {
         assert!(!monitor.perform(PowerAction::Sleep));
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(fake.inside(|inner| inner.perform_calls), 1, "no automatic retry after wake");
+    }
+
+    #[test]
+    fn three_sleep_wake_cycles_reprobe_without_replaying_or_stranding_an_action() {
+        let fake = Fake::ready();
+        let monitor = PowerMonitor::with_bus(fake.clone());
+        monitor.probe();
+        for cycle in 0..3 {
+            let status = loaded(&monitor);
+            assert_eq!(status.confirm_availability(PowerAction::Sleep), Some(Availability::Ready));
+            let timeout = cycle != 0;
+            let late = cycle == 2;
+            fake.inside(|inner| inner.result = if timeout { Err(Failure::OutcomeUnknown) } else { Ok(()) });
+            let (started, release) = fake.block_perform();
+            assert!(monitor.perform(PowerAction::Sleep));
+            started.recv_timeout(Duration::from_secs(2)).expect("Suspend dispatched");
+            monitor.set_paused(true); // PrepareForSleep(true) precedes the method reply.
+            assert!(!monitor.perform(PowerAction::Sleep));
+            if late {
+                monitor.set_paused(false);
+                monitor.on_wake_confirmed(); // Resume overtakes the bus timeout.
+                monitor.probe(); // Leave this new-generation menu probe queued.
+            }
+            release.send(()).unwrap();
+            if !late {
+                let status = wait_for(&monitor, "Suspend completed", |s| s.in_flight.is_none());
+                assert_eq!(status.indeterminate, timeout.then_some(PowerAction::Sleep));
+                if timeout {
+                    assert_eq!(status.outcome, Some(Outcome::Unknown(PowerAction::Sleep)));
+                    assert!(!monitor.perform(PowerAction::Sleep));
+                }
+                monitor.set_paused(false);
+                monitor.on_wake_confirmed();
+                let status = monitor.snapshot();
+                assert!(status.indeterminate.is_none() && status.outcome.is_none());
+                assert!(status.capabilities.is_none());
+                assert!(!monitor.perform(PowerAction::Sleep), "a fresh probe is required");
+                monitor.probe();
+            }
+            let status = loaded(&monitor);
+            assert!(status.indeterminate.is_none() && status.outcome.is_none());
+            assert_eq!(status.confirm_availability(PowerAction::Sleep), Some(Availability::Ready));
+            assert_eq!(fake.inside(|inner| inner.perform_calls), cycle + 1);
+        }
+    }
+
+    #[test]
+    fn confirmed_wake_never_clears_indeterminate_restart_or_shutdown() {
+        for action in [PowerAction::Restart, PowerAction::ShutDown] {
+            let fake = Fake::ready();
+            fake.inside(|inner| inner.result = Err(Failure::OutcomeUnknown));
+            let monitor = PowerMonitor::with_bus(fake.clone());
+            monitor.probe();
+            loaded(&monitor);
+            assert!(monitor.perform(action));
+            wait_for(&monitor, "unknown action", |s| s.indeterminate == Some(action));
+            monitor.set_paused(true);
+            monitor.set_paused(false);
+            monitor.on_wake_confirmed();
+            monitor.probe();
+            let status = loaded(&monitor);
+            assert_eq!(status.indeterminate, Some(action));
+            assert_eq!(status.outcome, Some(Outcome::Unknown(action)));
+            assert!(!monitor.perform(PowerAction::Sleep) && !monitor.perform(action));
+            assert_eq!(fake.inside(|inner| inner.perform_calls), 1);
+        }
     }
 
     #[test]

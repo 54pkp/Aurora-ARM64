@@ -156,6 +156,30 @@ pub fn is_valid_music_dir_path(dir: &Path) -> bool {
             .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("steamapps"))
 }
 
+/// Resolve only the album owned by this exact manifest row. Do not infer an
+/// album from its display title, walk other libraries, or follow reparse points.
+pub fn cover_directory(app_id: model::AppId, game: &InstalledGame) -> Option<PathBuf> {
+    if app_id == 0 || game.app_id != app_id || !game.library.is_absolute()
+        || !crate::has_only_normal_components(&game.library)
+        || !crate::has_only_normal_components(&game.install_dir)
+    {
+        return None;
+    }
+    let leaf = game.install_dir.file_name()?;
+    let apps = game.library.join("steamapps");
+    let music = apps.join(crate::MUSIC_KIND);
+    let dir = music.join(leaf);
+    if (game.install_dir != dir && game.install_dir != apps.join("common").join(leaf))
+        || !is_valid_music_dir_path(&dir)
+        || ![&apps, &music, &dir].into_iter().all(|p| {
+            fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !crate::is_symlink_or_reparse(&m))
+        })
+    {
+        return None;
+    }
+    Some(dir)
+}
+
 /// Discover audio tracks for an installed soundtrack entry without mutating any
 /// files or treating it as a launchable game.
 pub fn enumerate_soundtrack_for_game(
@@ -633,6 +657,11 @@ mod tests {
             playtime_minutes: None,
             state: InstallState::Installed,
         };
+        assert_eq!(cover_directory(9001, &game_row), Some(music_ost.clone()));
+        assert!(cover_directory(9002, &game_row).is_none());
+        let mut mismatched = game_row.clone();
+        mismatched.install_dir = tmp.path().join("Other/steamapps/music/CoolOST");
+        assert!(cover_directory(9001, &mismatched).is_none());
         let album = enumerate_soundtrack_for_game(&game_row, true).expect("enumerate game ost");
         assert!(!album.is_launchable());
         assert_eq!(album.len(), 1);

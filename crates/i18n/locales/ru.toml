@@ -5058,3 +5058,7 @@
 "Game launch options request frame generation or upscaling; output FPS is not measured." = "Параметры запуска игры запрашивают генерацию кадров или масштабирование; итоговый FPS не измеряется."
 "Scanout was observed with a frame-generation or upscale configuration. This does not prove generated frames reached the panel." = "Наблюдался прямой вывод при включенной генерации кадров или масштабировании. Это не доказывает, что сгенерированные кадры достигли экрана."
 "A {cap} FPS input cap at {multiplier}x would exceed {hz} Hz. Profile and refresh settings were not changed." = "Ограничение входа {cap} FPS при множителе {multiplier}x превысит {hz} Гц. Профиль и частота обновления не изменены."
+
+# Wave 6 slot-04 i18n keys
+"Governor: {gov}" = "Регулятор ЦП: {gov}"
+"Active power profile: {profile}" = "Активный профиль питания: {profile}"

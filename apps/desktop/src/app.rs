@@ -4045,6 +4045,7 @@ impl SteamApp {
                 }
             }
             crate::odin_resume::Action::Resume => {
+                self.bigpicture.on_system_wake_confirmed();
                 self.pending_policy_sleep = false;
                 // Deterministically enforce lock_on_wake on ALL Action::Resume paths
                 // (normal, overtaken PrepareForSleep, and CLOCK_BOOTTIME jump wakes).

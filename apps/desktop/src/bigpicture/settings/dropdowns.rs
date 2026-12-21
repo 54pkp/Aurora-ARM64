@@ -348,7 +348,8 @@ pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale
     // reference offsets untouched on normal cards and slide the track up only if needed.
     let h = (28.0 * s).min(rect.height().max(0.0));
     let top = rect.top() + offset.min((rect.height() - h).max(0.0));
-    (Rect::from_min_max(pos2(x0, top), pos2(x1.max(x0), top + h)), show_icon)
+    let bottom = (top + h).min(rect.bottom());
+    (Rect::from_min_max(pos2(x0, top), pos2(x1.max(x0), bottom)), show_icon)
 }
 
 pub(super) fn paint_settings_sun(p: &Painter, center: egui::Pos2, s: f32, color: Color32) {

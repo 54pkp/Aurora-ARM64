@@ -889,7 +889,9 @@ pub(super) fn show_with_picture_scale(
                 ui.ctx().request_repaint();
                 return;
             }
-            if view == View::SystemPower {
+            // Both skins refresh on entry, even if a pre-sleep capability
+            // snapshot exists. A probe never acknowledges an uncertain action.
+            if view == View::SystemPower || (steam_skin && !bp.in_game() && view == View::Power) {
                 bp.power.probe();
             }
             if matches!(view, View::ConfirmSystem(_)) {

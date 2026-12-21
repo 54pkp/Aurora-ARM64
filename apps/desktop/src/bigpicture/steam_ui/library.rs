@@ -690,16 +690,27 @@ pub(crate) fn draw(
     );
     let strip_unit = responsive.filter(|_| !model.search_open
         && model.search_query.is_empty() && model.drilled_collection.is_none());
-    // Searching or enabling large/high-contrast text must not substitute a
-    // portrait game cover for an album. Only image the soundtrack's own files.
+    // Always use the album's own square shelf; fallback art must identify the same AppId.
     let album = steam_layout && model.active_tab == LibraryTab::Soundtracks && !model.loading_library;
     let shelf_unit = if album {
+        // Even a narrow search or high-zoom view needs the same app-only
+        // disk lookup; a layout breakpoint is not a reason to switch sources.
         super::gap14::reference(f.view, ui.ctx().pixels_per_point(), f.s, true)
+            .or_else(|| primitives::rect_is_finite(f.view).then(|| primitives::sanitize_scale(f.s) / 1.8))
     } else { responsive };
     let shelf = shelf_unit.filter(|_| album || gap15::candidate(model)).map(|u| gap15::Reference {
         grid: gap15::shelf_grid(&shelf_metrics(f.view, f.s), u,
             model.active_tab == LibraryTab::Soundtracks),
         steam_root: &f.app.local.steam_root, runtime: f.app._rt.handle(),
+        installed: {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let rows = if !f.app.local.installations.is_empty() {
+                &f.app.local.installations
+            } else { &f.app.local.games };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let rows = &f.app.local.games;
+            if f.app.demo { &[] } else { rows.as_slice() }
+        },
     });
     let options_requested = !covered && !model.search_open && super::super::handoff::focused(ui.ctx())
         && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9);
@@ -923,7 +934,11 @@ fn draw_inner(
         p.rect_filled(chip, primitives::corner_radius(4.0*s), SpPalette::GREYNEUTRAL_6);
         p.galley(chip.center()-text.size()/2.0, text, ink);
     } else if model.active_tab == LibraryTab::Soundtracks {
-        paint_filter_header(ui.painter(), filter_header_rect, t!("Read-only"), false, s);
+        // A dated shelf owns a real section row; draw its badge there, not
+        // in an independent centered band that can cross the section rule.
+        if shelf.is_none() || sort != LibrarySortMode::Recent || model.games.is_empty() {
+            paint_soundtrack_heading(ui.painter(), filter_header_rect, None, high_contrast, s);
+        }
     } else if shelf.is_some() {
         // The shelf paints the headings belonging to its actual sort order.
     } else if recent_group {
@@ -1213,6 +1228,29 @@ fn paint_library_section_header(p: &Painter, rect: Rect, label: &str, high_contr
             );
         }
     }
+}
+
+/// The heading and its rule are clipped to the leading region. Even with a
+/// long translation the trailing badge cannot sit over either one.
+fn soundtrack_heading_regions(band: Rect, badge_width: f32, gap: f32) -> (Rect, Rect) {
+    let width = badge_width.max(0.0).min(band.width().max(0.0) * 0.45);
+    let split = band.right() - width;
+    (
+        Rect::from_min_max(band.min, pos2((split - gap.max(0.0)).max(band.left()), band.bottom())),
+        Rect::from_min_max(pos2(split, band.top()), band.max),
+    )
+}
+
+fn paint_soundtrack_heading(p: &Painter, band: Rect, label: Option<&str>, contrast: bool, s: f32) {
+    if !band.is_positive() || !primitives::rect_is_finite(band) { return; }
+    let color = SpPalette::GREYNEUTRAL_11;
+    let badge = p.layout_no_wrap(t!("Read-only").to_owned(), w::font(SpTypography::FIELD_DESC * s), color);
+    let (heading, tag) = soundtrack_heading_regions(band, badge.size().x, 12.0 * s);
+    if let Some(label) = label {
+        paint_library_section_header(p, heading, label, contrast, s, None);
+    }
+    let pos = Align2::RIGHT_CENTER.anchor_size(tag.right_center(), badge.size()).min;
+    p.with_clip_rect(p.clip_rect().intersect(tag)).galley(pos, badge, color);
 }
 
 fn paint_filter_header(p: &Painter, rect: Rect, text: &str, has_filters: bool, s: f32) {
@@ -1592,13 +1630,17 @@ fn draw_capsule_grid(
             gap15::dated_bucket(date, day, fallback)
         });
         let packed = gap15::ShelfRows::pack(scene.grid, cols, keys);
-        for &(key, offset) in packed.headings() {
+        for (i, &(key, offset)) in packed.headings().iter().enumerate() {
             let cy = top + offset;
             let band = Rect::from_min_max(pos2(input.view.left() + 54.0 * scene.grid.u, cy - 21.0 * scene.grid.u),
                 pos2(input.view.right() - 54.0 * scene.grid.u, cy + 21.0 * scene.grid.u));
             if band.intersect(clip).is_positive() && let Some(label) = gap15::heading(key) {
-                paint_library_section_header(ui.painter(), band, &label,
-                    input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx())), s, None);
+                let contrast = input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
+                if scene.grid.album && i == 0 {
+                    paint_soundtrack_heading(ui.painter(), band, Some(&label), contrast, s);
+                } else {
+                    paint_library_section_header(ui.painter(), band, &label, contrast, s, None);
+                }
             }
         }
         packed
@@ -1770,7 +1812,9 @@ fn draw_capsule_grid(
             }
             // Registration includes the clickable caption. Decoration is strictly inside
             // the *painted* cover for every column, even when a newly focused card zooms.
-            paint_cover_focus(ui.painter(), shown, clip, s,
+            // Match `egui::Image::paint_at`'s pixel rounding so the rim sits on all four art edges.
+            let painted = egui::emath::GuiRounding::round_to_pixels(shown, ui.pixels_per_point());
+            paint_cover_focus(ui.painter(), painted, clip, s,
                 input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx())));
             bp.focus.hide_ring();
         } else {
@@ -1940,7 +1984,16 @@ fn paint_shelf_or_capsule(
         let url = gap15::album_cover(ui, scene, item.app_id, rect);
         let local_url = url.as_deref();
         let urls = local_url.as_slice();
-        let placeholder = |p: &Painter, r: Rect| paint_missing_game_title(p, r, &item.title, s);
+        let placeholder = |p: &Painter, r: Rect| {
+            // Disk-only probes are independent: a pending/missing capsule
+            // must not mask an already cached header. Never use a parent AppId.
+            let px = r.size() * ui.ctx().pixels_per_point();
+            let radius = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+            for key in soundtrack_fallback_urls(item.app_id, px) {
+                if w::paint_cover_first(ui, r, &[key.as_str()], radius) { return; }
+            }
+            paint_missing_game_title(p, r, &item.title, s);
+        };
         return if !hit.focused && hit.glow == 0.0 {
             primitives::sp_capsule_card_odin_idle_portrait(ui, rect, urls, hit, style, s, placeholder)
         } else {
@@ -2016,6 +2069,21 @@ fn paint_game_capsule_scoped(ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit
     }
 }
 
+fn soundtrack_fallback_urls(app_id: AppId, px: egui::Vec2) -> [String; 2] {
+    [art::capsule(app_id), art::header(app_id)].map(|url| {
+        format!("{}{}", crate::image_cache::CACHED_ART_PREFIX, w::sized_url(&url, px, true))
+    })
+}
+
+fn missing_title_job(title: &str, s: f32, width: f32, ink: Color32) -> LayoutJob {
+    let mut job = LayoutJob::simple(title.to_owned(), w::font_bold(18.0 * s), ink, width);
+    job.wrap.max_rows = 3;
+    job.wrap.break_anywhere = false;
+    job.wrap.overflow_character = Some('\u{2026}');
+    job.halign = egui::Align::Center;
+    job
+}
+
 fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32) {
     if title.trim().is_empty() || !shown.is_positive() {
         return;
@@ -2028,12 +2096,7 @@ fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32) {
         return;
     }
     let ink = SpPalette::HIGH_EMPHASIS;
-    let mut job = LayoutJob::simple(title.to_owned(), w::font_bold(18.0 * s), ink, area.width());
-    job.wrap.max_rows = 2;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('\u{2026}');
-    job.halign = egui::Align::Center;
-    let galley = p.layout_job(job);
+    let galley = p.layout_job(missing_title_job(title, s, area.width(), ink));
     let pos = pos2(area.center().x, area.center().y - 0.5 * galley.size().y);
     p.with_clip_rect(clip).galley(pos, galley, ink);
 }
@@ -5076,6 +5139,50 @@ mod tests {
     }
 
     #[test]
+    fn soundtrack_badge_and_rule_have_disjoint_regions_including_narrow_rows() {
+        for width in [22.0, 85.0, 480.0, 1920.0] {
+            for tag_w in [38.0, 160.0] {
+                let band = Rect::from_min_size(pos2(7.0, 11.0), vec2(width, 40.0));
+                let (leading, badge) = soundtrack_heading_regions(band, tag_w, 12.0);
+                assert!(leading.right() < badge.left());
+                assert!(band.contains_rect(leading) && band.contains_rect(badge));
+                assert_eq!(badge.right(), band.right());
+            }
+        }
+    }
+
+    #[test]
+    fn soundtrack_fallbacks_are_cache_only_and_match_card_app_id() {
+        let px = vec2(144.0,144.0);
+        let urls = soundtrack_fallback_urls(44, px);
+        for (actual, source) in urls.iter().zip([art::capsule(44), art::header(44)]) {
+            assert_eq!(actual.strip_prefix(crate::image_cache::CACHED_ART_PREFIX),
+                Some(w::sized_url(&source, px, true).as_str()));
+        }
+        assert_ne!(urls, soundtrack_fallback_urls(45, px));
+    }
+
+    #[test]
+    fn missing_soundtrack_titles_wrap_at_words_for_english_cards() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            for (a,b) in [("Original","Free"), ("moon","Humans"), ("Humans","Rain")] {
+                let width = [a,b].into_iter().map(|word| {
+                    p.layout_no_wrap(word.to_owned(), w::font_bold(18.0), Color32::WHITE).size().x
+                }).fold(0.0_f32, f32::max).ceil()+1.0;
+                let title = format!("{a} {b}");
+                let job = missing_title_job(&title, 1.0, width, Color32::WHITE);
+                assert!(!job.wrap.break_anywhere);
+                assert_eq!((job.wrap.max_rows, job.wrap.overflow_character), (3, Some('\u{2026}')));
+                let layout = p.layout_job(job);
+                let lines: Vec<_> = layout.rows.iter().map(|r| r.text().trim().to_owned()).collect();
+                assert_eq!(lines, vec![a.to_owned(),b.to_owned()]);
+            }
+        });
+    }
+
+    #[test]
     fn w196_gap15_renderer_row_eight_preserves_real_focus_and_activation() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
         let view = Rect::from_min_max(pos2(0.,76.),pos2(1920.,1002.));
@@ -5103,7 +5210,7 @@ mod tests {
                 let mut input=base_draw_input(view,&theme);
                 input.top=view.top()-8.0*grid.pitch();
                 input.scale=1.8;
-                input.shelf=Some(gap15::Reference { grid, steam_root:std::path::Path::new(""), runtime:rt.handle() });
+                input.shelf=Some(gap15::Reference { grid, steam_root:std::path::Path::new(""), runtime:rt.handle(), installed:&[] });
                 let (_,action)=draw_inner(&mut bp,&mut child,input,&model);
                 assert_eq!(action,Some(LibraryAction::OpenGame(chosen.app_id)));
                 let (bounds,_)=bp.focus.focused().unwrap();

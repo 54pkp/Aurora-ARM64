@@ -871,6 +871,13 @@ impl BigPicture {
         should_lock
     }
 
+    /// The settled system wake (not just logind reconnecting) reconciles an
+    /// uncertain Suspend. Capability probing stays on the ordinary menu path.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn on_system_wake_confirmed(&self) {
+        self.power.on_wake_confirmed();
+    }
+
     /// Enforce `lock_on_wake` Family View PIN policy when the device resumes from sleep.
     /// Returns `true` if the PIN lock screen was engaged.
     pub(crate) fn on_wake_from_sleep(&mut self, now_secs: u64) -> bool {

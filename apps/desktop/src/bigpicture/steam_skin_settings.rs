@@ -188,7 +188,7 @@ impl SteamSettingsCategory {
             Self::Storage => "存储空间",
             Self::Library => "库",
             Self::Overlay => "游戏中",
-            Self::Account => "帐户",
+            Self::Account => "账号",
             #[cfg(target_os = "linux")]
             Self::Compatibility => "兼容性",
             Self::GameRecording => "游戏录制",
@@ -735,6 +735,12 @@ pub fn paint_storage_breakdown_bar(
 mod tests {
     use super::*;
     use crate::bigpicture::steam_skin::wcag_contrast_ratio;
+
+    #[test]
+    fn account_category_uses_the_account_catalog_spelling() {
+        assert_eq!(SteamSettingsCategory::Account.title(Lang::SimplifiedChinese), "账号");
+        assert_eq!(SteamSettingsCategory::Account.title(Lang::English), "Account");
+    }
 
     #[test]
     fn w10_settings_page_title_uses_official_white_without_underline() {

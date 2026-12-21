@@ -4949,3 +4949,7 @@
 "Game launch options request frame generation or upscaling; output FPS is not measured." = "Las opciones de lanzamiento solicitan generación de fotogramas o reescalado; no se miden los FPS de salida."
 "Scanout was observed with a frame-generation or upscale configuration. This does not prove generated frames reached the panel." = "Se observó salida directa con una configuración de generación de fotogramas o reescalado. Esto no demuestra que los fotogramas generados llegaran al panel."
 "A {cap} FPS input cap at {multiplier}x would exceed {hz} Hz. Profile and refresh settings were not changed." = "Un límite de entrada de {cap} FPS a {multiplier}x superaría los {hz} Hz. No se cambiaron el perfil ni la frecuencia de actualización."
+
+# Wave 6 slot-04 i18n keys
+"Governor: {gov}" = "Gobernador de CPU: {gov}"
+"Active power profile: {profile}" = "Perfil de energía activo: {profile}"

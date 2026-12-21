@@ -40,6 +40,8 @@ use model::AppId;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use ui::{icons, widgets as w};
@@ -156,12 +158,15 @@ pub(super) fn format_conflict_notice(notice: &PluginConflictNotice) -> String {
             t!("MANGOHUD=0 in launch options overrides Aurora FPS limit and performance HUD.").to_owned()
         }
         PluginConflictKind::NpuReadOnlyInvariant => {
-            t!(
-                "{plugins}: strictly read-only mode active (/run/vela-npu/power/ untouched).",
-                plugins = plugins
-            )
+            npu_read_only_notice(&plugins, t!("Read-only"))
         }
     }
+}
+
+/// Keep the literal path on its own line rather than wrapping it inside parentheses.
+#[cfg(any(test, target_os = "linux"))]
+fn npu_read_only_notice(plugins: &str, read_only: &str) -> String {
+    format!("{plugins}: {read_only}\n/run/vela-npu/power/")
 }
 
 /// Render compact, non-focusable (D-pad safe) read-only conflict & coexistence
@@ -461,6 +466,17 @@ pub(super) fn build_armada_profile_command(profile: ArmadaPowerProfile) -> Resul
     Ok(cmd)
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn validated_panel_telemetry(raw: &armada_power::ArmadaBusctlRawOutputs<'_>) -> ArmadaPowerTelemetry {
+    ArmadaPowerTelemetry::from_busctl_outputs(raw).unwrap_or_else(|_| {
+        // A new governor spelling or an unreadable sensor must not hide a valid D-Bus Profile.
+        ArmadaPowerTelemetry::from_busctl_outputs(&armada_power::ArmadaBusctlRawOutputs {
+            profile: raw.profile,
+            ..Default::default()
+        }).unwrap_or_default()
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn probe_armada_telemetry_blocking() -> Option<ArmadaPowerTelemetry> {
     use armada_power::{ArmadaBusctlRawOutputs, ArmadaProperty};
@@ -486,7 +502,7 @@ fn probe_armada_telemetry_blocking() -> Option<ArmadaPowerTelemetry> {
         governor: governor.as_deref(),
         ..Default::default()
     };
-    let mut telemetry = ArmadaPowerTelemetry::from_busctl_outputs(&raw).unwrap_or_default();
+    let mut telemetry = validated_panel_telemetry(&raw);
     armada_power::read_tuning(&mut telemetry);
     (telemetry != ArmadaPowerTelemetry::default()).then_some(telemetry)
 }
@@ -537,7 +553,14 @@ pub(super) struct Panel {
     armada_checked: Option<Instant>,
     armada_pending: Option<oneshot::Receiver<Option<ArmadaPowerTelemetry>>>,
     armada_telemetry: Option<ArmadaPowerTelemetry>,
+    // Last observed hardware preset; never fill this from a pre-launch edit.
     armada_profile: ArmadaPowerProfile,
+    armada_apply_pending: Option<(ArmadaPowerProfile, oneshot::Receiver<(bool, Option<ArmadaPowerTelemetry>)>)>,
+    armada_unconfirmed: Option<ArmadaPowerProfile>,
+    #[cfg(target_os = "linux")]
+    armada_write_lock: Arc<Mutex<()>>,
+    #[cfg(target_os = "linux")]
+    armada_write_seq: Arc<AtomicU64>,
     #[cfg(target_os = "linux")]
     conflict_probe_scope: Option<ConflictProbeScope>,
     #[cfg(target_os = "linux")]
@@ -596,8 +619,12 @@ impl Panel {
         self.armada_checked = None;
         self.armada_pending = None;
         self.armada_telemetry = None;
+        self.armada_profile = ArmadaPowerProfile::default();
+        self.armada_apply_pending = None;
+        self.armada_unconfirmed = None;
         #[cfg(target_os = "linux")]
         {
+            self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
             self.conflict_probe_scope = None;
             self.conflict_probe_requested = false;
             self.conflict_probe_pending = None;
@@ -633,6 +660,20 @@ impl Panel {
         }
     }
 
+    fn accept_armada_sample(&mut self, sample: Option<ArmadaPowerTelemetry>) {
+        if let Some(profile) = sample.as_ref().and_then(|t| t.profile) {
+            self.armada_profile = profile;
+            if self.armada_unconfirmed == Some(profile) {
+                self.armada_unconfirmed = None;
+            }
+        }
+        self.armada_telemetry = sample;
+    }
+
+    fn displayed_armada(&self, configured: Option<PowerProfilePreset>) -> ArmadaPowerProfile {
+        configured.map(armada_from_preset).unwrap_or(self.armada_profile)
+    }
+
     fn poll_background(&mut self) {
         if let Some(rx) = self.pending_load.as_mut() {
             match rx.try_recv() {
@@ -652,18 +693,28 @@ impl Panel {
         if let Some(rx) = self.armada_pending.as_mut() {
             match rx.try_recv() {
                 Ok(telemetry) => {
-                    if let Some(t) = telemetry.as_ref()
-                        && let Some(p) = t.profile
-                    {
-                        self.armada_profile = p;
-                    }
-                    self.armada_telemetry = telemetry;
                     self.armada_pending = None;
+                    self.accept_armada_sample(telemetry);
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.armada_pending = None;
                 }
+            }
+        }
+        if let Some((expected, rx)) = self.armada_apply_pending.as_mut() {
+            let expected = *expected;
+            let receipt = match rx.try_recv() {
+                Ok(reply) => Some(reply),
+                Err(oneshot::error::TryRecvError::Closed) => Some((false, None)),
+                Err(oneshot::error::TryRecvError::Empty) => None,
+            };
+            if let Some((ok, sample)) = receipt {
+                self.armada_apply_pending = None;
+                let confirmed = ok && sample.as_ref().and_then(|t| t.profile) == Some(expected);
+                self.armada_checked = Some(Instant::now());
+                self.accept_armada_sample(sample);
+                self.armada_unconfirmed = (!confirmed).then_some(expected);
             }
         }
         let (failed, succeeded) = self.saver.poll_status();
@@ -811,7 +862,7 @@ impl Panel {
     }
 
     fn ensure_armada_telemetry(&mut self, isolated: bool, frame: &Frame<'_>, ctx: egui::Context) {
-        if isolated || self.armada_pending.is_some()
+        if isolated || self.armada_pending.is_some() || self.armada_apply_pending.is_some()
             || (self.armada_requested && self.armada_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(15))) {
             return;
         }
@@ -837,28 +888,51 @@ impl Panel {
         }
     }
 
-    fn apply_armada_profile(&mut self, profile: ArmadaPowerProfile, isolated: bool, frame: &Frame<'_>) {
-        self.armada_profile = profile;
+    fn apply_armada_profile(
+        &mut self, profile: ArmadaPowerProfile, isolated: bool, frame: &Frame<'_>, ctx: egui::Context,
+    ) {
         if isolated {
             return;
         }
         let Ok(cmd) = build_armada_profile_command(profile) else {
+            self.armada_unconfirmed = Some(profile);
             return;
         };
         #[cfg(target_os = "linux")]
         {
+            // Discard a poll started before this selection. Older queued choices must not
+            // overwrite a newer one, even when the worker pool starts them out of order.
+            self.armada_pending = None;
+            self.armada_telemetry = None;
+            self.armada_unconfirmed = None;
+            let seq = Arc::clone(&self.armada_write_seq);
+            let ticket = seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            let lock = Arc::clone(&self.armada_write_lock);
+            let (tx, rx) = oneshot::channel();
+            self.armada_apply_pending = Some((profile, rx));
             frame.app._rt.spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(mut std_cmd) = cmd.to_std_command() {
-                        let _ = std_cmd.status();
-                    }
-                })
-                .await;
+                let reply = tokio::task::spawn_blocking(move || {
+                    let ok = {
+                        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if seq.load(Ordering::SeqCst) != ticket {
+                            return (false, None);
+                        }
+                        cmd.to_std_command().ok()
+                            .and_then(|mut c| c.status().ok()).is_some_and(|s| s.success())
+                    };
+                    // Do not hold the write lock during the slower readback. If a new
+                    // selection arrives, it already replaced this receipt's receiver.
+                    // Read even after failure: the hardware is authoritative for the readout.
+                    (ok, probe_armada_telemetry_blocking())
+                }).await.unwrap_or((false, None));
+                if tx.send(reply).is_ok() {
+                    ctx.request_repaint();
+                }
             });
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (cmd, frame);
+            let _ = (cmd, frame, ctx);
         }
     }
 
@@ -923,10 +997,7 @@ impl Panel {
             }
         }
         let profile = self.store.active_profile(active_app);
-        let displayed_armada = profile
-            .armada_power_profile
-            .map(armada_from_preset)
-            .unwrap_or(self.armada_profile);
+        let displayed_armada = self.displayed_armada(profile.armada_power_profile);
 
         let armada_label = displayed_armada.label(i18n::language());
         let armada_delta = if overlay_first {
@@ -943,9 +1014,7 @@ impl Panel {
                     p.armada_power_profile = Some(preset_from_armada(next));
                 });
                 if active_app.is_none() || f.app.state.playing == active_app {
-                    self.apply_armada_profile(next, isolated, f);
-                } else {
-                    self.armada_profile = next;
+                    self.apply_armada_profile(next, isolated, f, rows.ui.ctx().clone());
                 }
                 rows.ui.ctx().request_repaint();
             }
@@ -959,13 +1028,20 @@ impl Panel {
                 parts.push(format!("{rpm} RPM"));
             }
             if let Some(gov) = tel.governor {
-                parts.push(gov.label(i18n::language()).to_owned());
+                parts.push(t!("Governor: {gov}", gov = gov.label(i18n::language())));
             }
             if let Some(mode) = tel.gpu_manual {
                 parts.push(if mode { t!("GPU: manual") } else { t!("GPU: auto") }.to_owned());
             }
             if let Some(mhz) = tel.gpu_clock_mhz { parts.push(format!("{mhz} MHz")); }
-            if let Some(lavd) = tel.cpu_lavd { parts.push(if lavd { "lavd" } else { "none" }.to_owned()); }
+            if let Some(lavd) = tel.cpu_lavd {
+                parts.push(format!("{}: {}", t!("LAVD CPU scheduler"), if lavd { t!("On") } else { t!("Off") }));
+            }
+            if let Some(actual) = tel.profile
+                && profile.armada_power_profile.map(armada_from_preset).is_some_and(|want| want != actual)
+            {
+                parts.push(t!("Active power profile: {profile}", profile = actual.label(i18n::language())));
+            }
             if let Some(n) = tel.download_leases { parts.push(t!("Download mode leases: {n}", n = n)); }
             if !parts.is_empty() {
                 rows.note(&parts.join(" · "));
@@ -973,7 +1049,7 @@ impl Panel {
         }
 
         #[cfg(target_os = "linux")]
-        if steam_skin && !isolated && armada_power::tuning_failed() {
+        if !isolated && (self.armada_unconfirmed.is_some() || (steam_skin && armada_power::tuning_failed())) {
             rows.note(t!("Hardware did not confirm the requested performance settings."));
         }
 
@@ -1139,7 +1215,7 @@ impl Panel {
         {
             changed |= self.store.reset_active(active_app);
             if let Some(global_preset) = self.store.global.armada_power_profile {
-                self.apply_armada_profile(armada_from_preset(global_preset), isolated, f);
+                self.apply_armada_profile(armada_from_preset(global_preset), isolated, f, rows.ui.ctx().clone());
             }
         }
 
@@ -2229,6 +2305,57 @@ mod tests {
         state.apply(&client::Event::GameStarted { app_id: A + 1 });
         assert_eq!(s04_conflict_frame(&mut panel, &state, &page), (Some(A + 1), None));
         assert!(!panel.armada_tweaks_active);
+    }
+
+    #[test]
+    fn unsupported_governor_does_not_mask_verified_power_profile() {
+        let raw = armada_power::ArmadaBusctlRawOutputs {
+            profile: Some(r#"s "Performance""#), governor: Some(r#"s "future-driver""#),
+            ..Default::default()
+        };
+        let sample = validated_panel_telemetry(&raw);
+        assert_eq!(sample.profile, Some(ArmadaPowerProfile::Performance));
+        assert_eq!(sample.governor, None);
+    }
+
+    #[test]
+    fn armada_selector_uses_live_readback_without_changing_a_saved_override() {
+        let mut panel = Panel::default();
+        let sample = |profile| Some(ArmadaPowerTelemetry { profile: Some(profile), ..Default::default() });
+        let (probe, rx) = oneshot::channel();
+        panel.armada_pending = Some(rx);
+        probe.send(sample(ArmadaPowerProfile::Performance)).unwrap();
+        panel.poll_background();
+        assert_eq!(panel.displayed_armada(None), ArmadaPowerProfile::Performance);
+        assert_eq!(panel.displayed_armada(Some(PowerProfilePreset::Eco)), ArmadaPowerProfile::Eco);
+        assert_eq!(panel.store.global.armada_power_profile, None);
+
+        for (observed, confirmed) in [(ArmadaPowerProfile::Balanced, false), (ArmadaPowerProfile::Eco, true)] {
+            let (write, rx) = oneshot::channel();
+            panel.armada_apply_pending = Some((ArmadaPowerProfile::Eco, rx));
+            write.send((true, sample(observed))).unwrap();
+            panel.poll_background();
+            assert_eq!(panel.displayed_armada(None), observed);
+            assert_eq!(panel.armada_unconfirmed.is_none(), confirmed);
+            assert!(panel.armada_apply_pending.is_none());
+        }
+    }
+
+    #[test]
+    fn npu_notice_at_narrow_chinese_width_never_strands_an_opening_parenthesis() {
+        let message = npu_read_only_notice("Odin3 NPU Power", "只读");
+        assert_eq!(message.lines().nth(1), Some("/run/vela-npu/power/"));
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for width in [90.0, 145.0, 260.0] {
+                let galley = ui.painter().layout(message.clone(), egui::FontId::proportional(15.5), egui::Color32::WHITE, width);
+                assert!(galley.rows.len() >= 2);
+                for row in &galley.rows {
+                    let last = row.glyphs.iter().rev().find(|g| !g.chr.is_whitespace()).map(|g| g.chr);
+                    assert!(!matches!(last, Some('(' | '（')));
+                }
+            }
+        });
     }
 
     #[test]

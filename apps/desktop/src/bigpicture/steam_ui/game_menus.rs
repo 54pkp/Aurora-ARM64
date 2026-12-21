@@ -1838,6 +1838,29 @@ fn uninstall_dialog_intent(
     }
 }
 
+/// Run after the global geometric step but before painting the rail. Body
+/// controls, including the variable set for uninstalled titles, are chosen
+/// from the live registration pass, not previous tab IDs or screen coordinates.
+fn properties_column_move(
+    focus: &mut Focus, active: GamePropertiesTab, tabs: &[GamePropertiesTab], blocked: bool,
+) -> bool {
+    if blocked { return false; }
+    match (focus.last_dir, focus.direction_source()) {
+        (Some(Dir::Right), Some((id, Place::Bar))) if tabs.iter().any(|tab| tab.id() == id) => {
+            focus.redirect_direction(id);
+            true
+        }
+        (Some(Dir::Left), Some((id, Place::Page))) => {
+            // Keep a registered stepper on the same row to consume its local
+            // key; do not let nearest() silently change the selected category.
+            let target = if focus.direction_source_steppable(id) { id } else { active.id() };
+            focus.redirect_direction(target);
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Authoritative SteamOS 2-Column Game Properties Multi-Tab Modal invoked from `manage::page()`
 /// when `bp.is_steam_skin()`. Reuses `manage` business/safety helpers (`manage/runtime_ui`,
 /// `manage/move_ui`, `manage/family_copy`, `manage/install`, `manage/progress`, `manage/retry`,
@@ -1851,6 +1874,14 @@ pub(crate) fn draw_properties(
     top: f32,
     id: AppId,
 ) -> f32 {
+    let height = draw_properties_inner(bp, ui, f, top, id);
+    // Also disarm on early returns (empty, read-only or modal bodies): chrome
+    // rendered later in the host must not consume this page's Right press.
+    bp.focus.set_first_page_entry(false);
+    height
+}
+
+fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, top: f32, id: AppId) -> f32 {
     let s = primitives::sanitize_scale(f.s);
     bp.bg_want = Some(id);
     let reveal_key = Id::unique(("general-fold-reveal", id));
@@ -2249,6 +2280,8 @@ pub(crate) fn draw_properties(
         ui.ctx().content_rect().size().into(), orig_view.size().into(), s, ui.ctx().pixels_per_point(),
         chrome::launcher_detail_high_contrast(bp, ui, steam_launcher),
     );
+    let enter_body = properties_column_move(&mut bp.focus, bp.manage.property_tab, &tabs,
+        has_inline_confirm || bp.manage.launch.is_some() || f.lb || f.lt || f.rb || f.rt);
     // Paint the capability-filtered pinned left rail (`Place::Bar`).
     if let Some(selected_tab) = paint_properties_left_rail(
         ui,
@@ -2265,6 +2298,7 @@ pub(crate) fn draw_properties(
         ui.ctx().request_repaint();
     }
 
+    bp.focus.set_first_page_entry(enter_body);
     let active_tab = bp.manage.property_tab;
     bp.preferred = Some(active_tab.id());
 
@@ -4434,6 +4468,80 @@ pub(crate) fn draw_properties(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn wave6_every_properties_tab_bridges_actual_rows_and_preserves_vertical_navigation() {
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 620.0));
+        for installed in [false, true] {
+            // Installation never gates Compatibility. DLC/workshop availability
+            // is capability-filtered independently of installation.
+            for (dlc, workshop) in [(false,false),(true,true)] {
+                let tabs = visible_property_tabs(dlc, workshop);
+                assert!(tabs.contains(&GamePropertiesTab::Compatibility));
+                for &active in &tabs {
+                    let ctx = egui::Context::default();
+                    let mut focus = Focus::default();
+                    focus.current = Some(active.id());
+                    let app = if installed { 41u32 } else { 42u32 };
+                    let a = Id::unique(("fixture-first", app, active));
+                    let b = if active == GamePropertiesTab::Compatibility {
+                        Id::unique(("bp-manage-device-emulation", app))
+                    } else { Id::unique(("fixture-secondary", app, active)) };
+                    for (direction, expected) in [
+                        (None, active.id()), (Some(Dir::Right), a), (Some(Dir::Down), b),
+                        (Some(Dir::Up), a), (Some(Dir::Left), active.id()),
+                    ] {
+                        ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                            focus.begin(ui, direction, false);
+                            let enter = properties_column_move(&mut focus, active, &tabs, false);
+                            let rail = Rect::from_min_size(pos2(10.0, 40.0), vec2(100.0, 44.0));
+                            focus.item(ui, active.id(), rail, clip, Place::Bar);
+                            // A nearer top-bar target must never win Right; both body
+                            // controls are real hits but initially require scrolling.
+                            focus.item(ui, Id::unique("fixture-top"), rail.translate(vec2(170.0,0.0)), clip, Place::Bar);
+                            focus.set_first_page_entry(enter);
+                            let row = Rect::from_min_size(pos2(240.0, 720.0), vec2(360.0, 44.0));
+                            let first = focus.item(ui, a, row, clip, Place::Page);
+                            let next = focus.item(ui, b, row.translate(vec2(0.0,60.0)), clip, Place::Page);
+                            focus.set_first_page_entry(false);
+                            focus.end(&[active.id()],active.id());
+                            assert!(!first.activated && !next.activated);
+                            assert_eq!(focus.current,Some(expected), "{active:?}: {direction:?}");
+                            if direction == Some(Dir::Right) {
+                                assert!(focus.moved);
+                                assert_eq!(focus.focused(),Some((row, Place::Page)));
+                                let mut scroll = Scroller::default();
+                                scroll.reveal(row.top(), row.bottom(), clip.height(), 16.0);
+                                assert!(scroll.target > 0.0);
+                            }
+                        }).textures_delta.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave6_properties_empty_or_modal_body_does_not_create_a_target() {
+        let active = GamePropertiesTab::Compatibility;
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(640.0,360.0));
+        let mut focus = Focus::default();
+        focus.current = Some(active.id());
+        for (dir, blocked) in [(None,false),(Some(Dir::Right),false),(Some(Dir::Right),true)] {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                focus.begin(ui,dir,false);
+                let enter = properties_column_move(&mut focus,active,&[active],blocked);
+                assert_eq!(enter, dir == Some(Dir::Right) && !blocked);
+                focus.item(ui,active.id(),clip,clip,Place::Bar);
+                focus.set_first_page_entry(enter);
+                // No registered content row: do not steal a later footer/overlay hit.
+                focus.set_first_page_entry(false);
+                focus.end(&[active.id()],active.id());
+                assert_eq!(focus.current,Some(active.id()));
+            }).textures_delta.clear();
+        }
+    }
 
     #[test]
     fn w200_version_table_paints_real_metadata_and_retains_live_row_id() {

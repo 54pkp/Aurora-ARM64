@@ -968,7 +968,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
             "rec-buffer-min",
             &t!("Ring buffer duration ({min} min)", min = buf_min),
             t!("Rolling background capture length (5–120 min)."),
-            format!("{buf_min} min"),
+            t!("{n} min", n = buf_min),
             buf_min <= 5,
             buf_min >= 120,
             buf_frac,

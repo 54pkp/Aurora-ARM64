@@ -4920,3 +4920,7 @@
 "Game launch options request frame generation or upscaling; output FPS is not measured." = "游戏启动选项请求启用帧生成或超分辨率；未测得输出帧率。"
 "Scanout was observed with a frame-generation or upscale configuration. This does not prove generated frames reached the panel." = "已观察到直出，同时游戏配置了帧生成或超分辨率。这不能证明生成的帧已送达面板。"
 "A {cap} FPS input cap at {multiplier}x would exceed {hz} Hz. Profile and refresh settings were not changed." = "输入帧率上限为 {cap} FPS 时，按 {multiplier} 倍计算会超过 {hz} Hz。未更改配置或刷新率。"
+
+# Wave 6 slot-04 i18n keys
+"Governor: {gov}" = "CPU 调速器：{gov}"
+"Active power profile: {profile}" = "实际电源档位：{profile}"

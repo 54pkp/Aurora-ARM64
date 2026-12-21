@@ -331,6 +331,9 @@ pub struct SettingsState {
     /// Active sign-out confirmation guard (invalidates if a download starts).
     signout_guard: Option<ConfirmModal>,
     last_focus: Option<Id>,
+    // Actual right-pane hits from the last root frame. Rail rows and the top
+    // bar are also Place::Bar, so geometry/place alone cannot identify them.
+    root_row_ids: Vec<Id>,
     /// Last focused row index in the right pane for focus recovery on reflow.
     last_row_index: Option<usize>,
     // A manual scroll may leave focus offscreen until the next navigation.
@@ -1135,6 +1138,21 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsColumnMove { Stay, ReturnToRail, EnterRows }
+
+fn settings_column_move(
+    dir: Option<Dir>, source: Option<Id>, source_is_nav: bool, rows: &[Id],
+    step_left: bool, root: bool,
+) -> SettingsColumnMove {
+    if !root { return SettingsColumnMove::Stay; }
+    match (dir, source) {
+        (Some(Dir::Left), Some(id)) if rows.contains(&id) && !step_left => SettingsColumnMove::ReturnToRail,
+        (Some(Dir::Right), Some(_)) if source_is_nav => SettingsColumnMove::EnterRows,
+        _ => SettingsColumnMove::Stay,
+    }
+}
+
 fn nav_id(i: usize) -> Id {
     Id::unique(("bp-set-nav", i))
 }
@@ -1733,18 +1751,27 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         bp.settings.last_focus = None;
     }
     let cur = bp.focus.current;
-    let was = bp.settings.last_focus;
+    // begin() has already taken its geometric step. Use the registered
+    // pre-step item, not a tentative top-bar/same-column neighbour.
+    let source = bp.focus.direction_source().map(|(id, _)| id);
     let is_nav = |id: Option<Id>| (0..list.len()).any(|i| id == Some(nav_id(i)));
     let is_tab = |id: Option<Id>| super::TABS.iter().any(|tab| id == Some(super::tab_id(*tab)));
-    let from_row = was.is_some() && !is_nav(was) && !is_tab(was);
     let dir = bp.focus.last_dir;
     let skin_overlay = settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ui.ctx());
+
+    let root_owns_input = steam_skin && !skin_overlay
+        && !bp.settings.steam_theme_nav.is_open() && bp.settings.controller_hub.is_none()
+        && bp.settings.gap18_advanced_parent.is_none() && !controller_calibration_active(bp);
+    let was = if root_owns_input { source.or(bp.settings.last_focus) } else { bp.settings.last_focus };
+    let from_row = was.is_some() && !is_nav(was) && !is_tab(was);
+    let column_move = settings_column_move(dir, source, is_nav(source), &bp.settings.root_row_ids,
+        source.is_some_and(|id| bp.settings.choice_can_step_left.contains(&id)), root_owns_input);
 
     // Intercept Left/Right on Choice rows so D-pad adjusts values directly instead of leaving rows.
     bp.settings.pending_step = None;
     let mut handled_choice_dir = false;
     if let (Some(was_id), Some(d @ (Dir::Left | Dir::Right))) = (was, dir)
-        && from_row
+        && !skin_overlay && from_row
         && bp.settings.choice_ids.contains(&was_id)
     {
         if d == Dir::Right {
@@ -1758,7 +1785,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
     }
 
-    if !handled_choice_dir {
+    if column_move == SettingsColumnMove::ReturnToRail {
+        bp.focus.redirect_direction(nav_id(bp.settings.section));
+    } else if column_move == SettingsColumnMove::EnterRows {
+        // Keep the actual source category selected until the current body has
+        // registered a real first row (including rows initially offscreen).
+        if let Some(id) = source { bp.focus.redirect_direction(id); }
+    } else if !skin_overlay && !handled_choice_dir {
         if bp.focus.moved && is_nav(cur) && from_row {
             bp.focus.current = if dir == Some(Dir::Left) { Some(nav_id(bp.settings.section)) } else { was };
         }
@@ -1767,7 +1800,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             bp.focus.current = Some(nav_id(bp.settings.section));
         }
     }
-    let into_rows = !handled_choice_dir && dir == Some(Dir::Right) && is_nav(was) && !is_tab(cur) && (bp.focus.moved || cur == was);
+    let into_rows = column_move == SettingsColumnMove::EnterRows
+        || (!root_owns_input && !skin_overlay && !handled_choice_dir && dir == Some(Dir::Right)
+            && is_nav(was) && !is_tab(cur) && (bp.focus.moved || cur == was));
     bp.settings.last_focus = bp.focus.current;
 
     let reduced_motion = f.app.prefs.bigpicture_instant_menus;
@@ -2516,6 +2551,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     if skin_overlay || settings_dropdown_open(bp) {
         return f.view.height();
     }
+    bp.settings.root_row_ids.clear();
+    if root_owns_input {
+        bp.settings.root_row_ids.extend(rendered_rows.iter().map(|(id, _, _)| *id));
+    }
     let height = y - row_top + if steam_skin { 60.0 * s } else { 0.0 };
     let view = if display_pane { area.height() } else { area.height() - 8.0 * s };
     let wheel = if ui.rect_contains_pointer(area) {
@@ -2524,7 +2563,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         0.0
     };
     // Keep gamepad focus inside the right pane if a conditional or theme-option row vanished.
-    if from_row
+    if column_move == SettingsColumnMove::Stay && from_row
         && !is_nav(bp.focus.current)
         && !is_tab(bp.focus.current)
         && reveal.is_none()
@@ -2627,6 +2666,37 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         (None, None) => {}
     }
     f.view.height()
+}
+
+#[cfg(test)]
+mod wave6_column_tests {
+    use super::*;
+    #[test]
+    fn settings_every_root_category_uses_real_source_and_respects_steppers_and_overlays() {
+        // Include the appended read-only Remote Play category, not only the
+        // 14 categories in the device acceptance matrix.
+        assert!(sections().len() >= 14);
+        for section in 0..=REMOTE_READOUT {
+            let rail = nav_id(section);
+            let row = Id::unique(("bp-set-row", section, "fixture-control"));
+            let top = Id::unique("fixture-top-bar");
+            let rows = [row];
+            for (dir, source, step, open, expected) in [
+                (Dir::Left, row, false, false, SettingsColumnMove::ReturnToRail),
+                (Dir::Right, rail, false, false, SettingsColumnMove::EnterRows),
+                (Dir::Left, row, true, false, SettingsColumnMove::Stay),
+                (Dir::Right, row, true, false, SettingsColumnMove::Stay),
+                (Dir::Left, top, false, false, SettingsColumnMove::Stay),
+                (Dir::Down, rail, false, false, SettingsColumnMove::Stay),
+                (Dir::Up, row, false, false, SettingsColumnMove::Stay),
+                (Dir::Left, row, false, true, SettingsColumnMove::Stay),
+                (Dir::Right, rail, false, true, SettingsColumnMove::Stay),
+            ] {
+                assert_eq!(settings_column_move(Some(dir), Some(source), source == rail, &rows,
+                    step, !open), expected, "section {section}, {dir:?}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
