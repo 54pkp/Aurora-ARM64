@@ -1,5 +1,5 @@
-//! W196 gap16 F3. The measured 1920-wide sheet consumes only the real Installed
-//! library model. Coordinates are design units, not screenshot pixels or art.
+//! Native F3 sheet for the ordinary All Games and Installed grids. The real
+//! tab and facets decide selection; coordinates are design units, not artwork.
 use super::*;
 
 const INK: Color32 = Color32::from_rgb(196, 199, 201);
@@ -59,6 +59,41 @@ pub(super) struct Profile {
     bounds: Rect,
     unit: f32,
     origin: Pos2,
+    pixels_per_point: f32,
+}
+impl Profile {
+    pub(super) fn panel_rect(self, scroll: f32) -> Rect {
+        Rect::from_min_max(
+            pos2(
+                self.origin.x + 337. * self.unit,
+                (self.origin.y + 125. * self.unit - scroll).max(self.bounds.top()),
+            ),
+            self.origin + vec2(1585., 1002.) * self.unit,
+        )
+    }
+
+    // Idle option rows are presentation inside a group-sized focus target.
+    // In edit mode each becomes a target: grow its pitch, not its hitbox,
+    // so adjacent pointer rows never overlap on a HiDPI 1080p framebuffer.
+    pub(super) fn choice_pitch(self, editing: bool) -> f32 {
+        if editing {
+            let minimum_points =
+                (paint::MIN_HIT_TARGET_PX * self.pixels_per_point).ceil() / self.pixels_per_point;
+            55_f32.max(minimum_points / self.unit)
+        } else {
+            55.
+        }
+    }
+}
+
+/// Explicit install scope takes precedence over the tab's implicit scope.
+/// All Games with no scope selected must not claim Installed or set filters.
+pub(super) fn scope_hint(m: &LibraryModel) -> Option<InstallScope> {
+    match (m.active_tab, m.install_scope) {
+        (LibraryTab::Installed, InstallScope::All) => Some(InstallScope::InstalledLocal),
+        (_, InstallScope::All) => None,
+        (_, selected) => Some(selected),
+    }
 }
 
 pub(super) fn reference(
@@ -69,7 +104,7 @@ pub(super) fn reference(
     m: &LibraryModel,
 ) -> Option<Profile> {
     if !allowed
-        || m.active_tab != LibraryTab::Installed
+        || !m.active_tab.has_gap16_filter_sheet()
         || m.search_open
         || !m.search_query.is_empty()
         || m.drilled_collection.is_some()
@@ -88,10 +123,13 @@ pub(super) fn reference(
         screen.max,
     )
     .intersect(ui.clip_rect());
-    let u = sort_picker_reference(bounds, screen, s, ui.ctx().pixels_per_point())?.unit;
-    // A standard 55-design-pixel checkbox must still meet the logical hit floor.
-    if !(1600.0..=2240.0).contains(&(screen.width() * ui.ctx().pixels_per_point()))
-        || 55. * u < paint::MIN_HIT_TARGET_PX
+    let ppp = ui.ctx().pixels_per_point();
+    let u = sort_picker_reference(bounds, screen, s, ppp)?.unit;
+    // The smallest outer action is 75 design pixels. Nested controls use
+    // choice_pitch() while editing. Keep the original accessible fallback for
+    // layouts where even the outer action is too small or the panel is clipped.
+    if !(1600.0..=2240.0).contains(&(screen.width() * ppp))
+        || (75. * u * ppp).floor() / ppp < paint::MIN_HIT_TARGET_PX
     {
         return None;
     }
@@ -106,6 +144,7 @@ pub(super) fn reference(
         bounds,
         unit: u,
         origin: screen.min,
+        pixels_per_point: ppp,
     })
 }
 #[derive(Clone)]
@@ -113,7 +152,8 @@ struct Choice {
     id: Id,
     label: String,
     checked: bool,
-    action: LibraryAction,
+    // None means selected by the tab itself, not an editable stored facet.
+    action: Option<LibraryAction>,
 }
 fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
     let mut rows = Vec::new();
@@ -122,7 +162,7 @@ fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
             id,
             label: label.into(),
             checked,
-            action,
+            action: Some(action),
         })
     };
     let cat = |n: u32| Id::unique(("gap16-category", n));
@@ -162,7 +202,7 @@ fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
                 add(
                     drawer_scope_id(scope),
                     scope.localized_label(),
-                    m.install_scope == scope,
+                    scope_hint(m).unwrap_or(InstallScope::All) == scope,
                     LibraryAction::SetInstallScope(scope),
                 );
             }
@@ -231,7 +271,26 @@ fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
             }
         }
     }
+    if group == Group::Status
+        && m.active_tab == LibraryTab::Installed
+        && m.install_scope == InstallScope::All
+    {
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|r| r.id == drawer_scope_id(InstallScope::InstalledLocal))
+        {
+            row.action = None;
+        }
+    }
     rows
+}
+#[cfg(test)]
+pub(super) fn scope_row_state(m: &LibraryModel, wanted: InstallScope) -> (bool, bool) {
+    let row = choices(Group::Status, m)
+        .into_iter()
+        .find(|r| r.id == drawer_scope_id(wanted))
+        .unwrap();
+    (row.checked, row.action.is_some())
 }
 fn line(p: &Painter, at: Pos2, width: f32, label: &str, size: f32, color: Color32, bold: bool) {
     paint::line(
@@ -256,11 +315,13 @@ fn button(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, text: &str
     }
     hit
 }
-fn check(p: &Painter, r: Rect, on: bool, u: f32, focused: bool) {
+fn check(p: &Painter, r: Rect, on: bool, u: f32, focused: bool, enabled: bool) {
     p.rect_filled(
         r,
         primitives::corner_radius(3. * u),
-        if on {
+        if !enabled {
+            Color32::from_rgb(56, 63, 72)
+        } else if on {
             CHECK
         } else if focused {
             FOCUS
@@ -270,7 +331,7 @@ fn check(p: &Painter, r: Rect, on: bool, u: f32, focused: bool) {
     );
     if on {
         let a = r.min;
-        let stroke = Stroke::new(3. * u, Color32::WHITE);
+        let stroke = Stroke::new(3. * u, if enabled { Color32::WHITE } else { MUTED });
         p.line_segment([a + vec2(6., 15.) * u, a + vec2(13., 22.) * u], stroke);
         p.line_segment([a + vec2(13., 22.) * u, a + vec2(25., 8.) * u], stroke);
     }
@@ -338,13 +399,10 @@ pub(super) fn draw(
         bounds,
         unit: u,
         origin: o,
+        ..
     } = profile;
     let p0 = state.scroll.pos.max(0.);
-    let max = o + vec2(1585., 1002.) * u;
-    let panel = Rect::from_min_max(
-        pos2(o.x + 337. * u, (o.y + 125. * u - p0).max(bounds.top())),
-        max,
-    );
+    let panel = profile.panel_rect(p0);
     if draw_reference_sort_picker_shell(ui, bounds, panel) {
         return (None, true);
     }
@@ -352,7 +410,11 @@ pub(super) fn draw(
     let p = body.painter().with_clip_rect(panel);
     p.rect_filled(panel, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
     let frame = ui.ctx().cumulative_frame_nr();
-    ui.data_mut(|d| d.insert_temp(marker(), frame));
+    if m.active_tab == LibraryTab::Installed {
+        ui.data_mut(|d| d.insert_temp(marker(), frame));
+    } else {
+        ui.data_mut(|d| d.remove::<u64>(marker()));
+    }
     let pos = |x, y| o + vec2(x * u, y * u - p0);
     let rect = |x, y, xx, yy| Rect::from_min_max(pos(x, y), pos(xx, yy));
     let any_id = Id::unique("gap16-deck-any");
@@ -523,26 +585,27 @@ pub(super) fn draw(
             }
         }
     }
-    // Status from the tab itself (not a stored filter and never a fabricated count).
-    line(
-        &p,
-        pos(401., 833.),
-        1100. * u,
-        &format!(
-            "{} {}",
-            icons::CHECK,
-            InstallScope::InstalledLocal.localized_label()
-        ),
-        26. * u,
-        INK,
-        false,
-    );
-    let mut y = 864.;
+    // On Installed, the implicit tab scope is real. On the default grid show
+    // this row only if the user actually selected an install-scope facet.
+    let hint = scope_hint(m);
+    if let Some(scope) = hint {
+        line(
+            &p,
+            pos(401., 833.),
+            1100. * u,
+            &format!("{} {}", icons::CHECK, scope.localized_label()),
+            26. * u,
+            INK,
+            false,
+        );
+    }
+    let mut y = if hint.is_some() { 864. } else { 809. };
     let mut reveal = None;
     for group in Group::ALL {
         let open = editing == Some(group);
         let rows = choices(group, m);
-        let height = group.height(rows.len(), open);
+        let pitch = profile.choice_pitch(open);
+        let height = group.height(rows.len(), open) + rows.len() as f32 * (pitch - 55.);
         let card = rect(390., y, 1531., y + height);
         let section = editing.is_none().then(|| {
             button(
@@ -596,8 +659,8 @@ pub(super) fn draw(
                 next_edit = Some((
                     group,
                     rows.iter()
-                        .find(|row| row.checked)
-                        .or_else(|| rows.first())
+                        .find(|row| row.checked && row.action.is_some())
+                        .or_else(|| rows.iter().find(|row| row.action.is_some()))
                         .map(|row| row.id),
                 ));
             }
@@ -649,9 +712,11 @@ pub(super) fn draw(
         if !selector || open {
             let base = y + 91. + if group == Group::Hardware { 86. } else { 0. };
             for (i, choice) in rows.iter().enumerate() {
-                let top = base + i as f32 * 55.;
-                let r = rect(421., top, 1500., top + 55.);
-                let hit = open
+                let top = base + i as f32 * pitch;
+                let cy = top + pitch / 2.;
+                let r = rect(421., top, 1500., top + pitch);
+                let enabled = choice.action.is_some();
+                let hit = (open && enabled)
                     .then(|| button(&body, &mut state.focus, choice.id, r, panel, &choice.label));
                 let selected = hit.as_ref().is_some_and(|h| h.focused);
                 if selected {
@@ -659,22 +724,29 @@ pub(super) fn draw(
                 }
                 check(
                     &p,
-                    rect(443., top + 11., 474., top + 42.),
+                    rect(443., cy - 16.5, 474., cy + 14.5),
                     choice.checked,
                     u,
                     selected,
+                    enabled,
                 );
                 line(
                     &p,
-                    pos(489., top + 27.5),
+                    pos(489., cy),
                     985. * u,
                     &choice.label,
                     28. * u,
-                    if selected { SpPalette::FOCUS_INK } else { INK },
+                    if !enabled {
+                        MUTED
+                    } else if selected {
+                        SpPalette::FOCUS_INK
+                    } else {
+                        INK
+                    },
                     false,
                 );
                 if hit.is_some_and(|h| h.activated) && r.intersect(panel).is_positive() {
-                    action = Some(choice.action.clone());
+                    action = choice.action.clone();
                 }
             }
         }

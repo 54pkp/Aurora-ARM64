@@ -10,24 +10,21 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**: sign in, pick a game, launch it, use the in-game menu and resume. The interface is Rust + egui; games use native Wayland, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 21 Dec 2026, 10:22 UTC** · [Latest progress](#latest-progress) · [Overall progress](#overall-progress) · [1:1 acceptance](#steam-official-game-mode-11-acceptance) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream](#upstream-overview)
+**Development preview · 21 Dec 2026, 14:55 UTC** · [Latest progress](#latest-progress) · [Overall progress](#overall-progress) · [1:1 acceptance](#steam-official-game-mode-11-acceptance) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream](#upstream-overview)
 
 ## Latest progress
 
-**2026-12-21 · 18:22 UTC+8**
+**2026-12-21 · 22:55 UTC+8**
 
-**Closeout.** gap16-20 and gap16-21 are Steam Web store pages and are closed as **NA** at the user's direction: the 537 pool is **535/537 ≤2% + 2 NA**. P1 v2 CI passed at 18:14; P2 v2 is on `main` (`4568dce1`) and its CI passed at 18:22. QA W8 reached 265 captures with no new 2% pass. The 27-item 1:1 count is unchanged.
+Main is at `7f15c854` (W200). The deployed QA candidate is the previous wave, `.aurora-qa-d6a1a7fd-2250`. Neither the deployment nor CI is a visual pass.
 
-| Track | Status (18:22 UTC+8) | Next |
-| --- | --- | --- |
-| **Gap-scene mocks** (537; W170 frozen broad non-art, 2%) | **535/537 ≤2% + 2 NA.** gap16-20 and gap16-21 are Steam Web store pages, closed as NA at the user's direction (stop values 2.8855% / 2.7715%; the W191B gap16 lanes were cancelled). gap16-17 **1.8169%** and gap16-22 **1.6979%** remain passed. W188–W191A also cut many near-line frames to 1.3–1.8% (s06 **1.3101%**, s04 **1.4691%**, g15-09 **1.5741%**, g-path **1.5909%**). | Closed — no more iteration on the 2 Web pages. Offline mocks only. |
-| **Bridge P0** (W177) | [`bf373a54`](https://github.com/54pkp/Aurora-ARM64/commit/bf373a5445a4332a04d6c9d4943e2de6220be501) on main; [CI 50765212475](https://github.com/54pkp/Aurora-ARM64/actions/runs/50765212475) success; deployed; W6–W8 on-device QA ran on it. **W6/W7 confirmed the P0 effects** (installed 119 / non-Steam 17 / favourites 190, default sort Recent, 10-item sort menu, LaunchPopup, local playtime) and logged issues: offline connection-error dialog swallows the first input; "Great on Deck" 59 vs 2819; library pixel scores fell with the default sort change; detail activity scroll stops after one step. W8: the settings · controller page is a full content page. | Fix or decide the W6/W7 issues; deploy the P1 v2 + P2 v2 candidate and re-test. |
-| **Bridge P1 v2** (6 packs + 3 fixes) | [`274fec34`](https://github.com/54pkp/Aurora-ARM64/commit/274fec3435666c3d50d257e70b318498f35b5ebe) + i18n fix [`5bff2921`](https://github.com/54pkp/Aurora-ARM64/commit/5bff29216a30febe7b141a7fecdbe5ca2ef4492b) on main (27 files, +1496/−219; read-only static collections, stable collection keys, late-shot fix). [CI 50775851569](https://github.com/54pkp/Aurora-ARM64/actions/runs/50775851569) **success at 18:14**. Independent audit: acceptable, do not roll back; one medium gap (late failure receipts not recorded locally). | Deploy with P2 v2; QA same-state comparison on the new candidate. |
-| **Bridge P2 v2** (4 packs) | [`4568dce1`](https://github.com/54pkp/Aurora-ARM64/commit/4568dce19e7183062030787d321ef0b30921e73f) on main at 18:09 (13 files, +1902/−49): controller settings pages, R5 directives, input guide + calibration wizard, hidden/manage/product-code/misc. Merge review: cargo check exit 0; 22 tests passed (4 wizard + 18 action_layers). [CI 50777195232](https://github.com/54pkp/Aurora-ARM64/actions/runs/50777195232) **success at 18:22**. Independent review: partial wiring, not full P2 acceptance. | Deploy with P1 v2; device checks. |
-| **On-device QA** (W1–W8) | **265 captured / 31 NA / 3 invalid / 238 not captured.** W8 on `bf373a54`: 22+22 PNG, +9 captured, 0 new 2% passes; found the settings · controller page is a full content page (9 focus steps, input test, calibration sub-page). 2% passes remain VVVVVV title/in-game frames only (no Aurora UI) → **0 Aurora-UI gaps ≤2%**; 0/7 same-state items ≤0.3%. | Remaining 238 are mostly structural NA candidates; QA on the new candidate after deployment. |
-| **Steam 1:1 acceptance** | 27 items: **0 done / 20 pending / 1 not done / 6 suspected**. Round 16 measured no new overlay pairs. | Official reference × Odin 3 overlay. |
+| Track | Result at 22:55 UTC+8 |
+| --- | --- |
+| Main and ARM64 CI | W194B (6 packs), W195B (6), W196 (11), W198 (5) and W200 (4 plus a settings-rail regression test) landed. Four CI runs succeeded; the W200 run was still in progress at the cutoff. |
+| On-device QA | W10/W11/W12 scored 77/7/26 targets; none met 2%. W13a on `c70579cc`: seven matched F4 sort rows differed by **4.3241–4.6089%**; the F3 filter entry differed by **57.1400%** in a different state (diagnostic only). |
+| Coverage and acceptance | **269 captured / 27 NA / 3 invalid / 238 not captured**. Historical ≤2%: **7/269**, all game-only frames; **0 new passes**, still 0 Aurora UI passes. Offline mocks remain **535/537 ≤2% + 2 NA**. The separate 27-item 1:1 ledger is unchanged: 0 done / 20 pending / 1 not done / 6 suspected. |
 
-**Detail:** [2026-12-21 progress report](docs/odin3-2026-12-21-progress.zh-CN.md) (gap16 NA closeout, W6–W8 QA, P1/P2 reviews, pool improvements, evidence names) · **Earlier daily notes:** [English](docs/odin3-progress-history.md) · [简体中文](docs/odin3-progress-history.zh-CN.md)
+[Daily report: CI, candidates and QA evidence](docs/odin3-2026-12-21-progress.zh-CN.md) · Earlier notes: [English](docs/odin3-progress-history.md) / [简体中文](docs/odin3-progress-history.zh-CN.md)
 
 ## Overall progress
 

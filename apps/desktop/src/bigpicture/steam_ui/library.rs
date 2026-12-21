@@ -86,6 +86,12 @@ pub(crate) enum LibraryTab {
 }
 
 impl LibraryTab {
+    /// Ordinary game grids that own the wide F3 sheet. Do not hijack special
+    /// views (collections, Remote Play, soundtracks, etc.) or their controls.
+    pub(crate) fn has_gap16_filter_sheet(self) -> bool {
+        matches!(self, Self::AllGames | Self::Installed)
+    }
+
     pub(crate) const ALL: [Self; 8] = [
         Self::GreatOnDeck,
         Self::AllGames,
@@ -631,6 +637,14 @@ pub(crate) fn draw(
         super::super::settings::gap8_shell_unit(bp, ui, f.view, f.s, verified_odin && !covered)
             .and_then(|u| CollectionGrid::fit(u, f.view.width()))
     } else { None };
+    // The FPS overlay's bright ink is not the user's high-contrast UI choice.
+    // The grid is painted before its modal, so publish the actual setting for
+    // THIS F4 frame only. An unrelated drawer or stale frame cannot opt in.
+    if sort_open && verified_odin && !other_overlay && !f.app.demo && bp.is_steam_skin() {
+        let actual = bp.settings.ensure_accessibility_loaded().high_contrast;
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.data_mut(|d| d.insert_temp(Id::unique("bp-f4-host-ui-contrast"), (frame, actual)));
+    }
     let odin_sort_backdrop_contrast = odin_library_disabled_sort_contrast(
         verified_odin, sort_open, other_overlay, ui, model,
         || bp.settings.ensure_accessibility_loaded().high_contrast,
@@ -2780,9 +2794,24 @@ fn sort_menu_viewport(bounds: Rect, screen: Rect, s: f32) -> (Rect, f32) {
     (Rect::from_min_size(pos2(bounds.center().x - width * 0.5, top), vec2(width, height)), row)
 }
 
+fn w201_sort_host_contrast(ctx: &egui::Context) -> Option<bool> {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<(u64, bool)>(Id::unique("bp-f4-host-ui-contrast")))
+        .filter(|(seen, _)| *seen == frame).map(|(_, high)| high)
+}
+
+/// Share the panel's actual accessibility, scale and hit-target gate with its chrome.
+pub(super) fn w201_sort_chrome_unit(ui: &Ui, full: Rect, s: f32) -> Option<f32> {
+    if w201_sort_host_contrast(ui.ctx()) != Some(false) { return None; }
+    let screen = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - chrome::footer_height(full, s)));
+    let bounds = Rect::from_min_max(pos2(screen.left(), screen.top() + chrome::header_height(screen, s)), screen.max);
+    sort_picker_reference(bounds, screen, s, ui.ctx().pixels_per_point()).map(|r| r.unit)
+}
+
 // Reference values are physical pixels of the o-35 1920x1080 sample.
 // Use viewport units, not a fixed screen/DPI or the runtime artwork.
 const SORT_PICKER_REFERENCE_PITCH: f32 = 91.2;
+const W201_SORT_RASTER_PITCH: f32 = 547.0 / 6.0;
 const SORT_PICKER_REFERENCE_FIRST_BASELINE: f32 = 56.0;
 
 #[derive(Clone, Copy)]
@@ -2809,7 +2838,7 @@ fn sort_picker_reference(bounds: Rect, screen: Rect, s: f32, ppp: f32) -> Option
         || screen.width() * ppp < 1280.0
         // Rounded adjacent edges can lose a physical pixel. Use their minimum
         // logical gap, not just the unsnapped ideal row, to honor the hit floor.
-        || (row_h * ppp).floor() / ppp < paint::MIN_HIT_TARGET_PX
+        || (W201_SORT_RASTER_PITCH * unit * ppp).floor() / ppp < paint::MIN_HIT_TARGET_PX
         || (full_height / unit - 1080.0).abs() > 24.0
         || (s / unit - 1.8).abs() > 0.12
     {
@@ -2835,8 +2864,15 @@ impl SortPickerRow {
     fn new(viewport: Rect, index: usize, row_h: f32, scroll: f32, reference: Option<SortPickerReference>) -> Self {
         let top = viewport.top() + index as f32 * row_h - scroll;
         let rect = if let Some(r) = reference {
-            let bottom = viewport.top() + (index + 1) as f32 * row_h - scroll;
-            Rect::from_min_max(pos2(viewport.left(), r.snap(top)), pos2(viewport.right(), r.snap(bottom)))
+            // W13a official F4 focuses 0..6 start at 105,196,287,378,469,560,652.
+            // The paint/hit boundary floors a fractional CSS edge; the text
+            // baseline still uses the unsnapped nominal pitch measured earlier.
+            let pitch = row_h * (W201_SORT_RASTER_PITCH / SORT_PICKER_REFERENCE_PITCH);
+            let edge = |i: usize| {
+                let physical = (viewport.top() - scroll + i as f32 * pitch) * r.pixels_per_point;
+                (physical + 0.0001).floor() / r.pixels_per_point
+            };
+            Rect::from_min_max(pos2(viewport.left(), edge(index)), pos2(viewport.right(), edge(index + 1)))
         } else {
             Rect::from_min_size(pos2(viewport.left(), top), vec2(viewport.width(), row_h))
         };
@@ -3196,7 +3232,8 @@ fn draw_sort_menu(
         return (None, false);
     }
 
-    let high_contrast = is_high_contrast_ctx(ui.ctx());
+    let high_contrast = verified_odin.then(|| w201_sort_host_contrast(ui.ctx())).flatten()
+        .unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
     let reference = if verified_odin && !high_contrast {
         sort_picker_reference(bounds, screen, s, ui.ctx().pixels_per_point())
     } else {
@@ -5299,6 +5336,41 @@ mod tests {
     }
 
     #[test]
+    fn w201_f4_seven_touch_edges_follow_measured_frames_at_two_dpis() {
+        for (u, ppp) in [(1.0, 1.0), (0.5, 2.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0*u, 1008.0*u));
+            let r = sort_picker_reference(screen, screen, 1.8*u, ppp).unwrap();
+            let edges = [105.,196.,287.,378.,469.,560.,652.,743.];
+            for i in 0..7 {
+                let row = SortPickerRow::new(r.card, i, r.row_h, 0., Some(r));
+                assert_eq!((row.rect.top()*ppp, row.rect.bottom()*ppp), (edges[i], edges[i+1]));
+                assert!(row.rect.height() >= paint::MIN_HIT_TARGET_PX);
+            }
+        }
+    }
+
+    #[test]
+    fn w201_f4_fps_ink_does_not_choose_the_generic_modal_or_leak_into_next_frame() {
+        let ctx = egui::Context::default();
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
+        let drawer = Rect::from_min_max(full.min, pos2(1920., 1008.));
+        for actual in [Some(false), None, Some(true)] {
+            let mut state = LibraryFilterDrawerState::sort_menu(0.);
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect: Some(full), ..Default::default()}, |ui| {
+                ui.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+                if let Some(high) = actual {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    ui.data_mut(|d| d.insert_temp(Id::unique("bp-f4-host-ui-contrast"), (frame, high)));
+                }
+                assert_eq!(w201_sort_chrome_unit(ui, full, 1.8).is_some(), actual == Some(false));
+                assert_eq!(draw_sort_menu(&mut state,ui,drawer,1.8,LibrarySortMode::Title,true), (None,false));
+                let r = state.focus.focused().unwrap().0;
+                assert_eq!(r.left()==695. && r.top()==105., actual==Some(false));
+            }); out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w196_gap16_f4_seven_focus_steps_preserve_saved_choice() {
         let ctx = egui::Context::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.,1080.));
@@ -5310,7 +5382,7 @@ mod tests {
                 assert_eq!(draw_sort_menu(&mut state,ui,drawer,1.8,LibrarySortMode::Title,true),(None,false));
                 assert_eq!(state.focus.current,Some(SORT_MENU_ENTRIES[i].id()));
                 let r=state.focus.focused().unwrap().0;
-                assert_eq!(r.left(),695.); assert_eq!(r.top(),(105.+91.2*i as f32).round());
+                assert_eq!(r.left(),695.); assert_eq!(r.top(),[105.,196.,287.,378.,469.,560.,652.][i]);
             }); rendered.textures_delta.clear();
         }
         assert!(state.handle_press(Press::B,8.));
@@ -5349,6 +5421,110 @@ mod tests {
         assert_eq!(step(&mut state,Some(Press::B)),None);
         assert_eq!(state.focus.current,Some(gap16_filter::Group::Mode.id()));
         assert!(state.handle_press(Press::B,3.));
+    }
+
+    #[test]
+    fn w201_f3_default_grid_is_centered_without_inventing_an_installed_filter() {
+        let mut m = sample_model(LibraryTab::AllGames);
+        assert_eq!(gap16_filter::scope_hint(&m), None);
+        assert_eq!(gap16_filter::scope_row_state(&m, InstallScope::InstalledLocal), (false, true));
+        m.install_scope = InstallScope::NotInstalled;
+        assert_eq!(gap16_filter::scope_hint(&m), Some(InstallScope::NotInstalled));
+        m.install_scope = InstallScope::All;
+        m.active_tab = LibraryTab::Installed;
+        assert_eq!(gap16_filter::scope_hint(&m), Some(InstallScope::InstalledLocal));
+        assert_eq!(gap16_filter::scope_row_state(&m, InstallScope::InstalledLocal), (true, false));
+        assert_eq!(gap16_filter::scope_row_state(&m, InstallScope::All), (false, true));
+
+        let ctx = egui::Context::default();
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
+        let screen = Rect::from_min_max(full.min, pos2(1920., 1008.));
+        let strip = Rect::from_min_max(pos2(69., 201.), pos2(1851., 251.));
+        let mut state = LibraryFilterDrawerState::new(0.);
+        m.active_tab = LibraryTab::AllGames;
+        for (step, target) in [
+            Id::unique("gap16-deck-any"), Id::unique("gap16-more-filters"),
+            gap16_filter::Group::Mode.id(), gap16_filter::Group::Status.id(),
+            gap16_filter::Group::Hardware.id(), gap16_filter::Group::Features.id(),
+            gap16_filter::Group::Language.id(),
+        ].into_iter().enumerate() {
+            if step != 0 { assert!(!state.handle_press(Press::Move(Dir::Down), step as f64)); }
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                let r = gap16_filter::reference(ui, screen, 1.8, true, &m).unwrap();
+                assert_eq!(gap16_filter::draw(&mut state, ui, screen, r, &m), (None, false));
+                assert_eq!(state.focus.current, Some(target));
+                // Opening All Games must not leave the Installed chip marker,
+                // even on a subsequent switch to the Installed tab.
+                let mut installed = sample_model(LibraryTab::Installed);
+                installed.install_scope = InstallScope::All;
+                assert!(!gap16_filter::paint_return_chip(ui, &installed, 69., strip, Some(1.)));
+            });
+            out.textures_delta.clear();
+            state.scroll.pos = state.scroll.target;
+        }
+    }
+
+    #[test]
+    fn w201_f3_installed_seven_settled_focus_rects_follow_official_geometry() {
+        let ctx = egui::Context::default();
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
+        let screen = Rect::from_min_max(full.min, pos2(1920., 1008.));
+        let m = sample_model(LibraryTab::Installed);
+        let mut state = LibraryFilterDrawerState::new(0.);
+        // Public flat fills, measured at x=400 in g16-09..15, end exclusive.
+        for (step, (top, bottom)) in [(559., 675.), (679., 794.), (608., 949.),
+                (492., 888.), (463., 889.), (492., 888.), (680., 888.)].into_iter().enumerate() {
+            if step != 0 { assert!(!state.handle_press(Press::Move(Dir::Down), step as f64)); }
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                    let r = gap16_filter::reference(ui, screen, 1.8, true, &m).unwrap();
+                    assert_eq!(gap16_filter::draw(&mut state, ui, screen, r, &m), (None, false));
+                });
+                out.textures_delta.clear();
+                state.scroll.pos = state.scroll.target;
+            }
+            let (actual, _) = state.focus.focused().unwrap();
+            assert_eq!((actual.left(), actual.right()), (390., 1531.));
+            assert!((actual.top() - top).abs() <= 1. && (actual.bottom() - bottom).abs() <= 1.,
+                    "g16-{:02}: expected [{top}, {bottom}), got {actual:?}", step + 9);
+        }
+    }
+
+    #[test]
+    fn w201_f3_real_density_preserves_touch_floor_and_fallbacks() {
+        // Same physical 1920x1080 at 1.5 px/pt. Top-level buttons are 50 pt;
+        // the idle group rows are not clickable until that group is edited.
+        let ctx = egui::Context::default();
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        let screen = Rect::from_min_max(full.min, pos2(1280., 672.));
+        let mut raw = egui::RawInput { screen_rect: Some(full), ..Default::default() };
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+        let mut out = ctx.run_ui(raw, |ui| {
+            assert_eq!(ui.ctx().pixels_per_point(), 1.5);
+            let mut m = sample_model(LibraryTab::AllGames);
+            let r = gap16_filter::reference(ui, screen, 1.2, true, &m).unwrap();
+            assert!(r.choice_pitch(true) * (1280. / 1920.) >= paint::MIN_HIT_TARGET_PX);
+            assert_eq!(r.choice_pitch(false), 55.);
+            assert!((r.panel_rect(0.).left() * 1.5 - 337.).abs() < 0.001);
+            assert!((r.panel_rect(0.).width() * 1.5 - 1248.).abs() < 0.001);
+            assert!(gap16_filter::reference(ui, screen, 1.2, false, &m).is_none());
+            m.search_open = true;
+            assert!(gap16_filter::reference(ui, screen, 1.2, true, &m).is_none());
+            m.search_open = false;
+            m.search_query = "x".into();
+            assert!(gap16_filter::reference(ui, screen, 1.2, true, &m).is_none());
+            m.search_query.clear();
+            for tab in [LibraryTab::Collections, LibraryTab::Favorites, LibraryTab::RemotePlay,
+                        LibraryTab::GreatOnDeck, LibraryTab::Soundtracks, LibraryTab::NonSteam] {
+                m.active_tab = tab;
+                assert!(gap16_filter::reference(ui, screen, 1.2, true, &m).is_none());
+            }
+            m.active_tab = LibraryTab::Installed;
+            assert!(gap16_filter::reference(ui, screen, 1.2, true, &m).is_some());
+            ui.set_clip_rect(screen.shrink(170.));
+            assert!(gap16_filter::reference(ui, screen, 1.2, true, &m).is_none());
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
@@ -5487,7 +5663,7 @@ mod tests {
             assert_eq!((viewport.left() * ppp, viewport.top() * ppp), (695.0, 105.0));
             assert_eq!((viewport.right() * ppp, viewport.bottom() * ppp), (1227.0, 1002.0));
             assert_eq!(first.rect.bottom() * ppp, 196.0);
-            assert_eq!((last.rect.top() * ppp, last.rect.bottom() * ppp), (926.0, 1017.0));
+            assert_eq!((last.rect.top() * ppp, last.rect.bottom() * ppp), (925.0, 1016.0));
             assert_eq!(SortPickerReferenceLabel::Han.baseline(r, first) * ppp, 161.0);
             assert_eq!(SortPickerReferenceLabel::Han.baseline(r, last) * ppp, 982.0);
             for i in 1..SORT_MENU_ENTRIES.len() {

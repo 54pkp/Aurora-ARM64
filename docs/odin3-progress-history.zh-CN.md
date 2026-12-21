@@ -4,6 +4,10 @@
 
 English: [odin3-progress-history.md](odin3-progress-history.md)
 
+## 2026-12-21 22:55（北京时间）
+
+W194B 至 W200 已合入主线（`7f15c854`）；实机已部署 W198 候选。W10–W13a 无新增 Aurora UI 帧过 2%。各版本、CI、排序同焦点与筛选诊断分的区别见[当日进展](odin3-2026-12-21-progress.zh-CN.md)。
+
 **《VVVVVV》、《TUNIC》以及经授权官方 Steam 交接的《讨鬼传 2》均已在奥丁 3 无 Gamescope 原生 Sway Vulkan 120 Hz 内屏全屏运行。** 首轮 17 项实体屏失败已全部清零（17/17 通过）。在完整端到端回归验收完成前仍建议保留原有启动入口。
 
 ## 整体进度

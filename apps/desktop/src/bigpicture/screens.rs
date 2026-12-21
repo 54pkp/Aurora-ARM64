@@ -1151,6 +1151,7 @@ fn build_home_model(
                     app_id,
                     post_index,
                     title: e.title,
+                    summary: e.summary,
                     source_meta,
                     image_urls,
                 }
@@ -1287,7 +1288,61 @@ fn build_home_model(
         }
     }
 
+    // These are two distinct live sources. Play Next/ML or online presence cannot
+    // stand in for either an installed update or a Steam friends recommendation.
+    let mut updates = Vec::new();
+    let mut popular = Vec::new();
+    if show_whats_new && bp.steam_home_tab == super::steam_ui::home::HomeTab::WhatsNew
+        && !news.is_empty()
+    {
+        let rows = folder_rows(f.app);
+        let mut latest: Vec<_> = installed.into_iter().flat_map(|m| m.iter())
+            .filter_map(|(id, i)| {
+                let game = rows.get(*i)?;
+                let date = game.last_updated.filter(|d| *d > 0)?;
+                (game.app_id == *id && *id != 0 && !hidden.contains(id)).then_some((date, game))
+            }).collect();
+        let sort_key = |(date, game): &(u64, &model::InstalledGame)| {
+            (std::cmp::Reverse(*date), game.app_id)
+        };
+        if latest.len() > 12 {
+            latest.select_nth_unstable_by_key(12, sort_key);
+            latest.truncate(12);
+        }
+        latest.sort_unstable_by_key(sort_key);
+        updates.extend(latest.into_iter().map(|(date, game)| {
+            let when = ui::date(date);
+            let subtitle = match game.last_update_bytes.filter(|bytes| *bytes > 0) {
+                Some(bytes) => format!("{} / {when}", ui::bytes(bytes)),
+                None => when,
+            };
+            HomeRecommendedCard {
+                app_id: game.app_id, title: game.name.clone(), subtitle, owned_play_next: true,
+            }
+        }));
+        if f.app.prefs.bp_home_store_recommendations
+            && let Some(recs) = &f.app.state.store_recs
+            && let Some((_, ids)) = recs.queues.iter().find(|(key, _)| key == "friends")
+        {
+            for &id in ids {
+                if id == 0 || hidden.contains(&id)
+                    || popular.iter().any(|c: &HomeRecommendedCard| c.app_id == id)
+                { continue; }
+                let owned = installed.is_some_and(|m| m.contains_key(&id))
+                    || f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&id));
+                let title = f.app.state.app_name(id).map(String::from)
+                    .unwrap_or_else(|| format!("App {id}"));
+                popular.push(HomeRecommendedCard {
+                    app_id: id, title, subtitle: String::new(), owned_play_next: owned,
+                });
+                if popular.len() == 12 { break; }
+            }
+        }
+    }
+
     HomeModel {
+        updates,
+        popular,
         installed_ready: installed.is_some(),
         carousel,
         active_tab: bp.steam_home_tab,
@@ -2462,7 +2517,7 @@ pub(crate) fn build_library_model_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Fra
                 counts.remote_play += 1;
             }
             if let Some(o) = e.owned {
-                if collect_languages && active_tab == LibraryTab::Installed {
+                if collect_languages && active_tab.has_gap16_filter_sheet() {
                     languages.extend(o.supported_languages.iter().map(String::as_str).filter(|s| !s.trim().is_empty()));
                 }
                 for &gid in &o.genres {
@@ -4141,6 +4196,9 @@ pub(crate) fn build_gear_menu_model(
         && !f.app.exiting && f.app.state.account != "demo" && model::account_id(f.app.state.steam_id) != 0
         && f.app.state.phase == client::state::Phase::LoggedIn;
     GameGearMenuModel {
+        detail_gear: bp.is_steam_skin() && !bp.in_game() && !is_soundtrack
+            && matches!(bp.page(), Page::Game(app) if app == id)
+            && !bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints),
         gap6_keyboard_play: None,
         app_id: id,
         title,

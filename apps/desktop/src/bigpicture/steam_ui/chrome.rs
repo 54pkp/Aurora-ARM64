@@ -1213,12 +1213,15 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         || bp.pin_modal_open()
         || bp.game_gear_menu.is_some();
     let route_page = bp.page();
-    let odin = OdinChrome::for_page(
+    let sort_chrome = matches!(route_page, Page::Tab(Tab::Library))
+        && bp.library_filter_drawer.as_ref().is_some_and(|d| d.is_sort_menu())
+        && super::library::w201_sort_chrome_unit(ui, screen, s).is_some();
+    let odin = if sort_chrome { Some(OdinChrome::Library) } else { OdinChrome::for_page(
         &route_page, verified_odin,
         drawer_open || modal_open || bp.osk_open() || high_contrast || bp.in_game()
             || bp.shortcut_picker.is_some() || super::super::settings::settings_dropdown_visible(bp),
         screen, ui.ctx().pixels_per_point(),
-    );
+    ) };
 
     let mut layout = compute_top_bar_layout(
         screen,
@@ -1387,6 +1390,16 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
 
     if !state.opaque && let Page::Game(app_id) = bp.page() {
         paint_detail_blur(ui, paint_layout.bar_rect, app_id, state.bg_opacity);
+    }
+    if sort_chrome {
+        // The official sort modal suppresses Search but keeps the real status
+        // strip bright. Undo ONLY the disabled painter factor, not disabled
+        // input or transition opacity; timings/identity/radio data stay live.
+        paint_layout.search_rect = Rect::NOTHING;
+        let disabled = ui.visuals().disabled_alpha();
+        if !ui.is_enabled() && disabled.is_finite() && disabled > 0.0 {
+            ui.set_opacity((ui.opacity() / disabled).clamp(0.0, 1.0));
+        }
     }
     let p = ui.painter().clone();
     paint_top_bar_chrome(&p, &paint_layout, &state, s, odin);
@@ -1724,15 +1737,23 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     use gap6_reference::Key;
     // Overlay owners still receive A/B/Guide from their existing input paths;
     // they must never reveal the covered grid's options or sort action.
+    let sort = matches!(page, Page::Tab(Tab::Library))
+        && bp.library_filter_drawer.as_ref().is_some_and(|d| d.is_sort_menu());
     let overlay = if let Some(gear) = &bp.game_gear_menu {
         if !gear.gap6_legend { return false; }
         true
-    } else { bp.menu.is_some() };
+    } else { bp.menu.is_some() || sort };
     let home = matches!(page, Page::Tab(Tab::Home));
     let library = matches!(page, Page::Tab(Tab::Library));
     if !(home || library || matches!(page, Page::Game(_))) { return false; }
     let keyboard = bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints);
-    let Some(u) = gap6_keyboard_unit(bp, ui, screen, f.s, keyboard) else { return false; };
+    let profile = if sort {
+        // Only a genuine keyboard edge/explicit keyboard preference gets keycaps;
+        // the controller legend and other modals/OSK stay on their normal paths.
+        if !keyboard || !ui.is_enabled() || i18n::language() != i18n::Lang::SimplifiedChinese { return false; }
+        super::library::w201_sort_chrome_unit(ui, screen, f.s)
+    } else { gap6_keyboard_unit(bp, ui, screen, f.s, keyboard) };
+    let Some(u) = profile else { return false; };
     let bar_h = footer_height(screen, f.s);
     let mut card = None;
     let options = if overlay { false } else if home {
@@ -1749,7 +1770,12 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     let bar = Rect::from_min_max(pos2(screen.left(),screen.bottom()-bar_h), screen.max);
     let p = ui.painter().with_clip_rect(bar);
     let odin = Some(if home { OdinChrome::Home } else if library { OdinChrome::Library } else { OdinChrome::Detail });
-    paint_footer_chrome_for_home(&p, bar, &[], GlyphFamily::Keyboard, f.s, overlay, home && !overlay, if overlay { None } else { odin });
+    if sort {
+        // Measured bottom strip is near-neutral charcoal, not solid black.
+        p.rect_filled(bar, CornerRadius::ZERO, Color32::from_gray(6));
+    } else {
+        paint_footer_chrome_for_home(&p, bar, &[], GlyphFamily::Keyboard, f.s, overlay, home && !overlay, if overlay { None } else { odin });
+    }
     let cy = bar.bottom() - 37.5 * u;
     let x = |v| screen.left() + v * u;
     let last = bp.flash.filter(|(_, at)| (0.0..0.3).contains(&(f.now - at))).map(|(press,_)| press);

@@ -42,6 +42,44 @@ fn w196_gap1b_card_and_heading_scope_preserves_existing_pages() {
     assert!(!heading_scrolls(super::COMPATIBILITY));
 }
 
+/// Normalized dimensions of the native, local support disclosure; no captured textures.
+/// The heading is outside the focus target. The compact button yields room to its label.
+#[derive(Clone, Copy, Debug)]
+struct RemoteHelpGeometry {
+    heading_space: f32,
+    row_h: f32,
+    action_x: f32,
+    action_w: f32,
+    action_h: f32,
+}
+
+fn remote_help_geometry(width: f32, unit: f32) -> RemoteHelpGeometry {
+    let pad = (23.0 * unit).min(width * 0.12);
+    let action_w = (304.0 * unit).min((width - 2.0 * pad).max(0.0) * 0.42);
+    RemoteHelpGeometry {
+        heading_space: 103.0 * unit,
+        row_h: 121.0 * unit,
+        action_x: width - pad - action_w,
+        action_w,
+        action_h: 76.0 * unit,
+    }
+}
+
+#[test]
+fn w201_remote_help_matches_two_reference_states_and_scales() {
+    for u in [0.75, 1.0, 1.5] {
+        let m = remote_help_geometry(1357.0 * u, u);
+        let y = (194.0 + 152.0 + 11.0) * u + m.heading_space;
+        assert_eq!(y, 460.0 * u);
+        assert_eq!(y + m.row_h, 581.0 * u);
+        assert_eq!(510.0 * u + m.action_x, 1540.0 * u);
+        assert_eq!(510.0 * u + m.action_x + m.action_w, 1844.0 * u);
+        assert_eq!(m.action_h, 76.0 * u);
+    }
+    let narrow = remote_help_geometry(380.0, 1.0);
+    assert!(narrow.action_x > 190.0 && narrow.action_x + narrow.action_w < 380.0);
+}
+
 impl Reference {
     pub fn detect(
         screen: Rect,
@@ -101,6 +139,62 @@ impl Reference {
             rect.width(),
         );
         rect.top() + 118.0 * u
+    }
+
+    /// The switch is a disabled illustration, not a hit target. Keep Aurora's actual
+    /// unsupported status visible and reserve a separate width for it below the title.
+    pub fn remote_status(self, p: &Painter, at: egui::Pos2, width: f32, status: &str) -> Rect {
+        let u = self.unit;
+        let pad = 24.0 * u;
+        let text_color = Color32::from_rgb(184, 188, 191);
+        let note = layout_wrapped(p, status, w::font(24.0 * u), text_color,
+            (width - 2.0 * pad).max(1.0), 8);
+        let h = (152.0 * u).max(69.0 * u + note.size().y + 20.0 * u);
+        let r = Rect::from_min_size(at, vec2(width, h));
+        if r.intersects(p.clip_rect()) {
+            let p = p.with_clip_rect(r.intersect(p.clip_rect()));
+            p.rect_filled(r, paint::radius(3.0 * u), Color32::from_rgb(35, 38, 46));
+            let switch_center = pos2(r.right() - 64.0 * u, r.top() + 43.0 * u);
+            let track = Rect::from_center_size(switch_center, vec2(74.0, 41.0) * u);
+            paint::line(&p, pos2(r.left() + pad, switch_center.y), Align2::LEFT_CENTER,
+                bi("Enable Remote Play", "启用远程畅玩"), w::font(30.0 * u), Color32::from_rgb(220, 222, 223),
+                (track.left() - r.left() - 2.0 * pad).max(1.0));
+            p.rect_filled(track, paint::radius(21.0 * u), Color32::from_rgb(68, 70, 77));
+            // Deliberately dimmer than an operable Steam switch.
+            p.circle_filled(pos2(track.left() + 20.5 * u, switch_center.y), 20.5 * u, Color32::from_gray(160));
+            p.galley(at + vec2(pad, 69.0 * u), note, text_color);
+        }
+        r
+    }
+
+    pub fn remote_help_bounds(self, at: egui::Pos2, width: f32) -> (Rect, Rect) {
+        let m = remote_help_geometry(width, self.unit);
+        let row = Rect::from_min_size(at + vec2(0.0, m.heading_space), vec2(width, m.row_h));
+        let button = Rect::from_center_size(pos2(row.left() + m.action_x + m.action_w * 0.5, row.center().y),
+            vec2(m.action_w, m.action_h));
+        (row, button)
+    }
+
+    pub fn paint_remote_help(self, p: &Painter, row: Rect, button: Rect, closed: bool, focused: bool) {
+        let u = self.unit;
+        let text = Color32::from_rgb(220, 222, 223);
+        paint::line(p, pos2(row.left(), row.top() - 35.0 * u), Align2::LEFT_CENTER,
+            bi("Learn more", "了解更多"), w::font(30.0 * u), text, row.width());
+        if !row.intersects(p.clip_rect()) { return; }
+        let p = p.with_clip_rect(row.intersect(p.clip_rect()));
+        p.rect_filled(row, paint::radius(3.0 * u), if focused {
+            Color32::from_rgb(56, 58, 65)
+        } else { Color32::from_rgb(35, 38, 46) });
+        p.rect_filled(button, paint::radius(4.0 * u), if focused {
+            Color32::WHITE
+        } else { Color32::from_rgb(68, 70, 77) });
+        paint::line(&p, pos2(row.left() + 24.0 * u, row.center().y), Align2::LEFT_CENTER,
+            bi("Learn more about Remote Play", "了解更多有关远程畅玩的信息"), w::font(30.0 * u), text,
+            (button.left() - row.left() - 48.0 * u).max(1.0));
+        // This is a local disclosure, not an external Steam FAQ or a streaming control.
+        let caption = if closed { bi("View details", "查看支持说明") } else { bi("Hide details", "收起支持说明") };
+        paint::line(&p, button.center(), Align2::CENTER_CENTER, caption, w::font_medium(29.0 * u),
+            if focused { Color32::from_rgb(26, 28, 33) } else { text }, (button.width() - 12.0 * u).max(1.0));
     }
 
     pub fn paint_group(self, p: &Painter, rect: Rect, label: &str, collapsed: bool, focus: bool) {
@@ -303,6 +397,12 @@ impl Group {
             _ => None,
         }
     }
+    /// Stored bits record whether the user toggled a group. Only the Remote
+    /// support answer starts closed, like the initial official help row.
+    pub fn is_closed(self, toggled: bool) -> bool {
+        toggled != (self == Self::Remote)
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Self::Family => "family-readouts",
@@ -348,7 +448,7 @@ impl Group {
                         },
                         self.title(),
                         act(move |bp, _, _| {
-                            let state = &mut bp.settings.gap1a_closed[self as usize];
+                            let state = &mut bp.settings.gap1a_fold_toggled[self as usize];
                             *state = !*state;
                         }),
                     ));
@@ -469,6 +569,21 @@ mod tests {
             &closed[..],
             [Row::Info { .. }, Row::Button { .. }]
         ));
+    }
+
+    #[test]
+    fn w201_remote_support_starts_closed_only_local_information_can_expand() {
+        assert!(Group::Remote.is_closed(false));
+        assert!(!Group::Remote.is_closed(true));
+        for other in [Group::Family, Group::Recording, Group::InGame] {
+            assert!(!other.is_closed(false));
+            assert!(other.is_closed(true));
+        }
+        let projected = Group::Remote.project(remote_rows(), Group::Remote.is_closed(false));
+        assert!(matches!(projected.as_slice(), [Row::Info { value, .. }, Row::Button { key, .. }]
+            if value.as_str() == super::super::super::remote_play::SETTINGS_SHORT_STATUS && key == Group::Remote.key()));
+        assert!(matches!(Group::Remote.project(remote_rows(), Group::Remote.is_closed(true)).as_slice(),
+            [Row::Info { .. }, Row::Button { .. }, Row::Info { .. }]));
     }
 
     #[test]

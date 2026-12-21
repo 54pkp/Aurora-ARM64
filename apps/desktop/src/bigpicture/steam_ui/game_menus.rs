@@ -25,6 +25,8 @@ use super::super::input::Press;
 use super::super::screens::with_library;
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::{BigPicture, Frame, Page, game_language, identity, manage, menu, osk, paint, remote_play};
+#[path = "gear_detail_profile.rs"]
+mod gear_detail_profile;
 #[path = "properties_rail_profile.rs"]
 mod properties_rail_profile;
 use properties_rail_profile::{RailProfile, WideBody};
@@ -208,6 +210,8 @@ pub(crate) struct GearLocalCollectionRow {
 /// Read-only context model for the `⚙` Gear Context Menu.
 #[derive(Clone, Debug)]
 pub(crate) struct GameGearMenuModel {
+    /// Verified detail-page gear, not the Home/Library keyboard F9 surface.
+    pub detail_gear: bool,
     /// Verified gap6 keyboard root only. Some(true) is a live, playable local copy.
     pub gap6_keyboard_play: Option<bool>,
     pub app_id: AppId,
@@ -269,10 +273,12 @@ pub(crate) fn build_gear_menu_rows(
     model: &GameGearMenuModel,
     view: GearMenuView,
 ) -> Vec<GearMenuRowSpec> {
+    let native_zh = model.detail_gear && i18n::language() == i18n::Lang::SimplifiedChinese;
+    let caption = |key, fallback| gear_detail_profile::caption(native_zh, key, fallback);
     let mut favorite = gear_row("favorite", if model.favorite {
         t!("Remove from Favorites")
     } else {
-        t!("Add to Favorites")
+        caption("favorite", t!("Add to Favorites"))
     });
     favorite.checked = Some(model.favorite);
 
@@ -297,15 +303,15 @@ pub(crate) fn build_gear_menu_rows(
             // Steam rows have a read-only overview. Local shelves remain editable.
             let can_edit_collections = model.can_manage_local_collections;
             if can_edit_collections || !model.steam_static_rows.is_empty() || !model.steam_read_only_collections.is_empty() {
-                let label = if can_edit_collections { t!("Add to collection") } else { t!("Collections") };
+                let label = if can_edit_collections { caption("collections", t!("Add to collection")) } else { t!("Collections") };
                 rows.push(gear_submenu("collections", label));
             }
-            if can_remove_local_collection(model) {
-                rows.push(gear_submenu("remove_collections", t!("Remove from collection")));
+            if can_open_remove_collections(model) {
+                rows.push(gear_submenu("remove_collections", caption("remove_collections", t!("Remove from collection"))));
             }
             rows.push(gear_submenu("manage", t!("Manage")));
             if model.can_manage_controller_defaults {
-                rows.push(gear_submenu("developer", t!("Developer")));
+                rows.push(gear_submenu("developer", caption("developer", t!("Developer"))));
             }
             rows.push(gear_row("properties", t!("Properties…")));
             rows.push(gear_row("cancel", t!("Cancel")));
@@ -319,18 +325,7 @@ pub(crate) fn build_gear_menu_rows(
                 }
                 rows.push(gear_submenu("manage_local_collections", t!("Local collections")));
             }
-            for (id, name, member) in &model.steam_static_rows {
-                rows.push(GearMenuRowSpec {
-                    checked: Some(*member), steam_key: Some(id.clone()),
-                    ..gear_row("steam_collection_readonly", &format!("{name} - {}", t!("Read only")))
-                });
-            }
-            // Offline/device/filter-backed rows never mutate Steam VDFs or cloud rules.
-            for name in &model.steam_read_only_collections {
-                let mut row = gear_row("steam_collection_readonly", &format!("{name} · {}", t!("Read only")));
-                row.checked = Some(true);
-                rows.push(row);
-            }
+            append_read_only_collection_rows(&mut rows, model, false);
             rows
         }
         GearMenuView::RemoveFromCollection => {
@@ -339,6 +334,9 @@ pub(crate) fn build_gear_menu_rows(
                 for col in model.local_collections.iter().filter(|col| col.is_member) {
                     rows.push(local_collection_row("remove_local_collection", col, false));
                 }
+            }
+            if model.detail_gear {
+                append_read_only_collection_rows(&mut rows, model, true);
             }
             rows.push(gear_row("back", t!("Back")));
             rows
@@ -382,6 +380,30 @@ pub(crate) fn build_gear_menu_rows(
             rows
         }
     }
+}
+
+fn append_read_only_collection_rows(rows: &mut Vec<GearMenuRowSpec>, model: &GameGearMenuModel, members_only: bool) {
+    for (id, name, member) in &model.steam_static_rows {
+        if members_only && !*member { continue; }
+        rows.push(GearMenuRowSpec {
+            checked: Some(*member), steam_key: Some(id.clone()),
+            ..gear_row("steam_collection_readonly", &format!("{name} - {}", t!("Read only")))
+        });
+    }
+    // Offline/device/filter-backed rows never mutate Steam VDFs or cloud rules.
+    for name in &model.steam_read_only_collections {
+        let mut row = gear_row("steam_collection_readonly", &format!("{name} · {}", t!("Read only")));
+        row.checked = Some(true);
+        rows.push(row);
+    }
+}
+
+fn can_open_remove_collections(model: &GameGearMenuModel) -> bool {
+    gear_detail_profile::show_remove(
+        model.detail_gear, can_remove_local_collection(model), model.can_manage_local_collections,
+        model.steam_static_rows.iter().any(|(_, _, member)| *member)
+            || !model.steam_read_only_collections.is_empty(),
+    )
 }
 
 fn can_remove_local_collection(model: &GameGearMenuModel) -> bool {
@@ -613,7 +635,7 @@ pub(crate) fn draw_gear_menu(
     }
 
     if (model.is_soundtrack && state.view != GearMenuView::Root)
-        || (state.view == GearMenuView::RemoveFromCollection && !can_remove_local_collection(model))
+        || (state.view == GearMenuView::RemoveFromCollection && !can_open_remove_collections(model))
         || (state.view == GearMenuView::Developer && !model.can_manage_controller_defaults)
     {
         state.pop_submenu();
@@ -648,9 +670,16 @@ pub(crate) fn draw_gear_menu(
             }
         }
         GearMenuView::AddToCollection => t!("Add to collection"),
-        GearMenuView::RemoveFromCollection => t!("Remove from collection"),
+        GearMenuView::RemoveFromCollection if model.detail_gear && rows.len() == 1 => t!("Nothing here yet"),
+        GearMenuView::RemoveFromCollection => gear_detail_profile::caption(
+            model.detail_gear && i18n::language() == i18n::Lang::SimplifiedChinese,
+            "remove_collections", t!("Remove from collection"),
+        ),
         GearMenuView::Manage => t!("Manage"),
-        GearMenuView::Developer => t!("Developer"),
+        GearMenuView::Developer => gear_detail_profile::caption(
+            model.detail_gear && i18n::language() == i18n::Lang::SimplifiedChinese,
+            "developer", t!("Developer"),
+        ),
     };
 
     let external_title = !model.is_soundtrack && view == GearMenuView::Root && bounds.height() >= 152.0 * s;
@@ -885,7 +914,7 @@ pub(crate) fn draw_gear_menu(
                 "collections" => {
                     submenu_push = Some((GearMenuView::AddToCollection, id));
                 }
-                "remove_collections" if can_remove_local_collection(model) => {
+                "remove_collections" if can_open_remove_collections(model) => {
                     submenu_push = Some((GearMenuView::RemoveFromCollection, id));
                 }
                 "cancel" => {
@@ -4759,6 +4788,7 @@ mod tests {
 
     fn sample_game_gear_model(is_soundtrack: bool, installed: bool) -> GameGearMenuModel {
         GameGearMenuModel {
+            detail_gear: false,
             gap6_keyboard_play: None,
             app_id: if is_soundtrack { 9900 } else { 440 },
             title: if is_soundtrack {
@@ -4833,6 +4863,71 @@ mod tests {
             else { assert_eq!(action,(Some(GameGearAction::PlayReadyCopy(model.app_id)),true)); }
         }
         assert!(state.handle_press(Press::B,2.0));
+    }
+
+    #[test]
+    fn w201_gap12_detail_root_geometry_and_fifth_down_opens_properties() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut model = sample_game_gear_model(false, true);
+        model.detail_gear = true;
+        model.local_collections.clear();
+        model.steam_read_only_collections.clear();
+        let roots = build_gear_menu_rows(&model, GearMenuView::Root);
+        let keys: Vec<_> = roots.iter().map(|row| row.key).collect();
+        assert_eq!(keys, ["favorite", "collections", "remove_collections", "manage", "developer", "properties", "cancel"]);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1003.0));
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        let id = |key| gear_row_id(model.app_id, GearMenuView::Root, key, 0);
+        let mut tick = 0;
+        let mut frame = |state: &mut GameGearMenuState| {
+            tick += 1;
+            let now = 2.0 + f64::from(tick) / 60.0;
+            let mut actual = (None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                actual = draw_gear_menu(state, ui, screen, 1.9, now, 0.0, &model);
+                let rect = |k| ui.ctx().read_response(id(k)).unwrap().rect;
+                // g12-17 / -18, real 1920x1080 PNGs: first white y222; Properties white y684.
+                assert!((rect("favorite").top() - 222.0).abs() <= 3.0);
+                assert!((rect("properties").top() - 684.0).abs() <= 3.0);
+                assert!((rect("favorite").width() - 532.0).abs() < 0.01);
+            }).textures_delta.clear();
+            actual
+        };
+        assert_eq!(frame(&mut state), (None, false));
+        assert_eq!(state.focus.current, Some(id("favorite")));
+        for key in &keys[1..=5] {
+            state.handle_press(Press::Move(Dir::Down), 2.0);
+            assert_eq!(frame(&mut state), (None, false));
+            assert_eq!(state.focus.current, Some(id(key)));
+        }
+        state.handle_press(Press::A, 2.0);
+        assert_eq!(frame(&mut state), (Some(GameGearAction::OpenProperties(model.app_id, GamePropertiesTab::General)), true));
+    }
+
+    #[test]
+    fn w201_gap12_remove_lists_only_real_members_and_never_writes_steam() {
+        let mut model = sample_game_gear_model(false, true);
+        model.detail_gear = true;
+        model.steam_static_rows = vec![("a".into(), "Member".into(), true), ("b".into(), "Not a member".into(), false)];
+        model.steam_read_only_collections = vec!["Dynamic".into()];
+        let rows = build_gear_menu_rows(&model, GearMenuView::RemoveFromCollection);
+        assert_eq!(rows.iter().filter_map(|r| r.local_collection_intent).collect::<Vec<_>>(), [(7, false)]);
+        assert_eq!(rows.iter().filter_map(|r| r.steam_key.as_deref()).collect::<Vec<_>>(), ["a"]);
+        assert!(rows.iter().filter(|r| r.key == "steam_collection_readonly").all(|r| r.local_collection_intent.is_none()));
+        model.can_manage_local_collections = false;
+        assert!(can_open_remove_collections(&model)); // real Steam memberships are informational
+        assert!(build_gear_menu_rows(&model, GearMenuView::RemoveFromCollection).iter().all(|r| r.local_collection_intent.is_none()));
+        model.steam_static_rows.clear();
+        model.steam_read_only_collections.clear();
+        assert!(!can_open_remove_collections(&model));
+        model.can_manage_local_collections = true;
+        model.local_collections.clear();
+        assert!(can_open_remove_collections(&model)); // the real local backend can report its empty state
+        let empty = build_gear_menu_rows(&model, GearMenuView::RemoveFromCollection);
+        assert_eq!(empty.iter().map(|r| r.key).collect::<Vec<_>>(), ["back"]);
+        model.detail_gear = false;
+        assert!(!can_open_remove_collections(&model)); // not repurposed on Home, Library or keyboard F9
     }
 
     #[test]

@@ -137,6 +137,7 @@ pub(crate) struct HomeNewsCard {
     pub app_id: AppId,
     pub post_index: usize,
     pub title: String,
+    pub summary: String,
     pub source_meta: String,
     pub image_urls: Vec<String>,
 }
@@ -171,12 +172,23 @@ pub(crate) struct HomeModel {
     pub show_whats_new: bool,
     pub news_loading: bool,
     pub news: Vec<HomeNewsCard>,
+    pub updates: Vec<HomeRecommendedCard>,
+    pub popular: Vec<HomeRecommendedCard>,
     pub online_friends_count: usize,
     pub friends: Vec<HomeFriendCard>,
     pub recommended: Vec<HomeRecommendedCard>,
 }
 
+const NEWS_UPDATES: &str = "home-news-updates";
+const NEWS_POPULAR: &str = "home-news-popular";
+
 impl HomeModel {
+    fn news_feed_focus(&self, id: Id) -> bool {
+        id == HomeTab::WhatsNew.id() || id == news_store_id()
+            || self.news.iter().any(|n| id == Id::unique(("bp-news", n.app_id, n.post_index)))
+            || self.updates.iter().any(|c| id == Id::unique((NEWS_UPDATES, c.app_id)))
+            || self.popular.iter().any(|c| id == Id::unique((NEWS_POPULAR, c.app_id)))
+    }
     /// Options are for a live library game, not a soundtrack or a store-only card.
     fn focused_options_target(&self, focused: Option<Id>) -> Option<(Id, AppId)> {
         let id = focused?;
@@ -524,8 +536,7 @@ pub(crate) fn draw(
         || bp.settings.ensure_accessibility_loaded().high_contrast,
     );
     let captured_focus = bp.focus.current.is_none_or(|id| model.carousel.first().is_some_and(|c| c.focus_id == id)
-        || id == HomeTab::WhatsNew.id() || id == news_store_id()
-        || model.news.iter().any(|n| id == Id::unique(("bp-news", n.app_id, n.post_index))));
+        || model.news_feed_focus(id));
     let news_unit = if captured_focus && !covered && !bp.launch_dialog && bp.shortcut_picker.is_none()
         && ui.is_enabled() && ui.opacity() >= 0.99 && !f.app.demo && model.installed_ready
         && model.active_tab == HomeTab::WhatsNew && model.show_whats_new && !model.carousel.is_empty() {
@@ -567,13 +578,13 @@ pub(crate) fn draw(
 }
 
 #[cfg(test)]
-fn draw_inner(bp: &mut BigPicture, ui: &Ui, input: HomeDrawInput, model: &HomeModel) -> (f32, Option<HomeAction>) {
+fn draw_inner(bp: &mut BigPicture, ui: &mut Ui, input: HomeDrawInput, model: &HomeModel) -> (f32, Option<HomeAction>) {
     draw_inner_with_art(bp, ui, input, model, true, None)
 }
 
 fn draw_inner_with_art(
     bp: &mut BigPicture,
-    ui: &Ui,
+    ui: &mut Ui,
     input: HomeDrawInput,
     model: &HomeModel,
     show_large_art: bool,
@@ -1123,7 +1134,7 @@ fn draw_odin_home_tab_row(
 
 fn draw_lower_tabs(
     bp: &mut BigPicture,
-    ui: &Ui,
+    ui: &mut Ui,
     input: &HomeDrawInput,
     model: &HomeModel,
     tab_bar_top: f32,
@@ -1159,8 +1170,7 @@ fn draw_lower_tabs(
     // the old legend art on scroll, UI coverage and non-reference states.
     let resting_badge =
         ui.is_enabled() && !show_recents_heading(odin_tabs, model.installed_ready, view.top() - top);
-    let news_focus = bands.is_some() && bp.focus.current.is_some_and(|id| id == HomeTab::WhatsNew.id()
-        || id == news_store_id() || model.news.iter().any(|n| id == Id::unique(("bp-news", n.app_id, n.post_index))));
+    let news_focus = bands.is_some() && bp.focus.current.is_some_and(|id| model.news_feed_focus(id));
     if news_focus && let Some((u,_)) = bands {
         let top = (tab_bar_top-10.0*u).max(view.top());
         let pane = Rect::from_min_max(pos2(view.left(),top), view.max);
@@ -1172,14 +1182,27 @@ fn draw_lower_tabs(
     let row_style = if news_focus { HomeTabRowStyle::NewsPane } else { HomeTabRowStyle::for_home(
         resting_badge, i18n::language() == i18n::Lang::SimplifiedChinese,
     ) };
+    // The in-flow tab rectangle remains the layout/anchor reference. Only its
+    // visual and hit rectangle sticks; the store banner and stories still scroll.
+    let odin_news = odin_tabs && ui.is_enabled() && model.active_tab == HomeTab::WhatsNew
+        && model.show_whats_new && !model.news.is_empty();
+    let rail = NewsRail::layout(content_left, content_w, s, odin_news.then_some(view),
+        bands.map(|(_, g)| g));
+    let (visible_tabs, feed_clip) = rail.sticky_strip(tab_bar_rect, view, clip);
+    let sticky = visible_tabs != tab_bar_rect;
+    if sticky {
+        let backing = Rect::from_min_max(view.min, pos2(view.right(), visible_tabs.bottom()));
+        let color = if bands.is_some() { Color32::from_rgb(12, 16, 20) } else { SpPalette::GREYNEUTRAL_2 };
+        ui.painter().rect_filled(backing, CornerRadius::ZERO, color);
+    }
     let activated = if odin_tabs {
         draw_odin_home_tab_row(
-            ui, &mut bp.focus, tab_bar_rect, clip, &tab_items, model.active_tab.index(),
+            ui, &mut bp.focus, visible_tabs, clip, &tab_items, model.active_tab.index(),
             input.glyph_family, s, row_style,
         )
     } else {
         primitives::sp_tab_bar(
-            ui, &mut bp.focus, tab_bar_rect, clip, &tab_items, model.active_tab.index(),
+            ui, &mut bp.focus, visible_tabs, clip, &tab_items, model.active_tab.index(),
             input.glyph_family, s,
         )
     };
@@ -1190,7 +1213,7 @@ fn draw_lower_tabs(
     // The ordinary first screen does not show a hard rule below the legend.
     // Keep the reserved divider space and show the previous divider when
     // scrolling to the lower panel or using another presentation.
-    if bands.is_none() && (!odin_tabs || view.top() - top > 1.0) {
+    if !sticky && bands.is_none() && (!odin_tabs || view.top() - top > 1.0) {
         let divider_rect = Rect::from_min_size(
             pos2(content_left, tab_bar_rect.bottom() + 4.0 * s),
             vec2(content_w, (1.0 * s).max(1.0)),
@@ -1202,26 +1225,26 @@ fn draw_lower_tabs(
         );
     }
 
-    // 6. Active Lower Tab Content Strip.
+    // 6. Active Lower Tab Content Strip. Clip images, text, pointer hits and rings
+    // below the pinned tabs together, without creating a separate page scroller.
+    if sticky { ui.set_clip_rect(feed_clip); }
     let mut panel_top = home_lower_panel_top(tab_bar_rect.bottom(), s, !model.carousel.is_empty());
     if let Some((u,g)) = bands {
         bp.steam_home_navigation.news_anchor = Some(gap16::anchor(tab_bar_top, top, u));
         let banner = Rect::from_min_size(pos2(content_left, tab_bar_rect.bottom()+g.tab_gap),
             vec2(content_w,g.banner_h));
-        if paint_news_store_entry(bp, ui, banner, clip, u) && action.is_none() {
+        if paint_news_store_entry(bp, ui, banner, feed_clip, u) && action.is_none() {
             action = Some(HomeAction::OpenStore);
         }
         panel_top = banner.bottom()+g.row_gap;
     }
-    let (panel_h, panel_action) = match model.active_tab {
+    let (mut panel_h, panel_action) = match model.active_tab {
         HomeTab::WhatsNew => draw_whats_new_panel(
-            bands.map(|(_,g)| g),
+            rail,
             bp,
             ui,
-            content_left,
             panel_top,
-            content_w,
-            clip,
+            feed_clip,
             model,
             input.reduced_motion,
             s,
@@ -1252,6 +1275,21 @@ fn draw_lower_tabs(
     if action.is_none() {
         action = panel_action;
     }
+
+    if odin_news {
+        for (key, heading, cards, wide_art) in [
+            (NEWS_UPDATES, t!("Recently updated"), &model.updates, false),
+            (NEWS_POPULAR, t!("Popular with your friends"), &model.popular, true),
+        ] {
+            if cards.is_empty() { continue; }
+            panel_h += 28.0 * s;
+            let (height, next) = news_continuation(bp, ui, rail, panel_top + panel_h,
+                feed_clip, key, &heading, cards, wide_art, s);
+            panel_h += height;
+            if action.is_none() { action = next; }
+        }
+    }
+    if sticky { ui.set_clip_rect(clip); }
 
     bp.steam_home_navigation.lower_top = Some(tab_bar_rect.top());
     let options = model.focused_options_target(bp.focus.current).filter(|_| {
@@ -2169,19 +2207,124 @@ fn paint_news_store_entry(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, 
     hit.activated
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_whats_new_panel(
-    bands: Option<gap16::NewsBands>,
-    bp: &mut BigPicture,
-    ui: &Ui,
+// One geometry source for painting, hit testing and reveal. A fitted gap16
+// shelf owns every measured band, even while its stories scroll underneath
+// sticky tabs. Otherwise use the gap1b Odin rail or the unmodified legacy rail.
+#[derive(Clone, Copy, Debug)]
+struct NewsRail {
     left: f32,
-    top: f32,
     width: f32,
+    card_w: f32,
+    img_h: f32,
+    meta_h: f32,
+    date_h: f32,
+    gap: f32,
+    odin: bool,
+}
+
+impl NewsRail {
+    fn layout(left: f32, width: f32, s: f32, view: Option<Rect>, bands: Option<gap16::NewsBands>) -> Self {
+        if let Some(g) = bands {
+            Self {
+                left, width: g.width, card_w: g.story_w, img_h: g.art_h,
+                meta_h: g.meta_h, date_h: g.date_h, gap: g.story_gap, odin: true,
+            }
+        } else if let Some(view) = view {
+            let inset = (36.0 * s).min(view.width() * 0.1);
+            Self {
+                left: view.left() + inset, width: (view.width() - inset).max(1.0),
+                card_w: 380.0 * s, img_h: (640.0 / 3.0) * s,
+                meta_h: 122.0 * s, date_h: 0.0, gap: 15.0 * s, odin: true,
+            }
+        } else {
+            Self {
+                left, width, card_w: 320.0 * s, img_h: 180.0 * s,
+                meta_h: 62.0 * s, date_h: 0.0, gap: SpMetrics::CAROUSEL_CARD_GAP * s, odin: false,
+            }
+        }
+    }
+
+    fn sticky_strip(self, flow: Rect, view: Rect, clip: Rect) -> (Rect, Rect) {
+        if !self.odin || flow.top() >= view.top() { return (flow, clip); }
+        let pinned = flow.translate(vec2(0.0, view.top() - flow.top()));
+        let body = Rect::from_min_max(pos2(view.left(), pinned.bottom()), view.max);
+        (pinned, clip.intersect(body))
+    }
+
+    fn paint_reader(self, p: &Painter, art: Rect, clip: Rect, summary: &str, focused: bool, s: f32) {
+        let visible = art.intersect(clip).intersect(p.clip_rect());
+        if !self.odin || !focused || summary.trim().is_empty() || !visible.is_positive() { return; }
+        let reader = p.with_clip_rect(visible);
+        reader.rect_filled(art, CornerRadius::ZERO, Color32::from_black_alpha(190));
+        let pad = 12.0 * s;
+        paint::wrapped(&reader, art.min + vec2(pad, pad), summary, w::font(18.0 * s),
+            SpPalette::HIGH_EMPHASIS, (art.width() - 2.0 * pad).max(1.0), 7);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn news_continuation(
+    bp: &mut BigPicture, ui: &Ui, rail: NewsRail, top: f32, clip: Rect,
+    key: &'static str, heading: &str, cards: &[HomeRecommendedCard], wide_art: bool, s: f32,
+) -> (f32, Option<HomeAction>) {
+    let p = ui.painter_at(clip);
+    paint::line(&p, pos2(rail.left, top), Align2::LEFT_TOP, heading, w::font(22.0 * s),
+        SpPalette::HIGH_EMPHASIS, rail.width);
+    let heading_h = 42.0 * s;
+    let (cw, ch) = if wide_art { (296.0 * s, 172.0 * s) } else { (rail.card_w, 138.0 * s) };
+    let scroll = bp.scroller(key).pos;
+    let mut action = None;
+    for (i, card) in cards.iter().enumerate() {
+        let offset = i as f32 * (cw + rail.gap);
+        let rect = Rect::from_min_size(pos2(rail.left + offset - scroll, top + heading_h), vec2(cw, ch));
+        let hit = bp.focus.item(ui, Id::unique((key, card.app_id)), rect, clip, Place::Page);
+        if let Some(r) = &hit.response {
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &card.title));
+        }
+        if hit.focused && bp.focus.moved {
+            bp.scroller(key).reveal(offset, offset + cw, rail.width, 16.0 * s);
+        }
+        if hit.activated && action.is_none() {
+            action = Some(if card.owned_play_next { HomeAction::OpenGame(card.app_id) }
+                else { HomeAction::OpenStoreApp(card.app_id) });
+        }
+        // Bind the focus ring before culling. A pad-selected row can be fully
+        // behind the sticky strip for a frame while the page scroll catches up.
+        if hit.focused { bp.focus.ring_around_clipped(rect, 0.0, clip); }
+        if !rect.intersect(clip).is_positive() { continue; }
+        p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+        let inset = 10.0 * s;
+        if wide_art {
+            let image = Rect::from_min_size(rect.min, vec2(cw, ch - 32.0 * s));
+            if !w::paint_cover_first(ui, image, &[&art::header(card.app_id)], CornerRadius::ZERO) {
+                paint_art_placeholder(&p, image, CornerRadius::ZERO);
+            }
+            paint::line(&p, pos2(rect.left() + inset, image.bottom() + 4.0 * s), Align2::LEFT_TOP,
+                &card.title, w::font(16.0 * s), SpPalette::HIGH_EMPHASIS, cw - 2.0 * inset);
+        } else {
+            let split = rect.top() + ch * 0.65;
+            paint::line(&p, pos2(rect.left() + inset, (rect.top() + split) * 0.5), Align2::LEFT_CENTER,
+                &card.title, w::font(20.0 * s), SpPalette::HIGH_EMPHASIS, cw - 2.0 * inset);
+            p.rect_filled(Rect::from_min_max(pos2(rect.left(), split), rect.max),
+                CornerRadius::ZERO, SpPalette::GREYNEUTRAL_7);
+            paint::line(&p, pos2(rect.left() + inset, (split + rect.bottom()) * 0.5), Align2::LEFT_CENTER,
+                &card.subtitle, w::font(15.0 * s), SpPalette::LABEL_SUBTEXT, cw - 2.0 * inset);
+        }
+    }
+    let content_w = (cards.len() as f32 * (cw + rail.gap) - rail.gap).max(0.0);
+    let row = Rect::from_min_size(pos2(rail.left, top + heading_h), vec2(rail.width, ch)).intersect(clip);
+    advance_horizontal_scroller(bp.scroller(key), ui, row, content_w, rail.width);
+    (heading_h + ch, action)
+}
+
+fn draw_whats_new_panel(
+    rail: NewsRail, bp: &mut BigPicture, ui: &Ui, top: f32,
     clip: Rect,
     model: &HomeModel,
     reduced_motion: bool,
     s: f32,
 ) -> (f32, Option<HomeAction>) {
+    let NewsRail { left, width, card_w, img_h, meta_h, date_h, gap, odin } = rail;
     if !model.show_whats_new {
         return (
             paint_lower_empty_notice(ui.painter(), left, top, width, t!("Nothing here yet"), s),
@@ -2189,14 +2332,9 @@ fn draw_whats_new_panel(
         );
     }
 
-    let card_w = bands.map_or(320.0*s, |g| g.story_w);
-    let img_h = bands.map_or(180.0*s, |g| g.art_h);
-    let meta_h = bands.map_or(62.0*s, |g| g.meta_h);
-    let date_h = bands.map_or(0.0, |g| g.date_h);
     let top = top + date_h;
     let card_h = img_h + meta_h;
-    let gap = bands.map_or(SpMetrics::CAROUSEL_CARD_GAP*s, |g| g.story_gap);
-    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    let cr = if odin { CornerRadius::ZERO } else { primitives::corner_radius(SpMetrics::RADIUS_SM * s) };
 
     if model.news.is_empty() {
         if model.news_loading {
@@ -2229,7 +2367,7 @@ fn draw_whats_new_panel(
         let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, top), vec2(card_w, card_h));
         let id = Id::unique(("bp-news", item.app_id, item.post_index));
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
-        if bands.is_some() && let Some(r) = &hit.response {
+        if odin && let Some(r) = &hit.response {
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &item.title));
         }
         if hit.focused {
@@ -2246,7 +2384,14 @@ fn draw_whats_new_panel(
         if rect.right() < clip.left() - 40.0 * s || rect.left() > clip.right() + 40.0 * s {
             continue;
         }
-        let shown = primitives::sp_capsule_card_rect(rect, hit.glow, reduced_motion);
+        // A long continuation can take the entire story row off screen. Keep
+        // registering focus for navigation, but do not fetch or paint hidden art.
+        let whole_story = Rect::from_min_max(pos2(rect.left(), rect.top() - date_h), rect.max);
+        if odin && !whole_story.expand(5.0 * s).intersect(clip).is_positive() {
+            if hit.focused { bp.focus.hide_ring(); }
+            continue;
+        }
+        let shown = if odin { rect } else { primitives::sp_capsule_card_rect(rect, hit.glow, reduced_motion) };
         let p = ui.painter();
         let surface = if hit.focused {
             SpPalette::GREYNEUTRAL_7
@@ -2269,27 +2414,25 @@ fn draw_whats_new_panel(
         let p = ui.painter();
         let pad_x = 12.0 * s;
         let max_text_w = (shown.width() - pad_x * 2.0).max(1.0);
-        paint::line(
-            p,
-            pos2(shown.left() + pad_x, img_rect.bottom() + 10.0 * s),
-            Align2::LEFT_TOP,
-            &item.title,
-            w::font_semibold(15.0 * s),
-            SpPalette::HIGH_EMPHASIS,
-            max_text_w,
-        );
-        if !item.source_meta.is_empty() {
-            let meta_pos = if bands.is_some() { pos2(rect.left(), rect.top()-date_h) }
-                else { pos2(shown.left()+pad_x, img_rect.bottom()+34.0*s) };
-            paint::line(
-                p,
-                meta_pos,
-                Align2::LEFT_TOP,
-                &item.source_meta,
-                w::font(SpTypography::ACTIVITY_META * s),
-                SpPalette::LABEL_SUBTEXT,
-                max_text_w,
-            );
+        rail.paint_reader(p, img_rect, clip, &item.summary, hit.focused, s);
+        if odin && date_h == 0.0 {
+            paint::wrapped(p, pos2(shown.left() + pad_x, img_rect.bottom() + 12.0 * s), &item.title,
+                w::font_semibold(21.0 * s), SpPalette::HIGH_EMPHASIS, max_text_w, 2);
+            if !item.source_meta.is_empty() {
+                paint::wrapped(p, pos2(shown.left() + pad_x, img_rect.bottom() + 72.0 * s),
+                    &item.source_meta, w::font(16.0 * s), SpPalette::LABEL_SUBTEXT, max_text_w, 2);
+            }
+        } else {
+            // A gap16 shelf keeps its date/source above the art and its title
+            // below, not in the taller footer of the unbanded gap1b rail.
+            paint::line(p, pos2(shown.left() + pad_x, img_rect.bottom() + 10.0 * s), Align2::LEFT_TOP,
+                &item.title, w::font_semibold(15.0 * s), SpPalette::HIGH_EMPHASIS, max_text_w);
+            if !item.source_meta.is_empty() {
+                let meta_pos = if date_h > 0.0 { pos2(rect.left(), rect.top() - date_h) }
+                    else { pos2(shown.left() + pad_x, img_rect.bottom() + 34.0 * s) };
+                paint::line(p, meta_pos, Align2::LEFT_TOP, &item.source_meta,
+                    w::font(SpTypography::ACTIVITY_META * s), SpPalette::LABEL_SUBTEXT, max_text_w);
+            }
         }
         p.rect_stroke(
             shown,
@@ -2298,13 +2441,19 @@ fn draw_whats_new_panel(
             StrokeKind::Inside,
         );
         if hit.focused {
-            bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+            if odin {
+                bp.focus.hide_ring();
+                p.with_clip_rect(clip.intersect(p.clip_rect())).rect_stroke(shown.expand(14.0 / 3.0 * s),
+                    cr, Stroke::new(8.0 / 3.0 * s, Color32::from_rgb(154, 157, 160)), StrokeKind::Inside);
+            } else {
+                bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+            }
         }
     }
 
     let content_w = (model.news.len() as f32 * (card_w + gap) - gap).max(0.0);
     let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
-    advance_horizontal_scroller(bp.scroller("steam-home-news"), ui, row_rect, content_w, width);
+    advance_horizontal_scroller(bp.scroller("steam-home-news"), ui, row_rect.intersect(clip), content_w, width);
     (card_h + date_h, action)
 }
 
@@ -2660,10 +2809,13 @@ mod tests {
             active_tab,
             show_whats_new: true,
             news_loading: false,
+            updates: Vec::new(),
+            popular: Vec::new(),
             news: vec![HomeNewsCard {
                 app_id: 1091500,
                 post_index: 0,
                 title: "Patch 2.2 Notes".into(),
+                summary: "Live event summary".into(),
                 source_meta: "Update Bulletin · Today".into(),
                 image_urls: Vec::new(),
             }],
@@ -4414,6 +4566,195 @@ mod tests {
         assert!(shapes.iter().any(|shape| matches!(shape, Shape::Text(text)
             if text.galley.job.text == card.title && text.pos.y >= expected.label_band_rect.top()
                && (text.pos.x - expected.cards[0].rect.left()).abs() <= 15.0)));
+    }
+
+    #[test]
+    fn w197_news_bands_win_and_sticky_strip_only_clips_the_feed() {
+        let view = Rect::from_min_max(pos2(20.0, 76.0), pos2(1940.0, 1004.0));
+        let g = gap16::NewsBands::fit(view.width(), 1.0).unwrap();
+        let rail = NewsRail::layout(74.0, 1812.0, 1.5, Some(view), Some(g));
+        assert_eq!((rail.left, rail.width, rail.card_w, rail.gap), (74.0, 1812.0, 570.0, 22.0));
+        assert_eq!((rail.img_h, rail.meta_h, rail.date_h), (320.0, 58.0, 38.0));
+        let flow = Rect::from_min_size(pos2(rail.left, 40.0), vec2(rail.width, g.tab_h));
+        let (pinned, body) = rail.sticky_strip(flow, view, view);
+        assert_eq!((pinned.top(), pinned.height(), body.top(), body.bottom()), (76.0, 90.0, 166.0, 1004.0));
+        let normal = flow.translate(vec2(0.0, 300.0));
+        assert_eq!(rail.sticky_strip(normal, view, view), (normal, view));
+        let unbanded = NewsRail::layout(100.0, 1400.0, 1.5, Some(view), None);
+        assert_eq!((unbanded.left, unbanded.width, unbanded.img_h, unbanded.meta_h),
+            (74.0, 1866.0, 320.0, 183.0));
+        assert_eq!(unbanded.card_w + unbanded.gap, 592.5);
+        let legacy = NewsRail::layout(100.0, 1400.0, 1.5, None, None);
+        assert_eq!((legacy.left, legacy.width, legacy.img_h), (100.0, 1400.0, 270.0));
+        assert_eq!(legacy.sticky_strip(flow, view, view), (flow, view));
+    }
+
+    #[test]
+    fn w197_news_preview_paints_only_the_visible_art_with_real_nonempty_text() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let clip = Rect::from_min_max(pos2(0.0, 166.0), pos2(1920.0, 1004.0));
+        let art = Rect::from_min_size(pos2(54.0, 135.0), vec2(570.0, 320.0));
+        for (focus, odin, summary, offset, expected) in [
+            (true, true, "Real entry", 0.0, true), (false, true, "Real entry", 0.0, false),
+            (true, false, "Real entry", 0.0, false), (true, true, " ", 0.0, false),
+            (true, true, "Real entry", -450.0, false),
+        ] {
+            let target = art.translate(vec2(0.0, offset));
+            let rail = NewsRail::layout(54.0, 1812.0, 1.5, odin.then_some(screen), None);
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                rail.paint_reader(ui.painter(), target, clip, summary, focus, 1.5);
+            });
+            out.textures_delta.clear();
+            let visible = target.intersect(clip);
+            let labels = out.shapes.iter().filter(|c| matches!(&c.shape, Shape::Text(t)
+                if t.galley.job.text == "Real entry" && c.clip_rect == visible)).count();
+            let washes = out.shapes.iter().filter(|c| matches!(&c.shape, Shape::Rect(r)
+                if r.fill == Color32::from_black_alpha(190) && r.rect == target && c.clip_rect == visible)).count();
+            assert_eq!((labels, washes), (usize::from(expected), usize::from(expected)));
+        }
+    }
+
+    #[test]
+    fn w197_news_continuation_preserves_band_focus_and_routes_the_live_app() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for (key, wide, owned) in [(NEWS_UPDATES, false, true), (NEWS_POPULAR, true, false),
+            (NEWS_POPULAR, true, true)] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut model = sample_home_model(HomeTab::WhatsNew);
+            let card = HomeRecommendedCard { app_id: 42, title: "Library title".into(),
+                subtitle: "Local metadata".into(), owned_play_next: owned };
+            let id = Id::unique((key, card.app_id));
+            assert!(!model.news_feed_focus(id));
+            let items = if wide { &mut model.popular } else { &mut model.updates };
+            items.push(card);
+            assert!(model.news_feed_focus(id));
+            let items = if wide { &model.popular } else { &model.updates };
+            let rail = NewsRail::layout(54.0, 1812.0, 1.5, Some(view), gap16::NewsBands::fit(1920.0, 1.0));
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                bp.focus.current = Some(id);
+                bp.focus.begin(ui, None, true);
+                (_, result) = news_continuation(&mut bp, ui, rail, 100.0, view, key, "Section", items, wide, 1.5);
+            });
+            out.textures_delta.clear();
+            assert_eq!(result, Some(if owned { HomeAction::OpenGame(42) } else { HomeAction::OpenStoreApp(42) }));
+        }
+    }
+
+    #[test]
+    fn w197_news_reader_uses_real_summary_preserves_date_band_and_post_id() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for (focused, odin, banded, summary, expected) in [
+            (true, true, true, "Live event summary", true), (true, true, false, "Live event summary", true),
+            (false, true, true, "Live event summary", false), (true, false, false, "Live event summary", false),
+            (true, true, true, " ", false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut model = sample_home_model(HomeTab::WhatsNew);
+            model.news[0].summary = summary.into();
+            model.news[0].post_index = 9;
+            let post = &model.news[0];
+            let id = Id::unique(("bp-news", post.app_id, post.post_index));
+            let bands = banded.then(|| gap16::NewsBands::fit(1920.0, 1.0).unwrap());
+            let rail = NewsRail::layout(54.0, 1812.0, 1.5, odin.then_some(view), bands);
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                bp.focus.current = focused.then_some(id);
+                bp.focus.begin(ui, None, focused);
+                (_, action) = draw_whats_new_panel(rail, &mut bp, ui, 100.0, view, &model, true, 1.5);
+            });
+            out.textures_delta.clear();
+            assert_eq!(action, focused.then_some(HomeAction::OpenNews(post.app_id, 9)));
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Text(t)
+                if t.galley.job.text == "Live event summary")), expected);
+            if banded {
+                assert!(shapes.iter().any(|s| matches!(s, Shape::Text(t)
+                    if t.galley.job.text == post.source_meta && (t.pos.y - 100.0).abs() < 1.0)));
+            }
+        }
+    }
+
+    #[test]
+    fn w201_home_sticky_news_never_expands_an_existing_clip_or_moves_band_layout() {
+        for unit in [1.0, 0.75, 0.5] {
+            let view = Rect::from_min_size(pos2(32.0, 76.0), vec2(1920.0 * unit, 880.0 * unit));
+            let g = gap16::NewsBands::fit(view.width(), unit).unwrap();
+            let rail = NewsRail::layout(view.left() + g.side, g.width, 1.5 * unit, Some(view), Some(g));
+            let parent = view.shrink2(vec2(60.0 * unit, 10.0 * unit));
+            let flow = Rect::from_min_size(pos2(rail.left, view.top() - 200.0 * unit),
+                vec2(rail.width, g.tab_h));
+            let (tabs, feed) = rail.sticky_strip(flow, view, parent);
+            assert_eq!(tabs, flow.translate(vec2(0.0, view.top() - flow.top())));
+            assert_eq!(feed, Rect::from_min_max(pos2(parent.left(), tabs.bottom()), parent.max));
+            assert_eq!((rail.card_w, rail.img_h, rail.date_h, rail.gap),
+                (g.story_w, g.art_h, g.date_h, g.story_gap));
+            // Scroll changes the flow coordinates, not the gap16 store anchor. The
+            // two feed columns keep their gap1b roles without resizing this banner.
+            let dy = 120.0 * unit;
+            assert_eq!(gap16::anchor(flow.top(), flow.top() - 600.0 * unit, unit),
+                gap16::anchor(flow.top() - dy, flow.top() - 600.0 * unit - dy, unit));
+            let above = Rect::from_min_max(view.min, pos2(view.right(), tabs.bottom()));
+            assert!(!rail.sticky_strip(flow, view, above).1.is_positive());
+        }
+    }
+
+    #[test]
+    fn w201_home_scrolled_feed_routes_live_rows_without_snapping_back_to_store() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1004.0));
+        let outer = Rect::from_min_max(pos2(20.0, 85.0), pos2(1800.0, 987.0));
+        let input = HomeDrawInput {
+            view, top: -1300.0, scale: 1.5, now: 0.0, lb: false, rb: false, start: false,
+            glyph_family: GlyphFamily::Keyboard, reduced_motion: true, odin_recents: true,
+        };
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        model.updates.push(HomeRecommendedCard { app_id: 42, title: "Updated".into(),
+            subtitle: "Local update".into(), owned_play_next: true });
+        model.popular.push(HomeRecommendedCard { app_id: 73, title: "Popular".into(),
+            subtitle: String::new(), owned_play_next: false });
+        for (id, action) in [
+            (Id::unique((NEWS_UPDATES, 42_u32)), HomeAction::OpenGame(42)),
+            (Id::unique((NEWS_POPULAR, 73_u32)), HomeAction::OpenStoreApp(73)),
+        ] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(outer);
+                let original = ui.clip_rect();
+                bp.focus.current = Some(id);
+                bp.focus.begin(ui, None, true);
+                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &model, -500.0, 1400.0, None, Some(1.0));
+                assert_eq!(ui.clip_rect(), original, "leaking the sticky body clip hides the page chrome");
+                assert_eq!(got, Some(action));
+                assert!(bp.focus.exists(news_store_id()));
+                assert!(bp.focus.exists(id));
+                assert!(bp.steam_home_navigation.news_anchor.is_some());
+                assert_eq!(bp.steam_home_navigation.news_reveal(&bp.focus), None);
+            });
+            out.textures_delta.clear();
+        }
+        // Do not expose stale continuation cards when the user's What's New
+        // preference is disabled, or when the model has no real news.
+        for disabled in [false, true] {
+            let mut filtered = model.clone();
+            if disabled { filtered.show_whats_new = false; } else { filtered.news.clear(); }
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(outer);
+                bp.focus.begin(ui, None, false);
+                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -500.0, 1400.0, None, Some(1.0));
+                assert_eq!(got, None);
+                assert!(!bp.focus.exists(news_store_id()));
+                assert!(!bp.focus.exists(Id::unique((NEWS_UPDATES, 42_u32))));
+                assert!(!bp.focus.exists(Id::unique((NEWS_POPULAR, 73_u32))));
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]

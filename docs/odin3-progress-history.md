@@ -4,6 +4,10 @@ Earlier dated progress notes, moved from the README on 2026-12-21. For current s
 
 简体中文：[odin3-progress-history.zh-CN.md](odin3-progress-history.zh-CN.md)
 
+## 21 Dec 2026 · 22:55 UTC+8
+
+W194B through W200 are on main at `7f15c854`; the deployed QA candidate is W198. No new handheld UI frame met the 2% threshold in W10–W13a. See the [dated report](odin3-2026-12-21-progress.zh-CN.md) for candidates, CI and the distinction between scored sort rows and the filter diagnostic.
+
 **VVVVVV, TUNIC, and Toukiden 2 (approved Steam handoff) all ran fullscreen on Odin 3 with zero Gamescope.** All 17 Round-1 physical-screen failures are now cleared (17/17 passed). Keep your current launcher available while end-to-end checklist regression continues.
 
 <a name="整体进度"></a>

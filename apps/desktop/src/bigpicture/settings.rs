@@ -458,7 +458,7 @@ fn persist_display_color(settings: &SettingsState) {
 pub struct SettingsState {
     family_readout: family_readout::FamilyReadout,
     /// Transient disclosure UI; contains no account, device or preference data.
-    gap1a_closed: [bool; 4],
+    gap1a_fold_toggled: [bool; 4],
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) layout: super::screens::controller_layout::Picker,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -9582,6 +9582,114 @@ fn w196_gap19_security_orders_genuine_rows_without_dropping_others() {
                ["", "sec-pin-wake", "sec-pin-desktop", "sec-pin-login"]);
 }
 
+// Do not fold a new/unknown warning or action under the local disclosure.
+fn w201_security_role(row: &Row) -> u8 {
+    match gap19_security_order(row) {
+        3 if !matches!(gap8_download_key(row), "sec-pin-set" | "sec-pin-lock" | "sec-pin-unlock"
+            | "sec-pin-remove" | "sec-pin-login" | "sec-pin-restrict") => 4,
+        role => role,
+    }
+}
+
+mod gap19_presentation {
+    /// Keep native row objects (including their values, focus keys and actions).
+    /// Only collapse known page shapes, with one readout and one of each primary switch.
+    pub(super) fn project<T>(rows: &mut Vec<T>, open: bool, rank: impl Fn(&T) -> u8) -> bool {
+        let mut counts = [0usize; 4];
+        for row in rows.iter() {
+            let Some(n) = counts.get_mut(usize::from(rank(row))) else { return false; };
+            *n += 1;
+        }
+        rows.sort_by_key(&rank);
+        if counts[..3] != [1, 1, 1] || counts[3] == 0 { return false; }
+        if !open { rows.retain(|row| rank(row) < 3); }
+        true
+    }
+
+    pub(super) fn summary_height(unit: f32, wrapped_text_height: f32) -> f32 {
+        (84.0 * unit).max(wrapped_text_height + 16.0 * unit)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w201_projection_preserves_state_order_and_unknown_rows() {
+        let source = [(3, "set", false), (2, "desktop", false), (3, "login", true),
+            (1, "wake", true), (0, "configured", true)];
+        let mut rows = source.to_vec();
+        assert!(project(&mut rows, false, |r| r.0));
+        assert_eq!(rows, [source[4], source[3], source[1]]);
+        let mut rows = source.to_vec();
+        assert!(project(&mut rows, true, |r| r.0));
+        assert_eq!(rows, [source[4], source[3], source[1], source[0], source[2]]);
+        for shape in [vec![0, 0, 1, 2, 3], vec![0, 1, 3], vec![0, 1, 2], vec![0, 1, 2, 4]] {
+            let mut rows = shape.clone();
+            assert!(!project(&mut rows, false, |r| *r));
+            assert_eq!(rows, shape);
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w201_security_card_uses_real_frame_height_and_grows_when_wrapped() {
+        assert_eq!(summary_height(1.0, 30.0), 84.0);
+        assert_eq!(summary_height(0.5, 15.0), 42.0);
+        assert_eq!(summary_height(1.0, 98.0), 114.0);
+    }
+}
+
+/// The reference card is y262..345 at 1080p; permit growth for translations and real notices.
+fn w201_security_summary(p: &Painter, at: egui::Pos2, width: f32, unit: f32,
+    value: &str, open: bool, focused: bool) -> Rect {
+    let inset = 23.0 * unit;
+    let gap = 16.0 * unit;
+    let room = (width - 2.0 * inset - gap).max(2.0);
+    let right_room = (room * 0.40).max(1.0);
+    let left_room = (room - right_room).max(1.0);
+    let ink = if focused { Color32::WHITE } else { steam_skin_settings::COLOR_SETTING_SECONDARY };
+    let left = layout_wrapped(p, bi("Choose when to show the lock screen.",
+        "选择您希望何时看到锁屏界面出现。"), w::font(23.0 * unit), ink, left_room, usize::MAX);
+    let legend = format!("{} · {}  {}", value, bi("Local PIN settings", "本机 PIN 设置"),
+        if open { "−" } else { "+" });
+    let right = layout_wrapped(p, &legend, w::font(23.0 * unit), ink, right_room, usize::MAX);
+    let h = gap19_presentation::summary_height(unit, left.size().y.max(right.size().y));
+    let r = Rect::from_min_size(at, vec2(width, h));
+    let qp = p.with_clip_rect(r.intersect(p.clip_rect()));
+    qp.rect_filled(r, paint::radius(3.0 * unit), if focused { Color32::from_rgb(56, 58, 65) }
+        else { Color32::from_rgb(35, 38, 46) });
+    qp.galley(pos2(r.left() + inset, r.center().y - left.size().y * 0.5), left, ink);
+    qp.galley(pos2(r.right() - inset - right.size().x, r.center().y - right.size().y * 0.5), right, ink);
+    r
+}
+
+#[cfg(test)]
+#[test]
+fn w201_security_groups_only_known_rows_without_rewriting_policy() {
+    let make = || vec![
+        toggle("sec-pin-login", "startup", "startup note", true, act(|_, _, _| {})),
+        toggle("sec-pin-desktop", "desktop", "desktop note", false, act(|_, _, _| {})),
+        Row::Info { label: "PIN".into(), value: "real status".into() },
+        toggle("sec-pin-wake", "wake", "wake note", true, act(|_, _, _| {})),
+        toggle("sec-pin-restrict", "restrictions", "", false, act(|_, _, _| {})),
+    ];
+    let mut rows = make();
+    assert!(gap19_presentation::project(&mut rows, false, w201_security_role));
+    assert!(matches!(&rows[..], [Row::Info { value, .. }, Row::Toggle { key: w, on: true, note, .. },
+        Row::Toggle { key: d, on: false, .. }] if value == "real status" && w == "sec-pin-wake"
+            && d == "sec-pin-desktop" && note == "wake note"));
+    let mut rows = make();
+    assert!(gap19_presentation::project(&mut rows, true, w201_security_role));
+    assert_eq!(rows.iter().map(gap8_download_key).collect::<Vec<_>>(),
+        ["", "sec-pin-wake", "sec-pin-desktop", "sec-pin-login", "sec-pin-restrict"]);
+    let mut other = make();
+    other.retain(|row| gap8_download_key(row) != "sec-pin-wake");
+    assert!(!gap19_presentation::project(&mut other, false, w201_security_role));
+    assert_eq!(other.len(), 4);
+    let mut future = make();
+    future.push(toggle("security-new-mandatory-notice", "new notice", "", false, act(|_, _, _| {})));
+    assert!(!gap19_presentation::project(&mut future, false, w201_security_role));
+    assert_eq!(future.len(), 6);
+}
+
 fn gap8_download_key(row: &Row) -> &str {
     match row {
         Row::Choice { key, .. } | Row::Button { key, .. } | Row::Toggle { key, .. } => key,
@@ -9995,6 +10103,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             CONTROLLER if bp.settings.controller_hub.is_some() => hub_title(bp.settings.controller_hub.as_ref().unwrap().pane),
             CONTROLLER if controller_calibration_active(bp) => panel_title(current_controller_panel(bp).unwrap()),
             OVERLAY => bi("In Game", "游戏中"),
+            SECURITY if gap19_security => bi("Security", "安全性"),
             APPEARANCE => t!("Customization"),
             i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
         };
@@ -10028,11 +10137,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     if reference.is_some() && bp.settings.section == DISPLAY {
         gap4_display_order(&mut list_rows);
     }
-    if gap19_security {
-        // Put the two switches shown in gap19 first. Keep every host action, its stable key,
-        // policy, full description and value. Startup/sign-in is not the wake switch.
-        list_rows.sort_by_key(gap19_security_order);
-    }
+    let security_more_id = Id::unique("bp-w201-security-local-options");
+    let security_more_open = gap19_security && ui.ctx().data(|d| d.get_temp::<bool>(security_more_id).unwrap_or(false));
+    let security_grouped = gap19_security && gap19_presentation::project(&mut list_rows, security_more_open, w201_security_role);
     if steam_skin && steam_launcher && bp.settings.section == SETTINGS_HOME {
         w198_home_controls(&mut list_rows, f.app.prefs.bp_home_large_art, f.app.prefs.bp_home_updates_only);
     }
@@ -10096,7 +10203,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         list_rows.sort_by_key(|r| super::gap8::download_rank(gap8_download_key(r)));
     }
     let list_rows = if let Some(group) = gap_group {
-        group.project(list_rows, bp.settings.gap1a_closed[group as usize])
+        group.project(list_rows, group.is_closed(bp.settings.gap1a_fold_toggled[group as usize]))
     } else { list_rows };
     let controller_inventory = steam_skin && controller_calibration_scope(bp) && !controller_calibration_active(bp)
         && bp.settings.controller_hub.is_none();
@@ -10193,7 +10300,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     for (index, row) in list_rows.into_iter().enumerate() {
         // A group title is neither a second tab stop nor an action. Height is part of the real scroll extent.
         if gap19_security && index == 0 && let Some(style) = gap_style {
-            let h = 60.0 * style.unit;
+            let h = 68.0 * style.unit;
             paint::line(&q, pos2(x, y + 0.45 * h), Align2::LEFT_CENTER,
                 bi("Lock screen", "锁屏界面"), w::font(30.0 * style.unit),
                 steam_skin_settings::COLOR_SETTING_LABEL, width);
@@ -10247,27 +10354,33 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 y = r.bottom() + row_gap;
             }
             Row::Info { label, value } => {
+                if section == REMOTE_READOUT && index == 0 && let Some(style) = gap_style {
+                    // A read-only OFF switch must not steal the first controller focus.
+                    let status = style.remote_status(&q, pos2(x, y), width, &value);
+                    y = status.bottom() + row_gap;
+                    continue;
+                }
                 if let Some(style) = gap_style.filter(|_| !gap1b_cards || gap8_downloads) {
                     // Retain existing semantic IDs for Cloud/Store/Compatibility readouts.
                     // Read-only focus for controller traversal, never an account or streaming action.
                     let id = Id::unique(("bp-gap1a-readout", section, index, label.as_str()));
-                    let r = style.readout(&q, pos2(x, y), width, &label, &value,
-                        section == FAMILY_READOUT && family_readout::is_role_row(&label, &value),
-                        section == GAME_RECORDING, bp.focus.current == Some(id));
-                    // Official Remote Play shows a switch in this corner. The local backend
-                    // is unavailable: paint an explicitly disabled OFF indicator, never a hit.
-                    if section == REMOTE_READOUT && index == 0 {
-                        let u = style.unit;
-                        let center = pos2(r.right() - 63.0 * u, r.top() + 44.0 * u);
-                        let track = Rect::from_center_size(center, vec2(72.0, 38.0) * u);
-                        let qp = q.with_clip_rect(r.intersect(q.clip_rect()));
-                        qp.rect_filled(track, paint::radius(19.0 * u), Color32::from_gray(61));
-                        qp.circle_filled(center - vec2(17.0 * u, 0.0), 19.0 * u, Color32::from_gray(160));
-                    }
+                    let local_disclosure = security_grouped && index == 0;
+                    let r = if local_disclosure {
+                        w201_security_summary(&q, pos2(x, y), width, style.unit, &value,
+                            security_more_open, bp.focus.current == Some(id))
+                    } else {
+                        style.readout(&q, pos2(x, y), width, &label, &value,
+                            section == FAMILY_READOUT && family_readout::is_role_row(&label, &value),
+                            section == GAME_RECORDING, bp.focus.current == Some(id))
+                    };
                     let bounds = (id, r.top() - row_top, r.bottom() - row_top);
                     rendered_rows.push(bounds);
                     first_row.get_or_insert(bounds);
-                    if bp.focus.item(&child, id, r, row_clip, Place::Bar).focused {
+                    let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
+                    if local_disclosure && hit.activated {
+                        ui.ctx().data_mut(|d| d.insert_temp(security_more_id, !security_more_open));
+                    }
+                    if hit.focused {
                         bp.settings.last_row_index = Some(rendered_rows.len() - 1);
                         reveal = Some(bounds);
                     }
@@ -10482,21 +10595,26 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 } else {
                     (if enabled { f.t.text } else { f.t.text_faint }, f.t.text_dim)
                 };
+                // Keep each original note on focus, in expanded view or for a disabled control.
+                let brief = security_grouped && !security_more_open && enabled
+                    && matches!(key.as_str(), "sec-pin-wake" | "sec-pin-desktop")
+                    && bp.focus.current != Some(Id::unique(("bp-set-row", section, key.as_str())));
+                let note_geometry = !brief && !note.is_empty();
                 let room = if steam_skin {
                     let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 44.0));
-                    steam_skin_settings::settings_toggle_geometry(bounds, control_scale, !note.is_empty()).label.width().max(1.0)
+                    steam_skin_settings::settings_toggle_geometry(bounds, control_scale, note_geometry).label.width().max(1.0)
                 } else {
                     (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0)
                 };
                 let label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
-                let show_note = !note.is_empty() && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
+                let show_note = note_geometry && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
                 let note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
                 let h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + row_gap;
                 let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
                 if steam_skin {
-                    let geom = steam_skin_settings::settings_toggle_geometry(shown, control_scale, !note.is_empty());
+                    let geom = steam_skin_settings::settings_toggle_geometry(shown, control_scale, note_geometry);
                     if enabled {
                         let switch_secs = if reduced_motion { 0.0 } else { SpMotion::TOGGLE_SECS };
                         let anim_t = child.ctx().animate_bool_with_time(id.with("sp-switch"), on, switch_secs);
@@ -10918,10 +11036,19 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     continue;
                 }
                 if let Some((style, group)) = gap_style.zip(gap_group).filter(|(_, group)| group.key() == key) {
+                    let closed = group.is_closed(bp.settings.gap1a_fold_toggled[group as usize]);
+                    if group == gap1a::Group::Remote {
+                        let (row, button) = style.remote_help_bounds(pos2(x, y), width);
+                        let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, row);
+                        style.paint_remote_help(&q, row, button, closed, hit.focused);
+                        route_settings_action(&mut picked, f.actions, hit.activated, None, act);
+                        y = row.bottom() + row_gap;
+                        continue;
+                    }
                     let h = (82.0 * style.unit).max(paint::MIN_HIT_TARGET_PX);
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                     let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
-                    style.paint_group(&q, r, &label, bp.settings.gap1a_closed[group as usize], hit.focused);
+                    style.paint_group(&q, r, &label, closed, hit.focused);
                     route_settings_action(&mut picked, f.actions, hit.activated, None, act);
                     y = r.bottom() + row_gap;
                     continue;
