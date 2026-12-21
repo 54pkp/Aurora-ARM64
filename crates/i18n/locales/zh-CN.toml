@@ -4508,3 +4508,8 @@
 "Display preference could not be saved: {err}" = "无法保存显示偏好：{err}"
 "Requires Gamescope at launch" = "启动游戏时需要 Gamescope"
 "Steam user collections are read-only to protect changes made on other devices." = "Steam 用户合集为只读，以保护在其他设备上所做的更改。"
+"More options" = "更多选项"
+"Enable the Steam Overlay while in-game" = "在游戏中启用 Steam 叠加界面"
+"Cloud saves keep your progress consistent across devices." = "Steam 云会保存信息，以便您在不同设备上保持进度一致。"
+"Keep {game} saves in Steam Cloud" = "将 {game} 的游戏存档保存于 Steam 云"
+"Advanced users may enter their launch options here." = "高级用户可以选择输入对启动选项的修改。"

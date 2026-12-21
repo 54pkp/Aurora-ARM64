@@ -3274,6 +3274,7 @@ impl BigPicture {
         self.header_bg_opacity = DEFAULT_HEADER_BG_OPACITY;
         let pin_policy_before = self.pin_controller.as_ref().map(|c| c.policy());
         let height = screens::draw(self, &mut content, &mut f, pos);
+        let general_margin = steam_ui::game_menus::general_reveal_margin(&ctx, &self.page());
         overlay_blocks_bg |= settings::settings_dropdown_visible(self);
         if self.pin_controller.as_ref().map(|c| c.policy()) != pin_policy_before {
             self.persist_pin_controller();
@@ -3316,9 +3317,9 @@ impl BigPicture {
             }
             if !osk_active && !page_has_own_scroll && let (true, Some((r, Place::Page))) = (moved, focused) {
                 let top = r.top() - (view.top() - sc.pos);
-                sc.reveal(top, top + r.height(), view.height(), view.height() * 0.2);
+                sc.reveal(top, top + r.height(), view.height(), general_margin.unwrap_or(view.height() * 0.2));
                 // Near the start: show the very top (the page title, the hero).
-                if sc.target < view.height() * 0.35 {
+                if general_margin.is_none() && sc.target < view.height() * 0.35 {
                     sc.target = 0.0;
                 }
             }
@@ -3358,8 +3359,8 @@ impl BigPicture {
                 let key = format!("{}/page", self.page().key());
                 let sc = self.scroll.entry(key).or_default();
                 let top = r.top() - (view.top() - sc.pos);
-                sc.reveal(top, top + r.height(), view.height(), view.height() * 0.2);
-                if sc.target < view.height() * 0.35 {
+                sc.reveal(top, top + r.height(), view.height(), general_margin.unwrap_or(view.height() * 0.2));
+                if general_margin.is_none() && sc.target < view.height() * 0.35 {
                     sc.target = 0.0;
                 }
                 sc.clamp(height, view.height());

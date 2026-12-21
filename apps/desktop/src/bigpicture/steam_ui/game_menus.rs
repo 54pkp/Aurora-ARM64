@@ -32,6 +32,17 @@ use properties_rail_profile::RailProfile;
 use super::chrome;
 use super::primitives::{self, SpButtonKind, SpDropdownOutcome};
 
+#[path = "general_fold.rs"]
+mod general_fold;
+
+/// Opt-in, valid only for the app and frame that actually painted the calibrated General page.
+pub(crate) fn general_reveal_margin(ctx: &egui::Context, page: &Page) -> Option<f32> {
+    let Page::GameManage(id) = page else { return None };
+    let key = Id::unique(("general-fold-reveal", id));
+    ctx.data(|d| d.get_temp::<(u64, f32)>(key))
+        .filter(|(frame, _)| *frame == ctx.cumulative_frame_nr()).map(|(_, margin)| margin)
+}
+
 /// Official SteamOS 11-tab Game Properties left-rail enumeration (`sp.js` `mod 78023`).
 /// Replaces legacy 5-tab `manage::GamePropertyTab`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1645,6 +1656,8 @@ pub(crate) fn draw_properties(
 ) -> f32 {
     let s = primitives::sanitize_scale(f.s);
     bp.bg_want = Some(id);
+    let reveal_key = Id::unique(("general-fold-reveal", id));
+    ui.ctx().data_mut(|d| d.remove::<(u64, f32)>(reveal_key));
 
     // 1. Strict read-only Soundtrack guard (ZERO Play/Uninstall/Compat/Controller controls).
     if crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, id) {
@@ -2013,13 +2026,43 @@ pub(crate) fn draw_properties(
     f.pad = content_pad;
 
     let general_page = active_tab == GamePropertiesTab::General;
-    let mut y = top + if general_page { 32.0 * s } else { 20.0 * s };
+    use general_fold::Band;
+    let screen = ui.ctx().content_rect();
+    let ppp = ui.ctx().pixels_per_point();
+    let verified = general_page && chrome::verified_odin_chrome_session();
+    let unit = detail_panel_reference_scale(screen, s, ppp, verified);
+    // Keep offline, unsupported, secondary, conflicted, busy and accessibility views intact.
+    let candidate = verified && !f.app.demo && id != 0 && !bp.in_game() && !secondary
+        && installed.is_some() && !op_busy && !launch_pending && !running && !has_inline_confirm
+        && i18n::language() == i18n::Lang::SimplifiedChinese
+        && general_fold::reference_room(screen.width(), screen.height(), ppp, unit)
+        && owned.as_ref().is_some_and(|game| !game.is_dlc() && game.cloud.is_some())
+        && f.app.prefs.cloud && crate::offline_ui::cloud_live(&f.app.state)
+        && !f.app.state.cloud_pending.contains(&id)
+        && !f.app.state.cloud.get(&id).is_some_and(|r| !r.conflicts.is_empty());
+    let advanced_key = Id::unique(("general-fold-advanced", f.app.state.steam_id, id));
+    let edit_key = advanced_key.with("active-draft");
+    if bp.manage.launch.is_none() { ui.ctx().data_mut(|d| d.remove::<bool>(edit_key)); }
+    let own_draft = bp.manage.launch.is_some() && ui.ctx().data(|d| d.get_temp::<bool>(edit_key)).unwrap_or(false);
+    let calibrated = candidate && (chrome::launcher_detail_high_contrast(bp, ui, verified) == Some(false)
+        || (own_draft && !bp.settings.ensure_accessibility_loaded().high_contrast));
+    let form = general_fold::Fold { left, top, width, s: unit };
+    let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(advanced_key)).unwrap_or(false);
+    if calibrated && bp.manage.launch.is_none()
+        && general_fold::advanced(ui, &mut bp.focus, clip, form.rect(Band::Title), advanced_key, expanded, unit) {
+        expanded = !expanded;
+        ui.ctx().data_mut(|d| d.insert_temp(advanced_key, expanded));
+        ui.ctx().request_repaint();
+    }
+    let compact = calibrated && !expanded;
+    let mut y = if compact { form.rect(Band::Title).top() }
+        else { top + if general_page { 32.0 * s } else { 20.0 * s } };
     paint::line(
         ui.painter(),
         pos2(left, y),
         Align2::LEFT_TOP,
         active_tab.label(),
-        w::font_bold(SpTypography::PAGE_TITLE * s),
+        w::font_bold(SpTypography::PAGE_TITLE * if compact { unit } else { s }),
         SpPalette::HIGH_EMPHASIS,
         width,
     );
@@ -2052,58 +2095,68 @@ pub(crate) fn draw_properties(
             }
             let tile_h = (46.0 * s).max(paint::MIN_HIT_TARGET_PX);
             let overlay_tile = Rect::from_min_size(pos2(left, y), vec2(width, tile_h));
-            property_field_background(ui, overlay_tile, clip, s, SpPalette::GREYNEUTRAL_6);
-            if primitives::sp_row_toggle(
-                ui,
-                &mut bp.focus,
-                Id::unique(("bp-manage-overlay", id)),
-                overlay_tile,
-                clip,
-                t!("In-game overlay"),
-                None,
-                snap.overlay_on,
-                s,
-            )
-            .activated
-            {
+            let overlay_id = Id::unique(("bp-manage-overlay", id));
+            let overlay_hit = if compact {
+                general_fold::toggle(ui, &mut bp.focus, overlay_id, form.rect(Band::Overlay), clip,
+                    t!("Enable the Steam Overlay while in-game"), snap.overlay_on, unit)
+            } else {
+                property_field_background(ui, overlay_tile, clip, s, SpPalette::GREYNEUTRAL_6);
+                primitives::sp_row_toggle(
+                    ui, &mut bp.focus, overlay_id, overlay_tile, clip,
+                    t!("In-game overlay"), None, snap.overlay_on, s,
+                ).activated
+            };
+            if overlay_hit {
                 with_library(f.app, f.actions, |lib, _| {
                     lib.set_game_overlay(id, !snap.overlay_on)
                 });
             }
             y += tile_h + 6.0 * s;
 
-            let target = if snap.language.is_empty() {
-                bp.manage.installed_language.as_deref()
-            } else {
-                Some(snap.language.as_str())
-            };
-            let status = target
-                .map(game_language::label)
-                .unwrap_or_else(|| t!("Keep game language"))
-                .to_owned();
-            let lang_h = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
-            if paint_property_language(
-                ui, &mut bp.focus, Id::unique(("bp-manage-language", id)),
-                Rect::from_min_size(pos2(left, y), vec2(width, lang_h)), clip, &status, s,
-            ) {
-                bp.open(Page::GameLanguage(id), f.now);
+            if !compact {
+                let target = if snap.language.is_empty() {
+                    bp.manage.installed_language.as_deref()
+                } else {
+                    Some(snap.language.as_str())
+                };
+                let status = target
+                    .map(game_language::label)
+                    .unwrap_or_else(|| t!("Keep game language"))
+                    .to_owned();
+                let lang_h = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
+                if paint_property_language(
+                    ui, &mut bp.focus, Id::unique(("bp-manage-language", id)),
+                    Rect::from_min_size(pos2(left, y), vec2(width, lang_h)), clip, &status, s,
+                ) {
+                    bp.open(Page::GameLanguage(id), f.now);
+                }
+                y += lang_h;
             }
-            y += lang_h;
 
             #[cfg(target_os = "linux")]
             if !f.app.demo && id != 0 {
                 let cfg = client::runtime_config::get(id);
                 let value = resolution_label(cfg.resolution_override.as_deref().unwrap_or("Default"));
-                if primitives::sp_row_action(ui, &mut bp.focus, Id::unique(("bp-manage-resolution", id)),
+                let resolution_id = Id::unique(("bp-manage-resolution", id));
+                let resolution_hit = if compact {
+                    form.text(ui, clip, Band::ResolutionTitle, t!("Maximum game resolution"), false, false);
+                    general_fold::resolution(ui, &mut bp.focus, resolution_id, form.rect(Band::Resolution), clip, value, unit)
+                } else { primitives::sp_row_action(ui, &mut bp.focus, resolution_id,
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, t!("Maximum game resolution"),
-                    Some(t!("Requires Gamescope at launch")), Some(value), false, s).activated {
+                    Some(t!("Requires Gamescope at launch")), Some(value), false, s).activated };
+                if resolution_hit {
                     active_dropdown = Some(PropertiesDropdownKind::Resolution);
                     ui.ctx().request_repaint();
                 }
                 y += row_h;
-                if primitives::sp_row_toggle(ui, &mut bp.focus, Id::unique(("bp-manage-resolution-internal", id)),
+                let internal_id = Id::unique(("bp-manage-resolution-internal", id));
+                let internal_hit = if compact {
+                    general_fold::toggle(ui, &mut bp.focus, internal_id, form.rect(Band::Internal), clip,
+                        t!("Apply to internal display"), cfg.apply_resolution_to_internal, unit)
+                } else { primitives::sp_row_toggle(ui, &mut bp.focus, internal_id,
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, t!("Apply to internal display"),
-                    None, cfg.apply_resolution_to_internal, s).activated {
+                    None, cfg.apply_resolution_to_internal, s).activated };
+                if internal_hit {
                     if let Err(err) = client::runtime_config::set_apply_resolution_to_internal(id, !cfg.apply_resolution_to_internal) {
                         f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string())));
                     }
@@ -2126,11 +2179,17 @@ pub(crate) fn draw_properties(
                 .bottom()
                     + 12.0 * s;
             } else if let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
-                y += 28.0 * s;
-                paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("Steam Cloud"),
-                    w::font_semibold(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, width);
-                y += 28.0 * s;
+                if !compact {
+                    y += 28.0 * s;
+                    paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("Steam Cloud"),
+                        w::font_semibold(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, width);
+                    y += 28.0 * s;
+                }
 
+                if compact {
+                    form.text(ui, clip, Band::CloudTitle, t!("Steam Cloud"), false, false);
+                    form.text(ui, clip, Band::CloudCopy, t!("Cloud saves keep your progress consistent across devices."), true, false);
+                }
                 let live = (!f.app.demo || crate::demo::mock_cloud_active())
                     && crate::offline_ui::cloud_live(&f.app.state);
                 let pending = f.app.state.cloud_pending.contains(&id);
@@ -2165,24 +2224,19 @@ pub(crate) fn draw_properties(
                 let report = f.app.state.cloud.get(&id).cloned();
                 let syncing = f.app.state.cloud_syncing.contains(&id);
                 let cloud_tile = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                property_field_background(ui, cloud_tile, clip, s, SpPalette::GREYNEUTRAL_6);
-                if primitives::sp_row_toggle(
-                    ui,
-                    &mut bp.focus,
-                    Id::unique(("bp-manage-cloud-toggle", id)),
-                    cloud_tile,
-                    clip,
-                    t!("Keep saves in sync with Steam Cloud"),
-                    if cloud_on && !global_on {
-                        Some(t!("On (global sync off)"))
-                    } else {
-                        None
-                    },
-                    cloud_on,
-                    s,
-                )
-                .activated
-                {
+                let cloud_id = Id::unique(("bp-manage-cloud-toggle", id));
+                let cloud_hit = if compact {
+                    let label = t!("Keep {game} saves in Steam Cloud", game = name.clone());
+                    general_fold::toggle(ui, &mut bp.focus, cloud_id, form.rect(Band::Cloud), clip, &label, cloud_on, unit)
+                } else {
+                    property_field_background(ui, cloud_tile, clip, s, SpPalette::GREYNEUTRAL_6);
+                    let note = (cloud_on && !global_on).then(|| t!("On (global sync off)"));
+                    primitives::sp_row_toggle(
+                        ui, &mut bp.focus, cloud_id, cloud_tile, clip,
+                        t!("Keep saves in sync with Steam Cloud"), note, cloud_on, s,
+                    ).activated
+                };
+                if cloud_hit {
                     with_library(f.app, f.actions, |lib, cx| {
                         lib.set_game_cloud(cx, id, !cloud_on)
                     });
@@ -2225,16 +2279,19 @@ pub(crate) fn draw_properties(
                 } else {
                     format!("{used} / {}", ui::bytes(quota))
                 };
-                primitives::sp_row_info(
-                    ui.painter(),
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    t!("Steam Cloud"),
-                    &summary,
-                    s,
-                );
-                y += row_h;
+                if !compact {
+                    primitives::sp_row_info(
+                        ui.painter(),
+                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                        t!("Steam Cloud"),
+                        &summary,
+                        s,
+                    );
+                    y += row_h;
+                }
 
-                if let Some(g) = &installed {
+                if compact { form.text(ui, clip, Band::Quota, &summary, true, true); }
+                if !compact && let Some(g) = &installed {
                     let cloud_locked = checking
                         || !live
                         || launch_pending
@@ -2419,7 +2476,7 @@ pub(crate) fn draw_properties(
                 }
             }
 
-            if let Some(inst_lang) = bp.manage.installed_language.as_deref() {
+            if !compact && let Some(inst_lang) = bp.manage.installed_language.as_deref() {
                 primitives::sp_row_info(
                     ui.painter(),
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
@@ -2431,7 +2488,7 @@ pub(crate) fn draw_properties(
             }
 
             // Steam Family & ARM64 Local Collections.
-            if !f.app.demo
+            if !compact && !f.app.demo
                 && id != 0
                 && let Some(owner) = identity::viewer(&f.app.state)
             {
@@ -2490,7 +2547,7 @@ pub(crate) fn draw_properties(
             }
 
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !f.app.demo && f.app.state.steam_id != 0 {
+            if !compact && !f.app.demo && f.app.state.steam_id != 0 {
                 let owner = f.app.state.steam_id;
                 if primitives::sp_row_action(
                     ui,
@@ -2512,35 +2569,41 @@ pub(crate) fn draw_properties(
             }
 
 
-            // Keep Aurora-specific options reachable without putting them ahead
-            // of the official overlay / language / cloud controls.
-            y += 14.0 * s;
-            let extra = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-            primitives::sp_section_header(ui.painter(), extra, t!("Options"), s);
-            y = extra.bottom() + 4.0 * s;
+            if !compact {
+                // Keep Aurora-specific options reachable without putting them ahead
+                // of the official overlay / language / cloud controls.
+                y += 14.0 * s;
+                let extra = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+                primitives::sp_section_header(ui.painter(), extra, t!("Options"), s);
+                y = extra.bottom() + 4.0 * s;
 
-            let fav_id = Id::unique(("bp-manage-fav", id));
-            if primitives::sp_row_toggle(
-                ui,
-                &mut bp.focus,
-                fav_id,
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                clip,
-                t!("Favorite"),
-                None,
-                snap.favorite,
-                s,
-            )
-            .activated
-            {
-                with_library(f.app, f.actions, |lib, cx| lib.toggle_favorite(cx, id));
-                bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+                let fav_id = Id::unique(("bp-manage-fav", id));
+                if primitives::sp_row_toggle(
+                    ui,
+                    &mut bp.focus,
+                    fav_id,
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    clip,
+                    t!("Favorite"),
+                    None,
+                    snap.favorite,
+                    s,
+                )
+                .activated
+                {
+                    with_library(f.app, f.actions, |lib, cx| lib.toggle_favorite(cx, id));
+                    bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+                }
+                y += row_h;
             }
-            y += row_h;
 
             // Launch options row (supports active OSK draft).
             let edit_id = Id::unique(("bp-launch-options", id));
-            let edit_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            let edit_rect = if compact {
+                form.text(ui, clip, Band::LaunchTitle, t!("Launch options"), false, false);
+                form.text(ui, clip, Band::LaunchCopy, t!("Advanced users may enter their launch options here."), true, false);
+                form.rect(Band::Launch)
+            } else { Rect::from_min_size(pos2(left, y), vec2(width, row_h)) };
             let current_opts = with_library(f.app, f.actions, |lib, _| {
                 lib.game_launch_options(id).to_owned()
             })
@@ -2553,7 +2616,9 @@ pub(crate) fn draw_properties(
             } else {
                 Some(current_opts.as_str())
             };
-            let hit = primitives::sp_row_action(
+            let edit_hit = if compact {
+                general_fold::launch(ui, &mut bp.focus, edit_id, edit_rect, clip, &current_opts, editing, unit)
+            } else { primitives::sp_row_action(
                 ui,
                 &mut bp.focus,
                 edit_id,
@@ -2564,7 +2629,7 @@ pub(crate) fn draw_properties(
                 val_preview,
                 false,
                 s,
-            );
+            ).activated };
             if let Some(draft) = &bp.manage.launch {
                 bp.osk.field_rect = Some(edit_rect);
                 let inner = Rect::from_min_max(
@@ -2583,7 +2648,8 @@ pub(crate) fn draw_properties(
                     bp.osk.caret,
                     bp.osk.selected_all,
                 );
-            } else if hit.activated {
+            } else if edit_hit {
+                if compact { ui.ctx().data_mut(|d| d.insert_temp(edit_key, true)); }
                 bp.osk.reset_focus();
                 bp.osk.sync_target(edit_id, &current_opts);
                 bp.manage.launch = Some(manage::LaunchEdit::new(
@@ -2595,7 +2661,7 @@ pub(crate) fn draw_properties(
             }
             y += row_h;
 
-            if let Some(notice) = remote_play::game_notice(
+            if !compact && let Some(notice) = remote_play::game_notice(
                 owned.as_ref().map_or(&[], |a| a.categories.as_slice()),
             ) {
                 y += 8.0 * s;
@@ -4020,7 +4086,11 @@ pub(crate) fn draw_properties(
         }
     });
 
-    (y - top + 36.0 * s).max(orig_view.height())
+    if compact {
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(reveal_key, (frame, 62.0 * unit)));
+        form.height().max(orig_view.height())
+    } else { (y - top + 36.0 * s).max(orig_view.height()) }
 }
 
 #[cfg(test)]

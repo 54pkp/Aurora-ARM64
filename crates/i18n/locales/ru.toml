@@ -4647,3 +4647,8 @@
 "Requires Gamescope at launch" = "Требуется Gamescope при запуске"
 "Apply to internal display" = "Применить к встроенному экрану"
 "Steam user collections are read-only to protect changes made on other devices." = "Пользовательские коллекции Steam доступны только для чтения, чтобы защитить изменения, сделанные на других устройствах."
+"More options" = "Дополнительные параметры"
+"Enable the Steam Overlay while in-game" = "Включить оверлей Steam в игре"
+"Cloud saves keep your progress consistent across devices." = "Облачные сохранения синхронизируют ваш прогресс на всех устройствах."
+"Keep {game} saves in Steam Cloud" = "Хранить сохранения {game} в Steam Cloud"
+"Advanced users may enter their launch options here." = "Опытные пользователи могут указать здесь параметры запуска."

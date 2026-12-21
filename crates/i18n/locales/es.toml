@@ -4538,3 +4538,8 @@
 "Requires Gamescope at launch" = "Requiere Gamescope al iniciar"
 "Apply to internal display" = "Aplicar a la pantalla interna"
 "Steam user collections are read-only to protect changes made on other devices." = "Las colecciones de usuario de Steam son de solo lectura para proteger los cambios hechos en otros dispositivos."
+"More options" = "Más opciones"
+"Enable the Steam Overlay while in-game" = "Activar la interfaz de Steam durante el juego"
+"Cloud saves keep your progress consistent across devices." = "Las partidas guardadas en la nube mantienen tu progreso en todos los dispositivos."
+"Keep {game} saves in Steam Cloud" = "Guardar las partidas de {game} en Steam Cloud"
+"Advanced users may enter their launch options here." = "Los usuarios avanzados pueden introducir aquí sus opciones de lanzamiento."
