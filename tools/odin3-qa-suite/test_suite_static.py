@@ -1,0 +1,330 @@
+"""No SSH, no compositor, no real Steam/NPU data or power actions. Python-only tests."""
+import contextlib
+import hashlib
+import io
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import capture_tour as ct
+import inhibit_guard as guard
+import qa_common as common
+import redline_audit as audit
+import vision
+
+
+class FakePad:
+    """A deliberately small alternate UI: success requires actual observed state, not turn counts."""
+    def __init__(self, startup="home"):
+        self.screen, self.i, self.card = startup, 0, False
+        self.inputs = []
+
+    def frame(self):
+        s, i = self.screen, self.i
+        if s == "drawer":
+            return {"area.drawer", "focus.menu-"+("home", "library", "settings", "power")[i]}
+        if s == "settings":
+            return {"area.settings-rail", "settings."+ct.SETTINGS[i]}
+        if s == "library":
+            result = {"area.library", "library."+ct.LIBRARY[i]}
+            if self.card and ct.LIBRARY[i] == "all-games":
+                result.add("focus.fixture-card")
+            return result
+        if s == "detail":
+            return {"game.detail", "focus.detail-gear"} if i else {"game.detail"}
+        if s == "gear":
+            return {"area.gear-menu", "focus.gear-properties"} if i else {"area.gear-menu"}
+        if s == "props":
+            return {"area.property-rail", "properties."+ct.PROPERTIES[i]}
+        if s == "qam":
+            return {"area.qam", "qam."+ct.QAM[i]}
+        if s == "picker":
+            return {"startup.picker", "focus.qa-account"}
+        if s == "power":
+            return {"power.modal"}
+        return {s}
+
+    def go(self, state):
+        self.screen, self.i, self.card = state, 0, False
+
+    def press(self, k):
+        s = self.screen
+        self.inputs.append((s, k))
+        if k == "Guide" and s in ("home", "detail", "settings"):
+            return self.go("drawer")
+        if s == "home" and k == "QAM":
+            return self.go("qam")
+        if s == "qam" and k == "QAM" or s == "power" and k == "B":
+            return self.go("home")
+        if s == "picker" and k == "A":
+            return self.go("home")
+        if s == "drawer" and k == "A":
+            return self.go(("home", "library", "settings", "power")[self.i])
+        if s == "library":
+            if k in ("Down", "Up"):
+                self.card = True
+                return
+            if k == "A" and "focus.fixture-card" in self.frame():
+                return self.go("detail")
+        if s == "detail" and k in ("Left", "Right") or s == "gear" and k in ("Down", "Up"):
+            self.i = 1
+            return
+        if s == "detail" and self.i and k == "A":
+            return self.go("gear")
+        if s == "gear" and self.i and k == "A":
+            return self.go("props")
+        if s == "props" and k == "B":
+            return self.go("detail")
+        counts = {"drawer": 4, "settings": len(ct.SETTINGS), "library": len(ct.LIBRARY),
+                  "props": len(ct.PROPERTIES), "qam": len(ct.QAM)}
+        if s in counts and k in ("Down", "Up", "RB", "LB"):
+            self.i = (self.i + (-1 if k in ("Up", "LB") else 1)) % counts[s]
+            self.card = False
+            return
+        raise AssertionError((s, self.i, k))
+
+
+def tour(pad, **opts):
+    values = {"allow_qa_account": False, "picker_wait": 0, "batch_size": 6, "out": "tour", "jpeg_over_kb": 400}
+    values.update(opts)
+    required, optional = ct.labels(ct.plan())
+    t = ct.Tour(pad, {"landmarks": dict.fromkeys(required+optional, 1)}, types.SimpleNamespace(**values))
+    t.is_label = lambda frame, name: name in frame
+    return t
+
+
+class Routing(unittest.TestCase):
+    def test_dry_run_inert_complete_grouping(self):
+        stdout = io.StringIO()
+        with mock.patch.object(ct, "device_only", side_effect=AssertionError("device access")), \
+             mock.patch.object(ct.subprocess, "run", side_effect=AssertionError("process")), \
+             mock.patch.object(ct, "save_json", side_effect=AssertionError("file write")), \
+             contextlib.redirect_stdout(stdout):
+            self.assertEqual(ct.main(["--dry-run", "--batch-size", "6"]), 0)
+        p = json.loads(stdout.getvalue())
+        self.assertFalse(p["device_io"])
+        self.assertEqual([len(x) for x in p["capture_batches"]], [6, 6, 6, 6, 6, 5])
+        self.assertEqual(p["count"], 35)
+        self.assertEqual((len(ct.SETTINGS), len(ct.LIBRARY), len(ct.PROPERTIES), len(ct.QAM)), (14, 5, 5, 7))
+
+    def test_full_route_synthetic_no_power_action(self):
+        device = FakePad()
+        t = tour(device)
+        seen = []
+        def capture(n):
+            self.assertIn(n, device.frame())
+            seen.append(n)
+        t.capture = capture
+        t.persist = mock.Mock()
+        self.assertEqual(t.run(ct.plan()), 0)
+        self.assertEqual(len(set(seen)), 35)
+        self.assertEqual(device.screen, "home")
+        self.assertEqual([k for s, k in device.inputs if s == "power"], ["B"])
+        self.assertTrue(all(k in ct.CAP for _, k in device.inputs))
+
+    def test_picker_no_permission_no_input(self):
+        d = FakePad("picker")
+        with self.assertRaises(ct.Stop):
+            tour(d).startup()
+        self.assertFalse(d.inputs)
+
+    def test_picker_authorized_dedicated_fixture_only(self):
+        d = FakePad("picker")
+        tour(d, allow_qa_account=True).startup()
+        self.assertEqual(d.inputs, [("picker", "A")])
+        d = FakePad("unknown")
+        with self.assertRaises(ct.Stop):
+            tour(d, allow_qa_account=True).startup()
+        self.assertFalse(d.inputs)
+
+    def test_ambiguous_confirm_sends_nothing(self):
+        d = mock.Mock()
+        d.frame.return_value = {"area.drawer", "focus.menu-home", "focus.menu-power"}
+        with self.assertRaises(ct.Stop):
+            tour(d).confirm("area.drawer", "focus.menu-home", "home")
+        d.press.assert_not_called()
+
+    def test_policies_fail_closed(self):
+        t = tour(FakePad())
+        with self.assertRaises(ct.Stop):
+            t.send("A", "power.modal")
+        with self.assertRaises(ct.Stop):
+            t.send("A", "game.detail")
+        with self.assertRaises(ct.Stop):
+            t.seek("area.drawer", "focus.menu-power", ("Down",), 4, False)
+        with self.assertRaises(ValueError):
+            ct.public_plan([("press", "home", "F9", "home")], 6)
+
+    def test_unavailable_target_no_capture_or_input(self):
+        d = FakePad()
+        t = tour(d)
+        del t.p["qam.decky"]
+        t.seek("area.qam", "qam.decky", ("RB",), 8, True)
+        t.capture("qam.decky")
+        self.assertEqual(t.items[0]["status"], "not_verified")
+        self.assertFalse(d.inputs)
+
+    def test_gamepad_transport_only(self):
+        args = ["as", "1", "Gamepad:Button:South"]
+        with mock.patch.object(ct.subprocess, "run") as run, mock.patch.object(ct.time, "sleep"):
+            ct.Device(.1).press("A")
+            self.assertEqual(run.call_args.args[0], ct.BUS+args)
+            with self.assertRaises(ct.Stop):
+                ct.Device(.1).press("F9")
+            self.assertEqual(run.call_count, 1)
+
+
+class PixelsAndOutput(unittest.TestCase):
+    def test_ppm_keeps_whitespace_pixel_and_rejects_wrong_size(self):
+        with mock.patch.object(vision, "NATIVE", (2, 1)):
+            f = vision.parse_ppm(b"P6\n2 1\n255\n\x0a\x20\x00abc")
+            self.assertEqual(f, (2, 1, b"\n \x00abc"))
+            p = vision.png(f)
+            self.assertEqual(p[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(p[16:24], b"\0\0\0\x02\0\0\0\x01")
+            with self.assertRaises(ValueError):
+                vision.parse_ppm(b"P6\n1 1\n255\nabc")
+
+    def test_crop_and_matching(self):
+        f = (8, 8, bytes(range(192)))
+        m = vision.learn(f, (0, 0, 8, 8), 2)
+        self.assertTrue(vision.matches(f, [m]))
+        self.assertFalse(vision.matches((8, 8, bytes(192)), [m]))
+        with self.assertRaises(ValueError):
+            vision.sample(f, (4, 0, 8, 8))
+        with self.assertRaises(ValueError):
+            vision.learn((8, 8, bytes(192)), (0, 0, 8, 8), 2)
+
+    def test_retains_original_jpeg_same_frame_fallback_batches(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(common, "qa_root", return_value=Path(tmp)):
+            (Path(tmp)/"tour").mkdir()
+            t = tour(FakePad(), jpeg_over_kb=1)
+            frame = (8, 8, bytes(range(192)))
+            t.expect = lambda *args: frame
+            with mock.patch.object(vision, "png", return_value=b"x"*2000), \
+                 mock.patch.object(vision, "jpeg90", side_effect=[b"jpeg", None]) as jpg:
+                t.capture("settings.general")
+                t.capture("settings.system")
+            self.assertIs(jpg.call_args.args[0], frame)
+            self.assertTrue(t.items[0]["delivery"].endswith(".jpg"))
+            self.assertEqual(t.items[0]["jpeg_quality"], 90)
+            self.assertEqual(t.items[1]["delivery"], t.items[1]["original"])
+            self.assertTrue((Path(tmp)/"tour"/t.items[0]["original"]).exists())
+            t.persist("partial")
+            batch = common.read_json(Path(tmp)/"tour"/"batch-01.json")
+            self.assertEqual(len(batch), 2)
+            self.assertEqual(common.read_json(Path(tmp)/"tour"/"manifest.json")["state"], "partial")
+
+    def test_output_rejects_escape_and_absolute(self):
+        with self.assertRaises(ValueError):
+            common.output_path("../not-under-qa")
+        with self.assertRaises(ValueError):
+            common.output_path(str(Path.cwd()/"unexpected"))
+
+
+class GuardTests(unittest.TestCase):
+    def test_both_independent_bounded_wrappers(self):
+        commands = guard.commands(37)
+        self.assertEqual([x[0] for x in commands], ["systemd", "kde"])
+        self.assertIn("--what=idle:sleep", commands[0][1])
+        self.assertIn("--power", commands[1][1])
+        self.assertTrue(all(cmd[-2:] == ["sleep", "37"] for _, cmd in commands))
+
+    def test_one_missing_lock_is_not_success(self):
+        with mock.patch.object(guard, "read_state", return_value={"systemd": [123, 4], "kde": [125, 6]}), \
+             mock.patch.object(guard, "owner_supervisor", return_value=True), \
+             mock.patch.object(guard, "has_sleep", side_effect=[True, False]):
+            self.assertFalse(guard.status()["held"])
+
+    def test_stale_identity_release_no_signal_and_acquire_idempotent(self):
+        with mock.patch.object(guard, "read_state", return_value={}), \
+             mock.patch.object(guard, "owner_supervisor", return_value=False), \
+             mock.patch.object(guard, "status", return_value={"held": True, "supervisor_owned": False}), \
+             mock.patch.object(guard.subprocess, "Popen") as spawn, \
+             mock.patch.object(guard.os, "pidfd_open", create=True) as pidfd:
+            self.assertTrue(guard.release())
+            self.assertTrue(guard.acquire(60))
+            spawn.assert_not_called()
+            pidfd.assert_not_called()
+
+    def test_partial_acquisition_rolls_back_own_group(self):
+        wrapper = mock.Mock(pid=123)
+        wrapper.poll.return_value = None
+        fake_lock = types.SimpleNamespace(flock=lambda *a: None, LOCK_EX=1, LOCK_NB=2)
+        record = mock.MagicMock()
+        record.__enter__.return_value = mock.MagicMock()
+        with mock.patch.dict(sys.modules, {"fcntl": fake_lock}), mock.patch.object(guard, "record", return_value=record), \
+             mock.patch.object(guard.signal, "signal"), mock.patch.object(guard.signal, "SIGHUP", 1, create=True), \
+             mock.patch.object(guard.subprocess, "Popen", side_effect=[wrapper, FileNotFoundError("kde-inhibit")]), \
+             mock.patch.object(guard.os, "killpg", create=True) as kill:
+            with self.assertRaises(FileNotFoundError):
+                guard.hold(60)
+            kill.assert_called_once_with(123, guard.signal.SIGTERM)
+            wrapper.wait.assert_called_once_with(timeout=2)
+
+
+class Redlines(unittest.TestCase):
+    @staticmethod
+    def row(c, m):
+        return json.dumps({"__CURSOR": c, "MESSAGE": m, "PRIORITY": "6"})
+    def fixture(self):
+        lines = [self.row("1", "boot"), self.row("2", "dpu underrun")]
+        a = {"boot": "boot-A", "begin": 12, "end": 13,
+             "kernel": {"data": audit.parse_kernel(lines)},
+             "guards": {"data": {"wrappers_with_sleep": {"systemd": True, "kde": True}}},
+             "vdf": {"data": {"scope": ["fixture"], "hashes": {"0:qa.vdf": "same"}}}}
+        b = dict(a, begin=18, end=19, kernel={"data": audit.parse_kernel(lines+[self.row("3", "quiet")], 2)})
+        w = {"boot": "boot-A", "path": str(audit.NPU), "start": 10, "end": 20, "events": 0, "complete": True}
+        return a, b, w
+
+    def test_same_boot_zero_delta_and_npu_observed_only(self):
+        a, b, w = self.fixture()
+        self.assertEqual(audit.compare(a, b, w)["overall"], "PASS")
+        self.assertEqual(audit.compare(a, b)["checks"]["npu"]["status"], "UNKNOWN")
+        w["events"] = 1
+        self.assertEqual(audit.compare(a, b, w)["checks"]["npu"]["status"], "FAIL")
+
+    def test_missing_window_rotation_reboot(self):
+        a, b, w = self.fixture()
+        w["start"] = 16
+        self.assertEqual(audit.compare(a, b, w)["checks"]["npu"]["status"], "UNKNOWN")
+        b["kernel"]["data"]["prefix"] = "rotated"
+        self.assertEqual(audit.compare(a, b, w)["checks"]["dpu"]["status"], "UNKNOWN")
+        b["boot"] = "boot-B"
+        self.assertEqual(audit.compare(a, b, w)["checks"]["boot"]["status"], "UNKNOWN")
+
+    def test_detects_new_display_errors_not_historical_errors(self):
+        a, b, w = self.fixture()
+        b["kernel"]["data"]["errors"] += 1
+        self.assertEqual(audit.compare(a, b, w)["checks"]["dpu"]["status"], "FAIL")
+        with self.assertRaises(ValueError):
+            audit.parse_kernel([])
+
+    def test_sha256_content_add_remove_and_empty_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError):
+                audit.vdfs([root])
+            f = root/"fixture.vdf"
+            f.write_bytes(b"qa-only")
+            before = audit.vdfs([root])
+            self.assertEqual(before["hashes"]["0:fixture.vdf"], hashlib.sha256(b"qa-only").hexdigest())
+            f.unlink()
+            (root/"other.vdf").write_bytes(b"changed")
+            a, b, w = self.fixture()
+            a["vdf"], b["vdf"] = {"data": before}, {"data": audit.vdfs([root])}
+            self.assertEqual(audit.compare(a, b, w)["checks"]["vdf"]["status"], "FAIL")
+
+    def test_inotify_overflow_and_partial_event(self):
+        encoded = audit.EVENT.pack(1, 0x8, 0, 0)+audit.EVENT.pack(-1, 0x4000, 0, 0)
+        self.assertEqual(audit.decode_events(encoded), (1, True))
+        with self.assertRaises(ValueError):
+            audit.decode_events(encoded[:-1])
+
+
+if __name__ == "__main__":
+    unittest.main()
