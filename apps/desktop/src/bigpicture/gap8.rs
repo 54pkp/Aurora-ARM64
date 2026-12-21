@@ -50,6 +50,42 @@ pub(crate) fn order_downloads(steam_launcher: bool, standalone_arm: bool, refere
     steam_launcher && (standalone_arm || reference)
 }
 
+/// Presentation-only flow. An otherwise eligible launcher may not match the exact
+/// viewport/density gate. Use its normal layout scale in that case, not 1920px coordinates.
+pub(crate) fn download_flow_unit(
+    ordered: bool, measured: Option<f32>, scale: f32, accessible: impl FnOnce() -> bool,
+) -> Option<f32> {
+    if !ordered { return None; }
+    let unit = match measured {
+        Some(unit) => unit, // detection already checked the accessibility settings
+        None if accessible() => scale / 1.8,
+        None => return None,
+    };
+    (unit.is_finite() && unit > 0.0).then_some(unit)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DownloadHeading { Updates, Shaders }
+
+impl DownloadHeading {
+    // Anchoring to a key (rather than focus index 3) also works when bandwidth adds its speed picker.
+    pub fn before(key: &str) -> Option<Self> {
+        match key {
+            "dl-auto-updates" => Some(Self::Updates),
+            "dl-shader-precache" => Some(Self::Shaders),
+            _ => None,
+        }
+    }
+
+    /// (band height, text center from band start). The previous row has already added its gap.
+    pub fn band(self, unit: f32) -> (f32, f32) {
+        match self {
+            Self::Updates => (102.0 * unit, 69.0 * unit),
+            Self::Shaders => (67.0 * unit, 36.85 * unit),
+        }
+    }
+}
+
 /// Sort only the controls the host actually supplied. Unknown/extension rows have
 /// equal rank and retain their relative order via the caller's stable sort.
 pub(crate) fn download_rank(key: &str) -> usize {
@@ -120,6 +156,31 @@ mod tests {
         assert!(CollectionGrid::fit(1.0, 1280.0).is_none());
         assert!(CollectionGrid::fit(f32::NAN, 1920.0).is_none());
     }
+    #[test]
+    fn w201_gap8_download_flow_respects_scope_scale_and_accessibility() {
+        assert_eq!(download_flow_unit(false, Some(1.0), 1.8, || unreachable!()), None);
+        assert_eq!(download_flow_unit(true, Some(1.0), 1.8, || unreachable!()), Some(1.0));
+        assert_eq!(download_flow_unit(true, None, 0.9, || true), Some(0.5));
+        assert_eq!(download_flow_unit(true, None, 1.8, || false), None);
+        assert_eq!(download_flow_unit(true, None, f32::NAN, || true), None);
+    }
+
+    #[test]
+    fn w201_gap8_updates_heading_tracks_real_rows_and_scrolls_in_content() {
+        let keys = ["dl-region", "dl-limit-bw", "dl-speed", "dl-bits", "dl-auto-updates",
+                    "dl-schedule", "dl-while-playing", "dl-connections"];
+        let mut anchors = keys.iter().enumerate().filter_map(|(i,k)| DownloadHeading::before(k).map(|h| (i,h)));
+        assert_eq!(anchors.next(), Some((4, DownloadHeading::Updates)));
+        assert_eq!(anchors.next(), None);
+        let (height, center) = DownloadHeading::Updates.band(1.0);
+        // g8-17: public heading at ~594; next card top at 627. g8-23 scrolled 305px.
+        for offset in [0.0, 305.0] {
+            assert_eq!((525.0-offset+center, 525.0-offset+height), (594.0-offset, 627.0-offset));
+        }
+        assert_eq!(DownloadHeading::Updates.band(0.5), (51.0, 34.5));
+        assert_eq!(DownloadHeading::before("dl-shader-precache"), Some(DownloadHeading::Shaders));
+    }
+
     #[test]
     fn w198_download_order_survives_layout_fallback_only_in_steam_launcher() {
         assert!(order_downloads(true, true, false));

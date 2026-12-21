@@ -1998,8 +1998,10 @@ fn draw_activity_tab(
 
     // The gap14 activity states came from a real demo's detail tab, not the community news reader.
     // Without a known full-game relationship, keep the prior activity layout unchanged.
-    let unit = super::gap14::reference(ui.ctx().content_rect(), ui.ctx().pixels_per_point(), s, gap2);
-    if let (Some((parent, name)), Some(u)) = (&model.full_game, unit) {
+    let demo_unit = model.full_game.as_ref().and_then(|_| {
+        super::gap14::reference(ui.ctx().content_rect(), ui.ctx().pixels_per_point(), s, gap2)
+    });
+    if let (Some((parent, name)), Some(u)) = (&model.full_game, demo_unit) {
         let (h, open) = super::gap14::full_game(bp, ui, area, clip, model.app_id, *parent, name, u);
         y += h + 28.0*u;
         if open { action = Some(GameDetailAction::OpenFullGameStore); }
@@ -2032,17 +2034,18 @@ fn draw_activity_tab(
         y += 14.0 * s;
     }
 
-    // Updates & News section.
+    // In the native demo timeline the posts themselves follow the Activity
+    // heading. The general News destination remains accessible after the feed.
     primitives::sp_section_header(
         ui.painter(),
         Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
-        t!("Updates"),
+        if demo_unit.is_some() { t!("Activity") } else { t!("Updates") },
         s,
     );
     y += header_h + 4.0 * s;
 
-    if model.has_community_news_page {
-        let hit = primitives::sp_row_action(
+    let news_link = |bp: &mut BigPicture, y| {
+        primitives::sp_row_action(
             ui,
             &mut bp.focus,
             Id::unique(("bp-steam-detail-activity-news", model.app_id)),
@@ -2053,18 +2056,22 @@ fn draw_activity_tab(
             Some(t!("Open")),
             false,
             s,
-        );
-        if hit.activated && action.is_none() {
+        ).activated
+    };
+    if model.has_community_news_page && demo_unit.is_none() {
+        if news_link(bp, y) && action.is_none() {
             action = Some(GameDetailAction::OpenCommunityNews);
         }
         y += row_h;
     }
 
+    let mut previous_news = None;
     for (idx, item) in model.activities.iter().take(8).enumerate() {
-        if let Some(u) = unit.filter(|_| model.full_game.is_some()) {
+        if let Some(u) = demo_unit {
             let id = item.open_news_index.map(|_| Id::unique(("bp-steam-detail-activity-post",model.app_id,idx)));
+            let context = super::gap14::activity_context(&item.subtitle, id.is_some(), &mut previous_news);
             let (h, open) = super::gap14::activity_entry(bp, ui, Rect::from_min_size(pos2(left,y),area.size()),
-                clip, &item.title, &item.subtitle, id, item.image.as_deref(), u);
+                clip, &item.title, context, id, item.image.as_deref(), u);
             if open && action.is_none() { action = item.open_news_index.map(GameDetailAction::OpenNewsPost); }
             y += h;
             continue;
@@ -2109,6 +2116,13 @@ fn draw_activity_tab(
             );
             y += row_h;
         }
+    }
+
+    if model.has_community_news_page && demo_unit.is_some() {
+        if news_link(bp, y) && action.is_none() {
+            action = Some(GameDetailAction::OpenCommunityNews);
+        }
+        y += row_h;
     }
 
     if model.activities.is_empty() && !model.has_community_news_page {
@@ -2780,6 +2794,39 @@ mod tests {
             });
             out.textures_delta.clear();
             assert_eq!(actual,Some(action));
+        }
+    }
+
+    #[test]
+    fn w201_activity_news_navigation_follows_real_demo_posts_only_in_reference_mode() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
+        let area = Rect::from_min_size(pos2(54., 200.), vec2(1812., 1.));
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.full_game = Some((142, "Parent fixture".into()));
+        model.friends_playing.clear();
+        model.has_community_news_page = true;
+        model.activities[0].open_news_index = Some(9);
+        let news = Id::unique(("bp-steam-detail-activity-news", model.app_id));
+        let post = Id::unique(("bp-steam-detail-activity-post", model.app_id, 0usize));
+        for reference in [false, true] {
+            let mut positions = Vec::new();
+            for (id, expected) in [(post, GameDetailAction::OpenNewsPost(9)),
+                                    (news, GameDetailAction::OpenCommunityNews)] {
+                let mut bp = BigPicture::default();
+                let mut position = None;
+                let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    bp.focus.current = Some(id);
+                    bp.focus.begin(ui, None, true);
+                    let (_, action) = draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, reference);
+                    assert_eq!(action.as_ref(), Some(&expected));
+                    position = bp.focus.focused().map(|(rect, _)| rect);
+                });
+                frame.textures_delta.clear();
+                positions.push(position.expect("registered focus target"));
+            }
+            if reference { assert!(positions[0].bottom() <= positions[1].top()); }
+            else { assert!(positions[1].bottom() <= positions[0].top()); }
         }
     }
 

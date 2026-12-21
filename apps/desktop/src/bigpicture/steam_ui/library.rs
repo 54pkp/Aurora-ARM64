@@ -6186,6 +6186,42 @@ mod tests {
     }
 
     #[test]
+    fn w201_gap14_collection_focus_and_extent_do_not_drift_with_both_layouts_enabled() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1003.0));
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::Collections);
+        model.can_manage_local_collections = false;
+        model.collections = (0..44).map(|n| LibraryCollectionCard {
+            key: CollectionKey::AccountStatic { owner: 7, id: format!("w201-{n}") },
+            name: format!("Collection {n}"), count: n, read_only_steam: true,
+            collage_apps: Vec::new(),
+        }).collect();
+        model.counts.collections = model.collections.len();
+        let mut first_extent = None;
+        for row in [0, 1, 9] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(collection_card_id(&model.collections[row * 4].key));
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut input = base_draw_input(view, &theme);
+                input.scale = 1.8;
+                input.top = view.top() - row as f32 * 393.0;
+                // Reproduce Title sort where gap8 pins chrome and gap14 owns the body.
+                input.gap8_grid = CollectionGrid::fit(1.0, view.width());
+                input.gap14_unit = Some(1.0);
+                let (height, action) = draw_inner(&mut bp, ui, input, &model);
+                assert!(action.is_none());
+                let (rect, _) = bp.focus.focused().expect("real collection card");
+                assert_eq!(rect.min, pos2(54.0, 217.0));
+                assert_eq!(rect.size(), vec2(351.0, 351.0));
+                assert_eq!(height, *first_extent.get_or_insert(height));
+            });
+            frame.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w195_gap8_collection_focus_and_manager_follow_live_rows_on_ten_scrolls() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1003.0));

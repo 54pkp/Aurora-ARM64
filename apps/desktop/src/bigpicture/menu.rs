@@ -567,6 +567,7 @@ impl Menu {
     fn draw_steam_main(
         &mut self, ui: &mut Ui, screen: Rect, s: f32, extent: f32, now: f64,
         active: bool, is_ingame: bool, model: &steam_ui::main_menu::MainMenuModel,
+        idle_grid: Option<steam_ui::main_menu::IdleLauncherGrid>,
     ) -> Option<steam_ui::main_menu::MainMenuTarget> {
         ui.input(|i| self.keyboard(now, &i.raw.events));
         let (mut dir, mut press) = self.take_navigation(active);
@@ -584,7 +585,7 @@ impl Menu {
         let stick = std::mem::take(&mut self.stick) * 44.0 * s;
         let (target, outside) = steam_ui::main_menu::draw(
             &mut self.focus, &mut self.scroll, ui, screen, s, extent, stick, active, is_ingame,
-            matches!(self.view, View::RunningGame(_)), model,
+            matches!(self.view, View::RunningGame(_)), model, idle_grid,
         );
         if active && outside && self.dismiss_outside(now) {
             ui.ctx().request_repaint();
@@ -753,7 +754,15 @@ pub(super) fn show_with_picture_scale(
         if matches!(menu.view, View::Main | View::RunningGame(_)) {
             let model = build_main_menu_model(bp, f.app, can_switch_windows);
             let is_ingame_drawer = bp.surface == super::PictureSurface::Drawer;
-            menu.draw_steam_main(ui, screen, s, e, now, active, is_ingame_drawer, &model)
+            let eligible = menu.view == View::Main && bp.surface == super::PictureSurface::Launcher
+                && !f.app.demo && model.running_game.is_none()
+                && matches!(model.active_route, steam_ui::main_menu::MainMenuRoute::Home | steam_ui::main_menu::MainMenuRoute::Library)
+                && steam_ui::chrome::verified_odin_chrome_session()
+                && bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints);
+            let idle_grid = steam_ui::main_menu::IdleLauncherGrid::measured(
+                ui.max_rect(), screen, ui.ctx().pixels_per_point(), f.app.prefs.bigpicture_scale, eligible,
+            );
+            menu.draw_steam_main(ui, screen, s, e, now, active, is_ingame_drawer, &model, idle_grid)
                 .map(|target| map_main_menu_target(target, &f.app.state))
         } else {
             show_steam_modal(bp, &mut menu, ui, f, screen, picture_scale, e, focused, active, download, ready, &power)
@@ -2804,7 +2813,7 @@ mod power_tests {
             };
             let active = menu.closing.is_none();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                assert_eq!(menu.draw_steam_main(ui, drawer_screen, 1.0, extent, now, active, false, &model), None);
+                assert_eq!(menu.draw_steam_main(ui, drawer_screen, 1.0, extent, now, active, false, &model, None), None);
             });
             out.textures_delta.clear();
             assert!(!out.shapes.is_empty());
@@ -3491,7 +3500,7 @@ mod power_tests {
             let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
             let mut selected = None;
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model);
+                selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model, None);
             }).textures_delta.clear();
             selected
         };

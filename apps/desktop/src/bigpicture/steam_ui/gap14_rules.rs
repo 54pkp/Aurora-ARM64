@@ -17,6 +17,16 @@ pub(super) fn collection_cell(index: usize, unit: f32) -> (f32, f32, f32) {
     (x, (index / 4) as f32 * pitch, 351.0 * unit)
 }
 
+/// Adjacent real news posts on the same date share one context band. Other
+/// kinds of activity have their own labels, even if the text happens to match.
+pub(in crate::bigpicture::steam_ui) fn activity_context<'a>(
+    current: &'a str, is_news: bool, previous_news: &mut Option<&'a str>,
+) -> &'a str {
+    let repeat = is_news && *previous_news == Some(current);
+    *previous_news = is_news.then_some(current);
+    if repeat { "" } else { current }
+}
+
 pub(super) fn entry_vertical(has_context: bool, unit: f32) -> (f32, f32, f32) {
     (
         if has_context { 48.0 * unit } else { 0.0 },
@@ -69,6 +79,15 @@ mod tests {
             assert!(y + w < collection_cell(i + 4, 0.5).1);
         }
     }
+    #[test]
+    fn w201_activity_groups_adjacent_news_dates_but_not_other_contexts() {
+        let mut previous = None;
+        let rows = [("Nov 25", true), ("Nov 25", true), ("Nov 25", false),
+                    ("Nov 25", true), ("Oct 4", true), ("", true)];
+        let actual = rows.map(|(text, news)| activity_context(text, news, &mut previous));
+        assert_eq!(actual, ["Nov 25", "", "Nov 25", "Nov 25", "Oct 4", ""]);
+    }
+
     #[test]
     fn w195_activity_context_is_optional_and_scroll_keeps_eight_rows_separate() {
         let mut bottom = 0.0;

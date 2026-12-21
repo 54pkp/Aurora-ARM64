@@ -162,6 +162,36 @@ pub(crate) fn compute_main_menu_layout(
     }
 }
 
+/// W12b g6-16/19 share the same measured idle launcher drawer. Keep desktop,
+/// game controls, custom zoom, and compact rooms on the adaptive CSS layout.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IdleLauncherGrid {
+    unit: f32,
+    bounds: Rect,
+}
+
+impl IdleLauncherGrid {
+    pub(crate) fn measured(
+        full: Rect, drawer: Rect, ppp: f32, user_scale: f32, eligible: bool,
+    ) -> Option<Self> {
+        if !eligible || !primitives::rect_is_finite(full) || !primitives::rect_is_finite(drawer)
+            || !ppp.is_finite() || ppp <= 0.0 || !user_scale.is_finite()
+            || (user_scale - 1.0).abs() > 0.001
+            || (full.width() * ppp - 1920.0).abs() > 1.0
+            || (full.height() * ppp - 1080.0).abs() > 1.0
+        {
+            return None;
+        }
+        let unit = full.width() / 1920.0;
+        if 91.2 * unit < paint::MIN_HIT_TARGET_PX {
+            return None;
+        }
+        let bounds = full.shrink2(vec2(0.0, 76.0 * unit));
+        // Never enlarge the caller's clip or steal footer input.
+        drawer.contains_rect(bounds).then_some(Self { unit, bounds })
+    }
+}
+
 /// Build the exact 8 permanent idle SteamOS Left Main Menu rows in official order:
 /// `[Home, Library, Store, Friends & Chat, Media, Downloads, Settings, Power]`.
 /// Guaranteed ZERO top profile header row and ZERO bottom "Exit Big Picture" row.
@@ -502,9 +532,13 @@ pub(crate) fn draw(
     is_ingame_drawer: bool,
     running_panel: bool,
     model: &MainMenuModel,
+    idle_grid: Option<IdleLauncherGrid>,
 ) -> (Option<MainMenuTarget>, bool) {
-    let s = primitives::sanitize_scale(scale);
-    let layout = compute_main_menu_layout(screen, s, is_ingame_drawer);
+    let s = primitives::sanitize_scale(idle_grid.map_or(scale, |g| 1.9 * g.unit));
+    let mut layout = compute_main_menu_layout(screen, s, is_ingame_drawer);
+    if let Some(grid) = idle_grid {
+        layout.bounds = grid.bounds;
+    }
     if !primitives::rect_is_finite(layout.bounds) {
         return (None, false);
     }
@@ -527,14 +561,15 @@ pub(crate) fn draw(
     let idle_rows = build_idle_menu_rows(model);
     let pad_y = 12.0 * s;
     let row_h = layout.row_height;
-    let row_gap = 2.0 * s;
-    let divider_h = 16.0 * s;
+    // The eight reference rows form one contiguous grid, including Downloads → Settings.
+    let row_gap = if idle_grid.is_some() { 0.0 } else { 2.0 * s };
+    let divider_h = if idle_grid.is_some() { 0.0 } else { 16.0 * s };
     let content_h = pad_y * 2.0
         + (idle_rows.len() as f32) * row_h
         + (idle_rows.len().saturating_sub(2) as f32) * row_gap
         + divider_h
         + if model.running_game.is_some() { row_h + divider_h } else { 0.0 };
-    let top_offset = ((viewport.height() - content_h) * 0.5).max(0.0);
+    let top_offset = ((viewport.height() - content_h) * 0.5 + idle_grid.map_or(0.0, |g| 2.0 * g.unit)).max(0.0);
     let scroll_pos = if scroll.pos.is_finite() { scroll.pos } else { 0.0 };
     let mut y = viewport.top() + top_offset + pad_y
         - if running_panel { 0.0 } else { scroll_pos };
@@ -564,7 +599,7 @@ pub(crate) fn draw(
             activated = Some(row.target);
         }
         y += row_h;
-        if idx == 5 {
+        if idx == 5 && divider_h > 0.0 {
             let div_band = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), divider_h));
             paint_menu_divider(body_ui.painter(), div_band, s);
             y += divider_h;
@@ -630,6 +665,44 @@ mod tests {
             push_shape(&c.shape, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn w201_gap6_idle_geometry_requires_the_native_room_and_default_zoom() {
+        let full = Rect::from_min_size(pos2(10.0, 20.0), vec2(1920.0, 1080.0));
+        let drawer = Rect::from_min_max(full.min, full.max - vec2(0.0, 60.0));
+        let grid = IdleLauncherGrid::measured(full, drawer, 1.0, 1.0, true).unwrap();
+        assert_eq!(grid.bounds, full.shrink2(vec2(0.0, 76.0)));
+        assert!(IdleLauncherGrid::measured(full, drawer, 1.0, 1.0, false).is_none());
+        assert!(IdleLauncherGrid::measured(full, drawer, 1.0, 1.25, true).is_none());
+        assert!(IdleLauncherGrid::measured(full, drawer, 0.75, 1.0, true).is_none());
+        assert!(IdleLauncherGrid::measured(full, drawer.shrink(100.0), 1.0, 1.0, true).is_none());
+    }
+
+    #[test]
+    fn w201_gap6_idle_draw_focuses_the_same_rect_it_paints() {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let drawer = Rect::from_min_max(full.min, full.max - vec2(0.0, 60.0));
+        let grid = IdleLauncherGrid::measured(full, drawer, 1.0, 1.0, true);
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let model = sample_idle_model(MainMenuRoute::Home);
+        let home = main_menu_item_id("home");
+        focus.current = Some(home);
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            focus.begin_drawer(ui, None, true, |_| false, true);
+            let (target, _) = draw(&mut focus, &mut scroll, ui, drawer, 1.5, 1.0, 0.0,
+                true, false, false, &model, grid);
+            assert_eq!(target, Some(MainMenuTarget::Tab(Tab::Home)));
+        });
+        output.textures_delta.clear();
+        let (r, _) = focus.focused().unwrap();
+        assert!((r.width() - 456.0).abs() < 0.1);
+        assert!((r.top() - 177.0).abs() < 1.0);
+        assert!((r.height() - 91.2).abs() < 0.1);
+        assert!(collect_shapes(&output.shapes).iter().any(|shape|
+            matches!(shape, egui::Shape::Rect(bg) if bg.rect == r)));
     }
 
     fn sample_idle_model(active_route: MainMenuRoute) -> MainMenuModel {
@@ -773,7 +846,7 @@ mod tests {
                 |ui| {
                     focus.begin_drawer(ui, None, press, |_| false, true);
                     picked = draw(
-                        focus, &mut scroll, ui, screen, 1.0, 1.0, 0.0, true, true, pane, &model,
+                        focus, &mut scroll, ui, screen, 1.0, 1.0, 0.0, true, true, pane, &model, None,
                     ).0;
                 },
             );
@@ -845,6 +918,7 @@ mod tests {
                     false,
                     false,
                     &model,
+                    None,
                 );
                 assert_eq!(target, None);
                 assert!(!outside);
@@ -906,6 +980,7 @@ mod tests {
                     false,
                     false,
                     &model,
+                    None,
                 );
                 target_home = target;
             },
@@ -933,6 +1008,7 @@ mod tests {
                     false,
                     false,
                     &model,
+                    None,
                 );
             },
         );
@@ -960,6 +1036,7 @@ mod tests {
                     false,
                     false,
                     &model,
+                    None,
                 );
                 target_library = target;
             },

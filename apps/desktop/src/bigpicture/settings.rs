@@ -1430,6 +1430,28 @@ pub(crate) fn step_recording_storage_gb(current: u16, delta: i32) -> u16 {
     step_nearest_u16(&RECORDING_STORAGE_STEPS_GB, current.clamp(1, 64), delta)
 }
 
+// Recording sliders represent persistent limits, not cyclic menu choices. Row
+// activation and focus changes are deliberately not value-editing inputs.
+fn recording_slider_input_delta(
+    dir: Option<Dir>,
+    pending: Option<i32>,
+    arrow_taps: (bool, bool),
+    at_limits: (bool, bool),
+) -> Option<i32> {
+    if matches!(dir, Some(Dir::Up | Dir::Down)) {
+        return None;
+    }
+    let step = match (arrow_taps, dir, pending) {
+        ((true, false), _, _) | ((false, false), Some(Dir::Left), Some(-1)) => -1,
+        ((false, true), _, _) | ((false, false), Some(Dir::Right), Some(1)) => 1,
+        _ => return None,
+    };
+    match (step, at_limits) {
+        (-1, (true, _)) | (1, (_, true)) => None,
+        _ => Some(step),
+    }
+}
+
 fn recording_mode_label(mode: recording::RecordingMode) -> &'static str {
     match mode {
         recording::RecordingMode::Off => t!("Off"),
@@ -9541,13 +9563,16 @@ fn route_settings_action(
     }
 }
 
+fn settings_reference_accessible(bp: &mut BigPicture, ui: &Ui) -> bool {
+    let cfg = bp.settings.ensure_accessibility_loaded();
+    !cfg.high_contrast && cfg.ui_text_scale_pct == 100
+        && !ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
+}
+
 /// Shared by the reference-only settings, family shell and collection rail.
 fn settings_shell_reference(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32, eligible: bool) -> Option<gap1a::Reference> {
-    gap1a::Reference::detect(ui.ctx().content_rect(), view, scale, ui.ctx().pixels_per_point(), eligible, || {
-        let cfg = bp.settings.ensure_accessibility_loaded();
-        !cfg.high_contrast && cfg.ui_text_scale_pct == 100
-            && !ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
-    })
+    gap1a::Reference::detect(ui.ctx().content_rect(), view, scale, ui.ctx().pixels_per_point(), eligible,
+        || settings_reference_accessible(bp, ui))
 }
 
 pub(super) fn gap8_shell_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32, eligible: bool) -> Option<f32> {
@@ -10085,6 +10110,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let gap_group = gap1a::Group::for_section(bp.settings.section).filter(|_| semantic_rows);
     let gap7_screen = reference.is_some() && matches!(bp.settings.section, SETTINGS_HOME | LIBRARY);
     let gap8_downloads = reference.is_some() && bp.settings.section == DOWNLOADS;
+    let order_downloads = bp.settings.section == DOWNLOADS
+        && super::gap8::order_downloads(steam_skin && steam_launcher, client::STANDALONE_ARM, reference.is_some());
+    let download_unit = super::gap8::download_flow_unit(order_downloads, reference.map(|r| r.unit), s,
+        || settings_reference_accessible(bp, ui));
     let gap19_security = reference.is_some() && bp.settings.section == SECURITY;
     let gap1b_cards = reference.is_some() && gap1a::gap1b_cards(bp.settings.section);
     let gap_style = reference.filter(|_| gap_group.is_some() || gap7_screen || gap8_downloads || gap19_security || gap1b_cards);
@@ -10093,7 +10122,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let gap2_system = steam_skin && steam_launcher && bp.settings.section == SYSTEM
         && super::steam_ui::gap2_settings_display(f.view, s)
         && !bp.settings.ensure_accessibility_loaded().high_contrast;
-    let header_scrolls = gap2_system || (gap_style.is_some() && gap1a::heading_scrolls(bp.settings.section));
+    let scroll_shell_heading = gap2_system || download_unit.is_some();
+    let header_scrolls = scroll_shell_heading || (gap_style.is_some() && gap1a::heading_scrolls(bp.settings.section));
     // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
     let rows_top = if let Some(layout) = steam_layout {
         let (header_rect, title_scale) = steam_settings_heading_geometry(layout, s, steam_launcher);
@@ -10111,7 +10141,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             let pos = bp.scroller("rows").pos;
             style.heading(&p, pane, active_title, bp.settings.section, pos)
         } else {
-            if gap2_system {
+            if scroll_shell_heading {
                 // Scroll the heading and rows in the same coordinates. Do not paint into the top bar.
                 let offset = bp.scroller("rows").pos;
                 let clip = Rect::from_min_max(pos2(x, f.view.top()), pos2(x + width, f.view.bottom()));
@@ -10196,9 +10226,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
     }
     let mut list_rows = settings_rows_for_skin(bp, list_rows, steam_skin);
-    if bp.settings.section == DOWNLOADS
-        && super::gap8::order_downloads(steam_skin && steam_launcher, client::STANDALONE_ARM, reference.is_some())
-    {
+    if order_downloads {
         list_rows.sort_by_key(|r| super::gap8::download_rank(gap8_download_key(r)));
     }
     let list_rows = if let Some(group) = gap_group {
@@ -10272,7 +10300,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         let hit = if gap_group.is_some_and(|group| group.key() == key) {
             bp.focus.item(child, id, r, row_clip, Place::Bar)
         } else if steam_skin {
-            steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip, s, gap2 || gap7_screen || gap1b_cards)
+            steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip, s, gap2 || gap7_screen || gap1b_cards || download_unit.is_some())
         } else {
             bp.focus.item(child, id, r, row_clip, Place::Bar)
         };
@@ -10331,18 +10359,18 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 w::font(30.0 * style.unit), steam_skin_settings::COLOR_SETTING_LABEL, width);
             y += h;
         }
-        if let Some(style) = gap_style.filter(|_| gap8_downloads) {
-            let title = match gap8_download_key(&row) {
-                "dl-auto-updates" => Some(bi("Game updates", "游戏更新")),
-                "dl-shader-precache" => Some(bi("Shader pre-caching", "着色器预缓存")),
-                _ => None,
+        if let Some(u) = download_unit
+            && let Some(group) = super::gap8::DownloadHeading::before(gap8_download_key(&row))
+        {
+            use super::gap8::DownloadHeading;
+            let (title, font) = match group {
+                DownloadHeading::Updates => (bi("Game updates", "游戏更新"), w::font(30.0 * u)),
+                DownloadHeading::Shaders => (bi("Shader pre-caching", "着色器预缓存"), w::font_bold(31.0 * u)),
             };
-            if let Some(title) = title {
-                let h = 67.0 * style.unit;
-                paint::line(&q, pos2(x, y + h * 0.55), Align2::LEFT_CENTER, title,
-                    w::font_bold(31.0 * style.unit), steam_skin_settings::COLOR_SETTING_LABEL, width);
-                y += h;
-            }
+            let (height, center) = group.band(u);
+            paint::line(&q, pos2(x, y + center), Align2::LEFT_CENTER, title, font,
+                steam_skin_settings::COLOR_SETTING_LABEL, width);
+            y += height;
         }
         match row {
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -10980,12 +11008,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 }
 
                 // Pointer/touch clicks on the symmetric >= 46*s arrow targets step backward/forward directly.
-                let left_clicked = child
-                    .interact(left_hit.intersect(row_clip), id.with("dec"), egui::Sense::click())
-                    .clicked();
-                let right_clicked = child
-                    .interact(right_hit.intersect(row_clip), id.with("inc"), egui::Sense::click())
-                    .clicked();
+                let left_arrow_response = child
+                    .interact(left_hit.intersect(row_clip), id.with("dec"), egui::Sense::click());
+                let right_arrow_response = child
+                    .interact(right_hit.intersect(row_clip), id.with("inc"), egui::Sense::click());
 
                 let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
                 let label_y = shown.center().y - total_h * 0.5;
@@ -10994,17 +11020,30 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, note_col);
                 }
 
-                if left_clicked {
-                    picked_step = Some((step, ChoiceChange::Step(-1)));
-                } else if right_clicked {
-                    picked_step = Some((step, ChoiceChange::Step(1)));
-                } else if let Some((target_id, delta)) = bp.settings.pending_step
-                    && target_id == id
+                let pending = bp.settings.pending_step
+                    .filter(|(target, _)| *target == id)
+                    .map(|(_, delta)| delta);
+                let delta = if section == GAME_RECORDING
+                    && matches!(key.as_str(), "rec-buffer-min" | "rec-max-storage")
                 {
+                    // Unlike clicked(), clicked_by() requires a real pointer/touch
+                    // click; keyboard activation of the row or either arrow is inert.
+                    recording_slider_input_delta(
+                        dir, pending,
+                        (left_arrow_response.clicked_by(egui::PointerButton::Primary),
+                         right_arrow_response.clicked_by(egui::PointerButton::Primary)),
+                        (at_start, at_end),
+                    )
+                } else if left_arrow_response.clicked() {
+                    Some(-1)
+                } else if right_arrow_response.clicked() {
+                    Some(1)
+                } else {
+                    // Other inline choices retain their single-button cycling.
+                    pending.or_else(|| hit.activated.then_some(2))
+                };
+                if let Some(delta) = delta {
                     picked_step = Some((step, ChoiceChange::Step(delta)));
-                } else if hit.activated {
-                    // A / Enter wraps forward so single-button cycling still works.
-                    picked_step = Some((step, ChoiceChange::Step(2)));
                 }
             }
             Row::Button { key, icon, label, danger, checked, act } => {
@@ -14660,6 +14699,51 @@ mod tests {
         // Final remaining language cannot be disabled.
         assert!(!prefs.toggle_language(OskInputLanguage::ZhCnPinyin));
         assert_eq!(prefs.enabled_languages, vec![OskInputLanguage::ZhCnPinyin]);
+    }
+
+    #[test]
+    fn w201_recording_slider_focus_and_activation_are_inert() {
+        // Navigation onto/away from the row has no edit intent, even if an
+        // old step or an overlapping arrow response is present in that frame.
+        for dir in [Some(Dir::Down), Some(Dir::Up)] {
+            for pending in [None, Some(-1), Some(1)] {
+                for arrows in [(false, false), (true, false), (false, true)] {
+                    assert_eq!(recording_slider_input_delta(dir, pending, arrows, (false, false)), None);
+                }
+            }
+        }
+        // Activation/body click has no directed tap or D-pad step.
+        assert_eq!(recording_slider_input_delta(None, None, (false, false), (false, false)), None);
+        // A horizontal key entering from the rail is not an edit to the new row.
+        assert_eq!(recording_slider_input_delta(Some(Dir::Right), None, (false, false), (false, false)), None);
+        assert_eq!(recording_slider_input_delta(Some(Dir::Left), Some(1), (false, false), (false, false)), None);
+    }
+
+    #[test]
+    fn w201_recording_slider_edits_only_the_selected_direction_once() {
+        let no_tap = (false, false);
+        let middle = (false, false);
+        let mut quota = 8;
+        let mut writes = 0;
+        for (dir, pending, want) in [
+            (Some(Dir::Down), None, 8),
+            (Some(Dir::Left), Some(-1), 4),
+            (Some(Dir::Down), None, 4),
+            (None, None, 4),
+            (Some(Dir::Right), Some(1), 8),
+        ] {
+            if let Some(delta) = recording_slider_input_delta(dir, pending, no_tap, middle) {
+                quota = step_recording_storage_gb(quota, delta);
+                writes += 1;
+            }
+            assert_eq!(quota, want);
+        }
+        assert_eq!(writes, 2);
+        assert_eq!(recording_slider_input_delta(None, None, (true, false), middle), Some(-1));
+        assert_eq!(recording_slider_input_delta(None, None, (false, true), middle), Some(1));
+        assert_eq!(recording_slider_input_delta(None, None, (true, true), middle), None);
+        assert_eq!(recording_slider_input_delta(Some(Dir::Left), Some(-1), no_tap, (true, false)), None);
+        assert_eq!(recording_slider_input_delta(Some(Dir::Right), Some(1), no_tap, (false, true)), None);
     }
 
     #[test]
