@@ -482,6 +482,7 @@ pub struct SettingsState {
     bluetooth_overview_parent: Option<BluetoothOverviewParent>,
     bluetooth_transition_focus: Option<(Id, Option<usize>)>,
     controller_hub: Option<ControllerHub>,
+    gap18_advanced_parent: Option<HubBookmark>,
     controller_calibration_parent: Option<ControllerCalibrationParent>,
     controller_calibration_transition: Option<(Id, Option<usize>)>,
     /// Local display-page disclosure only, not a persisted color setting.
@@ -706,6 +707,7 @@ impl SettingsState {
         self.bluetooth_overview_parent = None;
         self.bluetooth_transition_focus = None;
         self.controller_hub = None;
+        self.gap18_advanced_parent = None;
         self.controller_calibration_parent = None;
         self.controller_calibration_transition = None;
     }
@@ -1134,6 +1136,22 @@ struct WideSlider {
     enabled: bool,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SystemGroup { Updates, ClientPackage, Clock, Device }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl SystemGroup {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Updates => t!("Software Updates"),
+            Self::ClientPackage => t!("Client update package"),
+            Self::Clock => t!("Launcher clock"),
+            Self::Device => t!("Device and build information"),
+        }
+    }
+}
+
 enum Row {
     Toggle {
         key: String,
@@ -1167,7 +1185,7 @@ enum Row {
         value: String,
     },
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    SystemGroupHeading { title: &'static str },
+    SystemGroupHeading { group: SystemGroup },
     StorageBar {
         label: String,
         detail: String,
@@ -2765,20 +2783,29 @@ fn paint_settings_wide_slider(
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn system_update_summary_rows(
-    mut device: Vec<Row>, legacy_before: usize, policy: Row, manual: [Row; 5], steam_launcher: bool,
+    mut device: Vec<Row>, legacy_before: usize, policy: Row, manual: [Row; 5], steam_launcher: bool, gap2_system: bool,
 ) -> Vec<Row> {
     let [repo, branch, archive, pending, system_owner] = manual;
     if steam_launcher {
         // Present existing read-only records instead of implying SteamOS
         // update actions or treating a package source as an update channel.
         let mut grouped = vec![
-            Row::SystemGroupHeading { title: bi("Software Updates", "软件更新") },
+            Row::SystemGroupHeading { group: SystemGroup::Updates },
             policy,
             system_owner,
-            Row::SystemGroupHeading { title: bi("Device and build information", "设备与构建信息") },
         ];
+        // Package state belongs with client updates, not below hardware diagnostics.
+        // Move the two existing facts; never duplicate them or expose an install button.
+        let late_package = if gap2_system {
+            grouped.extend([Row::SystemGroupHeading { group: SystemGroup::ClientPackage }, archive, pending]);
+            None
+        } else {
+            Some([archive, pending])
+        };
+        grouped.push(Row::SystemGroupHeading { group: SystemGroup::Device });
         grouped.append(&mut device);
-        grouped.extend([repo, branch, archive, pending]);
+        grouped.extend([repo, branch]);
+        if let Some(package) = late_package { grouped.extend(package); }
         grouped
     } else {
         device.insert(legacy_before.min(device.len()), policy);
@@ -3290,7 +3317,7 @@ fn local_interface_rows(f: &Frame, saved_scroll_speed: f32, smooth_scroll: bool)
     ]
 }
 
-fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
+fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
     let screen = ctx.content_rect().size();
     let flags = *f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner());
     match bp.settings.section {
@@ -4653,7 +4680,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
                 // prefix plus batteries/network; insert policy after it.
                 out.insert(0, Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
                 out.insert(0, Row::Info { label: t!("Battery").into(), value: bp.sys_status.battery_detail() });
-                out = system_update_summary_rows(out, 4, updates, manual, steam_skin && !bp.in_game());
+                out = system_update_summary_rows(out, 4, updates, manual, steam_skin && !bp.in_game(), _gap2_system);
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if let Some(pct) = bp.sys_status.battery_percent {
@@ -7119,6 +7146,158 @@ fn show_wifi_modal(
     true
 }
 
+// The official inventory and its advanced settings are different pages (gap18).
+// Project real rows: never synthesize a controller, change its transport, or
+// relabel an input test as device details. Other skins keep the flat list.
+mod gap18_inventory {
+    use super::*;
+    pub(super) const ADVANCED: &str = "ctrl-gap18-advanced";
+    const BACK: &str = "ctrl-gap18-back";
+    const ADD: &str = "ctrl-gap18-add";
+
+    pub(super) fn title() -> &'static str { t!("Advanced settings") }
+
+    fn inventory_root(bp: &BigPicture) -> bool {
+        controller_calibration_scope(bp) && bp.settings.controller_hub.is_none()
+            && !controller_calibration_active(bp) && bp.settings.input_test.is_none()
+    }
+
+    fn enter(bp: &mut BigPicture) {
+        if !inventory_root(bp) || bp.settings.gap18_advanced_parent.is_some() { return; }
+        let parent = hub_bookmark(bp);
+        bp.settings.gap18_advanced_parent = Some(parent);
+        hub_focus(bp, BACK, None);
+    }
+
+    pub(super) fn back(bp: &mut BigPicture) -> bool {
+        if !inventory_root(bp) { return false; }
+        let Some(parent) = bp.settings.gap18_advanced_parent.take() else { return false };
+        hub_focus(bp, ADVANCED, Some(parent));
+        true
+    }
+
+    // A density/accessibility change must not strand focus on a reference-only ID.
+    pub(super) fn restore_flat(bp: &mut BigPicture) {
+        if inventory_root(bp) && let Some(parent) = bp.settings.gap18_advanced_parent.take() {
+            hub_focus(bp, "ctrl-refresh", Some(parent));
+        }
+    }
+
+    // No implicit scan, pairing or radio change. Take the user to the real
+    // Bluetooth page; that page owns its scan controls and hardware checks.
+    fn open_add(bp: &mut BigPicture) {
+        if !inventory_root(bp) { return; }
+        bp.settings.open_at(BLUETOOTH);
+        bp.focus.current = Some(nav_id(BLUETOOTH));
+        bp.focus.by_pointer = false;
+        let scroll = bp.scroller("rows");
+        scroll.pos = 0.;
+        scroll.target = 0.;
+    }
+
+    pub(super) fn project(rows: Vec<Row>, advanced: bool) -> Vec<Row> {
+        // The existing projection puts all detected devices (including Info
+        // rows for unavailable inputs) before refresh. Do not relocate those
+        // notices to advanced settings or invent a card for an unseen pad.
+        let Some(end_inventory) = rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == "ctrl-refresh"))
+        else { return rows };
+        if !matches!(rows.first(), Some(Row::Info { .. })) { return rows; }
+        let mut visible = Vec::new();
+        let mut root_tools = Vec::new();
+        if advanced {
+            visible.push(action_row(BACK, icons::CARET_LEFT, t!("Back to Controller"),
+                act(|bp, _, _| { back(bp); })));
+        }
+        for (index, row) in rows.into_iter().enumerate() {
+            let device = index < end_inventory;
+            let tool = matches!(&row, Row::Button { key, .. } if key == "ctrl-refresh" || key == HUB_ENTRY);
+            if tool {
+                if !advanced { root_tools.push(row); }
+            } else if device != advanced {
+                visible.push(row);
+            }
+        }
+        if !advanced {
+            visible.push(action_row(ADD, "", t!("Add a controller"), act(|bp, _, _| open_add(bp))));
+            visible.push(action_row(ADVANCED, "", title(), act(|bp, _, _| enter(bp))));
+            // Keep real rescan and the existing explicit W198 layout-hub entry.
+            visible.extend(root_tools);
+        }
+        visible
+    }
+
+    pub(super) fn action<'a>(key: &str, label: &'a str) -> Option<(&'a str, &'static str)> {
+        match key {
+            ADD => Some((label, t!("Bluetooth settings"))),
+            ADVANCED => Some((label, t!("Show advanced settings"))),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn root() -> BigPicture {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(CONTROLLER, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            bp
+        }
+        fn keys(rows: &[Row]) -> Vec<&str> {
+            rows.iter().map(|r| match r {
+                Row::Info { .. } => "#info",
+                Row::Button { key, .. } => key.as_str(),
+                _ => "#other",
+            }).collect()
+        }
+        #[test]
+        fn w201_gap18_inventory_groups_keep_real_routes_and_empty_device_count() {
+            let rows = || vec![
+                Row::Info { label: "Connected".into(), value: "0".into() }, controller_refresh_row(),
+                action_row(HUB_ENTRY, "", "Layout", act(|_,_,_| {})),
+                action_row(CONTROLLER_CALIBRATION_ENTRY, "", "Calibration", act(|_,_,_| {})),
+            ];
+            let inventory = project(rows(), false);
+            assert_eq!(keys(&inventory), ["#info", ADD, ADVANCED, "ctrl-refresh", HUB_ENTRY]);
+            assert!(matches!(&inventory[0], Row::Info { value, .. } if value == "0"));
+            assert_eq!(keys(&project(rows(), true)), [BACK, CONTROLLER_CALIBRATION_ENTRY]);
+            let mut limited = rows();
+            limited.insert(1, Row::Info { label: "Detected pad".into(), value: "Input unavailable".into() });
+            assert_eq!(keys(&project(limited, false)), ["#info", "#info", ADD, ADVANCED, "ctrl-refresh", HUB_ENTRY]);
+        }
+        #[test]
+        fn w201_gap18_back_restores_inventory_focus_and_scroll_before_page_pop() {
+            let mut bp = root();
+            bp.settings.last_row_index = Some(2);
+            bp.scroller("rows").pos = 32.;
+            bp.scroller("rows").target = 44.;
+            enter(&mut bp);
+            apply_controller_calibration_transition(&mut bp);
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id(BACK)));
+            assert!(consume_active_settings_back(&mut bp));
+            apply_controller_calibration_transition(&mut bp);
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id(ADVANCED)));
+            assert_eq!(bp.settings.last_row_index, Some(2));
+            assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (32.,44.));
+            assert!(!back(&mut bp));
+        }
+        #[test]
+        fn w201_gap18_add_only_navigates_and_flat_fallback_drops_transient_layer() {
+            let mut bp = root();
+            enter(&mut bp);
+            restore_flat(&mut bp);
+            apply_controller_calibration_transition(&mut bp);
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-refresh")));
+            open_add(&mut bp);
+            assert_eq!(bp.settings.section, BLUETOOTH);
+            assert_eq!(bp.focus.current, Some(nav_id(BLUETOOTH)));
+            assert!(bp.settings.bt_scan.is_none());
+        }
+    }
+}
+
 fn steam_controller_inventory_first(mut rows: Vec<Row>, calibration: Row) -> Vec<Row> {
     // Controller root starts with the detected-count status and refresh.
     // Test rows in between refresh and the first choice are already filtered
@@ -7953,7 +8132,7 @@ fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads::templates
     cfg: &client::ControllerSettings) -> Vec<Row> {
     use client::pads::templates::ControllerTemplateId;
     let locale = if is_zh_cn() { "zh-CN" } else { "en" };
-    let back_label = if pane == HubPane::Overview { bi("Back to Controller", "返回控制器")
+    let back_label = if pane == HubPane::Overview { t!("Back to Controller")
         } else { bi("Back to controller settings", "返回控制器设置") };
     let mut rows = vec![hub_button(HUB_BACK, back_label, act(|bp, _, _| { back_hub(bp); }))];
     match pane {
@@ -8043,16 +8222,55 @@ mod w183_controller_hub_tests {
     #[test]
     fn w200_gap2_system_preserves_update_group_before_session_clock() {
         let fact = |name: &str| Row::Info { label: name.into(), value: String::new() };
-        let mut rows = vec![fact("language"), Row::SystemGroupHeading { title: "updates" },
-            fact("policy"), fact("owner"), Row::SystemGroupHeading { title: "device" }, fact("battery")];
+        let mut rows = vec![fact("language"), Row::SystemGroupHeading { group: SystemGroup::Updates },
+            fact("policy"), fact("owner"), Row::SystemGroupHeading { group: SystemGroup::Device }, fact("battery")];
         let slot = gap2_system_clock_slot(&rows);
         assert_eq!(slot, 4);
         rows.insert(slot, gap2_timezone_row(0));
         assert!(matches!(&rows[3], Row::Info { label, .. } if label == "owner"));
         assert!(matches!(&rows[4], Row::Choice { key, .. } if key == "sys-launcher-clock-zone"));
-        assert!(matches!(&rows[5], Row::SystemGroupHeading { title: "device" }));
+        assert!(matches!(&rows[5], Row::SystemGroupHeading { group: SystemGroup::Device }));
         assert_eq!(gap2_system_clock_slot(&[fact("language"), fact("other")]), 1);
         assert_eq!(gap2_system_clock_slot(&[]), 0);
+    }
+
+    #[test]
+    fn w201_gap2_reference_navigation_reaches_clock_after_update_facts() {
+        let fact = |name: &str| Row::Info { label: name.to_owned(), value: format!("value:{name}") };
+        let mut rows = system_update_summary_rows(vec![fact("battery"), fact("wifi")], 1,
+            fact("policy"), [fact("repo"), fact("branch"), fact("archive"), fact("pending"), fact("owner")],
+            true, true);
+        rows.insert(0, fact("language"));
+        insert_gap2_clock(&mut rows, 4);
+
+        // Follow Settings -> System -> content down from language: decorative
+        // section headings are not focus stops. All real facts still appear once.
+        let stops: Vec<&str> = rows.iter().filter_map(|r| match r {
+            Row::Info { label, value } => { assert_eq!(*value, format!("value:{label}")); Some(label.as_str()) },
+            Row::Choice { key, step, .. } => {
+                assert_eq!(step.menu.as_ref().unwrap().selected, Some(4));
+                Some(key.as_str())
+            }
+            Row::SystemGroupHeading { .. } => None,
+            _ => panic!("unexpected action in system update/clock projection"),
+        }).collect();
+        assert_eq!(stops, ["language","policy","owner","archive","pending","sys-launcher-clock-zone",
+            "battery","wifi","repo","branch"]);
+        let groups: Vec<_> = rows.iter().filter_map(|r| match r {
+            Row::SystemGroupHeading { group } => Some(*group), _ => None,
+        }).collect();
+        assert_eq!(groups, [SystemGroup::Updates, SystemGroup::ClientPackage, SystemGroup::Clock, SystemGroup::Device]);
+        // Ungrouped profiles preserve W200: clock follows language with no new heading.
+        let mut plain = vec![fact("language"), fact("device")];
+        insert_gap2_clock(&mut plain, 0);
+        assert!(matches!(&plain[..], [Row::Info { .. }, Row::Choice { .. }, Row::Info { .. }]));
+    }
+
+    #[test]
+    fn w201_gap2_measured_cards_grow_without_clipping_wrapped_content() {
+        assert!((gap2_system_card_height(89.0, 1.9, false) - 121.6).abs() < 0.01);
+        assert!((gap2_system_card_height(122.0, 1.9, true) - 182.4).abs() < 0.01);
+        assert_eq!(gap2_system_card_height(220.0, 1.9, true), 220.0);
     }
 
     #[test]
@@ -8216,7 +8434,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
         || consume_osk_position_back(bp) || consume_osk_theme_back(bp)
         || close_storage_details(bp)
         || close_network_details(bp) || close_bluetooth_overview(bp)
-        || navigate_controller_panel(bp, false) || back_hub(bp) || consume_themes_back(bp)
+        || navigate_controller_panel(bp, false) || back_hub(bp) || gap18_inventory::back(bp) || consume_themes_back(bp)
 }
 
 fn internet_account_row(online: bool) -> Row {
@@ -9506,15 +9724,29 @@ impl SettingsState {
     }
 }
 
-/// Standalone ARM has two real groups: keep the update policy and owner together,
-/// then place the local clock before hardware diagnostics. No new system action.
+/// Anchor to the device section's stable identity, not its translated title
+/// or ordinal. Earlier update/package groups may grow without moving the clock.
 fn gap2_system_clock_slot(rows: &[Row]) -> usize {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    if let Some((i, _)) = rows.iter().enumerate()
-        .filter(|(_, row)| matches!(row, Row::SystemGroupHeading { .. })).nth(1) {
+    if let Some(i) = rows.iter().position(|row| matches!(row, Row::SystemGroupHeading { group: SystemGroup::Device })) {
         return i;
     }
     1.min(rows.len())
+}
+
+fn insert_gap2_clock(rows: &mut Vec<Row>, zone: usize) {
+    let i = gap2_system_clock_slot(rows);
+    rows.insert(i, gap2_timezone_row(zone));
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if matches!(rows.get(i + 1), Some(Row::SystemGroupHeading { group: SystemGroup::Device })) {
+        rows.insert(i, Row::SystemGroupHeading { group: SystemGroup::Clock });
+    }
+}
+
+/// Existing W10/ref rasters: update cards occupy 122 px, the time-zone card
+/// 183 px at the 1.9 control scale. Wrapped content remains the lower bound.
+fn gap2_system_card_height(measured: f32, control_scale: f32, time_zone: bool) -> f32 {
+    measured.max((if time_zone { 96.0 } else { 64.0 }) * primitives::sanitize_scale(control_scale))
 }
 
 fn gap2_timezone_row(current: usize) -> Row {
@@ -9899,7 +10131,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     if let Some(reference) = reference && gap3::show(bp, ui, f, reference) {
         return f.view.height();
     }
-    if reference.is_none() { gap3::restore_legacy_focus(bp); }
+    if reference.is_none() {
+        gap3::restore_legacy_focus(bp);
+        gap18_inventory::restore_flat(bp);
+    }
     let semantic_rows = gap1a::has_semantic_rows(reference.is_some(), steam_skin && steam_launcher, client::STANDALONE_ARM);
     let mut list = sections();
     if semantic_rows {
@@ -10131,6 +10366,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             APPEARANCE if bp.settings.steam_theme_nav.is_open() => t!("Themes"),
             CONTROLLER if bp.settings.controller_hub.is_some() => hub_title(bp.settings.controller_hub.as_ref().unwrap().pane),
             CONTROLLER if controller_calibration_active(bp) => panel_title(current_controller_panel(bp).unwrap()),
+            CONTROLLER if bp.settings.gap18_advanced_parent.is_some() => gap18_inventory::title(),
             OVERLAY => bi("In Game", "游戏中"),
             SECURITY if gap19_security => t!("Security|gap19-title"),
             APPEARANCE => t!("Customization"),
@@ -10162,7 +10398,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let gap2 = steam_skin && steam_launcher && matches!(bp.settings.section, SYSTEM | CONTROLLER)
         && super::steam_ui::gap2_settings_display(f.view, s)
         && !bp.settings.ensure_accessibility_loaded().high_contrast;
-    let mut list_rows = rows(bp, f, ui.ctx(), steam_skin);
+    let mut list_rows = rows(bp, f, ui.ctx(), steam_skin, gap2_system);
     if reference.is_some() && bp.settings.section == DISPLAY {
         gap4_display_order(&mut list_rows);
     }
@@ -10198,8 +10434,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     }
     if gap2 {
         if bp.settings.section == SYSTEM {
-            let clock_slot = gap2_system_clock_slot(&list_rows);
-            list_rows.insert(clock_slot, gap2_timezone_row(bp.settings.gap2_clock_zone));
+            insert_gap2_clock(&mut list_rows, bp.settings.gap2_clock_zone);
         } else if bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
             list_rows.push(gap2_hub_help_row());
         }
@@ -10234,6 +10469,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     } else { list_rows };
     let controller_inventory = steam_skin && controller_calibration_scope(bp) && !controller_calibration_active(bp)
         && bp.settings.controller_hub.is_none();
+    let gap18_inventory = reference.is_some() && controller_inventory && bp.settings.input_test.is_none();
+    let gap18_advanced = gap18_inventory && bp.settings.gap18_advanced_parent.is_some();
+    let list_rows = if gap18_inventory { gap18_inventory::project(list_rows, gap18_advanced) } else { list_rows };
     let visible_controller_cards = if controller_inventory {
         // Count the actual rows the renderer has, not the detected total,
         // which may include devices that cannot receive a test button.
@@ -10324,6 +10562,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
     };
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut update_card = false;
     for (index, row) in list_rows.into_iter().enumerate() {
         // A group title is neither a second tab stop nor an action. Height is part of the real scroll extent.
         if gap19_security && index == 0 && let Some(style) = gap_style {
@@ -10374,7 +10614,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
         match row {
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-            Row::SystemGroupHeading { title } => {
+            Row::SystemGroupHeading { group } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { update_card = gap2_system && matches!(group, SystemGroup::Updates | SystemGroup::ClientPackage); }
+                let title = group.title();
                 let r = steam_system_group_rect(pos2(x, y), width, control_scale);
                 paint::line(&q.with_clip_rect(r), pos2(r.left(), r.center().y), Align2::LEFT_CENTER,
                     title, w::font(16.0 * control_scale), steam_skin_settings::COLOR_SETTING_LABEL, r.width());
@@ -10444,7 +10687,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     let system_status = (section == SYSTEM && steam_skin && !bp.in_game())
                         .then(|| layout_steam_system_status(&q, &label, &value, width, control_scale));
                     let (h, status_galley) = if let Some(status) = system_status.as_ref() {
-                        (status.height, None)
+                        (if update_card { gap2_system_card_height(status.height, control_scale, false) } else { status.height }, None)
                     } else if storage_info {
                         (98.0 * s, None)
                     } else {
@@ -10884,6 +11127,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let mut note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
                 let note_height = note_g.as_ref().map(|g| g.size().y);
                 let mut h = field_height(label_g.size().y, note_height.unwrap_or(0.0), note_height.is_some());
+                if gap2_system && key == "sys-launcher-clock-zone" {
+                    h = gap2_system_card_height(h, control_scale, true);
+                }
                 if compact_refresh {
                     h = settings_display_refresh_row_height(label_g.size().y, note_height, s);
                 } else if let Some(layout) = dropdown_layout {
@@ -11098,12 +11344,15 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 } else {
                     f.t.text
                 };
-                if steam_controller_advanced_heading(controller_inventory, &key) {
+                if (gap18_inventory && !gap18_advanced && key == gap18_inventory::ADVANCED)
+                    || (!gap18_inventory && steam_controller_advanced_heading(controller_inventory, &key)) {
                     // Advance the normal scroll cursor before registering the
                     // original action, never adding a focus stop or a second button.
-                    let heading = steam_controller_advanced_heading_rect(
-                        pos2(x, y), width, control_scale, visible_controller_cards,
-                    );
+                    let heading = if gap18_inventory {
+                        steam_controller_heading_rect(pos2(x, y), width, control_scale, true)
+                    } else {
+                        steam_controller_advanced_heading_rect(pos2(x, y), width, control_scale, visible_controller_cards)
+                    };
                     paint_steam_controller_heading(&q, heading, bi("Advanced Settings", "高级设置"),
                         None, control_scale);
                     y = heading.bottom();
@@ -11112,25 +11361,31 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     // The real global route previews templates; do not promise a desktop editor.
                     Some((bi("Button layout", "按键布局"), bi("View", "查看")))
                 } else if controller_inventory {
-                    controller_action_field(&key, &label, &act)
+                    gap18_inventory::action(&key, &label).or_else(|| controller_action_field(&key, &label, &act))
                 } else if steam_skin && section == DISPLAY {
                     display_color_action_field(&key, &label).map(|button| ("", button))
                 } else {
                     None
                 };
                 let gap18_unit = reference.filter(|_| controller_inventory).map(|style| style.unit);
+                let action_field = |rect: Rect| {
+                    let mut field = gap18_inventory_field(rect, control_scale, gap18_unit)?;
+                    if gap18_inventory && icon.is_empty() {
+                        field.title.min.x = rect.left() + steam_skin_settings::settings_field_inset(rect.width(), control_scale);
+                    }
+                    Some(field)
+                };
                 if let Some((title, button)) = affordance
-                    && let Some(field) = gap18_inventory_field(
-                        Rect::from_min_size(pos2(x, y), vec2(width, settings_action_card_height(0.0, control_scale))),
-                        control_scale, gap18_unit,
-                    )
+                    && let Some(field) = action_field(Rect::from_min_size(
+                        pos2(x, y), vec2(width, settings_action_card_height(0.0, control_scale)),
+                    ))
                 {
                     let label_g = layout_wrapped(&q, title, field_label_font.clone(), c, field.title.width(), 2);
                     let h = settings_action_card_height(label_g.size().y, control_scale);
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                     y += h + row_gap;
                     let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
-                    if let Some(field) = gap18_inventory_field(shown, control_scale, gap18_unit) {
+                    if let Some(field) = action_field(shown) {
                         paint_settings_action_field(&q, field, icon, &label_g, c, button, hit.focused, control_scale);
                     }
                     // The right button is paint only; the existing row owns
@@ -13627,13 +13882,13 @@ mod tests {
             4, row("Updates","Manual updates only"),
             [row("GitHub Actions","repo"), row("Linux ARM64","branch"), row("Archive","archive"),
              row("Pending","none staged"), row("System and driver updates","OS-managed")],
-            steam,
+            steam, false,
         );
         let new = make(true);
         let old = make(false);
         let labels = |rows: &[Row]| rows.iter().map(|row| match row {
             Row::Info { label, .. } => label.clone(),
-            Row::SystemGroupHeading { title } => format!("# {title}"),
+            Row::SystemGroupHeading { group } => format!("# {}", group.title()),
             _ => panic!("no new actionable update route"),
         }).collect::<Vec<_>>();
         let restored = labels(&old);

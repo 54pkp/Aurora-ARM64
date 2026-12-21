@@ -254,6 +254,30 @@ mod tests {
     }
 
     #[test]
+    fn w203_gap2_system_headings_have_four_locale_labels() {
+        let labels = [
+            ("Software Updates", "软件更新"),
+            ("Client update package", "客户端更新包"),
+            ("Launcher clock", "启动器时钟"),
+            ("Device and build information", "设备与构建信息"),
+        ];
+        let used = app_strings();
+        for (key, _) in labels {
+            assert!(used.iter().any(|s| s == key), "unused system heading: {key}");
+        }
+        for lang in Lang::ALL.into_iter().filter(|lang| *lang != Lang::English) {
+            let catalog = table(lang).unwrap();
+            for (key, original_zh) in labels {
+                let value = catalog.get(key).copied().unwrap_or_default();
+                assert!(!value.trim().is_empty() && value != key, "{lang:?}: {key}");
+                if lang == Lang::SimplifiedChinese {
+                    assert_eq!(value, original_zh);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn simplified_chinese_locales_respect_script_and_region() {
         let zh = Lang::SimplifiedChinese;
         assert_eq!(zh.code(), "zh-CN");
@@ -264,6 +288,28 @@ mod tests {
         }
         for code in ["zh-Hant", "zh-Hant-CN", "zh_TW.UTF-8", "zh-HK", "zh-MO", "zh-CHT", "tchinese", "zho", ""] {
             assert_eq!(Lang::from_code(code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn w203_gap18_controller_navigation_has_localized_labels() {
+        let labels = [
+            ("Advanced settings", "高级设置"),
+            ("Add a controller", "添加新控制器"),
+            ("Bluetooth settings", "蓝牙设置"),
+            ("Show advanced settings", "显示高级设置"),
+            ("Back to Controller", "返回控制器"),
+        ];
+        let used = app_strings();
+        for (key, original_zh) in labels {
+            assert!(used.iter().any(|s| s == key), "unused controller label: {key}");
+            for lang in [Lang::SimplifiedChinese, Lang::Spanish, Lang::French, Lang::Russian] {
+                let value = table(lang).unwrap().get(key).copied().expect("missing controller label");
+                assert!(!value.trim().is_empty() && value != key, "{lang:?}: {key}");
+                if lang == Lang::SimplifiedChinese {
+                    assert_eq!(value, original_zh);
+                }
+            }
         }
     }
 
