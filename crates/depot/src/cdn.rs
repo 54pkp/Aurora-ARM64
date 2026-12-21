@@ -145,12 +145,18 @@ impl Server {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuthToken {
     /// Raw query string returned by Steam's `GetCDNAuthToken` (with or without leading `?`).
     pub token: String,
     /// Optional Unix timestamp (seconds) when the token expires.
     pub expiration_time: Option<u32>,
+}
+
+impl std::fmt::Debug for AuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthToken").field("token", &"[REDACTED]").field("expiration_time", &self.expiration_time).finish()
+    }
 }
 
 pub type TokenFuture = Pin<Box<dyn Future<Output = std::result::Result<Option<AuthToken>, String>> + Send>>;
@@ -165,29 +171,38 @@ pub trait ServerPoolRefresher: Send + Sync {
     fn refresh(&self) -> ServerRefreshFuture;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CachedToken {
     query: String,
-    expires_at: Option<Instant>,
+    lifetime: TokenLifetime,
     generation: u64,
 }
 
-impl CachedToken {
-    fn is_expired(&self) -> bool {
-        self.expires_at.is_some_and(|exp| Instant::now() >= exp)
+#[derive(Clone, Copy)]
+struct TokenLifetime {
+    mono: Instant,
+    wall: SystemTime,
+}
+impl TokenLifetime {
+    fn from_server(expires: Option<u32>, mono: Instant, wall: SystemTime) -> Option<Self> {
+        let ttl = match expires.filter(|&t| t != 0) {
+            Some(unix) => (UNIX_EPOCH + Duration::from_secs(unix.into())).duration_since(wall).ok()?,
+            None => Duration::from_secs(900),
+        };
+        if ttl.is_zero() { return None; }
+        // Never extend a short server deadline. Monotonic time bounds clock
+        // rollback; wall time catches sleep on platforms whose clock pauses.
+        let ttl = ttl.min(Duration::from_secs(86_400));
+        let ttl = ttl - (ttl / 4).min(Duration::from_secs(30));
+        Some(Self { mono: mono + ttl, wall: wall.checked_add(ttl)? })
+    }
+
+    fn expired(self, mono: Instant, wall: SystemTime) -> bool {
+        mono >= self.mono || wall >= self.wall
     }
 }
 
-fn compute_monotonic_expiry(expiration_time: Option<u32>) -> Option<Instant> {
-    let exp = expiration_time.filter(|&t| t > 0)? as u64;
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let raw_ttl = exp.saturating_sub(now_unix).saturating_sub(30);
-    let clamped_ttl = raw_ttl.clamp(60, 86_400);
-    Some(Instant::now() + Duration::from_secs(clamped_ttl))
-}
+enum TokenState { Fresh(String, u64), Expired(u64), Missing }
 
 pub struct Cdn {
     http: reqwest::Client,
@@ -202,7 +217,7 @@ pub struct Cdn {
     refresh_lock: tokio::sync::Mutex<()>,
     last_server_refresh: Mutex<Option<Instant>>,
     tokens: Mutex<HashMap<(u32, String), CachedToken>>,
-    token_locks: Mutex<HashMap<(u32, String), Arc<tokio::sync::Mutex<()>>>>,
+    token_locks: Mutex<HashMap<(u32, String), Arc<tokio::sync::Mutex<Option<Instant>>>>>,
     token_gen: AtomicU64,
     /// Per-`(depot, host)` cooldown after HTTP 401/403 persists past a fresh
     /// auth-token refresh, preventing tight retry loops against a broken edge.
@@ -720,16 +735,20 @@ impl Cdn {
         }
     }
 
-    fn cached_token_entry(&self, depot: u32, host: &str) -> Option<(String, u64)> {
-        let mut tokens = lock_unpoisoned(&self.tokens);
-        let key = (depot, host.to_string());
-        if let Some(entry) = tokens.get(&key) {
-            if !entry.is_expired() {
-                return Some((entry.query.clone(), entry.generation));
-            }
-            tokens.remove(&key);
+    fn token_state(&self, depot: u32, host: &str) -> TokenState {
+        let tokens = lock_unpoisoned(&self.tokens);
+        match tokens.get(&(depot, host.to_string())) {
+            Some(t) if t.lifetime.expired(Instant::now(), SystemTime::now()) => TokenState::Expired(t.generation),
+            Some(t) => TokenState::Fresh(t.query.clone(), t.generation),
+            None => TokenState::Missing,
         }
-        None
+    }
+
+    fn cached_token_entry(&self, depot: u32, host: &str) -> Option<(String, u64)> {
+        match self.token_state(depot, host) {
+            TokenState::Fresh(q, g) => Some((q, g)),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
@@ -737,11 +756,11 @@ impl Cdn {
         self.cached_token_entry(depot, host).map(|(q, _)| q)
     }
 
-    fn token_singleflight_lock(&self, depot: u32, host: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn token_singleflight_lock(&self, depot: u32, host: &str) -> Arc<tokio::sync::Mutex<Option<Instant>>> {
         let mut locks = lock_unpoisoned(&self.token_locks);
         locks
             .entry((depot, host.to_string()))
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
             .clone()
     }
 
@@ -758,7 +777,7 @@ impl Cdn {
     ) -> Option<(String, u64)> {
         let provider = self.auth.as_ref()?;
         let lock = self.token_singleflight_lock(depot, host);
-        let _guard = lock.lock().await;
+        let mut retry_at = lock.lock().await;
 
         // If another worker already stored a newer token while we waited, adopt it.
         if let Some((current_query, current_gen)) = self.cached_token_entry(depot, host) {
@@ -767,38 +786,37 @@ impl Cdn {
             }
         }
 
-        match provider.token(depot, host).await {
-            Ok(Some(auth)) => {
-                let query = format_auth_query(&auth.token)?;
-                let generation = self.token_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                let expires_at = compute_monotonic_expiry(auth.expiration_time);
-                {
-                    let mut tokens = lock_unpoisoned(&self.tokens);
-                    tokens.insert(
-                        (depot, host.to_string()),
-                        CachedToken {
-                            query: query.clone(),
-                            expires_at,
-                            generation,
-                        },
-                    );
-                }
-                if failed_query == Some(query.as_str()) {
-                    None
-                } else {
-                    Some((query, generation))
-                }
-            }
-            Ok(None) => {
-                self.invalidate_token_if_gen(depot, host, failed_gen);
-                None
-            }
-            Err(e) => {
-                let detail = sanitize_log_detail(&e);
-                tracing::debug!(depot, host, detail, "CDN auth token fetch failed");
-                None
-            }
+        if retry_at.as_ref().is_some_and(|at| Instant::now() < *at) {
+            return None;
         }
+        let auth = match provider.token(depot, host).await {
+            Ok(token) => token,
+            Err(_) => {
+                // Provider error strings may embed credentials or request URLs.
+                tracing::debug!(depot, host, "CDN auth token fetch failed");
+                None
+            }
+        };
+        let fresh = auth.and_then(|auth| {
+            let query = format_auth_query(&auth.token)?;
+            if failed_query == Some(query.as_str()) { return None; }
+            let lifetime = TokenLifetime::from_server(auth.expiration_time, Instant::now(), SystemTime::now())?;
+            Some((query, lifetime))
+        });
+        let Some((query, lifetime)) = fresh else {
+            // Coalesce failures too: a queue of parallel chunk workers must
+            // not replay a failed refresh RPC once each after a wake.
+            *retry_at = Some(Instant::now() + Duration::from_secs(5));
+            self.invalidate_token_if_gen(depot, host, failed_gen);
+            return None;
+        };
+        *retry_at = None;
+        let generation = self.token_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        lock_unpoisoned(&self.tokens).insert(
+            (depot, host.to_string()),
+            CachedToken { query: query.clone(), lifetime, generation },
+        );
+        Some((query, generation))
     }
 
     pub fn server_count(&self) -> usize {
@@ -979,9 +997,11 @@ impl Cdn {
     const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
     const MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
-    async fn get(&self, depot: u32, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    async fn get_from(&self, depot: u32, path: &str, max_bytes: usize, avoid: &[String]) -> Result<(Vec<u8>, String)> {
         let mut last = None;
-        let mut tried: Vec<String> = Vec::new();
+        // A previously corrupt payload is not a transport outage: avoid its
+        // origin for this chunk if another healthy content server exists.
+        let mut tried = avoid.to_vec();
         let initial_count = self.server_count();
         if initial_count == 0 {
             return Err(Error::NoServers);
@@ -995,18 +1015,31 @@ impl Cdn {
                 if self.try_refresh_servers(depot).await? {
                     refreshed_pool = true;
                     tried.clear();
+                    tried.extend_from_slice(avoid);
                     attempt = 0;
                     max_attempts = self.server_count().clamp(3, 8);
                     continue;
                 }
             }
-            let s = self.pick_unvisited(depot, attempt, &tried)?;
+            let s = self.pick_unvisited(depot, if tried.is_empty() { attempt } else { attempt.max(1) }, &tried)?;
             tried.push(s.host.clone());
             let auth_host = s.auth_host();
             let mut refreshed_token = false;
-            let (mut auth_query, mut token_gen) = match self.cached_token_entry(depot, auth_host) {
-                Some((q, g)) => (Some(q), g),
-                None => (None, 0),
+            let (mut auth_query, mut token_gen) = match self.token_state(depot, auth_host) {
+                TokenState::Fresh(q, g) => (Some(q), g),
+                TokenState::Missing => (None, 0), // truly public servers need no token
+                TokenState::Expired(g) => {
+                    let fresh = loop {
+                        self.wait_while_paused().await?;
+                        match self.run_controlled(self.refresh_token_singleflight(depot, auth_host, None, g)).await {
+                            Ok(fresh) => break fresh,
+                            Err(ControlSignal::Cancelled) => return Err(Error::Cancelled),
+                            Err(ControlSignal::Paused) => continue,
+                        }
+                    };
+                    refreshed_token = true;
+                    fresh.map(|(q, new_gen)| (Some(q), new_gen)).unwrap_or((None, g))
+                }
             };
             let (server_err, immediate_failover, retry_after) = loop {
                 self.wait_while_paused().await?;
@@ -1073,7 +1106,7 @@ impl Cdn {
                         } else {
                             self.clear_auth_cooldown(depot, auth_host);
                             self.record(&s.host, buf.len(), start.elapsed());
-                            return Ok(buf);
+                            return Ok((buf, s.host.clone()));
                         }
                     }
                     Err(e) => {
@@ -1127,6 +1160,7 @@ impl Cdn {
                 if self.try_refresh_servers(depot).await? {
                     refreshed_pool = true;
                     tried.clear();
+                    tried.extend_from_slice(avoid);
                     attempt = 0;
                     max_attempts = self.server_count().clamp(3, 8);
                     continue;
@@ -1153,11 +1187,15 @@ impl Cdn {
             return Err(Error::ManifestRequestCodeDenied { depot, gid, eresult: 0 });
         }
         let path = format!("/depot/{depot}/manifest/{gid}/5/{request_code}");
-        self.get(depot, &path, Self::MAX_MANIFEST_BYTES).await
+        self.get_from(depot, &path, Self::MAX_MANIFEST_BYTES, &[]).await.map(|(data, _)| data)
     }
 
     pub async fn chunk(&self, depot: u32, sha: &[u8]) -> Result<Vec<u8>> {
-        self.get(depot, &format!("/depot/{depot}/chunk/{}", crate::chunk::hex(sha)), Self::MAX_CHUNK_BYTES).await
+        self.chunk_from(depot, sha, &[]).await.map(|(data, _)| data)
+    }
+
+    pub(crate) async fn chunk_from(&self, depot: u32, sha: &[u8], avoid: &[String]) -> Result<(Vec<u8>, String)> {
+        self.get_from(depot, &format!("/depot/{depot}/chunk/{}", crate::chunk::hex(sha)), Self::MAX_CHUNK_BYTES, avoid).await
     }
 }
 
@@ -1180,6 +1218,53 @@ mod tests {
                 assert!(!text.contains("cdn.invalid") && !text.contains("/depot/") && !text.contains("private-"));
             }
         }
+    }
+
+    #[test]
+    fn wave5_token_uses_both_clocks_and_never_extends_server_expiry() {
+        let m = Instant::now();
+        let w = UNIX_EPOCH + Duration::from_secs(1000);
+        assert!(TokenLifetime::from_server(Some(999), m, w).is_none());
+        assert!(TokenLifetime::from_server(Some(1000), m, w).is_none());
+        let t = TokenLifetime::from_server(Some(1008), m, w).unwrap();
+        assert!(!t.expired(m, w + Duration::from_secs(5)));
+        assert!(t.expired(m, w + Duration::from_secs(8))); // suspension
+        assert!(t.expired(m + Duration::from_secs(8), w)); // clock correction
+        let unknown = TokenLifetime::from_server(None, m, w).unwrap();
+        assert!(unknown.expired(m, w + Duration::from_secs(900)));
+        assert!(!format!("{:?}", AuthToken { token: "private".into(), expiration_time: None }).contains("private"));
+    }
+
+    #[tokio::test]
+    async fn wave5_failed_refresh_is_singleflight_even_on_provider_outage() {
+        struct Denied(AtomicUsize);
+        impl AuthTokenProvider for Denied {
+            fn token(&self, _: u32, _: &str) -> TokenFuture {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err("synthetic provider failure".into()) })
+            }
+        }
+        let auth = Arc::new(Denied(AtomicUsize::new(0)));
+        let cdn = Cdn::new_http_for_test(Vec::new()).with_auth_provider(auth.clone());
+        let (a, b) = tokio::join!(
+            cdn.refresh_token_singleflight(9, "invalid.test", None, 0),
+            cdn.refresh_token_singleflight(9, "invalid.test", None, 0),
+        );
+        assert!(a.is_none() && b.is_none());
+        assert_eq!(auth.0.load(Ordering::SeqCst), 1);
+        // A different depot has independent authorization.
+        assert!(cdn.refresh_token_singleflight(10, "invalid.test", None, 0).await.is_none());
+        assert_eq!(auth.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn wave5_integrity_retry_prefers_a_different_server_without_excluding_the_only_one() {
+        let a = Server::simple("a.invalid", true, 0.0);
+        let b = Server::simple("b.invalid", true, 0.0);
+        let cdn = Cdn::new_http_for_test(vec![a.clone(), b.clone()]);
+        assert_eq!(cdn.pick_unvisited(1, 1, &[a.host.clone()]).unwrap().host, b.host);
+        let sole = Cdn::new_http_for_test(vec![a.clone()]);
+        assert_eq!(sole.pick_unvisited(1, 1, &[a.host.clone()]).unwrap().host, a.host);
     }
 
     #[test]

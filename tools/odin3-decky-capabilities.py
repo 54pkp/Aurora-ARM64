@@ -143,12 +143,44 @@ def classify(row, index):
                 ui="unknown", live_read="unknown", backend_write="unknown")
 
 
-def scenario(row):
+FIXTURE_STATES = {
+    "app_resolution": {"default", "native", "dimensions", "no_override"},
+    "clash_archive": {"empty_fixture_roundtrip", "nonempty_fixture_roundtrip"},
+    "lsfg_global_model": {"off", "reported"}, "lsfg_app_model": {"off", "reported"},
+    "lsfg_app_override": {"set", "not_set"}, "npu": {"status_only"},
+    "vela_global_pause": {"paused", "not_paused"}, "vela_app_model": {"off", "reported"},
+}
+
+
+def npu_panel(name):
+    # Match the ASCII token/camel-case boundaries used by the native Decky grant gate.
+    return bool(re.search(r"(?<![A-Za-z])[Nn][Pp][Uu]|[Nn][Pp][Uu](?![A-Za-z])|"
+                          r"(?<=[a-z])N[Pp][Uu]|Npu|[Nn][Pp]u(?=[A-Z])", name))
+
+
+def scenario(row, name):
+    # A caller-supplied report is not an attestation. Bind observations to the same
+    # manifest subject and the fixed vocabulary; never carry through plugin text.
+    state = row.get("fixture_state", {})
+    require(isinstance(state, dict) and state.keys() <= FIXTURE_STATES.keys())
+    categories = {"LSFG-VK + SGSR": {"lsfg_app_model", "lsfg_global_model", "lsfg_app_override"},
+                  "Vela": {"vela_global_pause", "vela_app_model"}}
+    permitted = categories.get(name, set()) | {"app_resolution"}
+    if npu_panel(name):
+        permitted = {"npu"}
+    if name.strip().lower() in {"decky clash", "decky clash arm64", "decky-clash", "decky-clash-arm64"}:
+        permitted = {"clash_archive"}
+    require(state.keys() <= permitted and all(isinstance(v, str) and v in FIXTURE_STATES[k]
+                                             for k, v in state.items()))
     require(type(row["registered"]) is bool and type(row["clean_exit"]) is bool)
     for key in ("frames", "steps", "call", "service", "warnings", "errors", "rejected"):
         require(integer(row[key]))
     requests = row["call"] + row["service"]
     require(row["rejected"] <= requests)
+    if state:
+        require(requests > row["rejected"])
+        require("app_resolution" not in state or row["service"] > 0)
+        require(not (state.keys() - {"app_resolution"}) or row["call"] > 0)
     seen = row["registered"] and row["frames"] > 0
     status = row["status"]
     require(status in {"ok", "failed", "timeout", "protocol_error", "exit_failed"})
@@ -158,7 +190,8 @@ def scenario(row):
                 registered=row["registered"], frames=row["frames"], errors=row["errors"],
                 simulated_rpc=row["call"], simulated_service=row["service"],
                 clean_exit=row["clean_exit"], input_steps=row["steps"],
-                simulated_requests=requests, rejected=row["rejected"], warnings=row["warnings"])
+                simulated_requests=requests, rejected=row["rejected"], warnings=row["warnings"],
+                fixture_state=dict(state))
 
 
 def matrix(audit=None, manifest=None, preview=None):
@@ -166,6 +199,12 @@ def matrix(audit=None, manifest=None, preview=None):
                   preview_binding="none", next_checks=[])
     result["contracts"] = dict(host_read="validated_snapshot_only",
                                resolution="per_app_override_or_unknown",
+                               resolution_reset="explicit_null_with_target_app_only",
+                               clash_restore="fixture_only_in_memory_comparison",
+                               shortcut_owner="verified_plugin_and_account_local_store_only",
+                               lsfg_scope="matching_panel_app_id_only",
+                               vela_pause="reported_paused_all_not_runtime_liveness",
+                               backend_reset="not_proven_by_fixture",
                                npu="status_only_no_arguments",
                                independent_transport="not_proven_by_loader_rpc")
     require((manifest is None) == (preview is None))
@@ -205,7 +244,8 @@ def matrix(audit=None, manifest=None, preview=None):
             ok = all(r["status"] == "ok" for r in rows)
             require(preview["status"] == ("ok" if ok else "failed"))
             for row in sorted(rows, key=lambda r: r["id"]):
-                result["subjects"][order[row["id"]]]["previews"].append(scenario(row))
+                index = order[row["id"]]
+                result["subjects"][index]["previews"].append(scenario(row, plugins[index]["name"]))
     for item in result["subjects"]:
         runs = item["previews"]
         flags = set(item["static_signals"])

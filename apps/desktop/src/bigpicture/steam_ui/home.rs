@@ -534,11 +534,10 @@ pub(crate) fn draw(
     let news_unit = if captured_focus && !covered && !bp.launch_dialog && bp.shortcut_picker.is_none()
         && ui.is_enabled() && ui.opacity() >= 0.99 && !f.app.demo && model.installed_ready
         && model.active_tab == HomeTab::WhatsNew && model.show_whats_new && !model.carousel.is_empty() {
-        let u = f.view.width() / 1920.0;
-        (bp.is_steam_skin() && primitives::rect_is_finite(f.view)
-            && !bp.settings.ensure_accessibility_loaded().high_contrast
-            && 75.0 * u >= paint::MIN_HIT_TARGET_PX
-            && gap16::NewsBands::fit(f.view.width(), u).is_some()).then_some(u)
+        gap16::NewsBands::picture_unit(f.view.width(), f.view.height(), f.s).filter(|&u|
+            bp.is_steam_skin() && primitives::rect_is_finite(f.view)
+                && !bp.settings.ensure_accessibility_loaded().high_contrast
+                && 75.0 * u >= paint::MIN_HIT_TARGET_PX)
     } else { None };
     let (mut lb, mut rb) = (f.lb, f.rb);
     if news_unit.is_some() && !model.news.is_empty() && super::super::handoff::focused(ui.ctx()) {

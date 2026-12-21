@@ -86,6 +86,17 @@ fn process_start(stat: &str) -> Option<u64> {
     }
 }
 
+// Do not confuse a denied/malformed proc record with proof of process exit.
+fn instance_ended(birth: u64, stat: std::io::Result<String>) -> bool {
+    match stat {
+        Ok(s) => match process_start(&s) {
+            Some(now) => now != birth,
+            None => matches!(s.rsplit_once(") ").and_then(|(_, rest)| rest.split_ascii_whitespace().next()), Some("Z" | "X" | "x")),
+        },
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH),
+    }
+}
+
 pub(super) fn live_start(pid: u32) -> Option<u64> {
     process_start(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
@@ -171,10 +182,34 @@ pub(super) fn follow(app_id: model::AppId, owner: Option<(u32, u64)>, started: i
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let mut client_gone = None;
+    // Identity for observation only; never grants permission to close Steam.
+    let watched_client = owner.or_else(client);
+    let mut last_game = None;
+    let mut unreadable_since = None;
     let mut setup_reported = false;
     loop {
         let observed = observe(app.as_bytes(), uid, &mut current);
         let now = Instant::now();
+        if observed == Some(Launch::Game) {
+            if let Some(pid) = current
+                && last_game.is_none_or(|(last, _)| pid != last)
+            {
+                last_game = live_start(pid).map(|birth| (pid, birth));
+            }
+        }
+        if watch.seen && observed.is_none() {
+            let since = *unreadable_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= Duration::from_secs(15)
+                && let (Some(client), Some(game)) = (watched_client, last_game)
+                // Do not treat an unmounted/inaccessible procfs as mass exits.
+                && live_start(std::process::id()).is_some()
+                && [client, game].iter().all(|(pid, birth)| instance_ended(*birth, std::fs::read_to_string(format!("/proc/{pid}/stat"))))
+            {
+                return Err("Lost contact with the original Steam client and game launcher. Check whether the game is still running; Aurora did not close Steam.".into());
+            }
+        } else {
+            unreadable_since = None;
+        }
         if observed == Some(Launch::Installer) && !setup_reported {
             tracing::info!("Steam is installing prerequisites; waiting for the game");
             setup_reported = true;
@@ -249,6 +284,17 @@ mod tests {
         assert_eq!(tick(65, None), Action::Wait);
         assert_eq!(tick(66, Some(Launch::Other)), Action::Wait);
         assert_eq!(tick(68, Some(Launch::Other)), Action::Finished);
+    }
+
+    #[test]
+    fn wave5_crash_monitor_requires_positive_process_lifetime_evidence() {
+        let mk = |state, birth| format!("27 (game) {state} {}{birth} 0", "0 ".repeat(18));
+        assert!(!instance_ended(12, Ok(mk("S", 12))));
+        assert!(instance_ended(12, Ok(mk("S", 13))));
+        assert!(instance_ended(12, Ok(mk("Z", 12))));
+        assert!(instance_ended(12, Err(std::io::ErrorKind::NotFound.into())));
+        assert!(!instance_ended(12, Err(std::io::ErrorKind::PermissionDenied.into())));
+        assert!(!instance_ended(12, Ok("partial stat".into())));
     }
 
     #[test]

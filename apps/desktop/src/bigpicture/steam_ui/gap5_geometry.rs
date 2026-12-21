@@ -3,15 +3,14 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Menu { Gyro, Proton, Language, Resolution }
 
-/// Only the measured launcher envelope. Accessibility and non-reference hosts keep the old path.
+/// Logical units, not monitor pixel counts. Honor user zoom while ensuring that
+/// the widest option sheet and at least one option fit; otherwise use the scrollable fallback.
 pub(crate) fn reference_unit(w: f32, h: f32, ppp: f32, scale: f32, verified: bool, accessible: bool) -> Option<f32> {
     if !verified || accessible || ![w, h, ppp, scale].into_iter().all(|v| v.is_finite() && v > 0.0) {
         return None;
     }
-    let unit = w / 1920.0;
-    ((1600.0..=2240.0).contains(&(w * ppp))
-        && (1.55..=2.25).contains(&(w / h))
-        && (1.52..=2.10).contains(&(scale / unit))).then_some(unit)
+    let unit = (w / 1920.0).clamp(0.5 * scale, scale / 1.5);
+    (752.0 * unit <= w && 178.0 * unit <= h).then_some(unit)
 }
 
 impl Menu {
@@ -65,11 +64,21 @@ mod tests {
         assert_eq!(gap4_paddle_span(f32::NAN,1.0,3),None);
     }
     #[test]
-    fn w194_gap5_reference_gate_is_physical_and_accessibility_safe() {
+    fn option_geometry_uses_available_points_and_preserves_accessibility() {
         assert_eq!(reference_unit(1920., 924., 1., 1.8, true, false), Some(1.));
         assert_eq!(reference_unit(960., 540., 2., 0.9, true, false), Some(0.5));
+        for (width,height) in [(1280.,720.),(1920.,1080.),(2560.,1440.),(3840.,2160.)] {
+            for ppp in [1.,1.25,1.5,2.] {
+                for zoom in [1.,1.25,1.5,1.75,2.] {
+                    let (w,h) = (width / ppp, height / ppp);
+                    let u = reference_unit(w,h,ppp,zoom / ppp,true,false).unwrap();
+                    assert!(Menu::Language.width()*u < w && 178.*u <= h);
+                    assert_eq!(reference_unit(w,h,ppp,zoom / ppp,false,false),None);
+                }
+            }
+        }
         for (w,h,p,s,v,a) in [(1920.,1080.,1.,1.8,false,false),(1920.,1080.,1.,1.8,true,true),
-            (1280.,720.,1.,1.2,true,false),(1920.,500.,1.,1.8,true,false),(1920.,1080.,1.,3.,true,false),
+            (320.,200.,1.,2.,true,false),(1920.,90.,1.,1.8,true,false),
             (1920.,1080.,f32::NAN,1.8,true,false)] {
             assert_eq!(reference_unit(w,h,p,s,v,a), None);
         }

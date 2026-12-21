@@ -169,6 +169,10 @@ impl LaunchEnvState {
 
     /// Apply a launch-scoped override (e.g. display routing) without mutating the baseline.
     pub fn apply_override(&mut self, key: impl Into<String>, value: Option<String>) {
+        // Late teardown/graphics callbacks cannot change a restored baseline.
+        if self.active_game.is_none() {
+            return;
+        }
         let key = key.into();
         match value {
             Some(v) => {
@@ -1356,6 +1360,20 @@ mod tests {
         .unwrap();
         assert_eq!(prepared.env, [("DXVK_HDR".into(), "1".into())]);
         assert!(!prepared.wrapper.iter().any(|w| w == "ENABLE_GAMESCOPE_WSI=1"));
+    }
+
+    #[test]
+    fn wave5_late_game_override_after_crash_cannot_mutate_next_command() {
+        let baseline = BTreeMap::from([("TU_DEBUG".to_owned(), "gmem".to_owned())]);
+        let mut state = LaunchEnvState::new(baseline.clone());
+        state.enter_game("first", &ComposedLaunch::default(), false);
+        state.apply_override("TU_DEBUG", None);
+        state.exit_game();
+        state.apply_override("TU_DEBUG", Some("sysmem".into()));
+        assert_eq!(state.current_env(), &baseline);
+        let mut cmd = Command::new("never-launched");
+        state.apply_to_command(&mut cmd);
+        assert_eq!(cmd.get_envs().count(), 0);
     }
 
     #[test]

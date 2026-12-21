@@ -17,6 +17,17 @@ pub(crate) struct NewsBands {
 }
 
 impl NewsBands {
+    /// Prefer the ordinary news feed if the tab, gap and banner cannot be
+    /// revealed together. Text zoom, not native monitor DPI, sizes the bands.
+    pub(crate) fn picture_unit(width: f32, height: f32, scale: f32) -> Option<f32> {
+        if ![width, height, scale].into_iter().all(|v| v.is_finite() && v > 0.0) {
+            return None;
+        }
+        let unit = (width / 1920.0).clamp(0.5 * scale, scale / 1.5);
+        let g = Self::fit(width, unit)?;
+        (g.tab_h + g.tab_gap + g.banner_h + 10.0 * unit <= height).then_some(unit)
+    }
+
     pub(crate) fn fit(width: f32, unit: f32) -> Option<Self> {
         if !width.is_finite() || !unit.is_finite() || unit <= 0.0
             || width <= 0.0 {
@@ -66,6 +77,22 @@ mod tests {
         assert!(NewsBands::fit(900.0, 1.0).is_some_and(|g| g.story_w <= g.width));
         assert!(NewsBands::fit(f32::NAN, 1.0).is_none());
     }
+    #[test]
+    fn dock_news_bands_fit_available_height_and_respect_zoom() {
+        for (width,height) in [(1280.,720.),(1920.,1080.),(2560.,1440.),(3840.,2160.)] {
+            for ppp in [1.,1.25,1.5,2.] {
+                for zoom in [1.,1.25,1.5,1.75,2.] {
+                    let (w,h,s) = (width/ppp,height/ppp,zoom/ppp);
+                    let u = NewsBands::picture_unit(w,h,s).unwrap();
+                    let g = NewsBands::fit(w,u).unwrap();
+                    assert!(g.tab_h+g.tab_gap+g.banner_h <= h && g.story_w <= g.width);
+                }
+            }
+        }
+        assert!(NewsBands::picture_unit(3840.,2160.,1.) < NewsBands::picture_unit(3840.,2160.,2.));
+        assert!(NewsBands::picture_unit(1920.,240.,2.).is_none());
+    }
+
     #[test]
     fn installed_entry_accepts_responsive_height_and_rejects_invalid_or_other_focus() {
         assert_eq!(installed_entry(Some(0.5), 540.0, 0.0, true, true, true), Some(0.5));

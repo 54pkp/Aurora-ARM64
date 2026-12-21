@@ -116,12 +116,12 @@ pub(super) fn draw(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32,
     active: bool, requested_root: &Path, view: Option<&DetailView>,
 ) -> BodyResult {
+    let span = clip.x_range();
+    let clip = clip.intersect(ui.clip_rect());
     let painter = ui.painter().with_clip_rect(clip);
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let mut y = origin;
-    let row = |top, height| Rect::from_min_size(
-        pos2(clip.left(), top), egui::vec2(clip.width(), paint::row_height(height, s)),
-    );
+    let row = |top, height| super::settings_detail_row(span, top, height, s);
     let crumb = row(y, 52.0);
     let hit = primitives::sp_row_action(
         ui, focus, back_id(), crumb, hit_clip, t!("Storage"), None, Some(icons::CARET_LEFT), false, s,
@@ -134,8 +134,9 @@ pub(super) fn draw(
         Align2::LEFT_TOP, &path, w::font_bold(SpTypography::FIELD_LABEL * s),
         SpPalette::HIGH_EMPHASIS, (header.width() - 28.0 * s).max(1.0));
     if let Some(view) = view {
-        painter.text(pos2(header.left() + 14.0 * s, header.bottom() - 14.0 * s),
-            Align2::LEFT_BOTTOM, &view.summary, w::font(SpTypography::ACTIVITY_META * s), SpPalette::FIELD_LABEL);
+        paint::line(&painter, pos2(header.left() + 14.0 * s, header.bottom() - 14.0 * s),
+            Align2::LEFT_BOTTOM, &view.summary, w::font(SpTypography::ACTIVITY_META * s),
+            SpPalette::FIELD_LABEL, (header.width() - 28.0 * s).max(1.0));
         if view.games.is_empty() {
             let rect = row(y, 56.0);
             primitives::sp_row_info(&painter, rect, t!("Installed games"), t!("None found"), s);

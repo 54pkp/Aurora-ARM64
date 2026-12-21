@@ -19,13 +19,8 @@ pub(in crate::bigpicture) use rules::demo_parent;
 pub(super) use rules::{activity_context, collection_body_top};
 
 pub(super) fn reference(screen: Rect, ppp: f32, scale: f32, allowed: bool) -> Option<f32> {
-    if !allowed || !primitives::rect_is_finite(screen)
-        || !scale.is_finite() || scale <= 0.0 || !ppp.is_finite() || ppp <= 0.0 {
-        return None;
-    }
-    // Width supplies a responsive design unit; the UI scale keeps text and
-    // controls legible in narrow windows without looking at framebuffer pixels.
-    Some((screen.width() / 1920.0).clamp(0.5 * scale, scale))
+    if !primitives::rect_is_finite(screen) { return None; }
+    super::gap5_geometry::reference_unit(screen.width(), screen.height(), ppp, scale, allowed, false)
 }
 
 /// Keep the body in page space. Only the focusable strip is pinned; no duplicate tab IDs.

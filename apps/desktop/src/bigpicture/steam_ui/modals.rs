@@ -508,7 +508,9 @@ fn draw_context_menu_modal(
         focus.current = None;
     }
     focus.end(&[default_id], default_id);
-    if launcher_scale.is_some() && active && content_h > viewport.height() {
+    // The in-game card can overflow just like the launcher card at high zoom.
+    // Let D-pad focus reveal its row; a manual stick gesture still takes precedence.
+    if active && content_h > viewport.height() {
         let before = scroll.target;
         scroll.follow_drawer(focus, viewport, stick_delta.is_finite() && stick_delta != 0.0);
         scroll.clamp(content_h, viewport.height());

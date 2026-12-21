@@ -208,12 +208,18 @@ impl Settings {
                     "aurora-turnip: stripped TU_DEBUG=noubwc to preserve UBWC direct scanout for app {}",
                     self.id
                 );
-                if !sanitized.is_empty() {
+                if sanitized.is_empty() {
+                    // Omitting the assignment would re-inherit the host's
+                    // TU_DEBUG (which can contain the same unsafe flag).
+                    cmd.env_remove(TU);
+                } else {
                     cmd.env(TU, sanitized);
                 }
             } else {
                 cmd.env(TU, sanitized);
             }
+        } else if self.mask && !self.disabled {
+            cmd.env_remove(TU);
         }
     }
 }
@@ -271,12 +277,45 @@ pub fn load(id: u32) -> Result<Settings> {
     load_at(id, Path::new(FACTORY), Path::new(OVERRIDE))
 }
 
+// Diagnose an explicit selection only. Default loader discovery, directory
+// entries, mixed ICDs and container-specific paths are deliberately unknown.
+#[cfg(any(target_arch = "aarch64", test))]
+fn missing_selected_turnip(value: &std::ffi::OsStr, mut missing: impl FnMut(&Path) -> bool) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if value.is_empty() || value.as_bytes().len() > 4096 {
+        return false;
+    }
+    let mut count = 0;
+    for path in std::env::split_paths(value) {
+        count += 1;
+        let known_dir = path.parent().is_some_and(|p| p == Path::new("/usr/share/vulkan/icd.d") || p == Path::new("/etc/vulkan/icd.d"));
+        let known_icd = path.file_name().and_then(|s| s.to_str()).is_some_and(|s|
+            (s.starts_with("freedreno_icd.") || s.starts_with("turnip_icd.")) && s.ends_with(".json"));
+        if count > 16 || !known_dir || !known_icd || !missing(&path) {
+            return false;
+        }
+    }
+    count != 0
+}
+
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn apply(cmd: &mut Command, id: Option<u32>) {
-    if let Some(id) = id.filter(|id| *id != 0)
-        && let Ok(settings) = load(id)
+    let Some(id) = id.filter(|id| *id != 0) else { return };
+    let effective = |key: &str| {
+        match cmd.get_envs().find(|(k, _)| *k == key) {
+            Some((_, value)) => value.map(|s| s.to_owned()),
+            None => std::env::var_os(key),
+        }
+    };
+    if let Some(value) = effective("VK_DRIVER_FILES").or_else(|| effective("VK_ICD_FILENAMES"))
+        && missing_selected_turnip(&value, |p| matches!(p.metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound))
     {
-        settings.apply(cmd)
+        eprintln!("aurora-turnip: selected Turnip ICD manifest not found on the host for app {id}; check the selected driver or remove the override to use default discovery");
+    }
+    match load(id) {
+        Ok(settings) => settings.apply(cmd),
+        Err(Error::Invalid) => eprintln!("aurora-turnip: invalid Armada tweaks for app {id}; keeping the launch environment unchanged"),
+        Err(Error::Unavailable) => {}
     }
 }
 
@@ -294,6 +333,18 @@ mod tests {
             }),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn wave5_turnip_alert_requires_positive_absence_of_every_selected_system_icd() {
+        let a = "/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json";
+        let b = "/etc/vulkan/icd.d/turnip_icd.json";
+        let paths = std::env::join_paths([a, b]).unwrap();
+        assert!(missing_selected_turnip(&paths, |_| true));
+        assert!(!missing_selected_turnip(&paths, |p| p == Path::new(a)));
+        for unknown in ["", "/usr/share/vulkan/icd.d", "/tmp/turnip_icd.json", "/etc/vulkan/icd.d/unrelated.json"] {
+            assert!(!missing_selected_turnip(unknown.as_ref(), |_| panic!("do not probe unknown paths")));
+        }
     }
 
     #[test]
@@ -403,11 +454,15 @@ mod tests {
         let envs: Vec<_> = cmd.get_envs().collect();
         assert_eq!(envs, vec![(TU.as_ref(), Some("gmem".as_ref()))]);
 
-        // Inherited tweak with ONLY noubwc omits TU_DEBUG completely.
+        // Remove TU_DEBUG explicitly so the child cannot inherit a stale host setting.
         let only_noubwc = sample("noubwc", json!({}));
         let mut cmd_only = Command::new("private-test");
         only_noubwc.apply(&mut cmd_only);
-        assert!(cmd_only.get_envs().next().is_none());
+        assert_eq!(cmd_only.get_envs().next(), Some((TU.as_ref(), None)));
+        let masked = sample("gmem", json!({"env":{"TU_DEBUG":null}}));
+        let mut masked_cmd = Command::new("private-test");
+        masked.apply(&mut masked_cmd);
+        assert_eq!(masked_cmd.get_envs().next(), Some((TU.as_ref(), None)));
 
         // Explicit user launch option TU_DEBUG=noubwc on cmd is never overwritten.
         let mut explicit = Command::new("private-test");

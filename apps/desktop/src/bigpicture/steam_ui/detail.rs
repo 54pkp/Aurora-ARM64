@@ -2819,7 +2819,7 @@ mod tests {
     }
 
     #[test]
-    fn w201_activity_news_navigation_follows_real_demo_posts_only_in_reference_mode() {
+    fn w201_activity_news_navigation_respects_demo_post_grouping() {
         let ctx = egui::Context::default();
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
         let area = Rect::from_min_size(pos2(54., 200.), vec2(1812., 1.));
@@ -2830,7 +2830,7 @@ mod tests {
         model.activities[0].open_news_index = Some(9);
         let news = Id::unique(("bp-steam-detail-activity-news", model.app_id));
         let post = Id::unique(("bp-steam-detail-activity-post", model.app_id, 0usize));
-        for reference in [false, true] {
+        for group_demo_posts in [false, true] {
             let mut positions = Vec::new();
             for (id, expected) in [(post, GameDetailAction::OpenNewsPost(9)),
                                     (news, GameDetailAction::OpenCommunityNews)] {
@@ -2839,14 +2839,14 @@ mod tests {
                 let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                     bp.focus.current = Some(id);
                     bp.focus.begin(ui, None, true);
-                    let (_, action) = draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, reference);
+                    let (_, action) = draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, group_demo_posts);
                     assert_eq!(action.as_ref(), Some(&expected));
                     position = bp.focus.focused().map(|(rect, _)| rect);
                 });
                 frame.textures_delta.clear();
                 positions.push(position.expect("registered focus target"));
             }
-            if reference { assert!(positions[0].bottom() <= positions[1].top()); }
+            if group_demo_posts { assert!(positions[0].bottom() <= positions[1].top()); }
             else { assert!(positions[1].bottom() <= positions[0].top()); }
         }
     }

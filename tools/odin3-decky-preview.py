@@ -29,6 +29,32 @@ WIDTH, HEIGHT = 590, 694
 METHOD = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,95}")
 KEYS = set("up down left right accept back a x y lb rb lt rt start select".split())
 NPU = "Odin3 NPU Power"
+CLASH = {"decky clash arm64", "decky clash", "decky-clash", "decky-clash-arm64"}
+CLASH_READS = {"get_version", "get_config", "get_subscription_list", "get_dashboard_list",
+               "get_ip", "check_update"}
+
+
+def npu_panel(name):
+    # Match the ASCII token/camel-case boundaries used by the native Decky grant gate.
+    return bool(re.search(r"(?<![A-Za-z])[Nn][Pp][Uu]|[Nn][Pp][Uu](?![A-Za-z])|"
+                          r"(?<=[a-z])N[Pp][Uu]|Npu|[Nn][Pp]u(?=[A-Z])", name))
+
+
+def clash_panel(name):
+    return name.strip().lower() in CLASH
+
+
+STATE_READS = {"Vela": {"get_settings", "update_state", "npu_update_status", "check_npu_update", "game_state"},
+               "LSFG-VK + SGSR": {"get_panel_state"}}
+
+
+def resolution_value(value):
+    if value is None or value in ("Native", "Default"):
+        return True
+    if not isinstance(value, str):
+        return False
+    match = re.fullmatch(r"([1-9][0-9]{0,4})x([1-9][0-9]{0,4})", value)
+    return bool(match and all(int(part) <= 65535 for part in match.groups()))
 
 
 def require(condition):
@@ -133,8 +159,12 @@ def load_data(directory):
     for name, table in fixtures.items():
         require(isinstance(table, dict) and isinstance(arguments[name], dict))
         require(table.keys() == arguments[name].keys())
-        if name == NPU:
+        if npu_panel(name):
             require(table.keys() <= {"get_npu_status"})
+        if clash_panel(name):
+            require(table.keys() <= CLASH_READS)
+        if name in STATE_READS:
+            require(table.keys() <= STATE_READS[name])
         if name == "services":
             require(table.keys() <= {"get_resolution", "get_app_details", "get_compat_tools"})
             if "get_app_details" in table:
@@ -144,9 +174,14 @@ def load_data(directory):
         for method, result in table.items():
             variants = arguments[name][method]
             require(METHOD.fullmatch(method) and isinstance(variants, list) and variants)
-            if name == NPU:
+            if npu_panel(name) or (clash_panel(name) and method == "get_subscription_list"):
                 require(variants == [[]])
+            if name == "services" and method == "get_resolution":
+                require(resolution_value(result))
+            if clash_panel(name) and method == "get_subscription_list":
+                subscription_archive(result)  # validate, never export the fixture archive
             for args in variants:
+                scoped = result
                 if name == "services":
                     require(isinstance(args, dict))
                     require((method == "get_compat_tools" and not args)
@@ -155,11 +190,21 @@ def load_data(directory):
                     require(isinstance(args, list))
                     if name == "Vela" and method == "game_state":
                         require(appid is not None and len(args) == 3 and args[0] == str(appid))
+                        require(resolution_value(args[1]) and args[2] in ("", None))
                     if name == "LSFG-VK + SGSR" and method == "get_panel_state":
                         require(len(args) == 1 and type(args[0]) is int and args[0] in (0, appid))
+                        # A global panel response cannot certify a per-game model or override.
+                        # New fixtures may supply separate snapshots; old fixtures stay readable.
+                        if isinstance(result, dict) and set(result) == {"by_app"}:
+                            scopes = result["by_app"]
+                            require(isinstance(scopes, dict) and set(scopes) <= {"0", str(appid)})
+                            scoped = scopes.get(str(args[0]))
+                        require(scoped is None or isinstance(scoped, dict))
+                        if scoped is None or type(scoped.get("app_id")) is not int or scoped["app_id"] != args[0]:
+                            continue
                 key = name, method, encode(args)
                 require(key not in allowed)
-                allowed[key] = result
+                allowed[key] = scoped
     return fixtures.keys(), allowed, context
 
 
@@ -169,7 +214,7 @@ def boot(entry, context):
     require(hashlib.sha256(raw).hexdigest() == digest)
     game = context.get("game")
     return dict(context, apps=[game] if game else [], visible=True, name=name, version=version,
-                source=raw.decode("utf-8"), readOnly=context["readOnly"] or name == NPU)
+                source=raw.decode("utf-8"), readOnly=context["readOnly"] or npu_panel(name) or clash_panel(name))
 
 
 def reply(msg, name, allowed):
@@ -178,9 +223,58 @@ def reply(msg, name, allowed):
     require(msg["type"] in ("call", "service"))
     table = "services" if msg["type"] == "service" else name
     key = table, method, encode(msg.get("args"))
-    if key not in allowed or msg.keys() != {"type", "method", "args", "id"}:
+    boundary = ((not npu_panel(name) or (msg["type"] == "call" and method == "get_npu_status"
+                                         and msg.get("args") == []))
+                and (not clash_panel(name) or (msg["type"] == "call" and method in CLASH_READS))
+                and (name not in STATE_READS or msg["type"] == "service" or method in STATE_READS[name]))
+    if not boundary or key not in allowed or msg.keys() != {"type", "method", "args", "id"}:
         return {"id": ident, "error": "Unavailable in isolated preview"}
     return {"id": ident, "result": allowed[key]}
+
+
+def subscription_archive(items):
+    # In-memory format exercised on explicitly supplied preview fixtures, not a plugin backup.
+    require(isinstance(items, (dict, list)) and len(items) <= 2048)
+    data = encode({"format": 1, "subscriptions": items})
+    require(len(data) <= 256 * 1024)
+    return data
+
+
+def compare_subscription_archive(raw, current):
+    # Verify an isolated restoration without assigning to current, contacting Clash or writing a file.
+    require(isinstance(raw, bytes) and len(raw) <= 256 * 1024)
+    stored = decode(raw)
+    require(isinstance(stored, dict) and set(stored) == {"format", "subscriptions"})
+    require(type(stored["format"]) is int and stored["format"] == 1)
+    return subscription_archive(stored["subscriptions"]) == subscription_archive(current)
+
+
+def observe(name, msg, value, seen):
+    # Last successful synthetic reply per scope. Publish only fixed labels, never fixture values.
+    typ, method, args = msg["type"], msg["method"], msg["args"]
+    if typ == "service" and method == "get_resolution":
+        seen["app_resolution"] = ("no_override" if value is None else "default" if value == "Default"
+                                  else "native" if value == "Native" else "dimensions")
+    elif typ == "call" and clash_panel(name) and method == "get_subscription_list":
+        if compare_subscription_archive(subscription_archive(value), value):
+            seen["clash_archive"] = "nonempty_fixture_roundtrip" if value else "empty_fixture_roundtrip"
+    elif typ == "call" and npu_panel(name) and method == "get_npu_status":
+        seen["npu"] = "status_only"
+    elif typ == "call" and name == "LSFG-VK + SGSR" and method == "get_panel_state":
+        key = "lsfg_global" if args[0] == 0 else "lsfg_app"
+        profile = value.get("profile")
+        if isinstance(profile, dict) and isinstance(profile.get("odin_model"), str) and profile["odin_model"]:
+            seen[key + "_model"] = "off" if profile["odin_model"] == "off" else "reported"
+        if args[0] != 0 and type(value.get("has_app_override")) is bool:
+            seen["lsfg_app_override"] = "set" if value["has_app_override"] else "not_set"
+    elif typ == "call" and name == "Vela" and method in ("game_state", "get_settings"):
+        if not isinstance(value, dict) or value.get("ok") is not True or not isinstance(value.get("data"), dict):
+            return
+        data = value["data"]
+        if type(data.get("paused_all")) is bool:
+            seen["vela_global_pause"] = "paused" if data["paused_all"] else "not_paused"
+        if method == "game_state" and isinstance(data.get("model"), str) and data["model"]:
+            seen["vela_app_model"] = "off" if data["model"] == "off" else "reported"
 
 
 def command(action, data):
@@ -262,12 +356,14 @@ async def interact(proc, payload, name, steps, allowed, result, start, directory
                 result[kind] += 1
                 if "error" in answer:
                     result["rejected"] += 1
+                else:
+                    observe(name, msg, answer["result"], result["fixture_state"])
                 await post(proc, command("reply", answer))
             elif kind == "keyboard":
                 ident = msg["id"]
                 require(type(ident) is int and 0 < ident < 2**53)
                 if not msg.get("cancel"):
-                    if (keyboard and name != NPU and msg.get("secret") is False
+                    if (keyboard and not (npu_panel(name) or clash_panel(name)) and msg.get("secret") is False
                             and msg.get("value") == "" and msg.get("inputType") in ("search", "text")):
                         data = dict(id=ident, value="奥罗拉", caret=3)
                         result["edits"] += 1
@@ -348,7 +444,7 @@ async def shutdown(proc, grace=2.0):
 async def render(index, argv, payload, name, steps, allowed, directory=None, timeout=8,
                  settle=0.45, keyboard=False):
     result = dict(id=index, registered=False, frames=0, steps=0, call=0, service=0,
-                  warnings=0, errors=0, rejected=0, edits=0, navigation=0, status="failed")
+                  warnings=0, errors=0, rejected=0, edits=0, navigation=0, status="failed", fixture_state={})
     with tempfile.TemporaryDirectory() as scratch:
         env = {"PATH": "/usr/bin", "LANG": "C.UTF-8", "HOME": scratch}
         if os.name == "nt":  # synthetic pipe tests

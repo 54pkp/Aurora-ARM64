@@ -19,6 +19,8 @@ pub(super) const RUNTIME_PERMISSION: &str =
 pub(super) const RUNTIME: &str =
     "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.";
 pub(super) const PREFIX: &str = "The Proton prefix is unavailable. Check free space and write access to the game library.";
+const PREFIX_CONTENTS: &str = "The Proton prefix contains an invalid registry file or drive_c directory. Back up this game's prefix and repair it before retrying.";
+const PREFIX_ACCESS: &str = "Cannot inspect the Proton prefix. Check access to this game's compatdata directory.";
 pub(super) const NO_PROTON: &str = "No compatible Proton installation was found. Check the library drive and installed tools.";
 const NO_BUILD: &str = "No installed game executable matches the available launch options. Check the library drive and verify the game files.";
 pub(super) const NO_OPTION: &str = "no launch option for this system";
@@ -149,7 +151,27 @@ pub(super) fn prefix(install_dir: &Path, app_id: u32) -> Result<std::path::PathB
             _ => return Err(PREFIX.into()),
         }
     }
+    check_existing_prefix(&pfx)?;
     Ok(data)
+}
+
+// A new prefix may have none of these entries. Reject only positive evidence
+// of damage, never create/repair/delete a registry or a player's save here.
+fn check_existing_prefix(pfx: &Path) -> Result<(), &'static str> {
+    for (name, directory) in [("drive_c", true), ("system.reg", false), ("user.reg", false)] {
+        let path = pfx.join(name);
+        match std::fs::metadata(&path) {
+            Ok(m) if (directory && m.is_dir()) || (!directory && m.is_file() && m.len() > 0) => {}
+            Ok(_) => return Err(PREFIX_CONTENTS),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => return Err(PREFIX_CONTENTS),
+                Err(_) => return Err(PREFIX_ACCESS),
+            },
+            Err(_) => return Err(PREFIX_ACCESS),
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn tool(
@@ -187,7 +209,14 @@ pub(super) fn check_tool_script(script: &Path, direct: bool) -> Result<(), &'sta
     let mode = std::fs::metadata(script)
         .map(|m| m.is_file().then(|| m.permissions().mode()));
     if direct {
-        direct_script(mode)
+        direct_script(mode)?;
+        #[cfg(target_os = "linux")]
+        executable_for_user(script).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => MISSING_TOOL,
+            std::io::ErrorKind::PermissionDenied => PROTON_PERMISSION,
+            _ => PROTON_ACCESS,
+        })?;
+        Ok(())
     } else {
         match mode {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(PROTON_ACCESS),
@@ -195,6 +224,15 @@ pub(super) fn check_tool_script(script: &Path, direct: bool) -> Result<(), &'sta
             Ok(Some(_)) => Ok(()),
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn executable_for_user(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // A visible execute bit alone cannot detect an ACL or a noexec mount.
+    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 fn direct_script(mode: std::io::Result<Option<u32>>) -> Result<(), &'static str> {
@@ -453,6 +491,9 @@ pub(super) fn diagnose_launch_error(error: &str) -> super::runtime_config::Launc
             error,
             "Reconnect the library drive containing the compatibility tool or choose an installed Proton version in Compatibility.",
         ),
+        PREFIX_CONTENTS | PREFIX_ACCESS => LaunchFailureDiagnostic::ordinary(
+            OrdinaryLaunchFault::UnavailablePrefix, error, "",
+        ),
         PREFIX => LaunchFailureDiagnostic::ordinary(
             OrdinaryLaunchFault::UnavailablePrefix,
             error,
@@ -556,6 +597,23 @@ mod tests {
         fs::write(&pfx, b"keep").unwrap();
         assert_eq!(prefix(&game, 42).unwrap_err(), PREFIX);
         assert_eq!(fs::read(&pfx).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn wave5_initialized_prefix_damage_is_read_only_and_missing_parts_are_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pfx = tmp.path();
+        assert!(check_existing_prefix(pfx).is_ok());
+        fs::create_dir(pfx.join("drive_c")).unwrap();
+        fs::write(pfx.join("system.reg"), b"WINE REGISTRY Version 2").unwrap();
+        assert!(check_existing_prefix(pfx).is_ok());
+        fs::write(pfx.join("user.reg"), b"").unwrap();
+        assert_eq!(check_existing_prefix(pfx), Err(PREFIX_CONTENTS));
+        assert_eq!(fs::read(pfx.join("user.reg")).unwrap(), b"");
+        fs::remove_file(pfx.join("user.reg")).unwrap();
+        std::os::unix::fs::symlink(pfx.join("absent"), pfx.join("user.reg")).unwrap();
+        assert_eq!(check_existing_prefix(pfx), Err(PREFIX_CONTENTS));
+        assert!(!diagnose_launch_error(PREFIX_CONTENTS).may_start_steam_or_host);
     }
 
     #[test]

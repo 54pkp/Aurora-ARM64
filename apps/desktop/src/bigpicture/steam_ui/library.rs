@@ -447,6 +447,17 @@ pub(crate) struct LibraryGridMetrics {
     pub card_h: f32,
 }
 
+fn library_tab_height(scale: f32, pinned_unit: Option<f32>) -> f32 {
+    pinned_unit.map_or(SpMetrics::LIBRARY_TAB_BAR_HEIGHT * scale, |u| 110.0 * u)
+        .max(paint::MIN_HIT_TARGET_PX)
+}
+
+// Reserve the larger tab treatment: the grid is measured before tab pinning is chosen.
+fn gallery_body_height(view: Rect, scale: f32) -> f32 {
+    let unit = super::gap14::reference(view, 1.0, scale, true);
+    (view.height() - library_tab_height(scale, unit).max(library_tab_height(scale, None))).max(1.0)
+}
+
 /// Interpolate the narrow five-column and wide six-column reference
 /// geometries in egui viewport coordinates. Column count is derived from
 /// layout width and UI scale, never set from a screenshot's pixel width.
@@ -455,7 +466,9 @@ pub(crate) fn compute_library_grid_metrics(viewport: Rect, scale: f32) -> Librar
     let width = if primitives::rect_is_finite(viewport) { viewport.width().max(1.0) }
         else { LIBRARY_REFERENCE_WIDTH };
     let spacing = (width / LIBRARY_REFERENCE_WIDTH).min(s);
-    let wide_unit = width / WIDE_GALLERY_REFERENCE_WIDTH;
+    // Beyond the design width, use available space for extra columns at low zoom.
+    // Do not double every cover and gutter solely because the dock has a 4K panel.
+    let wide_unit = (width / WIDE_GALLERY_REFERENCE_WIDTH).min(s / 1.5);
     let wide_mix = ((width - LIBRARY_REFERENCE_WIDTH)
         / (WIDE_GALLERY_REFERENCE_WIDTH - LIBRARY_REFERENCE_WIDTH)).clamp(0.0, 1.0);
     let blend = |small: f32, wide: f32| small + (wide - small) * wide_mix;
@@ -467,7 +480,16 @@ pub(crate) fn compute_library_grid_metrics(viewport: Rect, scale: f32) -> Librar
     // calibration point for Aurora, not an inference of Steam's zoom setting.
     let wide_scale = (s / (1.8 * wide_unit).max(f32::MIN_POSITIVE)).max(1.0);
     let max_card_w = blend(212.0 * s, 270.0 * wide_unit * wide_scale);
-    let cols = (((available + gap) / (max_card_w + gap)).ceil() as usize).clamp(1, 10);
+    let preferred = ((available + gap) / (max_card_w + gap)).ceil() as usize;
+    // A dock at 720p and large zoom can otherwise produce a poster taller than
+    // the area below the pinned tabs. Scrolling alone cannot reveal both edges.
+    // Budget for the maximum focus animation and for either shelf gutter.
+    let vertical = if primitives::rect_is_finite(viewport) {
+        let fit = gallery_body_height(viewport, s) * SpMetrics::CAPSULE_PORTRAIT_ASPECT
+            / super::super::ui_motion::CARD_SCALE_FOCUSED;
+        ((width + gap) / (fit + gap)).ceil() as usize
+    } else { 1 };
+    let cols = preferred.max(vertical).clamp(1, 10);
     let card_w = ((available - gap * (cols - 1) as f32) / cols as f32).max(1.0);
     LibraryGridMetrics {
         gutter, cols, gap, row_gap: card_w * GALLERY_ROW_GAP_PER_CARD_WIDTH,
@@ -821,8 +843,7 @@ fn draw_inner(
     let clip = ui.clip_rect();
 
     // 3. `58px` Top Category Tab Bar flanked by `[LB]` / `[RB]` (`mod 62645`).
-    let tab_bar_h = pinned_unit.map_or(SpMetrics::LIBRARY_TAB_BAR_HEIGHT * s, |u| 110.0 * u)
-        .max(paint::MIN_HIT_TARGET_PX);
+    let tab_bar_h = library_tab_height(s, pinned_unit);
     let tab_top = top;
     let tab_bar_full = Rect::from_min_size(pos2(view.left(), tab_top), vec2(view.width(), tab_bar_h));
     let (shown_tabs, body_clip) = super::gap14::strip(tab_bar_full, view, clip, pinned_unit);
@@ -5317,6 +5338,10 @@ mod tests {
         }
         assert!((hidpi.card_w - 255.0).abs() < 1.0);
         assert!(compute_library_grid_metrics(rect(1920.0), 2.2).cols < hidpi.cols);
+        let dock = rect(3840.0);
+        let low = compute_library_grid_metrics(dock, 1.0);
+        let enlarged = compute_library_grid_metrics(dock, 2.0);
+        assert!(low.cols > enlarged.cols && low.card_w < enlarged.card_w);
         let small = compute_library_grid_metrics(rect(640.0), 1.3);
         assert!((1..5).contains(&small.cols));
         assert!((2.0 * small.gutter + small.cols as f32 * small.card_w
@@ -5384,6 +5409,47 @@ mod tests {
                 });
                 assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
                     if r.rect == cover && r.stroke_kind == StrokeKind::Inside && s.clip_rect.bottom() <= date.top())));
+            }
+        }
+    }
+
+    #[test]
+    fn dock_first_focus_rim_matches_the_actual_textured_cover_not_its_date_hit_box() {
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.games.truncate(1);
+        model.sort_mode = LibrarySortMode::Recent;
+        model.games[0].last_played_unix = Some(1_797_650_000);
+        for (w,h) in [(1280.,720.),(1920.,1080.),(2560.,1440.),(3840.,2160.)] {
+            for zoom in [1.,1.25,1.5,1.75,2.] {
+                let ctx = egui::Context::default();
+                let screen = Rect::from_min_size(pos2(13.25,27.5),vec2(w,h));
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                let s = bp.compute_scale(&ctx,screen,zoom);
+                let view = screen.shrink2(vec2(0.,chrome::header_height(screen,s)));
+                let body = Rect::from_min_max(pos2(view.left(),view.bottom()-gallery_body_height(view,s)),view.max);
+                let m = shelf_metrics(view,s);
+                let (texture,_) = install_fixture_covers(&ctx,&[(model.games[0].app_id,FixtureArt::Ready,FixtureArt::Missing)]);
+                bp.focus.current = Some(model.games[0].focus_id);
+                let frame = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                    child.set_clip_rect(body);
+                    bp.focus.begin(&child,None,false);
+                    let mut input = base_draw_input(view,&theme);
+                    input.wall_unix = Some(1_797_739_200);
+                    draw_capsule_grid(&mut bp,&child,view.left()+m.gutter,body.top()+0.02*m.card_h,
+                        view.width()-2.*m.gutter,body,&input,&m,&model,s);
+                });
+                let art = frame.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Rect(r) if s.shape.texture_id() == texture.id() => Some(r.rect),
+                    _ => None,
+                }).expect("first painted portrait");
+                let rim = frame.shapes.iter().find(|s| matches!(&s.shape, Shape::Rect(r)
+                    if r.stroke.color == SpPalette::FOCUS_BG && r.stroke_kind == StrokeKind::Inside
+                        && r.rect == art)).expect("rim on all four artwork edges");
+                assert_eq!(rim.clip_rect,art);
+                assert!(body.contains_rect(art));
             }
         }
     }

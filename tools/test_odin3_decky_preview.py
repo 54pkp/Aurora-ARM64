@@ -159,7 +159,9 @@ class Inputs(unittest.TestCase):
                 preview["load_data"](self.root)
 
     def test_data_cannot_enable_writes_for_npu_or_services(self):
-        for table, method in [(NPU, "set_npu_profile"), ("services", "set_setting")]:
+        for table, method in [(NPU, "set_npu_profile"), ("services", "set_setting"),
+                              ("Decky Clash ARM64", "restore_subscriptions"),
+                              ("Vela", "reset_model"), ("LSFG-VK + SGSR", "set_profile")]:
             for file in DATA.glob("*.json"):
                 data = json.loads(file.read_bytes())
                 if file.name == "fixtures.json":
@@ -185,6 +187,66 @@ class Inputs(unittest.TestCase):
         self.assertIn("error", resolve("set_npu_profile", [], panel=NPU))
         self.assertIn("error", resolve("get_npu_status", []))
         self.assertIn("result", resolve("get_npu_status", [], panel=NPU))
+
+    def test_npu_and_clash_cannot_borrow_another_read_boundary(self):
+        _, allowed, _ = preview["load_data"](DATA)
+        for name in (NPU, "odin3-npu-power", "Odin3NpuPower", "Decky Clash ARM64", "decky-clash"):
+            msg = dict(id=1, type="service", method="get_resolution", args={"appid": 11})
+            self.assertIn("error", preview["reply"](msg, name, allowed))
+        name = "odin3-npu-power"
+        msg = dict(id=2, type="call", method="write", args=[])
+        self.assertIn("error", preview["reply"](msg, name, {(name, "write", b"[]"): True}))
+
+    def test_subscription_backup_dry_run_stays_in_memory_and_redacts_values(self):
+        items = {"synthetic-label": {"enabled": True, "entry": "not-for-reporting"}}
+        before = json.dumps(items, sort_keys=True)
+        archive = preview["subscription_archive"](items)
+        self.assertTrue(preview["compare_subscription_archive"](archive, items))
+        self.assertFalse(preview["compare_subscription_archive"](archive, {}))
+        with self.assertRaises(ValueError):
+            preview["compare_subscription_archive"](b'{"format":true,"subscriptions":{}}', items)
+        msg = dict(id=1, type="call", method="get_subscription_list", args=[])
+        seen = {}
+        preview["observe"]("Decky Clash ARM64", msg, items, seen)
+        self.assertEqual(seen, {"clash_archive": "nonempty_fixture_roundtrip"})
+        self.assertEqual(before, json.dumps(items, sort_keys=True))
+
+    def test_lsfg_global_never_masquerades_as_an_app_snapshot(self):
+        panel, method = "LSFG-VK + SGSR", "get_panel_state"
+        msg = dict(id=1, type="call", method=method, args=[11])
+        _, allowed, _ = preview["load_data"](DATA)
+        self.assertIn("error", preview["reply"](msg, panel, allowed))
+        for file in DATA.glob("*.json"):
+            data = json.loads(file.read_bytes())
+            if file.name == "fixtures.json":
+                data[panel][method] = {"by_app": {
+                    "0": {"app_id": 0, "profile": {"odin_model": "global-stub"}},
+                    "11": {"app_id": 11, "profile": {"odin_model": "off"}, "has_app_override": False}}}
+            (self.root / file.name).write_text(json.dumps(data), encoding="utf8")
+        _, allowed, _ = preview["load_data"](self.root)
+        seen = {}
+        for scope in (0, 11):
+            msg["args"] = [scope]
+            value = preview["reply"](msg, panel, allowed)["result"]
+            self.assertEqual(value["app_id"], scope)
+            preview["observe"](panel, msg, value, seen)
+        self.assertEqual(seen, {"lsfg_global_model": "reported", "lsfg_app_model": "off",
+                                "lsfg_app_override": "not_set"})
+
+    def test_paused_is_not_liveness_and_resolution_is_not_a_reset(self):
+        msg = dict(id=1, type="call", method="game_state", args=["11", "Default", ""])
+        seen = {}
+        preview["observe"]("Vela", msg, {"ok": True, "data": {"paused_all": False, "running": False,
+                                                               "model": "sample-name"}}, seen)
+        self.assertEqual(seen, {"vela_global_pause": "not_paused", "vela_app_model": "reported"})
+        res = dict(id=2, type="service", method="get_resolution", args={"appid": 11})
+        preview["observe"]("Vela", res, None, seen)
+        self.assertEqual(seen["app_resolution"], "no_override")
+        self.assertNotIn("reset", seen)
+        for bad in ("any", "0001x2", "65536x1", True, 0):
+            self.assertFalse(preview["resolution_value"](bad))
+        for good in ("Default", "Native", None, "1200x800"):
+            self.assertTrue(preview["resolution_value"](good))
 
     def test_unknown_arguments_are_private(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:

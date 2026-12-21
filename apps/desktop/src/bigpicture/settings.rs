@@ -6,13 +6,13 @@
 use gap3::inventory as gap18_inventory;
 use gap3::{
     HubProfile, HubPane, HubBookmark, ControllerHub, HUB_ENTRY, HUB_BACK, HUB_LAYOUT,
-    HUB_QUICK, GAP2_HUB_HELP, gap18_stick_geometry, gap18_action_bounds,
+    HUB_QUICK, GAP2_HUB_HELP, gap18_stick_geometry,
     gap18_inventory_field, steam_controller_heading_rect,
     steam_controller_advanced_heading_rect, steam_controller_advanced_heading,
     paint_steam_controller_heading, controller_action_field,
 };
 use gap1a::rail::{
-    steam_settings_reference_scale, SteamSettingsLayout, steam_settings_layout,
+    steam_settings_reference_scale,
     steam_settings_paint_layout, steam_settings_heading_geometry,
     paint_steam_settings_columns, paint_unavailable_settings_category,
 };
@@ -46,48 +46,55 @@ mod controller;
 mod downloads;
 mod security;
 use system::{
-    recording_slider_input_delta, recording_mode_label, recording_quality_label,
-    start_hardware_probe, format_clock_diag_status, network_details_open, enter_network_details,
+    recording_slider_input_delta, start_hardware_probe, network_details_open, enter_network_details,
     close_network_details, apply_network_transition_focus, enter_bluetooth_overview,
-    close_bluetooth_overview, apply_bluetooth_transition_focus, bluetooth_overview_cache,
-    show_bluetooth_overview, internet_account_row, draw_cached_network_details,
-    draw_network_details_page,
+    close_bluetooth_overview, apply_bluetooth_transition_focus, show_bluetooth_overview, draw_network_details_page,
 };
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use system::show_wifi_modal;
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(test)]
 use system::{
-    internet_wifi_notice, aurora_default_wifi_rows,
+    recording_mode_label, recording_quality_label, format_clock_diag_status, bluetooth_overview_cache,
+    internet_account_row, draw_cached_network_details, internet_wifi_notice, aurora_default_wifi_rows,
 };
 use display::{
-    load_display_color_from_path, save_display_color_to_path, load_accessibility_from_disk,
-    ensure_display_color_loaded, dock_scaling_label, accessibility_rows,
-    display_resolution_rows, DISPLAY_COLOR_DISCLOSURE, display_color_group_member,
+    save_display_color_to_path, load_accessibility_from_disk,
+    ensure_display_color_loaded, accessibility_rows,
+    DISPLAY_COLOR_DISCLOSURE, display_color_group_member,
 };
 use downloads::{
-    summarize_libraries, format_storage_detail, show_eject_confirm_modal, usable_storage_cache,
-    storage_top_app_rows, open_storage_top_app_with, open_storage_top_app,
-    storage_details_entry_row, storage_details_open, enter_storage_details,
+    show_eject_confirm_modal, open_storage_top_app,
+    storage_details_open, enter_storage_details,
     close_storage_details, apply_storage_transition_focus, check_storage_return_row,
-    storage_details_view, draw_cached_storage_details,
+    draw_cached_storage_details,
 };
 use controller::{
-    controller_cloud_row, steam_controller_inventory_first, controller_calibration_row_id,
+    steam_controller_inventory_first, controller_calibration_row_id,
     controller_calibration_title, controller_calibration_scope, controller_calibration_active,
     panel_text, panel_title, panel_entry, panel_button, current_controller_panel,
     navigate_controller_panel, open_controller_calibration, open_controller_panel,
     open_hub_guide, apply_controller_calibration_transition, hub_title, hub_button,
-    hub_bookmark, hub_focus, open_hub, enter_hub_pane, back_hub, hub_family_toggle, hub_rows,
-    controller_refresh_row, controller_toggle, deadzone,
+    hub_bookmark, hub_focus, open_hub, enter_hub_pane, back_hub, hub_family_toggle, deadzone,
 };
 #[cfg(test)]
 use controller::{
-    controller_calibration_rows, controller_panel_rows,
+    controller_calibration_rows, controller_panel_rows, controller_cloud_row, hub_rows,
+    controller_refresh_row,
+};
+#[cfg(test)]
+use gap1a::rail::steam_settings_layout;
+#[cfg(test)]
+use gap3::gap18_action_bounds;
+#[cfg(test)]
+use downloads::{
+    summarize_libraries, format_storage_detail, usable_storage_cache, storage_top_app_rows,
+    open_storage_top_app_with, storage_details_entry_row, storage_details_view,
 };
 use security::family_pin_rows;
 #[cfg(test)]
 use display::{
-    steam_display_rows, steam_display_with_color_disclosure,
+    steam_display_rows, steam_display_with_color_disclosure, load_display_color_from_path,
+    dock_scaling_label, display_resolution_rows,
 };
 #[cfg(test)]
 use power::{
@@ -885,6 +892,39 @@ pub(crate) fn nav_column_width(total_w: f32, s: f32) -> f32 {
     (total_w * 0.26).clamp(min_w, max_w)
 }
 
+/// AuroraDefault keeps its usual rail, 30px gutter and capped content width when
+/// there is room. In a narrow resize, padding and gutter yield to the actual pane.
+fn default_settings_columns(view: Rect, pad: f32, scale: f32) -> (Rect, Rect) {
+    let s = primitives::sanitize_scale(scale);
+    let pad = pad.max(0.0).min(view.width().max(0.0) * 0.12);
+    let left = view.left() + pad;
+    let inner = (view.width() - 2.0 * pad).max(0.0);
+    let nav = nav_column_width(inner, s);
+    let remaining = (inner - nav).max(0.0);
+    let gap = (30.0 * s).min(remaining * 0.25);
+    let x = left + nav + gap;
+    let width = (remaining - gap).min(1120.0 * s);
+    (
+        Rect::from_min_max(pos2(left, view.top()), pos2(left + nav, view.bottom())),
+        Rect::from_min_max(pos2(x, view.top()), pos2(x + width, view.bottom())),
+    )
+}
+
+/// Shared by the read-only network and storage detail pages so their rows
+/// and controller/pointer targets use the same content span and height floor.
+fn settings_detail_row(span: egui::Rangef, top: f32, height: f32, scale: f32) -> Rect {
+    Rect::from_min_max(
+        pos2(span.min, top),
+        pos2(span.max.max(span.min), top + paint::row_height(height, scale)),
+    )
+}
+
+/// A clipped picker must still have room for its header and one selectable row.
+fn settings_picker_fits(screen: Rect, scale: f32) -> bool {
+    let s = primitives::sanitize_scale(scale);
+    primitives::rect_is_finite(screen) && screen.width() >= 120.0 * s && screen.height() >= 135.0 * s
+}
+
 /// Compute row height from wrapped label and note heights so multi-line
 /// Chinese labels and descriptions never clip or truncate at 150% scale.
 pub(crate) fn compute_row_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 {
@@ -1496,10 +1536,6 @@ pub(super) fn gap8_shell_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f
     settings_shell_reference(bp, ui, view, scale, eligible).map(|r| r.unit)
 }
 
-pub(super) fn gap19_security_page(bp: &BigPicture) -> bool {
-    matches!(bp.page(), Page::Settings) && bp.settings.section == SECURITY
-}
-
 fn gap19_security_order(row: &Row) -> u8 {
     match row {
         Row::Info { .. } => 0,
@@ -1675,7 +1711,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         gap3::restore_legacy_focus(bp);
         gap18_inventory::restore_flat(bp);
     }
-    let semantic_rows = gap1a::has_semantic_rows(reference.is_some(), steam_skin && steam_launcher, client::STANDALONE_ARM);
+    let semantic_rows = gap1a::has_semantic_rows(steam_skin, steam_launcher);
     let mut list = sections();
     if semantic_rows {
         list.push((icons::MONITOR, t!("Remote Play")));

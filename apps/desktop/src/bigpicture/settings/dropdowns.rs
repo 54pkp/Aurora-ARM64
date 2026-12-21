@@ -343,11 +343,12 @@ pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale
     // radius (12px). Settings wants that inset once, not twice.
     let x0 = rect.left() + if show_icon { 32.0 * s } else { 0.0 };
     let x1 = rect.right();
-    let y = rect.top() + if kind == WideSliderKind::Brightness { 50.0 * s } else { 54.0 * s };
-    (
-        Rect::from_min_max(pos2(x0, y - 14.0 * s), pos2(x1.max(x0), y + 14.0 * s)).intersect(rect),
-        show_icon,
-    )
+    let offset = if kind == WideSliderKind::Brightness { 36.0 } else { 40.0 } * s;
+    // Short cards must not produce an inverted track below the row. Keep the
+    // reference offsets untouched on normal cards and slide the track up only if needed.
+    let h = (28.0 * s).min(rect.height().max(0.0));
+    let top = rect.top() + offset.min((rect.height() - h).max(0.0));
+    (Rect::from_min_max(pos2(x0, top), pos2(x1.max(x0), top + h)), show_icon)
 }
 
 pub(super) fn paint_settings_sun(p: &Painter, center: egui::Pos2, s: f32, color: Color32) {
@@ -657,7 +658,7 @@ impl ListedDropdown {
         let s = primitives::sanitize_scale(scale);
         let fresh = self.fresh.as_ref().is_some_and(|(at, _)| *at == frame);
         if !fresh || !crate::bigpicture::handoff::focused(ctx) || !ui.is_enabled()
-            || !primitives::rect_is_finite(screen) || screen.width() < 120.0 * s || screen.height() < 135.0 * s
+            || !settings_picker_fits(screen, s)
             || ui.input(|i| i.key_pressed(egui::Key::Escape))
         {
             return self.close(ctx).map(|(section, row)| (section, row, None));

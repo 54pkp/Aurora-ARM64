@@ -177,12 +177,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
             return PickerOutcome::Cancelled;
         }
         let screen = screen.intersect(ui.clip_rect());
-        let s = primitives::sanitize_scale(scale);
-        if !ui.is_enabled()
-            || !primitives::rect_is_finite(screen)
-            || screen.width() < 120.0 * s
-            || screen.height() < 135.0 * s
-        {
+        if !ui.is_enabled() || !super::settings_picker_fits(screen, scale) {
             self.cancel(ctx);
             return PickerOutcome::Cancelled;
         }

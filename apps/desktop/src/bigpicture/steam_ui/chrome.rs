@@ -165,10 +165,12 @@ impl PageChrome {
         }
     }
 
-    fn measure_scale(self, base: f32, width: f32) -> f32 {
-        // Keep every optional status slot inside a narrow window.
-        base.min(width / 500.0)
-    }
+}
+
+/// A covered page can still contain the full status cluster. Reserve the same
+/// width budget for hit boxes and glyphs, independent of the page decoration.
+fn status_scale(base: f32, width: f32) -> f32 {
+    base.min(width / 500.0)
 }
 
 /// Compute pure, strictly non-overlapping `40px` Top Bar layout with ZERO Aurora nav tabs
@@ -195,7 +197,7 @@ fn compute_top_bar_layout(
         safe_screen.min,
         pos2(safe_screen.right(), safe_screen.top() + bar_h),
     );
-    let s = odin.map_or(s, |o| o.measure_scale(s, bar_rect.width()));
+    let s = status_scale(s, bar_rect.width());
     let cy = bar_rect.center().y;
     let pad_right = if odin.is_some() {
         (bar_rect.width() * 0.018).clamp(12.0 * s, 24.0 * s)
@@ -410,7 +412,7 @@ fn paint_top_bar_chrome(
         return;
     }
     let s = primitives::sanitize_scale(scale);
-    let s = odin.map_or(s, |o| o.measure_scale(s, layout.bar_rect.width()));
+    let s = status_scale(s, layout.bar_rect.width());
     let odin_home = odin == Some(PageChrome::Home) && !state.opaque;
 
     // 1. Dynamic backdrop: solid `#000000` when opaque, else scroll-faded `rgba(0,0,0,0.5)`.
@@ -1525,7 +1527,7 @@ fn paint_footer_chrome_for_home(
         return Vec::new();
     }
 
-    let s = odin.map_or(s, |o| o.measure_scale(s, bar_rect.width()).min(bar_rect.height()/30.0));
+    let s = odin.map_or(s, |_| status_scale(s, bar_rect.width()).min(bar_rect.height()/30.0));
     let cy = bar_rect.center().y;
     let item_gap = if odin.is_some() { 16.0 * s } else { 12.0 * s };
     let item_inset = if odin.is_some() { 1.35 } else { 8.0 };
@@ -2393,6 +2395,40 @@ mod tests {
                 && (m.vertices[0].pos.y - 1003.2).abs() < 0.01
                 && m.vertices[1].pos.y == bar.bottom()
                 && m.vertices[5].color == Color32::from_rgb(53, 71, 79))));
+    }
+
+    #[test]
+    fn dock_skin_routing_reserves_the_correct_footer_and_keeps_status_cells_separate() {
+        use crate::bigpicture::{hint_bar_height, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let page = Page::Tab(Tab::Library);
+        for skin in ActiveSkin::ALL {
+            bp.skin.set_skin(skin);
+            for (w, h) in [(1280.,720.),(1920.,1080.),(2560.,1440.),(3840.,2160.)] {
+                let screen = Rect::from_min_size(pos2(11.,23.), vec2(w,h));
+                for zoom in [1.,1.25,1.5,1.75,2.] {
+                    let s = bp.launcher_page_scale(bp.compute_scale(&ctx, screen, zoom));
+                    let (_, inset) = bp.toast_metrics(&ctx, screen, zoom);
+                    let chrome = PageChrome::for_page(&page,bp.is_steam_skin(),false,screen,1.);
+                    let footer = if skin.is_steam_game_mode() {
+                        assert_eq!(chrome,Some(PageChrome::Library));
+                        for page_chrome in [chrome,None] {
+                            let g = compute_top_bar_layout(screen,s,true,true,true,true,page_chrome);
+                            let cells = [g.search_rect,g.download_rect.unwrap(),g.bell_rect,g.recording_rect.unwrap(),
+                                g.bt_rect.unwrap(),g.wifi_rect,g.battery_rect.unwrap(),g.clock_rect,g.avatar_rect];
+                            assert!(cells.iter().all(|r| r.is_positive() && g.bar_rect.contains_rect(*r)));
+                            assert!(cells.windows(2).all(|r| r[0].right() <= r[1].left() + 0.001));
+                        }
+                        footer_height(screen,s)
+                    } else {
+                        assert_eq!(chrome,None);
+                        hint_bar_height(screen,s)
+                    };
+                    assert!((inset - footer - 14.0*s).abs() < 0.001 && inset < h);
+                }
+            }
+        }
     }
 
     #[test]

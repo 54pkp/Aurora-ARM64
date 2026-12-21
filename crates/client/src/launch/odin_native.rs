@@ -2,10 +2,10 @@
 //! Do not consult the host's x86 ld.so for a translated guest.
 use std::io::{Read, Seek, SeekFrom};
 
-const LOADER: &str = "The ARM64 Linux loader requested by this game is missing or has no execute bits set. Check the host runtime.";
+const LOADER: &str = "The ARM64 Linux loader requested by this game is missing or cannot be executed by this user. Check host runtime and mount permissions.";
 const X64: &str = "No active x86-64 Linux handler matches this game. Check FEX or another 64-bit translator.";
 const X86: &str = "No active i386 Linux handler matches this game. Check FEX or another 32-bit translator.";
-const HANDLER: &str = "The registered Linux translator is missing or has no execute bits set. Check the host runtime.";
+const HANDLER: &str = "The registered Linux translator is missing or cannot be executed by this user. Check host runtime and mount permissions.";
 const DISABLED: &str = "Linux binary translation is disabled in binfmt_misc. Check the host runtime.";
 
 const BAD_INTERP: &str = "The x86-64 game has an invalid Linux loader path. Verify the game files.";
@@ -201,8 +201,13 @@ pub(super) fn check(exe: &std::path::Path) -> Result<(), String> {
     fn available(path: &str) -> Option<bool> {
         use std::os::unix::fs::PermissionsExt;
         match fs::metadata(path) {
-            Ok(meta) => Some(interpreter_candidate(meta.is_file(), meta.permissions().mode())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Ok(meta) if !interpreter_candidate(meta.is_file(), meta.permissions().mode()) => Some(false),
+            Ok(_) => match super::odin_launch::executable_for_user(Path::new(path)) {
+                Ok(()) => Some(true),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => Some(false),
+                Err(_) => None,
+            },
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => Some(false),
             _ => None,
         }
     }

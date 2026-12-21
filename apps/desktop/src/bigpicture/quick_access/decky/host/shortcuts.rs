@@ -9,6 +9,7 @@
 //! rejected under lock.
 
 use super::super::context::title;
+use super::super::grants::is_npu_plugin;
 use super::super::inventory::{Plugin, Status, displayable};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -34,6 +35,7 @@ const MAX_NAME_BYTES: usize = 256;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_ARGS_BYTES: usize = 1024;
 const MAX_ARGS_TOKENS: usize = 64;
+#[cfg(test)]
 const NPU: &str = "Odin3 NPU Power";
 
 const SHORTCUTS_DIR: &CStr = c"decky-shortcuts";
@@ -106,7 +108,7 @@ impl PluginShortcut {
 
     #[allow(dead_code)]
     pub(super) fn has_explicit_provenance(&self) -> bool {
-        displayable(&self.plugin) && self.plugin != NPU && self.source_plugin == self.plugin
+        displayable(&self.plugin) && !is_npu_plugin(&self.plugin) && self.source_plugin == self.plugin
     }
 }
 
@@ -326,7 +328,7 @@ impl Context {
         }
         let owner = owner.filter(|&id| id != 0)?;
         let version = plugin.version.as_deref().filter(|v| displayable(v))?;
-        if !displayable(&plugin.name) || plugin.name == NPU {
+        if !displayable(&plugin.name) || is_npu_plugin(&plugin.name) {
             return None;
         }
         if !matches!(plugin.api_version, Some(0 | 1 | 2 | 3)) || plugin.status != Status::Loaded {
@@ -348,7 +350,7 @@ impl Context {
     }
 
     pub(super) fn execute(&self, op: Operation) -> Result<Value, Error> {
-        if self.preview_blocked() || self.owner == 0 || !displayable(&self.plugin_name) || self.plugin_name == NPU {
+        if self.preview_blocked() || self.owner == 0 || !displayable(&self.plugin_name) || is_npu_plugin(&self.plugin_name) {
             return Err(Error::Unavailable);
         }
         // Defense in depth: callers are expected to pass operations through
@@ -483,6 +485,7 @@ impl Context {
                 else {
                     return Err(Error::NotOwned);
                 };
+                let previous = record.clone();
                 if let Some(name) = name {
                     record.name = name;
                 }
@@ -501,7 +504,9 @@ impl Context {
                 if let Some(desktop_entry) = desktop_entry {
                     record.desktop_entry = desktop_entry;
                 }
-                record.source_plugin = self.plugin_name.clone();
+                if *record == previous {
+                    return Ok(Value::Bool(true));
+                }
                 save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
                 Ok(Value::Bool(true))
             }
@@ -540,7 +545,7 @@ impl Context {
     /// provenance.
     #[allow(dead_code)]
     pub(super) fn list_owned(&self) -> Result<Vec<PluginShortcut>, Error> {
-        if self.preview_blocked() || self.owner == 0 || !displayable(&self.plugin_name) || self.plugin_name == NPU {
+        if self.preview_blocked() || self.owner == 0 || !displayable(&self.plugin_name) || is_npu_plugin(&self.plugin_name) {
             return Err(Error::Unavailable);
         }
         let _guard = STORE_LOCK.lock().map_err(|_| Error::Storage)?;
@@ -570,7 +575,7 @@ impl Context {
     /// never touching user-created shortcuts or Steam's `shortcuts.vdf`.
     #[allow(dead_code)]
     pub(super) fn remove_all_owned(&self) -> Result<usize, Error> {
-        if self.preview_blocked() || self.owner == 0 || !displayable(&self.plugin_name) || self.plugin_name == NPU {
+        if self.preview_blocked() || self.owner == 0 || !displayable(&self.plugin_name) || is_npu_plugin(&self.plugin_name) {
             return Err(Error::Unavailable);
         }
         let _guard = STORE_LOCK.lock().map_err(|_| Error::Storage)?;
@@ -603,8 +608,11 @@ impl Context {
         else {
             return Err(Error::NotOwned);
         };
+        let previous = record.clone();
         apply(record);
-        record.source_plugin = self.plugin_name.clone();
+        if *record == previous {
+            return Ok(Value::Bool(true));
+        }
         save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
         Ok(Value::Bool(true))
     }
@@ -1182,7 +1190,7 @@ fn validate_file(file: &StoredFile, owner: u64, require_source_plugin: bool) -> 
         if !valid_shortcut_id(r.appid)
             || !ids.insert(r.appid)
             || !displayable(&r.plugin)
-            || r.plugin == NPU
+            || is_npu_plugin(&r.plugin)
             || !source_ok
             || validate_name(&r.name).as_deref() != Some(r.name.as_str())
             || validate_exe(&r.exe).as_deref() != Some(r.exe.as_str())
@@ -1502,8 +1510,10 @@ mod tests {
         assert!(Context::for_view(Some(42), &ok, true, false).is_none());
         assert!(Context::for_view(Some(42), &ok, false, true).is_none());
 
-        let npu = loaded_plugin(NPU);
-        assert!(Context::for_view(Some(42), &npu, false, false).is_none());
+        for name in [NPU, "odin3 npu power", "Odin3-NPU-Monitor"] {
+            let npu = loaded_plugin(name);
+            assert!(Context::for_view(Some(42), &npu, false, false).is_none());
+        }
 
         let mut mismatch = loaded_plugin("Armada Store");
         mismatch.loaded_version = Some("2.0.0".into());
@@ -2391,6 +2401,29 @@ mod tests {
         let migrated = emu.list_owned().unwrap();
         assert_eq!(migrated.len(), 1);
         assert_eq!(migrated[0].source_plugin, "Armada Emulation");
+    }
+
+    #[test]
+    fn identical_owned_metadata_retry_does_not_replace_the_private_store() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = private_root();
+        let owner = 42;
+        let store = test_ctx(tmp.path(), owner, "Armada Store");
+        let emu = test_ctx(tmp.path(), owner, "Armada Emulation");
+        let add = parse_request("add_shortcut", &json!({"name": "Fixture", "exe": "/usr/bin/retroarch"})).unwrap();
+        let appid = store.execute(add).unwrap().as_u64().unwrap() as u32;
+        let path = tmp.path().join("decky-shortcuts").join(format!("{}.json", owner_hash(owner)));
+        let before = fs::metadata(&path).unwrap().ino();
+        for method in ["update_shortcut", "set_shortcut_name"] {
+            let op = parse_request(method, &json!({"appid": appid, "name": "Fixture"})).unwrap();
+            assert_eq!(emu.execute(op.clone()), Err(Error::NotOwned));
+            assert_eq!(store.execute(op), Ok(Value::Bool(true)));
+            assert_eq!(fs::metadata(&path).unwrap().ino(), before);
+        }
+        let rows = store.list_owned().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_owned_by("Armada Store"));
+        assert!(emu.list_owned().unwrap().is_empty());
     }
 
     #[test]

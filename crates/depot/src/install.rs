@@ -154,10 +154,13 @@ async fn wait_if_paused_async(progress: &Progress) -> Result<()> {
 
 fn verify_existing_part_chunks(file: &mut File, entry: &FileEntry, progress: &Progress) -> Result<Vec<bool>> {
     let mut verified = vec![false; entry.chunks.len()];
+    let physical_len = file.metadata()?.len().min(entry.size);
     let mut buf = Vec::new();
     for (ci, c) in entry.chunks.iter().enumerate() {
         wait_if_paused_sync(progress)?;
-        if c.sha.len() != 20 || c.size == 0 {
+        if c.sha.len() != 20 || c.size == 0 || c.size as usize > chunk::MAX_CHUNK_SIZE
+            || c.offset.checked_add(u64::from(c.size)).is_none_or(|end| end > physical_len)
+        {
             continue;
         }
         let len = c.size as usize;
@@ -586,16 +589,20 @@ async fn install_inner(
             }
             let part = part_path(&checked);
             ensure_not_symlink(&part)?;
-            let existing_size_ok = fs::symlink_metadata(&part)
-                .map(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() == f.size)
-                .unwrap_or(false);
             let mut file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&part)?;
-            let verified = if existing_size_ok && !f.chunks.is_empty() {
+            let meta = file.metadata()?;
+            if !meta.is_file() || is_symlink_or_reparse(&meta) {
+                return Err(Error::Format("not a regular partial download".into()));
+            }
+            // A short stage may still contain complete chunks after a drop.
+            // Check physical bytes BEFORE extending; never credit padding or a
+            // truncated tail. Preserve the separate ARM owned-stage policy.
+            let verified = if meta.len() != 0 && meta.len() <= f.size && !f.chunks.is_empty() {
                 verify_existing_part_chunks(&mut file, f, &progress_plan)?
             } else {
-                file.set_len(f.size)?;
                 vec![false; f.chunks.len()]
             };
+            if meta.len() != f.size { file.set_len(f.size)?; }
             verified_by_file.push(verified);
         }
 
@@ -870,35 +877,60 @@ fn obsolete_files(jobs: &[DepotJob]) -> impl Iterator<Item = &FileEntry> {
 
 async fn download(cdn: &Cdn, w: &Work, progress: &Progress, clock: &Mutex<RateClock>) -> Result<Vec<u8>> {
     let mut last = None;
-    for _ in 0..3 {
+    let mut bad_origins = Vec::with_capacity(2);
+    for attempt in 0..3 {
+        // Transport has its own bounded retries. Only back off here when the
+        // previous HTTP payload failed decode/length/digest verification.
+        if let Some(delay) = integrity_retry_delay(attempt, w.chunk.offset ^ u64::from(w.depot)) {
+            let end = tokio::time::Instant::now() + delay;
+            loop {
+                wait_if_paused_async(progress).await?;
+                let left = end.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() { break; }
+                tokio::time::sleep(left.min(Duration::from_millis(50))).await;
+            }
+        }
         wait_if_paused_async(progress).await?;
         let requested = Instant::now();
-        let raw = cdn.chunk(w.depot, &w.chunk.sha).await?;
+        let (raw, origin) = cdn.chunk_from(w.depot, &w.chunk.sha, &bad_origins).await?;
         let len = raw.len() as u64;
         let key = w.key.clone();
         let sha = w.chunk.sha.clone();
+        let expected_size = w.chunk.size as usize;
         let decoded = tokio::task::spawn_blocking(move || {
             let mut scratch = Vec::new();
             let data = chunk::decode_with_key(&raw, &key, &mut scratch)?;
-            if chunk::verify(&data, &sha) {
-                Ok(Some(data))
-            } else {
-                Ok(None)
+            if data.len() != expected_size {
+                return Err(Error::Format("decoded chunk length differs from its manifest".into()));
             }
+            if !chunk::verify(&data, &sha) {
+                return Err(Error::Format("chunk checksum does not match its manifest".into()));
+            }
+            Ok(data)
         })
         .await
         .map_err(|e| Error::Format(format!("chunk decode task failed: {e}")))?;
         match decoded {
-            Ok(Some(data)) => {
+            Ok(data) => {
                 progress.downloaded.fetch_add(len, Ordering::Relaxed);
                 throttle(progress, len, requested, clock).await?;
                 return Ok(data);
             }
-            Ok(None) => last = Some(Error::Format(format!("chunk {} failed verification", chunk::hex(&w.chunk.sha)))),
-            Err(e) => last = Some(e),
+            Err(e) => {
+                if !bad_origins.contains(&origin) { bad_origins.push(origin); }
+                last = Some(e);
+            }
         }
     }
     Err(last.unwrap_or(Error::NoServers))
+}
+
+// Separate retry timelines across chunks without disclosing content or credentials.
+fn integrity_retry_delay(attempt: u8, salt: u64) -> Option<Duration> {
+    match attempt {
+        1 | 2 => Some(Duration::from_millis((200u64 << (attempt - 1)) + salt % 97)),
+        _ => None,
+    }
 }
 
 /// One pacing timeline per install, shared by all chunk workers. Only
@@ -1420,6 +1452,26 @@ mod security_tests {
         assert_eq!(a.len(), 16);
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn wave5_partial_resume_credits_only_complete_intact_chunks() {
+        use std::io::Write as _;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("wave5-resume-{}-{nonce}.part", std::process::id()));
+        let blocks = [b"AAAA", b"BBBB", b"CCCC"];
+        let chunks = blocks.iter().enumerate().map(|(i, b)| Chunk {
+            sha: Sha1::digest(&b[..]).to_vec(), offset: (i * 4) as u64, size: 4, compressed: 4,
+        }).collect();
+        let entry = FileEntry { chunks, size: 12, ..empty_file("resume.bin") };
+        let mut f = OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap();
+        f.write_all(b"AAAA----CC").unwrap(); // corrupt middle; torn tail
+        assert_eq!(verify_existing_part_chunks(&mut f, &entry, &Progress::default()).unwrap(), [true, false, false]);
+        drop(f);
+        fs::remove_file(path).unwrap();
+        assert_eq!(integrity_retry_delay(0, 0), None);
+        assert!(integrity_retry_delay(1, 7) < integrity_retry_delay(2, 7));
+        assert_eq!(integrity_retry_delay(3, 0), None);
     }
 
     #[tokio::test]

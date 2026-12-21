@@ -17,13 +17,18 @@ pub const ACCESS_DENIED: i32 = 15;
 pub const LOGON_SESSION_REPLACED: i32 = 34;
 
 pub fn describe(code: i32, detail: &str) -> String {
+    // Expiry is an authentication decision, not a connectivity failure. Do
+    // not echo arbitrary server-provided detail (it can contain credentials),
+    // promise offline access for an uncached identity, or encourage a retry loop.
+    if code == EXPIRED {
+        return "The Steam session expired. Sign in again to go online. Offline mode requires a saved account and a local library. Downloaded files are unchanged.".to_string();
+    }
     let text = match code {
         OK => "OK",
         FAIL => "Steam reported a failure",
         INVALID_PASSWORD => "Incorrect account name or password",
         LOGGED_IN_ELSEWHERE => "Logged in from another location",
         SERVICE_UNAVAILABLE => "Steam is temporarily unavailable",
-        EXPIRED => "The login session expired, try again",
         TRY_ANOTHER_CM => "Server busy, try again",
         ACCOUNT_LOGON_DENIED => "Steam Guard code required",
         INVALID_LOGIN_AUTH_CODE => "Incorrect Steam Guard email code",
@@ -40,5 +45,17 @@ pub fn describe(code: i32, detail: &str) -> String {
         (true, false) => format!("Steam error {code}: {detail}"),
         (false, true) => text.to_string(),
         (false, false) => format!("{text} ({detail})"),
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+    #[test]
+    fn wave5_expired_login_is_actionable_without_replaying_server_detail() {
+        let msg = describe(EXPIRED, "sensitive-synthetic-detail");
+        assert!(msg.contains("Sign in again") && msg.contains("Downloaded files"));
+        assert!(!msg.contains("sensitive-synthetic-detail"));
+        assert_ne!(msg, describe(SERVICE_UNAVAILABLE, ""));
     }
 }

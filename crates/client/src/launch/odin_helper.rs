@@ -117,26 +117,71 @@ mod isolated {
     use std::time::{Duration, Instant};
 
     /// Live (non-zombie) processes other than `leader` belonging to the
-    /// helper's private `setsid` session (`sid == leader` or `pgrp == leader`).
-    fn session_other_live(leader: u32) -> Vec<u32> {
-        let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+    /// helper's private `setsid` session (`sid == leader`).
+    fn session_other_live(leader: u32) -> io::Result<Vec<u32>> {
         let mut out = Vec::new();
-        for entry in dir.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
-                continue;
-            };
+        for entry in std::fs::read_dir("/proc")? {
+            let entry = entry?;
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
             if pid == leader || pid <= 1 {
                 continue;
             }
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
-            if let Some((live, pgrp, sid)) = parse_proc_stat_ids(&stat)
-                && live
-                && (sid == leader || pgrp == leader)
-            {
+            // Use the kernel's session identity to dismiss unrelated tasks.
+            // Fail closed if visibility of one of our own tasks is lost.
+            let native_pid = libc::pid_t::try_from(pid).map_err(|_| io::ErrorKind::InvalidData)?;
+            let sid = unsafe { libc::getsid(native_pid) };
+            if sid < 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::ESRCH) { continue }
+                return Err(e);
+            }
+            if sid as u32 != leader {
+                continue;
+            }
+            let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+                Ok(s) => s,
+                Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => continue,
+                Err(e) => return Err(e),
+            };
+            let (live, _, sid) = parse_proc_stat_ids(&stat).ok_or(io::ErrorKind::InvalidData)?;
+            if live && sid == leader {
                 out.push(pid);
             }
         }
-        out
+        Ok(out)
+    }
+
+    // Never signal a numeric secondary PID. Pin it, re-check that it belongs
+    // to this private session, then signal exactly that handle or fail closed.
+    fn signal_secondary(member: u32, leader: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let pid = libc::pid_t::try_from(member).map_err(|_| io::ErrorKind::InvalidInput)?;
+        if pid <= 1 || member == std::process::id() {
+            return Ok(());
+        }
+        // The kernel already signalled the primary group while the private
+        // leader was unreaped. Those members do not require pidfd support.
+        if unsafe { libc::getsid(pid) } != leader || unsafe { libc::getpgid(pid) } == leader {
+            return Ok(());
+        }
+        let rc = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(e) };
+        }
+        // SAFETY: pidfd_open returned a new, exclusively owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(rc as i32) };
+        if unsafe { libc::getsid(pid) } != leader || unsafe { libc::getpgid(pid) } == leader {
+            return Ok(());
+        }
+        let rc = unsafe {
+            libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<libc::siginfo_t>(), 0u32)
+        };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::ESRCH) { return Err(e); }
+        }
+        Ok(())
     }
 
     /// Observe whether `pid` has exited without reaping it (`WNOWAIT`), so the
@@ -185,21 +230,8 @@ mod isolated {
                     return Err(error);
                 }
             }
-            // A descendant inside the private session (e.g. bwrap or wineserver)
-            // may have entered a child process group while keeping sid == pid.
-            // Re-verify getsid(member) == pid immediately before signaling it.
-            let self_pid = std::process::id();
-            for member in session_other_live(child.id()) {
-                let Ok(mpid) = libc::pid_t::try_from(member) else { continue };
-                if mpid <= 1 || member == self_pid || libc::getsid(mpid) != pid || libc::getpgid(mpid) == pid {
-                    continue;
-                }
-                if libc::kill(mpid, signal) != 0 {
-                    let error = io::Error::last_os_error();
-                    if error.raw_os_error() != Some(libc::ESRCH) {
-                        return Err(error);
-                    }
-                }
+            for member in session_other_live(child.id())? {
+                signal_secondary(member, pid, signal)?;
             }
         }
         Ok(())
@@ -210,27 +242,35 @@ mod isolated {
     /// remaining session members (TERM -> KILL) before the leader is reaped.
     fn drain_and_cleanup_private_session(child: &Child, flush_grace: Duration) -> io::Result<()> {
         let leader = child.id();
-        if session_other_live(leader).is_empty() {
+        if session_other_live(leader)?.is_empty() {
             return Ok(());
         }
         let flush_deadline = Instant::now() + flush_grace;
-        while !session_other_live(leader).is_empty() && Instant::now() < flush_deadline {
+        while !session_other_live(leader)?.is_empty() && Instant::now() < flush_deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
-        if session_other_live(leader).is_empty() {
+        if session_other_live(leader)?.is_empty() {
             return Ok(());
         }
         signal_private_session(child, libc::SIGTERM)?;
         let term_deadline = Instant::now() + Duration::from_millis(500);
-        while !session_other_live(leader).is_empty() && Instant::now() < term_deadline {
+        while !session_other_live(leader)?.is_empty() && Instant::now() < term_deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
-        if !session_other_live(leader).is_empty() {
+        if !session_other_live(leader)?.is_empty() {
             signal_private_session(child, libc::SIGKILL)?;
-            let kill_deadline = Instant::now() + Duration::from_millis(200);
-            while !session_other_live(leader).is_empty() && Instant::now() < kill_deadline {
-                std::thread::sleep(Duration::from_millis(10));
+            wait_for_private_session_exit(leader)?;
+        }
+        Ok(())
+    }
+
+    fn wait_for_private_session_exit(leader: u32) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while !session_other_live(leader)?.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "private prefix workers did not exit"));
             }
+            std::thread::sleep(Duration::from_millis(10));
         }
         Ok(())
     }
@@ -240,7 +280,8 @@ mod isolated {
         // immediately and its workers ignore the first signal.
         let cleanup = signal_private_session(child, libc::SIGTERM).and_then(|_| {
             std::thread::sleep(Duration::from_millis(500));
-            signal_private_session(child, libc::SIGKILL)
+            signal_private_session(child, libc::SIGKILL)?;
+            wait_for_private_session_exit(child.id())
         });
         if cleanup.is_err() {
             // No broad fallback on failure. Only the direct child is ours
@@ -289,9 +330,10 @@ mod isolated {
                     }
                     std::thread::sleep(Duration::from_millis(200).min(limit.saturating_sub(start.elapsed())));
                 }
-                Err(_) => match child.try_wait().map_err(|e| Failure::Cleanup(e.to_string()))? {
-                    Some(s) if s.success() => return Ok(()),
-                    Some(s) => return Err(Failure::Command(format!("exited with {s}"))),
+                Err(e) => match child.try_wait().map_err(|e| Failure::Cleanup(e.to_string()))? {
+                    // try_wait reaped the child. Its PID no longer establishes
+                    // ownership; do not signal or report verified cleanup.
+                    Some(_) => return Err(Failure::Cleanup(e.to_string())),
                     None if start.elapsed() >= limit => {
                         expire(&mut child)?;
                         return Err(Failure::Timeout(limit.as_secs()));

@@ -2750,7 +2750,7 @@ mod power_tests {
         m.capture_pad(Press::A);
         m.blur();
         assert_eq!(m.view, View::Power);
-        assert_eq!(m.focus.current, Some(menu_id("back")));
+        assert_eq!(m.focus.current, Some(menu_id("power-cancel")));
         assert!(!m.release_pad(Some(Duration::from_millis(30))));
     }
 
@@ -2910,7 +2910,7 @@ mod power_tests {
             }
             assert!(!m.review(Review { quit_download: Some(8), ..STATE }, false));
             assert!(m.cancelled && m.view == View::Power);
-            assert_eq!(m.focus.current, Some(menu_id("back")));
+            assert_eq!(m.focus.current, Some(menu_id("power-cancel")));
             assert!(!m.release_pad(Some(Duration::from_millis(50))));
             assert_eq!(m.take_navigation(true), (None, false));
         }

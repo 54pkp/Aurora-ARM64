@@ -1229,9 +1229,13 @@ pub(super) fn parse_host_action(method: &str, args: &Value) -> Result<HostServic
             })
         }
         "set_resolution" => {
+            // Only an explicit null resets the scoped override; a missing or mistyped field is not a reset.
+            if obj.len() != 2 {
+                return Err(ServiceError::InvalidArgs);
+            }
             let appid = obj.get("appid").and_then(app_id).ok_or(ServiceError::InvalidArgs)?;
             let res = match obj.get("resolution") {
-                Some(Value::Null) | None => None,
+                Some(Value::Null) => None,
                 Some(Value::String(s)) if validate_resolution_str(s) => Some(s.clone()),
                 _ => return Err(ServiceError::InvalidArgs),
             };
@@ -1568,6 +1572,22 @@ mod tests {
         );
         ctx["apps"][1]["display_name"] = json!("hidden/path");
         assert!(answer(&ctx, "get_app_details", &json!({"appid":20})).is_none());
+    }
+
+    #[test]
+    fn resolution_reset_must_explicitly_name_one_app() {
+        for args in [
+            json!({"appid": 11}),
+            json!({"appid": 11, "resoluton": null}),
+            json!({"appid": 11, "resolution": null, "global": true}),
+            json!({"appid": 0, "resolution": null}),
+        ] {
+            assert_eq!(parse_host_action("set_resolution", &args), Err(ServiceError::InvalidArgs));
+        }
+        assert_eq!(
+            parse_host_action("set_resolution", &json!({"appid": 11, "resolution": null})),
+            Ok(HostServiceAction::SetResolutionOverride { appid: 11, resolution: None })
+        );
     }
 
     #[test]

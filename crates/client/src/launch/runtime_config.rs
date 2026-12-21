@@ -1021,21 +1021,48 @@ pub fn config_path_in(base_dir: &Path, app_id: AppId) -> PathBuf {
     base_dir.join("app-config").join(format!("{app_id}.json"))
 }
 
+// The config root is caller-selected. Its app-config child must not redirect
+// reads, overwrites, or default-reset deletions into a different directory.
+fn validate_app_config_path(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let parent = path.parent().ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+    for (entry, directory) in [(parent, true), (path, false)] {
+        match std::fs::symlink_metadata(entry) {
+            Ok(m) => {
+                #[cfg(windows)]
+                let link = {
+                    use std::os::windows::fs::MetadataExt;
+                    m.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT (includes junctions)
+                };
+                #[cfg(not(windows))]
+                let link = m.file_type().is_symlink();
+                if link || (if directory { !m.is_dir() } else { !m.is_file() }) {
+                    return Err(Error::new(ErrorKind::InvalidInput, "invalid per-app config path"));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Load per-app runtime config from `base_dir` (read-only, refuses symlinks, fails safe to defaults).
 pub fn load_from(base_dir: &Path, app_id: AppId) -> AppRuntimeConfig {
     if app_id == 0 {
         return AppRuntimeConfig::default();
     }
     let path = config_path_in(base_dir, app_id);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return AppRuntimeConfig::default();
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+    if validate_app_config_path(&path).is_err() {
         return AppRuntimeConfig::default();
     }
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(Some(file)) = open_regular_readonly_nofollow(&path) else {
         return AppRuntimeConfig::default();
     };
+    let mut bytes = Vec::new();
+    if file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return AppRuntimeConfig::default();
+    }
     // Tolerate a UTF-8 BOM from external editors, then fail safe to defaults
     // on any malformed, truncated, or wrong-typed JSON.
     let payload = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -1059,15 +1086,8 @@ pub fn save_to(base_dir: &Path, app_id: AppId, cfg: &AppRuntimeConfig) -> std::i
     }
     let normalized = cfg.clone().sanitized();
     let path = config_path_in(base_dir, app_id);
+    validate_app_config_path(&path)?;
     if normalized.is_default() {
-        if let Ok(meta) = std::fs::symlink_metadata(&path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "refusing to remove symlinked app config",
-            ));
-        }
         return match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -2299,6 +2319,16 @@ pub fn diagnose_ordinary_fault(
 /// Always enforces `should_request_steam_handoff == false`.
 pub(super) fn classify_launch_error_core(error: &str) -> LaunchFailureDiagnostic {
     let lower = error.to_ascii_lowercase();
+    if lower.starts_with("no active x86-64 linux handler") || lower.starts_with("no active i386 linux handler")
+        || lower.starts_with("the registered linux translator") || lower.starts_with("linux binary translation is disabled")
+        || lower.starts_with("the arm64 linux loader requested")
+    {
+        return LaunchFailureDiagnostic::ordinary(
+            OrdinaryLaunchFault::MissingCompatTool,
+            error,
+            "Check the host loader, the matching FEX/binfmt registration, and its execute permissions.",
+        );
+    }
     let fault = if lower.starts_with("the selected proton version '")
         || lower.starts_with("the proton version '")
         || lower.starts_with("selected compatibility tool '")
@@ -3294,6 +3324,31 @@ mod tests {
             alias_res.effective,
             EffectiveRuntime::WindowsViaProton { ref tool_name, .. } if tool_name == "proton_11-arm64"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave5_linked_config_directory_cannot_redirect_load_save_or_reset() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let bytes = br#"{"schema":1,"compat_tool":"test-tool"}"#;
+        let protected = outside.path().join("123.json");
+        std::fs::write(&protected, bytes).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("app-config")).unwrap();
+        let defaults = AppRuntimeConfig::default();
+        assert_eq!(load_from(root.path(), 123), defaults);
+        let cfg = AppRuntimeConfig { arm_guest_steamclient: true, ..defaults.clone() };
+        assert!(save_to(root.path(), 123, &cfg).is_err());
+        assert!(save_to(root.path(), 123, &defaults).is_err());
+        assert_eq!(std::fs::read(protected).unwrap(), bytes);
+    }
+
+    #[test]
+    fn wave5_missing_translator_is_a_local_runtime_fault() {
+        let d = classify_launch_error_core("No active i386 Linux handler matches this game. Check FEX or another 32-bit translator.");
+        assert_eq!(d.fault, OrdinaryLaunchFault::MissingCompatTool);
+        assert!(d.recovery.contains("FEX"));
+        assert!(!d.should_request_steam_handoff && !d.may_start_steam_or_host);
     }
 
     #[test]

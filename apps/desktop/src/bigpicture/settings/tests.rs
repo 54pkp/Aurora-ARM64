@@ -4052,3 +4052,85 @@ mod responsive_display_metric_tests {
         }
     }
 }
+
+#[test]
+fn wave5_settings_layout_at_desktop_and_dock_resolutions() {
+    for (px_w, px_h) in [(1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0), (3840.0, 2160.0)] {
+        for (density, zoom) in [(1.0, 1.0), (1.0, 1.5), (1.5, 1.25), (2.0, 2.0)] {
+            let view = Rect::from_min_size(pos2(31.0, 17.0), vec2(px_w / density, px_h / density));
+            let (aurora_rail, aurora_pane) = default_settings_columns(view, 36.0 * zoom, zoom);
+            let steam = steam_settings_paint_layout(view, zoom, true);
+            let steam_pane = Rect::from_min_max(pos2(steam.content_x, steam.pane.top()),
+                pos2(steam.content_x + steam.content_w, steam.pane.bottom()));
+            for (rail, pane, rail_h, row_gap, divider_h) in [
+                (aurora_rail, aurora_pane, (64.0 * zoom).max(44.0), 6.0 * zoom, 0.0),
+                (steam.rail, steam_pane, steam_skin_settings::scaled_rail_row_height(steam.rail_scale),
+                 0.0, 16.0 * steam.rail_scale),
+            ] {
+                use steam_theme_nav::RailEntry::{Divider, Live};
+                let entries = std::iter::once(Live(0)).chain((divider_h > 0.0).then_some(Divider))
+                    .chain(std::iter::once(Live(1)));
+                let (slots, extent) = steam_theme_nav::layout_rail_rows(entries, rail_h, row_gap, divider_h);
+                assert_eq!(slots.iter().filter(|s| s.entry != Divider).count(), 2);
+                assert!(slots.windows(2).all(|p| p[0].top + p[0].height <= p[1].top));
+                let last = slots.last().unwrap();
+                assert!(last.top + last.height <= extent && extent <= rail.height());
+                assert!(view.contains_rect(rail) && view.contains_rect(pane));
+                assert!(rail.is_positive() && rail.right() <= pane.left());
+                assert!(settings_picker_fits(pane, zoom));
+                let row = settings_detail_row(pane.x_range(), pane.top() + 8.0 * zoom, 80.0, zoom);
+                assert!(pane.contains_rect(row) && row.height() >= 44.0);
+                for preferred in [160.0, steam_skin_settings::SETTINGS_SELECTOR_WIDTH] {
+                    let cols = settings_dropdown_columns(row.width(), zoom, preferred);
+                    let selector = settings_dropdown_box(row, zoom, cols);
+                    assert!(selector.is_positive() && row.contains_rect(selector));
+                    assert!(cols.label_left <= cols.label_right && cols.label_right <= cols.selector_left);
+                }
+                for kind in [WideSliderKind::Brightness, WideSliderKind::TextScale] {
+                    let (track, _) = settings_wide_slider_track(row, kind, zoom);
+                    assert!(track.is_positive() && row.contains_rect(track));
+                }
+            }
+            assert!(steam.rail.contains_rect(steam.list));
+        }
+    }
+}
+
+#[test]
+fn wave5_default_geometry_and_compact_bounds() {
+    let origin = pos2(19.0, 23.0);
+    let wide = Rect::from_min_size(origin, vec2(1920.0, 1080.0));
+    let (rail, content) = default_settings_columns(wide, 48.0, 1.0);
+    assert_eq!((rail.left(), rail.width()), (origin.x + 48.0, 380.0));
+    assert_eq!((content.left() - rail.right(), content.width()), (30.0, 1120.0));
+
+    // A resized window, or a narrowly clipped card, must not retain a 160px
+    // off-screen content minimum or an inverted slider track below the card.
+    let small = Rect::from_min_size(origin, vec2(120.0, 70.0));
+    let (rail, content) = default_settings_columns(small, 80.0, 2.0);
+    assert!(small.contains_rect(rail) && small.contains_rect(content));
+    assert!(content.width() > 0.0 && content.width() < 160.0 && rail.right() < content.left());
+    for height in [3.0, 18.0, 40.0, 80.0] {
+        let row = Rect::from_min_size(origin, vec2(50.0, height));
+        for kind in [WideSliderKind::Brightness, WideSliderKind::TextScale] {
+            let (track, icon) = settings_wide_slider_track(row, kind, 2.0);
+            assert!(!icon && track.is_positive() && row.contains_rect(track));
+        }
+    }
+}
+
+#[test]
+fn wave5_settings_picker_crop_boundary() {
+    for zoom in [0.5, 1.0, 1.5, 2.0] {
+        let origin = pos2(17.0, 39.0);
+        let extent = vec2(120.0, 135.0) * zoom;
+        let screen = Rect::from_min_size(origin, extent);
+        assert!(settings_picker_fits(screen, zoom));
+        for delta in [vec2(1.0, 0.0), vec2(0.0, 1.0)] {
+            let clip = Rect::from_min_size(origin, extent - delta);
+            assert!(!settings_picker_fits(screen.intersect(clip), zoom));
+        }
+    }
+    assert!(!settings_picker_fits(Rect::NOTHING, 1.0));
+    assert!(!settings_picker_fits(Rect::EVERYTHING, 1.0));
+}

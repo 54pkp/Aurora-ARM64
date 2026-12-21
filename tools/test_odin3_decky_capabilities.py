@@ -78,6 +78,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(row["previews"][0]["simulated_requests"], 5)
         self.assertEqual((row["live_read"], row["backend_write"]), ("unknown", "unknown"))
 
+    def test_synthetic_state_is_scoped_and_never_proves_a_live_write(self):
+        name = "Vela"
+        data = audit(dict(self.a, name=name))
+        order = [dict(self.order[0], name=name)]
+        item = dict(frame(), call=1, fixture_state={"vela_global_pause": "not_paused", "vela_app_model": "off"})
+        report = matrix(data, order, dict(status="ok", results=[item]))
+        row = report["subjects"][0]
+        self.assertEqual(row["previews"][0]["fixture_state"], item["fixture_state"])
+        self.assertEqual((row["live_read"], row["backend_write"]), ("unknown", "unknown"))
+        for change in [dict(call=0), dict(fixture_state={"clash_archive": "empty_fixture_roundtrip"}),
+                       dict(fixture_state={"vela_app_model": "sample/private"}),
+                       dict(fixture_state={"app_resolution": "default"})]:
+            with self.assertRaises(ValueError):
+                matrix(data, order, dict(status="ok", results=[dict(item, **change)]))
+
     def test_contradictions(self):
         for delta in [dict(frames=True), dict(frames=0), dict(clean_exit=False),
                       dict(registered=False), dict(errors=1), dict(rejected=1, call=1)]:

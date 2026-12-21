@@ -231,13 +231,7 @@ pub(super) fn draw(
     let clip = clip.intersect(ui.clip_rect());
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let p = ui.painter().with_clip_rect(clip);
-    let row_width = span.max.max(span.min);
-    let row = |y: f32, height: f32| {
-        Rect::from_min_max(
-            pos2(span.min, y),
-            pos2(row_width, y + paint::row_height(height, s)),
-        )
-    };
+    let row = |y, height| super::settings_detail_row(span, y, height, s);
     let title = t!("Cached network details");
     let first = row(start_y, 48.0);
     let back = primitives::sp_row_action(

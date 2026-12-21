@@ -283,9 +283,10 @@ impl<T: Owned> Request<T> {
         for &(pid, birth, ref handle) in &pinned {
             match self.scope.birth(pid) {
                 Ok(now) if now == birth && remaining.contains(&pid) => {}
-                // The first graceful close can also close a later member.
-                // Skip only that dead pin, never a failed signal or live move.
-                Err(()) if sent && handle.exited() => {
+                // A crashing game can exit just before the first signal too.
+                // Skip only a dead pin with fresh evidence, never a failed
+                // signal, a reused PID, a new member or a live move.
+                Err(()) if handle.exited() => {
                     let now = self.scope.members()?;
                     // More than one task may have disappeared together. A
                     // single ready pidfd cannot vouch for a second live move.
@@ -385,6 +386,8 @@ mod tests {
         AllExited,
         ChangedAgain,
         ExitDuringClose,
+        ExitBeforeFirstClose,
+        MoveBeforeFirstClose,
         ExitAndMoveDuringClose,
         MoveDuringClose,
         JoinDuringClose,
@@ -399,6 +402,7 @@ mod tests {
         members: BTreeMap<u32, u64>,
         fault: Fault,
         reads: usize,
+        births: usize,
         sent: Vec<(u32, u64)>,
         revoked: Option<Weak<Mutex<bool>>>,
     }
@@ -466,7 +470,12 @@ mod tests {
             Ok(m.members.keys().copied().collect())
         }
         fn birth(&self, pid: u32) -> Result<u64, ()> {
-            let m = self.0.borrow();
+            let mut m = self.0.borrow_mut();
+            m.births += 1;
+            // Two identity checks per pin, then a full pre-send validation.
+            if m.births == 7 && pid == 31 && matches!(m.fault, Fault::ExitBeforeFirstClose | Fault::MoveBeforeFirstClose) {
+                m.members.remove(&31);
+            }
             if pid == 42 && matches!(m.fault, Fault::ForeignUid | Fault::Moved) {
                 return Err(());
             }
@@ -475,6 +484,7 @@ mod tests {
         fn pin(&self, pid: u32) -> Result<Self::Process, ()> {
             let mut m = self.0.borrow_mut();
             let exited = m.fault == Fault::AllExited
+                || (pid == 31 && m.fault == Fault::ExitBeforeFirstClose)
                 || (pid == 42 && matches!(m.fault, Fault::HelperExited | Fault::ChangedAgain | Fault::ExitDuringClose | Fault::ExitAndMoveDuringClose | Fault::JoinDuringClose));
             let handle = FakePin(pid, m.members[&pid], exited);
             if pid == 42 {
@@ -608,6 +618,21 @@ mod tests {
         let mut gate = f.start();
         assert_eq!(worker(&mut gate).send(), Ok(false));
         assert!(f.0.borrow().sent.is_empty());
+    }
+
+    #[test]
+    fn wave5_crash_before_first_close_skips_only_a_proven_exit() {
+        for (fault, expected) in [(Fault::ExitBeforeFirstClose, Ok(true)), (Fault::MoveBeforeFirstClose, Err(()))] {
+            let f = Fake::new(fault);
+            let mut gate = f.start();
+            assert_eq!(worker(&mut gate).send(), expected);
+            if expected.is_ok() {
+                assert_eq!(f.0.borrow().sent, [(42, 540)]);
+            } else {
+                assert!(f.0.borrow().sent.is_empty());
+            }
+            assert!(matches!(gate.request(11, Some(11), order()), Action::Ignore));
+        }
     }
 
     #[test]

@@ -5,10 +5,10 @@ use futures_util::{SinkExt, StreamExt};
 use prost::Message;
 use proto::{CMsgProtoBufHeader, NO_JOB};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage, client::IntoClientRequest};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -20,6 +20,7 @@ pub struct Connection {
 
 struct Inner {
     endpoint: String,
+    ended: AtomicBool,
     out: mpsc::UnboundedSender<Vec<u8>>,
     jobs: Mutex<HashMap<u64, mpsc::UnboundedSender<Packet>>>,
     next_job: AtomicU64,
@@ -67,6 +68,7 @@ impl Connection {
 
         let inner = Arc::new(Inner {
             endpoint: endpoint.to_string(),
+            ended: AtomicBool::new(false),
             out: out_tx,
             jobs: Mutex::new(HashMap::new()),
             next_job: AtomicU64::new(1),
@@ -74,21 +76,34 @@ impl Connection {
             session_id: AtomicI32::new(0),
         });
 
-        // Writer: forward queued frames to the socket.
+        // On suspend, one half can fail while the other stays pending forever.
+        // Dropping either guard wakes its peer and retires this connection only.
+        let (writer_done, mut writer_gone) = oneshot::channel::<()>();
+        let (reader_done, mut reader_gone) = oneshot::channel::<()>();
+        let writer = Arc::downgrade(&inner);
         tokio::spawn(async move {
-            while let Some(frame) = out_rx.recv().await {
-                if sink.send(WsMessage::Binary(frame.into())).await.is_err() {
-                    tracing::warn!("CM send failed");
-                    break;
+            let drain = async {
+                while let Some(frame) = out_rx.recv().await {
+                    if sink.send(WsMessage::Binary(frame.into())).await.is_err() {
+                        tracing::warn!("CM send failed");
+                        return;
+                    }
                 }
-            }
-            let _ = sink.close().await;
+                // Best effort on orderly client shutdown only.
+                let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
+            };
+            tokio::select! { _ = &mut reader_gone => {}, _ = drain => {} }
+            if let Some(inner) = writer.upgrade() { inner.end_transport(); }
+            drop(writer_done);
         });
 
         // Reader: decode frames, route job replies, forward everything else.
         let reader = Arc::downgrade(&inner);
         tokio::spawn(async move {
-            while let Some(msg) = stream.next().await {
+            while let Some(msg) = tokio::select! {
+                _ = &mut writer_gone => None,
+                msg = stream.next() => msg,
+            } {
                 let data = match msg {
                     Ok(WsMessage::Binary(b)) => b,
                     Ok(WsMessage::Close(_)) => {
@@ -114,9 +129,8 @@ impl Connection {
                 }
             }
             // Dropping senders wakes every pending request with Disconnected.
-            if let Some(inner) = reader.upgrade() {
-                lock_unpoisoned(&inner.jobs).clear();
-            }
+            if let Some(inner) = reader.upgrade() { inner.end_transport(); }
+            drop(reader_done);
         });
 
         Ok((Connection { inner }, event_rx))
@@ -129,6 +143,7 @@ impl Connection {
         Connection {
             inner: Arc::new(Inner {
                 endpoint: String::new(),
+                ended: AtomicBool::new(true),
                 out,
                 jobs: Mutex::new(HashMap::new()),
                 next_job: AtomicU64::new(1),
@@ -143,7 +158,7 @@ impl Connection {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.out.is_closed()
+        self.inner.ended.load(Ordering::Acquire) || self.inner.out.is_closed()
     }
 
     pub fn steam_id(&self) -> u64 {
@@ -177,6 +192,7 @@ impl Connection {
 
     /// Send with a custom header (fields left at defaults are filled in).
     pub fn send_with(&self, emsg: u32, mut header: CMsgProtoBufHeader, body: &impl Message) -> Result<()> {
+        if self.is_closed() { return Err(Error::Disconnected); }
         let base = self.header();
         header.steamid = header.steamid.or(base.steamid);
         header.client_sessionid = header.client_sessionid.or(base.client_sessionid);
@@ -327,7 +343,23 @@ impl Connection {
             ..Default::default()
         };
         let reply = self.request_with(emsg, header, req).await?;
-        reply.check()?.body()
+        reply.check().map_err(|e| service_result_error(method, e))?.body()
+    }
+}
+
+// Authentication error detail is server-controlled and can contain credentials
+// or request URLs; retain the numeric classification for retry/drop decisions.
+fn service_result_error(method: &str, error: Error) -> Error {
+    match error {
+        Error::EResult(code, _) if method.starts_with("Authentication.") => {
+            let detail = if method == "Authentication.GenerateAccessTokenForApp#1"
+                && matches!(code, crate::eresult::ACCESS_DENIED | crate::eresult::INVALID_PASSWORD)
+            {
+                "Sign in again to use online services; downloaded files are unchanged."
+            } else { "" };
+            Error::EResult(code, detail.to_string())
+        }
+        other => other,
     }
 }
 
@@ -544,6 +576,11 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Inner {
+    fn end_transport(&self) {
+        self.ended.store(true, Ordering::Release);
+        lock_unpoisoned(&self.jobs).clear();
+    }
+
     fn route(&self, p: Packet, events: &mpsc::UnboundedSender<Packet>) {
         tracing::debug!("<- {}", emsg::name(p.emsg));
         let target = p.header.jobid_target.unwrap_or(NO_JOB);
@@ -578,6 +615,32 @@ mod tests {
     use super::*;
     use futures_util::FutureExt;
     use std::future::{pending, ready};
+
+    #[test]
+    fn wave5_access_token_rejection_keeps_classification_not_provider_detail() {
+        let e = service_result_error("Authentication.GenerateAccessTokenForApp#1",
+            Error::EResult(crate::eresult::ACCESS_DENIED, "synthetic-sensitive-detail".into()));
+        assert!(matches!(&e, Error::EResult(code, _) if *code == crate::eresult::ACCESS_DENIED));
+        assert!(e.to_string().contains("Sign in again"));
+        assert!(!e.to_string().contains("synthetic-sensitive-detail"));
+        assert!(matches!(service_result_error("Authentication.GenerateAccessTokenForApp#1", Error::Timeout), Error::Timeout));
+    }
+
+    #[test]
+    fn wave5_disconnect_wakes_pending_jobs_and_rejects_new_sends() {
+        let (out, _rx) = mpsc::unbounded_channel();
+        let c = Connection { inner: Arc::new(Inner {
+            endpoint: String::new(), ended: AtomicBool::new(false), out,
+            jobs: Mutex::new(HashMap::new()), next_job: AtomicU64::new(1),
+            steam_id: AtomicU64::new(0), session_id: AtomicI32::new(0),
+        }) };
+        let (_, mut jobs, _guard) = c.start_job();
+        c.inner.end_transport();
+        c.inner.end_transport(); // reader and writer may both observe the same outage
+        assert!(c.is_closed());
+        assert!(matches!(jobs.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+        assert!(matches!(c.send(0, &CMsgProtoBufHeader::default()), Err(Error::Disconnected)));
+    }
 
     #[test]
     fn cm_stages_distinguish_a_stalled_dial_from_a_stalled_upgrade() {

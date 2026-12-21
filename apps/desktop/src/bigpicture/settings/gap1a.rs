@@ -452,21 +452,18 @@ impl Group {
 
 /// Semantic destinations belong to every Steam Game Mode launcher, independently
 /// of aspect ratio, density or device. The overlay and Aurora Default keep the legacy rail.
-pub(super) fn has_semantic_rows(_reference: bool, steam_launcher: bool, _standalone_arm: bool) -> bool {
-    steam_launcher
+pub(super) fn has_semantic_rows(steam_skin: bool, launcher: bool) -> bool {
+    steam_skin && launcher
 }
 
 #[test]
 fn w200_gap1a_same_semantics_without_reference_geometry() {
-    for reference in [false, true] {
-        for launcher in [false, true] {
-            for standalone in [false, true] {
-                let live = has_semantic_rows(reference, launcher, standalone);
-                assert_eq!(live, launcher);
-                let slot = reference_slot(RailEntry::Unavailable("Remote Play", ""), live);
-                assert_eq!(matches!(slot, RailEntry::Live(REMOTE_READOUT)), live);
-            }
-        }
+    for (steam_skin, launcher, live) in [
+        (true, true, true), (true, false, false), (false, true, false), (false, false, false),
+    ] {
+        assert_eq!(has_semantic_rows(steam_skin, launcher), live);
+        let slot = reference_slot(RailEntry::Unavailable("Remote Play", ""), live);
+        assert_eq!(matches!(slot, RailEntry::Live(REMOTE_READOUT)), live);
     }
     assert!(remote_rows().iter().all(|r| matches!(r, Row::Info { .. })));
 }
@@ -826,14 +823,19 @@ pub(super) mod rail {
         body_top: f32, list: &[(&str, &str)], semantic_rows: bool, skin_overlay: bool,
     ) -> (f32, f32, bool) {
         let s = f.s;
-        let left = f.view.left() + f.pad;
         let steam_skin = steam_layout.is_some();
         let dir = bp.focus.last_dir;
         let reduced_motion = f.app.prefs.bigpicture_instant_menus;
         // A single rail rect owns Steam paint, row hits and the split with the right pane.
-        let total_w = f.view.width() - 2.0 * f.pad;
-        let nav_w = steam_layout.map_or_else(|| nav_column_width(total_w, s), |layout| layout.rail.width());
-        let nav_left = steam_layout.map_or(left, |layout| layout.rail.left());
+        let (rail, x, width) = match steam_layout {
+            Some(layout) => (layout.rail, layout.content_x, layout.content_w),
+            None => {
+                let (rail, content) = default_settings_columns(f.view, f.pad, s);
+                (rail, content.left(), content.width())
+            }
+        };
+        let nav_w = rail.width();
+        let nav_left = rail.left();
         let nav_scale = steam_layout.map_or(s, |layout| layout.rail_scale);
         let nav_h = if steam_skin {
             steam_skin_settings::scaled_rail_row_height(nav_scale)
@@ -842,14 +844,9 @@ pub(super) mod rail {
         };
         let nav_gap = if steam_skin { 0.0 } else { 6.0 * s };
         let nav_area = steam_layout.map_or_else(|| Rect::from_min_max(
-            pos2(left - 8.0 * s, body_top - 6.0 * s),
-            pos2(left + nav_w + 8.0 * s, f.view.bottom() - 6.0 * s),
-        ), |layout| layout.list);
-        let x = steam_layout.map_or(left + nav_w + 30.0 * s, |layout| layout.content_x);
-        let width = steam_layout.map_or_else(
-            || (f.view.right() - f.pad - x).max(160.0).min(1120.0 * s),
-            |layout| layout.content_w,
-        );
+            pos2(nav_left - 8.0 * s, body_top - 6.0 * s),
+            pos2(rail.right() + 8.0 * s, f.view.bottom() - 6.0 * s),
+        ).intersect(f.view), |layout| layout.list);
 
         // A shortcut opens with no current ID. Focus::end assigns the preferred
         // section after painting, so position the rail before its first hit test.
