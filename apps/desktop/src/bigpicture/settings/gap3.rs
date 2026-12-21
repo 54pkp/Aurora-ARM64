@@ -1,4 +1,4 @@
-//! Controller Settings and Steam Input guide for the verified reference viewport.
+//! Controller Settings and Steam Input guide for the Steam Game Mode launcher.
 //! Geometry is expressed as bands and shared control types. No sampled artwork or device identities.
 use super::*;
 use controller_wizard::{GuidePage, Illustration};
@@ -174,7 +174,7 @@ fn overview(
         .painter()
         .with_clip_rect(s.view.intersect(ui.clip_rect()));
     let u = s.u;
-    let locale = if is_zh_cn() { "zh-CN" } else { "en" };
+    let locale = i18n::language().code();
     p.rect_filled(s.view, 0.0, BODY);
     p.rect_filled(s.region(0.0, 0.0, 1920.0, 108.0), 0.0, Color32::BLACK);
     let deck = profile == HubProfile::SteamOs;
@@ -189,7 +189,7 @@ fn overview(
         &p,
         HUB_BACK,
         s.region(46.0, 26.0, 150.0, 62.0),
-        bi("Back", "返回"),
+        t!("Back"),
         CARD,
         false,
         false,
@@ -201,7 +201,7 @@ fn overview(
         &p,
         XBOX,
         s.region(480.0, 22.0, 410.0, 64.0),
-        bi("XBOX VIEW", "XBOX 控制器视图"),
+        t!("XBOX VIEW"),
         Color32::BLACK,
         !deck,
         true,
@@ -212,7 +212,7 @@ fn overview(
         &p,
         STEAMOS,
         s.region(895.0, 22.0, 548.0, 64.0),
-        bi("STEAMOS HANDHELD VIEW", "STEAMOS 掌机控制器视图"),
+        t!("STEAMOS HANDHELD VIEW"),
         Color32::BLACK,
         deck,
         true,
@@ -257,7 +257,7 @@ fn overview(
         &p,
         head.left_center(),
         Align2::LEFT_CENTER,
-        bi("Current button layout", "当前按键布局"),
+        t!("Current button layout"),
         w::font(36.0 * u),
         INK,
         head.width() - 110.0 * u,
@@ -276,7 +276,7 @@ fn overview(
     let name = format!(
         "{}   {} · {}",
         icons::CONTROLLER,
-        bi("Template preview", "模板预览"),
+        t!("Template preview"),
         template.name(locale)
     );
     let layout = s.control(
@@ -296,10 +296,7 @@ fn overview(
         &p,
         note.left_center() + vec2(22.0 * u, 0.0),
         Align2::LEFT_CENTER,
-        bi(
-            "Preview only. Apply a layout in the game's controller settings.",
-            "此处只预览；请在游戏的控制器设置中应用布局。",
-        ),
+        t!("Preview only. Apply a layout in the game's controller settings."),
         w::font(25.0 * u),
         INK,
         note.width() - 44.0 * u,
@@ -336,10 +333,7 @@ fn overview(
             &p,
             desc.left_center(),
             Align2::LEFT_CENTER,
-            bi(
-                "Quick settings change global defaults, not per-game bindings.",
-                "快速设置更改全局默认值，不更改单个游戏的映射。",
-            ),
+            t!("Quick settings change global defaults, not per-game bindings."),
             w::font(30.0 * u),
             INK,
             desc.width(),
@@ -368,9 +362,9 @@ fn overview(
                 "{}     {}",
                 label,
                 if on {
-                    bi("On", "开启")
+                    t!("On")
                 } else {
-                    bi("Off", "关闭")
+                    t!("Off")
                 }
             );
             if s.control(
@@ -499,7 +493,7 @@ fn guide(s: &Sheet, bp: &mut BigPicture, ui: &Ui, page: GuidePage) {
         &p,
         "ctrl-wizard-prev",
         s.nav(false),
-        bi("Back", "返回"),
+        t!("Back"),
         CARD,
         false,
         false,
@@ -511,9 +505,9 @@ fn guide(s: &Sheet, bp: &mut BigPicture, ui: &Ui, page: GuidePage) {
         "ctrl-wizard-next",
         s.nav(true),
         if ControllerPanel::Guide(page).next().is_some() {
-            bi("Next", "下一页")
+            t!("Next")
         } else {
-            bi("Finish", "完成")
+            t!("Finish")
         },
         CARD,
         false,
@@ -572,13 +566,13 @@ fn paint_example(p: &Painter, zone: Rect, u: f32, page: GuidePage) {
     } else {
         let rows: &[(&str, &str)] = match page.illustration() {
             Illustration::CommandTypes => &[
-                ("B", bi("Gamepad button", "手柄按键")),
-                ("↵", bi("Keyboard key", "键盘按键")),
+                ("B", t!("Gamepad button")),
+                ("↵", t!("Keyboard key")),
             ],
             Illustration::BindingList => {
-                &[("B", bi("Start", "开始键")), ("X", bi("Space", "空格键"))]
+                &[("B", t!("Start")), ("X", t!("Space"))]
             }
-            _ => &[("A", bi("Left click", "鼠标左键"))],
+            _ => &[("A", t!("Left click"))],
         };
         for (i, (source, target)) in rows.iter().enumerate() {
             let dy = (i as f32 - (rows.len() - 1) as f32 / 2.0) * 92.0 * u;
@@ -702,13 +696,13 @@ mod tests {
     fn w195_gap3_reuses_host_reference_gate_and_respects_accessibility() {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 78.0), pos2(1920.0, 1004.0));
-        let gate = |scale, verified, accessible| {
-            gap1a::Reference::detect(screen, view, scale, 1.0, verified, || accessible).is_some()
+        let gate = |scale, steam_launcher, accessible| {
+            gap1a::Reference::detect(screen, view, scale, 1.0, steam_launcher, || accessible).is_some()
         };
         assert!(gate(1.8, true, true));
         assert!(!gate(1.8, false, true));
         assert!(!gate(1.8, true, false));
-        assert!(!gate(2.2, true, true));
+        assert!(gate(2.2, true, true));
     }
 
     #[test]
@@ -770,5 +764,298 @@ mod tests {
                 ControllerPanel::GUIDE
             )))
         );
+    }
+}
+
+// The official inventory and its advanced settings are different pages (gap18).
+// Project real rows: never synthesize a controller, change its transport, or
+// relabel an input test as device details. Other skins keep the flat list.
+pub(super) mod inventory {
+    use super::*;
+    pub(in crate::bigpicture::settings) const ADVANCED: &str = "ctrl-gap18-advanced";
+    const BACK: &str = "ctrl-gap18-back";
+    const ADD: &str = "ctrl-gap18-add";
+
+    pub(in crate::bigpicture::settings) fn title() -> &'static str { t!("Advanced settings") }
+
+    fn inventory_root(bp: &BigPicture) -> bool {
+        controller_calibration_scope(bp) && bp.settings.controller_hub.is_none()
+            && !controller_calibration_active(bp) && bp.settings.input_test.is_none()
+    }
+
+    fn enter(bp: &mut BigPicture) {
+        if !inventory_root(bp) || bp.settings.gap18_advanced_parent.is_some() { return; }
+        let parent = hub_bookmark(bp);
+        bp.settings.gap18_advanced_parent = Some(parent);
+        hub_focus(bp, BACK, None);
+    }
+
+    pub(in crate::bigpicture::settings) fn back(bp: &mut BigPicture) -> bool {
+        if !inventory_root(bp) { return false; }
+        let Some(parent) = bp.settings.gap18_advanced_parent.take() else { return false };
+        hub_focus(bp, ADVANCED, Some(parent));
+        true
+    }
+
+    // A density/accessibility change must not strand focus on a reference-only ID.
+    pub(in crate::bigpicture::settings) fn restore_flat(bp: &mut BigPicture) {
+        if inventory_root(bp) && let Some(parent) = bp.settings.gap18_advanced_parent.take() {
+            hub_focus(bp, "ctrl-refresh", Some(parent));
+        }
+    }
+
+    // No implicit scan, pairing or radio change. Take the user to the real
+    // Bluetooth page; that page owns its scan controls and hardware checks.
+    fn open_add(bp: &mut BigPicture) {
+        if !inventory_root(bp) { return; }
+        bp.settings.open_at(BLUETOOTH);
+        bp.focus.current = Some(nav_id(BLUETOOTH));
+        bp.focus.by_pointer = false;
+        let scroll = bp.scroller("rows");
+        scroll.pos = 0.;
+        scroll.target = 0.;
+    }
+
+    pub(in crate::bigpicture::settings) fn project(rows: Vec<Row>, advanced: bool) -> Vec<Row> {
+        // The existing projection puts all detected devices (including Info
+        // rows for unavailable inputs) before refresh. Do not relocate those
+        // notices to advanced settings or invent a card for an unseen pad.
+        let Some(end_inventory) = rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == "ctrl-refresh"))
+        else { return rows };
+        if !matches!(rows.first(), Some(Row::Info { .. })) { return rows; }
+        let mut visible = Vec::new();
+        let mut root_tools = Vec::new();
+        if advanced {
+            visible.push(action_row(BACK, icons::CARET_LEFT, t!("Back to Controller"),
+                act(|bp, _, _| { back(bp); })));
+        }
+        for (index, row) in rows.into_iter().enumerate() {
+            let device = index < end_inventory;
+            let tool = matches!(&row, Row::Button { key, .. } if key == "ctrl-refresh" || key == HUB_ENTRY);
+            if tool {
+                if !advanced { root_tools.push(row); }
+            } else if device != advanced {
+                visible.push(row);
+            }
+        }
+        if !advanced {
+            visible.push(action_row(ADD, "", t!("Add a controller"), act(|bp, _, _| open_add(bp))));
+            visible.push(action_row(ADVANCED, "", title(), act(|bp, _, _| enter(bp))));
+            // Keep real rescan and the existing explicit W198 layout-hub entry.
+            visible.extend(root_tools);
+        }
+        visible
+    }
+
+    pub(in crate::bigpicture::settings) fn action<'a>(key: &str, label: &'a str) -> Option<(&'a str, &'static str)> {
+        match key {
+            ADD => Some((label, t!("Bluetooth settings"))),
+            ADVANCED => Some((label, t!("Show advanced settings"))),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn root() -> BigPicture {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(CONTROLLER, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            bp
+        }
+        fn keys(rows: &[Row]) -> Vec<&str> {
+            rows.iter().map(|r| match r {
+                Row::Info { .. } => "#info",
+                Row::Button { key, .. } => key.as_str(),
+                _ => "#other",
+            }).collect()
+        }
+        #[test]
+        fn w201_gap18_inventory_groups_keep_real_routes_and_empty_device_count() {
+            let rows = || vec![
+                Row::Info { label: "Connected".into(), value: "0".into() }, controller_refresh_row(),
+                action_row(HUB_ENTRY, "", "Layout", act(|_,_,_| {})),
+                action_row(CONTROLLER_CALIBRATION_ENTRY, "", "Calibration", act(|_,_,_| {})),
+            ];
+            let inventory = project(rows(), false);
+            assert_eq!(keys(&inventory), ["#info", ADD, ADVANCED, "ctrl-refresh", HUB_ENTRY]);
+            assert!(matches!(&inventory[0], Row::Info { value, .. } if value == "0"));
+            assert_eq!(keys(&project(rows(), true)), [BACK, CONTROLLER_CALIBRATION_ENTRY]);
+            let mut limited = rows();
+            limited.insert(1, Row::Info { label: "Detected pad".into(), value: "Input unavailable".into() });
+            assert_eq!(keys(&project(limited, false)), ["#info", "#info", ADD, ADVANCED, "ctrl-refresh", HUB_ENTRY]);
+        }
+        #[test]
+        fn w201_gap18_back_restores_inventory_focus_and_scroll_before_page_pop() {
+            let mut bp = root();
+            bp.settings.last_row_index = Some(2);
+            bp.scroller("rows").pos = 32.;
+            bp.scroller("rows").target = 44.;
+            enter(&mut bp);
+            apply_controller_calibration_transition(&mut bp);
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id(BACK)));
+            assert!(consume_active_settings_back(&mut bp));
+            apply_controller_calibration_transition(&mut bp);
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id(ADVANCED)));
+            assert_eq!(bp.settings.last_row_index, Some(2));
+            assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (32.,44.));
+            assert!(!back(&mut bp));
+        }
+        #[test]
+        fn w201_gap18_add_only_navigates_and_flat_fallback_drops_transient_layer() {
+            let mut bp = root();
+            enter(&mut bp);
+            restore_flat(&mut bp);
+            apply_controller_calibration_transition(&mut bp);
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-refresh")));
+            open_add(&mut bp);
+            assert_eq!(bp.settings.section, BLUETOOTH);
+            assert_eq!(bp.focus.current, Some(nav_id(BLUETOOTH)));
+            assert!(bp.settings.bt_scan.is_none());
+        }
+    }
+}
+
+impl SettingsState {
+    /// Single UI inspection cache for the original Controller settings and
+    /// the Steam per-game overview. The launcher count only invalidates the
+    /// sample; it is never proof of observed hardware on the overview.
+    pub(in crate::bigpicture) fn observe_controllers(
+        &mut self, count: usize, ctx: &egui::Context,
+    ) -> (&client::DetectionSnapshot, bool) {
+        self.observe_controllers_with(count, ctx, Instant::now(), client::poll_controllers)
+    }
+
+    pub(super) fn observe_controllers_with(
+        &mut self, count: usize, ctx: &egui::Context, now: Instant,
+        read: impl FnOnce() -> client::DetectionSnapshot,
+    ) -> (&client::DetectionSnapshot, bool) {
+        let due = self.controller_follow_up.is_some_and(|when| now >= when);
+        let cold = self.controller_cache.is_none() || self.controller_count != Some(count);
+        self.controller_count = Some(count);
+        let stale = self.controller_cache.as_ref().is_some_and(|(at, _)|
+            now.saturating_duration_since(*at) > Duration::from_secs(3));
+        if cold || due || stale {
+            self.controller_cache = Some((now, read()));
+            self.controller_follow_up = cold.then_some(now + Duration::from_millis(160));
+        }
+        if let Some(at) = self.controller_follow_up {
+            ctx.request_repaint_after(at.saturating_duration_since(now));
+        }
+        (&self.controller_cache.as_ref().expect("inspection cache populated").1,
+            self.controller_follow_up.is_none())
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) enum HubProfile { #[default] SteamOs, Xbox }
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) enum HubPane { #[default] Overview, Layout, Quick, Help }
+
+// A hub focus bookmark has no wizard page; only the wizard parent owns a panel.
+pub(super) struct HubBookmark {
+    pub(super) row_index: Option<usize>,
+    pub(super) scroll: f32,
+    pub(super) scroll_target: f32,
+}
+
+pub(super) struct ControllerHub {
+    pub(super) profile: HubProfile,
+    pub(super) pane: HubPane,
+    pub(super) template: client::pads::templates::ControllerTemplateId,
+    pub(super) root: HubBookmark,
+    pub(super) overview: Option<HubBookmark>,
+}
+
+pub(super) const HUB_ENTRY: &str = "ctrl-layout-hub";
+pub(super) const HUB_BACK: &str = "ctrl-layout-hub-back";
+pub(super) const HUB_LAYOUT: &str = "ctrl-hub-layout";
+pub(super) const HUB_QUICK: &str = "ctrl-hub-quick";
+pub(super) const GAP2_HUB_HELP: &str = "ctrl-hub-layout-help";
+
+// W196 gap18. Design coordinates only; no reference bitmaps or device samples.
+pub(super) fn gap18_stick_geometry(width: f32, unit: f32, right: bool, configured: f32)
+    -> Option<(f32, f32, f32)> {
+    if !width.is_finite() || !unit.is_finite() || unit <= 0.0 || width < 760.0 * unit
+        || !configured.is_finite() { return None; }
+    let radius = 174.0 * unit;
+    let nominal = if right { 542.0 } else { 427.0 };
+    Some(((nominal * unit).clamp(radius, width - radius), radius,
+        configured.clamp(0.0, 0.50) * radius))
+}
+
+pub(super) fn gap18_action_bounds(width: f32, height: f32, unit: Option<f32>) -> Option<[f32; 4]> {
+    let u = unit?;
+    if !u.is_finite() || u<=0. || !width.is_finite() || !height.is_finite()
+        || width<760.*u || height<76.*u { return None; }
+    Some([width-327.*u, (height-76.*u)*0.5, 304.*u, 76.*u])
+}
+
+pub(super) fn gap18_inventory_field(row: Rect, s: f32, unit: Option<f32>) -> Option<SettingsActionField> {
+    let mut field = settings_action_field(row, s)?;
+    if let Some([dx,dy,w,h]) = gap18_action_bounds(row.width(), row.height(), unit) {
+        // Layout relative to the scrolling row; do not move the original hit target.
+        field.button = Rect::from_min_size(row.min + vec2(dx,dy), vec2(w,h));
+        field.title.max.x = field.button.left() - w*(12.0/304.0);
+    }
+    Some(field)
+}
+
+// The launcher inventory has one heading above the detected devices, and a
+// second above the real calibration/configuration actions. These are paint
+// only: the list, count, and action/scroll identity come from the existing rows.
+pub(super) fn steam_controller_heading_rect(origin: egui::Pos2, width: f32, scale: f32, advanced: bool) -> Rect {
+    let s = primitives::sanitize_scale(scale);
+    let (before, height) = if advanced { (25.0, 29.0) } else { (0.0, 30.0) };
+    Rect::from_min_size(origin + vec2(0.0, before * s), vec2(width, height * s))
+}
+
+pub(super) fn steam_controller_advanced_heading_rect(
+    origin: egui::Pos2, width: f32, scale: f32, visible_device_cards: usize,
+) -> Rect {
+    if visible_device_cards < 2 {
+        // No placeholder for unavailable devices: the preceding card gap
+        // already separates a short inventory from the heading.
+        Rect::from_min_size(origin, vec2(width, 23.0 * primitives::sanitize_scale(scale)))
+    } else {
+        steam_controller_heading_rect(origin, width, scale, true)
+    }
+}
+
+pub(super) fn steam_controller_advanced_heading(controller_inventory: bool, key: &str) -> bool {
+    controller_inventory && key == CONTROLLER_CALIBRATION_ENTRY
+}
+
+pub(super) fn paint_steam_controller_heading(
+    p: &Painter, rect: Rect, title: &str, count: Option<(&str, egui::FontId)>, scale: f32,
+) {
+    let clip = rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let p = p.with_clip_rect(clip);
+    let title_width = rect.width() * if count.is_some() { 0.8 } else { 1.0 };
+    // The connected-list heading ink was 4px too high in the 1080p capture.
+    // Keep the matching card and scroll bounds fixed.
+    let ink_y = rect.center().y + if count.is_some() { 2.0 * scale } else { 0.0 };
+    paint::line(&p, pos2(rect.left(), ink_y), Align2::LEFT_CENTER, title,
+        w::font(16.0 * scale), steam_skin_settings::COLOR_SETTING_LABEL, title_width);
+    if let Some((value, font)) = count {
+        paint::line(&p, pos2(rect.right(), ink_y), Align2::RIGHT_CENTER, value,
+            font, steam_skin_settings::COLOR_SETTING_SECONDARY, rect.width() * 0.15);
+    }
+}
+
+pub(super) fn controller_action_field<'a>(key: &str, label: &'a str, action: &'a Act) -> Option<(&'a str, &'static str)> {
+    if let Act::TestController(request) = action {
+        return Some((request.display_name(), t!("Test input")));
+    }
+    match key {
+        "ctrl-refresh" => Some((label, t!("Refresh"))),
+        CONTROLLER_CALIBRATION_ENTRY => Some((label, t!("Open"))),
+        _ => None,
     }
 }

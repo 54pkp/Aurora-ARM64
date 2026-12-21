@@ -171,9 +171,6 @@ impl PageChrome {
     }
 }
 
-// Temporary API for parallel callers that already check the active skin.
-pub(in crate::bigpicture) fn verified_odin_chrome_session() -> bool { true }
-
 /// Compute pure, strictly non-overlapping `40px` Top Bar layout with ZERO Aurora nav tabs
 /// and right status cluster strictly L→R:
 /// `[Download*] [Bell] [Recording*] [BT*] [Wi-Fi] [Battery*] [Clock] [32×32 Square Avatar]`.

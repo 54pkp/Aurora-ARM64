@@ -1,0 +1,716 @@
+//! Notification, overlay, appearance, compatibility and keyboard settings.
+
+use super::*;
+
+pub(super) const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
+
+pub(super) fn load_notif_policy_from_disk() -> notif_rules::NotificationPolicy {
+    let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<notif_rules::NotificationPolicy>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn save_notif_policy_to_disk(policy: &notif_rules::NotificationPolicy) {
+    let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
+    if let Ok(json) = serde_json::to_string_pretty(policy) {
+        let _ = save_json_atomic(&path, &json);
+    }
+}
+
+pub(super) const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
+pub(super) const OSK_SCALE_STEPS_PCT: [u8; 11] = [75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125];
+pub(super) const OSK_OPACITY_STEPS_PCT: [u8; 9] = [60, 65, 70, 75, 80, 85, 90, 95, 100];
+pub(super) const OSK_TRACKPAD_SENS_STEPS_PCT: [u8; 7] = [50, 75, 100, 125, 150, 175, 200];
+
+pub(super) const CORNERS: [FpsCorner; 5] = [
+    FpsCorner::Off,
+    FpsCorner::TopLeft,
+    FpsCorner::TopRight,
+    FpsCorner::BottomLeft,
+    FpsCorner::BottomRight,
+];
+
+pub(crate) fn step_osk_theme(current: OskThemePreset, delta: i32) -> OskThemePreset {
+    step_in(&OskThemePreset::ALL, current, delta)
+}
+
+pub(crate) fn step_osk_position(current: OskPositionMode, delta: i32) -> OskPositionMode {
+    step_in(&OskPositionMode::ALL, current, delta)
+}
+
+pub(super) fn set_osk_position(
+    settings: &mut SettingsState, ctx: &egui::Context, target: OskPositionMode,
+    save: impl FnOnce(&OskPreferences),
+) {
+    // Exactly the existing choice transaction. The offscreen fixture
+    // substitutes an in-memory callback for its real persistence only.
+    settings.osk_prefs.position = target;
+    settings.osk_prefs.sanitize();
+    save(&settings.osk_prefs);
+    ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), settings.osk_prefs.clone()));
+}
+
+pub(super) fn persist_osk_prefs(prefs: &OskPreferences) {
+    let _ = prefs.save_to_disk();
+}
+
+pub(super) fn set_osk_theme(
+    settings: &mut SettingsState, ctx: &egui::Context, target: OskThemePreset,
+    save: impl FnOnce(&OskPreferences),
+) {
+    // Preserve the old Theme choice transaction; tests replace only the save callback.
+    settings.osk_prefs.theme = target;
+    settings.osk_prefs.sanitize();
+    save(&settings.osk_prefs);
+    ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), settings.osk_prefs.clone()));
+}
+
+pub(super) fn osk_theme_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
+    let theme_idx = OskThemePreset::ALL.iter().position(|&p| p == prefs.theme).unwrap_or(0);
+    choice(
+        osk_position_dropdown::THEME_ROW_KEY,
+        t!("Keyboard theme"),
+        t!("Visual style for the Big Picture on-screen keyboard."),
+        prefs.theme.display_name(lang).to_string(),
+        theme_idx == 0,
+        theme_idx + 1 >= OskThemePreset::ALL.len(),
+        step_act(|bp, _, ctx, delta| {
+            let target = step_osk_theme(bp.settings.osk_prefs.theme, delta);
+            set_osk_theme(&mut bp.settings, ctx, target, persist_osk_prefs);
+        }),
+    )
+}
+
+pub(super) fn osk_position_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
+    let pos_idx = OskPositionMode::ALL.iter().position(|&mode| mode == prefs.position).unwrap_or(0);
+    choice(
+        osk_position_dropdown::ROW_KEY,
+        t!("Keyboard position"),
+        t!("Dock at bottom, top, or automatically avoid the active text field."),
+        prefs.position.display_name(lang).to_string(),
+        pos_idx == 0,
+        pos_idx + 1 >= OskPositionMode::ALL.len(),
+        step_act(|bp, _, ctx, delta| {
+            let target = step_osk_position(bp.settings.osk_prefs.position, delta);
+            set_osk_position(&mut bp.settings, ctx, target, persist_osk_prefs);
+        }),
+    )
+}
+
+pub(crate) fn step_osk_scale_pct(current: u8, delta: i32) -> u8 {
+    step_nearest_u8(
+        &OSK_SCALE_STEPS_PCT,
+        current.clamp(osk_prefs::SCALE_PCT_MIN, osk_prefs::SCALE_PCT_MAX),
+        delta,
+    )
+}
+
+pub(crate) fn step_osk_opacity_pct(current: u8, delta: i32) -> u8 {
+    step_nearest_u8(
+        &OSK_OPACITY_STEPS_PCT,
+        current.clamp(osk_prefs::OPACITY_PCT_MIN, osk_prefs::OPACITY_PCT_MAX),
+        delta,
+    )
+}
+
+pub(crate) fn step_osk_trackpad_sensitivity_pct(current: u8, delta: i32) -> u8 {
+    step_nearest_u8(
+        &OSK_TRACKPAD_SENS_STEPS_PCT,
+        current.clamp(
+            osk_prefs::TRACKPAD_SENSITIVITY_MIN,
+            osk_prefs::TRACKPAD_SENSITIVITY_MAX,
+        ),
+        delta,
+    )
+}
+
+pub(super) fn level_name(level: u8) -> &'static str {
+    match level {
+        0 => t!("Low"),
+        2 => t!("High"),
+        _ => t!("Normal"),
+    }
+}
+
+pub(super) fn speed_name(level: u8) -> &'static str {
+    match level {
+        0 => t!("Slow"),
+        2 => t!("Fast"),
+        _ => t!("Normal"),
+    }
+}
+
+pub(super) fn hour(h: u8) -> String {
+    format!("{h:02}:00")
+}
+
+/// A local display/notification projection, not Steam social account settings.
+pub(super) fn local_chat_notification_rows(popups: bool, hide_previews: bool, popup: Act, preview: Act) -> [Row; 2] {
+    [
+        toggle("notif-chat", t!("New chat messages"),
+            t!("Show a pop-up when a friend messages you."), popups, popup),
+        toggle("notif-hide-chat", t!("Hide chat previews"),
+            t!("Hide names and messages in pop-ups. Notification history stays visible."),
+            hide_previews, preview),
+    ]
+}
+
+// Both the old Choice row and the Steam dropdown invoke this live step. The
+// callback gives offline tests the same transaction without persisting preferences.
+pub(super) fn step_interface_skin(
+    ctx: &egui::Context,
+    settings: &mut SettingsState,
+    delta: i32,
+    apply: impl FnOnce(&egui::Context, &mut SettingsState, ActiveSkin),
+) -> ActiveSkin {
+    let cur = current_active_skin(ctx, settings);
+    let index = ActiveSkin::ALL.iter().position(|s| *s == cur).unwrap_or(0);
+    let next = ActiveSkin::ALL[step_index(ActiveSkin::ALL.len(), index, delta, delta > 1)];
+    apply(ctx, settings, next);
+    next
+}
+
+pub(super) fn apply_interface_skin_step(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, delta: i32) {
+    let next = step_interface_skin(ctx, &mut bp.settings, delta, apply_live_skin);
+    let label = match next {
+        ActiveSkin::AuroraDefault => t!("Aurora Default"),
+        ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
+    };
+    f.actions.push(Action::Toast(format!("{}: {}", t!("Interface Skin"), label)));
+}
+
+pub(super) fn appearance_identity_and_theme_rows(active_skin: ActiveSkin, themes_list: &[(Option<String>, String)], active_theme_id: Option<&str>) -> Vec<Row> {
+    let skin_idx = ActiveSkin::ALL
+        .iter()
+        .position(|skin| *skin == active_skin)
+        .unwrap_or(0);
+    let skin_label = match active_skin {
+        ActiveSkin::AuroraDefault => t!("Aurora Default"),
+        ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
+    };
+    let mut out: Vec<Row> = vec![choice(
+        "appearance-interface-skin",
+        t!("Interface Skin"),
+        active_skin.description_for_lang(i18n::language()),
+        skin_label.to_string(),
+        skin_idx == 0,
+        skin_idx + 1 >= ActiveSkin::ALL.len(),
+        step_act(apply_interface_skin_step),
+    )];
+    out.extend(themes_list.iter().map(|(id, name)| {
+        let selected = id.clone();
+        Row::Button {
+            key: format!("theme-{}", id.as_deref().unwrap_or("default")),
+            icon: icons::PAINT,
+            label: name.clone(),
+            danger: false,
+            checked: id.as_deref() == active_theme_id,
+            act: act(move |_, f, _| f.actions.push(Action::ActivateTheme(selected))),
+        }
+    }));
+
+    out
+}
+
+pub(super) fn appearance_reload_theme_row() -> Row {
+    Row::Button {
+        key: "theme-reload".into(),
+        icon: icons::REFRESH,
+        label: t!("Reload themes").into(),
+        danger: false,
+        checked: false,
+        act: act(|bp, f, _| {
+            bp.settings.themes = None;
+            f.actions.push(Action::ReloadThemes);
+        }),
+    }
+}
+
+pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row> {
+    let [chat_popup, chat_preview] = local_chat_notification_rows(
+        flags.toast_messages, flags.hide_chat_previews,
+        flag(|x| &mut x.toast_messages), flag(|x| &mut x.hide_chat_previews),
+    );
+    if !bp.settings.notif_policy_loaded {
+        bp.settings.notif_policy_loaded = true;
+        bp.settings.notif_policy = load_notif_policy_from_disk();
+    }
+    const TOAST_CORNERS: [notif_rules::ToastCorner; 3] = [
+        notif_rules::ToastCorner::BottomRight,
+        notif_rules::ToastCorner::TopRight,
+        notif_rules::ToastCorner::BottomLeft,
+    ];
+    let corner = bp.settings.notif_policy.corner;
+    let corner_idx = TOAST_CORNERS.iter().position(|c| *c == corner).unwrap_or(0);
+    let corner_label = match corner {
+        notif_rules::ToastCorner::BottomRight => t!("Bottom right"),
+        notif_rules::ToastCorner::TopRight => t!("Top right"),
+        notif_rules::ToastCorner::BottomLeft => t!("Bottom left"),
+    };
+    let ach_rule = bp
+        .settings
+        .notif_policy
+        .rule_for(notif_rules::NotificationCategory::AchievementUnlocked);
+    let dl_rule = bp
+        .settings
+        .notif_policy
+        .rule_for(notif_rules::NotificationCategory::DownloadComplete);
+    vec![
+        toggle(
+            "notif-quiet",
+            t!("Do Not Disturb"),
+            t!("Pause chat, Steam and achievement pop-ups without changing the settings below."),
+            flags.do_not_disturb,
+            flag(|x| &mut x.do_not_disturb),
+        ),
+        toggle(
+            "notif-auto-dnd-ingame",
+            t!("Auto Do Not Disturb in games"),
+            t!("Suppress non-critical pop-ups during gameplay (critical low-battery alerts still show)."),
+            bp.settings.notif_policy.auto_dnd_in_game,
+            act(|bp, _, _| {
+                bp.settings.notif_policy.auto_dnd_in_game =
+                    !bp.settings.notif_policy.auto_dnd_in_game;
+                save_notif_policy_to_disk(&bp.settings.notif_policy);
+            }),
+        ),
+        choice(
+            "notif-toast-corner",
+            t!("Notification corner"),
+            t!("Choose which screen corner displays Game Mode notification toasts."),
+            corner_label.to_string(),
+            corner_idx == 0,
+            corner_idx + 1 >= TOAST_CORNERS.len(),
+            menu_step([t!("Bottom right"), t!("Top right"), t!("Bottom left")], Some(corner_idx), |bp, _, _, change| {
+                let cur = bp.settings.notif_policy.corner;
+                let idx = TOAST_CORNERS.iter().position(|c| *c == cur).unwrap_or(0);
+                let next = TOAST_CORNERS[change.index(TOAST_CORNERS.len(), idx)];
+                bp.settings.notif_policy.corner = next;
+                save_notif_policy_to_disk(&bp.settings.notif_policy);
+            }),
+        ),
+        chat_popup,
+        chat_preview,
+        toggle(
+            "notif-steam",
+            t!("Steam notifications"),
+            t!("Show a pop-up for gifts, items, friend requests, sales and more."),
+            flags.toast_notifications,
+            flag(|x| &mut x.toast_notifications),
+        ),
+        toggle(
+            "notif-achievements",
+            t!("Achievement unlocked pop-ups"),
+            t!("Display a toast notification when an achievement unlocks."),
+            ach_rule.show_toast,
+            act(|bp, _, _| {
+                let mut rule = bp
+                    .settings
+                    .notif_policy
+                    .rule_for(notif_rules::NotificationCategory::AchievementUnlocked);
+                rule.show_toast = !rule.show_toast;
+                bp.settings
+                    .notif_policy
+                    .rules
+                    .insert(notif_rules::NotificationCategory::AchievementUnlocked, rule);
+                save_notif_policy_to_disk(&bp.settings.notif_policy);
+            }),
+        ),
+        toggle(
+            "notif-downloads",
+            t!("Download complete pop-ups"),
+            t!("Display a toast notification when a game download finishes."),
+            dl_rule.show_toast,
+            act(|bp, _, _| {
+                let mut rule = bp
+                    .settings
+                    .notif_policy
+                    .rule_for(notif_rules::NotificationCategory::DownloadComplete);
+                rule.show_toast = !rule.show_toast;
+                bp.settings
+                    .notif_policy
+                    .rules
+                    .insert(notif_rules::NotificationCategory::DownloadComplete, rule);
+                save_notif_policy_to_disk(&bp.settings.notif_policy);
+            }),
+        ),
+        Row::Button {
+            key: "notif-open-inbox".into(),
+            icon: icons::BELL,
+            label: t!("Open notifications").into(),
+            danger: false,
+            checked: false,
+            act: act(|bp, f, _| bp.open(Page::Notifications, f.now)),
+        },
+    ]
+}
+
+pub(super) fn overlay_rows(flags: AppFlags) -> Vec<Row> {
+    let corner_idx = CORNERS.iter().position(|c| *c == flags.fps_counter).unwrap_or(0);
+    let corner = match flags.fps_counter {
+        FpsCorner::Off => t!("Off"),
+        FpsCorner::TopLeft => t!("Top left"),
+        FpsCorner::TopRight => t!("Top right"),
+        FpsCorner::BottomLeft => t!("Bottom left"),
+        FpsCorner::BottomRight => t!("Bottom right"),
+    };
+    let mut out = vec![
+        toggle(
+            "ov-enabled",
+            t!("Show the overlay in games"),
+            t!("Open in supported games with Shift+Tab or Guide. Applies on the next game launch."),
+            flags.overlay_enabled,
+            flag(|x| &mut x.overlay_enabled),
+        ),
+        choice(
+            "ov-fps",
+            t!("FPS counter"),
+            t!("Shows how many frames per second the game draws, in a corner of the screen."),
+            corner.to_string(),
+            corner_idx == 0,
+            corner_idx + 1 >= CORNERS.len(),
+            menu_step([t!("Off"), t!("Top left"), t!("Top right"), t!("Bottom left"), t!("Bottom right")], Some(corner_idx), |_, f, _, change| {
+                let flags = f.app.shared_flags();
+                let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
+                l.fps_counter = change.item(&CORNERS, l.fps_counter);
+            }),
+        ),
+    ];
+    if flags.fps_counter != FpsCorner::Off {
+        out.push(toggle(
+            "ov-fps-hc",
+            t!("High contrast color"),
+            t!("Draw the FPS counter in bright high-contrast green for visibility."),
+            flags.fps_high_contrast,
+            flag(|x| &mut x.fps_high_contrast),
+        ));
+    }
+    out.push(Row::Button {
+        key: "ov-preview".into(),
+        icon: icons::EYE,
+        label: t!("Preview overlay").into(),
+        danger: false,
+        checked: false,
+        act: act(|_, f, _| f.actions.push(Action::ToggleOverlay)),
+    });
+    out
+}
+
+pub(super) fn appearance_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    let active_skin = current_active_skin(ctx, &mut bp.settings);
+    let themes_list = bp
+        .settings
+        .themes
+        .get_or_insert_with(|| {
+            let state = f.app.themes.lock().unwrap_or_else(|e| e.into_inner());
+            std::iter::once((None, t!("Default").into()))
+                .chain(state.manager.installed.iter().map(|theme| {
+                    let meta = &theme.manifest.meta;
+                    (Some(meta.id.clone()), meta.name.clone())
+                }))
+                .collect()
+        })
+        .clone();
+
+    let mut out = appearance_identity_and_theme_rows(active_skin, &themes_list, f.app.prefs.active_theme_id.as_deref());
+
+    // Active theme options (Bool, Select, Slider) right inside Big Picture!
+    let active_options = {
+        let st = f.app.themes.lock().unwrap_or_else(|e| e.into_inner());
+        st.manager.active_manifest().and_then(|m| {
+            if m.options.is_empty() {
+                None
+            } else {
+                let id = m.meta.id.clone();
+                let values = st.manager.load_option_values(&id);
+                let opts: Vec<(String, themes::ThemeOption)> =
+                    m.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                Some((id, values, opts))
+            }
+        })
+    };
+    let tr_theme = |raw: &str| {
+        if matches!(raw, "Standard" | "System") {
+            i18n::tr_dyn(&format!("{raw}|theme"))
+        } else {
+            i18n::tr_dyn(raw)
+        }
+    };
+    if let Some((theme_id, values, options)) = active_options {
+        for (opt_key, opt) in options {
+            let current = values.get(&opt_key).unwrap_or(&opt.default);
+            let row_key = format!("theme-opt-{theme_id}-{opt_key}");
+            match opt.kind {
+                themes::OptionKind::Bool => {
+                    let cur = current.as_bool().unwrap_or(false);
+                    let tid = theme_id.clone();
+                    let k = opt_key.clone();
+                    out.push(toggle(
+                        row_key,
+                        &tr_theme(&opt.label),
+                        &tr_theme(&opt.description),
+                        cur,
+                        act(move |_, f, _| {
+                            f.actions.push(Action::SetThemeOption {
+                                theme_id: tid,
+                                key: k,
+                                value: (!cur).to_string(),
+                            });
+                        }),
+                    ));
+                }
+                themes::OptionKind::Select if !opt.choices.is_empty() => {
+                    let cur_val = current.as_str().unwrap_or("");
+                    let idx = opt.choices.iter().position(|c| c.value == cur_val).unwrap_or(0);
+                    let label_shown = tr_theme(&opt.choices[idx].label);
+                    let choices: Vec<String> = opt.choices.iter().map(|c| c.value.clone()).collect();
+                    let tid = theme_id.clone();
+                    let k = opt_key.clone();
+                    out.push(choice(
+                        row_key,
+                        &tr_theme(&opt.label),
+                        &tr_theme(&opt.description),
+                        label_shown,
+                        idx == 0,
+                        idx + 1 >= choices.len(),
+                        keyed_menu_step(opt.choices.iter().map(|c| (c.value.clone(), tr_theme(&c.label))), opt.choices.iter().position(|c| c.value == cur_val), move |_, f, _, change| {
+                            let next = change.index(choices.len(), idx);
+                            f.actions.push(Action::SetThemeOption {
+                                theme_id: tid,
+                                key: k,
+                                value: choices[next].clone(),
+                            });
+                        }),
+                    ));
+                }
+                themes::OptionKind::Slider => {
+                    let min = opt.min.filter(|v| v.is_finite()).unwrap_or(0.0);
+                    let max = opt.max.filter(|v| v.is_finite()).unwrap_or(100.0).max(min);
+                    let step_v = opt.step.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(((max - min) / 10.0).max(1.0));
+                    let cur = current.as_f32().filter(|v| v.is_finite()).unwrap_or(min).clamp(min, max);
+                    let tid = theme_id.clone();
+                    let k = opt_key.clone();
+                    out.push(choice(
+                        row_key,
+                        &tr_theme(&opt.label),
+                        &tr_theme(&opt.description),
+                        format!("{cur:.1}"),
+                        cur <= min + step_v * 0.01,
+                        cur >= max - step_v * 0.01,
+                        step_act(move |_, f, _, delta| {
+                            let next = if delta < 0 {
+                                (cur - step_v).max(min)
+                            } else if cur + step_v <= max + 0.001 {
+                                (cur + step_v).min(max)
+                            } else if delta > 1 {
+                                min
+                            } else {
+                                max
+                            };
+                            f.actions.push(Action::SetThemeOption {
+                                theme_id: tid,
+                                key: k,
+                                value: themes::OptionValue::Number(f64::from(next)).to_string_value(),
+                            });
+                        }),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    out.push(appearance_reload_theme_row());
+    out
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn compatibility_rows(bp: &mut BigPicture) -> Vec<Row> {
+    let need_refresh = bp
+        .settings
+        .proton_cache
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(10));
+    if need_refresh {
+        bp.settings.proton_cache = Some((Instant::now(), client::proton_builds()));
+    }
+    let current = client::proton_override();
+    let builds = bp.settings.proton_cache.as_ref().unwrap().1.clone();
+    let mut out = vec![Row::Button {
+        key: "compat-auto".into(),
+        icon: icons::WINDOWS,
+        label: t!("Automatic").into(),
+        danger: false,
+        checked: current.is_none(),
+        act: act(|_, _, _| client::set_proton_override(None)),
+    }];
+    if builds.is_empty() {
+        out.push(Row::Info {
+            label: t!("No installed Proton versions found.").into(),
+            value: String::new(),
+        });
+    } else if let Some(saved) = current
+        .as_deref()
+        .filter(|saved| !builds.iter().any(|(name, _)| saved.eq_ignore_ascii_case(name)))
+    {
+        out.push(Row::Info {
+            label: t!("Saved Proton is unavailable").into(),
+            value: saved.to_string(),
+        });
+    }
+    out.extend(builds.into_iter().map(|(name, label)| {
+        let checked = current.as_deref().is_some_and(|saved| saved.eq_ignore_ascii_case(&name));
+        Row::Button {
+            key: format!("compat-tool-{name}"),
+            icon: icons::WINDOWS,
+            label,
+            danger: false,
+            checked,
+            act: act(move |_, _, _| client::set_proton_override(Some(name))),
+        }
+    }));
+    out.push(Row::Button {
+        key: "compat-refresh".into(),
+        icon: icons::REFRESH,
+        label: t!("Refresh Proton list").into(),
+        danger: false,
+        checked: false,
+        act: act(|bp, _, _| bp.settings.proton_cache = None),
+    });
+    out
+}
+
+pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
+    if !bp.settings.osk_prefs_loaded {
+        bp.settings.osk_prefs_loaded = true;
+        bp.settings.osk_prefs = OskPreferences::load_or_default();
+        let loaded = bp.settings.osk_prefs.clone();
+        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), loaded));
+    }
+    let lang = i18n::language();
+    let prefs = bp.settings.osk_prefs.clone().sanitized();
+    let scale_frac = f32::from(prefs.scale_pct.saturating_sub(osk_prefs::SCALE_PCT_MIN))
+        / f32::from(osk_prefs::SCALE_PCT_MAX - osk_prefs::SCALE_PCT_MIN);
+    let opacity_frac =
+        f32::from(prefs.opacity_pct.saturating_sub(osk_prefs::OPACITY_PCT_MIN))
+            / f32::from(osk_prefs::OPACITY_PCT_MAX - osk_prefs::OPACITY_PCT_MIN);
+    let sens_frac = f32::from(
+        prefs
+            .trackpad_sensitivity_pct
+            .saturating_sub(osk_prefs::TRACKPAD_SENSITIVITY_MIN),
+    ) / f32::from(
+        osk_prefs::TRACKPAD_SENSITIVITY_MAX - osk_prefs::TRACKPAD_SENSITIVITY_MIN,
+    );
+    let active_langs_summary: String = prefs
+        .enabled_languages
+        .iter()
+        .map(|l| l.short_label())
+        .collect::<Vec<_>>()
+        .join(" · ");
+
+    let mut out = vec![
+        osk_theme_row(&prefs, lang),
+        osk_position_row(&prefs, lang),
+        slider_choice(
+            "osk-scale",
+            t!("Keyboard scale"),
+            t!("Resize the on-screen keyboard (75%–125%)."),
+            format!("{}%", prefs.scale_pct),
+            prefs.scale_pct <= osk_prefs::SCALE_PCT_MIN,
+            prefs.scale_pct >= osk_prefs::SCALE_PCT_MAX,
+            scale_frac,
+            step_act(|bp, _, ctx, delta| {
+                let next = step_osk_scale_pct(bp.settings.osk_prefs.scale_pct, delta);
+                bp.settings.osk_prefs.set_scale_pct(next);
+                let _ = bp.settings.osk_prefs.save_to_disk();
+                let updated = bp.settings.osk_prefs.clone();
+                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+            }),
+        ),
+        slider_choice(
+            "osk-opacity",
+            t!("Keyboard opacity"),
+            t!("Adjust on-screen keyboard translucency (60%–100%)."),
+            format!("{}%", prefs.opacity_pct),
+            prefs.opacity_pct <= osk_prefs::OPACITY_PCT_MIN,
+            prefs.opacity_pct >= osk_prefs::OPACITY_PCT_MAX,
+            opacity_frac,
+            step_act(|bp, _, ctx, delta| {
+                let next = step_osk_opacity_pct(bp.settings.osk_prefs.opacity_pct, delta);
+                bp.settings.osk_prefs.set_opacity_pct(next);
+                let _ = bp.settings.osk_prefs.save_to_disk();
+                let updated = bp.settings.osk_prefs.clone();
+                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+            }),
+        ),
+        slider_choice(
+            "osk-trackpad-sens",
+            t!("Dual-trackpad sensitivity"),
+            t!("Pointer speed when typing with dual trackpads or thumbsticks (50%–200%)."),
+            format!("{}%", prefs.trackpad_sensitivity_pct),
+            prefs.trackpad_sensitivity_pct <= osk_prefs::TRACKPAD_SENSITIVITY_MIN,
+            prefs.trackpad_sensitivity_pct >= osk_prefs::TRACKPAD_SENSITIVITY_MAX,
+            sens_frac,
+            step_act(|bp, _, ctx, delta| {
+                let next = step_osk_trackpad_sensitivity_pct(
+                    bp.settings.osk_prefs.trackpad_sensitivity_pct,
+                    delta,
+                );
+                bp.settings.osk_prefs.set_trackpad_sensitivity_pct(next);
+                let _ = bp.settings.osk_prefs.save_to_disk();
+                let updated = bp.settings.osk_prefs.clone();
+                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+            }),
+        ),
+        toggle(
+            "osk-hover-haptics",
+            t!("Key hover haptics"),
+            t!("Play a subtle rumble pulse when moving focus across virtual keys."),
+            prefs.key_hover_haptics,
+            act(|bp, _, ctx| {
+                bp.settings.osk_prefs.key_hover_haptics =
+                    !bp.settings.osk_prefs.key_hover_haptics;
+                let _ = bp.settings.osk_prefs.save_to_disk();
+                let updated = bp.settings.osk_prefs.clone();
+                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+            }),
+        ),
+        Row::Info {
+            label: t!("Active input languages").into(),
+            value: active_langs_summary,
+        },
+    ];
+
+    for input_lang in [
+        OskInputLanguage::EnUsQwerty,
+        OskInputLanguage::RuRu,
+        OskInputLanguage::ZhCnPinyin,
+    ] {
+        let enabled_now = prefs.enabled_languages.contains(&input_lang);
+        let is_last_enabled = enabled_now && prefs.enabled_languages.len() <= 1;
+        let note = if is_last_enabled {
+            t!("At least one input language must remain active.")
+        } else if input_lang == OskInputLanguage::ZhCnPinyin {
+            t!("Local-only Chinese Pinyin IME (zero cloud keystroke telemetry).")
+        } else {
+            ""
+        };
+        out.push(toggle_enabled(
+            format!("osk-lang-{}", input_lang.bcp47()),
+            input_lang.display_name(lang),
+            note,
+            enabled_now,
+            !is_last_enabled,
+            act(move |bp, _, ctx| {
+                if bp.settings.osk_prefs.toggle_language(input_lang) {
+                    let _ = bp.settings.osk_prefs.save_to_disk();
+                    let updated = bp.settings.osk_prefs.clone();
+                    ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                }
+            }),
+        ));
+    }
+    out
+}

@@ -1,0 +1,1640 @@
+//! Setting choices, sliders and picker focus, painting and input.
+
+use super::*;
+
+pub(super) const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
+
+/// Minimum pointer/touch hit target width for Choice row step arrows (`>= 46.0 * s`).
+pub(crate) const CHOICE_ARROW_HIT_WIDTH: f32 = 48.0;
+
+pub(super) fn skin_preference_path() -> Option<PathBuf> {
+    SkinPreferenceStore::default_path()
+}
+
+/// Resolve the active skin from live egui context temp data (falling back to
+/// the lazily loaded [`SkinPreferenceStore`]). Defaults to [`ActiveSkin::AuroraDefault`].
+pub(crate) fn current_active_skin(ctx: &egui::Context, settings: &mut SettingsState) -> ActiveSkin {
+    if let Some(live) = ctx.data(|d| d.get_temp::<ActiveSkin>(Id::unique(ACTIVE_SKIN_CTX_KEY))) {
+        settings.skin_store.set_active_skin(live);
+        settings.skin_loaded = true;
+        return live;
+    }
+    if !settings.skin_loaded {
+        settings.skin_loaded = true;
+        if let Some(path) = skin_preference_path()
+            && let Ok(loaded) = SkinPreferenceStore::load_from_path(&path)
+        {
+            settings.skin_store = loaded;
+        }
+    }
+    settings.skin_store.active_skin()
+}
+
+/// Persist the chosen skin via [`SkinPreferenceStore`] and immediately push it into
+/// `ctx.data_mut` so the entire Big Picture UI switches on the very next frame.
+pub(crate) fn apply_live_skin(
+    ctx: &egui::Context,
+    settings: &mut SettingsState,
+    next_skin: ActiveSkin,
+) {
+    let path = skin_preference_path();
+    apply_live_skin_with_path(ctx, settings, next_skin, path.as_deref());
+}
+
+pub(crate) fn apply_live_skin_with_path(
+    ctx: &egui::Context,
+    settings: &mut SettingsState,
+    next_skin: ActiveSkin,
+    path: Option<&std::path::Path>,
+) {
+    settings.skin_store.set_active_skin(next_skin);
+    settings.skin_loaded = true;
+    if let Some(path) = path {
+        let _ = settings.skin_store.save_to_path(path);
+    }
+    ctx.data_mut(|d| d.insert_temp(Id::unique(ACTIVE_SKIN_CTX_KEY), next_skin));
+    ctx.request_repaint();
+}
+
+/// Compute symmetric `(left_arrow_x, value_right_x, right_arrow_x)` and
+/// non-overlapping `(left_hit, right_hit)` rects (`width >= 46.0 * s`) for a Choice row.
+pub(crate) fn choice_arrow_geometry(
+    right: f32,
+    center_y: f32,
+    row_h: f32,
+    val_w: f32,
+    s: f32,
+) -> (f32, f32, f32, Rect, Rect) {
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let arrow_gap = 18.0 * s;
+    let right_arrow_x = right - 10.0 * s;
+    let val_right_x = right_arrow_x - arrow_gap;
+    let val_left_x = val_right_x - val_w.max(0.0);
+    let left_arrow_x = val_left_x - arrow_gap;
+    let hit_w = CHOICE_ARROW_HIT_WIDTH * s;
+    let left_hit = Rect::from_center_size(pos2(left_arrow_x, center_y), vec2(hit_w, row_h));
+    let right_hit = Rect::from_center_size(pos2(right_arrow_x, center_y), vec2(hit_w, row_h));
+    if left_hit.right() > right_hit.left() {
+        let mid = (left_arrow_x + right_arrow_x) * 0.5;
+        let trimmed_left = Rect::from_min_max(pos2(mid - hit_w, left_hit.top()), pos2(mid, left_hit.bottom()));
+        let trimmed_right = Rect::from_min_max(pos2(mid, right_hit.top()), pos2(mid + hit_w, right_hit.bottom()));
+        return (left_arrow_x, val_right_x, right_arrow_x, trimmed_left, trimmed_right);
+    }
+    (left_arrow_x, val_right_x, right_arrow_x, left_hit, right_hit)
+}
+
+pub(super) type ChoiceEffect = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context, ChoiceChange)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChoiceChange {
+    Step(i32),
+    Pick(usize),
+}
+
+impl ChoiceChange {
+    pub(super) fn index(self, len: usize, current: usize) -> usize {
+        match self {
+            Self::Step(delta) => step_index(len, current, delta, delta > 1),
+            Self::Pick(i) if i < len => i,
+            Self::Pick(_) => current,
+        }
+    }
+
+    pub(super) fn item<T: Copy + PartialEq>(self, options: &[T], current: T) -> T {
+        let index = options.iter().position(|value| *value == current).unwrap_or(0);
+        options.get(self.index(options.len(), index)).copied().unwrap_or(current)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChoiceOptions {
+    // Stable values separate from visible text (e.g. two audio devices
+    // with the same display name still have different identities).
+    pub(super) entries: Vec<(String, String)>,
+    pub(super) selected: Option<usize>,
+}
+
+pub(super) struct StepAct {
+    pub(super) menu: Option<ChoiceOptions>,
+    pub(super) run: ChoiceEffect,
+}
+
+pub(super) fn step_act(f: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, i32) + 'static) -> StepAct {
+    StepAct {
+        menu: None,
+        run: Box::new(move |bp, frame, ctx, change| {
+            if let ChoiceChange::Step(delta) = change {
+                f(bp, frame, ctx, delta);
+            }
+        }),
+    }
+}
+
+pub(super) fn menu_step<S: Into<String>>(
+    labels: impl IntoIterator<Item = S>, selected: Option<usize>,
+    run: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, ChoiceChange) + 'static,
+) -> StepAct {
+    keyed_menu_step(labels.into_iter().enumerate().map(|(i, label)| (i.to_string(), label.into())), selected, run)
+}
+
+pub(super) fn keyed_menu_step(
+    entries: impl IntoIterator<Item = (String, String)>, selected: Option<usize>,
+    run: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, ChoiceChange) + 'static,
+) -> StepAct {
+    let entries: Vec<_> = entries.into_iter().collect();
+    let menu = (!entries.is_empty()).then(|| ChoiceOptions {
+        selected: selected.filter(|i| *i < entries.len()),
+        entries,
+    });
+    StepAct { menu, run: Box::new(run) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WideSliderKind {
+    Brightness,
+    TextScale,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WideSlider {
+    pub(super) kind: WideSliderKind,
+    pub(super) steps: usize,
+    pub(super) enabled: bool,
+}
+
+pub(super) fn choice(
+    key: impl Into<String>,
+    label: &str,
+    note: &str,
+    value: String,
+    at_start: bool,
+    at_end: bool,
+    step: StepAct,
+) -> Row {
+    Row::Choice {
+        key: key.into(),
+        label: label.into(),
+        note: note.into(),
+        value,
+        at_start,
+        at_end,
+        slider_fraction: None,
+        wide_slider: None,
+        step,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn slider_choice(
+    key: impl Into<String>,
+    label: &str,
+    note: &str,
+    value: String,
+    at_start: bool,
+    at_end: bool,
+    fraction: f32,
+    step: StepAct,
+) -> Row {
+    let clamped = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
+    Row::Choice {
+        key: key.into(),
+        label: label.into(),
+        note: note.into(),
+        value,
+        at_start,
+        at_end,
+        slider_fraction: Some(clamped),
+        wide_slider: None,
+        step,
+    }
+}
+
+pub(super) fn use_wide_slider(mut row: Row, slider: WideSlider, fraction: f32) -> Row {
+    if let Row::Choice { wide_slider, slider_fraction, .. } = &mut row {
+        *wide_slider = Some(slider);
+        *slider_fraction = Some(if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 });
+    }
+    row
+}
+
+pub(super) fn step_nearest_u8(steps: &[u8], current: u8, delta: i32) -> u8 {
+    let idx = steps
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &v)| v.abs_diff(current))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    steps[step_index(steps.len(), idx, delta, delta > 1)]
+}
+
+pub(super) fn step_nearest_u16(steps: &[u16], current: u16, delta: i32) -> u16 {
+    let idx = steps
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &v)| v.abs_diff(current))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    steps[step_index(steps.len(), idx, delta, delta > 1)]
+}
+
+/// Step through a list by `delta`: `-1` clamps at 0, `+1` wraps on A (or steps forward).
+pub(crate) fn step_index(len: usize, current: usize, delta: i32, wrap_forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if delta < 0 {
+        current.saturating_sub(1)
+    } else if current + 1 < len {
+        current + 1
+    } else if wrap_forward {
+        0
+    } else {
+        len - 1
+    }
+}
+
+pub(super) fn step_in<T: PartialEq + Copy>(list: &[T], now: T, delta: i32) -> T {
+    let idx = list.iter().position(|x| *x == now).unwrap_or(0);
+    list[step_index(list.len(), idx, delta, delta > 1)]
+}
+
+/// Maximum width reserved for a Choice row's value text so labels and notes
+/// retain room without truncation at 150% UI scale.
+pub(crate) fn choice_value_max_width(row_width: f32, s: f32) -> f32 {
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let row_width = if row_width.is_finite() && row_width > 0.0 { row_width } else { 0.0 };
+    (row_width * 0.36)
+        .min((row_width - 200.0 * s).max(row_width * 0.28))
+        .max(96.0 * s)
+        .min(row_width * 0.45)
+}
+
+pub(super) const SETTINGS_LIGHT_MIN: u8 = 5;
+pub(super) const SETTINGS_LIGHT_MAX: u8 = 100;
+pub(super) const SETTINGS_LIGHT_POINTS: usize = (SETTINGS_LIGHT_MAX - SETTINGS_LIGHT_MIN) as usize + 1;
+
+pub(super) fn settings_light_request(current: Option<u8>, change: ChoiceChange) -> Option<(u8, bool)> {
+    let current = current?.clamp(SETTINGS_LIGHT_MIN, SETTINGS_LIGHT_MAX);
+    let target = match change {
+        ChoiceChange::Step(direction) if direction != 0 => {
+            (i32::from(current) + 5 * direction.signum())
+                .clamp(i32::from(SETTINGS_LIGHT_MIN), i32::from(SETTINGS_LIGHT_MAX)) as u8
+        }
+        ChoiceChange::Pick(i) if i < SETTINGS_LIGHT_POINTS => SETTINGS_LIGHT_MIN + i as u8,
+        _ => return None,
+    };
+    (target != current).then_some((target, matches!(change, ChoiceChange::Pick(_))))
+}
+
+pub(super) fn settings_wide_slider_index(x: f32, fraction: f32, track: Rect, steps: usize) -> Option<usize> {
+    if steps < 2 || !x.is_finite() || !fraction.is_finite()
+        || !track.left().is_finite() || !track.width().is_finite() || track.width() <= 0.0
+    {
+        return None;
+    }
+    let last = (steps - 1) as f32;
+    let current = (fraction.clamp(0.0, 1.0) * last).round() as usize;
+    let desired = (((x - track.left()) / track.width()).clamp(0.0, 1.0) * last).round() as usize;
+    (desired != current).then_some(desired)
+}
+
+pub(super) const TEXT_SCALE_STEPS: [u8; 6] = [100, 110, 120, 130, 140, 150];
+
+pub(super) fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f32 {
+    let logical = match kind {
+        WideSliderKind::Brightness => 74.0,
+        WideSliderKind::TextScale => 92.0,
+    };
+    logical * primitives::sanitize_scale(scale)
+}
+
+pub(super) fn settings_wide_slider_row_height(kind: WideSliderKind, scale: f32, steam_launcher: bool) -> f32 {
+    let base = settings_wide_slider_height(kind, scale);
+    if steam_launcher && kind == WideSliderKind::TextScale {
+        base + 0.9 * primitives::sanitize_scale(scale)
+    } else {
+        base
+    }
+}
+
+/// Draw the reference marker at Aurora's actual default step. Unlike Steam's
+/// pictured value, Aurora's default is the left endpoint; the painter is
+/// not a reset button and never changes the selectable range.
+pub(super) fn settings_text_scale_default_marker(card: Rect, field: Rect, scale: f32) -> Option<[egui::Pos2; 3]> {
+    let s = primitives::sanitize_scale(scale);
+    let default = TEXT_SCALE_STEPS.iter()
+        .position(|&pct| pct == accessibility::DEFAULT_UI_TEXT_SCALE_PCT)?;
+    let guide = primitives::compute_sp_slider_geometry(field, default as f32 / (TEXT_SCALE_STEPS.len() - 1) as f32, s);
+    if !guide.track.is_positive() {
+        return None;
+    }
+    let tip = guide.handle_center - vec2(0.0, guide.handle_radius + 0.5 * s);
+    let points = [tip + vec2(-6.1 * s, -6.3 * s), tip + vec2(6.1 * s, -6.3 * s), tip];
+    points.iter().all(|&point| card.contains(point)).then_some(points)
+}
+
+pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale: f32) -> (Rect, bool) {
+    let s = primitives::sanitize_scale(scale);
+    let pad = steam_skin_settings::settings_field_inset(rect.width(), s);
+    let interior = (rect.width() - 2.0 * pad).max(0.0);
+    // Compact windows should still get a real track, even when the icon cannot fit.
+    let show_icon = kind == WideSliderKind::Brightness && interior >= 80.0 * s;
+    // The shared slider geometry already insets the track by one thumb
+    // radius (12px). Settings wants that inset once, not twice.
+    let x0 = rect.left() + if show_icon { 32.0 * s } else { 0.0 };
+    let x1 = rect.right();
+    let y = rect.top() + if kind == WideSliderKind::Brightness { 50.0 * s } else { 54.0 * s };
+    (
+        Rect::from_min_max(pos2(x0, y - 14.0 * s), pos2(x1.max(x0), y + 14.0 * s)).intersect(rect),
+        show_icon,
+    )
+}
+
+pub(super) fn paint_settings_sun(p: &Painter, center: egui::Pos2, s: f32, color: Color32) {
+    p.circle_filled(center, 4.0 * s, color);
+    let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+    for (x, y) in [
+        (-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0),
+        (-diagonal, -diagonal), (diagonal, -diagonal),
+        (-diagonal, diagonal), (diagonal, diagonal),
+    ] {
+        let d = vec2(x, y) * s;
+        p.line_segment([center + d * 6.2, center + d * 9.5], egui::Stroke::new(2.0 * s, color));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_settings_wide_slider(
+    p: &Painter, rect: Rect, slider: WideSlider, fraction: f32,
+    label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
+) -> Rect {
+    let s = primitives::sanitize_scale(scale);
+    let (track, show_icon) = settings_wide_slider_track(rect, slider.kind, s);
+    let pad = steam_skin_settings::settings_field_inset(rect.width(), s);
+    let left = rect.left() + pad;
+    let right = rect.right() - pad;
+    let inner = (right - left).max(0.0);
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let pos_y = rect.top() + 12.0 * s;
+    let label_color = if slider.enabled {
+        steam_skin_settings::COLOR_SETTING_LABEL
+    } else {
+        steam_skin_settings::COLOR_TEXT_SECONDARY
+    };
+    let status = if !note.is_empty() { note } else if focused { value } else { "" };
+    let status_width = if status.is_empty() { 0.0 } else { inner * 0.40 };
+    paint::line(
+        &p, pos2(left, pos_y), Align2::LEFT_TOP, label, w::font(16.0 * s),
+        label_color, (inner - status_width - if status_width > 0.0 { 8.0 * s } else { 0.0 }).max(0.0),
+    );
+    if status_width > 0.0 {
+        paint::line(
+            &p, pos2(right, pos_y), Align2::RIGHT_TOP, status, w::font(12.0 * s),
+            steam_skin_settings::COLOR_TEXT_PRIMARY, status_width,
+        );
+    }
+    if show_icon {
+        paint_settings_sun(&p, pos2(left + 9.5 * s, track.center().y), s, label_color);
+    }
+    if track.is_positive() {
+        let mut track_p = p.with_clip_rect(rect);
+        if !slider.enabled {
+            track_p.set_opacity(0.45);
+        }
+        primitives::paint_sp_slider_track(
+            &track_p, track, fraction, None, focused && slider.enabled, false, s,
+        );
+    }
+    if slider.kind == WideSliderKind::TextScale {
+        if steam_launcher && slider.enabled
+            && let Some(points) = settings_text_scale_default_marker(rect, track, s)
+        {
+            p.add(egui::Shape::convex_polygon(points.into(),
+                steam_skin_settings::COLOR_TEXT_SECONDARY, egui::Stroke::NONE));
+        }
+        let (bottom_pad, font) = if steam_launcher {
+            (11.6, w::font_semibold(10.75 * s))
+        } else {
+            (9.0, w::font(11.0 * s))
+        };
+        let y = rect.bottom() - bottom_pad * s;
+        for (align, x, label) in [
+            (Align2::LEFT_BOTTOM, left, t!("Smaller text")),
+            (Align2::RIGHT_BOTTOM, right, t!("Larger text")),
+        ] {
+            paint::line(&p, pos2(x, y), align, label, font.clone(),
+                steam_skin_settings::COLOR_TEXT_PRIMARY, inner * 0.48);
+        }
+    }
+    track
+}
+
+pub(super) fn skin_dropdown_root(bp: &BigPicture) -> bool {
+    let root = bp.is_steam_skin()
+        && matches!(bp.page(), Page::Settings)
+        && bp.settings.section == APPEARANCE
+        && !bp.settings.steam_theme_nav.is_open()
+        && !bp.osk_open()
+        && bp.settings.eject_confirm.is_none()
+        && bp.settings.signout_guard.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let root = root && bp.settings.wifi_modal.is_none();
+    root
+}
+
+pub(in crate::bigpicture) fn skin_dropdown_open(bp: &BigPicture) -> bool {
+    skin_dropdown_root(bp) && bp.settings.skin_dropdown.is_open()
+}
+
+pub(super) fn restore_skin_row_focus(bp: &mut BigPicture) {
+    if matches!(bp.page(), Page::Settings)
+        && bp.settings.section == APPEARANCE
+        && !bp.settings.steam_theme_nav.is_open()
+    {
+        let id = skin_dropdown::root_focus_id();
+        bp.focus.current = Some(id);
+        bp.settings.last_focus = Some(id);
+        bp.settings.pending_step = None;
+    }
+}
+
+pub(super) fn try_open_skin_row(
+    bp: &mut BigPicture, ctx: &egui::Context, key: &str, visible: bool, activated: bool,
+) -> bool {
+    if key != skin_dropdown::ROW_KEY || !visible || !activated || !skin_dropdown_root(bp)
+        || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
+    {
+        return false;
+    }
+    let live = current_active_skin(ctx, &mut bp.settings);
+    let open = bp.settings.skin_dropdown.open(ctx, live);
+    if open {
+        restore_skin_row_focus(bp);
+    }
+    open
+}
+
+pub(in crate::bigpicture) fn consume_skin_dropdown_back(bp: &mut BigPicture) -> bool {
+    if !skin_dropdown_open(bp) || !bp.settings.skin_dropdown.cancel_from_host() {
+        return false;
+    }
+    restore_skin_row_focus(bp);
+    true
+}
+
+pub(super) fn osk_position_dropdown_root(bp: &BigPicture) -> bool {
+    let root = bp.is_steam_skin()
+        && matches!(bp.page(), Page::Settings)
+        && bp.settings.section == KEYBOARD
+        && !bp.settings.skin_dropdown.is_open()
+        && !bp.osk_open()
+        && bp.menu.is_none()
+        && bp.quick_access.is_none()
+        && !bp.launch_dialog
+        && !bp.pin_modal_open()
+        && !bp.cloud_conflict.is_open()
+        && !bp.activate_product.is_open()
+        && bp.settings.eject_confirm.is_none()
+        && bp.settings.signout_guard.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let root = root && bp.settings.wifi_modal.is_none();
+    root
+}
+
+pub(super) fn restore_osk_position_row_focus(bp: &mut BigPicture) {
+    if matches!(bp.page(), Page::Settings) && bp.settings.section == KEYBOARD {
+        let id = osk_position_dropdown::root_focus_id();
+        bp.focus.current = Some(id);
+        bp.settings.last_focus = Some(id);
+        bp.settings.pending_step = None;
+    }
+}
+
+pub(super) fn try_open_osk_position_row(
+    bp: &mut BigPicture, ctx: &egui::Context, key: &str, visible: bool, activated: bool,
+) -> bool {
+    if key != osk_position_dropdown::ROW_KEY || !visible || !activated
+        || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
+    {
+        return false;
+    }
+    let eligible = osk_position_dropdown_root(bp) && crate::bigpicture::handoff::focused(ctx);
+    let live = bp.settings.osk_prefs.position;
+    if !bp.settings.osk_position_dropdown.open(ctx, eligible, live) {
+        return false;
+    }
+    restore_osk_position_row_focus(bp);
+    true
+}
+
+pub(super) fn consume_osk_position_back(bp: &mut BigPicture) -> bool {
+    if !osk_position_dropdown_root(bp) || !bp.settings.osk_position_dropdown.cancel_from_host() {
+        return false;
+    }
+    restore_osk_position_row_focus(bp);
+    true
+}
+
+pub(super) fn restore_osk_theme_row_focus(bp: &mut BigPicture) {
+    if matches!(bp.page(), Page::Settings) && bp.settings.section == KEYBOARD {
+        let id = osk_position_dropdown::theme_root_focus_id();
+        bp.focus.current = Some(id);
+        bp.settings.last_focus = Some(id);
+        bp.settings.pending_step = None;
+    }
+}
+
+pub(super) fn try_open_osk_theme_row(
+    bp: &mut BigPicture, ctx: &egui::Context, key: &str, visible: bool, activated: bool,
+) -> bool {
+    if key != osk_position_dropdown::THEME_ROW_KEY || !visible || !activated
+        || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
+    {
+        return false;
+    }
+    let eligible = osk_position_dropdown_root(bp) && crate::bigpicture::handoff::focused(ctx);
+    let live = bp.settings.osk_prefs.theme;
+    if !bp.settings.osk_theme_dropdown.open(ctx, eligible, live) {
+        return false;
+    }
+    restore_osk_theme_row_focus(bp);
+    true
+}
+
+pub(super) fn consume_osk_theme_back(bp: &mut BigPicture) -> bool {
+    if !osk_position_dropdown_root(bp) || !bp.settings.osk_theme_dropdown.cancel_from_host() {
+        return false;
+    }
+    restore_osk_theme_row_focus(bp);
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ListedChoiceOrigin {
+    pub(super) section: usize,
+    pub(super) row: Id,
+    pub(super) title: String,
+    pub(super) value: String,
+    pub(super) options: ChoiceOptions,
+}
+
+/// Identify genuine host settings by section and stable ID, never localized titles.
+pub(super) fn gap4_menu(section: usize, id: Id) -> Option<crate::bigpicture::steam_ui::gap5_geometry::Menu> {
+    use crate::bigpicture::steam_ui::gap5_geometry::Menu;
+    [(SYSTEM, "gen-lang", Menu::Language), (DISPLAY, "disp-resolution", Menu::Resolution),
+        (DISPLAY, "disp-max-game-resolution", Menu::Resolution)].into_iter()
+        .find(|(s, key, _)| section == *s && id == Id::unique(("bp-set-row", *s, *key)))
+        .map(|(_, _, menu)| menu)
+}
+
+/// The reference's color launcher precedes the resolution group; move the actual
+/// action, not a synthetic lookalike. Expanded color controls travel together.
+pub(super) fn gap4_display_order(rows: &mut Vec<Row>) {
+    if !rows.iter().any(|r| matches!(r, Row::Toggle { key, .. } if key == "disp-auto-resolution"))
+        || !rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE)) {
+        return;
+    }
+    let (colors, mut rest): (Vec<_>, _) = std::mem::take(rows).into_iter().partition(|r|
+        matches!(r, Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE) || display_color_group_member(r));
+    let at = rest.iter().position(|r| matches!(r, Row::Toggle { key, .. } if key == "disp-auto-resolution")).unwrap();
+    rest.splice(at..at, colors);
+    *rows = rest;
+}
+
+#[derive(Default)]
+pub(super) struct ListedDropdown {
+    pub(super) opened: Option<(ListedChoiceOrigin, u64)>,
+    pub(super) fresh: Option<(u64, StepAct)>,
+    pub(super) context: Option<egui::Context>,
+    pub(super) closed_frame: Option<u64>,
+    pub(super) focus: crate::bigpicture::focus::Focus,
+}
+
+impl ListedDropdown {
+    pub(super) fn is_open(&self) -> bool { self.opened.is_some() }
+
+    pub(super) fn closed_this_frame(&self, ctx: &egui::Context) -> bool {
+        self.closed_frame == Some(ctx.cumulative_frame_nr())
+    }
+
+    pub(super) fn route_row(&mut self, ctx: &egui::Context, origin: ListedChoiceOrigin, step: StepAct, open: bool) {
+        let frame = ctx.cumulative_frame_nr();
+        if let Some((opened, _)) = &self.opened {
+            if opened == &origin {
+                self.fresh = Some((frame, step));
+            } else if (opened.section, opened.row) == (origin.section, origin.row) {
+                self.fresh = None; // the same row no longer offers the reviewed options
+            }
+            return;
+        }
+        if !open || self.closed_this_frame(ctx) {
+            return;
+        }
+        self.focus = crate::bigpicture::focus::Focus::default();
+        self.context = Some(ctx.clone());
+        self.opened = Some((origin, frame));
+        self.fresh = Some((frame, step));
+        ctx.request_repaint();
+    }
+
+    pub(super) fn close(&mut self, ctx: &egui::Context) -> Option<(usize, Id)> {
+        let (origin, _) = self.opened.take()?;
+        self.context = None;
+        self.fresh = None;
+        self.focus = crate::bigpicture::focus::Focus::default();
+        self.closed_frame = Some(ctx.cumulative_frame_nr());
+        ctx.request_repaint();
+        Some((origin.section, origin.row))
+    }
+
+    pub(super) fn draw(
+        &mut self, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame, gap4_unit: Option<f32>,
+    ) -> Option<(usize, Id, Option<(StepAct, usize)>)> {
+        let (origin, opened_frame) = self.opened.as_ref()?;
+        let ctx = ui.ctx();
+        let frame = ctx.cumulative_frame_nr();
+        let screen = screen.intersect(ui.clip_rect());
+        let s = primitives::sanitize_scale(scale);
+        let fresh = self.fresh.as_ref().is_some_and(|(at, _)| *at == frame);
+        if !fresh || !crate::bigpicture::handoff::focused(ctx) || !ui.is_enabled()
+            || !primitives::rect_is_finite(screen) || screen.width() < 120.0 * s || screen.height() < 135.0 * s
+            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            return self.close(ctx).map(|(section, row)| (section, row, None));
+        }
+        if *opened_frame == frame {
+            ctx.request_repaint();
+            return None; // the opening A or pointer click is never a selection
+        }
+        let pointer = ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released());
+        let dir = input.dir.filter(|_| !pointer);
+        self.focus.begin_drawer(ui, dir, input.confirm && !pointer && dir.is_none(), |_| false, false);
+        let names: Vec<_> = origin.options.entries.iter().map(|(_, label)| label.as_str()).collect();
+        let selected = origin.options.selected.unwrap_or(names.len());
+        if origin.options.selected.is_none() && self.focus.current.is_none() {
+            self.focus.current = Some(Id::unique(("sp-dropdown-opt", origin.title.as_str(), 0usize)));
+        }
+        let outcome = if let Some((menu, unit)) = gap4_menu(origin.section, origin.row).zip(gap4_unit) {
+            // Only explicit picks from the fresh authoritative option snapshot may reach the backend.
+            // The final row is a dismissal, never an out-of-range display or language preference.
+            let cancel = t!("Cancel");
+            let mut visible = names.clone();
+            visible.push(&cancel);
+            let sheet_id = origin.row.with(("gap4-options", *opened_frame));
+            match crate::bigpicture::steam_ui::gap5_picker::show(ui, &mut self.focus, screen, sheet_id, menu,
+                &visible, origin.options.selected, unit, s) {
+                primitives::SpDropdownOutcome::Selected(index) if index == names.len() =>
+                    primitives::SpDropdownOutcome::Cancelled,
+                outcome => outcome,
+            }
+        } else {
+            primitives::sp_dropdown_overlay(ui, &mut self.focus, screen, &origin.title, &names, selected, s)
+        };
+        match outcome {
+            primitives::SpDropdownOutcome::Open => None,
+            primitives::SpDropdownOutcome::Cancelled => self.close(ctx).map(|(section, row)| (section, row, None)),
+            primitives::SpDropdownOutcome::Selected(index) => {
+                let valid = index < names.len() && Some(index) != origin.options.selected;
+                let pick = self.fresh.take().filter(|_| valid).map(|(_, step)| (step, index));
+                self.close(ctx).map(|(section, row)| (section, row, pick))
+            }
+        }
+    }
+}
+
+pub(super) fn listed_dropdown_root(bp: &BigPicture) -> bool {
+    let root = bp.is_steam_skin() && matches!(bp.page(), Page::Settings)
+        && !bp.osk_open() && bp.menu.is_none() && bp.quick_access.is_none()
+        && !bp.launch_dialog && !bp.pin_modal_open() && !bp.cloud_conflict.is_open()
+        && !bp.activate_product.is_open() && bp.settings.eject_confirm.is_none()
+        && bp.settings.signout_guard.is_none() && !network_details_open(bp)
+        && !storage_details_open(bp) && bp.settings.bluetooth_overview_parent.is_none()
+        && !controller_calibration_active(bp);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let root = root && bp.settings.wifi_modal.is_none();
+    root
+}
+
+pub(super) fn restore_listed_choice(bp: &mut BigPicture, section: usize, row: Id) {
+    if matches!(bp.page(), Page::Settings) && bp.settings.section == section {
+        bp.focus.current = Some(row);
+        bp.focus.by_pointer = false;
+        bp.settings.last_focus = Some(row);
+        bp.settings.pending_step = None;
+    }
+}
+
+pub(super) fn consume_listed_back(bp: &mut BigPicture) -> bool {
+    let Some(ctx) = bp.settings.listed_dropdown.context.clone() else { return false };
+    if let Some((section, row)) = bp.settings.listed_dropdown.close(&ctx) {
+        restore_listed_choice(bp, section, row);
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn route_listed_setting_row(
+    bp: &mut BigPicture, ctx: &egui::Context, id: Id, title: &str, value: &str,
+    visible: bool, activated: bool, step: StepAct,
+) {
+    if !visible || !listed_dropdown_root(bp) {
+        return;
+    }
+    let open = activated && !settings_dropdown_open(bp)
+        && !settings_dropdown_closed_this_frame(bp, ctx) && crate::bigpicture::handoff::focused(ctx);
+    if !open && !bp.settings.listed_dropdown.is_open() {
+        return;
+    }
+    let Some(options) = step.menu.clone() else { return };
+    let section = bp.settings.section;
+    let origin = ListedChoiceOrigin {
+        section, row: id, title: title.to_owned(), value: value.to_owned(), options,
+    };
+    bp.settings.listed_dropdown.route_row(ctx, origin, step, open);
+    if open {
+        restore_listed_choice(bp, section, id);
+    }
+}
+
+/// Positions relative to the row's left edge. Measurement and painting must share these:
+/// a fixed 100px text floor used to paint labels over the selector in narrow content panes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SettingsDropdownColumns {
+    pub(super) label_left: f32,
+    pub(super) label_right: f32,
+    pub(super) selector_left: f32,
+    pub(super) selector_right: f32,
+}
+
+/// The full Steam selector matches real equivalent choices (e.g. language,
+/// keyboard positioning and the color filter). Aurora-specific choices use the
+/// compact action column, not a full-width Steam system-control lookalike.
+pub(super) fn settings_dropdown_uses_compact_column(key: &str) -> bool {
+    matches!(key,
+        "disp-refresh-rate" | "disp-color-preset"
+        | "ctrl-global-virtual-target" | "ctrl-global-face-layout" | "ctrl-hints"
+        | "appearance-interface-skin"
+    )
+}
+
+pub(super) fn settings_dropdown_preferred_width(key: &str, value_width: f32, scale: f32) -> f32 {
+    const COMPACT_MIN: f32 = 160.0;
+    const COMPACT_MAX: f32 = 205.0;
+    if !settings_dropdown_uses_compact_column(key) {
+        return steam_skin_settings::SETTINGS_SELECTOR_WIDTH;
+    }
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let ink = if value_width.is_finite() { value_width.max(0.0) / scale } else { 0.0 };
+    // Same padding/caret as the standard box; long text still ellipsizes.
+    (ink + 52.0).clamp(COMPACT_MIN, COMPACT_MAX)
+}
+
+pub(super) fn settings_dropdown_columns(width: f32, s: f32, preferred_width: f32) -> SettingsDropdownColumns {
+    let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let inset = steam_skin_settings::settings_field_inset(width, s);
+    let selector_right = width - inset;
+    let selector_left = selector_right - (preferred_width * s).min(width * 0.55);
+    SettingsDropdownColumns {
+        label_left: inset,
+        label_right: (selector_left - 12.0 * s).max(inset),
+        selector_left,
+        selector_right,
+    }
+}
+
+pub(super) fn settings_dropdown_box(rect: Rect, s: f32, cols: SettingsDropdownColumns) -> Rect {
+    let h = (steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * s).min(rect.height());
+    Rect::from_min_max(
+        pos2(rect.left() + cols.selector_left, rect.center().y - h * 0.5),
+        pos2(rect.left() + cols.selector_right, rect.center().y + h * 0.5),
+    )
+}
+
+pub(super) fn steam_customization_intro_visible(
+    steam_launcher: bool, section: usize, themes_open: bool, key: &str,
+) -> bool {
+    steam_launcher && section == APPEARANCE && !themes_open && key == skin_dropdown::ROW_KEY
+}
+
+/// Use the reference launcher subsection spacing without presenting the
+/// reference's startup movies as an Aurora feature.
+pub(super) fn paint_steam_customization_intro(
+    p: &Painter, origin: egui::Pos2, width: f32, scale: f32, title: &str, description: &str,
+) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    let label = steam_skin_settings::COLOR_SETTING_LABEL;
+    let muted = steam_skin_settings::COLOR_SETTING_SECONDARY;
+    let heading = layout_wrapped(p, title, w::font(16.0 * s), label, width, 2);
+    let note = layout_wrapped(p, description, w::font(12.0 * s), muted, width, 5);
+    let heading_y = origin.y + 7.0 * s;
+    let note_y = heading_y + heading.size().y + 11.0 * s;
+    let next_y = (note_y + note.size().y + 3.0 * s).max(origin.y + 58.0 * s);
+    let clip = Rect::from_min_max(origin, pos2(origin.x + width, next_y)).intersect(p.clip_rect());
+    if clip.is_positive() {
+        let p = p.with_clip_rect(clip);
+        p.galley(pos2(origin.x, heading_y), heading, label);
+        p.galley(pos2(origin.x, note_y), note, muted);
+    }
+    next_y
+}
+
+pub(super) fn settings_compact_display_refresh(launcher_display: bool, listed_row: bool, key: &str) -> bool {
+    launcher_display && listed_row && key == "disp-refresh-rate"
+}
+
+/// The launcher reserves a compact first Display field after Brightness.
+/// Keep Aurora's real refresh selector and detail text in that footprint when
+/// they fit; wrapping still expands the card and its original hit target.
+pub(super) fn settings_dropdown_note_gap(compact_refresh: bool, scale: f32) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    (if compact_refresh { 3.0 } else { 6.0 }) * s
+}
+
+pub(super) fn settings_display_refresh_row_height(label_h: f32, note_h: Option<f32>, scale: f32) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    let content = label_h + note_h.map_or(0.0, |h| h + settings_dropdown_note_gap(true, s));
+    (content.max(32.0 * s) + 10.0 * s).max(49.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
+}
+
+pub(super) fn settings_display_refresh_selector_box(row: Rect, s: f32, columns: SettingsDropdownColumns) -> Rect {
+    let outer = settings_dropdown_box(row, s, columns);
+    let height = (32.0 * primitives::sanitize_scale(s)).min(outer.height());
+    Rect::from_min_max(
+        pos2(outer.left(), outer.center().y - height * 0.5),
+        pos2(outer.right(), outer.center().y + height * 0.5),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SettingsDropdownLayout {
+    pub(super) columns: SettingsDropdownColumns,
+    pub(super) paint_scale: f32,
+    pub(super) theme_swatch_left: Option<f32>,
+}
+
+pub(super) fn settings_dropdown_layout(width: f32, s: f32, preferred_width: f32) -> SettingsDropdownLayout {
+    // Full selectors have a measured equivalent in the reference. Do not
+    // widen Aurora-specific compact options against unrelated Steam rows.
+    let paint_scale = if preferred_width >= steam_skin_settings::SETTINGS_SELECTOR_WIDTH {
+        steam_settings_reference_scale(s)
+    } else {
+        primitives::sanitize_scale(s)
+    };
+    SettingsDropdownLayout {
+        columns: settings_dropdown_columns(width, paint_scale, preferred_width),
+        paint_scale,
+        theme_swatch_left: None,
+    }
+}
+
+/// The official Keyboard theme row reserves a square and separate small
+/// gutter. Keep that space only when the longest real local theme label fits.
+pub(super) fn settings_keyboard_theme_layout(
+    mut layout: SettingsDropdownLayout, longest_label: f32, launcher_theme_row: bool,
+) -> SettingsDropdownLayout {
+    if !launcher_theme_row || !longest_label.is_finite() {
+        return layout;
+    }
+    let s = layout.paint_scale;
+    let side = steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * s;
+    let gap = 10.0 * s;
+    let cols = &mut layout.columns;
+    let old_width = cols.selector_right - cols.selector_left;
+    // The same selector painter reserves 2×16px side padding, a 12px
+    // chevron, and 8px between ink and chevron.
+    let value_room = old_width - side - gap - 52.0 * s;
+    if value_room >= longest_label.max(86.0 * s) {
+        layout.theme_swatch_left = Some(cols.selector_right - side);
+        cols.selector_right -= side + gap;
+    }
+    layout
+}
+
+pub(super) fn settings_keyboard_theme_swatch_rect(row: Rect, layout: SettingsDropdownLayout) -> Option<Rect> {
+    let left = layout.theme_swatch_left?;
+    let side = steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * layout.paint_scale;
+    let height = side.min(row.height());
+    Some(Rect::from_min_size(
+        pos2(row.left() + left, row.center().y - height * 0.5), vec2(side, height),
+    ))
+}
+
+/// A paint-only sample of the current keyboard colors. It is part of the
+/// theme row, not another focus target, preview action, or external purchase.
+pub(super) fn paint_settings_keyboard_theme_swatch(
+    p: &Painter, rect: Rect, colors: crate::bigpicture::steam_skin_osk::OskSkinColors, scale: f32,
+) {
+    if !rect.is_positive() {
+        return;
+    }
+    let p = p.with_clip_rect(rect);
+    let s = primitives::sanitize_scale(scale);
+    p.rect_filled(rect, paint::radius(2.0 * s), steam_skin_settings::COLOR_SETTING_SELECTOR);
+    let board = rect.shrink2(vec2(rect.width() * 0.08, rect.height() * 0.18));
+    p.rect_filled(board, paint::radius(2.0 * s), colors.shell_bg);
+    let key = |x0, y0, x1, y1, color| {
+        let xy = |x, y| board.min + board.size() * vec2(x, y);
+        let key = Rect::from_min_max(xy(x0, y0), xy(x1, y1));
+        let r = paint::radius(0.65 * s);
+        p.rect_filled(key, r, color);
+        p.rect_stroke(key, r, egui::Stroke::new((0.5 * s).min(key.height() * 0.18), colors.border_subtle),
+            egui::StrokeKind::Inside);
+    };
+    for y in [0.16, 0.41] {
+        for i in 0..5 {
+            let x = 0.085 + 0.17 * i as f32;
+            key(x, y, x + 0.13, y + 0.18, colors.key_idle);
+        }
+    }
+    key(0.085, 0.67, 0.215, 0.85, colors.key_modifier);
+    key(0.255, 0.67, 0.725, 0.85, colors.key_idle);
+    key(0.765, 0.67, 0.895, 0.85, colors.key_accent);
+}
+
+pub(super) fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: &str, focused: bool, s: f32) {
+    if !rect.is_positive() {
+        return;
+    }
+    let (fill, ink) = if focused {
+        (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
+    } else {
+        (steam_skin_settings::COLOR_SETTING_SELECTOR, steam_skin_settings::COLOR_SETTING_LABEL)
+    };
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    p.rect_filled(rect, paint::radius(2.0 * s), fill);
+    let inset = (16.0 * s).min(rect.width() * 0.20);
+    let half = (6.0 * s).min(rect.width() * 0.10).min(rect.height() * 0.25);
+    let center = pos2(rect.right() - inset - half, rect.center().y);
+    let glyph = [
+        pos2(center.x - half, center.y - half * 0.5),
+        pos2(center.x + half, center.y - half * 0.5),
+        pos2(center.x, center.y + half * 0.5),
+    ];
+    let right = center.x - half - (8.0 * s).min(rect.width() * 0.1);
+    let left = rect.left() + inset;
+    if right > left {
+        let bounds = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
+        paint::line(
+            &p.with_clip_rect(bounds), pos2(left, rect.center().y), Align2::LEFT_CENTER,
+            value, w::font(16.0 * s), ink, bounds.width(),
+        );
+    }
+    if half > 0.0 {
+        p.add(egui::Shape::convex_polygon(glyph.to_vec(), ink, egui::Stroke::NONE));
+    }
+}
+
+pub(super) fn settings_dropdown_open(bp: &BigPicture) -> bool {
+    bp.settings.skin_dropdown.is_open() || bp.settings.osk_position_dropdown.is_open()
+        || bp.settings.osk_theme_dropdown.is_open() || bp.settings.listed_dropdown.is_open()
+}
+
+pub(super) enum VisibleSettingsDropdown {
+    Skin,
+    KeyboardPosition,
+    KeyboardTheme,
+}
+
+pub(super) fn visible_settings_dropdown(bp: &BigPicture) -> Option<VisibleSettingsDropdown> {
+    if skin_dropdown_open(bp) {
+        return Some(VisibleSettingsDropdown::Skin);
+    }
+    if !osk_position_dropdown_root(bp) {
+        return None;
+    }
+    if bp.settings.osk_position_dropdown.is_open() {
+        Some(VisibleSettingsDropdown::KeyboardPosition)
+    } else if bp.settings.osk_theme_dropdown.is_open() {
+        Some(VisibleSettingsDropdown::KeyboardTheme)
+    } else {
+        None
+    }
+}
+
+pub(in crate::bigpicture) fn settings_dropdown_visible(bp: &BigPicture) -> bool {
+    visible_settings_dropdown(bp).is_some()
+        || (listed_dropdown_root(bp) && bp.settings.listed_dropdown.is_open())
+}
+
+pub(super) fn settings_dropdown_closed_this_frame(bp: &BigPicture, ctx: &egui::Context) -> bool {
+    bp.settings.skin_dropdown.closed_this_frame(ctx)
+        || bp.settings.osk_position_dropdown.closed_this_frame(ctx)
+        || bp.settings.osk_theme_dropdown.closed_this_frame(ctx)
+        || bp.settings.listed_dropdown.closed_this_frame(ctx)
+}
+
+#[derive(Default)]
+pub(in crate::bigpicture) struct SkinDropdownFrame {
+    pub(in crate::bigpicture) blocks_background: bool,
+    pub(super) dir: Option<Dir>,
+    pub(super) confirm: bool,
+}
+
+pub(in crate::bigpicture) fn capture_skin_dropdown(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    presses: &mut Vec<(crate::bigpicture::Press, bool)>,
+    foreground: bool,
+    focused: bool,
+) -> SkinDropdownFrame {
+    use crate::bigpicture::Press;
+    if !settings_dropdown_open(bp) {
+        // Direct Back can close before the polled batch is routed this frame.
+        if foreground && matches!(bp.page(), Page::Settings)
+            && settings_dropdown_closed_this_frame(bp, ctx)
+        {
+            presses.clear();
+            return SkinDropdownFrame { blocks_background: true, ..SkinDropdownFrame::default() };
+        }
+        return SkinDropdownFrame::default();
+    }
+    if !foreground {
+        // A higher-priority existing modal keeps its entire input batch.
+        bp.settings.skin_dropdown.clear();
+        bp.settings.osk_position_dropdown.clear();
+        bp.settings.osk_theme_dropdown.clear();
+        bp.settings.listed_dropdown = ListedDropdown::default();
+        return SkinDropdownFrame::default();
+    }
+    let mut frame = SkinDropdownFrame { blocks_background: true, ..SkinDropdownFrame::default() };
+    let is_theme = bp.settings.osk_theme_dropdown.is_open();
+    let is_position = bp.settings.osk_position_dropdown.is_open();
+    let is_listed = bp.settings.listed_dropdown.is_open();
+    let scope_valid = if is_listed {
+        listed_dropdown_root(bp) && bp.settings.listed_dropdown.opened.as_ref()
+            .is_some_and(|(origin, _)| origin.section == bp.settings.section)
+    } else if is_theme || is_position { osk_position_dropdown_root(bp) } else { skin_dropdown_root(bp) };
+    if !scope_valid || !focused {
+        if is_listed {
+            consume_listed_back(bp);
+        } else if is_theme {
+            bp.settings.osk_theme_dropdown.cancel(ctx);
+            restore_osk_theme_row_focus(bp);
+        } else if is_position {
+            bp.settings.osk_position_dropdown.cancel(ctx);
+            restore_osk_position_row_focus(bp);
+        } else {
+            bp.settings.skin_dropdown.cancel(ctx);
+            restore_skin_row_focus(bp);
+        }
+    } else if ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        || presses.iter().any(|&(press, _)| press == Press::B)
+    {
+        if is_listed {
+            consume_listed_back(bp);
+        } else if is_theme {
+            consume_osk_theme_back(bp);
+        } else if is_position {
+            consume_osk_position_back(bp);
+        } else {
+            consume_skin_dropdown_back(bp);
+        }
+    } else {
+        for &(press, _) in presses.iter() {
+            match press {
+                Press::Move(dir @ (Dir::Up | Dir::Down)) => frame.dir = Some(dir),
+                Press::A => frame.confirm = true,
+                _ => {}
+            }
+        }
+    }
+    presses.clear();
+    frame
+}
+
+pub(super) fn resolve_skin_dropdown(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    screen: Rect,
+    scale: f32,
+    input: &SkinDropdownFrame,
+    apply: impl FnOnce(&mut BigPicture, &egui::Context, i32),
+) {
+    if !skin_dropdown_open(bp) {
+        return;
+    }
+    let ctx = ui.ctx();
+    let live = current_active_skin(ctx, &mut bp.settings);
+    match bp.settings.skin_dropdown.draw(ui, screen, scale, live, input.dir, input.confirm) {
+        skin_dropdown::Outcome::Selected(selection) => {
+            restore_skin_row_focus(bp);
+            let current = current_active_skin(ctx, &mut bp.settings);
+            if skin_dropdown_root(bp) && let Some(delta) = selection.delta_for(current) {
+                apply(bp, ctx, delta);
+            }
+        }
+        skin_dropdown::Outcome::Cancelled => restore_skin_row_focus(bp),
+        _ => {}
+    }
+}
+
+pub(super) fn resolve_osk_position_dropdown(
+    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame,
+    save: impl FnOnce(&OskPreferences),
+) {
+    if !osk_position_dropdown_root(bp) || !bp.settings.osk_position_dropdown.is_open() {
+        return;
+    }
+    let live = bp.settings.osk_prefs.position;
+    match bp.settings.osk_position_dropdown.draw(ui, screen, scale, live, i18n::language(), input.dir, input.confirm) {
+        osk_position_dropdown::Outcome::Selected(choice) => {
+            restore_osk_position_row_focus(bp);
+            let current = bp.settings.osk_prefs.position;
+            if osk_position_dropdown_root(bp) && let Some(target) = choice.target_for(current) {
+                set_osk_position(&mut bp.settings, ui.ctx(), target, save);
+            }
+        }
+        osk_position_dropdown::Outcome::Cancelled => restore_osk_position_row_focus(bp),
+        _ => {}
+    }
+}
+
+pub(super) fn resolve_osk_theme_dropdown(
+    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame,
+    save: impl FnOnce(&OskPreferences),
+) {
+    if !osk_position_dropdown_root(bp) || !bp.settings.osk_theme_dropdown.is_open() {
+        return;
+    }
+    let live = bp.settings.osk_prefs.theme;
+    match bp.settings.osk_theme_dropdown.draw(ui, screen, scale, live, i18n::language(), input.dir, input.confirm) {
+        osk_position_dropdown::ThemeOutcome::Selected(choice) => {
+            restore_osk_theme_row_focus(bp);
+            if osk_position_dropdown_root(bp) && let Some(target) = choice.target_for(bp.settings.osk_prefs.theme) {
+                set_osk_theme(&mut bp.settings, ui.ctx(), target, save);
+            }
+        }
+        osk_position_dropdown::ThemeOutcome::Cancelled => restore_osk_theme_row_focus(bp),
+        _ => {}
+    }
+}
+
+pub(in crate::bigpicture) fn draw_settings_dropdown(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SkinDropdownFrame,
+    draw_cancel_footer: impl FnOnce(&mut BigPicture),
+) -> bool {
+    if listed_dropdown_root(bp) && bp.settings.listed_dropdown.is_open() {
+        draw_cancel_footer(bp);
+        let reference = if bp.settings.listed_dropdown.opened.as_ref()
+            .is_some_and(|(origin, _)| gap4_menu(origin.section, origin.row).is_some()) {
+            gap7_view_unit(bp, ui.ctx(), f.view, f.s)
+        } else { None };
+        if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, screen, f.s, input, reference) {
+            restore_listed_choice(bp, section, row);
+            if let Some((step, index)) = pick {
+                (step.run)(bp, f, ui.ctx(), ChoiceChange::Pick(index));
+            }
+        }
+        return true;
+    }
+    draw_settings_dropdown_host(
+        bp, ui, screen, f.s, input, draw_cancel_footer,
+        |bp, ctx, delta| apply_interface_skin_step(bp, f, ctx, delta),
+        persist_osk_prefs,
+    )
+}
+
+/// Share the actual full-screen presentation gate with the isolated test
+/// host. Only side effects and footer ownership are supplied by the caller.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_settings_dropdown_host(
+    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame,
+    draw_cancel_footer: impl FnOnce(&mut BigPicture),
+    apply_skin: impl FnOnce(&mut BigPicture, &egui::Context, i32),
+    save_osk: impl FnOnce(&OskPreferences),
+) -> bool {
+    let Some(picker) = visible_settings_dropdown(bp) else { return false };
+    draw_cancel_footer(bp);
+    match picker {
+        VisibleSettingsDropdown::Skin => resolve_skin_dropdown(bp, ui, screen, scale, input, apply_skin),
+        VisibleSettingsDropdown::KeyboardPosition => resolve_osk_position_dropdown(bp, ui, screen, scale, input, save_osk),
+        VisibleSettingsDropdown::KeyboardTheme => resolve_osk_theme_dropdown(bp, ui, screen, scale, input, save_osk),
+    }
+    true
+}
+
+/// Only the visible active Themes layer consumes Back. The existing
+/// Settings modal owners retain their handling and priority.
+pub(in crate::bigpicture) fn consume_themes_back(bp: &mut BigPicture) -> bool {
+    if !bp.is_steam_skin() || !matches!(bp.page(), Page::Settings) || bp.osk_open()
+        || bp.settings.eject_confirm.is_some() || bp.settings.signout_guard.is_some()
+    {
+        return false;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.settings.wifi_modal.is_some() {
+        return false;
+    }
+    steam_theme_nav::close_themes(bp)
+}
+
+/// Selector display and interaction inputs shared by the dropdown and inline paths.
+pub(super) struct ChoicePresentation<'a> {
+    pub(super) reference: Option<gap1a::Reference>,
+    pub(super) gap_style: Option<gap1a::Reference>,
+    pub(super) gap2_system: bool,
+    pub(super) skin_overlay: bool,
+    pub(super) steam_skin: bool,
+    pub(super) steam_launcher: bool,
+    pub(super) section: usize,
+    pub(super) x: f32,
+    pub(super) width: f32,
+    pub(super) control_scale: f32,
+    pub(super) row_gap: f32,
+    pub(super) row_clip: Rect,
+    pub(super) s: f32,
+    pub(super) dir: Option<Dir>,
+    pub(super) field_label_font: &'a egui::FontId,
+    pub(super) field_note_font: &'a egui::FontId,
+}
+pub(super) struct ChoiceEntry {
+    pub(super) key: String,
+    pub(super) label: String,
+    pub(super) note: String,
+    pub(super) value: String,
+    pub(super) at_start: bool,
+    pub(super) at_end: bool,
+    pub(super) slider_fraction: Option<f32>,
+    pub(super) wide_slider: Option<WideSlider>,
+    pub(super) step: StepAct,
+}
+
+/// Register every interactive row in the same shell queue, including recording radios.
+/// Returns the next layout cursor and only an explicitly selected preference effect.
+pub(super) fn draw_choice(
+    bp: &mut BigPicture, f: &Frame, child: &Ui, mut y: f32,
+    appearance: ChoicePresentation<'_>, entry: ChoiceEntry,
+    field_height: impl Fn(f32, f32, bool) -> f32,
+    mut register_row: impl FnMut(&mut BigPicture, &str, Rect) -> (Id, Hit, Rect),
+) -> (f32, Option<(StepAct, ChoiceChange)>) {
+    let ChoicePresentation { reference, gap_style, gap2_system, skin_overlay, steam_skin, steam_launcher,
+        section, x, width, control_scale, row_gap, row_clip, s, dir, field_label_font, field_note_font } = appearance;
+    let ChoiceEntry { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } = entry;
+    let q = child.painter();
+    let mut picked_step = None;
+    // Only the actual wizard current step owns a graph. Do not invent a
+    // centered live sample: actual stick telemetry stays in Test Device Inputs.
+    if let Some(style) = reference
+        && let Some(ControllerPanel::Calibration(which)) = current_controller_panel(bp)
+        && matches!((which,key.as_str()),
+            (controller_wizard::Step::LeftStick,"ctrl-ldz") |
+            (controller_wizard::Step::RightStick,"ctrl-rdz")) {
+        let right = which == controller_wizard::Step::RightStick;
+        let config = client::controller_settings().calibration;
+        let stored = if right {config.right_deadzone} else {config.left_deadzone};
+        if let Some((cx,radius,dead)) = gap18_stick_geometry(width,style.unit,right,stored) {
+            let u = style.unit;
+            let center = pos2(x+cx,y+radius+8.0*u);
+            q.circle_filled(center,radius,Color32::from_rgb(95,103,114));
+            q.circle_filled(center,radius-6.0*u,Color32::from_rgb(56,63,75));
+            if dead > 0.0 { q.circle_filled(center,dead,Color32::from_rgb(98,107,118)); }
+            // No focus ID or pointer interaction: the existing choice below
+            // remains the sole editor, including focus reveal and keyboard input.
+            y += 2.0*radius+16.0*u;
+        }
+    }
+    if let Some(style) = reference && section == CONTROLLER && key == "ctrl-hub-profile"
+        && let Some(menu) = step.menu.as_ref() && menu.entries.len() == 2 {
+        // A single genuine profile selector: left/right change the preview,
+        // Enter cycles it, and touch selects the exact segment. No hardware writes.
+        let u = style.unit;
+        let band = Rect::from_min_size(pos2(x, y), vec2(width, 74.0*u));
+        let (id, hit, _) = register_row(bp, &key, band);
+        let selected = menu.selected.unwrap_or(0).min(1);
+        let mut pick = None;
+        let chip_w = (band.width()*0.42).min(334.0*u);
+        for (i, (_, label)) in menu.entries.iter().enumerate() {
+            let start = band.center().x + (i as f32-1.0)*(chip_w+10.0*u) + 5.0*u;
+            let chip = Rect::from_min_size(pos2(start, band.top()+6.0*u), vec2(chip_w, band.height()-12.0*u));
+            let chosen = i == selected;
+            let fill = if chosen && hit.focused { Color32::WHITE } else if chosen { Color32::from_rgb(61,68,80) }
+                else { Color32::from_rgb(27,31,39) };
+            let ink = if chosen && hit.focused { Color32::from_rgb(14,20,27) } else { Color32::WHITE };
+            q.rect_filled(chip, paint::radius(chip.height()*0.5), fill);
+            paint::line(&q.with_clip_rect(chip.intersect(row_clip)), chip.center(), Align2::CENTER_CENTER,
+                label, w::font_semibold(27.0*u), ink, (chip.width()-20.0*u).max(1.0));
+            if let Some(pos) = child.input(|input| input.pointer.primary_released()
+                .then(|| input.pointer.interact_pos()).flatten())
+                && chip.intersect(row_clip).contains(pos) && hit.activated { pick = Some(i); }
+        }
+        if !skin_overlay {
+            bp.settings.choice_ids.insert(id);
+            if selected > 0 { bp.settings.choice_can_step_left.insert(id); }
+            if let Some((target, delta)) = bp.settings.pending_step && target == id {
+                pick = Some(if delta > 0 { 1 } else { 0 });
+            } else if hit.activated && pick.is_none() && !child.input(|i| i.pointer.primary_released()) {
+                pick = Some(1-selected);
+            }
+            if let Some(i) = pick && i != selected { picked_step = Some((step, ChoiceChange::Pick(i))); }
+        }
+        y = band.bottom() + row_gap;
+        return (y, picked_step);
+    }
+    if steam_skin && let Some(slider) = wide_slider {
+        let fraction = slider_fraction.unwrap_or(0.0);
+        let height = settings_wide_slider_row_height(slider.kind, control_scale, steam_launcher);
+        let r = Rect::from_min_size(pos2(x, y), vec2(width, height));
+        y += height + row_gap;
+        let (id, hit, shown) = register_row(bp, &key, r);
+        let track = paint_settings_wide_slider(
+            q, shown, slider, fraction, &label, &value, &note, hit.focused, control_scale,
+            steam_launcher,
+        );
+        if slider.enabled && !skin_overlay {
+            bp.settings.choice_ids.insert(id);
+            if !at_start {
+                bp.settings.choice_can_step_left.insert(id);
+            }
+            let touch = track.expand2(vec2(0.0, 10.0 * control_scale)).intersect(shown).intersect(row_clip);
+            let pick = if touch.is_positive() {
+                let reply = child.interact(touch, id.with("settings-wide-range"), egui::Sense::click_and_drag());
+                if reply.clicked() || reply.drag_stopped() {
+                    reply.interact_pointer_pos().and_then(|pos| {
+                        let line = primitives::compute_sp_slider_geometry(track, fraction, control_scale).track;
+                        settings_wide_slider_index(pos.x, fraction, line, slider.steps)
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // Apply once, on a directed click/release or a D-pad step.
+            // A/Enter alone only gives row focus, never changes hardware.
+            if let Some(index) = pick {
+                picked_step = Some((step, ChoiceChange::Pick(index)));
+            } else if let Some((target, delta)) = bp.settings.pending_step
+                && target == id && (delta < 0 || !at_end)
+            {
+                picked_step = Some((step, ChoiceChange::Step(delta)));
+            }
+        }
+        return (y, picked_step);
+    }
+    let predicted_focus =
+        steam_skin && bp.focus.current == Some(Id::unique(("bp-set-row", section, key.as_str())));
+    let choice_colors = |focused: bool| -> (Color32, Color32, Color32, Color32) {
+        if steam_skin {
+            let primary = steam_skin_settings::COLOR_SETTING_LABEL;
+            (
+                primary,
+                steam_skin_settings::COLOR_SETTING_SECONDARY,
+                if focused { primary } else { steam_skin_settings::COLOR_SETTING_VALUE },
+                steam_skin_settings::COLOR_TEXT_SECONDARY,
+            )
+        } else {
+            (f.t.text, f.t.text_dim, f.t.accent, f.t.text_faint)
+        }
+    };
+    let (mut label_col, mut note_col, mut val_col, mut faint_col) = choice_colors(predicted_focus);
+    let val_max = choice_value_max_width(width, s);
+    let val_font = steam_step_value_font(steam_skin, s);
+    let value_ink = |active| if steam_skin {
+        if at_start && at_end { steam_skin_settings::COLOR_SETTING_SECONDARY }
+        else { steam_skin_settings::COLOR_SETTING_LABEL }
+    } else { active };
+    let mut val_g = layout_wrapped(q, &value, val_font.clone(), value_ink(val_col), val_max, 1);
+    let val_w = val_g.size().x.min(val_max);
+    let slider_w = if steam_skin && slider_fraction.is_some() {
+        (120.0 * s).min((width * 0.22).max(64.0 * s))
+    } else {
+        0.0
+    };
+    let slider_reserve = if slider_w > 0.0 { slider_w + 18.0 * s } else { 0.0 };
+    if steam_customization_intro_visible(steam_skin && steam_launcher, section,
+        bp.settings.steam_theme_nav.is_open(), &key)
+    {
+        // The original skin row remains the only item registered at
+        // this position. The shared cursor includes the intro when scrolling.
+        y = paint_steam_customization_intro(q, pos2(x, y), width, control_scale,
+            t!("Interface Appearance"),
+            t!("Change Aurora's interface skin or choose a local theme."));
+    }
+    let skin_row = steam_skin && key == skin_dropdown::ROW_KEY && skin_dropdown_root(bp);
+    let position_row = steam_skin && key == osk_position_dropdown::ROW_KEY && osk_position_dropdown_root(bp);
+    let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
+    let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
+    // Move the real local-storage note (not another copy of it) to
+    // its full-width information panel after the recording choices.
+    let mut note = note;
+    let radio_note = (gap_style.is_some() && listed_row && section == GAME_RECORDING
+        && key == "rec-mode" && !note.is_empty()).then(|| std::mem::take(&mut note));
+    let dropdown = skin_row || position_row || theme_row || listed_row;
+    let launcher_theme_row = theme_row && steam_launcher;
+    let compact_refresh = settings_compact_display_refresh(
+        steam_launcher && section == DISPLAY, listed_row, &key,
+    );
+    let label = if launcher_theme_row {
+        t!("Current Keyboard Theme").to_owned()
+    } else {
+        label
+    };
+    let dropdown_layout = dropdown.then(|| {
+        let ink = if settings_dropdown_uses_compact_column(&key) {
+            let measure = |v: &str| paint::text_width(q, v, w::font(16.0 * s));
+            let visible = measure(&value);
+            // Fit to the available options, not just to the current
+            // choice, so selecting another option doesn't reflow it.
+            if skin_row {
+                visible.max(measure(&t!("Aurora Default"))).max(measure(&t!("Steam Game Mode")))
+            } else if let Some(options) = &step.menu {
+                options
+                    .entries
+                    .iter()
+                    .map(|(_, label)| measure(label))
+                    .fold(visible, f32::max)
+            } else {
+                visible
+            }
+        } else {
+            0.0
+        };
+        let layout = settings_dropdown_layout(width, s, settings_dropdown_preferred_width(&key, ink, s));
+        if !launcher_theme_row {
+            return layout;
+        }
+        let font = w::font(16.0 * layout.paint_scale);
+        let lang = i18n::language();
+        let longest = OskThemePreset::ALL.iter().map(|preset| {
+            paint::text_width(q, preset.display_name(lang), font.clone())
+        }).fold(0.0, f32::max);
+        settings_keyboard_theme_layout(layout, longest, launcher_theme_row)
+    });
+    let room = if let Some(layout) = dropdown_layout {
+        layout.columns.label_right - layout.columns.label_left
+    } else {
+        let controls_w = 10.0 * s + 18.0 * s + val_w + 18.0 * s + 18.0 * s + slider_reserve;
+        (width - 48.0 * s - controls_w).max(100.0 * s)
+    };
+    let mut label_g = layout_wrapped(q, &label, field_label_font.clone(), label_col, room, 2);
+    let mut note_g = (!note.is_empty()).then(|| layout_wrapped(q, &note, field_note_font.clone(), note_col, room, 3));
+    let note_height = note_g.as_ref().map(|g| g.size().y);
+    let mut h = field_height(label_g.size().y, note_height.unwrap_or(0.0), note_height.is_some());
+    if gap2_system && key == "sys-launcher-clock-zone" {
+        h = gap2_system_card_height(h, control_scale, true);
+    }
+    if compact_refresh {
+        h = settings_display_refresh_row_height(label_g.size().y, note_height, s);
+    } else if let Some(layout) = dropdown_layout {
+        // Reserved padding/height must use the same ruler as the
+        // drawn selector; wrapping may need more than this floor.
+        h = h.max((steam_skin_settings::SETTINGS_SELECTOR_HEIGHT
+            + 2.0 * steam_skin_settings::SETTINGS_FIELD_PAD) * layout.paint_scale);
+    }
+    let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+    y += h + row_gap;
+    let (id, hit, shown) = register_row(bp, &key, r);
+    if steam_skin && hit.focused != predicted_focus {
+        let (lc, nc, vc, fc) = choice_colors(hit.focused);
+        label_col = lc;
+        note_col = nc;
+        val_col = vc;
+        faint_col = fc;
+        val_g = layout_wrapped(q, &value, val_font, value_ink(val_col), val_max, 1);
+        label_g = layout_wrapped(q, &label, field_label_font.clone(), label_col, room, 2);
+        note_g = (!note.is_empty()).then(|| layout_wrapped(q, &note, field_note_font.clone(), note_col, room, 3));
+    }
+    let pad = if steam_skin {
+        steam_skin_settings::settings_field_inset(shown.width(), s)
+    } else {
+        24.0 * s
+    };
+    let text_x = shown.left() + pad;
+    let right = shown.right() - pad;
+
+    if let Some(layout) = dropdown_layout {
+        let cols = layout.columns;
+        let selector = if compact_refresh {
+            settings_display_refresh_selector_box(shown, layout.paint_scale, cols)
+        } else {
+            settings_dropdown_box(shown, layout.paint_scale, cols)
+        };
+        paint_settings_dropdown_box(q, selector, &value, hit.focused, layout.paint_scale);
+        if let Some(preview) = settings_keyboard_theme_swatch_rect(shown, layout) {
+            let colors = crate::bigpicture::steam_skin_osk::OskSkinColors::for_preset(bp.settings.osk_prefs.theme);
+            paint_settings_keyboard_theme_swatch(q, preview, colors, layout.paint_scale);
+        }
+        let x = shown.left() + cols.label_left;
+        let label_rect = Rect::from_min_max(
+            pos2(x, shown.top()),
+            pos2(shown.left() + cols.label_right, shown.bottom()),
+        );
+        if label_rect.is_positive() {
+            // Even a single ellipsis/glyph may exceed an extremely narrow wrap budget.
+            let lp = q.with_clip_rect(label_rect.intersect(q.clip_rect()));
+            let note_gap = settings_dropdown_note_gap(compact_refresh, s);
+            let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| note_gap + g.size().y);
+            let label_y = shown.center().y - total_h * 0.5;
+            let label_h = label_g.size().y;
+            lp.galley(pos2(x, label_y), label_g, label_col);
+            if let Some(note) = note_g {
+                lp.galley(pos2(x, label_y + label_h + note_gap), note, note_col);
+            }
+        }
+        let visible = r.intersect(row_clip).is_positive();
+        // Keep the original picker, including its keyboard/controller activation
+        // and stable ID. Inline radio rows share that same authoritative menu
+        // and Choose/Pick effect, not a second settings writer.
+        let mut radio_pick = None;
+        if let (Some(style), Some(options)) = (gap_style, step.menu.as_ref())
+            && listed_row && section == GAME_RECORDING && key == "rec-mode"
+        {
+            for (i, (token, caption)) in options.entries.iter().enumerate() {
+                let h = (105.0 * style.unit).max(paint::MIN_HIT_TARGET_PX);
+                let rr = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                let choice_key = format!("rec-mode-option-{token}");
+                let (_, radio, _) = register_row(bp, &choice_key, rr);
+                style.paint_radio(q, rr, caption, options.selected == Some(i), radio.focused);
+                if radio.activated && !skin_overlay && rr.intersect(row_clip).is_positive()
+                    && options.selected != Some(i) { radio_pick = Some(i); }
+                y = rr.bottom() + row_gap;
+            }
+            if let Some(note) = radio_note.as_deref() {
+                let info = style.readout(q, pos2(x, y), width, t!("Local recordings"),
+                    note, false, true, false);
+                y = info.bottom() + row_gap;
+            }
+        }
+        if let Some(index) = radio_pick {
+            picked_step = Some((step, ChoiceChange::Pick(index)));
+        } else if listed_row {
+            route_listed_setting_row(bp, child.ctx(), id, &label, &value, visible, hit.activated, step);
+        } else if theme_row {
+            try_open_osk_theme_row(bp, child.ctx(), &key, visible, hit.activated);
+        } else if position_row {
+            try_open_osk_position_row(bp, child.ctx(), &key, visible, hit.activated);
+        } else {
+            try_open_skin_row(bp, child.ctx(), &key, visible, hit.activated);
+        }
+        return (y, picked_step);
+    }
+    bp.settings.choice_ids.insert(id);
+    if !at_start {
+        bp.settings.choice_can_step_left.insert(id);
+    }
+    let (left_arrow_x, val_right_x, right_arrow_x, left_hit, right_hit) =
+        choice_arrow_geometry(right, shown.center().y, shown.height(), val_g.size().x, s);
+    let right_arrow = pos2(right_arrow_x, shown.center().y);
+    let right_col = if at_end { faint_col } else { val_col };
+    q.text(right_arrow, Align2::CENTER_CENTER, icons::CARET_RIGHT, w::font(20.0 * s), right_col);
+    let vr = Align2::RIGHT_CENTER.anchor_size(pos2(val_right_x, shown.center().y), val_g.size());
+    q.galley(vr.min, val_g, value_ink(val_col));
+    let left_arrow = pos2(left_arrow_x, shown.center().y);
+    let left_col = if at_start { faint_col } else { val_col };
+    q.text(left_arrow, Align2::CENTER_CENTER, icons::CARET_LEFT, w::font(20.0 * s), left_col);
+
+    if steam_skin && let Some(frac) = slider_fraction && slider_w >= 36.0 * s {
+        let slider_right = left_hit.left() - 10.0 * s;
+        let slider_left = slider_right - slider_w;
+        if slider_left > text_x + 40.0 * s {
+            let slider_rect = Rect::from_center_size(
+                pos2((slider_left + slider_right) * 0.5, shown.center().y),
+                vec2(slider_w, 28.0 * s),
+            );
+            primitives::paint_sp_slider_track(q, slider_rect, frac, None, hit.focused, false, s);
+        }
+    }
+
+    // Pointer/touch clicks on the symmetric >= 46*s arrow targets step backward/forward directly.
+    let left_arrow_response = child
+        .interact(left_hit.intersect(row_clip), id.with("dec"), egui::Sense::click());
+    let right_arrow_response = child
+        .interact(right_hit.intersect(row_clip), id.with("inc"), egui::Sense::click());
+
+    let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
+    let label_y = shown.center().y - total_h * 0.5;
+    q.galley(pos2(text_x, label_y), label_g, label_col);
+    if let Some(ng) = note_g {
+        q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, note_col);
+    }
+
+    let pending = bp.settings.pending_step
+        .filter(|(target, _)| *target == id)
+        .map(|(_, delta)| delta);
+    let delta = if section == GAME_RECORDING
+        && matches!(key.as_str(), "rec-buffer-min" | "rec-max-storage")
+    {
+        // Unlike clicked(), clicked_by() requires a real pointer/touch
+        // click; keyboard activation of the row or either arrow is inert.
+        recording_slider_input_delta(
+            dir, pending,
+            (left_arrow_response.clicked_by(egui::PointerButton::Primary),
+             right_arrow_response.clicked_by(egui::PointerButton::Primary)),
+            (at_start, at_end),
+        )
+    } else if left_arrow_response.clicked() {
+        Some(-1)
+    } else if right_arrow_response.clicked() {
+        Some(1)
+    } else {
+        // Other inline choices retain their single-button cycling.
+        pending.or_else(|| hit.activated.then_some(2))
+    };
+    if let Some(delta) = delta {
+        picked_step = Some((step, ChoiceChange::Step(delta)));
+    }
+    (y, picked_step)
+}

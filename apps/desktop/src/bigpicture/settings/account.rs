@@ -1,0 +1,538 @@
+//! Account, library, friends, home, interface, store and general settings.
+
+use super::*;
+
+pub(super) const SIZES: [f32; 5] = [0.85, 1.0, 1.15, 1.3, 1.5];
+pub(super) const SCROLL_SPEEDS: [f32; 7] = [0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
+pub(super) const DEFAULT_BP_SCALE: f32 = 1.0;
+pub(super) const DEFAULT_SCROLL_SPEED: f32 = 2.0;
+
+pub(super) const STATUSES: [PersonaState; 5] = [
+    PersonaState::Online,
+    PersonaState::Away,
+    PersonaState::Busy,
+    PersonaState::Invisible,
+    PersonaState::Offline,
+];
+
+/// Clamp Big Picture interface scale cleanly to its supported bounds.
+/// Non-finite or non-positive values fall back to 100% without touching desktop zoom.
+pub(crate) fn clamp_bp_scale(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(SIZES[0], SIZES[SIZES.len() - 1])
+    } else {
+        DEFAULT_BP_SCALE
+    }
+}
+
+/// Clamp scroll speed multiplier cleanly to its supported Big Picture bounds.
+pub(crate) fn clamp_scroll_speed(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(SCROLL_SPEEDS[0], SCROLL_SPEEDS[SCROLL_SPEEDS.len() - 1])
+    } else {
+        DEFAULT_SCROLL_SPEED
+    }
+}
+
+pub(super) fn nearest_f32_index(list: &[f32], value: f32) -> usize {
+    if list.is_empty() {
+        return 0;
+    }
+    let clamped = if value.is_finite() {
+        value.clamp(list[0], list[list.len() - 1])
+    } else {
+        list[0]
+    };
+    list.iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - clamped).abs().total_cmp(&(*b - clamped).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+pub(super) fn step_f32(list: &[f32], now: f32, delta: i32) -> f32 {
+    if list.is_empty() {
+        return now;
+    }
+    let idx = nearest_f32_index(list, now);
+    list[step_index(list.len(), idx, delta, delta > 1)]
+}
+
+pub(crate) fn step_bp_scale(current: f32, delta: i32) -> f32 {
+    step_f32(&SIZES, clamp_bp_scale(current), delta)
+}
+
+pub(crate) fn step_scroll_speed(current: f32, delta: i32) -> f32 {
+    step_f32(&SCROLL_SPEEDS, clamp_scroll_speed(current), delta)
+}
+
+pub(crate) fn step_button_hints(current: ButtonHintMode, delta: i32) -> ButtonHintMode {
+    let modes = ButtonHintMode::ALL;
+    let idx = modes.iter().position(|mode| *mode == current).unwrap_or(0);
+    modes[step_index(modes.len(), idx, delta, delta > 1)]
+}
+
+/// What the library opens on: 0 installed, 1 runs here, 2 everything.
+pub(super) fn library_name(v: u8) -> &'static str {
+    match v {
+        1 => t!("Runs on this computer"),
+        2 => t!("All games"),
+        _ => t!("Installed"),
+    }
+}
+
+pub(super) fn interface_language_row(steam_system: bool) -> Row {
+    let lang = if steam_system {
+        client::ipc::preferred_steam_ui_language().and_then(i18n::Lang::from_code).unwrap_or_else(i18n::language)
+    } else {
+        i18n::language()
+    };
+    let langs = i18n::Lang::ALL;
+    let lang_idx = langs.iter().position(|l| *l == lang).unwrap_or(0);
+    let (label, note) = if steam_system {
+        (t!("Preferred language"),
+            t!("Sets the Aurora interface and Steam runtime language; individual game preferences take priority."))
+    } else {
+        (t!("Language"), "")
+    };
+    choice("gen-lang", label, note, lang.native_name().to_string(),
+        lang_idx == 0, lang_idx + 1 >= langs.len(),
+        menu_step(langs.map(i18n::Lang::native_name), Some(lang_idx), move |_, f, _, change| {
+            let next = langs[change.index(langs.len(), lang_idx)];
+            if steam_system {
+                f.app.prefs.steam_ui_language = Some(next.steam_name().to_owned());
+                client::ipc::set_preferred_steam_ui_language(Some(next.steam_name()));
+            }
+            f.actions.push(Action::SetLanguage(next.code().into()));
+        }))
+}
+
+// Settings controls belong to the launcher model, not to a particular screenshot geometry.
+// W12's fallback painter must expose the same semantic rows and focus order.
+pub(super) fn w198_home_controls(list_rows: &mut Vec<Row>, large_art: bool, updates_only: bool) {
+    // Preserve the real store/news/manager closures and the account guard on Hidden Games.
+    list_rows.insert(0, toggle("gap7-home-art", t!("Large artwork mode"),
+        t!("Show a large game artwork backdrop on Home."),
+        large_art, act(|_, f, _| f.app.prefs.bp_home_large_art = !f.app.prefs.bp_home_large_art)));
+    if let Some(Row::Toggle { note, .. }) = list_rows.iter_mut()
+        .find(|r| matches!(r, Row::Toggle { key, .. } if key == "home-store-recs")) { note.clear(); }
+    if let Some(i) = list_rows.iter().position(|r| matches!(r, Row::Toggle { key, .. } if key == "lib-whats-new")) {
+        // Update filtering and visibility are distinct. Keep the existing visibility switch reachable.
+        let visibility = list_rows.remove(i);
+        list_rows.insert(i, toggle("gap7-news-updates", t!("Only show product updates in What's New"), "", updates_only,
+            act(|_, f, _| f.app.prefs.bp_home_updates_only = !f.app.prefs.bp_home_updates_only)));
+        list_rows.push(visibility);
+    }
+}
+
+pub(super) fn local_home_news_row(on: bool, action: Act, home_scope: bool) -> Row {
+    let note = if home_scope {
+        t!("Show recent news from the games you play on Aurora Home.")
+    } else {
+        t!("Show recent news from the games you play on the library home.")
+    };
+    toggle("lib-whats-new", t!("Show What's new"), note, on, action)
+}
+
+pub(super) fn library_product_row() -> Row {
+    Row::Button {
+        key: "library-activate".into(), icon: icons::KEY, label: t!("Activate a product…").into(),
+        danger: false, checked: false,
+        act: act(|bp, f, ctx| {
+            let open_keyboard = gap7_unit(bp, ctx, f).is_some();
+            bp.open_activate_product(f.app.state.steam_id, ctx.cumulative_frame_nr());
+            if open_keyboard { bp.activate_product.defer_gap7_osk(); }
+        }),
+    }
+}
+
+pub(super) fn hidden_manager_row(owner: model::SteamId, available: bool) -> Row {
+    if !available || owner == 0 {
+        return Row::Info { label: t!("Hidden Games").into(), value: t!("Unavailable").into() };
+    }
+    Row::Button {
+        key: "manage-hidden-games".into(), icon: icons::EYE, label: t!("Hidden Games").into(),
+        danger: false, checked: false,
+        act: act(move |bp, f, _| {
+            if !bp.in_game() && !f.app.demo && f.app.state.steam_id == owner {
+                bp.open(Page::HiddenGames(owner), f.now);
+            }
+        }),
+    }
+}
+
+pub(super) fn ensure_library_product_row(rows: &mut Vec<Row>) {
+    // An installation with the settings bridge may already expose this same modal.
+    if !rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == "library-activate")) {
+        rows.push(library_product_row());
+    }
+}
+
+/// Shared host rows: no new preference names, backend or duplicated mutation.
+pub(super) fn local_interface_rows(f: &Frame, saved_scroll_speed: f32, smooth_scroll: bool) -> [Row; 6] {
+    let bp_scale = clamp_bp_scale(f.app.prefs.bigpicture_scale);
+    let size_idx = nearest_f32_index(&SIZES, bp_scale);
+    let scroll_speed = clamp_scroll_speed(saved_scroll_speed);
+    let scroll_idx = nearest_f32_index(&SCROLL_SPEEDS, scroll_speed);
+    [
+        choice(
+            "gen-scale",
+            t!("Interface size"),
+            t!("Scales Big Picture text and tiles for your TV or handheld screen."),
+            format!("{}%", (bp_scale * 100.0).round() as u32),
+            size_idx == 0,
+            size_idx + 1 >= SIZES.len(),
+            menu_step(SIZES.map(|size| format!("{}%", (size * 100.0).round() as u32)), SIZES.iter().position(|size| *size == bp_scale), |_, f, _, change| {
+                f.app.prefs.bigpicture_scale = match change {
+                    ChoiceChange::Step(delta) => step_bp_scale(f.app.prefs.bigpicture_scale, delta),
+                    ChoiceChange::Pick(i) => SIZES[i],
+                };
+            }),
+        ),
+        toggle(
+            "gen-instant-menus",
+            t!("Instant menus"),
+            t!("Skip slide animations for the main and quick access menus, including in games."),
+            f.app.prefs.bigpicture_instant_menus,
+            act(|_, f, _| f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus),
+        ),
+        toggle(
+            "gen-nav-sounds",
+            t!("UI navigation sounds"),
+            t!("Play subtle audio cues when moving focus, confirming, going back, or switching tabs."),
+            f.app.prefs.ui_nav_sounds,
+            act(|_, f, _| f.app.prefs.ui_nav_sounds = !f.app.prefs.ui_nav_sounds),
+        ),
+        interface_language_row(false),
+        choice(
+            "gen-scroll",
+            t!("Scroll speed"),
+            t!("How far the mouse wheel and touchpad scroll."),
+            format!("{:.2}×", scroll_speed),
+            scroll_idx == 0,
+            scroll_idx + 1 >= SCROLL_SPEEDS.len(),
+            menu_step(SCROLL_SPEEDS.map(|speed| format!("{speed:.2}×")), SCROLL_SPEEDS.iter().position(|speed| *speed == scroll_speed), |_, f, _, change| {
+                let next = {
+                    let flags = f.app.shared_flags();
+                    let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
+                    l.scroll_speed = match change {
+                        ChoiceChange::Step(delta) => step_scroll_speed(l.scroll_speed, delta),
+                        ChoiceChange::Pick(i) => SCROLL_SPEEDS[i],
+                    };
+                    l.scroll_speed
+                };
+                f.app.prefs.scroll_speed = next;
+            }),
+        ),
+        toggle(
+            "gen-smooth-scroll",
+            t!("Smooth scrolling"),
+            t!("Glide each mouse wheel step over a few frames. Off: the page jumps the whole step at once."),
+            smooth_scroll,
+            act(|_, f, _| {
+                let next = {
+                    let flags = f.app.shared_flags();
+                    let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
+                    l.smooth_scroll = !l.smooth_scroll;
+                    l.smooth_scroll
+                };
+                f.app.prefs.smooth_scroll = next;
+            }),
+        ),
+    ]
+}
+
+pub(super) fn library_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {
+    let v = f.app.prefs.bigpicture_library.min(2) as usize;
+    let mut out = vec![
+        choice(
+            "lib-opens-on",
+            t!("Library opens on"),
+            "",
+            library_name(v as u8).to_string(),
+            v == 0,
+            v == 2,
+            menu_step((0u8..3).map(library_name), Some(v), |bp, f, _, change| {
+                let cur = f.app.prefs.bigpicture_library.min(2) as usize;
+                let next = change.index(3, cur) as u8;
+                f.app.prefs.bigpicture_library = next;
+                bp.installed_only = None;
+            }),
+        ),
+        toggle(
+            "lib-cloud",
+            t!("Steam Cloud"),
+            t!("Enable Steam Cloud for games that support it. Each game can also be turned off in its Properties."),
+            flags.cloud,
+            flag(|x| &mut x.cloud),
+        ),
+        local_home_news_row(flags.show_whats_new, flag(|x| &mut x.show_whats_new), false),
+        Row::Info {
+            label: crate::bigpicture::remote_play::SETTINGS_TITLE.into(),
+            value: crate::bigpicture::remote_play::SETTINGS_SHORT_STATUS.into(),
+        },
+    ];
+    out.push(library_product_row());
+    let rows = crate::offline_ui::pending_save_rows(&f.app.state, &f.app.local);
+    if !rows.is_empty() {
+        out.push(Row::Info { label: t!("Pending cloud saves").into(), value: rows.len().to_string() });
+    }
+    for row in rows {
+        let id = row.app;
+        if let Some(note) = row.note.or_else(|| bp.in_game().then(|| t!("Available in the launcher"))) {
+            out.push(Row::Info { label: row.label, value: note.into() });
+        } else {
+            out.push(Row::Button {
+                key: format!("pending-save-{id}"),
+                icon: icons::CLOUD_CHECK,
+                label: format!("{} · {}", t!("Manage"), row.label),
+                danger: false,
+                checked: false,
+                act: act(move |bp, f, _| bp.open(Page::GameManage(id), f.now)),
+            });
+        }
+    }
+    out.push(hidden_manager_row(f.app.state.steam_id, !bp.in_game() && !f.app.demo));
+    ensure_library_product_row(&mut out);
+    out
+}
+
+pub(super) fn friends_chat_rows(flags: AppFlags) -> Vec<Row> {
+    local_chat_notification_rows(
+        flags.toast_messages, flags.hide_chat_previews,
+        flag(|x| &mut x.toast_messages), flag(|x| &mut x.hide_chat_previews),
+    ).into()
+}
+
+pub(super) fn home_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {
+    vec![
+        toggle("home-store-recs", t!("Personalized store content on Home"),
+            t!("Show store recommendations in Big Picture Home; owned Play Next games are unchanged."),
+            f.app.prefs.bp_home_store_recommendations,
+            act(|_, f, _| f.app.prefs.bp_home_store_recommendations = !f.app.prefs.bp_home_store_recommendations)),
+        local_home_news_row(flags.show_whats_new, flag(|x| &mut x.show_whats_new), true),
+        hidden_manager_row(f.app.state.steam_id, !bp.in_game() && !f.app.demo),
+    ]
+}
+
+pub(super) fn interface_rows(f: &mut Frame, flags: AppFlags) -> Vec<Row> {
+    local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll).into()
+}
+
+pub(super) fn store_rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
+    let restricted = family_pin::RestrictedSurface::Store;
+    if bp.is_surface_pin_restricted(restricted) {
+        return vec![action_row("store-settings-unlock", icons::SHIELD, t!("Restricted by Family View PIN"),
+            act(|bp, _, _| { bp.gate_pin_surface(family_pin::RestrictedSurface::Store); }))];
+    }
+    let entries = crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| store.bp_descriptor_rows());
+    match entries {
+        Some(entries) => entries.into_iter().map(|(id, label, on)| toggle(
+            format!("store-content-{id}"), &i18n::tr_dyn(label),
+            t!("Allow this kind of content in the Aurora store."), on,
+            act(move |bp, f, _| {
+                if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
+                    crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| store.bp_toggle_descriptor(id));
+                }
+            }))).collect(),
+        None => vec![Row::Info { label: t!("Store preferences").into(),
+            value: t!("Store extension unavailable").into() }],
+    }
+}
+
+pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {
+    let me = f.app.state.me().map(|m| m.state).unwrap_or(PersonaState::Online);
+    let status_idx = STATUSES.iter().position(|s| *s == me).unwrap_or(0);
+    let signout_ctx = ConfirmContext {
+        account: f.app.state.steam_id,
+        active_download: active_download_id(&f.app.state),
+        playing: f.app.state.playing,
+        power_availability: None,
+    };
+    let signout_row_id = Id::unique(("bp-set-row", ACCOUNT, "acct-signout"));
+    let armed = if f.now < bp.settings.confirm_until && bp.focus.current == Some(signout_row_id) {
+        bp.settings.signout_guard.as_mut().is_some_and(|guard| {
+            let _ = guard.review(signout_ctx);
+            !guard.is_invalidated()
+        })
+    } else {
+        false
+    };
+    if !armed {
+        bp.settings.confirm_until = 0.0;
+        bp.settings.signout_guard = None;
+    }
+    let balance = f
+        .app
+        .state
+        .wallet
+        .map(|(b, c)| model::format_money(b, c))
+        .unwrap_or_else(|| "—".into());
+    let friend_code = (f.app.state.steam_id & 0xFFFF_FFFF).to_string();
+    let online = f.app.state.online();
+    let mut out = vec![
+        Row::Info { label: t!("Profile name").to_string(), value: f.app.state.persona_name.clone() },
+        Row::Info { label: t!("Wallet balance").to_string(), value: balance },
+        Row::Info { label: t!("Your friend code").to_string(), value: friend_code },
+        choice(
+            "acct-status",
+            t!("Status"),
+            "",
+            i18n::tr_dyn(me.label()),
+            status_idx == 0,
+            status_idx + 1 >= STATUSES.len(),
+            menu_step(STATUSES.iter().map(|state| i18n::tr_dyn(state.label())), STATUSES.iter().position(|state| *state == me), move |_, f, _, change| {
+                f.app.client.send(Command::SetPersonaState(change.item(&STATUSES, me)));
+            }),
+        ),
+    ];
+    if !f.app.demo && f.app.state.steam_id != 0 {
+        out.push(Row::Button {
+            key: "acct-support".into(),
+            icon: icons::SHIELD,
+            label: t!("Privacy and security").into(),
+            danger: false,
+            checked: false,
+            act: act(|bp, f, _| {
+                bp.settings.confirm_until = 0.0;
+                bp.settings.signout_guard = None;
+                bp.open(Page::Support(f.app.state.steam_id, None), f.now);
+            }),
+        });
+    }
+    out.push(Row::Button {
+        key: "acct-activate".into(),
+        icon: icons::KEY,
+        label: t!("Activate a product…").into(),
+        danger: false,
+        checked: false,
+        act: act(|bp, f, ctx| {
+            bp.settings.confirm_until = 0.0;
+            bp.settings.signout_guard = None;
+            bp.open_activate_product(f.app.state.steam_id, ctx.cumulative_frame_nr());
+        }),
+    });
+    if !f.app.demo {
+        out.push(toggle(
+            "acct-offline",
+            t!("Offline mode"),
+            t!("Disconnect from Steam and play installed games offline."),
+            !online,
+            act(move |_, f, _| {
+                if !f.app.login.offline_once.protected() {
+                    f.app.prefs.wants_offline = online;
+                }
+                f.app.client.send(if online { Command::GoOffline } else { Command::GoOnline });
+            }),
+        ));
+    }
+    out.extend([
+        toggle(
+            "acct-ask",
+            t!("Ask which account to use"),
+            t!("Show the account picker at startup instead of signing in automatically."),
+            flags.ask_account,
+            flag(|x| &mut x.ask_account),
+        ),
+        toggle(
+            "acct-tray",
+            t!("Close to tray"),
+            t!("Keep Aurora running in the system tray when you close the window."),
+            flags.close_to_tray,
+            flag(|x| &mut x.close_to_tray),
+        ),
+    ]);
+    // Stage 2: Family View / Lock Screen PIN settings (family_pin.rs + Contract E).
+    out.extend(family_pin_rows(bp, "acct-pin"));
+    out.push(Row::Button {
+        key: "acct-signout".into(),
+        icon: icons::SIGN_OUT,
+        label: if armed {
+            t!("Select again to sign out").to_string()
+        } else {
+            t!("Sign out of account").to_string()
+        },
+        danger: true,
+        checked: false,
+        act: act(move |bp, f, ctx| {
+            let live_ctx = ConfirmContext {
+                account: f.app.state.steam_id,
+                active_download: active_download_id(&f.app.state),
+                playing: f.app.state.playing,
+                power_availability: None,
+            };
+            if armed {
+                let confirmed = bp.settings.signout_guard.as_mut().is_some_and(|guard| {
+                    guard.set_focus(ConfirmFocus::Confirm);
+                    guard.try_confirm(live_ctx) == Some(DestructiveAction::SignOut)
+                });
+                bp.settings.confirm_until = 0.0;
+                bp.settings.signout_guard = None;
+                if confirmed {
+                    bp.leave(ctx);
+                    if !f.app.demo {
+                        f.app.client.send(Command::LogOut);
+                    }
+                }
+            } else {
+                let mut guard = ConfirmModal::open(DestructiveAction::SignOut);
+                let _ = guard.review(live_ctx);
+                bp.settings.signout_guard = Some(guard);
+                bp.settings.confirm_until = f.now + 4.0;
+            }
+        }),
+    });
+    out
+}
+
+pub(super) fn general_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {
+    let [scale, animations, navigation_sounds, language, scroll_speed, smooth_scrolling] =
+        local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll);
+    vec![
+        scale,
+        animations,
+        navigation_sounds,
+        toggle(
+            "gen-fullscreen",
+            t!("Fullscreen"),
+            t!("Press F11 to switch at any time in Big Picture."),
+            !bp.is_windowed(),
+            act(|bp, _, ctx| bp.toggle_fullscreen(ctx)),
+        ),
+        toggle(
+            "gen-start-bp",
+            t!("Start Aurora in Big Picture"),
+            if client::STANDALONE_ARM { t!("The handheld launcher always starts in Big Picture.") } else { "" },
+            // The handheld launcher always opens Big Picture, so the
+            // switch must not read "off" next to that statement.
+            client::STANDALONE_ARM || f.app.prefs.bigpicture_start || (bp.system.is_steam_deck() && !f.app.prefs.bigpicture_start_explicit),
+            act(|bp, f, _| {
+                let prefs = &mut f.app.prefs;
+                let current = prefs.bigpicture_start || (bp.system.is_steam_deck() && !prefs.bigpicture_start_explicit);
+                prefs.bigpicture_start = !current;
+                prefs.bigpicture_start_explicit = true;
+            }),
+        ),
+        language,
+        scroll_speed,
+        smooth_scrolling,
+        toggle(
+            "gen-auto-offline",
+            t!("Start offline when Steam is unreachable"),
+            t!("Automatically fall back to cached offline mode if no network is available."),
+            f.app.prefs.auto_offline,
+            act(|_, f, _| f.app.prefs.auto_offline = !f.app.prefs.auto_offline),
+        ),
+        Row::Button {
+            key: "gen-desktop".into(),
+            icon: icons::GEAR,
+            label: t!("All settings (leaves Big Picture)").to_string(),
+            danger: false,
+            checked: false,
+            act: act(|bp, f, ctx| {
+                bp.leave(ctx);
+                f.actions.push(Action::Navigate { page: "settings".into(), arg: None });
+            }),
+        },
+    ]
+}

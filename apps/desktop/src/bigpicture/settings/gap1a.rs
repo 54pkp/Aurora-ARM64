@@ -1,7 +1,7 @@
 //! Reference-only settings disclosures. The content is projected from live host rows;
 //! opening a group changes no preference, family state, or streaming configuration.
 use super::{
-    DOWNLOADS, FAMILY_READOUT, GAME_RECORDING, OVERLAY, REMOTE_READOUT, Row, act, action_row, bi,
+    DOWNLOADS, FAMILY_READOUT, GAME_RECORDING, OVERLAY, REMOTE_READOUT, Row, act, action_row,
     layout_wrapped, paint, steam_theme_nav::RailEntry, w,
 };
 use egui::{Align2, Color32, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
@@ -87,31 +87,16 @@ impl Reference {
         view: Rect,
         scale: f32,
         ppp: f32,
-        launcher_on_verified_odin: bool,
+        steam_game_mode_launcher: bool,
         accessible: impl FnOnce() -> bool,
     ) -> Option<Self> {
-        let unit = screen.width() / 1920.0;
-        // Use the full physical screen for aspect/density; view has already lost chrome.
-        // Short-circuit before loading accessibility on other platforms/skins.
-        if !launcher_on_verified_odin
-            || !screen.is_finite()
-            || !view.is_finite()
-            || !view.is_positive()
-            || !unit.is_finite()
-            || unit <= 0.0
-            || !scale.is_finite()
-            || !ppp.is_finite()
-            || ppp <= 0.0
-            || screen.width() * ppp < 1280.0
-            || (screen.height() / unit - 1080.0).abs() > 24.0
-            || (scale / unit - 1.8).abs() > 0.12
-            || (view.width() - screen.width()).abs() > 2.0 * unit
-            || view.height() < 800.0 * unit
-            || !accessible()
-        {
+        // Screen and view only determine how much space is available. They
+        // never identify a particular handheld, aspect ratio or display density.
+        if !steam_game_mode_launcher || !ppp.is_finite() || ppp <= 0.0 {
             return None;
         }
-        Some(Self { unit })
+        let unit = super::launcher_settings_unit(screen, view, scale)?;
+        accessible().then_some(Self { unit })
     }
 
     pub fn columns(self, view: Rect, pane: Rect) -> (f32, f32) {
@@ -414,10 +399,10 @@ impl Group {
     }
     fn title(self) -> &'static str {
         match self {
-            Self::Family => bi("Family information", "家庭资料"),
-            Self::Recording => bi("Local recording options", "本地录制选项"),
-            Self::InGame => bi("Performance display", "性能显示"),
-            Self::Remote => bi("More information", "更多信息"),
+            Self::Family => t!("Family information"),
+            Self::Recording => t!("Local recording options"),
+            Self::InGame => t!("Performance display"),
+            Self::Remote => t!("More information"),
         }
     }
     fn contains(self, index: usize, row: &Row) -> bool {
@@ -465,11 +450,10 @@ impl Group {
     }
 }
 
-/// The read-only launcher destinations and disclosure rows are semantic, not
-/// properties of a particular density, font size or screen aspect. Never opt
-/// other desktop/overlay sessions into this standalone handset fallback.
-pub(super) fn has_semantic_rows(reference: bool, steam_launcher: bool, standalone_arm: bool) -> bool {
-    steam_launcher && (reference || standalone_arm)
+/// Semantic destinations belong to every Steam Game Mode launcher, independently
+/// of aspect ratio, density or device. The overlay and Aurora Default keep the legacy rail.
+pub(super) fn has_semantic_rows(_reference: bool, steam_launcher: bool, _standalone_arm: bool) -> bool {
+    steam_launcher
 }
 
 #[test]
@@ -478,7 +462,7 @@ fn w200_gap1a_same_semantics_without_reference_geometry() {
         for launcher in [false, true] {
             for standalone in [false, true] {
                 let live = has_semantic_rows(reference, launcher, standalone);
-                assert_eq!(live, launcher && (reference || standalone));
+                assert_eq!(live, launcher);
                 let slot = reference_slot(RailEntry::Unavailable("Remote Play", ""), live);
                 assert_eq!(matches!(slot, RailEntry::Live(REMOTE_READOUT)), live);
             }
@@ -503,7 +487,7 @@ pub(super) fn remote_rows() -> Vec<Row> {
             value: remote_play::SETTINGS_SHORT_STATUS.into(),
         },
         Row::Info {
-            label: bi("Streaming support", "串流支持").into(),
+            label: t!("Streaming support").into(),
             value: remote_play::SETTINGS_DETAIL.into(),
         },
     ]
@@ -521,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn w194_gap1a_gate_rejects_zoom_contrast_compact_unverified_and_nonfinite() {
+    fn w194_gap1a_gate_supports_responsive_steam_layout_and_respects_accessibility() {
         let rect = wide();
         assert!(Reference::detect(rect, body(), 1.8, 1.0, true, || true).is_some());
         assert!(
@@ -532,9 +516,15 @@ mod tests {
         );
         assert!(Reference::detect(rect, body(), 1.8, 1.0, true, || false).is_none());
         for (screen, view, scale, ppp) in [
-            (rect, body(), 2.2, 1.0),
             (rect, body(), f32::NAN, 1.0),
             (rect, body(), 1.8, f32::NAN),
+            (rect, body(), 1.8, 0.0),
+            (rect, Rect::NOTHING, 1.8, 1.0),
+        ] {
+            assert!(Reference::detect(screen, view, scale, ppp, true, || panic!("invalid geometry")).is_none());
+        }
+        for (screen, view, scale, ppp) in [
+            (rect, body(), 2.2, 1.0),
             (rect, body(), 1.8, 0.5),
             (
                 Rect::from_min_size(rect.min, vec2(1920.0, 1200.0)),
@@ -549,7 +539,7 @@ mod tests {
                 1.0,
             ),
         ] {
-            assert!(Reference::detect(screen, view, scale, ppp, true, || true).is_none());
+            assert!(Reference::detect(screen, view, scale, ppp, true, || true).is_some());
         }
     }
 
@@ -722,5 +712,268 @@ mod tests {
         for section in [GAME_RECORDING, OVERLAY, REMOTE_READOUT] {
             assert!((capture(section, 25.0) - start).abs() < 0.01);
         }
+    }
+}
+
+/// Rail geometry, input and painting. Both skins retain their own presentation.
+pub(super) mod rail {
+    use super::super::*;
+
+    /// Reference CSS strokes in Steam Settings, not a change to app zoom.
+    /// The same-device R8 ratio is consistent between the 430 / 456 rail and
+    /// 449x72 / 475x76 standard selectors. Body glyphs and platform actions
+    /// keep their own scale and input paths.
+    pub(in crate::bigpicture::settings) fn steam_settings_reference_scale(scale: f32) -> f32 {
+        primitives::sanitize_scale(scale) * 1.06
+    }
+
+    #[derive(Clone, Copy)]
+    pub(in crate::bigpicture::settings) struct SteamSettingsLayout {
+        pub(in crate::bigpicture::settings) rail: Rect,
+        pub(in crate::bigpicture::settings) pane: Rect,
+        pub(in crate::bigpicture::settings) list: Rect,
+        pub(in crate::bigpicture::settings) content_x: f32,
+        pub(in crate::bigpicture::settings) content_w: f32,
+        pub(in crate::bigpicture::settings) header_top: f32,
+        pub(in crate::bigpicture::settings) rows_top: f32,
+        pub(in crate::bigpicture::settings) rail_scale: f32,
+    }
+
+    pub(in crate::bigpicture::settings) fn steam_settings_layout(view: Rect, scale: f32) -> SteamSettingsLayout {
+        let s = primitives::sanitize_scale(scale);
+        let rail_scale = steam_settings_reference_scale(s);
+        let divider = view.left() + steam_rail_width(view.width(), rail_scale);
+        let right_edge = view.right().max(divider);
+        let rail = Rect::from_min_max(view.min, pos2(divider, view.bottom()));
+        let pane = Rect::from_min_max(pos2(divider, view.top()), pos2(right_edge, view.bottom()));
+        // Official o-76 / o-78: the first category starts below the global
+        // chrome, with no duplicated title row inside the rail.
+        let list = rail;
+        let gutter = (view.width() * if view.width() / s >= 1500.0 { 0.04 } else { 0.028 })
+            .min(pane.width() * 0.15).max(0.0);
+        // First card is about 3px too far down on the R8 1080p capture.
+        let header_top = view.top() + 22.0 * s;
+        SteamSettingsLayout {
+            rail,
+            pane,
+            list,
+            content_x: pane.left() + gutter,
+            content_w: (pane.width() - 2.0 * gutter).max(0.0).min(steam_skin_settings::MAX_CONTENT_WIDTH * s),
+            header_top,
+            rows_top: header_top + 46.0 * s,
+            rail_scale,
+        }
+    }
+
+    /// The launcher reference leaves a small additional inset inside the legacy
+    /// chrome bounds. Reserve it in the rail only: right cards are already aligned.
+    pub(in crate::bigpicture::settings) fn steam_settings_paint_layout(view: Rect, scale: f32, launcher: bool) -> SteamSettingsLayout {
+        let mut layout = steam_settings_layout(view, scale);
+        if launcher && layout.list.is_positive() {
+            let s = primitives::sanitize_scale(scale);
+            let cap = layout.list.height() * 0.12;
+            let top = (2.5 * s).min(cap);
+            let bottom = (2.8 * s).min(cap);
+            layout.list = Rect::from_min_max(
+                layout.list.min + vec2(0.0, top), layout.list.max - vec2(0.0, bottom),
+            );
+        }
+        layout
+    }
+
+    pub(in crate::bigpicture::settings) fn steam_settings_heading_geometry(layout: SteamSettingsLayout, scale: f32, launcher: bool) -> (Rect, f32) {
+        let s = primitives::sanitize_scale(scale);
+        // In the R11 paired captures, heading ink is 7–9% narrower than
+        // the Steam reference. Keep the existing font family and column clip.
+        let rise = if launcher { 0.55 * s } else { 0.0 };
+        let ink_scale = if launcher { primitives::sanitize_scale(1.08 * s) } else { s };
+        let rect = Rect::from_min_size(
+            pos2(layout.content_x, layout.header_top - rise), vec2(layout.content_w, 38.0 * s),
+        );
+        (rect, ink_scale)
+    }
+
+    pub(in crate::bigpicture::settings) fn paint_steam_settings_columns(p: &egui::Painter, layout: SteamSettingsLayout) {
+        p.rect_filled(layout.rail, CornerRadius::ZERO, steam_skin_settings::COLOR_RAIL_BG);
+        // The two official surfaces meet directly; the horizontal group rules
+        // still belong to the rail. Do not paint a third seam color.
+        p.rect_filled(layout.pane, CornerRadius::ZERO, steam_skin_settings::COLOR_CONTENT_BG);
+    }
+
+    pub(in crate::bigpicture::settings) fn paint_unavailable_settings_category(
+        p: &egui::Painter, rect: Rect, title: &str, s: f32, viewport_w: f32,
+    ) {
+        if !rect.is_positive() || !rect.intersects(p.clip_rect()) {
+            return;
+        }
+        let (_, x, _) = steam_skin_settings::rail_label_metrics(rect, viewport_w, s, false);
+        let width = (rect.right() - x - 12.0 * s).max(1.0);
+        paint::line(
+            p, pos2(x, rect.center().y - 7.0 * s), Align2::LEFT_CENTER,
+            title,
+            w::font_medium(16.0 * s), steam_skin_settings::COLOR_TEXT_SECONDARY, width,
+        );
+        paint::line(
+            p, pos2(x, rect.center().y + 11.0 * s), Align2::LEFT_CENTER,
+            t!("Not available in Aurora"),
+            w::font(11.0 * s), steam_skin_settings::COLOR_TEXT_SECONDARY, width,
+        );
+    }
+
+    /// Return the detail column and whether the selected rail row requested entry.
+    pub(in crate::bigpicture::settings) fn draw(
+        bp: &mut BigPicture, ui: &mut Ui, f: &Frame, steam_layout: Option<SteamSettingsLayout>,
+        body_top: f32, list: &[(&str, &str)], semantic_rows: bool, skin_overlay: bool,
+    ) -> (f32, f32, bool) {
+        let s = f.s;
+        let left = f.view.left() + f.pad;
+        let steam_skin = steam_layout.is_some();
+        let dir = bp.focus.last_dir;
+        let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+        // A single rail rect owns Steam paint, row hits and the split with the right pane.
+        let total_w = f.view.width() - 2.0 * f.pad;
+        let nav_w = steam_layout.map_or_else(|| nav_column_width(total_w, s), |layout| layout.rail.width());
+        let nav_left = steam_layout.map_or(left, |layout| layout.rail.left());
+        let nav_scale = steam_layout.map_or(s, |layout| layout.rail_scale);
+        let nav_h = if steam_skin {
+            steam_skin_settings::scaled_rail_row_height(nav_scale)
+        } else {
+            (64.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
+        };
+        let nav_gap = if steam_skin { 0.0 } else { 6.0 * s };
+        let nav_area = steam_layout.map_or_else(|| Rect::from_min_max(
+            pos2(left - 8.0 * s, body_top - 6.0 * s),
+            pos2(left + nav_w + 8.0 * s, f.view.bottom() - 6.0 * s),
+        ), |layout| layout.list);
+        let x = steam_layout.map_or(left + nav_w + 30.0 * s, |layout| layout.content_x);
+        let width = steam_layout.map_or_else(
+            || (f.view.right() - f.pad - x).max(160.0).min(1120.0 * s),
+            |layout| layout.content_w,
+        );
+
+        // A shortcut opens with no current ID. Focus::end assigns the preferred
+        // section after painting, so position the rail before its first hit test.
+        let opening = bp.focus.current.is_none();
+        let order: Vec<_> = if steam_skin {
+            steam_theme_nav::rail_entries().map(|entry| gap1a::reference_slot(entry, semantic_rows)).collect()
+        } else {
+            (0..list.len()).filter(|&section| section != ACCESSIBILITY && !is_new_local_steam_category(section))
+                .map(steam_theme_nav::RailEntry::Live).collect()
+        };
+        let (nav_slots, nav_extent) = steam_theme_nav::layout_rail_rows(
+            order, nav_h, nav_gap, if steam_skin { 16.0 * nav_scale } else { 0.0 },
+        );
+        let followed_section = if opening {
+            Some(bp.settings.section)
+        } else {
+            (0..list.len()).find(|&i| bp.focus.current == Some(nav_id(i)))
+        };
+        let followed = followed_section.and_then(|section| {
+            nav_slots.iter().find(|slot| slot.entry.section() == Some(section))
+                .map(|slot| (nav_id(section), slot.top, slot.top + slot.height))
+        });
+        let nav_wheel = if !skin_overlay && ui.rect_contains_pointer(nav_area) {
+            ui.input(|i| i.smooth_scroll_delta.y)
+        } else {
+            0.0
+        };
+        let nav_reveal = follow_row(
+            &mut bp.settings.nav_paused,
+            followed,
+            !opening && (nav_wheel != 0.0 || bp.focus.by_pointer),
+            opening || dir.is_some(),
+        );
+        let nav_view = nav_area.height() - 8.0 * nav_scale;
+        let nsc = bp.scroller("nav");
+        if !skin_overlay {
+            nsc.target -= nav_wheel;
+            if let Some((a, b)) = nav_reveal {
+                nsc.reveal(a, b, nav_view, 16.0 * s);
+            }
+            let tail_pad = if steam_skin { 40.0 * s } else { 0.0 };
+            nsc.clamp(nav_extent + tail_pad, nav_view);
+            if opening || reduced_motion {
+                nsc.pos = nsc.target;
+            }
+            nsc.step(ui);
+        }
+        let nav_pos = nsc.pos;
+        let mut nav_child = ui.new_child(egui::UiBuilder::new().max_rect(nav_area));
+        let nav_clip = nav_area.intersect(ui.clip_rect());
+        nav_child.set_clip_rect(nav_clip);
+        let np = nav_child.painter().clone();
+        let mut enter_rows = false;
+        let reference_rail_icons = steam_skin && !bp.in_game();
+        for slot in nav_slots {
+            let r = Rect::from_min_size(
+                pos2(nav_left, body_top + slot.top - nav_pos), vec2(nav_w, slot.height),
+            );
+            let Some(i) = slot.entry.section() else {
+                if slot.entry == steam_theme_nav::RailEntry::Divider {
+                    steam_skin_settings::paint_settings_rail_divider(&np, r, nav_scale);
+                } else if let Some(names) = slot.entry.unavailable_label() {
+                    paint_unavailable_settings_category(&np, r, names, nav_scale, f.view.width());
+                }
+                continue; // paint-only; no navigation ID, hit target or action
+            };
+            let (icon, label) = &list[i];
+            let hit = bp.focus.item(&nav_child, nav_id(i), r, nav_clip, Place::Bar);
+            if hit.focused && bp.settings.section != i {
+                bp.settings.section = i;
+                bp.settings.reset_themes_navigation();
+                bp.settings.confirm_until = 0.0;
+                bp.settings.signout_guard = None;
+                bp.settings.eject_confirm = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    bp.settings.wifi_modal = None;
+                }
+                bp.settings.last_row_index = None;
+                let sc = bp.scroller("rows");
+                sc.pos = 0.0;
+                sc.target = 0.0;
+            }
+            let on = bp.settings.section == i;
+            if steam_skin {
+                let cat = section_to_steam_category(i);
+                steam_skin_settings::paint_settings_rail_row(
+                    &np,
+                    r,
+                    cat,
+                    i18n::language(),
+                    steam_skin_settings::SettingsRailRowState {
+                        selected: on,
+                        focused: hit.focused,
+                        launcher_reference_icons: reference_rail_icons,
+                    },
+                    nav_scale,
+                    f.view.width(),
+                );
+            } else {
+                let fill = if on {
+                    f.t.accent.gamma_multiply(0.32 + 0.2 * hit.glow)
+                } else {
+                    w::mix(Color32::TRANSPARENT, Color32::from_white_alpha(22), hit.glow)
+                };
+                np.rect_filled(r, paint::radius(12.0 * s), fill);
+                let c = if on { f.t.text } else { f.t.text_dim };
+                np.text(pos2(r.left() + 34.0 * s, r.center().y), Align2::CENTER_CENTER, *icon, w::font(25.0 * s), c);
+                paint::line(
+                    &np,
+                    pos2(r.left() + 64.0 * s, r.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    w::font_semibold(21.0 * s),
+                    c,
+                    (r.width() - 74.0 * s).max(40.0),
+                );
+                if hit.focused {
+                    bp.focus.ring_around_clipped(r, 12.0 * s, nav_clip);
+                }
+            }
+            enter_rows |= hit.activated;
+        }
+        bp.preferred = Some(nav_id(bp.settings.section));
+        (x, width, enter_rows)
     }
 }
