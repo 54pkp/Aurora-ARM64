@@ -50,6 +50,8 @@ fn classify_failure(error: Option<&str>) -> FailureKind {
         "library or mount changed",
         "storage changed",
         "staging or destination changed",
+        "proton save path",
+        "proton save data exists",
         "original game folder is unavailable",
         "game folder is unavailable",
         "unsafe or redirected",
@@ -721,6 +723,18 @@ fn retry_tracker_backs_off_and_resets_cleanly_on_cancel_completion_or_account_sw
     assert_eq!(tracker.owner, 9);
     assert_eq!(tracker.attempts, 0);
     assert_eq!(tracker.remaining_cooldown(31.0), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn wave3_cancelled_operation_never_retries_and_protected_prefix_routes_to_storage() {
+    assert_eq!(classify_failure(Some("Operation cancelled.")), FailureKind::Cancelled);
+    assert_eq!(classify_failure(Some("Operation canceled")), FailureKind::Cancelled);
+    for msg in ["Move stopped. Both libraries already have a Proton save path",
+        "Proton save data exists in library SD", "cannot verify the Proton save path in library SD"] {
+        assert_eq!(classify_failure(Some(msg)), FailureKind::StorageFatal);
+        assert_eq!(backoff_seconds(FailureKind::StorageFatal, 2), None);
+    }
 }
 
 #[cfg(test)]

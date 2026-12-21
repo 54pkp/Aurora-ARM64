@@ -1777,6 +1777,7 @@ fn should_probe_planes(
 #[derive(Default)]
 pub(super) struct Panel {
     lifecycle: Lifecycle,
+    playing_scope: Option<(Option<model::AppId>, u64)>,
     snapshot: Option<TelemetrySnapshot>,
     pending: Option<(oneshot::Receiver<TelemetrySnapshot>, JoinHandle<()>)>,
     last_updated: Option<Instant>,
@@ -1812,6 +1813,7 @@ impl Panel {
     pub(super) fn invalidate(&mut self) {
         self.abort_pending();
         self.snapshot = None;
+        self.playing_scope = None;
         self.last_updated = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
@@ -1841,6 +1843,14 @@ impl Panel {
             .last_updated
             .map_or(REFRESH_INTERVAL, |t| now.saturating_duration_since(t));
         Some(REFRESH_INTERVAL.saturating_sub(elapsed).max(MIN_REPAINT_DELAY))
+    }
+
+    fn observe_playing(&mut self, playing: Option<model::AppId>, revision: u64) {
+        let scope = (playing.filter(|id| *id != 0), revision);
+        if self.playing_scope != Some(scope) {
+            self.invalidate();
+            self.playing_scope = Some(scope);
+        }
     }
 
     fn poll_pending(&mut self, now: Instant) {
@@ -1911,6 +1921,10 @@ impl Panel {
         let demo = f.app.demo;
         let isolated = std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
 
+        // Reject even a ready result from a previous launch of the same app.
+        // Invalidation aborts the receiver before polling; old plane snapshots
+        // cannot become evidence about a different game or the launcher.
+        self.observe_playing(f.app.state.playing, f.app.state.playing_revision);
         self.poll_pending(now);
         if demo {
             if self.snapshot.is_none() {
@@ -1978,12 +1992,36 @@ impl Panel {
         let display_text = format_display_summary(&view.display);
         let compositor_text = compositor_label(view.compositor);
         let scanout_text = format_scanout_summary(view.scanout);
-        let framegen_text = format_framegen_summary_for_output(
-            &view.framegen,
-            view.scanout.is_virtual() || matches!(view.display.topology, DisplayTopology::Virtual),
-            view.scanout.is_missing_feedback(),
-            i18n::language(),
-        );
+        let framegen_text = if self.snapshot.is_none() {
+            t!("Frame generation status unavailable").to_owned()
+        } else if f.app.state.playing.is_none() {
+            t!("No active game").to_owned()
+        } else if let super::framegen_status::FrameGenState::Active { multiplier, .. } = view.framegen.state {
+            t!("Session requests LSFG-VK ({multiplier}x); game output FPS is not measured", multiplier = multiplier)
+        } else if !view.scanout.is_hardware_direct() && !view.scanout.is_virtual()
+            && !view.scanout.is_missing_feedback()
+            && view.framegen.direct_scanout_preserved {
+            t!("No session frame generation detected; direct scanout not confirmed").to_owned()
+        } else {
+            format_framegen_summary_for_output(
+                &view.framegen,
+                view.scanout.is_virtual() || matches!(view.display.topology, DisplayTopology::Virtual),
+                view.scanout.is_missing_feedback(),
+                i18n::language(),
+            )
+        };
+        let measured_mhz = match &view.display.topology {
+            DisplayTopology::Internal { refresh_mhz } | DisplayTopology::DockedExternal { refresh_mhz, .. }
+                | DisplayTopology::Dual { refresh_mhz } => *refresh_mhz,
+            _ => None,
+        };
+        rows.ui.ctx().data_mut(|d| d.insert_temp(
+            egui::Id::unique(super::framegen_status::TIMING_SAMPLE_KEY),
+            super::framegen_status::TimingSample {
+                app: f.app.state.playing, revision: f.app.state.playing_revision,
+                direct: view.scanout.is_hardware_direct(), refresh_mhz: measured_mhz,
+            },
+        ));
         let decky_text = format_decky_summary(view.decky);
         render_performance_heading(rows, &view.battery, &battery_text, battery_eta_note.as_deref(), after_battery);
         let hud_level = rows
@@ -2000,7 +2038,7 @@ impl Panel {
         status_row(rows, "perf-pacing", icons::CHART_BAR, t!("Frame pacing & telemetry"), &pacing_text, false);
         status_row(rows, "perf-framegen", icons::SPARKLE, framegen_row_label(), &framegen_text, false);
         status_row(rows, "perf-decky", icons::PUZZLE, t!("Decky plugins"), &decky_text, false);
-        let auto_hdr_active = matches!(view.display.hdr, HdrStatus::Active | HdrStatus::CapableUnknown);
+        let auto_hdr_active = matches!(view.display.hdr, HdrStatus::Active) || crate::bigpicture::color_pass::live_output_hdr_active();
         if let Some(notice) = format_framegen_fallback_notice(&view.framegen, auto_hdr_active) {
             rows.note(&notice);
         }
@@ -3625,5 +3663,23 @@ POWER_SUPPLY_POWER_NOW=72433729";
         // Height > 1088 exceeds SM8750 msm_dpu inline-rotation limit -> Unconfirmed.
         let too_tall = br#"{"plane":42,"type":"primary","crtc":118,"fb":206,"stable":true,"rotation_mask":8,"destination":[1080,1920],"panel_crtc":118,"buffer":[1920,1200]}"#;
         assert_eq!(parse_drm_scanout_json(too_tall), DirectScanoutStatus::Unconfirmed);
+    }
+}
+
+#[cfg(test)]
+mod w21_scope_tests {
+    use super::*;
+    #[test]
+    fn same_app_relaunch_and_exit_discard_ready_telemetry() {
+        let mut panel = Panel::default();
+        panel.observe_playing(Some(42), 3);
+        panel.snapshot = Some(TelemetrySnapshot::default());
+        panel.observe_playing(Some(42), 3);
+        assert!(panel.snapshot.is_some());
+        panel.observe_playing(Some(42), 5);
+        assert!(panel.snapshot.is_none());
+        panel.snapshot = Some(TelemetrySnapshot::default());
+        panel.observe_playing(None, 6);
+        assert!(panel.snapshot.is_none());
     }
 }

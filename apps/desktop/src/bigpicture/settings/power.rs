@@ -1,6 +1,18 @@
 //! Sleep policy, activity keep-awake and charging settings.
 use super::*;
 
+const SLEEP_SAVE_ERROR: &str = "aurora_power_sleep_save_error";
+#[cfg(target_os = "linux")]
+const POWER_SENSOR_KEY: &str = "aurora_power_sensor_readback";
+static CHARGE_PREFERENCE_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+#[cfg(target_os = "linux")]
+static CHARGE_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static CHARGE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(target_os = "linux")]
+static CHARGE_REPLY: std::sync::Mutex<Option<(u64, bool)>> = std::sync::Mutex::new(None);
+
+
 pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     if !bp.settings.charge_limit_loaded {
         bp.settings.charge_limit_loaded = true;
@@ -27,6 +39,15 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         && bp.settings.hw_probe.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(15))
     {
         bp.settings.hw_rx = Some(start_hardware_probe(f, ctx.clone()));
+        #[cfg(target_os = "linux")]
+        {
+            let ctx = ctx.clone();
+            f.app._rt.spawn_blocking(move || {
+                let measured = hardware_info::power_sensor_readback();
+                ctx.data_mut(|d| d.insert_temp(Id::unique(POWER_SENSOR_KEY), measured));
+                ctx.request_repaint();
+            });
+        }
     }
     let locale = hardware_info::DisplayLocale::current();
     let mut out = Vec::new();
@@ -157,6 +178,11 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             };
             format!("{live_inhibit} · {receipt}")
         };
+        let live_inhibit = if ctx.data(|d| d.get_temp::<bool>(Id::unique(SLEEP_SAVE_ERROR))).unwrap_or(false) {
+            format!("{live_inhibit} · {}", t!("Sleep preference was not saved"))
+        } else {
+            live_inhibit
+        };
         out.push(Row::Info {
             label: t!("Sleep inhibition").into(),
             value: live_inhibit,
@@ -187,6 +213,23 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                 spawn_hardware_charge_limit(f, updated);
             }),
         ));
+        #[cfg(target_os = "linux")]
+        {
+            use std::sync::atomic::Ordering;
+            let seq = CHARGE_REQUEST.load(Ordering::Acquire);
+            let reply = *CHARGE_REPLY.lock().unwrap_or_else(|p| p.into_inner());
+            if seq != 0 {
+                let message = match reply {
+                    Some((n, true)) if n == seq => t!("Charge limit command accepted; see last sensor reading"),
+                    Some((n, false)) if n == seq => t!("Charge limit command failed"),
+                    _ => t!("Charge limit request pending"),
+                };
+                out.push(Row::Info { label: t!("Charge limit request").into(), value: message.into() });
+            }
+        }
+        if !CHARGE_PREFERENCE_SAVED.load(std::sync::atomic::Ordering::Acquire) {
+            out.push(Row::Info { label: t!("Battery charge limit").into(), value: t!("Charge limit preference was not saved").into() });
+        }
         out.push(slider_choice(
             "power-charge-limit-pct",
             &thresh_label,
@@ -213,6 +256,14 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             value: t!("Charge limit unsupported on this kernel").into(),
         });
     }
+    #[cfg(target_os = "linux")]
+    if let Some(readback) = ctx.data(|d| d.get_temp::<hardware_info::PowerSensorReadback>(Id::unique(POWER_SENSOR_KEY))) {
+        let limit = readback.charge_limit_pct.map(|v| format!("{v}%")).unwrap_or_else(|| t!("Unknown").to_owned());
+        let fans = if readback.fan_rpms.is_empty() { t!("Unknown").to_owned() }
+            else { readback.fan_rpms.iter().map(u32::to_string).collect::<Vec<_>>().join(" / ") };
+        out.push(Row::Info { label: t!("Charge limit (last sensor reading)").into(), value: limit });
+        out.push(Row::Info { label: t!("Cooling fans (RPM, read-only)").into(), value: fans });
+    }
     if let Some((_, hw)) = &bp.settings.hw_probe {
         out.push(Row::Info {
             label: t!("Battery health").into(),
@@ -237,9 +288,9 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
 
 pub(super) fn save_power_sleep_policy_and_signal(policy: &PowerSleepPolicy, ctx: &egui::Context) {
     let path = client::store::config_dir().join(POWER_SLEEP_POLICY_FILENAME);
-    if policy.save_to_path(&path).is_err() {
-        return;
-    }
+    let failed = policy.save_to_path(&path).is_err();
+    ctx.data_mut(|d| d.insert_temp(Id::unique(SLEEP_SAVE_ERROR), failed));
+    if failed { return; }
     ctx.data_mut(|d| {
         let key = Id::unique(display_ergonomics::POWER_SLEEP_POLICY_REV_CTX_KEY);
         let next = d.get_temp::<u64>(key).unwrap_or(0).wrapping_add(1);
@@ -281,24 +332,25 @@ pub(super) fn load_charge_limit_policy_from_disk() -> armada_power::ChargeLimitP
 
 pub(super) fn save_charge_limit_policy_to_disk(policy: armada_power::ChargeLimitPolicy) {
     let path = client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
-    if let Ok(json) = serde_json::to_string_pretty(&policy.sanitized()) {
-        let _ = save_json_atomic(&path, &json);
-    }
+    let saved = serde_json::to_string_pretty(&policy.sanitized()).ok()
+        .is_some_and(|json| save_json_atomic(&path, &json).is_ok());
+    CHARGE_PREFERENCE_SAVED.store(saved, std::sync::atomic::Ordering::Release);
 }
 
 pub(super) fn spawn_hardware_charge_limit(f: &Frame, policy: armada_power::ChargeLimitPolicy) {
     let clean = policy.sanitized();
     #[cfg(target_os = "linux")]
     {
-        if let Ok(cmd) =
-            armada_power::cmd_set_hardware_charge_limit(clean.enabled, clean.threshold_pct)
-        {
-            f.app._rt.spawn_blocking(move || {
-                if let Ok(mut std_cmd) = cmd.to_std_command() {
-                    let _ = std_cmd.status();
-                }
-            });
-        }
+        use std::sync::atomic::Ordering;
+        let seq = CHARGE_REQUEST.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        f.app._rt.spawn_blocking(move || {
+            let _guard = CHARGE_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+            if CHARGE_REQUEST.load(Ordering::Acquire) != seq { return; }
+            let accepted = armada_power::cmd_set_hardware_charge_limit(clean.enabled, clean.threshold_pct)
+                .ok().and_then(|cmd| cmd.to_std_command().ok())
+                .and_then(|mut cmd| cmd.status().ok()).is_some_and(|s| s.success());
+            *CHARGE_REPLY.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, accepted));
+        });
     }
     #[cfg(not(target_os = "linux"))]
     {

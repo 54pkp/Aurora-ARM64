@@ -263,12 +263,20 @@ fn collection_label(name: &str, count: usize) -> String {
 
 fn message(error: Error) -> &'static str {
     match error {
-        Error::Name => t!("Enter a collection name of 1 to 40 characters."),
+        Error::Name => t!("Enter a collection name of 1 to 128 characters."),
         Error::Duplicate => t!("A local collection already has this name."),
-        Error::Limit => t!("You can have up to 64 local collections."),
+        Error::Limit => t!("You can have up to 256 local collections."),
         Error::Busy => t!("Local collections are busy. Try again."),
         Error::Stale => t!("Local collections changed. Review them and try again."),
         Error::Account | Error::Storage => t!("Local collections unavailable. Reopen to retry."),
+    }
+}
+
+// Only invalidate the filter that names the deleted Aurora-owned shelf.
+// Raw Steam filters and other owners' shelves may have the same visible name.
+fn clear_deleted_filter(filter: &mut Option<super::LibraryFilter>, key: &str) {
+    if matches!(filter.as_ref(), Some(super::LibraryFilter::Collection(current)) if current == key) {
+        *filter = None;
     }
 }
 
@@ -484,7 +492,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     }
     if let Some(edit) = edit {
         let toggle = matches!(edit, Edit::Set(..));
-        let deleted = matches!(edit, Edit::Delete(_));
+        let deleted_key = match &edit {
+            Edit::Delete(id) => Some(bp.local_groups.key(*id)),
+            _ => None,
+        };
         if let Some(shelf) = &mut bp.local_groups.shelf {
             match shelf.apply(f.app.state.steam_id, edit) {
                 Ok(()) => {
@@ -500,10 +511,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         bp.local_groups.discard_editor();
                         bp.library_search_open = false;
                         bp.local_groups.reveal_group = target;
-                        bp.focus.current = Some(if deleted { item(0, 0) } else { item(1, 0) });
+                        bp.focus.current = Some(if deleted_key.is_some() { item(0, 0) } else { item(1, 0) });
                         bp.focus.by_pointer = false;
-                        if deleted {
-                            bp.library_filter = None;
+                        if let Some(key) = &deleted_key {
+                            clear_deleted_filter(&mut bp.library_filter, key);
                         }
                     }
                     bp.library_cache = None;
@@ -742,6 +753,22 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave3_deleting_a_local_shelf_preserves_other_filters_and_owners() {
+        use super::super::LibraryFilter;
+        let key = "\0aurora/41/64";
+        for keep in [LibraryFilter::Favorites, LibraryFilter::Installed,
+            LibraryFilter::Collection("64".into()), LibraryFilter::Collection("\0aurora/42/64".into()),
+            LibraryFilter::Collection("\0aurora/41/65".into())] {
+            let mut filter = Some(keep.clone());
+            clear_deleted_filter(&mut filter, key);
+            assert!(filter == Some(keep));
+        }
+        let mut filter = Some(LibraryFilter::Collection(key.into()));
+        clear_deleted_filter(&mut filter, key);
+        assert!(filter.is_none());
+    }
 
     #[test]
     fn device_collection_follows_the_original_row_not_the_display_name_or_index() {

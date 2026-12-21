@@ -262,6 +262,7 @@ struct InviteGuard {
     last_online: Option<Id>,
     decided: Option<(Id, InviteDecision)>,
     focus_keys: Option<(Id, Id)>,
+    feedback: Option<(Id, std::time::Instant)>,
 }
 
 impl InviteGuard {
@@ -275,9 +276,8 @@ impl InviteGuard {
             return false;
         }
         let Some(id) = current else {
-            self.retired = None;
-            self.last_online = None;
-            self.decided = None;
+            // A refresh can temporarily empty the list. A cached tail returning
+            // after that gap is not a new invitation or a new decision.
             return false;
         };
         if self.retired == Some(id) {
@@ -303,6 +303,21 @@ impl InviteGuard {
 
     fn record(&mut self, id: Id, decision: InviteDecision) {
         self.decided = Some((id, decision));
+        self.feedback = matches!(decision, InviteDecision::Declined | InviteDecision::Dismissed)
+            .then(|| (id, std::time::Instant::now()));
+    }
+
+    fn local_feedback(&self, current: Option<Id>, now: std::time::Instant) -> Option<(&'static str, std::time::Duration)> {
+        let (id, start) = self.feedback?;
+        if current != Some(id) { return None; }
+        let remaining = std::time::Duration::from_secs(3).saturating_sub(now.saturating_duration_since(start));
+        if remaining.is_zero() { return None; }
+        let text = match self.decision(id) {
+            InviteDecision::Declined => t!("Invitation declined on this device"),
+            InviteDecision::Dismissed => t!("Invitation hidden on this device"),
+            _ => return None,
+        };
+        Some((text, remaining))
     }
 
     fn owns_focus(&self, current: Option<Id>) -> bool {
@@ -395,6 +410,19 @@ fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: 
     }
 }
 
+// Never remove Decline/Dismiss merely because zoom or a small viewport leaves
+// insufficient room for two side-by-side buttons. Both remain real targets.
+fn invite_buttons(last_row: Rect, s: f32, preferred: f32) -> (Rect, Rect) {
+    let gap = 10.0 * s;
+    if last_row.width() < 360.0 * s {
+        return (last_row.translate(vec2(0.0, -last_row.height() - gap)), last_row);
+    }
+    let secondary_w = preferred.clamp(130.0 * s, (last_row.width() * 0.32).max(130.0 * s));
+    let secondary = Rect::from_min_max(pos2(last_row.right() - secondary_w, last_row.top()), last_row.max);
+    let main = Rect::from_min_max(last_row.min, pos2(secondary.left() - gap, last_row.bottom()));
+    (main, secondary)
+}
+
 // Between the input and history so a single Up reaches the row even in a long chat.
 pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarget, area: &mut Rect) -> bool {
     let s = f.s;
@@ -422,6 +450,16 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     };
     if !allowed || f.app.demo || f.app.exiting || bp.chat_keys || area.height() < 180.0 * s {
         hide(bp, &mut guard);
+        if online && !bp.chat_keys && !f.app.exiting && !f.app.demo && area.height() >= 80.0 * s
+            && let Some((text, remaining)) = guard.local_feedback(tail_id, std::time::Instant::now())
+        {
+            // Local acknowledgement only: declining never sends or launches anything.
+            let at = pos2(area.left(), area.bottom() - 16.0 * s);
+            super::paint::line(ui.painter(), at, egui::Align2::LEFT_CENTER, text,
+                super::w::font_medium(17.0 * s), f.t.text_dim, area.width());
+            area.max.y = (area.bottom() - 32.0 * s).max(area.top());
+            ui.ctx().request_repaint_after(remaining);
+        }
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         return false;
     }
@@ -439,22 +477,15 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let access = game_access(state, &f.app.local, card.app);
     let status = invite_status(&card, access);
     let row_rect = Rect::from_min_size(area.left_bottom() - vec2(0.0, 62.0 * s), vec2(area.width(), 62.0 * s));
-    area.max.y = row_rect.top() - 12.0 * s;
     let key = Id::unique(("bp-invite", state.steam_id, target, card));
     let secondary_key = Id::unique(("bp-invite-dismiss", state.steam_id, target, card));
     guard.focus_keys = Some((key, secondary_key));
 
     let action = primary_action_label(status, decision);
     let secondary_label = secondary_action_label(status, decision);
-    let show_secondary = row_rect.width() >= 360.0 * s;
-    let secondary_w = if show_secondary {
-        (super::paint::text_width(ui.painter(), secondary_label, super::w::font_semibold(21.0 * s)) + 72.0 * s)
-            .clamp(130.0 * s, (row_rect.width() * 0.32).max(130.0 * s))
-    } else {
-        0.0
-    };
-    let gap = if show_secondary { 10.0 * s } else { 0.0 };
-    let main_rect = Rect::from_min_size(row_rect.min, vec2((row_rect.width() - secondary_w - gap).max(1.0), row_rect.height()));
+    let preferred_w = super::paint::text_width(ui.painter(), secondary_label, super::w::font_semibold(21.0 * s)) + 72.0 * s;
+    let (main_rect, secondary_rect) = invite_buttons(row_rect, s, preferred_w);
+    area.max.y = (main_rect.top() - 12.0 * s).max(area.top());
     let steam_skin = super::chat_history::is_steam_skin(ui.ctx());
     let (hit, secondary_hit) = if steam_skin {
         let accent = match status {
@@ -504,21 +535,11 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             hit
         };
         let main_hit = paint_steam_row(bp, key, main_rect, icons::CONTROLLER, &caption(state, card.app), action, Some(accent));
-        let sec_hit = if show_secondary {
-            let secondary_rect = Rect::from_min_size(pos2(main_rect.right() + gap, row_rect.top()), vec2(secondary_w, row_rect.height()));
-            Some(paint_steam_row(bp, secondary_key, secondary_rect, icons::X, secondary_label, "", None))
-        } else {
-            None
-        };
+        let sec_hit = paint_steam_row(bp, secondary_key, secondary_rect, icons::X, secondary_label, "", None);
         (main_hit, sec_hit)
     } else {
         let main_hit = compact_row(bp, ui, f, key, main_rect, icons::CONTROLLER, &caption(state, card.app), action);
-        let sec_hit = if show_secondary {
-            let secondary_rect = Rect::from_min_size(pos2(main_rect.right() + gap, row_rect.top()), vec2(secondary_w, row_rect.height()));
-            Some(compact_row(bp, ui, f, secondary_key, secondary_rect, icons::X, secondary_label, ""))
-        } else {
-            None
-        };
+        let sec_hit = compact_row(bp, ui, f, secondary_key, secondary_rect, icons::X, secondary_label, "");
         (main_hit, sec_hit)
     };
 
@@ -530,7 +551,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         && ui.ctx().current_pass_index() == 0
         && bp.chat_visible(target, ui.ctx())
         && super::super::handoff::focused(ui.ctx());
-    if can_act && secondary_hit.is_some_and(|h| h.activated) {
+    if can_act && secondary_hit.activated {
         let next_decision = if status == InviteStatus::Joinable && decision == InviteDecision::Pending {
             InviteDecision::Declined
         } else {
@@ -843,6 +864,27 @@ mod tests {
         assert_eq!(primary_action_label(InviteStatus::Joinable, InviteDecision::Accepted), t!("View friend"));
         assert_eq!(secondary_action_label(InviteStatus::Joinable, InviteDecision::Pending), t!("Decline"));
         assert_eq!(secondary_action_label(InviteStatus::Joinable, InviteDecision::Accepted), t!("Dismiss"));
+    }
+
+    #[test]
+    fn wave3_narrow_invite_keeps_both_actions_and_decision_survives_a_refresh() {
+        let compact = Rect::from_min_size(pos2(10.0, 150.0), vec2(320.0, 62.0));
+        let (main, secondary) = invite_buttons(compact, 1.0, 200.0);
+        assert_eq!(secondary, compact);
+        assert!(main.bottom() < secondary.top() && main.width() == 320.0);
+        let wide = Rect::from_min_size(compact.min, vec2(620.0, 62.0));
+        let (main, secondary) = invite_buttons(wide, 1.0, 150.0);
+        assert!(main.right() < secondary.left() && secondary.right() == wide.right());
+        let (scope, id) = (Id::unique("scope"), Id::unique("invite"));
+        let mut g = InviteGuard::default();
+        assert!(g.allow(scope, true, Some(id)));
+        g.record(id, InviteDecision::Declined);
+        assert!(!g.allow(scope, true, None));
+        assert!(!g.allow(scope, true, Some(id)));
+        let (_, start) = g.feedback.unwrap();
+        assert!(g.local_feedback(Some(id), start).is_some());
+        assert!(g.local_feedback(None, start).is_none());
+        assert!(g.local_feedback(Some(id), start + std::time::Duration::from_secs(3)).is_none());
     }
 
     #[test]

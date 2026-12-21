@@ -4,7 +4,7 @@
 //! persisted by `Settings -> Notifications`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -178,7 +178,8 @@ impl NotificationPolicy {
 struct LivePolicyCache {
     policy: NotificationPolicy,
     last_check: Instant,
-    last_mtime: Option<SystemTime>,
+    path: PathBuf,
+    signature: Option<(SystemTime, u64)>,
     loaded_once: bool,
 }
 
@@ -187,7 +188,8 @@ impl Default for LivePolicyCache {
         Self {
             policy: NotificationPolicy::default(),
             last_check: Instant::now(),
-            last_mtime: None,
+            path: PathBuf::new(),
+            signature: None,
             loaded_once: false,
         }
     }
@@ -196,6 +198,7 @@ impl Default for LivePolicyCache {
 static LIVE_POLICY: OnceLock<Mutex<LivePolicyCache>> = OnceLock::new();
 
 /// Load `NotificationPolicy` from `path`, falling back to defaults if absent or invalid.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn load_policy_from_path(path: &Path) -> NotificationPolicy {
     std::fs::read_to_string(path)
@@ -210,19 +213,44 @@ pub(crate) fn load_policy_from_path(path: &Path) -> NotificationPolicy {
 pub(crate) fn live_policy() -> NotificationPolicy {
     let lock = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()));
     let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if cache.loaded_once && now.duration_since(cache.last_check) < LIVE_POLICY_POLL_INTERVAL {
+    if cache.loaded_once && cache.last_check.elapsed() < LIVE_POLICY_POLL_INTERVAL {
         return cache.policy.clone();
     }
-    cache.last_check = now;
-    let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
-    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    if !cache.loaded_once || mtime != cache.last_mtime {
-        cache.policy = load_policy_from_path(&path);
-        cache.last_mtime = mtime;
-        cache.loaded_once = true;
+    cache.refresh(&client::store::config_dir().join(NOTIF_RULES_FILENAME))
+}
+
+impl LivePolicyCache {
+    fn refresh(&mut self, path: &Path) -> NotificationPolicy {
+        self.last_check = Instant::now();
+        if self.path != path {
+            self.path = path.to_owned();
+            self.signature = None;
+            self.loaded_once = false;
+            // Never borrow a prior profile's settings if this one is unreadable.
+            self.policy = NotificationPolicy { do_not_disturb: true, hide_chat_previews: true, ..Default::default() };
+        }
+        match std::fs::metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.policy = NotificationPolicy::default();
+                self.signature = None;
+            }
+            Ok(meta) => {
+                let signature = meta.modified().ok().map(|time| (time, meta.len()));
+                if (!self.loaded_once || signature.is_none() || signature != self.signature)
+                    && let Some(policy) = std::fs::read_to_string(path).ok()
+                        .and_then(|text| serde_json::from_str(&text).ok())
+                {
+                    self.policy = policy;
+                    self.signature = signature;
+                }
+            }
+            Err(_) => {}
+        }
+        // An unreadable/half-written update must never silently unmute the last
+        // valid policy, expose previews, or change the selected corner.
+        self.loaded_once = true;
+        self.policy.clone()
     }
-    cache.policy.clone()
 }
 
 #[cfg(test)]
@@ -315,6 +343,30 @@ mod tests {
         // Disabling critical_battery_bypasses_dnd suppresses LowBattery under DND.
         policy.critical_battery_bypasses_dnd = false;
         assert!(!policy.allows_category(NotificationCategory::LowBattery, true));
+    }
+
+    #[test]
+    fn wave3_invalid_update_retains_privacy_and_valid_corner_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.json");
+        let mut cache = LivePolicyCache::default();
+        for corner in [ToastCorner::BottomLeft, ToastCorner::TopRight, ToastCorner::BottomRight] {
+            let policy = NotificationPolicy { corner, auto_dnd_in_game: true, hide_chat_previews: true,
+                ..Default::default() };
+            std::fs::write(&path, serde_json::to_vec(&policy).unwrap()).unwrap();
+            cache.signature = None;
+            assert_eq!(cache.refresh(&path), policy);
+            std::fs::write(&path, b"{").unwrap();
+            let protected = cache.refresh(&path);
+            assert_eq!(protected.corner, corner);
+            assert!(protected.hide_chat_previews && protected.allows_category(NotificationCategory::LowBattery, true));
+            assert!(!protected.allows_sound(NotificationCategory::LowBattery, true));
+            assert!(!protected.allows_category(NotificationCategory::ChatMessage, true));
+        }
+        let other = dir.path().join("other.json");
+        std::fs::write(&other, b"{").unwrap();
+        assert!(cache.refresh(&other).do_not_disturb);
+        assert_eq!(cache.refresh(&dir.path().join("missing")), NotificationPolicy::default());
     }
 
     #[test]

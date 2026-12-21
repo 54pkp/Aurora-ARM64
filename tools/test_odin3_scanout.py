@@ -1456,5 +1456,59 @@ class Bundle(unittest.TestCase):
                 reject([*entries(), tarfile.TarInfo(f"{self.root}/{extra}")])
 
 
+class XcbAutoTiming(unittest.TestCase):
+    """Pure input-shaped data: a test of joins and provenance, not a device run."""
+    def fixture(self):
+        target = {"xid": 42, "container": 98, "pid": 730, "output": "DSI-1", "refresh_mhz": 120000}
+        stamps = [96_667_000, 105_000_000, 113_333_000, 121_666_000]
+        samples = []
+        for i in range(8):
+            begin = 100_000_000 + i * 4_000_000
+            k = i // 2
+            samples.append(dict(begin_ns=begin, end_ns=begin+200000, crtc=118, plane_count=1,
+                primary_plane_id=47, primary_fb_id=40+k, seq=(0xfffffffd+k)&0xffffffff,
+                vblank_ns=stamps[k], clock="CLOCK_MONOTONIC", output="DSI-1",
+                source="odin3-planes", vblank_source="drm_wait_vblank"))
+        frames = [dict(source="xcb_present", kind="pixmap", xid=42, mode="flip", serial=i,
+                       msc=0xfffffffd+i, seq=0xfffffffd+i, ust=at//1000, present_ns=at,
+                       received_ns=at+600000, clock="X11_UST", output="DSI-1")
+                  for i, at in enumerate(stamps) if i]
+        return dict(target_before=target, target_after=target.copy(), schema=2,
+                    target_kind="probe", feedback_source="xcb_present", kms_source="odin3-planes",
+                    capture_error=None, discarded=0, snapshots=samples, feedback=frames,
+                    vblanks=scan["xwl_auto_kms"](samples,target))
+
+    def test_unique_three_way_timing_is_not_legacy_zero_copy(self):
+        e = self.fixture()
+        self.assertEqual(scan["xwl_alignment"](e), dict(state="xcb-kms-timing-aligned",
+                         matched=3, expected=3, alignment_rate=1.0))
+        self.assertTrue(all("flags" not in r for r in e["feedback"]))
+
+    def test_false_flip_or_stale_clocks_never_certify(self):
+        for table, field, value in [
+                ("feedback","mode","copy"),("feedback","xid",43),("feedback","ust",1),
+                ("feedback","received_ns",900_000_000),("feedback","msc",0),
+                ("feedback","clock","CLOCK_REALTIME"),("feedback","source","wp_presentation"),
+                ("vblanks","fb_id",999),("vblanks","source","sway"),
+                ("snapshots","vblank_ns",1),("snapshots","plane_count",2),
+                ("snapshots","seq",18),("snapshots","begin_ns",83_000_000),
+                ("snapshots","source","debugfs"),("snapshots","primary_fb_id",999)]:
+            with self.subTest(table=table,field=field):
+                e = self.fixture()
+                e[table][1][field] = value
+                self.assertNotEqual(scan["xwl_alignment"](e)["state"],"xcb-kms-timing-aligned")
+
+    def test_unavailable_is_never_a_pass(self):
+        e = self.fixture()
+        for key, value in (("target_after", None), ("capture_error", "no non-master KMS fd"),
+                           ("discarded", 1), ("feedback", []), ("vblanks", [])):
+            with self.subTest(key=key):
+                self.assertNotEqual(scan["xwl_alignment"](dict(e, **{key:value}))["state"],
+                                    "xcb-kms-timing-aligned")
+        e["feedback"][0]["flags"] = 15
+        e["feedback"][0]["mode"] = "copy"
+        self.assertNotEqual(scan["xwl_alignment"](e)["state"],"xcb-kms-timing-aligned")
+
+
 if __name__ == "__main__":
     unittest.main()

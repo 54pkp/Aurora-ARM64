@@ -13,10 +13,9 @@
 //! - Monotonic-vs-wall clock-jump detection with multi-step debouncing.
 //! - Shell-free Linux NTP recovery ladder commands (`chronyc` + `busctl`).
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -77,9 +76,6 @@ pub const CLOCK_RECOVERY_MSG_ZH_CN: &str =
 /// User-facing English explanation for clock-sync recovery.
 pub const CLOCK_RECOVERY_MSG_EN: &str =
     "System clock is out of sync (possible cold-boot RTC reset), causing HTTPS/Steam connectivity to fail; click Sync Network Time to recover.";
-
-/// Counter used to make sibling temporary files unique during atomic writes.
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Current state of the cold-boot clock recovery state machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -328,7 +324,14 @@ impl ClockJumpDetector {
         self.last_monotonic_ms = Some(monotonic_ms);
 
         let (prev_wall_utc, prev_monotonic_ms) = prev?;
-        let elapsed_mono_secs = monotonic_ms.saturating_sub(prev_monotonic_ms) / 1_000;
+        // A new monotonic origin is a fresh observation epoch, not a chronyd step.
+        // Discard debounced samples belonging to the old epoch as well.
+        let Some(elapsed_ms) = monotonic_ms.checked_sub(prev_monotonic_ms) else {
+            self.last_emit_monotonic_ms = None;
+            self.pending_coalesced_secs = 0;
+            return None;
+        };
+        let elapsed_mono_secs = elapsed_ms / 1_000;
         let expected_wall_utc = prev_wall_utc.saturating_add(elapsed_mono_secs);
         let jumped_secs = wall_utc.saturating_sub(expected_wall_utc);
 
@@ -811,56 +814,19 @@ impl ClockGuard {
 
     /// Atomically write `clock_anchor.json` (write to sibling temp file, `sync_all`, rename).
     pub fn save_anchor_atomic(path: &Path, utc_secs: u64) -> io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
+        if !(BUILD_FLOOR_UTC_SECS..=MAX_SANE_ANCHOR_UTC_SECS).contains(&utc_secs) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "anchor outside sane range"));
         }
-
-        let payload = serde_json::to_vec_pretty(&ClockAnchor {
-            last_known_good_utc_secs: utc_secs,
-        })
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-        let pid = std::process::id();
-        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(CLOCK_ANCHOR_FILENAME);
-        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
-
-        let write_result = (|| -> io::Result<()> {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(&payload)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-
-        #[cfg(windows)]
-        {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-            }
-            if let Err(err) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-        }
-
-        #[cfg(not(windows))]
-        {
-            if let Err(err) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-        }
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut tmp, &ClockAnchor { last_known_good_utc_secs: utc_secs })
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        tmp.write_all(b"\n")?;
+        tmp.as_file().sync_all()?;
+        // Atomic replacement also on Windows: never unlink the previous good
+        // anchor before the replacement is ready. Failed temp files are owned.
+        tmp.persist(path).map_err(|error| error.error)?;
 
         Ok(())
     }
@@ -926,6 +892,23 @@ mod tests {
             ),
             ClockRecoveryStatus::Synced
         );
+    }
+
+    #[test]
+    fn rollback_of_monotonic_origin_is_not_a_recovery_receipt() {
+        let mut detector = ClockJumpDetector::new(60);
+        assert!(detector.observe(1000, 8000).is_none());
+        assert!(detector.observe(9000, 70).is_none());
+        assert!(detector.observe(9001, 1070).is_none());
+    }
+
+    #[test]
+    fn invalid_replacement_preserves_last_good_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOCK_ANCHOR_FILENAME);
+        ClockGuard::save_anchor_atomic(&path, BUILD_FLOOR_UTC_SECS).unwrap();
+        assert!(ClockGuard::save_anchor_atomic(&path, 0).is_err());
+        assert_eq!(ClockGuard::load_anchor(&path).unwrap().last_known_good_utc_secs, BUILD_FLOOR_UTC_SECS);
     }
 
     #[test]

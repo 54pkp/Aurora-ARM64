@@ -250,7 +250,7 @@ fn transfer_metrics(status: &DownloadStatus) -> TransferMetrics {
         let rate = format!("{}/s", ui::bytes(status.speed));
         if status.download_total > status.downloaded {
             let left_bytes = status.download_total.saturating_sub(status.downloaded);
-            let eta_mins = (left_bytes / status.speed / 60).saturating_add(1);
+            let eta_mins = left_bytes.div_ceil(status.speed).div_ceil(60);
             format!("{rate}  ·  {}", t!("{time} left", time = ui::playtime(eta_mins)))
         } else {
             rate
@@ -269,8 +269,8 @@ fn confirm_layout(left: f32, top: f32, width: f32, s: f32, state: QueueVisualSta
         state,
         QueueVisualState::Active | QueueVisualState::Paused | QueueVisualState::PausedFailure
     );
-    let pad = 20.0 * s;
-    let text_w = (width - 2.0 * pad).max(120.0 * s);
+    let pad = (20.0 * s).min(width.max(0.0) * 0.25);
+    let text_w = (width - 2.0 * pad).max(0.0);
     let card_h = if show_bar { 148.0 * s } else { 96.0 * s };
     let card = egui::Rect::from_min_size(pos2(left, top), egui::vec2(width, card_h));
     ConfirmLayout {
@@ -479,7 +479,7 @@ fn outcome(d: &DownloadStatus) -> Outcome {
         return Outcome::Completed;
     }
     let reason = d.error.as_deref().unwrap_or_default().trim();
-    if reason.eq_ignore_ascii_case("cancelled") || reason.eq_ignore_ascii_case("canceled") {
+    if crate::builtin::downloads::cancelled_result(reason) {
         Outcome::Canceled
     } else {
         Outcome::Failed
@@ -543,7 +543,7 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
             &reason,
             w::font(20.0 * f.s),
             warn_col,
-            (width - 36.0 * f.s).max(120.0 * f.s),
+            (width - 36.0 * f.s).max(1.0),
             4,
         );
         if steam_skin {
@@ -651,6 +651,22 @@ mod tests {
         assert_eq!(history.iter().map(|d| d.app_id).collect::<Vec<_>>(), [10, 11, 9, 1, 2, 3, 4, 5]);
         assert_eq!(outcome(history[2]), Outcome::Canceled);
         assert_eq!(detail(" "), t!("The last download did not finish."));
+    }
+
+    #[test]
+    fn w3_steam_and_default_confirm_share_in_bounds_metrics_at_extreme_widths() {
+        for scale in [0.5, 1.0, 2.0, 3.0] {
+            for width in [24.0, 64.0, 210.0, 900.0] {
+                for state in [QueueVisualState::Active, QueueVisualState::Paused, QueueVisualState::Queued] {
+                    // Both skin painters consume this placement before selecting colors.
+                    let layout = confirm_layout(12.0, 20.0, width, scale, state);
+                    assert!(layout.button_min_w <= width);
+                    if let Some(bar) = layout.bar {
+                        assert!(bar.left() >= layout.card.left() && bar.right() <= layout.card.right());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

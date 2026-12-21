@@ -1,4 +1,6 @@
-//! Session-only drafts shared by the controller, pointer and keyboard input paths.
+//! Controller, pointer and keyboard drafts. Session-only by default. Explicit
+//! AURORA_SAVE_CHAT_DRAFTS=1 enables user-private, local plaintext recovery
+//! of unsent text. Never persist commands, confirmations, credentials or VDF.
 use super::{ChatTarget, SteamId};
 
 const PARKED: usize = 16;
@@ -60,15 +62,121 @@ fn has_visible_content(text: &str) -> bool {
     text.chars().any(|ch| !ch.is_whitespace() && !is_disallowed_control(ch))
 }
 
+/// Optional local recovery. A file belongs to one signed-in owner and one target.
+/// Two simultaneous editors must not overwrite an unseen newer checkpoint.
+struct DraftDisk {
+    dir: std::path::PathBuf,
+    seen: String,
+    checked: Option<std::time::Instant>,
+}
+
+impl DraftDisk {
+    fn for_owner(owner: SteamId) -> Option<Self> {
+        if cfg!(test) || owner == 0 || std::env::var_os("AURORA_SAVE_CHAT_DRAFTS").as_deref()
+            != Some(std::ffi::OsStr::new("1")) {
+            return None;
+        }
+        Self::at(&client::store::config_dir(), owner).ok()
+    }
+
+    fn at(base: &std::path::Path, owner: SteamId) -> std::io::Result<Self> {
+        if owner == 0 { return Err(std::io::ErrorKind::InvalidInput.into()); }
+        let dir = base.join(format!("chat-drafts-v1-{owner}"));
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut unix = builder;
+            unix.mode(0o700);
+            unix
+        };
+        match builder.create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let meta = std::fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() { return Err(std::io::ErrorKind::PermissionDenied.into()); }
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        Ok(Self { dir, seen: String::new(), checked: None })
+    }
+
+    fn file(&self, target: ChatTarget) -> std::path::PathBuf {
+        self.dir.join(match target {
+            ChatTarget::Friend(id) => format!("friend-{id}.draft"),
+            ChatTarget::Group(group, room) => format!("group-{group}-{room}.draft"),
+        })
+    }
+
+    fn read(&self, target: ChatTarget) -> std::io::Result<String> {
+        use std::io::Read as _;
+        let path = self.file(target);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Ok(m) if m.is_file() && m.len() <= (MAX_DRAFT_CHARS * 4) as u64 => {}
+            Err(e) => return Err(e),
+            _ => return Err(std::io::ErrorKind::InvalidData.into()),
+        }
+        let limit = MAX_DRAFT_CHARS * 4;
+        let mut text = String::new();
+        std::fs::File::open(path)?.take((limit + 1) as u64).read_to_string(&mut text)?;
+        if text.len() > limit { return Err(std::io::ErrorKind::InvalidData.into()); }
+        sanitize_in_place(&mut text);
+        Ok(text)
+    }
+
+    fn open(&mut self, target: ChatTarget) -> String {
+        self.checked = None;
+        self.seen = self.read(target).unwrap_or_default();
+        self.seen.clone()
+    }
+
+    fn checkpoint(&mut self, target: ChatTarget, text: &str, force: bool) -> std::io::Result<()> {
+        use std::io::Write as _;
+        if self.seen == text { return Ok(()); }
+        if !force && self.checked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return Ok(());
+        }
+        self.checked = Some(std::time::Instant::now());
+        // Never wait on another view while rendering. Navigation/next frame
+        // can retry, and a conflict leaves the local edit in session memory.
+        let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .open(self.dir.join("checkpoint.lock"))?;
+        if lock.try_lock().is_err() { return Err(std::io::ErrorKind::WouldBlock.into()); }
+        if self.read(target)? != self.seen { return Err(std::io::ErrorKind::AlreadyExists.into()); }
+        if has_visible_content(text) {
+            let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
+            temp.write_all(sanitize_draft(text).as_bytes())?;
+            temp.flush()?;
+            temp.persist(self.file(target)).map_err(|e| e.error)?;
+            self.seen = sanitize_draft(text).into_owned();
+        } else {
+            match std::fs::remove_file(self.file(target)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            self.seen.clear();
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Drafts {
     owner: SteamId,
+    disk: Option<DraftDisk>,
     target: Option<ChatTarget>,
     pub(super) text: String,
     // A local queue rejection belongs to the editable draft, never to a
     // different room or to a later sign-in. No extra text snapshot is kept.
     rejected: bool,
-    saved: Vec<(ChatTarget, String, bool)>,
+    saved: Vec<(ChatTarget, String, bool, Option<String>)>,
     // No editor is shown for a missing room. Keep its committed draft
     // separate from the physical input buffer until the room returns.
     suspended: Option<(String, usize)>,
@@ -78,7 +186,7 @@ pub(super) struct Drafts {
 }
 
 impl Drafts {
-    /// True when an existing identity lost the view. Never cache by account on disk.
+    /// True when an existing identity lost the view. No old scope or send confirmation is restored.
     pub(super) fn bind(&mut self, owner: SteamId) -> bool {
         if self.owner == owner {
             if owner == 0 {
@@ -87,11 +195,20 @@ impl Drafts {
             return false;
         }
         let switched = self.owner != 0;
+        self.checkpoint(true);
         *self = Self {
             owner,
+            disk: DraftDisk::for_owner(owner),
             ..Self::default()
         };
         switched
+    }
+
+    fn checkpoint(&mut self, force: bool) {
+        if let (Some(disk), Some(target)) = (self.disk.as_mut(), self.target) {
+            let text = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
+            let _ = disk.checkpoint(target, text, force);
+        }
     }
 
     pub(super) fn cancel_confirmation(&mut self) {
@@ -153,12 +270,22 @@ impl Drafts {
         }
         let _ = self.resume();
         self.system_preedit = false;
+        self.checkpoint(true);
+        let prior_seen = self.disk.as_ref().map(|disk| disk.seen.clone());
+        let recovered = next.and_then(|target| self.disk.as_mut().map(|disk| disk.open(target)));
         let (restored, rejected) = next.and_then(|target| {
             let index = self.saved.iter().position(|(key, ..)| *key == target)?;
-            let (_, mut text, rejected) = self.saved.remove(index);
+            let (_, mut text, rejected, expected) = self.saved.remove(index);
             sanitize_in_place(&mut text);
+            if let (Some(expected), Some(disk)) = (expected, self.disk.as_mut()) {
+                if expected == text && !rejected {
+                    // An unchanged parked copy must not replace another surface's edit.
+                    return Some((disk.seen.clone(), false));
+                }
+                disk.seen = expected;
+            }
             Some((text, rejected))
-        }).unwrap_or_default();
+        }).unwrap_or_else(|| (recovered.unwrap_or_default(), false));
         let mut old = std::mem::replace(&mut self.text, restored);
         let was_rejected = std::mem::replace(&mut self.rejected, rejected);
         sanitize_in_place(&mut old);
@@ -168,7 +295,7 @@ impl Drafts {
             if self.saved.len() == PARKED {
                 self.saved.remove(0);
             }
-            self.saved.push((key, old, was_rejected));
+            self.saved.push((key, old, was_rejected, prior_seen));
         }
         self.target = next;
     }
@@ -181,7 +308,7 @@ impl Drafts {
             let text = self.suspended.as_ref().map_or(&self.text, |(draft, _)| draft);
             has_visible_content(text)
         } else {
-            self.saved.iter().any(|(key, text, _)| *key == target && has_visible_content(text))
+            self.saved.iter().any(|(key, text, ..)| *key == target && has_visible_content(text))
         }
     }
 
@@ -201,6 +328,7 @@ impl Drafts {
         if self.suspended.is_none() {
             sanitize_in_place(&mut self.text);
         }
+        if !self.system_preedit { self.checkpoint(false); }
         if self.rejected && self.suspended.is_none() && !has_visible_content(&self.text) {
             self.rejected = false;
         }
@@ -231,6 +359,7 @@ impl Drafts {
         if !queued {
             self.text = original;
         }
+        self.checkpoint(true);
         queued
     }
 
@@ -706,6 +835,37 @@ mod tests {
         assert!(d.bind(2));
         assert_eq!(d.resume(), None);
         assert!(!d.has(room) && d.text.is_empty());
+    }
+
+    #[test]
+    fn wave3_opt_in_recovery_is_account_room_scoped_and_never_restores_a_send() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = Friend(2);
+        let b = Group(2, 2);
+        let mut first = DraftDisk::at(temp.path(), 1).unwrap();
+        assert!(first.open(a).is_empty());
+        first.checkpoint(a, "中文 draft", true).unwrap();
+        let mut second = DraftDisk::at(temp.path(), 1).unwrap();
+        assert_eq!(second.open(a), "中文 draft");
+        first.checkpoint(a, "new edit", true).unwrap();
+        assert!(second.checkpoint(a, "stale", true).is_err());
+        assert_eq!(second.open(a), "new edit");
+        assert!(second.open(b).is_empty());
+        assert!(DraftDisk::at(temp.path(), 9).unwrap().open(a).is_empty());
+        let mut session = Drafts::default();
+        session.bind(1);
+        session.disk = Some(DraftDisk::at(temp.path(), 1).unwrap());
+        session.select(Some(a));
+        assert_eq!(session.text, "new edit");
+        assert!(session.take_send(1, a, true, false).is_none());
+        session.select(Some(b));
+        let _ = first.open(a);
+        first.checkpoint(a, "other surface", true).unwrap();
+        session.select(Some(a));
+        assert_eq!(session.text, "other surface");
+        session.text.clear();
+        session.select(None);
+        assert!(first.open(a).is_empty());
     }
 
     #[test]

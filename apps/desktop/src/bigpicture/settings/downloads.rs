@@ -11,7 +11,7 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags) -> Vec<Row> {
     };
     let mut ids: Vec<String> = std::iter::once("auto".to_string()).chain(regions.iter().map(|(id, _)| id.clone())).collect();
     // Keep a saved region reachable while the result list is empty or has changed.
-    if client::STANDALONE_ARM && !ids.contains(&s.region) {
+    if !ids.contains(&s.region) {
         ids.insert(1, s.region.clone());
     }
     let at = ids.iter().position(|i| *i == s.region).unwrap_or(0);
@@ -27,7 +27,7 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags) -> Vec<Row> {
         toggle(
             "dl-while-playing",
             t!("Allow downloads while playing"),
-            t!("Pause Aurora's own downloads automatically while a game is running."),
+            t!("When disabled, Aurora pauses its own downloads while a game is running."),
             s.while_playing,
             dl(|d| d.while_playing = !d.while_playing),
         ),

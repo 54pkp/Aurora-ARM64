@@ -729,7 +729,8 @@ impl PinLockModal {
         let ctx = ui.ctx().clone();
         let frame_nr = ctx.cumulative_frame_nr();
         let opened_frame = *self.opened_frame.get_or_insert(frame_nr);
-        let armed = frame_nr > opened_frame;
+        let armed = frame_nr > opened_frame && ctx.current_pass_index() == 0
+            && !bp.chat_input_blocked && super::handoff::focused(&ctx);
 
         // Refresh cooldown countdown feedback and request 1 Hz repaint while cooling down.
         let cooldown_secs = if matches!(self.purpose, PinModalPurpose::ConfigureNew) {
@@ -757,7 +758,7 @@ impl PinLockModal {
 
         // 1. Process queued controller/keyboard directional/button presses.
         let presses = std::mem::take(&mut self.pending_presses);
-        for (press, _) in presses {
+        for (press, _) in presses.into_iter().filter(|_| armed) {
             let (outcome, cue) = self.apply_press(press, ctrl, now_secs);
             if let Some(c) = cue {
                 nav_sound::play_with_policy(c, nav_policy);
@@ -853,7 +854,7 @@ impl PinLockModal {
             let feedback = self.display_steam_feedback(
                 palette.destructive_accent, palette.accent_blue, palette.body_text,
             );
-            let pointer_armed = armed && !bp.chat_input_blocked && super::handoff::focused(&ctx);
+            let pointer_armed = armed;
             let spec = PinModalViewSpec {
                 purpose: self.purpose,
                 confirm_second_stage: matches!(&self.stage, ConfigureStage::ConfirmSecond { .. }),

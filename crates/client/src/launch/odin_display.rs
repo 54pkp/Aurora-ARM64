@@ -233,18 +233,25 @@ fn bundled_sdl(exe: &Path) -> bool {
     })
 }
 
+fn has_bundled_sdl_entry(base: &Path) -> bool {
+    ["lib64", "lib", ""].iter().any(|dir| {
+        ["libSDL2-2.0.so.0", "libSDL3.so.0"].iter().any(|name| {
+            // A broken or unreadable vendored entry is not a verified system SDL.
+            match std::fs::symlink_metadata(base.join(dir).join(name)) {
+                Ok(_) => true,
+                Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+            }
+        })
+    })
+}
+
 fn system_sdl_x64(exe: &Path) -> bool {
     if !x64_elf(exe) {
         return false;
     }
     // Only fall back to system SDL2/SDL3 detection when no bundled SDL library
     // sits next to the executable (avoiding broken/X11-only bundled copies).
-    let has_bundled = exe.parent().is_some_and(|base| {
-        ["lib64", "lib", ""].iter().any(|dir| {
-            base.join(dir).join("libSDL2-2.0.so.0").exists()
-                || base.join(dir).join("libSDL3.so.0").exists()
-        })
-    });
+    let has_bundled = exe.parent().is_some_and(has_bundled_sdl_entry);
     if has_bundled {
         return false;
     }
@@ -270,6 +277,9 @@ fn native_arm64_sdl(exe: &Path) -> bool {
         });
         if bundled {
             return true;
+        }
+        if has_bundled_sdl_entry(&base) {
+            return false;
         }
     }
     file_bytes(exe, 16 * 1024 * 1024).is_some_and(|bytes| {
@@ -796,6 +806,9 @@ mod tests {
         fs::write(&exe, &sample).unwrap();
         assert!(!x64_elf(&exe));
         assert!(arm64_elf(&exe));
+        // A redirected bundled library must not be reclassified as system SDL.
+        assert!(!native_arm64_sdl(&exe));
+        fs::remove_file(&sdl).unwrap();
         assert!(native_arm64_sdl(&exe));
     }
 

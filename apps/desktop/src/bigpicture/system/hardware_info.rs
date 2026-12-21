@@ -816,9 +816,90 @@ fn sanitize_temp_c(temp: Option<f32>) -> Option<f32> {
     temp.filter(|t| t.is_finite() && (0.0..=200.0).contains(t))
 }
 
+/// Last observed read-only system battery limit and tachometer samples. Unknown is
+/// distinct from an explicitly disabled limit or a stationary fan.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+pub(crate) struct PowerSensorReadback {
+    pub charge_limit_pct: Option<u8>,
+    pub fan_rpms: Vec<u32>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_fan_rpm(value: &str) -> Option<u32> {
+    value.trim().parse::<u32>().ok().filter(|rpm| *rpm <= 100_000)
+}
+
+#[cfg(target_os = "linux")]
+fn sensor_text(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path).ok()?;
+    if !file.metadata().ok()?.is_file() { return None; }
+    let mut text = String::new();
+    file.take(65).read_to_string(&mut text).ok()?;
+    (text.len() <= 64).then_some(text)
+}
+
+/// Called by a background settings worker. Fixed read-only sysfs attributes only;
+/// never inspect PWM controls, invoke a subprocess or write to a fan/charger.
+#[cfg(target_os = "linux")]
+pub(crate) fn power_sensor_readback() -> PowerSensorReadback {
+    let mut readback = PowerSensorReadback::default();
+    let mut limits = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+        for entry in entries.flatten().take(64) {
+            let dir = entry.path();
+            if sensor_text(&dir.join("type")).as_deref().map(str::trim) != Some("Battery") { continue; }
+            let scope = sensor_text(&dir.join("scope"));
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let system = match scope.as_deref().map(str::trim) {
+                Some("System") => true,
+                None | Some("Unknown") => name == "battery" || name == "bat0",
+                _ => false,
+            };
+            if !system || sensor_text(&dir.join("present")).is_some_and(|s| s.trim() != "1") { continue; }
+            if let Some(limit) = sensor_text(&dir.join("charge_control_end_threshold"))
+                .and_then(|v| v.trim().parse::<u8>().ok()).filter(|v| *v <= 100) {
+                limits.push(limit);
+            }
+        }
+    }
+    // An ambiguous two-pack readback is not evidence for a particular charger.
+    if let [only] = limits.as_slice() { readback.charge_limit_pct = Some(*only); }
+    let mut samples = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") {
+        for entry in entries.flatten().take(64) {
+            let name = entry.file_name();
+            let Some(device) = name.to_str().and_then(|n| n.strip_prefix("hwmon")).and_then(|n| n.parse::<u16>().ok()) else { continue };
+            let Ok(channels) = std::fs::read_dir(entry.path()) else { continue };
+            for channel in channels.flatten().take(128) {
+                let name = channel.file_name();
+                let Some(index) = name.to_str().and_then(|n| n.strip_prefix("fan"))
+                    .and_then(|n| n.strip_suffix("_input")).and_then(|n| n.parse::<u16>().ok())
+                    .filter(|n| *n > 0) else { continue };
+                if let Some(rpm) = sensor_text(&channel.path()).and_then(|s| parse_fan_rpm(&s)) {
+                    samples.push((device, index, rpm));
+                }
+            }
+        }
+    }
+    samples.sort_unstable();
+    readback.fan_rpms = samples.into_iter().take(8).map(|(_, _, rpm)| rpm).collect();
+    readback
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tachometer_zeros_are_measurements_and_sentinels_are_unknown() {
+        assert_eq!(parse_fan_rpm("0\n"), Some(0));
+        assert_eq!(parse_fan_rpm("3200"), Some(3200));
+        for bad in ["", "-1", "nan", "4294967295"] { assert_eq!(parse_fan_rpm(bad), None); }
+    }
 
     #[test]
     fn uevent_parses_energy_and_charge_batteries() {

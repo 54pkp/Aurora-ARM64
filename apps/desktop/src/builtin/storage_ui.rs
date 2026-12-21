@@ -140,7 +140,7 @@ fn source_current(game: &InstalledGame, rows: &[InstalledGame]) -> bool {
 // workshop files) before falling back to copying. Installed bytes alone are
 // not an additional space requirement for a move on the same mount.
 fn move_space_ok(free: Option<u64>, installed: u64, may_rename: bool) -> bool {
-    may_rename || free.is_none_or(|bytes| bytes >= installed)
+    free.is_some_and(|bytes| bytes > 0 && (may_rename || bytes >= installed))
 }
 
 /// Minimum free-space estimate including safety headroom for cross-mount moves.
@@ -289,13 +289,13 @@ impl MoveDialog {
             if let Some(shader_line) = format_shader_cache_row(self.shader_cache_bytes) {
                 ui.label(w::text(shader_line, 12.5, t.text_dim));
             }
-            let preflight_need = move_preflight_required_bytes(need, may_rename).unwrap_or(u64::MAX);
-            let enough_space = move_space_ok(free, preflight_need, may_rename);
+            let enough_space = move_preflight_required_bytes(need, may_rename)
+                .is_some_and(|required| move_space_ok(free, required, may_rename));
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if self.dest.is_some() && free.is_none() {
                 ui.label(w::text(format!("{}  {}", icons::WARNING, t!("This library is offline")), 13.0, t.away));
             }
-            if !enough_space {
+            if free.is_some() && !enough_space {
                 ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Not enough free space on this drive.")), 13.0, t.danger));
             }
             if let Some(reason) = blocked {
@@ -343,22 +343,15 @@ impl MoveDialog {
                 .is_some_and(|(from, to)| from.mount_point() == to.mount_point());
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let same_mount_preflight = false;
-            if !same_mount_preflight {
-                let running_apps: Vec<AppId> = ctx
-                    .state
-                    .playing
-                    .into_iter()
-                    .chain(ctx.state.launching)
-                    .collect();
-                if let Err(reason) = local::storage_breakdown::preflight_move_game(
-                    &self.game,
-                    &dest_library,
-                    &running_apps,
-                    None,
-                ) {
-                    ctx.toast(t!("Move preflight check failed: {reason}", reason = reason));
-                    return true;
-                }
+            let running_apps: Vec<AppId> = ctx.state.playing.into_iter().chain(ctx.state.launching).collect();
+            // Even when no second copy is needed, a rename must not skip
+            // the read-only, retained-prefix, or unknown-volume checks.
+            if let Err(reason) = local::storage_breakdown::preflight_move_game_at_selection(
+                &self.game, &dest_library, &running_apps, None,
+                same_mount_preflight.then_some(16 * 1024 * 1024),
+            ) {
+                ctx.toast(t!("Move preflight check failed: {reason}", reason = reason));
+                return true;
             }
             ctx.send(Command::MoveGame {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -879,6 +872,10 @@ fn rename_is_not_blocked_by_a_full_copy_estimate() {
     assert!(move_space_ok(Some(1024), 4096, true));
     assert!(!move_space_ok(Some(1024), 4096, false));
     assert!(move_space_ok(Some(4096), 4096, false));
+    for same_mount in [true, false] {
+        assert!(!move_space_ok(None, 0, same_mount));
+        assert!(!move_space_ok(Some(0), 0, same_mount));
+    }
 }
 
 #[cfg(test)]

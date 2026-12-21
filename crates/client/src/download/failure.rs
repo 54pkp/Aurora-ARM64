@@ -163,24 +163,36 @@ fn is_storage_io_error(error: &io::Error) -> bool {
     }
 }
 
+fn io_failure_kind(storage: bool, kind: io::ErrorKind) -> FailureKind {
+    if storage {
+        FailureKind::Storage
+    } else if matches!(kind, io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected
+        | io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable) {
+        FailureKind::Network
+    } else {
+        // TimedOut or UnexpectedEof alone can also be a local file error.
+        FailureKind::Other
+    }
+}
+
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            let reason = storage_reason(&error);
-            Self {
-                message: error.to_string(),
-                kind: if reason.is_some() { FailureKind::Storage } else { FailureKind::Other },
-                storage: reason,
-            }
-        }
+        let storage = storage_reason(&error);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let is_storage = storage.is_some();
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        {
-            let is_storage = is_storage_io_error(&error);
-            Self {
-                message: error.to_string(),
-                kind: if is_storage { FailureKind::Storage } else { FailureKind::Other },
-            }
+        let is_storage = is_storage_io_error(&error);
+        let kind = io_failure_kind(is_storage, error.kind());
+        Self {
+            // A retryable held record must not persist a raw endpoint or token.
+            message: if kind == FailureKind::Network {
+                "Download failed due to a network or server error.".into()
+            } else { error.to_string() },
+            kind,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            storage,
         }
     }
 }
@@ -229,7 +241,7 @@ impl From<depot::Error> for Failure {
             depot::Error::Io(io_err) => {
                 let reason = storage_reason(io_err);
                 (
-                    if reason.is_some() { FailureKind::Storage } else { FailureKind::Other },
+                    io_failure_kind(reason.is_some(), io_err.kind()),
                     reason,
                 )
             }
@@ -244,18 +256,18 @@ impl From<depot::Error> for Failure {
             depot::Error::ManifestRequestCodeDenied { .. } => FailureKind::ManifestRequestCodeDenied,
             depot::Error::Http(_) | depot::Error::NoServers => FailureKind::Network,
             depot::Error::Io(io_err) => {
-                if is_storage_io_error(io_err) {
-                    FailureKind::Storage
-                } else {
-                    FailureKind::Other
-                }
+                io_failure_kind(is_storage_io_error(io_err), io_err.kind())
             }
             depot::Error::Format(_) | depot::Error::Decode(_) | depot::Error::Crypto(_) => {
                 FailureKind::Other
             }
         };
         Self {
-            message: custom_message.unwrap_or_else(|| error.to_string()),
+            message: custom_message.unwrap_or_else(|| {
+                if kind == FailureKind::Network && matches!(&error, depot::Error::Io(_)) {
+                    "Download failed due to a network or server error.".into()
+                } else { error.to_string() }
+            }),
             kind,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             storage: storage_opt,
@@ -316,6 +328,20 @@ mod tests {
 #[cfg(test)]
 mod classification_tests {
     use super::*;
+
+    #[test]
+    fn w3_network_io_is_resumable_but_file_eof_is_not_and_holds_drop_endpoints() {
+        assert_eq!(io_failure_kind(true, io::ErrorKind::ConnectionReset), FailureKind::Storage);
+        assert_eq!(io_failure_kind(false, io::ErrorKind::UnexpectedEof), FailureKind::Other);
+        assert_eq!(io_failure_kind(false, io::ErrorKind::TimedOut), FailureKind::Other);
+        for k in [io::ErrorKind::ConnectionRefused, io::ErrorKind::ConnectionReset, io::ErrorKind::NotConnected] {
+            for f in [Failure::from(io::Error::new(k, "private-endpoint")),
+                Failure::from(depot::Error::Io(io::Error::new(k, "private-endpoint")))] {
+                assert!(f.is_resumable_hold());
+                assert!(!f.message.contains("private-endpoint"));
+            }
+        }
+    }
 
     #[test]
     fn classifies_storage_network_and_cancel_failures_deterministically() {

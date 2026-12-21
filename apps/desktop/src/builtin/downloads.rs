@@ -35,13 +35,18 @@ impl DownloadSettings {
     /// enabling a bandwidth cap can never send `0` (unlimited) or `0` workers.
     fn sanitize(&mut self) {
         let region = self.region.trim();
-        self.region = if region.is_empty()
-            || region.strip_prefix("host:").is_some_and(|h| h.trim().is_empty())
-        {
-            "auto".into()
+        self.region = if let Some(host) = region.strip_prefix("host:") {
+            let host = host.trim();
+            if host.is_empty() { "auto".into() } else { format!("host:{host}") }
         } else {
-            region.to_owned()
+            region.parse::<u32>().ok().filter(|&n| n > 0)
+                .map(|n| n.to_string()).unwrap_or_else(|| "auto".into())
         };
+        // A damaged schedule must never turn into permission to download all day.
+        if self.schedule_from > 23 || self.schedule_to > 23 {
+            self.schedule_from = 0;
+            self.schedule_to = 0;
+        }
         self.limit_kbps = self.limit_kbps.clamp(MIN_LIMIT_KBPS, MAX_LIMIT_KBPS);
         self.connections = self.connections.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
     }
@@ -240,6 +245,7 @@ pub struct Downloads {
     /// Network and disk speed (bytes/s), one sample a second, for the graph.
     history: std::collections::VecDeque<(u64, u64)>,
     last_sample: Option<std::time::Instant>,
+    cancel_review: Option<DesktopCancelReview>,
     /// Queued game being dragged to a new place.
     dragging: Option<model::AppId>,
     /// Order just sent to the engine, shown until the engine reports it.
@@ -251,6 +257,95 @@ pub struct Downloads {
 /// Seconds of speed history the graph shows.
 const HISTORY: usize = 120;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelRow { Queued, Transfer { paused: bool }, Verify }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DesktopCancelReview {
+    owner: model::SteamId,
+    id: model::AppId,
+    row: CancelRow,
+    online: bool,
+    opened: u64,
+    last: u64,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    ticket: Option<client::download::held::CancelTarget>,
+}
+
+impl DesktopCancelReview {
+    fn current(state: &client::State, id: model::AppId, row: CancelRow, frame: u64) -> Option<Self> {
+        if id == 0 || state.steam_id == 0 || state.phase != client::state::Phase::LoggedIn
+            || state.account == "demo" || state.download_held(id) {
+            return None;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let worker = state.held.worker();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let worker = None;
+        let status = state.downloads.get(&id);
+        let valid = match row {
+            CancelRow::Queued => state.download_queue.contains(&id)
+                && !worker.is_some_and(|(app, _)| app == id)
+                && !status.is_some_and(is_running),
+            CancelRow::Verify => status.is_some_and(model::DownloadStatus::verifying),
+            CancelRow::Transfer { paused } => status.is_some_and(|d| {
+                let c = transfer_controls(d, worker, cfg!(all(target_os = "linux", target_arch = "aarch64")));
+                c.can_cancel && !c.cancel_verify && d.paused == paused
+            }) && !state.download_queue.contains(&id),
+        };
+        if !valid { return None; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let ticket = match row {
+            CancelRow::Queued => Some(state.held.queued_target()?),
+            CancelRow::Transfer { paused } => Some(client::download::held::CancelTarget::Active { job: worker?.1, paused }),
+            CancelRow::Verify => None,
+        };
+        Some(Self { owner: state.steam_id, id, row, online: state.online(), opened: frame, last: frame,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            ticket,
+        })
+    }
+
+    fn command(self) -> client::Command {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(expected) = self.ticket {
+            return client::Command::CancelReviewedDownload { owner: self.owner, app_id: self.id, expected, online: self.online };
+        }
+        if self.row == CancelRow::Verify { client::Command::CancelVerify { app_id: self.id } }
+        else { client::Command::CancelDownload { app_id: self.id } }
+    }
+}
+
+// Require an uninterrupted visible dialog and a fresh click after the opening frame.
+fn review_actionable(opened: u64, last: u64, now: u64) -> bool {
+    now > opened && now >= last && now - last <= 1
+}
+
+pub(crate) fn cancelled_result(text: &str) -> bool {
+    let t = text.trim().trim_end_matches('.').trim_end();
+    ["cancelled", "canceled", "download cancelled", "download canceled"].iter().any(|v| t.eq_ignore_ascii_case(v))
+}
+
+// A path or depot ID containing 401/403 is not an HTTP rejection.
+pub(crate) fn http_access_code(text: &str) -> Option<u16> {
+    let message = text.split(" for url").next()?.split("://").next()?.to_ascii_lowercase();
+    for prefix in ["http status client error (", "http status ", "http ", "status code: "] {
+        let Some((_, tail)) = message.split_once(prefix) else { continue };
+        let token = tail.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+        if matches!(token, "401" | "403") { return token.parse().ok(); }
+    }
+    None
+}
+
+fn region_online(state: &client::State) -> bool {
+    state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn && state.online()
+}
+
+fn throughput_now<'a>(rows: impl Iterator<Item = &'a model::DownloadStatus>, online: bool) -> (u64, u64) {
+    rows.filter(|d| is_running(d) && !d.paused).fold((0u64, 0u64), |(net, disk), d|
+        (net.saturating_add(if online { d.speed } else { 0 }), disk.saturating_add(d.disk_speed)))
+}
+
 /// Translate raw download, network, HTTP/CDN, or filesystem error strings into
 /// localized, path-redacted user messages.
 pub(crate) fn format_download_error(error: &str) -> String {
@@ -259,11 +354,7 @@ pub(crate) fn format_download_error(error: &str) -> String {
         return t!("The last download did not finish.").to_owned();
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower == "cancelled"
-        || lower == "canceled"
-        || lower == "download canceled."
-        || lower == "download cancelled."
-    {
+    if cancelled_result(trimmed) {
         return t!("Download canceled.").to_owned();
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -285,10 +376,11 @@ pub(crate) fn format_download_error(error: &str) -> String {
         )
         .to_owned();
     }
+    if let Some(code) = http_access_code(trimmed) {
+        return t!("The download server refused access (HTTP {code}). Retry later from Downloads.", code = code).to_owned();
+    }
     if lower.contains("refused authorization")
         || lower.contains("cdn authorization")
-        || lower.contains("403")
-        || lower.contains("401")
         || lower.contains("forbidden")
         || lower.contains("unauthorized")
     {
@@ -404,7 +496,7 @@ fn reorder_queue(queue: &[model::AppId], mv: QueueMove) -> Option<Vec<model::App
             order.swap(i, i - 1);
         }
         QueueMove::Down(i) => {
-            if i + 1 >= order.len() {
+            if i >= order.len().saturating_sub(1) {
                 return None;
             }
             order.swap(i, i + 1);
@@ -629,7 +721,7 @@ impl Downloads {
             play: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             queue_revision: 0,
-            history: Default::default(), last_sample: None, dragging: None, pending_order: None,
+            history: Default::default(), last_sample: None, cancel_review: None, dragging: None, pending_order: None,
             page_cache: PageListCache::default() }
     }
 
@@ -698,14 +790,7 @@ impl Downloads {
     /// Record the current speeds once a second while anything runs; the
     /// graph starts over when downloads stop.
     fn sample(&mut self, ctx: &Ctx) {
-        let mut any = false;
-        let (mut net, mut disk) = (0u64, 0u64);
-        for d in running(ctx.state).filter(|d| !d.paused) {
-            any = true;
-            net += d.speed;
-            disk += d.disk_speed;
-        }
-        if !any && running(ctx.state).next().is_none() {
+        if running(ctx.state).next().is_none() {
             self.history.clear();
             self.last_sample = None;
             return;
@@ -715,7 +800,7 @@ impl Downloads {
             return;
         }
         self.last_sample = Some(now);
-        self.history.push_back((net, disk));
+        self.history.push_back(throughput_now(ctx.state.downloads.values(), ctx.state.online()));
         while self.history.len() > HISTORY {
             self.history.pop_front();
         }
@@ -732,6 +817,20 @@ impl Extension for Downloads {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        if self.cancel_review.is_some_and(|r| match event {
+            client::Event::DownloadQueue(_) => r.row == CancelRow::Queued,
+            client::Event::DownloadFinished { app_id, .. } | client::Event::VerifyFinished { app_id, .. } => *app_id == r.id,
+            client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. } | client::Event::ConnectionError { .. }
+                | client::Event::LoginFailed(_) | client::Event::Link(_) => true,
+            _ => false,
+        }) { self.cancel_review = None; }
+        if matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
+            self.region_sent = false;
+            self.history.clear();
+            self.last_sample = None;
+            self.probing = false;
+            self.regions = None;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             if self.play.owner != ctx.state.steam_id {
@@ -756,6 +855,8 @@ impl Extension for Downloads {
             | client::Event::ConnectionError { .. } => {
                 self.sent = None;
                 self.region_sent = false;
+                self.probing = false;
+                self.regions = None;
                 self.history.clear();
                 self.last_sample = None;
                 self.pending_order = None;
@@ -769,7 +870,7 @@ impl Extension for Downloads {
                 self.dragging = None;
             }
             client::Event::Regions(list) => {
-                self.regions = Some(list.clone());
+                self.regions = region_online(ctx.state).then(|| list.clone());
                 self.probing = false;
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -809,7 +910,8 @@ impl Extension for Downloads {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let clear = held_ui::all_clear(ctx.state);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                let clear = true;
+                let clear = ctx.state.online() && summary.active == 0 && summary.queued == 0
+                    && ctx.state.downloads.values().all(|d| d.phase == model::DownloadPhase::Done && d.error.is_none());
                 if self.page_cache.queue_idx.is_empty() && clear {
                     w::card(&t).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -827,10 +929,7 @@ impl Extension for Downloads {
                     let label = if g.state == InstallState::Downloading {
                         // The active worker and queue are excluded above. A manifest
                         // flag alone does not establish an ongoing transfer.
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        { t!("The last download did not finish.") }
-                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        { t!("Downloading") }
+                        t!("The last download did not finish.")
                     } else { t!("Update required") };
                     row(ui, &t, ctx, g.app_id, &g.name, label, &ui::bytes(g.size_on_disk), true);
                 }
@@ -907,10 +1006,8 @@ impl Downloads {
                 ctx.send(cmd);
             });
         }
+        if moved { self.region_sent = false; }
         self.sync_limits(ctx);
-        if moved {
-            ctx.send(region_command(&self.settings.region));
-        }
     }
 
     /// Format a transfer speed using the user's bytes/bits preference.
@@ -921,7 +1018,7 @@ impl Downloads {
     /// The regions to pick from, fastest first: (id, name). Measures them
     /// the first time.
     pub(crate) fn tv_regions(&mut self, ctx: &Ctx) -> Vec<(String, String)> {
-        if self.regions.is_none() && !self.probing {
+        if region_online(ctx.state) && self.regions.is_none() && !self.probing {
             self.probing = true;
             ctx.send(client::Command::ProbeRegions);
         }
@@ -946,7 +1043,7 @@ impl Downloads {
     }
 
     fn sync_limits(&mut self, ctx: &Ctx) {
-        if !self.region_sent && ctx.state.steam_id != 0 {
+        if !self.region_sent && region_online(ctx.state) {
             self.region_sent = true;
             ctx.send(region_command(&self.settings.region));
         }
@@ -1000,14 +1097,15 @@ impl Downloads {
                             format!("{} / {}   ·   {}%", ui::bytes(done), ui::bytes(total), (d.fraction() * 100.0) as u32)
                         } else {
                             let left = d.download_total.saturating_sub(d.downloaded);
-                            let eta = if d.speed > 0 && !d.paused { ui::playtime(left / d.speed / 60 + 1) } else { "—".into() };
+                            let (net, disk) = throughput_now(std::iter::once(d), ctx.state.online());
+                            let eta = if net > 0 && left > 0 { ui::playtime(left.div_ceil(net).div_ceil(60)) } else { "—".into() };
                             format!(
                                 "{} / {}   ·   {}   ·   {}   ·   {}",
                                 ui::bytes(done),
                                 ui::bytes(total),
-                                t!("network {rate}", rate = self.rate(d.speed)),
+                                t!("network {rate}", rate = self.rate(net)),
                                 // Disk in MB/s like Steam; network in the unit picked in settings.
-                                t!("disk {rate}", rate = format!("{}/s", ui::bytes(d.disk_speed))),
+                                t!("disk {rate}", rate = format!("{}/s", ui::bytes(disk))),
                                 t!("{time} left", time = eta)
                             )
                         };
@@ -1035,7 +1133,8 @@ impl Downloads {
                         let controls = transfer_controls(d, None, false);
                         if !controls.any() { return; }
                         if controls.can_cancel && w::icon_button(ui, t, ui::icons::X, t!("Cancel"), false, 0).clicked() {
-                            send(if controls.cancel_verify { client::Command::CancelVerify { app_id: d.app_id } } else { client::Command::CancelDownload { app_id: d.app_id } });
+                            let row = if controls.cancel_verify { CancelRow::Verify } else { CancelRow::Transfer { paused: d.paused } };
+                            self.cancel_review = DesktopCancelReview::current(ctx.state, d.app_id, row, ui.ctx().cumulative_frame_nr());
                         }
                         if controls.can_resume {
                             if w::icon_button(ui, t, ui::icons::PLAY, t!("Resume"), false, 0).clicked() {
@@ -1055,6 +1154,10 @@ impl Downloads {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             &visit,
         );
+        self.confirm_cancel(ui, t, ctx,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            &visit,
+        );
         let mut finished: Vec<model::DownloadStatus> = ctx.state.downloads.values().filter(|d| {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let worker = held_ui::worker_active(ctx.state, d.app_id);
@@ -1069,8 +1172,9 @@ impl Downloads {
             for d in finished {
                 let name = ctx.state.app_name(d.app_id).unwrap_or_default().to_string();
                 ui.horizontal_wrapped(|ui| {
-                    let failed = d.phase == model::DownloadPhase::Failed || d.error.is_some();
-                    let (icon, color) = if failed { (ui::icons::WARNING, t.danger) } else { (ui::icons::CHECK, t.play) };
+                    let cancelled = d.error.as_deref().is_some_and(cancelled_result);
+                    let failed = !cancelled && (d.phase == model::DownloadPhase::Failed || d.error.is_some());
+                    let (icon, color) = if cancelled { (ui::icons::X, t.text_dim) } else if failed { (ui::icons::WARNING, t.danger) } else { (ui::icons::CHECK, t.play) };
                     ui.label(w::text(icon, 16.0, color));
                     ui.label(w::text_medium(name, 14.0, t.text));
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1089,7 +1193,7 @@ impl Downloads {
                         let detail = held_ui::failure_detail(e);
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let detail = format_download_error(e);
-                        ui.label(w::text(detail, 12.5, t.danger));
+                        ui.label(w::text(detail, 12.5, if cancelled { t.text_dim } else { t.danger }));
                     } else if failed {
                         ui.label(w::text(t!("Failed"), 12.5, t.danger));
                     } else {
@@ -1102,6 +1206,58 @@ impl Downloads {
             }
         }
         ui.add_space(20.0);
+    }
+
+    fn confirm_cancel(&mut self, ui: &mut Ui, t: &Theme, ctx: &Ctx,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] visit: &held_ui::Visit,
+    ) {
+        let Some(mut review) = self.cancel_review.take() else { return };
+        let frame = ui.ctx().cumulative_frame_nr();
+        let enabled = ui.is_enabled() && ui.ctx().input(|i| i.focused);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let enabled = enabled && (visit.continued || frame == review.opened);
+        if !enabled || (frame != review.opened && !review_actionable(review.opened, review.last, frame)) {
+            return;
+        }
+        let Some(mut current) = DesktopCancelReview::current(ctx.state, review.id, review.row, frame) else { return };
+        current.opened = review.opened;
+        current.last = review.last;
+        if current != review { return; }
+        let title = match review.row {
+            CancelRow::Queued => t!("Remove from queue"),
+            CancelRow::Verify => t!("Cancel verification"),
+            CancelRow::Transfer { .. } => t!("Cancel download"),
+        };
+        let detail = match review.row {
+            CancelRow::Queued => t!("Removing this task may stop automatic updates for this version."),
+            CancelRow::Verify => t!("Cancel verification"),
+            CancelRow::Transfer { .. } => t!("Canceling may delete partial files and stop automatic updates for this version."),
+        };
+        let key = egui::Id::unique(("desktop-download-review", review.owner, review.id, review.opened));
+        let modal = w::modal(ui.ctx(), key).show(ui.ctx(), |ui| {
+            let width = (ui.ctx().content_rect().width() - 48.0).clamp(1.0, 440.0);
+            ui.set_width(width);
+            ui.label(w::text_bold(title, 18.0, t.text));
+            ui.label(w::text_medium(format!("{}  #{}", ctx.state.app_name(review.id).unwrap_or_default(), review.id), 14.0, t.text));
+            ui.label(w::text(detail, 13.0, t.text_dim));
+            ui.horizontal_wrapped(|ui| {
+                let back = w::button(ui, t, None, t!("Back"), w::Kind::Secondary, w::Size::Md);
+                if frame == review.opened { back.request_focus(); }
+                let yes = w::button(ui, t, Some(icons::X), title, w::Kind::Danger, w::Size::Md);
+                (back.clicked(), yes.clicked())
+            }).inner
+        });
+        if modal.inner.0 || modal.should_close() { return; }
+        if modal.inner.1 && review_actionable(review.opened, review.last, frame)
+            && ui.ctx().current_pass_index() == 0 {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            visit.send(review.command(), |cmd| ctx.send(cmd));
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            ctx.send(review.command());
+        } else {
+            review.last = frame;
+            self.cancel_review = Some(review);
+        }
     }
 
     /// Queued games, in download order; the one downloading is never listed
@@ -1138,15 +1294,7 @@ impl Downloads {
                 ui.label(w::text(t!("Queued · #{n}", n = i + 1), 12.5, t.text_faint));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if w::icon_button(ui, t, ui::icons::X, t!("Remove from queue"), false, 0).clicked() {
-                        let cmd = client::Command::CancelDownload { app_id: id };
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        let sent = visit.send(cmd, |cmd| ctx.send(cmd));
-                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        let sent = { ctx.send(cmd); true };
-                        if sent {
-                            self.pending_order = None;
-                            self.dragging = None;
-                        }
+                        self.cancel_review = DesktopCancelReview::current(ctx.state, id, CancelRow::Queued, ui.ctx().cumulative_frame_nr());
                         return;
                     }
                     if ui.add_enabled_ui(i + 1 < n, |ui| w::icon_button(ui, t, icons::CARET_DOWN, t!("Move down"), false, 0)).inner.clicked() {
@@ -1155,7 +1303,7 @@ impl Downloads {
                     if ui.add_enabled_ui(i > 0, |ui| w::icon_button(ui, t, icons::CARET_UP, t!("Move up"), false, 0)).inner.clicked() {
                         moved = reorder_queue(&queue, QueueMove::Up(i));
                     }
-                    if i > 1 && w::icon_button(ui, t, icons::LIGHTNING, t!("Download next"), false, 0).clicked() {
+                    if i > 0 && w::icon_button(ui, t, icons::LIGHTNING, t!("Download next"), false, 0).clicked() {
                         moved = reorder_queue(&queue, QueueMove::Front(i));
                     }
                 });
@@ -1214,11 +1362,10 @@ impl Downloads {
             t!("{n} games · {m} soundtracks · {size}", n = installed.games, m = installed.soundtracks, size = ui::bytes(total))
         };
         let active: Vec<&model::DownloadStatus> = running(ctx.state).collect();
-        let speed: u64 = active.iter().filter(|d| !d.paused).map(|d| d.speed).sum();
-        let disk: u64 = active.iter().filter(|d| !d.paused).map(|d| d.disk_speed).sum();
+        let (speed, disk) = throughput_now(active.iter().copied(), ctx.state.online());
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 w::stat(ui, t, t!("Current speed"), &self.rate(speed));
                 ui.add_space(28.0);
                 w::stat(ui, t, t!("Disk"), &format!("{}/s", ui::bytes(disk)));
@@ -1258,7 +1405,8 @@ impl Downloads {
                     let _ = resp.on_hover_text(tip);
                 }
             }
-            let message = summary.speed_card_message().map(str::to_string).or_else(|| {
+            let message = (!ctx.state.online()).then(|| t!("Offline").to_owned())
+                .or_else(|| summary.speed_card_message().map(str::to_string)).or_else(|| {
                 all_paused(&active).then(|| t!("Paused").to_string())
             });
             if self.history.len() >= 2 && message.is_none() {
@@ -1297,7 +1445,7 @@ impl Downloads {
 
     /// Settings → Downloads (below the automatic updates switch there).
     fn settings_card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        if self.regions.is_none() && !self.probing {
+        if region_online(ctx.state) && self.regions.is_none() && !self.probing {
             self.probing = true;
             ctx.send(client::Command::ProbeRegions);
         }
@@ -1366,7 +1514,7 @@ impl Downloads {
                     ui.label(w::text(t!("Measured from this PC: each region downloads a piece of a real game, fastest first."), 12.5, t.text_dim));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled_ui(!self.probing, |ui| {
+                    ui.add_enabled_ui(region_online(ctx.state) && !self.probing, |ui| {
                         if w::button(ui, t, Some(icons::REFRESH), if self.probing { t!("Measuring…") } else { t!("Measure again") }, w::Kind::Ghost, w::Size::Sm).clicked() {
                             self.probing = true;
                             ctx.send(client::Command::ProbeRegions);
@@ -1418,6 +1566,7 @@ impl Downloads {
             };
             option(ui, "auto".into(), t!("Automatic (recommended)").to_string(), None, None, None);
             match &self.regions {
+                None if !region_online(ctx.state) => { ui.label(w::text(t!("Offline"), 12.5, t.text_faint)); }
                 None => {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().color(t.accent));
@@ -1434,7 +1583,8 @@ impl Downloads {
             }
             if let Some(id) = pick {
                 self.settings.region = id;
-                ctx.send(region_command(&self.settings.region));
+                self.region_sent = false;
+                self.sync_limits(ctx);
             }
         });
     }
@@ -1957,6 +2107,85 @@ pub(crate) fn download_step(presets: &[u32], current: u32, delta: i32) -> u32 {
 #[cfg(test)]
 mod download_policy_tests {
     use super::*;
+
+    #[test]
+    fn w3_cancel_review_requires_fresh_contiguous_frame() {
+        assert!(!review_actionable(10, 10, 10));
+        assert!(review_actionable(10, 10, 11));
+        assert!(review_actionable(10, 11, 11));
+        assert!(!review_actionable(10, 11, 13));
+        assert!(!review_actionable(10, 12, 11));
+    }
+
+    #[test]
+    fn w3_result_keys_do_not_turn_a_path_or_game_id_into_an_auth_failure() {
+        for (raw, expected) in [("HTTP 401", Some(401)), ("HTTP status 403", Some(403)),
+            ("HTTP status client error (403 Forbidden) for url (https://example.invalid/401)", Some(403)),
+            ("HTTP 4030", None), ("id 40103", None), ("disk path /tmp/403", None),
+            ("request for url (https://example.invalid/403)", None)] {
+            assert_eq!(http_access_code(raw), expected, "{raw}");
+        }
+        assert!(cancelled_result(" Download CANCELLED. "));
+        assert!(cancelled_result("canceled"));
+        assert!(!cancelled_result("retry cancelled game"));
+    }
+
+    #[test]
+    fn w3_cancel_review_binds_target_kind_and_ignores_demo_or_signed_out() {
+        use model::{DownloadPhase, DownloadStatus};
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        let id = 42;
+        state.downloads.insert(id, DownloadStatus { app_id: id, phase: DownloadPhase::Verifying, ..Default::default() });
+        let live = DesktopCancelReview::current(&state, id, CancelRow::Verify, 10).unwrap();
+        assert!(matches!(live.command(), client::Command::CancelVerify { app_id: 42 }));
+        assert!(DesktopCancelReview::current(&state, id, CancelRow::Queued, 10).is_none());
+        assert!(DesktopCancelReview::current(&state, id, CancelRow::Transfer { paused: false }, 10).is_none());
+        state.account = "demo".into();
+        assert!(DesktopCancelReview::current(&state, id, CancelRow::Verify, 11).is_none());
+        state.account.clear();
+        state.steam_id = 0;
+        assert!(DesktopCancelReview::current(&state, id, CancelRow::Verify, 11).is_none());
+    }
+
+    #[test]
+    fn w3_queue_rejects_stale_indices_and_allows_second_to_front() {
+        use QueueMove::*;
+        assert_eq!(reorder_queue(&[1, 2, 3], Front(1)), Some(vec![2, 1, 3]));
+        assert_eq!(reorder_queue(&[1], Down(usize::MAX)), None);
+        assert_eq!(reorder_queue(&[], Down(0)), None);
+    }
+
+    #[test]
+    fn w3_throughput_ignores_stale_offline_network_and_terminal_or_paused_rows() {
+        use model::{DownloadPhase as P, DownloadStatus as D};
+        let row = |phase, paused, speed, disk_speed| D { phase, paused, speed, disk_speed, ..Default::default() };
+        let rows = [row(P::Downloading, false, 5, 3), row(P::Checking, false, 0, 2),
+            row(P::Downloading, true, 900, 900), row(P::Failed, false, 90, 90)];
+        assert_eq!(throughput_now(rows.iter(), true), (5, 5));
+        assert_eq!(throughput_now(rows.iter(), false), (0, 5));
+        assert_eq!(throughput_now([&row(P::Downloading, false, u64::MAX, u64::MAX), &rows[0]].into_iter(), true), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn w3_both_settings_surfaces_share_persistable_fail_closed_preferences() {
+        let mut s = DownloadSettings { region: " 0 ".into(), schedule: true, schedule_from: 250, schedule_to: 7,
+            while_playing: true, limit_bandwidth: true, limit_kbps: 3400, ..Default::default() };
+        s.sanitize();
+        assert_eq!(s.region, "auto");
+        assert_eq!(s.auto_window(), Some((0, 0)));
+        assert!(!admits_update(s.auto_window(), "06:00"));
+        s.region = " host: cdn.example ".into();
+        s.sanitize();
+        let saved = serde_json::to_string(&s).unwrap();
+        let mut other: DownloadSettings = serde_json::from_str(&saved).unwrap();
+        other.sanitize();
+        assert_eq!(other.region, "host:cdn.example");
+        assert!(other.while_playing);
+        assert_eq!(other.effective_limits().0, 3400);
+        assert_eq!(other.auto_window(), Some((0, 0)));
+    }
 
     #[test]
     fn stored_windows_wrap_midnight_and_end_exclusively() {

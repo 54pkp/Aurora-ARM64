@@ -364,10 +364,10 @@ impl Queue {
                 self.hold(req.clone(), Reason::Paused);
             } else if paused {
                 if failure.kind != super::failure::FailureKind::Cancelled {
-                    let detail = storage
-                        .or(previous)
-                        .map(|e| e.to_string())
-                        .or_else(|| failure.is_resumable_hold().then(|| failure.message.clone()));
+                    // Report this attempt's actual cause before an older storage warning.
+                    let detail = storage.map(|e| e.to_string())
+                        .or_else(|| failure.is_resumable_hold().then(|| failure.message.clone()))
+                        .or_else(|| previous.map(|e| e.to_string()));
                     self.hold(req.clone(), Reason::PausedFailure(detail));
                 }
             } else if let Some(error) = storage {
@@ -1177,6 +1177,24 @@ mod tests {
             assert_eq!(frozen(&next.rows[0].request), Some(&release(13)));
             assert!(next.has_skip(17));
         }
+    }
+
+    #[test]
+    fn w3_paused_retry_keeps_latest_network_reason_across_restart() {
+        let mut q = live();
+        let mut req = request("public");
+        let game = app("public", 13);
+        q.pin(&mut req, Some(&game));
+        assert!(q.dispatch(&mut req, &game));
+        q.manual_control(17, true);
+        q.paused = Some((17, StorageError::Full));
+        let cause = super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        q.complete(17, Some(&req), Err(&cause));
+        let mut restored = restart(&q, &VecDeque::new());
+        let mut queue = VecDeque::new();
+        restored.restore(&mut queue, |_| true);
+        assert!(queue.is_empty());
+        assert_eq!(restored.rows[0].reason.paused_failure_detail(), Some(cause.message.as_str()));
     }
 
     #[test]

@@ -54,7 +54,11 @@ impl AchievementEntry {
     pub(crate) fn from_model(id: impl Into<String>, ach: &model::Achievement) -> Self {
         Self {
             id: id.into(),
-            name: ach.name.clone(),
+            name: if ach.hidden && !ach.unlocked {
+                i18n::t!("Hidden achievement").to_owned()
+            } else {
+                ach.name.trim().to_owned()
+            },
             unlocked: ach.unlocked,
             global_percent: sanitize_percent(ach.global_percent),
         }
@@ -349,7 +353,7 @@ mod tests {
         };
         let converted = AchievementEntry::from_model("champ", &model_ach);
         assert_eq!(converted.id, "champ");
-        assert_eq!(converted.name, "Champion");
+        assert_eq!(converted.name, i18n::t!("Hidden achievement"));
         assert!(!converted.unlocked);
         assert_eq!(converted.global_percent, None);
     }

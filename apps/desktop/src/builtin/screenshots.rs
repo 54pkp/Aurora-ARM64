@@ -7,7 +7,7 @@ use egui::{Align, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Te
 use extensions::{Ctx, Extension, Manifest, PageSpec};
 use i18n::t;
 use local::media_manager::{
-    LocalMediaItem, MediaFilter, MediaKind, MediaSortOrder, ShareMediaAction, ShareMediaOutcome,
+    MediaFilter, MediaKind, ShareMediaAction, ShareMediaOutcome,
 };
 use model::AppId;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -67,8 +67,13 @@ fn game_filter(arg: Option<&str>) -> Option<AppId> {
     arg.and_then(|a| a.trim().parse().ok())
 }
 
-fn visible(shots: &[ShotEntry], game: Option<AppId>, path: &Path) -> bool {
-    shots.iter().any(|s| game.is_none_or(|id| id == s.app_id) && s.path == path)
+fn gallery_filter(app_id: Option<AppId>, kind: Option<MediaKind>) -> MediaFilter {
+    MediaFilter { app_id, kind, ..Default::default() }
+}
+
+fn visible(shots: &[ShotEntry], app: Option<AppId>, kind: Option<MediaKind>, path: &Path) -> bool {
+    let filter = gallery_filter(app, kind);
+    shots.iter().any(|s| s.path == path && filter.accepts(Some(s.app_id), s.kind, false))
 }
 
 fn filter_entries(
@@ -77,40 +82,17 @@ fn filter_entries(
     filter_kind: Option<MediaKind>,
     sort: ShotSort,
 ) -> Vec<ShotEntry> {
-    let media_items: Vec<LocalMediaItem> = shots
-        .iter()
-        .enumerate()
-        .map(|(idx, s)| {
-            LocalMediaItem::new(
-                idx.to_string(),
-                Some(s.app_id),
-                String::new(),
-                s.kind,
-                s.path.clone(),
-                s.modified,
-                0,
-            )
-        })
-        .collect();
-    let media_sort = match sort {
-        ShotSort::Newest => MediaSortOrder::NewestFirst,
-        ShotSort::Oldest => MediaSortOrder::OldestFirst,
-        ShotSort::Name => MediaSortOrder::OldestFirst,
-    };
-    let filter = MediaFilter {
-        app_id: filter_app,
-        favorites_only: false,
-        kind: filter_kind,
-        sort: media_sort,
-    };
-    let mut out: Vec<ShotEntry> = local::media_manager::query_media(&media_items, &filter)
-        .into_iter()
-        .filter_map(|item| item.id.parse::<usize>().ok().and_then(|idx| shots.get(idx)).cloned())
-        .collect();
+    let filter = gallery_filter(filter_app, filter_kind);
+    let mut out: Vec<_> = shots.iter()
+        .filter(|s| filter.accepts(Some(s.app_id), s.kind, false)).cloned().collect();
+    // Directory enumeration order is not stable; a refreshed gallery must not
+    // move the active card just because two files share a name or timestamp.
     match sort {
-        ShotSort::Newest => out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name))),
-        ShotSort::Oldest => out.sort_by(|a, b| a.modified.cmp(&b.modified).then_with(|| a.name.cmp(&b.name))),
-        ShotSort::Name => out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        ShotSort::Newest => out.sort_by(|a, b| b.modified.cmp(&a.modified)
+            .then_with(|| b.name.cmp(&a.name)).then_with(|| a.path.cmp(&b.path))),
+        ShotSort::Oldest => out.sort_by(|a, b| a.modified.cmp(&b.modified)
+            .then_with(|| a.name.cmp(&b.name)).then_with(|| a.path.cmp(&b.path))),
+        ShotSort::Name => out.sort_by_cached_key(|s| (s.name.to_lowercase(), s.name.clone(), s.path.clone())),
     }
     out
 }
@@ -200,7 +182,7 @@ impl Screenshots {
     }
 
     fn backup_path(&self, path: &Path) -> bool {
-        visible(&self.shots, self.filter_app, path) && Folder::image(&self.root, path).is_ok()
+        visible(&self.shots, self.filter_app, self.filter_kind, path) && Folder::image(&self.root, path).is_ok()
     }
 
     fn share_copy_path(&self, path: &Path) -> Option<String> {
@@ -542,16 +524,18 @@ impl Extension for Screenshots {
                     self.reload(Scope::new(owner, &ctx.local.steam_root, true));
                 }
                 ui.add_space(12.0);
+                let previous_kind = self.filter_kind;
                 if w::chip(ui, &t, t!("All media"), self.filter_kind.is_none()).clicked() {
                     self.filter_kind = None;
-                    self.close_viewer();
                 }
                 if w::chip(ui, &t, t!("Screenshots"), self.filter_kind == Some(MediaKind::Screenshot)).clicked() {
                     self.filter_kind = Some(MediaKind::Screenshot);
-                    self.close_viewer();
                 }
                 if w::chip(ui, &t, t!("Game clips"), self.filter_kind == Some(MediaKind::Clip)).clicked() {
                     self.filter_kind = Some(MediaKind::Clip);
+                }
+                if previous_kind != self.filter_kind {
+                    self.confirm_delete = None;
                     self.close_viewer();
                 }
             });
@@ -608,6 +592,7 @@ impl Extension for Screenshots {
             ui.add_space(12.0);
 
             if previous != self.filter_app {
+                self.confirm_delete = None;
                 self.close_viewer();
             }
             let visible = filter_entries(&self.shots, self.filter_app, self.filter_kind, self.sort);
@@ -725,7 +710,7 @@ impl Extension for Screenshots {
         if reload_now {
             if let Some(scope) = self.scope.clone() { self.reload(scope); }
             ui.ctx().request_repaint();
-        } else if let Some(path) = open_shot.filter(|p| visible(&self.shots, self.filter_app, p)) {
+        } else if let Some(path) = open_shot.filter(|p| visible(&self.shots, self.filter_app, self.filter_kind, p)) {
             self.close_viewer();
             self.viewer = Some(path.clone());
             self.request_full(&path);
@@ -845,6 +830,27 @@ mod screenshot_scope_tests {
     }
 
     #[test]
+    fn wave3_visible_actions_agree_with_gallery_after_a_filter_change() {
+        let make = |id, name: &str, kind| ShotEntry {
+            app_id: id, name: name.into(), path: base().join(id.to_string()).join(name), modified: 10, kind,
+        };
+        let rows = [make(42, "a.png", MediaKind::Screenshot), make(42, "b.mp4", MediaKind::Clip),
+            make(43, "a.png", MediaKind::Screenshot)];
+        for app in [None, Some(42), Some(43)] {
+            for kind in [None, Some(MediaKind::Clip), Some(MediaKind::Screenshot)] {
+                for order in [ShotSort::Newest, ShotSort::Oldest, ShotSort::Name] {
+                    let displayed = filter_entries(&rows, app, kind, order);
+                    for entry in &rows {
+                        assert_eq!(visible(&rows, app, kind, &entry.path), displayed.contains(entry));
+                    }
+                    let reversed: Vec<_> = rows.iter().rev().cloned().collect();
+                    assert_eq!(displayed, filter_entries(&reversed, app, kind, order));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_the_selected_account_is_addressable() {
         for invalid in [None, Some(0), Some(1u64 << 32)] {
             assert!(Scope::new(invalid, &base(), false).album(|| panic!()).is_none());
@@ -867,10 +873,10 @@ mod screenshot_scope_tests {
         let path = folder.join("42/photo.png");
         assert_eq!(path, base().join("config/screenshots/42/photo.png"));
         let shots = [ShotEntry { app_id: 42, name: "photo.png".into(), path: path.clone(), modified: 0, kind: MediaKind::Screenshot }];
-        assert!(visible(&shots, game_filter(Some(" 42 ")), &path));
-        assert!(!visible(&shots, game_filter(Some("43")), &path));
-        assert!(!visible(&shots, None, &base().join("elsewhere/photo.png")));
-        assert!(visible(&shots, None, &path));
+        assert!(visible(&shots, game_filter(Some(" 42 ")), None, &path));
+        assert!(!visible(&shots, game_filter(Some("43")), None, &path));
+        assert!(!visible(&shots, None, None, &base().join("elsewhere/photo.png")));
+        assert!(visible(&shots, None, None, &path));
     }
 
     #[test]

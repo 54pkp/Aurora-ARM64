@@ -146,7 +146,7 @@ impl super::Library {
         ctx: &egui::Context, state: &client::State, active: bool,
         rows: &[(AppId, String, u64, PathBuf, bool)],
     ) -> (egui::Id, bool) {
-        let active = active && state.steam_id != 0 && state.account != "demo"
+        let active = active && state.online() && state.steam_id != 0 && state.account != "demo"
             && state.phase == client::state::Phase::LoggedIn;
         let scope = egui::Id::unique(("bp-update-list", state.steam_id, state.held.visit(), state.online(), active, rows));
         let mut seen = std::collections::HashSet::new();

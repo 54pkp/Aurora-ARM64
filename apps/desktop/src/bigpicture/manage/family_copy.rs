@@ -229,6 +229,9 @@ impl Panel {
             || self.loading
             || live.is_none_or(|c| !self.fresh(c.key))
             || frame <= review.frame
+            // re-check continuity at the irreversible action too, even if a
+            // caller has not observed every layout frame in revisit().
+            || frame < review.seen || frame > review.seen.saturating_add(1)
             || wake != review.wake
             || live != self.catalog.as_ref()
         {
@@ -951,6 +954,26 @@ mod tests {
         assert!(!p.receipt(request, Target { family: 13, ..target }));
         assert!(p.receipt(request, target));
         assert!(!p.receipt(request, target));
+    }
+
+    #[test]
+    fn wave3_family_cancel_restores_safe_focus_in_both_skins_without_sending() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
+            let mut bp = BigPicture::default(); // never load a real account or its preferences
+            bp.skin.set_skin(skin);
+            bp.stack.push(Page::GameManage(91));
+            let key = (7, 91);
+            bp.manage.family_details = Some(key);
+            bp.manage.family_copy = ready();
+            assert!(bp.cancel_family_review());
+            assert!(bp.manage.family_copy.pending.is_none());
+            assert_eq!(bp.manage.family_copy.return_focus, Some(8));
+            assert_eq!(bp.focus.current, Some(Id::unique(("family-source", key))));
+            assert!(bp.focus.moved);
+            let live = Catalog::build(&group(), key);
+            assert!(ready().confirm(live.as_ref(), 13, None).is_none());
+        }
     }
 
     #[test]

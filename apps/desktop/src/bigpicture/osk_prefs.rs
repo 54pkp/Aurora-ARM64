@@ -219,7 +219,7 @@ impl OskPreferences {
     }
 
     fn ensure_valid_languages(&mut self) {
-        let mut deduped = Vec::with_capacity(self.enabled_languages.len());
+        let mut deduped = Vec::with_capacity(3);
         for lang in self.enabled_languages.drain(..) {
             if !deduped.contains(&lang) {
                 deduped.push(lang);

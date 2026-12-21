@@ -177,6 +177,16 @@ pub fn enumerate_soundtrack_tracks(soundtrack_dir: &Path) -> Result<SoundtrackAl
     if !is_valid_music_dir_path(soundtrack_dir) {
         return Err(SoundtrackError::NotAMusicDirectory(soundtrack_dir.to_path_buf()));
     }
+    // A regular album under a redirected music/ or steamapps/ directory
+    // is not evidence of media inside this library. Leave the library root
+    // itself alone: the user may legitimately mount it via an alias.
+    for parent in soundtrack_dir.ancestors().skip(1).take(2) {
+        if !fs::symlink_metadata(parent)
+            .is_ok_and(|meta| meta.is_dir() && !crate::is_symlink_or_reparse(&meta))
+        {
+            return Err(SoundtrackError::MissingDirectory(soundtrack_dir.to_path_buf()));
+        }
+    }
     let Ok(root_meta) = fs::symlink_metadata(soundtrack_dir) else {
         return Err(SoundtrackError::MissingDirectory(soundtrack_dir.to_path_buf()));
     };
@@ -476,6 +486,19 @@ mod tests {
             fs::create_dir_all(parent).expect("create parent dirs");
         }
         fs::write(path, content).expect("write test file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_music_directory_is_not_an_installed_album() {
+        let tmp = TempDir::new("music-link");
+        let steamapps = tmp.path().join("Lib/steamapps");
+        let media = tmp.path().join("other");
+        write_file(&media.join("OST/01 Intro.flac"), b"audio");
+        fs::create_dir_all(&steamapps).unwrap();
+        std::os::unix::fs::symlink(&media, steamapps.join("music")).unwrap();
+        assert!(matches!(enumerate_soundtrack_tracks(&steamapps.join("music/OST")),
+                         Err(SoundtrackError::MissingDirectory(_))));
     }
 
     #[test]

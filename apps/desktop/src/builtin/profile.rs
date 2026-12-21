@@ -206,6 +206,10 @@ impl Extension for Profile {
                     return;
                 }
                 None => {
+                    if !ctx.state.online() {
+                        ui.label(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim));
+                        return;
+                    }
                     if self.vanity_requested.insert(vanity.clone()) {
                         ctx.send(Command::ResolveProfileUrl { vanity });
                     }
@@ -217,7 +221,8 @@ impl Extension for Profile {
         }
         let id = self.viewing.filter(|id| *id != ctx.state.steam_id).unwrap_or(ctx.state.steam_id);
         let mine = id == ctx.state.steam_id;
-        if id != 0 && !ctx.state.profiles.contains_key(&id) && self.requested.insert(id) {
+        let online = ctx.state.online();
+        if online && id != 0 && !ctx.state.profiles.contains_key(&id) && self.requested.insert(id) {
             ctx.send(Command::LoadProfile { steam_id: id });
         }
         let friend = ctx.state.friends.get(&id) == Some(&Relationship::Friend);
@@ -229,7 +234,7 @@ impl Extension for Profile {
                 Visibility::FriendsOnly => friend,
                 Visibility::Private => false,
             };
-        if id != 0 && open && !ctx.state.player_games.contains_key(&id) && self.games_requested.insert(id) {
+        if online && id != 0 && open && !ctx.state.player_games.contains_key(&id) && self.games_requested.insert(id) {
             ctx.send(Command::LoadPlayerGames { steam_id: id, language: i18n::language().steam_name().into() });
         }
         // Right-click on empty space: "Copy page URL" (this profile on Steam).
@@ -575,7 +580,7 @@ impl Profile {
             if !friends.is_empty() {
                 ui.add_space(12.0);
                 panel(ui, t, |ui| {
-                    let online = friends.iter().filter(|p| p.state != model::PersonaState::Offline).count();
+                    let online = friends.iter().filter(|p| !matches!(p.state, model::PersonaState::Offline | model::PersonaState::Invisible)).count();
                     ui.horizontal(|ui| {
                         ui.label(w::text_bold(t!("Friends"), 16.0, t.text));
                         ui.label(w::text(t!("{n} online", n = online), 12.5, t.online));
@@ -606,6 +611,7 @@ impl Profile {
     }
 
     fn request_social(&mut self, ctx: &mut Ctx, id: SteamId) {
+        if !ctx.state.online() { return; }
         let have_badges = ctx.state.badges.contains_key(&id);
         let have_comments = ctx.state.comments.contains_key(&id);
         if have_badges && have_comments {
@@ -631,7 +637,11 @@ impl Profile {
     /// off comments (Steam answers with the reason, which is shown).
     fn comments(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool) {
         self.request_social(ctx, id);
+        let online = ctx.state.online();
         panel(ui, t, |ui| {
+            if !online {
+                ui.label(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim));
+            }
             let total = match ctx.state.comments.get(&id) {
                 Some(Ok(c)) => c.total,
                 _ => 0,
@@ -642,7 +652,7 @@ impl Profile {
                     ui.label(w::text(total.to_string(), 14.0, t.text_dim));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if w::icon_button(ui, t, icons::REFRESH, t!("Refresh"), false, 0).clicked() {
+                    if online && w::icon_button(ui, t, icons::REFRESH, t!("Refresh"), false, 0).clicked() {
                         self.comment_start.remove(&id);
                         ctx.send(Command::LoadComments { steam_id: id, start: 0 });
                     }
@@ -650,6 +660,7 @@ impl Profile {
             });
             ui.add_space(6.0);
             let data = match ctx.state.comments.get(&id) {
+                None if !online => return,
                 None => {
                     for _ in 0..2 {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
@@ -671,20 +682,22 @@ impl Profile {
                 }
                 Some(Ok(c)) => c.clone(),
             };
-            // Composer.
-            let hint = if mine { t!("Write a comment on your profile…") } else { t!("Add a comment…") };
-            ui.add(egui::TextEdit::multiline(&mut self.comment_draft).id_salt(("profile-comment", self.edit_epoch)).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let text = self.comment_draft.trim().to_string();
-                ui.add_enabled_ui(!text.is_empty() && text.chars().count() <= 1000, |ui| {
-                    if w::button(ui, t, Some(icons::SEND), t!("Post comment"), w::Kind::Primary, w::Size::Sm).clicked() {
-                        ctx.send(Command::PostComment { steam_id: id, text });
-                    }
+            if online {
+                // Composer.
+                let hint = if mine { t!("Write a comment on your profile…") } else { t!("Add a comment…") };
+                ui.add(egui::TextEdit::multiline(&mut self.comment_draft).id_salt(("profile-comment", self.edit_epoch)).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let text = self.comment_draft.trim().to_string();
+                    ui.add_enabled_ui(!text.is_empty() && text.chars().count() <= 1000, |ui| {
+                        if w::button(ui, t, Some(icons::SEND), t!("Post comment"), w::Kind::Primary, w::Size::Sm).clicked() {
+                            ctx.send(Command::PostComment { steam_id: id, text });
+                        }
+                    });
+                    ui.label(w::text(format!("{}/1000", self.comment_draft.chars().count()), 11.5, t.text_faint));
                 });
-                ui.label(w::text(format!("{}/1000", self.comment_draft.chars().count()), 11.5, t.text_faint));
-            });
-            ui.add_space(8.0);
+                ui.add_space(8.0);
+            }
             if data.items.is_empty() {
                 ui.label(w::text(t!("No comments yet."), 13.0, t.text_faint));
             }
@@ -714,7 +727,7 @@ impl Profile {
                                 ui.label(w::text(ui::ago(c.time), 11.5, t.text_faint));
                             }
                             // Steam lets you delete any comment on your profile, and your own anywhere.
-                            if mine || c.author == ctx.state.steam_id {
+                            if online && (mine || c.author == ctx.state.steam_id) {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if w::icon_button(ui, t, icons::TRASH, t!("Delete comment"), false, 0).clicked() {
                                         ctx.send(Command::DeleteComment { steam_id: id, comment_id: c.id });
@@ -737,7 +750,7 @@ impl Profile {
             // Older and newer pages, 6 at a time.
             let per = model::COMMENTS_PER_PAGE;
             let start = self.comment_start.get(&id).copied().unwrap_or(0);
-            if data.total as usize > data.items.len() {
+            if online && data.total as usize > data.items.len() {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let mut go = None;
@@ -765,9 +778,17 @@ impl Profile {
 
     /// Recently played games on someone else's profile, like Steam's.
     fn recent_games(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
-        let Some(result) = ctx.state.player_games.get(&id).cloned() else {
+        let cached = ctx.state.player_games.get(&id).cloned();
+        let offline = !ctx.state.online();
+        // Only the active account can fall back to personal_games' ownership-checked history.
+        let own_local = offline && id != 0 && id == ctx.state.steam_id;
+        let Some(result) = cached.or_else(|| own_local.then(|| Ok(Vec::new()))) else {
             panel(ui, t, |ui| {
                 ui.label(w::text_bold(t!("Recent activity"), 17.0, t.text));
+                if offline {
+                    ui.label(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim));
+                    return;
+                }
                 for _ in 0..3 {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
                     w::skeleton(ui, t, r.shrink2(vec2(0.0, 4.0)), t.corner_small());
@@ -820,6 +841,10 @@ impl Profile {
             let title = if mine { t!("Your games").to_string() } else { t!("{name}'s games", name = name) };
             ui.label(w::text_bold(title, 24.0, t.text));
             let games = match ctx.state.player_games.get(&id).cloned() {
+                None if !ctx.state.online() => {
+                    ui.label(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim));
+                    return;
+                }
                 None => {
                     for _ in 0..8 {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());

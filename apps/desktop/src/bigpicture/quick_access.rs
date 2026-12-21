@@ -713,7 +713,8 @@ impl QuickAccess {
                 Press::Move(d @ (Dir::Up | Dir::Down))
                     if self.steam_mode && self.active_focus().current.is_some_and(is_qa_tab) =>
                 {
-                    self.step_section(if *d == Dir::Up { -1 } else { 1 }, false);
+                    // Traverse the actual visible Steam rail (six stock tabs plus optional Decky).
+                    self.step_section(if *d == Dir::Up { -1 } else { 1 }, true);
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Press::Move(d) if !self.help_active && self.section == Section::System => {
@@ -4660,6 +4661,27 @@ fn steam_qam_rail_navigates_all_tabs_including_help_and_queues_nav_sounds() {
     drawer.input(&[(Press::B, false)], 4.0);
     assert!(drawer.closing.is_some());
     assert_eq!(drawer.pending_sound, Some(Cue::Back));
+}
+
+#[cfg(test)]
+#[test]
+fn wave3_steam_dpad_cycles_visible_tabs_without_clicking_content() {
+    for direction in [Dir::Up, Dir::Down] {
+        let mut drawer = QuickAccess::new(0.0, Section::Notifications);
+        drawer.steam_mode = true;
+        drawer.tabs = SECTIONS;
+        let rail = drawer.steam_rail_tabs();
+        let mut i = 0;
+        for tick in 0..=rail.len() {
+            let tab = rail[i];
+            assert_eq!(drawer.active_steam_tab(), tab);
+            drawer.active_focus_mut().current = Some(tab.tab_id());
+            drawer.input(&[(Press::Move(direction), false), (Press::A, false)], tick as f64);
+            assert!(!drawer.pending.press);
+            i = if direction == Dir::Up { (i + rail.len() - 1) % rail.len() } else { (i + 1) % rail.len() };
+            assert_eq!(drawer.active_focus().current, Some(rail[i].tab_id()));
+        }
+    }
 }
 
 #[cfg(test)]

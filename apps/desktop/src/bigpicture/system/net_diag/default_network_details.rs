@@ -37,17 +37,62 @@ pub(crate) struct RootWifiReadout<'a> {
     pub(crate) dns: Vec<&'a str>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProxyKind { Http, Https, Socks, Other }
+
+/// Inventory only the inherited proxy configuration, not whether a given host
+/// uses it (NO_PROXY, explicit client overrides and PAC can differ). Return a
+/// closed enum: names, credentials, paths and query strings never reach the UI.
+fn configured_proxy(mut lookup: impl FnMut(&str) -> Option<String>) -> Option<ProxyKind> {
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        let Some(raw) = lookup(key) else { continue };
+        let raw = raw.trim();
+        if raw.is_empty() { continue; }
+        let Some((scheme, _)) = raw.split_once("://") else { return Some(ProxyKind::Other); };
+        return Some(match scheme.to_ascii_lowercase().as_str() {
+            "http" => ProxyKind::Http,
+            "https" => ProxyKind::Https,
+            "socks" | "socks4" | "socks4a" | "socks5" | "socks5h" => ProxyKind::Socks,
+            _ => ProxyKind::Other,
+        });
+    }
+    None
+}
+
+fn append_proxy_hint(link: String, proxy: Option<ProxyKind>) -> String {
+    let Some(kind) = proxy else { return link };
+    let scheme = match kind {
+        ProxyKind::Http => "HTTP",
+        ProxyKind::Https => "HTTPS",
+        ProxyKind::Socks => "SOCKS",
+        ProxyKind::Other => i18n::t!("Unknown"),
+    };
+    format!("{link} · {}: {scheme}", i18n::t!("Configured proxy"))
+}
+
+/// The OS boundary is injected for unit tests; fixture-only tests must never
+/// depend on or read the actual account's proxy settings.
+pub(crate) fn with_system_proxy_hint(link: String) -> String {
+    #[cfg(not(test))]
+    let proxy = configured_proxy(|key| std::env::var(key).ok());
+    #[cfg(test)]
+    let proxy = None;
+    append_proxy_hint(link, proxy)
+}
+
 impl RootWifiReadout<'_> {
     pub(crate) fn detail_value(&self) -> String {
         let unknown = i18n::t!("Unknown");
-        if self.link != Wifi::Connected {
-            return unknown.to_owned();
-        }
-        let name = self.ssid.map(str::to_owned).unwrap_or_else(|| format!("SSID {unknown}"));
-        let ipv4 = self.ipv4.unwrap_or(unknown);
-        let gateway = self.gateway.unwrap_or(unknown);
-        let dns = if self.dns.is_empty() { unknown.to_owned() } else { self.dns.join(", ") };
-        format!("{name} · IP {ipv4} · GW {gateway} · DNS {dns}")
+        let link = if self.link == Wifi::Connected {
+            let name = self.ssid.map(str::to_owned).unwrap_or_else(|| format!("SSID {unknown}"));
+            let ipv4 = self.ipv4.unwrap_or(unknown);
+            let gateway = self.gateway.unwrap_or(unknown);
+            let dns = if self.dns.is_empty() { unknown.to_owned() } else { self.dns.join(", ") };
+            format!("{name} · IP {ipv4} · GW {gateway} · DNS {dns}")
+        } else {
+            unknown.to_owned()
+        };
+        with_system_proxy_hint(link)
     }
 }
 
@@ -93,7 +138,7 @@ pub(crate) fn project<'a>(
             (!ip.is_unspecified()).then_some(text)
         }).take(8).collect();
     RootWifiReadout {
-        link,
+        link: if link == Wifi::Connected && unsettled { Wifi::Unknown } else { link },
         ssid,
         ipv4: details.and_then(|data| ipv4(&data.ip4_address, true)),
         gateway: details.and_then(|data| ipv4(&data.gateway, false)),
@@ -120,6 +165,18 @@ mod tests {
         let (link, details) = resolve_wifi(Some("wifi:connected\nethernet:connected"), None, Some("yes:Guest Air:91"));
         assert_eq!(link, Wifi::Connected);
         assert_eq!(details.ssid.as_deref(), Some("Guest Air"));
+    }
+
+    #[test]
+    fn proxy_summary_only_sees_the_scheme_and_reconnect_retires_old_routes() {
+        let proxy = configured_proxy(|k| (k == "ALL_PROXY").then(|| "socks5h://demo:fixture@example.invalid/secret".to_owned()));
+        assert_eq!(proxy, Some(ProxyKind::Socks));
+        let readout = project(Wifi::Connected, Some("old"), true, None, None);
+        assert_eq!(readout.link, Wifi::Unknown);
+        let text = append_proxy_hint(readout.detail_value(), proxy);
+        assert!(text.contains("SOCKS"));
+        for hidden in ["old", "demo", "fixture", "example.invalid", "secret"] { assert!(!text.contains(hidden)); }
+        assert!(configured_proxy(|_| None).is_none());
     }
 
     fn worker() -> WifiConnectionDetail {

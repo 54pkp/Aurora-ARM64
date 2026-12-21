@@ -199,6 +199,9 @@ impl Focus {
             std::mem::swap(&mut self.last_steppable, &mut self.steppable);
             self.steppable.clear();
         }
+        // Visibility boundaries keep the logical focus but must not resume a partly
+        // elapsed ring or glide from underneath a drawer after it is dismissed.
+        self.discard_ring_visuals();
         self.paused = true;
         self.press = false;
         self.moved = false;
@@ -206,6 +209,14 @@ impl Focus {
         self.pointer_moved = false;
         self.ring_target = None;
         self.no_ring = false;
+    }
+
+    fn discard_ring_visuals(&mut self) {
+        self.bump = None;
+        self.ring_spring.reset();
+        self.ring_spring_id = None;
+        self.steam_ring_id = None;
+        self.steam_ring_anim = Default::default();
     }
 
     fn step(&mut self, dir: Dir, now: f64) {
@@ -388,9 +399,13 @@ impl Focus {
     /// Static while idle to save CPU/battery; animates briefly on edge bump or focus change.
     pub fn paint_ring(&mut self, ui: &Ui, t: &Theme, s: f32, radius: f32, page_clip: Rect) {
         if self.no_ring {
+            self.discard_ring_visuals();
             return;
         }
-        let Some((bounds, place)) = self.focused() else { return };
+        let Some((bounds, place)) = self.focused() else {
+            self.discard_ring_visuals();
+            return;
+        };
         let (_, target_rect, r_override, clip_override) = self
             .ring_target
             .filter(|(id, _, _, _)| Some(*id) == self.current)
@@ -441,6 +456,11 @@ impl Focus {
             }
             super::paint::steam_focus_ring_animated(&p, rect, radius, s, sample);
             return;
+        }
+        if self.steam_ring_id.take().is_some() {
+            // A later switch back starts a fresh Steam focus animation, not the
+            // remaining pulse from an earlier skin. Leave Aurora's spring alone.
+            self.steam_ring_anim = Default::default();
         }
         let now = ui.input(|i| i.time);
         let mut pulse = 0.25f32;
@@ -770,6 +790,51 @@ mod tests {
         scroll.target = 3.;
         scroll.follow_drawer(&focus, view, false);
         assert_eq!(scroll.target, 3.);
+    }
+
+    #[test]
+    fn wave3_drawer_restore_preserves_id_without_stale_ring_motion_in_both_skins() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        for skin in ActiveSkin::ALL {
+            for scale in [1.0, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+                let a = Id::unique("wave3-a");
+                let b = Id::unique("wave3-b");
+                let mut focus = Focus { current: Some(a), ..Default::default() };
+                let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 340.0));
+                let card = |y| Rect::from_min_size(egui::pos2(20.0, y), egui::vec2(120.0, 32.0)*scale);
+                let frame = |focus: &mut Focus, tick, dir| {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(view), time: Some(tick), ..Default::default()
+                    }, |ui| {
+                        focus.begin(ui, dir, false);
+                        focus.item(ui, a, card(20.0), view, Place::Page);
+                        focus.item(ui, b, card(170.0), view, Place::Page);
+                        focus.end(&[a], b);
+                        focus.paint_ring(ui, &Theme::default(), scale, 4.0, view);
+                    });
+                    out.textures_delta.clear();
+                    out
+                };
+                let _ = frame(&mut focus, 1.0, None);
+                let _ = frame(&mut focus, 1.02, Some(Dir::Down));
+                assert_eq!(focus.current, Some(b));
+                focus.pause_frame();
+                assert_eq!(focus.current, Some(b));
+                assert!(!focus.steam_ring_anim.is_animating());
+                assert!(!focus.ring_spring.is_animating());
+                assert!(focus.ring_spring.rect().is_none());
+                super::super::paint::set_reduced_motion_ctx(&ctx, true);
+                let _ = frame(&mut focus, 2.0, None);
+                let _ = frame(&mut focus, 2.1, None);
+                let out = frame(&mut focus, 2.2, None);
+                assert_eq!(focus.current, Some(b));
+                assert_eq!(focus.ring_spring.rect(), Some(card(170.0)));
+                assert!(!focus.steam_ring_anim.is_animating());
+                assert!(out.viewport_output.values().all(|v| v.repaint_delay > std::time::Duration::ZERO));
+            }
+        }
     }
 
     #[test]

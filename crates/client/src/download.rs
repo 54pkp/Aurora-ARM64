@@ -922,9 +922,11 @@ fn installed_manifests(apps: &Path, app_id: AppId) -> Vec<(u32, u64)> {
 }
 
 pub fn status(app_id: AppId, p: &depot::Progress, speed: u64) -> DownloadStatus {
+    let paused = p.paused.load(Ordering::Relaxed);
+    let phase = p.phase();
     DownloadStatus {
         app_id,
-        phase: match p.phase() {
+        phase: match phase {
             depot::Phase::Preparing => DownloadPhase::Preparing,
             depot::Phase::Checking => DownloadPhase::Checking,
             depot::Phase::Downloading => DownloadPhase::Downloading,
@@ -935,8 +937,8 @@ pub fn status(app_id: AppId, p: &depot::Progress, speed: u64) -> DownloadStatus 
         download_total: p.download_total.load(Ordering::Relaxed),
         disk_done: p.disk_done.load(Ordering::Relaxed),
         disk_total: p.disk_total.load(Ordering::Relaxed),
-        speed,
-        paused: p.paused.load(Ordering::Relaxed),
+        speed: if paused || matches!(phase, depot::Phase::Done) { 0 } else { speed },
+        paused,
         error: None,
         reused: p.bytes_reused.load(Ordering::Relaxed),
         notes: p.notes.lock().map(|n| n.clone()).unwrap_or_default(),
@@ -2283,6 +2285,18 @@ mod cancel_tests {
 #[cfg(test)]
 mod throttle_tests {
     use super::*;
+
+    #[test]
+    fn w3_progress_does_not_advertise_stale_network_speed_after_pause_or_finish() {
+        let p = depot::Progress::default();
+        p.set_phase(depot::Phase::Downloading);
+        assert_eq!(status(42, &p, 123).speed, 123);
+        p.paused.store(true, Ordering::Relaxed);
+        assert_eq!(status(42, &p, 123).speed, 0);
+        p.paused.store(false, Ordering::Relaxed);
+        p.set_phase(depot::Phase::Done);
+        assert_eq!(status(42, &p, 123).speed, 0);
+    }
 
     #[test]
     fn scheduled_window_handles_daytime_midnight_wrap_and_full_day() {

@@ -75,7 +75,8 @@ fn estimated_install_bytes(bp: &BigPicture, state: &client::State, id: AppId, pl
                         && (d.os.is_empty() || d.os.split(',').any(|x| x.trim() == platform))
                 })
                 .filter_map(|d| d.manifest("public").map(|m| m.1))
-                .sum()
+                // Never wrap many large depot estimates into a small eligible install.
+                .fold(0_u64, u64::saturating_add)
         })
         .unwrap_or(0)
 }
@@ -435,8 +436,12 @@ pub(crate) fn locations(
                 if selected { icons::CHECK } else { icons::DRIVES }, &title, &status);
             details.observe(&title, &status, media, usable, is_chosen, hit.focused);
             if shown && !changed && !bp.focus.moved && hit.activated && let Some(choice) = bp.install.as_mut() {
-                if !incomplete {
+                // Retain the user's destination even on a refused pick, but
+                // never give a stale or unaffordable disk an approval token.
+                if usable {
                     picker.select(&mut choice.1, path, probe);
+                } else {
+                    picker.select(&mut choice.1, path, &Err(StorageError::ConfirmationRequired));
                 }
                 if !usable {
                     f.actions.push(extensions::Action::Toast(status));

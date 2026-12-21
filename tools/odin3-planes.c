@@ -7,6 +7,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <sys/stat.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -415,8 +417,159 @@ static bool parse_u32_range(const char *s, uint32_t min_v, uint32_t max_v, uint3
     return true;
 }
 
+/* Query sequence zero: return the current vblank, do not schedule a flip.
+ * Bracket the plane enumeration with two such queries to reject torn samples.
+ * A KMS sample is NOT a page-flip completion or proof of buffer ownership. */
+static bool vblank_now(int fd, unsigned pipe, uint32_t *seq, uint64_t *ns)
+{
+    drmVBlank v = {0};
+    if (pipe > (DRM_VBLANK_HIGH_CRTC_MASK >> DRM_VBLANK_HIGH_CRTC_SHIFT))
+        return false;
+    v.request.type = (drmVBlankSeqType)(DRM_VBLANK_RELATIVE |
+            (pipe << DRM_VBLANK_HIGH_CRTC_SHIFT));
+    if (drmWaitVBlank(fd, &v) || v.reply.tval_sec < 0 ||
+            v.reply.tval_usec < 0 || v.reply.tval_usec >= 1000000)
+        return false;
+    *seq = v.reply.sequence;
+    *ns = (uint64_t)v.reply.tval_sec * UINT64_C(1000000000)
+            + (uint64_t)v.reply.tval_usec * 1000;
+    return *ns != 0;
+}
+
+static uint64_t mono_ns(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t))
+        return 0;
+    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+}
+
+static bool trace_planes(int fd, uint32_t samples, uint32_t interval)
+{
+    struct stat got, want;
+    uint64_t cap = 0;
+    /* Never open a primary node here: first-open can implicitly become master
+     * even with O_RDONLY. ATOMIC negotiates read visibility of atomic properties
+     * and universal planes on this private FD; no commit is made. Use only
+     * a supplied dedicated non-master measurement FD, or
+     * the X server's normally negotiated DRI3 FD. Render-only nodes fail. */
+    if (fstat(fd, &got) || stat("/dev/dri/card1", &want) || !S_ISCHR(got.st_mode)
+            || got.st_rdev != want.st_rdev || drmIsMaster(fd)
+            || drmGetCap(fd, DRM_CAP_TIMESTAMP_MONOTONIC, &cap) || cap != 1
+            || drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1)) {
+        fputs("Need a dedicated non-master KMS-capable card1 FD and monotonic vblank clock; no device opened\n", stderr);
+        return false;
+    }
+    const uint32_t internal = panel_crtc(fd, NULL);
+    drmModeCrtcPtr c = internal ? drmModeGetCrtc(fd, internal) : NULL;
+    bool panel_ok = c && c->mode_valid && refresh_mhz(&c->mode);
+    if (c) drmModeFreeCrtc(c);
+    if (!panel_ok) return false;
+    drmModeResPtr res = drmModeGetResources(fd);
+    if (!res) return false;
+    int pipe = 0;
+    while (pipe < res->count_crtcs && res->crtcs[pipe] != internal) ++pipe;
+    bool found = pipe < res->count_crtcs;
+    drmModeFreeResources(res);
+    if (!found) return false;
+    drmModePlaneResPtr list = drmModeGetPlaneResources(fd);
+    if (!list) return false;
+    bool ok = false;
+    if (!list->count_planes || list->count_planes > 256) goto done;
+    bool primary[256];
+    for (uint32_t i = 0; i < list->count_planes; ++i) {
+        struct plane p;
+        if (!read_plane(fd, list->planes[i], &p) || p.type == UINT64_MAX) goto done;
+        primary[i] = p.type == DRM_PLANE_TYPE_PRIMARY;
+    }
+    uint64_t deadline = mono_ns();
+    for (uint32_t n = 0; n < samples; ++n) {
+        bool stable = false;
+        for (unsigned attempt = 0; attempt < 3 && !stable; ++attempt) {
+            uint32_t seq, next_seq, count = 0, id = 0, fb = 0;
+            uint64_t at, next_at, begin = mono_ns();
+            if (!begin || !vblank_now(fd, (unsigned)pipe, &seq, &at)) goto done;
+            for (uint32_t i = 0; i < list->count_planes; ++i) {
+                drmModePlanePtr p = drmModeGetPlane(fd, list->planes[i]);
+                if (!p) goto done;
+                if (p->crtc_id == internal) {
+                    if (!p->fb_id) { drmModeFreePlane(p); goto done; }
+                    ++count;
+                    if (primary[i]) {
+                        if (id) { drmModeFreePlane(p); goto done; }
+                        id = p->plane_id; fb = p->fb_id;
+                    }
+                }
+                drmModeFreePlane(p);
+            }
+            if (!vblank_now(fd, (unsigned)pipe, &next_seq, &next_at)) goto done;
+            uint64_t end = mono_ns();
+            if (seq != next_seq || at != next_at || at > begin) continue;
+            if (!end || end < begin || begin - at > 50000000) goto done;
+            printf("{\"source\":\"odin3-planes\",\"vblank_source\":\"drm_wait_vblank\","
+                   "\"clock\":\"CLOCK_MONOTONIC\",\"output\":\"DSI-1\",\"crtc\":%u,"
+                   "\"plane_count\":%u,\"primary_plane_id\":%u,\"primary_fb_id\":%u,"
+                   "\"seq\":%u,\"vblank_ns\":%" PRIu64 ",\"begin_ns\":%" PRIu64
+                   ",\"end_ns\":%" PRIu64 "}\n", internal, count, id, fb, seq, at, begin, end);
+            if (fflush(stdout)) goto done;
+            stable = true;
+        }
+        if (!stable) goto done;
+        deadline += (uint64_t)interval * UINT64_C(1000000);
+        struct timespec next = { .tv_sec = (time_t)(deadline / 1000000000),
+                                 .tv_nsec = (long)(deadline % 1000000000) };
+        if (n + 1 < samples) {
+            int err;
+            do { err = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL); }
+            while (err == EINTR);
+            if (err) goto done;
+        }
+    }
+    ok = panel_crtc(fd, NULL) == internal;
+done:
+    drmModeFreePlaneResources(list);
+    return ok;
+}
+
+static int trace_main(int argc, char **argv)
+{
+    uint32_t count = 120, interval = 4, fdno = 0;
+    bool got_fd = false, got_samples = false, got_interval = false;
+    for (int i = 2; i < argc; ++i) {
+        if (i + 1 >= argc) return 2;
+        if (!strcmp(argv[i], "--samples") && !got_samples) {
+            if (!parse_u32_range(argv[++i], 3, 120, &count)) return 2;
+            got_samples = true;
+        } else if (!strcmp(argv[i], "--interval-ms") && !got_interval) {
+            if (!parse_u32_range(argv[++i], 1, 7, &interval)) return 2;
+            got_interval = true;
+        } else if (!strcmp(argv[i], "--drm-fd") && !got_fd) {
+            if (!parse_u32_range(argv[++i], 3, INT_MAX, &fdno)) return 2;
+            got_fd = true;
+        } else return 2;
+    }
+    if (geteuid() == 0) return 2;
+    if (!got_fd) {
+        /* Ask the already-running, authorized local X server for its DRI3 FD,
+         * not /dev/dri/card1. Exec our sibling, not an entry from PATH. */
+        char path[PATH_MAX], n[16], ms[16];
+        ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
+        if (len <= 0 || (size_t)len >= sizeof(path) - 1) return 1;
+        path[len] = 0;
+        char *name = strrchr(path, '/');
+        if (!name || (size_t)(name + 1 - path) + sizeof("odin3-xwayland-present") > sizeof(path)) return 1;
+        strcpy(name + 1, "odin3-xwayland-present");
+        snprintf(n, sizeof(n), "%u", count); snprintf(ms, sizeof(ms), "%u", interval);
+        execl(path, path, "--kms-sampler", n, ms, (char *)NULL);
+        perror("exec DRI3 fd provider");
+        return 1;
+    }
+    return trace_planes((int)fdno, count, interval) ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "--flip-trace")) return trace_main(argc, argv);
     bool caps = false;
     bool modes = false;
     bool multi_sample = false;

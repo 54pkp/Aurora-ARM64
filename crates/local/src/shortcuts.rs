@@ -3,6 +3,28 @@
 
 use std::path::{Path, PathBuf};
 
+// Import only bounded, regular files under the selected Steam userdata tree.
+const MAX_SHORTCUT_VDF_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_shortcut_vdf(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    // The trusted library root may itself be an alias. Do not follow redirects
+    // introduced by userdata, a profile/config directory, or the VDF entry.
+    for dir in path.ancestors().skip(1).take(3) {
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        if !meta.is_dir() || crate::is_symlink_or_reparse(&meta) { return None; }
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || crate::is_symlink_or_reparse(&meta) || meta.len() > MAX_SHORTCUT_VDF_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() { return None; }
+    let mut bytes = Vec::new();
+    file.take(MAX_SHORTCUT_VDF_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    ((bytes.len() as u64) <= MAX_SHORTCUT_VDF_BYTES).then_some(bytes)
+}
+
 /// One non-Steam game from Steam's list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Shortcut {
@@ -242,6 +264,9 @@ fn parse_raw(data: &[u8]) -> Vec<Shortcut> {
 
 /// Parse a `shortcuts.vdf`.
 pub fn parse(data: &[u8]) -> Vec<Shortcut> {
+    if data.len() as u64 > MAX_SHORTCUT_VDF_BYTES {
+        return Vec::new();
+    }
     normalize_shortcuts(parse_raw(data))
 }
 
@@ -279,10 +304,16 @@ pub fn files(steam_root: &Path, account_id: Option<u32>) -> Vec<PathBuf> {
         return Vec::new();
     }
     let userdata = steam_root.join("userdata");
+    let plain_dir = |path: &Path| std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_dir() && !crate::is_symlink_or_reparse(&meta));
+    if !plain_dir(&userdata) { return Vec::new(); }
     select_files(
         &userdata,
         account_id,
-        Path::is_file,
+        |file| file.parent().is_some_and(|config| {
+            config.parent().is_some_and(&plain_dir) && plain_dir(config)
+        }) && std::fs::symlink_metadata(file)
+            .is_ok_and(|meta| meta.is_file() && !crate::is_symlink_or_reparse(&meta)),
         |dir| std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default(),
     )
 }
@@ -292,7 +323,7 @@ pub fn files(steam_root: &Path, account_id: Option<u32>) -> Vec<PathBuf> {
 pub fn load(steam_root: &Path, account_id: Option<u32>) -> Vec<Shortcut> {
     let mut raw = Vec::new();
     for f in files(steam_root, account_id) {
-        let Ok(data) = std::fs::read(&f) else { continue };
+        let Some(data) = read_shortcut_vdf(&f) else { continue };
         raw.extend(parse_raw(&data));
     }
     normalize_shortcuts(raw)
@@ -342,6 +373,13 @@ pub fn validate_cover_path(raw: &str) -> Result<Option<PathBuf>, &'static str> {
     if !path.is_absolute() {
         return Err("Cover image path must be an absolute file path.");
     }
+    #[cfg(windows)]
+    if !matches!(path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return Err("Cover image path must be on a local drive.");
+    }
     if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return Err("Cover image path must not contain parent directory traversal.");
     }
@@ -361,7 +399,13 @@ pub fn validate_cover_path(raw: &str) -> Result<Option<PathBuf>, &'static str> {
 
 /// Convert a validated local image path to a `file://` URI suitable for UI cover loading.
 fn path_to_file_url(path: &Path) -> String {
+    // Backslashes are ordinary filename bytes on Unix, not path separators.
+    #[cfg(windows)]
     let raw = path.to_string_lossy().replace('\\', "/");
+    #[cfg(not(windows))]
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    let raw = raw.strip_prefix("//?/").unwrap_or(&raw);
     let mut encoded = String::with_capacity(raw.len() + 16);
     encoded.push_str("file://");
     if !raw.starts_with('/') {
@@ -452,6 +496,13 @@ mod tests {
         assert!(list[1].hidden);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_cover_uri_keeps_literal_backslashes_as_filename_bytes() {
+        assert_eq!(super::path_to_file_url(std::path::Path::new(r"/covers/a\b.png")),
+                   "file:///covers/a%5Cb.png");
+    }
+
     /// This PC's real Steam list: `cargo test -p local real_shortcuts -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -487,6 +538,10 @@ mod tests {
     fn broken_files_give_nothing() {
         assert!(super::parse(b"\x00shortcuts\x00\x01").is_empty());
         assert!(super::parse(b"").is_empty());
+        // A valid prefix must not allow an oversized buffer to be imported.
+        let mut oversized = sample();
+        oversized.resize(super::MAX_SHORTCUT_VDF_BYTES as usize + 1, 0);
+        assert!(super::parse(&oversized).is_empty());
     }
 
     #[test]
@@ -503,6 +558,8 @@ mod tests {
         // Second entry has no appid (0), so it returns None.
         assert_eq!(super::app_id_for_exe(&root, Some(99), std::path::Path::new("C:\\Games\\old.exe")), None);
         assert_eq!(super::app_id_for_exe(&root, Some(99), std::path::Path::new("/missing.exe")), None);
+        // Imports leave the synthetic input byte-for-byte unchanged.
+        assert_eq!(std::fs::read(cfg.join("shortcuts.vdf")).unwrap(), sample());
         let _ = std::fs::remove_dir_all(&root);
     }
 

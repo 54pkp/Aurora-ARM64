@@ -644,3 +644,29 @@ fn effective_bluetooth_power_unifies_detail_toggle_and_active_indicator() {
     assert_eq!(sys.bluetooth_toggle_target(), Some(false));
     assert!(sys.bluetooth_active());
 }
+
+#[test]
+fn vpower_source_transition_falls_back_without_stale_eta() {
+    let mut ac_reads = 0;
+    let sample = vpower_sample(|key| match key {
+        "ac_status" => { ac_reads += 1; Some(if ac_reads == 1 { "1" } else { "0" }.into()) }
+        "battery_percent" => Some("82".into()),
+        "battery_status" => Some("Charging".into()),
+        "secs_until_battery_full" => Some("300".into()),
+        _ => None,
+    }, Battery::Unknown);
+    assert!(sample.is_none());
+}
+
+#[test]
+fn busy_wifi_operation_retires_old_name_and_strength_until_settled() {
+    let mut sys = SystemStatus::default();
+    sys.health.wifi = Wifi::Connected;
+    sys.health.wifi_details.ssid = Some("previous-association".into());
+    sys.health.wifi_details.signal = Some(72);
+    sys.controls.wifi_busy = true;
+    assert!(!sys.wifi_detail().contains("previous-association"));
+    assert!(!sys.wifi_detail().contains("72%"));
+    sys.controls.wifi_busy = false;
+    assert!(sys.wifi_detail().contains("previous-association"));
+}

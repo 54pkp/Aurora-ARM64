@@ -219,7 +219,14 @@ pub fn library_detailed_storage(
         }
     }
 
-    for (app_id, bytes) in scan_numeric_subdirs(&steamapps.join("workshop").join("content")) {
+    // Checking only the final "content" directory would traverse a redirected workshop parent.
+    let workshop = steamapps.join("workshop");
+    let workshop_entries = if is_real_dir(&workshop) {
+        scan_numeric_subdirs(&workshop.join("content"))
+    } else {
+        Vec::new()
+    };
+    for (app_id, bytes) in workshop_entries {
         if installed_set.contains(&app_id) {
             let entry = per_game.entry(app_id).or_insert(PerGameStorageBreakdown {
                 app_id,
@@ -298,10 +305,10 @@ fn free_space_for_library(library: &Path) -> Option<u64> {
         return None;
     }
     let steamapps = library.join("steamapps");
-    if is_real_dir(&steamapps) {
-        return fs4::available_space(&steamapps).ok();
-    }
-    fs4::available_space(library).ok()
+    // An empty mountpoint left after removing an SD card is not that card.
+    // Never present the capacity of the underlying filesystem as library space.
+    if !is_real_dir(&steamapps) { return None; }
+    fs4::available_space(&steamapps).ok()
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -382,6 +389,14 @@ pub enum MovePreflightError {
     TargetUnmounted(PathBuf),
     #[error("destination library is read-only or not writable ({})", .0.display())]
     TargetReadOnly(PathBuf),
+    #[error("source library is not available ({})", .0.display())]
+    SourceUnavailable(PathBuf),
+    #[error("source library is read-only; the original installation cannot be retired ({})", .0.display())]
+    SourceReadOnly(PathBuf),
+    #[error("Proton save data exists in library {}; moving it separately is not safe", .0.display())]
+    ProtectedPrefix(PathBuf),
+    #[error("cannot verify the Proton save path in library {}", .0.display())]
+    UnverifiedPrefix(PathBuf),
     #[error("cannot determine available space on destination library ({})", .0.display())]
     FreeSpaceUnknown(PathBuf),
     #[error("required move size overflowed (game {game_bytes} + margin {margin_bytes})")]
@@ -424,9 +439,54 @@ pub fn preflight_move_game(
     running_apps: &[AppId],
     safety_margin_bytes: Option<u64>,
 ) -> Result<MovePreflightReport, MovePreflightError> {
+    preflight_move_game_at_selection(game, target_library, running_apps, safety_margin_bytes, None)
+}
+
+/// The optional reserve is valid only for a verified same-mount selection. It
+/// covers metadata, not another full copy. The locked mover rechecks its actual
+/// staging peak if a rename is unavailable. Never use this to select a drive.
+pub fn preflight_move_game_at_selection(
+    game: &InstalledGame, target_library: &Path, running_apps: &[AppId],
+    safety_margin_bytes: Option<u64>, rename_reserve: Option<u64>,
+) -> Result<MovePreflightReport, MovePreflightError> {
     let probe = probe_target_library(target_library);
     let margin = safety_margin_bytes.unwrap_or(DEFAULT_MOVE_SAFETY_MARGIN_BYTES);
-    preflight_move_game_with_probe(game, target_library, running_apps, margin, probe)
+    let report = preflight_requirement(game, target_library, running_apps, margin, probe, rename_reserve)?;
+    check_move_source(&game.library, probe_target_library(&game.library))?;
+    check_move_prefixes(game, target_library)?;
+    Ok(report)
+}
+
+fn check_move_source(root: &Path, probe: TargetLibraryProbe) -> Result<(), MovePreflightError> {
+    if !probe.mounted { return Err(MovePreflightError::SourceUnavailable(root.to_owned())); }
+    if !probe.writable { return Err(MovePreflightError::SourceReadOnly(root.to_owned())); }
+    Ok(())
+}
+
+fn check_move_prefixes(game: &InstalledGame, target_library: &Path) -> Result<(), MovePreflightError> {
+    check_move_prefix(&game.library, game.app_id)?;
+    check_move_prefix(target_library, game.app_id)
+}
+
+// Preview only: never create, open, traverse or relocate a prefix. The actual
+// Odin move transaction repeats its exact-app check on pinned, locked handles.
+fn check_move_prefix(library: &Path, app: AppId) -> Result<(), MovePreflightError> {
+    let unknown = || MovePreflightError::UnverifiedPrefix(library.to_owned());
+    let apps = library.join("steamapps");
+    if app == 0 || !is_real_dir(library) || !is_real_dir(&apps) {
+        return Err(unknown());
+    }
+    let parent = apps.join("compatdata");
+    match fs::symlink_metadata(&parent) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(m) if m.is_dir() && !crate::is_symlink_or_reparse(&m) => {}
+        _ => return Err(unknown()),
+    }
+    match fs::symlink_metadata(parent.join(app.to_string())) {
+        Ok(_) => Err(MovePreflightError::ProtectedPrefix(library.to_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(unknown()),
+    }
 }
 
 /// Deterministic core of [`preflight_move_game`] taking an explicit [`TargetLibraryProbe`].
@@ -436,6 +496,13 @@ pub fn preflight_move_game_with_probe(
     running_apps: &[AppId],
     safety_margin_bytes: u64,
     probe: TargetLibraryProbe,
+) -> Result<MovePreflightReport, MovePreflightError> {
+    preflight_requirement(game, target_library, running_apps, safety_margin_bytes, probe, None)
+}
+
+fn preflight_requirement(
+    game: &InstalledGame, target_library: &Path, running_apps: &[AppId], safety_margin_bytes: u64,
+    probe: TargetLibraryProbe, rename_reserve: Option<u64>,
 ) -> Result<MovePreflightReport, MovePreflightError> {
     if running_apps.contains(&game.app_id) {
         return Err(MovePreflightError::GameRunning { app_id: game.app_id });
@@ -457,20 +524,21 @@ pub fn preflight_move_game_with_probe(
         .free_space_bytes
         .ok_or_else(|| MovePreflightError::FreeSpaceUnknown(target_library.to_path_buf()))?;
 
-    let game_bytes = if game.size_on_disk > 0 {
+    let game_bytes = if game.size_on_disk > 0 || rename_reserve.is_some() {
         game.size_on_disk
     } else {
         dir_size_no_symlinks(&game.install_dir)
     };
 
-    let required_bytes = game_bytes.checked_add(safety_margin_bytes).ok_or(
+    let required_bytes = rename_reserve.or_else(|| game_bytes.checked_add(safety_margin_bytes)).ok_or(
         MovePreflightError::SizeOverflow {
             game_bytes,
             margin_bytes: safety_margin_bytes,
         },
     )?;
 
-    if available_bytes < required_bytes {
+    let safety_margin_bytes = rename_reserve.unwrap_or(safety_margin_bytes);
+    if available_bytes == 0 || available_bytes < required_bytes {
         return Err(MovePreflightError::InsufficientSpace {
             required_bytes,
             margin_bytes: safety_margin_bytes,
@@ -544,6 +612,55 @@ mod tests {
             playtime_minutes: None,
             state: InstallState::Installed,
         }
+    }
+
+    #[test]
+    fn wave3_prefix_preview_refuses_both_directions_and_never_touches_saves() {
+        let tmp = TempDir::new("w3-prefix");
+        let src = tmp.path().join("NVMe");
+        let dst = tmp.path().join("SD");
+        for lib in [&src, &dst] { fs::create_dir_all(lib.join("steamapps")).unwrap(); }
+        let game = sample_game(&src, 7, 16);
+        let review = || check_move_prefixes(&game, &dst);
+        assert!(review().is_ok());
+        let src_save = src.join("steamapps/compatdata/7/pfx/slot.sav");
+        let dst_save = dst.join("steamapps/compatdata/7/pfx/slot.sav");
+        write_bytes(&dst_save, 13);
+        assert_eq!(review().unwrap_err(), MovePreflightError::ProtectedPrefix(dst.clone()));
+        write_bytes(&src_save, 11);
+        assert_eq!(review().unwrap_err(), MovePreflightError::ProtectedPrefix(src.clone()));
+        assert_eq!(fs::read(src_save).unwrap(), vec![0xab; 11]);
+        assert_eq!(fs::read(dst_save).unwrap(), vec![0xab; 13]);
+        assert!(check_move_prefix(&src, 8).is_ok());
+    }
+
+    #[test]
+    fn wave3_prefix_unknown_and_missing_mountpoint_do_not_look_ready() {
+        let tmp = TempDir::new("w3-probe");
+        let lib = tmp.path();
+        assert_eq!(free_space_for_library(lib), None);
+        assert!(matches!(check_move_prefix(lib, 91), Err(MovePreflightError::UnverifiedPrefix(_))));
+        let lost = TargetLibraryProbe { mounted: false, writable: false, free_space_bytes: None };
+        assert!(matches!(check_move_source(lib, lost), Err(MovePreflightError::SourceUnavailable(_))));
+        assert!(matches!(check_move_source(lib, TargetLibraryProbe { mounted: true, ..lost }),
+            Err(MovePreflightError::SourceReadOnly(_))));
+        fs::create_dir_all(lib.join("steamapps")).unwrap();
+        fs::write(lib.join("steamapps/compatdata"), b"not a directory").unwrap();
+        assert!(matches!(check_move_prefix(lib, 91), Err(MovePreflightError::UnverifiedPrefix(_))));
+    }
+
+    #[test]
+    fn wave3_known_same_mount_reserves_only_metadata_but_still_needs_writable_space() {
+        let tmp = TempDir::new("w3-same-mount");
+        let game = sample_game(&tmp.path().join("from"), 7, 1 << 30);
+        let to = tmp.path().join("to");
+        let run = |writable, free, reserve| preflight_requirement(&game, &to, &[], 256,
+            TargetLibraryProbe { mounted: true, writable, free_space_bytes: free }, reserve);
+        assert_eq!(run(true, Some(32), Some(32)).unwrap().required_bytes, 32);
+        assert!(matches!(run(true, Some(31), Some(32)), Err(MovePreflightError::InsufficientSpace { .. })));
+        assert!(matches!(run(true, Some(32), None), Err(MovePreflightError::InsufficientSpace { .. })));
+        assert!(matches!(run(false, Some(32), Some(32)), Err(MovePreflightError::TargetReadOnly(_))));
+        assert!(matches!(run(true, None, Some(32)), Err(MovePreflightError::FreeSpaceUnknown(_))));
     }
 
     #[test]

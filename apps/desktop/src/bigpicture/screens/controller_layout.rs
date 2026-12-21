@@ -338,7 +338,7 @@ fn load_controller_config_from_path(path: &Path) -> GameControllerConfigStore {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return GameControllerConfigStore::default();
     };
-    if !meta.file_type().is_file() || meta.len() as usize > MAX_CONTROLLER_CONFIG_BYTES {
+    if !meta.file_type().is_file() || meta.len() > MAX_CONTROLLER_CONFIG_BYTES as u64 {
         return GameControllerConfigStore::default();
     }
     std::fs::read_to_string(path)
@@ -364,11 +364,19 @@ fn save_controller_config_to_path(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(store)
+    use std::io::Write;
+    let json = serde_json::to_vec_pretty(store)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    if json.len() > MAX_CONTROLLER_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "controller config exceeds read limit",
+        ));
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    tmp.write_all(&json)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map(|_| ()).map_err(|err| err.error)
 }
 
 fn controller_config_store() -> &'static Mutex<GameControllerConfigStore> {
@@ -387,12 +395,14 @@ fn update_controller_config(app_id: AppId, update: impl FnOnce(&mut GameControll
     let mut guard = controller_config_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut cfg = guard.get(app_id);
+    let mut next = guard.clone();
+    let mut cfg = next.get(app_id);
     update(&mut cfg);
-    if guard.set(app_id, cfg) {
-        let snapshot = guard.clone();
-        drop(guard);
-        let _ = save_controller_config_to_path(&controller_config_path(), &snapshot);
+    if next.set(app_id, cfg) {
+        match save_controller_config_to_path(&controller_config_path(), &next) {
+            Ok(()) => *guard = next,
+            Err(err) => tracing::warn!(kind = ?err.kind(), "controller settings were not saved"),
+        }
     }
 }
 
@@ -3970,7 +3980,10 @@ mod tests {
         cfg.touch_menu.cycle_slot_count(); // 6 slots
         assert!(store.set(570, cfg.clone()));
 
+        let untouched = path.with_extension("json.tmp");
+        std::fs::write(&untouched, b"another writer").unwrap();
         save_controller_config_to_path(&path, &store).expect("save config");
+        assert_eq!(std::fs::read(&untouched).unwrap().as_slice(), b"another writer");
         let reloaded = load_controller_config_from_path(&path);
         let loaded_570 = reloaded.get(570);
         assert_eq!(loaded_570, cfg);

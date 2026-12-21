@@ -78,6 +78,7 @@ impl Session {
 
     fn can_submit(&self, online: bool, demo: bool, frame: u64) -> bool {
         !self.busy
+            && !matches!(self.result.as_ref(), Some(Ok(_)))
             && self.key.trim().len() >= MIN_KEY_LEN
             && online
             && !demo
@@ -202,7 +203,7 @@ impl ActivateProductModal {
     /// Close the modal and wipe any draft key / result state.
     pub(crate) fn close(&mut self) {
         if let Some(mut s) = self.session.take() {
-            s.key.clear();
+            crate::login::wipe_secret(&mut s.key);
         }
     }
 
@@ -270,10 +271,11 @@ impl ActivateProductModal {
 
     /// Observe `client::Event::KeyActivated`.
     pub(crate) fn on_key_activated(&mut self, result: &Result<Vec<String>, String>) {
-        if let Some(s) = self.session.as_mut() {
+        if let Some(s) = self.session.as_mut().filter(|s| s.busy) {
             s.busy = false;
             s.result = Some(result.clone());
             if result.is_ok() {
+                crate::login::wipe_secret(&mut s.key);
                 s.focused = ModalControl::Cancel;
             } else if s.gap7_entry {
                 s.focused = ModalControl::Activate; // the explicit "Retry" editor action
@@ -368,7 +370,8 @@ pub(crate) fn show(
     let frame = ui.ctx().cumulative_frame_nr();
     let online = f.app.state.online();
     let demo = f.app.demo;
-    let window_focused = handoff::focused(ui.ctx()) && !bp.launch_dialog && !f.app.exiting;
+    let window_focused = handoff::focused(ui.ctx()) && ui.is_enabled()
+        && ui.ctx().current_pass_index() == 0 && !bp.launch_dialog && !f.app.exiting;
     let nav_sounds = bp.nav_sound_policy(f.app);
 
     if window_focused && bp.activate_product.open_deferred_osk(frame) { bp.osk.reset_focus(); }
@@ -415,8 +418,8 @@ pub(crate) fn show(
     let Some(session) = bp.activate_product.session.as_ref() else {
         return;
     };
-    let armed = session.armed(frame);
-    if !armed {
+    let armed = session.armed(frame) && window_focused;
+    if !session.armed(frame) {
         ui.ctx().request_repaint();
     }
     let can_submit = session.can_submit(online, demo, frame);
@@ -764,12 +767,12 @@ pub(crate) fn show(
                 sess.focused = ModalControl::Cancel;
             }
         }
-        if cancel_resp.clicked() {
+        if cancel_resp.clicked() && armed {
             pointer_close = true;
         }
     }
 
-    if pointer_submit {
+    if pointer_submit && !pointer_close {
         if bp.activate_product.submit_with(&f.app.client, online, demo, frame) {
             nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
             ui.ctx().request_repaint();
@@ -913,6 +916,10 @@ mod tests {
         assert!(!modal.open_deferred_osk(12));
         assert_eq!(modal.session.as_ref().unwrap().focused, ModalControl::Activate);
         assert!(rx.try_recv().is_err());
+        modal.on_key_activated(&Err("stale rejection".into()));
+        assert!(modal.session.as_ref().unwrap().result.is_none());
+        assert!(modal.submit_with(&client, true, false, 13));
+        assert!(matches!(rx.try_recv(), Ok(client::Command::ActivateKey { .. })));
         modal.on_key_activated(&Err("simulated rejection".into()));
         assert!(matches!(modal.session.as_ref().unwrap().result, Some(Err(_))));
         assert_eq!(modal.handle_press(Press::A, false, true, false, 14), ModalOutcome::OpenOsk);
@@ -983,6 +990,11 @@ mod tests {
         modal.on_key_activated(&Ok(vec!["Test Product".into()]));
         assert!(!modal.is_busy());
         assert!(modal.is_activated());
+        assert!(modal.key_mut().unwrap().is_empty());
+        assert!(!modal.submit_with(&client, true, false, 103));
+        modal.on_key_activated(&Err("late result".into()));
+        assert!(modal.is_activated());
+        assert!(rx.try_recv().is_err());
         assert_eq!(modal.session.as_ref().unwrap().focused, ModalControl::Cancel);
     }
 

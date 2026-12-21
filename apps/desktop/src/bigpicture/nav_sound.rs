@@ -497,7 +497,14 @@ impl Mailbox {
             Err(_) => return false,
         }
         if let Ok(mut pending) = self.pending.try_lock() {
-            // Overwrite any unstarted cue so rapid navigation never builds a backlog.
+            // A destination page's automatic focus must not replace the pending
+            // confirm/back sound from the action that opened it.
+            if cue == Cue::FocusMove && pending.as_ref().is_some_and(|(old, queued)| {
+                *old != Cue::FocusMove && now.saturating_duration_since(*queued) <= MAX_QUEUE_AGE
+            }) {
+                return false;
+            }
+            // Keep one pending cue; never build a backlog.
             *pending = Some((cue, now));
             self.wake.notify_one();
             true
@@ -778,6 +785,8 @@ mod tests {
         // A distinct action cue overwrites the single pending slot without building a queue.
         let t1 = t0 + Duration::from_millis(15);
         assert!(mb.try_enqueue(Cue::Confirm, t1));
+        assert_eq!(*mb.pending.lock().unwrap(), Some((Cue::Confirm, t1)));
+        assert!(!mb.try_enqueue(Cue::FocusMove, t1 + Duration::from_millis(75)));
         assert_eq!(*mb.pending.lock().unwrap(), Some((Cue::Confirm, t1)));
 
         // When PipeWire is cooling down, UI enqueue silently returns false without waking.

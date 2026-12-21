@@ -214,7 +214,6 @@ pub(super) struct CommitOutcome {
     pub operation: Operation,
     pub plugin_name: String,
     pub dir_name: String,
-    #[cfg(test)]
     pub active: PackageIdentity,
     #[cfg(test)]
     pub backup: Option<BackupRecord>,
@@ -551,7 +550,6 @@ impl StagedPlan {
             operation: self.preview.operation,
             plugin_name: self.preview.plugin_name.clone(),
             dir_name: self.preview.dir_name.clone(),
-            #[cfg(test)]
             active: staged_identity,
             #[cfg(test)]
             backup: created_backup,

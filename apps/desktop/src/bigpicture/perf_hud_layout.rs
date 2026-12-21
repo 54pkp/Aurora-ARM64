@@ -186,6 +186,12 @@ impl Default for FrametimeRing {
     }
 }
 
+// Drop suspend/restart gaps rather than letting a stale frame distort
+// the graph while the numeric HUD correctly reports no sample.
+fn valid_frametime(ms: f32) -> bool {
+    ms.is_finite() && ms > 0.0 && ms <= 10_000.0
+}
+
 impl FrametimeRing {
     pub(crate) fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
@@ -208,9 +214,9 @@ impl FrametimeRing {
         self.samples.clear();
     }
 
-    /// Appends a frametime sample (in ms). Non-finite or non-positive values are ignored.
+    /// Appends a finite positive sample up to ten seconds; ignores wake gaps.
     pub(crate) fn push(&mut self, frametime_ms: f32) {
-        if !frametime_ms.is_finite() || frametime_ms <= 0.0 {
+        if !valid_frametime(frametime_ms) {
             return;
         }
         if self.samples.len() == self.capacity {
@@ -336,7 +342,7 @@ impl PerfHudSnapshot {
     /// Records a frametime sample into the ring buffer and updates `frametime_ms` when valid.
     #[cfg(test)]
     pub(crate) fn push_frametime(&mut self, ms: f32) {
-        if ms.is_finite() && ms > 0.0 {
+        if valid_frametime(ms) {
             self.frametime_ms = Some(ms);
             self.frametime_history.push(ms);
         }
@@ -353,7 +359,7 @@ impl PerfHudSnapshot {
 
     pub(crate) fn sanitized_frametime_ms(&self) -> Option<f32> {
         self.frametime_ms
-            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 10_000.0)
+            .filter(|v| valid_frametime(*v))
             .or_else(|| self.frametime_history.latest())
     }
 }
@@ -1323,5 +1329,20 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod w21_hud_tests {
+    use super::*;
+    #[test]
+    fn wake_gap_does_not_become_a_frame_or_infer_generated_fps() {
+        let mut sample = PerfHudSnapshot::default();
+        sample.push_frametime(16.0);
+        sample.push_frametime(60_000.0);
+        assert_eq!(sample.frametime_history.latest(), Some(16.0));
+        assert_eq!(sample.sanitized_frametime_ms(), Some(16.0));
+        assert_eq!(sample.sanitized_native_fps(), None);
+        assert_eq!(sample.sanitized_framegen_fps(), None);
     }
 }

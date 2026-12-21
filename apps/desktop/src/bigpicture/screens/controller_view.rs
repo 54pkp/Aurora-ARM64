@@ -152,6 +152,7 @@ fn owner_is_foreground(bp: &BigPicture) -> bool {
         && !bp.pin_modal_open() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn begin(
     bp: &mut BigPicture, ctx: &Context, origin: ViewOrigin, choice: &BindingChoice, title: &str,
 ) -> bool {
@@ -268,6 +269,7 @@ pub(super) fn open_overview_view(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: 
         client::app_binding(game), f.app.state.app_name(game).unwrap_or("").to_owned(),
     ));
 }
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn open_from_hit(
     bp: &mut BigPicture, ui: &Ui, origin: ViewOrigin, rect: Rect, activated: bool,
     saved: impl FnOnce() -> (BindingChoice, String),
@@ -300,8 +302,9 @@ fn draw_active(
         bp.focus.current = Some(id);
     }
     bp.preferred = Some(id);
-    let armed = ui.ctx().cumulative_frame_nr() > view.opened_frame && owner_is_foreground(bp)
-        && handoff::focused(ui.ctx());
+    let armed = ui.ctx().cumulative_frame_nr() > view.opened_frame
+        && ui.ctx().current_pass_index() == 0 && ui.is_enabled()
+        && owner_is_foreground(bp) && handoff::focused(ui.ctx());
     let (height, intent) = view_only::draw(
         ui, &mut bp.focus, left, top, width, scale, scope, &view.snapshot, choice, false, armed,
     );

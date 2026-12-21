@@ -96,8 +96,9 @@ fn saved_first_row(previous: usize, focused: Option<usize>, rows: usize, visible
 /// Centered, short final rows are offset from full rows. Navigate by row,
 /// not by distance to a clipped tile that may be behind the fixed header.
 fn saved_adjacent(index: usize, count: usize, columns: usize, up: bool) -> Option<usize> {
+    if columns == 0 || index >= count { return None; }
     let start = index / columns * columns;
-    let next = if up { start.checked_sub(columns)? } else { start + columns };
+    let next = if up { start.checked_sub(columns)? } else { start.saturating_add(columns) };
     if next >= count {
         return Some(index);
     }
@@ -1791,6 +1792,8 @@ fn saved_account_grid_visits_hidden_rows_before_the_fixed_header() {
     // A single centered tile in a four-column grid used to jump to
     // the toggle instead of the preceding row.
     assert_eq!(saved_adjacent(8, 9, 4, true), Some(5));
+    assert_eq!(saved_adjacent(8, 8, 4, true), None);
+    assert_eq!(saved_adjacent(0, 0, 0, false), None);
 }
 
 // ---------- 6. Sign-in form + QR ----------

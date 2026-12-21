@@ -204,8 +204,14 @@ impl Snapshot {
                 Change::Hidden(hidden)
             }
             Action::Enable | Action::Disable | Action::Reload => {
-                if entry.name == "Odin3 NPU Power" {
+                if is_npu_protected_target(&entry.name) {
                     return Err(Failure::Rejected);
+                }
+                // Disabling an unsupported plugin is safe; never start or reload it.
+                if matches!(action, Action::Enable | Action::Reload)
+                    && !matches!(plugin.api_version, Some(0..=3))
+                {
+                    return Err(Failure::Version);
                 }
                 let operation = match action {
                     Action::Enable if entry.disabled => Operation::Enable,
@@ -227,6 +233,13 @@ impl Snapshot {
 }
 
 impl Plan {
+    pub(in super::super) fn reload_name(&self) -> Option<&str> {
+        match &self.change {
+            Change::Lifecycle(target) if target.operation == Operation::Reload => Some(&target.name),
+            _ => None,
+        }
+    }
+
     /// Call exactly once from an explicit native confirmation for this plan.
     /// An Err is a preflight failure. After dispatch only Outcome is returned.
     pub(in super::super) async fn apply_confirmed(self) -> Result<Outcome, Failure> {
@@ -494,14 +507,56 @@ async fn sync_after_stage_commit_on(
             ignore_unsolicited_lifecycle_events: true,
         };
         loop {
-            if wire.receive(Some(id)).await?.is_some() {
-                return Ok(());
+            if let Some(result) = wire.receive(Some(id)).await? {
+                return if result.is_null() { Ok(()) } else { Err(Failure::Invalid) };
             }
         }
     })
     .await
     .map_err(|_| Failure::Timeout)
     .and_then(|inner| inner)
+}
+
+// Only clear crash isolation for a staged replacement after the matching import
+// and an active version readback. A timeout after sending is never replayed.
+async fn verified_staged_reload_on(
+    socket: &mut Socket, name: &str, dir: &str, version: &str, limit: Duration,
+) -> Result<(), Failure> {
+    // Use exactly the same validation as the other staged operations.
+    post_commit_sync_message(PostCommitSync::Reload, name, dir, 0)?;
+    if !valid_label(version) { return Err(Failure::Version); }
+    let target = Target {
+        operation: Operation::Reload, name: name.into(), version: version.into(), root: false, api: None,
+    };
+    let id = request_id();
+    let frame = post_commit_sync_message(PostCommitSync::Reload, name, dir, id)?;
+    timeout(limit, async {
+        socket.send(Message::Text(frame.to_string().into())).await.map_err(|_| Failure::Interrupted)?;
+        let mut wire = Wire { socket, expected: Some(&target), observed: false, ignore_unsolicited_lifecycle_events: false };
+        loop {
+            if let Some(result) = wire.receive(Some(id)).await? {
+                if !result.is_null() { return Err(Failure::Invalid); }
+                break;
+            }
+        }
+        while !wire.observed { wire.receive(None).await?; }
+        wire.expected = None;
+        let state = wire.snapshot().await?;
+        if !is_supported_loader_version(state.loader_version())
+            || !state.plugins().iter().any(|p| p.name == name && !p.disabled && p.version.as_deref() == Some(version))
+        { return Err(Failure::Unavailable); }
+        Ok(())
+    }).await.map_err(|_| Failure::Timeout)?
+}
+
+pub(in super::super) async fn verified_staged_reload(name: &str, dir: &str, version: &str) -> Result<(), Failure> {
+    protected(async {
+        check_session().await?;
+        let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
+        let result = verified_staged_reload_on(&mut ws, name, dir, version, WRITE_TIMEOUT).await;
+        close(&mut ws).await;
+        result
+    }).await
 }
 
 /// Notify Decky Loader over a short-lived WebSocket connection after an atomic
@@ -619,7 +674,7 @@ pub(in super::super) async fn inspect() -> Result<Snapshot, Failure> {
 }
 
 async fn protected<T>(query: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
-    if std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1") {
+    if !super::standard::HostSafetyPolicy::local_surface() {
         return Err(Failure::Session);
     }
     let _lease = CONNECTION.try_lock().map_err(|_| Failure::Busy)?;
@@ -791,6 +846,13 @@ impl Wire<'_> {
                 } else {
                     "loader/import_plugin"
                 };
+                // A normal v3 reload may announce the old instance unloading
+                // before the replacement is imported. This is not confirmation.
+                if !self.observed && target.operation == Operation::Reload
+                    && msg["event"] == "loader/unload_plugin" && msg["args"][0] == target.name
+                {
+                    return Ok(None);
+                }
                 if self.observed
                     || msg["event"] != event
                     || msg["args"][0] != target.name

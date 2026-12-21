@@ -7,6 +7,23 @@
 
 use std::time::Duration;
 
+/// A configuration budget, never a measurement of native/game/generated FPS.
+/// Prefer a sane measured panel rate to a requested rate; neither is a frame counter.
+pub(super) fn projected_output_excess(
+    cap: Option<u32>,
+    multiplier: Option<u8>,
+    measured_mhz: Option<u32>,
+    target_hz: Option<u32>,
+) -> Option<(u32, u8, u32)> {
+    let cap = cap.filter(|v| *v > 0)?;
+    let m = multiplier.filter(|m| (2..=4).contains(m))?;
+    let hz = measured_mhz
+        .filter(|v| (1_000..=1_000_000).contains(v))
+        .map(|v| (v + 500) / 1_000)
+        .or_else(|| target_hz.filter(|v| (1..=1_000).contains(v)))?;
+    (cap.saturating_mul(u32::from(m)) > hz).then_some((cap, m, hz))
+}
+
 /// Default minimum coalesce window for background telemetry/network wakeups
 /// when the UI is otherwise idle (caps background redraws at <= 4 Hz).
 #[cfg(test)]
@@ -587,5 +604,19 @@ mod tests {
         pacer.clear_pending_telemetry();
         pacer.begin_frame();
         assert_eq!(pacer.plan_repaint(5_270), RepaintPlan::WaitForEvent);
+    }
+}
+
+#[cfg(test)]
+mod w21_output_budget_tests {
+    use super::projected_output_excess as budget;
+    #[test]
+    fn refresh_is_a_budget_not_an_output_counter() {
+        assert_eq!(budget(Some(60), Some(2), Some(119_880), Some(60)), None);
+        assert_eq!(budget(Some(60), Some(2), Some(59_940), Some(120)), Some((60, 2, 60)));
+        assert_eq!(budget(Some(60), Some(2), Some(u32::MAX), Some(60)), Some((60, 2, 60)));
+        assert_eq!(budget(Some(60), Some(1), Some(60_000), None), None);
+        assert_eq!(budget(None, Some(2), Some(60_000), None), None);
+        assert_eq!(budget(Some(60), Some(2), None, None), None);
     }
 }

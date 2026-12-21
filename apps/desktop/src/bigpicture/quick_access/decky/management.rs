@@ -162,7 +162,10 @@ pub(super) fn plugin_quarantine_notice(plugin: &str) -> Option<&'static str> {
 /// Clear quarantine and fault history for `plugin` after an explicit manual
 /// user retry (`Retry (un-quarantine)`).
 pub(super) fn clear_plugin_quarantine(plugin: &str) -> bool {
-    !is_npu_protected(plugin) && lock_health_guard().on_user_retry(plugin)
+    if is_npu_protected(plugin) { return false; }
+    let previously_quarantined = lock_health_guard().on_user_retry(plugin);
+    super::host::reset_verified_plugin_backoff(plugin);
+    previously_quarantined
 }
 
 /// Read-only scan of verified staged rollback backup versions keyed by plugin
@@ -227,6 +230,7 @@ enum StageReply {
     Committed {
         operation: staging::Operation,
         result: Result<staging::CommitOutcome, staging::StageError>,
+        sync_error: Option<Failure>,
         catalog: Option<Catalog>,
         armada_tweaks_active: bool,
     },
@@ -566,7 +570,9 @@ fn active_app_for(f: &mut Frame<'_>, ctx: &egui::Context) -> Option<model::AppId
 }
 
 fn notice_for_stage_error(err: &staging::StageError) -> Notice {
-    tracing::debug!(error = ?err, "decky staged package operation failed");
+    // OS errors may include paths or proxy configuration. The UI and logs
+    // need the error category, never a raw package URL or an OS error string.
+    tracing::debug!(kind = ?std::mem::discriminant(err), "decky staged package operation failed");
     match err {
         staging::StageError::ReadOnlyLocked => Notice::ReadOnlyLocked,
         staging::StageError::NoRollbackBackup => Notice::StageFailed(StageFailure::NoRollbackBackup),
@@ -588,7 +594,7 @@ fn notice_for_stage_error(err: &staging::StageError) -> Notice {
 }
 
 fn available() -> bool {
-    dedicated_session() && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
+    dedicated_session() && super::loader::standard::HostSafetyPolicy::local_surface()
 }
 
 fn input_focused(i: &egui::InputState) -> bool {
@@ -1236,11 +1242,16 @@ impl Management {
                     return Err(Failure::Session);
                 }
                 if let Some(plan) = plan {
+                    let reload_name = plan.reload_name().map(str::to_owned);
                     let state = match plan.apply_confirmed().await? {
                         Outcome::Verified(state) => state,
                         Outcome::Unknown => return Ok(Reply::Unknown),
                         Outcome::Queued => return Ok(Reply::Queued),
                     };
+                    if let Some(name) = reload_name {
+                        lock_health_guard().on_plugin_reload(&name);
+                        super::host::reset_verified_plugin_backoff(&name);
+                    }
                     // Reuse the existing Loader readback. Refresh local metadata only.
                     let local = scan_local().await.unwrap_or_else(|_| Inventory {
                         unavailable: true,
@@ -1505,6 +1516,7 @@ impl Management {
                 StageReply::Committed {
                     operation,
                     result: Err(staging::StageError::PreconditionChanged),
+                    sync_error: None,
                     catalog: None,
                     armada_tweaks_active: false,
                 }
@@ -1512,21 +1524,29 @@ impl Management {
                 let commit = tokio::task::spawn_blocking(move || plan.commit(owner));
                 match tokio::time::timeout(Duration::from_secs(20), commit).await {
                     Ok(Ok(result)) => {
-                        if let Ok(outcome) = &result {
-                            let sync_op = match operation {
-                                staging::Operation::Install => manage::PostCommitSync::Import,
-                                staging::Operation::Upgrade | staging::Operation::Rollback => {
-                                    manage::PostCommitSync::Reload
-                                }
-                                staging::Operation::Uninstall => manage::PostCommitSync::Uninstall,
-                            };
-                            let _ = manage::sync_after_stage_commit(
-                                sync_op,
-                                &outcome.plugin_name,
-                                &outcome.dir_name,
-                            )
-                            .await;
-                        }
+                        let sync_error = if let Ok(outcome) = &result {
+                            if !available() {
+                                Some(Failure::Session)
+                            } else if matches!(outcome.grants, staging::GrantInvalidation::Incomplete { .. }
+                                | staging::GrantInvalidation::DeferredNoOwner) {
+                                // Never start replacement code with unresolved old grants.
+                                Some(Failure::Rejected)
+                            } else {
+                                let sync = match operation {
+                                    staging::Operation::Upgrade | staging::Operation::Rollback =>
+                                        manage::verified_staged_reload(&outcome.plugin_name, &outcome.dir_name, &outcome.active.version).await,
+                                    staging::Operation::Install | staging::Operation::Uninstall => {
+                                        let op = if operation == staging::Operation::Install {
+                                            manage::PostCommitSync::Import
+                                        } else {
+                                            manage::PostCommitSync::Uninstall
+                                        };
+                                        manage::sync_after_stage_commit(op, &outcome.plugin_name, &outcome.dir_name).await
+                                    }
+                                };
+                                sync.err()
+                            }
+                        } else { None };
                         let (catalog, armada_tweaks_active) = match (scan_local().await, manage::inspect().await) {
                             (Ok(local), Ok(state)) => (
                                 Some(Catalog::new(
@@ -1542,6 +1562,7 @@ impl Management {
                         StageReply::Committed {
                             operation,
                             result,
+                            sync_error,
                             catalog,
                             armada_tweaks_active,
                         }
@@ -1585,6 +1606,7 @@ impl Management {
             StageReply::Committed {
                 operation,
                 result,
+                sync_error,
                 catalog,
                 armada_tweaks_active,
             } => {
@@ -1594,8 +1616,16 @@ impl Management {
                 self.list = None;
                 match result {
                     Ok(outcome) => {
-                        let _ = clear_plugin_quarantine(&outcome.plugin_name);
-                        lock_health_guard().on_plugin_reload(&outcome.plugin_name);
+                        // The on-disk transaction and live Loader sync are separate
+                        // outcomes. Keep isolation and show the second error on failure.
+                        self.refresh_error = sync_error;
+                        if sync_error.is_none()
+                            && matches!(operation, staging::Operation::Upgrade | staging::Operation::Rollback)
+                            && !is_npu_protected(&outcome.plugin_name)
+                        {
+                            lock_health_guard().on_plugin_reload(&outcome.plugin_name);
+                            super::host::reset_verified_plugin_backoff(&outcome.plugin_name);
+                        }
                         self.notice = Notice::StageApplied {
                             operation,
                             grants: outcome.grants,
@@ -1685,7 +1715,7 @@ impl Management {
         }
         let ctx = rows.ui.ctx().clone();
         let owner = owner_for(f);
-        let frame = self.prepare_frame(owner, window_focused(rows.ui), rows.active, available());
+        let frame = self.prepare_frame(owner, window_focused(rows.ui), rows.active, owner.is_some() && available());
         // A protected frame follows an inner Back (Quick Access sets
         // protect_decky so a same-batch A cannot activate a row). Keep drawing
         // the restored page with `rows.active == false` so the focus engine
@@ -1857,12 +1887,6 @@ impl Management {
                         Choice::Plugin(manage::Action::MoveUp | manage::Action::MoveDown)
                     ) {
                         self.moved_row = self.selected?.id(self.catalog.as_ref()?);
-                    }
-                    if matches!(review.choice, Choice::Plugin(manage::Action::Reload))
-                        && let (Some(catalog), Some(selected)) = (&self.catalog, self.selected)
-                        && let Some(name) = selected_plugin_name(catalog, selected)
-                    {
-                        lock_health_guard().on_plugin_reload(&name);
                     }
                     match review.plan {
                         PendingChange::Loader(plan) => {

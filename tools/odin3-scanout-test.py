@@ -14,6 +14,8 @@ import json
 import math
 import os
 import re
+import queue
+import threading
 import runpy
 import signal
 import socket
@@ -2978,7 +2980,27 @@ def xwl_alignment(e):
         return verdict("no-fb-flips", expected)
     if len(frames) < 3 or len(flips) < 3:
         return verdict("missing-timed-feedback-or-vblank", expected)
-    if e["discarded"] or any(f["flags"] & 15 != 15 for f in frames):
+    xcb = e.get("schema") == 2
+    if xcb:
+        try:
+            if e.get("target_kind") not in ("existing", "probe") or e.get("feedback_source") != "xcb_present" or e.get("kms_source") != "odin3-planes" or (
+                    xwl_auto_kms(rows, a) != flips or e["discarded"] != 0
+                    or any(f.get("source") != "xcb_present" or f.get("kind") != "pixmap"
+                           or f.get("mode") != "flip" or f.get("xid") != a["xid"]
+                           or f.get("clock") != "X11_UST" or f.get("output") != a["output"]
+                           or not xwl_uint(f.get("serial"), zero=True)
+                           or not xwl_uint(f.get("msc"), 63, zero=True) or f["msc"] != f["seq"]
+                           or not xwl_uint(f.get("ust"), 53) or f["ust"] * 1000 != f["present_ns"]
+                           or not xwl_uint(f.get("received_ns"), 63)
+                           or not f["present_ns"] <= f["received_ns"] <= f["present_ns"] + 250_000_000
+                           for f in frames)):
+                return verdict("xcb-kms-provenance-or-copy", expected)
+        except (TypeError, ValueError, RuntimeError, KeyError):
+            return verdict("xcb-kms-invalid", expected)
+    elif e.get("feedback_source") == "xcb_present" or e.get("kms_source") == "odin3-planes":
+        return verdict("mixed-provenance", expected)
+    elif e["discarded"] or any(f.get("source") == "xcb_present" or not xwl_uint(f.get("flags"), zero=True)
+                               or f["flags"] & 15 != 15 for f in frames):
         return verdict("feedback-not-hardware-zero-copy", expected)
     mhz = a["refresh_mhz"]
     # DRM microsecond timestamps are authoritative only when the feedback and
@@ -3004,7 +3026,183 @@ def xwl_alignment(e):
                 counts[key] += 1
     matched = sum(count == 1 for count in counts.values())
     verified = matched == len(changes) == len(frames) == len(flips) and matched >= 3
-    return verdict("aligned" if verified else "unconfirmed", expected, matched)
+    success = "xcb-kms-timing-aligned" if xcb else "aligned"
+    return verdict(success if verified else "unconfirmed", expected, matched)
+
+
+def xwl_auto_kms(rows, target):
+    """Retain the raw KMS observations. A vblank query is not a page-flip event."""
+    require(3 <= len(rows) <= 120, "invalid KMS sample count")
+    lo, hi = rows[0]["end_ns"], rows[-1]["begin_ns"]
+    completions = []
+    last = None
+    for r in rows:
+        require(r.get("source") == "odin3-planes" and r.get("vblank_source") == "drm_wait_vblank"
+                and r.get("clock") == "CLOCK_MONOTONIC" and r.get("output") == target["output"]
+                and all(xwl_uint(r.get(k), 63) for k in ("vblank_ns", "begin_ns", "end_ns"))
+                and xwl_uint(r.get("seq"), zero=True) and xwl_uint(r.get("crtc"))
+                and all(xwl_uint(r.get(k), zero=True)
+                        for k in ("plane_count", "primary_plane_id", "primary_fb_id")),
+                "invalid DRM raw record")
+        at = r["vblank_ns"]
+        require(at % 1000 == 0 and at <= r["begin_ns"] <= r["end_ns"]
+                and (r["begin_ns"] - at) * target["refresh_mhz"] < 1_200_000_000_000,
+                "stale or mismatched DRM clock")
+        row = {"seq": r["seq"], "vblank_ns": at, "crtc": r["crtc"],
+               "plane_id": r["primary_plane_id"], "fb_id": r["primary_fb_id"],
+               "source": "drm_wait_vblank"}
+        if last is not None and row["seq"] == last["seq"]:
+            require(row == last, "same vblank has conflicting KMS states")
+            continue
+        if last is not None:
+            require((row["seq"] - last["seq"]) & 0xffffffff == 1
+                    and row["vblank_ns"] > last["vblank_ns"], "gap in DRM vblank sampling")
+        if lo < at < hi:
+            completions.append(row)
+        last = row
+    return completions
+
+
+def xwl_auto_window(xid, hz):
+    target = xwl_window(xid, hz)
+    require(os.stat(Path("/proc") / str(target["pid"])).st_uid == os.getuid(),
+            "target must belong to the same user")
+    return target
+
+
+def xwl_focused_id():
+    """No recapture or restart: choose a current focused fullscreen X11 client or our own fixture."""
+    raw = subprocess.run(["swaymsg", "-r", "-t", "get_tree"], stdin=subprocess.DEVNULL,
+                         capture_output=True, timeout=2, check=True).stdout
+    require(len(raw) <= 4 * XWL_LIMIT, "oversized Sway tree")
+    stack = [(json.loads(raw), None)]
+    matches = []
+    while stack:
+        node, output = stack.pop()
+        if node.get("type") == "output":
+            output = node.get("name")
+        if output == XWL_CONNECTOR and node.get("shell") == "xwayland" and node.get("focused") is True \
+                and node.get("visible") is True and node.get("fullscreen_mode") == 1:
+            require(xwl_uint(node.get("window")), "invalid focused XID")
+            matches.append(node["window"])
+        for key in ("nodes", "floating_nodes"):
+            stack.extend((n, output) for n in node.get(key, []))
+    require(len(matches) <= 1, "ambiguous focused Xwayland client")
+    return matches[0] if matches else None
+
+
+def xwl_auto_capture(args, ev):
+    xid = None if args.xwayland_own else (
+        args.xwayland_xid if args.xwayland_xid is not None else xwl_focused_id())
+    owned = xid is None
+    root = args.root.resolve(strict=True)
+    if not owned:
+        ev["target_before"] = xwl_auto_window(xid, args.hz)
+    ev["target_kind"] = "probe" if owned else "existing"
+    ready = queue.Queue(maxsize=1)
+    frames, errors = [], []
+    proc = subprocess.Popen([str(root / "odin3-xwayland-present")] +
+                            (["--own"] if owned else ["--observe", str(xid)]),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    def drain():
+        try:
+            with proc.stdout as stream:
+                line = stream.readline(1025)
+                require(0 < len(line) <= 1024, "XCB ready record unavailable")
+                ready.put_nowait(json.loads(line))
+                total = 0
+                while True:
+                    line = stream.readline(1025)
+                    if not line:
+                        break
+                    total += len(line)
+                    require(len(line) <= 1024 and total <= XWL_LIMIT, "oversized XCB event stream")
+                    frames.append(json.loads(line))
+        except (OSError, ValueError, RuntimeError) as err:
+            errors.append(str(err))
+            if not frames:
+                try:
+                    ready.put_nowait(None)
+                except queue.Full:
+                    pass
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    try:
+        try:
+            header = ready.get(timeout=4)
+        except queue.Empty as err:
+            raise RuntimeError("XCB helper did not become ready") from err
+        require(isinstance(header, dict) and header.get("state") == "ready"
+                and header.get("owned") is owned and xwl_uint(header.get("xid"))
+                and (owned or header["xid"] == xid), "invalid XCB readiness or XID")
+        xid = header["xid"]
+        if owned:
+            until = time.monotonic() + 2
+            while True:
+                try:
+                    ev["target_before"] = xwl_auto_window(xid, args.hz)
+                    require(ev["target_before"]["pid"] == proc.pid, "generated XID has wrong PID")
+                    break
+                except RuntimeError:
+                    if time.monotonic() >= until:
+                        raise
+                    time.sleep(0.05)
+        cmd = [str(root / "odin3-planes"), "--flip-trace", "--samples", str(args.xwayland_samples),
+               "--interval-ms", "4"]
+        fds = () if args.xwayland_drm_fd is None else (args.xwayland_drm_fd,)
+        if fds:
+            cmd.extend(("--drm-fd", str(fds[0])))
+        drm = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, pass_fds=fds, timeout=3)
+        require(drm.returncode == 0, "read-only KMS capture unavailable: " +
+                drm.stderr[:256].decode("utf-8", errors="replace").strip())
+        require(len(drm.stdout) <= XWL_LIMIT, "oversized KMS stream")
+        ev["snapshots"] = [json.loads(line) for line in drm.stdout.splitlines()]
+        require(len(ev["snapshots"]) == args.xwayland_samples, "incomplete KMS samples")
+        ev["vblanks"] = xwl_auto_kms(ev["snapshots"], ev["target_before"])
+        # Leave time for event delivery, not part of the measured interval.
+        time.sleep(2 / args.hz)
+        ev["target_after"] = xwl_auto_window(xid, args.hz)
+        require(proc.poll() is None, "XCB producer exited during capture")
+    finally:
+        try:
+            stop(proc)
+        finally:
+            reader.join(1)
+    require(not reader.is_alive() and not errors, "incomplete XCB event stream")
+    low, high = ev["snapshots"][0]["end_ns"], ev["snapshots"][-1]["begin_ns"]
+    for f in frames:
+        require(isinstance(f, dict) and f.get("source") == "xcb_present" and f.get("kind") == "pixmap"
+                and f.get("xid") == xid and f.get("mode") in ("flip", "copy", "other")
+                and xwl_uint(f.get("msc"), 63, zero=True) and xwl_uint(f.get("ust"), 53)
+                and xwl_uint(f.get("serial"), zero=True) and xwl_uint(f.get("received_ns"), 63),
+                "invalid XCB pixmap completion")
+        stamp = f["ust"] * 1000
+        # UST epoch is implementation-defined; never fit an offset. The actual
+        # timestamp must match both receive-clock bounds and an independent KMS timestamp.
+        require(stamp <= f["received_ns"] <= stamp + 250_000_000, "X11 UST is not in the monotonic domain")
+        if low < stamp < high:
+            ev["feedback"].append(dict(f, seq=f["msc"], present_ns=stamp, clock="X11_UST",
+                                       output=ev["target_before"]["output"]))
+
+
+def xwayland_auto(args):
+    ev = {"schema": 2, "feedback_source": "xcb_present", "kms_source": "odin3-planes",
+          "target_before": None, "target_after": None, "capture_error": None,
+          "discarded": 0, "snapshots": [], "feedback": [], "vblanks": []}
+    try:
+        require(sys.platform.startswith("linux") and os.geteuid() != 0, "requires non-root Linux")
+        xwl_auto_capture(args, ev)
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as err:
+        ev["capture_error"] = str(err)
+    ev["alignment"] = xwl_alignment(ev)
+    # X11 FLIP is not Wayland ZERO_COPY. Keep inferred times and provenance in
+    # the dedicated evidence object; don't add a fabricated zero_copy count.
+    n = len(ev["feedback"])
+    print(json.dumps({"name": args.compositor, "lab": args.lab, "scope": "panel",
+                      "report": {"hz": args.hz, "measured": {"submitted": n, "presented": n,
+                                 "zero_copy": 0, "discarded": ev["discarded"]}},
+                      "scanout": {"scope": "panel", "physical": {}}, "xwayland_per_frame": ev}))
+    return 0 if ev["alignment"]["state"] == "xcb-kms-timing-aligned" else 1
 
 
 def xwayland_per_frame(args):
@@ -3141,7 +3339,26 @@ def main():
         group.add_argument("--" + name, action="store_true")
     group.add_argument("--xwayland-per-frame", action="store_true",
                        help="observe the existing Sway/DSI-1 session; never start a trial")
+    group.add_argument("--xwayland-auto", action="store_true",
+                       help="one-command non-root local XCB/KMS timing capture; defaults to focused XID or own probe")
+    p.add_argument("--xwayland-own", action="store_true", help="measure only a newly created private X11 probe window")
+    p.add_argument("--xwayland-drm-fd", type=int,
+                   help="optional inherited dedicated non-master KMS FD; default negotiates DRI3 on local DISPLAY")
     args = p.parse_args()
+    if args.xwayland_auto:
+        keep = {"root", "compositor", "lab", "hz", "xwayland_auto", "xwayland_xid",
+                "xwayland_samples", "xwayland_drm_fd", "xwayland_own"}
+        if (args.compositor not in ("sway", "sway-vk")
+                or args.xwayland_xid is not None and not xwl_uint(args.xwayland_xid)
+                or args.xwayland_own and args.xwayland_xid is not None
+                or args.xwayland_drm_fd is not None and not 3 <= args.xwayland_drm_fd <= 0x7fffffff
+                or args.xwayland_samples is not None and not 3 <= args.xwayland_samples <= 120
+                or any(v for k, v in vars(args).items() if k not in keep)):
+            p.error("--xwayland-auto needs Sway, optional XID, optional non-master FD and 3..120 samples")
+        args.xwayland_samples = 120 if args.xwayland_samples is None else args.xwayland_samples
+        return xwayland_auto(args)
+    if args.xwayland_drm_fd is not None or args.xwayland_own:
+        p.error("--xwayland-drm-fd/--xwayland-own require --xwayland-auto")
     xwl_inputs = (args.xwayland_xid, args.xwayland_feedback,
                   args.xwayland_flip_log, args.xwayland_samples)
     if args.xwayland_per_frame:

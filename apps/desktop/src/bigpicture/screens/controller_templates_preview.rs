@@ -114,6 +114,7 @@ fn get_scroll(bp: &mut BigPicture) -> (f32, f32) {
     (scroll.pos, scroll.target)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn open_from_hit(bp: &mut BigPicture, ui: &Ui, origin: Origin, rect: Rect, activated: bool) -> bool {
     let ctx = ui.ctx();
     let game = origin.game;
@@ -267,10 +268,12 @@ fn draw(
     put(t!("Preview only. No layout is read or changed."), w::font(18.0 * s));
     let stepped = 59.0 * s;
     let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, stepped - 6.0 * s));
-    let back = primitives::sp_row_action(ui, &mut bp.focus, back_id(game, screen), row(y),
+    let back_row = row(y);
+    let back = primitives::sp_row_action(ui, &mut bp.focus, back_id(game, screen), back_row,
         hit_clip, t!("Back"), None, Some(icons::CARET_LEFT), false, s);
     y += stepped;
-    let mut picked = (armed && back.activated).then_some(Intent::Back);
+    let mut picked = (armed && back.activated && hit_clip.intersect(back_row).is_positive())
+        .then_some(Intent::Back);
     let locale = i18n::language().code();
     match screen {
         Screen::List => for option in ControllerTemplateId::ALL {

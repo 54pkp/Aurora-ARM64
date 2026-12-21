@@ -221,7 +221,8 @@ pub(crate) fn paint_host_hints(
     let Some(family) = family.filter(|family| *family != GlyphFamily::Keyboard) else {
         return false;
     };
-    if !rect_is_finite(rect) || !rect.is_positive() || !rect.intersect(p.clip_rect()).is_positive() {
+    let rect = rect.intersect(p.clip_rect());
+    if !rect_is_finite(rect) || !rect.is_positive() {
         return false;
     }
 

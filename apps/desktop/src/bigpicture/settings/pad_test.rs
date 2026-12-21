@@ -47,19 +47,22 @@ fn save_gyro_bias_to_path(path: &Path, bias: GyroBias) -> std::io::Result<()> {
     }
     let json = serde_json::to_string_pretty(&bias.sanitized())
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    tmp.write_all(json.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map(|_| ()).map_err(|err| err.error)
 }
 
 fn load_gyro_bias() -> GyroBias {
     load_gyro_bias_from_path(&gyro_bias_path())
 }
 
-fn save_gyro_bias(bias: GyroBias) {
+fn save_gyro_bias(bias: GyroBias) -> std::io::Result<()> {
     let sanitized = bias.sanitized();
-    let _ = save_gyro_bias_to_path(&gyro_bias_path(), sanitized);
+    save_gyro_bias_to_path(&gyro_bias_path(), sanitized)?;
     client::pads::reload_gyro_bias(sanitized);
+    Ok(())
 }
 
 fn configured_global_target() -> Option<EmulatedDevice> {
@@ -1037,9 +1040,16 @@ fn input_test_at(
                 && matches!(test.gyro_calibrator.state(), CalibrationState::Sampling { .. }) {
                 if let Ok(CalibrationSampleOutcome::Completed(bias)) = test.gyro_calibrator.push_sample(sample) {
                     test.shared.lock().unwrap_or_else(|e| e.into_inner()).motion_capture.stop();
-                    save_gyro_bias(bias);
-                    if let Ok(mut st) = gyro_ui_state().lock() {
-                        st.calibrator = GyroCalibrator::with_prior_bias(true, bias);
+                    match save_gyro_bias(bias) {
+                        Ok(()) => {
+                            if let Ok(mut st) = gyro_ui_state().lock() {
+                                st.calibrator = GyroCalibrator::with_prior_bias(true, bias);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(kind = ?err.kind(), "gyro calibration was not saved");
+                            test.gyro_calibrator = GyroCalibrator::with_prior_bias(true, load_gyro_bias());
+                        }
                     }
                 }
                 ui.ctx().request_repaint();
@@ -1599,7 +1609,11 @@ mod selection_tests {
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!("aurora-gyro-bias-test-{unique}"));
         let path = dir.join(GYRO_BIAS_FILENAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        let untouched = path.with_extension("json.tmp");
+        std::fs::write(&untouched, b"another writer").unwrap();
         save_gyro_bias_to_path(&path, bias).expect("save gyro bias");
+        assert_eq!(std::fs::read(&untouched).unwrap().as_slice(), b"another writer");
         let loaded = load_gyro_bias_from_path(&path);
         assert_eq!(loaded, bias);
         let _ = std::fs::remove_dir_all(&dir);

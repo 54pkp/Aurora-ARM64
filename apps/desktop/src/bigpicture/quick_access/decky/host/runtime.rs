@@ -627,22 +627,17 @@ impl PluginRecovery {
 }
 
 fn check_plugin_attach(plugin_name: &str) -> Result<(), Fault> {
-    let Ok(registry) = PLUGIN_RECOVERY.lock() else {
-        return Ok(());
-    };
+    let registry = PLUGIN_RECOVERY.lock().unwrap_or_else(|poison| poison.into_inner());
     registry.check_attach(plugin_name, Instant::now())
 }
 
 fn record_plugin_fault(plugin_name: &str, fault: Fault) {
-    if let Ok(mut registry) = PLUGIN_RECOVERY.lock() {
-        let _ = registry.record_fault(plugin_name, fault, Instant::now());
-    }
+    PLUGIN_RECOVERY.lock().unwrap_or_else(|poison| poison.into_inner())
+        .record_fault(plugin_name, fault, Instant::now());
 }
 
 fn record_plugin_healthy(plugin_name: &str) {
-    if let Ok(mut registry) = PLUGIN_RECOVERY.lock() {
-        registry.record_healthy(plugin_name);
-    }
+    PLUGIN_RECOVERY.lock().unwrap_or_else(|poison| poison.into_inner()).record_healthy(plugin_name);
 }
 
 /// Reset per-plugin recovery backoff for the isolated `odin3-decky-host-check`
@@ -1869,13 +1864,13 @@ async fn run_inner(
     }
     match timeout(Duration::from_secs(3), &mut child).await {
         Ok(Ok(Err(err))) => {
-            tracing::warn!(plugin = %plugin.name, ?err, "decky renderer exited with error");
+            tracing::warn!(plugin = %redaction::safe_log_field(&plugin.name), ?err, "decky renderer exited with error");
         }
         Ok(Err(_)) => {
-            tracing::warn!(plugin = %plugin.name, "decky renderer task panicked");
+            tracing::warn!(plugin = %redaction::safe_log_field(&plugin.name), "decky renderer task panicked");
         }
         Err(_) => {
-            tracing::warn!(plugin = %plugin.name, "decky renderer shutdown timed out; aborting");
+            tracing::warn!(plugin = %redaction::safe_log_field(&plugin.name), "decky renderer shutdown timed out; aborting");
             child.abort();
             let _ = child.await;
         }
@@ -1971,6 +1966,7 @@ async fn serve<'a>(
     let mut entry_waited = false;
     let mut mounted = false;
     let mut painted = false;
+    let mut healthy_since = None;
     let mut health_reported = false;
     let mut warnings = 0_u8;
     let mut session_trusted = false;
@@ -2001,7 +1997,11 @@ async fn serve<'a>(
             );
             return Ok(());
         }
-        if !fixture && mounted && painted && !health_reported {
+        // A renderer that paints once and immediately crashes is not healthy:
+        // preserve its escalating backoff until at least one quiet window.
+        if !fixture && mounted && painted && !health_reported
+            && healthy_since.get_or_insert_with(Instant::now).elapsed() >= FAULT_BACKOFF_MAX
+        {
             record_plugin_healthy(plugin_name);
             health_reported = true;
         }
@@ -3553,9 +3553,9 @@ async fn serve<'a>(
                     }
                     Some("error") => {
                         let raw = msg["message"].as_str().unwrap_or("");
-                        let redacted = redaction::redact_log_text(raw);
+                        let redacted = redaction::safe_log_field(raw);
                         tracing::warn!(
-                            plugin = %plugin_name,
+                            plugin = %redaction::safe_log_field(plugin_name),
                             message = %redacted,
                             "decky plugin reported fatal JS error"
                         );
@@ -3578,9 +3578,9 @@ async fn serve<'a>(
                     }
                     _=>{
                         let msg_type = msg["type"].as_str().unwrap_or("<non-string>");
-                        let redacted_type = redaction::redact_log_text(msg_type);
+                        let redacted_type = redaction::safe_log_field(msg_type);
                         tracing::warn!(
-                            plugin = %plugin_name,
+                            plugin = %redaction::safe_log_field(plugin_name),
                             msg_type = %redacted_type,
                             "decky plugin sent unexpected renderer message"
                         );

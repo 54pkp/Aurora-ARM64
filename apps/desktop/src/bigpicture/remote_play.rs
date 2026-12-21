@@ -20,13 +20,13 @@ pub const SETTINGS_TITLE: &str = "Remote Play 远程畅玩";
 pub const SETTINGS_SHORT_STATUS: &str = "独立版 Aurora 暂不支持完整远程串流 / 远程同乐";
 
 /// Detailed notice for Desktop Settings and Game Properties.
-pub const SETTINGS_DETAIL: &str = "独立版 Aurora 暂不支持完整的 Steam Remote Play 远程畅玩及 Remote Play Together 远程同乐串流功能，且不会静默启动官方 Steam 客户端。常规联机大厅邀请与本地运行不受影响。";
+pub const SETTINGS_DETAIL: &str = "独立版 Aurora 暂不支持完整的 Steam Remote Play 远程畅玩及 Remote Play Together 远程同乐串流功能，且不会静默启动官方 Steam 客户端。离线时仅可查看缓存的功能标签，不能发送邀请；在线常规大厅邀请与本地运行不受影响。";
 
 /// Notice shown when filtering the library by Remote Play store feature tags.
 pub const FILTER_NOTICE: &str = "提示：独立版 Aurora 暂不支持完整的 Remote Play 远程畅玩 / 远程同乐串流，此处仅按商店特性标签筛选，不会静默启动官方 Steam。";
 
 /// Notice shown on a friend's page while playing a Remote Play Together game.
-pub const TOGETHER_INVITE_NOTICE: &str = "当前游戏标注支持 Remote Play Together，但独立版 Aurora 暂不支持远程同乐串流（不会静默启动官方 Steam），仅支持常规好友联机/大厅邀请。";
+pub const TOGETHER_INVITE_NOTICE: &str = "当前游戏标注支持 Remote Play Together，但独立版 Aurora 暂不支持远程同乐串流（不会静默启动官方 Steam），仅在线时支持常规好友联机/大厅邀请。";
 
 /// Notice shown for a game that advertises Remote Play Together.
 const GAME_TOGETHER_NOTICE: &str = "此游戏在商店中标注支持 Remote Play Together 远程同乐，但独立版 Aurora 暂不支持完整的 Remote Play 串流功能，且不会静默启动官方 Steam。";
@@ -164,5 +164,7 @@ mod tests {
             assert!(text.contains("暂不支持"), "missing explicit unsupported notice: {text}");
         }
         assert!(SETTINGS_DETAIL.contains("不会静默启动官方 Steam"));
+        assert!(SETTINGS_DETAIL.contains("离线"));
+        assert!(TOGETHER_INVITE_NOTICE.contains("仅在线时"));
     }
 }

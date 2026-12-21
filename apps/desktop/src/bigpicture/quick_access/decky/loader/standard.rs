@@ -163,6 +163,17 @@ pub(super) fn validate_allowlisted_backend_route(route: &str, args: &[Value]) ->
 }
 
 impl HostSafetyPolicy {
+    // Native Decky operations belong to a local session, not an SSH shell or
+    // isolated diagnostic run. The data itself (SSH peer/TTY) is never logged.
+    pub(in super::super) fn local_surface() -> bool {
+        let remote = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].iter().any(|key| {
+            std::env::var_os(key).is_some_and(|value| !value.is_empty())
+        });
+        Self::local_surface_flags(remote, std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1"))
+    }
+
+    fn local_surface_flags(remote: bool, isolated: bool) -> bool { !remote && !isolated }
+
     pub(in super::super) const NPU_PLUGIN: &'static str = NPU;
     pub(in super::super) const NPU_AUDITED_VERSION: &'static str = "0.1.1";
     pub(in super::super) const NPU_ALLOWED_METHOD: &'static str = "get_npu_status";
@@ -509,6 +520,13 @@ impl Identity {
         if !displayable(&plugin.name) {
             return Err(Failure::Invalid);
         }
+        // Only the audited display identity is eligible for the read-only NPU
+        // session; reserved NPU aliases are never treated as generic plugins.
+        if super::super::grants::is_npu_plugin(&plugin.name)
+            && !HostSafetyPolicy::is_npu_plugin(&plugin.name)
+        {
+            return Err(Failure::Rejected);
+        }
         if matches!(plugin.status, Status::Disabled | Status::Missing) {
             return Err(Failure::Unavailable);
         }
@@ -832,6 +850,7 @@ pub(in super::super) async fn open<T: Send + 'static>(plugin: &Plugin, view: mps
     if view.is_closed() {
         return Err(Failure::Interrupted);
     }
+    if !HostSafetyPolicy::local_surface() { return Err(Failure::Session); }
     let identity = Identity::from_plugin(plugin)?;
     check_open_backoff(StdInstant::now())?;
     let lease = CONNECTION.try_lock().map_err(|_| Failure::Busy)?;

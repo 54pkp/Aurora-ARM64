@@ -1298,24 +1298,26 @@ fn profile_achievements(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
     }
     y += 104.0 * s;
 
-    let mut highlights: Vec<(AppId, model::Achievement)> = Vec::new();
+    let mut highlights: Vec<(AppId, usize, model::Achievement)> = Vec::new();
     for (&app_id, res) in f.app.state.achievement_list.iter() {
         if let Ok(list) = res {
-            for a in list {
-                highlights.push((app_id, a.clone()));
+            for (ordinal, a) in list.iter().enumerate() {
+                highlights.push((app_id, ordinal, a.clone()));
             }
         }
     }
-    highlights.sort_by(|(_, a), (_, b)| {
+    highlights.sort_by(|(app_a, ordinal_a, a), (app_b, ordinal_b, b)| {
         b.unlocked
             .cmp(&a.unlocked)
             .then(b.unlock_time.cmp(&a.unlock_time))
             .then(clamp_achievement_percent(a.global_percent).total_cmp(&clamp_achievement_percent(b.global_percent)))
+            .then(app_a.cmp(app_b))
+            .then(ordinal_a.cmp(ordinal_b))
     });
-    for (i, (app_id, a)) in highlights.into_iter().take(4).enumerate() {
+    for (app_id, ordinal, a) in highlights.into_iter().take(4) {
         let label = format_achievement_label(&a);
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
-        let hit = bp.focus.item(ui, Id::unique(("bp-prof-ach", id, app_id, i)), rect, ui.clip_rect(), Place::Page);
+        let hit = bp.focus.item(ui, Id::unique(("bp-prof-ach", id, app_id, ordinal)), rect, ui.clip_rect(), Place::Page);
         if rect.intersects(ui.clip_rect()) {
             ui.painter().rect_filled(rect, paint::radius(row_r), surface_row_fill(&f.t, steam_skin, 0.80, hit.glow));
             if steam_skin {
@@ -1324,7 +1326,7 @@ fn profile_achievements(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
             let icon_r = Rect::from_center_size(pos2(rect.left() + 40.0 * s, rect.center().y), vec2(52.0 * s, 52.0 * s));
             let icon_rad = paint::radius(if steam_skin { 4.0 * s } else { 8.0 * s });
             let url = if a.unlocked { &a.icon } else { &a.icon_gray };
-            if url.is_empty() || !w::paint_cover(ui, icon_r, url, icon_rad) {
+            if label.hidden || url.is_empty() || !w::paint_cover(ui, icon_r, url, icon_rad) {
                 ui.painter().rect_filled(icon_r, icon_rad, if steam_skin { STEAM_BG_VIEWPORT } else { f.t.raised });
                 ui.painter().text(
                     icon_r.center(),
@@ -1561,7 +1563,7 @@ fn profile_friends_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left
         return y;
     }
     let s = f.s;
-    let online = friends.iter().filter(|p| p.state != model::PersonaState::Offline).count();
+    let online = friends.iter().filter(|p| !matches!(p.state, model::PersonaState::Offline | model::PersonaState::Invisible)).count();
     let title = format!("{}  ·  {}", t!("Friends"), t!("{n} online", n = online));
     let all_label = t!("See all {n} friends", n = friends.len());
     let btn = (friends.len() > 8).then_some((Id::unique("bp-prof-all-friends"), Some(icons::USERS), all_label.as_str()));

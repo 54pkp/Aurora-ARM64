@@ -39,8 +39,12 @@ pub fn manual_targets(app: AppId, games: &[InstalledGame]) -> impl Iterator<Item
     for g in games.iter().filter(|g| g.app_id == app) {
         *counts.entry(&g.library).or_insert(0usize) += 1;
     }
+    let owned_elsewhere: std::collections::HashSet<_> =
+        games.iter().filter(|g| g.app_id != app).map(|g| &g.install_dir).collect();
     games.iter().filter(move |g| {
-        g.app_id == app
+        g.app_id == app && app != 0
+            && !owned_elsewhere.contains(&g.install_dir)
+            && !g.library.components().any(|p| p == std::path::Component::ParentDir)
             && counts.get(&g.library) == Some(&1)
             && matches!(g.state, InstallState::Installed | InstallState::UpdateRequired)
             && g.library.is_absolute()
@@ -117,6 +121,7 @@ mod tests {
     #[test]
     fn current_targets_exclude_unrelated_or_ambiguous_copies() {
         let mut games = vec![game(1, "one"), game(1, "two"), game(2, "two")];
+        games[2].install_dir.set_file_name("other-game");
         games[1].state = InstallState::UpdateRequired;
         assert_eq!(manual_targets(1, &games).count(), 2);
         games.push(game(1, "one"));
@@ -127,6 +132,18 @@ mod tests {
         assert_eq!(manual_targets(1, &games).count(), 0);
         games[1].state = InstallState::Unknown;
         assert_eq!(manual_targets(1, &games).count(), 0);
+    }
+
+    #[test]
+    fn wave3_never_offer_another_apps_folder_or_a_parent_redirect_as_a_repair() {
+        let mut a = game(91, "sd");
+        let mut other = a.clone();
+        other.app_id = 92;
+        assert_eq!(manual_targets(91, &[a.clone(), other]).count(), 0);
+        a.library.push("../sd");
+        a.install_dir = a.library.join("steamapps/common/item");
+        assert_eq!(manual_targets(91, &[a]).count(), 0);
+        assert_eq!(manual_targets(0, &[game(0, "sd")]).count(), 0);
     }
 
     #[test]

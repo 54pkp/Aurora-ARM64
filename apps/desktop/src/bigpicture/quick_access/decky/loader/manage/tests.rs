@@ -653,3 +653,44 @@ async fn post_commit_sync_and_backend_route_ignore_interleaved_lifecycle_events(
     })
     .await;
 }
+
+#[tokio::test]
+async fn wave4_only_supported_api_versions_can_reload_and_disable_remains_available() {
+    run(async {
+        let state = read(&data()).await;
+        let mut p = plugin("A");
+        for api in [Some(0), Some(1), Some(2), Some(3)] {
+            p.api_version = api;
+            let reload = state.prepare(&p, Action::Reload).unwrap();
+            assert_eq!(reload.reload_name(), Some("A"));
+        }
+        for api in [None, Some(4)] {
+            p.api_version = api;
+            assert!(matches!(state.prepare(&p, Action::Reload), Err(Failure::Version)));
+            assert!(state.prepare(&p, Action::Disable).is_ok());
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn wave4_staged_reload_needs_import_and_readback_not_merely_a_queue_ack() {
+    run(async {
+        let (mut socket, mut peer) = sockets().await;
+        let server = async {
+            let id = peer.expect("loader/reload_plugin", json!(["A"])).await;
+            peer.send(json!({"type":5,"event":"loader/unload_plugin","args":["A"]})).await;
+            peer.answer(id, &Value::Null).await;
+            peer.send(json!({"type":5,"event":"loader/import_plugin","args":["A","1"]})).await;
+            peer.snapshot(&data()).await;
+        };
+        let (result, ()) = tokio::join!(verified_staged_reload_on(&mut socket, "A", "a", "1", LIMIT_TEST), server);
+        assert_eq!(result, Ok(()));
+        let (mut socket, mut peer) = sockets().await;
+        let server = async {
+            let id = peer.expect("loader/reload_plugin", json!(["A"])).await;
+            peer.answer(id, &Value::Null).await;
+        };
+        let (result, ()) = tokio::join!(verified_staged_reload_on(&mut socket, "A", "a", "1", SHORT), server);
+        assert_eq!(result, Err(Failure::Timeout));
+    }).await;
+}

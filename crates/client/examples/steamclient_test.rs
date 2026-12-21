@@ -11,7 +11,31 @@
 use client::{Client, Command, Event};
 use std::sync::{Arc, Mutex, mpsc};
 
+fn isolated_driver(args: &[std::ffi::OsString]) -> i32 {
+    if args.len() != 2 || args[0] != "--probe" {
+        eprintln!("usage: steamclient_test --g11-g13-isolated --probe PATH");
+        return 2;
+    }
+    // This branch never loads the account store, signs in, or launches a game.
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/odin3-g11-g13-probe.py");
+    let adjacent = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("odin3-g11-g13-probe.py")));
+    let Some(driver) = adjacent.filter(|p| p.is_file()).or_else(|| source.is_file().then_some(source)) else {
+        eprintln!("isolated probe driver not found"); return 2;
+    };
+    let python = if cfg!(windows) { "python.exe" } else { "python3" };
+    match std::process::Command::new(python).args(["-I", "-B"]).arg(driver).arg("--probe").arg(&args[1]).status() {
+        Ok(s) if s.success() => 0,
+        Ok(s) => s.code().unwrap_or(1),
+        Err(_) => { eprintln!("failed to start isolated driver"); 2 }
+    }
+}
+
 fn main() {
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    if argv.first().is_some_and(|a| a == "--g11-g13-isolated") {
+
+        std::process::exit(isolated_driver(&argv[1..]));
+    }
     tracing_subscriber::fmt().with_env_filter("info").init();
     let mut args = std::env::args().skip(1);
     let app_id: u32 = args.next().expect("app id").parse().expect("app id");

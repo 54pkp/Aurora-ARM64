@@ -75,6 +75,28 @@ impl GlyphStyle {
     }
 }
 
+/// Keep the key silhouette and its meaning legible without changing its
+/// dimensions. The high-contrast pressed color remains distinct without relying
+/// on family-specific letter colors.
+fn badge_colors(glyph: SteamGlyph, family: GlyphFamily, style: GlyphStyle, contrast: bool) -> (Color32, Color32) {
+    if contrast {
+        return (if style == GlyphStyle::PressedFlash { Color32::YELLOW } else { Color32::WHITE }, Color32::BLACK);
+    }
+    let (fill, ink) = style.colors();
+    if style == GlyphStyle::OdinFooterLight && family == GlyphFamily::Xbox {
+        let fill = match glyph {
+            SteamGlyph::FaceConfirm => SpPalette::PLAY_GREEN,
+            SteamGlyph::FaceBack => SpPalette::DANGER,
+            SteamGlyph::FaceX => SpPalette::BLUE_9,
+            SteamGlyph::FaceY => SpPalette::AMBER,
+            _ => fill,
+        };
+        (fill, ink)
+    } else {
+        (fill, ink)
+    }
+}
+
 /// Gamepad-first input-mode resolution for `ActiveSkin::SteamGameMode`.
 /// Prevents stray/synthetic keyboard events on Odin 3 / handhelds from flipping
 /// the bottom action bar to `M / Q/E / Enter / Esc / F2`.
@@ -412,16 +434,8 @@ pub(crate) fn paint_glyph(
     let h = rect.height();
     let w = rect.width();
     let c = rect.center();
-    let (mut fill, ink) = style.colors();
-    if style == GlyphStyle::OdinFooterLight && family == GlyphFamily::Xbox {
-        fill = match glyph {
-            SteamGlyph::FaceConfirm => SpPalette::PLAY_GREEN,
-            SteamGlyph::FaceBack => SpPalette::DANGER,
-            SteamGlyph::FaceX => SpPalette::BLUE_9,
-            SteamGlyph::FaceY => SpPalette::AMBER,
-            _ => fill,
-        };
-    }
+    let contrast = p.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+    let (fill, ink) = badge_colors(glyph, family, style, contrast);
 
     match glyph {
         SteamGlyph::Steam => {
@@ -573,7 +587,7 @@ pub(crate) fn paint_glyph(
         SteamGlyph::DpadHoriz => paint_dpad(p, rect, true, fill, ink),
         SteamGlyph::DpadVert => paint_dpad(p, rect, false, fill, ink),
         SteamGlyph::KeyCap(cap) => {
-            let cr = corner_radius((SpMetrics::RADIUS_SM * 2.0 * s).clamp(2.0, h * 0.35));
+            let cr = corner_radius((SpMetrics::RADIUS_SM * 2.0 * s).max(2.0).min(h * 0.35));
             p.rect_filled(rect, cr, fill);
             p.rect_stroke(
                 rect,
@@ -776,6 +790,29 @@ mod tests {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn wave3_rounded_faces_scale_equally_and_honor_live_contrast_for_every_pad() {
+        // The picture's incoming scale already includes the text-scale setting;
+        // do not apply it a second time in either measuring or painting.
+        for family in [GlyphFamily::Xbox, GlyphFamily::SteamDeck, GlyphFamily::Nintendo, GlyphFamily::PlayStation] {
+            for s in [1.0, 1.25, 1.5] {
+                let h = SpMetrics::FOOTER_GLYPH_HEIGHT * s;
+                let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(h, h));
+                let shapes = run_shapes(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0)), |p| {
+                    p.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("aurora_decky_live_high_contrast"), true));
+                    assert_eq!(measure_glyph(p, SteamGlyph::FaceConfirm, family, h, s), h);
+                    paint_glyph(p, rect, SteamGlyph::FaceConfirm, family, GlyphStyle::OdinFooterLight, s);
+                });
+                assert!(shapes.iter().any(|sh| matches!(sh, Shape::Rect(rr) if rr.rect == rect
+                    && rr.fill == Color32::WHITE && rr.corner_radius.nw > 0)));
+            }
+            for style in [GlyphStyle::FooterLight, GlyphStyle::OdinFooterLight, GlyphStyle::PressedFlash, GlyphStyle::TabFlank] {
+                let (fill, ink) = badge_colors(SteamGlyph::FaceConfirm, family, style, true);
+                assert!(crate::bigpicture::steam_skin::wcag_contrast_ratio(fill, ink) >= 7.0);
             }
         }
     }

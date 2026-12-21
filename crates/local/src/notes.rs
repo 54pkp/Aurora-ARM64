@@ -28,6 +28,12 @@ pub enum NotesError {
     UnavailableRoot,
     #[error("invalid steam_id or app_id (steam_id={steam_id}, app_id={app_id})")]
     InvalidKey { steam_id: u64, app_id: u32 },
+    #[error("unsupported notes schema version {0}")]
+    UnsupportedVersion(u32),
+    #[error("invalid or duplicate note identity {0}")]
+    InvalidNoteId(u64),
+    #[error("note id range exhausted")]
+    IdExhausted,
     #[error("note {0} not found")]
     NoteNotFound(u64),
     #[error("note limit reached (max {max} notes per game)")]
@@ -349,7 +355,7 @@ impl NotesStore {
                 continue;
             };
             if let Ok(app_id) = stem.parse::<u32>() {
-                if app_id != 0 {
+                if app_id != 0 && app_id.to_string() == stem {
                     app_ids.push(app_id);
                 }
             }
@@ -380,6 +386,9 @@ impl NotesStore {
 
         let now = now_unix_secs();
         let id = game_notes.next_id;
+        if game_notes.get(id).is_some() {
+            return Err(NotesError::IdExhausted);
+        }
         game_notes.next_id = id.saturating_add(1);
         let entry = NoteEntry {
             id,
@@ -601,7 +610,14 @@ fn validate_game_notes(game_notes: &GameNotes) -> Result<()> {
             max: MAX_NOTES_PER_GAME,
         });
     }
+    if game_notes.version != NOTES_SCHEMA_VERSION {
+        return Err(NotesError::UnsupportedVersion(game_notes.version));
+    }
+    let mut ids = HashSet::with_capacity(game_notes.notes.len());
     for note in &game_notes.notes {
+        if note.id == 0 || !ids.insert(note.id) {
+            return Err(NotesError::InvalidNoteId(note.id));
+        }
         validate_title(&note.title)?;
         validate_body(&note.body)?;
     }
@@ -790,6 +806,39 @@ mod tests {
     const STEAM_B: u64 = 76561198000000002;
     const APP_CS2: u32 = 730;
     const APP_DOTA: u32 = 570;
+
+    #[test]
+    fn future_schema_is_not_recovered_or_overwritten_and_alias_filenames_are_ignored() {
+        let tmp = TestDir::new("schema-identity");
+        let store = NotesStore::new(tmp.path());
+        let path = store.game_path(STEAM_A, APP_CS2);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut future = GameNotes::empty(STEAM_A, APP_CS2);
+        future.version += 1;
+        let bytes = serde_json::to_vec(&future).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        fs::write(path.with_file_name("0730.json"), b"ignored").unwrap();
+        assert!(matches!(store.load_or_recover(STEAM_A, APP_CS2), Err(NotesError::UnsupportedVersion(_))));
+        assert!(store.create_note(STEAM_A, APP_CS2, "test", "text").is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert_eq!(store.list_games(STEAM_A).unwrap(), vec![APP_CS2]);
+    }
+
+    #[test]
+    fn duplicate_note_ids_are_not_saved_and_exhausted_ids_never_alias() {
+        let tmp = TestDir::new("stable-ids");
+        let store = NotesStore::new(tmp.path());
+        let first = store.create_note(STEAM_A, APP_CS2, "one", "test").unwrap();
+        let mut notes = store.load(STEAM_A, APP_CS2).unwrap();
+        notes.notes.push(first.clone());
+        assert!(matches!(store.save(&notes), Err(NotesError::InvalidNoteId(_))));
+        let mut notes = store.load(STEAM_A, APP_CS2).unwrap();
+        assert_eq!(notes.len(), 1);
+        notes.notes[0].id = u64::MAX;
+        store.save(&notes).unwrap();
+        assert!(matches!(store.create_note(STEAM_A, APP_CS2, "two", ""), Err(NotesError::IdExhausted)));
+        assert_eq!(store.load(STEAM_A, APP_CS2).unwrap().get(u64::MAX).unwrap().title, first.title);
+    }
 
     #[test]
     fn crud_round_trip() {

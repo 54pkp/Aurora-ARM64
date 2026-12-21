@@ -171,6 +171,14 @@ fn local_preview(
     super::collection_preview::Preview::for_view(owner, Some(approved_owner), name)
 }
 
+pub(super) fn reset_verified_plugin_backoff(name: &str) {
+    runtime::clear_plugin_recovery(name);
+}
+
+fn live_plugin_view(logged_in: bool, owner: u64, demo: bool, local_surface: bool) -> bool {
+    logged_in && owner != 0 && !demo && local_surface
+}
+
 fn grant_owner(owner: u64, logged_in: bool, isolated: bool) -> Option<u64> {
     (!isolated && logged_in && owner != 0).then_some(owner)
 }
@@ -237,6 +245,13 @@ impl Host {
     ) -> Self {
         let logged_in = f.app.state.phase == client::state::Phase::LoggedIn;
         let isolated = fixture || f.app.demo;
+        // Do not turn an offline or SSH request into a synthetic success.
+        // The local inventory stays browsable, but live plugins require an
+        // authenticated owner on the local surface.
+        let allow_runtime = fixture || live_plugin_view(
+            logged_in, f.app.state.steam_id, f.app.demo,
+            super::loader::standard::HostSafetyPolicy::local_surface(),
+        );
         let owner = grant_owner(f.app.state.steam_id, logged_in, isolated);
         let preview = local_preview(plugin, f.app.state.steam_id, logged_in, isolated, disclosure);
         // K09: the read-only local bridge is only eligible on a real Odin 3
@@ -398,6 +413,11 @@ impl Host {
             })),
         };
         f.app._rt.spawn(async move {
+            if !allow_runtime {
+                let _ = client.post(Notice::Failure(Fault::Loader(super::loader::Failure::Session)));
+                client.ctx.request_repaint();
+                return;
+            }
             if let Err(fault) = runtime::run_with_hooks(
                 plugin, info, preview, fixture, bridge_ok, size, recv, &client, owner, hooks,
             )
@@ -2124,5 +2144,17 @@ mod tests {
             input.try_recv(),
             Ok(Action::Page(v)) if v["action"] == "input" && v["data"]["id"] == 104 && v["data"]["cancel"] == true
         ));
+    }
+}
+
+#[cfg(test)]
+mod wave4_context_tests {
+    use super::live_plugin_view;
+    #[test]
+    fn only_authenticated_local_views_can_open_a_live_runtime() {
+        assert!(live_plugin_view(true, 7, false, true));
+        for flags in [(false,7,false,true), (true,0,false,true), (true,7,true,true), (true,7,false,false)] {
+            assert!(!live_plugin_view(flags.0, flags.1, flags.2, flags.3));
+        }
     }
 }

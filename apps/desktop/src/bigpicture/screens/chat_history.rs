@@ -494,6 +494,13 @@ fn oldest_cursor(group: u64, room: u64, more: bool, first: Option<&model::GroupM
     Some((u32::try_from(m.time).ok()?, m.ordinal))
 }
 
+// A refreshed list can contain overlap or an out-of-room first entry. Never
+// ask the service for a cursor belonging to another room or skip older rows.
+fn page_cursor(group: u64, room: u64, more: bool, items: &[model::GroupMessage]) -> Option<Cursor> {
+    if !more { return None; }
+    items.iter().filter_map(|m| oldest_cursor(group, room, true, Some(m))).min()
+}
+
 fn room_tail(group: u64, room: u64, messages: &[model::GroupMessage]) -> Option<(u64, model::SteamId)> {
     messages
         .iter()
@@ -741,7 +748,7 @@ pub(super) fn header(
                 group_history_current(room_tail(group, room, messages), ch.time_last_message, ch.accountid_last_message)
             });
             let more = online && state.group_more_history.get(&(group, room)) == Some(&true);
-            (current, oldest_cursor(group, room, more, messages.and_then(|items| items.first())))
+            (current, messages.and_then(|items| page_cursor(group, room, more, items)))
         }
     };
     let key = Id::unique(("bp-chat-history-request", bp.in_game()));
@@ -899,6 +906,13 @@ mod tests {
         assert_eq!(oldest_cursor(3, 4, true, Some(&first)), Some((7, 9)));
         assert_eq!(oldest_cursor(3, 5, true, Some(&first)), None);
         assert_eq!(oldest_cursor(3, 4, false, Some(&first)), None);
+        let mut older = first.clone();
+        older.ordinal = 7;
+        let mut foreign = older.clone();
+        foreign.chat_id = 8;
+        foreign.time = 2;
+        assert_eq!(page_cursor(3, 4, true, &[foreign, first.clone(), older]), Some((7, 7)));
+        assert_eq!(page_cursor(3, 4, false, std::slice::from_ref(&first)), None);
         first.time = u64::from(u32::MAX) + 1;
         assert_eq!(oldest_cursor(3, 4, true, Some(&first)), None);
         first.time = 0;

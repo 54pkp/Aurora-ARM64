@@ -341,6 +341,16 @@ impl NightModeConfig {
 
     /// Evaluates Night Mode at `minute_of_day` (`0..1440`) and `is_hdr_active`.
     pub(crate) fn evaluate(&self, minute_of_day: u16, is_hdr_active: bool) -> NightModeEvaluation {
+        self.evaluate_with_output(
+            minute_of_day, is_hdr_active, crate::bigpicture::color_pass::live_output_hdr_active(),
+        )
+    }
+
+    // The launch environment may not reflect a compositor HDR transition.
+    // Read the confirmed output state too; never rewrite the user's SDR schedule.
+    fn evaluate_with_output(
+        &self, minute_of_day: u16, requested_hdr: bool, live_hdr: bool,
+    ) -> NightModeEvaluation {
         if !self.enabled {
             return NightModeEvaluation {
                 status: NightModeStatus::Disabled,
@@ -356,7 +366,7 @@ impl NightModeConfig {
             };
         }
 
-        if is_hdr_active {
+        if requested_hdr || live_hdr {
             return NightModeEvaluation {
                 status: NightModeStatus::BypassedForHdr,
                 notice: Some(HDR_NIGHT_MODE_BYPASS_NOTICE),
@@ -1025,12 +1035,14 @@ mod tests {
             schedule: NightModeSchedule::from_hm(22, 0, 7, 0),
             color_temp_kelvin: 3200,
         };
-        let sdr = cfg.evaluate(90, false);
+        let sdr = cfg.evaluate_with_output(90, false, false);
         assert_eq!(sdr.status, NightModeStatus::Active);
         assert!(!sdr.is_hdr_bypassed());
         assert_eq!(sdr.notice, None);
 
-        let hdr = cfg.evaluate(90, true);
+        let hdr = cfg.evaluate_with_output(90, true, false);
+        assert_eq!(cfg.evaluate_with_output(90, false, true), hdr);
+        assert_eq!(cfg.evaluate_with_output(90, false, false), sdr);
         assert_eq!(hdr.status, NightModeStatus::BypassedForHdr);
         assert!(hdr.is_hdr_bypassed());
         assert_eq!(hdr.notice, Some(HDR_NIGHT_MODE_BYPASS_NOTICE));

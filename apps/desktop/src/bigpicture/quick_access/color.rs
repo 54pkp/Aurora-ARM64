@@ -163,11 +163,7 @@ impl Panel {
     /// query whenever the process-wide wake epoch advances.
     pub(super) fn sync_wake_epoch(&mut self, wake_epoch: u64) -> bool {
         if wake_epoch != self.last_wake_epoch {
-            if let Some((_, task)) = self.counters.take() {
-                task.abort();
-            }
-            self.requested = false;
-            self.last_wake_epoch = wake_epoch;
+            self.reset_for_wake(wake_epoch);
             true
         } else {
             false
@@ -225,9 +221,11 @@ impl Panel {
                 other => {
                     self.summary = other.unwrap_or(None);
                     self.snapshot = self.summary.as_ref().and_then(|s| s.view);
-                    crate::bigpicture::color_pass::set_live_output_hdr_active(
-                        self.summary.as_ref().is_some_and(|s| s.hdr == Some(true)),
-                    );
+                    // Missing feedback does not prove HDR was switched off. Keep
+                    // the protection latched until the compositor reports SDR.
+                    if let Some(hdr) = self.summary.as_ref().and_then(|s| s.hdr) {
+                        crate::bigpicture::color_pass::set_live_output_hdr_active(hdr);
+                    }
                     crate::bigpicture::color_pass::set_live_direct_scanout_active(
                         self.summary.as_ref().is_some_and(|s| {
                             matches!(s.view, Some(View::Output { confirmed, .. }) if confirmed > 0)
@@ -465,6 +463,8 @@ mod tests {
         let mut panel = Panel::default();
         panel.requested = true;
         panel.last_wake_epoch = 2;
+        panel.result = Some(None);
+        panel.snapshot = Some(View::Incomplete);
         let (_tx, rx) = oneshot::channel();
         let task = rt.spawn(async {
             std::future::pending::<()>().await;
@@ -481,6 +481,8 @@ mod tests {
         assert!(!panel.requested);
         assert_eq!(panel.last_wake_epoch, 3);
         assert!(panel.counters.is_none());
+        assert!(panel.result.is_none());
+        assert!(panel.snapshot.is_none());
 
         // Subsequent calls at the new epoch stay idle once requested again.
         panel.requested = true;

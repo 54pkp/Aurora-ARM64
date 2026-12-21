@@ -160,12 +160,13 @@ impl PopupFocus {
     }
 }
 
-fn nav_policy(app: &SteamApp) -> PlaybackPolicy {
+fn nav_policy(app: &SteamApp, ctx: &egui::Context) -> PlaybackPolicy {
+    let host = ctx.data(|d| d.get_temp::<PlaybackPolicy>(egui::Id::unique("aurora_nav_sound_policy")));
     PlaybackPolicy {
         ui_nav_sounds: app.prefs.ui_nav_sounds,
         do_not_disturb: app.prefs.do_not_disturb,
-        system_muted: false,
-        volume_percent: None,
+        system_muted: host.is_some_and(|status| status.system_muted),
+        volume_percent: host.and_then(|status| status.volume_percent),
     }
 }
 
@@ -361,7 +362,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     }
     let steam_skin = crate::bigpicture::is_steam_skin_ctx(ctx);
     let t = app.prefs.theme.clone();
-    let policy = nav_policy(app);
+    let policy = nav_policy(app, ctx);
     let screen = ctx.content_rect();
     let s = app.bigpicture.compute_scale(ctx, screen, app.prefs.bigpicture_scale);
     let card_w = (screen.width() - 64.0 * s).clamp(300.0, 540.0 * s);
@@ -452,7 +453,7 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     let screen = ctx.content_rect();
     let s = app.bigpicture.compute_scale(ctx, screen, app.prefs.bigpicture_scale);
     let reduced_motion = app.prefs.bigpicture_instant_menus;
-    let policy = nav_policy(app);
+    let policy = nav_policy(app, ctx);
     let frame = ctx.cumulative_frame_nr();
     let focused = crate::bigpicture::handoff::focused(ctx);
     let local_loading_ring = local_loading_ring_eligible(
@@ -622,15 +623,11 @@ impl LoadingRingLayout {
     const INNER_STROKE: f32 = 6.3;
 
     fn fit(field: egui::Rect, viewport: egui::Rect) -> Option<Self> {
-        let sizes = [field.width(), field.height(), viewport.width(), viewport.height()];
-        if !sizes.into_iter().all(|x| x.is_finite() && x > 0.0) {
-            return None;
-        }
-        let scale = (viewport.width() / 1920.0)
-            .min(viewport.height() / 1080.0)
-            .min(field.width() / 240.0)
-            .min(field.height() / 240.0);
-        let center = field.center() + scale * vec2(0.49, 0.50);
+        if !field.is_finite() || !viewport.is_finite() { return None; }
+        let visible = field.intersect(viewport);
+        if !visible.is_positive() { return None; }
+        let scale = (visible.width().min(visible.height()) / 240.0).min(1.0);
+        let center = visible.center();
         (center.x.is_finite() && center.y.is_finite()).then_some(Self { center, scale })
     }
 
@@ -1033,10 +1030,10 @@ mod tests {
     }
 
     #[test]
-    fn w42_loading_ring_uses_o82_geometry_and_phase_zero() {
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+    fn loading_ring_centers_in_available_field_and_preserves_phase_zero() {
+        let screen = egui::Rect::from_min_size(egui::pos2(36.0, 20.0), vec2(820.0, 540.0));
         let layout = LoadingRingLayout::fit(screen, screen).unwrap();
-        assert!((layout.center - egui::pos2(960.49, 540.50)).length() < 0.01);
+        assert_eq!(layout.center, screen.center());
         assert_eq!(layout.width(LoadingRingLayout::OUTER_RADIUS), 114.0);
         assert_eq!(layout.width(LoadingRingLayout::INNER_RADIUS), 90.6);
         let points = layout.arc(86.65, 233.10);
@@ -1056,6 +1053,11 @@ mod tests {
         assert!(field.contains_rect(bounds));
         let empty = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(0.0, 0.0));
         assert!(LoadingRingLayout::fit(empty, screen).is_none());
+        let partial = screen.translate(vec2(screen.width() * 0.9, 0.0));
+        let clipped = LoadingRingLayout::fit(partial, screen).unwrap();
+        assert_eq!(clipped.center, partial.intersect(screen).center());
+        let outside = screen.translate(vec2(screen.width() + 1.0, 0.0));
+        assert!(LoadingRingLayout::fit(outside, screen).is_none());
     }
 
     #[test]

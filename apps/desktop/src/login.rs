@@ -1021,7 +1021,7 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
                         resp.request_focus();
                         resp.scroll_to_me(None);
                     }
-                    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+                    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.12);
                     // Every account sits in a grey box; its border lights up on hover.
                     ui.painter().rect_filled(rect, t.corner(), t.raised);
                     ui.painter().rect_stroke(rect, t.corner(), Stroke::new(1.5, w::mix(t.border, t.accent, hover)), egui::StrokeKind::Inside);
@@ -1044,8 +1044,8 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
                         // Remove from this PC, shown on hover.
                         let x = Rect::from_center_size(pic.right_top() + vec2(-2.0, 2.0), vec2(22.0, 22.0));
                         let xr = ui.interact(x, egui::Id::unique(("forget", acc.steam_id)), Sense::click());
-                        if hover > 0.5 || xr.hovered() {
-                            ui.painter().circle_filled(x.center(), 11.0, if xr.hovered() { t.danger } else { t.surface_hover });
+                        if hover > 0.5 || xr.hovered() || xr.has_focus() {
+                            ui.painter().circle_filled(x.center(), 11.0, if xr.hovered() || xr.has_focus() { t.danger } else { t.surface_hover });
                             ui.painter().text(x.center(), Align2::CENTER_CENTER, icons::X, w::font(11.0), t.text);
                         }
                         if xr.on_hover_text(t!("Remove from this PC")).clicked() {

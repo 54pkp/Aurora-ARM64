@@ -857,3 +857,67 @@ async fn call_legacy_plugin_method_uses_kwargs_route_and_enforces_npu_redline() 
     })
     .await;
 }
+
+#[tokio::test]
+async fn wave4_supported_api_matrix_uses_verified_private_mock_sessions() {
+    run(async {
+        for api in 0..=3 {
+            let plugin = Plugin {
+                name: NAME.into(), version: Some(VERSION.into()), api_version: Some(api),
+                root: false, status: Status::Loaded, loaded_version: Some(VERSION.into()),
+            };
+            let identity = Identity::from_plugin(&plugin).unwrap();
+            let (session, mut peer) = pair_with(identity).await;
+            let client = async {
+                if api == 0 {
+                    session.call_legacy("sample_status", json!({}), Approval::Confirmed(1)).await
+                } else {
+                    session.call("sample_status", vec![], Approval::Confirmed(1)).await
+                }
+            };
+            let server = async {
+                peer.verify(json!([])).await;
+                let msg = peer.read().await;
+                if api == 0 {
+                    assert_eq!(msg["route"], "loader/call_legacy_plugin_method");
+                    assert_eq!(msg["args"], json!([NAME,"sample_status",{}]));
+                } else {
+                    assert_eq!(msg["route"], "loader/call_plugin_method");
+                    assert_eq!(msg["args"], json!([NAME,"sample_status"]));
+                }
+                peer.answer(msg["id"].as_u64().unwrap(), json!(api)).await;
+            };
+            let (result, ()) = tokio::join!(client, server);
+            assert_eq!(result, Ok(json!(api)));
+            tokio::join!(session.close(), peer.closed());
+        }
+    }).await;
+}
+
+#[test]
+fn wave4_rejects_unsupported_versions_and_keeps_npu_pinned() {
+    let mut p = Plugin {
+        name: NAME.into(), version: Some(VERSION.into()), api_version: None, root: false,
+        status: Status::Loaded, loaded_version: Some(VERSION.into()),
+    };
+    for api in [None, Some(4)] {
+        p.api_version = api;
+        assert!(matches!(Identity::from_plugin(&p), Err(Failure::Version)));
+    }
+    p.name = NPU.into();
+    p.version = Some(HostSafetyPolicy::NPU_AUDITED_VERSION.into());
+    p.loaded_version = p.version.clone();
+    for api in [0, 2, 3, 4] {
+        p.api_version = Some(api);
+        assert!(matches!(Identity::from_plugin(&p), Err(Failure::Version)));
+    }
+    p.api_version = Some(1);
+    let id = Identity::from_plugin(&p).unwrap();
+    assert_eq!(id.access(HostSafetyPolicy::NPU_ALLOWED_METHOD, &[]), Access::ReadOnly);
+    assert_eq!(id.access("set_profile", &[]), Access::Denied);
+    p.name = "odin3-npu-power".into();
+    assert!(matches!(Identity::from_plugin(&p), Err(Failure::Rejected)));
+    for (remote, isolated, expected) in [(false,false,true),(true,false,false),(false,true,false),(true,true,false)] {
+        assert_eq!(HostSafetyPolicy::local_surface_flags(remote, isolated), expected);
+    }
+}

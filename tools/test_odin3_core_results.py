@@ -69,6 +69,27 @@ class Results(unittest.TestCase):
                        good.replace(b"result: ok", b"result: FAILED"), good + b"private-marker\xff"):
             self.check("local", stream, 1)
 
+    def test_isolated_requires_both_sides_and_rejects_device_claims(self):
+        import json
+        names = ["floating", "submit", "cancel", "stats", "leaderboard", "all", "drop",
+                 "consume", "exchange", "properties"]
+        good = dict(scope="isolated-native-loopback", schema="aurora.g11-g13.isolated.v1",
+                    status="passed", reason="verified_fixture", device_acceptance=False,
+                    live_steam_acceptance=False, physical_ime_verified=False,
+                    rows={name: {"guest": True, "host": True} for name in names})
+        encode = lambda r: json.dumps(r).encode()
+        suite = "g11-g13-isolated"
+        self.check(suite, encode(good), 0)
+        for key in ["device_acceptance", "live_steam_acceptance", "physical_ime_verified"]:
+            self.check(suite, encode(dict(good, **{key: True})), 1)
+        for name in names:
+            self.check(suite, encode(dict(good, rows={k:v for k,v in good["rows"].items() if k != name})), 1)
+        for changed in [{"guest": False, "host": True}, {"guest": True, "host": 1}]:
+            self.check(suite, encode(dict(good, rows=dict(good["rows"], submit=changed))), 1)
+        for data in [b"", encode(good)+b"private-marker", (b" "*18000)+encode(good),
+                     encode(good).replace(b'"status":', b'"status":"passed", "status":')]:
+            self.check(suite, data, 1)
+
     def test_package_and_feature_are_not_interchangeable(self):
         self.check("local", fixture(gate.REQUIRED["depot"]), 1)
         self.check("steamclient", fixture(gate.REQUIRED["steamclient-standalone"]), 2)

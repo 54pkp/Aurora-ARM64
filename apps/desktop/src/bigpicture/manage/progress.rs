@@ -56,6 +56,8 @@ pub(super) fn is_cancelled_error(error: Option<&str>) -> bool {
             || s.eq_ignore_ascii_case("canceled")
             || s.eq_ignore_ascii_case("download canceled.")
             || s.eq_ignore_ascii_case("download cancelled.")
+            || s.trim_end_matches('.').eq_ignore_ascii_case("operation cancelled")
+            || s.trim_end_matches('.').eq_ignore_ascii_case("operation canceled")
     })
 }
 

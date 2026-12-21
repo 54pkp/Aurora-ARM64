@@ -529,6 +529,10 @@ pub fn parse_launch_options(raw: &str) -> Result<ParsedLaunchOptions, ToolPrefli
 
 /// Inspect an ELF or PE binary header to determine its architecture.
 pub fn detect_binary_arch(path: &Path) -> BinaryArch {
+    // A probe reads metadata/headers only; do not open directories or devices.
+    if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return BinaryArch::Unknown;
+    }
     let Ok(mut file) = fs::File::open(path) else {
         return BinaryArch::Unknown;
     };
@@ -540,16 +544,20 @@ pub fn detect_binary_arch(path: &Path) -> BinaryArch {
 
     // ELF binary: \x7fELF, e_machine at bytes 18..20 (little-endian on x86/arm64).
     if n >= 20 && &header[..4] == b"\x7fELF" {
-        let is_big_endian = header[5] == 2;
+        let (class, endian) = (header[4], header[5]);
+        if !matches!(class, 1 | 2) || !matches!(endian, 1 | 2) {
+            return BinaryArch::Unknown;
+        }
+        let is_big_endian = endian == 2;
         let machine = if is_big_endian {
             u16::from_be_bytes([header[18], header[19]])
         } else {
             u16::from_le_bytes([header[18], header[19]])
         };
-        return match machine {
-            0x00B7 => BinaryArch::Arm64,  // EM_AARCH64
-            0x003E => BinaryArch::X86_64, // EM_X86_64
-            0x0003 => BinaryArch::X86,    // EM_386
+        return match (class, machine) {
+            (2, 0x00B7) => BinaryArch::Arm64,  // EM_AARCH64
+            (2, 0x003E) => BinaryArch::X86_64, // EM_X86_64
+            (1, 0x0003) => BinaryArch::X86,    // EM_386
             _ => BinaryArch::Unknown,
         };
     }
@@ -1377,6 +1385,20 @@ mod tests {
             .expect("ARM64-native Proton should not require host FEX");
         assert_eq!(report.tool_arch, CompatToolArch::Arm64Native);
         assert_eq!(report.translation, TranslationStatus::Arm64NativeTool);
+    }
+
+    #[test]
+    fn contradictory_or_invalid_elf_ident_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        for (class, data) in [(1, 1), (0, 1), (2, 0), (2, 3)] {
+            let mut image = fake_elf(0x003e);
+            image[4] = class;
+            image[5] = data;
+            create_file(&path, &image, false);
+            assert_eq!(detect_binary_arch(&path), BinaryArch::Unknown);
+        }
+        assert_eq!(detect_binary_arch(dir.path()), BinaryArch::Unknown);
     }
 
     #[test]

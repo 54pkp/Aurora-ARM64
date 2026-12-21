@@ -12,7 +12,7 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
     let (swap, repeat, stick) = (p.bigpicture_swap_ab, p.bigpicture_repeat.min(2), p.bigpicture_stick.min(2));
     let hints = p.bigpicture_hints;
     let cfg = client::controller_settings();
-    let cal = cfg.calibration;
+    let cal = cfg.calibration.clamped();
     let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
     let mut out = vec![
         Row::Info {
@@ -94,7 +94,8 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
             g_step >= 16,
             step_act(|_, _, _, delta| {
                 let mut c = client::controller_settings();
-                let cur = (c.calibration.gyro_sensitivity * 4.0).round().clamp(1.0, 16.0) as usize - 1;
+                let cur = (c.calibration.clamped().gyro_sensitivity * 4.0)
+                    .round().clamp(1.0, 16.0) as usize - 1;
                 let next = step_index(16, cur, delta, delta > 1) + 1;
                 c.calibration.gyro_sensitivity = next as f32 / 4.0;
                 client::set_controller_settings(c);

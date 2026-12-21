@@ -124,7 +124,7 @@ impl ClockSyncReport {
         let td_synced = timedatectl.and_then(|t| t.ntp_synchronized);
         let chrony_synced = chrony.and_then(ChronyTrackingInfo::is_synchronized);
 
-        if stale_rtc {
+        if stale_rtc || chrony_year_stale {
             return Self {
                 state: ClockSyncState::WaitingForNtp {
                     #[cfg(test)]
@@ -153,26 +153,11 @@ impl ClockSyncReport {
                 #[cfg(test)]
                 stale_rtc: false,
             },
-            (None, None) => {
-                if chrony_year_stale {
-                    Self {
-                        state: ClockSyncState::WaitingForNtp {
-                            #[cfg(test)]
-                            stale_rtc: true,
-                            #[cfg(test)]
-                            ntp_enabled,
-                        },
-                        #[cfg(test)]
-                        stale_rtc: true,
-                    }
-                } else {
-                    Self {
-                        state: ClockSyncState::Unknown,
-                        #[cfg(test)]
-                        stale_rtc: false,
-                    }
-                }
-            }
+            (None, None) => Self {
+                state: ClockSyncState::Unknown,
+                #[cfg(test)]
+                stale_rtc: false,
+            },
         }
     }
 }
@@ -424,15 +409,12 @@ pub(crate) struct WifiConnectionDetail {
     pub(crate) dns: Vec<String>,
 }
 
-/// Validate a NetworkManager connection UUID (`[0-9a-fA-F-]+`, non-empty, no leading `-`).
+/// Validate the canonical 8-4-4-4-12 NetworkManager connection UUID.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn is_valid_nmcli_uuid(uuid: &str) -> bool {
-    !uuid.is_empty()
-        && uuid.len() <= 64
-        && !uuid.starts_with('-')
-        && !uuid.ends_with('-')
-        && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
-        && uuid.contains('-')
+    uuid.len() == 36 && uuid.bytes().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+    })
 }
 
 /// Validate a Wi-Fi SSID (non-empty, `<= 32` bytes, zero NUL/CR/LF/control chars).
@@ -444,7 +426,7 @@ pub(crate) fn validate_wifi_ssid(ssid: &str) -> Result<&str, &'static str> {
     if ssid.len() > MAX_WIFI_SSID_BYTES {
         return Err("SSID exceeds 32 bytes");
     }
-    if ssid.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if ssid.chars().any(char::is_control) {
         return Err("SSID contains control characters");
     }
     Ok(ssid)
@@ -456,7 +438,7 @@ pub(crate) fn validate_wifi_psk(psk: &str) -> Result<&str, &'static str> {
     if psk.len() < MIN_WIFI_PSK_BYTES || psk.len() > MAX_WIFI_PSK_BYTES {
         return Err("Password must be 8 to 64 characters");
     }
-    if psk.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if psk.chars().any(char::is_control) {
         return Err("Password contains disallowed control characters");
     }
     Ok(psk)
@@ -625,7 +607,7 @@ pub(crate) fn parse_nmcli_device_detail(raw: &str) -> Option<WifiConnectionDetai
                  gw: &str,
                  dns: &[String]|
      -> Option<WifiConnectionDetail> {
-        if ty == "wifi" && state.starts_with("100") && is_valid_net_device(dev) {
+        if ty == "wifi" && state.split_whitespace().next() == Some("100") && is_valid_net_device(dev) {
             Some(WifiConnectionDetail {
                 device: dev.to_owned(),
                 ssid: conn.to_owned(),
@@ -782,6 +764,14 @@ pub(crate) fn build_nmcli_add_profile_args(
     hidden: bool,
 ) -> Result<Vec<String>, &'static str> {
     let clean = validate_wifi_ssid(ssid)?;
+    // This UI supplies only a personal-passphrase credential. Do not create a
+    // different kind of profile for an unsupported enterprise/legacy network.
+    match security {
+        WifiSecurity::Open | WifiSecurity::Wpa2 | WifiSecurity::Wpa3 => {}
+        WifiSecurity::Enterprise | WifiSecurity::Wep | WifiSecurity::Unknown => {
+            return Err("This security mode requires a separately configured network profile");
+        }
+    }
     let mut args = vec![
         "--wait".into(),
         "5".into(),
@@ -1056,6 +1046,28 @@ BadUuid:../evil:802-11-wireless:no
         assert_eq!(nets[2].ssid, "--help");
         assert_eq!(nets[2].band, WifiBand::Ghz24);
         assert_eq!(nets[2].security, WifiSecurity::Wpa2);
+    }
+
+
+    #[test]
+    fn hidden_profiles_keep_ssid_bytes_and_refuse_unsupported_security() {
+        let ssid = " Test network ";
+        let args = build_nmcli_add_profile_args(ssid, WifiSecurity::Wpa3, true).unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["wifi.ssid", ssid]));
+        assert!(args.windows(2).any(|pair| pair == ["wifi.hidden", "yes"]));
+        for security in [WifiSecurity::Wep, WifiSecurity::Unknown, WifiSecurity::Enterprise] {
+            assert!(build_nmcli_add_profile_args(ssid, security, true).is_err());
+        }
+        assert!(validate_wifi_ssid("test\u{85}ssid").is_err());
+        assert!(!is_valid_nmcli_uuid("ab-cd"));
+    }
+
+    #[test]
+    fn a_stale_chrony_reference_cannot_certify_recovered_time() {
+        let chrony = ChronyTrackingInfo { has_reference: true, stratum: Some(2),
+            leap_synchronized: true, ref_year: Some(1970), ..Default::default() };
+        let td = TimedatectlInfo { ntp_synchronized: Some(true), ..Default::default() };
+        assert!(ClockSyncReport::evaluate(Some(&td), Some(&chrony), Some(MIN_VALID_UNIX_SECS)).is_waiting_for_ntp());
     }
 
     #[test]

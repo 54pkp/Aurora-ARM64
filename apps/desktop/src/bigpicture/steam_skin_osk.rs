@@ -125,6 +125,9 @@ fn rect_is_finite(r: Rect) -> bool {
 /// - Bottom-docked (`dock_top == false`): fade scrim sits above `panel.top()`, border along `panel.top()`.
 /// - Top-docked (`dock_top == true`): fade scrim sits below `panel.bottom()`, border along `panel.bottom()`.
 pub fn osk_backdrop_rects(screen: Rect, panel: Rect, scale: f32, dock_top: bool) -> (Rect, Rect) {
+    if !rect_is_finite(screen) || !rect_is_finite(panel) { return (Rect::NOTHING, Rect::NOTHING); }
+    let panel = panel.intersect(screen);
+    if !panel.is_positive() { return (Rect::NOTHING, Rect::NOTHING); }
     let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let fade_h = 28.0 * safe_scale;
     let edge_h = (2.0 * safe_scale).max(1.5).min(panel.height().max(0.0));
@@ -160,9 +163,10 @@ pub fn paint_osk_overlay_backdrop(
     colors: &OskSkinColors,
     dock_top: bool,
 ) {
-    if !rect_is_finite(panel) || !panel.is_positive() {
-        return;
-    }
+    if !rect_is_finite(screen) || !rect_is_finite(panel) { return; }
+    let screen = screen.intersect(painter.clip_rect());
+    let panel = panel.intersect(screen);
+    if !panel.is_positive() { return; }
     let (fade, edge) = osk_backdrop_rects(screen, panel, scale, dock_top);
     let scrim_rgb = colors.key_idle;
     let transparent = Color32::from_rgba_unmultiplied(scrim_rgb.r(), scrim_rgb.g(), scrim_rgb.b(), 0);

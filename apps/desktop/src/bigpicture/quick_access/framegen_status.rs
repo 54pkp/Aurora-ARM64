@@ -263,6 +263,86 @@ pub(crate) fn detect_framegen_live() -> FrameGenSnapshot {
     detect_framegen_with_paths(cli_path, layer_manifest, &env)
 }
 
+/// A saved launch configuration is evidence of intent, not proof of a
+/// presented frame. Never treat a manifest or a display refresh rate as FPS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ConfiguredPipeline {
+    #[default]
+    None,
+    FrameGeneration(Option<u8>),
+    Upscale,
+}
+
+pub(super) fn configured_pipeline(raw: &str) -> ConfiguredPipeline {
+    if raw.is_empty() || raw.len() > 4096 { return ConfiguredPipeline::None; }
+    let Ok(parsed) = client::runtime_config::validate_per_game_launch_options(raw) else {
+        return ConfiguredPipeline::None;
+    };
+    let mut fg = false;
+    let mut sgsr = false;
+    let mut vela = false;
+    let mut lsfg_disabled = false;
+    let mut sgsr_disabled = false;
+    let mut vela_disabled = false;
+    let mut multiplier = None;
+    // Game arguments after %command% are not part of the wrapper environment.
+    for word in &parsed.wrapper {
+        let name = word.rsplit('/').next().unwrap_or(word);
+        fg |= name == "lsfg-vk";
+        vela |= matches!(name, "vela" | "vela-run");
+    }
+    for (key, value) in parsed.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(parsed.wrapper.iter().filter_map(|s| s.split_once('=')))
+    {
+        let v = value.trim();
+        match key {
+            "ENABLE_LSFG" | "ENABLE_LSFG_VK" => {
+                fg |= is_env_flag_enabled(Some(v));
+                lsfg_disabled |= matches!(v, "0" | "false" | "off");
+            }
+            "DISABLE_LSFG_VK" => {
+                fg |= v == "0";
+                lsfg_disabled |= v == "1";
+            }
+            "DISABLE_LSFG_SGSR" => {
+                sgsr |= v == "0";
+                sgsr_disabled |= v == "1";
+            }
+            "LSFG_MULTIPLIER" => {
+                multiplier = v.parse::<u8>().ok().filter(|m| (2..=4).contains(m));
+            }
+            "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN" => {
+                vela |= is_env_flag_enabled(Some(v));
+                vela_disabled |= matches!(v, "0" | "false" | "off");
+            }
+            "DISABLE_VELA" => {
+                vela |= v == "0";
+                vela_disabled |= v == "1";
+            }
+            _ => {}
+        }
+    }
+    if fg && !lsfg_disabled {
+        ConfiguredPipeline::FrameGeneration(multiplier)
+    } else if (sgsr && !sgsr_disabled) || (vela && !vela_disabled) {
+        // Do not attribute an unrelated LSFG multiplier to SGSR or Vela.
+        ConfiguredPipeline::Upscale
+    } else {
+        ConfiguredPipeline::None
+    }
+}
+
+/// Shared only between the two QAM panels; never persisted or used to write
+/// a game profile. The revision separates two launches of the same AppId.
+pub(super) const TIMING_SAMPLE_KEY: &str = "aurora_w21_scanout_sample";
+#[derive(Clone, Copy)]
+pub(super) struct TimingSample {
+    pub app: Option<model::AppId>,
+    pub revision: u64,
+    pub direct: bool,
+    pub refresh_mhz: Option<u32>,
+}
+
 // ---- Localized summary & status detail formatters ----
 
 #[allow(dead_code)]
@@ -651,5 +731,22 @@ mod tests {
         let without_hdr = format_framegen_fallback_notice(&unavail, false).unwrap();
         assert!(without_hdr.contains("不支持帧生成"), "{without_hdr}");
         assert!(without_hdr.contains("未修改"), "{without_hdr}");
+    }
+}
+
+#[cfg(test)]
+mod w21_launch_scope_tests {
+    use super::*;
+    #[test]
+    fn installed_layers_and_command_arguments_are_not_game_configuration() {
+        assert_eq!(configured_pipeline("%command% lsfg ENABLE_LSFG_VK=1"), ConfiguredPipeline::None);
+        assert_eq!(configured_pipeline(""), ConfiguredPipeline::None);
+        assert_eq!(configured_pipeline("ENABLE_LSFG_VK=0 ENABLE_VELA=1 LSFG_MULTIPLIER=3 %command%"),
+                   ConfiguredPipeline::Upscale);
+        assert_eq!(configured_pipeline("DISABLE_LSFG_SGSR=1 DISABLE_VELA=1 %command%"),
+                   ConfiguredPipeline::None);
+        assert_eq!(configured_pipeline("DISABLE_LSFG_SGSR=0 %command%"), ConfiguredPipeline::Upscale);
+        assert_eq!(configured_pipeline("ENABLE_LSFG_VK=1 LSFG_MULTIPLIER=3 %command%"),
+                   ConfiguredPipeline::FrameGeneration(Some(3)));
     }
 }

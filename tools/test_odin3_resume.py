@@ -132,6 +132,9 @@ pub mod perf_profile {
 PROBE = r"""
 #![allow(dead_code)]
 mod bigpicture {
+    pub(crate) mod color_pass {
+        pub(crate) fn live_output_hdr_active() -> bool { false }
+    }
     pub(crate) mod system {
         pub(crate) mod armada_power;
         pub(crate) mod display_ergonomics;

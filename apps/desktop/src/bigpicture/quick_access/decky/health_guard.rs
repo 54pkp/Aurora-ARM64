@@ -227,6 +227,14 @@ struct PluginRecord {
 }
 
 impl PluginRecord {
+    // Keep recent timestamps, not an unbounded log. The crash capacity is at
+    // least the configured quarantine threshold; timeout telemetry never
+    // quarantines a slow but otherwise healthy sibling.
+    fn append_bounded(samples: &mut VecDeque<Instant>, now: Instant, capacity: usize) {
+        if samples.len() >= capacity { samples.pop_front(); }
+        samples.push_back(now);
+    }
+
     fn prune(&mut self, now: Instant, window: Duration) {
         self.crashes
             .retain(|&ts| now.saturating_duration_since(ts) <= window);
@@ -304,17 +312,25 @@ impl HealthGuard {
         kind: FaultKind,
         now: Instant,
     ) -> PluginHealth {
+        const SAMPLE_CAP: usize = 256;
+        if !self.plugins.contains_key(plugin) && self.plugins.len() >= 64 {
+            let window = self.window;
+            self.plugins.retain(|_, record| {
+                record.prune(now, window);
+                record.quarantined_at.is_some() || !record.crashes.is_empty() || !record.rpc_timeouts.is_empty()
+            });
+        }
         let entry = self.plugins.entry(plugin.to_owned()).or_default();
         entry.prune(now, self.window);
         match kind {
             FaultKind::RendererCrash => {
-                entry.crashes.push_back(now);
+                PluginRecord::append_bounded(&mut entry.crashes, now, self.max_crashes.max(SAMPLE_CAP));
                 if entry.crashes.len() >= self.max_crashes && entry.quarantined_at.is_none() {
                     entry.quarantined_at = Some(now);
                 }
             }
             FaultKind::RpcTimeout => {
-                entry.rpc_timeouts.push_back(now);
+                PluginRecord::append_bounded(&mut entry.rpc_timeouts, now, SAMPLE_CAP);
             }
         }
         entry.snapshot()
@@ -701,5 +717,21 @@ mod tests {
         assert_eq!(recovery.attempts(), 0);
         assert_eq!(recovery.last_failure(), None);
         assert_eq!(recovery.poll(t0), RecoveryDecision::Ready);
+    }
+}
+
+#[cfg(test)]
+mod wave4_budget_tests {
+    use super::*;
+    #[test]
+    fn timeout_telemetry_stays_bounded_without_releasing_a_crash_quarantine() {
+        let mut guard = HealthGuard::with_limits(2, Duration::from_secs(10));
+        let t = Instant::now();
+        guard.record_crash_at("Flaky", t);
+        guard.record_crash_at("Flaky", t);
+        for _ in 0..300 { guard.record_rpc_timeout_at("Slow", t); }
+        assert_eq!(guard.rpc_timeout_count_at("Slow", t), 256);
+        assert!(guard.is_quarantined("Flaky"));
+        assert!(guard.can_load("Slow"));
     }
 }

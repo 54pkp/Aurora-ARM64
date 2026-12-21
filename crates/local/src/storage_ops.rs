@@ -207,6 +207,12 @@ pub enum MoveRejectionReason {
     #[error("source drive '{drive_id}' is not mounted")]
     SourceNotMounted { drive_id: String },
 
+    #[error("source drive '{drive_id}' is read-only; move cannot retire the original installation")]
+    SourceReadOnly { drive_id: String },
+
+    #[error("destination drive '{drive_id}' has no measured capacity")]
+    CapacityUnknown { drive_id: String },
+
     #[error("destination drive '{drive_id}' ({kind:?}) is not mounted (silent fallback forbidden)")]
     DestinationNotMounted {
         drive_id: String,
@@ -336,11 +342,7 @@ pub fn plan_game_move(
     let headroom_bytes = required_move_headroom(payload_bytes);
     let checked_required = payload_bytes.checked_add(headroom_bytes);
     let required_bytes = checked_required.unwrap_or(u64::MAX);
-    let available_bytes = if dst_drive.total_bytes > 0 {
-        dst_drive.available_bytes.min(dst_drive.total_bytes)
-    } else {
-        dst_drive.available_bytes
-    };
+    let available_bytes = dst_drive.available_bytes.min(dst_drive.total_bytes);
 
     let mut result = MovePreflightResult {
         allowed: false,
@@ -390,6 +392,13 @@ pub fn plan_game_move(
         return result;
     }
 
+    if !src_drive.writable {
+        result.rejection = Some(MoveRejectionReason::SourceReadOnly {
+            drive_id: src_drive.id.clone(),
+        });
+        return result;
+    }
+
     if !is_valid_mount_path(&dst_drive.mount_point) {
         result.rejection = Some(MoveRejectionReason::InvalidMountPath {
             drive_id: dst_drive.id.clone(),
@@ -409,6 +418,13 @@ pub fn plan_game_move(
         result.rejection = Some(MoveRejectionReason::DestinationReadOnly {
             drive_id: dst_drive.id.clone(),
             kind: dst_drive.kind,
+        });
+        return result;
+    }
+
+    if dst_drive.total_bytes == 0 {
+        result.rejection = Some(MoveRejectionReason::CapacityUnknown {
+            drive_id: dst_drive.id.clone(),
         });
         return result;
     }
@@ -1072,6 +1088,22 @@ mod tests {
         let weird_summary = DriveStorageSummary::compute(&weird_drive, &[]);
         assert_eq!(weird_summary.free_bytes, 100 * GIB);
         assert_eq!(weird_summary.usage_fraction(), 0.0);
+    }
+
+    #[test]
+    fn wave3_cross_drive_needs_a_retirable_source_and_a_measured_destination() {
+        let src = internal_drive(128, 70);
+        let game = sample_game(73, &src.id, 5);
+        let dst = sd_drive(64, 50, true, true);
+        let readonly = StorageDriveInfo { writable: false, ..src.clone() };
+        let blocked = plan_game_move(&game, &readonly, &dst);
+        assert!(matches!(blocked.rejection, Some(MoveRejectionReason::SourceReadOnly { .. })));
+        assert!(blocked.blocked_without_fallback());
+        let unknown = StorageDriveInfo { total_bytes: 0, ..dst };
+        let blocked = plan_game_move(&game, &src, &unknown);
+        assert!(matches!(blocked.rejection, Some(MoveRejectionReason::CapacityUnknown { .. })));
+        assert_eq!(blocked.available_bytes, 0);
+        assert!(blocked.blocked_without_fallback());
     }
 
     #[test]

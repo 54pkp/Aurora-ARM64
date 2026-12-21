@@ -167,7 +167,7 @@ impl OdinRefreshRate {
     /// Map a Sway millihertz refresh value (e.g. `60000`, `120000`) to [`OdinRefreshRate`].
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) const fn from_mhz(mhz: u32) -> Option<Self> {
-        Self::from_hz((mhz + 500) / 1000)
+        Self::from_hz(mhz.saturating_add(500) / 1000)
     }
 
     /// Human-readable label for UI display.
@@ -269,18 +269,26 @@ impl SwayRefreshApplier {
     }
 }
 
+// swaymsg can exit successfully while returning a negative per-command receipt.
+#[cfg(any(test, target_os = "linux"))]
+fn sway_mode_accepted(raw: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(raw).ok().is_some_and(|reply|
+        reply.as_array().is_some_and(|rows| rows.len() == 1
+            && rows[0].get("success").and_then(Value::as_bool) == Some(true)))
+}
+
 #[cfg(any(test, target_os = "linux"))]
 impl RefreshApplier for SwayRefreshApplier {
     fn apply_rate(&mut self, rate: OdinRefreshRate) -> Result<(), &'static str> {
         let cmd = self.command_for(rate)?;
         #[cfg(target_os = "linux")]
         {
-            let status = std::process::Command::new("swaymsg")
-                .arg("--")
+            let reply = std::process::Command::new("swaymsg")
+                .args(["-r", "--"])
                 .arg(&cmd)
-                .status()
+                .output()
                 .map_err(|_| "failed to spawn swaymsg")?;
-            if status.success() {
+            if reply.status.success() && sway_mode_accepted(&reply.stdout) {
                 Ok(())
             } else {
                 Err("swaymsg rejected output mode command")
@@ -694,11 +702,21 @@ pub(crate) fn reconcile_active_game_refresh_background(active_app: Option<u32>) 
         .lock()
         .ok()
         .and_then(|mut store| store.observe_active_game(active_app));
-    if let Some(rate) = target {
+    if target.is_some() {
         let _ = std::thread::Builder::new()
             .name("aurora-panel-refresh".to_owned())
-            .spawn(move || {
-                let _ = apply_odin3_refresh_rate(rate);
+            .spawn(|| {
+                // Serialize actual output commands without ever blocking the UI. A
+                // worker queued by an exited game must not restore its old mode.
+                static APPLY: Mutex<()> = Mutex::new(());
+                let _writer = APPLY.lock().unwrap_or_else(|e| e.into_inner());
+                let rate = {
+                    let store = PanelRefreshStore::global().lock().unwrap_or_else(|e| e.into_inner());
+                    store.effective_rate(store.last_active_app)
+                };
+                if let Err(err) = apply_odin3_refresh_rate(rate) {
+                    tracing::warn!("panel refresh {rate} not confirmed: {err}");
+                }
             });
     }
 }
@@ -947,5 +965,18 @@ mod tests {
         });
         assert!(!reloaded.apply_probed_baseline(OdinRefreshRate::Hz60));
         assert_eq!(reloaded.baseline(), OdinRefreshRate::Hz120);
+    }
+}
+
+#[cfg(test)]
+mod w21_refresh_tests {
+    use super::*;
+    #[test]
+    fn require_one_positive_sway_receipt() {
+        assert!(sway_mode_accepted(br#"[{"success":true}]"#));
+        for raw in [b"".as_slice(), b"[]", br#"[{"success":false}]"#, br#"[{"success":true},{}]"#] {
+            assert!(!sway_mode_accepted(raw));
+        }
+        assert_eq!(OdinRefreshRate::from_mhz(u32::MAX), None);
     }
 }

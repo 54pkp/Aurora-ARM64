@@ -317,7 +317,13 @@ impl SystemStatus {
     }
 
     pub(crate) fn wifi_detail(&self) -> String {
-        match self.health.wifi {
+        // A cached association is not proof that the user's current change
+        // succeeded. Suppress stale SSID and signal until a new sample arrives.
+        let pending = (self.controls.wifi_busy || self.controls.pending_radio)
+            && self.health.wifi == Wifi::Connected;
+        let label = if pending {
+            t!("Wi-Fi operation pending").to_string()
+        } else { match self.health.wifi {
             Wifi::Connected => match (&self.health.wifi_details.ssid, self.health.wifi_details.signal) {
                 (Some(ssid), Some(signal)) => format!("{} · {ssid} ({signal}%)", t!("Connected")),
                 (Some(ssid), None) => format!("{} · {ssid}", t!("Connected")),
@@ -329,7 +335,8 @@ impl SystemStatus {
             Wifi::Blocked => t!("Off").into(),
             Wifi::Unavailable => t!("Adapter unavailable").into(),
             Wifi::Unknown => t!("Unknown").into(),
-        }
+        } };
+        super::net_diag::default_network_details::with_system_proxy_hint(label)
     }
 
     pub(crate) fn effective_bluetooth_power(&self) -> BluetoothPower {
@@ -741,11 +748,14 @@ fn percent<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<u8> {
 // Refuse partial/contradictory firmware snapshots instead of guessing power source.
 #[cfg(any(test, target_os = "linux"))]
 fn vpower_sample(mut get: impl FnMut(&str) -> Option<String>, fallback: Battery) -> Option<Battery> {
-    let ac = match get("ac_status")?.trim().to_ascii_lowercase().as_str() {
-        "online" | "on-line" | "on" | "ac" | "connected" | "1" => true,
-        "offline" | "off-line" | "off" | "battery" | "disconnected" | "0" => false,
-        _ => return None,
-    };
+    fn ac_state(raw: &str) -> Option<bool> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "online" | "on-line" | "on" | "ac" | "connected" | "1" => Some(true),
+            "offline" | "off-line" | "off" | "battery" | "disconnected" | "0" => Some(false),
+            _ => None,
+        }
+    }
+    let ac = ac_state(&get("ac_status")?)?;
     let raw_percent = get("battery_percent")?;
     let pct = raw_percent.trim();
     let percent = pct.strip_suffix('%').unwrap_or(pct).parse::<u8>().ok().filter(|n| *n <= 100)?;
@@ -757,6 +767,10 @@ fn vpower_sample(mut get: impl FnMut(&str) -> Option<String>, fallback: Battery)
         Charge::Discharging => Some("secs_until_shutdown_request"),
         _ => None,
     }.and_then(|key| validate_eta_secs(get(key)?.trim().parse().ok()?));
+    // Files are published separately. Never combine a previous source/status
+    // with subsequent capacity/ETA values across an unplug or charging step.
+    let ac_after = ac_state(&get("ac_status")?)?;
+    if ac != ac_after || Charge::parse(&get("battery_status")?) != charge { return None; }
     let same_charge = matches!(fallback, Battery::Present { charge: c, .. } if c == charge);
     details.seconds = seconds.or(if same_charge { details.seconds } else { None });
     details.vpower_ac = Some(ac);
@@ -767,6 +781,10 @@ fn vpower_sample(mut get: impl FnMut(&str) -> Option<String>, fallback: Battery)
 fn read_vpower_value(key: &str) -> Option<String> {
     use std::os::unix::fs::OpenOptionsExt;
     // Fixed filenames, regular files only, no shell/FIFO blocking and no writes.
+    if !matches!(key, "ac_status" | "battery_percent" | "battery_status"
+        | "secs_until_battery_full" | "secs_until_shutdown_request") {
+        return None;
+    }
     let p = Path::new("/run/vpower").join(key);
     let f = std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p).ok()?;

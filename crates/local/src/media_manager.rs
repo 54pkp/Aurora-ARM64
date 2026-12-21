@@ -118,6 +118,16 @@ pub struct MediaFilter {
     pub sort: MediaSortOrder,
 }
 
+impl MediaFilter {
+    /// Test the same facets for borrowed directory entries and indexed media
+    /// without allocating paths or cloning an entire gallery for every frame.
+    pub fn accepts(&self, app_id: Option<u32>, kind: MediaKind, favorite: bool) -> bool {
+        self.app_id.is_none_or(|wanted| app_id == Some(wanted))
+            && self.kind.is_none_or(|wanted| kind == wanted)
+            && (!self.favorites_only || favorite)
+    }
+}
+
 /// Aggregated media counts and storage usage for a single game bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameMediaSummary {
@@ -183,22 +193,7 @@ pub enum MediaError {
 pub fn query_media(items: &[LocalMediaItem], filter: &MediaFilter) -> Vec<LocalMediaItem> {
     let mut out: Vec<LocalMediaItem> = items
         .iter()
-        .filter(|item| {
-            if let Some(app_id) = filter.app_id {
-                if item.app_id != Some(app_id) {
-                    return false;
-                }
-            }
-            if filter.favorites_only && !item.favorite {
-                return false;
-            }
-            if let Some(kind) = filter.kind {
-                if item.kind != kind {
-                    return false;
-                }
-            }
-            true
-        })
+        .filter(|item| filter.accepts(item.app_id, item.kind, item.favorite))
         .cloned()
         .collect();
 

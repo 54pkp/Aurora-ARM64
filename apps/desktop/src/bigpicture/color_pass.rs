@@ -360,6 +360,11 @@ impl DisplayColorEngine {
         night_mode_enabled: bool,
         night_mode_strength: f32,
     ) -> DisplayColorParams {
+        // Fail closed even for consumers using this conversion without
+        // the final renderer guard. Never mutate preferences or hardware.
+        if self.hdr_guard.is_hdr_protected() {
+            return DisplayColorParams::default();
+        }
         let s = self.settings.sanitized();
         let (color_profile, vibrancy) = match s.preset {
             ColorPreset::Srgb => (ColorGamutProfile::Srgb, VIBRANCY_DEFAULT),
@@ -1423,6 +1428,32 @@ mod tests {
                 evaluate_color_pipeline_for_scanout(&params, false, false, true),
                 ColorPassPlan::BypassedForDirectScanout
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod w21_hdr_tests {
+    use super::*;
+    #[test]
+    fn hdr_keeps_saved_sdr_grade_and_bypasses_both_output_tiers() {
+        for guard in [HdrColorGuard::HDR_ACTIVE, HdrColorGuard::AUTO_HDR_ACTIVE] {
+            let mut engine = DisplayColorEngine::default();
+            engine.hdr_guard = guard;
+            engine.settings.vibrancy = 1.6;
+            engine.settings.temperature_k = 3400;
+            let original = engine.settings;
+            let params = engine.to_pass_params(true, 1.0);
+            assert!(params.is_identity());
+            for ctm in [false, true] {
+                for direct in [false, true] {
+                    assert!(matches!(evaluate_color_pipeline_for_scanout(&params, true, ctm, direct),
+                                     ColorPassPlan::BypassedForHdr));
+                }
+            }
+            assert_eq!(engine.settings, original);
+            engine.hdr_guard = HdrColorGuard::SDR;
+            assert!(!engine.to_pass_params(true, 1.0).is_identity());
         }
     }
 }

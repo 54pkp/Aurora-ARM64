@@ -424,8 +424,15 @@ fn is_ascii_separator(b: u8) -> bool {
 
 #[inline]
 fn for_each_folded(text: &str, mut f: impl FnMut(char) -> bool) -> bool {
-    for ch in text.chars() {
-        if ch.is_ascii() {
+    // IMEs can emit the canonical decomposed spelling (u + diaeresis).
+    // Normalize just this pair, on both the query and title path; do not fold
+    // a bare "u", or turn arbitrary Latin accents into false title matches.
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, 'u' | 'U' | 'ｕ' | 'Ｕ') && chars.peek() == Some(&'\u{0308}') {
+            chars.next();
+            if f('ü') { return true; }
+        } else if ch.is_ascii() {
             if f(ch.to_ascii_lowercase()) {
                 return true;
             }
@@ -838,6 +845,17 @@ mod tests {
         }
         assert!(!Query::new("nü").matches("NV"));
         assert!(Query::new("西’an").matches("西安"));
+    }
+
+    #[test]
+    fn wave3_instant_search_accepts_composed_or_decomposed_ime_umlaut() {
+        for q in ["nü", "nu\u{0308}", "ＮＵ\u{0308}"] {
+            assert!(Query::new(q).matches("女旅"));
+            assert!(Query::new(q).matches("aNÜ"));
+            assert!(Query::new(q).matches("anu\u{0308}"));
+            assert!(!Query::new(q).matches("NU"));
+        }
+        assert!(!Query::new("nu").matches("女"));
     }
 
     #[test]

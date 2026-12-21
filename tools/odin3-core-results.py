@@ -95,7 +95,44 @@ def check(suite, stream):
     return int(bool(missing))
 
 
+def check_isolated(stream):
+    """Validate the isolated ABI report; never upgrade it to device/online proof."""
+    import json
+    names = {"floating", "submit", "cancel", "stats", "leaderboard",
+             "all", "drop", "consume", "exchange", "properties"}
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate")
+            result[key] = value
+        return result
+    try:
+        data = stream.read(16385)
+        oversized = len(data) > 16384
+        while stream.read(65536):
+            oversized = True
+        if oversized:
+            raise ValueError("oversized")
+        r = json.loads(data, object_pairs_hook=unique)
+        rows = r["rows"]
+        ok = (r["schema"] == "aurora.g11-g13.isolated.v1"
+              and r["scope"] == "isolated-native-loopback" and r["status"] == "passed"
+              and r["reason"] == "verified_fixture" and r["device_acceptance"] is False
+              and r["live_steam_acceptance"] is False and r["physical_ime_verified"] is False
+              and type(rows) is dict and set(rows) == names
+              and all(type(v) is dict and set(v) == {"guest", "host"}
+                      and v["guest"] is True and v["host"] is True for v in rows.values()))
+    except (ValueError, TypeError, KeyError, RecursionError):
+        ok = False
+    if not ok:
+        print("isolated G11/G13 evidence incomplete or invalid", file=sys.stderr)
+    return int(not ok)
+
+
 def main(args, stream):
+    if args == ["g11-g13-isolated"]:
+        return check_isolated(stream)
     if len(args) != 1 or args[0] not in REQUIRED:
         print("Select one suite:", *REQUIRED, file=sys.stderr)
         return 2

@@ -181,7 +181,11 @@ fn decky_plugin_order_persists_in_aurora_prefs_and_merges_new_plugins_at_end() {
 
 #[tokio::test]
 async fn rollback_commit_clears_quarantine_and_uninstall_notice_is_localized() {
-    let plugin = "QuarantinedRollbackTarget";
+    check_rollback_isolation("QuarantinedRollbackTarget", None).await;
+    check_rollback_isolation("QuarantinedUnverifiedRollbackTarget", Some(Failure::Timeout)).await;
+}
+
+async fn check_rollback_isolation(plugin: &str, sync_error: Option<Failure>) {
     let _ = clear_plugin_quarantine(plugin);
     for _ in 0..super::super::health_guard::MAX_CRASHES {
         let _ = record_runtime_crash(plugin);
@@ -202,6 +206,7 @@ async fn rollback_commit_clears_quarantine_and_uninstall_notice_is_localized() {
     });
     tx.send(StageReply::Committed {
         operation: staging::Operation::Rollback,
+        sync_error,
         result: Ok(staging::CommitOutcome {
             operation: staging::Operation::Rollback,
             plugin_name: plugin.to_owned(),
@@ -225,8 +230,10 @@ async fn rollback_commit_clears_quarantine_and_uninstall_notice_is_localized() {
     .unwrap();
 
     assert_eq!(page.collect_stage(1), Some(BACK));
-    assert!(!plugin_is_quarantined(plugin));
-    assert!(plugin_can_load(plugin));
+    assert_eq!(plugin_is_quarantined(plugin), sync_error.is_some());
+    assert_eq!(plugin_can_load(plugin), sync_error.is_none());
+    assert_eq!(page.refresh_error, sync_error);
+    clear_plugin_quarantine(plugin);
     assert_eq!(
         page.notice,
         Notice::StageApplied {

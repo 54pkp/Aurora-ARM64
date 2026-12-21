@@ -96,6 +96,39 @@ fn is_gamescope_session() -> bool {
     std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
+// Never infer native or generated FPS from refresh rate or from a multiplier.
+// Read game settings and measured compositor feedback independently.
+fn timing_notices(
+    app: Option<AppId>, revision: u64, effect: super::framegen_status::ConfiguredPipeline,
+    profile: PerformanceProfile, sample: super::framegen_status::TimingSample,
+) -> (bool, Option<(u32, u8, u32)>) {
+    use super::framegen_status::ConfiguredPipeline::*;
+    if app.filter(|id| *id != 0).is_none() || app != sample.app || revision != sample.revision {
+        return (false, Option::None);
+    }
+    // The launcher's own process environment does not belong to this game.
+    // Never borrow a session multiplier for an absent/disabled per-game setting.
+    let multiplier = match effect {
+        FrameGeneration(m) => m,
+        Upscale | None => Option::None,
+    };
+    let layer = !matches!(effect, None);
+    let projected = crate::bigpicture::frame_pacer::projected_output_excess(
+        profile.fps_limit.as_u32(), multiplier, sample.refresh_mhz, profile.refresh_target.as_hz(),
+    );
+    (layer && sample.direct, projected)
+}
+
+fn render_timing_notices(rows: &mut DrawerRows<'_>, notices: (bool, Option<(u32,u8,u32)>)) {
+    if notices.0 {
+        rows.note(t!("Scanout was observed with a frame-generation or upscale configuration. This does not prove generated frames reached the panel."));
+    }
+    if let Some((cap, multiplier, hz)) = notices.1 {
+        rows.note(&t!("A {cap} FPS input cap at {multiplier}x would exceed {hz} Hz. Profile and refresh settings were not changed.",
+                      cap = cap, multiplier = multiplier, hz = hz));
+    }
+}
+
 /// Format a localized, strictly read-only conflict/coexistence notice (`P10.08` / `A5`).
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn format_conflict_notice(notice: &PluginConflictNotice) -> String {
@@ -1138,6 +1171,28 @@ impl Panel {
             });
             let notices = self.conflict_notices(final_profile, launch_options.as_deref(), &live_plugins);
             render_conflict_banners(rows, &notices);
+        }
+        if !isolated && let Some(app) = f.app.state.playing.filter(|id| Some(*id) == active_app) {
+            #[cfg(target_os = "linux")]
+            let saved = rows.ui.ctx().data(|d| d.get_temp::<(Option<AppId>, Option<String>)>(
+                egui::Id::unique(ACTIVE_LAUNCH_OPTIONS_CTX_KEY))
+                .and_then(|(id, value)| (id == Some(app)).then_some(value).flatten()));
+            #[cfg(not(target_os = "linux"))]
+            let saved: Option<String> = None;
+            let raw = saved.as_deref().or_else(|| f.app.local.steam_launch_options.get(&app).map(String::as_str)).unwrap_or("");
+            let effect = super::framegen_status::configured_pipeline(raw);
+            if effect != super::framegen_status::ConfiguredPipeline::None {
+                rows.note(t!("Game launch options request frame generation or upscaling; output FPS is not measured."));
+                if let Some(sample) = rows.ui.ctx().data(|d| {
+                    d.get_temp::<super::framegen_status::TimingSample>(egui::Id::unique(
+                        super::framegen_status::TIMING_SAMPLE_KEY,
+                    ))
+                }) {
+                    render_timing_notices(rows, timing_notices(
+                        Some(app), f.app.state.playing_revision, effect, final_profile, sample,
+                    ));
+                }
+            }
         }
         let env_overrides = merge_runtime_env(&final_profile, &BTreeMap::new());
         if self.save_error {
@@ -2201,5 +2256,44 @@ mod tests {
         assert!(rendered[2].contains("Armada Control"));
         assert!(rendered[3].contains("MANGOHUD=0"));
         assert!(rendered[4].contains("Odin3 NPU Power") && rendered[4].contains("/run/vela-npu/power/"));
+    }
+}
+
+#[cfg(test)]
+mod w21_timing_tests {
+    use super::*;
+    use super::super::framegen_status::{ConfiguredPipeline, TimingSample};
+    #[test]
+    fn output_budget_does_not_overwrite_settings_or_cross_launch_scopes() {
+        let profile = PerformanceProfile { fps_limit: FpsLimit::Fps60, refresh_target: RefreshTarget::Hz120, ..Default::default() };
+        let sample = TimingSample { app: Some(42), revision: 1, direct: true, refresh_mhz: Some(60_000) };
+        let fg = ConfiguredPipeline::FrameGeneration(Some(2));
+        assert_eq!(timing_notices(Some(42),1,fg,profile,sample),(true,Some((60,2,60))));
+        assert_eq!(timing_notices(Some(42),1,fg,profile,TimingSample {refresh_mhz:Some(120_000), ..sample}),(true,None));
+        assert_eq!(timing_notices(Some(42),1,ConfiguredPipeline::Upscale,profile,sample),(true,None));
+        for (app, rev) in [(None,2), (Some(43),1), (Some(42),3)] {
+            assert_eq!(timing_notices(app,rev,fg,profile,sample),(false,None));
+        }
+        assert_eq!(profile.refresh_target, RefreshTarget::Hz120);
+    }
+    #[test]
+    fn warnings_render_without_a_focus_target_on_both_skins() {
+        use crate::bigpicture::{focus::{Focus, Place},steam_skin_switch::ActiveSkin};
+        for skin in ActiveSkin::ALL {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), skin));
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let rect = egui::Rect::from_min_size(pos2(0.0,0.0),vec2(640.0,480.0));
+            let _out = ctx.run_ui(egui::RawInput {screen_rect:Some(rect),..Default::default()},|ui| {
+                focus.begin(ui,None,false);
+                let mut rows = DrawerRows {ui,theme:&theme,focus:&mut focus,clip:rect,
+                    span:egui::Rangef::new(8.0,620.0),y:8.0,s:1.0,active:true,place:Place::Page,open_style:true};
+                render_timing_notices(&mut rows,(true,Some((60,2,60))));
+                assert!(rows.y>8.0);
+                assert!(rows.focus.current.is_none());
+            });
+        }
     }
 }

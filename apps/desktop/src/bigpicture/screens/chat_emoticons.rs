@@ -4,7 +4,7 @@
 //! curated Steam emoticons, and quick Unicode emoji into a 6-column focusable
 //! tray with caret-safe insertion and an inline draft preview strip.
 
-use super::super::focus::Place;
+use super::super::focus::{Dir, Place};
 use super::super::osk::{self, OskState};
 use super::super::paint;
 use super::super::steam_skin_views as ssv;
@@ -309,7 +309,31 @@ fn apply_cell_focus_ring(bp: &mut BigPicture, cell: Rect, s: f32, steam_skin: bo
     }
 }
 
-/// Draw the 6-column focusable emoticon & emoji picker tray above the composer.
+/// Move across the whole collection, not just the rows visible on this frame.
+/// Horizontal movement follows reading order; vertical movement wraps in the
+/// same column. B/Y still close the picker in the host.
+fn tray_next(index: usize, count: usize, cols: usize, dir: Dir) -> Option<usize> {
+    if index >= count || cols == 0 { return None; }
+    let col = index % cols;
+    let row = index / cols;
+    let rows_in_col = (count - 1 - col) / cols + 1;
+    Some(match dir {
+        Dir::Left => if index == 0 { count - 1 } else { index - 1 },
+        Dir::Right => (index + 1) % count,
+        Dir::Up => ((row + rows_in_col - 1) % rows_in_col) * cols + col,
+        Dir::Down => ((row + 1) % rows_in_col) * cols + col,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct TrayCursor {
+    scope: Id,
+    frame: u64,
+    index: usize,
+    owns: bool,
+}
+
+/// Draw a paged picker, keeping the active controller cell in view.
 /// Returns `(consumed_height, picked_token)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_tray(
@@ -337,8 +361,30 @@ pub(super) fn draw_tray(
     let avail_h = (bottom - head_bottom - 120.0 * s).max(header_h + pad_y * 2.0 + cell_h);
     let max_rows = (((avail_h - header_h - pad_y * 2.0 + gap) / (cell_h + gap)).floor() as usize)
         .clamp(2, 5);
-    let visible_count = items.len().min(max_rows * TRAY_COLS);
-    let rows = visible_count.div_ceil(TRAY_COLS).max(1);
+    let grid_w = (right - left - pad_x * 2.0).max(1.0);
+    let cols = (((grid_w + gap) / (44.0 * s + gap)).floor() as usize).clamp(1, TRAY_COLS);
+    let capacity = max_rows * cols;
+    let frame = ui.ctx().cumulative_frame_nr();
+    let cache_key = Id::unique(("bp-chat-picker-cursor", bp.in_game()));
+    let scope = Id::unique((f.app.state.steam_id, bp.chat_for));
+    let prior = ui.ctx().data(|d| d.get_temp::<TrayCursor>(cache_key))
+        .filter(|c| c.scope == scope && frame.saturating_sub(c.frame) <= 1 && c.index < items.len());
+    let current = (0..items.len()).find(|&i| bp.focus.current == Some(item_id(i)));
+    let mut index = current.or(prior.map(|c| c.index)).unwrap_or(0);
+    if let Some(prev) = prior {
+        if prev.frame == frame {
+            index = prev.index;
+        } else if let Some(dir) = bp.focus.last_dir.filter(|_| prev.owns && ui.is_enabled() && !bp.focus.by_pointer) {
+            // begin_frame has already run nearest-neighbour on last frame's
+            // page. Use the prior picker item, not that tentative result.
+            index = tray_next(prev.index, items.len(), cols, dir).unwrap_or(0);
+            bp.focus.current = Some(item_id(index));
+            bp.focus.moved = true;
+        }
+    }
+    let start = index / capacity * capacity;
+    let visible_count = (items.len() - start).min(capacity);
+    let rows = visible_count.div_ceil(cols);
     let grid_h = rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap;
     let tray_h = pad_y * 2.0 + header_h + 8.0 * s + grid_h;
     let tray = Rect::from_min_max(pos2(left, bottom - tray_h), pos2(right, bottom));
@@ -386,18 +432,20 @@ pub(super) fn draw_tray(
     );
 
     let grid_top = tray.top() + pad_y + header_h + 8.0 * s;
-    let grid_w = (tray.width() - pad_x * 2.0).max(TRAY_COLS as f32 * 44.0 * s);
-    let cell_w = ((grid_w - gap * (TRAY_COLS as f32 - 1.0)) / TRAY_COLS as f32).max(40.0 * s);
+    let cell_w = ((grid_w - gap * (cols - 1) as f32) / cols as f32).max(1.0);
+    let clip = ui.clip_rect().intersect(tray);
     let cell_rad = paint::radius(if steam_skin { 4.0 * s } else { 10.0 * s });
 
     let mut picked = None;
-    for (idx, item) in items.iter().take(visible_count).enumerate() {
-        let row = idx / TRAY_COLS;
-        let col = idx % TRAY_COLS;
+    for (pos, item) in items[start..start + visible_count].iter().enumerate() {
+        let idx = start + pos;
+        let row = pos / cols;
+        let col = pos % cols;
         let x = tray.left() + pad_x + col as f32 * (cell_w + gap);
         let y = grid_top + row as f32 * (cell_h + gap);
         let cell = Rect::from_min_size(pos2(x, y), vec2(cell_w, cell_h));
-        let hit = bp.focus.item(ui, item_id(idx), cell, ui.clip_rect(), Place::Page);
+        let hit = bp.focus.item(ui, item_id(idx), cell, clip, Place::Page);
+        if hit.focused { index = idx; }
         apply_cell_focus_ring(bp, cell, s, steam_skin, hit.focused);
 
         if steam_skin {
@@ -450,10 +498,12 @@ pub(super) fn draw_tray(
             }
         }
 
-        if hit.activated {
+        if hit.activated && bp.focus.last_dir.is_none() && ui.ctx().current_pass_index() == 0 {
             picked = Some(item.token());
         }
     }
+    let owns = bp.focus.current == Some(item_id(index));
+    ui.ctx().data_mut(|d| d.insert_temp(cache_key, TrayCursor { scope, frame, index, owns }));
 
     (tray_h + 10.0 * s, picked)
 }
@@ -461,6 +511,26 @@ pub(super) fn draw_tray(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave3_picker_visits_every_item_and_wraps_partial_columns() {
+        for cols in 1..=TRAY_COLS {
+            for count in 1..=54 {
+                let mut i = 0;
+                for expected in 0..count {
+                    assert_eq!(i, expected);
+                    let right = tray_next(i, count, cols, Dir::Right).unwrap();
+                    assert_eq!(tray_next(right, count, cols, Dir::Left), Some(i));
+                    let down = tray_next(i, count, cols, Dir::Down).unwrap();
+                    assert_eq!(down % cols, i % cols);
+                    assert_eq!(tray_next(down, count, cols, Dir::Up), Some(i));
+                    i = right;
+                }
+                assert_eq!(i, 0);
+            }
+        }
+        assert_eq!(tray_next(0, 0, 6, Dir::Right), None);
+    }
 
     #[test]
     fn quick_emojis_all_parse_as_steam_text_emoji() {

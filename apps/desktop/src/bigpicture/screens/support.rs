@@ -67,7 +67,7 @@ fn local_game_action(
     }
     match install {
         Some(InstallState::Downloading | InstallState::UpdateRequired) => Some(LocalAction::Downloads),
-        Some(InstallState::Installed) if !soundtrack && found != Some(false) => Some(LocalAction::Manage(app)),
+        Some(InstallState::Installed) if !soundtrack && found == Some(true) => Some(LocalAction::Manage(app)),
         _ => None,
     }
 }
@@ -154,7 +154,8 @@ fn support_row(
     let badge_w = if badge.is_empty() {
         0.0
     } else {
-        let bw = paint::text_width(p, badge, w::font_semibold(15.0 * s));
+        let max_badge_w = (rect.width() * 0.35).max(1.0);
+        let bw = paint::text_width(p, badge, w::font_semibold(15.0 * s)).min(max_badge_w);
         paint::line(
             p,
             pos2(rect.right() - 16.0 * s, cy),
@@ -162,7 +163,7 @@ fn support_row(
             badge,
             w::font_semibold(15.0 * s),
             sub_ink,
-            (rect.width() * 0.35).max(1.0),
+            max_badge_w,
         );
         bw + 24.0 * s
     };
@@ -314,7 +315,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         row(y),
         EntryKind::Local.icon(icons::CARET_LEFT),
         t!("Back"),
-        EntryKind::Local.badge(t!("Read only")),
+        EntryKind::Local.badge(t!("Aurora")),
     )
     .activated
         && can_act
@@ -476,6 +477,7 @@ mod tests {
             Some(LocalAction::Manage(42))
         );
         // Missing folder, soundtracks, unconfirmed installs, and in-game overlay suppress local Manage.
+        assert_eq!(local_game_action(42, Some(InstallState::Installed), None, false, false), None);
         assert_eq!(local_game_action(42, Some(InstallState::Installed), Some(false), false, false), None);
         assert_eq!(local_game_action(42, Some(InstallState::Installed), Some(true), true, false), None);
         assert_eq!(local_game_action(42, Some(InstallState::Installed), Some(true), false, true), None);

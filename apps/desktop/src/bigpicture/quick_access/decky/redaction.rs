@@ -72,6 +72,17 @@ const SENSITIVE_LOG_KEYS: &[&str] = &[
     "clash_secret",
     "controller_secret",
     "external_controller",
+    "proxy_username",
+    "proxy_user",
+    "proxy-user",
+    "proxyuserpwd",
+    "proxyuser",
+    "proxy_password",
+    "proxy_pass",
+    "proxy-password",
+    "proxy-pass",
+    "proxypassword",
+    "proxypass",
     "proxy_url",
     "http_proxy",
     "https_proxy",
@@ -536,7 +547,6 @@ fn redact_bare_userinfo(input: &str, count: &mut usize) -> String {
             && !user.is_empty()
             && !pass.is_empty()
             && !host.is_empty()
-            && host.contains('.')
             && !userinfo.starts_with("[REDACTED")
         {
             out.push_str(REDACTED_CRED);
@@ -791,6 +801,14 @@ fn redact_log_text_counted(input: &str, count: &mut usize) -> String {
     redact_bare_userinfo(&step3, count)
 }
 
+/// Redact before truncation: a credential must not become visible at the
+/// display boundary. Keep every untrusted log field single-line and bounded.
+pub(super) fn safe_log_field(input: &str) -> String {
+    redact_log_text(input).chars().take(512)
+        .map(|ch| if ch.is_control() || matches!(ch, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}') { ' ' } else { ch })
+        .collect()
+}
+
 /// P01a.08: Recursively redact sensitive keys and string values in JSON
 /// payloads for logs, errors, and diagnostics.
 pub(super) fn redact_json_value(value: &Value) -> Value {
@@ -816,14 +834,14 @@ pub(super) fn redact_json_value(value: &Value) -> Value {
 /// redaction of all URLs, tokens, WebDAV credentials, and auth headers.
 #[allow(dead_code)] // Used by host/loader diagnostic formatting and unit tests.
 pub(super) fn format_rpc_diagnostic(plugin: &str, method: &str, args: &[Value], error: Option<&str>) -> String {
-    let safe_plugin = redact_log_text(plugin);
-    let safe_method = redact_log_text(method);
+    let safe_plugin = safe_log_field(plugin);
+    let safe_method = safe_log_field(method);
     let safe_args: Vec<Value> = args.iter().map(redact_json_value).collect();
     let args_str = serde_json::to_string(&safe_args).unwrap_or_else(|_| "[]".to_owned());
     match error {
         Some(err) => format!(
             "decky_rpc plugin={safe_plugin} method={safe_method} args={args_str} error={}",
-            redact_log_text(err)
+            safe_log_field(err)
         ),
         None => format!("decky_rpc plugin={safe_plugin} method={safe_method} args={args_str}"),
     }
@@ -1111,5 +1129,24 @@ mod tests {
         ] {
             assert!(!is_outbound_report_method(local_only), "unexpected outbound report match: {local_only}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wave4_tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_proxy_fields_never_escape_the_runtime_logger() {
+        let args = [serde_json::json!({
+            "proxy_username": "demo-proxy-user", "proxyPassword": "demo-proxy-word",
+            "endpoint": "testuser:testword@localhost", "result": "ok"
+        })];
+        let log = format_rpc_diagnostic("Sample\nPlugin", "sample_status", &args, Some("proxy_user=mock-user"));
+        for sample in ["demo-proxy-user", "demo-proxy-word", "testword", "mock-user", "\n"] {
+            assert!(!log.contains(sample));
+        }
+        assert!(log.contains("ok"));
+        assert_eq!(safe_log_field(&"x".repeat(700)).chars().count(), 512);
     }
 }

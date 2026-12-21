@@ -5,6 +5,8 @@
 //! `probe [--unlock ACH_NAME] [--stat NAME=VALUE] [--cloud]`
 //! Writes only when asked (use with Spacewar, app 480).
 
+#[cfg(windows)]
+mod legacy {
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::time::{Duration, Instant};
 
@@ -691,7 +693,7 @@ fn cert_test(dll: &str) -> ! {
     std::process::exit(0);
 }
 
-fn main() {
+pub(super) fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let (Some(dll), Some("cert")) = (args.iter().position(|a| a == "--direct").and_then(|i| args.get(i + 1)), args.iter().position(|a| a == "--test").and_then(|i| args.get(i + 1)).map(|s| s.as_str())) {
         cert_test(dll);
@@ -974,4 +976,386 @@ fn main() {
     }
     call!(api, "SteamAPI_Shutdown", fn() -> (),);
     println!("done");
+}
+}
+
+// Standalone 64-bit ABI consumer. Only the isolated launcher can supply a
+// fresh, authenticated fixture endpoint; never load steam_api/Steam here.
+#[cfg(target_pointer_width = "64")]
+mod isolated {
+    use std::ffi::{CStr, c_char};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+    use std::time::{Duration, Instant};
+
+    const TAG: &str = "AURORA_G11_G13_NATIVE_ABI_V1";
+    const APP: u32 = 480;
+    type R<T> = Result<T, &'static str>;
+
+    fn guard() -> R<()> {
+        let endpoint = std::env::var("STEAMINRUST_IPC").map_err(|_| "missing fixture")?;
+        let (addr, token) = endpoint.split_once('|').ok_or("endpoint")?;
+        let port: u16 = addr
+            .strip_prefix("tcp:127.0.0.1:")
+            .ok_or("not loopback")?
+            .parse()
+            .map_err(|_| "port")?;
+        if port == 0
+            || token.len() != 32
+            || !token.bytes().all(|x| x.is_ascii_hexdigit())
+            || std::env::var("STEAMINRUST_NO_INGAME_OVERLAY").as_deref() != Ok("1")
+            || std::env::var("STEAMINRUST_STEAM_INPUT").as_deref() != Ok("0")
+            || std::env::var("SteamAppId").as_deref() != Ok("480")
+        {
+            return Err("invalid isolated environment");
+        }
+        // Neither a production Aurora server nor a legacy Steam DLL implements
+        // this handshake. Do not touch any Steam interface before it succeeds.
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let mut stream = TcpStream::connect_timeout(&addr.into(), Duration::from_secs(2))
+            .map_err(|_| "connect")?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .map_err(|_| "timeout")?;
+        writeln!(stream, "{TAG} {token}").map_err(|_| "write challenge")?;
+        let mut response = String::new();
+        BufReader::new(stream.take(128))
+            .read_line(&mut response)
+            .map_err(|_| "read challenge")?;
+        if response != format!("isolated-v1 {token}\n") {
+            return Err("wrong fixture");
+        }
+        Ok(())
+    }
+
+    // Every slot is looked up by public SDK interface version and method.
+    // Narrowly scoped to the 64-bit ABI; no pointers from the wire.
+    struct Interface {
+        obj: usize,
+        version: &'static CStr,
+    }
+    impl Interface {
+        fn new(version: &'static CStr) -> R<Self> {
+            let mut err = -1_i32;
+            let obj = unsafe {
+                steamclient::CreateInterface(
+                    version.as_ptr() as usize,
+                    &mut err as *mut _ as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            if obj == 0 || err != 0 {
+                return Err("interface unavailable");
+            }
+            Ok(Self { obj, version })
+        }
+        fn address(&self, name: &str) -> R<usize> {
+            let idx = steamclient::slot_of(self.version.to_str().map_err(|_| "version")?, name)
+                .ok_or("missing slot")?;
+            let f = unsafe { *(*(self.obj as *const *const usize)).add(idx) };
+            if f == 0 { Err("null slot") } else { Ok(f) }
+        }
+    }
+    macro_rules! method {
+        ($iface:expr, $name:literal, ($($ty:ty),*) -> $ret:ty) => {{
+            let addr = $iface.address($name)?;
+            unsafe { std::mem::transmute::<usize, extern "C" fn(usize, $($ty),*) -> $ret>(addr) }
+        }}
+    }
+    fn check(ok: bool) -> R<()> {
+        if ok { Ok(()) } else { Err("unexpected result") }
+    }
+    #[repr(C)]
+    struct Msg {
+        user: i32,
+        id: i32,
+        ptr: *mut u8,
+        size: i32,
+    }
+    fn inspect_callback<T>(id: i32, inspect: impl FnOnce(&[u8]) -> R<T>) -> R<T> {
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            let mut msg = Msg {
+                user: 0,
+                id: 0,
+                ptr: std::ptr::null_mut(),
+                size: 0,
+            };
+            let got = unsafe {
+                steamclient::Steam_BGetCallback(1, &mut msg as *mut _ as usize, 0, 0, 0, 0, 0, 0)
+            };
+            if got == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            if msg.id == id {
+                // Complete all SDK reads within the callback's own lifetime.
+                let result = if msg.size > 0 && msg.size <= 4096 && !msg.ptr.is_null() {
+                    inspect(unsafe { std::slice::from_raw_parts(msg.ptr, msg.size as usize) })
+                } else {
+                    Err("invalid callback body")
+                };
+                unsafe { steamclient::Steam_FreeLastCallback(1, 0, 0, 0, 0, 0, 0, 0) };
+                return result;
+            }
+            unsafe { steamclient::Steam_FreeLastCallback(1, 0, 0, 0, 0, 0, 0, 0) };
+        }
+        Err("callback timeout")
+    }
+    fn callback(id: i32) -> R<Vec<u8>> {
+        inspect_callback(id, |body| Ok(body.to_vec()))
+    }
+    fn call_result<const N: usize>(call: u64, id: i32) -> R<[u8; N]> {
+        check(call != 0)?;
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            let (mut buf, mut failed) = ([0u8; N], false);
+            if unsafe {
+                steamclient::Steam_GetAPICallResult(
+                    1,
+                    call,
+                    buf.as_mut_ptr(),
+                    N as i32,
+                    id,
+                    &mut failed,
+                )
+            } {
+                return if failed {
+                    Err("async call failed")
+                } else {
+                    Ok(buf)
+                };
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err("async call timeout")
+    }
+    fn floating(u: &Interface) -> R<()> {
+        check(
+            method!(u,"ShowFloatingGamepadTextInput",(i32,i32,i32,i32,i32)->bool)(
+                u.obj, 0, 100, 200, 320, 48,
+            ),
+        )?;
+        check(method!(u,"DismissFloatingGamepadTextInput",()->bool)(u.obj))?;
+        check(callback(738)?.len() == 1)
+    }
+    fn modal(u: &Interface, submit: bool) -> R<()> {
+        let desc = if submit {
+            c"fixture-submit"
+        } else {
+            c"fixture-cancel"
+        };
+        let original = c"keep-original";
+        check(
+            method!(u,"ShowGamepadTextInput",(i32,i32,*const c_char,u32,*const c_char)->bool)(
+                u.obj,
+                0,
+                0,
+                desc.as_ptr(),
+                32,
+                original.as_ptr(),
+            ),
+        )?;
+        inspect_callback(714, |bytes| {
+            let expected = c"拼音候选".to_bytes_with_nul();
+            let n = if submit { expected.len() as u32 } else { 0 };
+            check(
+                bytes.len() == 12
+                    && bytes[0] == submit as u8
+                    && bytes[4..8] == n.to_le_bytes()
+                    && bytes[8..12] == APP.to_le_bytes(),
+            )?;
+            check(method!(u,"GetEnteredGamepadTextLength",()->u32)(u.obj) == n)?;
+            let mut out = [0u8; 64];
+            out[..original.to_bytes_with_nul().len()].copy_from_slice(original.to_bytes_with_nul());
+            let before = out;
+            let ok = method!(u,"GetEnteredGamepadTextInput",(*mut c_char,u32)->bool)(
+                u.obj,
+                out.as_mut_ptr().cast(),
+                64,
+            );
+            check(if submit {
+                ok && &out[..expected.len()] == expected
+            } else {
+                !ok && out == before
+            })
+        })
+    }
+    fn stats(s: &Interface) -> R<()> {
+        check(method!(s,"SetAchievement",(*const c_char)->bool)(
+            s.obj,
+            c"PROBE_ACH".as_ptr(),
+        ))?;
+        check(method!(s,"SetStatInt32",(*const c_char,i32)->bool)(
+            s.obj,
+            c"PROBE_SCORE".as_ptr(),
+            19,
+        ))?;
+        check(method!(s,"StoreStats",()->bool)(s.obj))?;
+        let ach = callback(1103)?;
+        check(
+            ach.len() >= 137
+                && ach[..8] == u64::from(APP).to_le_bytes()
+                && ach[9..19] == *b"PROBE_ACH\0",
+        )?;
+        let st = callback(1102)?;
+        check(
+            st.len() >= 12
+                && st[..8] == u64::from(APP).to_le_bytes()
+                && st[8..12] == 1_i32.to_le_bytes(),
+        )
+    }
+    fn leaderboard(s: &Interface) -> R<()> {
+        let f = method!(s,"FindLeaderboard",(*const c_char)->u64)(s.obj, c"PROBE_LB".as_ptr());
+        let found = call_result::<16>(f, 1104)?;
+        let lb = u64::from_le_bytes(found[..8].try_into().unwrap());
+        check(lb == 73 && found[8] == 1)?;
+        let u = method!(s,"UploadLeaderboardScore",(u64,i32,i32,*const i32,i32)->u64)(
+            s.obj, lb, 2, 37, &11, 1,
+        );
+        let up = call_result::<32>(u, 1106)?;
+        check(up[0] == 1 && up[8..16] == lb.to_le_bytes() && up[16..20] == 37_i32.to_le_bytes())?;
+        let d = method!(s,"DownloadLeaderboardEntries",(u64,i32,i32,i32)->u64)(s.obj, lb, 0, 1, 1);
+        let rows = call_result::<24>(d, 1105)?;
+        let set = u64::from_le_bytes(rows[8..16].try_into().unwrap());
+        check(rows[..8] == lb.to_le_bytes() && set != 0 && rows[16..20] == 1_i32.to_le_bytes())?;
+        let mut row = [0u8; 32];
+        let mut detail = 0i32;
+        check(
+            method!(s,"GetDownloadedLeaderboardEntry",(u64,i32,*mut u8,*mut i32,i32)->bool)(
+                s.obj,
+                set,
+                0,
+                row.as_mut_ptr(),
+                &mut detail,
+                1,
+            ),
+        )?;
+        check(
+            row[0..8] == 901_u64.to_le_bytes()
+                && row[8..12] == 1_i32.to_le_bytes()
+                && row[12..16] == 37_i32.to_le_bytes()
+                && detail == 11,
+        )
+    }
+    fn inventory(i: &Interface, op: &str) -> R<()> {
+        let mut h = -1;
+        let (def, qty, id) = (14_i32, 1_u32, 7001_u64);
+        let ok = match op {
+            "all" => method!(i,"GetAllItems",(*mut i32)->bool)(i.obj, &mut h),
+            "drop" => method!(i,"TriggerItemDrop",(*mut i32,i32)->bool)(i.obj, &mut h, 12),
+            "consume" => method!(i,"ConsumeItem",(*mut i32,u64,u32)->bool)(i.obj, &mut h, id, qty),
+            "exchange" => {
+                method!(i,"ExchangeItems",(*mut i32,*const i32,*const u32,u32,*const u64,*const u32,u32)->bool)(
+                    i.obj, &mut h, &def, &qty, 1, &id, &qty, 1,
+                )
+            }
+            "properties" => {
+                let u = method!(i,"StartUpdateProperties",()->u64)(i.obj);
+                check(
+                    u != 0
+                        && method!(i,"SetPropertyString",(u64,u64,*const c_char,*const c_char)->bool)(
+                            i.obj,
+                            u,
+                            id,
+                            c"probe".as_ptr(),
+                            c"yes".as_ptr(),
+                        ),
+                )?;
+                method!(i,"SubmitUpdateProperties",(u64,*mut i32)->bool)(i.obj, u, &mut h)
+            }
+            _ => return Err("op"),
+        };
+        check(ok && h > 0)?;
+        let verify = (|| {
+            let b = callback(4700)?;
+            check(b.len() == 8 && b[..4] == h.to_le_bytes() && b[4..8] == 1_i32.to_le_bytes())?;
+            check(method!(i,"GetResultStatus",(i32)->i32)(i.obj, h) == 1)?;
+            let mut count = 1;
+            let mut row = [0u8; 16];
+            check(method!(i,"GetResultItems",(i32,*mut u8,*mut u32)->bool)(
+                i.obj,
+                h,
+                row.as_mut_ptr(),
+                &mut count,
+            ))?;
+            let (want_id, want_def, want_qty) = match op {
+                "all" => (7001_u64, 12_i32, 3_u16),
+                "drop" => (7001, 12, 4),
+                "consume" => (7001, 12, 3),
+                "exchange" => (7002, 14, 1),
+                _ => (7001, 12, 2),
+            };
+            check(
+                count == 1
+                    && row[..8] == want_id.to_le_bytes()
+                    && row[8..12] == want_def.to_le_bytes()
+                    && row[12..14] == want_qty.to_le_bytes(),
+            )?;
+            if op == "properties" {
+                let mut value = [0u8; 16];
+                let mut len = value.len() as u32;
+                check(
+                    method!(i,"GetResultItemProperty",(i32,u32,*const c_char,*mut c_char,*mut u32)->bool)(
+                        i.obj,
+                        h,
+                        0,
+                        c"probe".as_ptr(),
+                        value.as_mut_ptr().cast(),
+                        &mut len,
+                    ),
+                )?;
+                check(&value[..4] == b"yes\0")?;
+            }
+            Ok(())
+        })();
+        method!(i,"DestroyResult",(i32)->())(i.obj, h);
+        verify
+    }
+    pub fn run() -> Result<(), &'static str> {
+        guard()?;
+        let u = Interface::new(c"SteamUtils010")?;
+        let s = Interface::new(c"STEAMUSERSTATS_INTERFACE_VERSION012")?;
+        let i = Interface::new(c"STEAMINVENTORY_INTERFACE_V003")?;
+        let mut rows = std::collections::BTreeMap::new();
+        rows.insert("floating", floating(&u).is_ok());
+        rows.insert("submit", modal(&u, true).is_ok());
+        rows.insert("cancel", modal(&u, false).is_ok());
+        rows.insert("stats", stats(&s).is_ok());
+        rows.insert("leaderboard", leaderboard(&s).is_ok());
+        for op in ["all", "drop", "consume", "exchange", "properties"] {
+            rows.insert(op, inventory(&i, op).is_ok());
+        }
+        println!(
+            "{} {}",
+            TAG,
+            serde_json::to_string(&rows).map_err(|_| "json")?
+        );
+        check(rows.values().all(|ok| *ok))
+    }
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--g11-g13-isolated") {
+        if args.len() != 1 {
+            std::process::exit(2);
+        }
+        #[cfg(target_pointer_width = "64")]
+        std::process::exit(if isolated::run().is_ok() { 0 } else { 1 });
+        #[cfg(not(target_pointer_width = "64"))]
+        std::process::exit(2);
+    }
+    #[cfg(windows)]
+    legacy::main();
+    #[cfg(not(windows))]
+    {
+        eprintln!("Only --g11-g13-isolated is supported on this platform.");
+        std::process::exit(2);
+    }
 }

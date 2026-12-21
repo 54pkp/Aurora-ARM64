@@ -241,7 +241,7 @@ pub(crate) struct InhibitorEntry {
 #[cfg(any(test, target_os = "linux"))]
 impl InhibitorEntry {
     pub(crate) fn blocks_sleep(&self) -> bool {
-        self.mode.trim().eq_ignore_ascii_case("block")
+        matches!(self.mode.trim().to_ascii_lowercase().as_str(), "block" | "block-weak")
             && self
                 .what
                 .split(':')
@@ -278,10 +278,11 @@ pub(crate) fn resolve_suspend_inhibitor_availability(
     if !has_own_sleep_block {
         return Availability::Blocked(Blocked::Inhibited);
     }
-    if can_suspend_raw.trim().to_ascii_lowercase().starts_with("challenge") {
-        Availability::Challenge
-    } else {
-        Availability::Ready
+    match can_suspend_raw.trim().to_ascii_lowercase().as_str() {
+        "challenge-inhibitor-blocked" => Availability::Challenge,
+        "inhibited" | "inhibitor-blocked" => Availability::Ready,
+        // Do not upgrade an unrecognized future capability to "Ready".
+        _ => Availability::Blocked(Blocked::Inhibited),
     }
 }
 
@@ -2474,6 +2475,12 @@ mod tests {
             ),
             Availability::Ready
         );
+        let mut weak_foreign = foreign_sleep_block.clone();
+        weak_foreign.mode = "block-weak".into();
+        assert_eq!(resolve_suspend_inhibitor_availability("inhibitor-blocked",
+            &[aurora_own.clone(), weak_foreign], my_pid), Availability::Blocked(Blocked::Inhibited));
+        assert_eq!(resolve_suspend_inhibitor_availability("future-unknown-inhibitor-state",
+            &[aurora_own.clone()], my_pid), Availability::Blocked(Blocked::Inhibited));
         // Foreign sleep block MUST stay Blocked::Inhibited.
         assert_eq!(
             resolve_suspend_inhibitor_availability(

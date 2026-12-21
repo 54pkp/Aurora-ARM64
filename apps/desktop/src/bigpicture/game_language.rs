@@ -84,10 +84,8 @@ impl Update {
                 .as_deref()
                 .is_some_and(|l| l.eq_ignore_ascii_case(chosen))
             || game.library.as_os_str().is_empty()
-            || app.install_dir.is_empty()
+            || !local::is_valid_folder_name(&app.install_dir)
             || game.install_dir != game.library.join("steamapps/common").join(&app.install_dir)
-            || app.install_dir.contains(['/', '\\'])
-            || matches!(app.install_dir.as_str(), "." | "..")
         {
             return None;
         }
@@ -663,6 +661,13 @@ mod tests {
         };
         let state = read(&game);
         let plan = Update::plan(&app, &game, "schinese", &state).unwrap();
+        for invalid in ["Demo:extra", "Demo.", "NUL"] {
+            let mut candidate = app.clone();
+            candidate.install_dir = invalid.to_string();
+            let mut install = game.clone();
+            install.install_dir = game.library.join("steamapps/common").join(invalid);
+            assert!(Update::plan(&candidate, &install, "schinese", &state).is_none());
+        }
         let req = plan.request(&root);
         assert_eq!(req.library, card);
         assert_eq!(req.steam_root, root);

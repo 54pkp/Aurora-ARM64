@@ -148,8 +148,11 @@ fn run_move_preflight(
     game: &model::InstalledGame,
     dest: &Path,
     running_apps: &[AppId],
+    same_mount: bool,
 ) -> Result<MovePreflightReport, String> {
-    storage_breakdown::preflight_move_game(game, dest, running_apps, None).map_err(
+    storage_breakdown::preflight_move_game_at_selection(
+        game, dest, running_apps, None, same_mount.then_some(SAME_MOUNT_MARGIN),
+    ).map_err(
         |reason: MovePreflightError| {
             t!("Move preflight check failed: {reason}", reason = reason)
         },
@@ -606,7 +609,7 @@ pub(super) fn show(
                 .into_iter()
                 .chain(f.app.state.launching)
                 .collect();
-            if let Err(preflight_msg) = run_move_preflight(g, &r.destination, &running_apps) {
+            if let Err(preflight_msg) = run_move_preflight(g, &r.destination, &running_apps, r.same_mount) {
                 bp.manage.next_focus = Some(back);
                 f.actions.push(extensions::Action::Toast(preflight_msg));
                 ui.ctx().request_repaint();
