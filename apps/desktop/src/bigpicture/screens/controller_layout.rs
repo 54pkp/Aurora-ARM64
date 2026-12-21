@@ -74,6 +74,8 @@ enum GyroBehaviorMode {
 }
 
 impl GyroBehaviorMode {
+    // Only modes that the per-game controller model really supports.
+    const CHOICES: [Self; 3] = [Self::Off, Self::AsMouse, Self::AsRightStick];
     const fn next(self) -> Self {
         match self {
             Self::Off => Self::AsRightStick,
@@ -1023,6 +1025,19 @@ fn save_r5_to(
     true
 }
 
+/// Clone before publishing. A cancelled menu never calls this; a failed write keeps the old mode.
+fn save_gyro_to(store: &mut GameControllerConfigStore, app_id: AppId, mode: GyroBehaviorMode,
+    write: impl FnOnce(&GameControllerConfigStore) -> std::io::Result<()>) -> bool {
+    if app_id == 0 { return false; }
+    let mut next = store.clone();
+    let mut cfg = next.get(app_id);
+    if cfg.gyro_behavior == mode { return true; }
+    cfg.gyro_behavior = mode;
+    if !next.set(app_id, cfg) || write(&next).is_err() { return false; }
+    *store = next;
+    true
+}
+
 fn save_r5(app_id: AppId, program: Option<R5Program>) -> bool {
     let mut guard = controller_config_store()
         .lock()
@@ -1080,6 +1095,8 @@ enum View {
     Templates,
     TemplatePreview(ControllerTemplateId),
     R5(R5Page),
+    GyroIntro,
+    GyroChoices,
     Preview,
     Confirm,
     Verified,
@@ -1154,6 +1171,8 @@ pub(in crate::bigpicture) struct Picker {
     preview_kind: VirtualMenuPreviewKind,
     preview_slot: usize,
     r5_save_failed: bool,
+    gyro_from_overview: bool,
+    restore_gyro_focus: bool,
 }
 
 impl Picker {
@@ -1272,6 +1291,12 @@ impl Picker {
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
         if self.view == View::Closed {
             return false;
+        }
+        if matches!(self.view, View::GyroIntro | View::GyroChoices) {
+            self.return_to_entry = self.gyro_from_overview;
+            self.restore_gyro_focus = !self.gyro_from_overview;
+            self.switch(if self.gyro_from_overview { View::Closed } else { View::Browse });
+            return true;
         }
         if let View::R5(page) = self.view {
             self.switch(page.parent().map_or(View::Browse, View::R5));
@@ -1649,6 +1674,8 @@ pub(super) fn open_from_overview(
     }
     let root = f.app.local.steam_root.clone();
     let steam_skin = bp.is_steam_skin();
+    let open_gyro = section == Some(ControllerBindingSection::Gyro)
+        && crate::bigpicture::steam_ui::gap5_picker::unit(bp, ui, f.view, f.s).is_some();
     let picker = &mut bp.settings.layout;
     if picker.root != root || picker.wake != wake {
         *picker = Picker::default();
@@ -1666,6 +1693,12 @@ pub(super) fn open_from_overview(
     picker.pads = Some(bp.pads);
     picker.selection.bind(scope, &client::app_binding(id));
     picker.selection.items.clear();
+    if open_gyro {
+        picker.gyro_from_overview = true;
+        picker.switch(View::GyroIntro);
+        ui.ctx().request_repaint();
+        return;
+    }
     picker.load(ui.ctx(), move || Reply::Items(game_input::catalog(
         client::managed_options(&root, model::account_id(scope.owner), id),
     )));
@@ -1726,6 +1759,56 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let epoch = picker.epoch;
     let ready = picker.displayed.replace(epoch) == Some(epoch) && !bp.focus.moved;
     let key = |slot: usize| Id::unique(("bp-local-layout", scope.owner, id, scope.opened, epoch, slot));
+    if matches!(picker.view, View::GyroIntro | View::GyroChoices) {
+        use crate::bigpicture::steam_ui::{gap5_geometry::Menu, gap5_picker, primitives::{self, SpButtonKind, SpDropdownOutcome}};
+        let screen = f.view;
+        if let Some(unit) = gap5_picker::unit(bp, ui, screen, s) {
+            if picker.view == View::GyroIntro {
+                let card = Rect::from_center_size(screen.center(), vec2(780.0 * unit, 290.0 * unit));
+                let chrome = primitives::sp_modal_shell(ui, screen, card, 1.0, Some(zh("Gyro behavior", "陀螺仪行为")), s);
+                let inside = chrome.content_rect.shrink(16.0*s);
+                let description = zh("Choose how this game uses motion input.", "选择这个游戏使用陀螺仪输入的方式。");
+                ui.painter().text(inside.left_top(),egui::Align2::LEFT_TOP,icons::CONTROLLER,
+                    w::font(28.0*s),egui::Color32::from_rgb(184,188,191));
+                paint::line(ui.painter(), inside.left_top()+vec2(40.0*s,0.0), egui::Align2::LEFT_TOP, description,
+                    w::font_medium(17.0*s), egui::Color32::WHITE, (inside.width()-40.0*s).max(1.0));
+                let button = Rect::from_min_max(pos2(inside.left(), inside.bottom()-46.0*s), inside.max);
+                bp.focus.current = Some(key(0));
+                let ok = primitives::sp_button(ui,&mut bp.focus,key(0),button,screen,None,
+                    zh("OK","确定"),SpButtonKind::Neutral,None,s);
+                if chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) { picker.back(); }
+                else if ready && ok.activated { picker.switch(View::GyroChoices); }
+            } else {
+                let modes = &GyroBehaviorMode::CHOICES;
+                let current = controller_config(id).gyro_behavior;
+                let mut labels: Vec<_> = modes.iter().map(|mode| mode.label()).collect();
+                labels.push(t!("Cancel"));
+                match gap5_picker::show(ui,&mut bp.focus,screen,key(1),Menu::Gyro,&labels,
+                    modes.iter().position(|&mode| mode == current),unit,s) {
+                    SpDropdownOutcome::Selected(i) if ready => {
+                        if let Some(&mode) = modes.get(i) {
+                            let apply = || {
+                                let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
+                                save_gyro_to(&mut store,id,mode,|cfg| save_controller_config_to_path(&controller_config_path(),cfg))
+                            };
+                            let ok = match (input.as_ref(), wake) {
+                                (Some(source),Some(stamp)) => source.if_current(stamp,apply).unwrap_or(false),
+                                (None,None) => apply(),
+                                _ => false,
+                            };
+                            if !ok { f.actions.push(extensions::Action::Toast(zh("Gyro setting was not saved.","陀螺仪设置未保存。").into())); }
+                        }
+                        picker.back();
+                    }
+                    SpDropdownOutcome::Cancelled => { picker.back(); }
+                    _ => {}
+                }
+            }
+        } else { picker.back(); }
+        if before != picker.epoch { ui.ctx().request_repaint(); }
+        bp.settings.layout = picker;
+        return Some(screen.height());
+    }
     heading(ui, f, &mut y, t!("Local layouts"));
     bp.bg_want = Some(id);
     bp.preferred = Some(key(0));
@@ -2057,9 +2140,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     let mut focused_row_action = None;
                     for (idx, (row_spec, action)) in section_rows.into_iter().enumerate() {
                         let row_rect = layout.binding_row_rect(rows_rect, idx);
-                        let hit = bp.focus.item(
-                            ui,
-                            Id::unique((
+                        let row_id = Id::unique((
                                 "bp-steam-ctrl-row",
                                 scope.owner,
                                 id,
@@ -2067,7 +2148,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 epoch,
                                 picker.steam_section.index(),
                                 idx,
-                            )),
+                            ));
+                        if matches!(action, SteamRowAction::CycleGyroBehavior) && picker.restore_gyro_focus {
+                            bp.focus.current = Some(row_id);
+                            picker.restore_gyro_focus = false;
+                        }
+                        let hit = bp.focus.item(ui,row_id,
                             row_rect,
                             ui.clip_rect(),
                             Place::Page,
@@ -2104,9 +2190,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                     else { update_controller_config(id, |c| c.back_paddles.cycle(p)); }
                                 }
                                 SteamRowAction::CycleGyroBehavior => {
-                                    update_controller_config(id, |c| {
-                                        c.gyro_behavior = c.gyro_behavior.next();
-                                    });
+                                    if crate::bigpicture::steam_ui::gap5_picker::unit(bp,ui,f.view,s).is_some() {
+                                        picker.gyro_from_overview = false;
+                                        picker.switch(View::GyroIntro);
+                                    } else {
+                                        update_controller_config(id, |c| c.gyro_behavior = c.gyro_behavior.next());
+                                    }
                                 }
                                 SteamRowAction::CycleActionSet => {
                                     update_controller_config(id, |c| c.cycle_action_set(1));
@@ -2658,7 +2747,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     note(ui, f, &mut y, &line);
                 }
             }
-            View::Closed | View::Verified => {}
+            View::Closed | View::Verified | View::GyroIntro | View::GyroChoices => {}
         }
     }
     // The visible Back row, like B, must retire a queued verification before
@@ -2698,6 +2787,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w194_gyro_cancel_and_failed_write_preserve_per_game_state() {
+        let mut store = GameControllerConfigStore::default();
+        assert!(!save_gyro_to(&mut store,0,GyroBehaviorMode::AsMouse,|_| panic!("zero id")));
+        assert!(!save_gyro_to(&mut store,42,GyroBehaviorMode::AsMouse,|_| Err(std::io::Error::other("stub"))));
+        assert_eq!(store.get(42).gyro_behavior,GyroBehaviorMode::Off);
+        assert!(save_gyro_to(&mut store,42,GyroBehaviorMode::AsMouse,|_| Ok(())));
+        assert_eq!(store.get(42).gyro_behavior,GyroBehaviorMode::AsMouse);
+        assert_eq!(store.get(43).gyro_behavior,GyroBehaviorMode::Off);
+        let mut picker = Picker { view: View::GyroChoices, gyro_from_overview: true,..Default::default() };
+        assert!(picker.back() && picker.return_to_entry && picker.view == View::Closed);
+        picker.gyro_from_overview = false;
+        picker.switch(View::GyroIntro);
+        assert!(picker.back() && picker.restore_gyro_focus && picker.view == View::Browse);
+    }
 
     #[test]
     fn w183_r5_editor_persists_a_real_per_game_timeline() {

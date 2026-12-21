@@ -83,7 +83,7 @@ impl Panel {
     }
 
     #[cfg(target_os = "linux")]
-    fn ensure_snapshot(
+    pub(super) fn ensure_snapshot(
         &mut self,
         app_id: AppId,
         installed: &InstalledGame,
@@ -400,6 +400,7 @@ pub(super) fn show(
     y: &mut f32,
     left: f32,
     width: f32,
+    external_tool_picker: bool,
 ) {
     let s = f.s;
     let row_h = 58.0 * s;
@@ -475,6 +476,7 @@ pub(super) fn show(
     *y = card.bottom() + 12.0 * s;
 
     // 2. Per-game Compatibility Tool selector (Automatic / Proton / Wine Cellar).
+    if !external_tool_picker {
     let tool_icon = if snap
         .config
         .compat_tool
@@ -599,6 +601,7 @@ pub(super) fn show(
             bp.manage.runtime.invalidate();
         }
         *y += sub_step + 6.0 * s;
+    }
     }
 
     // 3. Per-game opt-in toggle for Aurora's offline-verified 32/64-bit Steamworks guest layer.

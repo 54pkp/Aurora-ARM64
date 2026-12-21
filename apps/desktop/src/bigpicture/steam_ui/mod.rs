@@ -22,6 +22,8 @@ pub(crate) mod chrome;
 pub(crate) mod controller;
 pub(crate) mod detail;
 pub(crate) mod game_menus;
+pub(crate) mod gap5_geometry;
+pub(crate) mod gap5_picker;
 pub(crate) mod glyphs;
 pub(crate) mod home;
 pub(crate) mod library;

@@ -1111,6 +1111,18 @@ fn resolution_label(mode: &str) -> &str {
     match mode { "Default" => t!("Default"), "Native" => t!("Native display resolution"), other => other }
 }
 
+#[cfg(all(test,target_os = "linux"))]
+#[test]
+fn w194_compat_back_restores_the_real_opener_without_writing() {
+    let mut state = manage::ManageState::default();
+    state.gap5_tools = Some(manage::Gap5Tools { owner:7, id:42, path:None, current:None,
+        options:vec![(None,"Automatic".into()),(Some("stub".into()),"Stub tool".into())], armed:false });
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    assert!(state.cancel_inline_confirm(&mut focus));
+    assert!(state.gap5_tools.is_none() && focus.current == Some(Id::unique(("bp-manage-compat-tool",42u32))));
+    assert!(!state.cancel_inline_confirm(&mut focus));
+}
+
 #[test]
 fn w181_resolution_selection_preserves_custom_values_and_default() {
     let options = resolution_choices(Some("1680x1050"));
@@ -1870,6 +1882,58 @@ pub(crate) fn draw_properties(
         bp.manage.property_tab = GamePropertiesTab::Betas;
     } else if bp.manage.dlc_plan.is_some() {
         bp.manage.property_tab = GamePropertiesTab::Dlc;
+    }
+
+    #[cfg(target_os = "linux")]
+    let gap5_unit = super::gap5_picker::unit(bp,ui,orig_view,s);
+    #[cfg(target_os = "linux")]
+    let gap5_enabled = gap5_unit.is_some() && !f.app.demo && id != 0 && f.app.state.steam_id != 0
+        && owned.as_ref().is_some_and(|app| !app.is_dlc());
+    #[cfg(target_os = "linux")]
+    let all_key = Id::unique(("w194-compat-all", f.app.state.steam_id, id));
+    #[cfg(target_os = "linux")]
+    if let Some(mut sheet) = bp.manage.gap5_tools.take() {
+        let valid = gap5_enabled && sheet.id == id && sheet.owner == f.app.state.steam_id
+            && sheet.path.as_deref() == installed.as_ref().map(|g| g.install_dir.as_path())
+            && bp.manage.property_tab == GamePropertiesTab::Compatibility
+            && !has_inline_confirm && bp.manage.launch.is_none() && !op_busy && !running
+            && f.app.state.launching != Some(id);
+        if valid && let (Some(unit),Some(app)) = (gap5_unit,owned.as_ref()) {
+            let mut labels: Vec<_> = sheet.options.iter().map(|(_,label)| label.as_str()).collect();
+            labels.push(t!("Cancel"));
+            let is_selected = |tool: &Option<String>| match (tool.as_deref(),sheet.current.as_deref()) {
+                (None,None) => true, (Some(a),Some(b)) => client::runtime_config::tool_name_matches(a,b), _ => false,
+            };
+            let selected = sheet.options.iter().position(|(name,_)| is_selected(name));
+            let modal_id = Id::unique(("w194-proton-sheet",sheet.owner,id));
+            match super::gap5_picker::show(ui,&mut bp.focus,orig_view,modal_id,super::gap5_geometry::Menu::Proton,
+                &labels,selected,unit,s) {
+                SpDropdownOutcome::Open => {
+                    sheet.armed = true; bp.manage.gap5_tools = Some(sheet); return orig_view.height();
+                }
+                SpDropdownOutcome::Selected(_) if !sheet.armed => {
+                    sheet.armed = true; bp.manage.gap5_tools = Some(sheet); return orig_view.height();
+                }
+                SpDropdownOutcome::Selected(i) if i < sheet.options.len() && Some(i) != selected => {
+                    // Re-check the displayed key, not just the row index, before any explicit save.
+                    let choice = &sheet.options[i].0;
+                    let fresh = manage::gap5_tool_choices(bp,sheet.owner,id,installed.as_ref(),app,true);
+                    if client::runtime_config::get(id).compat_tool == sheet.current && fresh.options.iter().any(|(k,_)| k == choice) {
+                        match client::runtime_config::set_compat_tool(id,choice.clone()) {
+                            Ok(_) => manage::invalidate_gap5_choice(bp,id,installed.as_ref()),
+                            Err(err) => f.actions.push(extensions::Action::Toast(t!("Compatibility tool could not be saved: {err}", err = err.to_string()))),
+                        }
+                    } else {
+                        f.actions.push(extensions::Action::Toast(t!("The saved compatibility choice is unavailable for this installation.").into()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        bp.focus.current = Some(Id::unique(("bp-manage-compat-tool",id)));
+        bp.focus.moved = true;
+        ui.ctx().request_repaint();
+        return orig_view.height();
     }
 
     // If a dropdown overlay is currently open, paint passive background chrome and route
@@ -2680,6 +2744,27 @@ pub(crate) fn draw_properties(
 
         }
         GamePropertiesTab::Compatibility => {
+            #[cfg(target_os = "linux")]
+            if gap5_enabled && let Some(app) = owned.as_ref() {
+                let show_all = ui.ctx().data(|d| d.get_temp::<bool>(all_key)).unwrap_or(false);
+                let busy = op_busy || running || f.app.state.launching == Some(id);
+                let summary = client::app_proton(id).map(|raw| raw.chars().filter(|c| !c.is_control()).take(96).collect::<String>())
+                    .unwrap_or_else(|| t!("Automatic").to_owned());
+                let opener = Id::unique(("bp-manage-compat-tool",id));
+                if primitives::sp_row_action(ui,&mut bp.focus,opener,Rect::from_min_size(pos2(left,y),vec2(width,row_h)),
+                    clip,t!("Compatibility tool"),None,Some(&summary),false,s).activated && !busy {
+                    bp.manage.gap5_tools = Some(manage::gap5_tool_choices(bp,f.app.state.steam_id,id,installed.as_ref(),app,show_all));
+                    ui.ctx().request_repaint();
+                }
+                y += row_h;
+                let show_all_label = if i18n::language() == i18n::Lang::SimplifiedChinese { "显示所有兼容性工具" } else { "Show all compatibility tools" };
+                if primitives::sp_row_toggle(ui,&mut bp.focus,all_key,Rect::from_min_size(pos2(left,y),vec2(width,row_h)),
+                    clip,show_all_label,None,show_all,s).activated {
+                    ui.ctx().data_mut(|d| d.insert_temp(all_key,!show_all));
+                    ui.ctx().request_repaint();
+                }
+                y += row_h + 12.0*s;
+            }
             // Relocated Launch Preview & Refresh Launch Preview live strictly here (NOT on Game Detail).
             if !f.app.demo
                 && let Some(g) = &installed
@@ -2800,6 +2885,7 @@ pub(crate) fn draw_properties(
                     &mut y,
                     left,
                     width,
+                    gap5_enabled,
                 );
             }
             #[cfg(not(target_os = "linux"))]

@@ -1,0 +1,64 @@
+//! Gap5 public geometry, in 1920-wide design pixels. No snapshot assets or platform I/O.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Menu { Gyro, Proton }
+
+/// Only the measured launcher envelope. Accessibility and non-reference hosts keep the old path.
+pub(crate) fn reference_unit(w: f32, h: f32, ppp: f32, scale: f32, verified: bool, accessible: bool) -> Option<f32> {
+    if !verified || accessible || ![w, h, ppp, scale].into_iter().all(|v| v.is_finite() && v > 0.0) {
+        return None;
+    }
+    let unit = w / 1920.0;
+    ((1600.0..=2240.0).contains(&(w * ppp))
+        && (1.55..=2.25).contains(&(w / h))
+        && (1.52..=2.10).contains(&(scale / unit))).then_some(unit)
+}
+
+impl Menu {
+    pub(crate) fn width(self) -> f32 { match self { Self::Gyro => 532.0, Self::Proton => 613.0 } }
+    pub(crate) fn height(self, i: usize, n: usize) -> f32 {
+        match self {
+            Self::Gyro if i > 0 && i + 1 < n => 114.0,
+            Self::Gyro => 96.0,
+            Self::Proton => 91.4,
+        }
+    }
+}
+
+/// Keep the focused option visible on entry/navigation. Wheel scroll is independent until focus moves.
+pub(crate) fn scroll(last: Option<(usize, f32)>, index: usize, a: f32, b: f32, viewport: f32, total: f32, wheel: f32) -> f32 {
+    let prev = last.map_or(0.0, |(_, y)| y);
+    let target = if last.is_none_or(|(i, _)| i != index) {
+        if a < prev { a } else if b > prev + viewport { b - viewport } else { prev }
+    } else { prev };
+    (target - wheel).clamp(0.0, (total - viewport).max(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn w194_gap5_reference_gate_is_physical_and_accessibility_safe() {
+        assert_eq!(reference_unit(1920., 924., 1., 1.8, true, false), Some(1.));
+        assert_eq!(reference_unit(960., 540., 2., 0.9, true, false), Some(0.5));
+        for (w,h,p,s,v,a) in [(1920.,1080.,1.,1.8,false,false),(1920.,1080.,1.,1.8,true,true),
+            (1280.,720.,1.,1.2,true,false),(1920.,500.,1.,1.8,true,false),(1920.,1080.,1.,3.,true,false),
+            (1920.,1080.,f32::NAN,1.8,true,false)] {
+            assert_eq!(reference_unit(w,h,p,s,v,a), None);
+        }
+    }
+    #[test]
+    fn w194_gap5_measured_gyro_and_proton_rows_scale_without_fake_options() {
+        assert_eq!((Menu::Gyro.width(), Menu::Proton.width()), (532.,613.));
+        assert_eq!((Menu::Gyro.height(0,4), Menu::Gyro.height(1,4), Menu::Gyro.height(3,4)), (96.,114.,96.));
+        assert_eq!(Menu::Proton.height(1,2), Menu::Proton.height(18,20));
+    }
+    #[test]
+    fn w194_gap5_wheel_and_focus_clamp_at_list_edges() {
+        assert_eq!(scroll(None,5,500.,600.,300.,1200.,0.),300.);
+        assert_eq!(scroll(Some((5,300.)),5,500.,600.,300.,1200.,-180.),480.);
+        assert_eq!(scroll(Some((5,480.)),1,100.,200.,300.,1200.,0.),100.);
+        assert_eq!(scroll(Some((1,100.)),1,100.,200.,300.,1200.,-9999.),900.);
+        assert_eq!(scroll(None,0,0.,90.,300.,180.,-120.),0.);
+    }
+}

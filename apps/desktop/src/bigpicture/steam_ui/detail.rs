@@ -266,6 +266,12 @@ fn detail_hero_layout(
     viewport: Rect, top_y: f32, header_h: f32, is_soundtrack: bool,
     show_stop_square: bool, scale: f32, native_rail: bool,
 ) -> GameDetailHeroLayout {
+    detail_hero_layout_scoped(viewport,top_y,header_h,is_soundtrack,show_stop_square,scale,native_rail,false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detail_hero_layout_scoped(viewport: Rect, top_y: f32, header_h: f32, is_soundtrack: bool,
+    show_stop_square: bool, scale: f32, native_rail: bool, gap5_install: bool) -> GameDetailHeroLayout {
     let s = primitives::sanitize_scale(scale);
     let safe_vp = if primitives::rect_is_finite(viewport) {
         viewport
@@ -291,6 +297,8 @@ fn detail_hero_layout(
     let min_hero_h = (HERO_MIN_HEIGHT_PX * s).min(max_hero_h);
     let preferred_hero_h = (80.0 * s + safe_vp.width() * 0.20).clamp(min_hero_h, max_hero_h);
     let full_view_h = safe_vp.height() + 2.0 * safe_header_h;
+    // Center the W128 install/gear view: 620px art in a 536px band.
+    let preferred_hero_h = if gap5_install && !is_soundtrack { safe_vp.width() * HERO_MAX_LANDSCAPE_WIDTH_RATIO } else { preferred_hero_h };
     let hero_h = preferred_hero_h
         .min(safe_vp.width() * HERO_MAX_LANDSCAPE_WIDTH_RATIO)
         .min(full_view_h * 0.5)
@@ -569,7 +577,9 @@ fn draw_inner(
     let show_stop_square =
         !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Running { .. });
     let layout = if style.native_rail {
-        detail_hero_layout(view, top, header_h, model.is_soundtrack, show_stop_square, s, true)
+        let install = matches!(model.primary_cta, PrimaryCtaKind::Install) && !model.is_soundtrack
+            && super::gap5_picker::unit(bp,ui,view,s).is_some();
+        detail_hero_layout_scoped(view, top, header_h, model.is_soundtrack, show_stop_square, s, true, install)
     } else {
         compute_detail_hero_layout(view, top, header_h, model.is_soundtrack, show_stop_square, s)
     };
@@ -2534,6 +2544,18 @@ fn draw_game_info_tab(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w194_install_and_gear_keep_live_hit_regions_below_center_cropped_hero() {
+        let view=Rect::from_min_size(pos2(0.,72.),vec2(1920.,936.));
+        let layout=detail_hero_layout_scoped(view,72.,72.,false,false,1.8,true,true);
+        assert!((layout.hero_rect.height()-536.).abs()<0.1);
+        assert!(((620.-layout.hero_rect.height())*0.5-42.).abs()<0.1);
+        assert!(layout.play_btn_rect.is_positive());
+        assert!(layout.icon_btn_rects.iter().flatten().all(|r| r.is_positive() && !r.intersects(layout.play_btn_rect)));
+        let fallback=detail_hero_layout(view,72.,72.,false,false,1.8,true);
+        assert!(layout.hero_rect.height()>fallback.hero_rect.height());
+    }
+
 
     #[test]
     fn w30_odin_install_has_a_solid_focused_face_and_unchanged_real_action_target() {

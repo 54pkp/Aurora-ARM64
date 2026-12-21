@@ -303,6 +303,8 @@ pub struct ManageState {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     family_copy: family_copy::Panel,
     runtime: runtime_ui::Panel,
+    #[cfg(target_os = "linux")]
+    pub(crate) gap5_tools: Option<Gap5Tools>,
     pub(crate) property_tab: GamePropertiesTab,
 }
 
@@ -375,6 +377,8 @@ impl ManageState {
             self.family_details = None;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.family_copy.clear_view();
+            #[cfg(target_os = "linux")]
+            { self.gap5_tools = None; }
             self.runtime.clear();
             self.property_tab = GamePropertiesTab::General;
         } else {
@@ -414,6 +418,15 @@ impl ManageState {
     /// (e.g. `BigPicture::back()`) stay on the Manage page instead of exiting
     /// with destructive flags left armed.
     pub(crate) fn cancel_inline_confirm(&mut self, focus: &mut Focus) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(sheet) = self.gap5_tools.take() {
+            let target = Id::unique(("bp-manage-compat-tool", sheet.id));
+            self.restore_focus = Some(target);
+            focus.current = Some(target);
+            focus.by_pointer = false;
+            focus.moved = true;
+            return true;
+        }
         if self.confirm_uninstall {
             self.confirm_uninstall = false;
             self.property_tab = GamePropertiesTab::InstalledFiles;
@@ -539,6 +552,50 @@ pub(crate) fn retry_show(
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) struct Gap5Tools {
+    pub(crate) owner: model::SteamId,
+    pub(crate) id: AppId,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) current: Option<String>,
+    pub(crate) options: Vec<(Option<String>, String)>,
+    pub(crate) armed: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: AppId,
+    installed: Option<&model::InstalledGame>, app: &model::OwnedApp, show_all: bool) -> Gap5Tools {
+    let (current, choices) = if let Some(g) = installed {
+        let snap = bp.manage.runtime.ensure_snapshot(id,g,Some(app));
+        (snap.config.compat_tool.clone(), runtime_ui::tool_choices(snap.has_native_build,snap.has_windows_build,
+            snap.default_tool_display.as_deref(), &snap.tools))
+    } else {
+        // Not installed: use declared launch targets, never probe a fabricated executable path.
+        let os = |name: &str| app.launch.iter().any(|opt| opt.os_list.split(',').any(|v| v.trim().eq_ignore_ascii_case(name)));
+        let win = os("windows") || app.launch.iter().any(|opt| opt.os_list.trim().is_empty()
+            && opt.executable.to_ascii_lowercase().ends_with(".exe"));
+        (client::runtime_config::get(id).compat_tool,
+            runtime_ui::tool_choices(os("linux"),win,None,&client::runtime_config::discovered_tools()))
+    };
+    let options = choices.into_iter().filter(|opt| show_all || opt.badge.is_empty()
+        || opt.value.as_deref().zip(current.as_deref()).is_some_and(|(a,b)| client::runtime_config::tool_name_matches(a,b)))
+        .map(|opt| (opt.value,opt.label)).collect();
+    Gap5Tools { owner,id,path: installed.map(|g| g.install_dir.clone()),current,options,armed:false }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn invalidate_gap5_choice(bp: &mut BigPicture, id: AppId, installed: Option<&model::InstalledGame>) {
+    bp.manage.runtime.invalidate();
+    bp.compat_cache = None;
+    #[cfg(target_arch = "aarch64")]
+    {
+        bp.odin_display_cache = None;
+        if let Some(g) = installed { client::odin_display::forget_launch_preview(id,&g.install_dir); }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (id,installed);
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn runtime_ui_show(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -550,8 +607,9 @@ pub(crate) fn runtime_ui_show(
     y: &mut f32,
     left: f32,
     width: f32,
+    external_tool_picker: bool,
 ) {
-    runtime_ui::show(bp, ui, f, id, installed, owned, busy, y, left, width);
+    runtime_ui::show(bp, ui, f, id, installed, owned, busy, y, left, width, external_tool_picker);
 }
 
 pub(crate) fn dlc_rows<'a>(apps: impl Iterator<Item = &'a model::OwnedApp>, id: AppId) -> Vec<(AppId, String)> {
@@ -930,6 +988,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 &mut y,
                 left,
                 width,
+                false,
             );
         }
         #[cfg(not(target_os = "linux"))]

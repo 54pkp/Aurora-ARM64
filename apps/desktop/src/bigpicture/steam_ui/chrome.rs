@@ -1132,7 +1132,11 @@ pub(super) fn launcher_detail_high_contrast(
 ) -> Option<bool> {
     let page = bp.page();
     let properties_covered = if let Page::GameManage(app) = &page {
-        bp.manage.confirm_uninstall
+        #[cfg(target_os = "linux")]
+        let tool_sheet = bp.manage.gap5_tools.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let tool_sheet = false;
+        tool_sheet || bp.manage.confirm_uninstall
             || bp.manage.cleanup_plan.is_some()
             || bp.manage.beta_preview.is_some()
             || bp.manage.dlc_plan.is_some()

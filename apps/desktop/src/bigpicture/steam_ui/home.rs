@@ -616,6 +616,12 @@ fn draw_inner(
     let backdrop_uri = paint_home_ambient(
         ui, hero_rect, &[&hero_url, &header_url], focus_wash, ambient_tone,
     );
+    // The first focused wide title owns this Hero; an empty, idle, lower-tab or
+    // high-contrast view must retain the existing ambient layer.
+    if input.odin_recents && focused_game_idx == Some(0) && ui.is_enabled()
+        && let Some(unit) = super::gap5_picker::unit(bp,ui,view,s) {
+        paint_gap5_featured_hero(ui,hero_rect,&hero_url,unit);
+    }
     if bp.home_backdrop != backdrop_uri {
         if let Some(old) = bp.home_backdrop.take() {
             ui.ctx().forget_image(&old);
@@ -1190,6 +1196,44 @@ fn home_ambient_uri(url: &str, size: egui::Vec2) -> Option<String> {
     }
     uri.push_str(w::BLUR_SUFFIX);
     Some(uri)
+}
+
+/// W135 broad Hero: roughly 1.60 viewport widths of live landscape art,
+/// top anchored, with a two-stop luminance ramp. No captured UI or game IDs.
+fn gap5_hero_mesh(texture: egui::load::SizedTexture, hero: Rect, clip: Rect, u: f32) -> Option<Mesh> {
+    let tex = texture.size;
+    if !primitives::rect_is_finite(hero) || !u.is_finite() || u <= 0.0
+        || !tex.x.is_finite() || !tex.y.is_finite() || tex.y <= 0.0
+        || !(2.4..=3.8).contains(&(tex.x / tex.y)) { return None; }
+    let width = hero.width() * 1.60;
+    let height = width * tex.y / tex.x;
+    let origin = pos2(hero.center().x - width*0.5,hero.top()-4.0*u);
+    let region = Rect::from_min_size(hero.min,vec2(hero.width(),(495.0*u).min(hero.height())));
+    let visible = region.intersect(clip);
+    if !primitives::rect_is_finite(visible) { return None; }
+    let mut mesh = Mesh::with_texture(texture.id);
+    let uv = |p: Pos2| pos2(((p.x-origin.x)/width).clamp(0.0,1.0),((p.y-origin.y)/height).clamp(0.0,1.0));
+    for (y0,y1) in [(region.top(),region.top()+240.0*u),(region.top()+240.0*u,region.bottom())] {
+        let band = Rect::from_min_max(pos2(region.left(),y0),pos2(region.right(),y1)).intersect(visible);
+        if !band.is_positive() { continue; }
+        let start = mesh.vertices.len();
+        mesh.add_rect_with_uv(band,Rect::from_min_max(uv(band.min),uv(band.max)),Color32::WHITE);
+        for v in &mut mesh.vertices[start..] {
+            let phase = ((v.pos.y-region.top()) / (240.0*u)).clamp(0.0,1.0);
+            v.color = Color32::from_gray((185.0 + 70.0*phase).round() as u8);
+        }
+    }
+    (!mesh.vertices.is_empty()).then_some(mesh)
+}
+
+fn paint_gap5_featured_hero(ui: &Ui, rect: Rect, url: &str, unit: f32) {
+    if url.is_empty() { return; }
+    let uri = w::sized_url(url,vec2(1536.0,496.0),false);
+    if let Ok(egui::load::TexturePoll::Ready { texture }) = ui.ctx()
+        .try_load_texture(&uri,egui::TextureOptions::LINEAR,egui::load::SizeHint::default())
+        && let Some(mesh) = gap5_hero_mesh(texture,rect,ui.clip_rect(),unit) {
+        ui.painter().add(mesh);
+    }
 }
 
 fn home_ambient_cover(
@@ -2860,6 +2904,18 @@ mod tests {
         assert!(home_ambient_uri("https://fixture.invalid/art.gif", vec2(1920.0, 595.2)).is_none());
         assert!(home_ambient_uri(url, vec2(f32::NAN, 595.2)).is_none());
         assert!(home_ambient_uri("", vec2(1920.0, 595.2)).is_none());
+    }
+
+    #[test]
+    fn w194_home_uses_only_landscape_art_with_clipped_stable_uv_and_tint() {
+        let rect = Rect::from_min_size(Pos2::ZERO,vec2(1920.0,640.0));
+        let texture = egui::load::SizedTexture { id:egui::TextureId::Managed(42),size:vec2(1920.,620.) };
+        let mesh = gap5_hero_mesh(texture,rect,rect,1.0).unwrap();
+        assert!(mesh.vertices.iter().all(|v| v.pos.y <= 495.0 && (0.0..=1.0).contains(&v.uv.x)));
+        assert_eq!(mesh.vertices[0].color,Color32::from_gray(185));
+        assert!(mesh.vertices.iter().any(|v| v.color == Color32::WHITE));
+        let portrait = egui::load::SizedTexture {size:vec2(600.,900.),..texture};
+        assert!(gap5_hero_mesh(portrait,rect,rect,1.0).is_none());
     }
 
     #[test]

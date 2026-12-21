@@ -1436,6 +1436,10 @@ fn draw_capsule_grid(
     // a portrait is missing. Modal, accessible and legacy art paths stay put.
     let whole_header = input.odin_gallery_contrast == Some(false)
         && bp.library_filter_drawer.is_none();
+    // The W135 six-column All Games reference dims only stable portrait artwork,
+    // not newly focused items, badges, headers, fewer-column galleries, or placeholders.
+    let gap5_idle = whole_header && ui.is_enabled() && model.active_tab == LibraryTab::AllGames
+        && cols == 6 && super::gap5_picker::unit(bp,ui,ui.ctx().content_rect(),s).is_some();
     // Pass 1: Paint ALL unfocused `2:3` capsules first.
     let mut focused_entry: Option<usize> = None;
     for (entry_idx, &(item_idx, rect, ref hit)) in visible_cells.iter().enumerate() {
@@ -1445,7 +1449,7 @@ fn draw_capsule_grid(
         }
         let item = &model.games[item_idx];
         let spread = backdrop.for_card(rect, clip);
-        let shown = paint_game_capsule(
+        let shown = paint_game_capsule_scoped(
             ui,
             rect,
             item,
@@ -1458,7 +1462,7 @@ fn draw_capsule_grid(
                 sheen_e: 0.0,
                 ring_sample: None,
             },
-            s,
+            s, gap5_idle,
         );
         // Tiny status marks shouldn't punch sharp holes through the soft art
         // underneath the chooser. Restore them in the next ordinary frame.
@@ -1654,6 +1658,12 @@ fn paint_game_capsule(
     style: SpCapsuleStyle,
     s: f32,
 ) -> Rect {
+    paint_game_capsule_scoped(ui,rect,item,hit,poster,style,s,false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_game_capsule_scoped(ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
+    poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, gap5_idle: bool) -> Rect {
     let cap_u = art::capsule(item.app_id);
     let header_u = art::header(item.app_id);
     let urls = [cap_u.as_str(), header_u.as_str()];
@@ -1683,7 +1693,11 @@ fn paint_game_capsule(
         // Official o-34 ordinary posters have no heavy interior rim. Reuse
         // the single-physical-pixel edge; the shared painter still requires
         // a ready portrait, so pending/placeholder/fallback art keeps its edge.
-        primitives::sp_capsule_card_odin_library_idle_portrait(ui, rect, chain, hit, style, s, placeholder)
+        if gap5_idle {
+            primitives::sp_capsule_card_odin_idle_portrait(ui, rect, chain, hit, style, s, placeholder)
+        } else {
+            primitives::sp_capsule_card_odin_library_idle_portrait(ui, rect, chain, hit, style, s, placeholder)
+        }
     } else {
         primitives::sp_capsule_card_with_art_spread(
             ui, rect, chain, hit, style, s, poster.spread, placeholder,
