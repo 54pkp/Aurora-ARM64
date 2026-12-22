@@ -1,6 +1,15 @@
 --- a/backend/drm/atomic.c
 +++ b/backend/drm/atomic.c
-@@ -518,6 +518,22 @@
+@@ -492,7 +492,7 @@
+ }
+ 
+ static void atomic_connector_add(struct atomic *atom,
+-		struct wlr_drm_connector_state *state, bool modeset) {
++		struct wlr_drm_connector_state *state, bool modeset, bool clean_all) {
+ 	struct wlr_drm_connector *conn = state->connector;
+ 	struct wlr_drm_backend *drm = conn->backend;
+ 	struct wlr_drm_crtc *crtc = conn->crtc;
+@@ -518,6 +518,23 @@
  	}
  	atomic_add(atom, crtc->id, crtc->props.mode_id, state->mode_id);
  	atomic_add(atom, crtc->id, crtc->props.active, active);
@@ -15,17 +24,202 @@
 +		atomic_add(atom, crtc->primary->id, crtc->primary->props.rotation,
 +			rotation ? rotation : DRM_MODE_ROTATE_0);
 +	}
-+	// Reset any stale KMS COLOR_PIPELINE (e.g. left active by KWin/Plasma
-+	// on SM8750 msm_dpu) to bypass (0) so Sway re-login never shows a blank panel.
-+	if (active && crtc->primary->props.color_pipeline != 0) {
++	// Keep the previous per-primary bypass for TEST_ONLY or partial takeovers
++	// where cleaning unrelated live outputs or leased objects is not safe.
++	if (active && !clean_all && !drm->odin_takeover_clean_done &&
++			crtc->primary->props.color_pipeline != 0) {
 +		atomic_add(atom, crtc->primary->id, crtc->primary->props.color_pipeline, 0);
 +	}
  	if (active) {
  		if (crtc->props.gamma_lut != 0) {
  			atomic_add(atom, crtc->id, crtc->props.gamma_lut, state->gamma_lut);
+@@ -567,13 +584,120 @@
+ 	}
+ }
+ 
++// Device-wide cleanup is valid only on a complete takeover. Never tear down
++// a lease or a live output omitted from a partial multi-output transaction.
++static bool odin_can_take_over(struct wlr_drm_backend *drm,
++		const struct wlr_drm_device_state *state) {
++	bool has_active = false;
++	for (size_t i = 0; i < state->connectors_len; i++) {
++		has_active |= state->connectors[i].active;
++	}
++	if (!has_active) {
++		return false;  // A DPMS-off or empty commit is not the first frame.
++	}
++	for (size_t i = 0; i < drm->num_crtcs; i++) {
++		if (drm->crtcs[i].lease) {
++			return false;
++		}
++	}
++	struct wlr_drm_connector *conn;
++	wl_list_for_each(conn, &drm->connectors, link) {
++		if (conn->lease) {
++			return false;
++		}
++		if (conn->status != DRM_MODE_CONNECTED || !conn->output.enabled) {
++			continue;
++		}
++		bool included = false;
++		for (size_t i = 0; i < state->connectors_len; i++) {
++			included |= state->connectors[i].connector == conn;
++		}
++		if (!included) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool odin_plane_in_use(const struct wlr_drm_device_state *state,
++		const struct wlr_drm_plane *plane) {
++	for (size_t i = 0; i < state->connectors_len; i++) {
++		const struct wlr_drm_connector_state *s = &state->connectors[i];
++		struct wlr_drm_connector *conn = s->connector;
++		if (s->active && (plane == conn->crtc->primary ||
++				(plane == conn->crtc->cursor && drm_connector_is_cursor_visible(conn)))) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void odin_add_if_present(struct atomic *atom, uint32_t id,
++		uint32_t prop, uint64_t value) {
++	if (prop != 0) {
++		atomic_add(atom, id, prop, value);
++	}
++}
++
++// For the off request every plane is unused. For the on request never
++// overwrite a primary fb, a visible cursor, or an explicitly rotated plane.
++static void odin_clean_planes(struct atomic *atom, struct wlr_drm_backend *drm,
++		const struct wlr_drm_device_state *state, bool off) {
++	for (size_t i = 0; i < drm->num_planes; i++) {
++		struct wlr_drm_plane *p = &drm->planes[i];
++		odin_add_if_present(atom, p->id, p->props.color_pipeline, 0);
++		if (off || !odin_plane_in_use(state, p)) {
++			odin_add_if_present(atom, p->id, p->props.crtc_id, 0);
++			odin_add_if_present(atom, p->id, p->props.fb_id, 0);
++			odin_add_if_present(atom, p->id, p->props.rotation, DRM_MODE_ROTATE_0);
++		}
++	}
++}
++
++static void odin_clean_crtc(struct atomic *atom, struct wlr_drm_crtc *crtc,
++		bool off) {
++	odin_add_if_present(atom, crtc->id, crtc->props.ctm, 0);
++	odin_add_if_present(atom, crtc->id, crtc->props.degamma_lut, 0);
++	if (off) {
++		odin_add_if_present(atom, crtc->id, crtc->props.gamma_lut, 0);
++		odin_add_if_present(atom, crtc->id, crtc->props.active, 0);
++		odin_add_if_present(atom, crtc->id, crtc->props.mode_id, 0);
++	}
++	// On an active CRTC atomic_connector_add already programs gamma_lut
++	// from its prepared state (zero for no LUT).
++}
++
++static bool odin_reset_stale(struct wlr_drm_backend *drm,
++		const struct wlr_drm_device_state *state) {
++	struct atomic off;
++	atomic_begin(&off);
++	odin_clean_planes(&off, drm, state, true);
++	for (size_t i = 0; i < drm->num_crtcs; i++) {
++		odin_clean_crtc(&off, &drm->crtcs[i], true);
++	}
++	// MODE_ID=0 also requires detaching connectors routed to the CRTC.
++	struct wlr_drm_connector *conn;
++	wl_list_for_each(conn, &drm->connectors, link) {
++		odin_add_if_present(&off, conn->id, conn->props.crtc_id, 0);
++	}
++	// Independent, synchronous and without a synthetic page-flip event.
++	bool ok = atomic_commit(&off, drm, state, NULL, DRM_MODE_ATOMIC_ALLOW_MODESET);
++	atomic_finish(&off);
++	return ok;
++}
++
+ static bool atomic_device_commit(struct wlr_drm_backend *drm,
+ 		const struct wlr_drm_device_state *state,
+ 		struct wlr_drm_page_flip *page_flip, uint32_t flags, bool test_only) {
+ 	bool ok = false;
++	bool takeover = !test_only && !drm->odin_takeover_clean_done &&
++		odin_can_take_over(drm, state);
++	bool reset = takeover && drm->odin_stale_color_pipeline;
++	bool modeset = state->modeset || reset;
+ 
+ 	for (size_t i = 0; i < state->connectors_len; i++) {
+-		if (!drm_atomic_connector_prepare(&state->connectors[i], state->modeset)) {
++		// Allocate our own MODE_ID before dropping the previous master's blob.
++		if (!drm_atomic_connector_prepare(&state->connectors[i], modeset)) {
+ 			goto out;
+ 		}
+ 	}
+@@ -582,21 +706,47 @@
+ 	atomic_begin(&atom);
+ 
+ 	for (size_t i = 0; i < state->connectors_len; i++) {
+-		atomic_connector_add(&atom, &state->connectors[i], state->modeset);
++		atomic_connector_add(&atom, &state->connectors[i], modeset, takeover);
++	}
++
++	if (takeover) {
++		odin_clean_planes(&atom, drm, state, false);
++		for (size_t i = 0; i < state->connectors_len; i++) {
++			struct wlr_drm_connector_state *s = &state->connectors[i];
++			struct wlr_drm_crtc *crtc = s->connector->crtc;
++			odin_clean_crtc(&atom, crtc, false);
++			if (!s->active) {
++				odin_add_if_present(&atom, crtc->id, crtc->props.gamma_lut, 0);
++			}
++		}
++		// Never blank the panel if constructing the replacement frame failed.
++		if (atom.failed || (reset && !odin_reset_stale(drm, state))) {
++			atomic_finish(&atom);
++			goto out;
++		}
++		// Plane/colour changes aren't an async flip. Preserve event delivery.
++		flags &= ~DRM_MODE_PAGE_FLIP_ASYNC;
++		if (page_flip != NULL) {
++			page_flip->async = false;
++		}
+ 	}
+ 
+ 	if (test_only) {
+ 		flags |= DRM_MODE_ATOMIC_TEST_ONLY;
+ 	}
+-	if (state->modeset) {
++	if (modeset) {
+ 		flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
+ 	}
+-	if (state->nonblock) {
++	if (state->nonblock && !takeover) {
+ 		flags |= DRM_MODE_ATOMIC_NONBLOCK;
+ 	}
+ 
+ 	ok = atomic_commit(&atom, drm, state, page_flip, flags);
+ 	atomic_finish(&atom);
++	if (ok && takeover) {
++		drm->odin_takeover_clean_done = true;
++		drm->odin_stale_color_pipeline = false;
++	}
+ 
+ out:
+ 	for (size_t i = 0; i < state->connectors_len; i++) {
 --- a/backend/drm/drm.c
 +++ b/backend/drm/drm.c
-@@ -46,7 +46,7 @@
+@@ -29,6 +29,10 @@
+ #include "util/env.h"
+ #include "config.h"
+ 
++#ifndef DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE
++#define DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE 7
++#endif
++
+ #if HAVE_LIBLIFTOFF
+ #include <libliftoff.h>
+ #endif
+@@ -46,7 +50,7 @@
  	WLR_OUTPUT_STATE_IMAGE_DESCRIPTION;
  
  static const uint32_t SUPPORTED_OUTPUT_STATE =
@@ -34,7 +228,22 @@
  
  bool check_drm_features(struct wlr_drm_backend *drm) {
  	if (drmGetCap(drm->fd, DRM_CAP_CURSOR_WIDTH, &drm->cursor_width)) {
-@@ -157,6 +157,36 @@
+@@ -112,6 +116,14 @@
+ 		wlr_log(WLR_DEBUG, "Using atomic DRM interface");
+ 		drm->iface = &atomic_iface;
+ 	}
++	// This opt-in exposes the per-plane COLOR_PIPELINE property. Legacy and
++	// liftoff backends do not implement the takeover below.
++	if (drm->iface == &atomic_iface) {
++		drm->odin_color_pipeline_cap = drmSetClientCap(drm->fd,
++			DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE, 1) == 0;
++		wlr_log(WLR_INFO, "Odin DRM odin_color_pipeline_reset_v2: plane color pipeline %s",
++			drm->odin_color_pipeline_cap ? "available" : "unavailable");
++	}
+ #ifdef DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT
+ 	if (drm->iface == &atomic_iface && drmSetClientCap(drm->fd, DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1) == 0) {
+ 		wlr_log(WLR_INFO, "DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT supported");
+@@ -157,6 +169,36 @@
  	return true;
  }
  
@@ -71,10 +280,15 @@
  static bool init_plane(struct wlr_drm_backend *drm,
  		struct wlr_drm_plane *p, const drmModePlane *drm_plane) {
  	uint32_t id = drm_plane->plane_id;
-@@ -175,6 +205,14 @@
+@@ -175,6 +217,19 @@
  	p->id = id;
  	p->props = props;
  	p->initial_crtc_id = drm_plane->crtc_id;
++	uint64_t pipeline;
++	if (drm->odin_color_pipeline_cap && props.color_pipeline &&
++			get_drm_prop(drm->fd, id, props.color_pipeline, &pipeline) && pipeline != 0) {
++		drm->odin_stale_color_pipeline = true;
++	}
 +	p->odin_rotations = odin_plane_rotations(drm, p);
 +	p->odin_fail_streak = 0;
 +	p->odin_cooldown_until_ns = 0;
@@ -86,12 +300,10 @@
  
  	for (size_t i = 0; i < drm_plane->count_formats; ++i) {
  		// Force a LINEAR layout for the cursor if the driver doesn't support
-@@ -419,6 +457,51 @@
- 	assert(wlr_output_is_drm(wlr_output));
- 	struct wlr_drm_connector *conn = wl_container_of(wlr_output, conn, output);
+@@ -421,6 +476,51 @@
  	return conn;
-+}
-+
+ }
+ 
 +static uint64_t odin_monotonic_ns(void) {
 +	struct timespec ts;
 +	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -135,10 +347,12 @@
 +		wlr_drm_conn_log(conn, WLR_INFO, "Re-arming Odin rotation after cooldown");
 +	}
 +	return true;
- }
- 
++}
++
  static void layer_handle_addon_destroy(struct wlr_addon *addon) {
-@@ -578,6 +661,20 @@
+ 	struct wlr_drm_layer *layer = wl_container_of(addon, layer, addon);
+ 	wlr_addon_finish(&layer->addon);
+@@ -578,6 +678,20 @@
  		crtc->primary->queued_release_point = 0;
  	}
  
@@ -159,7 +373,7 @@
  	crtc->primary->viewport = state->primary_viewport;
  	if (crtc->cursor != NULL) {
  		drm_fb_copy(&crtc->cursor->queued_fb, state->cursor_fb);
-@@ -796,6 +893,8 @@
+@@ -796,6 +910,8 @@
  
  	output_state_get_buffer_src_box(state->base, &state->primary_viewport.src_box);
  	output_state_get_buffer_dst_box(state->base, &state->primary_viewport.dst_box);
@@ -168,24 +382,24 @@
  
  	return true;
  }
-@@ -839,6 +938,13 @@
- 	const struct wlr_output_state *state = conn_state->base;
+@@ -840,6 +956,13 @@
  	struct wlr_drm_connector *conn = conn_state->connector;
  	struct wlr_output *output = &conn->output;
-+
+ 
 +	// Recheck on both TEST_ONLY and commit, before the multi-GPU test shortcut.
 +	uint32_t rotation = state->committed & OUTPUT_ODIN_ROTATION;
 +	if (rotation && (!(state->committed & WLR_OUTPUT_STATE_BUFFER) ||
 +			!drm_output_can_rotate_odin(output, rotation))) {
 +		return false;
 +	}
- 
++
  	uint32_t unsupported = state->committed & ~SUPPORTED_OUTPUT_STATE;
  	if (unsupported != 0) {
-@@ -1004,6 +1110,46 @@
+ 		wlr_log(WLR_DEBUG, "Unsupported output state fields: 0x%"PRIx32,
+@@ -1003,7 +1126,47 @@
+ 		flags |= DRM_MODE_PAGE_FLIP_ASYNC;
  	}
  
--	ok = drm_commit(drm, &pending_dev, flags, test_only);
 +	if (!test_only && (state->committed & OUTPUT_ODIN_ROTATION)) {
 +		// Always validate rotated scanout with DRM_MODE_ATOMIC_TEST_ONLY
 +		// before the live commit to guarantee zero panel/DPU errors.
@@ -198,7 +412,7 @@
 +		}
 +	}
 +	errno = 0;
-+	ok = drm_commit(drm, &pending_dev, flags, test_only);
+ 	ok = drm_commit(drm, &pending_dev, flags, test_only);
 +	int commit_errno = errno;
 +	if (!ok && !test_only && (state->committed & OUTPUT_ODIN_ROTATION) &&
 +			conn->crtc && conn->crtc->primary) {
@@ -230,7 +444,7 @@
  
  out:
  	drm_connector_state_finish(&pending);
-@@ -2079,6 +2225,15 @@
+@@ -2079,6 +2242,15 @@
  		.refresh = mhz_to_nsec(conn->refresh),
  		.flags = present_flags,
  	};
@@ -248,7 +462,40 @@
  	if (drm->session->active) {
 --- a/backend/drm/properties.c
 +++ b/backend/drm/properties.c
-@@ -50,6 +50,7 @@
+@@ -19,58 +19,61 @@
+ 	size_t index;
+ };
+ 
+ static const struct prop_info connector_info[] = {
+ #define INDEX(name) (offsetof(struct wlr_drm_connector_props, name) / sizeof(uint32_t))
+ 	{ "CRTC_ID", INDEX(crtc_id) },
+ 	{ "Colorspace", INDEX(colorspace) },
+ 	{ "DPMS", INDEX(dpms) },
+ 	{ "EDID", INDEX(edid) },
+ 	{ "HDR_OUTPUT_METADATA", INDEX(hdr_output_metadata) },
+ 	{ "PATH", INDEX(path) },
+ 	{ "content type", INDEX(content_type) },
+ 	{ "link-status", INDEX(link_status) },
+ 	{ "max bpc", INDEX(max_bpc) },
+ 	{ "non-desktop", INDEX(non_desktop) },
+ 	{ "panel orientation", INDEX(panel_orientation) },
+ 	{ "subconnector", INDEX(subconnector) },
+ 	{ "vrr_capable", INDEX(vrr_capable) },
+ #undef INDEX
+ };
+ 
+ static const struct prop_info crtc_info[] = {
+ #define INDEX(name) (offsetof(struct wlr_drm_crtc_props, name) / sizeof(uint32_t))
+ 	{ "ACTIVE", INDEX(active) },
++	{ "CTM", INDEX(ctm) },
++	{ "DEGAMMA_LUT", INDEX(degamma_lut) },
+ 	{ "GAMMA_LUT", INDEX(gamma_lut) },
+ 	{ "GAMMA_LUT_SIZE", INDEX(gamma_lut_size) },
+ 	{ "MODE_ID", INDEX(mode_id) },
+ 	{ "OUT_FENCE_PTR", INDEX(out_fence_ptr) },
+ 	{ "VRR_ENABLED", INDEX(vrr_enabled) },
+ #undef INDEX
+ };
  
  static const struct prop_info plane_info[] = {
  #define INDEX(name) (offsetof(struct wlr_drm_plane_props, name) / sizeof(uint32_t))
@@ -256,6 +503,27 @@
  	{ "CRTC_H", INDEX(crtc_h) },
  	{ "CRTC_ID", INDEX(crtc_id) },
  	{ "CRTC_W", INDEX(crtc_w) },
+ 	{ "CRTC_X", INDEX(crtc_x) },
+ 	{ "CRTC_Y", INDEX(crtc_y) },
+ 	{ "FB_DAMAGE_CLIPS", INDEX(fb_damage_clips) },
+ 	{ "FB_ID", INDEX(fb_id) },
+ 	{ "HOTSPOT_X", INDEX(hotspot_x) },
+ 	{ "HOTSPOT_Y", INDEX(hotspot_y) },
+ 	{ "IN_FENCE_FD", INDEX(in_fence_fd) },
+ 	{ "IN_FORMATS", INDEX(in_formats) },
+ 	{ "SIZE_HINTS", INDEX(size_hints) },
+ 	{ "SRC_H", INDEX(src_h) },
+ 	{ "SRC_W", INDEX(src_w) },
+ 	{ "SRC_X", INDEX(src_x) },
+ 	{ "SRC_Y", INDEX(src_y) },
+ 	{ "rotation", INDEX(rotation) },
+ 	{ "type", INDEX(type) },
+ #undef INDEX
+ };
+ 
+ static int cmp_prop_info(const void *arg1, const void *arg2) {
+ 	const char *key = arg1;
+ 	const struct prop_info *elem = arg2;
 --- a/include/backend/drm/drm.h
 +++ b/include/backend/drm/drm.h
 @@ -16,11 +16,16 @@
@@ -275,9 +543,30 @@
  	uint32_t type;
  	uint32_t id;
  
+@@ -94,6 +99,9 @@
+ 	struct wlr_drm_backend *parent;
+ 	const struct wlr_drm_interface *iface;
+ 	bool addfb2_modifiers;
++	bool odin_color_pipeline_cap;
++	bool odin_takeover_clean_done;
++	bool odin_stale_color_pipeline;
+ 
+ 	int fd;
+ 	char *name;
 --- a/include/backend/drm/properties.h
 +++ b/include/backend/drm/properties.h
-@@ -46,6 +46,7 @@
+@@ -31,7 +31,9 @@
+ };
+ 
+ struct wlr_drm_crtc_props {
+-	// Neither of these are guaranteed to exist
++	// These properties are optional
++	uint32_t ctm;
++	uint32_t degamma_lut;
+ 	uint32_t vrr_enabled;
+ 	uint32_t gamma_lut;
+ 	uint32_t gamma_lut_size;
+@@ -46,6 +48,7 @@
  struct wlr_drm_plane_props {
  	uint32_t type;
  	uint32_t rotation; // Not guaranteed to exist
